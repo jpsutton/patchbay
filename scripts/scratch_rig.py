@@ -120,14 +120,24 @@ def scratch_claude_login():
     return found.returncode == 0
 
 
-def hold(proc):
+def say(msg, log_path):
+    """Print, or once whoever launched the rig is gone, report to the log so teardown still runs."""
+    try:
+        print(msg, flush=True)
+    except BrokenPipeError:
+        sys.stdout = sys.stderr = open(log_path, "a", buffering=1)
+        print(msg)
+
+
+def hold(proc, log_path):
     """Wait until the scratch app quits or the rig is interrupted; SIGTERM counts as Ctrl-C."""
     signal.signal(signal.SIGTERM, signal.default_int_handler)
-    print(f"HOLD scratch app running (pid {proc.pid}); quit it or Ctrl-C / SIGTERM the rig (pid {os.getpid()}) to tear down", flush=True)
+    say(f"HOLD scratch app running (pid {proc.pid}); quit it or Ctrl-C / SIGTERM the rig (pid {os.getpid()}) to tear down", log_path)
     try:
         proc.wait()
     except KeyboardInterrupt:
         pass
+    say("HOLD ended; tearing down", log_path)
 
 
 def run(app, settle, hold_open=False):
@@ -160,7 +170,7 @@ def run(app, settle, hold_open=False):
         ok &= before["keychain_unscoped"] == during["keychain_unscoped"]
         if hold_open:
             print(f"  log={log.name}")
-            hold(proc)
+            hold(proc, log.name)
     finally:
         proc.send_signal(signal.SIGTERM)
         try:
