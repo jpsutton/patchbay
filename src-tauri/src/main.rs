@@ -2,6 +2,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    if let Some(result) = patchbay_lib::run_keychain_worker() {
+        if let Err(e) = result {
+            eprintln!("Patchbay Claude Keychain worker: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--agent-messaging-mcp") {
         if let Err(e) = patchbay_lib::agent_messaging::run_stdio() {
             eprintln!("Patchbay agent messaging MCP: {e:#}");

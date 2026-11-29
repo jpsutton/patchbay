@@ -162,6 +162,8 @@ If you start the desktop app while `patchbayd` runs on the same data folder, the
 
 Patchbay's agent and Chat can use a Claude subscription through a provider set to "Use Claude Code login". On a server with no `claude` login, run `claude setup-token` on any computer and set the token it prints as `CLAUDE_CODE_OAUTH_TOKEN` in the daemon's environment, for example in a root-owned `EnvironmentFile=` (mode 600) of its systemd unit. Patchbay then uses that token for providers with no Claude config directory, ahead of any `~/.claude` login, as Claude Code does. It never renews the token: when it expires or is revoked, make a new one. Providers that name a config directory keep using that directory's login.
 
+The same environment variable works for the macOS desktop app. For unattended use, set it in the environment that starts Patchbay and leave the provider's Claude config directory blank. This avoids the Claude login Keychain for that provider. When Patchbay uses a Claude Code login from Keychain, it accesses the item without showing a password dialog. If macOS requires permission or the login Keychain is locked, the affected request fails and can be retried after access is restored. To grant access locally, use the Claude Code item's access control in Keychain Access.
+
 ## Grok subscription on a server
 
 A provider set to "Use Grok login (subscription)" reuses the sign-in that `grok login` keeps in `<grok home>/auth.json`: `$GROK_HOME` in the daemon's environment when it is set, else `~/.grok`, or the provider's own "Grok home". On a server, sign in as the user the daemon runs as, with the device-code flow (no browser on the server):

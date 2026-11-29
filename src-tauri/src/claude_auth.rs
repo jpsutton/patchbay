@@ -10,13 +10,18 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::Mutex;
+
+#[cfg(target_os = "macos")]
+mod keychain;
+#[cfg(target_os = "macos")]
+pub use keychain::run_keychain_worker;
 
 /// Claude Code's public OAuth client id (from the Claude Code binary).
 const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
@@ -31,7 +36,20 @@ struct Cached {
 
 /// Tokens by config directory: one entry per Claude account in use.
 static CACHE: RwLock<BTreeMap<PathBuf, Cached>> = RwLock::new(BTreeMap::new());
-static REFRESH_LOCK: Mutex<()> = Mutex::const_new(());
+static REFRESH_LOCKS: std::sync::Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn refresh_lock(dir: &Path) -> Arc<Mutex<()>> {
+    let path = canonical_dir(dir);
+    let mut locks = REFRESH_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(lock) = locks.get(&path).and_then(Weak::upgrade) {
+        return lock;
+    }
+    locks.retain(|_, lock| lock.strong_count() != 0);
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(path, Arc::downgrade(&lock));
+    lock
+}
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -306,53 +324,38 @@ fn account_with(dir: &Path, setting: Option<&str>) -> (String, Option<String>) {
 }
 
 /// The rate-limit tier the login stored for `dir` reports: from the credentials file when it
-/// holds a Claude login, otherwise (macOS) Claude Code's Keychain item. A file that exists but
-/// holds only MCP logins is not this directory's login — on macOS that one lives in the
-/// Keychain. Cached for a minute: `account` asks on every plan report and prompt, and a
-/// Keychain read is not free (nor free of a one-time macOS authorization ask for a login this
-/// app has never read).
+/// holds a Claude login, otherwise (macOS) the last tier seen in Claude Code's Keychain item.
+/// Account attribution runs on synchronous app and mesh paths, so it cannot wait on Keychain.
 fn login_plan_tier(dir: &Path, setting: Option<&str>) -> Option<String> {
-    static TIERS: std::sync::RwLock<BTreeMap<(PathBuf, Option<String>), (std::time::Instant, Option<SystemTime>, Option<String>)>> =
+    type FileTier = Option<Option<String>>; // Outer Some means the file contains a Claude login.
+    static TIERS: std::sync::RwLock<BTreeMap<PathBuf, (std::time::Instant, Option<SystemTime>, FileTier)>> =
         std::sync::RwLock::new(BTreeMap::new());
     const TTL: std::time::Duration = std::time::Duration::from_secs(60);
     let file = dir.join(".credentials.json");
-    // The file's mtime is the re-sign-in signal; the Keychain has none, hence the time bound.
     let mtime = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
     let now = std::time::Instant::now();
-    if let Ok(g) = TIERS.read()
-        && let Some((at, fm, tier)) = g.get(&(dir.to_owned(), setting.map(str::to_owned)))
-        && *fm == mtime
-        && now.duration_since(*at) < TTL
-    {
-        return tier.clone();
-    }
-    let tier = read_login_tier(dir, setting);
-    if let Ok(mut g) = TIERS.write() {
-        g.insert((dir.to_owned(), setting.map(str::to_owned)), (now, mtime, tier.clone()));
-    }
-    tier
+    let cached = TIERS.read().ok().and_then(|g| {
+        let (at, fm, tier) = g.get(dir)?;
+        (*fm == mtime && now.duration_since(*at) < TTL).then(|| tier.clone())
+    });
+    let tier = cached.unwrap_or_else(|| {
+        let tier = std::fs::read_to_string(&file).ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| v.get("claudeAiOauth").map(|o| o["rateLimitTier"].as_str().map(str::to_owned)));
+        if let Ok(mut g) = TIERS.write() {
+            g.insert(dir.to_owned(), (now, mtime, tier.clone()));
+        }
+        tier
+    });
+    tier.unwrap_or_else(|| keychain_login_tier(setting))
 }
 
-fn read_login_tier(dir: &Path, setting: Option<&str>) -> Option<String> {
-    let file = dir.join(".credentials.json");
-    if let Ok(raw) = std::fs::read_to_string(&file)
-        && let Ok(v) = serde_json::from_str::<Value>(&raw)
-        && let Some(o) = v.get("claudeAiOauth")
-    {
-        // The file holds this directory's login: its tier is the answer, present or not.
-        return o.get("rateLimitTier").and_then(Value::as_str).map(str::to_owned);
-    }
-    keychain_login_tier(setting)
-}
-
-/// The login Claude Code keeps in the Keychain (macOS), where the default directory keeps its
-/// Claude login even when a credentials file exists holding only MCP logins. The same setting
-/// and the same resolver as `access_token` (`Store::locate`), so both read one item; a miss reads
-/// as "no login tier" and the profile's key stands. Test builds read the in-memory fake.
 #[cfg(target_os = "macos")]
 fn keychain_login_tier(setting: Option<&str>) -> Option<String> {
-    let account = std::env::var("USER").ok()?;
-    keychain_tier_with(setting, raw_config_dir_env().as_deref(), &home().ok()?, &|svc| keychain_get(svc, &account).ok())
+    if env_token(setting, std::env::var(ENV_TOKEN).ok()).is_some() {
+        return None;
+    }
+    keychain::cached_tier(keychain_candidates(setting, raw_config_dir_env().as_deref(), &home().ok()?).ok()?)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -361,7 +364,7 @@ fn keychain_login_tier(_setting: Option<&str>) -> Option<String> {
 }
 
 /// The tier stored in the item `chosen_service` picks.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(test)]
 fn keychain_tier_with(setting: Option<&str>, ambient: Option<&str>, home: &Path, get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     let service = chosen_service(setting, ambient, home, get).ok()?;
     let (root, _) = parse_oauth(&get(&service)?, &service).ok()?;
@@ -375,7 +378,7 @@ fn keychain_tier_with(setting: Option<&str>, ambient: Option<&str>, home: &Path,
 enum Store {
     File(PathBuf),
     #[cfg(target_os = "macos")]
-    Keychain { service: String, account: String },
+    Keychain(String),
 }
 
 /// Whether `file` holds a `claudeAiOauth` login (as opposed to being absent or MCP-only).
@@ -388,77 +391,40 @@ fn has_file_login(file: &Path) -> bool {
 }
 
 impl Store {
-    /// The credentials file when it holds a Claude login; on macOS, otherwise Claude Code's Keychain
-    /// item, found by `pick_service`. `setting` is the directory setting as given, `None` for the
-    /// ambient `CLAUDE_CONFIG_DIR`. The one place a Keychain service is chosen: `access_token` and
-    /// `keychain_login_tier` both come through here.
+    /// Read the credentials file or the matching Keychain login, retaining its source for refresh.
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
-    fn locate(dir: &Path, setting: Option<&str>) -> Result<Store> {
+    async fn load(dir: &Path, setting: Option<&str>) -> Result<(Self, Value, ClaudeAiOauth)> {
         let file = dir.join(".credentials.json");
         #[cfg(target_os = "macos")]
         if !has_file_login(&file) {
-            let account = std::env::var("USER").context("USER is not set")?;
-            let ambient = raw_config_dir_env();
-            let service = chosen_service(setting, ambient.as_deref(), &home()?, &|svc| keychain_get(svc, &account).ok())?;
-            return Ok(Store::Keychain { service, account });
+            let candidates = keychain_candidates(setting, raw_config_dir_env().as_deref(), &home()?)?;
+            let (service, root, oauth) = keychain::load(candidates).await?;
+            return Ok((Self::Keychain(service), root, oauth));
         }
-        Ok(Store::File(file))
+        let (root, oauth) = read_oauth(&file)?;
+        Ok((Self::File(file), root, oauth))
     }
 
-    fn read(&self) -> Result<(Value, ClaudeAiOauth)> {
-        match self {
-            Store::File(path) => read_oauth(path),
-            #[cfg(target_os = "macos")]
-            Store::Keychain { service, account } => {
-                let raw = keychain_get(service, account).with_context(|| {
-                    format!("Claude Code login not found in the Keychain ({service}) — run `claude` and sign in")
-                })?;
-                parse_oauth(&raw, &format!("Keychain item {service}"))
-            }
-        }
-    }
-
-    fn write(&self, root: Value, access_token: &str, refresh_token: &str, expires_at_ms: i64) -> Result<()> {
+    async fn write(&self, root: Value, access_token: &str, refresh_token: &str, expires_at_ms: i64) -> Result<()> {
         match self {
             Store::File(path) => write_oauth(path, root, access_token, refresh_token, expires_at_ms),
             #[cfg(target_os = "macos")]
-            Store::Keychain { service, account } => {
+            Store::Keychain(service) => {
                 let root = set_oauth(root, access_token, refresh_token, expires_at_ms)?;
-                keychain_put(service, account, &serde_json::to_string(&root)?)
-                    .with_context(|| format!("update Keychain item {service}"))
+                keychain::write(service, serde_json::to_string(&root)?).await
             }
         }
     }
-}
-
-#[cfg(all(target_os = "macos", not(test)))]
-fn keychain_get(service: &str, account: &str) -> Result<String> {
-    Ok(keyring::Entry::new(service, account)?.get_password()?)
-}
-
-#[cfg(all(target_os = "macos", not(test)))]
-fn keychain_put(service: &str, account: &str, secret: &str) -> Result<()> {
-    Ok(keyring::Entry::new(service, account)?.set_password(secret)?)
 }
 
 /// Test builds never reach the real Keychain: items live here, by service name.
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) static FAKE_KEYCHAIN: std::sync::Mutex<BTreeMap<String, String>> = std::sync::Mutex::new(BTreeMap::new());
 
-#[cfg(all(target_os = "macos", test))]
-fn keychain_get(service: &str, _account: &str) -> Result<String> {
-    FAKE_KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner()).get(service).cloned().ok_or_else(|| anyhow!("no such item"))
-}
-
-#[cfg(all(target_os = "macos", test))]
-fn keychain_put(service: &str, _account: &str, secret: &str) -> Result<()> {
-    FAKE_KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner()).insert(service.to_owned(), secret.to_owned());
-    Ok(())
-}
-
 /// The Keychain items Claude Code could be using for one config-directory setting.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, PartialEq)]
+#[cfg_attr(target_os = "macos", derive(Clone, Eq, PartialOrd, Ord, serde::Serialize, Deserialize))]
 struct Candidates {
     primary: String,
     fallback: Option<String>,
@@ -490,8 +456,7 @@ fn keychain_candidates(setting: Option<&str>, ambient: Option<&str>, home: &Path
     Ok(Candidates { primary: keychain_service(Some(&env)), fallback })
 }
 
-/// The one place a service is chosen: both `Store::locate` (token) and `keychain_tier_with` (tier).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(test)]
 fn chosen_service(setting: Option<&str>, ambient: Option<&str>, home: &Path, get: &dyn Fn(&str) -> Option<String>) -> Result<String> {
     Ok(pick_service(&keychain_candidates(setting, ambient, home)?, get))
 }
@@ -533,25 +498,40 @@ fn note_keychain_choice(service: &str, outcome: &str) {
 /// something else: that conflict is logged, the primary still wins). The fallback only when the
 /// primary is ABSENT, never when it is present with a different account's login. `get` returns an
 /// item's contents, `None` when it is absent.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(test)]
 fn pick_service(c: &Candidates, get: &dyn Fn(&str) -> Option<String>) -> String {
-    let primary = get(&c.primary);
-    let fallback = c.fallback.as_deref().map(|f| (f, get(f)));
-    match (primary, fallback) {
-        (Some(p), Some((f, Some(other)))) if p != other => {
-            note_keychain_choice(&c.primary, &format!("primary; conflict: {f} holds a different login"));
-            c.primary.clone()
-        }
-        (Some(_), _) => {
-            note_keychain_choice(&c.primary, "primary");
-            c.primary.clone()
-        }
-        (None, Some((f, Some(_)))) => {
-            note_keychain_choice(f, "fallback; primary absent");
-            f.to_owned()
-        }
-        (None, _) => c.primary.clone(),
+    read_candidates(c, |service| Ok(get(service))).unwrap().map_or_else(|| c.primary.clone(), |item| {
+        note_keychain_choice(&item.service, &item.outcome);
+        item.service
+    })
+}
+
+#[cfg(any(test, target_os = "macos"))]
+#[cfg_attr(target_os = "macos", derive(serde::Serialize, Deserialize))]
+struct KeychainLogin {
+    service: String,
+    raw: String,
+    outcome: String,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn read_candidates(c: &Candidates, get: impl Fn(&str) -> Result<Option<String>>) -> Result<Option<KeychainLogin>> {
+    // A denied primary is not missing. Falling back in that case can select the wrong account.
+    if let Some(raw) = get(&c.primary)? {
+        let outcome = match c.fallback.as_deref() {
+            Some(f) if get(f).ok().flatten().is_some_and(|other| other != raw) => {
+                format!("primary; conflict: {f} holds a different login")
+            }
+            _ => "primary".into(),
+        };
+        return Ok(Some(KeychainLogin { service: c.primary.clone(), raw, outcome }));
     }
+    if let Some(f) = &c.fallback
+        && let Some(raw) = get(f)?
+    {
+        return Ok(Some(KeychainLogin { service: f.clone(), raw, outcome: "fallback; primary absent".into() }));
+    }
+    Ok(None)
 }
 
 /// Claude Code also honours `CLAUDE_SECURESTORAGE_CONFIG_DIR` (its Keychain name hashes that
@@ -741,21 +721,21 @@ pub async fn access_token(dir: Option<&str>) -> Result<String> {
     if let Some(t) = cache_get(&dir) {
         return Ok(t);
     }
-    let _guard = REFRESH_LOCK.lock().await;
+    let guard = refresh_lock(&dir).lock_owned().await;
     // Another waiter may have refreshed while we queued.
     if let Some(t) = cache_get(&dir) {
         return Ok(t);
     }
-    token_from(&dir, &store_for(&dir, dir_setting)?).await
+    let setting = dir_setting.map(str::to_owned);
+    // If a caller disconnects during rotation, finish saving the new token before unlocking.
+    tokio::spawn(async move {
+        let _guard = guard;
+        token_from(&dir, setting.as_deref()).await
+    }).await?
 }
 
-/// The store holding the login for config directory `dir`, given the setting it came from.
-fn store_for(dir: &Path, dir_setting: Option<&str>) -> Result<Store> {
-    Store::locate(dir, dir_setting)
-}
-
-async fn token_from(dir: &Path, store: &Store) -> Result<String> {
-    let (root, oauth) = store.read()?;
+async fn token_from(dir: &Path, setting: Option<&str>) -> Result<String> {
+    let (store, root, oauth) = Store::load(dir, setting).await?;
     if oauth.expires_at - now_ms() > REFRESH_SKEW_MS {
         cache_set(dir, oauth.access_token.clone(), oauth.expires_at);
         return Ok(oauth.access_token);
@@ -767,7 +747,7 @@ async fn token_from(dir: &Path, store: &Store) -> Result<String> {
         .refresh_token
         .as_deref()
         .unwrap_or(&oauth.refresh_token);
-    store.write(root, &tokens.access_token, refresh, expires_at_ms)?;
+    store.write(root, &tokens.access_token, refresh, expires_at_ms).await?;
     cache_set(dir, tokens.access_token.clone(), expires_at_ms);
     Ok(tokens.access_token)
 }
@@ -923,6 +903,22 @@ mod tests {
     }
 
     #[test]
+    fn inaccessible_primary_is_not_treated_as_missing() {
+        let candidates = Candidates { primary: "primary".into(), fallback: Some("fallback".into()) };
+        let read = read_candidates(&candidates, |service| {
+            assert_eq!(service, "primary", "must not try a different login after denial");
+            Err(anyhow!("interaction denied"))
+        });
+        assert_eq!(read.err().unwrap().to_string(), "interaction denied");
+        let read = read_candidates(&candidates, |service| match service {
+            "primary" => Ok(Some("login".into())),
+            _ => Err(anyhow!("interaction denied")),
+        }).unwrap().unwrap();
+        assert_eq!(read.service, "primary");
+        assert_eq!(read.raw, "login");
+    }
+
+    #[test]
     fn securestorage_variable_is_warned_about() {
         assert_eq!(securestorage_warning(true), Some("CLAUDE_SECURESTORAGE_CONFIG_DIR set; unmodelled — Keychain lookups may miss"));
         assert_eq!(securestorage_warning(false), None);
@@ -1004,6 +1000,9 @@ mod tests {
             (keychain_service(Some(&dir.to_string_lossy())), creds("tier-wrong")),
             (keychain_service(None), creds("tier-wrong")),
         ]);
+        let (_, _, _) = Store::load(&dir, Some(&setting)).await.unwrap();
+        let (_, _, _) = Store::load(&dir, dir.to_str()).await.unwrap();
+        assert_eq!(account_for(dir.to_str()).unwrap().0, dir.to_string_lossy());
         let got = account_for(Some(&setting)).unwrap();
         FAKE_KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner()).clear();
         set_test_env(None, None);
@@ -1055,6 +1054,9 @@ mod tests {
             (keychain_service(Some(&dir.to_string_lossy())), creds("t2")),
             (keychain_service(None), creds("t2")),
         ]);
+        let (_, _, _) = Store::load(&dir, None).await.unwrap();
+        let (_, _, _) = Store::load(&dir, dir.to_str()).await.unwrap();
+        assert_eq!(account_for(dir.to_str()).unwrap().0, dir.to_string_lossy());
         let got = crate::default_plan_account();
         FAKE_KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner()).clear();
         set_test_env(None, None);
@@ -1245,11 +1247,8 @@ mod tests {
         assert!(!has_file_login(&file));
         std::fs::write(&file, r#"{"mcpOAuth":{"srv":{"accessToken":"x"}}}"#).unwrap();
         assert!(!has_file_login(&file));
-        #[cfg(target_os = "macos")]
-        assert!(matches!(Store::locate(&dir, None).unwrap(), Store::Keychain { .. }));
         std::fs::write(&file, r#"{"claudeAiOauth":{"accessToken":"t","refreshToken":"r","expiresAt":1}}"#).unwrap();
         assert!(has_file_login(&file));
-        assert!(matches!(Store::locate(&dir, None).unwrap(), Store::File(_)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1373,7 +1372,18 @@ mod tests {
 
     #[tokio::test]
     async fn refreshes_expired_token_and_rewrites_file() {
+        assert_refresh_persists(false).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn refreshes_expired_token_and_updates_the_same_keychain_item() {
+        assert_refresh_persists(true).await;
+    }
+
+    async fn assert_refresh_persists(in_keychain: bool) {
         let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = ENV_LOCK.lock().await;
         clear_cache();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1397,6 +1407,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".credentials.json");
         write_creds(&path, "stale", "old-refresh", now_ms() - 1000);
+        #[cfg(target_os = "macos")]
+        let service = keychain_service(dir.to_str());
+        #[cfg(target_os = "macos")]
+        if in_keychain {
+            let raw = std::fs::read_to_string(&path).unwrap();
+            FAKE_KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner()).insert(service.clone(), raw);
+            std::fs::remove_file(&path).unwrap();
+        }
 
         // SAFETY: single-threaded under TEST_LOCK; restored below.
         unsafe {
@@ -1410,7 +1428,18 @@ mod tests {
             std::env::remove_var("PATCHBAY_CLAUDE_TOKEN_URL");
         }
         assert_eq!(t, "rotated-access");
-        let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let raw = if in_keychain {
+            #[cfg(not(target_os = "macos"))]
+            unreachable!("Claude Keychain is macOS only");
+            #[cfg(target_os = "macos")]
+            {
+                assert!(!path.exists());
+                FAKE_KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner()).remove(&service).unwrap()
+            }
+        } else {
+            std::fs::read_to_string(&path).unwrap()
+        };
+        let after: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(after["claudeAiOauth"]["accessToken"], "rotated-access");
         assert_eq!(after["claudeAiOauth"]["refreshToken"], "rotated-refresh");
         assert_eq!(after["otherKey"], "keep-me");

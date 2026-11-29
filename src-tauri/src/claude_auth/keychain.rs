@@ -1,0 +1,242 @@
+//! Noninteractive access to Claude Code's macOS login Keychain items.
+
+use std::collections::BTreeMap;
+use std::os::unix::ffi::OsStrExt;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::io::AsyncWriteExt;
+
+use super::{
+    Candidates, ClaudeAiOauth, KeychainLogin, note_keychain_choice, parse_oauth, read_candidates,
+};
+
+const WORKER_FLAG: &str = "--claude-keychain-worker";
+#[cfg(not(test))]
+const IO_TIMEOUT: Duration = Duration::from_secs(4);
+const TIER_TTL: Duration = Duration::from_secs(60);
+const ACCESS_HELP: &str = "Claude Code Keychain access failed. On the Mac, unlock the login Keychain and allow Patchbay to access the Claude Code item. For unattended use, set CLAUDE_CODE_OAUTH_TOKEN in Patchbay's environment and leave the provider's Claude config directory blank, or use an Anthropic API key.";
+
+#[derive(Serialize, Deserialize)]
+enum Request {
+    Read(Candidates),
+    Update { service: String, secret: String },
+}
+
+type Response = std::result::Result<Option<KeychainLogin>, String>;
+
+/// Run before desktop or daemon initialization. The legacy Keychain UI switch is process-wide,
+/// so only the worker changes it. Secrets travel over private pipes, never arguments or logs.
+pub fn run_keychain_worker() -> Option<Result<()>> {
+    (std::env::args_os().nth(1).as_deref() == Some(WORKER_FLAG.as_ref())).then(|| {
+        ensure!(
+            launched_by_patchbay()?,
+            "the Claude Keychain worker must be launched by Patchbay"
+        );
+        let request = serde_json::from_reader(std::io::stdin().lock())
+            .context("read Claude Keychain request")?;
+        let result: Response = handle(request).map_err(|e| format!("{e:#}"));
+        serde_json::to_writer(std::io::stdout().lock(), &result)
+            .context("write Claude Keychain response")
+    })
+}
+
+fn launched_by_patchbay() -> Result<bool> {
+    let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: proc_pidpath writes at most the supplied buffer length.
+    let len =
+        unsafe { libc::proc_pidpath(libc::getppid(), path.as_mut_ptr().cast(), path.len() as u32) };
+    let executable = std::env::current_exe()?.canonicalize()?;
+    Ok(len > 0 && path.get(..len as usize) == Some(executable.as_os_str().as_bytes()))
+}
+
+fn handle(request: Request) -> Result<Option<KeychainLogin>> {
+    let _no_ui = SecKeychain::disable_user_interaction()?;
+    let account = std::env::var("USER").context("USER is not set")?;
+    ensure!(!account.is_empty(), "USER is empty");
+    let keychain = SecKeychain::default_for_domain(SecPreferencesDomain::User)?;
+    match request {
+        Request::Read(candidates) => read_candidates(&candidates, |service| {
+            match keychain.find_generic_password(service, &account) {
+                Ok((password, _)) => Ok(Some(std::str::from_utf8(&password)?.to_owned())),
+                Err(e) if e.code() == -25300 => Ok(None), // errSecItemNotFound
+                Err(e) => Err(e.into()),
+            }
+        }),
+        Request::Update { service, secret } => {
+            let (_, mut item) = keychain.find_generic_password(&service, &account)?;
+            item.set_password(secret.as_bytes())?;
+            Ok(None)
+        }
+    }
+}
+
+async fn exchange(
+    mut command: tokio::process::Command,
+    input: Vec<u8>,
+    deadline: Duration,
+) -> Result<Vec<u8>> {
+    tokio::time::timeout(deadline, async {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .context("Claude Keychain worker has no input pipe")?;
+        stdin.write_all(&input).await?;
+        drop(stdin);
+        let output = child.wait_with_output().await?;
+        ensure!(
+            output.status.success(),
+            "Claude Keychain worker exited with {}",
+            output.status
+        );
+        Ok(output.stdout)
+    })
+    .await
+    .context("Claude Keychain worker timed out")?
+}
+
+#[cfg(not(test))]
+async fn request(request: Request) -> Result<Option<KeychainLogin>> {
+    let mut command = tokio::process::Command::new(std::env::current_exe()?);
+    command
+        .arg(WORKER_FLAG)
+        .env_clear()
+        .env("USER", std::env::var_os("USER").context("USER is not set")?);
+    let output = exchange(command, serde_json::to_vec(&request)?, IO_TIMEOUT).await?;
+    serde_json::from_slice::<Response>(&output)?.map_err(anyhow::Error::msg)
+}
+
+#[cfg(test)]
+async fn request(request: Request) -> Result<Option<KeychainLogin>> {
+    match request {
+        Request::Read(candidates) => fake_read(&candidates),
+        Request::Update { service, secret } => {
+            let mut entries = super::FAKE_KEYCHAIN
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *entries.get_mut(&service).context("item not found")? = secret;
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(test)]
+fn fake_read(candidates: &Candidates) -> Result<Option<KeychainLogin>> {
+    let entries = super::FAKE_KEYCHAIN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    read_candidates(candidates, |service| Ok(entries.get(service).cloned()))
+}
+
+async fn read(candidates: Candidates) -> Result<(String, Value, ClaudeAiOauth)> {
+    let item = request(Request::Read(candidates))
+        .await
+        .with_context(|| ACCESS_HELP)?
+        .context("Claude Code login not found in the Keychain. Run `claude` and sign in.")?;
+    note_keychain_choice(&item.service, &item.outcome);
+    let (root, oauth) = parse_oauth(&item.raw, &format!("Keychain item {}", item.service))?;
+    Ok((item.service, root, oauth))
+}
+
+fn plan_tier(root: &Value) -> Option<String> {
+    root["claudeAiOauth"]["rateLimitTier"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+struct Tier {
+    next_lookup: Instant,
+    value: Option<String>,
+}
+
+static TIERS: std::sync::Mutex<BTreeMap<Candidates, Tier>> = std::sync::Mutex::new(BTreeMap::new());
+
+pub(super) async fn load(candidates: Candidates) -> Result<(String, Value, ClaudeAiOauth)> {
+    let login = read(candidates.clone()).await?;
+    let tier = Tier {
+        next_lookup: Instant::now() + TIER_TTL,
+        value: plan_tier(&login.1),
+    };
+    TIERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(candidates, tier);
+    Ok(login)
+}
+
+/// A cold or stale account display schedules at most one lookup per minute. The synchronous
+/// caller gets the last known tier immediately, even while macOS is servicing the read.
+pub(super) fn cached_tier(candidates: Candidates) -> Option<String> {
+    let mut tiers = TIERS.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let tier = tiers.entry(candidates.clone()).or_insert(Tier {
+        next_lookup: now,
+        value: None,
+    });
+    if now >= tier.next_lookup
+        && let Ok(runtime) = tokio::runtime::Handle::try_current()
+    {
+        // Reserve the slot before releasing the lock. A later login read takes precedence.
+        let next_lookup = now + TIER_TTL;
+        tier.next_lookup = next_lookup;
+        runtime.spawn(async move {
+            if let Ok((_, root, _)) = read(candidates.clone()).await {
+                let mut tiers = TIERS.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(tier) = tiers.get_mut(&candidates)
+                    && tier.next_lookup == next_lookup
+                {
+                    tier.value = plan_tier(&root);
+                }
+            }
+        });
+    }
+    tier.value.clone()
+}
+
+pub(super) async fn write(service: &str, secret: String) -> Result<()> {
+    request(Request::Update {
+        service: service.to_owned(),
+        secret,
+    })
+    .await
+    .with_context(|| ACCESS_HELP)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hung_worker_leaves_runtime_responsive_and_times_out() {
+        let mut slow = tokio::process::Command::new("/bin/sleep");
+        slow.arg("30");
+        let blocked = exchange(slow, Vec::new(), Duration::from_millis(250));
+        let independent_request = async {
+            let command = tokio::process::Command::new("/bin/cat");
+            exchange(command, b"control".to_vec(), Duration::from_secs(2))
+                .await
+                .unwrap()
+        };
+        let (blocked, control) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(blocked, independent_request)
+        })
+        .await
+        .unwrap();
+        assert_eq!(control, b"control");
+        assert_eq!(
+            blocked.unwrap_err().to_string(),
+            "Claude Keychain worker timed out"
+        );
+    }
+}
