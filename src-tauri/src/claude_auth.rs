@@ -405,14 +405,14 @@ impl Store {
         Ok((Self::File(file), root, oauth))
     }
 
-    async fn write(&self, root: Value, access_token: &str, refresh_token: &str, expires_at_ms: i64) -> Result<()> {
+    /// Save a rotated login. `spent_refresh` is the refresh token the rotation used up: the Keychain
+    /// write applies only while the item still holds it, merged into the item as it is then.
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    async fn write(&self, root: Value, spent_refresh: &str, access_token: &str, refresh_token: &str, expires_at_ms: i64) -> Result<()> {
         match self {
             Store::File(path) => write_oauth(path, root, access_token, refresh_token, expires_at_ms),
             #[cfg(target_os = "macos")]
-            Store::Keychain(service) => {
-                let root = set_oauth(root, access_token, refresh_token, expires_at_ms)?;
-                keychain::write(service, serde_json::to_string(&root)?).await
-            }
+            Store::Keychain(service) => keychain::write(service, spent_refresh, access_token, refresh_token, expires_at_ms).await,
         }
     }
 }
@@ -621,6 +621,15 @@ fn set_oauth(mut root: Value, access_token: &str, refresh_token: &str, expires_a
     Ok(root)
 }
 
+/// `raw` with its login replaced by a rotation of `spent_refresh`, sibling keys kept. Refuses when
+/// `raw` no longer holds `spent_refresh`: someone signed in or refreshed since it was read.
+#[cfg(any(test, target_os = "macos"))]
+fn rotate_login(raw: &str, place: &str, spent_refresh: &str, access_token: &str, refresh_token: &str, expires_at_ms: i64) -> Result<String> {
+    let (root, current) = parse_oauth(raw, place)?;
+    anyhow::ensure!(current.refresh_token == spent_refresh, "{place} changed since Patchbay read it; not overwritten");
+    Ok(serde_json::to_string(&set_oauth(root, access_token, refresh_token, expires_at_ms)?)?)
+}
+
 /// Atomically rewrite `path`, preserving sibling top-level JSON keys.
 fn write_oauth(path: &Path, root: Value, access_token: &str, refresh_token: &str, expires_at_ms: i64) -> Result<()> {
     let root = set_oauth(root, access_token, refresh_token, expires_at_ms)?;
@@ -734,22 +743,51 @@ pub async fn access_token(dir: Option<&str>) -> Result<String> {
     }).await?
 }
 
+/// A rotated login whose save failed: its refresh token is the live one, while the store still
+/// holds `spent`, which the server already used up.
+struct Unsaved {
+    spent: String,
+    access: String,
+    refresh: String,
+    expires_at: i64,
+}
+
+/// Unsaved rotations by config directory. Lost if Patchbay quits before a retry saves them.
+static UNSAVED: std::sync::Mutex<BTreeMap<PathBuf, Unsaved>> = std::sync::Mutex::new(BTreeMap::new());
+
 async fn token_from(dir: &Path, setting: Option<&str>) -> Result<String> {
-    let (store, root, oauth) = Store::load(dir, setting).await?;
-    if oauth.expires_at - now_ms() > REFRESH_SKEW_MS {
-        cache_set(dir, oauth.access_token.clone(), oauth.expires_at);
-        return Ok(oauth.access_token);
+    let (store, root, stored) = Store::load(dir, setting).await?;
+    let unsaved = UNSAVED.lock().unwrap_or_else(|e| e.into_inner()).remove(dir);
+    // An unsaved rotation stands only while the store still holds the token it spent; otherwise a
+    // newer sign-in or refresh replaced it.
+    let (access, refresh, expires_at) = match unsaved {
+        Some(u) if u.spent == stored.refresh_token => {
+            save(dir, &store, root.clone(), &u.spent, &u.access, &u.refresh, u.expires_at).await;
+            (u.access, u.refresh, u.expires_at)
+        }
+        _ => (stored.access_token, stored.refresh_token.clone(), stored.expires_at),
+    };
+    if expires_at - now_ms() > REFRESH_SKEW_MS {
+        cache_set(dir, access.clone(), expires_at);
+        return Ok(access);
     }
 
-    let tokens = refresh_http(&oauth.refresh_token).await?;
+    let tokens = refresh_http(&refresh).await?;
     let expires_at_ms = now_ms() + tokens.expires_in.saturating_mul(1000);
-    let refresh = tokens
-        .refresh_token
-        .as_deref()
-        .unwrap_or(&oauth.refresh_token);
-    store.write(root, &tokens.access_token, refresh, expires_at_ms).await?;
+    let rotated = tokens.refresh_token.unwrap_or(refresh);
+    save(dir, &store, root, &stored.refresh_token, &tokens.access_token, &rotated, expires_at_ms).await;
     cache_set(dir, tokens.access_token.clone(), expires_at_ms);
     Ok(tokens.access_token)
+}
+
+/// Write a rotated login back. On failure keep it, so the next refresh uses its refresh token
+/// instead of the spent one in the store, and the next token read retries the save.
+async fn save(dir: &Path, store: &Store, root: Value, spent: &str, access: &str, refresh: &str, expires_at: i64) {
+    if let Err(e) = store.write(root, spent, access, refresh, expires_at).await {
+        tracing::warn!("Claude login refreshed but not saved, kept in memory for a retry: {e:#}");
+        let unsaved = Unsaved { spent: spent.to_owned(), access: access.to_owned(), refresh: refresh.to_owned(), expires_at };
+        UNSAVED.lock().unwrap_or_else(|e| e.into_inner()).insert(dir.to_owned(), unsaved);
+    }
 }
 
 #[cfg(test)]
@@ -766,6 +804,7 @@ mod tests {
         if let Ok(mut g) = CACHE.write() {
             g.clear();
         }
+        UNSAVED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     fn write_creds(path: &Path, access: &str, refresh: &str, expires_at: i64) {
@@ -1448,6 +1487,63 @@ mod tests {
         assert_eq!(after["claudeAiOauth"]["refreshToken"], "rotated-refresh");
         assert_eq!(after["otherKey"], "keep-me");
         server.join().unwrap();
+        clear_cache();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_is_saved_only_over_the_login_it_spent() {
+        let raw = r#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"spent","expiresAt":1,"scopes":["x"]},"mcpOAuth":{"k":1}}"#;
+        let saved: Value = serde_json::from_str(&rotate_login(raw, "item", "spent", "a2", "r2", 9).unwrap()).unwrap();
+        assert_eq!(saved["claudeAiOauth"]["refreshToken"], "r2");
+        assert_eq!(saved["claudeAiOauth"]["scopes"][0], "x");
+        assert_eq!(saved["mcpOAuth"]["k"], 1);
+        let err = rotate_login(raw, "item", "other", "a2", "r2", 9).unwrap_err().to_string();
+        assert!(err.contains("changed since Patchbay read it"), "{err}");
+    }
+
+    /// A save that fails after the server rotated must not strand the login on the spent token.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unsaved_rotation_is_used_for_the_next_refresh() {
+        use std::os::unix::fs::PermissionsExt;
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = ENV_LOCK.lock().await;
+        clear_cache();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            // expires_in 0 makes the second access_token call refresh again.
+            for (spent, body) in [
+                ("old-refresh", r#"{"access_token":"access-1","refresh_token":"refresh-1","expires_in":0}"#),
+                ("refresh-1", r#"{"access_token":"access-2","refresh_token":"refresh-2","expires_in":3600}"#),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.contains(&format!(r#""refresh_token":"{spent}""#)), "expected {spent}: {req}");
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".credentials.json");
+        write_creds(&path, "stale", "old-refresh", now_ms() - 1000);
+        // A read-only directory makes every save fail.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // SAFETY: single-threaded under TEST_LOCK; restored below.
+        unsafe { std::env::set_var("PATCHBAY_CLAUDE_TOKEN_URL", format!("http://{addr}/v1/oauth/token")) };
+        let first = access_token(dir.to_str()).await;
+        let second = access_token(dir.to_str()).await;
+        unsafe { std::env::remove_var("PATCHBAY_CLAUDE_TOKEN_URL") };
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(first.unwrap(), "access-1");
+        assert_eq!(second.unwrap(), "access-2");
+        server.join().unwrap();
+        let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(on_disk["claudeAiOauth"]["refreshToken"], "old-refresh", "the save really failed");
         clear_cache();
         let _ = std::fs::remove_dir_all(&dir);
     }

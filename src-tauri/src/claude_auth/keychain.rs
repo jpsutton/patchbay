@@ -15,7 +15,7 @@ use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 
 use super::{
-    Candidates, ClaudeAiOauth, KeychainLogin, note_keychain_choice, parse_oauth, read_candidates,
+    Candidates, ClaudeAiOauth, KeychainLogin, note_keychain_choice, parse_oauth, read_candidates, rotate_login,
 };
 
 const WORKER_FLAG: &str = "--claude-keychain-worker";
@@ -24,6 +24,9 @@ const IO_TIMEOUT: Duration = Duration::from_secs(4);
 /// Long enough to read and answer the macOS access dialog.
 #[cfg(not(test))]
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
+/// A read still waiting on its dialog after this is stopped, so a hung worker cannot hold the item.
+#[cfg(not(test))]
+const DIALOG_LIMIT: Duration = Duration::from_secs(30 * 60);
 const TIER_TTL: Duration = Duration::from_secs(60);
 const ACCESS_HELP: &str = "Claude Code Keychain access failed. On the Mac, unlock the login Keychain and choose Always Allow when macOS asks whether Patchbay may use the Claude Code item. For unattended use, set CLAUDE_CODE_OAUTH_TOKEN in Patchbay's environment and leave the provider's Claude config directory blank, or use an Anthropic API key.";
 
@@ -32,9 +35,9 @@ enum Request {
     /// `interactive`: the read serves a login request, so macOS may ask the user for access.
     /// Background tier lookups pass false and never show a dialog.
     Read { candidates: Candidates, interactive: bool },
-    /// Always interactive: it saves a token the server already rotated, and losing that write
-    /// would sign the login out.
-    Update { service: String, secret: String },
+    /// Save a login the server already rotated. Always interactive, never killed, and only
+    /// applied while the item still holds `spent_refresh`, so a newer sign-in is not overwritten.
+    Update { service: String, spent_refresh: String, access_token: String, refresh_token: String, expires_at: i64 },
 }
 
 impl Request {
@@ -79,24 +82,54 @@ fn launched_by_patchbay() -> Result<bool> {
     Ok(len > 0 && path.get(..len as usize) == Some(executable.as_os_str().as_bytes()))
 }
 
+/// Claude Code's item names: `Claude Code-credentials`, optionally `-` and 8 lowercase hex digits.
+fn is_claude_item(service: &str) -> bool {
+    service == "Claude Code-credentials"
+        || service.strip_prefix("Claude Code-credentials-").is_some_and(|h| {
+            h.len() == 8 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
 fn handle(request: Request) -> Result<Option<KeychainLogin>> {
+    // Any same-user process can start this binary under a Patchbay parent, so the worker itself
+    // must refuse anything but Claude Code's items: no dialogs or writes for other secrets.
+    let named = match &request {
+        Request::Read { candidates, .. } => {
+            is_claude_item(&candidates.primary) && candidates.fallback.as_deref().is_none_or(is_claude_item)
+        }
+        Request::Update { service, .. } => is_claude_item(service),
+    };
+    ensure!(named, "the Claude Keychain worker only handles Claude Code login items");
+    let interactive = request.interactive();
     // Only "Always Allow" on this dialog adds Patchbay to the item's partition list; Keychain
     // Access cannot, and an ad-hoc signed update needs it again.
-    let _no_ui = (!request.interactive()).then(SecKeychain::disable_user_interaction).transpose()?;
+    let _no_ui = (!interactive).then(SecKeychain::disable_user_interaction).transpose()?;
     let account = std::env::var("USER").context("USER is not set")?;
     ensure!(!account.is_empty(), "USER is empty");
     let keychain = SecKeychain::default_for_domain(SecPreferencesDomain::User)?;
     match request {
-        Request::Read { candidates, .. } => read_candidates(&candidates, |service| {
-            match keychain.find_generic_password(service, &account) {
-                Ok((password, _)) => Ok(Some(std::str::from_utf8(&password)?.to_owned())),
-                Err(e) if e.code() == -25300 => Ok(None), // errSecItemNotFound
-                Err(e) => Err(e.into()),
-            }
-        }),
-        Request::Update { service, secret } => {
-            let (_, mut item) = keychain.find_generic_password(&service, &account)?;
-            item.set_password(secret.as_bytes())?;
+        Request::Read { candidates, .. } => {
+            let primary_found = std::cell::Cell::new(false);
+            read_candidates(&candidates, |service| {
+                // After the primary is found the fallback is read only to log a conflict: never ask for it.
+                let _quiet = (interactive && primary_found.get())
+                    .then(SecKeychain::disable_user_interaction)
+                    .transpose()?;
+                let found = match keychain.find_generic_password(service, &account) {
+                    Ok((password, _)) => Some(std::str::from_utf8(&password)?.to_owned()),
+                    Err(e) if e.code() == -25300 => None, // errSecItemNotFound
+                    Err(e) => return Err(e.into()),
+                };
+                if service == candidates.primary {
+                    primary_found.set(found.is_some());
+                }
+                Ok(found)
+            })
+        }
+        Request::Update { service, spent_refresh, access_token, refresh_token, expires_at } => {
+            let (current, mut item) = keychain.find_generic_password(&service, &account)?;
+            let updated = rotate_login(std::str::from_utf8(&current)?, &service, &spent_refresh, &access_token, &refresh_token, expires_at)?;
+            item.set_password(updated.as_bytes())?;
             Ok(None)
         }
     }
@@ -107,17 +140,17 @@ async fn exchange(
     input: Vec<u8>,
     deadline: Duration,
 ) -> Result<Vec<u8>> {
-    tokio::time::timeout(deadline, run_worker(command, input))
+    tokio::time::timeout(deadline, run_worker(command, input, true))
         .await
         .context("Claude Keychain worker timed out")?
 }
 
-async fn run_worker(mut command: tokio::process::Command, input: Vec<u8>) -> Result<Vec<u8>> {
+async fn run_worker(mut command: tokio::process::Command, input: Vec<u8>, kill_on_drop: bool) -> Result<Vec<u8>> {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
+        .kill_on_drop(kill_on_drop)
         .spawn()?;
     let mut stdin = child
         .stdin
@@ -168,16 +201,27 @@ async fn request(request: Request) -> Result<Option<KeychainLogin>> {
     let input = serde_json::to_vec(&request)?;
     let output = if request.interactive() {
         let dialog = OpenDialog::claim(request.item())?;
+        let read = matches!(request, Request::Read { .. });
         // The caller gives up after PROMPT_TIMEOUT, the worker does not: macOS applies a late
         // Always Allow only for the process that asked, so killing it leaves a dialog that grants nothing.
         let worker = tokio::spawn(async move {
             let _dialog = dialog;
-            run_worker(command, input).await
+            if read {
+                tokio::time::timeout(DIALOG_LIMIT, run_worker(command, input, true))
+                    .await
+                    .context("the macOS Keychain dialog was not answered in 30 minutes")?
+            } else {
+                // A rotated login is saved even if Patchbay quits meanwhile: its old refresh token is spent.
+                run_worker(command, input, false).await
+            }
         });
         tokio::time::timeout(PROMPT_TIMEOUT, worker).await.map_err(|_| {
             anyhow!("the macOS Keychain dialog was not answered within {} s; it stays open and still works", PROMPT_TIMEOUT.as_secs())
         })???
     } else {
+        // Background lookups can be asked for many directories at once (plan reports): cap the workers.
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let _slot = SLOTS.acquire().await?;
         exchange(command, input, IO_TIMEOUT).await?
     };
     serde_json::from_slice::<Response>(&output)?.map_err(anyhow::Error::msg)
@@ -187,11 +231,12 @@ async fn request(request: Request) -> Result<Option<KeychainLogin>> {
 async fn request(request: Request) -> Result<Option<KeychainLogin>> {
     match request {
         Request::Read { candidates, .. } => fake_read(&candidates),
-        Request::Update { service, secret } => {
+        Request::Update { service, spent_refresh, access_token, refresh_token, expires_at } => {
             let mut entries = super::FAKE_KEYCHAIN
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            *entries.get_mut(&service).context("item not found")? = secret;
+            let raw = entries.get_mut(&service).context("item not found")?;
+            *raw = rotate_login(raw, &service, &spent_refresh, &access_token, &refresh_token, expires_at)?;
             Ok(None)
         }
     }
@@ -270,10 +315,13 @@ pub(super) fn cached_tier(candidates: Candidates) -> Option<String> {
     tier.value.clone()
 }
 
-pub(super) async fn write(service: &str, secret: String) -> Result<()> {
+pub(super) async fn write(service: &str, spent_refresh: &str, access_token: &str, refresh_token: &str, expires_at: i64) -> Result<()> {
     request(Request::Update {
         service: service.to_owned(),
-        secret,
+        spent_refresh: spent_refresh.to_owned(),
+        access_token: access_token.to_owned(),
+        refresh_token: refresh_token.to_owned(),
+        expires_at,
     })
     .await
     .with_context(|| ACCESS_HELP)?;
@@ -295,11 +343,21 @@ mod tests {
     }
 
     #[test]
+    fn the_worker_only_accepts_claude_code_item_names() {
+        assert!(is_claude_item("Claude Code-credentials"));
+        assert!(is_claude_item("Claude Code-credentials-b9100862"));
+        for other in ["Claude Code-credentials-B9100862", "Claude Code-credentials-b910086", "Claude Code-credentials-b9100862x", "login", "Claude Code-credentials-"] {
+            assert!(!is_claude_item(other), "{other}");
+        }
+    }
+
+    #[test]
     fn only_background_tier_reads_are_silent() {
         let candidates = || Candidates { primary: "p".into(), fallback: None };
         assert!(!Request::Read { candidates: candidates(), interactive: false }.interactive());
         assert!(Request::Read { candidates: candidates(), interactive: true }.interactive());
-        assert!(Request::Update { service: "p".into(), secret: "s".into() }.interactive());
+        let update = Request::Update { service: "p".into(), spent_refresh: "r".into(), access_token: "a".into(), refresh_token: "n".into(), expires_at: 1 };
+        assert!(update.interactive());
     }
 
     #[tokio::test]
