@@ -1238,17 +1238,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn mcp_only_credentials_file_is_not_a_claude_login() {
-        let _env = ENV_LOCK.blocking_lock();
+    #[tokio::test]
+    async fn mcp_only_credentials_file_is_not_a_claude_login() {
+        let _env = ENV_LOCK.lock().await;
         let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join(".credentials.json");
         assert!(!has_file_login(&file));
         std::fs::write(&file, r#"{"mcpOAuth":{"srv":{"accessToken":"x"}}}"#).unwrap();
         assert!(!has_file_login(&file));
+        // An MCP-only file sends the login lookup to the Keychain, not to the file's parser.
+        #[cfg(target_os = "macos")]
+        assert!(format!("{:#}", Store::load(&dir, dir.to_str()).await.err().unwrap()).contains("not found in the Keychain"));
         std::fs::write(&file, r#"{"claudeAiOauth":{"accessToken":"t","refreshToken":"r","expiresAt":1}}"#).unwrap();
         assert!(has_file_login(&file));
+        assert!(matches!(Store::load(&dir, dir.to_str()).await.unwrap().0, Store::File(_)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
