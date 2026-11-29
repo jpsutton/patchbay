@@ -1503,10 +1503,8 @@ mod tests {
     }
 
     /// A save that fails after the server rotated must not strand the login on the spent token.
-    #[cfg(unix)]
     #[tokio::test]
     async fn unsaved_rotation_is_used_for_the_next_refresh() {
-        use std::os::unix::fs::PermissionsExt;
         let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _env = ENV_LOCK.lock().await;
         clear_cache();
@@ -1531,14 +1529,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".credentials.json");
         write_creds(&path, "stale", "old-refresh", now_ms() - 1000);
-        // A read-only directory makes every save fail.
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // A directory where write_oauth puts its temp file makes every save fail, even as root.
+        std::fs::create_dir(dir.join(format!(".credentials.{}.tmp", std::process::id()))).unwrap();
         // SAFETY: single-threaded under TEST_LOCK; restored below.
         unsafe { std::env::set_var("PATCHBAY_CLAUDE_TOKEN_URL", format!("http://{addr}/v1/oauth/token")) };
         let first = access_token(dir.to_str()).await;
         let second = access_token(dir.to_str()).await;
         unsafe { std::env::remove_var("PATCHBAY_CLAUDE_TOKEN_URL") };
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(first.unwrap(), "access-1");
         assert_eq!(second.unwrap(), "access-2");
         server.join().unwrap();
