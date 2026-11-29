@@ -307,6 +307,10 @@ fn url_for(listen: &str, token: &str) -> String {
 }
 
 fn main() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if let Some(result) = patchbay_lib::run_keychain_worker() {
+        return result;
+    }
     if std::env::args().nth(1).as_deref() == Some("--agent-messaging-mcp") {
         return patchbay_lib::agent_messaging::run_stdio();
     }
