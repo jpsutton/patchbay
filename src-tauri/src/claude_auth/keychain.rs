@@ -1,11 +1,13 @@
 //! Claude Code's macOS login Keychain items, read and written in a worker process so a Keychain
 //! wait or dialog never blocks the app.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::ffi::OsStrExt;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+#[cfg(not(test))]
+use anyhow::anyhow;
 use anyhow::{Context, Result, ensure};
 use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
 use serde::{Deserialize, Serialize};
@@ -38,6 +40,15 @@ enum Request {
 impl Request {
     fn interactive(&self) -> bool {
         !matches!(self, Request::Read { interactive: false, .. })
+    }
+
+    /// The item a dialog would name: the login's primary service for a read.
+    #[cfg_attr(test, allow(dead_code))]
+    fn item(&self) -> &str {
+        match self {
+            Request::Read { candidates, .. } => &candidates.primary,
+            Request::Update { service, .. } => service,
+        }
     }
 }
 
@@ -92,33 +103,59 @@ fn handle(request: Request) -> Result<Option<KeychainLogin>> {
 }
 
 async fn exchange(
-    mut command: tokio::process::Command,
+    command: tokio::process::Command,
     input: Vec<u8>,
     deadline: Duration,
 ) -> Result<Vec<u8>> {
-    tokio::time::timeout(deadline, async {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .context("Claude Keychain worker has no input pipe")?;
-        stdin.write_all(&input).await?;
-        drop(stdin);
-        let output = child.wait_with_output().await?;
+    tokio::time::timeout(deadline, run_worker(command, input))
+        .await
+        .context("Claude Keychain worker timed out")?
+}
+
+async fn run_worker(mut command: tokio::process::Command, input: Vec<u8>) -> Result<Vec<u8>> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .context("Claude Keychain worker has no input pipe")?;
+    stdin.write_all(&input).await?;
+    drop(stdin);
+    let output = child.wait_with_output().await?;
+    ensure!(
+        output.status.success(),
+        "Claude Keychain worker exited with {}",
+        output.status
+    );
+    Ok(output.stdout)
+}
+
+/// Keychain items with a macOS dialog waiting for an answer.
+static OPEN_DIALOGS: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+
+/// Held while an interactive worker runs; dropping it lets the next request for `0` ask again.
+struct OpenDialog(String);
+
+impl OpenDialog {
+    /// Refuse a second dialog for the same item: it would stack on the first.
+    fn claim(item: &str) -> Result<Self> {
+        let mut open = OPEN_DIALOGS.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(
-            output.status.success(),
-            "Claude Keychain worker exited with {}",
-            output.status
+            open.insert(item.to_owned()),
+            "a macOS Keychain dialog for {item} is waiting for an answer on this Mac; choose Always Allow there, then retry"
         );
-        Ok(output.stdout)
-    })
-    .await
-    .context("Claude Keychain worker timed out")?
+        Ok(Self(item.to_owned()))
+    }
+}
+
+impl Drop for OpenDialog {
+    fn drop(&mut self) {
+        OPEN_DIALOGS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
 }
 
 #[cfg(not(test))]
@@ -128,8 +165,21 @@ async fn request(request: Request) -> Result<Option<KeychainLogin>> {
         .arg(WORKER_FLAG)
         .env_clear()
         .env("USER", std::env::var_os("USER").context("USER is not set")?);
-    let deadline = if request.interactive() { PROMPT_TIMEOUT } else { IO_TIMEOUT };
-    let output = exchange(command, serde_json::to_vec(&request)?, deadline).await?;
+    let input = serde_json::to_vec(&request)?;
+    let output = if request.interactive() {
+        let dialog = OpenDialog::claim(request.item())?;
+        // The caller gives up after PROMPT_TIMEOUT, the worker does not: macOS applies a late
+        // Always Allow only for the process that asked, so killing it leaves a dialog that grants nothing.
+        let worker = tokio::spawn(async move {
+            let _dialog = dialog;
+            run_worker(command, input).await
+        });
+        tokio::time::timeout(PROMPT_TIMEOUT, worker).await.map_err(|_| {
+            anyhow!("the macOS Keychain dialog was not answered within {} s; it stays open and still works", PROMPT_TIMEOUT.as_secs())
+        })???
+    } else {
+        exchange(command, input, IO_TIMEOUT).await?
+    };
     serde_json::from_slice::<Response>(&output)?.map_err(anyhow::Error::msg)
 }
 
@@ -233,6 +283,16 @@ pub(super) async fn write(service: &str, secret: String) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_open_dialog_blocks_a_second_one_for_the_same_item_until_it_closes() {
+        let first = OpenDialog::claim("item-a").unwrap();
+        assert!(OpenDialog::claim("item-a").err().unwrap().to_string().contains("waiting for an answer"));
+        let other = OpenDialog::claim("item-b").unwrap();
+        drop(first);
+        drop(OpenDialog::claim("item-a").unwrap());
+        drop(other);
+    }
 
     #[test]
     fn only_background_tier_reads_are_silent() {
