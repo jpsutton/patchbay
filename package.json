@@ -11,6 +11,7 @@
     "dev:remote": "vite --config vite.remote.config.ts",
     "build:remote": "tsc --noEmit && vite build --config vite.remote.config.ts",
     "typecheck": "tsc --noEmit",
+    "test:rpc": "node --test src/lib/rpc.test.ts",
     "tauri": "tauri",
     "notices": "node scripts/third-party-notices.mjs",
     "selftests": "node scripts/selftests.mjs",

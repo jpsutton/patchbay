@@ -4,10 +4,9 @@
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
 import { showConnectionBanner } from "./connectionBanner";
+import { createRpc } from "./rpc";
 
 const TOKEN_KEY = "patchbay.webToken";
-
-type Pending = { resolve: (v: unknown) => void; reject: (e: unknown) => void };
 
 interface Internals {
   runCallback: (id: number, data: unknown) => void;
@@ -259,8 +258,18 @@ export async function install() {
   mockWindows("main");
   const ws = await signIn();
 
-  let nextId = 1;
-  const pending = new Map<number, Pending>();
+  // An unanswered invoke means the socket is stalled (a phone that slept, a dead route): fail the
+  // call, then treat the link as lost so the banner shows and the page reloads once it's back.
+  let lost = false;
+  const dropped = () => {
+    if (lost) return;
+    lost = true;
+    rpc.failAll("lost the connection to patchbayd");
+    ws.onclose = null;
+    ws.close();
+    onDisconnect();
+  };
+  const rpc = createRpc((f) => ws.send(f), undefined, dropped);
   // Per channel, the index of its next message: Tauri's Channel delivers in index order.
   const chanIndex = new Map<number, number>();
   const internals = () => (window as unknown as { __TAURI_INTERNALS__: Internals }).__TAURI_INTERNALS__;
@@ -268,11 +277,7 @@ export async function install() {
   ws.onmessage = (e) => {
     const m = JSON.parse(e.data as string);
     if ("id" in m) {
-      const p = pending.get(m.id);
-      pending.delete(m.id);
-      if (!p) return;
-      if ("err" in m) p.reject(m.err);
-      else p.resolve(m.ok);
+      rpc.reply(m);
     } else if ("chan" in m) {
       const index = chanIndex.get(m.chan) ?? 0;
       chanIndex.set(m.chan, index + 1);
@@ -284,23 +289,15 @@ export async function install() {
       void emit(m.event, m.payload);
     }
   };
-  ws.onclose = () => {
-    for (const p of pending.values()) p.reject("lost the connection to patchbayd");
-    pending.clear();
-    onDisconnect();
-  };
+  ws.onclose = dropped;
 
   mockIPC(
     (cmd, args) => {
       // Native-only plugins (dialogs, opener, notifications, window and webview control) have
       // browser fallbacks at their call sites; answer anything left over harmlessly.
       if (cmd.startsWith("plugin:")) return null;
-      return new Promise((resolve, reject) => {
-        const id = nextId++;
-        pending.set(id, { resolve, reject });
-        // Channels serialize as `__CHANNEL__:<id>` (their toJSON), as over Tauri's IPC.
-        ws.send(JSON.stringify({ id, cmd, args: args ?? {} }));
-      });
+      // Channels serialize as `__CHANNEL__:<id>` (their toJSON), as over Tauri's IPC.
+      return rpc.call(cmd, args);
     },
     { shouldMockEvents: true },
   );
