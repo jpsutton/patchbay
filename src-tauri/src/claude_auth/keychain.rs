@@ -1,4 +1,5 @@
-//! Noninteractive access to Claude Code's macOS login Keychain items.
+//! Claude Code's macOS login Keychain items, read and written in a worker process so a Keychain
+//! wait or dialog never blocks the app.
 
 use std::collections::BTreeMap;
 use std::os::unix::ffi::OsStrExt;
@@ -18,13 +19,26 @@ use super::{
 const WORKER_FLAG: &str = "--claude-keychain-worker";
 #[cfg(not(test))]
 const IO_TIMEOUT: Duration = Duration::from_secs(4);
+/// Long enough to read and answer the macOS access dialog.
+#[cfg(not(test))]
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 const TIER_TTL: Duration = Duration::from_secs(60);
-const ACCESS_HELP: &str = "Claude Code Keychain access failed. On the Mac, unlock the login Keychain and allow Patchbay to access the Claude Code item. For unattended use, set CLAUDE_CODE_OAUTH_TOKEN in Patchbay's environment and leave the provider's Claude config directory blank, or use an Anthropic API key.";
+const ACCESS_HELP: &str = "Claude Code Keychain access failed. On the Mac, unlock the login Keychain and choose Always Allow when macOS asks whether Patchbay may use the Claude Code item. For unattended use, set CLAUDE_CODE_OAUTH_TOKEN in Patchbay's environment and leave the provider's Claude config directory blank, or use an Anthropic API key.";
 
 #[derive(Serialize, Deserialize)]
 enum Request {
-    Read(Candidates),
+    /// `interactive`: the read serves a login request, so macOS may ask the user for access.
+    /// Background tier lookups pass false and never show a dialog.
+    Read { candidates: Candidates, interactive: bool },
+    /// Always interactive: it saves a token the server already rotated, and losing that write
+    /// would sign the login out.
     Update { service: String, secret: String },
+}
+
+impl Request {
+    fn interactive(&self) -> bool {
+        !matches!(self, Request::Read { interactive: false, .. })
+    }
 }
 
 type Response = std::result::Result<Option<KeychainLogin>, String>;
@@ -55,12 +69,14 @@ fn launched_by_patchbay() -> Result<bool> {
 }
 
 fn handle(request: Request) -> Result<Option<KeychainLogin>> {
-    let _no_ui = SecKeychain::disable_user_interaction()?;
+    // Only "Always Allow" on this dialog adds Patchbay to the item's partition list; Keychain
+    // Access cannot, and an ad-hoc signed update needs it again.
+    let _no_ui = (!request.interactive()).then(SecKeychain::disable_user_interaction).transpose()?;
     let account = std::env::var("USER").context("USER is not set")?;
     ensure!(!account.is_empty(), "USER is empty");
     let keychain = SecKeychain::default_for_domain(SecPreferencesDomain::User)?;
     match request {
-        Request::Read(candidates) => read_candidates(&candidates, |service| {
+        Request::Read { candidates, .. } => read_candidates(&candidates, |service| {
             match keychain.find_generic_password(service, &account) {
                 Ok((password, _)) => Ok(Some(std::str::from_utf8(&password)?.to_owned())),
                 Err(e) if e.code() == -25300 => Ok(None), // errSecItemNotFound
@@ -112,14 +128,15 @@ async fn request(request: Request) -> Result<Option<KeychainLogin>> {
         .arg(WORKER_FLAG)
         .env_clear()
         .env("USER", std::env::var_os("USER").context("USER is not set")?);
-    let output = exchange(command, serde_json::to_vec(&request)?, IO_TIMEOUT).await?;
+    let deadline = if request.interactive() { PROMPT_TIMEOUT } else { IO_TIMEOUT };
+    let output = exchange(command, serde_json::to_vec(&request)?, deadline).await?;
     serde_json::from_slice::<Response>(&output)?.map_err(anyhow::Error::msg)
 }
 
 #[cfg(test)]
 async fn request(request: Request) -> Result<Option<KeychainLogin>> {
     match request {
-        Request::Read(candidates) => fake_read(&candidates),
+        Request::Read { candidates, .. } => fake_read(&candidates),
         Request::Update { service, secret } => {
             let mut entries = super::FAKE_KEYCHAIN
                 .lock()
@@ -138,8 +155,8 @@ fn fake_read(candidates: &Candidates) -> Result<Option<KeychainLogin>> {
     read_candidates(candidates, |service| Ok(entries.get(service).cloned()))
 }
 
-async fn read(candidates: Candidates) -> Result<(String, Value, ClaudeAiOauth)> {
-    let item = request(Request::Read(candidates))
+async fn read(candidates: Candidates, interactive: bool) -> Result<(String, Value, ClaudeAiOauth)> {
+    let item = request(Request::Read { candidates, interactive })
         .await
         .with_context(|| ACCESS_HELP)?
         .context("Claude Code login not found in the Keychain. Run `claude` and sign in.")?;
@@ -162,7 +179,7 @@ struct Tier {
 static TIERS: std::sync::Mutex<BTreeMap<Candidates, Tier>> = std::sync::Mutex::new(BTreeMap::new());
 
 pub(super) async fn load(candidates: Candidates) -> Result<(String, Value, ClaudeAiOauth)> {
-    let login = read(candidates.clone()).await?;
+    let login = read(candidates.clone(), true).await?;
     let tier = Tier {
         next_lookup: Instant::now() + TIER_TTL,
         value: plan_tier(&login.1),
@@ -190,7 +207,7 @@ pub(super) fn cached_tier(candidates: Candidates) -> Option<String> {
         let next_lookup = now + TIER_TTL;
         tier.next_lookup = next_lookup;
         runtime.spawn(async move {
-            if let Ok((_, root, _)) = read(candidates.clone()).await {
+            if let Ok((_, root, _)) = read(candidates.clone(), false).await {
                 let mut tiers = TIERS.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(tier) = tiers.get_mut(&candidates)
                     && tier.next_lookup == next_lookup
@@ -216,6 +233,14 @@ pub(super) async fn write(service: &str, secret: String) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_background_tier_reads_are_silent() {
+        let candidates = || Candidates { primary: "p".into(), fallback: None };
+        assert!(!Request::Read { candidates: candidates(), interactive: false }.interactive());
+        assert!(Request::Read { candidates: candidates(), interactive: true }.interactive());
+        assert!(Request::Update { service: "p".into(), secret: "s".into() }.interactive());
+    }
 
     #[tokio::test]
     async fn hung_worker_leaves_runtime_responsive_and_times_out() {
