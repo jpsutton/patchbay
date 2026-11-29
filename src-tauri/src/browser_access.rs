@@ -1,0 +1,701 @@
+//! Desktop "Browser access" (pb-20261129-03): the desktop app serves the full web UI on `:4420`
+//! to browsers (an iPad's Safari) that were paired from Settings, with no `patchbayd` flags.
+//!
+//! Two halves:
+//! - [`Devices`]: named, revocable per-device credentials plus the short-lived pairing (QR + code)
+//!   that mints them. Only a SHA-256 of each credential is stored, in `browser-devices.json` (0600).
+//!   Possession of the desktop Settings screen is the approval, so a pairing has no second
+//!   "pending" step; the desktop only names the device before the credential is issued.
+//! - [`Hub`]: the listener. It follows the Mesh listen policy (`net_bind`: a wildcard never binds
+//!   a public address), serves `web::router` on `listen`, and steps the loopback share server
+//!   aside while it owns `:4420` (shares ride the same listener, still on the shared `web-token`).
+//!
+//! The shared `web-token` never unlocks the full UI here: `web.rs` checks a device credential.
+//! Lifetime is this process: no helper outlives the app, and every listener task dies with it.
+
+use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::{Notify, broadcast};
+
+use crate::AppState;
+use crate::ipc::server::Events;
+use crate::ipc::token_matches;
+use crate::net_bind::{Binder, RESCAN};
+
+pub const ENABLED_KEY: &str = "browserAccess.enabled";
+pub const LISTEN_KEY: &str = "browserAccess.listen";
+pub const DEFAULT_LISTEN: &str = "0.0.0.0:4420";
+const DEVICES_FILE: &str = "browser-devices.json";
+/// How long a pairing (and, once scanned, the naming step) stays valid.
+const PAIR_TTL: Duration = Duration::from_secs(120);
+/// Wrong short codes tolerated before the pairing is thrown away.
+const MAX_CODE_TRIES: u32 = 5;
+const MAX_DEVICES: usize = 64;
+/// No 0/O/1/I/L: the code is read off a screen and typed on a tablet.
+const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn hash(credential: &str) -> String {
+    hex::encode(Sha256::digest(credential.as_bytes()))
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct Device {
+    id: String,
+    name: String,
+    /// SHA-256 (hex) of the credential; the credential itself is only ever in the browser.
+    hash: String,
+    created_at: u64,
+    last_seen: u64,
+}
+
+struct Claim {
+    id: String,
+    ua: String,
+    /// The credential, once the desktop has named the device; handed over once.
+    issued: Option<String>,
+}
+
+struct Pairing {
+    code: String,
+    secret: String,
+    expires: SystemTime,
+    tries: u32,
+    claim: Option<Claim>,
+}
+
+#[derive(Default)]
+struct Inner {
+    devices: Vec<Device>,
+    pairing: Option<Pairing>,
+    /// When `last_seen` was last written to disk, so a busy device doesn't rewrite the file.
+    persisted_at: u64,
+}
+
+/// The paired browsers and the pairing in progress.
+pub struct Devices {
+    path: PathBuf,
+    inner: Mutex<Inner>,
+    /// Closes live sockets: `Some(id)` one device, `None` all of them.
+    kick: broadcast::Sender<Option<String>>,
+}
+
+/// What the desktop shows while a pairing runs.
+pub struct PairingView {
+    pub code: String,
+    pub secret: String,
+    pub expires_at: u64,
+    /// The browser that scanned or typed it (its user agent), waiting to be named.
+    pub claimed_ua: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClaimError {
+    /// No pairing is open, or it expired, was used or ran out of tries.
+    Closed,
+    Wrong,
+}
+
+pub enum Poll {
+    Waiting,
+    Paired(String),
+    Gone,
+}
+
+impl Devices {
+    pub fn load(data_dir: &Path) -> Self {
+        let path = data_dir.join(DEVICES_FILE);
+        let devices = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        Self { path, inner: Mutex::new(Inner { devices, ..Inner::default() }), kick: broadcast::channel(16).0 }
+    }
+
+    fn save(&self, g: &mut Inner) {
+        g.persisted_at = now_ms();
+        let Ok(json) = serde_json::to_string_pretty(&g.devices) else { return };
+        let tmp = self.path.with_extension("tmp");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let written = opts
+            .open(&tmp)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, json.as_bytes()))
+            .and_then(|_| std::fs::rename(&tmp, &self.path));
+        if let Err(e) = written {
+            tracing::warn!("could not save {}: {e}", self.path.display());
+        }
+    }
+
+    pub fn subscribe_kick(&self) -> broadcast::Receiver<Option<String>> {
+        self.kick.subscribe()
+    }
+
+    /// The device holding `credential`, marking it seen. `None` for anything else, including the
+    /// shared web token.
+    pub fn authenticate(&self, credential: &str) -> Option<String> {
+        if credential.is_empty() || credential.len() > 256 {
+            return None;
+        }
+        let want = hash(credential);
+        let mut g = lock(&self.inner);
+        let now = now_ms();
+        let mut found = None;
+        // Every device is compared, so the time taken doesn't say which one matched.
+        for d in g.devices.iter_mut() {
+            if token_matches(&d.hash, &want) {
+                d.last_seen = now;
+                found = Some(d.id.clone());
+            }
+        }
+        if found.is_some() && now.saturating_sub(g.persisted_at) > 60_000 {
+            self.save(&mut g);
+        }
+        found
+    }
+
+    pub fn list(&self) -> Vec<Value> {
+        lock(&self.inner)
+            .devices
+            .iter()
+            .map(|d| json!({ "id": d.id, "name": d.name, "createdAt": d.created_at, "lastSeen": d.last_seen }))
+            .collect()
+    }
+
+    pub fn remove(&self, id: &str) {
+        let mut g = lock(&self.inner);
+        g.devices.retain(|d| d.id != id);
+        self.save(&mut g);
+        let _ = self.kick.send(Some(id.to_owned()));
+    }
+
+    /// Sign every device out: each one has to pair again.
+    pub fn rotate_all(&self) {
+        let mut g = lock(&self.inner);
+        g.devices.clear();
+        g.pairing = None;
+        self.save(&mut g);
+        let _ = self.kick.send(None);
+    }
+
+    /// Drop every live browser socket, keeping the paired devices (Browser access switched off).
+    pub fn disconnect_all(&self) {
+        lock(&self.inner).pairing = None;
+        let _ = self.kick.send(None);
+    }
+
+    pub fn start_pairing(&self) -> PairingView {
+        let pick = |n: usize| -> String {
+            (0..n).map(|_| CODE_ALPHABET[rand::random::<usize>() % CODE_ALPHABET.len()] as char).collect()
+        };
+        let p = Pairing {
+            code: pick(8),
+            secret: hex::encode(rand::random::<[u8; 16]>()),
+            expires: SystemTime::now() + PAIR_TTL,
+            tries: 0,
+            claim: None,
+        };
+        let view = view_of(&p);
+        lock(&self.inner).pairing = Some(p);
+        view
+    }
+
+    pub fn cancel_pairing(&self) {
+        lock(&self.inner).pairing = None;
+    }
+
+    /// The open pairing, if it hasn't expired.
+    pub fn pairing(&self) -> Option<PairingView> {
+        let mut g = lock(&self.inner);
+        expire(&mut g);
+        g.pairing.as_ref().map(view_of)
+    }
+
+    /// A browser presents the QR secret or the short code. One browser wins a pairing; everyone
+    /// else (and a later try by the same one) gets `Closed`.
+    pub fn claim(&self, given: &str, ua: &str) -> Result<String, ClaimError> {
+        let mut g = lock(&self.inner);
+        expire(&mut g);
+        let p = g.pairing.as_mut().filter(|p| p.claim.is_none()).ok_or(ClaimError::Closed)?;
+        let typed: String =
+            given.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).collect();
+        let ok = token_matches(given, &p.secret) | (typed.len() == p.code.len() && token_matches(&typed, &p.code));
+        if !ok {
+            p.tries += 1;
+            if p.tries >= MAX_CODE_TRIES {
+                g.pairing = None;
+            }
+            return Err(ClaimError::Wrong);
+        }
+        let id = hex::encode(rand::random::<[u8; 16]>());
+        p.claim = Some(Claim { id: id.clone(), ua: ua.chars().take(200).collect(), issued: None });
+        // Naming the device gets a fresh window of its own.
+        p.expires = SystemTime::now() + PAIR_TTL;
+        Ok(id)
+    }
+
+    /// The desktop names the claimed browser; its credential is issued to the next `poll`.
+    pub fn finish(&self, name: &str) -> anyhow::Result<()> {
+        let name = name.trim();
+        anyhow::ensure!(!name.is_empty(), "give the device a name");
+        let mut g = lock(&self.inner);
+        expire(&mut g);
+        anyhow::ensure!(g.devices.len() < MAX_DEVICES, "too many devices; remove one first");
+        let Some(claim) = g.pairing.as_mut().and_then(|p| p.claim.as_mut()).filter(|c| c.issued.is_none()) else {
+            anyhow::bail!("no browser is waiting to be named");
+        };
+        let credential = hex::encode(rand::random::<[u8; 32]>());
+        claim.issued = Some(credential.clone());
+        let now = now_ms();
+        g.devices.push(Device {
+            id: hex::encode(rand::random::<[u8; 8]>()),
+            name: name.chars().take(60).collect(),
+            hash: hash(&credential),
+            created_at: now,
+            last_seen: now,
+        });
+        self.save(&mut g);
+        Ok(())
+    }
+
+    /// The claiming browser asks whether it was named yet. The credential comes out once.
+    pub fn poll(&self, claim_id: &str) -> Poll {
+        let mut g = lock(&self.inner);
+        expire(&mut g);
+        let Some(p) = g.pairing.as_mut() else { return Poll::Gone };
+        let Some(c) = p.claim.as_mut().filter(|c| token_matches(&c.id, claim_id)) else { return Poll::Gone };
+        match c.issued.take() {
+            Some(credential) => {
+                g.pairing = None;
+                Poll::Paired(credential)
+            }
+            None => Poll::Waiting,
+        }
+    }
+}
+
+fn expire(g: &mut Inner) {
+    if g.pairing.as_ref().is_some_and(|p| p.expires <= SystemTime::now()) {
+        g.pairing = None;
+    }
+}
+
+fn view_of(p: &Pairing) -> PairingView {
+    PairingView {
+        code: p.code.clone(),
+        secret: p.secret.clone(),
+        expires_at: p.expires.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
+        claimed_ua: p.claim.as_ref().filter(|c| c.issued.is_none()).map(|c| c.ua.clone()),
+    }
+}
+
+/// The built web UI, by path (`index.html`, `assets/x.js`): bytes and mime type.
+pub type Assets = Arc<dyn Fn(&str) -> Option<(Vec<u8>, String)> + Send + Sync>;
+
+#[derive(Default)]
+struct Status {
+    running: bool,
+    addrs: Vec<SocketAddr>,
+    error: Option<String>,
+}
+
+/// The browser listener's controls. Lives in `AppState`; inert until the desktop `attach`es.
+pub struct Hub {
+    pub devices: Arc<Devices>,
+    attached: OnceLock<(Events, Assets)>,
+    stop: Mutex<Option<Arc<Notify>>>,
+    shares_stop: Mutex<Option<Arc<Notify>>>,
+    status: Arc<Mutex<Status>>,
+}
+
+impl Hub {
+    pub fn new(data_dir: &Path) -> Self {
+        Self {
+            devices: Arc::new(Devices::load(data_dir)),
+            attached: OnceLock::new(),
+            stop: Mutex::default(),
+            shares_stop: Mutex::default(),
+            status: Arc::default(),
+        }
+    }
+
+    /// The desktop gives the hub what serving needs. A daemon never calls this, so every command
+    /// below reports "unavailable" there.
+    pub fn attach(&self, events: Events, assets: Assets) {
+        let _ = self.attached.set((events, assets));
+    }
+
+    pub fn available(&self) -> bool {
+        self.attached.get().is_some()
+    }
+
+    /// Registered by `shares::spawn`, so the share-only server can step aside for the full one.
+    pub fn set_shares_stop(&self, stop: Arc<Notify>) {
+        *lock(&self.shares_stop) = Some(stop);
+    }
+
+    fn stop_shares(&self) -> bool {
+        match lock(&self.shares_stop).take() {
+            Some(n) => {
+                n.notify_one();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Match the running listener to the saved settings: start, restart or stop it.
+    pub fn apply(&self, state: &AppState) {
+        if let Some(old) = lock(&self.stop).take() {
+            old.notify_one();
+        }
+        let (enabled, listen) = settings(state);
+        if !self.available() || !enabled {
+            *lock(&self.status) = Status::default();
+            state.browser.devices.disconnect_all();
+            if self.available() && lock(&self.shares_stop).is_none() {
+                // The listener being stopped still holds the port for a moment.
+                let state = state.clone();
+                crate::api::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    if lock(&state.browser.shares_stop).is_none() {
+                        crate::shares::spawn(&state);
+                    }
+                });
+            }
+            return;
+        }
+        let stop = Arc::new(Notify::new());
+        *lock(&self.stop) = Some(stop.clone());
+        let state = state.clone();
+        crate::api::spawn(async move {
+            tokio::select! {
+                _ = run(state, listen) => {}
+                _ = stop.notified() => {}
+            }
+        });
+    }
+
+    pub fn status_json(&self, state: &AppState) -> Value {
+        let (enabled, listen) = settings(state);
+        let st = lock(&self.status);
+        let urls: Vec<String> = st.addrs.iter().map(|a| format!("http://{a}/")).collect();
+        let pairing = state.browser.devices.pairing().map(|p| {
+            // The QR carries the first address another computer can reach, else loopback.
+            let base = st.addrs.iter().find(|a| !a.ip().is_loopback()).or(st.addrs.first());
+            let url = base.map(|a| format!("http://{a}/#pair={}", p.secret));
+            let qr = url.as_deref().and_then(qr_svg);
+            json!({
+                "code": format!("{}-{}", &p.code[..4], &p.code[4..]),
+                "url": url, "qr": qr, "expiresAt": p.expires_at,
+                "claimed": p.claimed_ua.map(|ua| json!({ "ua": ua })),
+            })
+        });
+        json!({
+            "available": self.available(), "enabled": enabled, "listen": listen,
+            "running": st.running, "error": st.error, "urls": urls,
+            "devices": state.browser.devices.list(), "pairing": pairing,
+        })
+    }
+}
+
+/// An SVG data URI of `text` as a QR code.
+fn qr_svg(text: &str) -> Option<String> {
+    let code = qrcode::QrCode::new(text.as_bytes()).ok()?;
+    let svg = code.render::<qrcode::render::svg::Color>().min_dimensions(220, 220).build();
+    Some(format!("data:image/svg+xml;base64,{}", base64_encode(svg.as_bytes())))
+}
+
+fn base64_encode(b: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(b)
+}
+
+pub fn settings(state: &AppState) -> (bool, String) {
+    let get = |k: &str| state.db.get_setting(k).ok().flatten().filter(|s| !s.trim().is_empty());
+    (get(ENABLED_KEY).is_some_and(|v| v == "true"), get(LISTEN_KEY).unwrap_or_else(|| DEFAULT_LISTEN.to_owned()))
+}
+
+fn set_status(state: &AppState, f: impl FnOnce(&mut Status)) {
+    f(&mut lock(&state.browser.status));
+}
+
+fn friendly(e: &anyhow::Error, port: u16) -> String {
+    let in_use = e
+        .chain()
+        .filter_map(|c| c.downcast_ref::<std::io::Error>())
+        .any(|io| io.kind() == std::io::ErrorKind::AddrInUse);
+    if in_use {
+        format!(
+            "Port {port} is already in use by another program (patchbayd, perhaps). Quit it, or enter another \
+             port under Listen on."
+        )
+    } else {
+        format!("{e:#}")
+    }
+}
+
+/// The listener loop: bind what the policy allows, follow interface changes, report in `status`.
+async fn run(state: AppState, listen: String) {
+    let want: SocketAddr = match listen.trim().parse() {
+        Ok(a) => a,
+        Err(_) => {
+            let msg = format!("\"{listen}\" is not an address like 0.0.0.0:4420");
+            set_status(&state, |s| *s = Status { error: Some(msg), ..Status::default() });
+            return;
+        }
+    };
+    let hub = &state.browser;
+    let Some((events, assets)) = hub.attached.get().cloned() else { return };
+    let token = match crate::web_token::load_token(&state.data_dir, false) {
+        Ok(t) => t,
+        Err(e) => {
+            let msg = format!("could not read the share token: {e:#}");
+            set_status(&state, |s| *s = Status { error: Some(msg), ..Status::default() });
+            return;
+        }
+    };
+    let cfg = crate::web::Config {
+        listen: want,
+        ui: crate::web::Ui::Assets(assets),
+        token,
+        devices: Some(hub.devices.clone()),
+    };
+    let app = crate::web::router(state.clone(), events, cfg);
+    // The loopback share server (or the listener this one replaces) owns the port until it lets go.
+    hub.stop_shares();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let share_addr = crate::shares::share_addr(&state);
+    let mut binder = Binder::new(want);
+    loop {
+        let synced = binder
+            .sync(|listener| {
+                let app = app.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = axum::serve(listener, app).await {
+                        tracing::warn!("browser access listener stopped: {e:#}");
+                    }
+                })
+            })
+            .await;
+        let addrs: BTreeSet<SocketAddr> = binder.addrs().into_iter().collect();
+        let failed = binder.failed();
+        let error = match (&synced, failed.is_empty()) {
+            (Err(e), _) => Some(friendly(e, want.port())),
+            (Ok(()), false) => Some(format!(
+                "Couldn't listen on {} (already in use or unavailable).",
+                failed.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")
+            )),
+            (Ok(()), true) => None,
+        };
+        set_status(&state, |s| {
+            *s = Status { running: synced.is_ok(), addrs: addrs.iter().copied().collect(), error }
+        });
+        // Shares keep working: when the full listener doesn't cover the share address (a listen
+        // address that leaves out loopback, or a failed bind), the share-only server runs there.
+        let covered = addrs.contains(&share_addr);
+        let sharing = lock(&hub.shares_stop).is_some();
+        if covered && sharing {
+            hub.stop_shares();
+        } else if !covered && !sharing {
+            crate::shares::spawn(&state);
+        }
+        tokio::time::sleep(RESCAN).await;
+    }
+}
+
+/// Settings and device commands, called from `api.rs`.
+pub mod cmd {
+    use super::*;
+    use crate::CmdResult;
+
+    fn hub(state: &AppState) -> CmdResult<&Hub> {
+        if !state.browser.available() {
+            return Err(crate::CmdError(
+                "Browser access runs in the desktop app itself; it is unavailable while patchbayd runs this folder.".into(),
+            ));
+        }
+        Ok(&state.browser)
+    }
+
+    pub fn status(state: &AppState) -> CmdResult<Value> {
+        Ok(state.browser.status_json(state))
+    }
+
+    pub fn set(state: &AppState, enabled: Option<bool>, listen: Option<String>) -> CmdResult<Value> {
+        let hub = hub(state)?;
+        if let Some(l) = &listen {
+            let l = l.trim();
+            let addr: SocketAddr =
+                l.parse().map_err(|_| crate::CmdError(format!("\"{l}\" is not an address like 0.0.0.0:4420")))?;
+            if addr.port() == 0 {
+                return Err(crate::CmdError("enter a port, such as 0.0.0.0:4420".into()));
+            }
+            state.db.set_setting(LISTEN_KEY, l)?;
+        }
+        if let Some(on) = enabled {
+            state.db.set_setting(ENABLED_KEY, if on { "true" } else { "false" })?;
+        }
+        hub.apply(state);
+        Ok(hub.status_json(state))
+    }
+
+    pub fn pair_start(state: &AppState) -> CmdResult<Value> {
+        let hub = hub(state)?;
+        if !settings(state).0 {
+            return Err(crate::CmdError("turn Browser access on first".into()));
+        }
+        hub.devices.start_pairing();
+        Ok(hub.status_json(state))
+    }
+
+    pub fn pair_cancel(state: &AppState) -> CmdResult<Value> {
+        let hub = hub(state)?;
+        hub.devices.cancel_pairing();
+        Ok(hub.status_json(state))
+    }
+
+    pub fn pair_finish(state: &AppState, name: String) -> CmdResult<Value> {
+        let hub = hub(state)?;
+        hub.devices.finish(&name)?;
+        Ok(hub.status_json(state))
+    }
+
+    pub fn device_remove(state: &AppState, id: String) -> CmdResult<Value> {
+        let hub = hub(state)?;
+        hub.devices.remove(&id);
+        Ok(hub.status_json(state))
+    }
+
+    pub fn rotate_all(state: &AppState) -> CmdResult<Value> {
+        let hub = hub(state)?;
+        hub.devices.rotate_all();
+        Ok(hub.status_json(state))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn devices() -> (Devices, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("pb-browser-{}", hex::encode(rand::random::<[u8; 6]>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        (Devices::load(&dir), dir)
+    }
+
+    /// Pair a browser end to end and return its credential.
+    fn pair(d: &Devices, name: &str) -> String {
+        let p = d.start_pairing();
+        let claim = d.claim(&p.secret, "Safari on iPad").unwrap();
+        assert!(matches!(d.poll(&claim), Poll::Waiting));
+        d.finish(name).unwrap();
+        match d.poll(&claim) {
+            Poll::Paired(c) => c,
+            _ => panic!("not paired"),
+        }
+    }
+
+    #[test]
+    fn a_paired_credential_authenticates_and_is_delivered_once() {
+        let (d, _) = devices();
+        let p = d.start_pairing();
+        let claim = d.claim(&p.secret, "ua").unwrap();
+        assert_eq!(d.pairing().unwrap().claimed_ua.as_deref(), Some("ua"));
+        d.finish("iPad").unwrap();
+        let Poll::Paired(cred) = d.poll(&claim) else { panic!("not paired") };
+        assert!(d.authenticate(&cred).is_some());
+        assert!(matches!(d.poll(&claim), Poll::Gone), "the credential is handed over once");
+        assert!(d.authenticate("wrong").is_none());
+        assert!(d.authenticate("").is_none());
+    }
+
+    #[test]
+    fn a_pairing_is_single_use_and_the_code_works_like_the_secret() {
+        let (d, _) = devices();
+        let p = d.start_pairing();
+        let typed = format!("{}-{}", &p.code[..4].to_lowercase(), &p.code[4..]);
+        assert!(d.claim(&typed, "a").is_ok());
+        assert_eq!(d.claim(&p.secret, "b"), Err(ClaimError::Closed), "second browser is refused");
+    }
+
+    #[test]
+    fn wrong_codes_burn_the_pairing() {
+        let (d, _) = devices();
+        let p = d.start_pairing();
+        for _ in 0..MAX_CODE_TRIES {
+            assert_eq!(d.claim("WRONGCOD", "a"), Err(ClaimError::Wrong));
+        }
+        assert_eq!(d.claim(&p.secret, "a"), Err(ClaimError::Closed));
+    }
+
+    #[test]
+    fn an_expired_pairing_cannot_be_claimed() {
+        let (d, _) = devices();
+        let p = d.start_pairing();
+        lock(&d.inner).pairing.as_mut().unwrap().expires = SystemTime::now() - Duration::from_secs(1);
+        assert_eq!(d.claim(&p.secret, "a"), Err(ClaimError::Closed));
+        assert!(d.pairing().is_none());
+    }
+
+    #[test]
+    fn remove_and_rotate_revoke_only_what_they_say() {
+        let (d, dir) = devices();
+        let (a, b) = (pair(&d, "A"), pair(&d, "B"));
+        let mut kicks = d.subscribe_kick();
+        let id_a = d.authenticate(&a).unwrap();
+        d.remove(&id_a);
+        assert_eq!(kicks.try_recv().unwrap(), Some(id_a));
+        assert!(d.authenticate(&a).is_none());
+        assert!(d.authenticate(&b).is_some(), "others unchanged");
+        assert_eq!(Devices::load(&dir).list().len(), 1, "saved");
+        d.rotate_all();
+        assert_eq!(kicks.try_recv().unwrap(), None);
+        assert!(d.authenticate(&b).is_none());
+        assert!(Devices::load(&dir).list().is_empty());
+    }
+
+    #[test]
+    fn only_a_hash_reaches_disk() {
+        let (d, dir) = devices();
+        let cred = pair(&d, "A");
+        let file = std::fs::read_to_string(dir.join(DEVICES_FILE)).unwrap();
+        assert!(!file.contains(&cred));
+        assert!(Devices::load(&dir).authenticate(&cred).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_port_owned_by_another_program_fails_clearly() {
+        let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = taken.local_addr().unwrap();
+        let err = Binder::new(addr).sync(|_| tokio::spawn(async {})).await.unwrap_err();
+        let msg = friendly(&err, addr.port());
+        assert!(msg.contains("already in use") && msg.contains(&addr.port().to_string()), "{msg}");
+    }
+
+    #[test]
+    fn finish_needs_a_waiting_browser_and_a_name() {
+        let (d, _) = devices();
+        assert!(d.finish("x").is_err());
+        let p = d.start_pairing();
+        d.claim(&p.secret, "a").unwrap();
+        assert!(d.finish("  ").is_err());
+    }
+}

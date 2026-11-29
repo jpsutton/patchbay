@@ -201,6 +201,13 @@ commands! {
     mesh_add_address(url);
     mesh_set_passphrase(passphrase);
     mesh_chat_streams();
+    browser_access_status();
+    browser_access_set(enabled, listen);
+    browser_pair_start();
+    browser_pair_cancel();
+    browser_pair_finish(name);
+    browser_device_remove(id);
+    browser_rotate_all();
     term_open(id, cwd, cols, rows, on_event, session_id, auth_method);
     term_write(id, data);
     term_resize(id, cols, rows);
@@ -239,6 +246,34 @@ commands! {
     list_dirs(path, host);
     new_session_options(host);
     host_info(host);
+}
+
+async fn browser_access_status(state: &AppState) -> CmdResult<Value> {
+    browser_access::cmd::status(state)
+}
+
+async fn browser_access_set(state: &AppState, enabled: Option<bool>, listen: Option<String>) -> CmdResult<Value> {
+    browser_access::cmd::set(state, enabled, listen)
+}
+
+async fn browser_pair_start(state: &AppState) -> CmdResult<Value> {
+    browser_access::cmd::pair_start(state)
+}
+
+async fn browser_pair_cancel(state: &AppState) -> CmdResult<Value> {
+    browser_access::cmd::pair_cancel(state)
+}
+
+async fn browser_pair_finish(state: &AppState, name: String) -> CmdResult<Value> {
+    browser_access::cmd::pair_finish(state, name)
+}
+
+async fn browser_device_remove(state: &AppState, id: String) -> CmdResult<Value> {
+    browser_access::cmd::device_remove(state, id)
+}
+
+async fn browser_rotate_all(state: &AppState) -> CmdResult<Value> {
+    browser_access::cmd::rotate_all(state)
 }
 
 /// The Patchbay version and operating system of this computer, or with `host` of that computer.

@@ -384,7 +384,12 @@ async fn run(args: Args, data_dir: PathBuf, listen: String) -> Result<()> {
             );
         }
         let token = patchbay_lib::web_token::load_token(&data_dir, false)?;
-        let cfg = patchbay_lib::web::Config { listen: addr, ui_dir, token: token.clone() };
+        let cfg = patchbay_lib::web::Config {
+            listen: addr,
+            ui: patchbay_lib::web::Ui::Dir(ui_dir),
+            token: token.clone(),
+            devices: None,
+        };
         let state = state.clone();
         let task = tokio::spawn(patchbay_lib::web::serve(state, events.clone(), cfg));
         println!("Patchbay web UI: {}", url_for(&listen, &token));

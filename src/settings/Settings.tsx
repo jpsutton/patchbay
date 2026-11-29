@@ -5,6 +5,7 @@ import { ProviderPage } from "./ProviderPage";
 import { ModelPage } from "./ModelPage";
 import { AgentPage, AgentsPage, useAgentList } from "./AgentsPage";
 import { AgentPromptPage } from "./AgentPromptPage";
+import { isWeb } from "../lib/platform";
 import { PREF_SECTIONS, PreferencesPage, type PrefSection } from "./PreferencesPage";
 
 type Selection =
@@ -99,7 +100,7 @@ export function Settings() {
             <div className="px-4 pb-1.5 pt-4 font-mono text-[11px] uppercase tracking-[0.06em] text-faint">
               Preferences
             </div>
-            {PREF_SECTIONS.map((x) => (
+            {PREF_SECTIONS.filter((x) => x.id !== "browser" || !isWeb()).map((x) => (
               <div key={x.id}>
                 <button
                   className={`mx-2 flex w-[calc(100%-1rem)] items-center rounded-md px-3 py-1.5 text-left text-xs ${

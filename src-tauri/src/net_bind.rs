@@ -100,6 +100,16 @@ impl Binder {
         self.port
     }
 
+    /// The addresses currently bound.
+    pub fn addrs(&self) -> Vec<SocketAddr> {
+        self.bound.keys().copied().collect()
+    }
+
+    /// The addresses wanted but not bound (in use, or unavailable).
+    pub fn failed(&self) -> Vec<SocketAddr> {
+        self.failed.iter().copied().collect()
+    }
+
     /// Bind the addresses that are missing and stop the ones that are gone. `spawn` takes a new
     /// listener and returns the task that serves it. Fails only when nothing at all is bound.
     pub async fn sync(&mut self, spawn: impl FnMut(TcpListener) -> JoinHandle<()>) -> Result<()> {

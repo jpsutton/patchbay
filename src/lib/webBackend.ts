@@ -96,7 +96,136 @@ function askToken(message: string): Promise<string> {
   });
 }
 
+/** True when the desktop app serves this page (Browser access): it signs browsers in by pairing. */
+async function pairingAvailable(): Promise<boolean> {
+  try {
+    return (await fetch("/pair/info", { cache: "no-store" })).ok;
+  } catch {
+    return false;
+  }
+}
+
+/** The `#pair=…` secret from the QR code (then dropped from the address bar). */
+function takePairSecret(): string | null {
+  const m = /(?:^#|&)pair=([^&]+)/.exec(location.hash);
+  if (!m) return null;
+  history.replaceState(null, "", location.pathname + location.search);
+  return decodeURIComponent(m[1]);
+}
+
+function storedCredential(): string | null {
+  try {
+    return localStorage.getItem(TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+async function postClaim(body: { secret?: string; code?: string }): Promise<string> {
+  const res = await fetch("/pair/claim", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const m = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(m.error ?? "Pairing failed.");
+  return m.claim as string;
+}
+
+/** Wait for the desktop to name this browser, then take its credential. */
+async function waitForCredential(claim: string): Promise<string> {
+  for (;;) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const res = await fetch(`/pair/poll/${encodeURIComponent(claim)}`, { cache: "no-store" });
+    const m = await res.json().catch(() => ({}));
+    if (m.status === "paired") return m.credential as string;
+    if (m.status !== "waiting") throw new Error("Pairing timed out. On the computer, choose Pair device again.");
+  }
+}
+
+/** The page shown until this browser is paired: the QR link pairs at once, else a code is typed. */
+async function pairPage(message: string, secret: string | null): Promise<string> {
+  const root = document.getElementById("root")!;
+  const show = (html: string, text: string) => {
+    root.innerHTML = html;
+    root.querySelector("p")!.textContent = text;
+  };
+  const head = `<h1 style="font-size:18px;margin:0">Patchbay</h1><p style="margin:0;opacity:.75"></p>`;
+  const wrap = (inner: string) =>
+    `<div style="max-width:420px;margin:15vh auto;padding:24px;font:14px system-ui,sans-serif;display:flex;flex-direction:column;gap:12px">${inner}</div>`;
+  const finish = async (claim: string): Promise<string> => {
+    show(wrap(head), "Almost there. On the computer, name this device to finish pairing…");
+    const credential = await waitForCredential(claim);
+    try {
+      localStorage.setItem(TOKEN_KEY, credential);
+    } catch {
+      /* storage unavailable: it lasts this page only */
+    }
+    root.innerHTML = "";
+    return credential;
+  };
+  let pending = secret;
+  for (;;) {
+    try {
+      if (pending) {
+        const s = pending;
+        pending = null;
+        return await finish(await postClaim({ secret: s }));
+      }
+    } catch (e) {
+      message = e instanceof Error ? e.message : String(e);
+    }
+    const code = await new Promise<string>((resolve) => {
+      show(
+        wrap(`${head}
+        <form style="display:flex;flex-direction:column;gap:12px">
+          <input name="code" autocomplete="off" autocapitalize="characters" placeholder="Pairing code" autofocus
+            style="padding:8px 10px;border:1px solid #8886;border-radius:8px;font:inherit;background:transparent;color:inherit" />
+          <button style="padding:8px 10px;border-radius:8px;border:0;background:#4f7cff;color:#fff;font:inherit">Pair this browser</button>
+        </form>
+        <p style="margin:0;opacity:.6;font-size:12.5px">On the computer, open Settings → Browser access and choose Pair device.</p>`),
+        message || "Enter the pairing code shown on the computer, or scan its QR code.",
+      );
+      root.querySelector("form")!.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const v = (root.querySelector("input") as HTMLInputElement).value.trim();
+        if (v) resolve(v);
+      });
+    });
+    try {
+      return await finish(await postClaim({ code }));
+    } catch (e) {
+      message = e instanceof Error ? e.message : String(e);
+    }
+  }
+}
+
+async function signInPaired(): Promise<WebSocket> {
+  let secret = takePairSecret();
+  let credential = storedCredential();
+  let message = "";
+  for (;;) {
+    if (!credential) {
+      credential = await pairPage(message, secret);
+      secret = null;
+    }
+    try {
+      return await connect(credential);
+    } catch (e) {
+      if (!(e instanceof AuthError)) throw e;
+      try {
+        localStorage.removeItem(TOKEN_KEY);
+      } catch {
+        /* storage unavailable */
+      }
+      credential = null;
+      message = "This browser isn't paired, or was removed. Pair it again.";
+    }
+  }
+}
+
 async function signIn(): Promise<WebSocket> {
+  if (await pairingAvailable()) return signInPaired();
   let token = takeToken();
   let message = "Enter the access token for this Patchbay.";
   for (;;) {

@@ -25,54 +25,51 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::AppState;
+use crate::browser_access::{ClaimError, Devices, Poll};
 use crate::ipc::server::{Events, ready_frame, serve_session};
 use crate::ipc::token_matches;
 use crate::net_bind::{Binder, RESCAN};
 
+/// Where the built frontend comes from.
+pub enum Ui {
+    /// `dist/` on disk (patchbayd).
+    Dir(PathBuf),
+    /// Embedded in the desktop app.
+    Assets(crate::browser_access::Assets),
+}
+
 pub struct Config {
     pub listen: SocketAddr,
-    /// The built frontend (`dist/`).
-    pub ui_dir: PathBuf,
+    pub ui: Ui,
+    /// The shared token: shares and the read-only sessions API always, and the full UI too
+    /// unless `devices` is set.
     pub token: String,
+    /// Desktop Browser access: the full UI takes a paired device's credential instead of
+    /// `token`, and the pairing routes are served.
+    pub devices: Option<Arc<Devices>>,
 }
 
 #[derive(Clone)]
 struct Ctx {
     state: AppState,
     events: Events,
-    ui_dir: Arc<PathBuf>,
+    ui: Arc<Ui>,
     token: Arc<str>,
+    devices: Option<Arc<Devices>>,
 }
 
 pub async fn serve(state: AppState, events: Events, cfg: Config) -> Result<()> {
-    // The read-only session-status route (pb-20261110-04), built before the state moves into
-    // the context below: the same handler the desktop app's share server serves, on the same
-    // token file, so one discovery path covers a daemon-only, app-only or both-running host.
-    let status =
-        crate::session_status::router(state.clone(), cfg.token.clone(), crate::session_status::DAEMON);
-    let ctx = Ctx { state, events, ui_dir: Arc::new(cfg.ui_dir), token: cfg.token.into() };
-    // Share tokens are opaque capabilities; this route takes no path argument, so there is nothing
-    // to traverse. It is registered before the static fallback so `/share/<token>` is never treated
-    // as a UI asset. The sandbox CSP lives in `shares.rs`.
-    let app = Router::new()
-        .route("/ws", get(ws))
-        // Phase 1: a share owned by THIS node, fetched by its bare token.
-        .route("/share/{token}", get(share_file))
-        // Phase 2: gateway proxy. The node id in the URL names the owner; the gateway relays
-        // only the opaque token to that node over the mesh and enforces validity there.
-        .route("/share/{node_id}/{token}", get(share_proxy))
-        .fallback(get(static_file))
-        .with_state(ctx)
-        .merge(status);
+    let listen = cfg.listen;
+    let app = router(state, events, cfg);
     // A wildcard `--listen` binds only private, VPN and loopback addresses, never a public one
     // (`net_bind`); the interface list is re-read every `RESCAN`. A failed first bind is fatal.
-    let mut binder = Binder::new(cfg.listen);
+    let mut binder = Binder::new(listen);
     let mut first = true;
     loop {
         let synced = binder
@@ -87,7 +84,7 @@ pub async fn serve(state: AppState, events: Events, cfg: Config) -> Result<()> {
             .await;
         match synced {
             Ok(()) => {}
-            Err(e) if first => return Err(e.context(format!("listening on {}", cfg.listen))),
+            Err(e) if first => return Err(e.context(format!("listening on {listen}"))),
             Err(e) => tracing::warn!("web UI: {e:#}"),
         }
         first = false;
@@ -95,11 +92,47 @@ pub async fn serve(state: AppState, events: Events, cfg: Config) -> Result<()> {
     }
 }
 
+/// The web UI's routes: the socket, shares, the sessions API and the frontend.
+pub fn router(state: AppState, events: Events, cfg: Config) -> Router {
+    // The read-only session-status route (pb-20261110-04), built before the state moves into
+    // the context below: the same handler the desktop app's share server serves, on the same
+    // token file, so one discovery path covers a daemon-only, app-only or both-running host.
+    let surface = if cfg.devices.is_some() { crate::session_status::APP } else { crate::session_status::DAEMON };
+    let status = crate::session_status::router(state.clone(), cfg.token.clone(), surface);
+    let ctx = Ctx { state, events, ui: Arc::new(cfg.ui), token: cfg.token.into(), devices: cfg.devices };
+    // Share tokens are opaque capabilities; this route takes no path argument, so there is nothing
+    // to traverse. It is registered before the static fallback so `/share/<token>` is never treated
+    // as a UI asset. The sandbox CSP lives in `shares.rs`.
+    let mut app = Router::new()
+        .route("/ws", get(ws))
+        // Phase 1: a share owned by THIS node, fetched by its bare token.
+        .route("/share/{token}", get(share_file))
+        // Phase 2: gateway proxy. The node id in the URL names the owner; the gateway relays
+        // only the opaque token to that node over the mesh and enforces validity there.
+        .route("/share/{node_id}/{token}", get(share_proxy));
+    if ctx.devices.is_some() {
+        app = app
+            .route("/pair/info", get(|| async { r#"{"pairing":true}"# }))
+            .route("/pair/claim", post(pair_claim))
+            .route("/pair/poll/{claim}", get(pair_poll));
+    }
+    app.fallback(get(static_file)).with_state(ctx).merge(status)
+}
+
 async fn ws(State(ctx): State<Ctx>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
     if !same_origin(&headers) {
         return (StatusCode::FORBIDDEN, "cross-origin WebSocket refused").into_response();
     }
     upgrade.max_message_size(512 * 1024 * 1024).on_upgrade(move |socket| conn(ctx, socket))
+}
+
+/// The id of the device that `given` signs in (empty for the shared token on a daemon). With
+/// Browser access the shared token opens nothing here: only a paired device's credential does.
+fn sign_in(ctx: &Ctx, given: &str) -> Option<String> {
+    match &ctx.devices {
+        Some(d) => d.authenticate(given),
+        None => token_matches(given, &ctx.token).then(String::new),
+    }
 }
 
 /// A page on another site must not drive this one through the visitor's browser. Browsers always
@@ -116,20 +149,22 @@ fn same_origin(headers: &HeaderMap) -> bool {
 async fn conn(ctx: Ctx, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
 
-    // The first frame must be the token.
-    let authed = match tokio::time::timeout(std::time::Duration::from_secs(10), stream.next()).await {
+    // The first frame must be the token: a paired device's credential when Browser access runs
+    // the server (the shared token is deliberately not accepted there), else the shared token.
+    let device_id = match tokio::time::timeout(std::time::Duration::from_secs(10), stream.next()).await {
         Ok(Some(Ok(Message::Text(t)))) => serde_json::from_str::<Value>(&t)
             .ok()
-            .and_then(|v| v["auth"].as_str().map(|g| token_matches(g, &ctx.token)))
-            .unwrap_or(false),
-        _ => false,
+            .and_then(|v| sign_in(&ctx, v["auth"].as_str()?)),
+        _ => None,
     };
-    if !authed {
+    let Some(device_id) = device_id else {
         let _ = sink.send(Message::Text(json!({ "authError": "wrong or missing token" }).to_string().into())).await;
         let _ = sink.close().await;
         return;
-    }
+    };
 
+    // Removing a device, rotating all, or switching Browser access off cuts live sockets too.
+    let mut kicked = ctx.devices.as_ref().map(|d| d.subscribe_kick());
     let events = ctx.events.subscribe();
     let (tx, mut rx) = mpsc::unbounded_channel::<Arc<str>>();
     let _ = tx.send(ready_frame());
@@ -146,8 +181,57 @@ async fn conn(ctx: Ctx, socket: WebSocket) {
             _ => None,
         })
     });
-    serve_session(ctx.state.clone(), events, std::pin::pin!(incoming), tx).await;
+    let incoming = std::pin::pin!(incoming);
+    let session = serve_session(ctx.state.clone(), events, incoming, tx);
+    let kick = async {
+        let Some(rx) = kicked.as_mut() else { return std::future::pending().await };
+        loop {
+            match rx.recv().await {
+                Ok(None) => return,
+                Ok(Some(id)) if id == device_id => return,
+                Ok(Some(_)) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return std::future::pending().await,
+            }
+        }
+    };
+    tokio::select! {
+        _ = session => {}
+        _ = kick => {}
+    }
     writer.abort();
+}
+
+fn json_response(status: StatusCode, body: Value) -> Response {
+    (status, [(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], body.to_string())
+        .into_response()
+}
+
+/// A browser presents the QR secret or the short code. Possession of the desktop's Settings
+/// screen is the approval, so a good secret is accepted at once; the desktop then names the device.
+async fn pair_claim(State(ctx): State<Ctx>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let Some(devices) = ctx.devices.as_ref().filter(|_| same_origin(&headers)) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let v: Value = serde_json::from_slice(&body[..body.len().min(4096)]).unwrap_or_default();
+    let given = v["secret"].as_str().or(v["code"].as_str()).unwrap_or_default();
+    let ua = headers.get(header::USER_AGENT).and_then(|h| h.to_str().ok()).unwrap_or_default();
+    match devices.claim(given, ua) {
+        Ok(claim) => json_response(StatusCode::OK, json!({ "claim": claim })),
+        Err(ClaimError::Wrong) => json_response(StatusCode::FORBIDDEN, json!({ "error": "That code isn't right." })),
+        Err(ClaimError::Closed) => json_response(
+            StatusCode::GONE,
+            json!({ "error": "Pairing isn't open. On the computer, choose Pair device again." }),
+        ),
+    }
+}
+
+async fn pair_poll(State(ctx): State<Ctx>, AxumPath(claim): AxumPath<String>) -> Response {
+    let Some(devices) = &ctx.devices else { return StatusCode::NOT_FOUND.into_response() };
+    match devices.poll(&claim) {
+        Poll::Waiting => json_response(StatusCode::OK, json!({ "status": "waiting" })),
+        Poll::Paired(credential) => json_response(StatusCode::OK, json!({ "status": "paired", "credential": credential })),
+        Poll::Gone => json_response(StatusCode::GONE, json!({ "status": "gone" })),
+    }
 }
 
 /// GET one explicitly-shared artifact. The high-entropy token is the only authentication; a
@@ -175,23 +259,25 @@ async fn share_proxy(
 async fn static_file(State(ctx): State<Ctx>, req: Request) -> Response {
     let rel = req.uri().path().trim_start_matches('/');
     let rel = if rel.is_empty() { "index.html" } else { rel };
-    let Some(path) = safe_join(&ctx.ui_dir, rel) else {
+    let Some(path) = safe_join(Path::new(""), rel) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    match tokio::fs::read(&path).await {
-        Ok(body) => {
-            let mut res = body.into_response();
-            let h = res.headers_mut();
-            h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime(&path)));
-            // Vite fingerprints everything under assets/; index.html must always be fresh.
-            let cache = if rel.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
-            h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
-            h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
-            h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
-            res
-        }
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    let found = match &*ctx.ui {
+        Ui::Dir(dir) => tokio::fs::read(dir.join(&path)).await.ok().map(|b| (b, mime(&path).to_owned())),
+        Ui::Assets(get) => get(rel),
+    };
+    let Some((body, content_type)) = found else { return StatusCode::NOT_FOUND.into_response() };
+    let mut res = body.into_response();
+    let h = res.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(&content_type) {
+        h.insert(header::CONTENT_TYPE, v);
     }
+    // Vite fingerprints everything under assets/; index.html must always be fresh.
+    let cache = if rel.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    res
 }
 
 /// `root/rel`, refusing anything that could step outside `root`.
@@ -223,6 +309,119 @@ fn mime(path: &Path) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::{Body, to_bytes};
+    use tower::ServiceExt;
+
+    fn state(tag: &str) -> (AppState, PathBuf) {
+        let dir = crate::test_support::short_dir(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(crate::db::Db::open(&dir.join("db.sqlite")).unwrap());
+        let mesh =
+            crate::mesh::Mesh::new(db.clone(), dir.clone(), Arc::new(crate::mesh::keys::MemKeyStore::default())).unwrap();
+        let emit: crate::mesh::node::UiSink = Arc::new(|_: &str, _: Value| {});
+        (AppState::new(db, dir.clone(), mesh, emit), dir)
+    }
+
+    fn app(tag: &str, with_devices: bool) -> (Router, Option<Arc<Devices>>, PathBuf) {
+        let (st, dir) = state(tag);
+        let devices = with_devices.then(|| Arc::new(Devices::load(&dir)));
+        let ui: crate::browser_access::Assets = Arc::new(|p| (p == "index.html").then(|| (b"<html>".to_vec(), "text/html".into())));
+        let cfg = Config { listen: "127.0.0.1:0".parse().unwrap(), ui: Ui::Assets(ui), token: "sharedtoken".into(), devices: devices.clone() };
+        (router(st, tokio::sync::broadcast::channel(4).0, cfg), devices, dir)
+    }
+
+    async fn send(app: &Router, method: &str, uri: &str, body: &str, bearer: Option<&str>) -> (StatusCode, Value) {
+        let mut b = axum::http::Request::builder().method(method).uri(uri);
+        if let Some(t) = bearer {
+            b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        let res = app.clone().oneshot(b.body(Body::from(body.to_owned())).unwrap()).await.unwrap();
+        let status = res.status();
+        let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn pairing_over_http_and_the_shared_token_stays_out_of_the_ui() {
+        let (app, devices, _dir) = app("browser-pair", true);
+        let devices = devices.unwrap();
+        assert_eq!(send(&app, "GET", "/pair/info", "", None).await.1["pairing"], true);
+        // Nothing is open yet, and a wrong guess is refused.
+        assert_eq!(send(&app, "POST", "/pair/claim", r#"{"code":"AAAAAAAA"}"#, None).await.0, StatusCode::GONE);
+        let p = devices.start_pairing();
+        assert_eq!(send(&app, "POST", "/pair/claim", r#"{"code":"AAAAAAAA"}"#, None).await.0, StatusCode::FORBIDDEN);
+        let (status, claimed) = send(&app, "POST", "/pair/claim", &format!(r#"{{"secret":"{}"}}"#, p.secret), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let uri = format!("/pair/poll/{}", claimed["claim"].as_str().unwrap());
+        assert_eq!(send(&app, "GET", &uri, "", None).await.1["status"], "waiting");
+        devices.finish("Safari on iPad").unwrap();
+        let (_, paired) = send(&app, "GET", &uri, "", None).await;
+        let credential = paired["credential"].as_str().unwrap().to_owned();
+        assert_eq!(send(&app, "GET", &uri, "", None).await.0, StatusCode::GONE, "handed over once");
+
+        let ctx = Ctx {
+            state: state("browser-ctx").0,
+            events: tokio::sync::broadcast::channel(4).0,
+            ui: Arc::new(Ui::Dir(PathBuf::new())),
+            token: "sharedtoken".into(),
+            devices: Some(devices.clone()),
+        };
+        assert!(sign_in(&ctx, &credential).is_some(), "a paired device signs in");
+        assert!(sign_in(&ctx, "sharedtoken").is_none(), "the shared token does not open the full UI");
+        devices.rotate_all();
+        assert!(sign_in(&ctx, &credential).is_none(), "rotate signs it out");
+        let daemon = Ctx { devices: None, ..ctx };
+        assert!(sign_in(&daemon, "sharedtoken").is_some(), "patchbayd keeps its shared token");
+    }
+
+    #[tokio::test]
+    async fn a_live_socket_needs_a_device_and_is_cut_when_it_is_removed() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        let (app, devices, _dir) = app("browser-ws", true);
+        let devices = devices.unwrap();
+        let p = devices.start_pairing();
+        let claim = devices.claim(&p.secret, "ua").unwrap();
+        devices.finish("iPad").unwrap();
+        let Poll::Paired(credential) = devices.poll(&claim) else { panic!("not paired") };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        async fn first<S: futures::Stream<Item = Result<Ws, tokio_tungstenite::tungstenite::Error>> + Unpin>(
+            ws: &mut S,
+        ) -> String {
+            ws.next().await.unwrap().unwrap().into_text().unwrap().to_string()
+        }
+        let (mut shared, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        shared.send(Ws::text(r#"{"auth":"sharedtoken"}"#)).await.unwrap();
+        assert!(first(&mut shared).await.contains("authError"), "the shared token does not open the UI");
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        ws.send(Ws::text(json!({ "auth": credential }).to_string())).await.unwrap();
+        assert!(first(&mut ws).await.contains("\"ready\""));
+        devices.remove(&devices.list()[0]["id"].as_str().unwrap().to_owned());
+        let end = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(Ok(m)) = ws.next().await {
+                if m.is_close() {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(end.is_ok(), "removing a device closes its live socket");
+    }
+
+    #[tokio::test]
+    async fn the_shared_token_still_serves_the_sessions_api_and_a_daemon_has_no_pair_routes() {
+        for with_devices in [true, false] {
+            let (app, _, _dir) = app(if with_devices { "browser-api-1" } else { "browser-api-2" }, with_devices);
+            assert_eq!(send(&app, "GET", "/api/v1/sessions", "", None).await.0, StatusCode::UNAUTHORIZED);
+            assert_eq!(send(&app, "GET", "/api/v1/sessions", "", Some("sharedtoken")).await.0, StatusCode::OK);
+            let pair = send(&app, "POST", "/pair/claim", "{}", None).await.0;
+            assert_eq!(pair != StatusCode::NOT_FOUND && pair != StatusCode::METHOD_NOT_ALLOWED, with_devices);
+        }
+    }
 
     #[test]
     fn paths_stay_inside_the_ui_dir() {

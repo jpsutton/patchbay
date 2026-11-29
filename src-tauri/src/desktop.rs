@@ -843,14 +843,28 @@ fn dispatch<R: tauri::Runtime>(invoke: tauri::ipc::Invoke<R>) {
 /// folder. Returns the saved title bar and quick-entry shortcut, or what to tell the user.
 fn start_backend(app: &AppHandle, data_dir: std::path::PathBuf) -> std::result::Result<(String, String), String> {
     if crate::lock_data_dir(&data_dir).map_err(|e| format!("{e:#}"))? {
+        // The same events also feed browsers paired under Settings → Browser access.
+        let events: crate::ipc::server::Events = tokio::sync::broadcast::channel(4096).0;
         let emit: crate::mesh::node::UiSink = {
             let h = app.clone();
+            let events = events.clone();
             std::sync::Arc::new(move |name: &str, payload: serde_json::Value| {
+                if events.receiver_count() > 0 {
+                    let _ = events.send(serde_json::json!({ "event": name, "payload": payload }).to_string().into());
+                }
                 let _ = h.emit(name, payload);
             })
         };
         let state = crate::open_locked_state(data_dir, emit).map_err(|e| format!("{e:#}"))?;
         let _ = state.desktop.set(std::sync::Arc::new(Hooks(app.clone())));
+        let resolver = app.asset_resolver();
+        state.browser.attach(
+            events,
+            std::sync::Arc::new(move |path: &str| {
+                resolver.get(path.to_owned()).map(|a| (a.bytes, a.mime_type))
+            }),
+        );
+        state.browser.apply(&state);
         let p = crate::prefs::load(&state.db);
         app.manage(state);
         return Ok((p.title_bar, p.quick_entry_shortcut));

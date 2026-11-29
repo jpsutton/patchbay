@@ -97,8 +97,8 @@ fn read_token(data_dir: &Path) -> Result<String> {
     Ok(t.to_owned())
 }
 
-/// The daemon's side: the socket server and the command loop it shares with web.rs.
-#[cfg(feature = "daemon")]
+/// The daemon's side: the socket server and the command loop it shares with web.rs (the desktop
+/// app's Browser access runs that loop too).
 pub mod server {
     use std::path::Path;
     use std::sync::Arc;
