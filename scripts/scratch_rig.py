@@ -4,11 +4,22 @@ prove it cannot touch the live app's data. macOS only. Reads METADATA of the liv
 the unscoped keychain entries (names hashed, never a value); launches the scratch .app by full
 path (never from /Applications); tears down everything the scratch identifier created.
 
-  scratch_rig.py run <path/to/Patchbay Scratch.app> [--settle SECONDS]   # exit 1 on any change
+  scratch_rig.py run <path/to/Patchbay Scratch.app> [--settle SECONDS] [--hold]   # exit 1 on any change
+
+--hold keeps the scratch app running for live testing until it quits or the rig gets Ctrl-C /
+SIGTERM, then runs the same gates and teardown.
+
+The scratch app gets its own Claude login: CLAUDE_CONFIG_DIR is set to ~/.claude-patchbay-scratch
+(kept across runs, outside the teardown), so its Claude providers and Claude Code sessions never
+read or rotate the live app's Claude tokens. Inherited CLAUDE*, ANTHROPIC_*, PATCHBAY_* and PB_*
+variables are dropped, so an agent launching the rig from the live app cannot pass its own
+identity, API keys or messaging address into scratch.
 """
-import argparse, hashlib, json, os, pathlib, re, signal, subprocess, sys, time
+import argparse, hashlib, json, os, pathlib, re, signal, subprocess, sys, time, unicodedata
 
 HOME = pathlib.Path.home()
+SCRATCH_CLAUDE = HOME / ".claude-patchbay-scratch"
+INHERITED_PREFIXES = ("CLAUDE", "ANTHROPIC_", "PATCHBAY_", "PB_")
 LIB = HOME / "Library"
 LIVE_ID, SCRATCH_ID = "dev.patchbay.app", "dev.patchbay.scratch"
 LIVE = LIB / "Application Support" / LIVE_ID
@@ -86,7 +97,40 @@ def diff(a, b):
     return {k: (a[k], b[k]) for k in a if a[k] != b[k]}
 
 
-def run(app, settle):
+def scratch_env(base):
+    env = {k: v for k, v in base.items() if not k.startswith(INHERITED_PREFIXES)}
+    env["CLAUDE_CONFIG_DIR"] = str(SCRATCH_CLAUDE)
+    return env
+
+
+def claude_service(config_dir):
+    """Claude Code's Keychain service for CLAUDE_CONFIG_DIR (mirrors claude_auth::keychain_service)."""
+    nfc = unicodedata.normalize("NFC", config_dir)
+    return "Claude Code-credentials-" + hashlib.sha256(nfc.encode()).hexdigest()[:8]
+
+
+def scratch_claude_login():
+    """Whether the scratch Claude login exists: attributes only, never the secret."""
+    try:
+        if "claudeAiOauth" in json.loads((SCRATCH_CLAUDE / ".credentials.json").read_text()):
+            return True
+    except (OSError, ValueError):
+        pass
+    found = subprocess.run(["security", "find-generic-password", "-s", claude_service(str(SCRATCH_CLAUDE))], capture_output=True)
+    return found.returncode == 0
+
+
+def hold(proc):
+    """Wait until the scratch app quits or the rig is interrupted; SIGTERM counts as Ctrl-C."""
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    print(f"HOLD scratch app running (pid {proc.pid}); quit it or Ctrl-C / SIGTERM the rig (pid {os.getpid()}) to tear down", flush=True)
+    try:
+        proc.wait()
+    except KeyboardInterrupt:
+        pass
+
+
+def run(app, settle, hold_open=False):
     exe = pathlib.Path(app) / "Contents/MacOS/patchbay"
     assert str(app).startswith("/Applications") is False, "the scratch .app must never live in /Applications"
     assert not SCRATCH.exists(), f"{SCRATCH} already exists; tear it down first"
@@ -94,8 +138,10 @@ def run(app, settle):
     print(f"BEFORE live dir exists={before['live_dir_exists']} files={len(before['live_files'])} unscoped_keychain={len(before['keychain_unscoped'])} scoped_keychain={len(before['keychain_scoped'])}")
     time.sleep(settle)
     control = diff(before["live_files"], snapshot()["live_files"])
+    if not scratch_claude_login():
+        print(f"WARN no scratch Claude login in {SCRATCH_CLAUDE}; Claude providers in scratch will fail (never falling back to the live login). Once: CLAUDE_CONFIG_DIR={SCRATCH_CLAUDE} claude, then /login")
     log = open(f"/tmp/scratch-rig-{os.getpid()}.log", "w")
-    proc = subprocess.Popen([str(exe)], stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    proc = subprocess.Popen([str(exe)], stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=scratch_env(os.environ))
     ok = True
     try:
         deadline = time.time() + 90
@@ -112,6 +158,9 @@ def run(app, settle):
         print(f"  fds under live dir={live_open} fds under scratch id={len(scratch_open)} listening={ports}")
         ok &= SCRATCH.is_dir() and not live_open and not any(p.endswith(":4420") for p in ports)
         ok &= before["keychain_unscoped"] == during["keychain_unscoped"]
+        if hold_open:
+            print(f"  log={log.name}")
+            hold(proc)
     finally:
         proc.send_signal(signal.SIGTERM)
         try:
@@ -145,5 +194,6 @@ if __name__ == "__main__":
     r = sub.add_parser("run")
     r.add_argument("app")
     r.add_argument("--settle", type=float, default=8)
+    r.add_argument("--hold", action="store_true", help="keep the scratch app running until it quits or the rig is interrupted")
     a = ap.parse_args()
-    sys.exit(run(a.app, a.settle))
+    sys.exit(run(a.app, a.settle, a.hold))

@@ -9,7 +9,28 @@ needs no product code for that part.
 pnpm tauri build --debug --bundles app --config src-tauri/tauri.scratch.conf.json
 # -> src-tauri/target/debug/bundle/macos/Patchbay Scratch.app
 python3 scripts/scratch_rig.py run "src-tauri/target/debug/bundle/macos/Patchbay Scratch.app"
+python3 scripts/scratch_rig.py run --hold "src-tauri/target/debug/bundle/macos/Patchbay Scratch.app"  # live testing
 ```
+
+`--hold` keeps the scratch app open until you quit it or stop the rig (Ctrl-C or SIGTERM), then runs
+the same checks and teardown. Teardown deletes the scratch data folder, so providers set up in
+scratch do not survive between runs.
+
+The rig launches scratch with its own Claude login: `CLAUDE_CONFIG_DIR=~/.claude-patchbay-scratch`,
+which lives outside the teardown and so persists. Claude providers left on the default config
+directory, and Claude Code sessions started from scratch, use that login, never the live app's.
+That matters because OAuth refresh tokens are single-use and nothing locks a refresh across two
+apps: a scratch app refreshing the live login at the same moment as the live app can spend the
+refresh token and force a new `claude` sign-in. Sign the scratch login in once:
+
+```sh
+CLAUDE_CONFIG_DIR=~/.claude-patchbay-scratch claude   # then /login
+```
+
+Without it the rig warns and continues; Claude providers in scratch then fail instead of using the
+live login. The rig also drops inherited `CLAUDE*`, `ANTHROPIC_*`, `PATCHBAY_*` and `PB_*`
+variables, so an agent running inside the live app cannot pass its identity, API keys or messaging
+address into scratch. Launching the scratch app any other way skips all of this.
 
 What the overlay sets: `identifier` `dev.patchbay.scratch`, `productName` `Patchbay Scratch`, and
 `plugins.updater.endpoints` `[]` so it can never update itself into a real release.
@@ -30,8 +51,8 @@ Rules for running one:
 
 - Launch it by full path, never from `/Applications`; `scratch_rig.py` runs `lsregister -u` at
   teardown so URL-scheme handling cannot be hijacked.
-- Use only the native `patchbay` agent with a scratch-scoped provider key. Claude, Codex and Cursor
-  sessions read the real accounts through `HOME`.
+- Use the native `patchbay` agent with a scratch-scoped provider key, or a Claude login provider
+  through the rig (above). Codex and Cursor sessions still read the real accounts through `HOME`.
 - `scratch_rig.py` reads metadata only: sizes and mtimes of the live data folder and hashed
   account names of the unscoped keychain entries, never a value. The live app writes its own
   database while it runs, so mtimes are reported, not gated; the gates are that the scratch process
