@@ -935,6 +935,86 @@ async fn phone_starts_a_session_on_another_computer() {
     assert!(format!("{err:#}").contains("offline"), "{err:#}");
 }
 
+/// `remote.session_status` (pb-20261130-01): a joined phone gets the `/api/v1/sessions` envelope
+/// from its gateway, each session's record coming from the computer that hosts it. A host that
+/// is gone leaves its sessions `unknown` with no question; a device nobody approved gets nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phone_reads_session_status_through_its_gateway() {
+    let (a, b) = (node("alpha-st"), node("bravo-st"));
+    link(&a, &b).await;
+    let (an, bn) = (a.state.mesh.node_id().to_owned(), b.state.mesh.node_id().to_owned());
+    let (pa, pb) = (a.dir.join("proj"), b.dir.join("proj"));
+    repo(&pa);
+    repo(&pb);
+    let sa = a.state.db.create_code_session(&pa.to_string_lossy(), None, "grok", "default").unwrap();
+    let sb = b.state.db.create_code_session(&pb.to_string_lossy(), None, "grok", "default").unwrap();
+    a.state.db.set_code_session_host(&sa.id, &an, &sa.cwd, None).unwrap();
+    b.state.db.set_code_session_host(&sb.id, &bn, &sb.cwd, None).unwrap();
+    until("sessions and their hosts replicate", 10, || {
+        host_of(&a, &sb.id).as_deref() == Some(bn.as_str()) && host_of(&b, &sa.id).as_deref() == Some(an.as_str())
+    })
+    .await;
+    // B, the host, saw its session's turn end cleanly. A holds a leftover outcome for the same
+    // session (as after a move away): only the host's evidence may reach the phone.
+    b.state.code.note_turn_end(&sb.id, code::TurnEnd::Clean);
+    a.state.code.note_turn_end(&sb.id, code::TurnEnd::Error("leftover on the gateway".into()));
+    // B also holds an outcome for A's session; B may not answer for a session it does not host.
+    b.state.code.note_turn_end(&sa.id, code::TurnEnd::Error("not B's session".into()));
+
+    let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
+    // A device that asked to join and was never approved is refused.
+    let stranger = phone();
+    stranger.client.join(&url, PASS, "stranger").unwrap();
+    let sid = stranger.client.node_id();
+    until("stranger's join request", 10, || {
+        a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == sid)
+    })
+    .await;
+    let err = stranger.client.rpc("remote.session_status", Value::Null).await;
+    assert!(err.is_err(), "an unapproved device got {err:?}");
+
+    let p = phone();
+    p.client.join(&url, PASS, "pocket").unwrap();
+    let pid = p.client.node_id();
+    until("phone's join request", 10, || {
+        a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid)
+    })
+    .await;
+    a.state.mesh.approve(&pid).await.unwrap();
+    until("phone online", 10, || p.client.status()["phase"] == "online").await;
+
+    let env = p.client.rpc("remote.session_status", Value::Null).await.unwrap();
+    let mut keys: Vec<&str> = env.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["observed_at", "provider", "sessions"]);
+    assert_eq!(env["provider"], "patchbay-mesh");
+    let rec = |env: &Value, id: &str| env["sessions"].as_array().unwrap().iter().find(|r| r["id"] == id).cloned().unwrap();
+    assert_eq!(env["sessions"].as_array().unwrap().len(), 2);
+    let (ra, rb) = (rec(&env, &sa.id), rec(&env, &sb.id));
+    assert_eq!(rb["state"], "done", "B's session carries B's evidence: {rb}");
+    assert_eq!(rb["stuck_reason"], Value::Null);
+    assert_eq!(ra["state"], "unknown", "A's own session is A's to describe: {ra}");
+    assert_eq!(ra["source"], "patchbay_mesh_gateway");
+    // The same record keys the HTTP route returns.
+    let local = session_status::envelope(&a.state, session_status::APP).unwrap();
+    let key_set = |r: &Value| r.as_object().unwrap().keys().cloned().collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(key_set(&rb), key_set(&local["sessions"][0]));
+
+    // The host-side request is for computers: a phone asking it directly is refused.
+    let err = p.client.rpc("session.status", Value::Null).await.unwrap_err();
+    assert!(format!("{err:#}").contains("isn't available to a phone"), "{err:#}");
+
+    // B is gone: nothing A holds says what B's session does now.
+    b.state.mesh.stop();
+    until("B gone from A", 15, || !a.state.mesh.connected(&bn)).await;
+    let env = p.client.rpc("remote.session_status", Value::Null).await.unwrap();
+    let rb = rec(&env, &sb.id);
+    assert_eq!(rb["state"], "unknown", "{rb}");
+    assert_eq!(rb["question"], Value::Null);
+    assert_eq!(rb["stuck_reason"], Value::Null);
+    assert_eq!(rb["field_provenance"]["state"], "unknown");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phone_chat_runs_on_the_picked_computer() {
     let (a, b) = (node("alpha5"), node("bravo5"));

@@ -4314,6 +4314,8 @@ impl mesh::RpcHandler for MeshRpc {
             "host.info" => Ok(gateway::host_info_local()),
             // A gateway whose link to this node was down: what the list shows for our sessions.
             "code.live" => gateway::live_hosted_here(state),
+            // A gateway building `remote.session_status`: the status records of our sessions.
+            "session.status" => session_status::hosted_records(state),
             "code.create" => gateway::create_local(state, &p).map(|s| json!(s)),
             "fs.dirs" => gateway::list_dirs_local(p["path"].as_str()),
             // Phase 2: a gateway relays a share fetch HERE (the owning node). Only the opaque

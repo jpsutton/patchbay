@@ -44,6 +44,9 @@ pub const DAEMON: Surface = Surface { provider: "patchbayd", source: "patchbay_d
 /// The desktop app's share-server listener.
 pub const APP: Surface = Surface { provider: "patchbay-app", source: "patchbay_app_api" };
 
+/// A gateway answering a remote member over the mesh (`remote.session_status`).
+pub const MESH: Surface = Surface { provider: "patchbay-mesh", source: "patchbay_mesh_gateway" };
+
 /// The route, state already applied, for a host to `merge` into its own router.
 pub fn router(state: AppState, token: String, surface: Surface) -> Router {
     Router::new()
@@ -95,6 +98,75 @@ pub fn envelope(state: &AppState, surface: Surface) -> anyhow::Result<Value> {
     let live = state.mesh.live();
     let sessions: Vec<Value> = rows.iter().map(|s| record(state, &live, s, surface, observed_at)).collect();
     Ok(json!({ "observed_at": observed_at, "provider": surface.provider, "sessions": sessions }))
+}
+
+/// Whether this node runs the session's agent.
+fn hosted_here(state: &AppState, s: &CodeSession) -> bool {
+    s.host_node.as_deref().is_none_or(|h| h == state.mesh.node_id())
+}
+
+/// `session.status`, asked by a gateway: the records of the sessions this node hosts. Only the
+/// host has the evidence a record is built from.
+pub fn hosted_records(state: &AppState) -> anyhow::Result<Value> {
+    let observed_at = crate::db::now_ms();
+    let live = state.mesh.live();
+    let sessions: Vec<Value> = state
+        .db
+        .list_code_sessions()?
+        .iter()
+        .filter(|s| hosted_here(state, s))
+        .map(|s| record(state, &live, s, MESH, observed_at))
+        .collect();
+    Ok(json!({ "sessions": sessions }))
+}
+
+/// Longest a gateway waits for one host's records before reporting its sessions `unknown`.
+const HOST_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `remote.session_status`: the envelope for a remote member, covering every computer. Each
+/// session's record comes from its host; a host that does not answer (offline, slow, or too old
+/// to know `session.status`) leaves its sessions `unknown` with no question.
+pub async fn mesh_envelope(state: &AppState) -> anyhow::Result<Value> {
+    let rows = state.db.list_code_sessions()?;
+    let mut by_host: HashMap<&str, Vec<&str>> = HashMap::new();
+    for s in rows.iter().filter(|s| !hosted_here(state, s)) {
+        by_host.entry(s.host_node.as_deref().unwrap_or_default()).or_default().push(&s.id);
+    }
+    let answers = futures::future::join_all(by_host.iter().map(|(host, ids)| async move {
+        let r = tokio::time::timeout(HOST_WAIT, state.mesh.rpc(host, "session.status", Value::Null)).await;
+        let Ok(Ok(mut v)) = r else { return vec![] };
+        let Some(recs) = v["sessions"].as_array_mut() else { return vec![] };
+        // A host answers only for the sessions this gateway's own list assigns to it.
+        recs.drain(..).filter(|r| r.is_object() && r["id"].as_str().is_some_and(|id| ids.contains(&id))).collect::<Vec<Value>>()
+    }))
+    .await;
+    let mut from_host: HashMap<String, Value> = HashMap::new();
+    for rec in answers.into_iter().flatten() {
+        if let Some(id) = rec["id"].as_str().map(str::to_owned) {
+            from_host.insert(id, rec);
+        }
+    }
+    let observed_at = crate::db::now_ms();
+    let live = state.mesh.live();
+    let sessions: Vec<Value> = rows
+        .iter()
+        .map(|s| match from_host.remove(&s.id) {
+            Some(rec) => rec,
+            None if hosted_here(state, s) => record(state, &live, s, MESH, observed_at),
+            None => unreached(record(state, &live, s, MESH, observed_at)),
+        })
+        .collect();
+    Ok(json!({ "observed_at": observed_at, "provider": MESH.provider, "sessions": sessions }))
+}
+
+/// A record for a session whose host gave no answer: nothing this node holds is evidence of
+/// what the session does now (a session that moved away may have left a turn outcome here).
+fn unreached(mut rec: Value) -> Value {
+    rec["state"] = json!(WireState::Unknown.as_str());
+    rec["question"] = Value::Null;
+    rec["stuck_reason"] = Value::Null;
+    rec["field_provenance"]["state"] = json!("unknown");
+    rec
 }
 
 /// One session's record, from affirmative evidence only (contract §3, §6).
