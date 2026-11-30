@@ -84,11 +84,19 @@ const MAX_UPLOAD: u64 = 200 * 1024 * 1024;
 pub(crate) async fn call(state: &AppState, from: &str, method: &str, p: &Value) -> Result<Value> {
     let s = |k: &str| p[k].as_str().map(str::to_owned).ok_or_else(|| anyhow!("missing {k}"));
     let db = &state.db;
-    if is_restricted(db, from) {
+    let restricted = is_restricted(db, from);
+    if restricted {
         observer_allows(method, p)?;
     }
     Ok(match method {
-        "remote.index" => index(state)?,
+        "remote.index" => {
+            let mut v = index(state)?;
+            // Replies in progress carry their text and reasoning; an observer gets the lists only.
+            if restricted {
+                v["streams"] = json!([]);
+            }
+            v
+        }
         "remote.catalog" => json!({
             "providers": providers::list_with_key_flag(db)?,
             "models": db.list_models()?,

@@ -679,6 +679,8 @@ async fn an_observer_may_only_read_its_allowlist() {
     assert!(rec.is_observer() && !rec.is_remote() && rec.is_phone());
     until("B knows the observer", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_observer())).await;
 
+    let idx = p.client.rpc("remote.index", Value::Null).await.unwrap();
+    assert!(idx["codeSessions"].is_array() && idx["streams"].as_array().unwrap().is_empty());
     for m in ["remote.index", "remote.session_status", "remote.members"] {
         p.client.rpc(m, Value::Null).await.unwrap_or_else(|e| panic!("{m} refused: {e:#}"));
     }
@@ -764,11 +766,39 @@ async fn a_computer_that_predates_the_role_cannot_join_a_mesh_with_observers() {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == nid.as_str())
     })
     .await;
+    // Join requests (with their codes) are for approvers; the observer was never sent one.
+    let seen = p.events.lock().unwrap().iter().filter(|(n, _)| n == patchbay_mesh::wire::EV_JOIN_REQUEST).count();
+    assert_eq!(seen, 0, "an observer was shown a join request");
     let oid = old.state.mesh.node_id().to_owned();
     assert!(
         !a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == oid.as_str()),
         "the older computer must not even raise a request"
     );
+}
+
+/// An older computer that is already waiting to join cannot be approved once an observer exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_older_computer_is_refused_at_approval_once_an_observer_exists() {
+    let (a, old) = (node("alpha-w"), node("bravo-w"));
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
+    old.state.mesh.pretend_legacy(old.state.mesh.node_id());
+    old.state.mesh.start();
+    until("old listener", 5, || old.state.mesh.bound_port().is_some()).await;
+    old.state.mesh.join(&url, PASS, "old").unwrap();
+    let oid = old.state.mesh.node_id().to_owned();
+    until("old computer waits", 10, || {
+        a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == oid.as_str())
+    })
+    .await;
+    let p = phone();
+    let pid = join_observer(&a, &p, "viewer").await;
+    a.state.mesh.approve(&pid).await.unwrap();
+    until("observer admitted", 10, || p.client.is_member()).await;
+    let err = format!("{:#}", a.state.mesh.approve(&oid).await.unwrap_err());
+    assert!(err.contains("must be updated"), "{err}");
+    assert!(members::get(&a.state.db, &oid).unwrap().is_none(), "no record may be signed for it");
 }
 
 fn emit(n: &Node, id: &str, event: code::acp::CodeEvent) {

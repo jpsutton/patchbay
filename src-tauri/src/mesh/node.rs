@@ -147,6 +147,8 @@ struct RemoteSess {
     kill: CancellationToken,
     /// Topics it follows.
     subs: HashSet<String>,
+    /// A read-only phone: it is not shown join requests or their codes.
+    observer: bool,
 }
 
 struct Ticket {
@@ -173,6 +175,8 @@ struct Pending {
     sign_pub: String,
     noise_pub: String,
     role: Option<String>,
+    /// Its Hello announced [`FEATURE_OBSERVER`]; checked again when it is approved.
+    observer_ok: bool,
     tx: mpsc::UnboundedSender<Msg>,
 }
 
@@ -1528,6 +1532,7 @@ impl Inner {
                 sign_pub: theirs.sign_pub.clone(),
                 noise_pub,
                 role: role.clone(),
+                observer_ok: theirs.features.iter().any(|f| f == FEATURE_OBSERVER),
                 tx,
             },
         );
@@ -1637,7 +1642,7 @@ impl Inner {
     }
 
     fn to_phones(&self, m: Msg) {
-        for r in self.st.lock().unwrap().remotes.values() {
+        for r in self.st.lock().unwrap().remotes.values().filter(|r| !r.observer) {
             let _ = r.tx.send(m.clone());
         }
     }
@@ -1778,17 +1783,21 @@ impl Inner {
     /// to be for this very request, so a signature can't be replayed for other keys.
     fn admit_record(&self, rec: Member) -> Result<()> {
         let mesh_id = self.mesh_id().ok_or_else(|| anyhow!("not in a mesh"))?;
-        let (matches, role, tx) = {
+        let (matches, role, tx, observer_ok) = {
             let st = self.st.lock().unwrap();
             let p = st.pending.get(&rec.node_id).ok_or_else(|| anyhow!("that request is gone"))?;
             let matches = rec.name == p.name && rec.sign_pub == p.sign_pub && rec.noise_pub == p.noise_pub && rec.role == p.role;
-            (matches, p.role.clone(), p.tx.clone())
+            (matches, p.role.clone(), p.tx.clone(), p.observer_ok)
         };
         if !matches || rec.mesh_id != mesh_id || rec.is_removed() || rec.approver == rec.node_id {
             bail!("the admission doesn't match the request");
         }
         if role.as_deref() == Some(ROLE_OBSERVER) {
             self.require_observer_support(&mesh_id)?;
+        }
+        // A computer that waited while an observer was admitted must still be able to enforce the role.
+        if role.is_none() && !observer_ok && members::list(&self.db)?.iter().any(|m| m.mesh_id == mesh_id && !m.is_removed() && m.is_observer()) {
+            bail!("{} must be updated before it can join a mesh that has observers", self.st.lock().unwrap().pending.get(&rec.node_id).map(|p| p.name.clone()).unwrap_or_default());
         }
         let approver = members::get(&self.db, &rec.approver)?
             .filter(|m| m.mesh_id == mesh_id && !m.is_removed())
@@ -2520,7 +2529,13 @@ impl Inner {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let old = self.st.lock().unwrap().remotes.insert(
             node.clone(),
-            RemoteSess { id, tx: tx.clone(), kill: kill.clone(), subs: HashSet::new() },
+            RemoteSess {
+                id,
+                tx: tx.clone(),
+                kill: kill.clone(),
+                subs: HashSet::new(),
+                observer: members::get(&self.db, &node).ok().flatten().is_none_or(|m| m.is_observer()),
+            },
         );
         if let Some(old) = old {
             old.kill.cancel();
@@ -2531,7 +2546,8 @@ impl Inner {
         let ticket = self.issue_ticket(&node, sec.remote_static);
         send(&mut sec, &link, &ticket)?;
         // Nodes waiting to join, for the phone to decide.
-        for req in self.all_requests() {
+        let observer = self.st.lock().unwrap().remotes.get(&node).is_some_and(|r| r.observer);
+        for req in self.all_requests().into_iter().filter(|_| !observer) {
             send(&mut sec, &link, &Msg::Event { name: EV_JOIN_REQUEST.into(), payload: json!(req) })?;
         }
         let mut changed = self.changed.subscribe();
