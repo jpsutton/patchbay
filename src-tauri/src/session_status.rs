@@ -1287,6 +1287,13 @@ mod tests {
             let index = serde_json::to_vec(&json!({ "id": 1, "ok": idx, "err": null })).unwrap().len();
             println!("SIZE sessions={n} remote.session_status={status} remote.index_observer={index}");
         }
+        // The largest event an observer gets: `remote://live` (id lists), and a nudge (null).
+        let ids = |n: usize| (0..n).map(|i| format!("{:036}", i)).collect::<std::collections::BTreeSet<_>>();
+        for n in [10usize, 1000] {
+            let live = patchbay_mesh::remote::Live { permissions: ids(n), questions: ids(n), ..Default::default() };
+            let ev = serde_json::to_vec(&json!({ "name": "remote://live", "payload": { "id": "s", "live": live } })).unwrap().len();
+            println!("SIZE live_event open_permissions={n} open_questions={n} bytes={ev}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

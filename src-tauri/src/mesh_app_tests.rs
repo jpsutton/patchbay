@@ -754,7 +754,7 @@ fn bloat_index(a: &Node) {
 }
 
 /// The gateway won't send an observer more than its cap: it answers with a normal error, the
-/// connection stays up, and a small request still works. A computer-class remote gets the data.
+/// connection stays up, and a small request still works.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_over_cap_reply_to_an_observer_is_an_error_not_a_hang() {
     let (a, b) = (node("alpha-cap"), node("bravo-cap"));
@@ -788,7 +788,21 @@ async fn an_observer_drops_an_over_cap_reply_and_backs_off() {
     // Backoff: no immediate reconnect.
     tokio::time::sleep(Duration::from_millis(1000)).await;
     assert_ne!(p.client.status()["phase"], "online", "reconnected without waiting");
-    until("it reconnects after the wait", 15, || p.client.status()["phase"] == "online").await;
+    // The same reply comes back on every reconnect: over a fixed window the number of
+    // connections stays small (waits 2s, 4s, 8s...), never a hot loop.
+    let (mut connects, mut was_online) = (0, false);
+    let end = tokio::time::Instant::now() + Duration::from_secs(12);
+    while tokio::time::Instant::now() < end {
+        let online = p.client.status()["phase"] == "online";
+        if online && !was_online {
+            connects += 1;
+            let _ = tokio::time::timeout(Duration::from_secs(5), p.client.rpc("remote.index", Value::Null)).await;
+        }
+        was_online = online;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!((1..=3).contains(&connects), "{connects} reconnects in 12s");
+    assert!(p.client.status()["error"].as_str().is_some_and(|e| e.contains("reply too large")));
 }
 
 /// A computer that predates the role would treat an observer's record as a full member, so the

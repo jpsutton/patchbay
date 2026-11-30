@@ -543,4 +543,16 @@ mod tests {
         let old: Live = serde_json::from_value(json!({ "status": "ready", "busy": true, "permissions": [], "last": 1 })).unwrap();
         assert!(!old.stalled, "absent from older hosts");
     }
+
+    /// An observer follows only the `index` topic, so only events whose topic is `index` reach
+    /// it raw. No event maps there: transcripts and tool output (session and chat topics) never do.
+    #[test]
+    fn no_event_maps_to_the_index_topic() {
+        for name in [EV_CODE, EV_CHAT, EV_LIVE, EV_INDEX, EV_STALE, "x"] {
+            for id in ["index", "", "session:index"] {
+                let p = serde_json::json!({ "codeSessionId": id, "conversationId": id });
+                assert_ne!(topic_of(name, &p).as_deref(), Some(TOPIC_INDEX), "{name} {id}");
+            }
+        }
+    }
 }
