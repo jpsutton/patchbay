@@ -12,9 +12,20 @@ incremental). One of the shared cargo-slot build slots is held for the run. Dock
 through DOCKER_CONTEXT (default colima-<profile>). The colima profile is started when stopped and
 never stopped.
 
-The last stdout line is `linux: PASS <secs>s` (exit 0), `linux: FAIL <secs>s` (exit 1) or
-`linux: NOT RUN (<reason>) <secs>s` (exit 0, docker/colima unavailable). A NOT RUN log is NOT
+Isolation: each worktree is mounted at its own container path (/work/<hash of its absolute path>), and
+cargo keys a workspace crate's artifacts on that path, so the shared target volume can never hand one
+worktree another's compiled code (it used to, via mtime freshness). Registry dependencies stay shared.
+The first and last stdout lines carry the tested tree: `linux: testing tree <sha> clean|dirty (<n> changed)`
+and the verdict line below ends with the same `tree <sha> clean|dirty`; they must agree or the run FAILs.
+
+The last stdout line is `linux: PASS <secs>s tree <sha> clean|dirty` (exit 0), `linux: FAIL ...` (exit 1) or
+`linux: NOT RUN (<reason>) <secs>s ...` (exit 0, docker/colima unavailable). A NOT RUN log is NOT
 merge evidence for a Rust diff.
+
+    linux_gate.py --prune [--days 14] [--dry-run]
+
+removes workspace-crate artifacts (names containing `patchbay`) older than N days from the shared target
+volume; run it when no gate is running (the desk's disk rounds), never from a gate itself.
 """
 import argparse
 import fcntl
@@ -65,12 +76,31 @@ def linux_steps(text):
     return steps if any("cargo test" in b for _, b in steps) else []
 
 
-def script_for(steps):
+def script_for(steps, work="/work"):
     out = ["set -euo pipefail"]
     for n, (wd, body) in enumerate(steps, 1):
         out.append("echo " + shlex.quote(f"--- step {n}: {wd}: {body.splitlines()[0][:70]}"))
-        out.append(f"(cd /work/{wd}\n{body}\n)")
+        out.append(f"(cd {work}/{wd}\n{body}\n)")
     return "\n".join(out)
+
+
+TREE = ""  # "tree <sha12> clean|dirty (<n> changed)" of the run in progress, appended to the verdict line
+
+
+def work_dir(repo):
+    """Container path for this worktree: distinct per absolute path, so cargo never shares workspace artifacts."""
+    return "/work/" + hashlib.sha256(str(repo).encode()).hexdigest()[:10]
+
+
+def tree_state(repo):
+    """(sha, n changed paths) of the worktree, from the host. Untracked files count: they are compiled too."""
+    sha = sh("git", "-C", str(repo), "rev-parse", "HEAD").stdout.strip()
+    dirty = sh("git", "-C", str(repo), "status", "--porcelain=v1", "-uall").stdout
+    return sha, len([l for l in dirty.splitlines() if l.strip()])
+
+
+def tree_label(sha, n):
+    return f"tree {sha[:12] or 'unknown'} {'dirty (' + str(n) + ' changed)' if n else 'clean'}"
 
 
 def sh(*a, **kw):
@@ -78,7 +108,7 @@ def sh(*a, **kw):
 
 
 def verdict(word, t0, why=""):
-    print(f"linux: {word}{' (' + why + ')' if why else ''} {time.time() - t0:.0f}s", flush=True)
+    print(f"linux: {word}{' (' + why + ')' if why else ''} {time.time() - t0:.0f}s{' ' + TREE if TREE else ''}", flush=True)
     return 1 if word == "FAIL" else 0
 
 
@@ -119,15 +149,32 @@ def take_slot():
         time.sleep(2)
 
 
+def prune(env, image, days, dry, t0):
+    """Delete artifacts of workspace crates (names containing `patchbay`) older than `days` from the target volume.
+    Depth 3 is <profile>/{deps,.fingerprint,incremental,build}/<entry>. Dependencies are left alone, and a
+    deleted entry only costs a rebuild; still, run it when no gate is running."""
+    find = (f"find /cache/target -mindepth 3 -maxdepth 3 -iname '*patchbay*' -mtime +{int(days)} "
+            + ("-print" if dry else "-print -prune -exec rm -rf {} +"))
+    r = subprocess.run(["docker", "run", "--rm", "-v", f"{VOLUMES[1]}:/cache/target", image, "sh", "-c",
+                        f"du -sh /cache/target; {find} | wc -l; du -sh /cache/target"], env=env)
+    return verdict("PASS" if r.returncode == 0 else "FAIL", t0, f"{'would prune' if dry else 'pruned'} workspace artifacts older than {days} d")
+
+
 def main():
     t0 = time.time()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--repo", required=True)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--prune", action="store_true", help="remove stale workspace-crate artifacts from the shared target volume")
+    ap.add_argument("--days", type=int, default=14, help="with --prune: age in days (default 14)")
     ap.add_argument("--cmd", help="test harness: run this shell snippet in the mounted tree instead of the workflow steps")
     ap.add_argument("--colima-profile", default="patchbay-ci")
     args = ap.parse_args()
     repo = Path(args.repo).resolve()
+    global TREE
+    sha, dirty = tree_state(repo)
+    TREE = tree_label(sha, dirty)
+    print(f"linux: testing {TREE}", flush=True)
     try:
         steps = [(".", args.cmd)] if args.cmd else linux_steps((repo / WORKFLOW).read_text())
         pkgs = apt_packages((repo / DEPS).read_text())
@@ -135,8 +182,9 @@ def main():
         return verdict("FAIL", t0, f"cannot read {e.filename}")
     if not steps or not pkgs:
         return verdict("FAIL", t0, f"parsed no cargo test steps or apt packages from {WORKFLOW}/{DEPS}")
-    script = script_for(steps)
-    if args.dry_run:
+    work = work_dir(repo)
+    script = script_for(steps, work)
+    if args.dry_run and not args.prune:
         print(f"packages: {' '.join(pkgs)}\n{script}")
         return verdict("PASS", t0, "dry run")
     env = ensure_docker(args.colima_profile)
@@ -151,18 +199,22 @@ def main():
                             f"APT_PACKAGES={' '.join(pkgs)}", str(DOCKERFILE.parent)], env=env)
         if r.returncode:
             return verdict("FAIL", t0, "image build failed")
+    if args.prune:
+        return prune(env, image, args.days, args.dry_run, t0)
     slot = take_slot()
     # The file list comes from the host: a worktree's /src/.git points at a host path the container lacks.
     files = sh("git", "-C", str(repo), "ls-files", "-co", "--exclude-standard", "-z").stdout
-    # shortcut: no rsync --delete, a file deleted from the repo lingers in /work until the volume is dropped.
+    # /work is container-local (not a volume), so every run starts from an empty tree: no stale files.
     # The repo is mounted read-only and rsynced into /work, so the checks cannot touch it; rsync keeps
     # mtimes, so cargo's fingerprints stay warm.
-    inner = "mkdir -p /work && rsync -a --from0 --files-from=- /src/ /work/ && exec bash -c " + shlex.quote(script)
+    inner = f"mkdir -p {work} && rsync -a --from0 --files-from=- /src/ {work}/ && exec bash -c " + shlex.quote(script)
     r = subprocess.run(["docker", "run", "--rm", "-i", "-v", f"{repo}:/src:ro", "-v", f"{VOLUMES[0]}:/cache/cargo",
                         "-v", f"{VOLUMES[1]}:/cache/target", "-e", "CARGO_TARGET_DIR=/cache/target",
                         "-e", f"CARGO_BUILD_JOBS={os.environ.get('CARGO_BUILD_JOBS', '6')}", "-e", "CARGO_TERM_COLOR=never",
                         "-e", "GITHUB_ACTIONS=true", image, "bash", "-c", inner], env=env, input=files, text=True)
     slot.close()
+    if (sha, dirty) != tree_state(repo) and r.returncode == 0:
+        return verdict("FAIL", t0, "the worktree changed during the run, so the result is not for one tree")
     return verdict("PASS" if r.returncode == 0 else "FAIL", t0)
 
 
