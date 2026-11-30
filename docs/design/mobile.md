@@ -33,6 +33,10 @@ Remote control is remote code execution on every host, the same as for a desktop
 
 **Compatibility.** An older desktop would ignore an unknown `role` and admit a phone as a full member. So desktops that serve phones say so with `features: ["remote-gateway"]` in their `Hello`, and the phone waits for the gateway's `Hello` before sending its own. A node without the feature never sees the phone's `Hello`, and the phone tells the user to update that computer. `PROTOCOL_VERSION` stays 1, so mixed desktops keep talking to each other. The new `mesh_members.role` column syncs like any column, and older nodes skip it.
 
+**Observer role.** A third signed value, `role: "observer"`, is a read-only phone. Its gateway looks up the caller's signed record on every request and refuses any method outside an allowlist (`OBSERVER_METHODS` in `gateway.rs`, checked in `remote_rpc` and again in `gateway::call`): `remote.index`, `remote.session_status`, `remote.subscribe` (index topic only), `remote.unsubscribe`, `remote.members`, `remote.leave`. A method added later is refused until it is listed. An observer cannot approve joins, and a record whose role this build does not know is refused (`verify_against`).
+
+Older nodes read an unknown role as a full computer, so an observer's `Hello` carries `PROTOCOL_VERSION_OBSERVER` (2): older nodes refuse that version, and no other role may use it. A gateway also signs an observer only once every computer in the mesh has reported (`LinkReport::observer_role`) that it enforces the role, because the record syncs to all of them. An existing `remote` phone stays `remote`; to downgrade it, remove it and join again as an observer.
+
 ## 2. Gateways
 
 The phone holds one connection, to any full member it can reach. That member is its **gateway**. The gateway answers the phone's reads from its own synced database, runs chat turns for it, passes Code commands to each session's host (through relays if needed), and forwards the live events the phone follows.

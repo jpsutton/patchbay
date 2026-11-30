@@ -642,6 +642,94 @@ async fn phone_rejoins_after_leaving() {
     until("phone online again", 10, || p.client.status()["phase"] == "online").await;
 }
 
+/// Join `p` through `a` as an observer and wait until it is online.
+async fn join_observer(a: &Node, p: &Phone, name: &str) -> String {
+    p.client.set_observer();
+    let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
+    p.client.join(&url, PASS, name).unwrap();
+    let pid = p.client.node_id();
+    until("observer's join request", 10, || {
+        a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid && r["role"] == "observer")
+    })
+    .await;
+    pid
+}
+
+/// An observer calls what Central v1 reads and is refused everything else, by both layers; a
+/// remote phone on the same gateway is not limited. An observer record carries no data key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_observer_may_only_read_its_allowlist() {
+    let (a, b) = (node("alpha-obs"), node("bravo-obs"));
+    link(&a, &b).await;
+    let p = phone();
+    let pid = join_observer(&a, &p, "viewer").await;
+    // B must have reported support before A signs an observer.
+    let mut approved = false;
+    for _ in 0..100 {
+        if a.state.mesh.approve(&pid).await.is_ok() {
+            approved = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(approved, "A never approved the observer");
+    until("observer admitted", 10, || p.client.is_member()).await;
+    until("observer online", 10, || p.client.status()["phase"] == "online").await;
+    let rec = members::get(&a.state.db, &pid).unwrap().unwrap();
+    assert!(rec.is_observer() && !rec.is_remote() && rec.is_phone());
+    until("B knows the observer", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_observer())).await;
+
+    for m in ["remote.index", "remote.session_status", "remote.members"] {
+        p.client.rpc(m, Value::Null).await.unwrap_or_else(|e| panic!("{m} refused: {e:#}"));
+    }
+    p.client.rpc("remote.unsubscribe", json!({ "topics": ["index"] })).await.unwrap();
+    p.client.rpc("remote.subscribe", json!({ "topics": [{ "topic": "index" }] })).await.unwrap();
+    let refused = |e: anyhow::Error| format!("{e:#}");
+    for m in [
+        "remote.catalog", "remote.messages", "remote.streams", "remote.transcript", "remote.snapshot",
+        "remote.usage", "remote.session_plan_usage", "remote.thumbnail", "remote.share_get",
+        "remote.switch_branch", "remote.create_conversation", "remote.update_conversation",
+        "remote.chat_send", "remote.chat_regenerate", "remote.chat_cancel", "remote.code",
+        "remote.update_code_session", "remote.create_code_session", "remote.attach_put",
+        "remote.new_session_options", "remote.host_info", "remote.list_dirs",
+        "remote.admit", "remote.reject", "mesh.file", "remote.not_a_method_yet",
+    ] {
+        let e = refused(p.client.rpc(m, json!({ "id": "x", "host": a.state.mesh.node_id() })).await.unwrap_err());
+        assert!(e.contains("isn't available"), "{m} was not refused for an observer: {e}");
+    }
+    let e = refused(p.client.rpc("remote.subscribe", json!({ "topics": [{ "topic": "session:x" }] })).await.unwrap_err());
+    assert!(e.contains("only subscribe to the index"), "{e}");
+
+    // A remote phone on the same gateway keeps its authority (reaches the handler, fails on params).
+    let r = phone();
+    let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
+    r.client.join(&url, PASS, "driver").unwrap();
+    let rid = r.client.node_id();
+    until("remote's join request", 10, || {
+        a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|q| q["nodeId"] == rid && q["role"] == "remote")
+    })
+    .await;
+    a.state.mesh.approve(&rid).await.unwrap();
+    until("remote online", 10, || r.client.status()["phase"] == "online").await;
+    let e = refused(r.client.rpc("remote.messages", Value::Null).await.unwrap_err());
+    assert!(e.contains("missing conversationId"), "remote phone should reach the handler: {e}");
+}
+
+/// A computer that predates the role would treat an observer's record as a full member, so the
+/// gateway refuses to sign one and names the computer to update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_observer_is_not_admitted_while_a_computer_predates_the_role() {
+    let (a, b) = (node("alpha-old"), node("bravo-old"));
+    link(&a, &b).await;
+    a.state.mesh.pretend_legacy(b.state.mesh.node_id());
+    let p = phone();
+    let pid = join_observer(&a, &p, "viewer").await;
+    let err = format!("{:#}", a.state.mesh.approve(&pid).await.unwrap_err());
+    assert!(err.contains("Update b "), "the refusal should name the computer: {err}");
+    assert!(members::get(&a.state.db, &pid).unwrap().is_none(), "no record may be signed");
+    assert!(!p.client.is_member());
+}
+
 fn emit(n: &Node, id: &str, event: code::acp::CodeEvent) {
     code_sink(&n.state)(code::acp::Envelope { code_session_id: id.to_owned(), event });
 }

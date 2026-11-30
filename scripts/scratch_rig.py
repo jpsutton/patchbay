@@ -697,8 +697,8 @@ if __name__ == "__main__":
     g.add_argument(
         "--approve-role",
         default="remote",
-        choices=("remote", "any"),
-        help="auto-approve only role=remote phones (default), or any role with matching --phone",
+        choices=("remote", "observer", "any"),
+        help="auto-approve only phones with this role (default remote), or any role with matching --phone",
     )
     g.add_argument("--approve-timeout", type=int, default=300)
     g.add_argument("--settle", type=float, default=2)
@@ -716,7 +716,7 @@ if __name__ == "__main__":
     ga.add_argument("--token-file", required=True)
     ga.add_argument("--phone", required=True)
     ga.add_argument("--timeout", type=int, default=90)
-    ga.add_argument("--role", default="remote", choices=("remote", "any"))
+    ga.add_argument("--role", default="remote", choices=("remote", "observer", "any"))
 
     a = ap.parse_args()
     if a.cmd == "run":

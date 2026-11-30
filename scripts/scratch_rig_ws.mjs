@@ -229,12 +229,12 @@ async function approve(f) {
   // Default: only role=remote (phone clients). `--role any` also accepts a full-member
   // join request with the same name (useful for local proofs without an emulator).
   const roleMode = f.role ?? "remote";
-  const accept = (p) => p.name === f.phone && (roleMode === "any" || p.role === "remote");
+  const accept = (p) => p.name === f.phone && (roleMode === "any" || p.role === roleMode);
   const memberOk = (m) =>
     m.name === f.phone &&
     m.state !== "offline" &&
     m.state !== "removed" &&
-    (roleMode === "any" || m.role === "remote");
+    (roleMode === "any" || m.role === roleMode);
   const c = await connect(f);
   const deadline = Date.now() + Number(f.timeout ?? 90) * 1000;
   const refused = new Set();
