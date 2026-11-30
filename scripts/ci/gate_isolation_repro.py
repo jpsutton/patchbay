@@ -45,6 +45,11 @@ def make_tree(base, name, plant):
     return wt
 
 
+def clean_pass(rc, out):
+    """A real PASS: exit 0 and the verdict line itself, not a NOT RUN."""
+    return rc == 0 and "linux: PASS" in out and "linux: NOT RUN" not in out
+
+
 def run(gate, wt, cmd):
     t = time.time()
     r = subprocess.run([sys.executable, str(gate), "--repo", str(wt), "--cmd", cmd], capture_output=True, text=True)
@@ -65,7 +70,7 @@ def main():
                 ("A repeat, nothing changed", a, "A", 0)]
         for label, wt, want, expect in plan:
             rc, secs, out = run(args.gate, wt, CMD.format(want=want))
-            ok = (rc == 0) == (expect == 0)
+            ok = clean_pass(rc, out)
             print(f"{'ok  ' if ok else 'FAIL'} {label}: gate rc={rc} {secs:.0f}s\n{out}\n", flush=True)
             bad += [] if ok else [label]
         # Two gates started together on different trees: the second waits for the first's WHOLE run (the first
@@ -77,7 +82,7 @@ def main():
         pb = subprocess.Popen([sys.executable, args.gate, "--repo", str(b), "--cmd", CMD.format(want="B")], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         oa, ob = pa.communicate()[0], pb.communicate()[0]
         waited = time.time() - t
-        ok = pa.returncode == 0 and pb.returncode == 0 and "waiting up to" in ob and waited > 5
+        ok = clean_pass(pa.returncode, oa) and clean_pass(pb.returncode, ob) and "waiting up to" in ob and waited > 5
         print(f"{'ok  ' if ok else 'FAIL'} concurrent A+B: rc {pa.returncode}/{pb.returncode}, B took {waited:.0f}s\nA:\n{oa.strip()}\nB:\n{ob.strip()}\n", flush=True)
         bad += [] if ok else ["concurrent"]
         # Deleted file: tests/gone.rs ran once; after deleting it the target must no longer exist.
@@ -85,7 +90,7 @@ def main():
         rc1, _, out1 = run(args.gate, a, gone)
         (a / "crates/patchbay-mesh/tests/gone.rs").unlink()
         rc2, secs, out2 = run(args.gate, a, gone)
-        ok = rc1 == 0 and rc2 != 0
+        ok = clean_pass(rc1, out1) and rc2 != 0 and "no test target named `gone`" in out2
         print(f"{'ok  ' if ok else 'FAIL'} deleted file: present rc={rc1}, after delete rc={rc2} (must fail: target gone)\n{out2}\n", flush=True)
         bad += [] if ok else ["deleted file"]
     finally:

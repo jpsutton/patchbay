@@ -59,6 +59,20 @@ class LinuxGate(unittest.TestCase):
         self.assertEqual(linux_gate.tree_label("a" * 40, 0), "tree aaaaaaaaaaaa clean")
         self.assertEqual(linux_gate.tree_label("b" * 40, 3), "tree bbbbbbbbbbbb dirty (3 changed)")
         self.assertEqual(linux_gate.tree_label("", 0), "tree unknown clean")
+        self.assertEqual(linux_gate.tree_label("c" * 40, 0, "d" * 40), "tree cccccccccccc clean content dddddddddddd")
+
+    def test_tree_digest_sees_an_edit_to_an_already_dirty_file(self):
+        import subprocess, tempfile
+        d = Path(tempfile.mkdtemp())
+        subprocess.run(["git", "init", "-q"], cwd=d, check=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"], cwd=d, check=True)
+        (d / "f.rs").write_text("one")
+        files = linux_gate.tree_files(d)
+        first = linux_gate.tree_state(d, files)
+        (d / "f.rs").write_text("two")  # same path, same dirty count
+        second = linux_gate.tree_state(d, files)
+        self.assertEqual(first[:2], second[:2])
+        self.assertNotEqual(first[2], second[2])
 
     def test_target_lock_is_exclusive(self):
         import os, tempfile, threading, time

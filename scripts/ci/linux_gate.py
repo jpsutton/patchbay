@@ -20,10 +20,11 @@ the workspace crates always rebuild from this tree; registry dependencies stay s
 copy and the whole cargo phase (build and test run) happen under one exclusive lock on the shared target,
 so a second gate waits (bounded; it names the holder, and fails on timeout) instead of rebuilding binaries under a running one; the copy is
 stamped after the lock is taken, so it is newer than anything the previous holder built.
-The first and last stdout lines carry the tested tree: `linux: testing tree <sha> clean|dirty (<n> changed)`
-and the verdict line ends with the same `tree <sha> clean|dirty`; a tree that changed mid-run FAILs.
+The first and last stdout lines carry the tested tree: `linux: testing tree <sha> clean|dirty (<n> changed) content <digest>`
+and the verdict line ends with the same label; the digest hashes every copied file, so a tree edited mid-run
+(even an already-dirty file) FAILs. A killed gate removes its container so the released lock never covers a live build.
 
-The last stdout line is `linux: PASS <secs>s tree <sha> clean|dirty` (exit 0), `linux: FAIL ...` (exit 1) or
+The last stdout line is `linux: PASS <secs>s tree <sha> clean|dirty ... content <digest>` (exit 0), `linux: FAIL ...` (exit 1) or
 `linux: NOT RUN (<reason>) <secs>s ...` (exit 0, docker/colima unavailable). A NOT RUN log is NOT
 merge evidence for a Rust diff.
 """
@@ -34,6 +35,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -84,18 +86,36 @@ def script_for(steps):
     return "\n".join(out)
 
 
-TREE = ""  # "tree <sha12> clean|dirty (<n> changed)" of the run in progress, appended to the verdict line
+TREE = ""  # "tree <sha12> clean|dirty (<n> changed) content <digest12>" of the run in progress, appended to the verdict line
 
 
-def tree_state(repo):
-    """(sha, n changed paths) of the worktree, from the host. Untracked files count: they are compiled too."""
+def tree_files(repo):
+    """The files the gate copies (and so compiles): tracked plus untracked-not-ignored, NUL-separated. The list
+    comes from the host: a worktree's /src/.git points at a host path the container lacks."""
+    r = sh("git", "-C", str(repo), "ls-files", "-co", "--exclude-standard", "-z")
+    if r.returncode:
+        raise RuntimeError(f"git ls-files failed: {r.stderr.strip()[-200:]}")
+    return r.stdout
+
+
+def tree_state(repo, files):
+    """(sha, n changed paths, content digest): HEAD, dirtiness, and a hash of every copied file's bytes, so an
+    edit to an already-dirty file, or a swap between two dirty files, changes it."""
     sha = sh("git", "-C", str(repo), "rev-parse", "HEAD").stdout.strip()
     dirty = sh("git", "-C", str(repo), "status", "--porcelain=v1", "-uall").stdout
-    return sha, len([l for l in dirty.splitlines() if l.strip()])
+    h = hashlib.sha256()
+    for rel in sorted(p for p in files.split("\0") if p):
+        p = repo / rel
+        h.update(rel.encode() + b"\0")
+        try:
+            h.update(os.readlink(p).encode() if p.is_symlink() else p.read_bytes())
+        except OSError:
+            h.update(b"<missing>")
+    return sha, len([l for l in dirty.splitlines() if l.strip()]), h.hexdigest()
 
 
-def tree_label(sha, n):
-    return f"tree {sha[:12] or 'unknown'} {'dirty (' + str(n) + ' changed)' if n else 'clean'}"
+def tree_label(sha, n, digest=""):
+    return f"tree {sha[:12] or 'unknown'} {'dirty (' + str(n) + ' changed)' if n else 'clean'}" + (f" content {digest[:12]}" if digest else "")
 
 
 def sh(*a, **kw):
@@ -184,8 +204,12 @@ def main():
     args = ap.parse_args()
     repo = Path(args.repo).resolve()
     global TREE
-    sha, dirty = tree_state(repo)
-    TREE = tree_label(sha, dirty)
+    try:
+        files = tree_files(repo)
+    except RuntimeError as e:
+        return verdict("FAIL", t0, str(e))
+    state = tree_state(repo, files)
+    TREE = tree_label(*state)
     print(f"linux: testing {TREE}", flush=True)
     try:
         steps = [(".", args.cmd)] if args.cmd else linux_steps((repo / WORKFLOW).read_text())
@@ -215,22 +239,28 @@ def main():
     except TimeoutError as e:
         return verdict("FAIL", t0, str(e))
     slot = take_slot()
-    # The file list comes from the host: a worktree's /src/.git points at a host path the container lacks.
-    files = sh("git", "-C", str(repo), "ls-files", "-co", "--exclude-standard", "-z").stdout
     # /work is container-local (not a volume), so every run starts from an empty tree: no stale files.
     # The repo is mounted read-only and rsynced into /work, so the checks cannot touch it. No -t: the copy
     # gets "now" as its mtime, newer than every artifact in the shared target, so the workspace rebuilds.
     inner = ("mkdir -p /work && t=$(date +%s%N) && rsync -rlpgoD --from0 --files-from=- /src/ /work/ && "
              'echo "linux: copied tree in $(( ($(date +%s%N) - t) / 1000000 )) ms" && exec bash -c ' + shlex.quote(script))
-    r = subprocess.run(["docker", "run", "--rm", "-i", "-v", f"{repo}:/src:ro", "-v", f"{VOLUMES[0]}:/cache/cargo",
+    name = f"patchbay-linux-gate-{os.getpid()}"
+
+    def kill_container(*_):  # a killed gate must not leave its container building under a released lock
+        subprocess.run(["docker", "rm", "-f", name], env=env, capture_output=True)
+        os._exit(143)
+
+    signal.signal(signal.SIGTERM, kill_container)
+    signal.signal(signal.SIGHUP, kill_container)
+    r = subprocess.run(["docker", "run", "--rm", "-i", "--name", name, "-v", f"{repo}:/src:ro", "-v", f"{VOLUMES[0]}:/cache/cargo",
                         "-v", f"{VOLUMES[1]}:/cache/target", "-e", "CARGO_TARGET_DIR=/cache/target",
                         "-e", f"CARGO_BUILD_JOBS={os.environ.get('CARGO_BUILD_JOBS', '6')}", "-e", "CARGO_TERM_COLOR=never",
                         "-e", "GITHUB_ACTIONS=true", image, "bash", "-c", inner], env=env, input=files, text=True)
     slot.close()
     target_lock.close()
-    if (sha, dirty) != tree_state(repo) and r.returncode == 0:
+    if r.returncode == 0 and tree_state(repo, tree_files(repo)) != state:
         return verdict("FAIL", t0, "the worktree changed during the run, so the result is not for one tree")
-    return verdict("PASS" if r.returncode == 0 else "FAIL", t0)
+    return verdict("PASS" if r.returncode == 0 else "FAIL", t0, "--cmd harness run, not the workflow" if args.cmd else "")
 
 
 if __name__ == "__main__":
