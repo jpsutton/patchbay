@@ -62,6 +62,8 @@ const WS_MAX_MESSAGE: usize = 28 * 1024 * 1024;
 /// Concurrent sockets allowed to sit before auth. Worst case pre-auth buffering is
 /// `PRE_AUTH_SLOTS * WS_MAX_MESSAGE`, each for at most `AUTH_TIMEOUT`.
 const PRE_AUTH_SLOTS: usize = 8;
+/// The first frame is `{"auth": token}`; anything bigger is not a login.
+const AUTH_FRAME_MAX: usize = 4096;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub async fn serve(state: AppState, events: Events, cfg: Config) -> Result<()> {
@@ -141,7 +143,8 @@ async fn conn(ctx: Ctx, socket: WebSocket, permit: OwnedSemaphorePermit) {
 
     // The first frame must be the token.
     let authed = match tokio::time::timeout(ctx.auth_timeout, stream.next()).await {
-        Ok(Some(Ok(Message::Text(t)))) => serde_json::from_str::<Value>(&t)
+        // A token frame is tiny: refuse a big one unparsed (a 28 MiB JSON array would balloon on parse).
+        Ok(Some(Ok(Message::Text(t)))) if t.len() <= AUTH_FRAME_MAX => serde_json::from_str::<Value>(&t)
             .ok()
             .and_then(|v| v["auth"].as_str().map(|g| token_matches(g, &ctx.token)))
             .unwrap_or(false),
@@ -419,5 +422,17 @@ mod tests {
         for t in tasks {
             tokio::time::timeout(Duration::from_secs(15), t).await.unwrap().unwrap();
         }
+    }
+
+    /// A big, legal-sized first frame is refused without being parsed as JSON.
+    #[tokio::test]
+    async fn big_first_frame_is_not_parsed_as_auth() {
+        let addr = start(Duration::from_secs(30)).await;
+        let (mut c, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        let pad = "[".repeat(AUTH_FRAME_MAX);
+        // Valid token, padded past the auth cap: still refused.
+        c.send(Tm::text(json!({ "auth": TOKEN, "pad": pad }).to_string())).await.unwrap();
+        let reply = c.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(reply.contains("authError"), "{reply}");
     }
 }
