@@ -1136,9 +1136,16 @@ pub async fn member_release(state: &AppState, desk: &str, args: &Value) -> Resul
     // Archived, so no later message restarts it with a fresh token (code_start_local and message delivery refuse it).
     crate::archive_code_session(state, &worker, true).await?;
     (state.emit)("mesh://changed", serde_json::json!({ "tables": ["code_sessions"] }));
-    // After archive, so the worker can no longer be building into it.
+    // Archive only queues shutdown; wait for the worker (and its cargo children) before deleting.
     if let Some(path) = worktree {
-        tokio::task::spawn_blocking(move || remove_build_output(&path));
+        let (code, id) = (state.code.clone(), worker.clone());
+        tokio::task::spawn_blocking(move || {
+            if code.stop_and_wait(&id, std::time::Duration::from_secs(30)) {
+                remove_build_output(&path);
+            } else {
+                tracing::warn!("{id} did not stop within 30s; left its build output in {}", path.display());
+            }
+        });
     }
     Ok(json!({ "released": worker }))
 }
