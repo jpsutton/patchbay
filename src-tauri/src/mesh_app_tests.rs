@@ -726,6 +726,71 @@ async fn an_observer_may_only_read_its_allowlist() {
     assert!(e.contains("missing conversationId"), "remote phone should reach the handler: {e}");
 }
 
+/// An observer joined to gateway `a` (with `b` beside it) and online.
+async fn online_observer(a: &Node, b: &Node) -> Phone {
+    let p = phone();
+    let pid = join_observer(a, &p, "viewer").await;
+    let mut approved = false;
+    for _ in 0..100 {
+        if a.state.mesh.approve(&pid).await.is_ok() {
+            approved = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(approved, "A never approved the observer");
+    until("observer online", 10, || p.client.status()["phase"] == "online").await;
+    until("B knows the observer", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_observer())).await;
+    p
+}
+
+/// Sessions whose titles make `remote.index` far bigger than an observer takes.
+fn bloat_index(a: &Node) {
+    let big = "x".repeat(1024 * 1024);
+    for _ in 0..5 {
+        let s = a.state.db.create_code_session("/tmp/bloat", None, "grok", "default").unwrap();
+        a.state.db.update_code_session(&s.id, None, Some(&big), None).unwrap();
+    }
+}
+
+/// The gateway won't send an observer more than its cap: it answers with a normal error, the
+/// connection stays up, and a small request still works. A computer-class remote gets the data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_over_cap_reply_to_an_observer_is_an_error_not_a_hang() {
+    let (a, b) = (node("alpha-cap"), node("bravo-cap"));
+    link(&a, &b).await;
+    let p = online_observer(&a, &b).await;
+    bloat_index(&a);
+    let e = tokio::time::timeout(Duration::from_secs(20), p.client.rpc("remote.index", Value::Null))
+        .await
+        .expect("an over-cap reply must not hang")
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("reply too large"), "{e:#}");
+    assert_eq!(p.client.status()["phase"], "online", "the connection should stay up");
+    p.client.rpc("remote.members", Value::Null).await.unwrap();
+}
+
+/// A gateway that does send an over-cap reply (a mismatched or hostile one) is cut off by the
+/// observer's cap: typed error shown, and the reconnect backs off instead of looping.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_observer_drops_an_over_cap_reply_and_backs_off() {
+    let (a, b) = (node("alpha-hostile"), node("bravo-hostile"));
+    link(&a, &b).await;
+    let p = online_observer(&a, &b).await;
+    bloat_index(&a);
+    crate::mesh::node::NO_OBSERVER_FIT.lock().unwrap().push(a.state.mesh.node_id().to_owned());
+    let r = tokio::time::timeout(Duration::from_secs(30), p.client.rpc("remote.index", Value::Null)).await;
+    assert!(r.expect("must not hang").is_err());
+    until("the over-cap error is shown", 10, || {
+        p.client.status()["error"].as_str().is_some_and(|e| e.contains("reply too large"))
+    })
+    .await;
+    // Backoff: no immediate reconnect.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_ne!(p.client.status()["phase"], "online", "reconnected without waiting");
+    until("it reconnects after the wait", 15, || p.client.status()["phase"] == "online").await;
+}
+
 /// A computer that predates the role would treat an observer's record as a full member, so the
 /// gateway refuses to sign one and names the computer to update.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -30,7 +30,12 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Largest plaintext per Noise message, leaving room for the tag and our fragment flag.
 const CHUNK: usize = 65_535 - 16 - 1;
 /// Largest reassembled message.
-const MAX_MESSAGE: usize = 256 * 1024 * 1024;
+pub const MAX_MESSAGE: usize = 256 * 1024 * 1024;
+/// Largest reassembled message an observer (or a peer whose role isn't known yet) takes. Sized
+/// from the largest observer reply measured at 1,000 sessions (about 0.8 MB: `remote.session_status`)
+/// with ~4x headroom; a gateway refuses to send an observer more, so only a mismatched or
+/// hostile gateway ever hits it.
+pub const OBSERVER_MAX_MESSAGE: usize = 4 * 1024 * 1024;
 
 /// A bidirectional stream of opaque frames (a WebSocket, or a circuit through a relay).
 pub struct Link {
@@ -72,11 +77,21 @@ pub enum HandshakeError {
     Other(#[from] anyhow::Error),
 }
 
+/// A message grew past the connection's cap while being reassembled. The stream is cut off
+/// mid-message, so the connection can't be used any more.
+#[derive(Debug, thiserror::Error)]
+#[error("reply too large: over {limit} bytes")]
+pub struct ReplyTooLarge {
+    pub limit: usize,
+    pub got_at_least: usize,
+}
+
 pub struct Secure {
     pub transport: snow::TransportState,
     pub remote_static: [u8; 32],
     /// Reassembly buffer for fragmented messages.
     partial: Vec<u8>,
+    max_message: usize,
 }
 
 impl Secure {
@@ -98,13 +113,19 @@ impl Secure {
         Ok(frames)
     }
 
+    /// Cap the reassembled message size for this connection (default [`MAX_MESSAGE`]).
+    pub fn set_max_message(&mut self, n: usize) {
+        self.max_message = n;
+    }
+
     /// Decrypt one frame; returns a whole message once its last fragment arrives.
     pub fn open(&mut self, frame: &[u8]) -> Result<Option<Vec<u8>>> {
         let mut buf = vec![0u8; frame.len()];
         let n = self.transport.read_message(frame, &mut buf)?;
         let (flag, body) = buf[..n].split_first().ok_or_else(|| anyhow!("empty frame"))?;
-        if self.partial.len() + body.len() > MAX_MESSAGE {
-            bail!("message too large");
+        let got = self.partial.len() + body.len();
+        if got > self.max_message {
+            return Err(ReplyTooLarge { limit: self.max_message, got_at_least: got }.into());
         }
         self.partial.extend_from_slice(body);
         Ok((*flag == 1).then(|| std::mem::take(&mut self.partial)))
@@ -284,6 +305,7 @@ fn finish(hs: snow::HandshakeState) -> Result<Secure, HandshakeError> {
         transport: hs.into_transport_mode().map_err(anyhow::Error::from)?,
         remote_static: remote,
         partial: Vec::new(),
+        max_message: MAX_MESSAGE,
     })
 }
 
@@ -329,6 +351,48 @@ mod tests {
         assert_eq!(got.unwrap(), big);
         let f = b.seal(b"").unwrap();
         assert_eq!(a.open(&f[0]).unwrap().unwrap(), b"");
+    }
+
+    #[tokio::test]
+    async fn observer_cap_stops_a_reply_past_the_cap_while_a_computer_takes_it() {
+        let (a, b) = run("correct horse", "correct horse").await;
+        let (mut a, mut b) = (a.unwrap(), b.unwrap());
+        let big = vec![7u8; OBSERVER_MAX_MESSAGE + 1];
+        let frames = a.seal(&big).unwrap();
+        // A computer (default cap) takes the whole message.
+        let mut whole = None;
+        for f in &frames {
+            whole = b.open(f).unwrap().or(whole);
+        }
+        assert_eq!(whole.unwrap().len(), big.len());
+        // An observer's connection stops it, with the typed error, after buffering at most
+        // one fragment past the cap.
+        b.set_max_message(OBSERVER_MAX_MESSAGE);
+        let frames = a.seal(&big).unwrap();
+        let mut buffered = 0;
+        let err = frames
+            .iter()
+            .find_map(|f| match b.open(f) {
+                Ok(_) => {
+                    buffered = b.partial.len();
+                    None
+                }
+                Err(e) => Some(e),
+            })
+            .expect("a message one byte over the cap must be refused");
+        let e = err.downcast_ref::<ReplyTooLarge>().expect("typed error");
+        assert_eq!(e.limit, OBSERVER_MAX_MESSAGE);
+        assert!(e.got_at_least > OBSERVER_MAX_MESSAGE);
+        assert!(buffered <= OBSERVER_MAX_MESSAGE && buffered + CHUNK > OBSERVER_MAX_MESSAGE - CHUNK);
+        // A message exactly at the cap is still taken.
+        let (a, b) = run("correct horse", "correct horse").await;
+        let (mut a, mut b) = (a.unwrap(), b.unwrap());
+        b.set_max_message(OBSERVER_MAX_MESSAGE);
+        let mut whole = None;
+        for f in a.seal(&vec![1u8; OBSERVER_MAX_MESSAGE]).unwrap() {
+            whole = b.open(&f).unwrap().or(whole);
+        }
+        assert_eq!(whole.unwrap().len(), OBSERVER_MAX_MESSAGE);
     }
 
     #[tokio::test]

@@ -597,6 +597,9 @@ impl Inner {
 
     async fn manage(self: Arc<Self>) {
         let mut failures = 0u32;
+        // Sessions in a row that ended on an over-cap reply; the same reply would come back on
+        // every reconnect, so each one waits longer instead of looping.
+        let mut oversize = 0u32;
         loop {
             if self.stop.is_cancelled() {
                 return;
@@ -638,7 +641,16 @@ impl Inner {
             match est {
                 Some(e) => {
                     failures = 0;
-                    self.clone().run_session(e).await;
+                    if self.clone().run_session(e).await {
+                        oversize += 1;
+                        let wait = Duration::from_secs(2u64.pow(oversize.min(5)).min(30));
+                        tokio::select! {
+                            _ = self.stop.cancelled() => return,
+                            _ = tokio::time::sleep(wait) => {}
+                        }
+                    } else {
+                        oversize = 0;
+                    }
                 }
                 None => {
                     failures += 1;
@@ -654,6 +666,14 @@ impl Inner {
                     }
                 }
             }
+        }
+    }
+
+    /// An observer takes only small messages: a gateway never sends it more, so more is a
+    /// mismatched or hostile gateway and is refused before it is buffered.
+    fn cap_for_role(&self, sec: &mut Secure) {
+        if self.saved.lock().unwrap().role.as_deref() == Some(ROLE_OBSERVER) {
+            sec.set_max_message(handshake::OBSERVER_MAX_MESSAGE);
         }
     }
 
@@ -704,6 +724,7 @@ impl Inner {
             Err(HandshakeError::WrongPassphrase) => bail!("The passphrase doesn't match this mesh's"),
             Err(e) => return Err(e.into()),
         };
+        self.cap_for_role(&mut sec);
         let theirs = Self::their_hello(&mut sec, &mut link).await?;
         let Some(mesh_id) = theirs.mesh_id.clone() else { bail!("{} isn't in a mesh", theirs.name) };
         send(&mut sec, &link, &Msg::Hello(Box::new(self.hello(true))))?;
@@ -886,6 +907,7 @@ impl Inner {
         if sec.remote_static != gw_static {
             bail!("{url} answered with keys that aren't {}'s", member.name);
         }
+        self.cap_for_role(&mut sec);
         let theirs = Self::their_hello(&mut sec, &mut link).await?;
         if theirs.node_id != node {
             bail!("{url} is now another node");
@@ -894,7 +916,8 @@ impl Inner {
         Ok(Established { sec, link, gateway: node.to_owned(), name: theirs.name, url: url.to_owned(), resumed })
     }
 
-    async fn run_session(self: Arc<Self>, e: Established) {
+    /// Runs until the connection ends; true when it ended because a reply was over the cap.
+    async fn run_session(self: Arc<Self>, e: Established) -> bool {
         let Established { mut sec, mut link, gateway, name, url, resumed } = e;
         let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
         let kill = self.stop.child_token();
@@ -1021,6 +1044,7 @@ impl Inner {
             tracing::info!("remote: disconnected from {name}: {e:#}");
         }
         self.emit_status();
+        res.as_ref().is_err_and(|e| e.downcast_ref::<handshake::ReplyTooLarge>().is_some())
     }
 
     /// A node waits to join. Believed when its host is a member we know and its code is the one

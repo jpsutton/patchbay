@@ -316,7 +316,7 @@ pub(crate) fn create_local(state: &AppState, p: &Value) -> Result<crate::db::Cod
 
 /// Conversations, Code sessions with what each is doing now, the Code sidebar's layout of groups
 /// and folders, and the replies streaming.
-fn index(state: &AppState) -> Result<Value> {
+pub(crate) fn index(state: &AppState) -> Result<Value> {
     let sessions = state.db.list_code_sessions()?;
     let live = live_map(state, &sessions);
     Ok(json!({

@@ -968,7 +968,7 @@ impl Inner {
                 }
                 // Small messages (keystrokes, terminal echo) must not wait on Nagle.
                 let _ = tcp.set_nodelay(true);
-                let ws = match tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::accept_async(tcp)).await {
+                let ws = match tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::accept_async_with_config(tcp, Some(patchbay_mesh::ws::ws_config()))).await {
                     Ok(Ok(ws)) => ws,
                     _ => return,
                 };
@@ -1099,7 +1099,7 @@ impl Inner {
 
     /// Connect to `url` and run the session there; the URL counts as busy until it ends.
     async fn dial(self: Arc<Self>, url: &str, token: CancellationToken) -> Result<()> {
-        let (ws, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async_with_config(url, None, true))
+        let (ws, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async_with_config(url, Some(patchbay_mesh::ws::ws_config()), true))
             .await
             .map_err(|_| anyhow!("timed out"))??;
         self.run_conn(ws_link(ws), true, None, Some(url.to_owned()), None, token).await
@@ -1287,6 +1287,9 @@ impl Inner {
             Err(HandshakeError::UnknownTicket) => bail!("unknown resume ticket"),
             Err(HandshakeError::Other(e)) => return Err(e),
         };
+        // Until the peer's Hello says what it is (and the member record confirms it), take only
+        // small messages; a computer or a remote member is raised to the full limit below.
+        sec.set_max_message(handshake::OBSERVER_MAX_MESSAGE);
         // A ticket stands in for the passphrase only for the device it was issued to.
         let ticket_node = match ticket.and_then(|id| self.st.lock().unwrap().tickets.get(&id).map(|t| (t.node.clone(), t.noise_pub))) {
             Some((node, key)) if key == sec.remote_static => Some(node),
@@ -1311,7 +1314,7 @@ impl Inner {
             bail!("resume ticket belongs to another device");
         }
         match theirs.role.as_deref() {
-            None => {}
+            None => sec.set_max_message(handshake::MAX_MESSAGE),
             Some(ROLE_REMOTE | ROLE_OBSERVER) => return self.remote_conn(sec, link, theirs, token).await,
             // Fail closed: never read a role this build can't enforce as a full computer.
             Some(other) => bail!("{} asked to join with an unknown role {other}", theirs.name),
@@ -2532,6 +2535,11 @@ impl Inner {
             self.st.lock().unwrap().remote_versions.insert(node.clone(), v);
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        // The member record decides, not the role the peer announced.
+        let observer = members::get(&self.db, &node).ok().flatten().is_none_or(|m| m.is_observer());
+        if !observer {
+            sec.set_max_message(handshake::MAX_MESSAGE);
+        }
         let old = self.st.lock().unwrap().remotes.insert(
             node.clone(),
             RemoteSess {
@@ -2539,7 +2547,7 @@ impl Inner {
                 tx: tx.clone(),
                 kill: kill.clone(),
                 subs: HashSet::new(),
-                observer: members::get(&self.db, &node).ok().flatten().is_none_or(|m| m.is_observer()),
+                observer,
             },
         );
         if let Some(old) = old {
@@ -2551,7 +2559,6 @@ impl Inner {
         let ticket = self.issue_ticket(&node, sec.remote_static);
         send(&mut sec, &link, &ticket)?;
         // Nodes waiting to join, for the phone to decide.
-        let observer = self.st.lock().unwrap().remotes.get(&node).is_some_and(|r| r.observer);
         for req in self.all_requests().into_iter().filter(|_| !observer) {
             send(&mut sec, &link, &Msg::Event { name: EV_JOIN_REQUEST.into(), payload: json!(req) })?;
         }
@@ -2580,6 +2587,7 @@ impl Inner {
                     }
                     out = rx.recv() => {
                         let Some(out) = out else { return Ok(()) };
+                        let out = if observer { observer_fit(&self.me, out) } else { out };
                         send(&mut sec, &link, &out)?;
                     }
                     r = changed.changed() => {
@@ -3005,3 +3013,32 @@ fn hostname() -> Option<String> {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
 }
+
+#[cfg(test)]
+pub(crate) static NO_OBSERVER_FIT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// What an observer can be sent: a reply over its cap becomes a normal error reply (the
+/// connection stays up) and an over-cap event becomes an index nudge. It would otherwise drop
+/// the connection mid-message. shortcut: serializes twice, observers only; upgrade by sizing in `send`.
+fn observer_fit(me: &str, m: Msg) -> Msg {
+    // Tests only: act like a gateway that predates this check, to reach the client's refusal.
+    #[cfg(test)]
+    if NO_OBSERVER_FIT.lock().unwrap().iter().any(|n| n == me) {
+        return m;
+    }
+    #[cfg(not(test))]
+    let _ = me;
+    let cap = handshake::OBSERVER_MAX_MESSAGE;
+    let n = serde_json::to_vec(&m).map_or(usize::MAX, |b| b.len());
+    if n <= cap {
+        return m;
+    }
+    match m {
+        Msg::RpcResult { id, .. } => {
+            Msg::RpcResult { id, ok: None, err: Some(handshake::ReplyTooLarge { limit: cap, got_at_least: n }.to_string()) }
+        }
+        Msg::Event { .. } => Msg::Event { name: rmt::EV_INDEX.into(), payload: Value::Null },
+        other => other,
+    }
+}
+
