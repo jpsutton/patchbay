@@ -1314,7 +1314,9 @@ impl Inner {
             bail!("resume ticket belongs to another device");
         }
         match theirs.role.as_deref() {
-            None => sec.set_max_message(handshake::MAX_MESSAGE),
+            // A node asking to join stays small until a member admits it (see `pending_join`).
+            None if !theirs.joining => sec.set_max_message(handshake::MAX_MESSAGE),
+            None => {}
             Some(ROLE_REMOTE | ROLE_OBSERVER) => return self.remote_conn(sec, link, theirs, token).await,
             // Fail closed: never read a role this build can't enforce as a full computer.
             Some(other) => bail!("{} asked to join with an unknown role {other}", theirs.name),
@@ -1579,6 +1581,7 @@ impl Inner {
                 self.remote_session(sec, link, theirs.node_id, theirs.name, theirs.app_version, token).await
             }
             Some(()) => {
+                sec.set_max_message(handshake::MAX_MESSAGE);
                 let opener = theirs.node_id.clone();
                 self.session(sec, link, theirs.node_id, theirs.name, opener, None, None, token).await
             }
@@ -2536,7 +2539,7 @@ impl Inner {
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         // The member record decides, not the role the peer announced.
-        let observer = members::get(&self.db, &node).ok().flatten().is_none_or(|m| m.is_observer());
+        let observer = !members::get(&self.db, &node).ok().flatten().is_some_and(|m| m.is_remote() && !m.is_removed());
         if !observer {
             sec.set_max_message(handshake::MAX_MESSAGE);
         }
@@ -3038,6 +3041,7 @@ fn observer_fit(me: &str, m: Msg) -> Msg {
             Msg::RpcResult { id, ok: None, err: Some(handshake::ReplyTooLarge { limit: cap, got_at_least: n }.to_string()) }
         }
         Msg::Event { .. } => Msg::Event { name: rmt::EV_INDEX.into(), payload: Value::Null },
+        // The remaining variants are small by construction (a reason, a ticket, a ping).
         other => other,
     }
 }
