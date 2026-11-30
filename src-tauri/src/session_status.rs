@@ -169,6 +169,9 @@ fn unreached(mut rec: Value) -> Value {
     rec["stuck_reason"] = Value::Null;
     rec["last_activity_at"] = Value::Null;
     rec["field_provenance"]["state"] = json!("unknown");
+    // Do not keep the gateway's own live-memory freshness: that evidence was not about the
+    // host's current state (and a leftover turn here would otherwise look freshly observed).
+    rec["observation_freshness"]["basis"] = json!("sqlite_poll");
     rec
 }
 
@@ -185,8 +188,13 @@ fn with_host_evidence(rec: Value, host: &Value) -> Value {
     if state == "stuck" {
         rec["stuck_reason"] = json!(host["stuck_reason"].as_str().map(sanitize_reason));
     }
+    // A pending question is only meaningful for `needs_you`. Any other state (or a host that
+    // labels the question resolved) must not surface a question the phone could act on.
     let q = &host["question"];
-    if let (Some(prompt), Some(source)) = (q["prompt"].as_str(), q["source_evidence"].as_str()) {
+    if state == "needs_you"
+        && q["status"].as_str().unwrap_or("pending") == "pending"
+        && let (Some(prompt), Some(source)) = (q["prompt"].as_str(), q["source_evidence"].as_str())
+    {
         let strings = |v: &Value| v.as_array().map(|a| a.iter().filter_map(|o| o.as_str().map(str::to_owned)).collect());
         rec["question"] = question_json(&Question {
             prompt: prompt.to_owned(),
@@ -1199,6 +1207,7 @@ mod tests {
         let env = mesh_envelope(&s).await.unwrap();
         let r = &env["sessions"][0];
         assert_eq!((&r["state"], &r["question"], &r["stuck_reason"]), (&json!("unknown"), &Value::Null, &Value::Null), "{r}");
+        assert_eq!(r["observation_freshness"]["basis"], "sqlite_poll", "unreachable must not keep gateway live freshness: {r}");
         s.db.release_files();
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1224,13 +1233,24 @@ mod tests {
         assert_eq!(r["state"], "stuck");
         assert!(!r["stuck_reason"].as_str().unwrap().contains("/Users"), "re-redacted here: {r}");
         assert_eq!(r["last_activity_at"], 9);
-        assert_eq!(r["question"]["prompt"], "Approve?");
-        assert_eq!(r["question"]["options"], json!(["Yes"]));
-        assert_eq!(r["question"]["status"], "pending");
+        assert_eq!(r["question"], Value::Null, "stuck (or resolved) must not carry a pending question: {r}");
         assert_eq!(r["observation_freshness"], json!({ "basis": "live_memory", "observed_at": 3 }));
         assert_eq!((&r["title"], &r["source"]), (&json!("mine"), &json!("patchbay_mesh_gateway")));
         assert_eq!(r["navigation_target_uri"], Value::Null);
         assert_eq!(r["capabilities"]["can_answer"], false);
+        // needs_you + pending is the only shape that may carry a question.
+        let asking = json!({
+            "id": "s1", "state": "needs_you",
+            "question": { "prompt": "Approve?", "options": ["Yes", 7], "source_evidence": "x", "status": "pending" },
+            "last_activity_at": 9,
+            "observation_freshness": { "observed_at": 3 },
+            "field_provenance": { "state": "live_memory" },
+        });
+        let r = with_host_evidence(base(), &asking);
+        assert_eq!(r["state"], "needs_you");
+        assert_eq!(r["question"]["prompt"], "Approve?");
+        assert_eq!(r["question"]["options"], json!(["Yes"]));
+        assert_eq!(r["question"]["status"], "pending");
         // An answer that is not a record, or names no known state, leaves the session unknown.
         for bad in [json!([]), json!(42), json!({ "state": "winning" }), json!({ "state": 3 })] {
             let r = with_host_evidence(base(), &bad);

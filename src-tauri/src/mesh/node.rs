@@ -74,7 +74,10 @@ struct Inner {
     st: Mutex<State>,
     /// Bumped whenever the database has changes peers may lack.
     changed: watch::Sender<u64>,
-    rpc_waiters: Mutex<HashMap<u64, oneshot::Sender<std::result::Result<Value, String>>>>,
+    /// Outstanding member RPCs: id -> (expected peer node id, reply channel). The peer is the
+    /// authenticated session that must answer; an RpcResult from anyone else is ignored so a
+    /// second member cannot steal the waiter by guessing the process-wide id.
+    rpc_waiters: Mutex<HashMap<u64, (String, oneshot::Sender<std::result::Result<Value, String>>)>>,
     next_id: AtomicU64,
     run: Mutex<Option<CancellationToken>>,
     /// Port actually bound (tests bind port 0).
@@ -2064,11 +2067,19 @@ impl Inner {
                 });
             }
             Msg::RpcResult { id, ok, err } => {
-                if let Some(w) = self.rpc_waiters.lock().unwrap().remove(&id) {
-                    let _ = w.send(match err {
-                        Some(e) => Err(e),
-                        None => Ok(ok.unwrap_or(Value::Null)),
-                    });
+                let mut waiters = self.rpc_waiters.lock().unwrap();
+                match waiters.remove(&id) {
+                    Some((expected, w)) if expected == from => {
+                        let _ = w.send(match err {
+                            Some(e) => Err(e),
+                            None => Ok(ok.unwrap_or(Value::Null)),
+                        });
+                    }
+                    // Wrong peer (or a phone) answered: put the waiter back for the real host.
+                    Some(entry) => {
+                        waiters.insert(id, entry);
+                    }
+                    None => {}
                 }
             }
             Msg::Links(r) => {
@@ -2141,9 +2152,11 @@ impl Inner {
             .ok_or_else(|| anyhow!("{} is offline", self.member_name(node)))?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (wtx, wrx) = oneshot::channel();
-        self.rpc_waiters.lock().unwrap().insert(id, wtx);
-        tx.send(Msg::Rpc { id, method: method.to_owned(), params })
-            .map_err(|_| anyhow!("{} disconnected", self.member_name(node)))?;
+        self.rpc_waiters.lock().unwrap().insert(id, (node.to_owned(), wtx));
+        if tx.send(Msg::Rpc { id, method: method.to_owned(), params }).is_err() {
+            self.rpc_waiters.lock().unwrap().remove(&id);
+            return Err(anyhow!("{} disconnected", self.member_name(node)));
+        }
         match tokio::time::timeout(timeout, wrx).await {
             Ok(Ok(Ok(v))) => Ok(v),
             Ok(Ok(Err(e))) => Err(anyhow!(e)),
