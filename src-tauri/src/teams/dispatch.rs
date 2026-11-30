@@ -891,13 +891,18 @@ fn remove_worktree(team: &Team, path: &Path, branch: &str) {
 }
 
 /// Delete Cargo build output (`target/` carrying Cargo's CACHEDIR.TAG) at the worktree root or
-/// one level down. A released worker's worktree stays for review, but its build output (6-13 GB
+/// up to two levels down. A released worker's worktree stays for review, but its build output (6-13 GB
 /// each) is regenerable and filled the disk when nothing removed it. Symlinks are never followed.
 fn remove_build_output(worktree: &Path) -> Vec<PathBuf> {
     let is_real_dir = |p: &Path| std::fs::symlink_metadata(p).map(|m| m.is_dir()).unwrap_or(false);
     let mut parents = vec![worktree.to_path_buf()];
-    if let Ok(entries) = std::fs::read_dir(worktree) {
-        parents.extend(entries.flatten().map(|e| e.path()).filter(|p| is_real_dir(p)));
+    // Two levels: Patchbay builds in `src-tauri/`, `remote/src-tauri/` and `crates/*/`.
+    let mut level = parents.clone();
+    for _ in 0..2 {
+        level = level.iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten().map(|e| e.path())
+            .filter(|p| is_real_dir(p) && !matches!(p.file_name().and_then(|n| n.to_str()), Some("target" | "node_modules" | ".git")))
+            .collect();
+        parents.extend(level.iter().cloned());
     }
     let mut removed = Vec::new();
     for target in parents.into_iter().map(|p| p.join("target")) {
@@ -1149,7 +1154,9 @@ mod tests {
         let tag = |d: &Path| { std::fs::create_dir_all(d.join("debug")).unwrap(); std::fs::write(d.join("CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55").unwrap(); };
         tag(&wt.join("target"));
         tag(&wt.join("src-tauri/target"));
-        tag(&wt.join("a/b/target")); // deeper than one level: kept
+        tag(&wt.join("remote/src-tauri/target"));
+        tag(&wt.join("crates/agent/target"));
+        tag(&wt.join("a/b/c/target")); // deeper than two levels: kept
         std::fs::create_dir_all(wt.join("crate/target")).unwrap(); // no tag: not Cargo's, kept
         std::fs::write(wt.join("src-tauri/main.rs"), "").unwrap();
         let outside = std::env::temp_dir().join(format!("pb-build-out-ext-{}", crate::db::new_id()));
@@ -1159,9 +1166,10 @@ mod tests {
 
         let mut removed = remove_build_output(&wt);
         removed.sort();
-        assert_eq!(removed, vec![wt.join("src-tauri/target"), wt.join("target")]);
+        assert_eq!(removed, vec![wt.join("crates/agent/target"), wt.join("remote/src-tauri/target"),
+                                 wt.join("src-tauri/target"), wt.join("target")]);
         assert!(wt.join("src-tauri/main.rs").is_file());
-        assert!(wt.join("a/b/target").is_dir() && wt.join("crate/target").is_dir());
+        assert!(wt.join("a/b/c/target").is_dir() && wt.join("crate/target").is_dir());
         assert!(outside.join("target").is_dir(), "a symlinked folder is never followed");
         let _ = std::fs::remove_dir_all(&wt);
         let _ = std::fs::remove_dir_all(&outside);
