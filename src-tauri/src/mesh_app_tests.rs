@@ -680,7 +680,8 @@ async fn an_observer_may_only_read_its_allowlist() {
     until("B knows the observer", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_observer())).await;
 
     let idx = p.client.rpc("remote.index", Value::Null).await.unwrap();
-    assert!(idx["codeSessions"].is_array() && idx["streams"].as_array().unwrap().is_empty());
+    assert!(idx["codeSessions"].is_array());
+    assert!(idx["streams"].as_array().unwrap().is_empty() && idx["conversations"].as_array().unwrap().is_empty());
     for m in ["remote.index", "remote.session_status", "remote.members"] {
         p.client.rpc(m, Value::Null).await.unwrap_or_else(|e| panic!("{m} refused: {e:#}"));
     }

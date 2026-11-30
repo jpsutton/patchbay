@@ -82,6 +82,9 @@ struct Inner {
     run: Mutex<Option<CancellationToken>>,
     /// Port actually bound (tests bind port 0).
     bound_port: Mutex<Option<u16>>,
+    /// One admission at a time on this node, so "no older computer beside an observer" is checked
+    /// and written atomically here. Across gateways it holds only once records sync.
+    admit_lock: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -241,6 +244,7 @@ impl Mesh {
             next_id: AtomicU64::new(1),
             run: Mutex::new(None),
             bound_port: Mutex::new(None),
+            admit_lock: Mutex::new(()),
         });
         inner.load_addrs();
         Ok(Mesh(inner))
@@ -1782,6 +1786,7 @@ impl Inner {
     /// Admit the node waiting here with `rec`, signed by a member or by a phone. The record has
     /// to be for this very request, so a signature can't be replayed for other keys.
     fn admit_record(&self, rec: Member) -> Result<()> {
+        let _one_at_a_time = self.admit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mesh_id = self.mesh_id().ok_or_else(|| anyhow!("not in a mesh"))?;
         let (matches, role, tx, observer_ok) = {
             let st = self.st.lock().unwrap();

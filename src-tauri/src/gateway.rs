@@ -91,9 +91,11 @@ pub(crate) async fn call(state: &AppState, from: &str, method: &str, p: &Value) 
     Ok(match method {
         "remote.index" => {
             let mut v = index(state)?;
-            // Replies in progress carry their text and reasoning; an observer gets the lists only.
+            // Replies in progress carry their text and reasoning, and conversations their system
+            // prompts; an observer gets the Code session list only.
             if restricted {
                 v["streams"] = json!([]);
+                v["conversations"] = json!([]);
             }
             v
         }
