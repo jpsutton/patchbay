@@ -3160,7 +3160,7 @@ pub(crate) async fn create_agent_session(
             match hits.as_slice() {
                 [id] => Some((*id).to_owned()),
                 [] => anyhow::bail!("unknown model {:?}; use a model id from Patchbay's model list", m.chars().take(80).collect::<String>()),
-                _ => anyhow::bail!("model {:?} matches two models; pass the bare id", m.chars().take(80).collect::<String>()),
+                _ => anyhow::bail!("model {:?} is ambiguous: it is a model id and also the picker key of another model; rename one of them", m.chars().take(80).collect::<String>()),
             }
         }
         None => None,

@@ -3106,7 +3106,7 @@ async fn create_agent_session_model_is_stored_launched_or_refused() {
     assert_eq!(a.state.db.count_created_by(&sa.id).unwrap(), 0);
     // `pb-m-three` is both a bare id and the picker key of `m-three`: refuse rather than guess.
     let err = create_agent_session(&a.state, &sa.id, &cwd, "x", None, None, Some("pb-m-three")).await.unwrap_err();
-    assert!(err.to_string().contains("matches two models"), "{err}");
+    assert!(err.to_string().contains("is ambiguous"), "{err}");
     // An agent that takes its model from Settings can't honor one, so the argument is refused.
     let err = create_agent_session(&a.state, &sa.id, &cwd, "x", None, Some("opencode"), Some("m-two")).await.unwrap_err();
     assert!(err.to_string().contains("only applies"), "{err}");
