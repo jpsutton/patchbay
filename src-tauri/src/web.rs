@@ -278,7 +278,7 @@ mod tests {
     const TOKEN: &str = "test-token";
 
     /// A real listener on a free loopback port with its own scratch data dir.
-    async fn start(auth_timeout: Duration) -> SocketAddr {
+    async fn start(auth_timeout: Duration) -> (SocketAddr, Arc<Semaphore>) {
         let dir = crate::test_support::short_dir("web-ws");
         std::fs::create_dir_all(&dir).unwrap();
         let db = Arc::new(crate::db::Db::open(&dir.join("db.sqlite")).unwrap());
@@ -286,19 +286,20 @@ mod tests {
         let emit: crate::mesh::node::UiSink = Arc::new(|_: &str, _: Value| {});
         let state = AppState::new(db, dir, mesh, emit);
         let (events, _) = tokio::sync::broadcast::channel(16);
+        let pre_auth = Arc::new(Semaphore::new(PRE_AUTH_SLOTS));
         let ctx = Ctx {
             state,
             events,
             ui_dir: Arc::new(PathBuf::new()),
             token: TOKEN.into(),
-            pre_auth: Arc::new(Semaphore::new(PRE_AUTH_SLOTS)),
+            pre_auth: pre_auth.clone(),
             auth_timeout,
         };
         let app = Router::new().route("/ws", get(ws)).with_state(ctx);
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        addr
+        (addr, pre_auth)
     }
 
     /// Raw upgrade; returns the stream and the HTTP status line.
@@ -337,7 +338,7 @@ mod tests {
     /// must drop the socket from the header alone, not wait for (or buffer) the rest.
     #[tokio::test]
     async fn oversize_first_frame_is_refused_from_its_header() {
-        let addr = start(Duration::from_secs(30)).await;
+        let (addr, _) = start(Duration::from_secs(30)).await;
         let (mut s, status) = raw(addr).await;
         assert!(status.contains("101"), "{status}");
         let declared = 64 * 1024 * 1024u64; // over the cap, under the old 512 MiB one
@@ -354,7 +355,7 @@ mod tests {
 
     #[tokio::test]
     async fn pre_auth_slots_are_capped_and_free_again() {
-        let addr = start(Duration::from_millis(600)).await;
+        let (addr, _) = start(Duration::from_millis(600)).await;
         let mut a = authed(addr).await;
         let mut held = Vec::new();
         for _ in 0..PRE_AUTH_SLOTS {
@@ -381,7 +382,7 @@ mod tests {
 
     #[tokio::test]
     async fn largest_legit_frame_still_works_after_auth() {
-        let addr = start(Duration::from_secs(30)).await;
+        let (addr, _) = start(Duration::from_secs(30)).await;
         let mut c = authed(addr).await;
         // 20 MiB attachment as base64 in one frame (~26.7 MiB), the biggest the UI sends.
         let b64 = "A".repeat(20 * 1024 * 1024 / 3 * 4);
@@ -402,7 +403,7 @@ mod tests {
     /// on a refused upgrade as `webBackend.ts` `signIn` does, all end up authed.
     #[tokio::test]
     async fn reconnect_storm_all_end_up_authed() {
-        let addr = start(Duration::from_millis(300)).await;
+        let (addr, _) = start(Duration::from_millis(300)).await;
         let mut tasks = Vec::new();
         for _ in 0..12 {
             tasks.push(tokio::spawn(async move {
@@ -427,12 +428,62 @@ mod tests {
     /// A big, legal-sized first frame is refused without being parsed as JSON.
     #[tokio::test]
     async fn big_first_frame_is_not_parsed_as_auth() {
-        let addr = start(Duration::from_secs(30)).await;
+        let (addr, _) = start(Duration::from_secs(30)).await;
         let (mut c, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
         let pad = "[".repeat(AUTH_FRAME_MAX);
         // Valid token, padded past the auth cap: still refused.
         c.send(Tm::text(json!({ "auth": TOKEN, "pad": pad }).to_string())).await.unwrap();
         let reply = c.next().await.unwrap().unwrap().into_text().unwrap();
         assert!(reply.contains("authError"), "{reply}");
+    }
+
+    /// The permit is an RAII `OwnedSemaphorePermit` moved into `conn` and dropped right after the
+    /// first-frame read, whatever it yields. Every way a pre-auth socket can end must give it back,
+    /// or new UI logins would be refused until restart.
+    #[tokio::test]
+    async fn pre_auth_permits_return_after_every_failure_mode() {
+        let addr_sem = start(Duration::from_millis(300)).await;
+        let (addr, sem) = addr_sem;
+        let url = format!("ws://{addr}/ws");
+        // bad token
+        let (mut c, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        c.send(Tm::text(json!({ "auth": "wrong" }).to_string())).await.unwrap();
+        let _ = c.next().await;
+        // first frame over the auth cap
+        let (mut c, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        c.send(Tm::text("x".repeat(AUTH_FRAME_MAX + 1))).await.unwrap();
+        let _ = c.next().await;
+        // not JSON, and a binary frame
+        let (mut c, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        c.send(Tm::text("not json")).await.unwrap();
+        let _ = c.next().await;
+        let (mut c, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        c.send(Tm::binary(vec![1, 2, 3])).await.unwrap();
+        let _ = c.next().await;
+        // silence past the auth timeout
+        let (mut c, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), c.next()).await.unwrap();
+        // closed before auth (clean close, then an abrupt drop)
+        let (mut c, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        c.close(None).await.unwrap();
+        let (s, status) = raw(addr).await;
+        assert!(status.contains("101"), "{status}");
+        drop(s);
+        // dropped mid-upgrade: the request is sent and the socket closed before the reply is read,
+        // and another with half a request line (never reaches `ws`, so holds no permit)
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await.unwrap();
+        drop(s);
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET /ws HTTP/1.1\r\nHost: x\r\n").await.unwrap();
+        drop(s);
+
+        // A good login still works and every permit comes back.
+        let _good = authed(addr).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while sem.available_permits() != PRE_AUTH_SLOTS {
+            assert!(std::time::Instant::now() < deadline, "leaked permits: {} of {PRE_AUTH_SLOTS}", sem.available_permits());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }
