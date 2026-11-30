@@ -3056,6 +3056,62 @@ async fn a_failed_agent_creation_leaves_no_session() {
     assert_eq!(a.state.db.count_created_by(&sa.id).unwrap(), 0);
 }
 
+/// `model` names a model by its picker key (`pb-<id>`) or bare id; the child stores the bare id, the
+/// native launch starts on it, and an unknown id is refused instead of falling back to the default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_agent_session_model_is_stored_launched_or_refused() {
+    let a = node("alpha-create-model");
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let prov = crate::db::Provider {
+        id: "mock".into(),
+        name: "Mock LLM".into(),
+        kind: crate::db::ProviderKind::OpenaiChat,
+        base_url: "http://127.0.0.1:8765/v1".into(),
+        has_key: true,
+        auth_mode: Default::default(),
+        claude_config_dir: None,
+        grok_home: None, gemini_home: None,
+    };
+    a.state.db.upsert_provider(&prov, Some("mock-key")).unwrap();
+    for id in ["m-one", "m-two"] {
+        a.state
+            .db
+            .upsert_model(&crate::db::Model {
+                id: id.into(),
+                provider_id: "mock".into(),
+                model_id: id.into(),
+                display_name: id.into(),
+                vision: false,
+                context_window: None,
+                params: crate::db::ModelParams::default(),
+            })
+            .unwrap();
+    }
+    let sa = a.state.db.create_code_session(&proj.to_string_lossy(), Some("m-one"), "patchbay", "auto").unwrap();
+    let _rx_a = a.state.code.attach_test_agent(&sa.id);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let cwd = proj.to_string_lossy().into_owned();
+
+    let err = create_agent_session(&a.state, &sa.id, &cwd, "x", None, None, Some("pb-nope")).await.unwrap_err();
+    assert!(err.to_string().contains("unknown model"), "{err}");
+    assert_eq!(a.state.db.count_created_by(&sa.id).unwrap(), 0);
+
+    let create = create_agent_session(&a.state, &sa.id, &cwd, "x", None, None, Some("pb-m-two"));
+    let child_side = async {
+        let (id, mut rx) = started.recv().await.expect("the agent is started");
+        take_agent_message(&mut rx).await;
+        id
+    };
+    let (r, child_id) = tokio::join!(create, child_side);
+    r.unwrap();
+    let child = a.state.db.get_code_session(&child_id).unwrap().unwrap();
+    assert_eq!(child.model_ref.as_deref(), Some("m-two"));
+    let launch = code::agents::prepare(&a.state.db, &a.state.data_dir, &child).unwrap();
+    assert_eq!(launch.initial_model.as_deref(), Some("pb-m-two"));
+}
+
 /// The MCP tool call reaches `create_agent_session` through the loopback bridge with its arguments.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_mcp_create_tool_reaches_the_app_through_the_bridge() {

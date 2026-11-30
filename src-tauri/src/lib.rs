@@ -3142,7 +3142,19 @@ pub(crate) async fn create_agent_session(
         anyhow::bail!("a session may create at most {MAX_CREATED_SESSIONS} sessions");
     }
     let agent = agent.map(str::to_owned).unwrap_or_else(|| creator.agent.clone());
-    let model = model.or(creator.model_ref.as_deref());
+    // Callers see models as picker keys (`pb-<id>`); the session stores the bare id. An id the
+    // models table doesn't know would be dropped at launch and the agent's default used, so refuse it.
+    let requested = match model {
+        Some(m) => {
+            let id = [m, code::grok_config::model_ref_from_key(m).unwrap_or(m)]
+                .into_iter()
+                .find(|id| state.db.get_model(id).ok().flatten().is_some())
+                .ok_or_else(|| anyhow::anyhow!("unknown model {m}; use a model id from Patchbay's model list"))?;
+            Some(id.to_owned())
+        }
+        None => None,
+    };
+    let model = requested.as_deref().or(creator.model_ref.as_deref());
     let session = create_code_session_local(state, &cwd, model, Some(agent), None)?;
     // A failure past this point would leave an empty session that still counts toward the cap.
     let started: anyhow::Result<()> = async {
