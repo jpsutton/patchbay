@@ -18,6 +18,7 @@
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use axum::Router;
@@ -28,7 +29,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::AppState;
 use crate::ipc::server::{Events, ready_frame, serve_session};
@@ -48,7 +49,20 @@ struct Ctx {
     events: Events,
     ui_dir: Arc<PathBuf>,
     token: Arc<str>,
+    /// Sockets that have not yet presented the token; see `PRE_AUTH_SLOTS`.
+    pre_auth: Arc<Semaphore>,
+    auth_timeout: Duration,
 }
+
+/// WS_MAX_MESSAGE >= base64(attachments::MAX_FILE_BYTES) + JSON envelope (test `ws_limit_covers_the_attachment_cap`).
+/// Largest legitimate frame: an attachment upload (`attachments::MAX_FILE_BYTES`, 20 MiB) as base64
+/// in one JSON text frame is about 26.7 MiB. tungstenite checks the declared length against this
+/// before buffering, so an oversize frame is refused from its header.
+const WS_MAX_MESSAGE: usize = 28 * 1024 * 1024;
+/// Concurrent sockets allowed to sit before auth. Worst case pre-auth buffering is
+/// `PRE_AUTH_SLOTS * WS_MAX_MESSAGE`, each for at most `AUTH_TIMEOUT`.
+const PRE_AUTH_SLOTS: usize = 8;
+const AUTH_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub async fn serve(state: AppState, events: Events, cfg: Config) -> Result<()> {
     // The read-only session-status route (pb-20261110-04), built before the state moves into
@@ -56,7 +70,8 @@ pub async fn serve(state: AppState, events: Events, cfg: Config) -> Result<()> {
     // token file, so one discovery path covers a daemon-only, app-only or both-running host.
     let status =
         crate::session_status::router(state.clone(), cfg.token.clone(), crate::session_status::DAEMON);
-    let ctx = Ctx { state, events, ui_dir: Arc::new(cfg.ui_dir), token: cfg.token.into() };
+    let ctx = Ctx { state, events, ui_dir: Arc::new(cfg.ui_dir), token: cfg.token.into(),
+        pre_auth: Arc::new(Semaphore::new(PRE_AUTH_SLOTS)), auth_timeout: AUTH_TIMEOUT };
     // Share tokens are opaque capabilities; this route takes no path argument, so there is nothing
     // to traverse. It is registered before the static fallback so `/share/<token>` is never treated
     // as a UI asset. The sandbox CSP lives in `shares.rs`.
@@ -99,7 +114,15 @@ async fn ws(State(ctx): State<Ctx>, headers: HeaderMap, upgrade: WebSocketUpgrad
     if !same_origin(&headers) {
         return (StatusCode::FORBIDDEN, "cross-origin WebSocket refused").into_response();
     }
-    upgrade.max_message_size(512 * 1024 * 1024).on_upgrade(move |socket| conn(ctx, socket))
+    // Taken before the upgrade so a refused peer costs no socket buffers; dropped in `conn` the
+    // moment auth succeeds or fails.
+    let Ok(permit) = ctx.pre_auth.clone().try_acquire_owned() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "too many unauthenticated sockets").into_response();
+    };
+    upgrade
+        .max_message_size(WS_MAX_MESSAGE)
+        .max_frame_size(WS_MAX_MESSAGE)
+        .on_upgrade(move |socket| conn(ctx, socket, permit))
 }
 
 /// A page on another site must not drive this one through the visitor's browser. Browsers always
@@ -113,17 +136,18 @@ fn same_origin(headers: &HeaderMap) -> bool {
     origin.split_once("://").is_some_and(|(_, h)| h == host)
 }
 
-async fn conn(ctx: Ctx, socket: WebSocket) {
+async fn conn(ctx: Ctx, socket: WebSocket, permit: OwnedSemaphorePermit) {
     let (mut sink, mut stream) = socket.split();
 
     // The first frame must be the token.
-    let authed = match tokio::time::timeout(std::time::Duration::from_secs(10), stream.next()).await {
+    let authed = match tokio::time::timeout(ctx.auth_timeout, stream.next()).await {
         Ok(Some(Ok(Message::Text(t)))) => serde_json::from_str::<Value>(&t)
             .ok()
             .and_then(|v| v["auth"].as_str().map(|g| token_matches(g, &ctx.token)))
             .unwrap_or(false),
         _ => false,
     };
+    drop(permit);
     if !authed {
         let _ = sink.send(Message::Text(json!({ "authError": "wrong or missing token" }).to_string().into())).await;
         let _ = sink.close().await;
@@ -242,5 +266,158 @@ mod tests {
         assert!(same_origin(&h));
         h.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example"));
         assert!(!same_origin(&h));
+    }
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio_tungstenite::tungstenite::Message as Tm;
+
+    const TOKEN: &str = "test-token";
+
+    /// A real listener on a free loopback port with its own scratch data dir.
+    async fn start(auth_timeout: Duration) -> SocketAddr {
+        let dir = crate::test_support::short_dir("web-ws");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(crate::db::Db::open(&dir.join("db.sqlite")).unwrap());
+        let mesh = crate::mesh::Mesh::new(db.clone(), dir.clone(), Arc::new(crate::mesh::keys::MemKeyStore::default())).unwrap();
+        let emit: crate::mesh::node::UiSink = Arc::new(|_: &str, _: Value| {});
+        let state = AppState::new(db, dir, mesh, emit);
+        let (events, _) = tokio::sync::broadcast::channel(16);
+        let ctx = Ctx {
+            state,
+            events,
+            ui_dir: Arc::new(PathBuf::new()),
+            token: TOKEN.into(),
+            pre_auth: Arc::new(Semaphore::new(PRE_AUTH_SLOTS)),
+            auth_timeout,
+        };
+        let app = Router::new().route("/ws", get(ws)).with_state(ctx);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        addr
+    }
+
+    /// Raw upgrade; returns the stream and the HTTP status line.
+    async fn raw(addr: SocketAddr) -> (TcpStream, String) {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /ws HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 512];
+        let n = s.read(&mut buf).await.unwrap();
+        let head = String::from_utf8_lossy(&buf[..n]);
+        (s, head.lines().next().unwrap_or_default().to_owned())
+    }
+
+    async fn authed(addr: SocketAddr) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>> {
+        let (mut c, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        c.send(Tm::text(json!({ "auth": TOKEN }).to_string())).await.unwrap();
+        let ready = c.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(ready.contains("ready"), "{ready}");
+        c
+    }
+
+    async fn reply_id(c: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>, id: u64) {
+        loop {
+            let m = tokio::time::timeout(Duration::from_secs(20), c.next()).await.unwrap().unwrap().unwrap();
+            if let Ok(t) = m.into_text() {
+                if serde_json::from_str::<Value>(&t).is_ok_and(|v| v["id"] == id) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// A frame HEADER declaring more than the cap, with only 1 KiB of payload sent: the server
+    /// must drop the socket from the header alone, not wait for (or buffer) the rest.
+    #[tokio::test]
+    async fn oversize_first_frame_is_refused_from_its_header() {
+        let addr = start(Duration::from_secs(30)).await;
+        let (mut s, status) = raw(addr).await;
+        assert!(status.contains("101"), "{status}");
+        let declared = 64 * 1024 * 1024u64; // over the cap, under the old 512 MiB one
+        let mut f = vec![0x81, 0x80 | 127];
+        f.extend_from_slice(&declared.to_be_bytes());
+        f.extend_from_slice(&[1, 2, 3, 4]);
+        f.extend_from_slice(&[0u8; 1024]);
+        s.write_all(&f).await.unwrap();
+        // Far inside the 30 s auth timeout: closed because of the header, not the clock.
+        let mut sink = Vec::new();
+        let r = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut sink)).await;
+        assert!(r.is_ok(), "server kept waiting for the declared payload");
+    }
+
+    #[tokio::test]
+    async fn pre_auth_slots_are_capped_and_free_again() {
+        let addr = start(Duration::from_millis(600)).await;
+        let mut a = authed(addr).await;
+        let mut held = Vec::new();
+        for _ in 0..PRE_AUTH_SLOTS {
+            let (s, status) = raw(addr).await;
+            assert!(status.contains("101"), "{status}");
+            held.push(s);
+        }
+        let (_s, status) = raw(addr).await;
+        assert!(status.contains("503"), "9th pre-auth socket must be refused: {status}");
+        // An authenticated socket is unaffected while every slot is held.
+        a.send(Tm::text(json!({ "id": 1, "cmd": "no_such_cmd", "args": {} }).to_string())).await.unwrap();
+        reply_id(&mut a, 1).await;
+        // The held sockets time out and the slots come back.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let (_s, status) = raw(addr).await;
+            if status.contains("101") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "slots never freed: {status}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn largest_legit_frame_still_works_after_auth() {
+        let addr = start(Duration::from_secs(30)).await;
+        let mut c = authed(addr).await;
+        // 20 MiB attachment as base64 in one frame (~26.7 MiB), the biggest the UI sends.
+        let b64 = "A".repeat(20 * 1024 * 1024 / 3 * 4);
+        let frame = json!({ "id": 2, "cmd": "no_such_cmd", "args": { "data": b64 } }).to_string();
+        assert!(frame.len() < WS_MAX_MESSAGE);
+        c.send(Tm::text(frame)).await.unwrap();
+        reply_id(&mut c, 2).await;
+    }
+
+    #[test]
+    fn ws_limit_covers_the_attachment_cap() {
+        let b64 = crate::attachments::MAX_FILE_BYTES.div_ceil(3) * 4;
+        const ENVELOPE: usize = 64 * 1024; // id, cmd, name and the rest of one command frame
+        assert!(WS_MAX_MESSAGE >= b64 + ENVELOPE, "raise WS_MAX_MESSAGE with attachments::MAX_FILE_BYTES");
+    }
+
+    /// Every tab reconnects at once after a daemon restart: 12 clients on 8 slots, each retrying
+    /// on a refused upgrade as `webBackend.ts` `signIn` does, all end up authed.
+    #[tokio::test]
+    async fn reconnect_storm_all_end_up_authed() {
+        let addr = start(Duration::from_millis(300)).await;
+        let mut tasks = Vec::new();
+        for _ in 0..12 {
+            tasks.push(tokio::spawn(async move {
+                let mut attempt = 0u32;
+                loop {
+                    if let Ok((mut c, _)) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await {
+                        c.send(Tm::text(json!({ "auth": TOKEN }).to_string())).await.unwrap();
+                        if c.next().await.unwrap().unwrap().into_text().unwrap().contains("ready") {
+                            return c;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(50 << attempt.min(4))).await;
+                    attempt += 1;
+                }
+            }));
+        }
+        for t in tasks {
+            tokio::time::timeout(Duration::from_secs(15), t).await.unwrap().unwrap();
+        }
     }
 }
