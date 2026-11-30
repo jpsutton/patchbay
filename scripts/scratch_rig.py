@@ -206,15 +206,21 @@ def scoped_keychain_left(scope, service=KEYRING_SERVICE):
 
 
 def write_private(path, text):
-    """Write `text` to `path` with mode 0600 from creation (no world-readable window)."""
+    """Write `text` to `path` with mode 0600 from creation (no world-readable window).
+
+    Writes via a new temp file created 0600, then atomically replaces `path`, so an
+    already-permissive destination cannot be rewritten in place.
+    """
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         os.write(fd, text.encode())
         os.fchmod(fd, 0o600)
     finally:
         os.close(fd)
+    os.replace(tmp, path)
 
 
 def assert_data_dir_safe(data_dir):
@@ -417,7 +423,8 @@ def gateway(args):
     log_dir.mkdir(exist_ok=True)
 
     before_scoped = set(scoped_keychain_left(scope))
-    before_unscoped = snapshot()["keychain_unscoped"]
+    # Fail-closed unscoped account set (checked dump), not the soft snapshot used by `run`.
+    before_unscoped = sorted(redact(a) for a in keychain_accounts(KEYRING_SERVICE) if "#" not in a)
     mock = daemon = approve_proc = None
     ok = True
     gate_failed = False
@@ -446,19 +453,34 @@ def gateway(args):
         if not args.keep_data and data_dir.exists():
             # assert_data_dir_safe already refused LIVE and its ancestors.
             subprocess.run(["rm", "-rf", str(data_dir)])
-        after_unscoped = snapshot()["keychain_unscoped"]
+        try:
+            after_unscoped = sorted(redact(a) for a in keychain_accounts(KEYRING_SERVICE) if "#" not in a)
+            unscoped_ok = before_unscoped == after_unscoped
+        except RuntimeError as e:
+            print(f"error: unscoped keychain re-check failed: {e}", file=sys.stderr)
+            unscoped_ok = False
+            ok = False
         print(f"TEARDOWN scope={scope} deleted_keychain={deleted} left_new_scoped={sorted(left_new)}")
-        print(f"TEARDOWN unscoped_keychain_unchanged={before_unscoped == after_unscoped} data_dir_exists={data_dir.exists()}")
+        print(f"TEARDOWN unscoped_keychain_unchanged={unscoped_ok} data_dir_exists={data_dir.exists()}")
         if left_new:
             print(f"error: scoped keychain leftovers remain: {sorted(left_new)}", file=sys.stderr)
             ok = False
-        if before_unscoped != after_unscoped:
-            print("error: unscoped keychain accounts changed", file=sys.stderr)
+        if not unscoped_ok:
+            print("error: unscoped keychain accounts changed or could not be verified", file=sys.stderr)
             ok = False
         if not args.keep_data and data_dir.exists():
             print(f"error: data-dir still present: {data_dir}", file=sys.stderr)
             ok = False
         print("GATEWAY", "PASS" if ok and not gate_failed else ("GATE_FAIL" if gate_failed else "FAIL"))
+
+    def _on_signal(signum, _frame):
+        print(f"signal {signum}; tearing down", flush=True)
+        cleanup()
+        raise SystemExit(1)
+
+    # Catch SIGTERM/SIGINT for the whole gateway run (not only --hold).
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
 
     print(f"GATEWAY starting bin={bin_path} data_dir={data_dir} scope={scope}")
     print(f"GATEWAY ports web={web_port} mesh={mesh_port} mock={mock_port} listen={mesh_listen}")
@@ -607,13 +629,9 @@ def gateway(args):
             print(f"GATEWAY auto-approve watching for phone={args.phone} role={args.approve_role} (pid {approve_proc.pid})")
 
         if args.hold:
-            signal.signal(signal.SIGTERM, signal.default_int_handler)
             print(f"HOLD gateway up (patchbayd pid {daemon.pid}); Ctrl-C / SIGTERM to tear down")
-            try:
-                while daemon.poll() is None:
-                    time.sleep(0.5)
-            except KeyboardInterrupt:
-                print("HOLD ended; tearing down")
+            while daemon.poll() is None:
+                time.sleep(0.5)
         else:
             time.sleep(args.settle)
     finally:

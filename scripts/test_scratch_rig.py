@@ -120,6 +120,15 @@ class WritePrivateTests(unittest.TestCase):
             self.assertEqual(p.stat().st_mode & 0o777, 0o600)
             self.assertEqual(p.read_text(), "x\n")
 
+    def test_replaces_permissive_existing(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "secret"
+            p.write_text("old\n")
+            os.chmod(p, 0o644)
+            rig.write_private(p, "new\n")
+            self.assertEqual(p.read_text(), "new\n")
+            self.assertEqual(p.stat().st_mode & 0o777, 0o600)
+
 
 class LoopbackWsTests(unittest.TestCase):
     def test_accepts_loopback(self):
