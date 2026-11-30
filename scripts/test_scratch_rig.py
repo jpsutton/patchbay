@@ -93,6 +93,43 @@ class UiStubTests(unittest.TestCase):
             self.assertTrue((ui / "index.html").is_file())
 
 
+class DataDirSafetyTests(unittest.TestCase):
+    def test_refuses_live_folder(self):
+        with self.assertRaises(ValueError):
+            rig.assert_data_dir_safe(str(rig.LIVE))
+
+    def test_refuses_tilde_live_path(self):
+        with self.assertRaises(ValueError):
+            rig.assert_data_dir_safe("~/Library/Application Support/dev.patchbay.app")
+
+    def test_refuses_ancestor_of_live(self):
+        with self.assertRaises(ValueError):
+            rig.assert_data_dir_safe(str(rig.LIB / "Application Support"))
+
+    def test_allows_tmp(self):
+        with tempfile.TemporaryDirectory() as d:
+            got = rig.assert_data_dir_safe(d)
+            self.assertTrue(got.is_absolute())
+
+
+class WritePrivateTests(unittest.TestCase):
+    def test_mode_0600_from_creation(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "secret"
+            rig.write_private(p, "x\n")
+            self.assertEqual(p.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(p.read_text(), "x\n")
+
+
+class LoopbackWsTests(unittest.TestCase):
+    def test_accepts_loopback(self):
+        self.assertEqual(rig.require_loopback_ws("ws://127.0.0.1:9/ws"), "ws://127.0.0.1:9/ws")
+
+    def test_rejects_lan(self):
+        with self.assertRaises(ValueError):
+            rig.require_loopback_ws("ws://192.168.1.1:9/ws")
+
+
 class ArgParseTests(unittest.TestCase):
     def test_gateway_subcommand_exists(self):
         # Smoke: module exposes gateway helpers used by CLI.

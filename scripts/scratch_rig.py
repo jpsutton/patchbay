@@ -34,6 +34,14 @@ def sh(*a, check=False):
     return subprocess.run(a, capture_output=True, text=True, check=check).stdout
 
 
+def sh_checked(*a):
+    """Like sh(), but raise RuntimeError on non-zero exit (fail closed)."""
+    r = subprocess.run(a, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"{' '.join(a)} exited {r.returncode}: {(r.stderr or r.stdout).strip()[:200]}")
+    return r.stdout
+
+
 def tree_meta(root):
     """name -> (size, mtime_ns) for every file under root; stat only, no reads."""
     out = {}
@@ -59,9 +67,13 @@ def keychain_lines(service):
 
 
 def keychain_accounts(service):
-    """Raw account names (not redacted) under `service`; attributes only, no values."""
+    """Raw account names (not redacted) under `service`; attributes only, no values.
+
+    Raises RuntimeError if `security dump-keychain` fails (fail closed for cleanup proofs).
+    """
+    dump = sh_checked("security", "dump-keychain")
     accts = []
-    for rec in re.split(r"\nkeychain:", "\n" + sh("security", "dump-keychain")):
+    for rec in re.split(r"\nkeychain:", "\n" + dump):
         if f'"svce"<blob>="{service}"' in rec:
             m = re.search(r'"acct"<blob>="([^"]*)"', rec)
             if m:
@@ -104,8 +116,20 @@ def lsregistered():
     return sh(LSREGISTER, "-dump").count(SCRATCH_ID)
 
 
-def listeners(pid):
-    return sorted(set(re.findall(r"TCP (\S+) \(LISTEN\)", sh("lsof", "-nP", "-a", "-p", str(pid), "-iTCP", "-sTCP:LISTEN"))))
+def listeners(pid, require=False):
+    """TCP listen addresses for `pid`. If require=True, raise when lsof fails or returns nothing."""
+    r = subprocess.run(
+        ["lsof", "-nP", "-a", "-p", str(pid), "-iTCP", "-sTCP:LISTEN"],
+        capture_output=True,
+        text=True,
+    )
+    # lsof exits 1 when the process has no LISTEN sockets; treat that as empty, not a crash.
+    if r.returncode not in (0, 1):
+        raise RuntimeError(f"lsof failed for pid {pid}: {(r.stderr or r.stdout).strip()[:200]}")
+    ports = sorted(set(re.findall(r"TCP (\S+) \(LISTEN\)", r.stdout)))
+    if require and not ports:
+        raise RuntimeError(f"lsof reported no TCP listeners for pid {pid}")
+    return ports
 
 
 def open_paths(pid):
@@ -153,17 +177,27 @@ def listener_gate_violations(ports, forbidden_port=FORBIDDEN_MESH_PORT):
     return bad
 
 
-def delete_scoped_keychain(scope, service=KEYRING_SERVICE):
-    """Delete every generic-password item under `service` whose account ends with #<scope>. Returns deleted accounts (redacted)."""
+def delete_scoped_keychain(scope, service=KEYRING_SERVICE, only=None):
+    """Delete generic-password items under `service` whose account ends with #<scope>.
+
+    If `only` is a set of redacted account names, delete just those (the ones this run created).
+    Returns deleted accounts (redacted). Raises if a targeted delete fails.
+    """
     deleted = []
     for acct in keychain_accounts(service):
-        if acct.endswith(f"#{scope}"):
-            subprocess.run(
-                ["security", "delete-generic-password", "-s", service, "-a", acct],
-                capture_output=True,
-                text=True,
-            )
-            deleted.append(redact(acct))
+        if not acct.endswith(f"#{scope}"):
+            continue
+        red = redact(acct)
+        if only is not None and red not in only:
+            continue
+        r = subprocess.run(
+            ["security", "delete-generic-password", "-s", service, "-a", acct],
+            capture_output=True,
+            text=True,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"failed to delete keychain account {red}: {(r.stderr or r.stdout).strip()[:200]}")
+        deleted.append(red)
     return sorted(deleted)
 
 
@@ -172,10 +206,42 @@ def scoped_keychain_left(scope, service=KEYRING_SERVICE):
 
 
 def write_private(path, text):
+    """Write `text` to `path` with mode 0600 from creation (no world-readable window)."""
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
-    os.chmod(path, 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, text.encode())
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+
+
+def assert_data_dir_safe(data_dir):
+    """Refuse the live app folder and any ancestor that would rm -rf it."""
+    data_dir = pathlib.Path(data_dir).expanduser().resolve()
+    live = LIVE.resolve()
+    if data_dir == live:
+        raise ValueError(f"data-dir must not be the live folder {live}")
+    if live in data_dir.parents:
+        # data_dir is under LIVE — also forbidden (would write into live tree)
+        raise ValueError(f"data-dir must not be under the live folder {live}")
+    if data_dir in live.parents:
+        # data_dir is an ancestor of LIVE — rm -rf would destroy the live app
+        raise ValueError(f"data-dir must not be an ancestor of the live folder {live}")
+    return data_dir
+
+
+def require_loopback_ws(url):
+    """Refuse non-loopback ws URLs so gateway-approve cannot send the token off-box."""
+    m = re.match(r"^wss?://([^/]+)", url)
+    if not m:
+        raise ValueError(f"bad ws url: {url}")
+    hostport = m.group(1)
+    host = hostport.rsplit(":", 1)[0].strip("[]")
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        raise ValueError(f"ws url must be loopback, got {host}")
+    return url
 
 
 def wait_file(path, timeout=60):
@@ -316,27 +382,27 @@ def gateway(args):
     if not bin_path.is_file():
         print("error: patchbayd binary required (--bin or PATCHBAYD_BIN)", file=sys.stderr)
         return 2
-    if LIVE in pathlib.Path(args.data_dir).resolve().parents or pathlib.Path(args.data_dir).resolve() == LIVE:
-        print(f"error: data-dir must not be the live folder {LIVE}", file=sys.stderr)
+    try:
+        data_dir = assert_data_dir_safe(args.data_dir)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
         return 2
 
     # Ports: refuse the live mesh default unless this is an explicit gate-fail probe.
     force_listen = args.force_mesh_listen
     if force_listen:
         mesh_listen = force_listen
-        # Parse port for printing; gate will catch the violation.
         mesh_port = int(force_listen.rsplit(":", 1)[-1])
         web_port = free_port(args.web_port)
     else:
-        mesh_port = free_port(args.mesh_port, forbid=(FORBIDDEN_MESH_PORT, 4420, 8765))
         if args.mesh_port == FORBIDDEN_MESH_PORT:
             print(f"error: --mesh-port {FORBIDDEN_MESH_PORT} is forbidden (live mesh default)", file=sys.stderr)
             return 2
+        mesh_port = free_port(args.mesh_port, forbid=(FORBIDDEN_MESH_PORT, 4420, 8765))
         web_port = free_port(args.web_port, forbid=(FORBIDDEN_MESH_PORT, 4420, 8765, mesh_port))
         mesh_listen = f"127.0.0.1:{mesh_port}"
     mock_port = free_port(args.mock_port, forbid=(FORBIDDEN_MESH_PORT, 4420, 8765, mesh_port, web_port))
 
-    data_dir = pathlib.Path(args.data_dir).expanduser().resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(data_dir, 0o700)
     scope = scope_tag(data_dir)
@@ -352,46 +418,42 @@ def gateway(args):
 
     before_scoped = set(scoped_keychain_left(scope))
     before_unscoped = snapshot()["keychain_unscoped"]
-    mock = daemon = None
+    mock = daemon = approve_proc = None
     ok = True
     gate_failed = False
+    cleaned = False
     token_file = data_dir / "web-token"
 
     def cleanup():
-        nonlocal ok
-        # Leave mesh first so passphrase/data_key deletes happen through the product path when possible.
-        if token_file.is_file() and wait_port("127.0.0.1", web_port, timeout=1):
-            try:
-                ws_cmd(
-                    "leave",
-                    "--ws", f"ws://127.0.0.1:{web_port}/ws",
-                    "--token-file", str(token_file),
-                    check=False,
-                )
-            except Exception as e:
-                print(f"WARN mesh leave: {e}")
+        nonlocal ok, cleaned
+        if cleaned:
+            return
+        cleaned = True
+        # Stop children first (bounded leave can hang while a turn is open); then drop
+        # scoped keychain entries this run created. Never touch the live data folder.
+        if approve_proc and approve_proc.poll() is None:
+            stop_proc(approve_proc, "approve")
         stop_proc(daemon, "patchbayd")
         stop_proc(mock, "mock-llm")
-        deleted = delete_scoped_keychain(scope)
-        left_scoped = scoped_keychain_left(scope)
-        # Remove the scratch data dir unless the caller asked to keep it.
+        created = set(scoped_keychain_left(scope)) - before_scoped
+        try:
+            deleted = delete_scoped_keychain(scope, only=created) if created else []
+        except RuntimeError as e:
+            print(f"error: keychain cleanup: {e}", file=sys.stderr)
+            ok = False
+            deleted = []
+        left_new = set(scoped_keychain_left(scope)) - before_scoped
         if not args.keep_data and data_dir.exists():
+            # assert_data_dir_safe already refused LIVE and its ancestors.
             subprocess.run(["rm", "-rf", str(data_dir)])
         after_unscoped = snapshot()["keychain_unscoped"]
-        # Gateway uses --data-dir under /tmp (or caller path), not the Scratch.app
-        # identifier — do not fail on unrelated desktop-scratch leftovers.
-        print(f"TEARDOWN scope={scope} deleted_keychain={deleted} left_scoped={left_scoped}")
+        print(f"TEARDOWN scope={scope} deleted_keychain={deleted} left_new_scoped={sorted(left_new)}")
         print(f"TEARDOWN unscoped_keychain_unchanged={before_unscoped == after_unscoped} data_dir_exists={data_dir.exists()}")
-        if left_scoped:
-            print(f"error: scoped keychain leftovers remain: {left_scoped}", file=sys.stderr)
+        if left_new:
+            print(f"error: scoped keychain leftovers remain: {sorted(left_new)}", file=sys.stderr)
             ok = False
         if before_unscoped != after_unscoped:
             print("error: unscoped keychain accounts changed", file=sys.stderr)
-            ok = False
-        # before_scoped entries that were not ours should remain; we only require our new ones gone.
-        newly = set(scoped_keychain_left(scope)) - before_scoped
-        if newly:
-            print(f"error: new scoped keychain entries remain: {sorted(newly)}", file=sys.stderr)
             ok = False
         if not args.keep_data and data_dir.exists():
             print(f"error: data-dir still present: {data_dir}", file=sys.stderr)
@@ -401,142 +463,143 @@ def gateway(args):
     print(f"GATEWAY starting bin={bin_path} data_dir={data_dir} scope={scope}")
     print(f"GATEWAY ports web={web_port} mesh={mesh_port} mock={mock_port} listen={mesh_listen}")
 
-    mock_log = open(log_dir / "mock-llm.log", "w")
-    mock = subprocess.Popen(
-        [sys.executable, str(SCRIPTS / "mock-llm.py"), "--port", str(mock_port)],
-        stdout=mock_log,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
-    if not wait_port("127.0.0.1", mock_port, timeout=30):
-        print("error: mock-llm did not start", file=sys.stderr)
-        cleanup()
-        return 1
-
-    daemon_log = open(log_dir / "patchbayd.log", "w")
-    # Real HOME (never override). Isolated via --data-dir only.
-    env = os.environ.copy()
-    daemon = subprocess.Popen(
-        [
-            str(bin_path),
-            "--data-dir", str(data_dir),
-            "--listen", f"127.0.0.1:{web_port}",
-            "--ui-dir", str(ui_dir),
-        ],
-        stdout=daemon_log,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-        env=env,
-        cwd=str(REPO) if (REPO / "dist").is_dir() else None,
-    )
-    if not wait_port("127.0.0.1", web_port, timeout=60):
-        print("error: patchbayd did not start; see", log_dir / "patchbayd.log", file=sys.stderr)
-        cleanup()
-        return 1
-    if not wait_file(token_file, timeout=30):
-        print("error: web-token never appeared", file=sys.stderr)
-        cleanup()
-        return 1
-
-    seed_env = os.environ.copy()
-    seed_env["E2E_PASSPHRASE"] = passphrase
     try:
-        seed = ws_cmd(
-            "seed",
-            "--ws", f"ws://127.0.0.1:{web_port}/ws",
-            "--token-file", str(token_file),
-            "--name", args.name,
-            "--listen", mesh_listen,
-            "--mock-url", f"http://127.0.0.1:{mock_port}/v1",
-            "--project", str(project),
-            env=seed_env,
+        mock_log = open(log_dir / "mock-llm.log", "w")
+        mock = subprocess.Popen(
+            [sys.executable, str(SCRIPTS / "mock-llm.py"), "--port", str(mock_port)],
+            stdout=mock_log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
         )
-        seed_json = json.loads(seed.stdout.strip().splitlines()[-1])
-        write_private(seed_file, json.dumps(seed_json, indent=2) + "\n")
-        print(f"GATEWAY seeded session={seed_json.get('session')} mesh={seed_json.get('meshName')}")
-    except Exception as e:
-        print(f"error: seed failed: {e}", file=sys.stderr)
-        ok = False
-        cleanup()
-        return 1
-
-    # Listener gate after mesh is listening.
-    time.sleep(args.settle)
-    ports = listeners(daemon.pid)
-    print(f"GATEWAY listening={ports}")
-    violations = listener_gate_violations(ports)
-    # Also require the mesh port we asked for (when loopback) to show up, unless force-fail.
-    if not force_listen:
-        mesh_addrs = [p for p in ports if p.endswith(f":{mesh_port}")]
-        if not mesh_addrs:
-            violations.append(f"mesh port {mesh_port} not listening")
-        for p in mesh_addrs:
-            if not is_loopback_listen(p):
-                violations.append(f"mesh not on loopback: {p}")
-    if violations:
-        for v in violations:
-            print(f"error: listener gate: {v}", file=sys.stderr)
-        gate_failed = True
-        ok = False
-        cleanup()
-        return 1
-
-    if not args.skip_pending:
-        try:
-            pend = ws_cmd(
-                "pending",
-                "--ws", f"ws://127.0.0.1:{web_port}/ws",
-                "--token-file", str(token_file),
-                "--timeout", str(args.pending_timeout),
-            )
-            print(f"GATEWAY pending {pend.stdout.strip()}")
-        except Exception as e:
-            print(f"error: pending question seed failed: {e}", file=sys.stderr)
+        if not wait_port("127.0.0.1", mock_port, timeout=30):
+            print("error: mock-llm did not start", file=sys.stderr)
             ok = False
-            cleanup()
             return 1
 
-    join_info = {
-        "meshPort": mesh_port,
-        "meshListen": mesh_listen,
-        "webPort": web_port,
-        "ws": f"ws://127.0.0.1:{web_port}/ws",
-        "meshName": args.name,
-        "phone": args.phone,
-        "passphraseFile": str(pass_file),
-        "tokenFile": str(token_file),
-        "seedFile": str(seed_file),
-        "dataDir": str(data_dir),
-        "scope": scope,
-        "joinHint": f"127.0.0.1:{mesh_port}",
-        "emulatorJoinHint": f"10.0.2.2:{mesh_port}",
-    }
-    write_private(join_file, json.dumps(join_info, indent=2) + "\n")
-    # Print join material WITHOUT the passphrase secret.
-    print("GATEWAY ready")
-    print(f"  mesh_port={mesh_port}")
-    print(f"  mesh_listen={mesh_listen}")
-    print(f"  join={join_info['joinHint']} (emulator: {join_info['emulatorJoinHint']})")
-    print(f"  mesh_name={args.name}")
-    print(f"  passphrase_file={pass_file} (mode 0600; not printed)")
-    print(f"  token_file={token_file}")
-    print(f"  seed_file={seed_file}")
-    print(f"  join_file={join_file}")
-    print(f"  approve: python3 {SCRIPTS / 'scratch_rig.py'} gateway-approve --ws-url ws://127.0.0.1:{web_port}/ws --token-file {token_file} --phone {args.phone}")
+        daemon_log = open(log_dir / "patchbayd.log", "w")
+        # Real HOME (never override). Isolated via --data-dir only.
+        daemon = subprocess.Popen(
+            [
+                str(bin_path),
+                "--data-dir", str(data_dir),
+                "--listen", f"127.0.0.1:{web_port}",
+                "--ui-dir", str(ui_dir),
+            ],
+            stdout=daemon_log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            env=os.environ.copy(),
+            cwd=str(REPO) if (REPO / "dist").is_dir() else None,
+        )
+        if not wait_port("127.0.0.1", web_port, timeout=60):
+            print("error: patchbayd did not start; see", log_dir / "patchbayd.log", file=sys.stderr)
+            ok = False
+            return 1
+        if not wait_file(token_file, timeout=30):
+            print("error: web-token never appeared", file=sys.stderr)
+            ok = False
+            return 1
 
-    approve_proc = None
-    try:
-        if args.auto_approve:
-            approve_argv = [
-                "node", str(SCRIPTS / "scratch_rig_ws.mjs"), "approve",
+        seed_env = os.environ.copy()
+        seed_env["E2E_PASSPHRASE"] = passphrase
+        try:
+            seed = ws_cmd(
+                "seed",
                 "--ws", f"ws://127.0.0.1:{web_port}/ws",
                 "--token-file", str(token_file),
-                "--phone", args.phone,
-                "--timeout", str(args.approve_timeout),
-                "--role", args.approve_role,
-            ]
+                "--name", args.name,
+                "--listen", mesh_listen,
+                "--mock-url", f"http://127.0.0.1:{mock_port}/v1",
+                "--project", str(project),
+                env=seed_env,
+            )
+            seed_json = json.loads(seed.stdout.strip().splitlines()[-1])
+            write_private(seed_file, json.dumps(seed_json, indent=2) + "\n")
+            print(f"GATEWAY seeded session={seed_json.get('session')} mesh={seed_json.get('meshName')}")
+        except Exception as e:
+            print(f"error: seed failed: {e}", file=sys.stderr)
+            ok = False
+            return 1
+
+        # Listener gate after mesh is listening. Fail closed if lsof cannot show listeners.
+        time.sleep(args.settle)
+        try:
+            ports = listeners(daemon.pid, require=True)
+        except RuntimeError as e:
+            print(f"error: listener gate: {e}", file=sys.stderr)
+            gate_failed = True
+            ok = False
+            return 1
+        print(f"GATEWAY listening={ports}")
+        violations = listener_gate_violations(ports)
+        if not force_listen:
+            mesh_addrs = [p for p in ports if p.endswith(f":{mesh_port}")]
+            if not mesh_addrs:
+                violations.append(f"mesh port {mesh_port} not listening")
+            for p in mesh_addrs:
+                if not is_loopback_listen(p):
+                    violations.append(f"mesh not on loopback: {p}")
+        elif not violations:
+            # Force-fail probe must produce a visible violation; empty/pass is itself a failure.
+            violations.append(f"force-mesh-listen {force_listen} produced no gate violation")
+        if violations:
+            for v in violations:
+                print(f"error: listener gate: {v}", file=sys.stderr)
+            gate_failed = True
+            ok = False
+            return 1
+
+        if not args.skip_pending:
+            try:
+                pend = ws_cmd(
+                    "pending",
+                    "--ws", f"ws://127.0.0.1:{web_port}/ws",
+                    "--token-file", str(token_file),
+                    "--timeout", str(args.pending_timeout),
+                )
+                print(f"GATEWAY pending {pend.stdout.strip()}")
+            except Exception as e:
+                print(f"error: pending question seed failed: {e}", file=sys.stderr)
+                ok = False
+                return 1
+
+        join_info = {
+            "meshPort": mesh_port,
+            "meshListen": mesh_listen,
+            "webPort": web_port,
+            "ws": f"ws://127.0.0.1:{web_port}/ws",
+            "meshName": args.name,
+            "phone": args.phone,
+            "passphraseFile": str(pass_file),
+            "tokenFile": str(token_file),
+            "seedFile": str(seed_file),
+            "dataDir": str(data_dir),
+            "scope": scope,
+            "joinHint": f"127.0.0.1:{mesh_port}",
+            "emulatorJoinHint": f"10.0.2.2:{mesh_port}",
+        }
+        write_private(join_file, json.dumps(join_info, indent=2) + "\n")
+        print("GATEWAY ready")
+        print(f"  mesh_port={mesh_port}")
+        print(f"  mesh_listen={mesh_listen}")
+        print(f"  join={join_info['joinHint']} (emulator: {join_info['emulatorJoinHint']})")
+        print(f"  mesh_name={args.name}")
+        print(f"  passphrase_file={pass_file} (mode 0600; not printed)")
+        print(f"  token_file={token_file}")
+        print(f"  seed_file={seed_file}")
+        print(f"  join_file={join_file}")
+        print(f"  approve: python3 {SCRIPTS / 'scratch_rig.py'} gateway-approve --ws-url ws://127.0.0.1:{web_port}/ws --token-file {token_file} --phone {args.phone}")
+
+        if args.auto_approve:
             approve_proc = subprocess.Popen(
-                approve_argv,
+                [
+                    "node", str(SCRIPTS / "scratch_rig_ws.mjs"), "approve",
+                    "--ws", f"ws://127.0.0.1:{web_port}/ws",
+                    "--token-file", str(token_file),
+                    "--phone", args.phone,
+                    "--timeout", str(args.approve_timeout),
+                    "--role", args.approve_role,
+                ],
                 stdout=open(log_dir / "approve.log", "w"),
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
@@ -552,16 +615,18 @@ def gateway(args):
             except KeyboardInterrupt:
                 print("HOLD ended; tearing down")
         else:
-            # Brief settle so callers/tests can observe the node, then clean up.
             time.sleep(args.settle)
     finally:
-        if approve_proc and approve_proc.poll() is None:
-            stop_proc(approve_proc, "approve")
         cleanup()
     return 0 if ok and not gate_failed else 1
 
 
 def gateway_approve(args):
+    try:
+        require_loopback_ws(args.ws_url)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     r = ws_cmd(
         "approve",
         "--ws", args.ws_url,
