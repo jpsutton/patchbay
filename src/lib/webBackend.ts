@@ -100,16 +100,19 @@ async function signIn(): Promise<WebSocket> {
   let token = takeToken();
   let message = "Enter the access token for this Patchbay.";
   let attempt = 0;
+  let hideBanner: (() => void) | null = null;
   for (;;) {
     if (!token) token = await askToken(message);
     try {
-      return await connect(token);
+      const ws = await connect(token);
+      hideBanner?.();
+      return ws;
     } catch (e) {
       if (!(e instanceof AuthError)) {
         // The daemon refuses an upgrade (503) while its few pre-auth slots are full, e.g. when every
         // tab reconnects at once after a restart; a down daemon looks the same. Retry with jittered
         // backoff instead of leaving the page dead.
-        showConnectionBanner("Waiting for patchbayd…");
+        hideBanner ??= showConnectionBanner("Waiting for patchbayd…");
         await new Promise((r) => setTimeout(r, Math.min(5000, 300 * 2 ** attempt++) * (0.5 + Math.random())));
         continue;
       }
