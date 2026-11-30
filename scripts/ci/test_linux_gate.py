@@ -55,6 +55,25 @@ class LinuxGate(unittest.TestCase):
         self.assertTrue(any("fd_lifecycle_stress" in b for _, b in steps))
         self.assertIn("libwebkit2gtk-4.1-dev", linux_gate.apt_packages((ROOT / linux_gate.DEPS).read_text()))
 
+    def test_tree_label(self):
+        self.assertEqual(linux_gate.tree_label("a" * 40, 0), "tree aaaaaaaaaaaa clean")
+        self.assertEqual(linux_gate.tree_label("b" * 40, 3), "tree bbbbbbbbbbbb dirty (3 changed)")
+        self.assertEqual(linux_gate.tree_label("", 0), "tree unknown clean")
+
+    def test_target_lock_is_exclusive(self):
+        import os, tempfile, threading, time
+        with mock.patch.dict(os.environ, {"PATCHBAY_GATE_LOCK_DIR": tempfile.mkdtemp()}):
+            first = linux_gate.take_target_lock()
+            got = []
+            t = threading.Thread(target=lambda: got.append(linux_gate.take_target_lock()))
+            t.start()
+            time.sleep(0.5)
+            self.assertEqual(got, [], "a second gate must wait while the first holds the target")
+            first.close()
+            t.join(5)
+            self.assertEqual(len(got), 1)
+            got[0].close()
+
 
 if __name__ == "__main__":
     unittest.main()

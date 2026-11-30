@@ -59,6 +59,17 @@ def main():
             ok = (rc == 0) == (expect == 0)
             print(f"{'ok  ' if ok else 'FAIL'} {label}: gate rc={rc} {secs:.0f}s\n{out}\n", flush=True)
             bad += [] if ok else [label]
+        # Two gates at once on different trees: the second waits for the first's whole cargo phase.
+        slow = CMD.format(want="A") + "; sleep 12"
+        pa = subprocess.Popen([sys.executable, args.gate, "--repo", str(a), "--cmd", slow], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        time.sleep(4)
+        t = time.time()
+        pb = subprocess.Popen([sys.executable, args.gate, "--repo", str(b), "--cmd", CMD.format(want="B")], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        oa, ob = pa.communicate()[0], pb.communicate()[0]
+        waited = time.time() - t
+        ok = pa.returncode == 0 and pb.returncode == 0 and "waiting for it" in ob and waited > 6
+        print(f"{'ok  ' if ok else 'FAIL'} concurrent A+B: rc {pa.returncode}/{pb.returncode}, B waited (took {waited:.0f}s)\nA: {oa.strip().splitlines()[-1]}\nB:\n{ob.strip()}\n", flush=True)
+        bad += [] if ok else ["concurrent"]
         # Deleted file: tests/gone.rs ran once; after deleting it the target must no longer exist.
         gone = "cd crates/patchbay-mesh && cargo test --locked --test gone 2>&1 | tail -3"
         rc1, _, out1 = run(args.gate, a, gone)
