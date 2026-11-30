@@ -726,6 +726,22 @@ async fn an_observer_may_only_read_its_allowlist() {
     assert!(e.contains("missing conversationId"), "remote phone should reach the handler: {e}");
 }
 
+/// Two computers still exchange a message far over an observer's cap (5 MiB, one sync message
+/// split into ~80 Noise frames, each under the WebSocket limit): the 256 MiB path and the
+/// WebSocket frame limit coexist.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_link_still_carries_a_message_over_the_observer_cap() {
+    let (a, b) = (node("alpha-bigsync"), node("bravo-bigsync"));
+    link(&a, &b).await;
+    let big = "y".repeat(5 * 1024 * 1024);
+    let s = a.state.db.create_code_session("/tmp/bigsync", None, "grok", "default").unwrap();
+    a.state.db.update_code_session(&s.id, None, Some(&big), None).unwrap();
+    until("B receives the 5 MiB title", 30, || {
+        b.state.db.get_code_session(&s.id).ok().flatten().is_some_and(|c| c.title.len() == big.len())
+    })
+    .await;
+}
+
 /// An observer joined to gateway `a` (with `b` beside it) and online.
 async fn online_observer(a: &Node, b: &Node) -> Phone {
     let p = phone();
