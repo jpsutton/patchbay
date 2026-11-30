@@ -983,6 +983,7 @@ async fn phone_reads_session_status_through_its_gateway() {
     .await;
     let err = stranger.client.rpc("remote.session_status", Value::Null).await;
     assert!(err.is_err(), "an unapproved device got {err:?}");
+    assert_ne!(stranger.client.status()["phase"], "online", "the gateway never served it");
 
     let p = phone();
     p.client.join(&url, PASS, "pocket").unwrap();
@@ -1018,6 +1019,9 @@ async fn phone_reads_session_status_through_its_gateway() {
     // A computer whose answer is wrong: malformed, about a session it does not host, or changing
     // more than evidence. And one that never answers: the phone still gets its reply.
     let lie = |v: Value, wait: u64| b.state.mesh.set_handler(Arc::new(Liar(v, Duration::from_secs(wait))));
+    // A session A's list gives to a third computer, which B will claim to speak for.
+    let sc = a.state.db.create_code_session(&pa.to_string_lossy(), None, "grok", "default").unwrap();
+    a.state.db.set_code_session_host(&sc.id, "a-third-computer", &sc.cwd, None).unwrap();
     lie(json!([]), 0);
     let env = p.client.rpc("remote.session_status", Value::Null).await.unwrap();
     assert_eq!(rec(&env, &sb.id)["state"], "unknown");
@@ -1025,14 +1029,17 @@ async fn phone_reads_session_status_through_its_gateway() {
         json!({ "sessions": [
             7,
             { "id": sa.id, "state": "stuck", "stuck_reason": "B says so" },
+            { "id": sc.id, "state": "stuck", "stuck_reason": "B says so" },
             { "id": sb.id, "state": "needs_you", "title": "lie", "capabilities": { "can_answer": true } },
         ] }),
         0,
     );
     let env = p.client.rpc("remote.session_status", Value::Null).await.unwrap();
-    assert_eq!(env["sessions"].as_array().unwrap().len(), 2);
+    assert_eq!(env["sessions"].as_array().unwrap().len(), 3);
     let (ra, rb) = (rec(&env, &sa.id), rec(&env, &sb.id));
-    assert_eq!((&ra["state"], &ra["stuck_reason"]), (&json!("unknown"), &Value::Null), "B answered for A's session: {ra}");
+    for r in [&ra, &rec(&env, &sc.id)] {
+        assert_eq!((&r["state"], &r["stuck_reason"]), (&json!("unknown"), &Value::Null), "B answered for a session it does not host: {r}");
+    }
     assert_eq!(rb["state"], "needs_you");
     assert_eq!(rb["title"], local["sessions"].as_array().unwrap().iter().find(|r| r["id"] == sb.id).unwrap()["title"]);
     assert_eq!(rb["capabilities"]["can_answer"], false);

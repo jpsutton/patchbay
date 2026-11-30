@@ -178,8 +178,9 @@ fn unreached(mut rec: Value) -> Value {
 /// unredacted error. An answer that makes no sense leaves the session `unknown`.
 fn with_host_evidence(rec: Value, host: &Value) -> Value {
     let mut rec = unreached(rec);
-    let known = ["needs_you", "stuck", "running", "done", "unknown"];
-    let Some(state) = host["state"].as_str().filter(|s| known.contains(s)) else { return rec };
+    use WireState::*;
+    let known = [NeedsYou, Stuck, Running, Done, Unknown];
+    let Some(state) = host["state"].as_str().filter(|s| known.iter().any(|w| w.as_str() == *s)) else { return rec };
     rec["state"] = json!(state);
     if state == "stuck" {
         rec["stuck_reason"] = json!(host["stuck_reason"].as_str().map(sanitize_reason));
