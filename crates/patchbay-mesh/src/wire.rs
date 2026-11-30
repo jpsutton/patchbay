@@ -19,6 +19,10 @@ pub fn expected_version(role: Option<&str>) -> u32 {
     if role == Some(crate::member::ROLE_OBSERVER) { PROTOCOL_VERSION_OBSERVER } else { PROTOCOL_VERSION }
 }
 
+/// In `Hello::features`: this node enforces the observer role. A computer without it must not
+/// join a mesh that has observers, since it would treat their records as full members.
+pub const FEATURE_OBSERVER: &str = "observer-role";
+
 /// In `Hello::features`: this node serves remote members (see docs/design/mobile.md).
 pub const FEATURE_GATEWAY: &str = "remote-gateway";
 

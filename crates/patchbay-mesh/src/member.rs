@@ -152,6 +152,10 @@ pub fn verify_against(known: &[Member], m: &Member) -> anyhow::Result<bool> {
             _ => m.sign_pub.clone(),
         }
     } else {
+        // An observer is read-only: a record it signed would let it mint members.
+        if known.iter().any(|x| x.node_id == m.approver && x.is_observer()) {
+            anyhow::bail!("{} was approved by an observer", m.node_id);
+        }
         match key_of(&m.approver) {
             Some(k) => k,
             None => return Ok(false),
@@ -164,6 +168,9 @@ pub fn verify_against(known: &[Member], m: &Member) -> anyhow::Result<bool> {
         let key = if by == &m.node_id {
             m.sign_pub.clone()
         } else {
+            if known.iter().any(|x| &x.node_id == by && x.is_observer()) {
+                anyhow::bail!("{} was removed by an observer", m.node_id);
+            }
             match key_of(by) {
                 Some(k) => k,
                 None => return Ok(false),
@@ -211,5 +218,26 @@ mod tests {
         let odd = Member::admit("f", &a, "mesh", "q", "phone", "s", "n", Some("auditor"));
         assert!(!odd.role_known());
         assert!(verify_against(&[founder], &odd).is_err(), "a role this build can't enforce must not verify");
+    }
+
+    #[test]
+    fn an_observer_cannot_mint_or_remove_members() {
+        let f = Identity::generate().unwrap();
+        let o = Identity::generate().unwrap();
+        let founder = Member::admit("f", &f, "mesh", "f", "desk", &f.sign_pub_hex(), "n", None);
+        let obs = Member::admit("f", &f, "mesh", "o", "viewer", &o.sign_pub_hex(), "n", Some(ROLE_OBSERVER));
+        let known = [founder.clone(), obs.clone()];
+        // The same record signed by a remote phone is still fine (phones may approve joins).
+        let phone = Member::admit("f", &f, "mesh", "r", "phone", &o.sign_pub_hex(), "n", Some(ROLE_REMOTE));
+        let by_phone = Member::admit("r", &o, "mesh", "x", "desk2", "s", "n", None);
+        assert!(verify_against(&[founder.clone(), phone], &by_phone).unwrap());
+        let forged = Member::admit("o", &o, "mesh", "x", "desk2", "s", "n", None);
+        assert!(verify_against(&known, &forged).is_err(), "an observer-signed admission must not verify");
+        let mut other = Member::admit("f", &f, "mesh", "d", "desk3", "s", "n", None);
+        other.mark_removed("o", &o);
+        assert!(verify_against(&[founder.clone(), obs.clone(), other.clone()], &other).is_err());
+        let mut left = obs.clone();
+        left.mark_removed("o", &o);
+        assert!(verify_against(&[founder, obs], &left).unwrap(), "an observer may still remove itself");
     }
 }

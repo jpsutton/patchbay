@@ -21,7 +21,7 @@ use super::members::{self, Member, ROLE_OBSERVER, ROLE_REMOTE};
 use super::remote::{self as rmt, Live, Numbering, Ring};
 use super::secrets::{self, DataKey};
 use super::sync::{self, Applied, LocalDefaults, Op, VersionVector};
-use super::wire::{EV_JOIN_REQUEST, EV_JOIN_RESOLVED, FEATURE_GATEWAY, Hello, JoinRequest, LinkReport, Msg, PROTOCOL_VERSION};
+use super::wire::{EV_JOIN_REQUEST, EV_JOIN_RESOLVED, FEATURE_GATEWAY, FEATURE_OBSERVER, Hello, JoinRequest, LinkReport, Msg, PROTOCOL_VERSION};
 use crate::db::{Db, now_ms};
 use crate::net_bind::{Binder, RESCAN};
 
@@ -1335,6 +1335,11 @@ impl Inner {
                     // address counts only once it is a member (dial_round dials members only),
                     // but other members and phones learn it from here.
                     self.learn_addrs(&theirs.node_id, addrs);
+                    // An older computer would read an observer's synced record as a full member.
+                    let has_observer = members::list(&self.db)?.iter().any(|m| m.mesh_id == mesh_id && !m.is_removed() && m.is_observer());
+                    if has_observer && !theirs.features.iter().any(|f| f == FEATURE_OBSERVER) {
+                        bail!("{} must be updated before it can join a mesh that has observers", theirs.name);
+                    }
                     return self.pending_join(sec, link, theirs, noise_pub, token).await;
                 }
                 if let Some(m) = &known {
@@ -1466,6 +1471,14 @@ impl Inner {
         }
     }
 
+    fn hello_features(&self) -> Vec<String> {
+        #[cfg(test)]
+        if self.st.lock().unwrap().legacy_peers.contains(&self.me) {
+            return vec![FEATURE_GATEWAY.into()]; // as a node that predates the observer role
+        }
+        vec![FEATURE_GATEWAY.into(), FEATURE_OBSERVER.into()]
+    }
+
     fn hello(&self) -> Hello {
         let rec = self.my_record().filter(|m| !m.is_removed());
         let joining = self.st.lock().unwrap().joining.is_some();
@@ -1481,7 +1494,7 @@ impl Inner {
             addrs: self.advertise(),
             listen_port: *self.bound_port.lock().unwrap(),
             role: None,
-            features: vec![FEATURE_GATEWAY.into()],
+            features: self.hello_features(),
             app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         }
     }

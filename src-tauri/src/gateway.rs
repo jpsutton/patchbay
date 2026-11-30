@@ -54,9 +54,13 @@ pub(crate) const OBSERVER_METHODS: &[&str] = &[
 ];
 
 /// Whether `from` is limited to [`OBSERVER_METHODS`]. Fails closed: only a phone whose signed
-/// record says `remote` gets the full set, so a missing record or a database error restricts.
+/// record verifies as `remote` gets the full set, so a missing or unverifiable record, or a
+/// database error, restricts.
 pub(crate) fn is_restricted(db: &crate::db::Db, from: &str) -> bool {
-    !matches!(crate::mesh::members::get(db, from), Ok(Some(m)) if m.is_remote() && !m.is_removed())
+    use crate::mesh::members;
+    // The role is re-verified against its signature: a synced row can't raise it by editing.
+    !matches!(members::get(db, from), Ok(Some(m))
+        if m.is_remote() && !m.is_removed() && matches!(members::verify_record(db, &m), Ok(true)))
 }
 
 /// Allow `method` for an observer, or say why not.

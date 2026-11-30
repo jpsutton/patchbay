@@ -700,6 +700,14 @@ async fn an_observer_may_only_read_its_allowlist() {
     let e = refused(p.client.rpc("remote.subscribe", json!({ "topics": [{ "topic": "session:x" }] })).await.unwrap_err());
     assert!(e.contains("only subscribe to the index"), "{e}");
 
+    // A row edited to say `remote` (as a synced cell could) fails its signature: still an observer.
+    let mut forged = members::get(&a.state.db, &pid).unwrap().unwrap();
+    forged.role = Some("remote".into());
+    members::upsert(&a.state.db, &forged).unwrap();
+    let e = refused(p.client.rpc("remote.catalog", Value::Null).await.unwrap_err());
+    assert!(e.contains("isn't available"), "a forged role raised an observer's authority: {e}");
+    members::upsert(&a.state.db, &rec).unwrap();
+
     // A remote phone on the same gateway keeps its authority (reaches the handler, fails on params).
     let r = phone();
     let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
@@ -728,6 +736,39 @@ async fn an_observer_is_not_admitted_while_a_computer_predates_the_role() {
     assert!(err.contains("Update b "), "the refusal should name the computer: {err}");
     assert!(members::get(&a.state.db, &pid).unwrap().is_none(), "no record may be signed");
     assert!(!p.client.is_member());
+}
+
+/// Once a mesh has an observer, a computer that predates the role may not join: it would read the
+/// observer's synced record as a full member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_that_predates_the_role_cannot_join_a_mesh_with_observers() {
+    let (a, old, new) = (node("alpha-j"), node("bravo-j"), node("charlie-j"));
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let p = phone();
+    let pid = join_observer(&a, &p, "viewer").await;
+    a.state.mesh.approve(&pid).await.unwrap();
+    until("observer admitted", 10, || p.client.is_member()).await;
+
+    let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
+    old.state.mesh.pretend_legacy(old.state.mesh.node_id());
+    old.state.mesh.start();
+    until("old listener", 5, || old.state.mesh.bound_port().is_some()).await;
+    old.state.mesh.join(&url, PASS, "old").unwrap();
+    // A node that can enforce the role is let through, so the refusal below is about the role.
+    new.state.mesh.start();
+    until("new listener", 5, || new.state.mesh.bound_port().is_some()).await;
+    new.state.mesh.join(&url, PASS, "new").unwrap();
+    let nid = new.state.mesh.node_id().to_owned();
+    until("the updated computer's request", 10, || {
+        a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == nid.as_str())
+    })
+    .await;
+    let oid = old.state.mesh.node_id().to_owned();
+    assert!(
+        !a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == oid.as_str()),
+        "the older computer must not even raise a request"
+    );
 }
 
 fn emit(n: &Node, id: &str, event: code::acp::CodeEvent) {
