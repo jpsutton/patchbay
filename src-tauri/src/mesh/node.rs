@@ -542,6 +542,11 @@ impl Mesh {
         self.0.rpc(node, method, params, RPC_TIMEOUT).await
     }
 
+    /// An RPC whose caller waits at most `timeout` (a status read that must not hold a phone up).
+    pub async fn rpc_within(&self, node: &str, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        self.0.rpc(node, method, params, timeout).await
+    }
+
     /// An RPC that may take a while (moving a session).
     pub async fn rpc_long(&self, node: &str, method: &str, params: Value) -> Result<Value> {
         self.0.rpc(node, method, params, Duration::from_secs(30 * 60)).await

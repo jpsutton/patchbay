@@ -935,6 +935,17 @@ async fn phone_starts_a_session_on_another_computer() {
     assert!(format!("{err:#}").contains("offline"), "{err:#}");
 }
 
+/// A computer that answers every request with the same value, after a wait.
+struct Liar(Value, Duration);
+
+#[async_trait::async_trait]
+impl mesh::node::RpcHandler for Liar {
+    async fn call(&self, _from: String, _method: String, _params: Value) -> anyhow::Result<Value> {
+        tokio::time::sleep(self.1).await;
+        Ok(self.0.clone())
+    }
+}
+
 /// `remote.session_status` (pb-20261130-01): a joined phone gets the `/api/v1/sessions` envelope
 /// from its gateway, each session's record coming from the computer that hosts it. A host that
 /// is gone leaves its sessions `unknown` with no question; a device nobody approved gets nothing.
@@ -1003,6 +1014,33 @@ async fn phone_reads_session_status_through_its_gateway() {
     // The host-side request is for computers: a phone asking it directly is refused.
     let err = p.client.rpc("session.status", Value::Null).await.unwrap_err();
     assert!(format!("{err:#}").contains("isn't available to a phone"), "{err:#}");
+
+    // A computer whose answer is wrong: malformed, about a session it does not host, or changing
+    // more than evidence. And one that never answers: the phone still gets its reply.
+    let lie = |v: Value, wait: u64| b.state.mesh.set_handler(Arc::new(Liar(v, Duration::from_secs(wait))));
+    lie(json!([]), 0);
+    let env = p.client.rpc("remote.session_status", Value::Null).await.unwrap();
+    assert_eq!(rec(&env, &sb.id)["state"], "unknown");
+    lie(
+        json!({ "sessions": [
+            7,
+            { "id": sa.id, "state": "stuck", "stuck_reason": "B says so" },
+            { "id": sb.id, "state": "needs_you", "title": "lie", "capabilities": { "can_answer": true } },
+        ] }),
+        0,
+    );
+    let env = p.client.rpc("remote.session_status", Value::Null).await.unwrap();
+    assert_eq!(env["sessions"].as_array().unwrap().len(), 2);
+    let (ra, rb) = (rec(&env, &sa.id), rec(&env, &sb.id));
+    assert_eq!((&ra["state"], &ra["stuck_reason"]), (&json!("unknown"), &Value::Null), "B answered for A's session: {ra}");
+    assert_eq!(rb["state"], "needs_you");
+    assert_eq!(rb["title"], local["sessions"].as_array().unwrap().iter().find(|r| r["id"] == sb.id).unwrap()["title"]);
+    assert_eq!(rb["capabilities"]["can_answer"], false);
+    lie(json!({ "sessions": [{ "id": sb.id, "state": "done" }] }), 30);
+    let t0 = std::time::Instant::now();
+    let env = p.client.rpc("remote.session_status", Value::Null).await.unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(20), "waited {:?} for a silent computer", t0.elapsed());
+    assert_eq!(rec(&env, &sb.id)["state"], "unknown");
 
     // B is gone: nothing A holds says what B's session does now.
     b.state.mesh.stop();

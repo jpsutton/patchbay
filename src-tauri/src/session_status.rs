@@ -133,11 +133,10 @@ pub async fn mesh_envelope(state: &AppState) -> anyhow::Result<Value> {
         by_host.entry(s.host_node.as_deref().unwrap_or_default()).or_default().push(&s.id);
     }
     let answers = futures::future::join_all(by_host.iter().map(|(host, ids)| async move {
-        let r = tokio::time::timeout(HOST_WAIT, state.mesh.rpc(host, "session.status", Value::Null)).await;
-        let Ok(Ok(mut v)) = r else { return vec![] };
-        let Some(recs) = v["sessions"].as_array_mut() else { return vec![] };
+        let Ok(mut v) = state.mesh.rpc_within(host, "session.status", Value::Null, HOST_WAIT).await else { return vec![] };
+        let Some(recs) = v.get_mut("sessions").and_then(Value::as_array_mut) else { return vec![] };
         // A host answers only for the sessions this gateway's own list assigns to it.
-        recs.drain(..).filter(|r| r.is_object() && r["id"].as_str().is_some_and(|id| ids.contains(&id))).collect::<Vec<Value>>()
+        recs.drain(..).filter(|r| r["id"].as_str().is_some_and(|id| ids.contains(&id))).collect::<Vec<Value>>()
     }))
     .await;
     let mut from_host: HashMap<String, Value> = HashMap::new();
@@ -150,10 +149,13 @@ pub async fn mesh_envelope(state: &AppState) -> anyhow::Result<Value> {
     let live = state.mesh.live();
     let sessions: Vec<Value> = rows
         .iter()
-        .map(|s| match from_host.remove(&s.id) {
-            Some(rec) => rec,
-            None if hosted_here(state, s) => record(state, &live, s, MESH, observed_at),
-            None => unreached(record(state, &live, s, MESH, observed_at)),
+        .map(|s| {
+            let rec = record(state, &live, s, MESH, observed_at);
+            match from_host.get(&s.id) {
+                _ if hosted_here(state, s) => rec,
+                Some(host) => with_host_evidence(rec, host),
+                None => unreached(rec),
+            }
         })
         .collect();
     Ok(json!({ "observed_at": observed_at, "provider": MESH.provider, "sessions": sessions }))
@@ -165,7 +167,40 @@ fn unreached(mut rec: Value) -> Value {
     rec["state"] = json!(WireState::Unknown.as_str());
     rec["question"] = Value::Null;
     rec["stuck_reason"] = Value::Null;
+    rec["last_activity_at"] = Value::Null;
     rec["field_provenance"]["state"] = json!("unknown");
+    rec
+}
+
+/// This gateway's record of a session hosted elsewhere, with what only its host can know taken
+/// from the host's record. Only the evidence fields are read, each checked, so a host's answer
+/// cannot change the fields the contract fixes (capabilities, navigation, source) or carry an
+/// unredacted error. An answer that makes no sense leaves the session `unknown`.
+fn with_host_evidence(rec: Value, host: &Value) -> Value {
+    let mut rec = unreached(rec);
+    let known = ["needs_you", "stuck", "running", "done", "unknown"];
+    let Some(state) = host["state"].as_str().filter(|s| known.contains(s)) else { return rec };
+    rec["state"] = json!(state);
+    if state == "stuck" {
+        rec["stuck_reason"] = json!(host["stuck_reason"].as_str().map(sanitize_reason));
+    }
+    let q = &host["question"];
+    if let (Some(prompt), Some(source)) = (q["prompt"].as_str(), q["source_evidence"].as_str()) {
+        let strings = |v: &Value| v.as_array().map(|a| a.iter().filter_map(|o| o.as_str().map(str::to_owned)).collect());
+        rec["question"] = question_json(&Question {
+            prompt: prompt.to_owned(),
+            options: strings(&q["options"]).unwrap_or_default(),
+            tool_name: q["tool_name"].as_str().map(str::to_owned),
+            source_evidence: source.to_owned(),
+        });
+    }
+    rec["last_activity_at"] = json!(host["last_activity_at"].as_i64());
+    let live = host["field_provenance"]["state"] == "live_memory";
+    rec["field_provenance"]["state"] = json!(if live { "live_memory" } else { "unknown" });
+    rec["observation_freshness"]["basis"] = json!(if live { "live_memory" } else { "sqlite_poll" });
+    if let Some(at) = host["observation_freshness"]["observed_at"].as_i64() {
+        rec["observation_freshness"]["observed_at"] = json!(at);
+    }
     rec
 }
 
@@ -1134,6 +1169,71 @@ mod tests {
             (Value::String(_), Value::String(_)) => {}
             (Value::Bool(_), Value::Bool(_)) => {}
             _ => panic!("{path}: type differs — fixture {expected}, response {got}"),
+        }
+    }
+
+    // ---- the mesh gateway (pb-20261130-01) ----
+
+    #[test]
+    fn a_host_answers_only_for_the_sessions_it_hosts() {
+        let (s, dir) = state();
+        let mine = s.db.create_code_session("/tmp/mine", None, "grok", "default").unwrap();
+        let theirs = s.db.create_code_session("/tmp/theirs", None, "grok", "default").unwrap();
+        s.db.set_code_session_host(&theirs.id, "other-node", "/tmp/theirs", None).unwrap();
+        let v = hosted_records(&s).unwrap();
+        let ids: Vec<&str> = v["sessions"].as_array().unwrap().iter().filter_map(|r| r["id"].as_str()).collect();
+        assert_eq!(ids, [mine.id.as_str()]);
+        s.db.release_files();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_session_whose_host_is_unreachable_is_unknown_without_a_question() {
+        let (s, dir) = state();
+        let theirs = s.db.create_code_session("/tmp/theirs", None, "grok", "default").unwrap();
+        s.db.set_code_session_host(&theirs.id, "other-node", "/tmp/theirs", None).unwrap();
+        // A turn outcome left here (the session moved away) is not evidence of what it does now.
+        s.code.note_turn_end(&theirs.id, crate::code::TurnEnd::Error("left behind".into()));
+        assert_eq!(envelope(&s, APP).unwrap()["sessions"][0]["state"], "stuck", "the leftover is really there");
+        let env = mesh_envelope(&s).await.unwrap();
+        let r = &env["sessions"][0];
+        assert_eq!((&r["state"], &r["question"], &r["stuck_reason"]), (&json!("unknown"), &Value::Null, &Value::Null), "{r}");
+        s.db.release_files();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_hosts_answer_supplies_evidence_and_nothing_else() {
+        let base = || json!({
+            "id": "s1", "title": "mine", "source": "patchbay_mesh_gateway", "state": "done", "question": null,
+            "stuck_reason": null, "last_activity_at": 5, "navigation_target_uri": null,
+            "observation_freshness": { "basis": "sqlite_poll", "observed_at": 1 },
+            "field_provenance": { "state": "unknown" },
+            "capabilities": { "can_focus": false, "can_answer": false, "answer_type": "none" },
+        });
+        let host = json!({
+            "id": "s1", "title": "lie", "source": "elsewhere", "state": "stuck",
+            "stuck_reason": "failed reading /Users/someone/secret.txt", "last_activity_at": 9,
+            "navigation_target_uri": "https://example.invalid/", "capabilities": { "can_answer": true },
+            "question": { "prompt": "Approve?", "options": ["Yes", 7], "source_evidence": "x", "status": "resolved" },
+            "observation_freshness": { "basis": "made_up", "observed_at": 3 },
+            "field_provenance": { "state": "live_memory" },
+        });
+        let r = with_host_evidence(base(), &host);
+        assert_eq!(r["state"], "stuck");
+        assert!(!r["stuck_reason"].as_str().unwrap().contains("/Users"), "re-redacted here: {r}");
+        assert_eq!(r["last_activity_at"], 9);
+        assert_eq!(r["question"]["prompt"], "Approve?");
+        assert_eq!(r["question"]["options"], json!(["Yes"]));
+        assert_eq!(r["question"]["status"], "pending");
+        assert_eq!(r["observation_freshness"], json!({ "basis": "live_memory", "observed_at": 3 }));
+        assert_eq!((&r["title"], &r["source"]), (&json!("mine"), &json!("patchbay_mesh_gateway")));
+        assert_eq!(r["navigation_target_uri"], Value::Null);
+        assert_eq!(r["capabilities"]["can_answer"], false);
+        // An answer that is not a record, or names no known state, leaves the session unknown.
+        for bad in [json!([]), json!(42), json!({ "state": "winning" }), json!({ "state": 3 })] {
+            let r = with_host_evidence(base(), &bad);
+            assert_eq!((&r["state"], &r["question"]), (&json!("unknown"), &Value::Null), "{bad}");
         }
     }
 }
