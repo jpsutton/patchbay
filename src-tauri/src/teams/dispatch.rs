@@ -890,6 +890,28 @@ fn remove_worktree(team: &Team, path: &Path, branch: &str) {
     }
 }
 
+/// Delete Cargo build output (`target/` carrying Cargo's CACHEDIR.TAG) at the worktree root or
+/// one level down. A released worker's worktree stays for review, but its build output (6-13 GB
+/// each) is regenerable and filled the disk when nothing removed it. Symlinks are never followed.
+fn remove_build_output(worktree: &Path) -> Vec<PathBuf> {
+    let is_real_dir = |p: &Path| std::fs::symlink_metadata(p).map(|m| m.is_dir()).unwrap_or(false);
+    let mut parents = vec![worktree.to_path_buf()];
+    if let Ok(entries) = std::fs::read_dir(worktree) {
+        parents.extend(entries.flatten().map(|e| e.path()).filter(|p| is_real_dir(p)));
+    }
+    let mut removed = Vec::new();
+    for target in parents.into_iter().map(|p| p.join("target")) {
+        if !is_real_dir(&target) || !target.join("CACHEDIR.TAG").is_file() {
+            continue;
+        }
+        match std::fs::remove_dir_all(&target) {
+            Ok(()) => removed.push(target),
+            Err(e) => tracing::warn!("couldn't remove build output {}: {e:#}", target.display()),
+        }
+    }
+    removed
+}
+
 #[cfg(not(test))]
 pub(crate) async fn start_agent(state: &AppState, id: &str) -> Result<()> {
     crate::code_start_local(state, id.to_owned()).await
@@ -1080,7 +1102,7 @@ async fn start(state: &AppState, p: &Plan) -> Result<Value> {
 
 /// Run `member_release`: stop the worker, revoke its bridge token and free its place.
 pub async fn member_release(state: &AppState, desk: &str, args: &Value) -> Result<Value> {
-    let worker = {
+    let (worker, worktree) = {
         let tdb = TeamsDb::open(&state.data_dir)?;
         let c = Caller::of(&tdb, desk)?;
         if tdb.dispatched(desk)? {
@@ -1097,9 +1119,11 @@ pub async fn member_release(state: &AppState, desk: &str, args: &Value) -> Resul
         if !matches!(item.status.as_str(), "done" | "dropped" | "awaiting-review") {
             bail!("{} is {}; a worker is released once its item is done, dropped or awaiting-review", item.id, item.status);
         }
+        // Looked up before detach; a missing or escaped path only skips the build-output cleanup.
+        let worktree = tdb.assigned_worktree(&c.team, &item_id, Some(&worker)).ok();
         tdb.detach(&c.team.id, &m.session_id)?;
         changed(state, &tdb, &c.team.id, &format!("{worker} released from {}", item.id));
-        worker
+        (worker, worktree)
     };
     if let Some(bridge) = state.agent_message_bridge.get() {
         bridge.revoke(&worker);
@@ -1107,6 +1131,10 @@ pub async fn member_release(state: &AppState, desk: &str, args: &Value) -> Resul
     // Archived, so no later message restarts it with a fresh token (code_start_local and message delivery refuse it).
     crate::archive_code_session(state, &worker, true).await?;
     (state.emit)("mesh://changed", serde_json::json!({ "tables": ["code_sessions"] }));
+    // After archive, so the worker can no longer be building into it.
+    if let Some(path) = worktree {
+        tokio::task::spawn_blocking(move || remove_build_output(&path));
+    }
     Ok(json!({ "released": worker }))
 }
 
@@ -1114,6 +1142,30 @@ pub async fn member_release(state: &AppState, desk: &str, args: &Value) -> Resul
 mod tests {
     use super::*;
     use crate::teams::{Ack, NewTeam, TeamsDb};
+
+    #[test]
+    fn released_worktree_loses_only_tagged_cargo_build_output() {
+        let wt = std::env::temp_dir().join(format!("pb-build-out-{}", crate::db::new_id()));
+        let tag = |d: &Path| { std::fs::create_dir_all(d.join("debug")).unwrap(); std::fs::write(d.join("CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55").unwrap(); };
+        tag(&wt.join("target"));
+        tag(&wt.join("src-tauri/target"));
+        tag(&wt.join("a/b/target")); // deeper than one level: kept
+        std::fs::create_dir_all(wt.join("crate/target")).unwrap(); // no tag: not Cargo's, kept
+        std::fs::write(wt.join("src-tauri/main.rs"), "").unwrap();
+        let outside = std::env::temp_dir().join(format!("pb-build-out-ext-{}", crate::db::new_id()));
+        tag(&outside.join("target"));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, wt.join("linked")).unwrap();
+
+        let mut removed = remove_build_output(&wt);
+        removed.sort();
+        assert_eq!(removed, vec![wt.join("src-tauri/target"), wt.join("target")]);
+        assert!(wt.join("src-tauri/main.rs").is_file());
+        assert!(wt.join("a/b/target").is_dir() && wt.join("crate/target").is_dir());
+        assert!(outside.join("target").is_dir(), "a symlinked folder is never followed");
+        let _ = std::fs::remove_dir_all(&wt);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
 
     #[test]
     fn stricter_picks_the_less_permissive_mode() {
