@@ -4,6 +4,7 @@
   python3 -m unittest scripts.test_scratch_rig
   # or from scripts/: python3 -m unittest test_scratch_rig
 """
+import os
 import pathlib
 import socket
 import sys
