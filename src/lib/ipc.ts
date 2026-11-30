@@ -487,7 +487,7 @@ export interface MeshMember {
   url: string | null;
   admittedAt: number;
   approver: string;
-  /** "remote" for a phone that only drives other members' work. */
+  /** "remote" for a phone that drives other members' work, "observer" for a read-only one. */
   role?: string | null;
   /** Its handshake with this computer failed on the passphrase. */
   authFailed?: boolean;

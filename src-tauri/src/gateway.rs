@@ -41,14 +41,64 @@ const CODE_METHODS: &[&str] = &[
     "code.image",
     "code.auto_title",
 ];
+/// Everything an observer (read-only phone) may call: what Central v1 needs. Any other method,
+/// including one added later, is refused until it is listed here. `remote.subscribe` is further
+/// limited to the index topic (see [`observer_allows`]).
+pub(crate) const OBSERVER_METHODS: &[&str] = &[
+    "remote.index",
+    "remote.session_status",
+    "remote.subscribe",
+    "remote.unsubscribe",
+    "remote.members",
+    "remote.leave",
+];
+
+/// Whether `from` is limited to [`OBSERVER_METHODS`]. Fails closed: only a phone whose signed
+/// record verifies as `remote` gets the full set, so a missing or unverifiable record, or a
+/// database error, restricts.
+pub(crate) fn is_restricted(db: &crate::db::Db, from: &str) -> bool {
+    use crate::mesh::members;
+    // The role is re-verified against its signature: a synced row can't raise it by editing.
+    !matches!(members::get(db, from), Ok(Some(m))
+        if m.is_remote() && !m.is_removed() && matches!(members::verify_record(db, &m), Ok(true)))
+}
+
+/// Allow `method` for an observer, or say why not.
+pub(crate) fn observer_allows(method: &str, params: &Value) -> Result<()> {
+    if !OBSERVER_METHODS.contains(&method) {
+        bail!("{method} isn't available to an observer");
+    }
+    // Session topics stream transcripts and tool output; an observer gets the index only.
+    if method == "remote.subscribe" {
+        let topics = params["topics"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if topics.iter().any(|t| t["topic"].as_str() != Some(crate::mesh::remote::TOPIC_INDEX)) {
+            bail!("an observer can only subscribe to the index");
+        }
+    }
+    Ok(())
+}
+
 /// Largest attachment a phone may upload.
 const MAX_UPLOAD: u64 = 200 * 1024 * 1024;
 
 pub(crate) async fn call(state: &AppState, from: &str, method: &str, p: &Value) -> Result<Value> {
     let s = |k: &str| p[k].as_str().map(str::to_owned).ok_or_else(|| anyhow!("missing {k}"));
     let db = &state.db;
+    let restricted = is_restricted(db, from);
+    if restricted {
+        observer_allows(method, p)?;
+    }
     Ok(match method {
-        "remote.index" => index(state)?,
+        "remote.index" => {
+            let mut v = index(state)?;
+            // Replies in progress carry their text and reasoning, and conversations their system
+            // prompts; an observer gets the Code session list only.
+            if restricted {
+                v["streams"] = json!([]);
+                v["conversations"] = json!([]);
+            }
+            v
+        }
         "remote.catalog" => json!({
             "providers": providers::list_with_key_flag(db)?,
             "models": db.list_models()?,
@@ -455,5 +505,49 @@ mod tests {
         assert!(has_folder(&list, "/home/me/inkstash//"));
         assert!(!has_folder(&list, "/home/me/ink"));
         assert!(has_folder(&["/".to_owned()], "/"));
+    }
+}
+
+#[cfg(test)]
+mod observer_tests {
+    use super::*;
+
+    /// Every `"remote.x"` / `"mesh.x"` method name the phone-facing code mentions.
+    fn methods_in(src: &str) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        for part in src.split('"').skip(1).step_by(2) {
+            let ok = |c: char| c.is_ascii_lowercase() || c == '_' || c == '.';
+            if (part.starts_with("remote.") || part.starts_with("mesh.")) && part.chars().all(ok) && !part.ends_with('.') {
+                out.insert(part.to_owned());
+            }
+        }
+        out
+    }
+
+    /// The whole method table: the gateway's `call`, the phone transport's `remote_rpc`, and the
+    /// Code commands. An observer gets exactly `OBSERVER_METHODS`; a method added to either
+    /// table later is refused until someone lists it, because the policy is an allowlist.
+    #[test]
+    fn an_observer_is_refused_every_method_but_its_allowlist() {
+        let mut table = methods_in(include_str!("gateway.rs").split("#[cfg(test)]").next().unwrap());
+        let node = include_str!("mesh/node.rs");
+        let rpc = node.split("fn remote_rpc").nth(1).unwrap().split("fn plan_subscribe").next().unwrap();
+        table.extend(methods_in(rpc));
+        table.insert("mesh.file".into());
+        table.extend(CODE_METHODS.iter().map(|m| format!("remote.code:{m}")));
+        assert!(table.len() > 30, "scan found too little of the table: {table:?}");
+        let params = json!({ "topics": [{ "topic": "index" }] });
+        for m in &table {
+            let allowed = OBSERVER_METHODS.contains(&m.as_str());
+            assert_eq!(observer_allows(m, &params).is_ok(), allowed, "{m}");
+        }
+        // Every allowlisted name is a real method, not a typo that is silently never reachable.
+        for m in OBSERVER_METHODS {
+            assert!(table.contains(*m), "{m} is allowlisted but not in the method table");
+        }
+        assert!(observer_allows("remote.code", &Value::Null).is_err());
+        assert!(observer_allows("remote.future_method", &Value::Null).is_err());
+        assert!(observer_allows("remote.subscribe", &json!({ "topics": [{ "topic": "session:1" }] })).is_err());
+        assert!(observer_allows("remote.subscribe", &json!({ "topics": [{ "topic": "index" }, { "topic": "chat:1" }] })).is_err());
     }
 }
