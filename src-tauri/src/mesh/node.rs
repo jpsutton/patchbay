@@ -2437,7 +2437,7 @@ impl Inner {
             self.st.lock().unwrap().circuits.remove(&circuit);
             return;
         }
-        let Some(frame) = data.and_then(|d| B64.decode(d).ok()) else { return };
+        let Some(frame) = data.and_then(|d| relay_frame(&d)) else { return };
         let existing = self.st.lock().unwrap().circuits.get(&circuit).cloned();
         match existing {
             Some(tx) => {
@@ -2539,7 +2539,9 @@ impl Inner {
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         // The member record decides, not the role the peer announced.
-        let observer = !members::get(&self.db, &node).ok().flatten().is_some_and(|m| m.is_remote() && !m.is_removed());
+        let observer = !members::get(&self.db, &node).ok().flatten().is_some_and(|m| {
+            m.is_remote() && !m.is_removed() && matches!(members::verify_record(&self.db, &m), Ok(true))
+        });
         if !observer {
             sec.set_max_message(handshake::MAX_MESSAGE);
         }
@@ -3015,6 +3017,29 @@ fn hostname() -> Option<String> {
         .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
+}
+
+/// Longest base64 text of one relayed frame: every Noise frame is at most 65,535 bytes.
+const RELAY_FRAME_B64_MAX: usize = 65_535_usize.div_ceil(3) * 4;
+
+/// A relayed frame, refused before it is decoded or queued when it is longer than any valid frame.
+fn relay_frame(data: &str) -> Option<Vec<u8>> {
+    if data.len() > RELAY_FRAME_B64_MAX {
+        return None;
+    }
+    B64.decode(data).ok()
+}
+
+#[cfg(test)]
+mod relay_frame_tests {
+    use super::*;
+
+    #[test]
+    fn a_relayed_frame_over_a_noise_frame_is_dropped_before_decoding() {
+        assert_eq!(relay_frame(&B64.encode(vec![1u8; 65_535])).map(|f| f.len()), Some(65_535));
+        assert!(relay_frame(&B64.encode(vec![1u8; 65_536 + 3])).is_none());
+        assert!(relay_frame(&"A".repeat(10 * 1024 * 1024)).is_none());
+    }
 }
 
 #[cfg(test)]
