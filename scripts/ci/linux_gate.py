@@ -124,11 +124,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--repo", required=True)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--cmd", help="test harness: run this shell snippet in the mounted tree instead of the workflow steps")
     ap.add_argument("--colima-profile", default="patchbay-ci")
     args = ap.parse_args()
     repo = Path(args.repo).resolve()
     try:
-        steps = linux_steps((repo / WORKFLOW).read_text())
+        steps = [(".", args.cmd)] if args.cmd else linux_steps((repo / WORKFLOW).read_text())
         pkgs = apt_packages((repo / DEPS).read_text())
     except OSError as e:
         return verdict("FAIL", t0, f"cannot read {e.filename}")
