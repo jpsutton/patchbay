@@ -3094,7 +3094,14 @@ async fn create_agent_session_model_is_stored_launched_or_refused() {
     *a.state.code.test_started.lock().unwrap() = Some(started_tx);
     let cwd = proj.to_string_lossy().into_owned();
 
-    let err = create_agent_session(&a.state, &sa.id, &cwd, "x", None, None, Some("pb-nope")).await.unwrap_err();
+    // Without the check the create proceeds to start the agent and waits on it, so bound the wait.
+    let refused = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        create_agent_session(&a.state, &sa.id, &cwd, "x", None, None, Some("pb-nope")),
+    )
+    .await
+    .expect("an unknown model must be refused up front, not start an agent");
+    let err = refused.unwrap_err();
     assert!(err.to_string().contains("unknown model"), "{err}");
     assert_eq!(a.state.db.count_created_by(&sa.id).unwrap(), 0);
 
