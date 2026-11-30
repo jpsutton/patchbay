@@ -378,6 +378,17 @@ def stop_proc(proc, label):
     print(f"STOPPED {label} pid={proc.pid}")
 
 
+def gateway_final_verdict(*, ok: bool, gate_failed: bool, interrupted: bool) -> str:
+    """Final GATEWAY status word. Interrupted runs never report PASS (slice-5 gate)."""
+    if interrupted:
+        return "INTERRUPTED"
+    if gate_failed:
+        return "GATE_FAIL"
+    if ok:
+        return "PASS"
+    return "FAIL"
+
+
 def gateway(args):
     """Start an isolated patchbayd mesh node for Central mobile tests. See module docstring."""
     bin_path = pathlib.Path(args.bin or os.environ.get("PATCHBAYD_BIN", "")).expanduser()
@@ -428,6 +439,7 @@ def gateway(args):
     mock = daemon = approve_proc = None
     ok = True
     gate_failed = False
+    interrupted = False
     cleaned = False
     token_file = data_dir / "web-token"
 
@@ -471,10 +483,13 @@ def gateway(args):
         if not args.keep_data and data_dir.exists():
             print(f"error: data-dir still present: {data_dir}", file=sys.stderr)
             ok = False
-        print("GATEWAY", "PASS" if ok and not gate_failed else ("GATE_FAIL" if gate_failed else "FAIL"))
+        # Slice-5 / CI gates on GATEWAY PASS — never print PASS after SIGINT/SIGTERM.
+        print("GATEWAY", gateway_final_verdict(ok=ok, gate_failed=gate_failed, interrupted=interrupted))
 
     def _on_signal(signum, _frame):
+        nonlocal interrupted
         print(f"signal {signum}; tearing down", flush=True)
+        interrupted = True
         cleanup()
         raise SystemExit(1)
 

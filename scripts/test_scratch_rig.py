@@ -148,5 +148,42 @@ class ArgParseTests(unittest.TestCase):
         self.assertTrue(callable(rig.listener_gate_violations))
 
 
+class GatewayFinalVerdictTests(unittest.TestCase):
+    def test_pass_only_on_clean_success(self):
+        self.assertEqual(
+            rig.gateway_final_verdict(ok=True, gate_failed=False, interrupted=False),
+            "PASS",
+        )
+
+    def test_interrupted_never_pass_even_when_ok(self):
+        # SIGINT/SIGTERM during --hold after a healthy start must not say PASS.
+        self.assertEqual(
+            rig.gateway_final_verdict(ok=True, gate_failed=False, interrupted=True),
+            "INTERRUPTED",
+        )
+        self.assertEqual(
+            rig.gateway_final_verdict(ok=False, gate_failed=False, interrupted=True),
+            "INTERRUPTED",
+        )
+        self.assertEqual(
+            rig.gateway_final_verdict(ok=False, gate_failed=True, interrupted=True),
+            "INTERRUPTED",
+        )
+
+    def test_fail_and_gate_fail(self):
+        self.assertEqual(
+            rig.gateway_final_verdict(ok=False, gate_failed=False, interrupted=False),
+            "FAIL",
+        )
+        self.assertEqual(
+            rig.gateway_final_verdict(ok=False, gate_failed=True, interrupted=False),
+            "GATE_FAIL",
+        )
+        self.assertEqual(
+            rig.gateway_final_verdict(ok=True, gate_failed=True, interrupted=False),
+            "GATE_FAIL",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
