@@ -3146,11 +3146,22 @@ pub(crate) async fn create_agent_session(
     // models table doesn't know would be dropped at launch and the agent's default used, so refuse it.
     let requested = match model {
         Some(m) => {
-            let id = [m, code::grok_config::model_ref_from_key(m).unwrap_or(m)]
-                .into_iter()
-                .find(|id| state.db.get_model(id).ok().flatten().is_some())
-                .ok_or_else(|| anyhow::anyhow!("unknown model {m}; use a model id from Patchbay's model list"))?;
-            Some(id.to_owned())
+            // Only these agents start on the session's model_ref; the others take theirs from Settings.
+            if !matches!(agent.as_str(), "patchbay" | "grok") {
+                anyhow::bail!("the model argument only applies to the patchbay and grok agents, not {agent}; omit model");
+            }
+            let mut hits = Vec::new();
+            for id in [m, code::grok_config::model_ref_from_key(m).unwrap_or(m)] {
+                if !hits.contains(&id) && state.db.get_model(id)?.is_some() {
+                    hits.push(id);
+                }
+            }
+            // A bare id that is itself `pb-<other id>` could mean two models; never guess.
+            match hits.as_slice() {
+                [id] => Some((*id).to_owned()),
+                [] => anyhow::bail!("unknown model {:?}; use a model id from Patchbay's model list", m.chars().take(80).collect::<String>()),
+                _ => anyhow::bail!("model {:?} matches two models; pass the bare id", m.chars().take(80).collect::<String>()),
+            }
         }
         None => None,
     };

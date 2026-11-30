@@ -3074,7 +3074,7 @@ async fn create_agent_session_model_is_stored_launched_or_refused() {
         grok_home: None, gemini_home: None,
     };
     a.state.db.upsert_provider(&prov, Some("mock-key")).unwrap();
-    for id in ["m-one", "m-two"] {
+    for id in ["m-one", "m-two", "m-three", "pb-m-three"] {
         a.state
             .db
             .upsert_model(&crate::db::Model {
@@ -3103,6 +3103,13 @@ async fn create_agent_session_model_is_stored_launched_or_refused() {
     .expect("an unknown model must be refused up front, not start an agent");
     let err = refused.unwrap_err();
     assert!(err.to_string().contains("unknown model"), "{err}");
+    assert_eq!(a.state.db.count_created_by(&sa.id).unwrap(), 0);
+    // `pb-m-three` is both a bare id and the picker key of `m-three`: refuse rather than guess.
+    let err = create_agent_session(&a.state, &sa.id, &cwd, "x", None, None, Some("pb-m-three")).await.unwrap_err();
+    assert!(err.to_string().contains("matches two models"), "{err}");
+    // An agent that takes its model from Settings can't honor one, so the argument is refused.
+    let err = create_agent_session(&a.state, &sa.id, &cwd, "x", None, Some("opencode"), Some("m-two")).await.unwrap_err();
+    assert!(err.to_string().contains("only applies"), "{err}");
     assert_eq!(a.state.db.count_created_by(&sa.id).unwrap(), 0);
 
     let create = create_agent_session(&a.state, &sa.id, &cwd, "x", None, None, Some("pb-m-two"));
