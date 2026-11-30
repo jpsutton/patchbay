@@ -1263,4 +1263,37 @@ mod tests {
             assert_eq!((&r["state"], &r["question"]), (&json!("unknown"), &Value::Null), "{bad}");
         }
     }
+
+    /// Size report for the observer reply cap (scratch fixtures only): the wire size of
+    /// `remote.session_status` and the observer view of `remote.index` at 200 and 1,000
+    /// sessions, as `Msg::RpcResult` JSON. Run: `cargo test --lib observer_size_report -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "size report"]
+    fn observer_size_report() {
+        let (st, dir) = state();
+        let mut made = 0usize;
+        for n in [200usize, 1000] {
+            while made < n {
+                let s = st.db.create_code_session(&format!("/work/fixture/project-{made:04}/{}", "sub/".repeat(6)), Some("fixture:model"), "claude", "default").unwrap();
+                let title = format!("Fixture session {made}: {}", "refactor the widget pipeline ".repeat(3));
+                st.db.update_code_session(&s.id, Some(&format!("acp-{}", s.id)), Some(&title), None).unwrap();
+                made += 1;
+            }
+            let status = serde_json::to_vec(&json!({ "id": 1, "ok": envelope(&st, MESH).unwrap(), "err": null })).unwrap().len();
+            // The observer view `gateway::call` builds: streams and conversations emptied.
+            let mut idx = crate::gateway::index(&st).unwrap();
+            idx["streams"] = json!([]);
+            idx["conversations"] = json!([]);
+            let index = serde_json::to_vec(&json!({ "id": 1, "ok": idx, "err": null })).unwrap().len();
+            println!("SIZE sessions={n} remote.session_status={status} remote.index_observer={index}");
+        }
+        // The largest event an observer gets: `remote://live` (id lists), and a nudge (null).
+        let ids = |n: usize| (0..n).map(|i| format!("{:036}", i)).collect::<std::collections::BTreeSet<_>>();
+        for n in [10usize, 1000] {
+            let live = patchbay_mesh::remote::Live { permissions: ids(n), questions: ids(n), ..Default::default() };
+            let ev = serde_json::to_vec(&json!({ "name": "remote://live", "payload": { "id": "s", "live": live } })).unwrap().len();
+            println!("SIZE live_event open_permissions={n} open_questions={n} bytes={ev}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

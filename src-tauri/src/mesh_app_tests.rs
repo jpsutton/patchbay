@@ -726,6 +726,101 @@ async fn an_observer_may_only_read_its_allowlist() {
     assert!(e.contains("missing conversationId"), "remote phone should reach the handler: {e}");
 }
 
+/// Two computers still exchange a message far over an observer's cap (5 MiB, one sync message
+/// split into ~80 Noise frames, each under the WebSocket limit): the 256 MiB path and the
+/// WebSocket frame limit coexist.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_link_still_carries_a_message_over_the_observer_cap() {
+    let (a, b) = (node("alpha-bigsync"), node("bravo-bigsync"));
+    link(&a, &b).await;
+    let big = "y".repeat(5 * 1024 * 1024);
+    let s = a.state.db.create_code_session("/tmp/bigsync", None, "grok", "default").unwrap();
+    a.state.db.update_code_session(&s.id, None, Some(&big), None).unwrap();
+    until("B receives the 5 MiB title", 30, || {
+        b.state.db.get_code_session(&s.id).ok().flatten().is_some_and(|c| c.title.len() == big.len())
+    })
+    .await;
+}
+
+/// An observer joined to gateway `a` (with `b` beside it) and online.
+async fn online_observer(a: &Node, b: &Node) -> Phone {
+    let p = phone();
+    let pid = join_observer(a, &p, "viewer").await;
+    let mut approved = false;
+    for _ in 0..100 {
+        if a.state.mesh.approve(&pid).await.is_ok() {
+            approved = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(approved, "A never approved the observer");
+    until("observer online", 10, || p.client.status()["phase"] == "online").await;
+    until("B knows the observer", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_observer())).await;
+    p
+}
+
+/// Sessions whose titles make `remote.index` far bigger than an observer takes.
+fn bloat_index(a: &Node) {
+    let big = "x".repeat(1024 * 1024);
+    for _ in 0..5 {
+        let s = a.state.db.create_code_session("/tmp/bloat", None, "grok", "default").unwrap();
+        a.state.db.update_code_session(&s.id, None, Some(&big), None).unwrap();
+    }
+}
+
+/// The gateway won't send an observer more than its cap: it answers with a normal error, the
+/// connection stays up, and a small request still works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_over_cap_reply_to_an_observer_is_an_error_not_a_hang() {
+    let (a, b) = (node("alpha-cap"), node("bravo-cap"));
+    link(&a, &b).await;
+    let p = online_observer(&a, &b).await;
+    bloat_index(&a);
+    let e = tokio::time::timeout(Duration::from_secs(20), p.client.rpc("remote.index", Value::Null))
+        .await
+        .expect("an over-cap reply must not hang")
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("reply too large"), "{e:#}");
+    assert_eq!(p.client.status()["phase"], "online", "the connection should stay up");
+    p.client.rpc("remote.members", Value::Null).await.unwrap();
+}
+
+/// A gateway that does send an over-cap reply (a mismatched or hostile one) is cut off by the
+/// observer's cap: typed error shown, and the reconnect backs off instead of looping.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_observer_drops_an_over_cap_reply_and_backs_off() {
+    let (a, b) = (node("alpha-hostile"), node("bravo-hostile"));
+    link(&a, &b).await;
+    let p = online_observer(&a, &b).await;
+    bloat_index(&a);
+    crate::mesh::node::NO_OBSERVER_FIT.lock().unwrap().push(a.state.mesh.node_id().to_owned());
+    let r = tokio::time::timeout(Duration::from_secs(30), p.client.rpc("remote.index", Value::Null)).await;
+    assert!(r.expect("must not hang").is_err());
+    until("the over-cap error is shown", 10, || {
+        p.client.status()["error"].as_str().is_some_and(|e| e.contains("reply too large"))
+    })
+    .await;
+    // Backoff: no immediate reconnect.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_ne!(p.client.status()["phase"], "online", "reconnected without waiting");
+    // The same reply comes back on every reconnect: over a fixed window the number of
+    // connections stays small (waits 2s, 4s, 8s...), never a hot loop.
+    let (mut connects, mut was_online) = (0, false);
+    let end = tokio::time::Instant::now() + Duration::from_secs(12);
+    while tokio::time::Instant::now() < end {
+        let online = p.client.status()["phase"] == "online";
+        if online && !was_online {
+            connects += 1;
+            let _ = tokio::time::timeout(Duration::from_secs(5), p.client.rpc("remote.index", Value::Null)).await;
+        }
+        was_online = online;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!((1..=3).contains(&connects), "{connects} reconnects in 12s");
+    assert!(p.client.status()["error"].as_str().is_some_and(|e| e.contains("reply too large")));
+}
+
 /// A computer that predates the role would treat an observer's record as a full member, so the
 /// gateway refuses to sign one and names the computer to update.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
