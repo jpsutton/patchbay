@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Unit tests for scratch_rig.py helpers and gateway gate logic.
+
+  python3 -m unittest scripts.test_scratch_rig
+  # or from scripts/: python3 -m unittest test_scratch_rig
+"""
+import pathlib
+import socket
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(pathlib.Path(__file__).parent))
+import scratch_rig as rig
+
+
+class ScopeTagTests(unittest.TestCase):
+    def test_scope_tag_is_16_hex_chars(self):
+        tag = rig.scope_tag("/tmp/patchbay-rig-test-scope")
+        self.assertEqual(len(tag), 16)
+        self.assertRegex(tag, r"^[0-9a-f]{16}$")
+
+    def test_scope_tag_stable_for_same_path(self):
+        p = "/tmp/patchbay-rig-test-scope-stable"
+        self.assertEqual(rig.scope_tag(p), rig.scope_tag(p))
+
+
+class FreePortTests(unittest.TestCase):
+    def test_free_port_avoids_forbidden(self):
+        port = rig.free_port()
+        self.assertNotIn(port, (41890, 4420, 8765))
+        self.assertGreater(port, 0)
+
+    def test_free_port_prefers_when_available(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            prefer = s.getsockname()[1]
+        # prefer is free again after the with-block
+        got = rig.free_port(prefer)
+        self.assertEqual(got, prefer)
+
+
+class ListenerGateTests(unittest.TestCase):
+    def test_loopback_ok(self):
+        self.assertEqual(rig.listener_gate_violations(["127.0.0.1:41901", "127.0.0.1:47012"]), [])
+
+    def test_ipv6_loopback_ok(self):
+        self.assertEqual(rig.listener_gate_violations(["[::1]:41901"]), [])
+
+    def test_forbidden_mesh_port(self):
+        bad = rig.listener_gate_violations(["127.0.0.1:41890"])
+        self.assertTrue(any("41890" in x for x in bad))
+
+    def test_non_loopback(self):
+        bad = rig.listener_gate_violations(["0.0.0.0:41901"])
+        self.assertTrue(any("non-loopback" in x for x in bad))
+        bad2 = rig.listener_gate_violations(["192.168.1.10:41901"])
+        self.assertTrue(any("non-loopback" in x for x in bad2))
+
+    def test_is_loopback_helpers(self):
+        self.assertTrue(rig.is_loopback_listen("127.0.0.1:9"))
+        self.assertTrue(rig.is_loopback_listen("[::1]:9"))
+        self.assertFalse(rig.is_loopback_listen("0.0.0.0:9"))
+        self.assertFalse(rig.is_loopback_listen("10.0.0.1:9"))
+
+
+class KeychainCleanupTests(unittest.TestCase):
+    def test_delete_scoped_filters_by_suffix(self):
+        with mock.patch.object(rig, "keychain_accounts", return_value=[
+            "mesh:passphrase",
+            "mesh:passphrase#aabbccddeeff0011",
+            "prov-1#aabbccddeeff0011",
+            "other#deadbeefdeadbeef",
+        ]), mock.patch("subprocess.run") as run:
+            run.return_value = mock.Mock(returncode=0)
+            deleted = rig.delete_scoped_keychain("aabbccddeeff0011")
+        self.assertEqual(len(deleted), 2)
+        self.assertEqual(run.call_count, 2)
+        accounts = []
+        for c in run.call_args_list:
+            argv = list(c.args[0]) if c.args and isinstance(c.args[0], (list, tuple)) else list(c.args)
+            accounts.append(argv[argv.index("-a") + 1])
+        self.assertIn("mesh:passphrase#aabbccddeeff0011", accounts)
+        self.assertIn("prov-1#aabbccddeeff0011", accounts)
+        self.assertNotIn("mesh:passphrase", accounts)
+
+
+class UiStubTests(unittest.TestCase):
+    def test_ensure_ui_dir_writes_index(self):
+        with tempfile.TemporaryDirectory() as d:
+            ui = rig.ensure_ui_dir(pathlib.Path(d) / "ui")
+            self.assertTrue((ui / "index.html").is_file())
+
+
+class ArgParseTests(unittest.TestCase):
+    def test_gateway_subcommand_exists(self):
+        # Smoke: module exposes gateway helpers used by CLI.
+        self.assertTrue(callable(rig.gateway))
+        self.assertTrue(callable(rig.gateway_approve))
+        self.assertTrue(callable(rig.listener_gate_violations))
+
+
+if __name__ == "__main__":
+    unittest.main()

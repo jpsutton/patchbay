@@ -5,8 +5,16 @@ the unscoped keychain entries (names hashed, never a value); launches the scratc
 path (never from /Applications); tears down everything the scratch identifier created.
 
   scratch_rig.py run <path/to/Patchbay Scratch.app> [--settle SECONDS]   # exit 1 on any change
+
+Gateway mode (daemon path for Central mobile slice 5 / pb-20261130-04): starts patchbayd with a
+scratch --data-dir (real HOME, no HOME override), mesh listen on loopback (not :41890), seeds a
+mock-model Code session with a pending question, can script-approve a joining phone, holds until
+interrupt, and removes every keychain item scoped to the rig's data dir.
+
+  scratch_rig.py gateway --bin <patchbayd> [--hold] [--mesh-port N] [--web-port N] ...
+  scratch_rig.py gateway-approve --ws-url ws://127.0.0.1:WEB/ws --token-file F --phone NAME
 """
-import argparse, hashlib, json, os, pathlib, re, signal, subprocess, sys, time
+import argparse, hashlib, json, os, pathlib, re, secrets, signal, socket, subprocess, sys, tempfile, time
 
 HOME = pathlib.Path.home()
 LIB = HOME / "Library"
@@ -15,6 +23,11 @@ LIVE = LIB / "Application Support" / LIVE_ID
 SCRATCH = LIB / "Application Support" / SCRATCH_ID
 LSREGISTER = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 SCRATCH_ROOTS = ["Application Support", "Caches", "WebKit", "HTTPStorages", "Preferences", "Saved Application State", "Logs"]
+SCRIPTS = pathlib.Path(__file__).resolve().parent
+REPO = SCRIPTS.parent
+MESH_DEFAULT_PORT = 41890
+KEYRING_SERVICE = LIVE_ID
+FORBIDDEN_MESH_PORT = MESH_DEFAULT_PORT
 
 
 def sh(*a, check=False):
@@ -45,6 +58,17 @@ def keychain_lines(service):
     return accts
 
 
+def keychain_accounts(service):
+    """Raw account names (not redacted) under `service`; attributes only, no values."""
+    accts = []
+    for rec in re.split(r"\nkeychain:", "\n" + sh("security", "dump-keychain")):
+        if f'"svce"<blob>="{service}"' in rec:
+            m = re.search(r'"acct"<blob>="([^"]*)"', rec)
+            if m:
+                accts.append(m.group(1))
+    return accts
+
+
 def redact(acct):
     base, _, scope = acct.partition("#")
     return hashlib.sha256(base.encode()).hexdigest()[:8] + (f"#{scope}" if scope else "")
@@ -58,7 +82,13 @@ def snapshot():
 
 
 def scope_tag(path):
-    return hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:16]
+    """Match src-tauri mesh::keys::keyring_scope: first 8 bytes of SHA-256 of the canonical path."""
+    p = pathlib.Path(path)
+    try:
+        p = p.resolve(strict=False)
+    except OSError:
+        p = p.absolute()
+    return hashlib.sha256(str(p).encode()).hexdigest()[:16]
 
 
 def scratch_leftovers():
@@ -84,6 +114,89 @@ def open_paths(pid):
 
 def diff(a, b):
     return {k: (a[k], b[k]) for k in a if a[k] != b[k]}
+
+
+def free_port(prefer=None, forbid=(FORBIDDEN_MESH_PORT, 4420, 8765)):
+    """Pick a free loopback TCP port. Prefer `prefer` when free and allowed; never return forbid."""
+    if prefer is not None and prefer not in forbid:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(("127.0.0.1", prefer))
+                return prefer
+            except OSError:
+                pass
+    for _ in range(64):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        if port not in forbid:
+            return port
+    raise RuntimeError("could not find a free loopback port")
+
+
+def is_loopback_listen(addr):
+    """True when `addr` (host:port from lsof) is loopback only."""
+    host, _, _port = addr.rpartition(":")
+    host = host.strip("[]")
+    return host in ("127.0.0.1", "::1", "localhost")
+
+
+def listener_gate_violations(ports, forbidden_port=FORBIDDEN_MESH_PORT):
+    """Return human-readable violations for gateway mode. Empty list = pass."""
+    bad = []
+    for p in ports:
+        if p.endswith(f":{forbidden_port}"):
+            bad.append(f"forbidden port {forbidden_port} in use: {p}")
+        if not is_loopback_listen(p):
+            bad.append(f"non-loopback listen: {p}")
+    return bad
+
+
+def delete_scoped_keychain(scope, service=KEYRING_SERVICE):
+    """Delete every generic-password item under `service` whose account ends with #<scope>. Returns deleted accounts (redacted)."""
+    deleted = []
+    for acct in keychain_accounts(service):
+        if acct.endswith(f"#{scope}"):
+            subprocess.run(
+                ["security", "delete-generic-password", "-s", service, "-a", acct],
+                capture_output=True,
+                text=True,
+            )
+            deleted.append(redact(acct))
+    return sorted(deleted)
+
+
+def scoped_keychain_left(scope, service=KEYRING_SERVICE):
+    return sorted(redact(a) for a in keychain_accounts(service) if a.endswith(f"#{scope}"))
+
+
+def write_private(path, text):
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    os.chmod(path, 0o600)
+
+
+def wait_file(path, timeout=60):
+    deadline = time.time() + timeout
+    path = pathlib.Path(path)
+    while time.time() < deadline:
+        if path.is_file() and path.stat().st_size > 0:
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def wait_port(host, port, timeout=60):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=1):
+                return True
+        except OSError:
+            time.sleep(0.2)
+    return False
 
 
 def run(app, settle):
@@ -139,11 +252,379 @@ def run(app, settle):
     return 0 if ok else 1
 
 
+def ensure_ui_dir(ui_dir):
+    """Minimal index.html so patchbayd --web can start; WS does not need the JS assets."""
+    ui_dir = pathlib.Path(ui_dir)
+    ui_dir.mkdir(parents=True, exist_ok=True)
+    index = ui_dir / "index.html"
+    if not index.is_file():
+        index.write_text("<!doctype html><title>rig-gateway</title><body>rig gateway</body>\n")
+    return ui_dir
+
+
+def make_project(path):
+    path = pathlib.Path(path)
+    if not (path / ".git").is_dir():
+        path.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-q"], cwd=path, check=True)
+        (path / "README.md").write_text("# Rig gateway project\n")
+        subprocess.run(["git", "add", "README.md"], cwd=path, check=True)
+        subprocess.run(
+            ["git", "-c", "user.name=rig", "-c", "user.email=rig@localhost", "commit", "-q", "-m", "start"],
+            cwd=path,
+            check=True,
+        )
+    return path
+
+
+def ws_cmd(*args, env=None, check=True):
+    script = SCRIPTS / "scratch_rig_ws.mjs"
+    if not script.is_file():
+        raise FileNotFoundError(f"missing {script}")
+    cmd = ["node", str(script), *args]
+    r = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd)} failed ({r.returncode}): {r.stderr.strip() or r.stdout.strip()}")
+    return r
+
+
+def stop_proc(proc, label):
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        proc.wait(20)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait(5)
+    print(f"STOPPED {label} pid={proc.pid}")
+
+
+def gateway(args):
+    """Start an isolated patchbayd mesh node for Central mobile tests. See module docstring."""
+    bin_path = pathlib.Path(args.bin or os.environ.get("PATCHBAYD_BIN", "")).expanduser()
+    if not args.bin and not bin_path.is_file():
+        cand = REPO / "src-tauri" / "target" / "debug" / "patchbayd"
+        if cand.is_file():
+            bin_path = cand
+    if not bin_path.is_file():
+        print("error: patchbayd binary required (--bin or PATCHBAYD_BIN)", file=sys.stderr)
+        return 2
+    if LIVE in pathlib.Path(args.data_dir).resolve().parents or pathlib.Path(args.data_dir).resolve() == LIVE:
+        print(f"error: data-dir must not be the live folder {LIVE}", file=sys.stderr)
+        return 2
+
+    # Ports: refuse the live mesh default unless this is an explicit gate-fail probe.
+    force_listen = args.force_mesh_listen
+    if force_listen:
+        mesh_listen = force_listen
+        # Parse port for printing; gate will catch the violation.
+        mesh_port = int(force_listen.rsplit(":", 1)[-1])
+        web_port = free_port(args.web_port)
+    else:
+        mesh_port = free_port(args.mesh_port, forbid=(FORBIDDEN_MESH_PORT, 4420, 8765))
+        if args.mesh_port == FORBIDDEN_MESH_PORT:
+            print(f"error: --mesh-port {FORBIDDEN_MESH_PORT} is forbidden (live mesh default)", file=sys.stderr)
+            return 2
+        web_port = free_port(args.web_port, forbid=(FORBIDDEN_MESH_PORT, 4420, 8765, mesh_port))
+        mesh_listen = f"127.0.0.1:{mesh_port}"
+    mock_port = free_port(args.mock_port, forbid=(FORBIDDEN_MESH_PORT, 4420, 8765, mesh_port, web_port))
+
+    data_dir = pathlib.Path(args.data_dir).expanduser().resolve()
+    data_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(data_dir, 0o700)
+    scope = scope_tag(data_dir)
+    ui_dir = ensure_ui_dir(args.ui_dir or (data_dir / "ui"))
+    project = make_project(args.project or (data_dir / "project"))
+    passphrase = secrets.token_hex(16)
+    pass_file = data_dir / "passphrase"
+    write_private(pass_file, passphrase + "\n")
+    seed_file = data_dir / "seed.json"
+    join_file = data_dir / "join.json"
+    log_dir = data_dir / "logs"
+    log_dir.mkdir(exist_ok=True)
+
+    before_scoped = set(scoped_keychain_left(scope))
+    before_unscoped = snapshot()["keychain_unscoped"]
+    mock = daemon = None
+    ok = True
+    gate_failed = False
+    token_file = data_dir / "web-token"
+
+    def cleanup():
+        nonlocal ok
+        # Leave mesh first so passphrase/data_key deletes happen through the product path when possible.
+        if token_file.is_file() and wait_port("127.0.0.1", web_port, timeout=1):
+            try:
+                ws_cmd(
+                    "leave",
+                    "--ws", f"ws://127.0.0.1:{web_port}/ws",
+                    "--token-file", str(token_file),
+                    check=False,
+                )
+            except Exception as e:
+                print(f"WARN mesh leave: {e}")
+        stop_proc(daemon, "patchbayd")
+        stop_proc(mock, "mock-llm")
+        deleted = delete_scoped_keychain(scope)
+        left_scoped = scoped_keychain_left(scope)
+        # Remove the scratch data dir unless the caller asked to keep it.
+        if not args.keep_data and data_dir.exists():
+            subprocess.run(["rm", "-rf", str(data_dir)])
+        after_unscoped = snapshot()["keychain_unscoped"]
+        # Gateway uses --data-dir under /tmp (or caller path), not the Scratch.app
+        # identifier — do not fail on unrelated desktop-scratch leftovers.
+        print(f"TEARDOWN scope={scope} deleted_keychain={deleted} left_scoped={left_scoped}")
+        print(f"TEARDOWN unscoped_keychain_unchanged={before_unscoped == after_unscoped} data_dir_exists={data_dir.exists()}")
+        if left_scoped:
+            print(f"error: scoped keychain leftovers remain: {left_scoped}", file=sys.stderr)
+            ok = False
+        if before_unscoped != after_unscoped:
+            print("error: unscoped keychain accounts changed", file=sys.stderr)
+            ok = False
+        # before_scoped entries that were not ours should remain; we only require our new ones gone.
+        newly = set(scoped_keychain_left(scope)) - before_scoped
+        if newly:
+            print(f"error: new scoped keychain entries remain: {sorted(newly)}", file=sys.stderr)
+            ok = False
+        if not args.keep_data and data_dir.exists():
+            print(f"error: data-dir still present: {data_dir}", file=sys.stderr)
+            ok = False
+        print("GATEWAY", "PASS" if ok and not gate_failed else ("GATE_FAIL" if gate_failed else "FAIL"))
+
+    print(f"GATEWAY starting bin={bin_path} data_dir={data_dir} scope={scope}")
+    print(f"GATEWAY ports web={web_port} mesh={mesh_port} mock={mock_port} listen={mesh_listen}")
+
+    mock_log = open(log_dir / "mock-llm.log", "w")
+    mock = subprocess.Popen(
+        [sys.executable, str(SCRIPTS / "mock-llm.py"), "--port", str(mock_port)],
+        stdout=mock_log,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    if not wait_port("127.0.0.1", mock_port, timeout=30):
+        print("error: mock-llm did not start", file=sys.stderr)
+        cleanup()
+        return 1
+
+    daemon_log = open(log_dir / "patchbayd.log", "w")
+    # Real HOME (never override). Isolated via --data-dir only.
+    env = os.environ.copy()
+    daemon = subprocess.Popen(
+        [
+            str(bin_path),
+            "--data-dir", str(data_dir),
+            "--listen", f"127.0.0.1:{web_port}",
+            "--ui-dir", str(ui_dir),
+        ],
+        stdout=daemon_log,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        env=env,
+        cwd=str(REPO) if (REPO / "dist").is_dir() else None,
+    )
+    if not wait_port("127.0.0.1", web_port, timeout=60):
+        print("error: patchbayd did not start; see", log_dir / "patchbayd.log", file=sys.stderr)
+        cleanup()
+        return 1
+    if not wait_file(token_file, timeout=30):
+        print("error: web-token never appeared", file=sys.stderr)
+        cleanup()
+        return 1
+
+    seed_env = os.environ.copy()
+    seed_env["E2E_PASSPHRASE"] = passphrase
+    try:
+        seed = ws_cmd(
+            "seed",
+            "--ws", f"ws://127.0.0.1:{web_port}/ws",
+            "--token-file", str(token_file),
+            "--name", args.name,
+            "--listen", mesh_listen,
+            "--mock-url", f"http://127.0.0.1:{mock_port}/v1",
+            "--project", str(project),
+            env=seed_env,
+        )
+        seed_json = json.loads(seed.stdout.strip().splitlines()[-1])
+        write_private(seed_file, json.dumps(seed_json, indent=2) + "\n")
+        print(f"GATEWAY seeded session={seed_json.get('session')} mesh={seed_json.get('meshName')}")
+    except Exception as e:
+        print(f"error: seed failed: {e}", file=sys.stderr)
+        ok = False
+        cleanup()
+        return 1
+
+    # Listener gate after mesh is listening.
+    time.sleep(args.settle)
+    ports = listeners(daemon.pid)
+    print(f"GATEWAY listening={ports}")
+    violations = listener_gate_violations(ports)
+    # Also require the mesh port we asked for (when loopback) to show up, unless force-fail.
+    if not force_listen:
+        mesh_addrs = [p for p in ports if p.endswith(f":{mesh_port}")]
+        if not mesh_addrs:
+            violations.append(f"mesh port {mesh_port} not listening")
+        for p in mesh_addrs:
+            if not is_loopback_listen(p):
+                violations.append(f"mesh not on loopback: {p}")
+    if violations:
+        for v in violations:
+            print(f"error: listener gate: {v}", file=sys.stderr)
+        gate_failed = True
+        ok = False
+        cleanup()
+        return 1
+
+    if not args.skip_pending:
+        try:
+            pend = ws_cmd(
+                "pending",
+                "--ws", f"ws://127.0.0.1:{web_port}/ws",
+                "--token-file", str(token_file),
+                "--timeout", str(args.pending_timeout),
+            )
+            print(f"GATEWAY pending {pend.stdout.strip()}")
+        except Exception as e:
+            print(f"error: pending question seed failed: {e}", file=sys.stderr)
+            ok = False
+            cleanup()
+            return 1
+
+    join_info = {
+        "meshPort": mesh_port,
+        "meshListen": mesh_listen,
+        "webPort": web_port,
+        "ws": f"ws://127.0.0.1:{web_port}/ws",
+        "meshName": args.name,
+        "phone": args.phone,
+        "passphraseFile": str(pass_file),
+        "tokenFile": str(token_file),
+        "seedFile": str(seed_file),
+        "dataDir": str(data_dir),
+        "scope": scope,
+        "joinHint": f"127.0.0.1:{mesh_port}",
+        "emulatorJoinHint": f"10.0.2.2:{mesh_port}",
+    }
+    write_private(join_file, json.dumps(join_info, indent=2) + "\n")
+    # Print join material WITHOUT the passphrase secret.
+    print("GATEWAY ready")
+    print(f"  mesh_port={mesh_port}")
+    print(f"  mesh_listen={mesh_listen}")
+    print(f"  join={join_info['joinHint']} (emulator: {join_info['emulatorJoinHint']})")
+    print(f"  mesh_name={args.name}")
+    print(f"  passphrase_file={pass_file} (mode 0600; not printed)")
+    print(f"  token_file={token_file}")
+    print(f"  seed_file={seed_file}")
+    print(f"  join_file={join_file}")
+    print(f"  approve: python3 {SCRIPTS / 'scratch_rig.py'} gateway-approve --ws-url ws://127.0.0.1:{web_port}/ws --token-file {token_file} --phone {args.phone}")
+
+    approve_proc = None
+    try:
+        if args.auto_approve:
+            approve_argv = [
+                "node", str(SCRIPTS / "scratch_rig_ws.mjs"), "approve",
+                "--ws", f"ws://127.0.0.1:{web_port}/ws",
+                "--token-file", str(token_file),
+                "--phone", args.phone,
+                "--timeout", str(args.approve_timeout),
+                "--role", args.approve_role,
+            ]
+            approve_proc = subprocess.Popen(
+                approve_argv,
+                stdout=open(log_dir / "approve.log", "w"),
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            print(f"GATEWAY auto-approve watching for phone={args.phone} role={args.approve_role} (pid {approve_proc.pid})")
+
+        if args.hold:
+            signal.signal(signal.SIGTERM, signal.default_int_handler)
+            print(f"HOLD gateway up (patchbayd pid {daemon.pid}); Ctrl-C / SIGTERM to tear down")
+            try:
+                while daemon.poll() is None:
+                    time.sleep(0.5)
+            except KeyboardInterrupt:
+                print("HOLD ended; tearing down")
+        else:
+            # Brief settle so callers/tests can observe the node, then clean up.
+            time.sleep(args.settle)
+    finally:
+        if approve_proc and approve_proc.poll() is None:
+            stop_proc(approve_proc, "approve")
+        cleanup()
+    return 0 if ok and not gate_failed else 1
+
+
+def gateway_approve(args):
+    r = ws_cmd(
+        "approve",
+        "--ws", args.ws_url,
+        "--token-file", args.token_file,
+        "--phone", args.phone,
+        "--timeout", str(args.timeout),
+        "--role", args.role,
+        check=False,
+    )
+    sys.stdout.write(r.stdout)
+    sys.stderr.write(r.stderr)
+    return r.returncode
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
+
     r = sub.add_parser("run")
     r.add_argument("app")
     r.add_argument("--settle", type=float, default=8)
+
+    g = sub.add_parser("gateway", help="isolated patchbayd mesh node for Central mobile tests")
+    g.add_argument("--bin", help="path to patchbayd (or set PATCHBAYD_BIN)")
+    g.add_argument("--data-dir", default=str(pathlib.Path(tempfile.gettempdir()) / f"patchbay-rig-gateway-{os.getpid()}"))
+    g.add_argument("--ui-dir", default=None, help="built web UI dir (default: <data-dir>/ui stub)")
+    g.add_argument("--project", default=None, help="cwd for the seeded Code session")
+    g.add_argument("--web-port", type=int, default=None)
+    g.add_argument("--mesh-port", type=int, default=None)
+    g.add_argument("--mock-port", type=int, default=None)
+    g.add_argument("--name", default="rig-gateway")
+    g.add_argument("--phone", default="central-phone", help="phone name gateway-approve will accept")
+    g.add_argument("--hold", action="store_true", help="keep the node up until Ctrl-C / SIGTERM")
+    g.add_argument("--auto-approve", action="store_true", help="while held, approve --phone when it requests to join")
+    g.add_argument(
+        "--approve-role",
+        default="remote",
+        choices=("remote", "any"),
+        help="auto-approve only role=remote phones (default), or any role with matching --phone",
+    )
+    g.add_argument("--approve-timeout", type=int, default=300)
+    g.add_argument("--settle", type=float, default=2)
+    g.add_argument("--skip-pending", action="store_true", help="do not seed a pending !ask question")
+    g.add_argument("--pending-timeout", type=int, default=60)
+    g.add_argument("--keep-data", action="store_true", help="do not rm the data-dir on exit (debug)")
+    g.add_argument(
+        "--force-mesh-listen",
+        default=None,
+        help="bind mesh to this address (e.g. 0.0.0.0:41890) to prove the listener gate fails",
+    )
+
+    ga = sub.add_parser("gateway-approve", help="approve a joining phone on a running gateway")
+    ga.add_argument("--ws-url", required=True)
+    ga.add_argument("--token-file", required=True)
+    ga.add_argument("--phone", required=True)
+    ga.add_argument("--timeout", type=int, default=90)
+    ga.add_argument("--role", default="remote", choices=("remote", "any"))
+
     a = ap.parse_args()
-    sys.exit(run(a.app, a.settle))
+    if a.cmd == "run":
+        sys.exit(run(a.app, a.settle))
+    if a.cmd == "gateway":
+        sys.exit(gateway(a))
+    if a.cmd == "gateway-approve":
+        sys.exit(gateway_approve(a))
+    ap.error(f"unknown command {a.cmd}")
