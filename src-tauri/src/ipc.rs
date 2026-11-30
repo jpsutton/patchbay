@@ -416,11 +416,12 @@ pub mod client {
                 .await
                 .map_err(|_| AttachError::Other(anyhow::anyhow!("patchbayd didn't answer")))?
                 .map_err(AttachError::Other)?;
-            if version != VERSION {
-                return Err(AttachError::Version { daemon: version, app: VERSION.to_owned() });
-            }
+            // Before the version: a second app is refused as such, whatever version the first runs.
             if owner == "app" && !accept_app {
                 return Err(AttachError::AppOwned);
+            }
+            if version != VERSION {
+                return Err(AttachError::Version { daemon: version, app: VERSION.to_owned() });
             }
 
             let (out, mut rx) = mpsc::unbounded_channel::<String>();
@@ -779,7 +780,9 @@ mod tests {
             let _ = r.read_line(&mut rest).await;
         });
 
-        let conn = client::Conn::open(&dir, true, Arc::new(|_, _| {}), || {}).await.unwrap();
+        // As DaemonLink opens it: the stand-in's ready frame has no `owner`, as an older
+        // patchbayd's doesn't, and the app must still attach.
+        let conn = client::Conn::open(&dir, false, Arc::new(|_, _| {}), || {}).await.unwrap();
         let got = Arc::new(Mutex::new(Vec::new()));
         let g = got.clone();
         let chans: crate::api::ChanFactory = Arc::new(move |id| {
