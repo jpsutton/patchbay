@@ -74,7 +74,10 @@ struct Inner {
     st: Mutex<State>,
     /// Bumped whenever the database has changes peers may lack.
     changed: watch::Sender<u64>,
-    rpc_waiters: Mutex<HashMap<u64, oneshot::Sender<std::result::Result<Value, String>>>>,
+    /// Outstanding member RPCs: id -> (expected peer node id, reply channel). The peer is the
+    /// authenticated session that must answer; an RpcResult from anyone else is ignored so a
+    /// second member cannot steal the waiter by guessing the process-wide id.
+    rpc_waiters: Mutex<HashMap<u64, (String, oneshot::Sender<std::result::Result<Value, String>>)>>,
     next_id: AtomicU64,
     run: Mutex<Option<CancellationToken>>,
     /// Port actually bound (tests bind port 0).
@@ -540,6 +543,11 @@ impl Mesh {
     /// Call `method` on another node.
     pub async fn rpc(&self, node: &str, method: &str, params: Value) -> Result<Value> {
         self.0.rpc(node, method, params, RPC_TIMEOUT).await
+    }
+
+    /// An RPC whose caller waits at most `timeout` (a status read that must not hold a phone up).
+    pub async fn rpc_within(&self, node: &str, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        self.0.rpc(node, method, params, timeout).await
     }
 
     /// An RPC that may take a while (moving a session).
@@ -2059,11 +2067,19 @@ impl Inner {
                 });
             }
             Msg::RpcResult { id, ok, err } => {
-                if let Some(w) = self.rpc_waiters.lock().unwrap().remove(&id) {
-                    let _ = w.send(match err {
-                        Some(e) => Err(e),
-                        None => Ok(ok.unwrap_or(Value::Null)),
-                    });
+                let mut waiters = self.rpc_waiters.lock().unwrap();
+                match waiters.remove(&id) {
+                    Some((expected, w)) if expected == from => {
+                        let _ = w.send(match err {
+                            Some(e) => Err(e),
+                            None => Ok(ok.unwrap_or(Value::Null)),
+                        });
+                    }
+                    // Wrong peer (or a phone) answered: put the waiter back for the real host.
+                    Some(entry) => {
+                        waiters.insert(id, entry);
+                    }
+                    None => {}
                 }
             }
             Msg::Links(r) => {
@@ -2136,17 +2152,27 @@ impl Inner {
             .ok_or_else(|| anyhow!("{} is offline", self.member_name(node)))?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (wtx, wrx) = oneshot::channel();
-        self.rpc_waiters.lock().unwrap().insert(id, wtx);
-        tx.send(Msg::Rpc { id, method: method.to_owned(), params })
-            .map_err(|_| anyhow!("{} disconnected", self.member_name(node)))?;
+        self.rpc_waiters.lock().unwrap().insert(id, (node.to_owned(), wtx));
+        // Drop removes the waiter if this future is cancelled, times out, or returns early —
+        // otherwise a cancelled wait leaves an entry a late peer reply could still fulfill.
+        struct WaiterGuard<'a> {
+            waiters: &'a Mutex<HashMap<u64, (String, oneshot::Sender<std::result::Result<Value, String>>)>>,
+            id: u64,
+        }
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.waiters.lock().unwrap().remove(&self.id);
+            }
+        }
+        let _guard = WaiterGuard { waiters: &self.rpc_waiters, id };
+        if tx.send(Msg::Rpc { id, method: method.to_owned(), params }).is_err() {
+            return Err(anyhow!("{} disconnected", self.member_name(node)));
+        }
         match tokio::time::timeout(timeout, wrx).await {
             Ok(Ok(Ok(v))) => Ok(v),
             Ok(Ok(Err(e))) => Err(anyhow!(e)),
             Ok(Err(_)) => Err(anyhow!("{} disconnected", self.member_name(node))),
-            Err(_) => {
-                self.rpc_waiters.lock().unwrap().remove(&id);
-                Err(anyhow!("{} did not answer in time", self.member_name(node)))
-            }
+            Err(_) => Err(anyhow!("{} did not answer in time", self.member_name(node))),
         }
     }
 

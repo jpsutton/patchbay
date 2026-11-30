@@ -99,6 +99,8 @@ pub(crate) async fn call(state: &AppState, from: &str, method: &str, p: &Value) 
             }
             Value::Null
         }
+        // What every Code session is doing, in the `/api/v1/sessions` envelope (read-only).
+        "remote.session_status" => crate::session_status::mesh_envelope(state).await?,
         "remote.streams" => json!(state.mesh.all_streams()),
         "remote.transcript" => json!(db.code_transcript(&s("id")?)?),
         "remote.snapshot" => {

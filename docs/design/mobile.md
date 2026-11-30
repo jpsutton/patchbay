@@ -60,6 +60,7 @@ All are `Rpc` messages from the phone to its gateway (`src-tauri/src/gateway.rs`
 | `remote.streams` | Replies streaming anywhere, for a chat opened mid-reply. |
 | `remote.code` | A Code command (`code.prompt`, `code.permission`, `code.cancel`, …) run on the session's host. |
 | `remote.transcript`, `remote.usage`, `remote.session_plan_usage`, `remote.update_code_session` | The transcript cache, turn usage, Claude/Cursor/Antigravity plan usage for that session, and the title. |
+| `remote.session_status` | What every Code session is doing, in the `GET /api/v1/sessions` envelope (`docs/headless.md`). Read-only. The gateway asks each other computer for the records of the sessions it hosts (`session.status`, 5 s); a computer that does not answer leaves its sessions `unknown` with no question. |
 | `remote.attach_put`, `remote.thumbnail` | Upload an attachment in 3 MB chunks; an image's thumbnail. |
 | `remote.subscribe`, `remote.unsubscribe` | Follow topics, each from a point (section 3). |
 | `remote.admit`, `remote.reject` | Decide a join request waiting on any member (section 7, "Join requests"). |
