@@ -17,7 +17,13 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-PLANTED = 'fn planted() {\n    assert_eq!(include_str!("../PLANT").trim(), std::env::var("WANT").unwrap());\n}\n'
+PLANTED = (
+    "fn planted() {\n"
+    '    let want = std::env::var("WANT").unwrap();\n'
+    '    assert_eq!(include_str!("../PLANT").trim(), want);\n'
+    "    assert_eq!(patchbay_mesh::planted_value(), want);\n"
+    "}\n"
+)
 CMD = "cd crates/patchbay-mesh && WANT={want} cargo test --locked --test planted 2>&1 | tail -4"
 
 
@@ -32,6 +38,9 @@ def make_tree(base, name, plant):
     (m / "tests").mkdir(exist_ok=True)
     (m / "tests/planted.rs").write_text("#[test]\n" + PLANTED)
     (m / "PLANT").write_text(plant + "\n")
+    # The SAME function body differs between the two trees, and so does a non-.rs input.
+    with open(m / "src/lib.rs", "a") as f:
+        f.write(f'\npub fn planted_value() -> &\'static str {{\n    "{plant}"\n}}\n')
     (m / "tests/gone.rs").write_text("#[test]\nfn gone() {}\n")
     return wt
 
@@ -59,16 +68,17 @@ def main():
             ok = (rc == 0) == (expect == 0)
             print(f"{'ok  ' if ok else 'FAIL'} {label}: gate rc={rc} {secs:.0f}s\n{out}\n", flush=True)
             bad += [] if ok else [label]
-        # Two gates at once on different trees: the second waits for the first's whole cargo phase.
-        slow = CMD.format(want="A") + "; sleep 12"
+        # Two gates started together on different trees: the second waits for the first's WHOLE run (the first
+        # re-executes its test binary after a pause, which would break if the other rebuilt it meanwhile).
+        slow = "(" + CMD.format(want="A") + "); sleep 10; (" + CMD.format(want="A") + ")"
         pa = subprocess.Popen([sys.executable, args.gate, "--repo", str(a), "--cmd", slow], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        time.sleep(4)
+        time.sleep(3)
         t = time.time()
         pb = subprocess.Popen([sys.executable, args.gate, "--repo", str(b), "--cmd", CMD.format(want="B")], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         oa, ob = pa.communicate()[0], pb.communicate()[0]
         waited = time.time() - t
-        ok = pa.returncode == 0 and pb.returncode == 0 and "waiting for it" in ob and waited > 6
-        print(f"{'ok  ' if ok else 'FAIL'} concurrent A+B: rc {pa.returncode}/{pb.returncode}, B waited (took {waited:.0f}s)\nA: {oa.strip().splitlines()[-1]}\nB:\n{ob.strip()}\n", flush=True)
+        ok = pa.returncode == 0 and pb.returncode == 0 and "waiting up to" in ob and waited > 5
+        print(f"{'ok  ' if ok else 'FAIL'} concurrent A+B: rc {pa.returncode}/{pb.returncode}, B took {waited:.0f}s\nA:\n{oa.strip()}\nB:\n{ob.strip()}\n", flush=True)
         bad += [] if ok else ["concurrent"]
         # Deleted file: tests/gone.rs ran once; after deleting it the target must no longer exist.
         gone = "cd crates/patchbay-mesh && cargo test --locked --test gone 2>&1 | tail -3"

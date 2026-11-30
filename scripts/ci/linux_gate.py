@@ -18,7 +18,7 @@ spurious FAIL). Hence, for every run: (1) the tree is copied into /work WITHOUT 
 workspace input (.rs and non-.rs: include_str!, build.rs inputs, Cargo.toml) is newer than any artifact and
 the workspace crates always rebuild from this tree; registry dependencies stay shared and warm. (2) The
 copy and the whole cargo phase (build and test run) happen under one exclusive lock on the shared target,
-so a second gate waits (and says so) instead of rebuilding binaries under a running one; the copy is
+so a second gate waits (bounded; it names the holder, and fails on timeout) instead of rebuilding binaries under a running one; the copy is
 stamped after the lock is taken, so it is newer than anything the previous holder built.
 The first and last stdout lines carry the tested tree: `linux: testing tree <sha> clean|dirty (<n> changed)`
 and the verdict line ends with the same `tree <sha> clean|dirty`; a tree that changed mid-run FAILs.
@@ -144,18 +144,33 @@ def take_slot():
         time.sleep(2)
 
 
-def take_target_lock():
-    """Exclusive lock on the shared cargo target for a whole gate run (copy + build + test). A second gate waits."""
+def take_target_lock(repo):
+    """Exclusive lock on the shared cargo target for a whole gate run (copy + build + test). A second gate
+    waits, saying who holds it, and fails after PATCHBAY_GATE_LOCK_TIMEOUT seconds (default 1800)."""
     d = Path(os.environ.get("PATCHBAY_GATE_LOCK_DIR") or Path.home() / ".cache" / "patchbay-linux-gate")
     d.mkdir(parents=True, exist_ok=True)
+    limit = float(os.environ.get("PATCHBAY_GATE_LOCK_TIMEOUT") or 1800)
     fh = open(d / "target.lock", "a+")
-    try:
-        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print("linux: another gate holds the shared cargo target; waiting for it", flush=True)
-        t = time.time()
-        fcntl.flock(fh, fcntl.LOCK_EX)
+    t, told = time.time(), False
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            fh.seek(0)
+            holder = fh.read().strip() or "unknown holder"
+            if time.time() - t > limit:
+                raise TimeoutError(f"waited {limit:.0f}s for the shared cargo target held by {holder}")
+            if not told:
+                print(f"linux: another gate holds the shared cargo target ({holder}); waiting up to {limit:.0f}s", flush=True)
+                told = True
+            time.sleep(min(2, max(0.05, limit / 20)))
+    if told:
         print(f"linux: got the shared cargo target after {time.time() - t:.0f}s", flush=True)
+    fh.seek(0)
+    fh.truncate()
+    fh.write(f"pid {os.getpid()}, worktree {repo}")
+    fh.flush()
     return fh
 
 
@@ -195,14 +210,18 @@ def main():
                             f"APT_PACKAGES={' '.join(pkgs)}", str(DOCKERFILE.parent)], env=env)
         if r.returncode:
             return verdict("FAIL", t0, "image build failed")
-    target_lock = take_target_lock()
+    try:
+        target_lock = take_target_lock(repo)
+    except TimeoutError as e:
+        return verdict("FAIL", t0, str(e))
     slot = take_slot()
     # The file list comes from the host: a worktree's /src/.git points at a host path the container lacks.
     files = sh("git", "-C", str(repo), "ls-files", "-co", "--exclude-standard", "-z").stdout
     # /work is container-local (not a volume), so every run starts from an empty tree: no stale files.
     # The repo is mounted read-only and rsynced into /work, so the checks cannot touch it. No -t: the copy
     # gets "now" as its mtime, newer than every artifact in the shared target, so the workspace rebuilds.
-    inner = "mkdir -p /work && rsync -rlpgoD --from0 --files-from=- /src/ /work/ && exec bash -c " + shlex.quote(script)
+    inner = ("mkdir -p /work && t=$(date +%s%N) && rsync -rlpgoD --from0 --files-from=- /src/ /work/ && "
+             'echo "linux: copied tree in $(( ($(date +%s%N) - t) / 1000000 )) ms" && exec bash -c ' + shlex.quote(script))
     r = subprocess.run(["docker", "run", "--rm", "-i", "-v", f"{repo}:/src:ro", "-v", f"{VOLUMES[0]}:/cache/cargo",
                         "-v", f"{VOLUMES[1]}:/cache/target", "-e", "CARGO_TARGET_DIR=/cache/target",
                         "-e", f"CARGO_BUILD_JOBS={os.environ.get('CARGO_BUILD_JOBS', '6')}", "-e", "CARGO_TERM_COLOR=never",

@@ -63,9 +63,9 @@ class LinuxGate(unittest.TestCase):
     def test_target_lock_is_exclusive(self):
         import os, tempfile, threading, time
         with mock.patch.dict(os.environ, {"PATCHBAY_GATE_LOCK_DIR": tempfile.mkdtemp()}):
-            first = linux_gate.take_target_lock()
+            first = linux_gate.take_target_lock('/wt')
             got = []
-            t = threading.Thread(target=lambda: got.append(linux_gate.take_target_lock()))
+            t = threading.Thread(target=lambda: got.append(linux_gate.take_target_lock('/wt')))
             t.start()
             time.sleep(0.5)
             self.assertEqual(got, [], "a second gate must wait while the first holds the target")
@@ -73,6 +73,16 @@ class LinuxGate(unittest.TestCase):
             t.join(5)
             self.assertEqual(len(got), 1)
             got[0].close()
+
+    def test_target_lock_wait_is_bounded_and_names_the_holder(self):
+        import os, tempfile
+        with mock.patch.dict(os.environ, {"PATCHBAY_GATE_LOCK_DIR": tempfile.mkdtemp(), "PATCHBAY_GATE_LOCK_TIMEOUT": "1"}):
+            held = linux_gate.take_target_lock("/the/holder")
+            with self.assertRaises(TimeoutError) as c:
+                linux_gate.take_target_lock("/waiter")
+            self.assertIn("/the/holder", str(c.exception))
+            self.assertIn(f"pid {os.getpid()}", str(c.exception))
+            held.close()
 
 
 if __name__ == "__main__":
