@@ -2153,18 +2153,26 @@ impl Inner {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (wtx, wrx) = oneshot::channel();
         self.rpc_waiters.lock().unwrap().insert(id, (node.to_owned(), wtx));
+        // Drop removes the waiter if this future is cancelled, times out, or returns early —
+        // otherwise a cancelled wait leaves an entry a late peer reply could still fulfill.
+        struct WaiterGuard<'a> {
+            waiters: &'a Mutex<HashMap<u64, (String, oneshot::Sender<std::result::Result<Value, String>>)>>,
+            id: u64,
+        }
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.waiters.lock().unwrap().remove(&self.id);
+            }
+        }
+        let _guard = WaiterGuard { waiters: &self.rpc_waiters, id };
         if tx.send(Msg::Rpc { id, method: method.to_owned(), params }).is_err() {
-            self.rpc_waiters.lock().unwrap().remove(&id);
             return Err(anyhow!("{} disconnected", self.member_name(node)));
         }
         match tokio::time::timeout(timeout, wrx).await {
             Ok(Ok(Ok(v))) => Ok(v),
             Ok(Ok(Err(e))) => Err(anyhow!(e)),
             Ok(Err(_)) => Err(anyhow!("{} disconnected", self.member_name(node))),
-            Err(_) => {
-                self.rpc_waiters.lock().unwrap().remove(&id);
-                Err(anyhow!("{} did not answer in time", self.member_name(node)))
-            }
+            Err(_) => Err(anyhow!("{} did not answer in time", self.member_name(node))),
         }
     }
 

@@ -188,11 +188,11 @@ fn with_host_evidence(rec: Value, host: &Value) -> Value {
     if state == "stuck" {
         rec["stuck_reason"] = json!(host["stuck_reason"].as_str().map(sanitize_reason));
     }
-    // A pending question is only meaningful for `needs_you`. Any other state (or a host that
-    // labels the question resolved) must not surface a question the phone could act on.
+    // A pending question is only meaningful for `needs_you`, and only when the host names the
+    // status pending (missing/null/other must not become pending by default).
     let q = &host["question"];
     if state == "needs_you"
-        && q["status"].as_str().unwrap_or("pending") == "pending"
+        && q["status"].as_str() == Some("pending")
         && let (Some(prompt), Some(source)) = (q["prompt"].as_str(), q["source_evidence"].as_str())
     {
         let strings = |v: &Value| v.as_array().map(|a| a.iter().filter_map(|o| o.as_str().map(str::to_owned)).collect());
@@ -1238,7 +1238,7 @@ mod tests {
         assert_eq!((&r["title"], &r["source"]), (&json!("mine"), &json!("patchbay_mesh_gateway")));
         assert_eq!(r["navigation_target_uri"], Value::Null);
         assert_eq!(r["capabilities"]["can_answer"], false);
-        // needs_you + pending is the only shape that may carry a question.
+        // needs_you + explicit pending is the only shape that may carry a question.
         let asking = json!({
             "id": "s1", "state": "needs_you",
             "question": { "prompt": "Approve?", "options": ["Yes", 7], "source_evidence": "x", "status": "pending" },
@@ -1251,6 +1251,12 @@ mod tests {
         assert_eq!(r["question"]["prompt"], "Approve?");
         assert_eq!(r["question"]["options"], json!(["Yes"]));
         assert_eq!(r["question"]["status"], "pending");
+        let no_status = json!({
+            "id": "s1", "state": "needs_you",
+            "question": { "prompt": "Approve?", "options": ["Yes"], "source_evidence": "x" },
+            "field_provenance": { "state": "live_memory" },
+        });
+        assert_eq!(with_host_evidence(base(), &no_status)["question"], Value::Null, "missing status must not become pending");
         // An answer that is not a record, or names no known state, leaves the session unknown.
         for bad in [json!([]), json!(42), json!({ "state": "winning" }), json!({ "state": 3 })] {
             let r = with_host_evidence(base(), &bad);
