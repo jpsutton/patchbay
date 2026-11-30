@@ -3065,6 +3065,7 @@ fn observer_fit(me: &str, m: Msg) -> Msg {
         Msg::RpcResult { id, .. } => {
             Msg::RpcResult { id, ok: None, err: Some(handshake::ReplyTooLarge { limit: cap, got_at_least: n }.to_string()) }
         }
+        // An over-cap event is dropped for a nudge: the observer re-reads the index, which has its own typed error.
         Msg::Event { .. } => Msg::Event { name: rmt::EV_INDEX.into(), payload: Value::Null },
         // The remaining variants are small by construction (a reason, a ticket, a ping).
         other => other,

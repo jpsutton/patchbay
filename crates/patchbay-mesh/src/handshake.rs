@@ -31,10 +31,11 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(15);
 const CHUNK: usize = 65_535 - 16 - 1;
 /// Largest reassembled message.
 pub const MAX_MESSAGE: usize = 256 * 1024 * 1024;
-/// Largest reassembled message an observer (or a peer whose role isn't known yet) takes. Sized
-/// from the largest observer reply measured at 1,000 sessions (about 0.8 MB: `remote.session_status`)
-/// with ~4x headroom; a gateway refuses to send an observer more, so only a mismatched or
-/// hostile gateway ever hits it.
+/// Largest reassembled message an observer (or a peer whose role isn't known yet) takes.
+/// Measured: 801,984 B for `remote.session_status` at 1,000 sessions (~800 B/session), so 4 MiB is ~5x.
+/// The size is linear in sessions: past ~5,000 sessions the gateway answers the typed `reply too large`
+/// error by design, not a crash. A gateway never sends an observer more, so only a mismatched or
+/// hostile gateway ever makes the observer drop the connection.
 pub const OBSERVER_MAX_MESSAGE: usize = 4 * 1024 * 1024;
 
 /// A bidirectional stream of opaque frames (a WebSocket, or a circuit through a relay).
