@@ -82,7 +82,7 @@ impl DaemonLink {
             let _ = app.emit(name, payload);
         });
         let weak = Arc::downgrade(self);
-        Conn::open(&self.data_dir, on_event, move || {
+        Conn::open(&self.data_dir, false, on_event, move || {
             if let Some(link) = weak.upgrade() {
                 link.lost();
             }
@@ -114,7 +114,7 @@ impl DaemonLink {
                         }
                         return;
                     }
-                    Err(e @ AttachError::Version { .. }) => {
+                    Err(e @ (AttachError::Version { .. } | AttachError::AppOwned)) => {
                         use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
                         let app = self.app.clone();
                         self.app

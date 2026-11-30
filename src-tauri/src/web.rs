@@ -132,7 +132,7 @@ async fn conn(ctx: Ctx, socket: WebSocket) {
 
     let events = ctx.events.subscribe();
     let (tx, mut rx) = mpsc::unbounded_channel::<Arc<str>>();
-    let _ = tx.send(ready_frame());
+    let _ = tx.send(ready_frame(&ctx.state));
     let writer = tokio::spawn(async move {
         while let Some(m) = rx.recv().await {
             if sink.send(Message::Text(m.to_string().into())).await.is_err() {
