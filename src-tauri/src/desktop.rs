@@ -849,8 +849,8 @@ fn start_backend(app: &AppHandle, data_dir: std::path::PathBuf) -> std::result::
                 let _ = h.emit(name, payload);
             })
         };
-        let state = crate::open_locked_state(data_dir, emit).map_err(|e| format!("{e:#}"))?;
-        let _ = state.desktop.set(std::sync::Arc::new(Hooks(app.clone())));
+        let state = open_owned(data_dir, emit, std::sync::Arc::new(Hooks(app.clone())))
+            .map_err(|e| format!("{e:#}"))?;
         let p = crate::prefs::load(&state.db);
         app.manage(state);
         return Ok((p.title_bar, p.quick_entry_shortcut));
@@ -863,8 +863,46 @@ fn start_backend(app: &AppHandle, data_dir: std::path::PathBuf) -> std::result::
             Ok(prefs)
         }
         Err(crate::ipc::client::AttachError::Unreachable(_)) => Err(crate::data_dir_busy(&data_dir)),
+        Err(e @ crate::ipc::client::AttachError::AppOwned) => Err(e.to_string()),
         Err(e) => Err(format!("{}\n\n{e}", crate::data_dir_busy(&data_dir))),
     }
+}
+
+/// Open the data folder this app has locked, and serve the local socket on it as patchbayd does
+/// (ipc.rs), so local command-line tools can command a desktop-only Patchbay. `ui` gets the app
+/// events, and so does every client on the socket.
+fn open_owned(
+    data_dir: std::path::PathBuf,
+    ui: crate::mesh::node::UiSink,
+    hooks: std::sync::Arc<dyn crate::DesktopHooks>,
+) -> Result<crate::AppState> {
+    use crate::ipc::server;
+    let events: server::Events = tokio::sync::broadcast::channel(4096).0;
+    let to_socket = server::ui_sink(events.clone());
+    let attached = events.clone();
+    let emit: crate::mesh::node::UiSink = std::sync::Arc::new(move |name: &str, payload: serde_json::Value| {
+        // Most of the time no client is attached: skip serializing for nobody.
+        if attached.receiver_count() > 0 {
+            to_socket(name, payload.clone());
+        }
+        ui(name, payload)
+    });
+    let state = crate::open_locked_state(data_dir.clone(), emit)?;
+    // Before the server starts: its ready frame tells clients an app owns the folder.
+    let _ = state.desktop.set(hooks);
+    // Tauri's setup runs outside the async runtime; the listener needs one.
+    let rt;
+    let _guard = match tokio::runtime::Handle::try_current() {
+        Ok(_) => None,
+        Err(_) => {
+            rt = tauri::async_runtime::handle();
+            Some(rt.inner().enter())
+        }
+    };
+    if let Err(e) = server::start(state.clone(), events, &data_dir) {
+        tracing::warn!("local command-line tools can't reach this app: {e:#}");
+    }
+    Ok(state)
 }
 
 /// GDK backends to try, in order, when `GDK_BACKEND` is not set. X11 comes first so a Wayland
@@ -899,6 +937,7 @@ pub fn run() {
                 Ok(p) => p,
                 Err(message) => {
                     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                    tracing::error!("Patchbay can't start: {message}");
                     app.dialog()
                         .message(message)
                         .title("Patchbay can't start")
@@ -1014,6 +1053,7 @@ pub fn run() {
             }
             tauri::RunEvent::Exit => {
                 if let Some(state) = app.try_state::<crate::AppState>() {
+                    crate::ipc::server::cleanup(&state.data_dir);
                     state.shutdown();
                 }
             }
@@ -1332,4 +1372,77 @@ fn quit_gate_decides_wait_vs_go_now() {
     assert!(quit_status_pending(true, Some(QuitAfter::Exit)));
     assert!(!quit_status_pending(true, None), "a cancelled wait must not report showing");
     assert!(!quit_status_pending(false, Some(QuitAfter::Exit)));
+}
+
+/// The app's own backend serves the local socket, as patchbayd does (`open_owned`).
+#[cfg(all(test, unix))]
+mod owned_socket_tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::{Value, json};
+
+    use crate::ipc::client::{AttachError, Conn};
+
+    struct NoHooks;
+    impl crate::DesktopHooks for NoHooks {
+        fn validate_shortcut(&self, _: &str) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        fn set_quick_shortcut(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn apply_title_bar(&self, _: &str) {}
+    }
+
+    async fn until(mut done: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn app_owned_folder_serves_the_socket_to_local_tools() {
+        crate::test_support::raise_fd_limit();
+        let dir = crate::test_support::short_dir("app-own");
+        assert!(crate::lock_data_dir(&dir).unwrap());
+        let window = Arc::new(Mutex::new(Vec::new()));
+        let w = window.clone();
+        let ui: crate::mesh::node::UiSink = Arc::new(move |name: &str, _: Value| w.lock().unwrap().push(name.to_owned()));
+        let state = super::open_owned(dir.clone(), ui, Arc::new(NoHooks)).unwrap();
+        let id = state.db.create_code_session("/w/owned", None, "patchbay", "default").unwrap().id;
+
+        // User-only, like patchbayd's.
+        for f in ["patchbayd.sock", "ipc-token"] {
+            let mode = std::fs::metadata(dir.join(f)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{f}");
+        }
+
+        // A local tool (accept_app) runs commands and gets the app's events.
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let g = got.clone();
+        let conn = Conn::open(&dir, true, Arc::new(move |name: &str, _| g.lock().unwrap().push(name.to_owned())), || {})
+            .await
+            .unwrap();
+        let no_chans: crate::api::ChanFactory = Arc::new(|_| None);
+        let list = conn.call("list_code_sessions", json!({}), &no_chans).await.unwrap();
+        assert!(list.as_array().unwrap().iter().any(|s| s["id"] == id.as_str()), "{list}");
+        (state.emit)("test://ping", json!(1));
+        until(|| !got.lock().unwrap().is_empty()).await;
+        assert_eq!(*got.lock().unwrap(), ["test://ping"], "the socket client gets the app's events");
+        assert!(window.lock().unwrap().contains(&"test://ping".to_owned()), "and the window still does");
+
+        // A second desktop app (no accept_app) is refused, not attached to this app.
+        let second = Conn::open(&dir, false, Arc::new(|_, _| {}), || {}).await;
+        assert!(matches!(second, Err(AttachError::AppOwned)), "{:?}", second.err());
+
+        drop(conn);
+        crate::ipc::server::cleanup(&dir);
+        assert!(!dir.join("patchbayd.sock").exists() && !dir.join("ipc-token").exists());
+        state.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

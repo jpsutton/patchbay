@@ -1,15 +1,18 @@
-//! Local IPC between patchbayd and a desktop app started on the same data folder.
+//! Local IPC with the process that owns a data folder: patchbayd, or the desktop app.
 //!
-//! Only one process may own a data folder (`instance.lock`, see `open_state`). When patchbayd owns
-//! it, a desktop app started afterwards can't open the database itself. Instead it attaches to the
-//! daemon over a socket in the folder (a named pipe on Windows) and uses it as its backend: the same
-//! commands, channels and app events the browser UI gets over its WebSocket (see web.rs).
+//! Only one process may own a data folder (`instance.lock`, see `open_state`). The owner serves a
+//! socket in the folder (a named pipe on Windows) with the same commands, channels and app events
+//! the browser UI gets over its WebSocket (see web.rs). When patchbayd owns it, a desktop app
+//! started afterwards attaches here and uses the daemon as its backend; local command-line tools
+//! (`patchbayd mesh ...`) use it whichever of the two owns the folder. A second desktop app on a
+//! folder the app already owns is refused (`AttachError::AppOwned`).
 //!
 //! Wire format: one JSON object per line. The handshake comes first:
 //! 1. client: `{"hello": nonce_c}`
 //! 2. server: `{"nonce": nonce_s, "proof": proof(token, "server", nonce_c)}`
 //! 3. client, after checking the proof: `{"auth": proof(token, "client", nonce_s)}`
-//! 4. server: `{"ready": true, "version": v}`, or `{"authError": message}` and it hangs up.
+//! 4. server: `{"ready": true, "version": v, "owner": "daemon" | "app"}`, or `{"authError": message}`
+//!    and it hangs up.
 //!
 //! `token` is the `ipc-token` file in the data folder: new on every daemon start and readable by
 //! this user only. Both sides prove they know it without sending it, so a process that takes the
@@ -97,8 +100,9 @@ fn read_token(data_dir: &Path) -> Result<String> {
     Ok(t.to_owned())
 }
 
-/// The daemon's side: the socket server and the command loop it shares with web.rs.
-#[cfg(feature = "daemon")]
+/// The owner's side (patchbayd or the desktop app): the socket server and the command loop it
+/// shares with web.rs.
+#[cfg(any(feature = "daemon", feature = "desktop"))]
 pub mod server {
     use std::path::Path;
     use std::sync::Arc;
@@ -124,9 +128,11 @@ pub mod server {
         })
     }
 
-    /// The frame a client gets once it is signed in.
-    pub fn ready_frame() -> Arc<str> {
-        json!({ "ready": true, "version": VERSION }).to_string().into()
+    /// The frame a client gets once it is signed in. `owner` says which kind of process serves
+    /// it: only the desktop app sets `DesktopHooks`.
+    pub fn ready_frame(state: &AppState) -> Arc<str> {
+        let owner = if state.desktop.get().is_some() { "app" } else { "daemon" };
+        json!({ "ready": true, "version": VERSION, "owner": owner }).to_string().into()
     }
 
     /// Sends `{"chanEnd": n}` when the last handle to channel `n` drops, after its last message,
@@ -316,7 +322,7 @@ pub mod server {
 
         let rx_events = events.subscribe();
         let (tx, mut rx) = mpsc::unbounded_channel::<Arc<str>>();
-        let _ = tx.send(ready_frame());
+        let _ = tx.send(ready_frame(&state));
         let writer = tokio::spawn(async move {
             while let Some(m) = rx.recv().await {
                 if w.write_all(format!("{m}\n").as_bytes()).await.is_err() {
@@ -367,6 +373,9 @@ pub mod client {
              version of both, or stop patchbayd to use the app on its own."
         )]
         Version { daemon: String, app: String },
+        /// Another desktop app owns the folder. Only `patchbayd` may be attached to by an app.
+        #[error("Patchbay is already open on this data folder. Use that window (it may be in the tray or menu bar), or quit it first.")]
+        AppOwned,
         #[error("{0:#}")]
         Other(anyhow::Error),
     }
@@ -384,10 +393,12 @@ pub mod client {
     }
 
     impl Conn {
-        /// Connect to the daemon on `data_dir` and sign in. `on_event` gets its app events, and
+        /// Connect to the owner of `data_dir` and sign in. `on_event` gets its app events, and
         /// `on_close` runs once when the connection ends. Must run inside the async runtime.
+        /// Without `accept_app`, a folder owned by the desktop app (not patchbayd) is refused.
         pub async fn open(
             data_dir: &Path,
+            accept_app: bool,
             on_event: EventSink,
             on_close: impl FnOnce() + Send + 'static,
         ) -> Result<Arc<Conn>, AttachError> {
@@ -401,12 +412,15 @@ pub mod client {
             let token = read_token(data_dir).map_err(AttachError::Other)?;
             let (r, mut w) = tokio::io::split(io);
             let mut r = BufReader::new(r);
-            let version = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&mut r, &mut w, &token))
+            let (version, owner) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&mut r, &mut w, &token))
                 .await
                 .map_err(|_| AttachError::Other(anyhow::anyhow!("patchbayd didn't answer")))?
                 .map_err(AttachError::Other)?;
             if version != VERSION {
                 return Err(AttachError::Version { daemon: version, app: VERSION.to_owned() });
+            }
+            if owner == "app" && !accept_app {
+                return Err(AttachError::AppOwned);
             }
 
             let (out, mut rx) = mpsc::unbounded_channel::<String>();
@@ -507,8 +521,8 @@ pub mod client {
         }
     }
 
-    /// Sign in; returns the daemon's version.
-    async fn handshake<R, W>(r: &mut R, w: &mut W, token: &str) -> anyhow::Result<String>
+    /// Sign in; returns the owner's version and kind (`daemon` when it doesn't say).
+    async fn handshake<R, W>(r: &mut R, w: &mut W, token: &str) -> anyhow::Result<(String, String)>
     where
         R: tokio::io::AsyncBufRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
@@ -527,7 +541,10 @@ pub mod client {
         if m["ready"] != true {
             anyhow::bail!("patchbayd refused the app: {}", m["authError"].as_str().unwrap_or("no reason given"));
         }
-        Ok(m["version"].as_str().unwrap_or_default().to_owned())
+        Ok((
+            m["version"].as_str().unwrap_or_default().to_owned(),
+            m["owner"].as_str().unwrap_or("daemon").to_owned(),
+        ))
     }
 }
 
@@ -564,7 +581,8 @@ mod tests {
         let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
         server::start(state.clone(), events.clone(), &dir).unwrap();
         let on_event: client::EventSink = std::sync::Arc::new(|_, _| {});
-        let conn = client::Conn::open(&dir, on_event, || {}).await.unwrap();
+        // As DaemonLink opens it: a daemon owner is accepted without `accept_app`.
+        let conn = client::Conn::open(&dir, false, on_event, || {}).await.unwrap();
         (state, events, conn)
     }
 
@@ -658,7 +676,7 @@ mod tests {
         let g = got.clone();
         let on_event: client::EventSink = Arc::new(move |name, payload| g.lock().unwrap().push((name.to_owned(), payload)));
         let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
-        let conn = client::Conn::open(&dir, on_event, move || {
+        let conn = client::Conn::open(&dir, true, on_event, move || {
             let _ = closed_tx.send(());
         })
         .await
@@ -714,7 +732,7 @@ mod tests {
         std::fs::create_dir_all(&wrong).unwrap();
         std::fs::write(wrong.join(TOKEN_FILE), "nope").unwrap();
         std::os::unix::fs::symlink(socket_path(&dir), socket_path(&wrong)).unwrap();
-        let refused = client::Conn::open(&wrong, Arc::new(|_, _| {}), || {}).await;
+        let refused = client::Conn::open(&wrong, true, Arc::new(|_, _| {}), || {}).await;
         assert!(matches!(refused, Err(client::AttachError::Other(_))), "{:?}", refused.err());
 
         drop(conn);
@@ -761,7 +779,7 @@ mod tests {
             let _ = r.read_line(&mut rest).await;
         });
 
-        let conn = client::Conn::open(&dir, Arc::new(|_, _| {}), || {}).await.unwrap();
+        let conn = client::Conn::open(&dir, true, Arc::new(|_, _| {}), || {}).await.unwrap();
         let got = Arc::new(Mutex::new(Vec::new()));
         let g = got.clone();
         let chans: crate::api::ChanFactory = Arc::new(move |id| {
