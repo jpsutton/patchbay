@@ -149,8 +149,10 @@ pub(crate) async fn call(state: &AppState, from: &str, method: &str, p: &Value) 
             }
             Value::Null
         }
-        // What every Code session is doing, in the `/api/v1/sessions` envelope (read-only).
-        "remote.session_status" => crate::session_status::mesh_envelope(state).await?,
+        // What every Code session is doing, in the `/api/v1/sessions` envelope (read-only). No
+        // parameters: the reply is the same for every caller, so it is cached once; `from` keys the
+        // per-member limit.
+        "remote.session_status" => state.session_status.serve(state, from).await?,
         "remote.streams" => json!(state.mesh.all_streams()),
         "remote.transcript" => json!(db.code_transcript(&s("id")?)?),
         "remote.snapshot" => {
