@@ -141,7 +141,9 @@ struct Bucket {
 /// The envelope is the same for every caller (no role, filter or id goes in), so one entry serves
 /// all. The async lock is held across the fan-out: concurrent callers wait for it and then find a
 /// fresh entry, so a window costs the hosts one fan-out. A caller that is dropped mid-fan-out
-/// releases the lock and the next one fans out again; an error is returned, never cached.
+/// releases the lock and the next one fans out again; an error is returned, never cached. A host
+/// that does not answer degrades its sessions to `unknown` in a successful envelope, which is
+/// cached like any other for one window.
 pub struct Gate {
     // Zero under test so suites that change a host between calls see it at once.
     ttl: std::sync::Mutex<std::time::Duration>,
@@ -171,14 +173,18 @@ impl Gate {
         {
             return Ok(v.clone());
         }
+        // The window counts from the start of the fan-out: a slow host must not make rows read
+        // before it look newer than they are.
+        let started = std::time::Instant::now();
         let v = mesh_envelope(state).await?;
-        *cache = Some((std::time::Instant::now(), v.clone()));
+        *cache = Some((started, v.clone()));
         Ok(v)
     }
 
     fn take_token(&self, from: &str) -> anyhow::Result<()> {
-        let now = std::time::Instant::now();
         let mut buckets = self.buckets.lock().unwrap();
+        // Read the clock under the lock: a caller delayed before it must not write an older time back.
+        let now = std::time::Instant::now();
         buckets.retain(|_, b| now.duration_since(b.at) < BUCKET_IDLE);
         if buckets.len() >= MAX_BUCKETS && !buckets.contains_key(from) {
             let oldest = buckets.iter().min_by_key(|(_, b)| b.at).map(|(k, _)| k.clone());
