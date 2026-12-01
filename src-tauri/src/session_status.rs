@@ -44,6 +44,9 @@ pub const DAEMON: Surface = Surface { provider: "patchbayd", source: "patchbay_d
 /// The desktop app's share-server listener.
 pub const APP: Surface = Surface { provider: "patchbay-app", source: "patchbay_app_api" };
 
+/// A gateway answering a remote member over the mesh (`remote.session_status`).
+pub const MESH: Surface = Surface { provider: "patchbay-mesh", source: "patchbay_mesh_gateway" };
+
 /// The route, state already applied, for a host to `merge` into its own router.
 pub fn router(state: AppState, token: String, surface: Surface) -> Router {
     Router::new()
@@ -95,6 +98,119 @@ pub fn envelope(state: &AppState, surface: Surface) -> anyhow::Result<Value> {
     let live = state.mesh.live();
     let sessions: Vec<Value> = rows.iter().map(|s| record(state, &live, s, surface, observed_at)).collect();
     Ok(json!({ "observed_at": observed_at, "provider": surface.provider, "sessions": sessions }))
+}
+
+/// Whether this node runs the session's agent.
+fn hosted_here(state: &AppState, s: &CodeSession) -> bool {
+    s.host_node.as_deref().is_none_or(|h| h == state.mesh.node_id())
+}
+
+/// `session.status`, asked by a gateway: the records of the sessions this node hosts. Only the
+/// host has the evidence a record is built from.
+pub fn hosted_records(state: &AppState) -> anyhow::Result<Value> {
+    let observed_at = crate::db::now_ms();
+    let live = state.mesh.live();
+    let sessions: Vec<Value> = state
+        .db
+        .list_code_sessions()?
+        .iter()
+        .filter(|s| hosted_here(state, s))
+        .map(|s| record(state, &live, s, MESH, observed_at))
+        .collect();
+    Ok(json!({ "sessions": sessions }))
+}
+
+/// Longest a gateway waits for one host's records before reporting its sessions `unknown`.
+const HOST_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `remote.session_status`: the envelope for a remote member, covering every computer. Each
+/// session's record comes from its host; a host that does not answer (offline, slow, or too old
+/// to know `session.status`) leaves its sessions `unknown` with no question.
+pub async fn mesh_envelope(state: &AppState) -> anyhow::Result<Value> {
+    let rows = state.db.list_code_sessions()?;
+    let mut by_host: HashMap<&str, Vec<&str>> = HashMap::new();
+    for s in rows.iter().filter(|s| !hosted_here(state, s)) {
+        by_host.entry(s.host_node.as_deref().unwrap_or_default()).or_default().push(&s.id);
+    }
+    let answers = futures::future::join_all(by_host.iter().map(|(host, ids)| async move {
+        let Ok(mut v) = state.mesh.rpc_within(host, "session.status", Value::Null, HOST_WAIT).await else { return vec![] };
+        let Some(recs) = v.get_mut("sessions").and_then(Value::as_array_mut) else { return vec![] };
+        // A host answers only for the sessions this gateway's own list assigns to it.
+        recs.drain(..).filter(|r| r["id"].as_str().is_some_and(|id| ids.contains(&id))).collect::<Vec<Value>>()
+    }))
+    .await;
+    let mut from_host: HashMap<String, Value> = HashMap::new();
+    for rec in answers.into_iter().flatten() {
+        if let Some(id) = rec["id"].as_str().map(str::to_owned) {
+            from_host.insert(id, rec);
+        }
+    }
+    let observed_at = crate::db::now_ms();
+    let live = state.mesh.live();
+    let sessions: Vec<Value> = rows
+        .iter()
+        .map(|s| {
+            let rec = record(state, &live, s, MESH, observed_at);
+            match from_host.get(&s.id) {
+                _ if hosted_here(state, s) => rec,
+                Some(host) => with_host_evidence(rec, host),
+                None => unreached(rec),
+            }
+        })
+        .collect();
+    Ok(json!({ "observed_at": observed_at, "provider": MESH.provider, "sessions": sessions }))
+}
+
+/// A record for a session whose host gave no answer: nothing this node holds is evidence of
+/// what the session does now (a session that moved away may have left a turn outcome here).
+fn unreached(mut rec: Value) -> Value {
+    rec["state"] = json!(WireState::Unknown.as_str());
+    rec["question"] = Value::Null;
+    rec["stuck_reason"] = Value::Null;
+    rec["last_activity_at"] = Value::Null;
+    rec["field_provenance"]["state"] = json!("unknown");
+    // Do not keep the gateway's own live-memory freshness: that evidence was not about the
+    // host's current state (and a leftover turn here would otherwise look freshly observed).
+    rec["observation_freshness"]["basis"] = json!("sqlite_poll");
+    rec
+}
+
+/// This gateway's record of a session hosted elsewhere, with what only its host can know taken
+/// from the host's record. Only the evidence fields are read, each checked, so a host's answer
+/// cannot change the fields the contract fixes (capabilities, navigation, source) or carry an
+/// unredacted error. An answer that makes no sense leaves the session `unknown`.
+fn with_host_evidence(rec: Value, host: &Value) -> Value {
+    let mut rec = unreached(rec);
+    use WireState::*;
+    let known = [NeedsYou, Stuck, Running, Done, Unknown];
+    let Some(state) = host["state"].as_str().filter(|s| known.iter().any(|w| w.as_str() == *s)) else { return rec };
+    rec["state"] = json!(state);
+    if state == "stuck" {
+        rec["stuck_reason"] = json!(host["stuck_reason"].as_str().map(sanitize_reason));
+    }
+    // A pending question is only meaningful for `needs_you`, and only when the host names the
+    // status pending (missing/null/other must not become pending by default).
+    let q = &host["question"];
+    if state == "needs_you"
+        && q["status"].as_str() == Some("pending")
+        && let (Some(prompt), Some(source)) = (q["prompt"].as_str(), q["source_evidence"].as_str())
+    {
+        let strings = |v: &Value| v.as_array().map(|a| a.iter().filter_map(|o| o.as_str().map(str::to_owned)).collect());
+        rec["question"] = question_json(&Question {
+            prompt: prompt.to_owned(),
+            options: strings(&q["options"]).unwrap_or_default(),
+            tool_name: q["tool_name"].as_str().map(str::to_owned),
+            source_evidence: source.to_owned(),
+        });
+    }
+    rec["last_activity_at"] = json!(host["last_activity_at"].as_i64());
+    let live = host["field_provenance"]["state"] == "live_memory";
+    rec["field_provenance"]["state"] = json!(if live { "live_memory" } else { "unknown" });
+    rec["observation_freshness"]["basis"] = json!(if live { "live_memory" } else { "sqlite_poll" });
+    if let Some(at) = host["observation_freshness"]["observed_at"].as_i64() {
+        rec["observation_freshness"]["observed_at"] = json!(at);
+    }
+    rec
 }
 
 /// One session's record, from affirmative evidence only (contract §3, §6).
@@ -1063,5 +1179,121 @@ mod tests {
             (Value::Bool(_), Value::Bool(_)) => {}
             _ => panic!("{path}: type differs — fixture {expected}, response {got}"),
         }
+    }
+
+    // ---- the mesh gateway (pb-20261130-01) ----
+
+    #[test]
+    fn a_host_answers_only_for_the_sessions_it_hosts() {
+        let (s, dir) = state();
+        let mine = s.db.create_code_session("/tmp/mine", None, "grok", "default").unwrap();
+        let theirs = s.db.create_code_session("/tmp/theirs", None, "grok", "default").unwrap();
+        s.db.set_code_session_host(&theirs.id, "other-node", "/tmp/theirs", None).unwrap();
+        let v = hosted_records(&s).unwrap();
+        let ids: Vec<&str> = v["sessions"].as_array().unwrap().iter().filter_map(|r| r["id"].as_str()).collect();
+        assert_eq!(ids, [mine.id.as_str()]);
+        s.db.release_files();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_session_whose_host_is_unreachable_is_unknown_without_a_question() {
+        let (s, dir) = state();
+        let theirs = s.db.create_code_session("/tmp/theirs", None, "grok", "default").unwrap();
+        s.db.set_code_session_host(&theirs.id, "other-node", "/tmp/theirs", None).unwrap();
+        // A turn outcome left here (the session moved away) is not evidence of what it does now.
+        s.code.note_turn_end(&theirs.id, crate::code::TurnEnd::Error("left behind".into()));
+        assert_eq!(envelope(&s, APP).unwrap()["sessions"][0]["state"], "stuck", "the leftover is really there");
+        let env = mesh_envelope(&s).await.unwrap();
+        let r = &env["sessions"][0];
+        assert_eq!((&r["state"], &r["question"], &r["stuck_reason"]), (&json!("unknown"), &Value::Null, &Value::Null), "{r}");
+        assert_eq!(r["observation_freshness"]["basis"], "sqlite_poll", "unreachable must not keep gateway live freshness: {r}");
+        s.db.release_files();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_hosts_answer_supplies_evidence_and_nothing_else() {
+        let base = || json!({
+            "id": "s1", "title": "mine", "source": "patchbay_mesh_gateway", "state": "done", "question": null,
+            "stuck_reason": null, "last_activity_at": 5, "navigation_target_uri": null,
+            "observation_freshness": { "basis": "sqlite_poll", "observed_at": 1 },
+            "field_provenance": { "state": "unknown" },
+            "capabilities": { "can_focus": false, "can_answer": false, "answer_type": "none" },
+        });
+        let host = json!({
+            "id": "s1", "title": "lie", "source": "elsewhere", "state": "stuck",
+            "stuck_reason": "failed reading /Users/someone/secret.txt", "last_activity_at": 9,
+            "navigation_target_uri": "https://example.invalid/", "capabilities": { "can_answer": true },
+            "question": { "prompt": "Approve?", "options": ["Yes", 7], "source_evidence": "x", "status": "resolved" },
+            "observation_freshness": { "basis": "made_up", "observed_at": 3 },
+            "field_provenance": { "state": "live_memory" },
+        });
+        let r = with_host_evidence(base(), &host);
+        assert_eq!(r["state"], "stuck");
+        assert!(!r["stuck_reason"].as_str().unwrap().contains("/Users"), "re-redacted here: {r}");
+        assert_eq!(r["last_activity_at"], 9);
+        assert_eq!(r["question"], Value::Null, "stuck (or resolved) must not carry a pending question: {r}");
+        assert_eq!(r["observation_freshness"], json!({ "basis": "live_memory", "observed_at": 3 }));
+        assert_eq!((&r["title"], &r["source"]), (&json!("mine"), &json!("patchbay_mesh_gateway")));
+        assert_eq!(r["navigation_target_uri"], Value::Null);
+        assert_eq!(r["capabilities"]["can_answer"], false);
+        // needs_you + explicit pending is the only shape that may carry a question.
+        let asking = json!({
+            "id": "s1", "state": "needs_you",
+            "question": { "prompt": "Approve?", "options": ["Yes", 7], "source_evidence": "x", "status": "pending" },
+            "last_activity_at": 9,
+            "observation_freshness": { "observed_at": 3 },
+            "field_provenance": { "state": "live_memory" },
+        });
+        let r = with_host_evidence(base(), &asking);
+        assert_eq!(r["state"], "needs_you");
+        assert_eq!(r["question"]["prompt"], "Approve?");
+        assert_eq!(r["question"]["options"], json!(["Yes"]));
+        assert_eq!(r["question"]["status"], "pending");
+        let no_status = json!({
+            "id": "s1", "state": "needs_you",
+            "question": { "prompt": "Approve?", "options": ["Yes"], "source_evidence": "x" },
+            "field_provenance": { "state": "live_memory" },
+        });
+        assert_eq!(with_host_evidence(base(), &no_status)["question"], Value::Null, "missing status must not become pending");
+        // An answer that is not a record, or names no known state, leaves the session unknown.
+        for bad in [json!([]), json!(42), json!({ "state": "winning" }), json!({ "state": 3 })] {
+            let r = with_host_evidence(base(), &bad);
+            assert_eq!((&r["state"], &r["question"]), (&json!("unknown"), &Value::Null), "{bad}");
+        }
+    }
+
+    /// Size report for the observer reply cap (scratch fixtures only): the wire size of
+    /// `remote.session_status` and the observer view of `remote.index` at 200 and 1,000
+    /// sessions, as `Msg::RpcResult` JSON. Run: `cargo test --lib observer_size_report -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "size report"]
+    fn observer_size_report() {
+        let (st, dir) = state();
+        let mut made = 0usize;
+        for n in [200usize, 1000] {
+            while made < n {
+                let s = st.db.create_code_session(&format!("/work/fixture/project-{made:04}/{}", "sub/".repeat(6)), Some("fixture:model"), "claude", "default").unwrap();
+                let title = format!("Fixture session {made}: {}", "refactor the widget pipeline ".repeat(3));
+                st.db.update_code_session(&s.id, Some(&format!("acp-{}", s.id)), Some(&title), None).unwrap();
+                made += 1;
+            }
+            let status = serde_json::to_vec(&json!({ "id": 1, "ok": envelope(&st, MESH).unwrap(), "err": null })).unwrap().len();
+            // The observer view `gateway::call` builds: streams and conversations emptied.
+            let mut idx = crate::gateway::index(&st).unwrap();
+            idx["streams"] = json!([]);
+            idx["conversations"] = json!([]);
+            let index = serde_json::to_vec(&json!({ "id": 1, "ok": idx, "err": null })).unwrap().len();
+            println!("SIZE sessions={n} remote.session_status={status} remote.index_observer={index}");
+        }
+        // The largest event an observer gets: `remote://live` (id lists), and a nudge (null).
+        let ids = |n: usize| (0..n).map(|i| format!("{:036}", i)).collect::<std::collections::BTreeSet<_>>();
+        for n in [10usize, 1000] {
+            let live = patchbay_mesh::remote::Live { permissions: ids(n), questions: ids(n), ..Default::default() };
+            let ev = serde_json::to_vec(&json!({ "name": "remote://live", "payload": { "id": "s", "live": live } })).unwrap().len();
+            println!("SIZE live_event open_permissions={n} open_questions={n} bytes={ev}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

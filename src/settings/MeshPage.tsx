@@ -29,7 +29,7 @@ const STATE_DOT: Record<MeshMember["state"], string> = {
 };
 
 function MemberRow({ m, onRemove }: { m: MeshMember; onRemove?: () => void }) {
-  const phone = m.role === "remote";
+  const phone = m.role === "remote" || m.role === "observer";
   const label = m.authFailed ? "Passphrase doesn't match" : phone && m.state === "relay" ? "Relayed" : STATE_LABEL[m.state];
   const detail =
     m.state === "relay"
@@ -370,10 +370,12 @@ function Member() {
         >
           <div className="min-w-0 flex-1">
             <div className="text-sm font-medium">
-              {p.name} asks to join{p.role === "remote" ? " as a phone" : ""}
+              {p.name} asks to join{p.role === "remote" ? " as a phone" : p.role === "observer" ? " as a read-only observer" : ""}
             </div>
             <div className="mt-0.5 text-[12px] leading-5 text-muted">
-              {p.role === "remote"
+              {p.role === "observer"
+                ? `Approve only if ${p.name} shows the same code. It can read the session list and statuses. It cannot send messages, run commands, start sessions or approve others, and gets no API keys.`
+                : p.role === "remote"
                 ? `Approve only if ${p.name} shows the same code. It can read every chat and session and run commands through their agents, but gets no API keys.`
                 : `Approve only if ${p.name} shows the same code. It will get all chats, sessions and API keys.`}
               {p.host && p.host !== mesh.nodeId && p.hostName && (
@@ -404,7 +406,7 @@ function Member() {
               const { ok } = await askConfirm({
                 title: `Remove ${m.name}?`,
                 body:
-                  m.role === "remote"
+                  m.role === "remote" || m.role === "observer"
                     ? `${m.name} is cut off from the mesh. It never held API keys or a copy of your data.`
                     : `${m.name} is cut off from the mesh and gets no further changes. What it already synced stays on it, ` +
                       "including API keys, so consider replacing those keys with your providers.",

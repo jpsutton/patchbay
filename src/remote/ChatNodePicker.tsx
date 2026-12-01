@@ -24,7 +24,7 @@ export function ChatNodePicker({ members, gateway }: { members: MeshMember[]; ga
 
   // Online computers other than the gateway, as the new-session sheet lists them.
   const others = members.filter(
-    (m) => m.role !== "remote" && m.nodeId !== gateway && (m.state === "direct" || m.state === "relay"),
+    (m) => !m.role && m.nodeId !== gateway && (m.state === "direct" || m.state === "relay"),
   );
   const picked = node && node !== gateway ? members.find((m) => m.nodeId === node) : undefined;
   if (others.length === 0 && !picked) return null;

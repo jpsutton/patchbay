@@ -33,6 +33,10 @@ Remote control is remote code execution on every host, the same as for a desktop
 
 **Compatibility.** An older desktop would ignore an unknown `role` and admit a phone as a full member. So desktops that serve phones say so with `features: ["remote-gateway"]` in their `Hello`, and the phone waits for the gateway's `Hello` before sending its own. A node without the feature never sees the phone's `Hello`, and the phone tells the user to update that computer. `PROTOCOL_VERSION` stays 1, so mixed desktops keep talking to each other. The new `mesh_members.role` column syncs like any column, and older nodes skip it.
 
+**Observer role.** A third signed value, `role: "observer"`, is a read-only phone. Its gateway looks up the caller's signed record on every request and refuses any method outside an allowlist (`OBSERVER_METHODS` in `gateway.rs`, checked in `remote_rpc` and again in `gateway::call`): `remote.index`, `remote.session_status`, `remote.subscribe` (index topic only), `remote.unsubscribe`, `remote.members`, `remote.leave`. A method added later is refused until it is listed. An observer cannot approve joins, and a record whose role this build does not know is refused (`verify_against`).
+
+Older nodes read an unknown role as a full computer, so an observer's `Hello` carries `PROTOCOL_VERSION_OBSERVER` (2): older nodes refuse that version, and no other role may use it. A gateway also signs an observer only once every computer in the mesh has reported (`LinkReport::observer_role`) that it enforces the role, because the record syncs to all of them. Once a mesh has an observer, a computer that does not announce `FEATURE_OBSERVER` in its `Hello` may not join. Records are checked on use: an observer cannot approve or remove anyone (`verify_against`), and the gateway re-verifies a phone's signed role on every request, so an edited row does not raise it. An existing `remote` phone stays `remote`; to downgrade it, remove it and join again as an observer.
+
 ## 2. Gateways
 
 The phone holds one connection, to any full member it can reach. That member is its **gateway**. The gateway answers the phone's reads from its own synced database, runs chat turns for it, passes Code commands to each session's host (through relays if needed), and forwards the live events the phone follows.
@@ -60,6 +64,7 @@ All are `Rpc` messages from the phone to its gateway (`src-tauri/src/gateway.rs`
 | `remote.streams` | Replies streaming anywhere, for a chat opened mid-reply. |
 | `remote.code` | A Code command (`code.prompt`, `code.permission`, `code.cancel`, …) run on the session's host. |
 | `remote.transcript`, `remote.usage`, `remote.session_plan_usage`, `remote.update_code_session` | The transcript cache, turn usage, Claude/Cursor/Antigravity plan usage for that session, and the title. |
+| `remote.session_status` | What every Code session is doing, in the `GET /api/v1/sessions` envelope (`docs/headless.md`). Read-only. The gateway asks each other computer for the records of the sessions it hosts (`session.status`, 5 s); a computer that does not answer leaves its sessions `unknown` with no question. |
 | `remote.attach_put`, `remote.thumbnail` | Upload an attachment in 3 MB chunks; an image's thumbnail. |
 | `remote.subscribe`, `remote.unsubscribe` | Follow topics, each from a point (section 3). |
 | `remote.admit`, `remote.reject` | Decide a join request waiting on any member (section 7, "Join requests"). |

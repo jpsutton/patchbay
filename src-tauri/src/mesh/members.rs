@@ -3,7 +3,7 @@
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 
-pub use patchbay_mesh::member::{Member, ROLE_REMOTE};
+pub use patchbay_mesh::member::{Member, ROLE_OBSERVER, ROLE_REMOTE};
 
 use crate::db::Db;
 

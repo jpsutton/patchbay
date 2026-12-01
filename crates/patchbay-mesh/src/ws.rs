@@ -103,9 +103,21 @@ where
     Link { tx: out_tx, rx: in_rx }
 }
 
+/// Largest WebSocket frame or message either side reads. Every valid frame is one Noise message
+/// (at most 65,535 bytes; handshake and relay envelopes ride inside them), so a peer that sends
+/// more is refused here, before the socket buffers it, instead of at the 16-64 MiB defaults.
+pub const WS_MAX: usize = 65_535 + 1024;
+
+/// Socket limits for every mesh connection, dialed or accepted.
+pub fn ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_frame_size(Some(WS_MAX))
+        .max_message_size(Some(WS_MAX))
+}
+
 /// Dial `url`, giving up after `timeout`.
 pub async fn dial(url: &str, timeout: std::time::Duration) -> Result<Link> {
-    let (ws, _) = tokio::time::timeout(timeout, tokio_tungstenite::connect_async(url))
+    let (ws, _) = tokio::time::timeout(timeout, tokio_tungstenite::connect_async_with_config(url, Some(ws_config()), false))
         .await
         .map_err(|_| anyhow!("timed out"))??;
     Ok(ws_link(ws))
@@ -129,5 +141,46 @@ mod tests {
             }
         };
         tokio::time::timeout(Duration::from_secs(10), gone).await.expect("the link should close");
+    }
+
+    /// A raw WebSocket peer that sends `bytes` in one frame; true when the receiving link
+    /// (limits as the mesh sets them) ends without delivering anything.
+    async fn refuses_frame_of(bytes: usize, server_limits: bool) -> bool {
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let cfg = server_limits.then(ws_config);
+            tokio_tungstenite::accept_async_with_config(tcp, cfg).await.unwrap()
+        });
+        // Dial side: `dial` is the mesh's own connector (limits on); the other leg uses a
+        // plain client, so the accepting side's limits are what is tested.
+        if server_limits {
+            let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}")).await.unwrap();
+            let mut server_link = ws_link(server.await.unwrap());
+            let (mut sink, _stream) = ws.split();
+            let _ = sink.send(Message::binary(vec![0u8; bytes])).await;
+            tokio::time::timeout(Duration::from_secs(5), server_link.rx.recv()).await.expect("link should end").is_none()
+        } else {
+            let mut client = dial(&format!("ws://{addr}"), Duration::from_secs(5)).await.unwrap();
+            let mut plain = server.await.unwrap();
+            let _ = plain.send(Message::binary(vec![0u8; bytes])).await;
+            tokio::time::timeout(Duration::from_secs(5), client.rx.recv()).await.expect("link should end").is_none()
+        }
+    }
+
+    /// A peer that has not done any Noise handshake can't make the accepting side buffer more
+    /// than the frame limit: a 1 MiB frame ends the link with nothing delivered, on both legs.
+    #[tokio::test]
+    async fn a_one_mib_frame_is_refused_at_the_websocket_layer() {
+        assert!(refuses_frame_of(1024 * 1024, true).await, "accept side took a 1 MiB frame");
+        assert!(refuses_frame_of(1024 * 1024, false).await, "dial side took a 1 MiB frame");
+    }
+
+    /// The largest valid Noise frame still passes the limit.
+    #[tokio::test]
+    async fn a_full_noise_frame_passes_the_websocket_limit() {
+        assert!(!refuses_frame_of(65_535, true).await);
     }
 }

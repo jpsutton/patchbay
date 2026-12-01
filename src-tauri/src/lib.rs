@@ -3142,7 +3142,30 @@ pub(crate) async fn create_agent_session(
         anyhow::bail!("a session may create at most {MAX_CREATED_SESSIONS} sessions");
     }
     let agent = agent.map(str::to_owned).unwrap_or_else(|| creator.agent.clone());
-    let model = model.or(creator.model_ref.as_deref());
+    // Callers see models as picker keys (`pb-<id>`); the session stores the bare id. An id the
+    // models table doesn't know would be dropped at launch and the agent's default used, so refuse it.
+    let requested = match model {
+        Some(m) => {
+            // Only these agents start on the session's model_ref; the others take theirs from Settings.
+            if !matches!(agent.as_str(), "patchbay" | "grok") {
+                anyhow::bail!("the model argument only applies to the patchbay and grok agents, not {agent}; omit model");
+            }
+            let mut hits = Vec::new();
+            for id in [m, code::grok_config::model_ref_from_key(m).unwrap_or(m)] {
+                if !hits.contains(&id) && state.db.get_model(id)?.is_some() {
+                    hits.push(id);
+                }
+            }
+            // A bare id that is itself `pb-<other id>` could mean two models; never guess.
+            match hits.as_slice() {
+                [id] => Some((*id).to_owned()),
+                [] => anyhow::bail!("unknown model {:?}; use a model id from Patchbay's model list", m.chars().take(80).collect::<String>()),
+                _ => anyhow::bail!("model {:?} is ambiguous: it is a model id and also the picker key of another model; rename one of them", m.chars().take(80).collect::<String>()),
+            }
+        }
+        None => None,
+    };
+    let model = requested.as_deref().or(creator.model_ref.as_deref());
     let session = create_code_session_local(state, &cwd, model, Some(agent), None)?;
     // A failure past this point would leave an empty session that still counts toward the cap.
     let started: anyhow::Result<()> = async {
@@ -4314,6 +4337,8 @@ impl mesh::RpcHandler for MeshRpc {
             "host.info" => Ok(gateway::host_info_local()),
             // A gateway whose link to this node was down: what the list shows for our sessions.
             "code.live" => gateway::live_hosted_here(state),
+            // A gateway building `remote.session_status`: the status records of our sessions.
+            "session.status" => session_status::hosted_records(state),
             "code.create" => gateway::create_local(state, &p).map(|s| json!(s)),
             "fs.dirs" => gateway::list_dirs_local(p["path"].as_str()),
             // Phase 2: a gateway relays a share fetch HERE (the owning node). Only the opaque

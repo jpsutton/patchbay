@@ -100,6 +100,10 @@ The body is `{ "observed_at", "provider", "sessions": [...] }`; the version live
 not in the body. The record schema and the evidence rules that decide each state are in the
 session status contract.
 
+A phone in the mesh gets the same envelope from its gateway with the `remote.session_status`
+request (`docs/design/mobile.md`), where `provider` is `patchbay-mesh` and each record comes
+from the computer that hosts the session.
+
 ### Finding the token: one file, whatever is running
 
 The token is a file in the data folder — `<data folder>/web-token`, mode `0600`, readable by

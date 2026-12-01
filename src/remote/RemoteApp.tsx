@@ -891,11 +891,13 @@ function JoinRequests({ pending }: { pending: RemoteStatus["pending"] }) {
         <section key={p.nodeId} className="flex flex-col gap-3 rounded-xl border border-accent/50 bg-accent/5 p-4" aria-label={`Join request from ${p.name}`}>
           <div>
             <div className="text-[15px] font-medium">
-              {p.name} asks to join{p.role === "remote" ? " as a phone" : ""}
+              {p.name} asks to join{p.role === "remote" ? " as a phone" : p.role === "observer" ? " as a read-only observer" : ""}
             </div>
             <div className="mt-0.5 text-[12.5px] leading-5 text-muted">
               Approve only if {p.name} shows this same code.{" "}
-              {p.role === "remote"
+              {p.role === "observer"
+                ? "It can read the session list and statuses. It cannot send messages, run commands, start sessions or approve others. No API keys."
+                : p.role === "remote"
                 ? "It can read every chat and session and run commands through their agents, but gets no API keys."
                 : "It will get all chats, sessions and API keys."}
               {p.hostName && <span className="text-faint"> It is connected to {p.hostName}.</span>}
@@ -934,7 +936,7 @@ function SettingsSheet({
   const [lock, setLock] = useState(() => flag(LOCK_KEY, false));
   const [stay, setStay] = useState(() => flag(STAY_KEY, true));
   const askConfirm = useStore((s) => s.askConfirm);
-  const computers = status.members.filter((m) => m.role !== "remote");
+  const computers = status.members.filter((m) => !m.role);
   return (
     <div className="fixed inset-0 z-40 flex flex-col bg-bg pt-[env(safe-area-inset-top)]">
       <header className="flex h-14 shrink-0 items-center gap-2 px-4">

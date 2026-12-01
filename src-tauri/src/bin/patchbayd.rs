@@ -181,7 +181,7 @@ async fn mesh_cli(words: &[String], args: &Args, data_dir: &std::path::Path) -> 
     use patchbay_lib::ipc::client::{AttachError, Conn};
     use serde_json::{Value, json};
 
-    let conn = Conn::open(data_dir, std::sync::Arc::new(|_, _| {}), || {}).await.map_err(|e| match e {
+    let conn = Conn::open(data_dir, true, std::sync::Arc::new(|_, _| {}), || {}).await.map_err(|e| match e {
         AttachError::Unreachable(_) => anyhow::anyhow!(
             "patchbayd isn't running on {}; start it first (for example `systemctl --user start patchbayd`)",
             data_dir.display()

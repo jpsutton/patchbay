@@ -159,6 +159,11 @@ def _decide(user_text, images, after_tool, tools):
         return ("tool", task, {"description": "named job", "prompt": "Report NAMED-OK", "subagent_type": "general-purpose", "name": "worker"})
     if task and "!wt" in user_text:
         return ("tool", task, {"description": "isolated edit", "prompt": "!edit please", "subagent_type": "general-purpose", "isolation": "worktree"})
+    spawn = re.search(r"!spawn (\S+) (\S+)", user_text)  # !spawn <cwd> <model>: create_agent_session with that model
+    if spawn:
+        name = find_tool(tools, {"cwd", "prompt", "model"})
+        if name:
+            return ("tool", name, {"cwd": spawn.group(1), "prompt": "Report SPAWN-OK", "model": spawn.group(2)})
     if "!msg" in user_text:
         name = find_tool(tools, {"to", "message"})
         if name:

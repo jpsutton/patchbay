@@ -989,7 +989,7 @@ fn tools_list_for(can_steer: bool) -> Value {
                 "prompt": { "type": "string", "description": "The first message: a self-contained brief, as the new session sees nothing of this conversation." },
                 "title": { "type": "string", "description": "Optional session title; defaults to one taken from the prompt." },
                 "agent": { "type": "string", "description": "Optional coding agent id; defaults to your agent." },
-                "model": { "type": "string", "description": "Optional model; defaults to your model." }
+                "model": { "type": "string", "description": "Optional model id (bare or pb-<id>); defaults to your model. Only applies to the patchbay and grok agents and is refused for any other. The agent defaults to yours, so a session on another agent that passes model must also pass agent." }
             },
             "required": ["cwd", "prompt"],
             "additionalProperties": false
