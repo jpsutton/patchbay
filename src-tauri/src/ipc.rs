@@ -173,7 +173,7 @@ pub mod server {
         // A session is renamed, pinned, tagged or archived from here; its model, permission mode,
         // agent and folder are changed in the app. Any other field is refused, not dropped.
         if cmd == "update_code_session"
-            && let Some(extra) = args.as_object().and_then(|o| o.iter().find(|(k, v)| !UPDATE_FIELDS.contains(&k.as_str()) && !v.is_null()))
+            && let Some(extra) = args.as_object().and_then(|o| o.iter().find(|(k, _)| !UPDATE_FIELDS.contains(&k.as_str())))
         {
             return Some(format!("change {} in the app", extra.0));
         }

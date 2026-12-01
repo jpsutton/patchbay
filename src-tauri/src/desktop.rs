@@ -1552,6 +1552,9 @@ mod owned_socket_tests {
                 .unwrap_err();
             assert!(e.contains(&format!("change {} in the app", field.0)), "{e}");
         }
+        // Whatever its value: a null for a field that is not allowed is refused too.
+        let e = conn.call("update_code_session", json!({ "id": s.id, "modelRef": null }), &no_chans).await.unwrap_err();
+        assert!(e.contains("change modelRef in the app"), "{e}");
         let now = state.db.get_code_session(&s.id).unwrap().unwrap();
         assert_eq!((now.title.as_str(), now.pinned), ("renamed", true), "a refused update applied part of itself");
         assert_eq!((now.permission_mode.as_str(), now.agent.as_str(), now.cwd.as_str()), ("default", "patchbay", "/w/owned"));
