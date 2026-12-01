@@ -36,16 +36,18 @@ pub struct Surface {
     pub provider: &'static str,
     /// Session record `source`.
     pub source: &'static str,
+    /// True when the consumer on this surface can focus sessions locally via `patchbay://`.
+    pub can_focus: bool,
 }
 
 /// The daemon's web server (a `web`-feature build; the desktop-only build never mounts it).
 #[cfg_attr(not(feature = "web"), allow(dead_code))]
-pub const DAEMON: Surface = Surface { provider: "patchbayd", source: "patchbay_daemon_api" };
+pub const DAEMON: Surface = Surface { provider: "patchbayd", source: "patchbay_daemon_api", can_focus: true };
 /// The desktop app's share-server listener.
-pub const APP: Surface = Surface { provider: "patchbay-app", source: "patchbay_app_api" };
+pub const APP: Surface = Surface { provider: "patchbay-app", source: "patchbay_app_api", can_focus: true };
 
 /// A gateway answering a remote member over the mesh (`remote.session_status`).
-pub const MESH: Surface = Surface { provider: "patchbay-mesh", source: "patchbay_mesh_gateway" };
+pub const MESH: Surface = Surface { provider: "patchbay-mesh", source: "patchbay_mesh_gateway", can_focus: false };
 
 /// The route, state already applied, for a host to `merge` into its own router.
 pub fn router(state: AppState, token: String, surface: Surface) -> Router {
@@ -307,6 +309,8 @@ fn record(state: &AppState, live: &HashMap<String, Live>, s: &CodeSession, surfa
     let ev = evidence(state, live, s);
     let (wire, stuck_reason) = state_of(&ev);
     let question = ev.question.as_ref().map(question_json);
+    let navigation_target_uri = if surface.can_focus { crate::deep_link::session_uri(&s.id) } else { None };
+    let can_focus = navigation_target_uri.is_some();
     json!({
         "id": s.id,
         "short_id": short_id(&s.id),
@@ -333,8 +337,8 @@ fn record(state: &AppState, live: &HashMap<String, Live>, s: &CodeSession, surfa
             "updated_at": "sqlite",
         },
         "navigation_target_id": s.id,
-        "navigation_target_uri": null,
-        "capabilities": { "can_focus": false, "can_answer": false, "answer_type": "none" },
+        "navigation_target_uri": navigation_target_uri.as_deref(),
+        "capabilities": { "can_focus": can_focus, "can_answer": false, "answer_type": "none" },
         "teams": null,
     })
 }
@@ -1206,10 +1210,11 @@ mod tests {
         for got in sessions {
             assert_same_shape("$.sessions[]", template, got);
             assert!(got["teams"].is_null(), "teams is REQUIRED null in v1 (pb-20261110-19)");
-            assert!(got["capabilities"]["can_focus"] == json!(false), "can_focus is unbuilt (pb-20261110-05)");
+            let id = got["id"].as_str().unwrap();
+            assert_eq!(got["capabilities"]["can_focus"], json!(true), "can_focus enabled by pb-20261110-05");
             assert!(got["capabilities"]["can_answer"] == json!(false), "can_answer is unbuilt");
             assert_eq!(got["capabilities"]["answer_type"], json!("none"));
-            assert!(got["navigation_target_uri"].is_null(), "deep-link is pb-20261110-05");
+            assert_eq!(got["navigation_target_uri"], json!(format!("patchbay://session/{id}")), "deep-link URI (pb-20261110-05)");
             assert!(matches!(got["state"].as_str(), Some("needs_you" | "stuck" | "running" | "done" | "unknown")));
         }
         // A pending question matches the fixture's question object shape too (nullable fields
@@ -1268,6 +1273,31 @@ mod tests {
             (Value::Bool(_), Value::Bool(_)) => {}
             _ => panic!("{path}: type differs — fixture {expected}, response {got}"),
         }
+    }
+
+    #[test]
+    fn local_surfaces_advertise_deep_link_focus_and_mesh_keeps_it_disabled() {
+        let (s, dir) = state();
+        let sess = s
+            .db
+            .create_code_session(std::env::temp_dir().to_str().unwrap(), None, "patchbay", "default")
+            .expect("session row");
+        let expected_uri = format!("patchbay://session/{}", sess.id);
+
+        for surface in [DAEMON, APP] {
+            let env = envelope(&s, surface).unwrap();
+            let rec = &env["sessions"][0];
+            assert_eq!(rec["capabilities"]["can_focus"], json!(true), "{}", surface.provider);
+            assert_eq!(rec["navigation_target_uri"], json!(expected_uri), "{}", surface.provider);
+        }
+
+        let mesh = envelope(&s, MESH).unwrap();
+        let mrec = &mesh["sessions"][0];
+        assert_eq!(mrec["capabilities"]["can_focus"], json!(false));
+        assert!(mrec["navigation_target_uri"].is_null());
+
+        s.db.release_files();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ---- the mesh gateway (pb-20261130-01) ----

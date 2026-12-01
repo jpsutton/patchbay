@@ -17,6 +17,61 @@ pub const QUICK: &str = "quick";
 pub const EV_NEW_CHAT: &str = "tray://new-chat";
 pub const EV_QUICK_PROMPT: &str = "quick://prompt";
 pub const EV_NOTIFICATION_OPEN: &str = "notification://open";
+pub const EV_DEEP_LINK_SESSION: &str = "deep-link://session";
+
+/// Queues a cold-start (or pre-mount) deep-link session ID until the window's React tree
+/// registers its `deep-link://session` listener and calls `take_pending_deep_link`.
+#[derive(Default)]
+struct PendingDeepLink {
+    inner: Mutex<PendingDeepLinkInner>,
+}
+
+#[derive(Default)]
+struct PendingDeepLinkInner {
+    pending: Option<String>,
+    ready: bool,
+}
+
+#[tauri::command]
+fn take_pending_deep_link(pending: tauri::State<'_, PendingDeepLink>) -> Option<String> {
+    let mut g = pending.inner.lock().unwrap_or_else(|e| e.into_inner());
+    g.ready = true;
+    g.pending.take()
+}
+
+/// Decides whether an incoming deep link should emit immediately to an already-ready window or
+/// queue for cold-start pickup. Returns the target window label when an immediate emit should run.
+fn queue_or_emit_deep_link<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    session_id: &str,
+) -> Option<String> {
+    let target = active_normal_window(app).map(|w| w.label().to_owned());
+    let pending = app.state::<PendingDeepLink>();
+    let mut g = pending.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if g.ready
+        && let Some(label) = target
+    {
+        return Some(label);
+    }
+    if target.is_none() {
+        g.ready = false;
+    }
+    g.pending = Some(session_id.to_owned());
+    None
+}
+
+fn handle_deep_link_urls(app: &AppHandle, urls: &[url::Url]) {
+    let Some(session_id) = urls.iter().filter_map(crate::deep_link::parse_session_url).last() else {
+        for u in urls {
+            tracing::debug!("ignoring unrecognized deep-link URL: {u}");
+        }
+        return;
+    };
+    show_main(app);
+    if let Some(label) = queue_or_emit_deep_link(app, &session_id) {
+        let _ = app.emit_to(label, EV_DEEP_LINK_SESSION, session_id);
+    }
+}
 
 /// Where the main window was when the tray hid it. The window manager treats a window that is
 /// shown again like a new one and places it by its own policy (KWin centers it), so put it back.
@@ -33,7 +88,7 @@ pub fn record_window_focused(label: &str) {
     }
 }
 
-pub fn active_normal_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+pub fn active_normal_window<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<tauri::WebviewWindow<R>> {
     let last = LAST_FOCUSED_LABEL.lock().ok().and_then(|l| l.clone());
     if let Some(lbl) = last {
         if let Some(w) = app.get_webview_window(&lbl) {
@@ -796,7 +851,8 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'stat
             quit_wait_status,
             list_native_voices,
             speak_native,
-            stop_native
+            stop_native,
+            take_pending_deep_link
         ]);
     move |invoke| {
         if crate::api::COMMANDS.contains(&invoke.message.command()) {
@@ -922,14 +978,27 @@ pub fn run() {
     crate::init_tracing();
     crate::fd_limit::raise_at_startup();
 
-    tauri::Builder::default()
+    #[cfg_attr(target_os = "macos", allow(unused_mut))]
+    let mut builder = tauri::Builder::default();
+    // Register single-instance first on Linux/Windows so deep-link launches forward to the
+    // running desktop app (whether standalone or attached to patchbayd) instead of spawning a
+    // second window. macOS routes openURLs natively via LaunchServices without a /tmp socket.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main(app);
+        }));
+    }
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_deep_link::init())
         .manage(PendingUpdate::default())
+        .manage(PendingDeepLink::default())
         .manage(QuitFlow::default())
         .setup(|app| {
             let handle = app.handle().clone();
@@ -943,6 +1012,8 @@ pub fn run() {
                         .title("Patchbay can't start")
                         .kind(MessageDialogKind::Error)
                         .blocking_show();
+                    #[cfg(any(target_os = "linux", target_os = "windows"))]
+                    tauri_plugin_single_instance::destroy(&handle);
                     std::process::exit(1);
                 }
             };
@@ -967,6 +1038,24 @@ pub fn run() {
                         }
                     }
                 });
+            }
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                #[cfg(target_os = "linux")]
+                if std::env::var_os("APPIMAGE").is_some()
+                    && let Err(e) = app.deep_link().register_all()
+                {
+                    tracing::warn!("deep-link register_all: {e:#}");
+                }
+                let h = handle.clone();
+                app.deep_link().on_open_url(move |event| {
+                    handle_deep_link_urls(&h, &event.urls());
+                });
+                match app.deep_link().get_current() {
+                    Ok(Some(urls)) if !urls.is_empty() => handle_deep_link_urls(&handle, &urls),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("deep-link get_current: {e:#}"),
+                }
             }
             if title_bar != "system" {
                 apply_title_bar(&handle, &title_bar);
@@ -1106,6 +1195,33 @@ mod ipc_tests {
         let err = invoke(&w, "save_prompt", json!({ "name": " ", "content": "" })).unwrap_err();
         assert_eq!(err, "name is required");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deep_link_queues_cold_start_and_emits_when_ready() {
+        let app = mock_builder()
+            .manage(super::PendingDeepLink::default())
+            .invoke_handler(tauri::generate_handler![super::take_pending_deep_link])
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let w = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+
+        let id1 = "00000000-0000-4000-8000-000000000001";
+        let id2 = "00000000-0000-4000-8000-000000000002";
+        let handle = app.handle();
+
+        // Before the frontend mounts, a cold-start deep link queues in PendingDeepLink.
+        assert_eq!(super::queue_or_emit_deep_link(handle, id1), None);
+        // Invalid URLs do not overwrite or parse.
+        assert_eq!(crate::deep_link::parse_session_str("patchbay://unknown/nope"), None);
+
+        // Frontend mounts and drains PendingDeepLink via IPC command.
+        let got = invoke(&w, "take_pending_deep_link", json!({})).unwrap();
+        assert_eq!(got, json!(id1));
+        assert_eq!(invoke(&w, "take_pending_deep_link", json!({})).unwrap(), Value::Null);
+
+        // Once ready, subsequent already-running deep links emit directly to the active window.
+        assert_eq!(super::queue_or_emit_deep_link(handle, id2).as_deref(), Some("main"));
     }
 }
 
