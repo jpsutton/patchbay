@@ -1421,7 +1421,8 @@ mod owned_socket_tests {
             assert_eq!(mode, 0o600, "{f}");
         }
 
-        // A local tool (accept_app) runs commands and gets the app's events.
+        // A local tool (accept_app) runs the commands it is allowed, and is sent no app events: the
+        // window gets them, the socket carries commands only.
         let got = Arc::new(Mutex::new(Vec::new()));
         let g = got.clone();
         let conn = Conn::open(&dir, true, Arc::new(move |name: &str, _| g.lock().unwrap().push(name.to_owned())), || {})
@@ -1431,9 +1432,10 @@ mod owned_socket_tests {
         let list = conn.call("list_code_sessions", json!({}), &no_chans).await.unwrap();
         assert!(list.as_array().unwrap().iter().any(|s| s["id"] == id.as_str()), "{list}");
         (state.emit)("test://ping", json!(1));
-        until(|| !got.lock().unwrap().is_empty()).await;
-        assert_eq!(*got.lock().unwrap(), ["test://ping"], "the socket client gets the app's events");
-        assert!(window.lock().unwrap().contains(&"test://ping".to_owned()), "and the window still does");
+        until(|| window.lock().unwrap().contains(&"test://ping".to_owned())).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(got.lock().unwrap().is_empty(), "an app-owned socket client got app events: {:?}", got.lock().unwrap());
+        assert!(window.lock().unwrap().contains(&"test://ping".to_owned()), "the window still does");
 
         // A second desktop app (no accept_app) is refused, not attached to this app.
         let second = Conn::open(&dir, false, Arc::new(|_, _| {}), || {}).await;
@@ -1444,5 +1446,174 @@ mod owned_socket_tests {
         assert!(!dir.join("patchbayd.sock").exists() && !dir.join("ipc-token").exists());
         state.shutdown();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An app-owned socket with a signed-in local tool, and the state behind it.
+    async fn app_socket(tag: &str) -> (crate::AppState, Arc<Conn>, std::path::PathBuf) {
+        crate::test_support::raise_fd_limit();
+        let dir = crate::test_support::short_dir(tag);
+        assert!(crate::lock_data_dir(&dir).unwrap());
+        let ui: crate::mesh::node::UiSink = Arc::new(|_: &str, _: Value| {});
+        let state = super::open_owned(dir.clone(), ui, Arc::new(NoHooks)).unwrap();
+        let conn = Conn::open(&dir, true, Arc::new(|_, _| {}), || {}).await.unwrap();
+        (state, conn, dir)
+    }
+
+    async fn close(state: crate::AppState, conn: Arc<Conn>, dir: std::path::PathBuf) {
+        drop(conn);
+        crate::ipc::server::cleanup(&dir);
+        state.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The commands the app's socket accepts, exactly. Adding one is a reviewed change.
+    #[test]
+    fn the_app_socket_accepts_exactly_these_commands() {
+        assert_eq!(
+            crate::ipc::server::APP_SOCKET_COMMANDS,
+            [
+                "code_live",
+                "list_code_sessions",
+                "mesh_create",
+                "mesh_join",
+                "mesh_leave",
+                "mesh_reject",
+                "mesh_status",
+                "update_code_session",
+            ]
+        );
+        // All of them are real commands, and none is a way to run another command by name.
+        for c in crate::ipc::server::APP_SOCKET_COMMANDS {
+            assert!(crate::api::COMMANDS.contains(c), "{c}");
+        }
+        assert!(!crate::ipc::server::APP_SOCKET_COMMANDS.contains(&"mesh_approve"));
+    }
+
+    /// Every other command is refused before it reaches `api::call`: nothing it would do happens.
+    #[tokio::test]
+    async fn the_app_socket_refuses_every_other_command_without_running_it() {
+        let (state, conn, dir) = app_socket("app-deny").await;
+        let no_chans: crate::api::ChanFactory = Arc::new(|_| None);
+        // Side effects would show: a setting, a permission rule.
+        let e = conn.call("set_setting", json!({ "key": "pwned", "value": "yes" }), &no_chans).await.unwrap_err();
+        assert!(e.contains("accepts only"), "{e}");
+        assert_eq!(state.db.get_setting("pwned").unwrap(), None, "set_setting ran");
+        let e = conn
+            .call("add_permission_rule", json!({ "cwd": "/w", "toolKind": "shell", "pattern": "*" }), &no_chans)
+            .await
+            .unwrap_err();
+        assert!(e.contains("accepts only"), "{e}");
+        assert!(state.db.list_permission_rules().unwrap().is_empty(), "add_permission_rule ran");
+        let e = conn
+            .call("code_permission_respond", json!({ "requestId": "r", "optionId": "allow", "id": "s" }), &no_chans)
+            .await
+            .unwrap_err();
+        assert!(e.contains("accepts only"), "{e}");
+        // Every command that is not on the list gets the refusal, whatever its arguments.
+        // (`resume_*` are answered by the client itself and never sent.)
+        let sent = |c: &&&str| !crate::ipc::server::APP_SOCKET_COMMANDS.contains(*c) && !matches!(**c, "resume_candidates" | "resume_apply");
+        for cmd in crate::api::COMMANDS.iter().filter(sent) {
+            let e = conn.call(cmd, json!({}), &no_chans).await.unwrap_err();
+            let want = if *cmd == "mesh_approve" { "Approve this device in the Patchbay app" } else { "accepts only" };
+            assert!(e.contains(want), "{cmd}: {e}");
+        }
+        // Not an alias, a case change or an unknown name either.
+        for cmd in ["MESH_STATUS", "mesh_status ", "api.call", "batch", ""] {
+            let e = conn.call(cmd, json!({}), &no_chans).await.unwrap_err();
+            assert!(e.contains("accepts only"), "{cmd:?}: {e}");
+        }
+        close(state, conn, dir).await;
+    }
+
+    /// The commands the CLIs send still work, and a session update cannot reach its permission mode,
+    /// agent or folder, or its model.
+    #[tokio::test]
+    async fn the_app_socket_serves_the_cli_commands_and_a_narrow_session_update() {
+        let (state, conn, dir) = app_socket("app-allow").await;
+        let no_chans: crate::api::ChanFactory = Arc::new(|_| None);
+        let s = state.db.create_code_session("/w/owned", Some("m:1"), "patchbay", "default").unwrap();
+        conn.call("mesh_status", json!({}), &no_chans).await.unwrap();
+        conn.call("code_live", json!({}), &no_chans).await.unwrap();
+        let list = conn.call("list_code_sessions", json!({}), &no_chans).await.unwrap();
+        assert!(list.as_array().unwrap().iter().any(|x| x["id"] == s.id.as_str()));
+        let e = conn.call("mesh_reject", json!({ "nodeId": "nobody" }), &no_chans).await.err().unwrap_or_default();
+        assert!(!e.contains("accepts only"), "mesh_reject was refused: {e}");
+        // patchbay-sessions' call: {id, archived}.
+        conn.call("update_code_session", json!({ "id": s.id, "archived": true }), &no_chans).await.unwrap();
+        assert!(state.db.get_code_session(&s.id).unwrap().unwrap().archived_at.is_some());
+        // The fields it may carry go through; any other is refused and nothing is applied.
+        conn.call("update_code_session", json!({ "id": s.id, "title": "renamed", "pinned": true, "activity": "edit" }), &no_chans)
+            .await
+            .unwrap();
+        for field in [("permissionMode", json!("always-approve")), ("agent", json!("grok")), ("cwd", json!("/etc")), ("hostNode", json!("x")), ("modelRef", json!("other:2"))] {
+            let e = conn
+                .call("update_code_session", json!({ "id": s.id, "title": "again", field.0: field.1 }), &no_chans)
+                .await
+                .unwrap_err();
+            assert!(e.contains(&format!("change {} in the app", field.0)), "{e}");
+        }
+        let now = state.db.get_code_session(&s.id).unwrap().unwrap();
+        assert_eq!((now.title.as_str(), now.pinned), ("renamed", true), "a refused update applied part of itself");
+        assert_eq!((now.permission_mode.as_str(), now.agent.as_str(), now.cwd.as_str()), ("default", "patchbay", "/w/owned"));
+        assert_eq!(now.model_ref.as_deref(), Some("m:1"));
+        close(state, conn, dir).await;
+    }
+
+    /// While a session writes output and a permission request waits, the window gets every event
+    /// (the control: the events are really sent) and an app-owned socket client gets none.
+    #[tokio::test]
+    async fn an_app_socket_client_gets_no_app_events_while_a_session_runs_and_asks() {
+        crate::test_support::raise_fd_limit();
+        let dir = crate::test_support::short_dir("app-noev");
+        assert!(crate::lock_data_dir(&dir).unwrap());
+        let window = Arc::new(Mutex::new(Vec::new()));
+        let w = window.clone();
+        let ui: crate::mesh::node::UiSink = Arc::new(move |name: &str, p: Value| w.lock().unwrap().push((name.to_owned(), p)));
+        let state = super::open_owned(dir.clone(), ui, Arc::new(NoHooks)).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = seen.clone();
+        let conn = Conn::open(&dir, true, Arc::new(move |name: &str, p| s.lock().unwrap().push((name.to_owned(), p))), || {})
+            .await
+            .unwrap();
+        let no_chans: crate::api::ChanFactory = Arc::new(|_| None);
+        conn.call("mesh_status", json!({}), &no_chans).await.unwrap(); // the session is signed in and live
+        let sid = state.db.create_code_session("/w/owned", None, "patchbay", "default").unwrap().id;
+        let ev = |event: Value| (state.emit)(crate::code::acp::EVENT, json!({ "codeSessionId": sid, "event": event }));
+        ev(json!({ "type": "update", "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "secret output" } } }));
+        ev(json!({ "type": "permission", "requestId": "r1", "toolCall": { "title": "rm -rf /w" }, "options": [] }));
+        (state.emit)("test://ping", json!(1));
+        until(|| window.lock().unwrap().len() >= 3).await;
+        assert_eq!(window.lock().unwrap().len(), 3, "the window gets the output, the permission request and the ping");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(seen.lock().unwrap().is_empty(), "the socket client got app events: {:?}", seen.lock().unwrap());
+        // And it is still signed in and answered.
+        conn.call("mesh_status", json!({}), &no_chans).await.unwrap();
+        close(state, conn, dir).await;
+    }
+
+    /// An app-owned socket on a scratch folder for the real CLIs to talk to (`PB_E2E_DIR`, a new
+    /// empty folder; stops when `<dir>/stop` appears). Not part of the suite: the end-to-end driver
+    /// starts it with `--ignored`. No window, no port, nothing of the live data folder.
+    #[tokio::test]
+    #[ignore = "scratch server for the end-to-end driver"]
+    async fn scratch_app_socket_for_the_cli_driver() {
+        let dir = std::path::PathBuf::from(std::env::var("PB_E2E_DIR").expect("PB_E2E_DIR"));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(crate::lock_data_dir(&dir).unwrap());
+        let ui: crate::mesh::node::UiSink = Arc::new(|_: &str, _: Value| {});
+        let state = super::open_owned(dir.clone(), ui, Arc::new(NoHooks)).unwrap();
+        // Never the mesh's default port: an OS-assigned loopback one.
+        state.mesh.set_config(Some("scratch-node"), Some("127.0.0.1:0"), None).unwrap();
+        let s = state.db.create_code_session("/w/scratch", None, "patchbay", "default").unwrap();
+        state.db.update_code_session(&s.id, None, Some("Scratch session"), None).unwrap();
+        std::fs::write(dir.join("ready"), &s.id).unwrap();
+        for _ in 0..1200 {
+            if dir.join("stop").exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        crate::ipc::server::cleanup(&dir);
+        state.shutdown();
     }
 }

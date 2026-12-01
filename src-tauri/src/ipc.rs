@@ -7,6 +7,9 @@
 //! (`patchbayd mesh ...`) use it whichever of the two owns the folder. A second desktop app on a
 //! folder the app already owns is refused (`AttachError::AppOwned`).
 //!
+//! A socket the desktop app owns accepts only `server::APP_SOCKET_COMMANDS` (what those command-line
+//! tools send) and sends no app events; patchbayd's serves every command.
+//!
 //! Wire format: one JSON object per line. The handshake comes first:
 //! 1. client: `{"hello": nonce_c}`
 //! 2. server: `{"nonce": nonce_s, "proof": proof(token, "server", nonce_c)}`
@@ -135,6 +138,48 @@ pub mod server {
         json!({ "ready": true, "version": VERSION, "owner": owner }).to_string().into()
     }
 
+    /// The commands a desktop-owned socket accepts: what `patchbayd mesh` and `patchbay-sessions`
+    /// send, and nothing else. Adding one is a reviewed change (a test pins the list). The
+    /// daemon-owned socket serves every command.
+    pub const APP_SOCKET_COMMANDS: &[&str] = &[
+        "code_live",
+        "list_code_sessions",
+        "mesh_create",
+        "mesh_join",
+        "mesh_leave",
+        "mesh_reject",
+        "mesh_status",
+        "update_code_session",
+    ];
+
+    /// The only fields `update_code_session` may carry over the app's socket.
+    const UPDATE_FIELDS: &[&str] = &["id", "title", "pinned", "activity", "archived"];
+
+    /// Why a frame is refused on this owner's socket, or `None` to run it. The owner is decided
+    /// here from `state`, never from anything the client says: only the desktop sets `DesktopHooks`.
+    pub fn socket_refusal(state: &AppState, cmd: &str, args: &Value) -> Option<String> {
+        if state.desktop.get().is_none() {
+            return None;
+        }
+        if cmd == "mesh_approve" {
+            return Some("Approve this device in the Patchbay app".to_owned());
+        }
+        if !APP_SOCKET_COMMANDS.contains(&cmd) {
+            return Some(format!(
+                "the Patchbay app's local socket accepts only: {}",
+                APP_SOCKET_COMMANDS.join(", ")
+            ));
+        }
+        // A session is renamed, pinned, tagged or archived from here; its model, permission mode,
+        // agent and folder are changed in the app. Any other field is refused, not dropped.
+        if cmd == "update_code_session"
+            && let Some(extra) = args.as_object().and_then(|o| o.iter().find(|(k, v)| !UPDATE_FIELDS.contains(&k.as_str()) && !v.is_null()))
+        {
+            return Some(format!("change {} in the app", extra.0));
+        }
+        None
+    }
+
     /// Sends `{"chanEnd": n}` when the last handle to channel `n` drops, after its last message,
     /// so the client can forget the channel.
     struct ChanEnd {
@@ -159,8 +204,11 @@ pub mod server {
     ) where
         S: Stream<Item = String> + Unpin,
     {
+        // The desktop's socket carries commands only: live agent output, tool output and permission
+        // requests are the app's own, so its socket clients are sent no app events.
+        let app_owned = state.desktop.get().is_some();
         let ev_out = out.clone();
-        let forward = tokio::spawn(async move {
+        let forward = (!app_owned).then(|| tokio::spawn(async move {
             loop {
                 match events.recv().await {
                     Ok(e) => {
@@ -174,7 +222,7 @@ pub mod server {
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
-        });
+        }));
 
         let chans: ChanFactory = {
             let out = out.clone();
@@ -192,6 +240,10 @@ pub mod server {
             let id = req["id"].clone();
             let cmd = req["cmd"].as_str().unwrap_or_default().to_owned();
             let args = req["args"].take();
+            if let Some(why) = socket_refusal(&state, &cmd, &args) {
+                let _ = out.send(json!({ "id": id, "err": why }).to_string().into());
+                continue;
+            }
             let (state, chans, out) = (state.clone(), chans.clone(), out.clone());
             tokio::spawn(async move {
                 let reply = match api::call(&state, &cmd, args, &chans).await {
@@ -201,7 +253,9 @@ pub mod server {
                 let _ = out.send(reply.to_string().into());
             });
         }
-        forward.abort();
+        if let Some(f) = forward {
+            f.abort();
+        }
     }
 
     /// Write a new token and start serving the socket for `data_dir`. Call it with the folder's
@@ -662,6 +716,29 @@ mod tests {
     }
 
     /// The daemon's socket with the app's client on it: sign-in, commands, errors and events.
+    /// The daemon's socket is unchanged: `mesh_approve` and the rest still reach their commands.
+    #[cfg(all(unix, feature = "daemon"))]
+    #[tokio::test]
+    async fn the_daemon_socket_still_serves_mesh_approve() {
+        use std::sync::Arc;
+
+        crate::test_support::raise_fd_limit();
+        let dir = crate::test_support::short_dir("ipc-daemon-all");
+        let events: server::Events = tokio::sync::broadcast::channel(64).0;
+        let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
+        server::start(state.clone(), events.clone(), &dir).unwrap();
+        let conn = client::Conn::open(&dir, true, Arc::new(|_, _| {}), || {}).await.unwrap();
+        let no_chans: crate::api::ChanFactory = Arc::new(|_| None);
+        let e = conn.call("mesh_approve", json!({ "nodeId": "nobody" }), &no_chans).await.unwrap_err();
+        assert!(!e.contains("Approve this device"), "the daemon refused mesh_approve: {e}");
+        assert!(!e.contains("accepts only"), "{e}");
+        conn.call("set_setting", json!({ "key": "k", "value": "v" }), &no_chans).await.unwrap();
+        assert_eq!(state.db.get_setting("k").unwrap().as_deref(), Some("v"));
+        drop(conn);
+        server::cleanup(&dir);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[cfg(all(unix, feature = "daemon"))]
     #[tokio::test]
     async fn app_runs_commands_on_the_daemon() {
