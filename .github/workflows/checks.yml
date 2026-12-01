@@ -324,6 +324,13 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper/dists
           key: gradle-${{ hashFiles('remote/src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties') }}
+      # Robolectric fetches one android-all jar per simulated API level into the Maven local repo at test
+      # time; Maven Central answers that burst with 429. A prefix hit still serves the jars it holds.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric/android-all-instrumented
+          key: robolectric-${{ hashFiles('remote/plugin/android/build.gradle.kts') }}
+          restore-keys: robolectric-
       - name: Android SDK and NDK
         run: |
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
