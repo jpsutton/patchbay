@@ -125,7 +125,8 @@ jobs:
     container: archlinux:base-devel
     steps:
       - name: Install tools
-        run: pacman -Syu --noconfirm --needed git shellcheck desktop-file-utils
+        # python: scripts/ci/version.sh runs scripts/release/bump_version.py
+        run: pacman -Syu --noconfirm --needed git shellcheck desktop-file-utils python
 
       - uses: actions/checkout@v4
 
