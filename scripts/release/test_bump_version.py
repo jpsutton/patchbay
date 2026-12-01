@@ -49,6 +49,11 @@ class BumpVersion(unittest.TestCase):
             bv.current(self.root)
         self.assertIn("PKGBUILD=0.0.1", str(raised.exception))
 
+    def test_a_version_that_is_not_x_y_z_is_refused(self):
+        bv.rewrite(self.root, "1.0.0$(id)")
+        with self.assertRaises(SystemExit):
+            bv.current(self.root)
+
     def test_bump_refuses_a_bad_version(self):
         with self.assertRaises(SystemExit):
             bv.bump(self.root, "1.2")

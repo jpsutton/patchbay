@@ -52,8 +52,9 @@ Repeat the two `gh pr list` / `git tag` checks from step 1: stand down if someon
 
 ```sh
 git fetch origin
-{ echo "Release X.Y.Z."; echo; git log --format='- %s' origin/release..origin/staging; } > /tmp/release-body.md
-gh pr create --base release --head staging --title "Release X.Y.Z" --body-file /tmp/release-body.md
+body=$(mktemp)
+{ echo "Release X.Y.Z."; echo; git log --format='- %s' origin/release..origin/staging; } > "$body"
+gh pr create --base release --head staging --title "Release X.Y.Z" --body-file "$body"
 ```
 
 ## 4. Wait for the checks
@@ -74,7 +75,9 @@ Never push to `staging` or `release` directly, and never push an empty commit to
 ## 5. Merge with a merge commit
 
 ```sh
-gh pr merge <number> --merge --match-head-commit "$(git rev-parse origin/staging)"
+sha=$(gh pr view <number> --json headRefOid -q .headRefOid)
+gh pr checks <number>                         # every check green, on $sha
+gh pr merge <number> --merge --match-head-commit "$sha"
 ```
 
 **Create a merge commit only; never squash or rebase.** `release.yml` reads the merge commit's second parent to find the pull request's build, and fails on anything else. Squash is the habit from `staging` pull requests, which is what makes this the easy mistake.

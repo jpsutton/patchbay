@@ -26,7 +26,7 @@ JSON = ["package.json", "src-tauri/tauri.conf.json", "remote/src-tauri/tauri.con
 PKGBUILD = "packaging/linux/arch/PKGBUILD"
 FILES = JSON + [f"{c}/Cargo.toml" for c in CRATES] + [f"{c}/Cargo.lock" for c in LOCK_DIRS] + [PKGBUILD]
 
-VERSION = r"\d+\.\d+\.\d+"
+VERSION = r"[0-9]+\.[0-9]+\.[0-9]+"
 # One capture group around the version, so the same pattern reads and rewrites.
 JSON_RE = re.compile(r'(?m)^  "version": "([^"]*)",$')
 TOML_RE = re.compile(r'(?m)^\[package\]\n(?:(?!\[).*\n)*?version = "([^"]*)"')
@@ -57,16 +57,19 @@ def found(root):
 def current(root):
     """The one version every file holds; exits naming the files if they disagree."""
     versions = found(root)
-    if len({v for got in versions.values() for v in got}) != 1:
+    distinct = {v for got in versions.values() for v in got}
+    # The version becomes a tag and file names in release.yml: nothing but X.Y.Z gets through.
+    if len(distinct) != 1 or not re.fullmatch(VERSION, min(distinct)):
         lines = "\n".join(f"  {f}={','.join(sorted(set(got)))}" for f, got in versions.items())
-        raise SystemExit(f"version mismatch:\n{lines}")
+        raise SystemExit(f"version mismatch, or not X.Y.Z:\n{lines}")
     return versions["package.json"][0]
 
 
 def rewrite(root, new):
     for file in FILES:
         path = root / file
-        text = pattern(file).sub(lambda m: m.group(0).replace(m.group(1), new), path.read_text())
+        # Replace the captured version only, not other text of the match that happens to equal it.
+        text = pattern(file).sub(lambda m: m.string[m.start(0):m.start(1)] + new + m.string[m.end(1):m.end(0)], path.read_text())
         path.write_text(text)
 
 
@@ -89,7 +92,7 @@ def bump(root, new):
         cmd = ["cargo", "metadata", "--manifest-path", f"{d}/Cargo.toml", "--locked", "--offline", "--format-version", "1"]
         run = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
         if run.returncode:
-            raise SystemExit(f"{d}/Cargo.lock does not verify:\n{run.stderr}")
+            raise SystemExit(f"{d}/Cargo.lock does not verify (undo with `git checkout -- .`):\n{run.stderr}")
     print(f"{old} -> {new}")
     print(subprocess.run(["git", "status", "--porcelain"], cwd=root, check=True, capture_output=True, text=True).stdout, end="")
 
