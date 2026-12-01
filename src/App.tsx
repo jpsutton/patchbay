@@ -42,6 +42,7 @@ import { ModelRing } from "./lib/cable";
 import { emitViewAction, focusComposer, focusSidebarSearch, isMac, isMod, keyLabel, paneShortcut, ViewActive } from "./lib/shortcuts";
 import { ScrollFade } from "./lib/useStickyScroll";
 import { notifyInBackground, openNotified, type NotifyTarget } from "./lib/notify";
+import { hasDeepLinkNavigated, openDeepLinkSession } from "./lib/deepLink";
 import { useDragRegion, useRoundedWindow } from "./components/WindowControls";
 import { installUpdate, useUpdate, useUpdateChecks } from "./lib/update";
 import { AlertToast, MeshChip, MeshPopover, MeshRailButton } from "./components/MeshStatus";
@@ -729,14 +730,14 @@ export default function App() {
           /* storage unavailable */
         }
         const tab = prefs.launchTab === "last" ? last : prefs.launchTab;
-        if (tab === "chat" || tab === "code") setMode(tab);
+        if (!hasDeepLinkNavigated() && (tab === "chat" || tab === "code")) setMode(tab);
         resetHistory();
       })
       .catch(() => {});
     Promise.all([refreshCatalog(), refreshConversations(), refreshCodeSessions()])
       .then(() => {
         const s = useStore.getState();
-        if (s.models.length === 0) s.setSettingsOpen(true);
+        if (!hasDeepLinkNavigated() && s.models.length === 0) s.setSettingsOpen(true);
         // Fake-backend preview: `?sidebarPane=mesh|plan|cursor|antigravity|usage` opens that sidebar pane.
         const pane = new URLSearchParams(location.search).get("sidebarPane");
         if (pane === "mesh" || pane === "plan" || pane === "cursor" || pane === "antigravity" || pane === "usage") {
@@ -801,6 +802,19 @@ export default function App() {
         s.selectConversation(null);
         s.setPendingQuickPrompt(ev.payload);
       }),
+      (() => {
+        const ready = listenWindow<string>("deep-link://session", (ev) => {
+          void openDeepLinkSession(ev.payload);
+        });
+        void ready
+          .then(() =>
+            api.takePendingDeepLink().then((pendingId) => {
+              if (pendingId) void openDeepLinkSession(pendingId);
+            }),
+          )
+          .catch(() => {});
+        return ready;
+      })(),
     ];
     // A link can drop events without a status change (a relay in between): mid-turn, check now
     // and then that sessions on other computers still match their host.

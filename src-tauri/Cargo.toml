@@ -1,6 +1,6 @@
 [package]
 name = "patchbay"
-version = "0.28.1"
+version = "0.28.2"
 # `tauri dev` runs `cargo run`, which can't choose between this and `patchbayd` on its own.
 default-run = "patchbay"
 edition = "2024"
@@ -34,6 +34,8 @@ desktop = [
     "dep:tauri-plugin-global-shortcut",
     "dep:tauri-plugin-updater",
     "dep:tauri-plugin-clipboard-manager",
+    "dep:tauri-plugin-deep-link",
+    "dep:tauri-plugin-single-instance",
     "dep:gtk",
     "dep:gdkwayland-sys",
     "dep:tray-icon",
@@ -65,6 +67,7 @@ tauri-plugin-notification = { version = "2", optional = true }
 tauri-plugin-global-shortcut = { version = "2", optional = true }
 tauri-plugin-updater = { version = "2", optional = true }
 tauri-plugin-clipboard-manager = { version = "2", optional = true }
+tauri-plugin-deep-link = { version = "2", optional = true }
 
 patchbay-mesh = { path = "../crates/patchbay-mesh" }
 anyhow = "1"
@@ -120,6 +123,11 @@ tray-icon = { version = "0.25", default-features = false, features = ["ksni"], o
 # The quick-entry shortcut on Wayland sessions, through the GlobalShortcuts portal (same 0.11
 # the dialog plugin already links).
 ashpd = { version = "0.11", default-features = false, features = ["tokio"], optional = true }
+
+# Forward deep-link launches on Linux and Windows to the already-running instance
+# (macOS delivers `RunEvent::Opened` natively through LaunchServices without a /tmp socket).
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"], optional = true }
 
 # The security descriptor of the Windows IPC pipe (`ipc.rs`). The same 0.61 tokio and mio link.
 [target.'cfg(windows)'.dependencies]
