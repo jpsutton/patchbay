@@ -9,6 +9,7 @@ mod grok_auth;
 mod antigravity_auth;
 mod code;
 mod db;
+mod deep_link;
 #[cfg(feature = "desktop")]
 mod daemon_link;
 #[cfg(feature = "desktop")]
