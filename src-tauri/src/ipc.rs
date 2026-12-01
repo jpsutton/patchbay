@@ -328,8 +328,11 @@ pub mod server {
 
         impl Descriptor {
             pub fn new() -> io::Result<Self> {
-                // `D:P` a protected DACL (nothing inherited); full control for the user and for SYSTEM.
-                let sddl: Vec<u16> = format!("D:P(A;;GA;;;{})(A;;GA;;;SY)", current_user_sid()?).encode_utf16().chain(Some(0)).collect();
+                // The user owns the pipe (an elevated process would otherwise own it as the Administrators
+                // group, and an owner can always rewrite the DACL); `D:P` a protected DACL (nothing
+                // inherited) with full control for the user and for SYSTEM.
+                let me = current_user_sid()?;
+                let sddl: Vec<u16> = format!("O:{me}D:P(A;;GA;;;{me})(A;;GA;;;SY)").encode_utf16().chain(Some(0)).collect();
                 let mut sd: *mut c_void = std::ptr::null_mut();
                 // SAFETY: `sddl` is NUL-terminated and outlives the call; `sd` receives a LocalAlloc'd
                 // descriptor that `Drop` frees.
@@ -832,7 +835,7 @@ mod tests {
         use windows_sys::Win32::Security::Authorization::{
             ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
         };
-        use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+        use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
 
         let mut sd = std::ptr::null_mut();
         // SAFETY: the handle is the client's own, open for the call; the out-pointers are valid, and
@@ -841,7 +844,7 @@ mod tests {
             GetSecurityInfo(
                 client.as_raw_handle(),
                 SE_KERNEL_OBJECT,
-                DACL_SECURITY_INFORMATION,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
@@ -853,7 +856,7 @@ mod tests {
         let mut text: *mut u16 = std::ptr::null_mut();
         // SAFETY: `sd` came from GetSecurityInfo; `text` receives a LocalAlloc'd, NUL-terminated string.
         let ok = unsafe {
-            ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &mut text, std::ptr::null_mut())
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &mut text, std::ptr::null_mut())
         };
         assert_ne!(ok, 0, "SDDL conversion failed");
         // SAFETY: `text` is NUL-terminated (checked by walking to the NUL) and freed once.
@@ -901,13 +904,14 @@ mod tests {
         // The user's SID as SDDL prints it (SYSTEM has an abbreviation).
         let me = server::owner_only::current_user_sid().unwrap();
         let me = if me == "S-1-5-18" { "SY".to_owned() } else { me };
-        let mut want = vec![me, "SY".to_owned()];
+        let mut want = vec![me.clone(), "SY".to_owned()];
         want.sort();
         for (which, client) in [("first", &first), ("second", &second)] {
             let sddl = pipe_dacl(client);
-            // A protected DACL (nothing inherited) of two plain allow entries with full-control rights
-            // (the kernel may print GA as FA), for exactly those two trustees in either order.
-            let rest = sddl.strip_prefix("D:P(").unwrap_or_else(|| panic!("{which}: not a protected DACL: {sddl}"));
+            // The user owns the pipe, and its DACL is protected (nothing inherited) with two plain allow
+            // entries of full-control rights (the kernel may print GA as FA), for exactly the user and
+            // SYSTEM in either order.
+            let rest = sddl.strip_prefix(format!("O:{me}D:P(").as_str()).unwrap_or_else(|| panic!("{which}: not owned by the user with a protected DACL: {sddl}"));
             let mut trustees = Vec::new();
             for ace in rest.trim_end_matches(')').split(")(") {
                 let f: Vec<&str> = ace.split(';').collect();
