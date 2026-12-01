@@ -715,7 +715,6 @@ mod tests {
         );
     }
 
-    /// The daemon's socket with the app's client on it: sign-in, commands, errors and events.
     /// The daemon's socket is unchanged: `mesh_approve` and the rest still reach their commands.
     #[cfg(all(unix, feature = "daemon"))]
     #[tokio::test]
@@ -739,6 +738,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The daemon's socket with the app's client on it: sign-in, commands, errors and events.
     #[cfg(all(unix, feature = "daemon"))]
     #[tokio::test]
     async fn app_runs_commands_on_the_daemon() {
