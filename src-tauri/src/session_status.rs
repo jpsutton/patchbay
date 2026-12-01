@@ -120,6 +120,95 @@ pub fn hosted_records(state: &AppState) -> anyhow::Result<Value> {
     Ok(json!({ "sessions": sessions }))
 }
 
+/// How long a gateway reuses one assembled `remote.session_status` envelope. Phones poll seconds
+/// apart and the states shown change on human timescales; this bounds host `session.status` RPCs
+/// to one per window per gateway however many members ask.
+pub const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+/// Per member: calls allowed back to back, and tokens regained per second afterwards.
+const BURST: f64 = 8.0;
+const REFILL_PER_SEC: f64 = 2.0;
+/// Buckets kept at most (members are vetted, so this is a backstop) and how long an idle one lives.
+const MAX_BUCKETS: usize = 256;
+const BUCKET_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+struct Bucket {
+    tokens: f64,
+    at: std::time::Instant,
+}
+
+/// Cache, coalescing and a per-member limit in front of [`mesh_envelope`].
+///
+/// The envelope is the same for every caller (no role, filter or id goes in), so one entry serves
+/// all. The async lock is held across the fan-out: concurrent callers wait for it and then find a
+/// fresh entry, so a window costs the hosts one fan-out. A caller that is dropped mid-fan-out
+/// releases the lock and the next one fans out again; an error is returned, never cached. A host
+/// that does not answer degrades its sessions to `unknown` in a successful envelope, which is
+/// cached like any other for one window.
+pub struct Gate {
+    // Zero under test so suites that change a host between calls see it at once.
+    ttl: std::sync::Mutex<std::time::Duration>,
+    cache: tokio::sync::Mutex<Option<(std::time::Instant, Value)>>,
+    buckets: std::sync::Mutex<HashMap<String, Bucket>>,
+}
+
+impl Default for Gate {
+    fn default() -> Self {
+        Gate {
+            ttl: std::sync::Mutex::new(if cfg!(test) { std::time::Duration::ZERO } else { CACHE_TTL }),
+            cache: tokio::sync::Mutex::new(None),
+            buckets: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl Gate {
+    /// `remote.session_status` for member `from` (its node id, not a connection: a reconnect keeps
+    /// its bucket).
+    pub async fn serve(&self, state: &AppState, from: &str) -> anyhow::Result<Value> {
+        self.take_token(from)?;
+        let ttl = *self.ttl.lock().unwrap();
+        let mut cache = self.cache.lock().await;
+        if let Some((at, v)) = cache.as_ref()
+            && at.elapsed() < ttl
+        {
+            return Ok(v.clone());
+        }
+        // The window counts from the start of the fan-out: a slow host must not make rows read
+        // before it look newer than they are.
+        let started = std::time::Instant::now();
+        let v = mesh_envelope(state).await?;
+        *cache = Some((started, v.clone()));
+        Ok(v)
+    }
+
+    fn take_token(&self, from: &str) -> anyhow::Result<()> {
+        let mut buckets = self.buckets.lock().unwrap();
+        // Read the clock under the lock: a caller delayed before it must not write an older time back.
+        let now = std::time::Instant::now();
+        buckets.retain(|_, b| now.duration_since(b.at) < BUCKET_IDLE);
+        if buckets.len() >= MAX_BUCKETS && !buckets.contains_key(from) {
+            let oldest = buckets.iter().min_by_key(|(_, b)| b.at).map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                buckets.remove(&k);
+            }
+        }
+        let b = buckets.entry(from.to_owned()).or_insert(Bucket { tokens: BURST, at: now });
+        b.tokens = (b.tokens + now.duration_since(b.at).as_secs_f64() * REFILL_PER_SEC).min(BURST);
+        b.at = now;
+        if b.tokens < 1.0 {
+            let wait = (1.0 - b.tokens) / REFILL_PER_SEC;
+            anyhow::bail!("rate limited: remote.session_status allows about {REFILL_PER_SEC} calls per second, retry in {wait:.1}s");
+        }
+        b.tokens -= 1.0;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn set_ttl(&self, ttl: std::time::Duration) {
+        *self.ttl.lock().unwrap() = ttl;
+    }
+}
+
 /// Longest a gateway waits for one host's records before reporting its sessions `unknown`.
 const HOST_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -1295,5 +1384,27 @@ mod tests {
             println!("SIZE live_event open_permissions={n} open_questions={n} bytes={ev}");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_cache_window_is_two_seconds_and_the_limit_is_per_member() {
+        assert_eq!(CACHE_TTL, std::time::Duration::from_secs(2));
+        let g = Gate::default();
+        for _ in 0..8 {
+            g.take_token("member-1").unwrap();
+        }
+        let e = g.take_token("member-1").unwrap_err().to_string();
+        assert!(e.starts_with("rate limited:"), "{e}");
+        // Keyed by member id: another member has its own bucket.
+        g.take_token("member-2").unwrap();
+    }
+
+    #[test]
+    fn buckets_stay_bounded() {
+        let g = Gate::default();
+        for i in 0..(MAX_BUCKETS * 2) {
+            g.take_token(&format!("m{i}")).unwrap();
+        }
+        assert!(g.buckets.lock().unwrap().len() <= MAX_BUCKETS);
     }
 }

@@ -1190,6 +1190,169 @@ async fn phone_starts_a_session_on_another_computer() {
     assert!(format!("{err:#}").contains("offline"), "{err:#}");
 }
 
+/// A host computer that answers `session.status` with one record for `sid`, counting the asks.
+struct CountingHost {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    state: Arc<std::sync::Mutex<String>>,
+    delay: Arc<std::sync::Mutex<Duration>>,
+    sid: String,
+}
+
+#[async_trait::async_trait]
+impl mesh::node::RpcHandler for CountingHost {
+    async fn call(&self, _from: String, method: String, _params: Value) -> anyhow::Result<Value> {
+        if method != "session.status" {
+            return Ok(Value::Null);
+        }
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let wait = *self.delay.lock().unwrap();
+        tokio::time::sleep(wait).await;
+        Ok(json!({ "sessions": [{ "id": self.sid, "state": self.state.lock().unwrap().clone() }] }))
+    }
+}
+
+/// Gateway A with host B (answering through a [`CountingHost`]) and a joined remote phone.
+struct StatusRig {
+    a: Node,
+    _b: Node,
+    p: Phone,
+    sid: String,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    state: Arc<std::sync::Mutex<String>>,
+    delay: Arc<std::sync::Mutex<Duration>>,
+}
+
+async fn status_rig(tag: &str) -> StatusRig {
+    let (a, b) = (node(&format!("alpha-{tag}")), node(&format!("bravo-{tag}")));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let pb = b.dir.join("proj");
+    repo(&pb);
+    let s = b.state.db.create_code_session(&pb.to_string_lossy(), None, "grok", "default").unwrap();
+    b.state.db.set_code_session_host(&s.id, &bn, &s.cwd, None).unwrap();
+    until("the session replicates to the gateway", 10, || host_of(&a, &s.id).as_deref() == Some(bn.as_str())).await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let state = Arc::new(std::sync::Mutex::new("running".to_owned()));
+    let delay = Arc::new(std::sync::Mutex::new(Duration::from_millis(300)));
+    b.state.mesh.set_handler(Arc::new(CountingHost { calls: calls.clone(), state: state.clone(), delay: delay.clone(), sid: s.id.clone() }));
+    let p = online_remote(&a, "pocket").await;
+    StatusRig { a, _b: b, p, sid: s.id, calls, state, delay }
+}
+
+/// A remote phone admitted by gateway `a` and online.
+async fn online_remote(a: &Node, name: &str) -> Phone {
+    let p = phone();
+    let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
+    p.client.join(&url, PASS, name).unwrap();
+    let pid = p.client.node_id();
+    until("phone's join request", 10, || {
+        a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid)
+    })
+    .await;
+    a.state.mesh.approve(&pid).await.unwrap();
+    until("phone online", 10, || p.client.status()["phase"] == "online").await;
+    p
+}
+
+fn state_of_session(env: &Value, id: &str) -> String {
+    env["sessions"].as_array().unwrap().iter().find(|r| r["id"] == id).unwrap()["state"].as_str().unwrap().to_owned()
+}
+
+/// pb-20261130-05: concurrent `remote.session_status` calls inside the window cost the host one
+/// fan-out, whoever asks and whatever parameters they send (the reply takes none, so a different
+/// parameter never makes a different entry or filters anything).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_session_status_calls_share_one_host_fan_out() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let r = status_rig("st-coalesce").await;
+    r.a.state.session_status.set_ttl(session_status::CACHE_TTL);
+    let other = online_remote(&r.a, "second").await;
+    let calls: Vec<_> = (0..8)
+        .map(|i| {
+            let (client, params) = if i % 2 == 0 { (&r.p.client, Value::Null) } else { (&other.client, json!({ "ids": ["nothing"] })) };
+            client.rpc("remote.session_status", params)
+        })
+        .collect();
+    let envs = futures::future::join_all(calls).await;
+    for env in envs {
+        let env = env.unwrap();
+        assert_eq!(state_of_session(&env, &r.sid), "running");
+        assert_eq!(env["sessions"].as_array().unwrap().len(), 1);
+    }
+    assert_eq!(r.calls.load(SeqCst), 1, "host was asked more than once for one window");
+}
+
+/// A call after the window fans out again and shows what changed on the host meanwhile; inside
+/// the window the answer is the cached one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_status_refreshes_after_the_window() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let r = status_rig("st-refresh").await;
+    r.a.state.session_status.set_ttl(session_status::CACHE_TTL);
+    *r.delay.lock().unwrap() = Duration::ZERO;
+    let env = r.p.client.rpc("remote.session_status", Value::Null).await.unwrap();
+    assert_eq!(state_of_session(&env, &r.sid), "running");
+    *r.state.lock().unwrap() = "done".into();
+    let env = r.p.client.rpc("remote.session_status", Value::Null).await.unwrap();
+    assert_eq!(state_of_session(&env, &r.sid), "running", "inside the window the cached answer stands");
+    assert_eq!(r.calls.load(SeqCst), 1);
+    tokio::time::sleep(session_status::CACHE_TTL + Duration::from_millis(300)).await;
+    let env = r.p.client.rpc("remote.session_status", Value::Null).await.unwrap();
+    assert_eq!(state_of_session(&env, &r.sid), "done", "after the window the host's change shows");
+    assert_eq!(r.calls.load(SeqCst), 2);
+}
+
+/// One member calling faster than the limit gets the `rate limited:` error (cache hits count);
+/// another member is unaffected; none of it costs the host another fan-out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_calling_too_fast_is_told_to_slow_down() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let r = status_rig("st-limit").await;
+    r.a.state.session_status.set_ttl(Duration::from_secs(60));
+    *r.delay.lock().unwrap() = Duration::ZERO;
+    let other = online_remote(&r.a, "second").await;
+    let results = futures::future::join_all((0..30).map(|_| r.p.client.rpc("remote.session_status", Value::Null))).await;
+    let ok = results.iter().filter(|x| x.is_ok()).count();
+    let errs: Vec<String> = results.iter().filter_map(|x| x.as_ref().err().map(|e| format!("{e:#}"))).collect();
+    assert!((8..=12).contains(&ok), "{ok} calls went through a burst of 8");
+    assert!(!errs.is_empty() && errs.iter().all(|e| e.contains("rate limited:")), "{errs:?}");
+    other.client.rpc("remote.session_status", Value::Null).await.unwrap();
+    assert_eq!(r.calls.load(SeqCst), 1, "the limit must not cost the host extra fan-outs");
+}
+
+/// A fan-out whose host hangs is bounded by the host wait (the sessions show `unknown`), releases the
+/// lock, and the next window starts a fresh fan-out; a caller dropped mid-fan-out releases it too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hung_or_dropped_fan_out_releases_the_lock() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let r = status_rig("st-hang").await;
+    // A caller dropped mid-fan-out: the next one is not stuck behind it and fans out itself.
+    *r.delay.lock().unwrap() = Duration::from_secs(30);
+    let gate = r.a.state.session_status.clone();
+    let state = r.a.state.clone();
+    gate.set_ttl(session_status::CACHE_TTL);
+    let dropped = tokio::spawn({
+        let (gate, state) = (gate.clone(), state.clone());
+        async move { gate.serve(&state, "member-a").await }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    dropped.abort();
+    let _ = dropped.await;
+    *r.delay.lock().unwrap() = Duration::ZERO;
+    let env = tokio::time::timeout(Duration::from_secs(10), gate.serve(&state, "member-b")).await.expect("stuck behind a dropped caller").unwrap();
+    assert_eq!(state_of_session(&env, &r.sid), "running");
+    assert_eq!(r.calls.load(SeqCst), 2, "the dropped fan-out and a fresh one");
+    // A hung host: bounded, degraded to `unknown`, and the next window recovers.
+    tokio::time::sleep(session_status::CACHE_TTL + Duration::from_millis(300)).await;
+    *r.delay.lock().unwrap() = Duration::from_secs(30);
+    let env = tokio::time::timeout(Duration::from_secs(20), gate.serve(&state, "member-b")).await.expect("a hung host held the call").unwrap();
+    assert_eq!(state_of_session(&env, &r.sid), "unknown");
+    *r.delay.lock().unwrap() = Duration::ZERO;
+    tokio::time::sleep(session_status::CACHE_TTL + Duration::from_millis(300)).await;
+    let env = gate.serve(&state, "member-b").await.unwrap();
+    assert_eq!(state_of_session(&env, &r.sid), "running", "the next window must not serve the hung answer");
+}
+
 /// A computer that answers every request with the same value, after a wait.
 struct Liar(Value, Duration);
 
