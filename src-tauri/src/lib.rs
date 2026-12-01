@@ -92,6 +92,8 @@ pub struct AppState {
     /// flag must NOT be cleared by the death throes of `stop_all` (pb-20261111-22: Quit now
     /// leaves flags set so the relaunch offers those sessions; only a real turn end clears).
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
+    /// Cache, coalescing and per-member limit for `remote.session_status` (pb-20261130-05).
+    session_status: Arc<session_status::Gate>,
 }
 
 /// What only the desktop app can do. Preferences for these save everywhere, but apply only
@@ -134,6 +136,7 @@ impl AppState {
             desktop: Arc::default(),
             shares,
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            session_status: Arc::default(),
         };
         // Nothing is in flight yet, so whatever a crashed or failed transfer left in the inbox is garbage.
         let _ = std::fs::remove_dir_all(handoff::inbox(&state.data_dir));
