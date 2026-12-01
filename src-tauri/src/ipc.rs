@@ -258,6 +258,117 @@ pub mod server {
         }
     }
 
+    /// The security descriptor the Windows pipe is created with: the user running this process and
+    /// SYSTEM, full control, and no one else (no Everyone, no Anonymous, no other users, and not
+    /// "whoever owns the object": an elevated process's default owner is the Administrators group).
+    #[cfg(windows)]
+    pub(crate) mod owner_only {
+        use std::ffi::c_void;
+        use std::io;
+
+        use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows_sys::Win32::Security::{GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        /// This process's user as an SID string (`S-1-5-21-...`).
+        pub fn current_user_sid() -> io::Result<String> {
+            let mut token: HANDLE = std::ptr::null_mut();
+            // SAFETY: `token` is a valid out-pointer; the handle is closed below.
+            if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let sid = (|| {
+                let mut needed = 0u32;
+                // SAFETY: a size query (null buffer, zero length); `needed` is a valid out-pointer.
+                unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
+                if needed == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // 8-byte aligned, as TOKEN_USER needs.
+                let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+                // SAFETY: `buf` holds `needed` bytes; `token` is open.
+                if unsafe { GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), needed, &mut needed) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: the buffer now holds a TOKEN_USER whose SID points into the same buffer.
+                let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+                let mut text: *mut u16 = std::ptr::null_mut();
+                // SAFETY: the SID is valid for the call; `text` receives a LocalAlloc'd NUL-terminated string.
+                if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut text) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: `text` is NUL-terminated, read to the NUL, freed once.
+                Ok(unsafe {
+                    let mut n = 0;
+                    while *text.add(n) != 0 {
+                        n += 1;
+                    }
+                    let s = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
+                    LocalFree(text.cast());
+                    s
+                })
+            })();
+            // SAFETY: `token` was opened above and is closed once.
+            unsafe { CloseHandle(token) };
+            sid
+        }
+
+        /// The descriptor, kept alive for as long as pipe instances are made from it.
+        pub struct Descriptor {
+            attrs: SECURITY_ATTRIBUTES,
+        }
+
+        // The descriptor is never changed after `new`, and the OS only reads it during a create call.
+        unsafe impl Send for Descriptor {}
+        unsafe impl Sync for Descriptor {}
+
+        impl Descriptor {
+            pub fn new() -> io::Result<Self> {
+                // The user owns the pipe (an elevated process would otherwise own it as the Administrators
+                // group, and an owner can always rewrite the DACL); `D:P` a protected DACL (nothing
+                // inherited) with full control for the user and for SYSTEM.
+                let me = current_user_sid()?;
+                let sddl: Vec<u16> = format!("O:{me}D:P(A;;GA;;;{me})(A;;GA;;;SY)").encode_utf16().chain(Some(0)).collect();
+                let mut sd: *mut c_void = std::ptr::null_mut();
+                // SAFETY: `sddl` is NUL-terminated and outlives the call; `sd` receives a LocalAlloc'd
+                // descriptor that `Drop` frees.
+                let ok = unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) };
+                if ok == 0 || sd.is_null() {
+                    let err = if ok == 0 { io::Error::last_os_error() } else { io::Error::other("empty security descriptor") };
+                    if !sd.is_null() {
+                        // SAFETY: allocated by the call above, not stored anywhere.
+                        unsafe { LocalFree(sd) };
+                    }
+                    return Err(err);
+                }
+                let attrs = SECURITY_ATTRIBUTES {
+                    nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                    lpSecurityDescriptor: sd,
+                    bInheritHandle: 0,
+                };
+                Ok(Descriptor { attrs })
+            }
+
+            /// Create one pipe instance with this descriptor.
+            pub fn create(&self, options: &ServerOptions, name: &str) -> io::Result<NamedPipeServer> {
+                // SAFETY: `attrs` points at a valid SECURITY_ATTRIBUTES whose descriptor lives as long
+                // as `self`; the call copies what it needs and keeps no pointer.
+                unsafe { options.create_with_security_attributes_raw(name, &self.attrs as *const SECURITY_ATTRIBUTES as *mut c_void) }
+            }
+        }
+
+        impl Drop for Descriptor {
+            fn drop(&mut self) {
+                // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW (LocalAlloc), freed once.
+                unsafe { LocalFree(self.attrs.lpSecurityDescriptor) };
+            }
+        }
+    }
+
     /// Write a new token and start serving the socket for `data_dir`. Call it with the folder's
     /// lock held (after `open_state`): the lock makes any socket already there a stale one.
     pub fn start(state: AppState, events: Events, data_dir: &Path) -> Result<()> {
@@ -290,11 +401,12 @@ pub mod server {
         {
             use tokio::net::windows::named_pipe::ServerOptions;
             let name = pipe_name(data_dir);
+            // Every instance carries the owner-only descriptor, not Windows' default DACL (which lets
+            // Everyone and Anonymous read the pipe); if it can't be built there is no pipe.
+            let sd = owner_only::Descriptor::new().context("building the pipe's security descriptor")?;
             // `first_pipe_instance` fails if another process already holds the name.
-            let first = ServerOptions::new()
-                .first_pipe_instance(true)
-                .reject_remote_clients(true)
-                .create(&name)
+            let first = sd
+                .create(ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true), &name)
                 .with_context(|| format!("creating pipe {name}"))?;
             tokio::spawn(async move {
                 let mut server = first;
@@ -302,7 +414,7 @@ pub mod server {
                     let connected = server.connect().await;
                     // A new instance before handing this one over, so the next client finds one.
                     let next = loop {
-                        match ServerOptions::new().reject_remote_clients(true).create(&name) {
+                        match sd.create(ServerOptions::new().reject_remote_clients(true), &name) {
                             Ok(n) => break n,
                             Err(e) => {
                                 tracing::warn!("pipe {name}: {e}; trying again");
@@ -713,6 +825,126 @@ mod tests {
             Some(2),
             "the flag is unchanged"
         );
+    }
+
+    /// What the pipe's access list says, read back from a connected client's handle as SDDL.
+    #[cfg(all(windows, feature = "daemon"))]
+    fn pipe_dacl(client: &tokio::net::windows::named_pipe::NamedPipeClient) -> String {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
+        };
+        use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
+
+        let mut sd = std::ptr::null_mut();
+        // SAFETY: the handle is the client's own, open for the call; the out-pointers are valid, and
+        // `sd` (LocalAlloc'd) is freed below.
+        let err = unsafe {
+            GetSecurityInfo(
+                client.as_raw_handle(),
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        assert_eq!(err, 0, "GetSecurityInfo failed: {err}");
+        let mut text: *mut u16 = std::ptr::null_mut();
+        // SAFETY: `sd` came from GetSecurityInfo; `text` receives a LocalAlloc'd, NUL-terminated string.
+        let ok = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &mut text, std::ptr::null_mut())
+        };
+        assert_ne!(ok, 0, "SDDL conversion failed");
+        // SAFETY: `text` is NUL-terminated (checked by walking to the NUL) and freed once.
+        let sddl = unsafe {
+            let mut n = 0;
+            while *text.add(n) != 0 {
+                n += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
+            LocalFree(text.cast());
+            LocalFree(sd);
+            s
+        };
+        sddl
+    }
+
+    /// The pipe grants the user running it and SYSTEM, and no one else, on the instance a first
+    /// client gets and on the next one made behind it.
+    #[cfg(all(windows, feature = "daemon"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_pipe_grants_only_its_user_and_system() {
+        use tokio::net::windows::named_pipe::ClientOptions;
+
+        const ERROR_PIPE_BUSY: i32 = 231;
+        let dir = crate::test_support::short_dir("ipc-pipe-acl");
+        let events: server::Events = tokio::sync::broadcast::channel(64).0;
+        let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
+        server::start(state.clone(), events.clone(), &dir).unwrap();
+        let name = pipe_name(&dir);
+        // A client opens whichever instance is free; the server makes the next one behind it, so a
+        // second open succeeds once that one exists (busy until then).
+        let open = || async {
+            for _ in 0..100 {
+                match ClientOptions::new().open(&name) {
+                    Ok(c) => return c,
+                    Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                    Err(e) => panic!("opening the pipe: {e}"),
+                }
+            }
+            panic!("no free pipe instance");
+        };
+        let first = open().await;
+        let second = open().await;
+
+        // The user's SID as SDDL prints it (SYSTEM has an abbreviation).
+        let me = server::owner_only::current_user_sid().unwrap();
+        let me = if me == "S-1-5-18" { "SY".to_owned() } else { me };
+        let mut want = vec![me.clone(), "SY".to_owned()];
+        want.sort();
+        for (which, client) in [("first", &first), ("second", &second)] {
+            let sddl = pipe_dacl(client);
+            // The user owns the pipe, and its DACL is protected (nothing inherited) with two plain allow
+            // entries of full-control rights (the kernel may print GA as FA), for exactly the user and
+            // SYSTEM in either order.
+            let rest = sddl.strip_prefix(format!("O:{me}D:P(").as_str()).unwrap_or_else(|| panic!("{which}: not owned by the user with a protected DACL: {sddl}"));
+            let mut trustees = Vec::new();
+            for ace in rest.trim_end_matches(')').split(")(") {
+                let f: Vec<&str> = ace.split(';').collect();
+                assert_eq!(f.len(), 6, "{which}: {sddl}");
+                assert_eq!((f[0], f[1], f[3], f[4]), ("A", "", "", ""), "{which}: plain allow entries: {sddl}");
+                assert!(matches!(f[2], "GA" | "FA"), "{which}: full control only: {sddl}");
+                trustees.push(f[5].to_owned());
+            }
+            trustees.sort();
+            assert_eq!(trustees, want, "{which} instance: {sddl}");
+        }
+        drop((first, second));
+        server::cleanup(&dir);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The owner-only descriptor does not stop the normal client: it signs in and runs a command.
+    #[cfg(all(windows, feature = "daemon"))]
+    #[tokio::test]
+    async fn the_client_still_signs_in_over_the_owner_only_pipe() {
+        use std::sync::Arc;
+
+        let dir = crate::test_support::short_dir("ipc-pipe-ok");
+        let events: server::Events = tokio::sync::broadcast::channel(64).0;
+        let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
+        server::start(state.clone(), events.clone(), &dir).unwrap();
+        let conn = client::Conn::open(&dir, true, Arc::new(|_, _| {}), || {}).await.unwrap();
+        let no_chans: crate::api::ChanFactory = Arc::new(|_| None);
+        let list = conn.call("list_prompts", json!({}), &no_chans).await.unwrap();
+        assert!(list.as_array().unwrap().is_empty());
+        drop(conn);
+        server::cleanup(&dir);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The daemon's socket is unchanged: `mesh_approve` and the rest still reach their commands.
