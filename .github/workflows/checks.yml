@@ -325,8 +325,10 @@ jobs:
             ~/.gradle/wrapper/dists
           key: gradle-${{ hashFiles('remote/src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties') }}
       # Robolectric fetches one android-all jar per simulated API level into the Maven local repo at test
-      # time; Maven Central answers that burst with 429. A prefix hit still serves the jars it holds.
-      - uses: actions/cache@v4
+      # time; Maven Central answers that burst with 429. A prefix hit still serves the jars it holds, and
+      # the save runs even when the tests fail, so a rerun keeps the jars the failed run did get.
+      - uses: actions/cache/restore@v4
+        id: robolectric
         with:
           path: ~/.m2/repository/org/robolectric/android-all-instrumented
           key: robolectric-${{ hashFiles('remote/plugin/android/build.gradle.kts') }}
@@ -387,6 +389,21 @@ jobs:
             sleep $((attempt * 20))
           done
           exit 1
+      # A failed download can leave a truncated jar; a zip's directory sits at its end, so `unzip -tq` catches it.
+      # Only whole jars may be cached, or a bad one would be restored on every run.
+      - name: Drop incomplete Robolectric jars
+        if: ${{ always() && steps.robolectric.outputs.cache-hit != 'true' }}
+        run: |
+          d=~/.m2/repository/org/robolectric/android-all-instrumented
+          [ -d "$d" ] || exit 0
+          find "$d" -type f ! -name '*.jar' ! -name '*.pom' ! -name '*.sha1' -delete
+          find "$d" -name '*.jar' | while read -r j; do unzip -tq "$j" >/dev/null 2>&1 || { echo "dropping incomplete $j"; rm -f "$j"; }; done
+      - name: Save Robolectric's android-all jars
+        if: ${{ always() && steps.robolectric.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.m2/repository/org/robolectric/android-all-instrumented
+          key: robolectric-${{ hashFiles('remote/plugin/android/build.gradle.kts') }}
       - name: Android speech reports
         if: always()
         uses: actions/upload-artifact@v4
