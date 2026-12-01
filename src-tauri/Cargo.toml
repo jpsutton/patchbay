@@ -123,6 +123,10 @@ ashpd = { version = "0.11", default-features = false, features = ["tokio"], opti
 
 # libc: process-group kill (probe cleanup), open-file limit at startup (see `fd_limit`) and in tests,
 # and O_NOFOLLOW for team export; the tests raise the open-file limit (see `test_support`).
+# The security descriptor of the Windows IPC pipe (`ipc.rs`). The same 0.61 tokio and mio link.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
