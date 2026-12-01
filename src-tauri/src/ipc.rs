@@ -901,9 +901,15 @@ mod tests {
         let first = open().await;
         let second = open().await;
 
-        // The user's SID as SDDL prints it (SYSTEM has an abbreviation).
+        // The user's SID as SDDL prints it (SYSTEM and the built-in Administrator, RID 500, have abbreviations).
         let me = server::owner_only::current_user_sid().unwrap();
-        let me = if me == "S-1-5-18" { "SY".to_owned() } else { me };
+        let me = if me == "S-1-5-18" {
+            "SY".to_owned()
+        } else if me.starts_with("S-1-5-21-") && me.ends_with("-500") {
+            "LA".to_owned()
+        } else {
+            me
+        };
         let mut want = vec![me.clone(), "SY".to_owned()];
         want.sort();
         for (which, client) in [("first", &first), ("second", &second)] {
