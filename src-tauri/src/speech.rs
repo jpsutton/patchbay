@@ -367,7 +367,7 @@ pub async fn synthesize_stream(
         .trim()
         .to_owned();
     if !status.is_success() {
-        let err_body = providers::scrub_echo(&resp.text().await.unwrap_or_default(), &url, &[]);
+        let err_body = resp.text().await.unwrap_or_default();
         let err_body = truncate(&err_body, 300);
         return Err(anyhow!("the speech server returned {status}: {err_body}"));
     }

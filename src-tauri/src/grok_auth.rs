@@ -590,6 +590,16 @@ mod tests {
         }
     }
 
+    /// Discovery's error carries no secret from the issuer URL's user info or query.
+    #[tokio::test]
+    async fn discovery_errors_carry_no_secret_from_the_issuer() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let e = token_endpoint(&format!("http://u:PSECRET@127.0.0.1:{port}?k=QSECRET")).await.unwrap_err();
+        let e = format!("{e:#}");
+        assert!(!e.contains("PSECRET") && !e.contains("QSECRET"), "{e}");
+    }
+
     /// Discovery that names a token endpoint on another origin fails, and nothing is cached for
     /// the issuer, so no refresh token is ever sent there.
     #[tokio::test]
