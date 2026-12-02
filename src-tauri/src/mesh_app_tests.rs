@@ -6240,3 +6240,23 @@ fn a_shutdown_end_keeps_the_prompt_note_and_tells_no_senders() {
     let kept = a.state.code.cancel_notes.take_for_prompt("s1").expect("the restarted agent is still told");
     assert_eq!(kept.kind, "shutdown");
 }
+
+/// pb-20261202-15: a mesh `code.question` answers only a card of the session it names. Another
+/// session's id or no id (an older peer's shape) is an error and the card stays open and
+/// unanswered; the owning session's id answers it.
+#[tokio::test]
+async fn a_mesh_question_answer_is_bound_to_its_session() {
+    let a = node("alpha");
+    let rpc = MeshRpc { state: a.state.clone() };
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    a.state.code.questions.lock().unwrap().insert("card".into(), ("owner".into(), tx));
+    let answer = |p: Value| mesh::RpcHandler::call(&rpc, "peer".into(), "code.question".into(), p);
+    for p in [json!({ "id": "foreign", "requestId": "card", "answers": [] }), json!({ "requestId": "card", "answers": [] })] {
+        assert!(answer(p.clone()).await.is_err(), "{p}");
+        assert!(rx.try_recv().is_err(), "{p}: answered");
+        assert!(a.state.code.questions.lock().unwrap().contains_key("card"), "{p}: no longer open");
+    }
+    answer(json!({ "id": "owner", "requestId": "card", "answers": [] })).await.unwrap();
+    assert!(rx.await.is_ok(), "the owner's answer reaches the card");
+    assert!(!a.state.code.questions.lock().unwrap().contains_key("card"));
+}

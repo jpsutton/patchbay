@@ -3915,14 +3915,15 @@ async fn code_question_respond(
     answers: serde_json::Value,
     id: Option<String>,
 ) -> CmdResult<()> {
-    if let Some(id) = id
-        && let Some(host) = remote_host(state, &id)?
+    if let Some(ref id) = id
+        && let Some(host) = remote_host(state, id)?
     {
-        let params = serde_json::json!({ "requestId": request_id, "answers": answers });
+        // The host checks the session owns the card.
+        let params = serde_json::json!({ "id": id, "requestId": request_id, "answers": answers });
         state.mesh.rpc(&host, "code.question", params).await?;
         return Ok(());
     }
-    state.code.respond_question(&request_id, answers);
+    state.code.respond_question(&request_id, answers, id.as_deref())?;
     Ok(())
 }
 
@@ -4279,7 +4280,9 @@ impl mesh::RpcHandler for MeshRpc {
                 Ok(Value::Null)
             }
             "code.question" => {
-                state.code.respond_question(param(&p, "requestId")?, p["answers"].clone());
+                // The answer names its session and must match the card's (mismatch or no id:
+                // error, the card stays).
+                state.code.respond_question(param(&p, "requestId")?, p["answers"].clone(), Some(&id()?))?;
                 Ok(Value::Null)
             }
             "code.auto_title" => Ok(json!(code_auto_title_local(state, &id()?).await?)),
