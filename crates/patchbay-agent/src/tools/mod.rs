@@ -289,6 +289,48 @@ pub fn foreign_refusal(session: &Session, raw: &str) -> Option<String> {
     foreign_target(&session.cwd, Path::new(raw)).then(|| session.prompts().msg("foreign_location", &[("path", raw)]))
 }
 
+/// Files Patchbay keeps directly in its data dir; the file tools never write them. Matched by
+/// prefix so `db.sqlite-wal`, `shares.json.tmp` and the like are covered. `patchbay.sqlite` is the
+/// database's real name; `db.sqlite` is kept as named in the brief.
+const PROTECTED_DATA_FILES: &[&str] = &["db.sqlite", "patchbay.sqlite", "ipc-token", "web-token", "patchbayd.sock", "shares.json"];
+
+/// Resolve `p` as the OS would on open: `..` against the real parent, symlinks (dangling ones
+/// too) followed. Components that do not exist yet are appended as written.
+fn resolve_real(p: &Path, hops: usize) -> PathBuf {
+    use std::path::Component;
+    let mut cur = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => cur = std::fs::canonicalize(&cur).unwrap_or(cur).parent().map(Path::to_path_buf).unwrap_or_default(),
+            Component::CurDir => {}
+            other => {
+                cur.push(other.as_os_str());
+                if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.is_symlink()) && hops > 0 {
+                    if let Ok(t) = std::fs::read_link(&cur) {
+                        let base = cur.parent().map(Path::to_path_buf).unwrap_or_default();
+                        cur = resolve_real(&base.join(t), hops - 1);
+                    }
+                } else if let Ok(r) = std::fs::canonicalize(&cur) {
+                    cur = r;
+                }
+            }
+        }
+    }
+    cur
+}
+
+/// Refusal text when `raw` resolves to one of Patchbay's own sensitive files in its data dir.
+/// Only the named files: `data_dir/agent/worktrees` and the rest stay writable. For the write tools
+/// (Write, Edit, NotebookEdit). Not applied to Bash: a shell can reach these files in ways a path
+/// check cannot see. Hard links are not detected.
+pub fn protected_refusal(session: &Session, raw: &str) -> Option<String> {
+    let target = resolve_real(&session.resolve(raw), LINK_HOPS);
+    let data = resolve_real(&session.host.data_dir(), LINK_HOPS);
+    let name = target.file_name()?.to_string_lossy().to_lowercase();
+    (target.parent() == Some(data.as_path()) && PROTECTED_DATA_FILES.iter().any(|f| name.starts_with(f)))
+        .then(|| format!("Refused: {raw} is one of Patchbay's own data files and cannot be changed with the file tools."))
+}
+
 /// Most links followed in [`foreign_target`]; a chain longer than that is refused, not followed.
 const LINK_HOPS: usize = 16;
 

@@ -649,6 +649,53 @@ mod tests {
         }
     }
 
+    /// Pb-20261201-06: the file tools refuse Patchbay's own data files, however the path is spelled,
+    /// and still write under `data_dir/agent/worktrees`.
+    #[tokio::test]
+    async fn protected_data_files_are_refused() {
+        use crate::tools::{Tool, protected_refusal};
+        let base = std::env::temp_dir().join(format!("pb-protect-{}", uuid::Uuid::new_v4()));
+        let (cwd, data) = (base.join("work"), base.join("data"));
+        let wt = data.join("agent").join("worktrees").join("a-1");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(data.join("ipc-token"), "t").unwrap();
+        let (a, b) = tokio::io::duplex(64);
+        let (peer, _incoming) = crate::rpc::connect(a, b);
+        let host = Arc::new(TestHost { data: data.clone() });
+        let s = Session::new("0b91d1a5-9d5e-4a2b-8c3f-1e2d3c4b5a6b".into(), cwd.clone(), host, peer, "pb-mock".into(), Mode::Default);
+        let d = |f: &str| data.join(f).to_string_lossy().into_owned();
+        for f in ["db.sqlite", "db.sqlite-wal", "patchbay.sqlite", "ipc-token", "web-token", "patchbayd.sock", "shares.json", "shares.json.tmp"] {
+            assert!(protected_refusal(&s, &d(f)).is_some(), "{f}");
+        }
+        // `..`, a missing file, and a relative path from the cwd.
+        assert!(protected_refusal(&s, &format!("{}/agent/../web-token", data.display())).is_some());
+        assert!(protected_refusal(&s, "../data/db.sqlite").is_some());
+        // Writable: the worktrees, and other data-dir files.
+        assert!(protected_refusal(&s, &wt.join("db.sqlite").to_string_lossy()).is_none());
+        assert!(protected_refusal(&s, &d("notes.txt")).is_none());
+        #[cfg(unix)]
+        {
+            // A link, even dangling, to a protected file.
+            std::os::unix::fs::symlink(data.join("ipc-token"), cwd.join("l1")).unwrap();
+            std::os::unix::fs::symlink(data.join("web-token"), wt.join("l2")).unwrap();
+            assert!(protected_refusal(&s, "l1").is_some());
+            assert!(protected_refusal(&s, &wt.join("l2").to_string_lossy()).is_some());
+        }
+        // The tools: refused for Write/Edit, allowed in the worktree.
+        let ctx = |s: &Arc<Session>| crate::tools::ToolCtx { session: s.clone(), call_id: "c".into(), cancel: Default::default() };
+        let s = Arc::new(s);
+        let bad = crate::tools::fs::Write.run(serde_json::json!({"file_path": d("shares.json"), "content": "x"}), &ctx(&s)).await;
+        assert!(bad.is_error);
+        let bad = crate::tools::fs::Edit.run(serde_json::json!({"file_path": d("ipc-token"), "old_string": "t", "new_string": "u"}), &ctx(&s)).await;
+        assert!(bad.is_error);
+        assert_eq!(std::fs::read_to_string(data.join("ipc-token")).unwrap(), "t");
+        let ok = crate::tools::fs::Write.run(serde_json::json!({"file_path": wt.join("f.txt").to_string_lossy(), "content": "x"}), &ctx(&s)).await;
+        assert!(!ok.is_error);
+        assert!(wt.join("f.txt").exists());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
     /// The host a test session runs against: no model is called, only `data_dir`.
     struct TestHost {
         data: PathBuf,
