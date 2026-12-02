@@ -375,7 +375,12 @@ pub mod server {
     pub fn start(state: AppState, events: Events, data_dir: &Path) -> Result<()> {
         // A stale token goes first: a client that connects before the new one is written finds
         // none (and retries) rather than an old one.
-        let _ = std::fs::remove_file(data_dir.join(TOKEN_FILE));
+        match std::fs::remove_file(data_dir.join(TOKEN_FILE)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).context("removing the previous IPC token");
+            }
+            _ => {}
+        }
         let r = listen(state, events, data_dir);
         if r.is_err() {
             let _ = std::fs::remove_file(data_dir.join(TOKEN_FILE));
@@ -998,8 +1003,13 @@ mod tests {
         let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
         let squatter = ServerOptions::new().first_pipe_instance(true).create(pipe_name(&dir)).unwrap();
         std::fs::write(dir.join(TOKEN_FILE), "stale").unwrap();
-        assert!(server::start(state, events, &dir).is_err());
+        assert!(server::start(state.clone(), events.clone(), &dir).is_err());
         assert!(!dir.join(TOKEN_FILE).exists(), "a token was left for the pipe's holder");
+        // Order, not just cleanup: with the token's write blocked as well, the failure is the pipe,
+        // so no token write was attempted before the pipe was ours.
+        std::fs::create_dir_all(dir.join(format!("{TOKEN_FILE}.tmp")).join("x")).unwrap();
+        let e = format!("{:#}", server::start(state, events, &dir).unwrap_err());
+        assert!(e.contains("creating pipe") && !e.contains("writing"), "{e}");
         drop(squatter);
         let _ = std::fs::remove_dir_all(dir);
     }
