@@ -28,7 +28,7 @@ use tokio::sync::{Notify, broadcast};
 use crate::AppState;
 use crate::ipc::server::Events;
 use crate::ipc::token_matches;
-use crate::net_bind::{Binder, RESCAN};
+use crate::net_bind::{Binder, RESCAN, is_public};
 
 pub const ENABLED_KEY: &str = "browserAccess.enabled";
 pub const LISTEN_KEY: &str = "browserAccess.listen";
@@ -233,6 +233,10 @@ impl Devices {
         self.enabled.load(Ordering::SeqCst) && self.epoch.load(Ordering::SeqCst) == epoch
     }
 
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::SeqCst)
+    }
+
     pub fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::SeqCst)
     }
@@ -294,11 +298,9 @@ impl Devices {
         let mut g = lock(&self.inner);
         expire(&mut g);
         anyhow::ensure!(g.devices.len() < MAX_DEVICES, "too many devices; remove one first");
-        let Some(claim) = g.pairing.as_mut().and_then(|p| p.claim.as_mut()).filter(|c| c.issued.is_none()) else {
-            anyhow::bail!("no browser is waiting to be named");
-        };
+        let waiting = g.pairing.as_ref().and_then(|p| p.claim.as_ref()).is_some_and(|c| c.issued.is_none());
+        anyhow::ensure!(waiting, "no browser is waiting to be named");
         let credential = hex::encode(rand::random::<[u8; 32]>());
-        claim.issued = Some(credential.clone());
         let now = now_ms();
         g.devices.push(Device {
             id: hex::encode(rand::random::<[u8; 8]>()),
@@ -307,7 +309,14 @@ impl Devices {
             created_at: now,
             last_seen: now,
         });
-        self.save(&mut g)?;
+        // The browser gets its credential only once the device is on disk.
+        if let Err(e) = self.save(&mut g) {
+            g.devices.pop();
+            return Err(e.into());
+        }
+        if let Some(c) = g.pairing.as_mut().and_then(|p| p.claim.as_mut()) {
+            c.issued = Some(credential);
+        }
         Ok(())
     }
 
@@ -495,6 +504,9 @@ fn friendly(e: &anyhow::Error, port: u16) -> String {
     }
 }
 
+const PUBLIC_REFUSED: &str =
+    "Browser access listens only on private, VPN or loopback addresses; this one is public.";
+
 /// The listener loop: bind what the policy allows, follow interface changes, report in `status`.
 async fn run(state: AppState, listen: String, epoch: u64) {
     let want: SocketAddr = match listen.trim().parse() {
@@ -505,6 +517,11 @@ async fn run(state: AppState, listen: String, epoch: u64) {
             return;
         }
     };
+    // Private, VPN and loopback addresses only; a wildcard binds those (net_bind).
+    if is_public(want.ip()) {
+        set_status(&state, |s| *s = Status { error: Some(PUBLIC_REFUSED.into()), ..Status::default() });
+        return;
+    }
     let hub = &state.browser;
     let Some((events, assets)) = hub.attached.get().cloned() else { return };
     let token = match crate::web_token::load_token(&state.data_dir, false) {
@@ -596,6 +613,9 @@ pub mod cmd {
             if addr.port() == 0 {
                 return Err(crate::CmdError("enter a port, such as 0.0.0.0:4420".into()));
             }
+            if is_public(addr.ip()) {
+                return Err(crate::CmdError(PUBLIC_REFUSED.into()));
+            }
             state.db.set_setting(LISTEN_KEY, l)?;
         }
         if let Some(on) = enabled {
@@ -607,10 +627,14 @@ pub mod cmd {
 
     pub fn pair_start(state: &AppState) -> CmdResult<Value> {
         let hub = hub(state)?;
-        if !settings(state).0 {
-            return Err(crate::CmdError("turn Browser access on first".into()));
+        {
+            // With `apply`'s lock held, a switch-off can't slip between the check and the start.
+            let _one_at_a_time = lock(&hub.lifecycle);
+            if !hub.devices.enabled() {
+                return Err(crate::CmdError("turn Browser access on first".into()));
+            }
+            hub.devices.start_pairing();
         }
-        hub.devices.start_pairing();
         Ok(hub.status_json(state))
     }
 
@@ -745,15 +769,45 @@ mod tests {
         }
     }
 
-    /// A listener whose start was overtaken by a switch-off (or a restart) never binds.
-    #[tokio::test]
-    async fn a_listener_overtaken_by_a_switch_off_does_not_start() {
-        let dir = crate::test_support::short_dir("browser-overtaken");
+    /// An app state whose hub the desktop has attached (no window, no listener yet).
+    fn attached_state(tag: &str) -> AppState {
+        let dir = crate::test_support::short_dir(tag);
         std::fs::create_dir_all(&dir).unwrap();
         let db = Arc::new(crate::db::Db::open(&dir.join("db.sqlite")).unwrap());
         let mesh = crate::mesh::Mesh::new(db.clone(), dir.clone(), Arc::new(crate::mesh::keys::MemKeyStore::default())).unwrap();
         let state = AppState::new(db, dir, mesh, Arc::new(|_: &str, _: Value| {}));
         state.browser.attach(broadcast::channel(4).0, Arc::new(|_| None));
+        state
+    }
+
+    #[tokio::test]
+    async fn a_public_address_is_refused_when_saved_and_when_started() {
+        let state = attached_state("browser-public");
+        let e = cmd::set(&state, None, Some("8.8.8.8:4420".into())).unwrap_err();
+        assert!(e.0.contains("public"), "{}", e.0);
+        assert!(cmd::set(&state, None, Some("192.168.1.5:4420".into())).is_ok());
+        // A public address that reached the settings some other way still doesn't bind.
+        let epoch = state.browser.devices.open();
+        let ended = tokio::time::timeout(Duration::from_secs(3), run(state.clone(), "8.8.8.8:4420".into(), epoch)).await;
+        assert!(ended.is_ok());
+        assert!(lock(&state.browser.status).error.as_deref().is_some_and(|e| e.contains("public")));
+    }
+
+    #[test]
+    fn a_device_that_does_not_reach_disk_gets_no_credential() {
+        let (d, dir) = devices();
+        let p = d.start_pairing();
+        let claim = d.claim(&p.secret, "ua").unwrap();
+        std::fs::create_dir(dir.join(DEVICES_FILE).with_extension("tmp")).unwrap();
+        assert!(d.finish("iPad").is_err());
+        assert!(matches!(d.poll(&claim), Poll::Waiting), "no credential handed out");
+        assert!(d.list().is_empty());
+    }
+
+    /// A listener whose start was overtaken by a switch-off (or a restart) never binds.
+    #[tokio::test]
+    async fn a_listener_overtaken_by_a_switch_off_does_not_start() {
+        let state = attached_state("browser-overtaken");
         let stale = state.browser.devices.open();
         state.browser.devices.close();
         let ended = tokio::time::timeout(Duration::from_secs(3), run(state.clone(), "127.0.0.1:0".into(), stale)).await;
