@@ -914,7 +914,9 @@ pub(crate) fn create_code_session_local(
         Some(m) => anyhow::bail!("unknown permission mode {m:?}"),
         None => prefs.permission_mode.as_str(),
     };
-    state.db.create_code_session(cwd, model_ref, &agent, mode)
+    let s = state.db.create_code_session(cwd, model_ref, &agent, mode)?;
+    state.session_status.notify_changed();
+    Ok(s)
 }
 
 /// The coding agents Patchbay can drive, and whether each is installed here or, with `host`, on
@@ -967,6 +969,7 @@ async fn update_code_session(
     if let Some(m) = &model_ref {
         state.db.update_code_session(&id, None, None, Some(m))?;
     }
+    state.session_status.notify_changed();
     Ok(())
 }
 
@@ -979,7 +982,9 @@ async fn delete_code_session(state: &AppState, id: String) -> CmdResult<()> {
     for key in [code::import_claude::config_dir_key(&id), code::import_claude::fallback_key(&id)] {
         state.db.with_conn(|c| c.execute("DELETE FROM settings WHERE key = ?1", [&key]))?;
     }
-    Ok(state.db.delete_code_session(&id)?)
+    state.db.delete_code_session(&id)?;
+    state.session_status.clear_session(&id);
+    Ok(())
 }
 
 /// Archive or restore a Code session. Archiving ends its agent first, wherever it runs; a host
@@ -994,7 +999,9 @@ pub(crate) async fn archive_code_session(state: &AppState, id: &str, archived: b
             None => stop_with_notices(state, id, "the session was archived").await,
         }
     }
-    state.db.set_code_session_archived(id, archived)
+    state.db.set_code_session_archived(id, archived)?;
+    state.session_status.notify_changed();
+    Ok(())
 }
 
 /// How often the age limit for Code sessions (`Preferences::auto_archive_days`) is applied.
@@ -1375,10 +1382,35 @@ fn on_code_event(state: &AppState, env: code::acp::Envelope) {
                 _ => {}
             }
         }
+        let preview_updated = state.session_status.record_code_event(&env.code_session_id, &env.event);
+        if preview_updated || status_relevant_event(&env.event) {
+            state.session_status.notify_changed();
+        }
         // Stamped with its point, so phones and windows can resume from it.
         let v = mesh.broadcast_event(code::acp::EVENT, serde_json::to_value(&env).unwrap_or_default());
         (state.emit)(code::acp::EVENT, v);
     }
+}
+
+fn status_relevant_event(ev: &code::acp::CodeEvent) -> bool {
+    use code::acp::CodeEvent;
+    matches!(
+        ev,
+        CodeEvent::UserPrompt { .. }
+            | CodeEvent::Permission { .. }
+            | CodeEvent::PermissionResolved { .. }
+            | CodeEvent::Question { .. }
+            | CodeEvent::QuestionResolved { .. }
+            | CodeEvent::AuthRequired { .. }
+            | CodeEvent::AuthResolved
+            | CodeEvent::PromptDone { .. }
+            | CodeEvent::Error { .. }
+            | CodeEvent::Status { .. }
+            | CodeEvent::SessionReady { .. }
+            | CodeEvent::Restarting {}
+            | CodeEvent::Title { .. }
+            | CodeEvent::Stalled { .. }
+    )
 }
 
 /// Each Claude account's last reported plan usage and its distinct reports of the last eight
@@ -3474,6 +3506,7 @@ fn schedule_rewake(state: &AppState, sender_node: &str, sender_session: &str, ta
 async fn stop_with_notices(state: &AppState, id: &str, reason: &str) {
     notice_dropped_queued(state, id, reason).await;
     state.code.stop(id);
+    state.session_status.notify_changed();
     // U1: do NOT clear persisted launched_as_worker here — stop only queues Shutdown; a request
     // from the still-alive worker must stay under the floor. Cleared at the next spawn only.
 }
@@ -3838,6 +3871,7 @@ async fn code_fork_local(state: &AppState, id: &str, ordinal: Option<usize>, pre
         state.db.set_code_session_agent_model(&s.id, m)?;
     }
     state.db.set_code_session_title(&s.id, &format!("{} (fork)", src.title), true)?;
+    state.session_status.notify_changed();
     Ok(state.db.get_code_session(&s.id)?.unwrap_or(s))
 }
 

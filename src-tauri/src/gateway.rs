@@ -177,6 +177,7 @@ pub(crate) async fn call(state: &AppState, from: &str, method: &str, p: &Value) 
             if let Some(archived) = p["archived"].as_bool() {
                 crate::archive_code_session(state, &id, archived).await?;
             }
+            state.session_status.notify_changed();
             Value::Null
         }
         // Starting a Code session on a chosen computer.
