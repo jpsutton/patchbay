@@ -181,9 +181,11 @@ pub mod server {
         None
     }
 
-    /// Commands that are never aborted with their session: a session move is a protocol between
-    /// two hosts, and stopping it halfway would leave the source stopped and marked moving.
-    pub(crate) const UNCANCELLABLE: &[&str] = &["code_move"];
+    /// Commands that are never aborted with their session, because stopping them halfway leaves
+    /// state that lies: a session move is a protocol between two hosts (the source would stay
+    /// stopped and marked moving), and a permission-mode change saves the mode before it moves a
+    /// running Codex sandbox (the saved mode would say Ask while the sandbox stays write-capable).
+    pub(crate) const UNCANCELLABLE: &[&str] = &["code_move", "code_set_permission_mode"];
 
     /// Sends `{"chanEnd": n}` when the last handle to channel `n` drops, after its last message,
     /// so the client can forget the channel.
@@ -1075,13 +1077,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A session move is never aborted halfway with a revoked browser's session (pb-20261202-09):
-    /// the source would stay stopped and marked moving. Adding a command here is a reviewed change.
+    /// Commands that must not stop halfway are never aborted with a revoked browser's session
+    /// (pb-20261202-09). Adding a command here is a reviewed change.
     #[cfg(any(feature = "daemon", feature = "desktop"))]
     #[test]
-    fn only_a_session_move_outlives_a_revoked_session() {
-        assert_eq!(server::UNCANCELLABLE, &["code_move"]);
-        assert!(crate::api::COMMANDS.contains(&"code_move"));
+    fn only_these_commands_outlive_a_revoked_session() {
+        assert_eq!(server::UNCANCELLABLE, &["code_move", "code_set_permission_mode"]);
+        for c in server::UNCANCELLABLE {
+            assert!(crate::api::COMMANDS.contains(c), "{c}");
+        }
     }
 
     /// The daemon's socket is unchanged: `mesh_approve` and the rest still reach their commands.
