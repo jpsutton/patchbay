@@ -205,6 +205,256 @@ pub mod server {
         "search_messages",
     ];
 
+    /// What a browser started that outlives its command (a queued agent turn, a spawned chat
+    /// stream), so revoking the browser can stop it.
+    #[derive(Clone, PartialEq)]
+    enum Turn {
+        Code(String),
+        /// `chan` is its event channel, which ends with the stream.
+        Chat { conversation: String, chan: u64 },
+    }
+
+    #[derive(Default)]
+    struct Log {
+        revoked: bool,
+        /// Turn commands still running: their turn is not in `turns` yet.
+        inflight: usize,
+        turns: Vec<Turn>,
+    }
+
+    /// The turns one browser session started and that are still going. Revoking it stops them,
+    /// and any whose command lands after the revoke.
+    // shortcut: a code turn is tracked per session, not per prompt, and leaves the log at the
+    // session's next promptDone. So a prompt queued behind a running turn, or submitted just as
+    // the previous turn ends, may be dropped from the log and then survive a revoke; upgrade by
+    // tracking prompt ids (needs the agent's turn-start event to carry one).
+    #[derive(Clone, Default)]
+    pub struct TurnLog(Arc<Shared>);
+
+    #[derive(Default)]
+    struct Shared {
+        log: std::sync::Mutex<Log>,
+        /// Signalled whenever the log changes.
+        changed: tokio::sync::Notify,
+        /// The app events the browser is sent: the turns' ends are read from them, in order with
+        /// `begin`, which first applies every event already queued.
+        events: tokio::sync::Mutex<Option<broadcast::Receiver<Arc<str>>>>,
+        wake: tokio::sync::Notify,
+    }
+
+    impl TurnLog {
+        fn of(cmd: &str, args: &Value) -> Option<Turn> {
+            let s = |k: &str| args[k].as_str().map(str::to_owned);
+            match cmd {
+                "code_prompt" | "code_send_now" => s("id").map(Turn::Code),
+                "send_chat_message" | "regenerate_reply" => Some(Turn::Chat {
+                    conversation: s("conversationId")?,
+                    chan: args["onEvent"].as_str()?.strip_prefix("__CHANNEL__:")?.parse().ok()?,
+                }),
+                _ => None,
+            }
+        }
+
+        fn log(&self) -> std::sync::MutexGuard<'_, Log> {
+            self.0.log.lock().unwrap()
+        }
+
+        /// Reads the app events from `rx`; `pump` must run for them to be applied while idle.
+        pub fn attach(&self, rx: broadcast::Receiver<Arc<str>>) {
+            *self.0.events.try_lock().expect("attached before use") = Some(rx);
+        }
+
+        /// Applies app events as they come, until the events end.
+        pub async fn pump(&self) {
+            loop {
+                let mut g = self.0.events.lock().await;
+                let Some(rx) = g.as_mut() else { return };
+                tokio::select! {
+                    _ = self.0.wake.notified() => {}
+                    r = rx.recv() => match r {
+                        Ok(e) => self.apply(&e),
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => return,
+                    },
+                }
+            }
+        }
+
+        async fn drain(&self) {
+            self.0.wake.notify_one();
+            if let Some(rx) = self.0.events.lock().await.as_mut() {
+                loop {
+                    match rx.try_recv() {
+                        Ok(e) => self.apply(&e),
+                        Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+
+        /// A turn command is about to run. Its turn is logged now: it can be over before the
+        /// command returns, and its ending removes it. Events that came before it are applied
+        /// first, so an earlier turn's end never removes this one. True when this logged it.
+        async fn begin(&self, turn: &Turn) -> bool {
+            self.drain().await;
+            let mut g = self.log();
+            g.inflight += 1;
+            let add = !g.revoked && !g.turns.contains(turn);
+            if add {
+                g.turns.push(turn.clone());
+            }
+            add
+        }
+
+        /// The command returned: `ok` says it started its turn.
+        async fn finish(&self, state: &AppState, turn: Turn, ok: bool, added: bool) {
+            let revoked = {
+                let mut g = self.log();
+                g.inflight -= 1;
+                if !ok && added {
+                    g.turns.retain(|t| *t != turn);
+                }
+                g.revoked
+            };
+            self.0.changed.notify_one();
+            if revoked && ok {
+                stop(state, turn).await;
+            }
+        }
+
+        fn chat_ended(&self, n: u64) {
+            self.log().turns.retain(|t| !matches!(t, Turn::Chat { chan, .. } if *chan == n));
+            self.0.changed.notify_one();
+        }
+
+        /// An app event frame: a session's turn over ends what the browser started there.
+        fn apply(&self, frame: &str) {
+            if !frame.contains("promptDone") {
+                return;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(frame) else { return };
+            let Some(id) = v["payload"]["codeSessionId"].as_str() else { return };
+            if v["payload"]["event"]["type"] == "promptDone" {
+                self.log().turns.retain(|t| !matches!(t, Turn::Code(c) if c == id));
+                self.0.changed.notify_one();
+            }
+        }
+
+        /// Nothing the browser started is still going.
+        pub async fn idle(&self) {
+            loop {
+                let n = self.0.changed.notified();
+                tokio::pin!(n);
+                n.as_mut().enable();
+                {
+                    let g = self.log();
+                    if g.inflight == 0 && g.turns.is_empty() {
+                        return;
+                    }
+                }
+                n.await;
+            }
+        }
+
+        pub fn is_idle(&self) -> bool {
+            let g = self.log();
+            g.inflight == 0 && g.turns.is_empty()
+        }
+
+        /// The browser is revoked: stop everything it started.
+        pub async fn revoke(&self, state: &AppState) {
+            let turns = {
+                let mut g = self.log();
+                g.revoked = true;
+                std::mem::take(&mut g.turns)
+            };
+            for t in turns {
+                stop(state, t).await;
+            }
+        }
+    }
+
+    async fn stop(state: &AppState, t: Turn) {
+        match t {
+            Turn::Code(id) => {
+                let none: ChanFactory = Arc::new(|_| None);
+                let _ = api::call(state, api::Caller::Web, "code_cancel", json!({ "id": id }), &none).await;
+            }
+            Turn::Chat { conversation, .. } => state.chat.cancel_or_defer(&conversation),
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    mod turn_log_tests {
+        use super::*;
+        use crate::code::acp::AgentCmd;
+
+        /// Revoking stops the turns a browser queued, and one whose command finishes after the
+        /// revoke is stopped as it lands (pb-20261202-22). Turns it did not start are left alone.
+        #[tokio::test]
+        async fn revoking_stops_the_turns_the_browser_started() {
+            let dir = crate::test_support::short_dir("ipc-turnlog");
+            let state = crate::open_state(dir.clone(), ui_sink(tokio::sync::broadcast::channel(4).0)).unwrap();
+            let new = |_: &str| state.db.create_code_session(&dir.to_string_lossy(), None, "patchbay", "default").unwrap().id;
+            let (mine_id, other_id, late_id) = (new("mine"), new("other"), new("late"));
+            let mut mine = state.code.attach_test_agent(&mine_id);
+            let mut other = state.code.attach_test_agent(&other_id);
+            let mut late = state.code.attach_test_agent(&late_id);
+            let chat = Turn::Chat { conversation: "c".into(), chan: 7 };
+            assert!(TurnLog::of("code_prompt", &json!({ "id": "x" })) == Some(Turn::Code("x".into())));
+            assert!(TurnLog::of("send_chat_message", &json!({ "conversationId": "c", "onEvent": "__CHANNEL__:7" })) == Some(chat.clone()));
+            assert!(TurnLog::of("list_models", &json!({})).is_none());
+
+            let done = |id: &str| json!({ "event": "code://event", "payload": { "codeSessionId": id, "event": { "type": "promptDone" } } }).to_string();
+            let (events, rx) = broadcast::channel::<Arc<str>>(16);
+            let log = TurnLog::default();
+            log.attach(rx);
+            let (mine_t, late_t) = (Turn::Code(mine_id.clone()), Turn::Code(late_id.clone()));
+            let mine_added = log.begin(&mine_t).await;
+            let late_added = log.begin(&late_t).await;
+            assert!(!log.is_idle(), "a running turn command keeps the log busy");
+            log.finish(&state, mine_t.clone(), true, mine_added).await;
+            assert!(mine.try_recv().is_err(), "a live browser's turn runs");
+            // A failed command leaves a turn another command logged alone.
+            let dup_added = log.begin(&mine_t).await;
+            assert!(!dup_added);
+            log.finish(&state, mine_t.clone(), false, dup_added).await;
+            // The session's turn ending drops it from the log: it is no one's to stop any more.
+            events.send(done(&mine_id).into()).unwrap();
+            log.drain().await;
+            log.revoke(&state).await;
+            assert!(mine.try_recv().is_err(), "a finished turn is left alone");
+            assert!(other.try_recv().is_err());
+            log.finish(&state, late_t, true, late_added).await;
+            assert!(matches!(late.try_recv(), Ok(AgentCmd::Cancel)), "a turn that lands after the revoke is stopped");
+            assert!(log.is_idle());
+
+            // An earlier turn's end, still unread when the next turn starts, does not remove it.
+            let log = TurnLog::default();
+            let (events, rx) = broadcast::channel::<Arc<str>>(16);
+            log.attach(rx);
+            let first = Turn::Code(mine_id.clone());
+            let added = log.begin(&first).await;
+            log.finish(&state, first.clone(), true, added).await;
+            events.send(done(&mine_id).into()).unwrap();
+            let added = log.begin(&first).await;
+            log.drain().await; // what a late pump would do
+            log.finish(&state, first, true, added).await;
+            log.revoke(&state).await;
+            assert!(matches!(mine.try_recv(), Ok(AgentCmd::Cancel)), "the newer turn is still stopped");
+
+            // A chat stream is logged as it starts and leaves the log with its channel.
+            let log = TurnLog::default();
+            let added = log.begin(&chat).await;
+            log.finish(&state, chat, true, added).await;
+            assert!(!log.is_idle());
+            log.chat_ended(7);
+            assert!(log.is_idle());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     fn cancellable(cmd: &str) -> bool {
         // shortcut: no listed read can be made to hang in a test, so tests also treat
         // discover_models (a fetch they can stall) as one; production never aborts it.
@@ -216,10 +466,12 @@ pub mod server {
     struct ChanEnd {
         n: u64,
         out: mpsc::UnboundedSender<Arc<str>>,
+        turns: TurnLog,
     }
 
     impl Drop for ChanEnd {
         fn drop(&mut self) {
+            self.turns.chat_ended(self.n);
             let _ = self.out.send(json!({ "chanEnd": self.n }).to_string().into());
         }
     }
@@ -235,6 +487,7 @@ pub mod server {
         mut events: broadcast::Receiver<Arc<str>>,
         mut incoming: S,
         out: mpsc::UnboundedSender<Arc<str>>,
+        turns: TurnLog,
     ) -> tokio::task::JoinSet<()>
     where
         S: Stream<Item = String> + Unpin,
@@ -265,10 +518,10 @@ pub mod server {
         }
 
         let chans: ChanFactory = {
-            let out = out.clone();
+            let (out, turns) = (out.clone(), turns.clone());
             Arc::new(move |id: &str| {
                 let n: u64 = id.strip_prefix("__CHANNEL__:")?.parse().ok()?;
-                let end = ChanEnd { n, out: out.clone() };
+                let end = ChanEnd { n, out: out.clone(), turns: turns.clone() };
                 Some(Arc::new(move |msg: Value| {
                     end.out.send(json!({ "chan": end.n, "msg": msg }).to_string().into()).is_ok()
                 }) as ChanSend)
@@ -289,11 +542,29 @@ pub mod server {
                 continue;
             }
             let detach = !cancellable(&cmd);
-            let (state, chans, out) = (state.clone(), chans.clone(), out.clone());
+            let (state, chans, out, turns) = (state.clone(), chans.clone(), out.clone(), turns.clone());
+            let started = (caller == api::Caller::Web).then(|| TurnLog::of(&cmd, &args)).flatten();
+            let started = match started {
+                Some(t) => {
+                    let added = turns.begin(&t).await;
+                    Some((t, added))
+                }
+                None => None,
+            };
             let work = async move {
                 let reply = match api::call(&state, caller, &cmd, args, &chans).await {
-                    Ok(v) => json!({ "id": id, "ok": v }),
-                    Err(e) => json!({ "id": id, "err": e.0 }),
+                    Ok(v) => {
+                        if let Some((t, added)) = started {
+                            turns.finish(&state, t, true, added).await;
+                        }
+                        json!({ "id": id, "ok": v })
+                    }
+                    Err(e) => {
+                        if let Some((t, added)) = started {
+                            turns.finish(&state, t, false, added).await;
+                        }
+                        json!({ "id": id, "err": e.0 })
+                    }
                 };
                 let _ = out.send(reply.to_string().into());
             };
@@ -578,7 +849,7 @@ pub mod server {
             l.next_line().await.ok().flatten().map(|s| (s, l))
         });
         // A local tool that hangs up leaves its commands to finish.
-        serve_session(state, api::Caller::Socket, rx_events, std::pin::pin!(lines), tx).await.detach_all();
+        serve_session(state, api::Caller::Socket, rx_events, std::pin::pin!(lines), tx, TurnLog::default()).await.detach_all();
         writer.abort();
     }
 }

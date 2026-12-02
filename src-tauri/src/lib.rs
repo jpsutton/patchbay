@@ -651,7 +651,9 @@ fn spawn_chat(
     let emit = chat::Emit(sink);
     let err_emit = emit.clone();
     // Run detached so the invoke resolves immediately; progress flows over the channel.
+    chat.begin(&conversation_id);
     api::spawn(async move {
+        let (manager, conv) = (chat.clone(), conversation_id.clone());
         if let Err(e) =
             chat::send(db, data_dir, chat, conversation_id, model_ref, turn, reasoning_effort, emit, mesh).await
         {
@@ -659,6 +661,7 @@ fn spawn_chat(
                 message: format!("{e:#}"),
             });
         }
+        manager.end(&conv);
     });
 }
 
