@@ -353,7 +353,8 @@ pub async fn synthesize_stream(
     };
     let resp = sent
         .map_err(|_| anyhow!("the speech server did not answer"))?
-        .with_context(|| format!("POST {url}"))?;
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("POST {}", providers::url_for_errors(&url)))?;
     let status = resp.status();
     let mime = resp
         .headers()
@@ -488,6 +489,18 @@ mod tests {
         assert!(is_raw_pcm("application/octet-stream"));
         assert!(!is_raw_pcm("audio/mpeg"));
         assert!(!is_raw_pcm("audio/wav"));
+    }
+
+    /// The speech server's error on a refused connection carries no secret from its URL.
+    #[tokio::test]
+    async fn speech_errors_carry_no_secret_from_the_url() {
+        let dir = crate::test_support::TestDir::new("pb-speech", "url-secret");
+        let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let base = format!("http://u:PSECRET@127.0.0.1:{port}/v1?k=QSECRET");
+        let e = super::synthesize_stream(&db, "", &base, "", "", "hello", "url-secret", |_| true).await.unwrap_err();
+        let e = format!("{e:#}");
+        assert!(!e.contains("PSECRET") && !e.contains("QSECRET"), "{e}");
     }
 
     #[test]

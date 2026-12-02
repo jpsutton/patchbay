@@ -116,12 +116,13 @@ pub async fn fetch(home: Option<&str>, base_url: &str) -> Result<GrokPlan> {
     for (name, value) in crate::providers::grok_headers(Some(creds.user_id.as_str())) {
         req = req.header(name, value);
     }
-    let resp = req.send().await.with_context(|| format!("GET {url}"))?;
+    let shown = crate::providers::url_for_errors(&url);
+    let resp = req.send().await.map_err(reqwest::Error::without_url).with_context(|| format!("GET {shown}"))?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
         let clipped: String = body.chars().take(300).collect();
-        return Err(anyhow!("GET {url} returned {status}: {clipped}"));
+        return Err(anyhow!("GET {shown} returned {status}: {clipped}"));
     }
     let body: Value = resp.json().await.context("parse Grok billing")?;
     let limits = parse_billing(&body, plan_limits::now()).ok_or_else(|| anyhow!("Grok billing reported no weekly usage"))?;
