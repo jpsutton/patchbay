@@ -81,6 +81,8 @@ const PRE_AUTH_SLOTS: usize = 8;
 /// The first frame is `{"auth": token}`; anything bigger is not a login.
 const AUTH_FRAME_MAX: usize = 4096;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(3);
+/// A `/pair/claim` body is `{"secret": ...}` or `{"code": ...}`.
+const PAIR_BODY_MAX: usize = 4096;
 
 pub async fn serve(state: AppState, events: Events, cfg: Config) -> Result<()> {
     let listen = cfg.listen;
@@ -133,7 +135,8 @@ pub fn router(state: AppState, events: Events, cfg: Config) -> Router {
     if ctx.devices.is_some() {
         app = app
             .route("/pair/info", get(|| async { r#"{"pairing":true}"# }))
-            .route("/pair/claim", post(pair_claim))
+            // Unauthenticated: a claim is a few bytes, so a bigger body is refused before it is read.
+            .route("/pair/claim", post(pair_claim).layer(axum::extract::DefaultBodyLimit::max(PAIR_BODY_MAX)))
             .route("/pair/poll/{claim}", get(pair_poll));
     }
     let gate = ctx.devices.clone();
@@ -261,7 +264,7 @@ async fn pair_claim(State(ctx): State<Ctx>, headers: HeaderMap, body: axum::body
     let Some(devices) = ctx.devices.as_ref().filter(|_| same_origin(&headers)) else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    let v: Value = serde_json::from_slice(&body[..body.len().min(4096)]).unwrap_or_default();
+    let v: Value = serde_json::from_slice(&body).unwrap_or_default();
     let given = v["secret"].as_str().or(v["code"].as_str()).unwrap_or_default();
     let ua = headers.get(header::USER_AGENT).and_then(|h| h.to_str().ok()).unwrap_or_default();
     match devices.claim(given, ua) {
@@ -424,7 +427,7 @@ mod tests {
         };
         assert!(sign_in(&ctx, &credential).is_some(), "a paired device signs in");
         assert!(sign_in(&ctx, "sharedtoken").is_none(), "the shared token does not open the full UI");
-        devices.rotate_all();
+        devices.rotate_all().unwrap();
         assert!(sign_in(&ctx, &credential).is_none(), "rotate signs it out");
         let daemon = Ctx { devices: None, ..ctx };
         assert!(sign_in(&daemon, "sharedtoken").is_some(), "patchbayd keeps its shared token");
@@ -456,7 +459,7 @@ mod tests {
         let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
         ws.send(Ws::text(json!({ "auth": credential }).to_string())).await.unwrap();
         assert!(first(&mut ws).await.contains("\"ready\""));
-        devices.remove(&devices.list()[0]["id"].as_str().unwrap().to_owned());
+        devices.remove(&devices.list()[0]["id"].as_str().unwrap().to_owned()).unwrap();
         let end = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while let Some(Ok(m)) = ws.next().await {
                 if m.is_close() {
@@ -602,6 +605,15 @@ mod tests {
             let _ = events.send(r#"{"event":"test://ping","payload":1}"#.into());
             assert_eq!(next(&mut ws).await["event"], "test://ping", "a browser gets app events");
         }
+    }
+
+    #[tokio::test]
+    async fn a_big_pairing_claim_is_refused_unread() {
+        let (app, devices, _dir) = app("browser-claim-size", true);
+        devices.unwrap().start_pairing();
+        let big = format!(r#"{{"code":"{}"}}"#, "A".repeat(PAIR_BODY_MAX));
+        assert_eq!(send(&app, "POST", "/pair/claim", &big, None).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(send(&app, "POST", "/pair/claim", r#"{"code":"WRONG123"}"#, None).await.0, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

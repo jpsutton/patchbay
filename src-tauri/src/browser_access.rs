@@ -138,9 +138,11 @@ impl Devices {
         }
     }
 
-    fn save(&self, g: &mut Inner) {
+    /// Write the device list. An error matters to remove and rotate: the old list on disk would
+    /// sign the revoked browsers back in after a restart.
+    fn save(&self, g: &mut Inner) -> std::io::Result<()> {
         g.persisted_at = now_ms();
-        let Ok(json) = serde_json::to_string_pretty(&g.devices) else { return };
+        let json = serde_json::to_string_pretty(&g.devices)?;
         let tmp = self.path.with_extension("tmp");
         // A leftover temp file would keep its own (maybe wider) mode through the rename.
         let _ = std::fs::remove_file(&tmp);
@@ -148,13 +150,10 @@ impl Devices {
         opts.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-        let written = opts
-            .open(&tmp)
+        opts.open(&tmp)
             .and_then(|mut f| std::io::Write::write_all(&mut f, json.as_bytes()))
-            .and_then(|_| std::fs::rename(&tmp, &self.path));
-        if let Err(e) = written {
-            tracing::warn!("could not save {}: {e}", self.path.display());
-        }
+            .and_then(|_| std::fs::rename(&tmp, &self.path))
+            .inspect_err(|e| tracing::warn!("could not save {}: {e}", self.path.display()))
     }
 
     pub fn subscribe_kick(&self) -> broadcast::Receiver<Option<String>> {
@@ -179,7 +178,7 @@ impl Devices {
             }
         }
         if found.is_some() && now.saturating_sub(g.persisted_at) > 60_000 {
-            self.save(&mut g);
+            let _ = self.save(&mut g); // last-seen only
         }
         found
     }
@@ -192,20 +191,23 @@ impl Devices {
             .collect()
     }
 
-    pub fn remove(&self, id: &str) {
+    /// Cut the device off now; an error says the removal did not reach disk.
+    pub fn remove(&self, id: &str) -> std::io::Result<()> {
         let mut g = lock(&self.inner);
         g.devices.retain(|d| d.id != id);
-        self.save(&mut g);
+        let saved = self.save(&mut g);
         let _ = self.kick.send(Some(id.to_owned()));
+        saved
     }
 
     /// Sign every device out: each one has to pair again.
-    pub fn rotate_all(&self) {
+    pub fn rotate_all(&self) -> std::io::Result<()> {
         let mut g = lock(&self.inner);
         g.devices.clear();
         g.pairing = None;
-        self.save(&mut g);
+        let saved = self.save(&mut g);
         let _ = self.kick.send(None);
+        saved
     }
 
     /// A listener starts (or restarts): devices may sign in again, and every connection made
@@ -305,7 +307,7 @@ impl Devices {
             created_at: now,
             last_seen: now,
         });
-        self.save(&mut g);
+        self.save(&mut g)?;
         Ok(())
     }
 
@@ -355,6 +357,9 @@ pub struct Hub {
     pub devices: Arc<Devices>,
     attached: OnceLock<(Events, Assets)>,
     stop: Mutex<Option<Arc<Notify>>>,
+    /// Held through each `apply`, so two settings changes can't interleave: the listener always
+    /// ends up matching the last saved settings.
+    lifecycle: Mutex<()>,
     shares_stop: Mutex<Option<Arc<Notify>>>,
     status: Arc<Mutex<Status>>,
 }
@@ -365,6 +370,7 @@ impl Hub {
             devices: Arc::new(Devices::load(data_dir)),
             attached: OnceLock::new(),
             stop: Mutex::default(),
+            lifecycle: Mutex::default(),
             shares_stop: Mutex::default(),
             status: Arc::default(),
         }
@@ -397,6 +403,7 @@ impl Hub {
 
     /// Match the running listener to the saved settings: start, restart or stop it.
     pub fn apply(&self, state: &AppState) {
+        let _one_at_a_time = lock(&self.lifecycle);
         if let Some(old) = lock(&self.stop).take() {
             old.notify_one();
         }
@@ -417,13 +424,13 @@ impl Hub {
             return;
         }
         // Before the router is built: it serves only this epoch's connections.
-        self.devices.open();
+        let epoch = self.devices.open();
         let stop = Arc::new(Notify::new());
         *lock(&self.stop) = Some(stop.clone());
         let state = state.clone();
         crate::api::spawn(async move {
             tokio::select! {
-                _ = run(state, listen) => {}
+                _ = run(state, listen, epoch) => {}
                 _ = stop.notified() => {}
             }
         });
@@ -489,7 +496,7 @@ fn friendly(e: &anyhow::Error, port: u16) -> String {
 }
 
 /// The listener loop: bind what the policy allows, follow interface changes, report in `status`.
-async fn run(state: AppState, listen: String) {
+async fn run(state: AppState, listen: String, epoch: u64) {
     let want: SocketAddr = match listen.trim().parse() {
         Ok(a) => a,
         Err(_) => {
@@ -518,6 +525,11 @@ async fn run(state: AppState, listen: String) {
     // The loopback share server (or the listener this one replaces) owns the port until it lets go.
     hub.stop_shares();
     tokio::time::sleep(Duration::from_millis(300)).await;
+    // A later apply switched off or restarted while this one was starting: it must not bind.
+    // (The router took the epoch current when it was built; still live, that is `epoch`.)
+    if !hub.devices.live(epoch) {
+        return;
+    }
     let share_addr = crate::shares::share_addr(&state);
     let mut binder = Binder::new(want);
     loop {
@@ -616,13 +628,13 @@ pub mod cmd {
 
     pub fn device_remove(state: &AppState, id: String) -> CmdResult<Value> {
         let hub = hub(state)?;
-        hub.devices.remove(&id);
+        hub.devices.remove(&id).map_err(|e| crate::CmdError(format!("removed for now, but couldn't save it: {e}")))?;
         Ok(hub.status_json(state))
     }
 
     pub fn rotate_all(state: &AppState) -> CmdResult<Value> {
         let hub = hub(state)?;
-        hub.devices.rotate_all();
+        hub.devices.rotate_all().map_err(|e| crate::CmdError(format!("signed out for now, but couldn't save it: {e}")))?;
         Ok(hub.status_json(state))
     }
 }
@@ -699,12 +711,12 @@ mod tests {
         let (a, b) = (pair(&d, "A"), pair(&d, "B"));
         let mut kicks = d.subscribe_kick();
         let id_a = d.authenticate(&a).unwrap();
-        d.remove(&id_a);
+        d.remove(&id_a).unwrap();
         assert_eq!(kicks.try_recv().unwrap(), Some(id_a));
         assert!(d.authenticate(&a).is_none());
         assert!(d.authenticate(&b).is_some(), "others unchanged");
         assert_eq!(Devices::load(&dir).list().len(), 1, "saved");
-        d.rotate_all();
+        d.rotate_all().unwrap();
         assert_eq!(kicks.try_recv().unwrap(), None);
         assert!(d.authenticate(&b).is_none());
         assert!(Devices::load(&dir).list().is_empty());
@@ -731,6 +743,34 @@ mod tests {
             let mode = std::fs::metadata(dir.join(DEVICES_FILE)).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    /// A listener whose start was overtaken by a switch-off (or a restart) never binds.
+    #[tokio::test]
+    async fn a_listener_overtaken_by_a_switch_off_does_not_start() {
+        let dir = crate::test_support::short_dir("browser-overtaken");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(crate::db::Db::open(&dir.join("db.sqlite")).unwrap());
+        let mesh = crate::mesh::Mesh::new(db.clone(), dir.clone(), Arc::new(crate::mesh::keys::MemKeyStore::default())).unwrap();
+        let state = AppState::new(db, dir, mesh, Arc::new(|_: &str, _: Value| {}));
+        state.browser.attach(broadcast::channel(4).0, Arc::new(|_| None));
+        let stale = state.browser.devices.open();
+        state.browser.devices.close();
+        let ended = tokio::time::timeout(Duration::from_secs(3), run(state.clone(), "127.0.0.1:0".into(), stale)).await;
+        assert!(ended.is_ok(), "the overtaken listener returned instead of serving");
+        assert!(!lock(&state.browser.status).running);
+    }
+
+    #[test]
+    fn a_revocation_that_does_not_reach_disk_is_reported() {
+        let (d, dir) = devices();
+        let cred = pair(&d, "A");
+        let id = d.authenticate(&cred).unwrap();
+        // A directory where the temp file goes: the write fails.
+        std::fs::create_dir(dir.join(DEVICES_FILE).with_extension("tmp")).unwrap();
+        assert!(d.remove(&id).is_err(), "the caller hears the removal was not saved");
+        assert!(d.authenticate(&cred).is_none(), "but it is cut off now");
+        assert!(d.rotate_all().is_err());
     }
 
     #[test]
