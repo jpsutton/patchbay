@@ -107,6 +107,18 @@ pub async fn fetch(home: Option<&str>, base_url: &str) -> Result<GrokPlan> {
     let creds = crate::grok_auth::credentials(home).await?;
     let dir = crate::grok_auth::resolve_dir(home)?;
     let (account, team) = crate::grok_auth::account(&dir);
+    let body = billing(base_url, &creds).await?;
+    let limits = parse_billing(&body, plan_limits::now()).ok_or_else(|| anyhow!("Grok billing reported no weekly usage"))?;
+    let tier = body.get("subscription_tier").and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_owned);
+    let name = match team.or(tier) {
+        Some(n) => format!("Grok seat · {n}"),
+        None => "Grok seat".to_owned(),
+    };
+    Ok(GrokPlan { account, name: Some(name), limits })
+}
+
+/// The billing document under `base_url`, asked with the login `creds`.
+async fn billing(base_url: &str, creds: &crate::grok_auth::Credentials) -> Result<Value> {
     let url = format!("{}/billing?format=credits", base_url.trim_end_matches('/'));
     let mut req = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
@@ -124,20 +136,26 @@ pub async fn fetch(home: Option<&str>, base_url: &str) -> Result<GrokPlan> {
         let clipped: String = body.chars().take(300).collect();
         return Err(anyhow!("GET {shown} returned {status}: {clipped}"));
     }
-    let body: Value = resp.json().await.context("parse Grok billing")?;
-    let limits = parse_billing(&body, plan_limits::now()).ok_or_else(|| anyhow!("Grok billing reported no weekly usage"))?;
-    let tier = body.get("subscription_tier").and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_owned);
-    let name = match team.or(tier) {
-        Some(n) => format!("Grok seat · {n}"),
-        None => "Grok seat".to_owned(),
-    };
-    Ok(GrokPlan { account, name: Some(name), limits })
+    resp.json().await.context("parse Grok billing")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The billing call does not follow a 3xx: the login token and the Grok headers would go with
+    /// it. One hit on the endpoint, none on the target, and an error.
+    #[tokio::test]
+    async fn billing_does_not_follow_a_redirect() {
+        use std::sync::atomic::Ordering;
+        let creds = crate::grok_auth::Credentials { token: "TSECRET".into(), user_id: "u".into(), team_id: None };
+        for status in [301u16, 302, 303, 307, 308] {
+            let (base, first, second) = crate::test_support::redirect_trap(status).await;
+            assert!(billing(&base, &creds).await.is_err(), "{status}");
+            assert_eq!((first.load(Ordering::SeqCst), second.load(Ordering::SeqCst)), (1, 0), "{status}: followed");
+        }
+    }
 
     const NOW: i64 = 1_794_300_000;
 

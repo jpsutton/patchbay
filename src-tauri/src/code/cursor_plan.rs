@@ -576,6 +576,12 @@ fn base64_url_decode(s: &str) -> Option<Vec<u8>> {
         .ok()
 }
 
+fn dashboard_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()?)
+}
+
 async fn dashboard_post(client: &reqwest::Client, auth: &CursorAuth, url: &str) -> Result<Value> {
     let resp = client
         .post(url)
@@ -595,9 +601,7 @@ async fn dashboard_post(client: &reqwest::Client, auth: &CursorAuth, url: &str) 
 
 /// Fetch period usage, credit grants, and on-demand allowance for the local Cursor login.
 pub async fn fetch(auth: &CursorAuth) -> Result<CursorPlanLimits> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()?;
+    let client = dashboard_client()?;
     let (usage, grants, hard) = tokio::join!(
         dashboard_post(&client, auth, USAGE_URL),
         dashboard_post(&client, auth, GRANTS_URL),
@@ -633,6 +637,19 @@ pub fn cursor_agent_bin(overrides: &crate::code::agents::AgentPaths) -> Option<P
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The dashboard calls do not follow a 3xx: the login token would go with it. One hit on the
+    /// endpoint, none on the target, and an error.
+    #[tokio::test]
+    async fn the_dashboard_does_not_follow_a_redirect() {
+        use std::sync::atomic::Ordering;
+        let auth = CursorAuth { access_token: "TSECRET".into(), account_id: "a".into(), email: None };
+        for status in [301u16, 302, 303, 307, 308] {
+            let (base, first, second) = crate::test_support::redirect_trap(status).await;
+            assert!(dashboard_post(&dashboard_client().unwrap(), &auth, &format!("{base}/usage")).await.is_err(), "{status}");
+            assert_eq!((first.load(Ordering::SeqCst), second.load(Ordering::SeqCst)), (1, 0), "{status}: followed");
+        }
+    }
 
     /// Every account-id form `identity` can produce without running `cursor-agent` passes the sender gate
     /// (the `userId` form comes from `cursor-agent status` and is covered by the id table in the mesh
