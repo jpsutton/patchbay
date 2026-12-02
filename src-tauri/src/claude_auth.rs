@@ -1412,7 +1412,7 @@ mod tests {
         assert!(!models.is_empty(), "expected at least one model");
         eprintln!("discovered {} models; first={}", models.len(), models[0].id);
 
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
         let resp = client
             .post("https://api.anthropic.com/v1/messages")
             .bearer_auth(&token)

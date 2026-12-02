@@ -307,7 +307,12 @@ async fn token_endpoint(issuer: &str) -> Result<String> {
         return Ok(u);
     }
     let url = format!("{issuer}/.well-known/openid-configuration");
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
+    // No redirects: the document names where the refresh token goes, so it must come from the
+    // issuer itself (pb-20261124-01).
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
     let resp = client.get(&url).send().await.with_context(|| format!("GET {url}"))?;
     if !resp.status().is_success() {
         return Err(anyhow!("GET {url} returned {}", resp.status()));
@@ -466,6 +471,19 @@ mod tests {
     use std::io::Read;
     use std::net::TcpListener;
     use std::sync::Mutex as StdMutex;
+
+    /// OIDC discovery does not follow a 3xx: the document it fetches names the token endpoint the
+    /// refresh token is sent to, so a redirected document could send it anywhere.
+    #[tokio::test]
+    async fn discovery_does_not_follow_a_redirect() {
+        use std::sync::atomic::Ordering;
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for status in [301u16, 302, 303, 307, 308] {
+            let (base, first, second) = crate::test_support::redirect_trap(status).await;
+            assert!(token_endpoint(&base).await.is_err(), "{status}");
+            assert_eq!((first.load(Ordering::SeqCst), second.load(Ordering::SeqCst)), (1, 0), "{status}: followed");
+        }
+    }
 
     /// The refresh call does not follow a 3xx: a 307/308 would replay the refresh token to the
     /// redirect target. One hit on the endpoint, none on the target, and an error.
@@ -864,7 +882,7 @@ mod tests {
     #[ignore]
     async fn live_grok_login_models() {
         let c = credentials(None).await.expect("Grok login");
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
         let resp = client
             .get("https://cli-chat-proxy.grok.com/v1/models")
             .bearer_auth(&c.token)
