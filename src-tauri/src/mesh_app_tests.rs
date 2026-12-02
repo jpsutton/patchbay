@@ -194,7 +194,16 @@ async fn move_take_over_and_orphaned_work() {
     until("orphaned ref on B", 10, || !git(&proj_b, &["for-each-ref", "refs/patchbay/orphaned"]).is_empty()).await;
     let r = git(&proj_b, &["for-each-ref", "--format=%(refname)", "refs/patchbay/orphaned"]);
     assert_eq!(git(&proj_b, &["show", &format!("{r}:app.txt")]), "v4, only on bravo");
-    assert!(b.events.lock().unwrap().iter().any(|(n, p)| n == code::acp::EVENT && p["event"]["type"] == "notice"));
+    // The ref is written inside `keep_orphaned_work`; the notice is emitted only after that task
+    // returns, so it can land after the ref is visible. Wait for it (pb-20261124-17).
+    until("orphaned-work notice on B naming the ref", 10, || {
+        b.events.lock().unwrap().iter().any(|(n, p)| {
+            n == code::acp::EVENT
+                && p["event"]["type"] == "notice"
+                && p["event"]["message"].as_str().is_some_and(|m| m.contains(r.as_str()))
+        })
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3804,24 +3813,24 @@ fn sigkill_on_a_test_instance_leaves_mid_turn_flags_for_the_relaunch() {
     let script = dir.join("hold.py");
     std::fs::write(
         &script,
-        "import sqlite3, sys, time\nconn = sqlite3.connect(sys.argv[1], timeout=10)\nconn.execute(\"UPDATE code_sessions SET active_turn_since = CAST(strftime('%s','now') AS INTEGER)*1000 WHERE id = ?\", (sys.argv[2],))\nconn.commit()\nwhile True: time.sleep(1)\n",
+        "import sqlite3, sys, time\nconn = sqlite3.connect(sys.argv[1], timeout=10)\nconn.execute(\"UPDATE code_sessions SET active_turn_since = CAST(strftime('%s','now') AS INTEGER)*1000 WHERE id = ?\", (sys.argv[2],))\nconn.commit()\nprint('flagged', flush=True)\nwhile True: time.sleep(1)\n",
     )
     .unwrap();
     let mut child = Command::new("python3")
         .arg(&script)
         .arg(&path)
         .arg(&mid.id.clone())
+        .stdout(std::process::Stdio::piped())
         .spawn()
         .expect("spawn holder");
-    let mut flagged = false;
-    for _ in 0..400 {
-        let db = crate::db::Db::open(&path).unwrap();
-        if db.code_session_active_turn(&mid.id).unwrap().is_some() {
-            flagged = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
+    // Wait for the child to say it committed, rather than polling the database: every
+    // `Db::open` rewrites the sync triggers (a write), and polling with it starved the child's
+    // UPDATE until its busy timeout ran out ("database is locked" on Windows, pb-20261113-04).
+    // Bounded by the child's own 10s busy timeout: it prints the line or exits (EOF).
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.take().unwrap()), &mut line).unwrap();
+    assert_eq!(line.trim(), "flagged", "the child committed the mid-turn flag (child exit: {:?})", child.try_wait());
+    let flagged = crate::db::Db::open(&path).unwrap().code_session_active_turn(&mid.id).unwrap().is_some();
     assert!(flagged, "the child set the mid-turn flag");
     // SIGKILL: no handler, no destructor, no chance to clear anything.
     child.kill().expect("SIGKILL");
@@ -4199,16 +4208,28 @@ async fn quit_notices_leave_no_orphan_agents() {
         .unwrap(); // COLD: never started
     let target = n.state.db.create_code_session(&proj.to_string_lossy(), None, "patchbay", "default").unwrap();
     let drained = vec![drained_entry(&n, &target.id, &sender.id, "m-orphan-1")];
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    // This test is about delivery-then-shutdown order, not the budget (that is
+    // quit_tell_phase_is_bounded_even_when_a_delivery_hangs). The tell returns as soon as the
+    // notice is delivered, so a long deadline costs nothing; the old 5s one cut a cold start on
+    // a loaded Windows runner before the notice landed (pb-20261201-03).
+    let t0 = std::time::Instant::now();
+    let deadline = t0 + std::time::Duration::from_secs(60);
     crate::tell_drained_then(&n.state, drained, deadline, || n.state.shutdown()).await;
+    let elapsed = t0.elapsed();
     // The notice really woke the cold sender (the orphan risk is real)…
-    let woke = n.events.lock().unwrap().iter().any(|(name, p)| {
+    let seen = n.events.lock().unwrap().clone();
+    let woke = seen.iter().any(|(name, p)| {
         *name == code::acp::EVENT
             && p["codeSessionId"].as_str() == Some(sender.id.as_str())
             && p["event"]["type"] == "userPrompt"
             && p["event"]["text"].as_str().is_some_and(|t| t.contains("dropped your queued message"))
     });
-    assert!(woke, "the notice was delivered to the cold sender");
+    let sender_events: Vec<&str> = seen
+        .iter()
+        .filter(|(_, p)| p["codeSessionId"].as_str() == Some(sender.id.as_str()))
+        .map(|(_, p)| p["event"]["type"].as_str().unwrap_or("?"))
+        .collect();
+    assert!(woke, "the notice was delivered to the cold sender (tell took {elapsed:?}; sender events: {sender_events:?})");
     // …and the shutdown that followed covered it: zero agents remain.
     assert!(
         n.state.code.running_sessions().is_empty(),
@@ -4401,14 +4422,24 @@ async fn quit_tell_phase_is_bounded_even_when_a_delivery_hangs() {
     let finished = std::sync::atomic::AtomicBool::new(false);
     let t0 = std::time::Instant::now();
     let budget = std::time::Duration::from_millis(750);
-    crate::tell_drained_then(&n.state, drained, t0 + budget, || {
+    let tell = crate::tell_drained_then(&n.state, drained, t0 + budget, || {
         finished.store(true, std::sync::atomic::Ordering::Relaxed)
-    })
-    .await;
+    });
+    // The stub never answers, so a path that waits for the delivery never comes back: the outer
+    // timeout turns that into a fast red instead of a hung suite.
+    let came_back = tokio::time::timeout(std::time::Duration::from_secs(30), tell).await.is_ok();
     let elapsed = t0.elapsed();
+    assert!(came_back, "the tell phase was cut at its deadline, not left waiting on the hung delivery ({elapsed:?})");
     assert!(finished.load(std::sync::atomic::Ordering::Relaxed), "finish ran after the tell phase");
     assert!(elapsed >= budget, "the budget was actually spent on the hang: {elapsed:?}");
-    assert!(elapsed < std::time::Duration::from_secs(2), "quit latency stays under the fixed bound: {elapsed:?}");
+    // Which deadline cut it: the one passed in (750ms) or the production QUIT_NOTICE_BUDGET (5s),
+    // the nearest wrong answer. Any bound below 5s tells them apart; the old 2s left 1.25s for
+    // scheduler delay and a loaded Windows runner took 2.30s (pb-20261201-03).
+    assert!(
+        elapsed < crate::QUIT_NOTICE_BUDGET,
+        "the tell phase used the deadline it was given, not QUIT_NOTICE_BUDGET: {elapsed:?}"
+    );
+    eprintln!("quit_tell_phase_is_bounded_even_when_a_delivery_hangs: came back after {elapsed:?}");
 }
 
 /// pb-20261111-22: the active-turn flag follows the turn continuously — set when a turn starts,
