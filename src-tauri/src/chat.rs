@@ -66,6 +66,8 @@ impl Clone for Emit {
 #[derive(Default)]
 pub struct ChatManager {
     running: Mutex<HashMap<String, CancellationToken>>,
+    /// Stops asked for a reply that has not registered yet (a revoked browser's), with when.
+    early_stops: Mutex<HashMap<String, std::time::Instant>>,
 }
 
 impl ChatManager {
@@ -74,7 +76,22 @@ impl ChatManager {
             t.cancel();
         }
     }
+
+    /// Like `cancel`, but a reply that is spawned yet not streaming gets stopped as it starts.
+    pub fn cancel_or_defer(&self, conversation_id: &str) {
+        let mut running = self.running.lock().unwrap();
+        match running.remove(conversation_id) {
+            Some(t) => t.cancel(),
+            None => {
+                self.early_stops.lock().unwrap().insert(conversation_id.to_owned(), std::time::Instant::now());
+            }
+        }
+    }
 }
+
+/// How long a deferred stop waits for its reply to start; a reply that never started must not
+/// stop a later one.
+const EARLY_STOP_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// `native_pdf`: send PDFs as documents (Anthropic and Gemini read them natively) instead of
 /// our text extraction.
@@ -270,6 +287,9 @@ pub async fn send(
         .lock()
         .unwrap()
         .insert(conversation_id.clone(), token.clone());
+    if manager.early_stops.lock().unwrap().remove(&conversation_id).is_some_and(|t| t.elapsed() < EARLY_STOP_TTL) {
+        token.cancel();
+    }
 
     let client = Client::new(providers::llm_config(&resolved));
     let mut content = String::new();

@@ -33,7 +33,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
 
 use crate::AppState;
 use crate::browser_access::{ClaimError, Devices, Poll};
-use crate::ipc::server::{Events, ready_frame, serve_session};
+use crate::ipc::server::{Events, TurnLog, ready_frame, serve_session};
 use crate::ipc::token_matches;
 use crate::net_bind::{Binder, RESCAN};
 
@@ -237,7 +237,8 @@ async fn conn(ctx: Ctx, socket: WebSocket, permit: OwnedSemaphorePermit) {
             })
         });
     let incoming = std::pin::pin!(incoming);
-    let session = serve_session(ctx.state.clone(), crate::api::Caller::Web, events, incoming, tx);
+    let turns = TurnLog::default();
+    let session = serve_session(ctx.state.clone(), crate::api::Caller::Web, events, incoming, tx, turns.clone());
     let kick = async {
         let Some(rx) = kicked.as_mut() else { return std::future::pending().await };
         loop {
@@ -259,14 +260,22 @@ async fn conn(ctx: Ctx, socket: WebSocket, permit: OwnedSemaphorePermit) {
         r = session => Some(r),
     };
     writer.abort();
-    // A browser that hung up keeps its running commands only until it is revoked.
+    // A browser that hung up keeps its running commands and turns only until it is revoked.
+    let mut revoked = running.is_none();
     if let Some(mut running) = running {
         tokio::select! {
             biased;
-            _ = &mut kick => {}
+            _ = &mut kick => revoked = true,
             _ = async { while running.join_next().await.is_some() {} } => {}
         }
     }
+    // Turns outlive the commands that started them: with any left, wait for the revoke.
+    if !revoked && !turns.is_empty() {
+        kick.await;
+    } else if !revoked {
+        return;
+    }
+    turns.revoke(&ctx.state).await;
 }
 
 fn json_response(status: StatusCode, body: Value) -> Response {
@@ -511,6 +520,77 @@ mod tests {
             while !hang_up_first && let Ok(Some(Ok(m))) = tokio::time::timeout(Duration::from_secs(2), ws.next()).await {
                 assert!(!m.to_text().unwrap_or_default().contains("\"id\":1"), "a revoked device got a reply: {m}");
             }
+        }
+    }
+
+    /// A chat stream a browser started (send_chat_message returns at once) is stopped when its
+    /// device is removed or Browser access is switched off, also when the browser hung up first.
+    /// The provider accepts and never answers, so the request being dropped shows the stop.
+    #[tokio::test]
+    async fn revoking_a_device_stops_its_chat_streams() {
+        use futures::SinkExt;
+        use tokio::io::AsyncReadExt;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        for (disable, hang_up_first) in [(false, false), (true, false), (false, true)] {
+            let (st, dir) = state(&format!("browser-chat-{disable}-{hang_up_first}"));
+            let hang = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let provider: crate::db::Provider = serde_json::from_value(json!({
+                "id": "hang", "name": "hang", "kind": "openai_chat",
+                "baseUrl": format!("http://{}/v1", hang.local_addr().unwrap()),
+            }))
+            .unwrap();
+            st.db.upsert_provider(&provider, Some("k")).unwrap();
+            st.db
+                .upsert_model(&crate::db::Model {
+                    id: "m".into(),
+                    provider_id: "hang".into(),
+                    model_id: "x".into(),
+                    display_name: "x".into(),
+                    vision: false,
+                    context_window: None,
+                    params: Default::default(),
+                })
+                .unwrap();
+            let conv = st.db.create_conversation(Some("m")).unwrap();
+            let devices = Arc::new(Devices::load(&dir));
+            devices.open();
+            let p = devices.start_pairing();
+            let claim = devices.claim(&p.secret, "ua").unwrap();
+            devices.finish("iPad").unwrap();
+            let Poll::Paired(credential) = devices.poll(&claim) else { panic!("not paired") };
+            let ui: crate::browser_access::Assets = Arc::new(|_| None);
+            let cfg = Config { listen: "127.0.0.1:0".parse().unwrap(), ui: Ui::Assets(ui), token: "t".into(), devices: Some(devices.clone()) };
+            let app = router(st, tokio::sync::broadcast::channel(4).0, cfg);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+            futures::SinkExt::send(&mut ws, Ws::text(json!({ "auth": credential }).to_string())).await.unwrap();
+            assert!(futures::StreamExt::next(&mut ws).await.unwrap().unwrap().to_text().unwrap().contains("\"ready\""));
+            let args = json!({ "conversationId": conv.id, "modelRef": "m", "text": "hi", "attachmentIds": [], "onEvent": "__CHANNEL__:1" });
+            ws.send(Ws::text(json!({ "id": 1, "cmd": "send_chat_message", "args": args }).to_string())).await.unwrap();
+            let (mut held, _) = tokio::time::timeout(Duration::from_secs(5), hang.accept()).await.unwrap().unwrap();
+            if hang_up_first {
+                ws.close(None).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            if disable {
+                devices.close();
+            } else {
+                devices.remove(&devices.list()[0]["id"].as_str().unwrap().to_owned()).unwrap();
+            }
+            let mut buf = [0u8; 4096];
+            let dropped = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match held.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            })
+            .await;
+            assert!(dropped.is_ok(), "the revoked device's chat stream is still running (disable={disable}, hung up={hang_up_first})");
         }
     }
 

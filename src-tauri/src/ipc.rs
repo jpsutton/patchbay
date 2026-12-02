@@ -205,6 +205,101 @@ pub mod server {
         "search_messages",
     ];
 
+    /// What a browser started that outlives its command (a queued agent turn, a spawned chat
+    /// stream), so revoking the browser can stop it.
+    #[derive(Clone, PartialEq)]
+    enum Turn {
+        Code(String),
+        Chat(String),
+    }
+
+    /// The turns one browser session started. Revoking it stops them, and any that finish
+    /// starting afterwards (a command already in flight when the revoke came).
+    #[derive(Clone, Default)]
+    pub struct TurnLog(Arc<std::sync::Mutex<(bool, Vec<Turn>)>>);
+
+    impl TurnLog {
+        fn of(cmd: &str, args: &Value) -> Option<Turn> {
+            let s = |k: &str| args[k].as_str().map(str::to_owned);
+            match cmd {
+                "code_prompt" | "code_send_now" => s("id").map(Turn::Code),
+                "send_chat_message" | "regenerate_reply" => s("conversationId").map(Turn::Chat),
+                _ => None,
+            }
+        }
+
+        async fn started(&self, state: &AppState, t: Turn) {
+            let revoked = {
+                let mut g = self.0.lock().unwrap();
+                if !g.0 && !g.1.contains(&t) {
+                    g.1.push(t.clone());
+                }
+                g.0
+            };
+            if revoked {
+                stop(state, t).await;
+            }
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.0.lock().unwrap().1.is_empty()
+        }
+
+        /// The browser is revoked: stop everything it started.
+        pub async fn revoke(&self, state: &AppState) {
+            let turns = {
+                let mut g = self.0.lock().unwrap();
+                g.0 = true;
+                std::mem::take(&mut g.1)
+            };
+            for t in turns {
+                stop(state, t).await;
+            }
+        }
+    }
+
+    async fn stop(state: &AppState, t: Turn) {
+        match t {
+            Turn::Code(id) => {
+                let none: ChanFactory = Arc::new(|_| None);
+                let _ = api::call(state, api::Caller::Web, "code_cancel", json!({ "id": id }), &none).await;
+            }
+            Turn::Chat(conversation) => state.chat.cancel_or_defer(&conversation),
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    mod turn_log_tests {
+        use super::*;
+        use crate::code::acp::AgentCmd;
+
+        /// Revoking stops the turns a browser queued, and one whose command finishes after the
+        /// revoke is stopped as it lands (pb-20261202-22). Turns it did not start are left alone.
+        #[tokio::test]
+        async fn revoking_stops_the_turns_the_browser_started() {
+            let dir = crate::test_support::short_dir("ipc-turnlog");
+            let state = crate::open_state(dir.clone(), ui_sink(tokio::sync::broadcast::channel(4).0)).unwrap();
+            let new = |_: &str| state.db.create_code_session(&dir.to_string_lossy(), None, "patchbay", "default").unwrap().id;
+            let (mine_id, other_id, late_id) = (new("mine"), new("other"), new("late"));
+            let mut mine = state.code.attach_test_agent(&mine_id);
+            let mut other = state.code.attach_test_agent(&other_id);
+            let mut late = state.code.attach_test_agent(&late_id);
+            assert!(TurnLog::of("code_prompt", &json!({ "id": "x" })) == Some(Turn::Code("x".into())));
+            assert!(TurnLog::of("send_chat_message", &json!({ "conversationId": "c" })) == Some(Turn::Chat("c".into())));
+            assert!(TurnLog::of("list_models", &json!({})).is_none());
+
+            let log = TurnLog::default();
+            log.started(&state, Turn::Code(mine_id.clone())).await;
+            assert!(mine.try_recv().is_err(), "a live browser's turn runs");
+            log.revoke(&state).await;
+            assert!(matches!(mine.try_recv(), Ok(AgentCmd::Cancel)));
+            assert!(other.try_recv().is_err());
+            log.started(&state, Turn::Code(late_id.clone())).await;
+            assert!(matches!(late.try_recv(), Ok(AgentCmd::Cancel)), "a turn that lands after the revoke is stopped");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     fn cancellable(cmd: &str) -> bool {
         // shortcut: no listed read can be made to hang in a test, so tests also treat
         // discover_models (a fetch they can stall) as one; production never aborts it.
@@ -235,6 +330,7 @@ pub mod server {
         mut events: broadcast::Receiver<Arc<str>>,
         mut incoming: S,
         out: mpsc::UnboundedSender<Arc<str>>,
+        turns: TurnLog,
     ) -> tokio::task::JoinSet<()>
     where
         S: Stream<Item = String> + Unpin,
@@ -289,10 +385,16 @@ pub mod server {
                 continue;
             }
             let detach = !cancellable(&cmd);
-            let (state, chans, out) = (state.clone(), chans.clone(), out.clone());
+            let (state, chans, out, turns) = (state.clone(), chans.clone(), out.clone(), turns.clone());
+            let started = (caller == api::Caller::Web).then(|| TurnLog::of(&cmd, &args)).flatten();
             let work = async move {
                 let reply = match api::call(&state, caller, &cmd, args, &chans).await {
-                    Ok(v) => json!({ "id": id, "ok": v }),
+                    Ok(v) => {
+                        if let Some(t) = started {
+                            turns.started(&state, t).await;
+                        }
+                        json!({ "id": id, "ok": v })
+                    }
                     Err(e) => json!({ "id": id, "err": e.0 }),
                 };
                 let _ = out.send(reply.to_string().into());
@@ -578,7 +680,7 @@ pub mod server {
             l.next_line().await.ok().flatten().map(|s| (s, l))
         });
         // A local tool that hangs up leaves its commands to finish.
-        serve_session(state, api::Caller::Socket, rx_events, std::pin::pin!(lines), tx).await.detach_all();
+        serve_session(state, api::Caller::Socket, rx_events, std::pin::pin!(lines), tx, TurnLog::default()).await.detach_all();
         writer.abort();
     }
 }
