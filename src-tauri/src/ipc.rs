@@ -197,14 +197,16 @@ pub mod server {
     /// Serve one signed-in client until `incoming` ends: run each `{"id", "cmd", "args"}` frame
     /// through `api::call`, and queue the replies, channel messages and app events on `out`.
     /// `events` should be subscribed before the client is told it is ready, so it misses nothing.
-    /// Dropping the returned future (a revoked browser) cancels the commands still running.
+    /// Returns the commands still running when `incoming` ended; dropping them (or this future,
+    /// for a revoked browser) cancels them.
     pub async fn serve_session<S>(
         state: AppState,
         caller: api::Caller,
         mut events: broadcast::Receiver<Arc<str>>,
         mut incoming: S,
         out: mpsc::UnboundedSender<Arc<str>>,
-    ) where
+    ) -> tokio::task::JoinSet<()>
+    where
         S: Stream<Item = String> + Unpin,
     {
         // The desktop's socket carries commands only: live agent output, tool output and permission
@@ -239,8 +241,8 @@ pub mod server {
             })
         };
 
-        // Owns the running commands: dropping this future aborts them (web.rs drops it when a
-        // device is removed or Browser access is switched off, so a revoked caller's work stops).
+        // Owns the running commands: dropping it aborts them (web.rs does, when a device is removed
+        // or Browser access is switched off, so a revoked caller's work stops).
         let mut running = tokio::task::JoinSet::new();
         while let Some(text) = incoming.next().await {
             while running.try_join_next().is_some() {}
@@ -261,11 +263,10 @@ pub mod server {
                 let _ = out.send(reply.to_string().into());
             });
         }
-        // The client hung up on its own: its commands finish, as they always have.
-        running.detach_all();
         if let Some(f) = forward {
             f.abort();
         }
+        running
     }
 
     /// The security descriptor the Windows pipe is created with: the user running this process and
@@ -538,7 +539,8 @@ pub mod server {
         let lines = futures::stream::unfold(r.lines(), |mut l| async move {
             l.next_line().await.ok().flatten().map(|s| (s, l))
         });
-        serve_session(state, api::Caller::Socket, rx_events, std::pin::pin!(lines), tx).await;
+        // A local tool that hangs up leaves its commands to finish.
+        serve_session(state, api::Caller::Socket, rx_events, std::pin::pin!(lines), tx).await.detach_all();
         writer.abort();
     }
 }

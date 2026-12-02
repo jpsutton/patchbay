@@ -233,6 +233,12 @@ impl Devices {
         self.enabled.load(Ordering::SeqCst) && self.epoch.load(Ordering::SeqCst) == epoch
     }
 
+    /// Whether device `id`, signed in under `epoch`, may still run commands.
+    pub fn authorized(&self, id: &str, epoch: u64) -> bool {
+        let g = lock(&self.inner);
+        self.live(epoch) && g.devices.iter().any(|d| d.id == id)
+    }
+
     pub fn enabled(&self) -> bool {
         self.enabled.load(Ordering::SeqCst)
     }
@@ -833,12 +839,15 @@ mod tests {
         let cred = pair(&d, "A");
         let epoch = d.epoch();
         assert!(d.live(epoch) && d.authenticate(&cred).is_some());
+        let id = d.authenticate(&cred).unwrap();
+        assert!(d.authorized(&id, epoch) && !d.authorized("someone-else", epoch));
         let mut kicks = d.subscribe_kick();
         d.start_pairing();
         d.close();
         assert_eq!(kicks.try_recv().unwrap(), None, "live sockets are cut");
         assert!(d.authenticate(&cred).is_none(), "no sign-in while off");
         assert!(!d.live(epoch), "connections made before are refused");
+        assert!(!d.authorized(&id, epoch), "and run no more commands");
         assert!(d.pairing().is_none());
         assert_eq!(d.list().len(), 1, "the paired devices are kept");
         let next = d.open();

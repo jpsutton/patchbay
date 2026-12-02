@@ -225,12 +225,17 @@ async fn conn(ctx: Ctx, socket: WebSocket, permit: OwnedSemaphorePermit) {
             }
         }
     });
-    let incoming = stream.take_while(|m| std::future::ready(m.is_ok())).filter_map(|m| {
-        std::future::ready(match m {
-            Ok(Message::Text(t)) => Some(t.as_str().to_owned()),
-            _ => None,
-        })
-    });
+    // Each command is admitted only while its device is still paired and Browser access still on.
+    let admitted = |ctx: &Ctx| ctx.devices.as_ref().is_none_or(|d| d.authorized(&device_id, ctx.epoch));
+    let incoming = stream
+        .take_while(|m| std::future::ready(m.is_ok()))
+        .take_while(|_| std::future::ready(admitted(&ctx)))
+        .filter_map(|m| {
+            std::future::ready(match m {
+                Ok(Message::Text(t)) => Some(t.as_str().to_owned()),
+                _ => None,
+            })
+        });
     let incoming = std::pin::pin!(incoming);
     let session = serve_session(ctx.state.clone(), crate::api::Caller::Web, events, incoming, tx);
     let kick = async {
@@ -246,11 +251,22 @@ async fn conn(ctx: Ctx, socket: WebSocket, permit: OwnedSemaphorePermit) {
             }
         }
     };
-    tokio::select! {
-        _ = session => {}
-        _ = kick => {}
-    }
+    tokio::pin!(kick);
+    // Biased: a revoke that is ready wins over a command frame that is ready.
+    let running = tokio::select! {
+        biased;
+        _ = &mut kick => None,
+        r = session => Some(r),
+    };
     writer.abort();
+    // A browser that hung up keeps its running commands only until it is revoked.
+    if let Some(mut running) = running {
+        tokio::select! {
+            biased;
+            _ = &mut kick => {}
+            _ = async { while running.join_next().await.is_some() {} } => {}
+        }
+    }
 }
 
 fn json_response(status: StatusCode, body: Value) -> Response {
@@ -434,15 +450,15 @@ mod tests {
     }
 
     /// A command still running when its device is removed, or Browser access is switched off, is
-    /// cancelled: its outbound request is dropped and no reply comes. Proven with `discover_models`
-    /// against a provider that accepts the connection and never answers.
+    /// cancelled: its outbound request is dropped and no reply comes, also when the browser hung up
+    /// first. Proven with `discover_models` against a provider that accepts and never answers.
     #[tokio::test]
     async fn revoking_a_device_cancels_its_running_commands() {
         use futures::{SinkExt, StreamExt};
         use tokio::io::AsyncReadExt;
         use tokio_tungstenite::tungstenite::Message as Ws;
-        for disable in [false, true] {
-            let (st, dir) = state(if disable { "browser-inflight-off" } else { "browser-inflight-rm" });
+        for (disable, hang_up_first) in [(false, false), (true, false), (false, true)] {
+            let (st, dir) = state(&format!("browser-inflight-{disable}-{hang_up_first}"));
             let hang = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let provider: crate::db::Provider = serde_json::from_value(json!({
                 "id": "hang", "name": "hang", "kind": "openai_chat",
@@ -470,6 +486,10 @@ mod tests {
                 .await
                 .unwrap();
             let (mut held, _) = tokio::time::timeout(Duration::from_secs(5), hang.accept()).await.unwrap().unwrap();
+            if hang_up_first {
+                ws.close(None).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
 
             if disable {
                 devices.close();
@@ -486,8 +506,8 @@ mod tests {
                 }
             })
             .await;
-            assert!(dropped.is_ok(), "the revoked device's request is still running (disable={disable})");
-            while let Ok(Some(Ok(m))) = tokio::time::timeout(Duration::from_secs(2), ws.next()).await {
+            assert!(dropped.is_ok(), "the revoked device's request is still running (disable={disable}, hung up={hang_up_first})");
+            while !hang_up_first && let Ok(Some(Ok(m))) = tokio::time::timeout(Duration::from_secs(2), ws.next()).await {
                 assert!(!m.to_text().unwrap_or_default().contains("\"id\":1"), "a revoked device got a reply: {m}");
             }
         }
