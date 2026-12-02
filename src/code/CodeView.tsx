@@ -108,6 +108,9 @@ export async function newSessionIn(dir: string, agent?: AgentId, host?: string |
   try {
     // Another computer starts its own default agent: this one's may not be installed there.
     const s = await api.createCodeSession(dir, st.defaultModelRef, agent ?? (host ? undefined : st.prefs.defaultAgent), host);
+    // A new session is an explicit start: opening a stopped session starts nothing (pb-20261117-08),
+    // and without a running agent the composer's model and option chips stay empty until a restart.
+    await api.codeStart(s.id).catch((e) => st.setToast(`The session was made but its agent did not start: ${errorText(e)}`));
     await st.refreshCodeSessions();
     st.setMode("code");
     st.selectCodeSession(s.id);
