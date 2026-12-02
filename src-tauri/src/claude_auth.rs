@@ -660,8 +660,10 @@ struct TokenResponse {
 }
 
 async fn refresh_http(refresh_token: &str) -> Result<TokenResponse> {
+    // No redirects: a 307/308 would replay the refresh token to wherever it points (pb-20261124-01).
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let url = token_endpoint();
     let resp = client
@@ -796,6 +798,24 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::Mutex as StdMutex;
+
+    /// The refresh call does not follow a 3xx: a 307/308 would replay the refresh token to the
+    /// redirect target. One hit on the endpoint, none on the target, and an error.
+    #[tokio::test]
+    async fn the_refresh_call_does_not_follow_a_redirect() {
+        use std::sync::atomic::Ordering;
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = ENV_LOCK.lock().await;
+        for status in [301u16, 302, 303, 307, 308] {
+            let (base, first, second) = crate::test_support::redirect_trap(status).await;
+            // SAFETY: TEST_LOCK and ENV_LOCK serialise this file's tests that set it; restored below.
+            unsafe { std::env::set_var("PATCHBAY_CLAUDE_TOKEN_URL", format!("{base}/token")) };
+            let r = refresh_http("RSECRET").await;
+            unsafe { std::env::remove_var("PATCHBAY_CLAUDE_TOKEN_URL") };
+            assert!(r.is_err(), "{status}");
+            assert_eq!((first.load(Ordering::SeqCst), second.load(Ordering::SeqCst)), (1, 0), "{status}: followed");
+        }
+    }
 
     /// Serialize tests that touch process-wide cache / env.
     static TEST_LOCK: StdMutex<()> = StdMutex::new(());
@@ -1392,7 +1412,7 @@ mod tests {
         assert!(!models.is_empty(), "expected at least one model");
         eprintln!("discovered {} models; first={}", models.len(), models[0].id);
 
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
         let resp = client
             .post("https://api.anthropic.com/v1/messages")
             .bearer_auth(&token)
