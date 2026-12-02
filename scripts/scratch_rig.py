@@ -194,11 +194,21 @@ def say(msg, log_path):
         print(msg)
 
 
-def hold(proc, log_path):
-    """Wait until the scratch app quits or the rig is interrupted (run() maps SIGTERM/SIGHUP to Ctrl-C)."""
+def hold(proc, log_path, seen):
+    """Wait until the scratch app quits or the rig is interrupted (run() maps SIGTERM/SIGHUP to Ctrl-C).
+
+    Adds the app's descendants to `seen` every 2 s: if the app exits on its own its children are
+    reparented to launchd, and teardown could no longer find them from the app's pid.
+    """
     say(f"HOLD scratch app running (pid {proc.pid}); quit it or Ctrl-C / SIGTERM the rig (pid {os.getpid()}) to tear down", log_path)
     try:
-        proc.wait()
+        while True:
+            seen.update(descendants(proc.pid) or [])
+            try:
+                proc.wait(2)
+                break
+            except subprocess.TimeoutExpired:
+                pass
     except KeyboardInterrupt:
         pass
     say("HOLD ended; tearing down", log_path)
@@ -209,11 +219,19 @@ def interrupt(_signum, _frame):
 
 
 def descendants(pid):
-    """PIDs below `pid` in the process tree: agents and PTYs the app put in groups or sessions of their own."""
+    """PIDs below `pid` in the process tree: agents and PTYs the app put in groups or sessions of their own.
+
+    None when ps fails, so callers can fail instead of passing on an empty tree.
+    """
+    try:
+        ps = sh_checked("ps", "-axo", "pid=,ppid=")
+    except RuntimeError:
+        return None
     kids = {}
-    for line in sh("ps", "-axo", "pid=,ppid=").splitlines():
-        p, pp = map(int, line.split())
-        kids.setdefault(pp, []).append(p)
+    for line in ps.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and all(x.isdigit() for x in parts):
+            kids.setdefault(int(parts[1]), []).append(int(parts[0]))
     out, todo = [], [pid]
     while todo:
         for c in kids.get(todo.pop(), []):
@@ -399,6 +417,7 @@ def launch(app, exe, settle, hold_open, before, control, log, log_path):
     for s in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(s, interrupt)
     proc = None
+    seen = set()
     ok = True
     try:
         # start_new_session: the app leads its own process group (pgid == pid) for killpg.
@@ -418,7 +437,7 @@ def launch(app, exe, settle, hold_open, before, control, log, log_path):
         ok &= SCRATCH.is_dir() and not live_open and not any(p.endswith(":4420") for p in ports)
         ok &= before["keychain_unscoped"] == during["keychain_unscoped"]
         if hold_open:
-            hold(proc, log_path)
+            hold(proc, log_path, seen)
     except KeyboardInterrupt:
         say("interrupted before the gates finished; tearing down", log_path)
         ok = False
@@ -428,10 +447,14 @@ def launch(app, exe, settle, hold_open, before, control, log, log_path):
             signal.signal(s, signal.SIG_IGN)
         # The app's own group misses agents it started with process_group(0) and PTYs (setsid),
         # and SIGTERM skips its shutdown cleanup, so take the tree while the app is still its parent.
-        tree = descendants(proc.pid) if proc else []
+        now = descendants(proc.pid) if proc else []
+        tree = sorted(seen.union(now or []))
         stop_proc(proc, "scratch app")
         survivors = sweep(tree)
         log.close()
+    if now is None:
+        print("error: ps failed; the app's descendants could not be listed or swept")
+        ok = False
     print(f"TEARDOWN app descendants={len(tree)} survivors={survivors}")
     ok &= not survivors
     time.sleep(1)

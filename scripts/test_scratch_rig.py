@@ -249,7 +249,7 @@ class SayTests(unittest.TestCase):
 
 
 class RunTests(SignalRestore):
-    def run_rig(self, hold=False, wait=None, open_paths=None, tree=(), kill=None):
+    def run_rig(self, hold=False, wait=None, open_paths=None, tree=(), kill=None, trees=None):
         tmp = tmpdir(self)
         scratch = tmp / "scratch"
         proc = mock.Mock(pid=4242)
@@ -281,7 +281,7 @@ class RunTests(SignalRestore):
              mock.patch.object(rig.subprocess, "Popen", side_effect=popen) as Popen, \
              mock.patch.object(rig.subprocess, "run"), \
              mock.patch.object(rig.os, "killpg") as killpg, \
-             mock.patch.object(rig, "descendants", return_value=list(tree)), \
+             mock.patch.object(rig, "descendants", **({"side_effect": trees} if trees else {"return_value": list(tree)})), \
              mock.patch.object(rig.os, "kill", side_effect=kill) as self.kill, \
              mock.patch.dict(os.environ, PLANTED):
             rc = rig.run(str(tmp / "Patchbay Scratch.app"), 0, hold)
@@ -340,11 +340,32 @@ class RunTests(SignalRestore):
         self.kill.assert_any_call(5001, rig.signal.SIGKILL)
 
 
+    def test_children_seen_during_hold_are_swept_after_the_app_exits(self):
+        def kill(pid, sig):
+            if sig == 0:
+                raise ProcessLookupError
+
+        # Seen on the first hold poll; the app then exits and they are no longer its children.
+        rc, _, _, _ = self.run_rig(hold=True, wait=[rig.subprocess.TimeoutExpired("app", 2), 0, 0, 0],
+                                   trees=[[6001], [], []], kill=kill)
+        self.assertEqual(rc, 0)
+        self.kill.assert_any_call(6001, rig.signal.SIGTERM)
+
+    def test_ps_failure_still_stops_the_app_and_fails(self):
+        rc, _, killpg, _ = self.run_rig(trees=[None])
+        self.assertEqual(rc, 1)
+        killpg.assert_any_call(4242, rig.signal.SIGTERM)
+
+
 class DescendantsTests(unittest.TestCase):
     def test_walks_the_whole_tree_only(self):
         ps = "  1     0\n 100     1\n 101   100\n 102   101\n 200     1\n 103   100\n"
-        with mock.patch.object(rig, "sh", return_value=ps):
+        with mock.patch.object(rig, "sh_checked", return_value=ps + "garbage line here\n"):
             self.assertEqual(sorted(rig.descendants(100)), [101, 102, 103])
+
+    def test_ps_failure_is_none_not_empty(self):
+        with mock.patch.object(rig, "sh_checked", side_effect=RuntimeError("ps exited 1")):
+            self.assertIsNone(rig.descendants(100))
 
     def test_sweep_skips_gone_pids(self):
         with mock.patch.object(rig.os, "kill", side_effect=ProcessLookupError), mock.patch.object(rig.time, "sleep") as sleep:
