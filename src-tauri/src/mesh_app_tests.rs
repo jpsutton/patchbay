@@ -6251,7 +6251,11 @@ async fn a_mesh_question_answer_is_bound_to_its_session() {
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     a.state.code.questions.lock().unwrap().insert("card".into(), ("owner".into(), tx));
     let answer = |p: Value| mesh::RpcHandler::call(&rpc, "peer".into(), "code.question".into(), p);
-    for p in [json!({ "id": "foreign", "requestId": "card", "answers": [] }), json!({ "requestId": "card", "answers": [] })] {
+    for p in [
+        json!({ "id": "foreign", "requestId": "card", "answers": [] }),
+        json!({ "id": "foreign", "requestId": "card", "answers": "not a reply" }),
+        json!({ "requestId": "card", "answers": [] }),
+    ] {
         assert!(answer(p.clone()).await.is_err(), "{p}");
         assert!(rx.try_recv().is_err(), "{p}: answered");
         assert!(a.state.code.questions.lock().unwrap().contains_key("card"), "{p}: no longer open");

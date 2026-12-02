@@ -745,15 +745,15 @@ impl CodeManager {
     /// When `session_id` is supplied it must equal the card's session; mismatch is an error and the
     /// card stays. Mesh `code.question` always supplies it.
     pub fn respond_question(&self, request_id: &str, answers: serde_json::Value, session_id: Option<&str>) -> Result<()> {
-        let Ok(reply) = serde_json::from_value::<questions::QuestionReply>(serde_json::json!({ "answers": answers })) else {
-            return Ok(());
-        };
         let mut map = self.questions.lock().unwrap();
         if let (Some(sid), Some((owner, _))) = (session_id, map.get(request_id))
             && owner != sid
         {
             return Err(anyhow!("session does not own this question"));
         }
+        let Ok(reply) = serde_json::from_value::<questions::QuestionReply>(serde_json::json!({ "answers": answers })) else {
+            return Ok(());
+        };
         if let Some((_, tx)) = map.remove(request_id) {
             let _ = tx.send(reply);
         }
