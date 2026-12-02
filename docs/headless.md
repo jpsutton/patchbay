@@ -100,6 +100,10 @@ The body is `{ "observed_at", "provider", "sessions": [...] }`; the version live
 not in the body. The record schema and the evidence rules that decide each state are in the
 session status contract.
 
+A phone in the mesh gets the same envelope from its gateway with the `remote.session_status`
+request (`docs/design/mobile.md`), where `provider` is `patchbay-mesh` and each record comes
+from the computer that hosts the session.
+
 ### Finding the token: one file, whatever is running
 
 The token is a file in the data folder — `<data folder>/web-token`, mode `0600`, readable by
@@ -145,6 +149,7 @@ Only one Patchbay process may own a data folder at a time. `patchbayd` refuses t
 If you start the desktop app while `patchbayd` runs on the same data folder, the app attaches to the daemon and uses it as its backend. You get the native window, tray icon, quick-entry shortcut and notifications, while chats, Code sessions, terminals and the mesh run in the daemon. Closing the app leaves the daemon and its agents running.
 
 - They talk over a socket in the data folder (`patchbayd.sock`; a named pipe on Windows), readable by you only. Each side proves it knows the token in `ipc-token`, which the daemon writes on every start, so no other process can pose as either one. The socket works with `--no-web` and any `--listen` address.
+- When the desktop app owns the data folder (no daemon), the same socket accepts only the commands the local command-line tools send (`patchbayd mesh status|create|join|reject|leave`, `patchbay-sessions`), and sends no app events. Everything else, including `mesh approve`, is refused: use the app.
 - The app and the daemon must be the same version. If they differ, the app says so and doesn't start. Update one of them, or stop the daemon to use the app on its own.
 - If the daemon stops or restarts, the app shows a banner and reconnects when the daemon is back. It doesn't take the data folder over, so a restarting daemon can start again.
 - The quick-entry shortcut and title bar settings apply to the app's window as usual. The daemon saves them with the other preferences.
@@ -161,6 +166,8 @@ If you start the desktop app while `patchbayd` runs on the same data folder, the
 ## Claude subscription on a server
 
 Patchbay's agent and Chat can use a Claude subscription through a provider set to "Use Claude Code login". On a server with no `claude` login, run `claude setup-token` on any computer and set the token it prints as `CLAUDE_CODE_OAUTH_TOKEN` in the daemon's environment, for example in a root-owned `EnvironmentFile=` (mode 600) of its systemd unit. Patchbay then uses that token for providers with no Claude config directory, ahead of any `~/.claude` login, as Claude Code does. It never renews the token: when it expires or is revoked, make a new one. Providers that name a config directory keep using that directory's login.
+
+The same environment variable works for the macOS desktop app. For unattended use, set it in the environment that starts Patchbay and leave the provider's Claude config directory blank. This avoids the Claude login Keychain for that provider. When a request needs the Claude Code login from Keychain, macOS may ask whether Patchbay can use the item: choose Always Allow. Patchbay asks again after an update, since each build is a new app to macOS. Adding Patchbay in Keychain Access is not enough on its own. The app stays responsive while the dialog is open. A request that waits two minutes fails, but the dialog stays open and still works; until it is answered, other requests for that login fail at once rather than opening a second dialog, so you can switch the session to another provider. Background plan checks never show the dialog.
 
 ## Grok subscription on a server
 

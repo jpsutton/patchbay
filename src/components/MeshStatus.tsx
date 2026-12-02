@@ -177,6 +177,7 @@ export function MeshPopover({ className, floating = false }: { className?: strin
           <span className={`min-w-0 flex-1 truncate ${m.state === "offline" && !m.authFailed ? "text-muted" : ""}`}>
             {m.name}
             {m.role === "remote" && <span className="meta text-faint"> phone</span>}
+            {m.role === "observer" && <span className="meta text-faint"> observer</span>}
             {m.appVersion && <span className="meta text-faint"> v{m.appVersion}</span>}
           </span>
           <span className={`meta shrink-0 ${m.authFailed ? "text-danger" : "text-faint"}`}>{memberStatus(m)}</span>

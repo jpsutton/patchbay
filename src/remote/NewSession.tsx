@@ -68,7 +68,7 @@ export function NewSessionSheet({
 }) {
   // Online computers, as the settings list shows them: the gateway, and members reachable directly or through it.
   const computers = members.filter(
-    (m) => m.role !== "remote" && (m.nodeId === gateway || m.state === "direct" || m.state === "relay"),
+    (m) => !m.role && (m.nodeId === gateway || m.state === "direct" || m.state === "relay"),
   );
   const initialHost = initial?.host ?? null;
   const initialCwd = initial?.cwd ?? null;

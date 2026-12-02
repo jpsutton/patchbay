@@ -112,7 +112,7 @@ jobs:
         run: |
           version=$(scripts/ci/version.sh)
           if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
-            echo "::error::v$version is already released; bump the version (scripts/ci/version.sh lists where it lives)"
+            echo "::error::v$version is already released; bump the version (python3 scripts/release/bump_version.py X.Y.Z; docs/RELEASING.md)"
             exit 1
           fi
           echo "Releases as v$version" >> "$GITHUB_STEP_SUMMARY"
@@ -125,7 +125,8 @@ jobs:
     container: archlinux:base-devel
     steps:
       - name: Install tools
-        run: pacman -Syu --noconfirm --needed git shellcheck desktop-file-utils
+        # python: scripts/ci/version.sh runs scripts/release/bump_version.py
+        run: pacman -Syu --noconfirm --needed git shellcheck desktop-file-utils python
 
       - uses: actions/checkout@v4
 
@@ -323,6 +324,16 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper/dists
           key: gradle-${{ hashFiles('remote/src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties') }}
+      # Robolectric fetches one android-all jar (~100 MB) per simulated API level into the Maven local repo at
+      # test time; Maven Central answers that burst with 429. The cache key ends in the number of whole jars
+      # held, so a run that downloaded more saves a bigger cache, and a prefix restore starts from the latest.
+      # (An exact key hit on a partial cache would otherwise freeze it partial.)
+      - uses: actions/cache/restore@v4
+        id: robolectric
+        with:
+          path: ~/.m2/repository/org/robolectric/android-all-instrumented
+          key: robolectric-${{ hashFiles('remote/plugin/android/build.gradle.kts') }}-restore-only
+          restore-keys: robolectric-${{ hashFiles('remote/plugin/android/build.gradle.kts') }}-
       - name: Android SDK and NDK
         run: |
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
@@ -379,6 +390,26 @@ jobs:
             sleep $((attempt * 20))
           done
           exit 1
+      # A failed download can leave a truncated jar; a zip's directory sits at its end, so `unzip -tq` catches it.
+      # Only whole jars may be cached, or a bad one would be restored on every run.
+      - name: Drop incomplete Robolectric jars
+        id: jars
+        if: ${{ always() }}
+        run: |
+          d=~/.m2/repository/org/robolectric/android-all-instrumented
+          if [ -d "$d" ]; then
+            find "$d" -type f ! -name '*.jar' ! -name '*.pom' ! -name '*.sha1' -delete
+            find "$d" -name '*.jar' | while read -r j; do unzip -tq "$j" >/dev/null 2>&1 || { echo "dropping incomplete $j"; rm -f "$j"; }; done
+            echo "count=$(find "$d" -name '*.jar' | wc -l | tr -d ' ')" >> "$GITHUB_OUTPUT"
+          else
+            echo "count=0" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save Robolectric's android-all jars
+        if: ${{ always() && steps.jars.outputs.count != '0' && !endsWith(steps.robolectric.outputs.cache-matched-key, format('-{0}', steps.jars.outputs.count)) }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.m2/repository/org/robolectric/android-all-instrumented
+          key: robolectric-${{ hashFiles('remote/plugin/android/build.gradle.kts') }}-${{ steps.jars.outputs.count }}
       - name: Android speech reports
         if: always()
         uses: actions/upload-artifact@v4

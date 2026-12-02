@@ -1,6 +1,6 @@
 [package]
 name = "patchbay"
-version = "0.27.0"
+version = "0.28.3"
 # `tauri dev` runs `cargo run`, which can't choose between this and `patchbayd` on its own.
 default-run = "patchbay"
 edition = "2024"
@@ -34,6 +34,8 @@ desktop = [
     "dep:tauri-plugin-global-shortcut",
     "dep:tauri-plugin-updater",
     "dep:tauri-plugin-clipboard-manager",
+    "dep:tauri-plugin-deep-link",
+    "dep:tauri-plugin-single-instance",
     "dep:gtk",
     "dep:gdkwayland-sys",
     "dep:tray-icon",
@@ -65,6 +67,7 @@ tauri-plugin-notification = { version = "2", optional = true }
 tauri-plugin-global-shortcut = { version = "2", optional = true }
 tauri-plugin-updater = { version = "2", optional = true }
 tauri-plugin-clipboard-manager = { version = "2", optional = true }
+tauri-plugin-deep-link = { version = "2", optional = true }
 
 patchbay-mesh = { path = "../crates/patchbay-mesh" }
 anyhow = "1"
@@ -121,10 +124,22 @@ tray-icon = { version = "0.25", default-features = false, features = ["ksni"], o
 # the dialog plugin already links).
 ashpd = { version = "0.11", default-features = false, features = ["tokio"], optional = true }
 
+# Forward deep-link launches on Linux and Windows to the already-running instance
+# (macOS delivers `RunEvent::Opened` natively through LaunchServices without a /tmp socket).
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"], optional = true }
+
+# The security descriptor of the Windows IPC pipe (`ipc.rs`). The same 0.61 tokio and mio link.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
+
 # libc: process-group kill (probe cleanup), open-file limit at startup (see `fd_limit`) and in tests,
 # and O_NOFOLLOW for team export; the tests raise the open-file limit (see `test_support`).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.5"
 
 [dev-dependencies]
 # Drive the artifact-share axum Router with in-process HTTP requests (`tower::ServiceExt::oneshot`).

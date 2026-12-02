@@ -123,6 +123,10 @@ new Code session on its own computer. It creates the session, starts its agent a
 through `code_prompt_local`, so plan limits apply, as an `agent:` message with a footer naming the
 creator so the new session can reply with `send_agent_message`. The result carries the new session
 id. `code_sessions.created_by` records the creator; the session info dialog shows it.
+`model` is a model id, bare or `pb-<id>`; an unknown or ambiguous id is refused. It applies only to the
+`patchbay` and `grok` agents (the others take their model from Settings) and is refused for any other
+agent. `agent` defaults to the creator's, so a creator on another agent that passes `model` must also
+pass `agent`.
 
 Security model: any running session may create, with no approval step; the creator's tool call and
 the new session's first message are the visible notice. The new session gets the creator's

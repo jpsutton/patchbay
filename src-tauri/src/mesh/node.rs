@@ -17,11 +17,11 @@ use tokio_util::sync::CancellationToken;
 
 use super::handshake::{self, HandshakeError, Link, Secure, TICKET_ID_LEN};
 use super::keys::{Identity, KeyStore, random32};
-use super::members::{self, Member, ROLE_REMOTE};
+use super::members::{self, Member, ROLE_OBSERVER, ROLE_REMOTE};
 use super::remote::{self as rmt, Live, Numbering, Ring};
 use super::secrets::{self, DataKey};
 use super::sync::{self, Applied, LocalDefaults, Op, VersionVector};
-use super::wire::{EV_JOIN_REQUEST, EV_JOIN_RESOLVED, FEATURE_GATEWAY, Hello, JoinRequest, LinkReport, Msg, PROTOCOL_VERSION};
+use super::wire::{EV_JOIN_REQUEST, EV_JOIN_RESOLVED, FEATURE_GATEWAY, FEATURE_OBSERVER, Hello, JoinRequest, LinkReport, Msg, PROTOCOL_VERSION};
 use crate::db::{Db, now_ms};
 use crate::net_bind::{Binder, RESCAN};
 
@@ -74,11 +74,17 @@ struct Inner {
     st: Mutex<State>,
     /// Bumped whenever the database has changes peers may lack.
     changed: watch::Sender<u64>,
-    rpc_waiters: Mutex<HashMap<u64, oneshot::Sender<std::result::Result<Value, String>>>>,
+    /// Outstanding member RPCs: id -> (expected peer node id, reply channel). The peer is the
+    /// authenticated session that must answer; an RpcResult from anyone else is ignored so a
+    /// second member cannot steal the waiter by guessing the process-wide id.
+    rpc_waiters: Mutex<HashMap<u64, (String, oneshot::Sender<std::result::Result<Value, String>>)>>,
     next_id: AtomicU64,
     run: Mutex<Option<CancellationToken>>,
     /// Port actually bound (tests bind port 0).
     bound_port: Mutex<Option<u16>>,
+    /// One admission at a time on this node, so "no older computer beside an observer" is checked
+    /// and written atomically here. Across gateways it holds only once records sync.
+    admit_lock: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -102,6 +108,9 @@ struct State {
     relaying_to: HashSet<String>,
     /// Nodes never dialed directly (tests use it to force relaying).
     no_direct: HashSet<String>,
+    /// Peers to treat as predating the observer role (tests).
+    #[cfg(test)]
+    legacy_peers: HashSet<String>,
     /// Known URLs per node.
     addrs: HashMap<String, BTreeSet<String>>,
     streams: HashMap<String, Stream>,
@@ -141,6 +150,8 @@ struct RemoteSess {
     kill: CancellationToken,
     /// Topics it follows.
     subs: HashSet<String>,
+    /// A read-only phone: it is not shown join requests or their codes.
+    observer: bool,
 }
 
 struct Ticket {
@@ -167,6 +178,8 @@ struct Pending {
     sign_pub: String,
     noise_pub: String,
     role: Option<String>,
+    /// Its Hello announced [`FEATURE_OBSERVER`]; checked again when it is approved.
+    observer_ok: bool,
     tx: mpsc::UnboundedSender<Msg>,
 }
 
@@ -231,6 +244,7 @@ impl Mesh {
             next_id: AtomicU64::new(1),
             run: Mutex::new(None),
             bound_port: Mutex::new(None),
+            admit_lock: Mutex::new(()),
         });
         inner.load_addrs();
         Ok(Mesh(inner))
@@ -391,7 +405,7 @@ impl Mesh {
         }
         inner.drop_session_soon(node_id);
         // A phone never held the data key, so nothing it had needs replacing.
-        if m.is_remote() {
+        if m.is_phone() {
             inner.emit_status();
             return Ok(());
         }
@@ -524,7 +538,7 @@ impl Mesh {
         let st = inner.st.lock().unwrap();
         let mut addrs: HashMap<String, BTreeSet<String>> = HashMap::new();
         let mut online: HashMap<String, &str> = HashMap::new();
-        for m in mems.iter().filter(|m| !m.is_remote() && !m.is_removed()) {
+        for m in mems.iter().filter(|m| !m.is_phone() && !m.is_removed()) {
             if m.node_id == inner.me {
                 let mine: BTreeSet<String> = inner.advertise().into_iter().collect();
                 addrs.insert(m.node_id.clone(), mine);
@@ -542,6 +556,11 @@ impl Mesh {
         self.0.rpc(node, method, params, RPC_TIMEOUT).await
     }
 
+    /// An RPC whose caller waits at most `timeout` (a status read that must not hold a phone up).
+    pub async fn rpc_within(&self, node: &str, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        self.0.rpc(node, method, params, timeout).await
+    }
+
     /// An RPC that may take a while (moving a session).
     pub async fn rpc_long(&self, node: &str, method: &str, params: Value) -> Result<Value> {
         self.0.rpc(node, method, params, Duration::from_secs(30 * 60)).await
@@ -551,6 +570,12 @@ impl Mesh {
     #[cfg(test)]
     pub fn block_direct(&self, node: &str) {
         self.0.st.lock().unwrap().no_direct.insert(node.to_owned());
+    }
+
+    /// Treat `node` as a computer that predates the observer role (tests).
+    #[cfg(test)]
+    pub fn pretend_legacy(&self, node: &str) {
+        self.0.st.lock().unwrap().legacy_peers.insert(node.to_owned());
     }
 
     /// Cut a phone's connection, as a network change would (tests).
@@ -787,7 +812,7 @@ impl Inner {
                     ("self", None)
                 } else if m.is_removed() {
                     ("removed", None)
-                } else if m.is_remote() {
+                } else if m.is_phone() {
                     if st.remotes.contains_key(&m.node_id) {
                         ("direct", None)
                     } else if let Some(gw) = st
@@ -943,7 +968,7 @@ impl Inner {
                 }
                 // Small messages (keystrokes, terminal echo) must not wait on Nagle.
                 let _ = tcp.set_nodelay(true);
-                let ws = match tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::accept_async(tcp)).await {
+                let ws = match tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::accept_async_with_config(tcp, Some(patchbay_mesh::ws::ws_config()))).await {
                     Ok(Ok(ws)) => ws,
                     _ => return,
                 };
@@ -986,7 +1011,7 @@ impl Inner {
             let mems = members::list(&self.db).unwrap_or_default();
             let st = self.st.lock().unwrap();
             // Phones dial us; they never listen.
-            for m in mems.iter().filter(|m| m.node_id != self.me && !m.is_removed() && !m.is_remote()) {
+            for m in mems.iter().filter(|m| m.node_id != self.me && !m.is_removed() && !m.is_phone()) {
                 let sess = st.sessions.get(&m.node_id);
                 if sess.is_some_and(|s| s.via.is_none()) {
                     continue;
@@ -1074,7 +1099,7 @@ impl Inner {
 
     /// Connect to `url` and run the session there; the URL counts as busy until it ends.
     async fn dial(self: Arc<Self>, url: &str, token: CancellationToken) -> Result<()> {
-        let (ws, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async_with_config(url, None, true))
+        let (ws, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async_with_config(url, Some(patchbay_mesh::ws::ws_config()), true))
             .await
             .map_err(|_| anyhow!("timed out"))??;
         self.run_conn(ws_link(ws), true, None, Some(url.to_owned()), None, token).await
@@ -1262,6 +1287,9 @@ impl Inner {
             Err(HandshakeError::UnknownTicket) => bail!("unknown resume ticket"),
             Err(HandshakeError::Other(e)) => return Err(e),
         };
+        // Until the peer's Hello says what it is (and the member record confirms it), take only
+        // small messages; a computer or a remote member is raised to the full limit below.
+        sec.set_max_message(handshake::OBSERVER_MAX_MESSAGE);
         // A ticket stands in for the passphrase only for the device it was issued to.
         let ticket_node = match ticket.and_then(|id| self.st.lock().unwrap().tickets.get(&id).map(|t| (t.node.clone(), t.noise_pub))) {
             Some((node, key)) if key == sec.remote_static => Some(node),
@@ -1278,14 +1306,20 @@ impl Inner {
         if theirs.node_id == self.me {
             bail!("peer has this node's own id (a copied database?)");
         }
-        if theirs.version != PROTOCOL_VERSION {
+        // Only an observer speaks the higher version, and it must: older nodes refuse that version.
+        if theirs.version != super::wire::expected_version(theirs.role.as_deref()) {
             bail!("peer speaks mesh protocol {}", theirs.version);
         }
         if ticket_node.as_ref().is_some_and(|n| n != &theirs.node_id) {
             bail!("resume ticket belongs to another device");
         }
-        if theirs.role.as_deref() == Some(ROLE_REMOTE) {
-            return self.remote_conn(sec, link, theirs, token).await;
+        match theirs.role.as_deref() {
+            // A node asking to join stays small until a member admits it (see `pending_join`).
+            None if !theirs.joining => sec.set_max_message(handshake::MAX_MESSAGE),
+            None => {}
+            Some(ROLE_REMOTE | ROLE_OBSERVER) => return self.remote_conn(sec, link, theirs, token).await,
+            // Fail closed: never read a role this build can't enforce as a full computer.
+            Some(other) => bail!("{} asked to join with an unknown role {other}", theirs.name),
         }
         let mut addrs = theirs.addrs.clone();
         // Where this peer can be reached: the URL we dialed, or its address as seen here.
@@ -1301,7 +1335,7 @@ impl Inner {
         // Who is this, relative to us?
         if let Some(mesh_id) = my_mesh.clone() {
             let known = members::get(&self.db, &theirs.node_id)?.filter(|m| m.mesh_id == mesh_id);
-            if known.as_ref().is_some_and(Member::is_remote) {
+            if known.as_ref().is_some_and(Member::is_phone) {
                 bail!("{} is a phone and can't connect as a full member", theirs.name);
             }
             let trusted = known
@@ -1314,6 +1348,11 @@ impl Inner {
                     // address counts only once it is a member (dial_round dials members only),
                     // but other members and phones learn it from here.
                     self.learn_addrs(&theirs.node_id, addrs);
+                    // An older computer would read an observer's synced record as a full member.
+                    let has_observer = members::list(&self.db)?.iter().any(|m| m.mesh_id == mesh_id && !m.is_removed() && m.is_observer());
+                    if has_observer && !theirs.features.iter().any(|f| f == FEATURE_OBSERVER) {
+                        bail!("{} must be updated before it can join a mesh that has observers", theirs.name);
+                    }
                     return self.pending_join(sec, link, theirs, noise_pub, token).await;
                 }
                 if let Some(m) = &known {
@@ -1328,7 +1367,7 @@ impl Inner {
                         && r.mesh_id == mesh_id
                         && r.noise_pub == noise_pub
                         && !r.is_removed()
-                        && !r.is_remote()
+                        && !r.is_phone()
                 });
                 match rec {
                     Some(r) if members::verify_record(&self.db, &r)? => members::upsert(&self.db, &r)?,
@@ -1445,6 +1484,14 @@ impl Inner {
         }
     }
 
+    fn hello_features(&self) -> Vec<String> {
+        #[cfg(test)]
+        if self.st.lock().unwrap().legacy_peers.contains(&self.me) {
+            return vec![FEATURE_GATEWAY.into()]; // as a node that predates the observer role
+        }
+        vec![FEATURE_GATEWAY.into(), FEATURE_OBSERVER.into()]
+    }
+
     fn hello(&self) -> Hello {
         let rec = self.my_record().filter(|m| !m.is_removed());
         let joining = self.st.lock().unwrap().joining.is_some();
@@ -1460,7 +1507,7 @@ impl Inner {
             addrs: self.advertise(),
             listen_port: *self.bound_port.lock().unwrap(),
             role: None,
-            features: vec![FEATURE_GATEWAY.into()],
+            features: self.hello_features(),
             app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         }
     }
@@ -1476,7 +1523,7 @@ impl Inner {
     ) -> Result<()> {
         let code = handshake::confirmation_code(&self.ident.noise_public, &sec.remote_static);
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let role = theirs.role.clone().filter(|r| r == ROLE_REMOTE);
+        let role = theirs.role.clone().filter(|r| r == ROLE_REMOTE || r == ROLE_OBSERVER);
         let request = JoinRequest {
             node_id: theirs.node_id.clone(),
             name: theirs.name.clone(),
@@ -1494,6 +1541,7 @@ impl Inner {
                 sign_pub: theirs.sign_pub.clone(),
                 noise_pub,
                 role: role.clone(),
+                observer_ok: theirs.features.iter().any(|f| f == FEATURE_OBSERVER),
                 tx,
             },
         );
@@ -1533,6 +1581,7 @@ impl Inner {
                 self.remote_session(sec, link, theirs.node_id, theirs.name, theirs.app_version, token).await
             }
             Some(()) => {
+                sec.set_max_message(handshake::MAX_MESSAGE);
                 let opener = theirs.node_id.clone();
                 self.session(sec, link, theirs.node_id, theirs.name, opener, None, None, token).await
             }
@@ -1603,7 +1652,7 @@ impl Inner {
     }
 
     fn to_phones(&self, m: Msg) {
-        for r in self.st.lock().unwrap().remotes.values() {
+        for r in self.st.lock().unwrap().remotes.values().filter(|r| !r.observer) {
             let _ = r.tx.send(m.clone());
         }
     }
@@ -1723,24 +1772,52 @@ impl Inner {
         true
     }
 
+    /// An observer record syncs to every computer, and one that predates the role would treat it
+    /// as a full member. So admit one only when every computer has reported it enforces the role.
+    fn require_observer_support(&self, mesh_id: &str) -> Result<()> {
+        let mems = members::list(&self.db)?;
+        let st = self.st.lock().unwrap();
+        for m in mems.iter().filter(|m| m.mesh_id == mesh_id && m.node_id != self.me && !m.is_removed() && !m.is_phone()) {
+            #[cfg(test)]
+            let legacy = st.legacy_peers.contains(&m.node_id);
+            #[cfg(not(test))]
+            let legacy = false;
+            if legacy || !st.links.get(&m.node_id).is_some_and(|r| r.observer_role) {
+                bail!("Update {} to this Patchbay version (or newer) before adding an observer; it hasn't reported support for one", m.name);
+            }
+        }
+        Ok(())
+    }
+
     /// Admit the node waiting here with `rec`, signed by a member or by a phone. The record has
     /// to be for this very request, so a signature can't be replayed for other keys.
     fn admit_record(&self, rec: Member) -> Result<()> {
+        let _one_at_a_time = self.admit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mesh_id = self.mesh_id().ok_or_else(|| anyhow!("not in a mesh"))?;
-        let (matches, role, tx) = {
+        let (matches, role, tx, observer_ok) = {
             let st = self.st.lock().unwrap();
             let p = st.pending.get(&rec.node_id).ok_or_else(|| anyhow!("that request is gone"))?;
             let matches = rec.name == p.name && rec.sign_pub == p.sign_pub && rec.noise_pub == p.noise_pub && rec.role == p.role;
-            (matches, p.role.clone(), p.tx.clone())
+            (matches, p.role.clone(), p.tx.clone(), p.observer_ok)
         };
         if !matches || rec.mesh_id != mesh_id || rec.is_removed() || rec.approver == rec.node_id {
             bail!("the admission doesn't match the request");
+        }
+        if role.as_deref() == Some(ROLE_OBSERVER) {
+            self.require_observer_support(&mesh_id)?;
+        }
+        // A computer that waited while an observer was admitted must still be able to enforce the role.
+        if role.is_none() && !observer_ok && members::list(&self.db)?.iter().any(|m| m.mesh_id == mesh_id && !m.is_removed() && m.is_observer()) {
+            bail!("{} must be updated before it can join a mesh that has observers", self.st.lock().unwrap().pending.get(&rec.node_id).map(|p| p.name.clone()).unwrap_or_default());
         }
         let approver = members::get(&self.db, &rec.approver)?
             .filter(|m| m.mesh_id == mesh_id && !m.is_removed())
             .ok_or_else(|| anyhow!("the approver isn't a member"))?;
         if !rec.admission_valid(&approver.sign_pub) {
             bail!("bad admission signature");
+        }
+        if approver.is_observer() {
+            bail!("an observer can't approve anyone");
         }
         members::upsert(&self.db, &rec)?;
         self.changed.send_modify(|v| *v += 1);
@@ -2059,11 +2136,19 @@ impl Inner {
                 });
             }
             Msg::RpcResult { id, ok, err } => {
-                if let Some(w) = self.rpc_waiters.lock().unwrap().remove(&id) {
-                    let _ = w.send(match err {
-                        Some(e) => Err(e),
-                        None => Ok(ok.unwrap_or(Value::Null)),
-                    });
+                let mut waiters = self.rpc_waiters.lock().unwrap();
+                match waiters.remove(&id) {
+                    Some((expected, w)) if expected == from => {
+                        let _ = w.send(match err {
+                            Some(e) => Err(e),
+                            None => Ok(ok.unwrap_or(Value::Null)),
+                        });
+                    }
+                    // Wrong peer (or a phone) answered: put the waiter back for the real host.
+                    Some(entry) => {
+                        waiters.insert(id, entry);
+                    }
+                    None => {}
                 }
             }
             Msg::Links(r) => {
@@ -2136,17 +2221,27 @@ impl Inner {
             .ok_or_else(|| anyhow!("{} is offline", self.member_name(node)))?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (wtx, wrx) = oneshot::channel();
-        self.rpc_waiters.lock().unwrap().insert(id, wtx);
-        tx.send(Msg::Rpc { id, method: method.to_owned(), params })
-            .map_err(|_| anyhow!("{} disconnected", self.member_name(node)))?;
+        self.rpc_waiters.lock().unwrap().insert(id, (node.to_owned(), wtx));
+        // Drop removes the waiter if this future is cancelled, times out, or returns early —
+        // otherwise a cancelled wait leaves an entry a late peer reply could still fulfill.
+        struct WaiterGuard<'a> {
+            waiters: &'a Mutex<HashMap<u64, (String, oneshot::Sender<std::result::Result<Value, String>>)>>,
+            id: u64,
+        }
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.waiters.lock().unwrap().remove(&self.id);
+            }
+        }
+        let _guard = WaiterGuard { waiters: &self.rpc_waiters, id };
+        if tx.send(Msg::Rpc { id, method: method.to_owned(), params }).is_err() {
+            return Err(anyhow!("{} disconnected", self.member_name(node)));
+        }
         match tokio::time::timeout(timeout, wrx).await {
             Ok(Ok(Ok(v))) => Ok(v),
             Ok(Ok(Err(e))) => Err(anyhow!(e)),
             Ok(Err(_)) => Err(anyhow!("{} disconnected", self.member_name(node))),
-            Err(_) => {
-                self.rpc_waiters.lock().unwrap().remove(&id);
-                Err(anyhow!("{} did not answer in time", self.member_name(node)))
-            }
+            Err(_) => Err(anyhow!("{} did not answer in time", self.member_name(node))),
         }
     }
 
@@ -2252,6 +2347,7 @@ impl Inner {
                     .collect(),
                 remotes: st.remotes.keys().cloned().collect(),
                 app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                observer_role: true,
                 remote_versions: st
                     .remotes
                     .keys()
@@ -2341,7 +2437,7 @@ impl Inner {
             self.st.lock().unwrap().circuits.remove(&circuit);
             return;
         }
-        let Some(frame) = data.and_then(|d| B64.decode(d).ok()) else { return };
+        let Some(frame) = data.and_then(|d| relay_frame(&d)) else { return };
         let existing = self.st.lock().unwrap().circuits.get(&circuit).cloned();
         match existing {
             Some(tx) => {
@@ -2398,7 +2494,7 @@ impl Inner {
         let noise_pub = hex::encode(sec.remote_static);
         let known = members::get(&self.db, &theirs.node_id)?.filter(|m| m.mesh_id == mesh_id);
         let trusted = known.as_ref().is_some_and(|m| {
-            !m.is_removed() && m.is_remote() && m.noise_pub == noise_pub && m.sign_pub == theirs.sign_pub
+            !m.is_removed() && m.is_phone() && m.noise_pub == noise_pub && m.sign_pub == theirs.sign_pub
         });
         // A phone that left keeps its keys and its record here, so asking to join is what says
         // it left: it waits for Admitted and would ignore the session we'd otherwise serve.
@@ -2414,7 +2510,7 @@ impl Inner {
                 bail!("{} presented different keys than its admission record", m.name);
             }
             let rec = theirs.record.clone().filter(|r| {
-                r.node_id == theirs.node_id && r.mesh_id == mesh_id && r.noise_pub == noise_pub && r.is_remote() && !r.is_removed()
+                r.node_id == theirs.node_id && r.mesh_id == mesh_id && r.noise_pub == noise_pub && r.is_phone() && !r.is_removed()
             });
             match rec {
                 Some(r) if members::verify_record(&self.db, &r)? => members::upsert(&self.db, &r)?,
@@ -2442,9 +2538,22 @@ impl Inner {
             self.st.lock().unwrap().remote_versions.insert(node.clone(), v);
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        // The member record decides, not the role the peer announced.
+        let observer = !members::get(&self.db, &node).ok().flatten().is_some_and(|m| {
+            m.is_remote() && !m.is_removed() && matches!(members::verify_record(&self.db, &m), Ok(true))
+        });
+        if !observer {
+            sec.set_max_message(handshake::MAX_MESSAGE);
+        }
         let old = self.st.lock().unwrap().remotes.insert(
             node.clone(),
-            RemoteSess { id, tx: tx.clone(), kill: kill.clone(), subs: HashSet::new() },
+            RemoteSess {
+                id,
+                tx: tx.clone(),
+                kill: kill.clone(),
+                subs: HashSet::new(),
+                observer,
+            },
         );
         if let Some(old) = old {
             old.kill.cancel();
@@ -2455,7 +2564,7 @@ impl Inner {
         let ticket = self.issue_ticket(&node, sec.remote_static);
         send(&mut sec, &link, &ticket)?;
         // Nodes waiting to join, for the phone to decide.
-        for req in self.all_requests() {
+        for req in self.all_requests().into_iter().filter(|_| !observer) {
             send(&mut sec, &link, &Msg::Event { name: EV_JOIN_REQUEST.into(), payload: json!(req) })?;
         }
         let mut changed = self.changed.subscribe();
@@ -2483,6 +2592,7 @@ impl Inner {
                     }
                     out = rx.recv() => {
                         let Some(out) = out else { return Ok(()) };
+                        let out = if observer { observer_fit(&self.me, out) } else { out };
                         send(&mut sec, &link, &out)?;
                     }
                     r = changed.changed() => {
@@ -2533,7 +2643,7 @@ impl Inner {
             && rec.mesh_id == known.mesh_id
             && rec.sign_pub == known.sign_pub
             && rec.noise_pub == known.noise_pub
-            && rec.is_remote()
+            && rec.is_phone()
             && rec.has_left();
         if !same || !members::verify_record(&self.db, &rec)? {
             bail!("the removal record doesn't match this device");
@@ -2574,6 +2684,13 @@ impl Inner {
 
     fn remote_rpc(self: Arc<Self>, from: &str, id: u64, method: String, params: Value, reply: mpsc::UnboundedSender<Msg>) {
         let from = from.to_owned();
+        // An observer never reaches a handler, not even the ones below, outside its allowlist.
+        if crate::gateway::is_restricted(&self.db, &from)
+            && let Err(e) = crate::gateway::observer_allows(&method, &params)
+        {
+            let _ = reply.send(Msg::RpcResult { id, ok: None, err: Some(format!("{e:#}")) });
+            return;
+        }
         // Register the topics now, so events after this point follow the reply in order.
         let plans = (method == "remote.subscribe").then(|| self.plan_subscribe(&from, &params));
         tokio::spawn(async move {
@@ -2900,4 +3017,57 @@ fn hostname() -> Option<String> {
         .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
+}
+
+/// Longest base64 text of one relayed frame: every Noise frame is at most 65,535 bytes.
+const RELAY_FRAME_B64_MAX: usize = 65_535_usize.div_ceil(3) * 4;
+
+/// A relayed frame, refused before it is decoded or queued when it is longer than any valid frame.
+fn relay_frame(data: &str) -> Option<Vec<u8>> {
+    if data.len() > RELAY_FRAME_B64_MAX {
+        return None;
+    }
+    B64.decode(data).ok()
+}
+
+#[cfg(test)]
+mod relay_frame_tests {
+    use super::*;
+
+    #[test]
+    fn a_relayed_frame_over_a_noise_frame_is_dropped_before_decoding() {
+        assert_eq!(relay_frame(&B64.encode(vec![1u8; 65_535])).map(|f| f.len()), Some(65_535));
+        assert!(relay_frame(&B64.encode(vec![1u8; 65_536 + 3])).is_none());
+        assert!(relay_frame(&"A".repeat(10 * 1024 * 1024)).is_none());
+    }
+}
+
+#[cfg(test)]
+pub(crate) static NO_OBSERVER_FIT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// What an observer can be sent: a reply over its cap becomes a normal error reply (the
+/// connection stays up) and an over-cap event becomes an index nudge. It would otherwise drop
+/// the connection mid-message. shortcut: serializes twice, observers only; upgrade by sizing in `send`.
+fn observer_fit(me: &str, m: Msg) -> Msg {
+    // Tests only: act like a gateway that predates this check, to reach the client's refusal.
+    #[cfg(test)]
+    if NO_OBSERVER_FIT.lock().unwrap().iter().any(|n| n == me) {
+        return m;
+    }
+    #[cfg(not(test))]
+    let _ = me;
+    let cap = handshake::OBSERVER_MAX_MESSAGE;
+    let n = serde_json::to_vec(&m).map_or(usize::MAX, |b| b.len());
+    if n <= cap {
+        return m;
+    }
+    match m {
+        Msg::RpcResult { id, .. } => {
+            Msg::RpcResult { id, ok: None, err: Some(handshake::ReplyTooLarge { limit: cap, got_at_least: n }.to_string()) }
+        }
+        // An over-cap event is dropped for a nudge: the observer re-reads the index, which has its own typed error.
+        Msg::Event { .. } => Msg::Event { name: rmt::EV_INDEX.into(), payload: Value::Null },
+        // The remaining variants are small by construction (a reason, a ticket, a ping).
+        other => other,
+    }
 }

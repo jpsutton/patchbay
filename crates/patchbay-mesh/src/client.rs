@@ -19,9 +19,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::handshake::{self, HandshakeError, Link, Secure, TICKET_ID_LEN};
 use crate::keys::{Identity, KeyStore, hex32, write_private};
-use crate::member::{self, Member, ROLE_REMOTE};
+use crate::member::{self, Member, ROLE_OBSERVER, ROLE_REMOTE};
 use crate::remote::{self, Point};
-use crate::wire::{EV_JOIN_REQUEST, EV_JOIN_RESOLVED, FEATURE_GATEWAY, Hello, JoinRequest, Msg, PROTOCOL_VERSION};
+use crate::wire::{EV_JOIN_REQUEST, EV_JOIN_RESOLVED, FEATURE_GATEWAY, Hello, JoinRequest, Msg};
 use crate::ws::{self, normalize_url, recv, send};
 
 /// Delivers an event to the app: (event name, payload).
@@ -69,6 +69,9 @@ struct Saved {
     #[serde(default)]
     rtt: BTreeMap<String, u32>,
     last_gateway: Option<String>,
+    /// [`ROLE_OBSERVER`] once chosen; absent means [`ROLE_REMOTE`]. Fixed when the device joins.
+    #[serde(default)]
+    role: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -267,6 +270,13 @@ impl RemoteClient {
     }
 
     /// In the foreground the client pings often; in the background, rarely.
+    /// Ask to join (or connect) as a read-only observer instead of a remote. Call before joining:
+    /// the role is part of the admission record the gateway signs.
+    pub fn set_observer(&self) {
+        self.0.saved.lock().unwrap().role = Some(ROLE_OBSERVER.into());
+        self.0.save();
+    }
+
     pub fn set_foreground(&self, fg: bool) {
         let was = {
             let mut st = self.0.st.lock().unwrap();
@@ -587,6 +597,9 @@ impl Inner {
 
     async fn manage(self: Arc<Self>) {
         let mut failures = 0u32;
+        // Sessions in a row that ended on an over-cap reply; the same reply would come back on
+        // every reconnect, so each one waits longer instead of looping.
+        let mut oversize = 0u32;
         loop {
             if self.stop.is_cancelled() {
                 return;
@@ -628,7 +641,16 @@ impl Inner {
             match est {
                 Some(e) => {
                     failures = 0;
-                    self.clone().run_session(e).await;
+                    if self.clone().run_session(e).await {
+                        oversize += 1;
+                        let wait = Duration::from_secs(2u64.pow(oversize.min(5)).min(30));
+                        tokio::select! {
+                            _ = self.stop.cancelled() => return,
+                            _ = tokio::time::sleep(wait) => {}
+                        }
+                    } else {
+                        oversize = 0;
+                    }
                 }
                 None => {
                     failures += 1;
@@ -647,21 +669,31 @@ impl Inner {
         }
     }
 
+    /// An observer takes only small messages: a gateway never sends it more, so more is a
+    /// mismatched or hostile gateway and is refused before it is buffered.
+    fn cap_for_role(&self, sec: &mut Secure) {
+        if self.saved.lock().unwrap().role.as_deref() == Some(ROLE_OBSERVER) {
+            sec.set_max_message(handshake::OBSERVER_MAX_MESSAGE);
+        }
+    }
+
     fn hello(&self, joining: bool) -> Hello {
         let s = self.saved.lock().unwrap();
         let record = s.members.iter().find(|m| m.node_id == s.node_id && !m.is_removed()).cloned();
+        let observer = s.role.as_deref() == Some(ROLE_OBSERVER);
         Hello {
             node_id: s.node_id.clone(),
             name: s.name.clone(),
             sign_pub: self.ident().sign_pub_hex(),
-            version: PROTOCOL_VERSION,
+            // Older nodes demand version 1 exactly, so an observer is refused there, not misread.
+            version: crate::wire::expected_version(if observer { Some(ROLE_OBSERVER) } else { Some(ROLE_REMOTE) }),
             mesh_id: if joining { None } else { s.mesh_id.clone() },
             record: if joining { None } else { record },
             joining,
             data_key_gen: 0,
             addrs: Vec::new(),
             listen_port: None,
-            role: Some(ROLE_REMOTE.into()),
+            role: Some(if observer { ROLE_OBSERVER } else { ROLE_REMOTE }.into()),
             features: Vec::new(),
             app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         }
@@ -678,7 +710,7 @@ impl Inner {
         if !h.features.iter().any(|f| f == FEATURE_GATEWAY) {
             bail!("{} runs a Patchbay too old to serve a phone; update it", h.name);
         }
-        if h.role.as_deref() == Some(ROLE_REMOTE) {
+        if h.role.is_some() {
             bail!("{} is a phone, not a computer", h.name);
         }
         Ok(h)
@@ -692,6 +724,7 @@ impl Inner {
             Err(HandshakeError::WrongPassphrase) => bail!("The passphrase doesn't match this mesh's"),
             Err(e) => return Err(e.into()),
         };
+        self.cap_for_role(&mut sec);
         let theirs = Self::their_hello(&mut sec, &mut link).await?;
         let Some(mesh_id) = theirs.mesh_id.clone() else { bail!("{} isn't in a mesh", theirs.name) };
         send(&mut sec, &link, &Msg::Hello(Box::new(self.hello(true))))?;
@@ -717,12 +750,17 @@ impl Inner {
                     bail!("{reason}");
                 }
                 Some(Msg::Admitted { members, .. }) => {
-                    let me = self.saved.lock().unwrap().node_id.clone();
+                    let (me, observer) = {
+                        let s = self.saved.lock().unwrap();
+                        (s.node_id.clone(), s.role.as_deref() == Some(ROLE_OBSERVER))
+                    };
                     let mine = members.iter().find(|m| m.node_id == me);
                     let ok = mine.is_some_and(|m| {
                         m.noise_pub == self.ident().noise_pub_hex()
                             && m.sign_pub == self.ident().sign_pub_hex()
-                            && m.is_remote()
+                            && m.is_phone()
+                            // Never accept a record with more authority than was asked for.
+                            && m.is_observer() == observer
                             && m.mesh_id == mesh_id
                     });
                     if !ok {
@@ -799,7 +837,7 @@ impl Inner {
         let mut nodes: Vec<&Member> = s
             .members
             .iter()
-            .filter(|m| m.node_id != s.node_id && !m.is_removed() && !m.is_remote())
+            .filter(|m| m.node_id != s.node_id && !m.is_removed() && !m.is_phone())
             .collect();
         nodes.sort_by_key(|m| {
             let last = s.last_gateway.as_deref() == Some(m.node_id.as_str());
@@ -869,6 +907,7 @@ impl Inner {
         if sec.remote_static != gw_static {
             bail!("{url} answered with keys that aren't {}'s", member.name);
         }
+        self.cap_for_role(&mut sec);
         let theirs = Self::their_hello(&mut sec, &mut link).await?;
         if theirs.node_id != node {
             bail!("{url} is now another node");
@@ -877,7 +916,8 @@ impl Inner {
         Ok(Established { sec, link, gateway: node.to_owned(), name: theirs.name, url: url.to_owned(), resumed })
     }
 
-    async fn run_session(self: Arc<Self>, e: Established) {
+    /// Runs until the connection ends; true when it ended because a reply was over the cap.
+    async fn run_session(self: Arc<Self>, e: Established) -> bool {
         let Established { mut sec, mut link, gateway, name, url, resumed } = e;
         let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
         let kill = self.stop.child_token();
@@ -1004,6 +1044,7 @@ impl Inner {
             tracing::info!("remote: disconnected from {name}: {e:#}");
         }
         self.emit_status();
+        res.as_ref().is_err_and(|e| e.downcast_ref::<handshake::ReplyTooLarge>().is_some())
     }
 
     /// A node waits to join. Believed when its host is a member we know and its code is the one
@@ -1018,7 +1059,7 @@ impl Inner {
             .members
             .iter()
             .find(|m| m.node_id == req.host)
-            .is_some_and(|h| !h.is_removed() && !h.is_remote() && req.code_matches(&h.noise_pub));
+            .is_some_and(|h| !h.is_removed() && !h.is_phone() && req.code_matches(&h.noise_pub));
         if !host_ok || req.node_id == me || !self.is_member() {
             tracing::debug!("remote: ignoring a join request that doesn't add up");
             return;

@@ -6,6 +6,8 @@ use crate::keys::{Identity, verify};
 
 /// Role of a phone (or other client) that only drives other members' work.
 pub const ROLE_REMOTE: &str = "remote";
+/// Role of a read-only phone: it may only call the gateway's observer allowlist.
+pub const ROLE_OBSERVER: &str = "observer";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -43,8 +45,23 @@ impl Member {
         self.is_removed() && self.removed_by.as_deref() == Some(self.node_id.as_str())
     }
 
+    /// A phone that may drive other members' work. Not an observer.
     pub fn is_remote(&self) -> bool {
         self.role.as_deref() == Some(ROLE_REMOTE)
+    }
+
+    pub fn is_observer(&self) -> bool {
+        self.role.as_deref() == Some(ROLE_OBSERVER)
+    }
+
+    /// Any non-computer member (remote or observer): holds no keys, syncs nothing.
+    pub fn is_phone(&self) -> bool {
+        self.is_remote() || self.is_observer()
+    }
+
+    /// `None`, remote or observer. Anything else is a role this build can't enforce.
+    pub fn role_known(&self) -> bool {
+        matches!(self.role.as_deref(), None | Some(ROLE_REMOTE) | Some(ROLE_OBSERVER))
     }
 
     fn admit_bytes(&self) -> Vec<u8> {
@@ -123,6 +140,10 @@ impl Member {
 /// Check `m` against records already trusted (`known`), without a database. `Ok(false)` = its
 /// approver or remover isn't among them yet.
 pub fn verify_against(known: &[Member], m: &Member) -> anyhow::Result<bool> {
+    // Fail closed: a future role would otherwise be treated as a full member here.
+    if !m.role_known() {
+        anyhow::bail!("unknown role {:?} for {}", m.role, m.node_id);
+    }
     let key_of = |id: &str| known.iter().find(|x| x.node_id == id).map(|x| x.sign_pub.clone());
     let approver_key = if m.approver == m.node_id {
         let founder = known.iter().filter(|x| x.mesh_id == m.mesh_id).min_by_key(|x| x.admitted_at);
@@ -131,6 +152,10 @@ pub fn verify_against(known: &[Member], m: &Member) -> anyhow::Result<bool> {
             _ => m.sign_pub.clone(),
         }
     } else {
+        // An observer is read-only: a record it signed would let it mint members.
+        if known.iter().any(|x| x.node_id == m.approver && x.is_observer()) {
+            anyhow::bail!("{} was approved by an observer", m.node_id);
+        }
         match key_of(&m.approver) {
             Some(k) => k,
             None => return Ok(false),
@@ -143,6 +168,9 @@ pub fn verify_against(known: &[Member], m: &Member) -> anyhow::Result<bool> {
         let key = if by == &m.node_id {
             m.sign_pub.clone()
         } else {
+            if known.iter().any(|x| &x.node_id == by && x.is_observer()) {
+                anyhow::bail!("{} was removed by an observer", m.node_id);
+            }
             match key_of(by) {
                 Some(k) => k,
                 None => return Ok(false),
@@ -169,5 +197,47 @@ mod tests {
         let full = Member::admit("a", &a, "mesh", "d", "desk", "s", "n", None);
         assert!(full.admission_valid(&a.sign_pub_hex()));
         assert!(!full.is_remote());
+    }
+
+    #[test]
+    fn observer_is_signed_a_phone_and_not_remote() {
+        let a = Identity::generate().unwrap();
+        let mut m = Member::admit("a", &a, "mesh", "p", "phone", "s", "n", Some(ROLE_OBSERVER));
+        assert!(m.admission_valid(&a.sign_pub_hex()));
+        assert!(m.is_observer() && m.is_phone() && !m.is_remote());
+        m.role = Some(ROLE_REMOTE.into());
+        assert!(!m.admission_valid(&a.sign_pub_hex()), "upgrading observer to remote must break the signature");
+    }
+
+    #[test]
+    fn unknown_role_is_refused() {
+        let a = Identity::generate().unwrap();
+        let founder = Member::admit("f", &a, "mesh", "f", "desk", &a.sign_pub_hex(), "n", None);
+        let ok = Member::admit("f", &a, "mesh", "p", "phone", "s", "n", Some(ROLE_OBSERVER));
+        assert!(verify_against(&[founder.clone()], &ok).unwrap());
+        let odd = Member::admit("f", &a, "mesh", "q", "phone", "s", "n", Some("auditor"));
+        assert!(!odd.role_known());
+        assert!(verify_against(&[founder], &odd).is_err(), "a role this build can't enforce must not verify");
+    }
+
+    #[test]
+    fn an_observer_cannot_mint_or_remove_members() {
+        let f = Identity::generate().unwrap();
+        let o = Identity::generate().unwrap();
+        let founder = Member::admit("f", &f, "mesh", "f", "desk", &f.sign_pub_hex(), "n", None);
+        let obs = Member::admit("f", &f, "mesh", "o", "viewer", &o.sign_pub_hex(), "n", Some(ROLE_OBSERVER));
+        let known = [founder.clone(), obs.clone()];
+        // The same record signed by a remote phone is still fine (phones may approve joins).
+        let phone = Member::admit("f", &f, "mesh", "r", "phone", &o.sign_pub_hex(), "n", Some(ROLE_REMOTE));
+        let by_phone = Member::admit("r", &o, "mesh", "x", "desk2", "s", "n", None);
+        assert!(verify_against(&[founder.clone(), phone], &by_phone).unwrap());
+        let forged = Member::admit("o", &o, "mesh", "x", "desk2", "s", "n", None);
+        assert!(verify_against(&known, &forged).is_err(), "an observer-signed admission must not verify");
+        let mut other = Member::admit("f", &f, "mesh", "d", "desk3", "s", "n", None);
+        other.mark_removed("o", &o);
+        assert!(verify_against(&[founder.clone(), obs.clone(), other.clone()], &other).is_err());
+        let mut left = obs.clone();
+        left.mark_removed("o", &o);
+        assert!(verify_against(&[founder, obs], &left).unwrap(), "an observer may still remove itself");
     }
 }

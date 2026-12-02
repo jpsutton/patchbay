@@ -12,8 +12,10 @@ python3 scripts/scratch_rig.py run "src-tauri/target/debug/bundle/macos/Patchbay
 python3 scripts/scratch_rig.py run --hold "src-tauri/target/debug/bundle/macos/Patchbay Scratch.app"  # live testing
 ```
 
-`--hold` keeps the scratch app open until you quit it or stop the rig (Ctrl-C or SIGTERM), then runs
-the same checks and teardown. Teardown deletes the scratch data folder, so providers set up in
+`--hold` keeps the scratch app open until you quit it or stop the rig (Ctrl-C, SIGTERM, or closing
+the terminal), then runs the same checks and teardown. The app runs in its own process group and
+teardown kills the whole group, so agents and terminals it started do not outlive it. Its output
+goes to a private (0600) temp log that teardown deletes. Teardown deletes the scratch data folder, so providers set up in
 scratch do not survive between runs.
 
 The rig launches scratch with its own Claude login: `CLAUDE_CONFIG_DIR=~/.claude-patchbay-scratch`,
@@ -28,9 +30,11 @@ CLAUDE_CONFIG_DIR=~/.claude-patchbay-scratch claude   # then /login
 ```
 
 Without it the rig warns and continues; Claude providers in scratch then fail instead of using the
-live login. The rig also drops inherited `CLAUDE*`, `ANTHROPIC_*`, `PATCHBAY_*` and `PB_*`
-variables, so an agent running inside the live app cannot pass its identity, API keys or messaging
-address into scratch. Launching the scratch app any other way skips all of this.
+live login. The rig passes scratch an allowlisted environment (`PATH`, `HOME`, `USER`, `LOGNAME`,
+`SHELL`, `TMPDIR`, `TERM`, `LANG`, `LC_*`, `__CF_USER_TEXT_ENCODING`) and nothing else, so an agent
+running inside the live app cannot pass its identity, API keys (`GH_TOKEN`, `AWS_*`,
+`OPENAI_API_KEY`, ...), ssh-agent socket, `NODE_OPTIONS` or messaging address into scratch.
+`gateway` mode uses the same environment. Launching the scratch app any other way skips all of this.
 
 What the overlay sets: `identifier` `dev.patchbay.scratch`, `productName` `Patchbay Scratch`, and
 `plugins.updater.endpoints` `[]` so it can never update itself into a real release.
@@ -52,7 +56,10 @@ Rules for running one:
 - Launch it by full path, never from `/Applications`; `scratch_rig.py` runs `lsregister -u` at
   teardown so URL-scheme handling cannot be hijacked.
 - Use the native `patchbay` agent with a scratch-scoped provider key, or a Claude login provider
-  through the rig (above). Codex and Cursor sessions still read the real accounts through `HOME`.
+  through the rig (above). Known limit: scratch keeps the real `HOME`, so Grok (`~/.grok`),
+  Antigravity (`~/.gemini`), Codex and Cursor still read, and can refresh, the LIVE accounts, as
+  does a Claude provider pointed at an explicit live config dir. The login keychain is shared too
+  (same macOS user): this is cooperative isolation, not a sandbox.
 - `scratch_rig.py` reads metadata only: sizes and mtimes of the live data folder and hashed
   account names of the unscoped keychain entries, never a value. The live app writes its own
   database while it runs, so mtimes are reported, not gated; the gates are that the scratch process

@@ -2,7 +2,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import type { Activity } from "./activity";
 import type { UpdateInfo } from "./update";
 import type { SidebarEntry } from "./sidebarLayout";
-import { isRemoteApp } from "./platform";
+import { isDesktopApp, isRemoteApp } from "./platform";
 import type { CodeLive } from "./sessionLive";
 
 export type ProviderKind = "openai_chat" | "openai_responses" | "anthropic" | "gemini";
@@ -487,7 +487,7 @@ export interface MeshMember {
   url: string | null;
   admittedAt: number;
   approver: string;
-  /** "remote" for a phone that only drives other members' work. */
+  /** "remote" for a phone that drives other members' work, "observer" for a read-only one. */
   role?: string | null;
   /** Its handshake with this computer failed on the passphrase. */
   authFailed?: boolean;
@@ -1576,6 +1576,7 @@ export const api = {
 
   /** Open an additional desktop window of the app. */
   newWindow: () => (isRemoteApp() ? Promise.resolve() : invoke<void>("new_window").catch(() => {})),
+  takePendingDeepLink: () => (isDesktopApp() ? invoke<string | null>("take_pending_deep_link") : Promise.resolve(null)),
 
   writeTextFile: (path: string, contents: string) => invoke<void>("write_text_file", { path, contents }),
   /** Native app only: whether a path from a transcript exists here (relative ones under `cwd`). */

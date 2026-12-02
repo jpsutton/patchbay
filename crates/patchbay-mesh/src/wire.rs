@@ -8,6 +8,20 @@ use serde_json::Value;
 use crate::member::Member;
 
 pub const PROTOCOL_VERSION: u32 = 1;
+/// What an observer phone sends. Nodes that predate the observer role require
+/// [`PROTOCOL_VERSION`] exactly and refuse it, rather than mistaking the unknown role for a
+/// full computer. Only the observer role may use it.
+pub const PROTOCOL_VERSION_OBSERVER: u32 = 2;
+
+/// The protocol version a node accepts from a peer announcing `role`. Only an observer speaks
+/// [`PROTOCOL_VERSION_OBSERVER`], and it must.
+pub fn expected_version(role: Option<&str>) -> u32 {
+    if role == Some(crate::member::ROLE_OBSERVER) { PROTOCOL_VERSION_OBSERVER } else { PROTOCOL_VERSION }
+}
+
+/// In `Hello::features`: this node enforces the observer role. A computer without it must not
+/// join a mesh that has observers, since it would treat their records as full members.
+pub const FEATURE_OBSERVER: &str = "observer-role";
 
 /// In `Hello::features`: this node serves remote members (see docs/design/mobile.md).
 pub const FEATURE_GATEWAY: &str = "remote-gateway";
@@ -99,6 +113,10 @@ pub struct LinkReport {
     /// App versions of the phones in `remotes`. Older nodes omit it.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub remote_versions: std::collections::BTreeMap<String, String>,
+    /// The origin enforces the observer role. Older nodes omit it, so a gateway won't admit an
+    /// observer while one is a member (its sync would treat the record as a full member).
+    #[serde(default)]
+    pub observer_role: bool,
     /// The origin's OS (`std::env::consts::OS`: "macos", "windows", "linux"), so a move can
     /// offer a folder in the target's form. Older nodes omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -153,6 +171,18 @@ pub enum Msg {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_an_observer_speaks_the_higher_version() {
+        use crate::member::{ROLE_OBSERVER, ROLE_REMOTE};
+        assert_eq!(expected_version(Some(ROLE_OBSERVER)), 2);
+        for role in [None, Some(ROLE_REMOTE), Some("anything")] {
+            assert_eq!(expected_version(role), PROTOCOL_VERSION, "{role:?}");
+        }
+        // A node that predates the role checks `version != PROTOCOL_VERSION` and so refuses an
+        // observer's Hello instead of reading its unknown role as a full computer.
+        assert_ne!(PROTOCOL_VERSION_OBSERVER, PROTOCOL_VERSION);
+    }
+
     use super::*;
 
     fn links(os: Option<&str>) -> Msg {
@@ -165,6 +195,7 @@ mod tests {
             remotes: vec![],
             app_version: Some("1.0.0".into()),
             remote_versions: BTreeMap::new(),
+            observer_role: true,
             os: os.map(str::to_owned),
         })
     }

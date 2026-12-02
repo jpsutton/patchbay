@@ -2,10 +2,14 @@ pub mod api;
 mod attachments;
 mod chat;
 mod claude_auth;
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use claude_auth::run_keychain_worker;
 mod grok_auth;
 mod antigravity_auth;
 mod code;
 mod db;
+mod deep_link;
 #[cfg(feature = "desktop")]
 mod daemon_link;
 #[cfg(feature = "desktop")]
@@ -89,6 +93,8 @@ pub struct AppState {
     /// flag must NOT be cleared by the death throes of `stop_all` (pb-20261111-22: Quit now
     /// leaves flags set so the relaunch offers those sessions; only a real turn end clears).
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
+    /// Cache, coalescing and per-member limit for `remote.session_status` (pb-20261130-05).
+    session_status: Arc<session_status::Gate>,
 }
 
 /// What only the desktop app can do. Preferences for these save everywhere, but apply only
@@ -131,6 +137,7 @@ impl AppState {
             desktop: Arc::default(),
             shares,
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            session_status: Arc::default(),
         };
         // Nothing is in flight yet, so whatever a crashed or failed transfer left in the inbox is garbage.
         let _ = std::fs::remove_dir_all(handoff::inbox(&state.data_dir));
@@ -907,7 +914,9 @@ pub(crate) fn create_code_session_local(
         Some(m) => anyhow::bail!("unknown permission mode {m:?}"),
         None => prefs.permission_mode.as_str(),
     };
-    state.db.create_code_session(cwd, model_ref, &agent, mode)
+    let s = state.db.create_code_session(cwd, model_ref, &agent, mode)?;
+    state.session_status.notify_changed();
+    Ok(s)
 }
 
 /// The coding agents Patchbay can drive, and whether each is installed here or, with `host`, on
@@ -960,6 +969,7 @@ async fn update_code_session(
     if let Some(m) = &model_ref {
         state.db.update_code_session(&id, None, None, Some(m))?;
     }
+    state.session_status.notify_changed();
     Ok(())
 }
 
@@ -972,7 +982,9 @@ async fn delete_code_session(state: &AppState, id: String) -> CmdResult<()> {
     for key in [code::import_claude::config_dir_key(&id), code::import_claude::fallback_key(&id)] {
         state.db.with_conn(|c| c.execute("DELETE FROM settings WHERE key = ?1", [&key]))?;
     }
-    Ok(state.db.delete_code_session(&id)?)
+    state.db.delete_code_session(&id)?;
+    state.session_status.clear_session(&id);
+    Ok(())
 }
 
 /// Archive or restore a Code session. Archiving ends its agent first, wherever it runs; a host
@@ -987,7 +999,9 @@ pub(crate) async fn archive_code_session(state: &AppState, id: &str, archived: b
             None => stop_with_notices(state, id, "the session was archived").await,
         }
     }
-    state.db.set_code_session_archived(id, archived)
+    state.db.set_code_session_archived(id, archived)?;
+    state.session_status.notify_changed();
+    Ok(())
 }
 
 /// How often the age limit for Code sessions (`Preferences::auto_archive_days`) is applied.
@@ -1368,10 +1382,35 @@ fn on_code_event(state: &AppState, env: code::acp::Envelope) {
                 _ => {}
             }
         }
+        let preview_updated = state.session_status.record_code_event(&env.code_session_id, &env.event);
+        if preview_updated || status_relevant_event(&env.event) {
+            state.session_status.notify_changed();
+        }
         // Stamped with its point, so phones and windows can resume from it.
         let v = mesh.broadcast_event(code::acp::EVENT, serde_json::to_value(&env).unwrap_or_default());
         (state.emit)(code::acp::EVENT, v);
     }
+}
+
+fn status_relevant_event(ev: &code::acp::CodeEvent) -> bool {
+    use code::acp::CodeEvent;
+    matches!(
+        ev,
+        CodeEvent::UserPrompt { .. }
+            | CodeEvent::Permission { .. }
+            | CodeEvent::PermissionResolved { .. }
+            | CodeEvent::Question { .. }
+            | CodeEvent::QuestionResolved { .. }
+            | CodeEvent::AuthRequired { .. }
+            | CodeEvent::AuthResolved
+            | CodeEvent::PromptDone { .. }
+            | CodeEvent::Error { .. }
+            | CodeEvent::Status { .. }
+            | CodeEvent::SessionReady { .. }
+            | CodeEvent::Restarting {}
+            | CodeEvent::Title { .. }
+            | CodeEvent::Stalled { .. }
+    )
 }
 
 /// Each Claude account's last reported plan usage and its distinct reports of the last eight
@@ -3139,7 +3178,30 @@ pub(crate) async fn create_agent_session(
         anyhow::bail!("a session may create at most {MAX_CREATED_SESSIONS} sessions");
     }
     let agent = agent.map(str::to_owned).unwrap_or_else(|| creator.agent.clone());
-    let model = model.or(creator.model_ref.as_deref());
+    // Callers see models as picker keys (`pb-<id>`); the session stores the bare id. An id the
+    // models table doesn't know would be dropped at launch and the agent's default used, so refuse it.
+    let requested = match model {
+        Some(m) => {
+            // Only these agents start on the session's model_ref; the others take theirs from Settings.
+            if !matches!(agent.as_str(), "patchbay" | "grok") {
+                anyhow::bail!("the model argument only applies to the patchbay and grok agents, not {agent}; omit model");
+            }
+            let mut hits = Vec::new();
+            for id in [m, code::grok_config::model_ref_from_key(m).unwrap_or(m)] {
+                if !hits.contains(&id) && state.db.get_model(id)?.is_some() {
+                    hits.push(id);
+                }
+            }
+            // A bare id that is itself `pb-<other id>` could mean two models; never guess.
+            match hits.as_slice() {
+                [id] => Some((*id).to_owned()),
+                [] => anyhow::bail!("unknown model {:?}; use a model id from Patchbay's model list", m.chars().take(80).collect::<String>()),
+                _ => anyhow::bail!("model {:?} is ambiguous: it is a model id and also the picker key of another model; rename one of them", m.chars().take(80).collect::<String>()),
+            }
+        }
+        None => None,
+    };
+    let model = requested.as_deref().or(creator.model_ref.as_deref());
     let session = create_code_session_local(state, &cwd, model, Some(agent), None)?;
     // A failure past this point would leave an empty session that still counts toward the cap.
     let started: anyhow::Result<()> = async {
@@ -3444,6 +3506,7 @@ fn schedule_rewake(state: &AppState, sender_node: &str, sender_session: &str, ta
 async fn stop_with_notices(state: &AppState, id: &str, reason: &str) {
     notice_dropped_queued(state, id, reason).await;
     state.code.stop(id);
+    state.session_status.notify_changed();
     // U1: do NOT clear persisted launched_as_worker here — stop only queues Shutdown; a request
     // from the still-alive worker must stay under the floor. Cleared at the next spawn only.
 }
@@ -3808,6 +3871,7 @@ async fn code_fork_local(state: &AppState, id: &str, ordinal: Option<usize>, pre
         state.db.set_code_session_agent_model(&s.id, m)?;
     }
     state.db.set_code_session_title(&s.id, &format!("{} (fork)", src.title), true)?;
+    state.session_status.notify_changed();
     Ok(state.db.get_code_session(&s.id)?.unwrap_or(s))
 }
 
@@ -4311,6 +4375,8 @@ impl mesh::RpcHandler for MeshRpc {
             "host.info" => Ok(gateway::host_info_local()),
             // A gateway whose link to this node was down: what the list shows for our sessions.
             "code.live" => gateway::live_hosted_here(state),
+            // A gateway building `remote.session_status`: the status records of our sessions.
+            "session.status" => session_status::hosted_records(state),
             "code.create" => gateway::create_local(state, &p).map(|s| json!(s)),
             "fs.dirs" => gateway::list_dirs_local(p["path"].as_str()),
             // Phase 2: a gateway relays a share fetch HERE (the owning node). Only the opaque

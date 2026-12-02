@@ -1,5 +1,6 @@
-//! `GET /api/v1/sessions` (pb-20261110-04): one read-only status surface for local observers
-//! (Patchbay Central, Patchbay Teams) over loopback TCP, `Authorization: Bearer <web-token>`.
+//! `GET /api/v1/sessions` (pb-20261110-04) and `GET /api/v1/sessions/stream` (pb-20261201-09):
+//! read-only status and live activity stream for local observers (Patchbay Central, Patchbay Teams)
+//! over loopback TCP, `Authorization: Bearer <web-token>`.
 //!
 //! The same handler is mounted on **both** hosts that can be running on a machine:
 //! `patchbayd`'s web Router (`web.rs`) and the desktop app's share-server Router (`shares.rs`).
@@ -10,19 +11,29 @@
 //! binds it first serves it; the token file is the same either way, so discovery does not
 //! depend on which one won.
 //!
-//! Scope: read only. No writes, no SSE, no deep-link (pb-20261110-05), no command surface.
+//! Scope: read only. No writes, no command surface; live updates stream over `/api/v1/sessions/stream`
+//! with bounded subscribers, debounced coalescing, and non-blocking slow-subscriber drop.
 //! The token already carries full command power over patchbayd's `/ws`, so this adds no reach;
-//! the app's router in particular gets this route and nothing else (no `/ws`, no commands).
+//! the app's router in particular gets these read-only status routes and nothing else (no `/ws`,
+//! no commands).
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use futures::Stream;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 use crate::db::CodeSession;
 use crate::mesh::remote::Live;
@@ -36,19 +47,42 @@ pub struct Surface {
     pub provider: &'static str,
     /// Session record `source`.
     pub source: &'static str,
+    /// True when the consumer on this surface can focus sessions locally via `patchbay://`.
+    pub can_focus: bool,
 }
 
 /// The daemon's web server (a `web`-feature build; the desktop-only build never mounts it).
 #[cfg_attr(not(feature = "web"), allow(dead_code))]
-pub const DAEMON: Surface = Surface { provider: "patchbayd", source: "patchbay_daemon_api" };
+pub const DAEMON: Surface = Surface { provider: "patchbayd", source: "patchbay_daemon_api", can_focus: true };
 /// The desktop app's share-server listener.
-pub const APP: Surface = Surface { provider: "patchbay-app", source: "patchbay_app_api" };
+pub const APP: Surface = Surface { provider: "patchbay-app", source: "patchbay_app_api", can_focus: true };
 
-/// The route, state already applied, for a host to `merge` into its own router.
+/// A gateway answering a remote member over the mesh (`remote.session_status`).
+pub const MESH: Surface = Surface { provider: "patchbay-mesh", source: "patchbay_mesh_gateway", can_focus: false };
+
+pub const MAX_TOOL_LABEL_CHARS: usize = 96;
+pub const MAX_SNIPPET_CHARS: usize = 220;
+pub const MAX_RECENT_ITEMS: usize = 5;
+const MAX_TRACKED_TOOL_CALLS: usize = 256;
+const MAX_STREAMING_RAW_CHARS: usize = 2048;
+
+pub const DEFAULT_STREAM_DEBOUNCE: Duration = Duration::from_millis(250);
+pub const STREAM_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
+pub const MAX_STREAM_SUBSCRIBERS: usize = 32;
+pub const MAX_SUBSCRIBER_BUFFER: usize = 8;
+/// Well below `OBSERVER_MAX_MESSAGE` (4 MiB) so additive previews never push mesh replies over cap.
+const MESH_PREVIEW_ENVELOPE_CAP_BYTES: usize = 2 * 1024 * 1024;
+
+/// The routes, state already applied, for a host to `merge` into its own router.
 pub fn router(state: AppState, token: String, surface: Surface) -> Router {
+    router_with_debounce(state, token, surface, DEFAULT_STREAM_DEBOUNCE)
+}
+
+fn router_with_debounce(state: AppState, token: String, surface: Surface, debounce: Duration) -> Router {
     Router::new()
         .route("/api/v1/sessions", get(sessions))
-        .with_state(Ctx { state, token: token.into(), surface })
+        .route("/api/v1/sessions/stream", get(sessions_stream))
+        .with_state(Ctx { state, token: token.into(), surface, debounce })
 }
 
 #[derive(Clone)]
@@ -56,6 +90,7 @@ struct Ctx {
     state: AppState,
     token: Arc<str>,
     surface: Surface,
+    debounce: Duration,
 }
 
 async fn sessions(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
@@ -74,6 +109,119 @@ async fn sessions(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
             .into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("session status unavailable: {e:#}")).into_response(),
     }
+}
+
+async fn sessions_stream(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    match bearer(&headers) {
+        Some(given) if token_matches(given, &ctx.token) => {}
+        _ => return StatusCode::UNAUTHORIZED.into_response(),
+    }
+    let Ok(permit) = ctx.state.session_status.acquire_stream_permit() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "too many session stream subscribers").into_response();
+    };
+    // Subscribe BEFORE snapshotting so no state change between initial read and watch loop is lost.
+    let rx_watch = ctx.state.session_status.subscribe();
+    let initial = match envelope(&ctx.state, ctx.surface) {
+        Ok(v) => v,
+        Err(e) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, format!("session status unavailable: {e:#}")).into_response();
+        }
+    };
+    let initial_digest = envelope_digest(&initial);
+    let initial_json = serde_json::to_string(&initial).unwrap_or_default();
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(ctx.state.session_status.stream_buffer_cap());
+    let initial_ev = Event::default().id("1").event("sessions").data(initial_json);
+    if tx.try_send(Ok(initial_ev)).is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    tokio::spawn(run_stream_subscriber(
+        ctx.state,
+        ctx.surface,
+        ctx.debounce,
+        permit,
+        rx_watch,
+        initial_digest,
+        tx,
+    ));
+    let stream = ReceiverStream(rx);
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(STREAM_KEEP_ALIVE_INTERVAL).text("keep-alive"))
+        .into_response()
+}
+
+async fn run_stream_subscriber(
+    state: AppState,
+    surface: Surface,
+    debounce: Duration,
+    _permit: OwnedSemaphorePermit,
+    mut rx_watch: watch::Receiver<u64>,
+    mut last_digest: Vec<u8>,
+    tx: mpsc::Sender<Result<Event, Infallible>>,
+) {
+    let mut event_seq: u64 = 1;
+    loop {
+        tokio::select! {
+            _ = tx.closed() => break,
+            changed = rx_watch.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+        }
+        if !debounce.is_zero() {
+            tokio::select! {
+                _ = tx.closed() => break,
+                _ = tokio::time::sleep(debounce) => {}
+            }
+        }
+        // Mark seen before reading the state so concurrent updates trigger the next wake-up.
+        let _ = *rx_watch.borrow_and_update();
+        let Ok(snap) = envelope(&state, surface) else { continue };
+        let next_digest = envelope_digest(&snap);
+        if next_digest == last_digest {
+            continue;
+        }
+        let Ok(json_str) = serde_json::to_string(&snap) else { continue };
+        last_digest = next_digest;
+        event_seq += 1;
+        let ev = Event::default()
+            .id(event_seq.to_string())
+            .event("sessions")
+            .data(json_str);
+        match tx.try_send(Ok(ev)) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::debug!("dropping slow /api/v1/sessions/stream subscriber");
+                break;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => break,
+        }
+    }
+}
+
+struct ReceiverStream(mpsc::Receiver<Result<Event, Infallible>>);
+
+impl Stream for ReceiverStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+fn envelope_digest(env: &Value) -> Vec<u8> {
+    let mut normalized = env.clone();
+    if let Some(o) = normalized.as_object_mut() {
+        o.insert("observed_at".to_owned(), json!(0));
+        if let Some(sessions) = o.get_mut("sessions").and_then(Value::as_array_mut) {
+            for s in sessions {
+                if let Some(fresh) = s.get_mut("observation_freshness").and_then(Value::as_object_mut) {
+                    fresh.insert("observed_at".to_owned(), json!(0));
+                }
+            }
+        }
+    }
+    serde_json::to_vec(&normalized).unwrap_or_default()
 }
 
 /// The token out of `Authorization: Bearer …`; empty tokens never match.
@@ -97,12 +245,313 @@ pub fn envelope(state: &AppState, surface: Surface) -> anyhow::Result<Value> {
     Ok(json!({ "observed_at": observed_at, "provider": surface.provider, "sessions": sessions }))
 }
 
+/// Whether this node runs the session's agent.
+fn hosted_here(state: &AppState, s: &CodeSession) -> bool {
+    s.host_node.as_deref().is_none_or(|h| h == state.mesh.node_id())
+}
+
+/// `session.status`, asked by a gateway: the records of the sessions this node hosts. Only the
+/// host has the evidence a record is built from.
+pub fn hosted_records(state: &AppState) -> anyhow::Result<Value> {
+    let observed_at = crate::db::now_ms();
+    let live = state.mesh.live();
+    let sessions: Vec<Value> = state
+        .db
+        .list_code_sessions()?
+        .iter()
+        .filter(|s| hosted_here(state, s))
+        .map(|s| record(state, &live, s, MESH, observed_at))
+        .collect();
+    let mut out = json!({ "sessions": sessions });
+    strip_previews_over_cap(&mut out, MESH_PREVIEW_ENVELOPE_CAP_BYTES);
+    Ok(out)
+}
+
+/// How long a gateway reuses one assembled `remote.session_status` envelope. Phones poll seconds
+/// apart and the states shown change on human timescales; this bounds host `session.status` RPCs
+/// to one per window per gateway however many members ask.
+pub const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+/// Per member: calls allowed back to back, and tokens regained per second afterwards.
+const BURST: f64 = 8.0;
+const REFILL_PER_SEC: f64 = 2.0;
+/// Buckets kept at most (members are vetted, so this is a backstop) and how long an idle one lives.
+const MAX_BUCKETS: usize = 256;
+const BUCKET_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+struct Bucket {
+    tokens: f64,
+    at: std::time::Instant,
+}
+
+/// Cache, coalescing and a per-member limit in front of [`mesh_envelope`].
+///
+/// The envelope is the same for every caller (no role, filter or id goes in), so one entry serves
+/// all. The async lock is held across the fan-out: concurrent callers wait for it and then find a
+/// fresh entry, so a window costs the hosts one fan-out. A caller that is dropped mid-fan-out
+/// releases the lock and the next one fans out again; an error is returned, never cached. A host
+/// that does not answer degrades its sessions to `unknown` in a successful envelope, which is
+/// cached like any other for one window.
+pub struct Gate {
+    // Zero under test so suites that change a host between calls see it at once.
+    ttl: Mutex<Duration>,
+    cache: tokio::sync::Mutex<Option<(std::time::Instant, Value)>>,
+    buckets: Mutex<HashMap<String, Bucket>>,
+    activity: Mutex<HashMap<String, SessionActivity>>,
+    changes: watch::Sender<u64>,
+    stream_permits: Arc<Semaphore>,
+    #[cfg(test)]
+    stream_buffer_cap: Mutex<usize>,
+}
+
+impl Default for Gate {
+    fn default() -> Self {
+        let (changes, _) = watch::channel(0);
+        Gate {
+            ttl: Mutex::new(if cfg!(test) { Duration::ZERO } else { CACHE_TTL }),
+            cache: tokio::sync::Mutex::new(None),
+            buckets: Mutex::new(HashMap::new()),
+            activity: Mutex::new(HashMap::new()),
+            changes,
+            stream_permits: Arc::new(Semaphore::new(MAX_STREAM_SUBSCRIBERS)),
+            #[cfg(test)]
+            stream_buffer_cap: Mutex::new(MAX_SUBSCRIBER_BUFFER),
+        }
+    }
+}
+
+impl Gate {
+    /// `remote.session_status` for member `from` (its node id, not a connection: a reconnect keeps
+    /// its bucket).
+    pub async fn serve(&self, state: &AppState, from: &str) -> anyhow::Result<Value> {
+        self.take_token(from)?;
+        let ttl = *self.ttl.lock().unwrap();
+        let mut cache = self.cache.lock().await;
+        if let Some((at, v)) = cache.as_ref()
+            && at.elapsed() < ttl
+        {
+            return Ok(v.clone());
+        }
+        // The window counts from the start of the fan-out: a slow host must not make rows read
+        // before it look newer than they are.
+        let started = std::time::Instant::now();
+        let v = mesh_envelope(state).await?;
+        *cache = Some((started, v.clone()));
+        Ok(v)
+    }
+
+    fn take_token(&self, from: &str) -> anyhow::Result<()> {
+        let mut buckets = self.buckets.lock().unwrap();
+        // Read the clock under the lock: a caller delayed before it must not write an older time back.
+        let now = std::time::Instant::now();
+        buckets.retain(|_, b| now.duration_since(b.at) < BUCKET_IDLE);
+        if buckets.len() >= MAX_BUCKETS && !buckets.contains_key(from) {
+            let oldest = buckets.iter().min_by_key(|(_, b)| b.at).map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                buckets.remove(&k);
+            }
+        }
+        let b = buckets.entry(from.to_owned()).or_insert(Bucket { tokens: BURST, at: now });
+        b.tokens = (b.tokens + now.duration_since(b.at).as_secs_f64() * REFILL_PER_SEC).min(BURST);
+        b.at = now;
+        if b.tokens < 1.0 {
+            let wait = (1.0 - b.tokens) / REFILL_PER_SEC;
+            anyhow::bail!("rate limited: remote.session_status allows about {REFILL_PER_SEC} calls per second, retry in {wait:.1}s");
+        }
+        b.tokens -= 1.0;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn set_ttl(&self, ttl: Duration) {
+        *self.ttl.lock().unwrap() = ttl;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_stream_buffer_cap(&self, cap: usize) {
+        *self.stream_buffer_cap.lock().unwrap() = cap.max(1);
+    }
+
+    fn stream_buffer_cap(&self) -> usize {
+        #[cfg(test)]
+        {
+            return *self.stream_buffer_cap.lock().unwrap();
+        }
+        #[cfg(not(test))]
+        MAX_SUBSCRIBER_BUFFER
+    }
+
+    fn acquire_stream_permit(&self) -> Result<OwnedSemaphorePermit, tokio::sync::TryAcquireError> {
+        self.stream_permits.clone().try_acquire_owned()
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    /// Notify `/api/v1/sessions/stream` subscribers that session state, metadata, or live activity
+    /// may have changed. Lock-free/non-blocking so callers on active agent turns never stall.
+    pub fn notify_changed(&self) {
+        self.changes.send_modify(|rev| *rev = rev.wrapping_add(1));
+    }
+
+    /// Record a live agent event into in-memory preview state. Returns `true` when the bounded
+    /// preview changed.
+    pub(crate) fn record_code_event(&self, session_id: &str, event: &crate::code::acp::CodeEvent) -> bool {
+        self.record_code_event_at(session_id, event, crate::db::now_ms())
+    }
+
+    pub(crate) fn record_code_event_at(
+        &self,
+        session_id: &str,
+        event: &crate::code::acp::CodeEvent,
+        now_ms: i64,
+    ) -> bool {
+        let mut map = self.activity.lock().unwrap();
+        let entry = map.entry(session_id.to_owned()).or_default();
+        entry.apply_event(event, now_ms)
+    }
+
+    pub(crate) fn clear_session(&self, session_id: &str) {
+        self.activity.lock().unwrap().remove(session_id);
+        self.notify_changed();
+    }
+
+    fn preview_for(&self, session_id: &str, wire: WireState) -> Option<ActivityPreview> {
+        let map = self.activity.lock().unwrap();
+        map.get(session_id).and_then(|s| s.to_preview(wire))
+    }
+}
+
+/// Longest a gateway waits for one host's records before reporting its sessions `unknown`.
+const HOST_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `remote.session_status`: the envelope for a remote member, covering every computer. Each
+/// session's record comes from its host; a host that does not answer (offline, slow, or too old
+/// to know `session.status`) leaves its sessions `unknown` with no question.
+pub async fn mesh_envelope(state: &AppState) -> anyhow::Result<Value> {
+    let rows = state.db.list_code_sessions()?;
+    let mut by_host: HashMap<&str, Vec<&str>> = HashMap::new();
+    for s in rows.iter().filter(|s| !hosted_here(state, s)) {
+        by_host.entry(s.host_node.as_deref().unwrap_or_default()).or_default().push(&s.id);
+    }
+    let answers = futures::future::join_all(by_host.iter().map(|(host, ids)| async move {
+        let Ok(mut v) = state.mesh.rpc_within(host, "session.status", Value::Null, HOST_WAIT).await else { return vec![] };
+        let Some(recs) = v.get_mut("sessions").and_then(Value::as_array_mut) else { return vec![] };
+        // A host answers only for the sessions this gateway's own list assigns to it.
+        recs.drain(..).filter(|r| r["id"].as_str().is_some_and(|id| ids.contains(&id))).collect::<Vec<Value>>()
+    }))
+    .await;
+    let mut from_host: HashMap<String, Value> = HashMap::new();
+    for rec in answers.into_iter().flatten() {
+        if let Some(id) = rec["id"].as_str().map(str::to_owned) {
+            from_host.insert(id, rec);
+        }
+    }
+    let observed_at = crate::db::now_ms();
+    let live = state.mesh.live();
+    let sessions: Vec<Value> = rows
+        .iter()
+        .map(|s| {
+            let rec = record(state, &live, s, MESH, observed_at);
+            match from_host.get(&s.id) {
+                _ if hosted_here(state, s) => rec,
+                Some(host) => with_host_evidence(rec, host),
+                None => unreached(rec),
+            }
+        })
+        .collect();
+    let mut out = json!({ "observed_at": observed_at, "provider": MESH.provider, "sessions": sessions });
+    strip_previews_over_cap(&mut out, MESH_PREVIEW_ENVELOPE_CAP_BYTES);
+    Ok(out)
+}
+
+fn strip_previews_over_cap(envelope: &mut Value, cap_bytes: usize) {
+    if serde_json::to_vec(envelope).is_ok_and(|b| b.len() > cap_bytes)
+        && let Some(arr) = envelope.get_mut("sessions").and_then(Value::as_array_mut)
+    {
+        for s in arr {
+            if let Some(o) = s.as_object_mut() {
+                o.remove("activity_preview");
+            }
+        }
+    }
+}
+
+/// A record for a session whose host gave no answer: nothing this node holds is evidence of
+/// what the session does now (a session that moved away may have left a turn outcome here).
+fn unreached(mut rec: Value) -> Value {
+    rec["state"] = json!(WireState::Unknown.as_str());
+    rec["question"] = Value::Null;
+    rec["stuck_reason"] = Value::Null;
+    rec["last_activity_at"] = Value::Null;
+    if let Some(o) = rec.as_object_mut() {
+        o.remove("activity_preview");
+    }
+    rec["field_provenance"]["state"] = json!("unknown");
+    // Do not keep the gateway's own live-memory freshness: that evidence was not about the
+    // host's current state (and a leftover turn here would otherwise look freshly observed).
+    rec["observation_freshness"]["basis"] = json!("sqlite_poll");
+    rec
+}
+
+/// This gateway's record of a session hosted elsewhere, with what only its host can know taken
+/// from the host's record. Only the evidence fields are read, each checked, so a host's answer
+/// cannot change the fields the contract fixes (capabilities, navigation, source) or carry an
+/// unredacted error. An answer that makes no sense leaves the session `unknown`.
+fn with_host_evidence(rec: Value, host: &Value) -> Value {
+    let mut rec = unreached(rec);
+    use WireState::*;
+    let known = [NeedsYou, Stuck, Running, Done, Unknown];
+    let Some(state) = host["state"].as_str().filter(|s| known.iter().any(|w| w.as_str() == *s)) else { return rec };
+    rec["state"] = json!(state);
+    if state == "stuck" {
+        rec["stuck_reason"] = json!(host["stuck_reason"].as_str().map(sanitize_reason));
+    }
+    // A pending question is only meaningful for `needs_you`, and only when the host names the
+    // status pending (missing/null/other must not become pending by default).
+    let q = &host["question"];
+    if state == "needs_you"
+        && q["status"].as_str() == Some("pending")
+        && let (Some(prompt), Some(source)) = (q["prompt"].as_str(), q["source_evidence"].as_str())
+    {
+        let strings = |v: &Value| v.as_array().map(|a| a.iter().filter_map(|o| o.as_str().map(str::to_owned)).collect());
+        rec["question"] = question_json(&Question {
+            prompt: prompt.to_owned(),
+            options: strings(&q["options"]).unwrap_or_default(),
+            tool_name: q["tool_name"].as_str().map(str::to_owned),
+            source_evidence: source.to_owned(),
+        });
+    }
+    rec["last_activity_at"] = json!(host["last_activity_at"].as_i64());
+    let live = host["field_provenance"]["state"] == "live_memory";
+    rec["field_provenance"]["state"] = json!(if live { "live_memory" } else { "unknown" });
+    rec["observation_freshness"]["basis"] = json!(if live { "live_memory" } else { "sqlite_poll" });
+    if let Some(at) = host["observation_freshness"]["observed_at"].as_i64() {
+        rec["observation_freshness"]["observed_at"] = json!(at);
+    }
+    let wire_state = match state {
+        "needs_you" => NeedsYou,
+        "stuck" => Stuck,
+        "running" => Running,
+        "done" => Done,
+        _ => Unknown,
+    };
+    if let Some(preview) = sanitize_host_preview(host.get("activity_preview"), wire_state)
+        && let Ok(val) = serde_json::to_value(preview)
+    {
+        rec["activity_preview"] = val;
+    }
+    rec
+}
+
 /// One session's record, from affirmative evidence only (contract §3, §6).
 fn record(state: &AppState, live: &HashMap<String, Live>, s: &CodeSession, surface: Surface, observed_at: i64) -> Value {
     let ev = evidence(state, live, s);
     let (wire, stuck_reason) = state_of(&ev);
     let question = ev.question.as_ref().map(question_json);
-    json!({
+    let navigation_target_uri = if surface.can_focus { crate::deep_link::session_uri(&s.id) } else { None };
+    let can_focus = navigation_target_uri.is_some();
+    let mut rec = json!({
         "id": s.id,
         "short_id": short_id(&s.id),
         "title": title(s),
@@ -128,10 +577,516 @@ fn record(state: &AppState, live: &HashMap<String, Live>, s: &CodeSession, surfa
             "updated_at": "sqlite",
         },
         "navigation_target_id": s.id,
-        "navigation_target_uri": null,
-        "capabilities": { "can_focus": false, "can_answer": false, "answer_type": "none" },
+        "navigation_target_uri": navigation_target_uri.as_deref(),
+        "capabilities": { "can_focus": can_focus, "can_answer": false, "answer_type": "none" },
         "teams": null,
-    })
+    });
+    if let Some(preview) = state.session_status.preview_for(&s.id, wire)
+        && let Ok(val) = serde_json::to_value(preview)
+        && let Some(obj) = rec.as_object_mut()
+    {
+        obj.insert("activity_preview".to_owned(), val);
+    }
+    rec
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityKind {
+    ToolRunning,
+    ToolDone,
+    ToolFailed,
+    Assistant,
+    User,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityRecent {
+    pub kind: ActivityKind,
+    pub text: String,
+    pub timestamp_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityPreview {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_message_role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_message_text: Option<String>,
+    pub recent: Vec<ActivityRecent>,
+}
+
+#[derive(Clone, Default)]
+struct SessionActivity {
+    seq: u64,
+    tools: HashMap<String, ToolTrack>,
+    last_tool: Option<String>,
+    last_message_role: Option<String>,
+    last_message_text: Option<String>,
+    streaming_raw: String,
+    streaming_open: bool,
+    recent: VecDeque<RecentTrack>,
+}
+
+#[derive(Clone)]
+struct ToolTrack {
+    label: String,
+    active: bool,
+    seq: u64,
+}
+
+#[derive(Clone)]
+struct RecentTrack {
+    kind: ActivityKind,
+    text: String,
+    timestamp_ms: i64,
+    tool_call_id: Option<String>,
+    streaming_assistant: bool,
+}
+
+fn is_hidden_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+    )
+}
+
+/// Flattens control/whitespace characters, strips bidi/zero-width formatters, and clips to `max_chars`
+/// (including `...` when truncated). Bounded to a 4 KiB linear input prefix first.
+fn collapse_and_clip(input: &str, max_chars: usize) -> String {
+    const MAX_INPUT_BYTES: usize = 4096;
+    let mut clean = String::new();
+    let mut pending_space = false;
+    let mut bytes = 0usize;
+    for c in input.chars() {
+        bytes += c.len_utf8();
+        if bytes > MAX_INPUT_BYTES {
+            break;
+        }
+        if is_hidden_format_char(c) {
+            continue;
+        }
+        if c.is_control() || c.is_whitespace() {
+            if !clean.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            clean.push(' ');
+            pending_space = false;
+        }
+        clean.push(c);
+    }
+    if clean.chars().count() > max_chars {
+        let keep = max_chars.saturating_sub(3);
+        let prefix: String = clean.chars().take(keep).collect();
+        format!("{prefix}...")
+    } else {
+        clean
+    }
+}
+
+fn sanitize_tool_label(input: &str) -> String {
+    collapse_and_clip(input, MAX_TOOL_LABEL_CHARS)
+}
+
+fn sanitize_snippet(input: &str) -> String {
+    collapse_and_clip(input, MAX_SNIPPET_CHARS)
+}
+
+fn sanitize_error_snippet(input: &str) -> String {
+    collapse_and_clip(&sanitize_reason(input), MAX_SNIPPET_CHARS)
+}
+
+impl SessionActivity {
+    fn push_recent(&mut self, item: RecentTrack) {
+        self.recent.push_back(item);
+        while self.recent.len() > MAX_RECENT_ITEMS {
+            self.recent.pop_front();
+        }
+    }
+
+    fn close_streaming(&mut self) {
+        self.streaming_open = false;
+        self.streaming_raw.clear();
+        if let Some(last) = self.recent.back_mut() {
+            last.streaming_assistant = false;
+        }
+    }
+
+    fn prune_tools(&mut self) {
+        while self.tools.len() > MAX_TRACKED_TOOL_CALLS {
+            let evict = self
+                .tools
+                .iter()
+                .filter(|(_, t)| !t.active)
+                .min_by_key(|(_, t)| t.seq)
+                .or_else(|| self.tools.iter().min_by_key(|(_, t)| t.seq))
+                .map(|(k, _)| k.clone());
+            match evict {
+                Some(k) => {
+                    self.tools.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn finish_active_tools(&mut self, kind: ActivityKind, now_ms: i64) -> bool {
+        let mut active: Vec<(String, String, u64)> = self
+            .tools
+            .iter()
+            .filter(|(_, t)| t.active)
+            .map(|(id, t)| (id.clone(), t.label.clone(), t.seq))
+            .collect();
+        if active.is_empty() {
+            return false;
+        }
+        active.sort_by_key(|(_, _, seq)| *seq);
+        for (id, label, _) in active {
+            if let Some(t) = self.tools.get_mut(&id) {
+                t.active = false;
+            }
+            self.last_tool = Some(label.clone());
+            if let Some(r) = self.recent.iter_mut().rev().find(|r| r.tool_call_id.as_deref() == Some(&id)) {
+                r.kind = kind;
+                r.text = label;
+                r.timestamp_ms = now_ms;
+            } else {
+                self.push_recent(RecentTrack {
+                    kind,
+                    text: label,
+                    timestamp_ms: now_ms,
+                    tool_call_id: Some(id),
+                    streaming_assistant: false,
+                });
+            }
+        }
+        true
+    }
+
+    fn drop_stale_active_tools(&mut self) -> bool {
+        let mut stale_ids = Vec::new();
+        for (id, t) in &mut self.tools {
+            if t.active {
+                t.active = false;
+                stale_ids.push(id.clone());
+            }
+        }
+        if stale_ids.is_empty() {
+            return false;
+        }
+        self.recent.retain(|r| {
+            !(r.kind == ActivityKind::ToolRunning
+                && r.tool_call_id.as_ref().is_some_and(|id| stale_ids.contains(id)))
+        });
+        true
+    }
+
+    fn apply_event(&mut self, event: &crate::code::acp::CodeEvent, now_ms: i64) -> bool {
+        use crate::code::acp::{CodeEvent, Delivery};
+        match event {
+            CodeEvent::UserPrompt { text, delivery, .. }
+                if matches!(delivery, Delivery::Sent | Delivery::Steered) =>
+            {
+                let mut changed = self.streaming_open;
+                self.close_streaming();
+                if matches!(delivery, Delivery::Sent) {
+                    changed |= self.drop_stale_active_tools();
+                }
+                let snippet = sanitize_snippet(text);
+                if !snippet.is_empty() {
+                    self.last_message_role = Some("user".to_owned());
+                    self.last_message_text = Some(snippet.clone());
+                    self.push_recent(RecentTrack {
+                        kind: ActivityKind::User,
+                        text: snippet,
+                        timestamp_ms: now_ms,
+                        tool_call_id: None,
+                        streaming_assistant: false,
+                    });
+                    changed = true;
+                }
+                changed
+            }
+            CodeEvent::Update { update } => match update["sessionUpdate"].as_str() {
+                Some("agent_message_chunk") => {
+                    if update["content"]["type"].as_str() != Some("text") {
+                        return false;
+                    }
+                    let Some(chunk) = update["content"]["text"].as_str() else {
+                        return false;
+                    };
+                    if chunk.is_empty() || (!self.streaming_open && chunk.trim().is_empty()) {
+                        return false;
+                    }
+                    let was_open = self.streaming_open;
+                    self.streaming_open = true;
+                    let avail = MAX_STREAMING_RAW_CHARS.saturating_sub(self.streaming_raw.chars().count());
+                    if avail > 0 {
+                        self.streaming_raw.extend(chunk.chars().take(avail));
+                    }
+                    let snippet = sanitize_snippet(&self.streaming_raw);
+                    if snippet.is_empty() {
+                        return false;
+                    }
+                    if was_open
+                        && self.last_message_role.as_deref() == Some("assistant")
+                        && self.last_message_text.as_deref() == Some(&snippet)
+                        && self.recent.back().is_some_and(|r| r.streaming_assistant)
+                    {
+                        return false;
+                    }
+                    self.last_message_role = Some("assistant".to_owned());
+                    self.last_message_text = Some(snippet.clone());
+                    if was_open && let Some(last) = self.recent.back_mut() && last.streaming_assistant {
+                        last.text = snippet;
+                        last.timestamp_ms = now_ms;
+                    } else {
+                        self.push_recent(RecentTrack {
+                            kind: ActivityKind::Assistant,
+                            text: snippet,
+                            timestamp_ms: now_ms,
+                            tool_call_id: None,
+                            streaming_assistant: true,
+                        });
+                    }
+                    true
+                }
+                // Internal thinking blocks must never surface in activity_preview.
+                Some("agent_thought_chunk") => false,
+                Some(su @ ("tool_call" | "tool_call_update")) => {
+                    self.close_streaming();
+                    let call_id = match update["toolCallId"].as_str().filter(|id| !id.is_empty()) {
+                        Some(id) => id.to_owned(),
+                        None if su == "tool_call" => {
+                            self.seq += 1;
+                            format!("_tool_{}", self.seq)
+                        }
+                        None => return false,
+                    };
+                    let prev = self.tools.get(&call_id).cloned();
+                    let explicit_title = update["title"]
+                        .as_str()
+                        .map(sanitize_tool_label)
+                        .filter(|s| !s.is_empty());
+                    let fallback_kind = update["kind"]
+                        .as_str()
+                        .filter(|k| *k != "other")
+                        .map(sanitize_tool_label)
+                        .filter(|s| !s.is_empty());
+                    let label = explicit_title
+                        .or_else(|| prev.as_ref().map(|t| t.label.clone()))
+                        .or(fallback_kind)
+                        .unwrap_or_else(|| "tool".to_owned());
+
+                    let active = match update["status"].as_str() {
+                        Some("pending" | "in_progress") => true,
+                        Some("completed" | "failed" | "cancelled" | "canceled" | "error") => false,
+                        None if su == "tool_call" => true,
+                        Some(_) | None => match prev.as_ref() {
+                            Some(p) => p.active,
+                            None => su == "tool_call",
+                        },
+                    };
+                    let kind = match update["status"].as_str() {
+                        Some("completed") => ActivityKind::ToolDone,
+                        Some("failed" | "cancelled" | "canceled" | "error") => ActivityKind::ToolFailed,
+                        Some("pending" | "in_progress") => ActivityKind::ToolRunning,
+                        _ if active => ActivityKind::ToolRunning,
+                        _ => prev
+                            .as_ref()
+                            .and_then(|_| {
+                                self.recent
+                                    .iter()
+                                    .rev()
+                                    .find(|r| r.tool_call_id.as_deref() == Some(&call_id))
+                                    .map(|r| r.kind)
+                            })
+                            .unwrap_or(ActivityKind::ToolDone),
+                    };
+
+                    self.seq += 1;
+                    self.tools.insert(
+                        call_id.clone(),
+                        ToolTrack { label: label.clone(), active, seq: self.seq },
+                    );
+                    self.prune_tools();
+                    if !active {
+                        self.last_tool = Some(label.clone());
+                    }
+                    if let Some(r) = self
+                        .recent
+                        .iter_mut()
+                        .rev()
+                        .find(|r| r.tool_call_id.as_deref() == Some(&call_id))
+                    {
+                        r.kind = kind;
+                        r.text = label;
+                        r.timestamp_ms = now_ms;
+                    } else {
+                        self.push_recent(RecentTrack {
+                            kind,
+                            text: label,
+                            timestamp_ms: now_ms,
+                            tool_call_id: Some(call_id),
+                            streaming_assistant: false,
+                        });
+                    }
+                    true
+                }
+                _ => false,
+            },
+            CodeEvent::PromptDone { stop_reason } => {
+                self.close_streaming();
+                let is_error = stop_reason.as_str() == Some("error");
+                let is_fail = is_error || matches!(stop_reason.as_str(), Some("cancelled" | "canceled"));
+                let tool_kind = if is_fail { ActivityKind::ToolFailed } else { ActivityKind::ToolDone };
+                let mut changed = self.finish_active_tools(tool_kind, now_ms);
+                if is_error && !self.recent.back().is_some_and(|r| r.kind == ActivityKind::Error) {
+                    self.push_recent(RecentTrack {
+                        kind: ActivityKind::Error,
+                        text: "the turn ended with an error".to_owned(),
+                        timestamp_ms: now_ms,
+                        tool_call_id: None,
+                        streaming_assistant: false,
+                    });
+                    changed = true;
+                }
+                changed
+            }
+            CodeEvent::Error { message } => {
+                self.close_streaming();
+                let mut changed = self.finish_active_tools(ActivityKind::ToolFailed, now_ms);
+                let err = sanitize_error_snippet(message);
+                if !err.is_empty() && !self.recent.back().is_some_and(|r| r.kind == ActivityKind::Error && r.text == err)
+                {
+                    self.push_recent(RecentTrack {
+                        kind: ActivityKind::Error,
+                        text: err,
+                        timestamp_ms: now_ms,
+                        tool_call_id: None,
+                        streaming_assistant: false,
+                    });
+                    changed = true;
+                }
+                changed
+            }
+            CodeEvent::Status { state, .. } if state == "exited" => {
+                self.close_streaming();
+                self.finish_active_tools(ActivityKind::ToolFailed, now_ms)
+            }
+            CodeEvent::Restarting {} => {
+                self.close_streaming();
+                self.finish_active_tools(ActivityKind::ToolFailed, now_ms)
+            }
+            _ => false,
+        }
+    }
+
+    fn to_preview(&self, wire: WireState) -> Option<ActivityPreview> {
+        let allow_active = matches!(wire, WireState::Running | WireState::NeedsYou);
+        let active_tool = if allow_active {
+            self.tools
+                .values()
+                .filter(|t| t.active)
+                .max_by_key(|t| t.seq)
+                .map(|t| t.label.clone())
+        } else {
+            None
+        };
+        let recent: Vec<ActivityRecent> = self
+            .recent
+            .iter()
+            .filter(|r| allow_active || r.kind != ActivityKind::ToolRunning)
+            .map(|r| ActivityRecent { kind: r.kind, text: r.text.clone(), timestamp_ms: r.timestamp_ms })
+            .collect();
+        let last_tool = self.last_tool.clone();
+        let last_message_role = self.last_message_role.clone();
+        let last_message_text = self.last_message_text.clone();
+        if active_tool.is_none() && last_tool.is_none() && last_message_text.is_none() && recent.is_empty() {
+            None
+        } else {
+            Some(ActivityPreview { active_tool, last_tool, last_message_role, last_message_text, recent })
+        }
+    }
+}
+
+/// Re-validates a host's `activity_preview` before a mesh gateway relays it, enforcing the same
+/// strict display bounds, allowed kinds, thought/raw stripping, and truthfulness invariant.
+fn sanitize_host_preview(raw: Option<&Value>, wire: WireState) -> Option<ActivityPreview> {
+    let obj = raw?.as_object()?;
+    let allow_active = matches!(wire, WireState::Running | WireState::NeedsYou);
+    let active_tool = if allow_active {
+        obj.get("active_tool")
+            .and_then(Value::as_str)
+            .map(sanitize_tool_label)
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let last_tool = obj
+        .get("last_tool")
+        .and_then(Value::as_str)
+        .map(sanitize_tool_label)
+        .filter(|s| !s.is_empty());
+    let last_message_text = obj
+        .get("last_message_text")
+        .and_then(Value::as_str)
+        .map(sanitize_snippet)
+        .filter(|s| !s.is_empty());
+    let last_message_role = if last_message_text.is_some() {
+        obj.get("last_message_role")
+            .and_then(Value::as_str)
+            .filter(|r| matches!(*r, "assistant" | "user"))
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let mut recent = Vec::new();
+    if let Some(arr) = obj.get("recent").and_then(Value::as_array) {
+        for item in arr {
+            let Some(kind_str) = item.get("kind").and_then(Value::as_str) else { continue };
+            let kind = match kind_str {
+                "tool_running" if allow_active => ActivityKind::ToolRunning,
+                "tool_running" => continue,
+                "tool_done" => ActivityKind::ToolDone,
+                "tool_failed" => ActivityKind::ToolFailed,
+                "assistant" => ActivityKind::Assistant,
+                "user" => ActivityKind::User,
+                "error" => ActivityKind::Error,
+                _ => continue,
+            };
+            let Some(raw_text) = item.get("text").and_then(Value::as_str) else { continue };
+            let text = match kind {
+                ActivityKind::ToolRunning | ActivityKind::ToolDone | ActivityKind::ToolFailed => {
+                    sanitize_tool_label(raw_text)
+                }
+                ActivityKind::Error => sanitize_error_snippet(raw_text),
+                ActivityKind::Assistant | ActivityKind::User => sanitize_snippet(raw_text),
+            };
+            if text.is_empty() {
+                continue;
+            }
+            let Some(timestamp_ms) = item.get("timestamp_ms").and_then(Value::as_i64) else { continue };
+            recent.push(ActivityRecent { kind, text, timestamp_ms });
+        }
+        if recent.len() > MAX_RECENT_ITEMS {
+            let drain = recent.len() - MAX_RECENT_ITEMS;
+            recent.drain(..drain);
+        }
+    }
+    if active_tool.is_none() && last_tool.is_none() && last_message_text.is_none() && recent.is_empty() {
+        None
+    } else {
+        Some(ActivityPreview { active_tool, last_tool, last_message_role, last_message_text, recent })
+    }
 }
 
 /// What the manager and the event loop know about one session right now. Every field is
@@ -1001,10 +1956,11 @@ mod tests {
         for got in sessions {
             assert_same_shape("$.sessions[]", template, got);
             assert!(got["teams"].is_null(), "teams is REQUIRED null in v1 (pb-20261110-19)");
-            assert!(got["capabilities"]["can_focus"] == json!(false), "can_focus is unbuilt (pb-20261110-05)");
+            let id = got["id"].as_str().unwrap();
+            assert_eq!(got["capabilities"]["can_focus"], json!(true), "can_focus enabled by pb-20261110-05");
             assert!(got["capabilities"]["can_answer"] == json!(false), "can_answer is unbuilt");
             assert_eq!(got["capabilities"]["answer_type"], json!("none"));
-            assert!(got["navigation_target_uri"].is_null(), "deep-link is pb-20261110-05");
+            assert_eq!(got["navigation_target_uri"], json!(format!("patchbay://session/{id}")), "deep-link URI (pb-20261110-05)");
             assert!(matches!(got["state"].as_str(), Some("needs_you" | "stuck" | "running" | "done" | "unknown")));
         }
         // A pending question matches the fixture's question object shape too (nullable fields
@@ -1063,5 +2019,823 @@ mod tests {
             (Value::Bool(_), Value::Bool(_)) => {}
             _ => panic!("{path}: type differs — fixture {expected}, response {got}"),
         }
+    }
+
+    #[test]
+    fn local_surfaces_advertise_deep_link_focus_and_mesh_keeps_it_disabled() {
+        let (s, dir) = state();
+        let sess = s
+            .db
+            .create_code_session(std::env::temp_dir().to_str().unwrap(), None, "patchbay", "default")
+            .expect("session row");
+        let expected_uri = format!("patchbay://session/{}", sess.id);
+
+        for surface in [DAEMON, APP] {
+            let env = envelope(&s, surface).unwrap();
+            let rec = &env["sessions"][0];
+            assert_eq!(rec["capabilities"]["can_focus"], json!(true), "{}", surface.provider);
+            assert_eq!(rec["navigation_target_uri"], json!(expected_uri), "{}", surface.provider);
+        }
+
+        let mesh = envelope(&s, MESH).unwrap();
+        let mrec = &mesh["sessions"][0];
+        assert_eq!(mrec["capabilities"]["can_focus"], json!(false));
+        assert!(mrec["navigation_target_uri"].is_null());
+
+        s.db.release_files();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- the mesh gateway (pb-20261130-01) ----
+
+    #[test]
+    fn a_host_answers_only_for_the_sessions_it_hosts() {
+        let (s, dir) = state();
+        let mine = s.db.create_code_session("/tmp/mine", None, "grok", "default").unwrap();
+        let theirs = s.db.create_code_session("/tmp/theirs", None, "grok", "default").unwrap();
+        s.db.set_code_session_host(&theirs.id, "other-node", "/tmp/theirs", None).unwrap();
+        let v = hosted_records(&s).unwrap();
+        let ids: Vec<&str> = v["sessions"].as_array().unwrap().iter().filter_map(|r| r["id"].as_str()).collect();
+        assert_eq!(ids, [mine.id.as_str()]);
+        s.db.release_files();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_session_whose_host_is_unreachable_is_unknown_without_a_question() {
+        let (s, dir) = state();
+        let theirs = s.db.create_code_session("/tmp/theirs", None, "grok", "default").unwrap();
+        s.db.set_code_session_host(&theirs.id, "other-node", "/tmp/theirs", None).unwrap();
+        // A turn outcome left here (the session moved away) is not evidence of what it does now.
+        s.code.note_turn_end(&theirs.id, crate::code::TurnEnd::Error("left behind".into()));
+        assert_eq!(envelope(&s, APP).unwrap()["sessions"][0]["state"], "stuck", "the leftover is really there");
+        let env = mesh_envelope(&s).await.unwrap();
+        let r = &env["sessions"][0];
+        assert_eq!((&r["state"], &r["question"], &r["stuck_reason"]), (&json!("unknown"), &Value::Null, &Value::Null), "{r}");
+        assert_eq!(r["observation_freshness"]["basis"], "sqlite_poll", "unreachable must not keep gateway live freshness: {r}");
+        s.db.release_files();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_hosts_answer_supplies_evidence_and_nothing_else() {
+        let base = || json!({
+            "id": "s1", "title": "mine", "source": "patchbay_mesh_gateway", "state": "done", "question": null,
+            "stuck_reason": null, "last_activity_at": 5, "navigation_target_uri": null,
+            "observation_freshness": { "basis": "sqlite_poll", "observed_at": 1 },
+            "field_provenance": { "state": "unknown" },
+            "capabilities": { "can_focus": false, "can_answer": false, "answer_type": "none" },
+        });
+        let host = json!({
+            "id": "s1", "title": "lie", "source": "elsewhere", "state": "stuck",
+            "stuck_reason": "failed reading /Users/someone/secret.txt", "last_activity_at": 9,
+            "navigation_target_uri": "https://example.invalid/", "capabilities": { "can_answer": true },
+            "question": { "prompt": "Approve?", "options": ["Yes", 7], "source_evidence": "x", "status": "resolved" },
+            "observation_freshness": { "basis": "made_up", "observed_at": 3 },
+            "field_provenance": { "state": "live_memory" },
+        });
+        let r = with_host_evidence(base(), &host);
+        assert_eq!(r["state"], "stuck");
+        assert!(!r["stuck_reason"].as_str().unwrap().contains("/Users"), "re-redacted here: {r}");
+        assert_eq!(r["last_activity_at"], 9);
+        assert_eq!(r["question"], Value::Null, "stuck (or resolved) must not carry a pending question: {r}");
+        assert_eq!(r["observation_freshness"], json!({ "basis": "live_memory", "observed_at": 3 }));
+        assert_eq!((&r["title"], &r["source"]), (&json!("mine"), &json!("patchbay_mesh_gateway")));
+        assert_eq!(r["navigation_target_uri"], Value::Null);
+        assert_eq!(r["capabilities"]["can_answer"], false);
+        // needs_you + explicit pending is the only shape that may carry a question.
+        let asking = json!({
+            "id": "s1", "state": "needs_you",
+            "question": { "prompt": "Approve?", "options": ["Yes", 7], "source_evidence": "x", "status": "pending" },
+            "last_activity_at": 9,
+            "observation_freshness": { "observed_at": 3 },
+            "field_provenance": { "state": "live_memory" },
+        });
+        let r = with_host_evidence(base(), &asking);
+        assert_eq!(r["state"], "needs_you");
+        assert_eq!(r["question"]["prompt"], "Approve?");
+        assert_eq!(r["question"]["options"], json!(["Yes"]));
+        assert_eq!(r["question"]["status"], "pending");
+        let no_status = json!({
+            "id": "s1", "state": "needs_you",
+            "question": { "prompt": "Approve?", "options": ["Yes"], "source_evidence": "x" },
+            "field_provenance": { "state": "live_memory" },
+        });
+        assert_eq!(with_host_evidence(base(), &no_status)["question"], Value::Null, "missing status must not become pending");
+        // An answer that is not a record, or names no known state, leaves the session unknown.
+        for bad in [json!([]), json!(42), json!({ "state": "winning" }), json!({ "state": 3 })] {
+            let r = with_host_evidence(base(), &bad);
+            assert_eq!((&r["state"], &r["question"]), (&json!("unknown"), &Value::Null), "{bad}");
+        }
+    }
+
+    /// Size report for the observer reply cap (scratch fixtures only): the wire size of
+    /// `remote.session_status` and the observer view of `remote.index` at 200 and 1,000
+    /// sessions, as `Msg::RpcResult` JSON. Run: `cargo test --lib observer_size_report -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "size report"]
+    fn observer_size_report() {
+        let (st, dir) = state();
+        let mut made = 0usize;
+        for n in [200usize, 1000] {
+            while made < n {
+                let s = st.db.create_code_session(&format!("/work/fixture/project-{made:04}/{}", "sub/".repeat(6)), Some("fixture:model"), "claude", "default").unwrap();
+                let title = format!("Fixture session {made}: {}", "refactor the widget pipeline ".repeat(3));
+                st.db.update_code_session(&s.id, Some(&format!("acp-{}", s.id)), Some(&title), None).unwrap();
+                made += 1;
+            }
+            let status = serde_json::to_vec(&json!({ "id": 1, "ok": envelope(&st, MESH).unwrap(), "err": null })).unwrap().len();
+            // The observer view `gateway::call` builds: streams and conversations emptied.
+            let mut idx = crate::gateway::index(&st).unwrap();
+            idx["streams"] = json!([]);
+            idx["conversations"] = json!([]);
+            let index = serde_json::to_vec(&json!({ "id": 1, "ok": idx, "err": null })).unwrap().len();
+            println!("SIZE sessions={n} remote.session_status={status} remote.index_observer={index}");
+        }
+        // The largest event an observer gets: `remote://live` (id lists), and a nudge (null).
+        let ids = |n: usize| (0..n).map(|i| format!("{:036}", i)).collect::<std::collections::BTreeSet<_>>();
+        for n in [10usize, 1000] {
+            let live = patchbay_mesh::remote::Live { permissions: ids(n), questions: ids(n), ..Default::default() };
+            let ev = serde_json::to_vec(&json!({ "name": "remote://live", "payload": { "id": "s", "live": live } })).unwrap().len();
+            println!("SIZE live_event open_permissions={n} open_questions={n} bytes={ev}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_cache_window_is_two_seconds_and_the_limit_is_per_member() {
+        assert_eq!(CACHE_TTL, std::time::Duration::from_secs(2));
+        let g = Gate::default();
+        for _ in 0..8 {
+            g.take_token("member-1").unwrap();
+        }
+        let e = g.take_token("member-1").unwrap_err().to_string();
+        assert!(e.starts_with("rate limited:"), "{e}");
+        // Keyed by member id: another member has its own bucket.
+        g.take_token("member-2").unwrap();
+    }
+
+    #[test]
+    fn buckets_stay_bounded() {
+        let g = Gate::default();
+        for i in 0..(MAX_BUCKETS * 2) {
+            g.take_token(&format!("m{i}")).unwrap();
+        }
+        assert!(g.buckets.lock().unwrap().len() <= MAX_BUCKETS);
+    }
+
+    // ---- live activity_preview (pb-20261201-09) ----
+
+    fn sse_event_chunks(chunk: &str) -> Vec<(Option<String>, Option<Value>)> {
+        let mut out = Vec::new();
+        for block in chunk.split("\n\n") {
+            let block = block.trim();
+            if block.is_empty() || block.starts_with(':') {
+                continue;
+            }
+            let mut ev_name = None;
+            let mut data_lines = Vec::new();
+            for line in block.lines() {
+                if let Some(rest) = line.strip_prefix("event:") {
+                    ev_name = Some(rest.trim().to_owned());
+                } else if let Some(rest) = line.strip_prefix("data:") {
+                    data_lines.push(rest.trim_start().to_owned());
+                }
+            }
+            if !data_lines.is_empty() {
+                let parsed = serde_json::from_str::<Value>(&data_lines.join("\n")).ok();
+                out.push((ev_name, parsed));
+            }
+        }
+        out
+    }
+
+    struct SseReader {
+        stream: axum::body::BodyDataStream,
+        buf: String,
+    }
+
+    impl SseReader {
+        fn new(res: Response) -> Self {
+            Self { stream: res.into_body().into_data_stream(), buf: String::new() }
+        }
+
+        async fn next_event(&mut self, timeout: Duration) -> Option<(Option<String>, Value)> {
+            use futures::StreamExt;
+            let deadline = tokio::time::Instant::now() + timeout;
+            loop {
+                if let Some(idx) = self.buf.find("\n\n") {
+                    let block = self.buf[..idx + 2].to_owned();
+                    self.buf.drain(..idx + 2);
+                    for (ev, data) in sse_event_chunks(&block) {
+                        if let Some(val) = data {
+                            return Some((ev, val));
+                        }
+                    }
+                    continue;
+                }
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    return None;
+                }
+                match tokio::time::timeout(rem, self.stream.next()).await {
+                    Ok(Some(Ok(bytes))) => {
+                        self.buf.push_str(&String::from_utf8_lossy(&bytes));
+                    }
+                    Ok(Some(Err(_))) | Ok(None) => return None,
+                    Err(_) => return None,
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn live_activity_preview_streams_in_memory_and_tracks_tools() {
+        use crate::code::acp::{CodeEvent, Delivery, Envelope};
+        let (s, dir) = state();
+        let sess = s
+            .db
+            .create_code_session(std::env::temp_dir().to_str().unwrap(), None, "codex", "default")
+            .unwrap();
+        // Before any live turn activity, activity_preview is omitted for backward compatibility.
+        let initial = envelope(&s, DAEMON).unwrap();
+        assert!(initial["sessions"][0].get("activity_preview").is_none());
+
+        let _agent_rx = s.code.attach_test_agent(&sess.id);
+
+        // 1. User prompt starts running turn.
+        crate::on_code_event(
+            &s,
+            Envelope {
+                code_session_id: sess.id.clone(),
+                event: CodeEvent::UserPrompt {
+                    prompt_id: "p1".into(),
+                    text: "Fix the SSE route".into(),
+                    origin: "human".into(),
+                    attachments: Value::Null,
+                    delivery: Delivery::Sent,
+                },
+            },
+        );
+        // 2. First tool starts and finishes cleanly; `tool_call_update` omits `title`.
+        crate::on_code_event(
+            &s,
+            Envelope {
+                code_session_id: sess.id.clone(),
+                event: CodeEvent::Update {
+                    update: json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-read",
+                        "title": "read_file src/App.css",
+                        "kind": "read",
+                        "status": "in_progress",
+                        "rawInput": { "path": "/secret/raw/should-never-appear" }
+                    }),
+                },
+            },
+        );
+        let env = envelope(&s, DAEMON).unwrap();
+        let p = &env["sessions"][0]["activity_preview"];
+        assert_eq!(env["sessions"][0]["state"], "running");
+        assert_eq!(p["active_tool"], "read_file src/App.css");
+        assert!(p.get("last_tool").is_none());
+        assert_eq!(p["recent"].as_array().unwrap().last().unwrap()["kind"], "tool_running");
+
+        crate::on_code_event(
+            &s,
+            Envelope {
+                code_session_id: sess.id.clone(),
+                event: CodeEvent::Update {
+                    update: json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-read",
+                        "status": "completed",
+                        "rawOutput": "RAW_FILE_CONTENT_DO_NOT_LEAK"
+                    }),
+                },
+            },
+        );
+        // 3. Second tool starts (`cargo test`), while previous completed tool stays in `last_tool`.
+        crate::on_code_event(
+            &s,
+            Envelope {
+                code_session_id: sess.id.clone(),
+                event: CodeEvent::Update {
+                    update: json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-test",
+                        "title": "cargo test",
+                        "kind": "execute",
+                        "status": "in_progress"
+                    }),
+                },
+            },
+        );
+        let env = envelope(&s, DAEMON).unwrap();
+        let p = &env["sessions"][0]["activity_preview"];
+        assert_eq!(p["active_tool"], "cargo test");
+        assert_eq!(p["last_tool"], "read_file src/App.css");
+
+        // Complete second tool, then stream assistant tokens across chunks before any disk flush.
+        crate::on_code_event(
+            &s,
+            Envelope {
+                code_session_id: sess.id.clone(),
+                event: CodeEvent::Update {
+                    update: json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-test",
+                        "status": "completed"
+                    }),
+                },
+            },
+        );
+        for chunk in ["Added ", "SSE ", "streaming!"] {
+            crate::on_code_event(
+                &s,
+                Envelope {
+                    code_session_id: sess.id.clone(),
+                    event: CodeEvent::Update {
+                        update: json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": chunk }
+                        }),
+                    },
+                },
+            );
+        }
+        let env = envelope(&s, APP).unwrap();
+        let p = &env["sessions"][0]["activity_preview"];
+        assert!(p.get("active_tool").is_none());
+        assert_eq!(p["last_tool"], "cargo test");
+        assert_eq!(p["last_message_role"], "assistant");
+        assert_eq!(p["last_message_text"], "Added SSE streaming!");
+        let recent = p["recent"].as_array().unwrap();
+        // Contiguous assistant chunks coalesce into one recent entry rather than spamming tokens.
+        assert_eq!(recent.last().unwrap()["kind"], "assistant");
+        assert_eq!(recent.last().unwrap()["text"], "Added SSE streaming!");
+        assert!(recent.iter().all(|r| r["kind"] != "tool_running"));
+
+        // Finish turn cleanly: state becomes done, no active_tool/tool_running, preview preserved.
+        crate::on_code_event(
+            &s,
+            Envelope { code_session_id: sess.id.clone(), event: CodeEvent::PromptDone { stop_reason: json!("end_turn") } },
+        );
+        let env = envelope(&s, DAEMON).unwrap();
+        assert_eq!(env["sessions"][0]["state"], "done");
+        let p = &env["sessions"][0]["activity_preview"];
+        assert!(p.get("active_tool").is_none());
+        assert_eq!(p["last_tool"], "cargo test");
+        assert_eq!(p["last_message_text"], "Added SSE streaming!");
+
+        s.db.release_files();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn activity_preview_hygiene_excludes_thoughts_raw_payloads_and_enforces_bounds() {
+        use crate::code::acp::{CodeEvent, Delivery, Envelope};
+        let (s, dir) = state();
+        let sess = s
+            .db
+            .create_code_session(std::env::temp_dir().to_str().unwrap(), None, "claude", "default")
+            .unwrap();
+        let _agent_rx = s.code.attach_test_agent(&sess.id);
+
+        crate::on_code_event(
+            &s,
+            Envelope {
+                code_session_id: sess.id.clone(),
+                event: CodeEvent::UserPrompt {
+                    prompt_id: "p1".into(),
+                    text: "Run check".into(),
+                    origin: "human".into(),
+                    attachments: Value::Null,
+                    delivery: Delivery::Sent,
+                },
+            },
+        );
+        // Thought chunks MUST never surface anywhere in activity_preview.
+        crate::on_code_event(
+            &s,
+            Envelope {
+                code_session_id: sess.id.clone(),
+                event: CodeEvent::Update {
+                    update: json!({
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": { "type": "text", "text": "SECRET_INTERNAL_THOUGHT_CHAIN" }
+                    }),
+                },
+            },
+        );
+        let long_tool = format!("tool\n\t\x1b\u{202E}_{}", "x".repeat(140));
+        crate::on_code_event(
+            &s,
+            Envelope {
+                code_session_id: sess.id.clone(),
+                event: CodeEvent::Update {
+                    update: json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc1",
+                        "title": long_tool,
+                        "status": "in_progress",
+                        "rawInput": { "cmd": "SUPER_SECRET_RAW_INPUT" },
+                        "content": [{ "type": "content", "content": { "type": "text", "text": "RAW_TOOL_CONTENT" } }]
+                    }),
+                },
+            },
+        );
+        // Generate 7 completed tools + messages to verify recent <= 5 cap.
+        for i in 2..=7 {
+            crate::on_code_event(
+                &s,
+                Envelope {
+                    code_session_id: sess.id.clone(),
+                    event: CodeEvent::Update {
+                        update: json!({
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": format!("tc{i}"),
+                            "title": format!("step_{i}"),
+                            "status": "completed",
+                            "rawOutput": format!("RAW_OUTPUT_{i}")
+                        }),
+                    },
+                },
+            );
+        }
+        let long_msg = format!("hello\n\r\t\x07 world {}", "m".repeat(300));
+        crate::on_code_event(
+            &s,
+            Envelope {
+                code_session_id: sess.id.clone(),
+                event: CodeEvent::Update {
+                    update: json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": long_msg }
+                    }),
+                },
+            },
+        );
+
+        let env = envelope(&s, DAEMON).unwrap();
+        let json_str = serde_json::to_string(&env).unwrap();
+        assert!(!json_str.contains("SECRET_INTERNAL_THOUGHT_CHAIN"));
+        assert!(!json_str.contains("SUPER_SECRET_RAW_INPUT"));
+        assert!(!json_str.contains("RAW_TOOL_CONTENT"));
+        assert!(!json_str.contains("RAW_OUTPUT_"));
+
+        let p = &env["sessions"][0]["activity_preview"];
+        let active = p["active_tool"].as_str().unwrap();
+        assert!(active.chars().count() <= MAX_TOOL_LABEL_CHARS, "active_tool len={}", active.chars().count());
+        assert!(!active.chars().any(|c| c.is_control() || is_hidden_format_char(c)));
+        let last_tool = p["last_tool"].as_str().unwrap();
+        assert!(last_tool.chars().count() <= MAX_TOOL_LABEL_CHARS);
+        let msg = p["last_message_text"].as_str().unwrap();
+        assert!(msg.chars().count() <= MAX_SNIPPET_CHARS, "msg len={}", msg.chars().count());
+        assert!(msg.ends_with("..."));
+        assert!(!msg.chars().any(|c| c.is_control()));
+        let recent = p["recent"].as_array().unwrap();
+        assert!(recent.len() <= MAX_RECENT_ITEMS, "recent len={}", recent.len());
+
+        // Error snippets are also redacted & bounded <= 220.
+        crate::on_code_event(
+            &s,
+            Envelope {
+                code_session_id: sess.id.clone(),
+                event: CodeEvent::Error {
+                    message: format!("failed token=supersecret123456 /Users/alice/secret {}", "e".repeat(300)),
+                },
+            },
+        );
+        let env = envelope(&s, DAEMON).unwrap();
+        let err_entry = env["sessions"][0]["activity_preview"]["recent"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(err_entry["kind"], "error");
+        let err_text = err_entry["text"].as_str().unwrap();
+        assert!(!err_text.contains("supersecret123456"));
+        assert!(!err_text.contains("/Users/alice"));
+        assert!(err_text.chars().count() <= MAX_SNIPPET_CHARS);
+
+        s.db.release_files();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truthfulness_hides_active_tool_and_tool_running_outside_running_or_needs_you() {
+        use crate::code::acp::{CodeEvent, Delivery};
+        let (s, dir) = state();
+        let sess = s
+            .db
+            .create_code_session(std::env::temp_dir().to_str().unwrap(), None, "codex", "default")
+            .unwrap();
+        // Record a running tool call directly.
+        s.session_status.record_code_event_at(
+            &sess.id,
+            &CodeEvent::Update {
+                update: json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc1",
+                    "title": "cargo test",
+                    "status": "in_progress"
+                }),
+            },
+            100,
+        );
+        // Without a running agent (`unknown` state), active_tool and tool_running MUST NOT be emitted.
+        let env = envelope(&s, DAEMON).unwrap();
+        assert_eq!(env["sessions"][0]["state"], "unknown");
+        assert!(
+            env["sessions"][0].get("activity_preview").is_none(),
+            "only tool_running existed while unknown -> must omit preview: {}",
+            env["sessions"][0]
+        );
+
+        // Add a done assistant message while unknown: preview keeps assistant text, no active_tool/tool_running.
+        s.session_status.record_code_event_at(
+            &sess.id,
+            &CodeEvent::UserPrompt {
+                prompt_id: "p1".into(),
+                text: "Run tests".into(),
+                origin: "human".into(),
+                attachments: Value::Null,
+                delivery: Delivery::Sent,
+            },
+            110,
+        );
+        s.session_status.record_code_event_at(
+            &sess.id,
+            &CodeEvent::Update {
+                update: json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc2",
+                    "title": "cargo check",
+                    "status": "in_progress"
+                }),
+            },
+            120,
+        );
+
+        // In `done` or `stuck`, active_tool/tool_running stay omitted.
+        s.code.note_turn_end(&sess.id, crate::code::TurnEnd::Clean);
+        let done_env = envelope(&s, DAEMON).unwrap();
+        assert_eq!(done_env["sessions"][0]["state"], "done");
+        let dp = &done_env["sessions"][0]["activity_preview"];
+        assert!(dp.get("active_tool").is_none());
+        assert!(dp["recent"].as_array().unwrap().iter().all(|r| r["kind"] != "tool_running"));
+
+        s.code.note_turn_end(&sess.id, crate::code::TurnEnd::Error("boom".into()));
+        let stuck_env = envelope(&s, DAEMON).unwrap();
+        assert_eq!(stuck_env["sessions"][0]["state"], "stuck");
+        let sp = &stuck_env["sessions"][0]["activity_preview"];
+        assert!(sp.get("active_tool").is_none());
+        assert!(sp["recent"].as_array().unwrap().iter().all(|r| r["kind"] != "tool_running"));
+
+        // While running or needs_you, active_tool and tool_running ARE shown truthfully.
+        s.code.clear_turn_end(&sess.id);
+        let _rx = s.code.attach_test_agent(&sess.id);
+        s.code.set_busy(&sess.id, true);
+        let running_env = envelope(&s, DAEMON).unwrap();
+        assert_eq!(running_env["sessions"][0]["state"], "running");
+        assert_eq!(running_env["sessions"][0]["activity_preview"]["active_tool"], "cargo check");
+
+        s.live.lock().unwrap().entry(sess.id.clone()).or_default().permissions.push((
+            "req1".into(),
+            json!({
+                "requestId": "req1",
+                "request": {
+                    "toolCall": { "title": "cargo check" },
+                    "options": [{ "optionId": "allow", "name": "Allow", "kind": "allow_once" }]
+                }
+            }),
+        ));
+        let ny_env = envelope(&s, DAEMON).unwrap();
+        assert_eq!(ny_env["sessions"][0]["state"], "needs_you");
+        assert_eq!(ny_env["sessions"][0]["activity_preview"]["active_tool"], "cargo check");
+
+        s.db.release_files();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sse_stream_enforces_auth_and_emits_initial_and_debounced_updates() {
+        use crate::code::acp::{CodeEvent, Delivery, Envelope};
+        let (s, dir) = state();
+        let sess = s
+            .db
+            .create_code_session(std::env::temp_dir().to_str().unwrap(), None, "codex", "default")
+            .unwrap();
+        let _rx = s.code.attach_test_agent(&sess.id);
+
+        let r = router_with_debounce(s.clone(), "secret-tok".into(), DAEMON, Duration::from_millis(60));
+        // Auth checks on stream endpoint.
+        assert_eq!(
+            r.clone().oneshot(get(None, "/api/v1/sessions/stream")).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            r.clone().oneshot(get(Some("wrong"), "/api/v1/sessions/stream")).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            r.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/sessions/stream")
+                        .header(header::AUTHORIZATION, "Bearer secret-tok")
+                        .body(Body::empty())
+                        .unwrap()
+                )
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+
+        let res = r.clone().oneshot(get(Some("secret-tok"), "/api/v1/sessions/stream")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let ct = res.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert!(ct.starts_with("text/event-stream"), "unexpected content-type: {ct}");
+        let mut sse = SseReader::new(res);
+
+        let (ev_name, init_body) = sse.next_event(Duration::from_secs(2)).await.expect("initial SSE event");
+        assert_eq!(ev_name.as_deref(), Some("sessions"));
+        assert_eq!(init_body["provider"], DAEMON.provider);
+        assert_eq!(init_body["sessions"][0]["state"], "unknown");
+
+        // Thought-only updates must NOT trigger any SSE push.
+        crate::on_code_event(
+            &s,
+            Envelope {
+                code_session_id: sess.id.clone(),
+                event: CodeEvent::Update {
+                    update: json!({
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": { "type": "text", "text": "private thoughts" }
+                    }),
+                },
+            },
+        );
+        assert!(
+            sse.next_event(Duration::from_millis(160)).await.is_none(),
+            "thoughts must not emit SSE frames"
+        );
+
+        // Rapid burst of user prompt + 10 assistant token chunks within < 10ms should coalesce into 1 SSE event.
+        crate::on_code_event(
+            &s,
+            Envelope {
+                code_session_id: sess.id.clone(),
+                event: CodeEvent::UserPrompt {
+                    prompt_id: "p1".into(),
+                    text: "Stream test".into(),
+                    origin: "human".into(),
+                    attachments: Value::Null,
+                    delivery: Delivery::Sent,
+                },
+            },
+        );
+        for tok in ["One ", "two ", "three ", "four ", "five."] {
+            crate::on_code_event(
+                &s,
+                Envelope {
+                    code_session_id: sess.id.clone(),
+                    event: CodeEvent::Update {
+                        update: json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": tok }
+                        }),
+                    },
+                },
+            );
+        }
+        let (ev_name, body) = sse.next_event(Duration::from_secs(2)).await.expect("coalesced SSE event");
+        assert_eq!(ev_name.as_deref(), Some("sessions"));
+        assert_eq!(body["sessions"][0]["state"], "running");
+        assert_eq!(
+            body["sessions"][0]["activity_preview"]["last_message_text"],
+            "One two three four five."
+        );
+        // No second redundant event from that same burst.
+        assert!(sse.next_event(Duration::from_millis(140)).await.is_none());
+
+        s.db.release_files();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sse_stream_caps_subscribers_and_drops_slow_consumers_without_blocking() {
+        let (s, dir) = state();
+        s.session_status.set_stream_buffer_cap(2);
+        let sess = s
+            .db
+            .create_code_session(std::env::temp_dir().to_str().unwrap(), None, "codex", "default")
+            .unwrap();
+        let r = router_with_debounce(s.clone(), "tok".into(), APP, Duration::from_millis(10));
+
+        // Open MAX_STREAM_SUBSCRIBERS streams -> next returns 503 -> drop one -> next returns 200.
+        let mut streams = Vec::with_capacity(MAX_STREAM_SUBSCRIBERS);
+        for i in 0..MAX_STREAM_SUBSCRIBERS {
+            let res = r.clone().oneshot(get(Some("tok"), "/api/v1/sessions/stream")).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "subscriber {i} should succeed");
+            streams.push(res);
+        }
+        let over_cap = r.clone().oneshot(get(Some("tok"), "/api/v1/sessions/stream")).await.unwrap();
+        assert_eq!(over_cap.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Keep one slow consumer unread (`slow_res`) while freeing the rest.
+        let slow_res = streams.pop().unwrap();
+        drop(streams);
+        tokio::task::yield_now().await;
+        let replacement = r.clone().oneshot(get(Some("tok"), "/api/v1/sessions/stream")).await.unwrap();
+        assert_eq!(replacement.status(), StatusCode::OK);
+        drop(replacement);
+
+        // Emit 5 distinct state updates while `slow_res` has not polled a single chunk beyond initial.
+        // `cap = 2`: initial snapshot uses slot 1, update 1 uses slot 2, update 2 overflows -> closes stream.
+        for i in 1..=5 {
+            let t0 = std::time::Instant::now();
+            s.db.set_code_session_title(&sess.id, &format!("Title {i}"), true).unwrap();
+            s.session_status.notify_changed();
+            assert!(t0.elapsed() < Duration::from_millis(50), "notify_changed must never block");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // Now drain `slow_res`: it must terminate cleanly with EOF rather than growing unboundedly.
+        let mut reader = SseReader::new(slow_res);
+        let mut count = 0usize;
+        while reader.next_event(Duration::from_millis(200)).await.is_some() {
+            count += 1;
+            assert!(count <= 3, "bounded buffer must drop slow subscriber, got {count} events");
+        }
+        assert!((1..=2).contains(&count), "expected 1..=2 buffered events before drop, got {count}");
+
+        s.db.release_files();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_activity_preview_is_bounded_truthful_and_size_capped_on_mesh() {
+        let base = || json!({
+            "id": "s1", "title": "mine", "source": "patchbay_mesh_gateway", "state": "done", "question": null,
+            "stuck_reason": null, "last_activity_at": 5, "navigation_target_uri": null,
+            "observation_freshness": { "basis": "sqlite_poll", "observed_at": 1 },
+            "field_provenance": { "state": "unknown" },
+            "capabilities": { "can_focus": false, "can_answer": false, "answer_type": "none" },
+            "activity_preview": { "active_tool": "stale", "recent": [{ "kind": "tool_running", "text": "stale", "timestamp_ms": 1 }] }
+        });
+        // Unreachable clears any leftover local activity_preview.
+        let unreached_rec = unreached(base());
+        assert!(unreached_rec.get("activity_preview").is_none());
+
+        // Done host sending stale active_tool / tool_running / unknown kinds / thought leaks is scrubbed.
+        let host_done = json!({
+            "id": "s1",
+            "state": "done",
+            "field_provenance": { "state": "live_memory" },
+            "activity_preview": {
+                "active_tool": "should be stripped",
+                "last_tool": format!("cargo_{}", "z".repeat(120)),
+                "last_message_role": "assistant",
+                "last_message_text": format!("Done {}", "w".repeat(300)),
+                "thought": "never forwarded",
+                "recent": [
+                    { "kind": "tool_running", "text": "stale", "timestamp_ms": 1 },
+                    { "kind": "agent_thought", "text": "thought", "timestamp_ms": 2 },
+                    { "kind": "assistant", "text": "ok", "timestamp_ms": 3 },
+                    { "kind": "error", "text": "token=secret123456789012 /Users/bob/x", "timestamp_ms": 4 }
+                ]
+            }
+        });
+        let r = with_host_evidence(base(), &host_done);
+        let ap = &r["activity_preview"];
+        assert!(ap.get("active_tool").is_none(), "done state must strip active_tool");
+        assert!(ap.get("thought").is_none());
+        assert!(ap["last_tool"].as_str().unwrap().chars().count() <= MAX_TOOL_LABEL_CHARS);
+        assert!(ap["last_message_text"].as_str().unwrap().chars().count() <= MAX_SNIPPET_CHARS);
+        let recent = ap["recent"].as_array().unwrap();
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0]["kind"], "assistant");
+        assert_eq!(recent[1]["kind"], "error");
+        assert!(!recent[1]["text"].as_str().unwrap().contains("secret123456789012"));
+
+        // Over-cap mesh envelope drops `activity_preview` rather than blowing OBSERVER_MAX_MESSAGE.
+        let mut env = json!({
+            "observed_at": 1,
+            "provider": "patchbay-mesh",
+            "sessions": [{
+                "id": "s1",
+                "state": "running",
+                "activity_preview": {
+                    "active_tool": "cargo test",
+                    "recent": [{ "kind": "tool_running", "text": "cargo test", "timestamp_ms": 1 }]
+                }
+            }]
+        });
+        strip_previews_over_cap(&mut env, 64);
+        assert!(env["sessions"][0].get("activity_preview").is_none());
     }
 }
