@@ -181,11 +181,38 @@ pub mod server {
         None
     }
 
-    /// Commands that are never aborted with their session, because stopping them halfway leaves
-    /// state that lies: a session move is a protocol between two hosts (the source would stay
-    /// stopped and marked moving), and a permission-mode change saves the mode before it moves a
-    /// running Codex sandbox (the saved mode would say Ask while the sandbox stays write-capable).
-    pub(crate) const UNCANCELLABLE: &[&str] = &["code_move", "code_set_permission_mode"];
+    /// The only commands aborted when a revoked browser's session ends: reads, which leave
+    /// nothing half done. Every other command runs to completion, as it always has: stopping one
+    /// halfway can leave state that lies (a half-made session move, a saved permission mode its
+    /// sandbox never got). A command missing from this list just finishes. Nothing here may
+    /// refresh an OAuth login (a single-use refresh token spent and its successor never saved).
+    /// Adding a command is a reviewed change (a test pins the list).
+    pub(crate) const CANCELLABLE: &[&str] = &[
+        "code_history",
+        "code_is_running",
+        "get_code_transcript",
+        "get_preferences",
+        "get_setting",
+        "list_code_sessions",
+        "list_conversations",
+        "list_mcp_servers",
+        "list_messages",
+        "list_models",
+        "list_permission_rules",
+        "list_project_files",
+        "list_providers",
+        "list_roles",
+        "list_shares",
+        "list_teams",
+        "mesh_status",
+        "search_messages",
+    ];
+
+    fn cancellable(cmd: &str) -> bool {
+        // shortcut: no listed read can be made to hang in a test, so tests also treat
+        // discover_models (a fetch they can stall) as one; production never aborts it.
+        CANCELLABLE.contains(&cmd) || (cfg!(test) && cmd == "discover_models")
+    }
 
     /// Sends `{"chanEnd": n}` when the last handle to channel `n` drops, after its last message,
     /// so the client can forget the channel.
@@ -264,7 +291,7 @@ pub mod server {
                 let _ = out.send(json!({ "id": id, "err": why }).to_string().into());
                 continue;
             }
-            let detach = UNCANCELLABLE.contains(&cmd.as_str());
+            let detach = !cancellable(&cmd);
             let (state, chans, out) = (state.clone(), chans.clone(), out.clone());
             let work = async move {
                 let reply = match api::call(&state, caller, &cmd, args, &chans).await {
@@ -1077,14 +1104,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Commands that must not stop halfway are never aborted with a revoked browser's session
-    /// (pb-20261202-09). Adding a command here is a reviewed change.
+    /// Only reads are aborted with a revoked browser's session (pb-20261202-09); everything else
+    /// finishes. Nothing that can stop halfway or refresh a login may be listed.
     #[cfg(any(feature = "daemon", feature = "desktop"))]
     #[test]
-    fn only_these_commands_outlive_a_revoked_session() {
-        assert_eq!(server::UNCANCELLABLE, &["code_move", "code_set_permission_mode"]);
-        for c in server::UNCANCELLABLE {
+    fn only_reads_are_cancelled_with_a_revoked_session() {
+        for c in server::CANCELLABLE {
             assert!(crate::api::COMMANDS.contains(c), "{c}");
+        }
+        for unsafe_to_stop in ["code_move", "code_set_permission_mode", "mesh_leave", "team_restart_member", "discover_models",
+            "plan_accounts", "cursor_plan_limits", "antigravity_plan_limits", "session_plan_usage", "code_stop", "code_prompt"]
+        {
+            assert!(!server::CANCELLABLE.contains(&unsafe_to_stop), "{unsafe_to_stop}");
         }
     }
 

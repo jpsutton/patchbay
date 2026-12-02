@@ -449,9 +449,10 @@ mod tests {
         assert!(sign_in(&daemon, "sharedtoken").is_some(), "patchbayd keeps its shared token");
     }
 
-    /// A command still running when its device is removed, or Browser access is switched off, is
-    /// cancelled: its outbound request is dropped and no reply comes, also when the browser hung up
-    /// first. Proven with `discover_models` against a provider that accepts and never answers.
+    /// A cancellable command (`ipc::server::CANCELLABLE`) still running when its device is removed,
+    /// or Browser access is switched off, is cancelled: no reply comes, also when the browser hung
+    /// up first. Tests count `discover_models` as cancellable because it can be stalled: a provider
+    /// that accepts and never answers shows the request being dropped.
     #[tokio::test]
     async fn revoking_a_device_cancels_its_running_commands() {
         use futures::{SinkExt, StreamExt};
