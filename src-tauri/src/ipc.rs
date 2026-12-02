@@ -197,6 +197,7 @@ pub mod server {
     /// Serve one signed-in client until `incoming` ends: run each `{"id", "cmd", "args"}` frame
     /// through `api::call`, and queue the replies, channel messages and app events on `out`.
     /// `events` should be subscribed before the client is told it is ready, so it misses nothing.
+    /// Dropping the returned future (a revoked browser) cancels the commands still running.
     pub async fn serve_session<S>(
         state: AppState,
         caller: api::Caller,
@@ -238,7 +239,11 @@ pub mod server {
             })
         };
 
+        // Owns the running commands: dropping this future aborts them (web.rs drops it when a
+        // device is removed or Browser access is switched off, so a revoked caller's work stops).
+        let mut running = tokio::task::JoinSet::new();
         while let Some(text) = incoming.next().await {
+            while running.try_join_next().is_some() {}
             let Ok(mut req) = serde_json::from_str::<Value>(&text) else { continue };
             let id = req["id"].clone();
             let cmd = req["cmd"].as_str().unwrap_or_default().to_owned();
@@ -248,7 +253,7 @@ pub mod server {
                 continue;
             }
             let (state, chans, out) = (state.clone(), chans.clone(), out.clone());
-            tokio::spawn(async move {
+            running.spawn(async move {
                 let reply = match api::call(&state, caller, &cmd, args, &chans).await {
                     Ok(v) => json!({ "id": id, "ok": v }),
                     Err(e) => json!({ "id": id, "err": e.0 }),
@@ -256,6 +261,8 @@ pub mod server {
                 let _ = out.send(reply.to_string().into());
             });
         }
+        // The client hung up on its own: its commands finish, as they always have.
+        running.detach_all();
         if let Some(f) = forward {
             f.abort();
         }

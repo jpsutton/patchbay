@@ -433,6 +433,66 @@ mod tests {
         assert!(sign_in(&daemon, "sharedtoken").is_some(), "patchbayd keeps its shared token");
     }
 
+    /// A command still running when its device is removed, or Browser access is switched off, is
+    /// cancelled: its outbound request is dropped and no reply comes. Proven with `discover_models`
+    /// against a provider that accepts the connection and never answers.
+    #[tokio::test]
+    async fn revoking_a_device_cancels_its_running_commands() {
+        use futures::{SinkExt, StreamExt};
+        use tokio::io::AsyncReadExt;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        for disable in [false, true] {
+            let (st, dir) = state(if disable { "browser-inflight-off" } else { "browser-inflight-rm" });
+            let hang = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let provider: crate::db::Provider = serde_json::from_value(json!({
+                "id": "hang", "name": "hang", "kind": "openai_chat",
+                "baseUrl": format!("http://{}/v1", hang.local_addr().unwrap()),
+            }))
+            .unwrap();
+            st.db.upsert_provider(&provider, Some("k")).unwrap();
+            let devices = Arc::new(Devices::load(&dir));
+            devices.open();
+            let p = devices.start_pairing();
+            let claim = devices.claim(&p.secret, "ua").unwrap();
+            devices.finish("iPad").unwrap();
+            let Poll::Paired(credential) = devices.poll(&claim) else { panic!("not paired") };
+            let ui: crate::browser_access::Assets = Arc::new(|_| None);
+            let cfg = Config { listen: "127.0.0.1:0".parse().unwrap(), ui: Ui::Assets(ui), token: "t".into(), devices: Some(devices.clone()) };
+            let app = router(st, tokio::sync::broadcast::channel(4).0, cfg);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+            ws.send(Ws::text(json!({ "auth": credential }).to_string())).await.unwrap();
+            assert!(ws.next().await.unwrap().unwrap().to_text().unwrap().contains("\"ready\""));
+            ws.send(Ws::text(json!({ "id": 1, "cmd": "discover_models", "args": { "providerId": "hang" } }).to_string()))
+                .await
+                .unwrap();
+            let (mut held, _) = tokio::time::timeout(Duration::from_secs(5), hang.accept()).await.unwrap().unwrap();
+
+            if disable {
+                devices.close();
+            } else {
+                devices.remove(&devices.list()[0]["id"].as_str().unwrap().to_owned()).unwrap();
+            }
+            let mut buf = [0u8; 4096];
+            let dropped = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match held.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            })
+            .await;
+            assert!(dropped.is_ok(), "the revoked device's request is still running (disable={disable})");
+            while let Ok(Some(Ok(m))) = tokio::time::timeout(Duration::from_secs(2), ws.next()).await {
+                assert!(!m.to_text().unwrap_or_default().contains("\"id\":1"), "a revoked device got a reply: {m}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_live_socket_needs_a_device_and_is_cut_when_it_is_removed() {
         use futures::{SinkExt, StreamExt};
