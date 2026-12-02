@@ -1174,7 +1174,9 @@ mod ipc_tests {
             cmd: cmd.into(),
             callback: CallbackFn(0),
             error: CallbackFn(1),
-            url: "tauri://localhost".parse().unwrap(),
+            // The app's own origin: Windows serves it from http://tauri.localhost, elsewhere it is tauri://localhost.
+            // Any other origin is remote and the call is refused with "Plugin not found".
+            url: (if cfg!(windows) { "http://tauri.localhost" } else { "tauri://localhost" }).parse().unwrap(),
             body: InvokeBody::Json(args),
             headers: Default::default(),
             invoke_key: INVOKE_KEY.to_string(),
