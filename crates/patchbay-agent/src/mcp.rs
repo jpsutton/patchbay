@@ -189,6 +189,9 @@ async fn http_request(
     if let Some(s) = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()) {
         *session.lock().await = Some(s.to_owned());
     }
+    if resp.status().is_redirection() {
+        return Err(format!("HTTP {}: the server redirected; Patchbay does not follow redirects with its headers, use the final URL", resp.status()));
+    }
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
@@ -226,7 +229,13 @@ async fn connect_one(cfg: &Value, observer: Option<McpObserver>) -> Result<McpSe
     let kind = cfg["type"].as_str().unwrap_or("stdio");
     let conn = match kind {
         "http" => Conn::Http {
-            http: reqwest::Client::builder().timeout(CALL_TIMEOUT).build().map_err(|e| e.to_string())?,
+            // No redirects: a 3xx would carry the configured headers (often a token) to wherever
+            // the server points (pb-20261124-01).
+            http: reqwest::Client::builder()
+                .timeout(CALL_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| e.to_string())?,
             url: cfg["url"].as_str().ok_or("no url")?.to_owned(),
             headers: pairs(&cfg["headers"]),
             session: Mutex::new(None),
@@ -490,6 +499,43 @@ mod tests {
     fn names_fit_provider_limits() {
         assert_eq!(tool_name("my server", "do.thing"), "mcp__my_server__do_thing");
         assert!(tool_name(&"s".repeat(40), &"t".repeat(40)).len() <= 64);
+    }
+
+    /// An HTTP server's 3xx is not followed: the configured headers (often a token) would go to
+    /// the redirect target. One hit on the server, none on the target, for every redirect status.
+    #[tokio::test]
+    async fn an_http_server_redirect_is_not_followed() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for status in [301u16, 302, 303, 307, 308] {
+            let (first, second) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target_port = target.local_addr().unwrap().port();
+            let hits = second.clone();
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = target.accept().await {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}").await;
+                }
+            });
+            let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin_port = origin.local_addr().unwrap().port();
+            let hits = first.clone();
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = origin.accept().await {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let _ = s.read(&mut [0u8; 16384]).await;
+                    let reply = format!("HTTP/1.1 {status} Redirect\r\nlocation: http://127.0.0.1:{target_port}/mcp\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                    let _ = s.write_all(reply.as_bytes()).await;
+                }
+            });
+            let cfg = json!([{"name": "h", "type": "http", "url": format!("http://127.0.0.1:{origin_port}/mcp"),
+                "headers": [{"name": "authorization", "value": "Bearer TSECRET"}, {"name": "x-api-key", "value": "KSECRET"}]}]);
+            let set = McpSet::connect(&cfg).await;
+            assert!(set.problems.iter().any(|p| p.contains("redirect")), "{status}: {:?}", set.problems);
+            assert_eq!((first.load(Ordering::SeqCst), second.load(Ordering::SeqCst)), (1, 0), "{status}: followed");
+        }
     }
 
     #[tokio::test]
