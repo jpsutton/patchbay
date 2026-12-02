@@ -224,9 +224,10 @@ pub mod server {
 
     /// The turns one browser session started and that are still going. Revoking it stops them,
     /// and any whose command lands after the revoke.
-    // shortcut: a code turn leaves the log at its session's next promptDone, so a prompt queued
-    // behind a running turn is no longer tracked once that earlier turn ends; upgrade by tracking
-    // prompt ids.
+    // shortcut: a code turn is tracked per session, not per prompt, and leaves the log at the
+    // session's next promptDone. So a prompt queued behind a running turn, or submitted just as
+    // the previous turn ends, may be dropped from the log and then survive a revoke; upgrade by
+    // tracking prompt ids (needs the agent's turn-start event to carry one).
     #[derive(Clone, Default)]
     pub struct TurnLog(Arc<Shared>);
 
