@@ -3813,24 +3813,24 @@ fn sigkill_on_a_test_instance_leaves_mid_turn_flags_for_the_relaunch() {
     let script = dir.join("hold.py");
     std::fs::write(
         &script,
-        "import sqlite3, sys, time\nconn = sqlite3.connect(sys.argv[1], timeout=10)\nconn.execute(\"UPDATE code_sessions SET active_turn_since = CAST(strftime('%s','now') AS INTEGER)*1000 WHERE id = ?\", (sys.argv[2],))\nconn.commit()\nwhile True: time.sleep(1)\n",
+        "import sqlite3, sys, time\nconn = sqlite3.connect(sys.argv[1], timeout=10)\nconn.execute(\"UPDATE code_sessions SET active_turn_since = CAST(strftime('%s','now') AS INTEGER)*1000 WHERE id = ?\", (sys.argv[2],))\nconn.commit()\nprint('flagged', flush=True)\nwhile True: time.sleep(1)\n",
     )
     .unwrap();
     let mut child = Command::new("python3")
         .arg(&script)
         .arg(&path)
         .arg(&mid.id.clone())
+        .stdout(std::process::Stdio::piped())
         .spawn()
         .expect("spawn holder");
-    let mut flagged = false;
-    for _ in 0..400 {
-        let db = crate::db::Db::open(&path).unwrap();
-        if db.code_session_active_turn(&mid.id).unwrap().is_some() {
-            flagged = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
+    // Wait for the child to say it committed, rather than polling the database: every
+    // `Db::open` rewrites the sync triggers (a write), and polling with it starved the child's
+    // UPDATE until its busy timeout ran out ("database is locked" on Windows, pb-20261113-04).
+    // Bounded by the child's own 10s busy timeout: it prints the line or exits (EOF).
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.take().unwrap()), &mut line).unwrap();
+    assert_eq!(line.trim(), "flagged", "the child committed the mid-turn flag (child exit: {:?})", child.try_wait());
+    let flagged = crate::db::Db::open(&path).unwrap().code_session_active_turn(&mid.id).unwrap().is_some();
     assert!(flagged, "the child set the mid-turn flag");
     // SIGKILL: no handler, no destructor, no chance to clear anything.
     child.kill().expect("SIGKILL");
