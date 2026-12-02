@@ -371,9 +371,26 @@ pub mod server {
 
     /// Write a new token and start serving the socket for `data_dir`. Call it with the folder's
     /// lock held (after `open_state`): the lock makes any socket already there a stale one.
+    /// On failure no token is left in the folder, a stale one included.
     pub fn start(state: AppState, events: Events, data_dir: &Path) -> Result<()> {
-        let token: Arc<str> = write_token(data_dir)?.into();
+        // A stale token goes first: a client that connects before the new one is written finds
+        // none (and retries) rather than an old one.
+        match std::fs::remove_file(data_dir.join(TOKEN_FILE)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).context("removing the previous IPC token");
+            }
+            _ => {}
+        }
+        let r = listen(state, events, data_dir);
+        if r.is_err() {
+            let _ = std::fs::remove_file(data_dir.join(TOKEN_FILE));
+        }
+        r
+    }
 
+    // The socket or pipe is made before the token is written: if the name is taken (on Windows,
+    // another local user can create the pipe first), there is no fresh token for its holder to use.
+    fn listen(state: AppState, events: Events, data_dir: &Path) -> Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -382,6 +399,7 @@ pub mod server {
             let listener =
                 tokio::net::UnixListener::bind(&path).with_context(|| format!("listening on {}", path.display()))?;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            let token: Arc<str> = write_token(data_dir)?.into();
             tokio::spawn(async move {
                 loop {
                     match listener.accept().await {
@@ -408,6 +426,7 @@ pub mod server {
             let first = sd
                 .create(ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true), &name)
                 .with_context(|| format!("creating pipe {name}"))?;
+            let token: Arc<str> = write_token(data_dir)?.into();
             tokio::spawn(async move {
                 let mut server = first;
                 loop {
@@ -445,13 +464,23 @@ pub mod server {
 
     fn write_token(data_dir: &Path) -> Result<String> {
         let token = hex::encode(rand::random::<[u8; 32]>());
+        let path = data_dir.join(TOKEN_FILE);
+        // A new file (so 0600 applies, not a leftover's mode) renamed into place: a client never
+        // reads a partial token.
+        let tmp = data_dir.join(format!("{TOKEN_FILE}.tmp"));
+        let _ = std::fs::remove_file(&tmp);
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-        let path = data_dir.join(TOKEN_FILE);
-        std::io::Write::write_all(&mut opts.open(&path)?, token.as_bytes())
-            .with_context(|| format!("writing {}", path.display()))?;
+        let written = opts
+            .open(&tmp)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, token.as_bytes()))
+            .and_then(|()| std::fs::rename(&tmp, &path));
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("writing {}", path.display()));
+        }
         Ok(token)
     }
 
@@ -571,11 +600,20 @@ pub mod client {
             #[cfg(unix)]
             let io = tokio::net::UnixStream::connect(socket_path(data_dir)).await.map_err(AttachError::Unreachable)?;
             #[cfg(windows)]
+            // Identification only: whoever holds the pipe can learn who connected, never act as them.
+            // Also tokio's default (named_pipe.rs `ClientOptions::new`, tokio 1.52), pinned here so a
+            // dependency change can't widen it.
             let io = tokio::net::windows::named_pipe::ClientOptions::new()
+                .security_qos_flags(windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION)
                 .open(pipe_name(data_dir))
                 .map_err(AttachError::Unreachable)?;
 
-            let token = read_token(data_dir).map_err(AttachError::Other)?;
+            // The server makes its socket before its token: none yet means not ready, like no socket.
+            let token = read_token(data_dir).map_err(|e| match e.downcast::<std::io::Error>() {
+                Ok(e) if e.kind() == std::io::ErrorKind::NotFound => AttachError::Unreachable(e),
+                Ok(e) => AttachError::Other(e.into()),
+                Err(e) => AttachError::Other(e),
+            })?;
             let (r, mut w) = tokio::io::split(io);
             let mut r = BufReader::new(r);
             let (version, owner) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&mut r, &mut w, &token))
@@ -949,6 +987,66 @@ mod tests {
         let list = conn.call("list_prompts", json!({}), &no_chans).await.unwrap();
         assert!(list.as_array().unwrap().is_empty());
         drop(conn);
+        server::cleanup(&dir);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Another process already holds the pipe name: start fails and leaves no token in the folder,
+    /// neither a fresh one nor the stale one from an earlier run.
+    #[cfg(all(windows, any(feature = "daemon", feature = "desktop")))]
+    #[tokio::test]
+    async fn a_squatted_pipe_gets_no_token() {
+        use tokio::net::windows::named_pipe::ServerOptions;
+
+        let dir = crate::test_support::short_dir("ipc-pipe-squat");
+        let events: server::Events = tokio::sync::broadcast::channel(64).0;
+        let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
+        let squatter = ServerOptions::new().first_pipe_instance(true).create(pipe_name(&dir)).unwrap();
+        std::fs::write(dir.join(TOKEN_FILE), "stale").unwrap();
+        assert!(server::start(state.clone(), events.clone(), &dir).is_err());
+        assert!(!dir.join(TOKEN_FILE).exists(), "a token was left for the pipe's holder");
+        // Order, not just cleanup: with the token's write blocked as well, the failure is the pipe,
+        // so no token write was attempted before the pipe was ours.
+        std::fs::create_dir_all(dir.join(format!("{TOKEN_FILE}.tmp")).join("x")).unwrap();
+        let e = format!("{:#}", server::start(state, events, &dir).unwrap_err());
+        assert!(e.contains("creating pipe") && !e.contains("writing"), "{e}");
+        drop(squatter);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The socket can't be bound: start fails and leaves no token in the folder, neither a fresh
+    /// one nor the stale one from an earlier run.
+    #[cfg(all(unix, any(feature = "daemon", feature = "desktop")))]
+    #[tokio::test]
+    async fn a_socket_that_cant_bind_gets_no_token() {
+        let dir = crate::test_support::short_dir("ipc-bind-fail");
+        let events: server::Events = tokio::sync::broadcast::channel(64).0;
+        let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
+        // A non-empty directory where the socket goes: start can't remove it, so bind fails.
+        std::fs::create_dir_all(socket_path(&dir).join("x")).unwrap();
+        std::fs::write(dir.join(TOKEN_FILE), "stale").unwrap();
+        assert!(server::start(state.clone(), events.clone(), &dir).is_err());
+        assert!(!dir.join(TOKEN_FILE).exists(), "a token was left with no socket to use it");
+        // Order, not just cleanup: with the token's write blocked as well, the failure is the bind,
+        // so no token write was attempted before the socket existed.
+        std::fs::create_dir_all(dir.join(format!("{TOKEN_FILE}.tmp")).join("x")).unwrap();
+        let e = format!("{:#}", server::start(state, events, &dir).unwrap_err());
+        assert!(e.contains("listening on") && !e.contains("writing"), "{e}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A socket with no token yet (the server is between the two) reads as not ready, which the
+    /// app's startup retries, rather than as a hard error.
+    #[cfg(all(unix, any(feature = "daemon", feature = "desktop")))]
+    #[tokio::test]
+    async fn a_socket_without_its_token_is_not_ready_yet() {
+        let dir = crate::test_support::short_dir("ipc-no-token");
+        let events: server::Events = tokio::sync::broadcast::channel(64).0;
+        let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
+        server::start(state, events, &dir).unwrap();
+        std::fs::remove_file(dir.join(TOKEN_FILE)).unwrap();
+        let r = client::Conn::open(&dir, true, std::sync::Arc::new(|_, _| {}), || {}).await;
+        assert!(matches!(r, Err(client::AttachError::Unreachable(_))), "{:?}", r.err());
         server::cleanup(&dir);
         let _ = std::fs::remove_dir_all(dir);
     }
