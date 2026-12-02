@@ -883,7 +883,7 @@ fn dispatch<R: tauri::Runtime>(invoke: tauri::ipc::Invoke<R>) {
     let resolver = invoke.resolver;
     tauri::async_runtime::spawn(async move {
         let r = match (state, link) {
-            (Some(state), _) => crate::api::call(&state, &cmd, args, &chans).await.map_err(|e| e.0),
+            (Some(state), _) => crate::api::call(&state, crate::api::Caller::Desktop, &cmd, args, &chans).await.map_err(|e| e.0),
             (None, Some(link)) if cmd == "set_preferences" => link.set_preferences(args, &chans).await,
             (None, Some(link)) => link.call(&cmd, args, &chans).await,
             (None, None) => Err("Patchbay is still starting".to_owned()),

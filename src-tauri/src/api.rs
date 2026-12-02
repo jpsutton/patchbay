@@ -12,6 +12,26 @@ use serde_json::Value;
 
 use crate::*;
 
+/// Who is calling a command. Every caller names itself; there is no default, so a new transport
+/// cannot inherit the desktop window's rights by leaving it out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Caller {
+    /// The desktop app's own window, through Tauri's IPC.
+    Desktop,
+    /// A local command-line tool on the IPC socket (ipc.rs).
+    Socket,
+    /// A browser on a web socket: patchbayd's web UI or a device paired under Browser access.
+    Web,
+}
+
+/// Why `caller` may not run `cmd`, or `None`. Browser access (pairing, devices, listener) is the
+/// desktop window's alone: a paired browser must not mint devices, read the pairing secret or
+/// rebind the listener.
+pub fn refusal(caller: Caller, cmd: &str) -> Option<String> {
+    (cmd.starts_with("browser_") && caller != Caller::Desktop)
+        .then(|| "Browser access is managed only in the Patchbay app".to_owned())
+}
+
 /// Delivers one message to a frontend channel; false once the other end is gone.
 pub type ChanSend = Arc<dyn Fn(Value) -> bool + Send + Sync>;
 /// Opens the frontend channel named by an id (`__CHANNEL__:<n>`, a serialized JS `Channel`).
@@ -88,7 +108,10 @@ macro_rules! commands {
 
         /// Run command `cmd` with `args` (a JSON object).
         #[allow(unused_mut, unused_variables)]
-        pub async fn call(state: &AppState, cmd: &str, mut args: Value, chans: &ChanFactory) -> CmdResult<Value> {
+        pub async fn call(state: &AppState, caller: Caller, cmd: &str, mut args: Value, chans: &ChanFactory) -> CmdResult<Value> {
+            if let Some(why) = refusal(caller, cmd) {
+                return Err(CmdError(why));
+            }
             match cmd {
                 $(stringify!($name) => {
                     let r = $name(state, $(arg(&mut args, stringify!($a), chans)?),*).await?;

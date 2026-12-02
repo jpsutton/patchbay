@@ -16,6 +16,7 @@
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -93,6 +94,10 @@ pub struct Devices {
     inner: Mutex<Inner>,
     /// Closes live sockets: `Some(id)` one device, `None` all of them.
     kick: broadcast::Sender<Option<String>>,
+    /// Browser access is on. Off, no credential signs in (fail closed: off until `open`).
+    enabled: AtomicBool,
+    /// Bumped by every `open` and `close`: a connection made under an older epoch is refused.
+    epoch: AtomicU64,
 }
 
 /// What the desktop shows while a pairing runs.
@@ -124,15 +129,23 @@ impl Devices {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        Self { path, inner: Mutex::new(Inner { devices, ..Inner::default() }), kick: broadcast::channel(16).0 }
+        Self {
+            path,
+            inner: Mutex::new(Inner { devices, ..Inner::default() }),
+            kick: broadcast::channel(16).0,
+            enabled: AtomicBool::new(false),
+            epoch: AtomicU64::new(0),
+        }
     }
 
     fn save(&self, g: &mut Inner) {
         g.persisted_at = now_ms();
         let Ok(json) = serde_json::to_string_pretty(&g.devices) else { return };
         let tmp = self.path.with_extension("tmp");
+        // A leftover temp file would keep its own (maybe wider) mode through the rename.
+        let _ = std::fs::remove_file(&tmp);
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
         let written = opts
@@ -151,7 +164,7 @@ impl Devices {
     /// The device holding `credential`, marking it seen. `None` for anything else, including the
     /// shared web token.
     pub fn authenticate(&self, credential: &str) -> Option<String> {
-        if credential.is_empty() || credential.len() > 256 {
+        if !self.enabled.load(Ordering::SeqCst) || credential.is_empty() || credential.len() > 256 {
             return None;
         }
         let want = hash(credential);
@@ -195,10 +208,31 @@ impl Devices {
         let _ = self.kick.send(None);
     }
 
-    /// Drop every live browser socket, keeping the paired devices (Browser access switched off).
-    pub fn disconnect_all(&self) {
+    /// A listener starts (or restarts): devices may sign in again, and every connection made
+    /// under the previous listener is cut. Returns the new epoch for `live`.
+    pub fn open(&self) -> u64 {
+        let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        self.enabled.store(true, Ordering::SeqCst);
+        let _ = self.kick.send(None);
+        epoch
+    }
+
+    /// Browser access switched off: no device signs in, every live connection is cut, the
+    /// pairing ends. The paired devices are kept.
+    pub fn close(&self) {
+        self.enabled.store(false, Ordering::SeqCst);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         lock(&self.inner).pairing = None;
         let _ = self.kick.send(None);
+    }
+
+    /// Whether a connection made under `epoch` may still be served.
+    pub fn live(&self, epoch: u64) -> bool {
+        self.enabled.load(Ordering::SeqCst) && self.epoch.load(Ordering::SeqCst) == epoch
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
     }
 
     pub fn start_pairing(&self) -> PairingView {
@@ -369,7 +403,7 @@ impl Hub {
         let (enabled, listen) = settings(state);
         if !self.available() || !enabled {
             *lock(&self.status) = Status::default();
-            state.browser.devices.disconnect_all();
+            state.browser.devices.close();
             if self.available() && lock(&self.shares_stop).is_none() {
                 // The listener being stopped still holds the port for a moment.
                 let state = state.clone();
@@ -382,6 +416,8 @@ impl Hub {
             }
             return;
         }
+        // Before the router is built: it serves only this epoch's connections.
+        self.devices.open();
         let stop = Arc::new(Notify::new());
         *lock(&self.stop) = Some(stop.clone());
         let state = state.clone();
@@ -598,7 +634,9 @@ mod tests {
     fn devices() -> (Devices, PathBuf) {
         let dir = std::env::temp_dir().join(format!("pb-browser-{}", hex::encode(rand::random::<[u8; 6]>())));
         std::fs::create_dir_all(&dir).unwrap();
-        (Devices::load(&dir), dir)
+        let d = Devices::load(&dir);
+        d.open();
+        (d, dir)
     }
 
     /// Pair a browser end to end and return its credential.
@@ -678,7 +716,40 @@ mod tests {
         let cred = pair(&d, "A");
         let file = std::fs::read_to_string(dir.join(DEVICES_FILE)).unwrap();
         assert!(!file.contains(&cred));
-        assert!(Devices::load(&dir).authenticate(&cred).is_some());
+        let reloaded = Devices::load(&dir);
+        assert!(reloaded.authenticate(&cred).is_none(), "off until a listener opens it");
+        reloaded.open();
+        assert!(reloaded.authenticate(&cred).is_some());
+        // A wider leftover temp file must not carry its mode onto the saved list.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = dir.join(DEVICES_FILE).with_extension("tmp");
+            std::fs::write(&tmp, "{}").unwrap();
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+            pair(&d, "B");
+            let mode = std::fs::metadata(dir.join(DEVICES_FILE)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn switching_off_signs_every_device_out_until_it_is_on_again() {
+        let (d, _dir) = devices();
+        let cred = pair(&d, "A");
+        let epoch = d.epoch();
+        assert!(d.live(epoch) && d.authenticate(&cred).is_some());
+        let mut kicks = d.subscribe_kick();
+        d.start_pairing();
+        d.close();
+        assert_eq!(kicks.try_recv().unwrap(), None, "live sockets are cut");
+        assert!(d.authenticate(&cred).is_none(), "no sign-in while off");
+        assert!(!d.live(epoch), "connections made before are refused");
+        assert!(d.pairing().is_none());
+        assert_eq!(d.list().len(), 1, "the paired devices are kept");
+        let next = d.open();
+        assert!(d.authenticate(&cred).is_some(), "on again, the device signs in");
+        assert!(!d.live(epoch) && d.live(next), "but only on the new listener");
     }
 
     #[tokio::test]

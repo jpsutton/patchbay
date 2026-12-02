@@ -63,6 +63,8 @@ struct Ctx {
     ui: Arc<Ui>,
     token: Arc<str>,
     devices: Option<Arc<Devices>>,
+    /// The Browser access listener this router serves (`Devices::live`); 0 for patchbayd.
+    epoch: u64,
     /// Sockets that have not yet presented the token; see `PRE_AUTH_SLOTS`.
     pre_auth: Arc<Semaphore>,
     auth_timeout: Duration,
@@ -115,7 +117,8 @@ pub fn router(state: AppState, events: Events, cfg: Config) -> Router {
     // token file, so one discovery path covers a daemon-only, app-only or both-running host.
     let surface = if cfg.devices.is_some() { crate::session_status::APP } else { crate::session_status::DAEMON };
     let status = crate::session_status::router(state.clone(), cfg.token.clone(), surface);
-    let ctx = Ctx { state, events, ui: Arc::new(cfg.ui), token: cfg.token.into(), devices: cfg.devices,
+    let epoch = cfg.devices.as_ref().map_or(0, |d| d.epoch());
+    let ctx = Ctx { state, events, ui: Arc::new(cfg.ui), token: cfg.token.into(), devices: cfg.devices, epoch,
         pre_auth: Arc::new(Semaphore::new(PRE_AUTH_SLOTS)), auth_timeout: AUTH_TIMEOUT };
     // Share tokens are opaque capabilities; this route takes no path argument, so there is nothing
     // to traverse. It is registered before the static fallback so `/share/<token>` is never treated
@@ -133,7 +136,23 @@ pub fn router(state: AppState, events: Events, cfg: Config) -> Router {
             .route("/pair/claim", post(pair_claim))
             .route("/pair/poll/{claim}", get(pair_poll));
     }
-    app.fallback(get(static_file)).with_state(ctx).merge(status)
+    let gate = ctx.devices.clone();
+    let app = app.fallback(get(static_file)).with_state(ctx).merge(status);
+    match gate {
+        // Switching Browser access off or restarting it cuts this listener's kept-alive
+        // connections: their next request, of any route, is refused and the connection closed.
+        Some(devices) => app.layer(axum::middleware::from_fn(move |req: Request, next: axum::middleware::Next| {
+            let live = devices.live(epoch);
+            async move {
+                if live {
+                    next.run(req).await
+                } else {
+                    (StatusCode::SERVICE_UNAVAILABLE, [(header::CONNECTION, "close")], "Browser access is off").into_response()
+                }
+            }
+        })),
+        None => app,
+    }
 }
 
 async fn ws(State(ctx): State<Ctx>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
@@ -155,7 +174,7 @@ async fn ws(State(ctx): State<Ctx>, headers: HeaderMap, upgrade: WebSocketUpgrad
 /// Browser access the shared token opens nothing here: only a paired device's credential does.
 fn sign_in(ctx: &Ctx, given: &str) -> Option<String> {
     match &ctx.devices {
-        Some(d) => d.authenticate(given),
+        Some(d) => d.authenticate(given).filter(|_| d.live(ctx.epoch)),
         None => token_matches(given, &ctx.token).then(String::new),
     }
 }
@@ -173,6 +192,8 @@ fn same_origin(headers: &HeaderMap) -> bool {
 
 async fn conn(ctx: Ctx, socket: WebSocket, permit: OwnedSemaphorePermit) {
     let (mut sink, mut stream) = socket.split();
+    // Subscribed before sign-in: a remove or switch-off racing the sign-in still reaches this socket.
+    let mut kicked = ctx.devices.as_ref().map(|d| d.subscribe_kick());
 
     // The first frame must be the token: a paired device's credential when Browser access runs
     // the server (the shared token is deliberately not accepted there), else the shared token.
@@ -191,7 +212,6 @@ async fn conn(ctx: Ctx, socket: WebSocket, permit: OwnedSemaphorePermit) {
     };
 
     // Removing a device, rotating all, or switching Browser access off cuts live sockets too.
-    let mut kicked = ctx.devices.as_ref().map(|d| d.subscribe_kick());
     let events = ctx.events.subscribe();
     let (tx, mut rx) = mpsc::unbounded_channel::<Arc<str>>();
     let _ = tx.send(ready_frame(&ctx.state));
@@ -209,14 +229,16 @@ async fn conn(ctx: Ctx, socket: WebSocket, permit: OwnedSemaphorePermit) {
         })
     });
     let incoming = std::pin::pin!(incoming);
-    let session = serve_session(ctx.state.clone(), events, incoming, tx);
+    let session = serve_session(ctx.state.clone(), crate::api::Caller::Web, events, incoming, tx);
     let kick = async {
         let Some(rx) = kicked.as_mut() else { return std::future::pending().await };
         loop {
             match rx.recv().await {
                 Ok(None) => return,
                 Ok(Some(id)) if id == device_id => return,
-                Ok(Some(_)) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                // Missed kicks may have named this device: close; the browser signs in again.
+                Err(broadcast::error::RecvError::Lagged(_)) => return,
+                Ok(Some(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => return std::future::pending().await,
             }
         }
@@ -351,7 +373,11 @@ mod tests {
 
     fn app(tag: &str, with_devices: bool) -> (Router, Option<Arc<Devices>>, PathBuf) {
         let (st, dir) = state(tag);
-        let devices = with_devices.then(|| Arc::new(Devices::load(&dir)));
+        let devices = with_devices.then(|| {
+            let d = Devices::load(&dir);
+            d.open();
+            Arc::new(d)
+        });
         let ui: crate::browser_access::Assets = Arc::new(|p| (p == "index.html").then(|| (b"<html>".to_vec(), "text/html".into())));
         let cfg = Config { listen: "127.0.0.1:0".parse().unwrap(), ui: Ui::Assets(ui), token: "sharedtoken".into(), devices: devices.clone() };
         (router(st, tokio::sync::broadcast::channel(4).0, cfg), devices, dir)
@@ -392,6 +418,7 @@ mod tests {
             ui: Arc::new(Ui::Dir(PathBuf::new())),
             token: "sharedtoken".into(),
             devices: Some(devices.clone()),
+            epoch: devices.epoch(),
             pre_auth: Arc::new(Semaphore::new(PRE_AUTH_SLOTS)),
             auth_timeout: AUTH_TIMEOUT,
         };
@@ -439,6 +466,137 @@ mod tests {
         })
         .await;
         assert!(end.is_ok(), "removing a device closes its live socket");
+    }
+
+    /// Switching Browser access off is a kill switch: the live socket closes, a kept-alive HTTP
+    /// connection is refused on its next request, and the credential no longer signs in.
+    #[tokio::test]
+    async fn switching_browser_access_off_cuts_live_connections_and_refuses_sign_in() {
+        use futures::{SinkExt, StreamExt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        let (app, devices, _dir) = app("browser-off", true);
+        let devices = devices.unwrap();
+        let p = devices.start_pairing();
+        let claim = devices.claim(&p.secret, "ua").unwrap();
+        devices.finish("iPad").unwrap();
+        let Poll::Paired(credential) = devices.poll(&claim) else { panic!("not paired") };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let url = format!("ws://{addr}/ws");
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        ws.send(Ws::text(json!({ "auth": credential }).to_string())).await.unwrap();
+        assert!(ws.next().await.unwrap().unwrap().to_text().unwrap().contains("\"ready\""));
+        async fn get(c: &mut tokio::net::TcpStream) -> String {
+            c.write_all(b"GET /pair/info HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = tokio::time::timeout(Duration::from_secs(5), c.read(&mut buf)).await.unwrap().unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        }
+        let mut kept = tokio::net::TcpStream::connect(addr).await.unwrap();
+        assert!(get(&mut kept).await.starts_with("HTTP/1.1 200"), "the kept-alive connection works while on");
+
+        devices.close();
+        let end = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(Ok(m)) = ws.next().await {
+                if m.is_close() {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(end.is_ok(), "switching off closes the live socket");
+        let refused = get(&mut kept).await;
+        assert!(refused.starts_with("HTTP/1.1 503"), "{refused}");
+        assert!(refused.to_ascii_lowercase().contains("connection: close"), "{refused}");
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(5), kept.read(&mut buf)).await.unwrap().unwrap_or(0);
+        assert_eq!(n, 0, "and the connection is closed");
+
+        // Switched on again under a new listener, this one's connections stay refused.
+        devices.open();
+        let refused = tokio::net::TcpStream::connect(addr).await;
+        if let Ok(mut c) = refused {
+            assert!(get(&mut c).await.starts_with("HTTP/1.1 503"));
+        }
+    }
+
+    /// #535's pre-auth limits, pinned: Browser access serves through the same `ws`/`conn`.
+    #[test]
+    fn the_pre_auth_limits_are_unchanged() {
+        assert_eq!(WS_MAX_MESSAGE, 28 * 1024 * 1024);
+        assert_eq!(PRE_AUTH_SLOTS, 8);
+        assert_eq!(AUTH_TIMEOUT, Duration::from_secs(3));
+        assert_eq!(AUTH_FRAME_MAX, 4096);
+    }
+
+    struct NoHooks;
+    impl crate::DesktopHooks for NoHooks {
+        fn validate_shortcut(&self, _: &str) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        fn set_quick_shortcut(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn apply_title_bar(&self, _: &str) {}
+    }
+
+    /// On the desktop (`DesktopHooks` set) a paired browser is the full UI: commands off the app
+    /// socket's list run and app events arrive. Browser access itself stays the desktop window's,
+    /// on the desktop's web socket and on patchbayd's alike.
+    #[tokio::test]
+    async fn a_web_socket_runs_the_ui_but_never_manages_browser_access() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        async fn next<S: futures::Stream<Item = Result<Ws, tokio_tungstenite::tungstenite::Error>> + Unpin>(ws: &mut S) -> Value {
+            let m = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
+            serde_json::from_str(m.to_text().unwrap()).unwrap()
+        }
+        for with_devices in [true, false] {
+            let (st, dir) = state(if with_devices { "browser-caller-1" } else { "browser-caller-2" });
+            if with_devices {
+                let _ = st.desktop.set(Arc::new(NoHooks));
+            }
+            let devices = with_devices.then(|| {
+            let d = Devices::load(&dir);
+            d.open();
+            Arc::new(d)
+        });
+            let auth = match &devices {
+                Some(d) => {
+                    let p = d.start_pairing();
+                    let claim = d.claim(&p.secret, "ua").unwrap();
+                    d.finish("iPad").unwrap();
+                    let Poll::Paired(c) = d.poll(&claim) else { panic!("not paired") };
+                    c
+                }
+                None => "sharedtoken".to_owned(),
+            };
+            let events: Events = tokio::sync::broadcast::channel(16).0;
+            let ui: crate::browser_access::Assets = Arc::new(|_| None);
+            let cfg = Config { listen: "127.0.0.1:0".parse().unwrap(), ui: Ui::Assets(ui), token: "sharedtoken".into(), devices };
+            let app = router(st, events.clone(), cfg);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+            ws.send(Ws::text(json!({ "auth": auth }).to_string())).await.unwrap();
+            assert_eq!(next(&mut ws).await["ready"], true);
+            for (id, cmd) in [(1, "browser_access_status"), (2, "browser_pair_start"), (3, "browser_access_set"), (4, "browser_rotate_all")] {
+                ws.send(Ws::text(json!({ "id": id, "cmd": cmd, "args": {} }).to_string())).await.unwrap();
+                let r = next(&mut ws).await;
+                assert_eq!(r["id"], id);
+                assert!(r["err"].as_str().unwrap_or_default().contains("only in the Patchbay app"), "{cmd} ran over the web: {r}");
+            }
+            ws.send(Ws::text(json!({ "id": 9, "cmd": "list_prompts", "args": {} }).to_string())).await.unwrap();
+            let r = next(&mut ws).await;
+            assert!(r["ok"].is_array(), "an off-socket-list command runs for a browser: {r}");
+            let _ = events.send(r#"{"event":"test://ping","payload":1}"#.into());
+            assert_eq!(next(&mut ws).await["event"], "test://ping", "a browser gets app events");
+        }
     }
 
     #[tokio::test]
@@ -494,6 +652,7 @@ mod tests {
             ui: Arc::new(Ui::Dir(PathBuf::new())),
             token: TOKEN.into(),
             devices: None,
+            epoch: 0,
             pre_auth: pre_auth.clone(),
             auth_timeout,
         };
