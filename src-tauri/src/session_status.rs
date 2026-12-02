@@ -2757,10 +2757,13 @@ mod tests {
         // Emit 5 distinct state updates while `slow_res` has not polled a single chunk beyond initial.
         // `cap = 2`: initial snapshot uses slot 1, update 1 uses slot 2, update 2 overflows -> closes stream.
         for i in 1..=5 {
-            let t0 = std::time::Instant::now();
             s.db.set_code_session_title(&sess.id, &format!("Title {i}"), true).unwrap();
+            // Time only the call (not the DB write, which is slow under load). A blocked send on a
+            // full subscriber buffer waits on the unread consumer indefinitely, so a generous bound
+            // still catches the defect without depending on scheduler speed.
+            let t0 = std::time::Instant::now();
             s.session_status.notify_changed();
-            assert!(t0.elapsed() < Duration::from_millis(50), "notify_changed must never block");
+            assert!(t0.elapsed() < Duration::from_secs(2), "notify_changed must never block");
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
 
