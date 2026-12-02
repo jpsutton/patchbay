@@ -218,18 +218,8 @@ async fn conn(ctx: Ctx, socket: WebSocket, permit: OwnedSemaphorePermit) {
     let events = ctx.events.subscribe();
     // Sees its turns end, also after the browser hangs up.
     let turns = TurnLog::default();
-    let observer = {
-        let (mut tail, turns) = (ctx.events.subscribe(), turns.clone());
-        tokio::spawn(async move {
-            loop {
-                match tail.recv().await {
-                    Ok(e) => turns.observe(&e),
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        })
-    };
+    turns.attach(ctx.events.subscribe());
+    let observer = { let turns = turns.clone(); tokio::spawn(async move { turns.pump().await }) };
     let (tx, mut rx) = mpsc::unbounded_channel::<Arc<str>>();
     let _ = tx.send(ready_frame(&ctx.state));
     let writer = tokio::spawn(async move {

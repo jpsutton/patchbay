@@ -228,7 +228,18 @@ pub mod server {
     // behind a running turn is no longer tracked once that earlier turn ends; upgrade by tracking
     // prompt ids.
     #[derive(Clone, Default)]
-    pub struct TurnLog(Arc<(std::sync::Mutex<Log>, tokio::sync::Notify)>);
+    pub struct TurnLog(Arc<Shared>);
+
+    #[derive(Default)]
+    struct Shared {
+        log: std::sync::Mutex<Log>,
+        /// Signalled whenever the log changes.
+        changed: tokio::sync::Notify,
+        /// The app events the browser is sent: the turns' ends are read from them, in order with
+        /// `begin`, which first applies every event already queued.
+        events: tokio::sync::Mutex<Option<broadcast::Receiver<Arc<str>>>>,
+        wake: tokio::sync::Notify,
+    }
 
     impl TurnLog {
         fn of(cmd: &str, args: &Value) -> Option<Turn> {
@@ -244,30 +255,68 @@ pub mod server {
         }
 
         fn log(&self) -> std::sync::MutexGuard<'_, Log> {
-            self.0.0.lock().unwrap()
+            self.0.log.lock().unwrap()
         }
 
-        /// A turn command is about to run. Its turn is logged now: it can be over before the
-        /// command returns, and its ending removes it.
-        fn begin(&self, turn: &Turn) {
-            let mut g = self.log();
-            g.inflight += 1;
-            if !g.revoked && !g.turns.contains(turn) {
-                g.turns.push(turn.clone());
+        /// Reads the app events from `rx`; `pump` must run for them to be applied while idle.
+        pub fn attach(&self, rx: broadcast::Receiver<Arc<str>>) {
+            *self.0.events.try_lock().expect("attached before use") = Some(rx);
+        }
+
+        /// Applies app events as they come, until the events end.
+        pub async fn pump(&self) {
+            loop {
+                let mut g = self.0.events.lock().await;
+                let Some(rx) = g.as_mut() else { return };
+                tokio::select! {
+                    _ = self.0.wake.notified() => {}
+                    r = rx.recv() => match r {
+                        Ok(e) => self.apply(&e),
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => return,
+                    },
+                }
             }
         }
 
+        async fn drain(&self) {
+            self.0.wake.notify_one();
+            if let Some(rx) = self.0.events.lock().await.as_mut() {
+                loop {
+                    match rx.try_recv() {
+                        Ok(e) => self.apply(&e),
+                        Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+
+        /// A turn command is about to run. Its turn is logged now: it can be over before the
+        /// command returns, and its ending removes it. Events that came before it are applied
+        /// first, so an earlier turn's end never removes this one. True when this logged it.
+        async fn begin(&self, turn: &Turn) -> bool {
+            self.drain().await;
+            let mut g = self.log();
+            g.inflight += 1;
+            let add = !g.revoked && !g.turns.contains(turn);
+            if add {
+                g.turns.push(turn.clone());
+            }
+            add
+        }
+
         /// The command returned: `ok` says it started its turn.
-        async fn finish(&self, state: &AppState, turn: Turn, ok: bool) {
+        async fn finish(&self, state: &AppState, turn: Turn, ok: bool, added: bool) {
             let revoked = {
                 let mut g = self.log();
                 g.inflight -= 1;
-                if !ok {
+                if !ok && added {
                     g.turns.retain(|t| *t != turn);
                 }
                 g.revoked
             };
-            self.0.1.notify_one();
+            self.0.changed.notify_one();
             if revoked && ok {
                 stop(state, turn).await;
             }
@@ -275,11 +324,11 @@ pub mod server {
 
         fn chat_ended(&self, n: u64) {
             self.log().turns.retain(|t| !matches!(t, Turn::Chat { chan, .. } if *chan == n));
-            self.0.1.notify_one();
+            self.0.changed.notify_one();
         }
 
         /// An app event frame: a session's turn over ends what the browser started there.
-        pub fn observe(&self, frame: &str) {
+        fn apply(&self, frame: &str) {
             if !frame.contains("promptDone") {
                 return;
             }
@@ -287,14 +336,14 @@ pub mod server {
             let Some(id) = v["payload"]["codeSessionId"].as_str() else { return };
             if v["payload"]["event"]["type"] == "promptDone" {
                 self.log().turns.retain(|t| !matches!(t, Turn::Code(c) if c == id));
-                self.0.1.notify_one();
+                self.0.changed.notify_one();
             }
         }
 
         /// Nothing the browser started is still going.
         pub async fn idle(&self) {
             loop {
-                let n = self.0.1.notified();
+                let n = self.0.changed.notified();
                 tokio::pin!(n);
                 n.as_mut().enable();
                 {
@@ -356,34 +405,51 @@ pub mod server {
             assert!(TurnLog::of("send_chat_message", &json!({ "conversationId": "c", "onEvent": "__CHANNEL__:7" })) == Some(chat.clone()));
             assert!(TurnLog::of("list_models", &json!({})).is_none());
 
+            let done = |id: &str| json!({ "event": "code://event", "payload": { "codeSessionId": id, "event": { "type": "promptDone" } } }).to_string();
+            let (events, rx) = broadcast::channel::<Arc<str>>(16);
             let log = TurnLog::default();
+            log.attach(rx);
             let (mine_t, late_t) = (Turn::Code(mine_id.clone()), Turn::Code(late_id.clone()));
-            log.begin(&mine_t);
-            log.begin(&late_t);
+            let mine_added = log.begin(&mine_t).await;
+            let late_added = log.begin(&late_t).await;
             assert!(!log.is_idle(), "a running turn command keeps the log busy");
-            log.finish(&state, mine_t.clone(), true).await;
+            log.finish(&state, mine_t.clone(), true, mine_added).await;
             assert!(mine.try_recv().is_err(), "a live browser's turn runs");
+            // A failed command leaves a turn another command logged alone.
+            let dup_added = log.begin(&mine_t).await;
+            assert!(!dup_added);
+            log.finish(&state, mine_t.clone(), false, dup_added).await;
             // The session's turn ending drops it from the log: it is no one's to stop any more.
-            log.observe(&json!({ "event": "code://event", "payload": { "codeSessionId": mine_id, "event": { "type": "promptDone" } } }).to_string());
+            events.send(done(&mine_id).into()).unwrap();
+            log.drain().await;
             log.revoke(&state).await;
             assert!(mine.try_recv().is_err(), "a finished turn is left alone");
             assert!(other.try_recv().is_err());
-            log.finish(&state, late_t, true).await;
+            log.finish(&state, late_t, true, late_added).await;
             assert!(matches!(late.try_recv(), Ok(AgentCmd::Cancel)), "a turn that lands after the revoke is stopped");
             assert!(log.is_idle());
 
+            // An earlier turn's end, still unread when the next turn starts, does not remove it.
+            let log = TurnLog::default();
+            let (events, rx) = broadcast::channel::<Arc<str>>(16);
+            log.attach(rx);
+            let first = Turn::Code(mine_id.clone());
+            let added = log.begin(&first).await;
+            log.finish(&state, first.clone(), true, added).await;
+            events.send(done(&mine_id).into()).unwrap();
+            let added = log.begin(&first).await;
+            log.drain().await; // what a late pump would do
+            log.finish(&state, first, true, added).await;
+            log.revoke(&state).await;
+            assert!(matches!(mine.try_recv(), Ok(AgentCmd::Cancel)), "the newer turn is still stopped");
+
             // A chat stream is logged as it starts and leaves the log with its channel.
             let log = TurnLog::default();
-            log.begin(&chat);
-            log.finish(&state, chat, true).await;
+            let added = log.begin(&chat).await;
+            log.finish(&state, chat, true, added).await;
             assert!(!log.is_idle());
             log.chat_ended(7);
             assert!(log.is_idle());
-            let live = Turn::Code(mine_id.clone());
-            log.begin(&live);
-            log.finish(&state, live, true).await;
-            log.revoke(&state).await;
-            assert!(matches!(mine.try_recv(), Ok(AgentCmd::Cancel)), "a live turn is stopped on revoke");
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -477,20 +543,24 @@ pub mod server {
             let detach = !cancellable(&cmd);
             let (state, chans, out, turns) = (state.clone(), chans.clone(), out.clone(), turns.clone());
             let started = (caller == api::Caller::Web).then(|| TurnLog::of(&cmd, &args)).flatten();
-            if let Some(t) = &started {
-                turns.begin(t);
-            }
+            let started = match started {
+                Some(t) => {
+                    let added = turns.begin(&t).await;
+                    Some((t, added))
+                }
+                None => None,
+            };
             let work = async move {
                 let reply = match api::call(&state, caller, &cmd, args, &chans).await {
                     Ok(v) => {
-                        if let Some(t) = started {
-                            turns.finish(&state, t, true).await;
+                        if let Some((t, added)) = started {
+                            turns.finish(&state, t, true, added).await;
                         }
                         json!({ "id": id, "ok": v })
                     }
                     Err(e) => {
-                        if let Some(t) = started {
-                            turns.finish(&state, t, false).await;
+                        if let Some((t, added)) = started {
+                            turns.finish(&state, t, false, added).await;
                         }
                         json!({ "id": id, "err": e.0 })
                     }
