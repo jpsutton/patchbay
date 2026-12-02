@@ -103,7 +103,8 @@ not in the body. Each record carries `user_message_origins`, `{ "person", "agent
 how many user messages this running app has seen for the session, split by who sent them (a bare
 node id is a person, `agent:<node>:<session>` another session, no origin is `unstamped`). It is
 counted live in memory, so it is right during a first turn while the saved transcript is still
-empty; it is zero for a session with no live activity since the app started. The record schema and the evidence rules that decide each state are in the
+empty; it is zero for a session with no live activity since the app started. Through a mesh
+gateway it is `null` when the session's host did not answer or does not report it. The record schema and the evidence rules that decide each state are in the
 session status contract.
 
 A phone in the mesh gets the same envelope from its gateway with the `remote.session_status`

@@ -500,7 +500,8 @@ fn unreached(mut rec: Value) -> Value {
     if let Some(o) = rec.as_object_mut() {
         o.remove("activity_preview");
     }
-    rec["user_message_origins"] = json!({ "person": 0, "agent": 0, "unstamped": 0 });
+    // null, not zeros: nothing this node holds says what the host saw.
+    rec["user_message_origins"] = Value::Null;
     rec["field_provenance"]["state"] = json!("unknown");
     // Do not keep the gateway's own live-memory freshness: that evidence was not about the
     // host's current state (and a leftover turn here would otherwise look freshly observed).
@@ -2850,6 +2851,12 @@ mod tests {
         // Unreachable clears any leftover local activity_preview.
         let unreached_rec = unreached(base());
         assert!(unreached_rec.get("activity_preview").is_none());
+        assert!(unreached_rec["user_message_origins"].is_null(), "unknown, not a false zero");
+        let counts = json!({ "person": 1, "agent": 2, "unstamped": 3 });
+        let with_counts = with_host_evidence(base(), &json!({ "state": "running", "user_message_origins": counts }));
+        assert_eq!(with_counts["user_message_origins"], counts);
+        let without = with_host_evidence(base(), &json!({ "state": "running" }));
+        assert!(without["user_message_origins"].is_null(), "an older host leaves it unknown");
 
         // Done host sending stale active_tool / tool_running / unknown kinds / thought leaks is scrubbed.
         let host_done = json!({
