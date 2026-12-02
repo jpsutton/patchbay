@@ -194,7 +194,16 @@ async fn move_take_over_and_orphaned_work() {
     until("orphaned ref on B", 10, || !git(&proj_b, &["for-each-ref", "refs/patchbay/orphaned"]).is_empty()).await;
     let r = git(&proj_b, &["for-each-ref", "--format=%(refname)", "refs/patchbay/orphaned"]);
     assert_eq!(git(&proj_b, &["show", &format!("{r}:app.txt")]), "v4, only on bravo");
-    assert!(b.events.lock().unwrap().iter().any(|(n, p)| n == code::acp::EVENT && p["event"]["type"] == "notice"));
+    // The ref is written inside `keep_orphaned_work`; the notice is emitted only after that task
+    // returns, so it can land after the ref is visible. Wait for it (pb-20261124-17).
+    until("orphaned-work notice on B naming the ref", 10, || {
+        b.events.lock().unwrap().iter().any(|(n, p)| {
+            n == code::acp::EVENT
+                && p["event"]["type"] == "notice"
+                && p["event"]["message"].as_str().is_some_and(|m| m.contains(r.as_str()))
+        })
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
