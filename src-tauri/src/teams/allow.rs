@@ -536,12 +536,6 @@ pub fn team_tool_exemption_revoked(session: &str) -> bool {
         .unwrap_or(true)
 }
 
-#[cfg(test)]
-pub fn clear_all_team_tool_exemption_revocations_for_test() {
-    if let Ok(mut g) = team_tool_exemption_revocations().lock() {
-        g.clear();
-    }
-}
 
 /// ECMAScript-like trim for slash detection (White_Space + LineTerminator + BOM). When unsure,
 /// prefer neutralizing / revoking rather than under-matching the adapter.
@@ -1987,8 +1981,9 @@ mod tests {
     /// Stable injected MCP name for unit tests (stands in for per-session nonce).
     const INJ: &str = "patchbay_team_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+    /// Per-session only: the revocation set and nonce map are process-wide and tests run in
+    /// parallel, so a global clear here would undo another test's `revoke_team_tool_exemption`.
     fn inject(session: &str) {
-        clear_all_team_tool_exemption_revocations_for_test();
         clear_team_tool_exemption_revocation(session);
         crate::agent_messaging::set_injected_mcp_server_name_for_test(session, INJ);
     }
@@ -2101,10 +2096,12 @@ mod tests {
     fn only_live_team_members_get_it_and_only_once() {
         let d = std::env::temp_dir().join(format!("pb-allow-{}", crate::db::new_id()));
         std::fs::create_dir_all(d.join("proj")).unwrap();
-        inject("s1");
+        // Unique id: the injected-name map is process-wide (pb-20261117-18).
+        let s1 = &format!("s1-{}", crate::db::new_id());
+        inject(s1);
         let tc = claude_mcp("team_roster", json!({}));
         let options = options();
-        assert!(allow_team_tool(&d, "s1", "claude-code", &tc, &options, "/tmp").is_none(), "no teams.db yet");
+        assert!(allow_team_tool(&d, s1, "claude-code", &tc, &options, "/tmp").is_none(), "no teams.db yet");
         let t = TeamsDb::open(&d).unwrap();
         let team = t
             .create_team(super::super::NewTeam {
@@ -2118,13 +2115,13 @@ mod tests {
                 export_dir: Some(d.join("out").to_string_lossy().into_owned()),
             })
             .unwrap();
-        assert!(allow_team_tool(&d, "s1", "claude-code", &tc, &options, "/tmp").is_none(), "not a member");
-        t.attach(&team.id, "s1", "coordinator").unwrap();
-        assert_eq!(allow_team_tool(&d, "s1", "claude-code", &tc, &options, "/tmp").unwrap().0, "once");
-        assert!(allow_team_tool(&d, "s1", "claude-code", &tc, &json!([{ "kind": "allow_always", "optionId": "a" }]), "/tmp").is_none(), "allow-once only");
-        assert!(allow_team_tool(&d, "s1", "cursor", &tc, &options, "/tmp").is_none(), "wrong agent's form");
-        t.detach(&team.id, "s1").unwrap();
-        assert!(allow_team_tool(&d, "s1", "claude-code", &tc, &options, "/tmp").is_none(), "released");
+        assert!(allow_team_tool(&d, s1, "claude-code", &tc, &options, "/tmp").is_none(), "not a member");
+        t.attach(&team.id, s1, "coordinator").unwrap();
+        assert_eq!(allow_team_tool(&d, s1, "claude-code", &tc, &options, "/tmp").unwrap().0, "once");
+        assert!(allow_team_tool(&d, s1, "claude-code", &tc, &json!([{ "kind": "allow_always", "optionId": "a" }]), "/tmp").is_none(), "allow-once only");
+        assert!(allow_team_tool(&d, s1, "cursor", &tc, &options, "/tmp").is_none(), "wrong agent's form");
+        t.detach(&team.id, s1).unwrap();
+        assert!(allow_team_tool(&d, s1, "claude-code", &tc, &options, "/tmp").is_none(), "released");
     }
 
     /// Fixture data_dir outside `/tmp` / `$TMPDIR` (R1a refuses temp data_dir). Prefer
@@ -4446,7 +4443,6 @@ mod tests {
         if skip_without_clean_git() {
             return;
         }
-        clear_all_team_tool_exemption_revocations_for_test();
         let (d, wt, _proj, _item, _safe) = worker_commit_fixture(true);
         let db = crate::db::Db::open(&d.join("pb.sqlite")).unwrap();
         let worker = db.create_code_session(&wt, None, "codex", "always-approve").unwrap();
@@ -4511,7 +4507,7 @@ mod tests {
             "after new spawn, exemption returns"
         );
         bridge.revoke(&worker.id);
-        clear_all_team_tool_exemption_revocations_for_test();
+        clear_team_tool_exemption_revocation(&worker.id);
     }
 
     /// Caps mapping arms must equal `items::TOOLS` ∪ `{send_agent_message}` exactly.

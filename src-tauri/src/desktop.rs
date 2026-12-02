@@ -17,6 +17,61 @@ pub const QUICK: &str = "quick";
 pub const EV_NEW_CHAT: &str = "tray://new-chat";
 pub const EV_QUICK_PROMPT: &str = "quick://prompt";
 pub const EV_NOTIFICATION_OPEN: &str = "notification://open";
+pub const EV_DEEP_LINK_SESSION: &str = "deep-link://session";
+
+/// Queues a cold-start (or pre-mount) deep-link session ID until the window's React tree
+/// registers its `deep-link://session` listener and calls `take_pending_deep_link`.
+#[derive(Default)]
+struct PendingDeepLink {
+    inner: Mutex<PendingDeepLinkInner>,
+}
+
+#[derive(Default)]
+struct PendingDeepLinkInner {
+    pending: Option<String>,
+    ready: bool,
+}
+
+#[tauri::command]
+fn take_pending_deep_link(pending: tauri::State<'_, PendingDeepLink>) -> Option<String> {
+    let mut g = pending.inner.lock().unwrap_or_else(|e| e.into_inner());
+    g.ready = true;
+    g.pending.take()
+}
+
+/// Decides whether an incoming deep link should emit immediately to an already-ready window or
+/// queue for cold-start pickup. Returns the target window label when an immediate emit should run.
+fn queue_or_emit_deep_link<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    session_id: &str,
+) -> Option<String> {
+    let target = active_normal_window(app).map(|w| w.label().to_owned());
+    let pending = app.state::<PendingDeepLink>();
+    let mut g = pending.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if g.ready
+        && let Some(label) = target
+    {
+        return Some(label);
+    }
+    if target.is_none() {
+        g.ready = false;
+    }
+    g.pending = Some(session_id.to_owned());
+    None
+}
+
+fn handle_deep_link_urls(app: &AppHandle, urls: &[url::Url]) {
+    let Some(session_id) = urls.iter().filter_map(crate::deep_link::parse_session_url).last() else {
+        for u in urls {
+            tracing::debug!("ignoring unrecognized deep-link URL: {u}");
+        }
+        return;
+    };
+    show_main(app);
+    if let Some(label) = queue_or_emit_deep_link(app, &session_id) {
+        let _ = app.emit_to(label, EV_DEEP_LINK_SESSION, session_id);
+    }
+}
 
 /// Where the main window was when the tray hid it. The window manager treats a window that is
 /// shown again like a new one and places it by its own policy (KWin centers it), so put it back.
@@ -33,7 +88,7 @@ pub fn record_window_focused(label: &str) {
     }
 }
 
-pub fn active_normal_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+pub fn active_normal_window<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<tauri::WebviewWindow<R>> {
     let last = LAST_FOCUSED_LABEL.lock().ok().and_then(|l| l.clone());
     if let Some(lbl) = last {
         if let Some(w) = app.get_webview_window(&lbl) {
@@ -796,7 +851,8 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'stat
             quit_wait_status,
             list_native_voices,
             speak_native,
-            stop_native
+            stop_native,
+            take_pending_deep_link
         ]);
     move |invoke| {
         if crate::api::COMMANDS.contains(&invoke.message.command()) {
@@ -843,20 +899,16 @@ fn dispatch<R: tauri::Runtime>(invoke: tauri::ipc::Invoke<R>) {
 /// folder. Returns the saved title bar and quick-entry shortcut, or what to tell the user.
 fn start_backend(app: &AppHandle, data_dir: std::path::PathBuf) -> std::result::Result<(String, String), String> {
     if crate::lock_data_dir(&data_dir).map_err(|e| format!("{e:#}"))? {
-        // The same events also feed browsers paired under Settings → Browser access.
-        let events: crate::ipc::server::Events = tokio::sync::broadcast::channel(4096).0;
         let emit: crate::mesh::node::UiSink = {
             let h = app.clone();
-            let events = events.clone();
             std::sync::Arc::new(move |name: &str, payload: serde_json::Value| {
-                if events.receiver_count() > 0 {
-                    let _ = events.send(serde_json::json!({ "event": name, "payload": payload }).to_string().into());
-                }
                 let _ = h.emit(name, payload);
             })
         };
-        let state = crate::open_locked_state(data_dir, emit).map_err(|e| format!("{e:#}"))?;
-        let _ = state.desktop.set(std::sync::Arc::new(Hooks(app.clone())));
+        // One events channel feeds both the local socket and browsers paired under Settings →
+        // Browser access.
+        let (state, events) = open_owned(data_dir, emit, std::sync::Arc::new(Hooks(app.clone())))
+            .map_err(|e| format!("{e:#}"))?;
         let resolver = app.asset_resolver();
         state.browser.attach(
             events,
@@ -877,8 +929,46 @@ fn start_backend(app: &AppHandle, data_dir: std::path::PathBuf) -> std::result::
             Ok(prefs)
         }
         Err(crate::ipc::client::AttachError::Unreachable(_)) => Err(crate::data_dir_busy(&data_dir)),
+        Err(e @ crate::ipc::client::AttachError::AppOwned) => Err(e.to_string()),
         Err(e) => Err(format!("{}\n\n{e}", crate::data_dir_busy(&data_dir))),
     }
+}
+
+/// Open the data folder this app has locked, and serve the local socket on it as patchbayd does
+/// (ipc.rs), so local command-line tools can command a desktop-only Patchbay. `ui` gets the app
+/// events, and so does every client on the socket.
+fn open_owned(
+    data_dir: std::path::PathBuf,
+    ui: crate::mesh::node::UiSink,
+    hooks: std::sync::Arc<dyn crate::DesktopHooks>,
+) -> Result<(crate::AppState, crate::ipc::server::Events)> {
+    use crate::ipc::server;
+    let events: server::Events = tokio::sync::broadcast::channel(4096).0;
+    let to_socket = server::ui_sink(events.clone());
+    let attached = events.clone();
+    let emit: crate::mesh::node::UiSink = std::sync::Arc::new(move |name: &str, payload: serde_json::Value| {
+        // Most of the time no client is attached: skip serializing for nobody.
+        if attached.receiver_count() > 0 {
+            to_socket(name, payload.clone());
+        }
+        ui(name, payload)
+    });
+    let state = crate::open_locked_state(data_dir.clone(), emit)?;
+    // Before the server starts: its ready frame tells clients an app owns the folder.
+    let _ = state.desktop.set(hooks);
+    // Tauri's setup runs outside the async runtime; the listener needs one.
+    let rt;
+    let _guard = match tokio::runtime::Handle::try_current() {
+        Ok(_) => None,
+        Err(_) => {
+            rt = tauri::async_runtime::handle();
+            Some(rt.inner().enter())
+        }
+    };
+    if let Err(e) = server::start(state.clone(), events.clone(), &data_dir) {
+        tracing::warn!("local command-line tools can't reach this app: {e:#}");
+    }
+    Ok((state, events))
 }
 
 /// GDK backends to try, in order, when `GDK_BACKEND` is not set. X11 comes first so a Wayland
@@ -898,14 +988,27 @@ pub fn run() {
     crate::init_tracing();
     crate::fd_limit::raise_at_startup();
 
-    tauri::Builder::default()
+    #[cfg_attr(target_os = "macos", allow(unused_mut))]
+    let mut builder = tauri::Builder::default();
+    // Register single-instance first on Linux/Windows so deep-link launches forward to the
+    // running desktop app (whether standalone or attached to patchbayd) instead of spawning a
+    // second window. macOS routes openURLs natively via LaunchServices without a /tmp socket.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main(app);
+        }));
+    }
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_deep_link::init())
         .manage(PendingUpdate::default())
+        .manage(PendingDeepLink::default())
         .manage(QuitFlow::default())
         .setup(|app| {
             let handle = app.handle().clone();
@@ -913,11 +1016,14 @@ pub fn run() {
                 Ok(p) => p,
                 Err(message) => {
                     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                    tracing::error!("Patchbay can't start: {message}");
                     app.dialog()
                         .message(message)
                         .title("Patchbay can't start")
                         .kind(MessageDialogKind::Error)
                         .blocking_show();
+                    #[cfg(any(target_os = "linux", target_os = "windows"))]
+                    tauri_plugin_single_instance::destroy(&handle);
                     std::process::exit(1);
                 }
             };
@@ -942,6 +1048,24 @@ pub fn run() {
                         }
                     }
                 });
+            }
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                #[cfg(target_os = "linux")]
+                if std::env::var_os("APPIMAGE").is_some()
+                    && let Err(e) = app.deep_link().register_all()
+                {
+                    tracing::warn!("deep-link register_all: {e:#}");
+                }
+                let h = handle.clone();
+                app.deep_link().on_open_url(move |event| {
+                    handle_deep_link_urls(&h, &event.urls());
+                });
+                match app.deep_link().get_current() {
+                    Ok(Some(urls)) if !urls.is_empty() => handle_deep_link_urls(&handle, &urls),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("deep-link get_current: {e:#}"),
+                }
             }
             if title_bar != "system" {
                 apply_title_bar(&handle, &title_bar);
@@ -1028,6 +1152,7 @@ pub fn run() {
             }
             tauri::RunEvent::Exit => {
                 if let Some(state) = app.try_state::<crate::AppState>() {
+                    crate::ipc::server::cleanup(&state.data_dir);
                     state.shutdown();
                 }
             }
@@ -1080,6 +1205,33 @@ mod ipc_tests {
         let err = invoke(&w, "save_prompt", json!({ "name": " ", "content": "" })).unwrap_err();
         assert_eq!(err, "name is required");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deep_link_queues_cold_start_and_emits_when_ready() {
+        let app = mock_builder()
+            .manage(super::PendingDeepLink::default())
+            .invoke_handler(tauri::generate_handler![super::take_pending_deep_link])
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let w = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+
+        let id1 = "00000000-0000-4000-8000-000000000001";
+        let id2 = "00000000-0000-4000-8000-000000000002";
+        let handle = app.handle();
+
+        // Before the frontend mounts, a cold-start deep link queues in PendingDeepLink.
+        assert_eq!(super::queue_or_emit_deep_link(handle, id1), None);
+        // Invalid URLs do not overwrite or parse.
+        assert_eq!(crate::deep_link::parse_session_str("patchbay://unknown/nope"), None);
+
+        // Frontend mounts and drains PendingDeepLink via IPC command.
+        let got = invoke(&w, "take_pending_deep_link", json!({})).unwrap();
+        assert_eq!(got, json!(id1));
+        assert_eq!(invoke(&w, "take_pending_deep_link", json!({})).unwrap(), Value::Null);
+
+        // Once ready, subsequent already-running deep links emit directly to the active window.
+        assert_eq!(super::queue_or_emit_deep_link(handle, id2).as_deref(), Some("main"));
     }
 }
 
@@ -1346,4 +1498,251 @@ fn quit_gate_decides_wait_vs_go_now() {
     assert!(quit_status_pending(true, Some(QuitAfter::Exit)));
     assert!(!quit_status_pending(true, None), "a cancelled wait must not report showing");
     assert!(!quit_status_pending(false, Some(QuitAfter::Exit)));
+}
+
+/// The app's own backend serves the local socket, as patchbayd does (`open_owned`).
+#[cfg(all(test, unix))]
+mod owned_socket_tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::{Value, json};
+
+    use crate::ipc::client::{AttachError, Conn};
+
+    struct NoHooks;
+    impl crate::DesktopHooks for NoHooks {
+        fn validate_shortcut(&self, _: &str) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        fn set_quick_shortcut(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn apply_title_bar(&self, _: &str) {}
+    }
+
+    async fn until(mut done: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn app_owned_folder_serves_the_socket_to_local_tools() {
+        crate::test_support::raise_fd_limit();
+        let dir = crate::test_support::short_dir("app-own");
+        assert!(crate::lock_data_dir(&dir).unwrap());
+        let window = Arc::new(Mutex::new(Vec::new()));
+        let w = window.clone();
+        let ui: crate::mesh::node::UiSink = Arc::new(move |name: &str, _: Value| w.lock().unwrap().push(name.to_owned()));
+        let (state, _) = super::open_owned(dir.clone(), ui, Arc::new(NoHooks)).unwrap();
+        let id = state.db.create_code_session("/w/owned", None, "patchbay", "default").unwrap().id;
+
+        // User-only, like patchbayd's.
+        for f in ["patchbayd.sock", "ipc-token"] {
+            let mode = std::fs::metadata(dir.join(f)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{f}");
+        }
+
+        // A local tool (accept_app) runs the commands it is allowed, and is sent no app events: the
+        // window gets them, the socket carries commands only.
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let g = got.clone();
+        let conn = Conn::open(&dir, true, Arc::new(move |name: &str, _| g.lock().unwrap().push(name.to_owned())), || {})
+            .await
+            .unwrap();
+        let no_chans: crate::api::ChanFactory = Arc::new(|_| None);
+        let list = conn.call("list_code_sessions", json!({}), &no_chans).await.unwrap();
+        assert!(list.as_array().unwrap().iter().any(|s| s["id"] == id.as_str()), "{list}");
+        (state.emit)("test://ping", json!(1));
+        until(|| window.lock().unwrap().contains(&"test://ping".to_owned())).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(got.lock().unwrap().is_empty(), "an app-owned socket client got app events: {:?}", got.lock().unwrap());
+        assert!(window.lock().unwrap().contains(&"test://ping".to_owned()), "the window still does");
+
+        // A second desktop app (no accept_app) is refused, not attached to this app.
+        let second = Conn::open(&dir, false, Arc::new(|_, _| {}), || {}).await;
+        assert!(matches!(second, Err(AttachError::AppOwned)), "{:?}", second.err());
+
+        drop(conn);
+        crate::ipc::server::cleanup(&dir);
+        assert!(!dir.join("patchbayd.sock").exists() && !dir.join("ipc-token").exists());
+        state.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An app-owned socket with a signed-in local tool, and the state behind it.
+    async fn app_socket(tag: &str) -> (crate::AppState, Arc<Conn>, std::path::PathBuf) {
+        crate::test_support::raise_fd_limit();
+        let dir = crate::test_support::short_dir(tag);
+        assert!(crate::lock_data_dir(&dir).unwrap());
+        let ui: crate::mesh::node::UiSink = Arc::new(|_: &str, _: Value| {});
+        let (state, _) = super::open_owned(dir.clone(), ui, Arc::new(NoHooks)).unwrap();
+        let conn = Conn::open(&dir, true, Arc::new(|_, _| {}), || {}).await.unwrap();
+        (state, conn, dir)
+    }
+
+    async fn close(state: crate::AppState, conn: Arc<Conn>, dir: std::path::PathBuf) {
+        drop(conn);
+        crate::ipc::server::cleanup(&dir);
+        state.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The commands the app's socket accepts, exactly. Adding one is a reviewed change.
+    #[test]
+    fn the_app_socket_accepts_exactly_these_commands() {
+        assert_eq!(
+            crate::ipc::server::APP_SOCKET_COMMANDS,
+            [
+                "code_live",
+                "list_code_sessions",
+                "mesh_create",
+                "mesh_join",
+                "mesh_leave",
+                "mesh_reject",
+                "mesh_status",
+                "update_code_session",
+            ]
+        );
+        // All of them are real commands, and none is a way to run another command by name.
+        for c in crate::ipc::server::APP_SOCKET_COMMANDS {
+            assert!(crate::api::COMMANDS.contains(c), "{c}");
+        }
+        assert!(!crate::ipc::server::APP_SOCKET_COMMANDS.contains(&"mesh_approve"));
+    }
+
+    /// Every other command is refused before it reaches `api::call`: nothing it would do happens.
+    #[tokio::test]
+    async fn the_app_socket_refuses_every_other_command_without_running_it() {
+        let (state, conn, dir) = app_socket("app-deny").await;
+        let no_chans: crate::api::ChanFactory = Arc::new(|_| None);
+        // Side effects would show: a setting, a permission rule.
+        let e = conn.call("set_setting", json!({ "key": "pwned", "value": "yes" }), &no_chans).await.unwrap_err();
+        assert!(e.contains("accepts only"), "{e}");
+        assert_eq!(state.db.get_setting("pwned").unwrap(), None, "set_setting ran");
+        let e = conn
+            .call("add_permission_rule", json!({ "cwd": "/w", "toolKind": "shell", "pattern": "*" }), &no_chans)
+            .await
+            .unwrap_err();
+        assert!(e.contains("accepts only"), "{e}");
+        assert!(state.db.list_permission_rules().unwrap().is_empty(), "add_permission_rule ran");
+        let e = conn
+            .call("code_permission_respond", json!({ "requestId": "r", "optionId": "allow", "id": "s" }), &no_chans)
+            .await
+            .unwrap_err();
+        assert!(e.contains("accepts only"), "{e}");
+        // Every command that is not on the list gets the refusal, whatever its arguments.
+        // (`resume_*` are answered by the client itself and never sent.)
+        let sent = |c: &&&str| !crate::ipc::server::APP_SOCKET_COMMANDS.contains(*c) && !matches!(**c, "resume_candidates" | "resume_apply");
+        for cmd in crate::api::COMMANDS.iter().filter(sent) {
+            let e = conn.call(cmd, json!({}), &no_chans).await.unwrap_err();
+            let want = if *cmd == "mesh_approve" { "Approve this device in the Patchbay app" } else { "accepts only" };
+            assert!(e.contains(want), "{cmd}: {e}");
+        }
+        // Not an alias, a case change or an unknown name either.
+        for cmd in ["MESH_STATUS", "mesh_status ", "api.call", "batch", ""] {
+            let e = conn.call(cmd, json!({}), &no_chans).await.unwrap_err();
+            assert!(e.contains("accepts only"), "{cmd:?}: {e}");
+        }
+        close(state, conn, dir).await;
+    }
+
+    /// The commands the CLIs send still work, and a session update cannot reach its permission mode,
+    /// agent or folder, or its model.
+    #[tokio::test]
+    async fn the_app_socket_serves_the_cli_commands_and_a_narrow_session_update() {
+        let (state, conn, dir) = app_socket("app-allow").await;
+        let no_chans: crate::api::ChanFactory = Arc::new(|_| None);
+        let s = state.db.create_code_session("/w/owned", Some("m:1"), "patchbay", "default").unwrap();
+        conn.call("mesh_status", json!({}), &no_chans).await.unwrap();
+        conn.call("code_live", json!({}), &no_chans).await.unwrap();
+        let list = conn.call("list_code_sessions", json!({}), &no_chans).await.unwrap();
+        assert!(list.as_array().unwrap().iter().any(|x| x["id"] == s.id.as_str()));
+        let e = conn.call("mesh_reject", json!({ "nodeId": "nobody" }), &no_chans).await.err().unwrap_or_default();
+        assert!(!e.contains("accepts only"), "mesh_reject was refused: {e}");
+        // patchbay-sessions' call: {id, archived}.
+        conn.call("update_code_session", json!({ "id": s.id, "archived": true }), &no_chans).await.unwrap();
+        assert!(state.db.get_code_session(&s.id).unwrap().unwrap().archived_at.is_some());
+        // The fields it may carry go through; any other is refused and nothing is applied.
+        conn.call("update_code_session", json!({ "id": s.id, "title": "renamed", "pinned": true, "activity": "edit" }), &no_chans)
+            .await
+            .unwrap();
+        for field in [("permissionMode", json!("always-approve")), ("agent", json!("grok")), ("cwd", json!("/etc")), ("hostNode", json!("x")), ("modelRef", json!("other:2"))] {
+            let e = conn
+                .call("update_code_session", json!({ "id": s.id, "title": "again", field.0: field.1 }), &no_chans)
+                .await
+                .unwrap_err();
+            assert!(e.contains(&format!("change {} in the app", field.0)), "{e}");
+        }
+        // Whatever its value: a null for a field that is not allowed is refused too.
+        let e = conn.call("update_code_session", json!({ "id": s.id, "modelRef": null }), &no_chans).await.unwrap_err();
+        assert!(e.contains("change modelRef in the app"), "{e}");
+        let now = state.db.get_code_session(&s.id).unwrap().unwrap();
+        assert_eq!((now.title.as_str(), now.pinned), ("renamed", true), "a refused update applied part of itself");
+        assert_eq!((now.permission_mode.as_str(), now.agent.as_str(), now.cwd.as_str()), ("default", "patchbay", "/w/owned"));
+        assert_eq!(now.model_ref.as_deref(), Some("m:1"));
+        close(state, conn, dir).await;
+    }
+
+    /// While a session writes output and a permission request waits, the window gets every event
+    /// (the control: the events are really sent) and an app-owned socket client gets none.
+    #[tokio::test]
+    async fn an_app_socket_client_gets_no_app_events_while_a_session_runs_and_asks() {
+        crate::test_support::raise_fd_limit();
+        let dir = crate::test_support::short_dir("app-noev");
+        assert!(crate::lock_data_dir(&dir).unwrap());
+        let window = Arc::new(Mutex::new(Vec::new()));
+        let w = window.clone();
+        let ui: crate::mesh::node::UiSink = Arc::new(move |name: &str, p: Value| w.lock().unwrap().push((name.to_owned(), p)));
+        let (state, _) = super::open_owned(dir.clone(), ui, Arc::new(NoHooks)).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = seen.clone();
+        let conn = Conn::open(&dir, true, Arc::new(move |name: &str, p| s.lock().unwrap().push((name.to_owned(), p))), || {})
+            .await
+            .unwrap();
+        let no_chans: crate::api::ChanFactory = Arc::new(|_| None);
+        conn.call("mesh_status", json!({}), &no_chans).await.unwrap(); // the session is signed in and live
+        let sid = state.db.create_code_session("/w/owned", None, "patchbay", "default").unwrap().id;
+        let ev = |event: Value| (state.emit)(crate::code::acp::EVENT, json!({ "codeSessionId": sid, "event": event }));
+        ev(json!({ "type": "update", "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "secret output" } } }));
+        ev(json!({ "type": "permission", "requestId": "r1", "toolCall": { "title": "rm -rf /w" }, "options": [] }));
+        (state.emit)("test://ping", json!(1));
+        until(|| window.lock().unwrap().len() >= 3).await;
+        assert_eq!(window.lock().unwrap().len(), 3, "the window gets the output, the permission request and the ping");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(seen.lock().unwrap().is_empty(), "the socket client got app events: {:?}", seen.lock().unwrap());
+        // And it is still signed in and answered.
+        conn.call("mesh_status", json!({}), &no_chans).await.unwrap();
+        close(state, conn, dir).await;
+    }
+
+    /// An app-owned socket on a scratch folder for the real CLIs to talk to (`PB_E2E_DIR`, a new
+    /// empty folder; stops when `<dir>/stop` appears). Not part of the suite: the end-to-end driver
+    /// starts it with `--ignored`. No window, no port, nothing of the live data folder.
+    #[tokio::test]
+    #[ignore = "scratch server for the end-to-end driver"]
+    async fn scratch_app_socket_for_the_cli_driver() {
+        let dir = std::path::PathBuf::from(std::env::var("PB_E2E_DIR").expect("PB_E2E_DIR"));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(crate::lock_data_dir(&dir).unwrap());
+        let ui: crate::mesh::node::UiSink = Arc::new(|_: &str, _: Value| {});
+        let (state, _) = super::open_owned(dir.clone(), ui, Arc::new(NoHooks)).unwrap();
+        // Never the mesh's default port: an OS-assigned loopback one.
+        state.mesh.set_config(Some("scratch-node"), Some("127.0.0.1:0"), None).unwrap();
+        let s = state.db.create_code_session("/w/scratch", None, "patchbay", "default").unwrap();
+        state.db.update_code_session(&s.id, None, Some("Scratch session"), None).unwrap();
+        std::fs::write(dir.join("ready"), &s.id).unwrap();
+        for _ in 0..1200 {
+            if dir.join("stop").exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        crate::ipc::server::cleanup(&dir);
+        state.shutdown();
+    }
 }

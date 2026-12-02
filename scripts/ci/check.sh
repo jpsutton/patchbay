@@ -27,4 +27,5 @@ for f in $(git ls-files '*.desktop'); do
 done
 check "PKGBUILD" bash -c 'cd packaging/linux/arch && makepkg --printsrcinfo >/dev/null'
 check "versions agree" scripts/ci/version.sh
+check "bump_version.py tests" python3 -m unittest scripts/release/test_bump_version.py
 exit $((failures > 0))

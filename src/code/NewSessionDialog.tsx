@@ -32,7 +32,7 @@ function Dialog() {
   const me = mesh?.nodeId ?? null;
   // Computers that can run a session now: this one, then the online members (phones run none).
   const others = (mesh?.member ? mesh.members : []).filter(
-    (m) => m.nodeId !== me && m.role !== "remote" && memberOnline(mesh, m.nodeId),
+    (m) => m.nodeId !== me && !m.role && memberOnline(mesh, m.nodeId),
   );
   // Start where the open session is, in its folder.
   const [initial] = useState(() => {
