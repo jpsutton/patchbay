@@ -4,7 +4,26 @@ prove it cannot touch the live app's data. macOS only. Reads METADATA of the liv
 the unscoped keychain entries (names hashed, never a value); launches the scratch .app by full
 path (never from /Applications); tears down everything the scratch identifier created.
 
-  scratch_rig.py run <path/to/Patchbay Scratch.app> [--settle SECONDS]   # exit 1 on any change
+  scratch_rig.py run <path/to/Patchbay Scratch.app> [--settle SECONDS] [--hold]   # exit 1 on any change
+
+--hold keeps the scratch app running for live testing until it quits or the rig gets Ctrl-C /
+SIGTERM / SIGHUP, then runs the same gates and teardown. Teardown kills the app's process group and
+every process below it in the tree (agents and PTYs the app put in groups of their own), and the
+rig fails if any survives. Its
+stdout/stderr go to a private (0600) temp log that teardown deletes.
+
+The scratch app gets its own Claude login: CLAUDE_CONFIG_DIR is set to ~/.claude-patchbay-scratch
+(kept across runs, outside the teardown), so its Claude providers and Claude Code sessions never
+read or rotate the live app's Claude tokens. The environment is an ALLOWLIST (scratch_env): only
+PATH, HOME, USER, LOGNAME, SHELL, TMPDIR, TERM, LANG, LC_* and __CF_USER_TEXT_ENCODING pass, so an
+agent launching the rig from the live app cannot pass its identity, API keys (GH_TOKEN, AWS_*,
+OPENAI_API_KEY, BRAVE_API_KEY, ...), ssh-agent socket, NODE_OPTIONS or messaging address into
+scratch. Gateway mode uses the same environment for every process it starts.
+
+Known limit: scratch keeps the real HOME, so providers that resolve their login from HOME still use
+the LIVE accounts: Grok (~/.grok), Antigravity/Gemini (~/.gemini), Codex and Cursor read and may
+rotate live tokens, as does a Claude provider pointed at an explicit live config dir. The login
+keychain is shared too (same macOS user), so this is cooperative isolation, not a sandbox.
 
 Gateway mode (daemon path for Central mobile slice 5 / pb-20261130-04): starts patchbayd with a
 scratch --data-dir (real HOME, no HOME override), mesh listen on loopback (not :41890), seeds a
@@ -14,9 +33,11 @@ interrupt, and removes every keychain item scoped to the rig's data dir.
   scratch_rig.py gateway --bin <patchbayd> [--hold] [--mesh-port N] [--web-port N] ...
   scratch_rig.py gateway-approve --ws-url ws://127.0.0.1:WEB/ws --token-file F --phone NAME
 """
-import argparse, hashlib, json, os, pathlib, re, secrets, signal, socket, subprocess, sys, tempfile, time
+import argparse, hashlib, json, os, pathlib, re, secrets, signal, socket, subprocess, sys, tempfile, time, unicodedata
 
 HOME = pathlib.Path.home()
+SCRATCH_CLAUDE = HOME / ".claude-patchbay-scratch"
+ENV_ALLOW = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TERM", "LANG", "__CF_USER_TEXT_ENCODING"}
 LIB = HOME / "Library"
 LIVE_ID, SCRATCH_ID = "dev.patchbay.app", "dev.patchbay.scratch"
 LIVE = LIB / "Application Support" / LIVE_ID
@@ -138,6 +159,114 @@ def open_paths(pid):
 
 def diff(a, b):
     return {k: (a[k], b[k]) for k in a if a[k] != b[k]}
+
+
+def scratch_env(base):
+    """Allowlisted copy of `base` for every scratch process, with the scratch Claude login."""
+    env = {k: v for k, v in base.items() if k in ENV_ALLOW or k.startswith("LC_")}
+    env["CLAUDE_CONFIG_DIR"] = str(SCRATCH_CLAUDE)
+    return env
+
+
+def claude_service(config_dir):
+    """Claude Code's Keychain service for CLAUDE_CONFIG_DIR (mirrors claude_auth::keychain_service)."""
+    nfc = unicodedata.normalize("NFC", config_dir)
+    return "Claude Code-credentials-" + hashlib.sha256(nfc.encode()).hexdigest()[:8]
+
+
+def scratch_claude_login():
+    """Whether the scratch Claude login exists: attributes only, never the secret."""
+    try:
+        if "claudeAiOauth" in json.loads((SCRATCH_CLAUDE / ".credentials.json").read_text()):
+            return True
+    except (OSError, ValueError):
+        pass
+    found = subprocess.run(["security", "find-generic-password", "-s", claude_service(str(SCRATCH_CLAUDE))], capture_output=True)
+    return found.returncode == 0
+
+
+def say(msg, log_path):
+    """Print, or once whoever launched the rig is gone, report to the log so teardown still runs."""
+    try:
+        print(msg, flush=True)
+    except OSError:  # BrokenPipeError from a closed pipe, EIO from a closed terminal
+        sys.stdout = sys.stderr = open(log_path, "a", buffering=1)
+        print(msg)
+
+
+def hold(proc, log_path, track):
+    """Wait until the scratch app quits or the rig is interrupted (run() maps SIGTERM/SIGHUP to Ctrl-C).
+
+    Calls track() every 2 s: if the app exits on its own its children are reparented to launchd,
+    and teardown could no longer find them from the app's pid.
+    """
+    say(f"HOLD scratch app running (pid {proc.pid}); quit it or Ctrl-C / SIGTERM the rig (pid {os.getpid()}) to tear down", log_path)
+    try:
+        while True:
+            track()
+            try:
+                proc.wait(2)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+    except KeyboardInterrupt:
+        pass
+    say("HOLD ended; tearing down", log_path)
+
+
+def interrupt(_signum, _frame):
+    raise KeyboardInterrupt
+
+
+def ps_table():
+    """{pid: ppid} for every process, or None when ps fails, so callers fail instead of passing on nothing."""
+    try:
+        ps = sh_checked("/bin/ps", "-axo", "pid=,ppid=")
+    except (RuntimeError, OSError):
+        return None
+    table = {}
+    for line in ps.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and all(x.isdigit() for x in parts):
+            table[int(parts[0])] = int(parts[1])
+    return table
+
+
+def descendants(pid, table):
+    """PIDs below `pid` in `table`: agents and PTYs the app put in groups or sessions of their own."""
+    kids = {}
+    for p, pp in table.items():
+        kids.setdefault(pp, []).append(p)
+    out, todo = [], [pid]
+    while todo:
+        for c in kids.get(todo.pop(), []):
+            out.append(c)
+            todo.append(c)
+    return out
+
+
+def sweep(pids):
+    """SIGTERM, then SIGKILL, each pid; return the ones still alive."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        live = []
+        for p in pids:
+            try:
+                os.kill(p, sig)
+                live.append(p)
+            except OSError:  # gone, or the pid now belongs to someone else
+                pass
+        if not live:
+            return []
+        time.sleep(2)
+        pids = live
+    survivors = []
+    for p in pids:
+        try:
+            os.kill(p, 0)
+            survivors.append(p)
+        except OSError:
+            pass
+    return survivors
 
 
 def free_port(prefer=None, forbid=(FORBIDDEN_MESH_PORT, 4420, 8765)):
@@ -271,7 +400,7 @@ def wait_port(host, port, timeout=60):
     return False
 
 
-def run(app, settle):
+def run(app, settle, hold_open=False):
     exe = pathlib.Path(app) / "Contents/MacOS/patchbay"
     assert str(app).startswith("/Applications") is False, "the scratch .app must never live in /Applications"
     assert not SCRATCH.exists(), f"{SCRATCH} already exists; tear it down first"
@@ -279,10 +408,36 @@ def run(app, settle):
     print(f"BEFORE live dir exists={before['live_dir_exists']} files={len(before['live_files'])} unscoped_keychain={len(before['keychain_unscoped'])} scoped_keychain={len(before['keychain_scoped'])}")
     time.sleep(settle)
     control = diff(before["live_files"], snapshot()["live_files"])
-    log = open(f"/tmp/scratch-rig-{os.getpid()}.log", "w")
-    proc = subprocess.Popen([str(exe)], stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-    ok = True
+    if not scratch_claude_login():
+        print(f"WARN no scratch Claude login in {SCRATCH_CLAUDE}; Claude providers in scratch will fail (never falling back to the live login). Once: CLAUDE_CONFIG_DIR={SCRATCH_CLAUDE} claude, then /login")
+    fd, log_path = tempfile.mkstemp(prefix="scratch-rig-", suffix=".log")  # 0600, O_EXCL, unpredictable
     try:
+        return launch(app, exe, settle, hold_open, before, control, os.fdopen(fd, "w"), log_path)
+    finally:
+        os.unlink(log_path)
+
+
+def launch(app, exe, settle, hold_open, before, control, log, log_path):
+    # SIGTERM/SIGHUP (terminal closed) act like Ctrl-C so teardown always runs, from launch on.
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, interrupt)
+    proc = None
+    seen, ps_failed = set(), []
+    ok = True
+
+    def track():
+        # Drop pids that no longer exist on every pass, so a pid the OS later hands to an unrelated
+        # process is never signalled; then add the app's current descendants.
+        table = ps_table()
+        if table is None:
+            ps_failed.append(True)
+            return
+        seen.intersection_update(table)
+        seen.update(descendants(proc.pid, table))
+
+    try:
+        # start_new_session: the app leads its own process group (pgid == pid) for killpg.
+        proc = subprocess.Popen([str(exe)], stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=scratch_env(os.environ))
         deadline = time.time() + 90
         while time.time() < deadline and not (SCRATCH / "patchbay.sqlite").exists():
             time.sleep(0.5)
@@ -297,12 +452,28 @@ def run(app, settle):
         print(f"  fds under live dir={live_open} fds under scratch id={len(scratch_open)} listening={ports}")
         ok &= SCRATCH.is_dir() and not live_open and not any(p.endswith(":4420") for p in ports)
         ok &= before["keychain_unscoped"] == during["keychain_unscoped"]
+        if hold_open:
+            hold(proc, log_path, track)
+    except KeyboardInterrupt:
+        say("interrupted before the gates finished; tearing down", log_path)
+        ok = False
     finally:
-        proc.send_signal(signal.SIGTERM)
-        try:
-            proc.wait(20)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        # A second Ctrl-C / SIGTERM / SIGHUP must not cut the teardown short.
+        for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(s, signal.SIG_IGN)
+        # The app's own group misses agents it started with process_group(0) and PTYs (setsid),
+        # and SIGTERM skips its shutdown cleanup, so take the tree while the app is still its parent.
+        if proc:
+            track()
+        tree = sorted(seen)
+        stop_proc(proc, "scratch app")
+        survivors = sweep(tree)
+        log.close()
+    if ps_failed:
+        print("error: ps failed; the app's descendants could not all be listed or swept")
+        ok = False
+    print(f"TEARDOWN app descendants={len(tree)} survivors={survivors}")
+    ok &= not survivors
     time.sleep(1)
     after = snapshot()
     # The live app is running and writes its own sqlite/WAL/session files, so mtimes cannot be a
@@ -354,14 +525,15 @@ def ws_cmd(*args, env=None, check=True):
     if not script.is_file():
         raise FileNotFoundError(f"missing {script}")
     cmd = ["node", str(script), *args]
-    r = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    r = subprocess.run(cmd, capture_output=True, text=True, env=env if env is not None else scratch_env(os.environ))
     if check and r.returncode != 0:
         raise RuntimeError(f"{' '.join(cmd)} failed ({r.returncode}): {r.stderr.strip() or r.stdout.strip()}")
     return r
 
 
 def stop_proc(proc, label):
-    if proc is None or proc.poll() is not None:
+    """SIGTERM the process group `proc` leads, then SIGKILL what is left, even if the leader already quit."""
+    if proc is None:
         return
     try:
         os.killpg(proc.pid, signal.SIGTERM)
@@ -370,11 +542,12 @@ def stop_proc(proc, label):
     try:
         proc.wait(20)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.wait(5)
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)  # children the leader left behind
+    except ProcessLookupError:
+        pass
+    proc.wait(5)
     print(f"STOPPED {label} pid={proc.pid}")
 
 
@@ -493,9 +666,10 @@ def gateway(args):
         cleanup()
         raise SystemExit(1)
 
-    # Catch SIGTERM/SIGINT for the whole gateway run (not only --hold).
+    # Catch SIGTERM/SIGINT/SIGHUP for the whole gateway run (not only --hold).
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGHUP, _on_signal)
 
     print(f"GATEWAY starting bin={bin_path} data_dir={data_dir} scope={scope}")
     print(f"GATEWAY ports web={web_port} mesh={mesh_port} mock={mock_port} listen={mesh_listen}")
@@ -507,6 +681,7 @@ def gateway(args):
             stdout=mock_log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
+            env=scratch_env(os.environ),
         )
         if not wait_port("127.0.0.1", mock_port, timeout=30):
             print("error: mock-llm did not start", file=sys.stderr)
@@ -525,7 +700,7 @@ def gateway(args):
             stdout=daemon_log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
-            env=os.environ.copy(),
+            env=scratch_env(os.environ),
             cwd=str(REPO) if (REPO / "dist").is_dir() else None,
         )
         if not wait_port("127.0.0.1", web_port, timeout=60):
@@ -537,7 +712,7 @@ def gateway(args):
             ok = False
             return 1
 
-        seed_env = os.environ.copy()
+        seed_env = scratch_env(os.environ)
         seed_env["E2E_PASSPHRASE"] = passphrase
         try:
             seed = ws_cmd(
@@ -640,6 +815,7 @@ def gateway(args):
                 stdout=open(log_dir / "approve.log", "w"),
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
+                env=scratch_env(os.environ),
             )
             print(f"GATEWAY auto-approve watching for phone={args.phone} role={args.approve_role} (pid {approve_proc.pid})")
 
@@ -681,6 +857,7 @@ if __name__ == "__main__":
     r = sub.add_parser("run")
     r.add_argument("app")
     r.add_argument("--settle", type=float, default=8)
+    r.add_argument("--hold", action="store_true", help="keep the scratch app running until it quits or the rig is interrupted")
 
     g = sub.add_parser("gateway", help="isolated patchbayd mesh node for Central mobile tests")
     g.add_argument("--bin", help="path to patchbayd (or set PATCHBAYD_BIN)")
@@ -720,7 +897,7 @@ if __name__ == "__main__":
 
     a = ap.parse_args()
     if a.cmd == "run":
-        sys.exit(run(a.app, a.settle))
+        sys.exit(run(a.app, a.settle, a.hold))
     if a.cmd == "gateway":
         sys.exit(gateway(a))
     if a.cmd == "gateway-approve":
