@@ -313,15 +313,26 @@ async fn token_endpoint(issuer: &str) -> Result<String> {
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let resp = client.get(&url).send().await.with_context(|| format!("GET {url}"))?;
+    let shown = crate::providers::url_for_errors(&url);
+    let resp = client.get(&url).send().await.map_err(reqwest::Error::without_url).with_context(|| format!("GET {shown}"))?;
     if !resp.status().is_success() {
-        return Err(anyhow!("GET {url} returned {}", resp.status()));
+        return Err(anyhow!("GET {shown} returned {}", resp.status()));
     }
     let doc: Discovery = resp.json().await.context("parse Grok OIDC discovery")?;
+    same_origin(&issuer, &doc.token_endpoint)?;
     if let Ok(mut g) = ENDPOINTS.write() {
         g.insert(issuer, doc.token_endpoint.clone());
     }
     Ok(doc.token_endpoint)
+}
+
+/// The refresh token goes only to the issuer's own origin (scheme, host and port): a discovery
+/// document naming another one is refused (pb-20261202-13).
+fn same_origin(issuer: &str, endpoint: &str) -> Result<()> {
+    match (url::Url::parse(issuer), url::Url::parse(endpoint)) {
+        (Ok(i), Ok(e)) if i.origin() == e.origin() && i.origin().is_tuple() => Ok(()),
+        _ => Err(anyhow!("the Grok sign-in server named a token endpoint outside its own origin; not sending the refresh token there")),
+    }
 }
 
 /// Spend the login's refresh token once. Team logins also send their principal, as `grok` does.
@@ -347,7 +358,8 @@ async fn refresh_http(endpoint: &str, login: &Login) -> Result<TokenResponse> {
         .form(&params)
         .send()
         .await
-        .with_context(|| format!("POST {endpoint}"))?;
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("POST {}", crate::providers::url_for_errors(endpoint)))?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
@@ -599,6 +611,45 @@ mod tests {
             req
         });
         (format!("http://{addr}/oauth2/token"), handle)
+    }
+
+    /// A token endpoint is accepted only on the issuer's own origin.
+    #[test]
+    fn the_token_endpoint_must_share_the_issuers_origin() {
+        assert!(same_origin("https://auth.x.ai", "https://auth.x.ai/oauth2/token").is_ok());
+        assert!(same_origin("https://auth.x.ai", "https://AUTH.x.ai:443/oauth2/token").is_ok());
+        for other in [
+            "https://evil.example/oauth2/token",
+            "http://auth.x.ai/oauth2/token",
+            "https://auth.x.ai:8443/oauth2/token",
+            "https://auth.x.ai.evil.example/oauth2/token",
+            "not a url",
+        ] {
+            assert!(same_origin("https://auth.x.ai", other).is_err(), "{other}");
+        }
+    }
+
+    /// Discovery's error carries no secret from the issuer URL's user info or query.
+    #[tokio::test]
+    async fn discovery_errors_carry_no_secret_from_the_issuer() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let e = token_endpoint(&format!("http://u:PSECRET@127.0.0.1:{port}?k=QSECRET")).await.unwrap_err();
+        let e = format!("{e:#}");
+        assert!(!e.contains("PSECRET") && !e.contains("QSECRET"), "{e}");
+    }
+
+    /// Discovery that names a token endpoint on another origin fails, and nothing is cached for
+    /// the issuer, so no refresh token is ever sent there.
+    #[tokio::test]
+    async fn discovery_naming_a_foreign_token_endpoint_is_refused() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (url, handle) = token_server(r#"{"token_endpoint":"https://evil.example/oauth2/token"}"#);
+        let issuer = url.trim_end_matches("/oauth2/token").to_owned();
+        let e = token_endpoint(&issuer).await.unwrap_err().to_string();
+        assert!(e.contains("outside its own origin"), "{e}");
+        assert!(handle.join().unwrap().contains("/.well-known/openid-configuration"));
+        assert!(ENDPOINTS.read().unwrap().get(&issuer).is_none(), "a foreign endpoint was cached");
     }
 
     #[test]

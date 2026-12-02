@@ -185,7 +185,8 @@ async fn http_request(
     if let Some(s) = session.lock().await.clone() {
         rb = rb.header("mcp-session-id", s);
     }
-    let resp = rb.send().await.map_err(|e| e.to_string())?;
+    // `without_url`: the configured URL can carry a secret in its query or user info.
+    let resp = rb.send().await.map_err(|e| e.without_url().to_string())?;
     if resp.status().is_redirection() {
         return Err(format!("HTTP {}: the server redirected; Patchbay does not follow redirects with its headers, use the final URL", resp.status()));
     }
@@ -499,6 +500,18 @@ mod tests {
     fn names_fit_provider_limits() {
         assert_eq!(tool_name("my server", "do.thing"), "mcp__my_server__do_thing");
         assert!(tool_name(&"s".repeat(40), &"t".repeat(40)).len() <= 64);
+    }
+
+    /// An HTTP server's connection error carries no secret from its configured URL.
+    #[tokio::test]
+    async fn an_http_server_error_carries_no_secret_from_its_url() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let cfg = json!([{"name": "h", "type": "http", "url": format!("http://u:PSECRET@127.0.0.1:{port}/mcp?k=QSECRET")}]);
+        let set = McpSet::connect(&cfg).await;
+        assert!(!set.problems.is_empty());
+        for p in &set.problems {
+            assert!(!p.contains("PSECRET") && !p.contains("QSECRET"), "{p}");
+        }
     }
 
     /// An HTTP server's 3xx is not followed: the configured headers (often a token) would go to
