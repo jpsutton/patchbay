@@ -4208,16 +4208,28 @@ async fn quit_notices_leave_no_orphan_agents() {
         .unwrap(); // COLD: never started
     let target = n.state.db.create_code_session(&proj.to_string_lossy(), None, "patchbay", "default").unwrap();
     let drained = vec![drained_entry(&n, &target.id, &sender.id, "m-orphan-1")];
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    // This test is about delivery-then-shutdown order, not the budget (that is
+    // quit_tell_phase_is_bounded_even_when_a_delivery_hangs). The tell returns as soon as the
+    // notice is delivered, so a long deadline costs nothing; the old 5s one cut a cold start on
+    // a loaded Windows runner before the notice landed (pb-20261201-03).
+    let t0 = std::time::Instant::now();
+    let deadline = t0 + std::time::Duration::from_secs(60);
     crate::tell_drained_then(&n.state, drained, deadline, || n.state.shutdown()).await;
+    let elapsed = t0.elapsed();
     // The notice really woke the cold sender (the orphan risk is real)…
-    let woke = n.events.lock().unwrap().iter().any(|(name, p)| {
+    let seen = n.events.lock().unwrap().clone();
+    let woke = seen.iter().any(|(name, p)| {
         *name == code::acp::EVENT
             && p["codeSessionId"].as_str() == Some(sender.id.as_str())
             && p["event"]["type"] == "userPrompt"
             && p["event"]["text"].as_str().is_some_and(|t| t.contains("dropped your queued message"))
     });
-    assert!(woke, "the notice was delivered to the cold sender");
+    let sender_events: Vec<&str> = seen
+        .iter()
+        .filter(|(_, p)| p["codeSessionId"].as_str() == Some(sender.id.as_str()))
+        .map(|(_, p)| p["event"]["type"].as_str().unwrap_or("?"))
+        .collect();
+    assert!(woke, "the notice was delivered to the cold sender (tell took {elapsed:?}; sender events: {sender_events:?})");
     // …and the shutdown that followed covered it: zero agents remain.
     assert!(
         n.state.code.running_sessions().is_empty(),
@@ -4410,14 +4422,24 @@ async fn quit_tell_phase_is_bounded_even_when_a_delivery_hangs() {
     let finished = std::sync::atomic::AtomicBool::new(false);
     let t0 = std::time::Instant::now();
     let budget = std::time::Duration::from_millis(750);
-    crate::tell_drained_then(&n.state, drained, t0 + budget, || {
+    let tell = crate::tell_drained_then(&n.state, drained, t0 + budget, || {
         finished.store(true, std::sync::atomic::Ordering::Relaxed)
-    })
-    .await;
+    });
+    // The stub never answers, so a path that waits for the delivery never comes back: the outer
+    // timeout turns that into a fast red instead of a hung suite.
+    let came_back = tokio::time::timeout(std::time::Duration::from_secs(30), tell).await.is_ok();
     let elapsed = t0.elapsed();
+    assert!(came_back, "the tell phase was cut at its deadline, not left waiting on the hung delivery ({elapsed:?})");
     assert!(finished.load(std::sync::atomic::Ordering::Relaxed), "finish ran after the tell phase");
     assert!(elapsed >= budget, "the budget was actually spent on the hang: {elapsed:?}");
-    assert!(elapsed < std::time::Duration::from_secs(2), "quit latency stays under the fixed bound: {elapsed:?}");
+    // Which deadline cut it: the one passed in (750ms) or the production QUIT_NOTICE_BUDGET (5s),
+    // the nearest wrong answer. Any bound below 5s tells them apart; the old 2s left 1.25s for
+    // scheduler delay and a loaded Windows runner took 2.30s (pb-20261201-03).
+    assert!(
+        elapsed < crate::QUIT_NOTICE_BUDGET,
+        "the tell phase used the deadline it was given, not QUIT_NOTICE_BUDGET: {elapsed:?}"
+    );
+    eprintln!("quit_tell_phase_is_bounded_even_when_a_delivery_hangs: came back after {elapsed:?}");
 }
 
 /// pb-20261111-22: the active-turn flag follows the turn continuously — set when a turn starts,
