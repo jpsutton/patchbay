@@ -6266,6 +6266,46 @@ async fn a_mesh_rpc_failure_never_answers_a_card() {
     assert!(a.state.code.pending.lock().unwrap().contains_key("card"), "the card is still open");
 }
 
+/// pb-20261114-04: a mesh `code.permission` answers only a request of the session it names. Another
+/// session's id, no id (an older peer's shape) or a local-human-only confirmation is an error and
+/// the request stays pending; the owning session's id answers it.
+#[tokio::test]
+async fn a_mesh_permission_answer_is_bound_to_its_session() {
+    let a = node("alpha");
+    let rpc = MeshRpc { state: a.state.clone() };
+    let pend = |id: &str, session: &str, local_human_only: bool| {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        a.state.code.pending.lock().unwrap().insert(
+            id.into(),
+            code::acp::PendingPermission {
+                session_id: session.into(),
+                target_session_id: None,
+                local_human_only,
+                offered: vec!["allow".into()],
+                tx,
+            },
+        );
+        rx
+    };
+    let answer = |p: Value| mesh::RpcHandler::call(&rpc, "peer".into(), "code.permission".into(), p);
+    let mut rx = pend("req", "owner", false);
+    for p in [
+        json!({ "id": "foreign", "requestId": "req", "optionId": "allow" }),
+        json!({ "requestId": "req", "optionId": "allow" }),
+    ] {
+        assert!(answer(p.clone()).await.is_err(), "{p}");
+        assert!(rx.try_recv().is_err(), "{p}: answered");
+        assert!(a.state.code.pending.lock().unwrap().contains_key("req"), "{p}: no longer pending");
+    }
+    answer(json!({ "id": "owner", "requestId": "req", "optionId": "allow" })).await.unwrap();
+    assert_eq!(rx.await.unwrap(), Some("allow".to_owned()));
+
+    let mut rx = pend("human", "owner", true);
+    assert!(answer(json!({ "id": "owner", "requestId": "human", "optionId": "allow" })).await.is_err());
+    assert!(rx.try_recv().is_err(), "a local-human confirmation was answered over the mesh");
+    assert!(a.state.code.pending.lock().unwrap().contains_key("human"));
+}
+
 /// pb-20261121-01: a turn cancelled with a card open ends with no failure, so its senders would
 /// hear nothing. The cancel's reason becomes the failure kind, once; a turn that ended any other
 /// way drops a note left for it, so a later cancel is never blamed for an older reason.

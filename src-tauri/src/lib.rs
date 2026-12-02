@@ -3962,8 +3962,8 @@ async fn code_permission_respond(
     if let Some(ref sid) = id
         && let Some(host) = remote_host(state, sid)?
     {
-        // Mesh protocol omits session id (pre-existing staging behaviour) — do not change in #449.
-        let params = serde_json::json!({ "requestId": request_id, "optionId": option_id });
+        // The host checks the session owns the request.
+        let params = serde_json::json!({ "id": sid, "requestId": request_id, "optionId": option_id });
         state.mesh.rpc(&host, "code.permission", params).await?;
         return Ok(());
     }
@@ -4338,9 +4338,15 @@ impl mesh::RpcHandler for MeshRpc {
                 code_fork_local(state, &id()?, ordinal, preview).await.map(|s| json!(s))
             }
             "code.permission" => {
-                // Mesh shape has no session id (pre-existing); pass None — desk row for G3.
+                // The answer names its session and must match the request's (mismatch or no id:
+                // error, the request stays pending). A session id is no proof of being the local
+                // human, so those confirmations stay unanswerable from here.
+                let request_id = param(&p, "requestId")?;
+                if state.code.is_local_human_confirmation(request_id) {
+                    anyhow::bail!("this confirmation must be answered on its local host");
+                }
                 let opt = p["optionId"].as_str().map(str::to_owned);
-                state.code.respond_permission(param(&p, "requestId")?, opt, None)?;
+                state.code.respond_permission(request_id, opt, Some(&id()?))?;
                 Ok(Value::Null)
             }
             "code.question" => {
