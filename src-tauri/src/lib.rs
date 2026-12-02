@@ -552,11 +552,22 @@ async fn clear_web_search_key(state: &AppState) -> CmdResult<()> {
     Ok(providers::clear_web_search_key(&state.db)?)
 }
 
+/// Browser access settings change only through its own commands (`api::refusal` keeps those
+/// to the desktop window), never through the generic setting commands a browser can call.
+fn browser_access_key(key: &str) -> CmdResult<()> {
+    if key.starts_with("browserAccess.") {
+        return Err(CmdError("Browser access is managed only in the Patchbay app".into()));
+    }
+    Ok(())
+}
+
 async fn get_setting(state: &AppState, key: String) -> CmdResult<Option<String>> {
+    browser_access_key(&key)?;
     Ok(state.db.get_setting(&key)?)
 }
 
 async fn set_setting(state: &AppState, key: String, value: String) -> CmdResult<()> {
+    browser_access_key(&key)?;
     Ok(state.db.set_setting(&key, &value)?)
 }
 

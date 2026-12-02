@@ -591,6 +591,11 @@ mod tests {
                 assert_eq!(r["id"], id);
                 assert!(r["err"].as_str().unwrap_or_default().contains("only in the Patchbay app"), "{cmd} ran over the web: {r}");
             }
+            // Nor through the generic setting commands: a listen address saved here would bind at the next start.
+            let set = json!({ "key": crate::browser_access::LISTEN_KEY, "value": "203.0.113.7:4420" });
+            ws.send(Ws::text(json!({ "id": 5, "cmd": "set_setting", "args": set }).to_string())).await.unwrap();
+            let r = next(&mut ws).await;
+            assert!(r["err"].as_str().unwrap_or_default().contains("only in the Patchbay app"), "{r}");
             ws.send(Ws::text(json!({ "id": 9, "cmd": "list_prompts", "args": {} }).to_string())).await.unwrap();
             let r = next(&mut ws).await;
             assert!(r["ok"].is_array(), "an off-socket-list command runs for a browser: {r}");
