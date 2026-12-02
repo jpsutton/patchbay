@@ -668,6 +668,11 @@ fn listen_addr(base_url: &str) -> SocketAddr {
     "127.0.0.1:4420".parse().unwrap()
 }
 
+/// The address the standalone share server binds for this node's share base URL.
+pub fn share_addr(state: &crate::AppState) -> SocketAddr {
+    listen_addr(&state.shares.base_url)
+}
+
 /// Start the standalone loopback share server (desktop, or a daemon built without `web`).
 /// A bind failure is a warning, not fatal: share creation still works, and a `web`-enabled
 /// daemon serves shares from its main server instead (see `web.rs`). Takes the whole `AppState`
@@ -686,6 +691,9 @@ pub fn spawn(state: &crate::AppState) {
             None
         }
     };
+    // Desktop Browser access takes this listener over when it covers the address, then stops us.
+    let stop = std::sync::Arc::new(tokio::sync::Notify::new());
+    state.browser.set_shares_stop(stop.clone());
     let state = state.clone();
     crate::api::spawn(async move {
         let addr = listen_addr(&registry.base_url);
@@ -693,8 +701,13 @@ pub fn spawn(state: &crate::AppState) {
             Ok(listener) => {
                 tracing::info!("artifact share server on http://{addr}");
                 let app = app_router(registry.clone(), state, token);
-                if let Err(e) = axum::serve(listener, app).await {
-                    tracing::warn!("artifact share server stopped: {e:#}");
+                tokio::select! {
+                    r = axum::serve(listener, app) => {
+                        if let Err(e) = r {
+                            tracing::warn!("artifact share server stopped: {e:#}");
+                        }
+                    }
+                    _ = stop.notified() => tracing::info!("artifact share server stepped aside for browser access"),
                 }
             }
             Err(e) => tracing::warn!("could not start artifact share server on {addr}: {e:#}"),

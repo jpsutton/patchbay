@@ -34,9 +34,9 @@ mod terminal;
 mod usage;
 mod win_path;
 pub mod web_token;
+pub mod browser_access;
 pub mod agent_messaging;
 mod turn_failure;
-#[cfg(feature = "web")]
 pub mod web;
 #[cfg(test)]
 mod agent_live_tests;
@@ -89,6 +89,8 @@ pub struct AppState {
     desktop: Arc<std::sync::OnceLock<Arc<dyn DesktopHooks>>>,
     /// Explicit, revocable, expiring HTTP shares of files on this host (see `shares.rs`).
     shares: Arc<shares::ShareRegistry>,
+    /// Desktop Browser access: paired browsers and the listener that serves them.
+    browser: Arc<browser_access::Hub>,
     /// True from the first line of `shutdown()` on: the app is quitting, so the active-turn
     /// flag must NOT be cleared by the death throes of `stop_all` (pb-20261111-22: Quit now
     /// leaves flags set so the relaunch offers those sessions; only a real turn end clears).
@@ -122,6 +124,7 @@ impl AppState {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| shares::default_base_url(&data_dir));
         let shares = Arc::new(shares::ShareRegistry::load(&data_dir, base_url, mesh.node_id().to_owned()));
+        let data_dir_for_browser = data_dir.clone();
         let state = AppState {
             db,
             data_dir,
@@ -136,6 +139,7 @@ impl AppState {
             remote_terms: Arc::default(),
             desktop: Arc::default(),
             shares,
+            browser: Arc::new(browser_access::Hub::new(&data_dir_for_browser)),
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             session_status: Arc::default(),
         };
@@ -548,11 +552,22 @@ async fn clear_web_search_key(state: &AppState) -> CmdResult<()> {
     Ok(providers::clear_web_search_key(&state.db)?)
 }
 
+/// Browser access settings change only through its own commands (`api::refusal` keeps those
+/// to the desktop window), never through the generic setting commands a browser can call.
+fn browser_access_key(key: &str) -> CmdResult<()> {
+    if key.starts_with("browserAccess.") {
+        return Err(CmdError("Browser access is managed only in the Patchbay app".into()));
+    }
+    Ok(())
+}
+
 async fn get_setting(state: &AppState, key: String) -> CmdResult<Option<String>> {
+    browser_access_key(&key)?;
     Ok(state.db.get_setting(&key)?)
 }
 
 async fn set_setting(state: &AppState, key: String, value: String) -> CmdResult<()> {
+    browser_access_key(&key)?;
     Ok(state.db.set_setting(&key, &value)?)
 }
 
@@ -2897,6 +2912,62 @@ pub(crate) fn list_agent_sessions(state: &AppState, source_session_id: &str) -> 
     Ok(serde_json::json!(sessions))
 }
 
+/// Agents that start on the session's model; the others take theirs from Settings.
+const MODEL_ARG_AGENTS: [&str; 2] = ["patchbay", "grok"];
+
+/// Models whose key, id, model id or name resembles `query`, closest first, at most `limit`.
+/// Compared ignoring case and punctuation, so `claude-sonnet-5-5` finds "Claude Sonnet 5.5".
+fn closest_models<'a>(models: &'a [Model], query: &str, limit: usize) -> Vec<&'a Model> {
+    let norm = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let q = norm(query);
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(u8, &Model)> = models
+        .iter()
+        .filter_map(|m| {
+            let key = code::grok_config::model_key(&m.id);
+            let fields = [norm(&m.model_id), norm(&m.display_name), norm(&key), norm(&m.id)];
+            let rank = if fields.iter().any(|f| *f == q) {
+                0
+            } else if fields.iter().any(|f| f.contains(&q)) {
+                1
+            } else if fields.iter().any(|f| !f.is_empty() && q.contains(f.as_str())) {
+                2
+            } else {
+                return None;
+            };
+            Some((rank, m))
+        })
+        .collect();
+    scored.sort_by_key(|(r, _)| *r);
+    scored.into_iter().take(limit).map(|(_, m)| m).collect()
+}
+
+/// Models a caller may pass to `create_agent_session`. Never includes provider URLs, keys, auth or headers.
+pub(crate) fn list_agent_models(state: &AppState) -> anyhow::Result<serde_json::Value> {
+    let providers = state.db.list_providers()?;
+    let models: Vec<serde_json::Value> = state
+        .db
+        .list_models()?
+        .into_iter()
+        .map(|m| {
+            let provider = providers.iter().find(|(p, _)| p.id == m.provider_id).map(|(p, _)| p);
+            serde_json::json!({
+                "key": code::grok_config::model_key(&m.id),
+                "id": m.id,
+                "provider": provider.map(|p| p.name.as_str()),
+                "providerKind": provider.map(|p| p.kind.as_str()),
+                "modelId": m.model_id,
+                "displayName": m.display_name,
+                "contextWindow": m.context_window,
+                "acceptedByAgents": MODEL_ARG_AGENTS,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({ "models": models }))
+}
+
 pub(crate) async fn list_queued_agent_messages(
     state: &AppState,
     session_id: &str,
@@ -3183,7 +3254,7 @@ pub(crate) async fn create_agent_session(
     let requested = match model {
         Some(m) => {
             // Only these agents start on the session's model_ref; the others take theirs from Settings.
-            if !matches!(agent.as_str(), "patchbay" | "grok") {
+            if !MODEL_ARG_AGENTS.contains(&agent.as_str()) {
                 anyhow::bail!("the model argument only applies to the patchbay and grok agents, not {agent}; omit model");
             }
             let mut hits = Vec::new();
@@ -3195,7 +3266,16 @@ pub(crate) async fn create_agent_session(
             // A bare id that is itself `pb-<other id>` could mean two models; never guess.
             match hits.as_slice() {
                 [id] => Some((*id).to_owned()),
-                [] => anyhow::bail!("unknown model {:?}; use a model id from Patchbay's model list", m.chars().take(80).collect::<String>()),
+                [] => {
+                    // Names come from providers: drop control chars and cap length so they can't pose as error prose.
+                    let clip = |s: &str| s.chars().filter(|c| !c.is_control()).take(80).collect::<String>();
+                    let near = closest_models(&state.db.list_models()?, m, 5)
+                        .iter()
+                        .map(|c| format!("{} ({})", clip(&code::grok_config::model_key(&c.id)), clip(&c.display_name)))
+                        .collect::<Vec<_>>();
+                    let hint = if near.is_empty() { String::new() } else { format!(" Closest: {}.", near.join(", ")) };
+                    anyhow::bail!("unknown model {:?}; call list_agent_models for valid keys.{hint}", m.chars().take(80).collect::<String>())
+                }
                 _ => anyhow::bail!("model {:?} is ambiguous: it is a model id and also the picker key of another model; rename one of them", m.chars().take(80).collect::<String>()),
             }
         }
@@ -3897,8 +3977,8 @@ async fn code_permission_respond(
     if let Some(ref sid) = id
         && let Some(host) = remote_host(state, sid)?
     {
-        // Mesh protocol omits session id (pre-existing staging behaviour) — do not change in #449.
-        let params = serde_json::json!({ "requestId": request_id, "optionId": option_id });
+        // The host checks the session owns the request.
+        let params = serde_json::json!({ "id": sid, "requestId": request_id, "optionId": option_id });
         state.mesh.rpc(&host, "code.permission", params).await?;
         return Ok(());
     }
@@ -4274,9 +4354,15 @@ impl mesh::RpcHandler for MeshRpc {
                 code_fork_local(state, &id()?, ordinal, preview).await.map(|s| json!(s))
             }
             "code.permission" => {
-                // Mesh shape has no session id (pre-existing); pass None — desk row for G3.
+                // The answer names its session and must match the request's (mismatch or no id:
+                // error, the request stays pending). A session id is no proof of being the local
+                // human, so those confirmations stay unanswerable from here.
+                let request_id = param(&p, "requestId")?;
+                if state.code.is_local_human_confirmation(request_id) {
+                    anyhow::bail!("this confirmation must be answered on its local host");
+                }
                 let opt = p["optionId"].as_str().map(str::to_owned);
-                state.code.respond_permission(param(&p, "requestId")?, opt, None)?;
+                state.code.respond_permission(request_id, opt, Some(&id()?))?;
                 Ok(Value::Null)
             }
             "code.question" => {

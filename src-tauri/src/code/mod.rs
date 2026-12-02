@@ -701,8 +701,7 @@ impl CodeManager {
     /// Answer a pending permission. An `optionId` not in the offered set is refused with an
     /// error and the request stays pending (nothing reaches the agent). `None` cancels.
     /// When `session_id` is supplied it must equal the pending record's session (G3); mismatch
-    /// keeps the request pending. Mesh `code.permission` historically omits session id — leave
-    /// that protocol unchanged in #449 (pass `None`).
+    /// keeps the request pending. Mesh `code.permission` always supplies it.
     pub fn respond_permission(
         &self,
         request_id: &str,

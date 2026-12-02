@@ -2263,6 +2263,14 @@ export function install() {
           }
           return null;
         }
+        case "browser_access_status":
+        case "browser_access_set":
+        case "browser_pair_start":
+        case "browser_pair_cancel":
+        case "browser_pair_finish":
+        case "browser_device_remove":
+        case "browser_rotate_all":
+          return { available: false, enabled: false, listen: "0.0.0.0:4420", running: false, error: null, urls: [], devices: [], pairing: null };
         case "mesh_remove": {
           const m = mesh.members.find((x) => x.nodeId === a.nodeId);
           if (m) m.state = "removed";

@@ -104,7 +104,7 @@ fn read_token(data_dir: &Path) -> Result<String> {
 }
 
 /// The owner's side (patchbayd or the desktop app): the socket server and the command loop it
-/// shares with web.rs.
+/// shares with web.rs (the desktop app's Browser access runs that loop too).
 #[cfg(any(feature = "daemon", feature = "desktop"))]
 pub mod server {
     use std::path::Path;
@@ -155,10 +155,11 @@ pub mod server {
     /// The only fields `update_code_session` may carry over the app's socket.
     const UPDATE_FIELDS: &[&str] = &["id", "title", "pinned", "activity", "archived"];
 
-    /// Why a frame is refused on this owner's socket, or `None` to run it. The owner is decided
-    /// here from `state`, never from anything the client says: only the desktop sets `DesktopHooks`.
-    pub fn socket_refusal(state: &AppState, cmd: &str, args: &Value) -> Option<String> {
-        if state.desktop.get().is_none() {
+    /// Why a frame is refused for `caller`, or `None` to run it (`api::call` adds its own refusals). The limits below are the desktop
+    /// app's local socket's: the owner is decided from `state`, never from anything the client
+    /// says (only the desktop sets `DesktopHooks`), and the caller kind from the transport.
+    pub fn socket_refusal(state: &AppState, caller: api::Caller, cmd: &str, args: &Value) -> Option<String> {
+        if caller != api::Caller::Socket || state.desktop.get().is_none() {
             return None;
         }
         if cmd == "mesh_approve" {
@@ -198,6 +199,7 @@ pub mod server {
     /// `events` should be subscribed before the client is told it is ready, so it misses nothing.
     pub async fn serve_session<S>(
         state: AppState,
+        caller: api::Caller,
         mut events: broadcast::Receiver<Arc<str>>,
         mut incoming: S,
         out: mpsc::UnboundedSender<Arc<str>>,
@@ -205,8 +207,9 @@ pub mod server {
         S: Stream<Item = String> + Unpin,
     {
         // The desktop's socket carries commands only: live agent output, tool output and permission
-        // requests are the app's own, so its socket clients are sent no app events.
-        let app_owned = state.desktop.get().is_some();
+        // requests are the app's own, so its socket clients are sent no app events. A browser
+        // paired under Browser access is the full UI and gets them.
+        let app_owned = caller == api::Caller::Socket && state.desktop.get().is_some();
         let ev_out = out.clone();
         let forward = (!app_owned).then(|| tokio::spawn(async move {
             loop {
@@ -240,13 +243,13 @@ pub mod server {
             let id = req["id"].clone();
             let cmd = req["cmd"].as_str().unwrap_or_default().to_owned();
             let args = req["args"].take();
-            if let Some(why) = socket_refusal(&state, &cmd, &args) {
+            if let Some(why) = socket_refusal(&state, caller, &cmd, &args) {
                 let _ = out.send(json!({ "id": id, "err": why }).to_string().into());
                 continue;
             }
             let (state, chans, out) = (state.clone(), chans.clone(), out.clone());
             tokio::spawn(async move {
-                let reply = match api::call(&state, &cmd, args, &chans).await {
+                let reply = match api::call(&state, caller, &cmd, args, &chans).await {
                     Ok(v) => json!({ "id": id, "ok": v }),
                     Err(e) => json!({ "id": id, "err": e.0 }),
                 };
@@ -528,7 +531,7 @@ pub mod server {
         let lines = futures::stream::unfold(r.lines(), |mut l| async move {
             l.next_line().await.ok().flatten().map(|s| (s, l))
         });
-        serve_session(state, rx_events, std::pin::pin!(lines), tx).await;
+        serve_session(state, api::Caller::Socket, rx_events, std::pin::pin!(lines), tx).await;
         writer.abort();
     }
 }
@@ -1067,6 +1070,9 @@ mod tests {
         let e = conn.call("mesh_approve", json!({ "nodeId": "nobody" }), &no_chans).await.unwrap_err();
         assert!(!e.contains("Approve this device"), "the daemon refused mesh_approve: {e}");
         assert!(!e.contains("accepts only"), "{e}");
+        // Browser access is the desktop window's alone, not a socket client's.
+        let e = conn.call("browser_access_status", json!({}), &no_chans).await.unwrap_err();
+        assert!(e.contains("only in the Patchbay app"), "{e}");
         conn.call("set_setting", json!({ "key": "k", "value": "v" }), &no_chans).await.unwrap();
         assert_eq!(state.db.get_setting("k").unwrap().as_deref(), Some("v"));
         drop(conn);

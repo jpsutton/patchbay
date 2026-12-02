@@ -595,8 +595,10 @@ async fn dashboard_post(client: &reqwest::Client, auth: &CursorAuth, url: &str) 
 
 /// Fetch period usage, credit grants, and on-demand allowance for the local Cursor login.
 pub async fn fetch(auth: &CursorAuth) -> Result<CursorPlanLimits> {
+    // No redirects: the login token would follow a 3xx (pb-20261124-01).
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let (usage, grants, hard) = tokio::join!(
         dashboard_post(&client, auth, USAGE_URL),
