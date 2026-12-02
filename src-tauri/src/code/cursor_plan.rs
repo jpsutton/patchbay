@@ -577,8 +577,10 @@ fn base64_url_decode(s: &str) -> Option<Vec<u8>> {
 }
 
 fn dashboard_client() -> Result<reqwest::Client> {
+    // No redirects: the login token would follow a 3xx (pb-20261124-01).
     Ok(reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?)
 }
 

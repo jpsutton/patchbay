@@ -330,7 +330,12 @@ pub async fn brave_search(key: &str, input: &Value, cancel: &CancellationToken, 
     let Some(query) = search_query(input).filter(|q| q.trim().len() >= 2) else {
         return Err("query is required (at least two characters)".into());
     };
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().map_err(|e| e.to_string())?;
+    // No redirects: the subscription token would follow a 3xx (pb-20261124-01).
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .redirect(Policy::none())
+        .build()
+        .map_err(|e| e.to_string())?;
     let req = http
         .get(format!("{}/res/v1/web/search", brave_base()))
         .query(&[("q", query.as_str()), ("count", "10"), ("extra_snippets", "true")])
@@ -395,6 +400,23 @@ impl Tool for WebSearch {
 #[cfg(test)]
 mod search_tests {
     use super::*;
+
+    /// Brave search does not follow a 3xx: the subscription token would go with it. One hit on the
+    /// server, none on the target. The only reader of PATCHBAY_BRAVE_URL in this test binary.
+    #[tokio::test]
+    async fn brave_search_does_not_follow_a_redirect() {
+        use std::sync::atomic::Ordering;
+        for status in [301u16, 302, 303, 307, 308] {
+            let (base, first, second) = crate::test_trap::redirect_trap(status).await;
+            // SAFETY: no other test in this binary reads or writes the variable.
+            unsafe { std::env::set_var("PATCHBAY_BRAVE_URL", &base) };
+            let r = brave_search("BSECRET", &json!({"query": "rust async"}), &CancellationToken::new(), false).await;
+            unsafe { std::env::remove_var("PATCHBAY_BRAVE_URL") };
+            let e = r.unwrap_err();
+            assert!(!e.contains("BSECRET"), "{status}: {e}");
+            assert_eq!((first.load(Ordering::SeqCst), second.load(Ordering::SeqCst)), (1, 0), "{status}: followed");
+        }
+    }
 
     #[test]
     fn builds_queries_with_site_filters() {

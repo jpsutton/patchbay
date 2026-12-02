@@ -341,8 +341,12 @@ pub async fn synthesize_stream(
         "response_format": "pcm",
     });
     // No total timeout: a long passage streams for as long as it takes. A silent server is cut
-    // off by `SERVER_IDLE_TIMEOUT` below.
-    let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).build()?;
+    // off by `SERVER_IDLE_TIMEOUT` below. No redirects: a 3xx would carry the key elsewhere
+    // (pb-20261124-01).
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
     let mut req = client.post(&url).json(&body);
     if let Some(k) = &key {
         req = req.bearer_auth(k);
@@ -366,6 +370,9 @@ pub async fn synthesize_stream(
         .unwrap_or("audio/pcm")
         .trim()
         .to_owned();
+    if status.is_redirection() {
+        return Err(anyhow!("the speech server answered a redirect ({status}); Patchbay does not follow redirects with a key"));
+    }
     if !status.is_success() {
         let err_body = resp.text().await.unwrap_or_default();
         let err_body = truncate(&err_body, 300);
@@ -515,5 +522,23 @@ not a voice line
         assert_eq!(voices[0].id, "Albert");
         assert_eq!(voices[0].name, "Albert (en_US)");
         assert_eq!(voices[1].id, "Samantha");
+    }
+
+    /// A speech server's 3xx is not followed (it would take the key along): one hit on the server,
+    /// none on the redirect target, and the error says so.
+    #[tokio::test]
+    async fn speech_does_not_follow_a_redirect() {
+        use std::sync::atomic::Ordering;
+        let dir = crate::test_support::TestDir::new("pb-speech", "redirect");
+        let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
+        for status in [301u16, 302, 303, 307, 308] {
+            let (base, first, second) = crate::test_support::redirect_trap(status).await;
+            let e = super::synthesize_stream(&db, "", &base, "", "", "hello", &format!("redirect-{status}"), |_| true)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("redirect"), "{status}: {e}");
+            assert_eq!((first.load(Ordering::SeqCst), second.load(Ordering::SeqCst)), (1, 0), "{status}: followed");
+        }
     }
 }

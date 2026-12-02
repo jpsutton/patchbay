@@ -120,8 +120,10 @@ pub async fn fetch(home: Option<&str>, base_url: &str) -> Result<GrokPlan> {
 /// The billing document under `base_url`, asked with the login `creds`.
 async fn billing(base_url: &str, creds: &crate::grok_auth::Credentials) -> Result<Value> {
     let url = format!("{}/billing?format=credits", base_url.trim_end_matches('/'));
+    // No redirects: the login token and Grok headers would follow a 3xx (pb-20261124-01).
     let mut req = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?
         .get(&url)
         .bearer_auth(&creds.token);

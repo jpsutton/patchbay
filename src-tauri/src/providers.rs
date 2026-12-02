@@ -768,8 +768,11 @@ pub async fn discover_models_for(
     if *kind == ProviderKind::Gemini {
         url.push_str("?pageSize=1000");
     }
+    // No redirects: a 3xx would carry the key, the login token and the extra headers to wherever
+    // the server points (pb-20261124-01). The chat client on the same base URL follows none either.
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let mut req = client.get(&url);
     match (kind, auth, key) {
@@ -811,6 +814,9 @@ pub async fn discover_models_for(
     let shown = url_for_errors(&url);
     let resp = req.send().await.map_err(reqwest::Error::without_url).with_context(|| format!("GET {shown}"))?;
     let status = resp.status();
+    if status.is_redirection() {
+        bail!("GET {shown} answered a redirect ({status}); Patchbay does not follow redirects with credentials");
+    }
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
         return Err(anyhow!("GET {shown} returned {status}: {}", truncate(&body, 400)));
@@ -980,6 +986,26 @@ mod tests {
             let e = discover_models_for(&ProviderKind::OpenaiChat, &base, None, Auth::Key, None, &Extras::default()).await.unwrap_err();
             let e = format!("{e:#}");
             assert!(!e.contains("PSECRET") && !e.contains("QSECRET"), "{port}: {e}");
+        }
+    }
+
+    /// Generic model discovery does not follow any 3xx either: the key header (Gemini's
+    /// x-goog-api-key, a bearer) and the extra headers would go with it. One hit on the origin, none
+    /// on the target, and the error carries neither.
+    #[tokio::test]
+    async fn discovery_does_not_follow_a_redirect() {
+        use super::*;
+        use std::sync::atomic::Ordering;
+        let extras = Extras { headers: vec![("x-extra".into(), "HSECRET".into())], query: vec![] };
+        for kind in [ProviderKind::Gemini, ProviderKind::OpenaiChat] {
+            for status in [301u16, 302, 303, 307, 308] {
+                let (base, first, second) = crate::test_support::redirect_trap(status).await;
+                let base = base.replace("http://", "http://u:PSECRET@") + "?k=QSECRET";
+                let e = discover_models_for(&kind, &base, Some("KSECRET"), Auth::Key, None, &extras).await.unwrap_err();
+                let e = format!("{e:#}");
+                assert!(e.contains("redirect") && !["KSECRET", "HSECRET", "PSECRET", "QSECRET"].iter().any(|x| e.contains(x)), "{kind:?} {status}: {e}");
+                assert_eq!((first.load(Ordering::SeqCst), second.load(Ordering::SeqCst)), (1, 0), "{kind:?} {status}: followed");
+            }
         }
     }
 

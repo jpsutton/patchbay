@@ -187,6 +187,9 @@ async fn http_request(
     }
     // `without_url`: the configured URL can carry a secret in its query or user info.
     let resp = rb.send().await.map_err(|e| e.without_url().to_string())?;
+    if resp.status().is_redirection() {
+        return Err(format!("HTTP {}: the server redirected; Patchbay does not follow redirects with its headers, use the final URL", resp.status()));
+    }
     if let Some(s) = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()) {
         *session.lock().await = Some(s.to_owned());
     }
@@ -227,7 +230,13 @@ async fn connect_one(cfg: &Value, observer: Option<McpObserver>) -> Result<McpSe
     let kind = cfg["type"].as_str().unwrap_or("stdio");
     let conn = match kind {
         "http" => Conn::Http {
-            http: reqwest::Client::builder().timeout(CALL_TIMEOUT).build().map_err(|e| e.to_string())?,
+            // No redirects: a 3xx would carry the configured headers (often a token) to wherever
+            // the server points (pb-20261124-01).
+            http: reqwest::Client::builder()
+                .timeout(CALL_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| e.to_string())?,
             url: cfg["url"].as_str().ok_or("no url")?.to_owned(),
             headers: pairs(&cfg["headers"]),
             session: Mutex::new(None),
@@ -502,6 +511,21 @@ mod tests {
         assert!(!set.problems.is_empty());
         for p in &set.problems {
             assert!(!p.contains("PSECRET") && !p.contains("QSECRET"), "{p}");
+        }
+    }
+
+    /// An HTTP server's 3xx is not followed: the configured headers (often a token) would go to
+    /// the redirect target. One hit on the server, none on the target, for every redirect status.
+    #[tokio::test]
+    async fn an_http_server_redirect_is_not_followed() {
+        use std::sync::atomic::Ordering;
+        for status in [301u16, 302, 303, 307, 308] {
+            let (base, first, second) = crate::test_trap::redirect_trap(status).await;
+            let cfg = json!([{"name": "h", "type": "http", "url": format!("{base}/mcp"),
+                "headers": [{"name": "authorization", "value": "Bearer TSECRET"}, {"name": "x-api-key", "value": "KSECRET"}]}]);
+            let set = McpSet::connect(&cfg).await;
+            assert!(set.problems.iter().any(|p| p.contains("redirect")), "{status}: {:?}", set.problems);
+            assert_eq!((first.load(Ordering::SeqCst), second.load(Ordering::SeqCst)), (1, 0), "{status}: followed");
         }
     }
 
