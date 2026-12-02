@@ -201,9 +201,6 @@ pub mod server {
         "list_permission_rules",
         "list_project_files",
         "list_providers",
-        "list_roles",
-        "list_shares",
-        "list_teams",
         "mesh_status",
         "search_messages",
     ];
@@ -1109,11 +1106,18 @@ mod tests {
     #[cfg(any(feature = "daemon", feature = "desktop"))]
     #[test]
     fn only_reads_are_cancelled_with_a_revoked_session() {
+        let reviewed = [
+            "code_history", "code_is_running", "get_code_transcript", "get_preferences", "get_setting", "list_code_sessions",
+            "list_conversations", "list_mcp_servers", "list_messages", "list_models", "list_permission_rules",
+            "list_project_files", "list_providers", "mesh_status", "search_messages",
+        ];
+        assert_eq!(server::CANCELLABLE, reviewed);
         for c in server::CANCELLABLE {
             assert!(crate::api::COMMANDS.contains(c), "{c}");
         }
         for unsafe_to_stop in ["code_move", "code_set_permission_mode", "mesh_leave", "team_restart_member", "discover_models",
-            "plan_accounts", "cursor_plan_limits", "antigravity_plan_limits", "session_plan_usage", "code_stop", "code_prompt"]
+            "plan_accounts", "cursor_plan_limits", "antigravity_plan_limits", "session_plan_usage", "code_stop", "code_prompt",
+            "list_shares", "list_roles", "list_teams"]
         {
             assert!(!server::CANCELLABLE.contains(&unsafe_to_stop), "{unsafe_to_stop}");
         }
