@@ -249,7 +249,7 @@ class SayTests(unittest.TestCase):
 
 
 class RunTests(SignalRestore):
-    def run_rig(self, hold=False, wait=None, open_paths=None, tree=(), kill=None, trees=None):
+    def run_rig(self, hold=False, wait=None, open_paths=None, table=None, kill=None, tables=None):
         tmp = tmpdir(self)
         scratch = tmp / "scratch"
         proc = mock.Mock(pid=4242)
@@ -281,7 +281,7 @@ class RunTests(SignalRestore):
              mock.patch.object(rig.subprocess, "Popen", side_effect=popen) as Popen, \
              mock.patch.object(rig.subprocess, "run"), \
              mock.patch.object(rig.os, "killpg") as killpg, \
-             mock.patch.object(rig, "descendants", **({"side_effect": trees} if trees else {"return_value": list(tree)})), \
+             mock.patch.object(rig, "ps_table", **({"side_effect": tables} if tables else {"return_value": table or {}})), \
              mock.patch.object(rig.os, "kill", side_effect=kill) as self.kill, \
              mock.patch.dict(os.environ, PLANTED):
             rc = rig.run(str(tmp / "Patchbay Scratch.app"), 0, hold)
@@ -329,13 +329,13 @@ class RunTests(SignalRestore):
             if sig == 0:
                 raise ProcessLookupError  # gone after the sweep
 
-        rc, _, _, _ = self.run_rig(tree=[5001, 5002], kill=kill)
+        rc, _, _, _ = self.run_rig(table={5001: 4242, 5002: 5001, 9: 1}, kill=kill)
         self.assertEqual(rc, 0)
         self.kill.assert_any_call(5001, rig.signal.SIGTERM)
         self.kill.assert_any_call(5002, rig.signal.SIGTERM)
 
     def test_surviving_descendant_fails_the_rig(self):
-        rc, _, _, _ = self.run_rig(tree=[5001], kill=lambda pid, sig: None)
+        rc, _, _, _ = self.run_rig(table={5001: 4242}, kill=lambda pid, sig: None)
         self.assertEqual(rc, 1)
         self.kill.assert_any_call(5001, rig.signal.SIGKILL)
 
@@ -347,12 +347,24 @@ class RunTests(SignalRestore):
 
         # Seen on the first hold poll; the app then exits and they are no longer its children.
         rc, _, _, _ = self.run_rig(hold=True, wait=[rig.subprocess.TimeoutExpired("app", 2), 0, 0, 0],
-                                   trees=[[6001], [], []], kill=kill)
+                                   tables=[{6001: 4242}, {6001: 1}, {6001: 1}], kill=kill)
         self.assertEqual(rc, 0)
         self.kill.assert_any_call(6001, rig.signal.SIGTERM)
 
+    def test_exited_pid_is_never_signalled(self):
+        # 6001 was the app's child on the first poll, then exited; its pid may be reused later.
+        rc, _, _, _ = self.run_rig(hold=True, wait=[rig.subprocess.TimeoutExpired("app", 2), 0, 0, 0],
+                                   tables=[{6001: 4242}, {}, {}])
+        self.assertEqual(rc, 0)
+        self.assertNotIn(6001, [c.args[0] for c in self.kill.call_args_list])
+
+    def test_ps_failure_during_hold_fails(self):
+        rc, _, _, _ = self.run_rig(hold=True, wait=[rig.subprocess.TimeoutExpired("app", 2), 0, 0, 0],
+                                   tables=[None, {}, {}])
+        self.assertEqual(rc, 1)
+
     def test_ps_failure_still_stops_the_app_and_fails(self):
-        rc, _, killpg, _ = self.run_rig(trees=[None])
+        rc, _, killpg, _ = self.run_rig(tables=[None])
         self.assertEqual(rc, 1)
         killpg.assert_any_call(4242, rig.signal.SIGTERM)
 
@@ -361,11 +373,13 @@ class DescendantsTests(unittest.TestCase):
     def test_walks_the_whole_tree_only(self):
         ps = "  1     0\n 100     1\n 101   100\n 102   101\n 200     1\n 103   100\n"
         with mock.patch.object(rig, "sh_checked", return_value=ps + "garbage line here\n"):
-            self.assertEqual(sorted(rig.descendants(100)), [101, 102, 103])
+            self.assertEqual(sorted(rig.descendants(100, rig.ps_table())), [101, 102, 103])
 
     def test_ps_failure_is_none_not_empty(self):
         with mock.patch.object(rig, "sh_checked", side_effect=RuntimeError("ps exited 1")):
-            self.assertIsNone(rig.descendants(100))
+            self.assertIsNone(rig.ps_table())
+        with mock.patch.object(rig, "sh_checked", side_effect=FileNotFoundError("ps")):
+            self.assertIsNone(rig.ps_table())
 
     def test_sweep_skips_gone_pids(self):
         with mock.patch.object(rig.os, "kill", side_effect=ProcessLookupError), mock.patch.object(rig.time, "sleep") as sleep:
