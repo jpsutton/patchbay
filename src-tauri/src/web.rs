@@ -225,12 +225,17 @@ async fn conn(ctx: Ctx, socket: WebSocket, permit: OwnedSemaphorePermit) {
             }
         }
     });
-    let incoming = stream.take_while(|m| std::future::ready(m.is_ok())).filter_map(|m| {
-        std::future::ready(match m {
-            Ok(Message::Text(t)) => Some(t.as_str().to_owned()),
-            _ => None,
-        })
-    });
+    // Each command is admitted only while its device is still paired and Browser access still on.
+    let admitted = |ctx: &Ctx| ctx.devices.as_ref().is_none_or(|d| d.authorized(&device_id, ctx.epoch));
+    let incoming = stream
+        .take_while(|m| std::future::ready(m.is_ok()))
+        .take_while(|_| std::future::ready(admitted(&ctx)))
+        .filter_map(|m| {
+            std::future::ready(match m {
+                Ok(Message::Text(t)) => Some(t.as_str().to_owned()),
+                _ => None,
+            })
+        });
     let incoming = std::pin::pin!(incoming);
     let session = serve_session(ctx.state.clone(), crate::api::Caller::Web, events, incoming, tx);
     let kick = async {
@@ -246,11 +251,22 @@ async fn conn(ctx: Ctx, socket: WebSocket, permit: OwnedSemaphorePermit) {
             }
         }
     };
-    tokio::select! {
-        _ = session => {}
-        _ = kick => {}
-    }
+    tokio::pin!(kick);
+    // Biased: a revoke that is ready wins over a command frame that is ready.
+    let running = tokio::select! {
+        biased;
+        _ = &mut kick => None,
+        r = session => Some(r),
+    };
     writer.abort();
+    // A browser that hung up keeps its running commands only until it is revoked.
+    if let Some(mut running) = running {
+        tokio::select! {
+            biased;
+            _ = &mut kick => {}
+            _ = async { while running.join_next().await.is_some() {} } => {}
+        }
+    }
 }
 
 fn json_response(status: StatusCode, body: Value) -> Response {
@@ -431,6 +447,71 @@ mod tests {
         assert!(sign_in(&ctx, &credential).is_none(), "rotate signs it out");
         let daemon = Ctx { devices: None, ..ctx };
         assert!(sign_in(&daemon, "sharedtoken").is_some(), "patchbayd keeps its shared token");
+    }
+
+    /// A cancellable command (`ipc::server::CANCELLABLE`) still running when its device is removed,
+    /// or Browser access is switched off, is cancelled: no reply comes, also when the browser hung
+    /// up first. Tests count `discover_models` as cancellable because it can be stalled: a provider
+    /// that accepts and never answers shows the request being dropped.
+    #[tokio::test]
+    async fn revoking_a_device_cancels_its_running_commands() {
+        use futures::{SinkExt, StreamExt};
+        use tokio::io::AsyncReadExt;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        for (disable, hang_up_first) in [(false, false), (true, false), (false, true)] {
+            let (st, dir) = state(&format!("browser-inflight-{disable}-{hang_up_first}"));
+            let hang = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let provider: crate::db::Provider = serde_json::from_value(json!({
+                "id": "hang", "name": "hang", "kind": "openai_chat",
+                "baseUrl": format!("http://{}/v1", hang.local_addr().unwrap()),
+            }))
+            .unwrap();
+            st.db.upsert_provider(&provider, Some("k")).unwrap();
+            let devices = Arc::new(Devices::load(&dir));
+            devices.open();
+            let p = devices.start_pairing();
+            let claim = devices.claim(&p.secret, "ua").unwrap();
+            devices.finish("iPad").unwrap();
+            let Poll::Paired(credential) = devices.poll(&claim) else { panic!("not paired") };
+            let ui: crate::browser_access::Assets = Arc::new(|_| None);
+            let cfg = Config { listen: "127.0.0.1:0".parse().unwrap(), ui: Ui::Assets(ui), token: "t".into(), devices: Some(devices.clone()) };
+            let app = router(st, tokio::sync::broadcast::channel(4).0, cfg);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+            ws.send(Ws::text(json!({ "auth": credential }).to_string())).await.unwrap();
+            assert!(ws.next().await.unwrap().unwrap().to_text().unwrap().contains("\"ready\""));
+            ws.send(Ws::text(json!({ "id": 1, "cmd": "discover_models", "args": { "providerId": "hang" } }).to_string()))
+                .await
+                .unwrap();
+            let (mut held, _) = tokio::time::timeout(Duration::from_secs(5), hang.accept()).await.unwrap().unwrap();
+            if hang_up_first {
+                ws.close(None).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+
+            if disable {
+                devices.close();
+            } else {
+                devices.remove(&devices.list()[0]["id"].as_str().unwrap().to_owned()).unwrap();
+            }
+            let mut buf = [0u8; 4096];
+            let dropped = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match held.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            })
+            .await;
+            assert!(dropped.is_ok(), "the revoked device's request is still running (disable={disable}, hung up={hang_up_first})");
+            while !hang_up_first && let Ok(Some(Ok(m))) = tokio::time::timeout(Duration::from_secs(2), ws.next()).await {
+                assert!(!m.to_text().unwrap_or_default().contains("\"id\":1"), "a revoked device got a reply: {m}");
+            }
+        }
     }
 
     #[tokio::test]

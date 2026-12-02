@@ -181,6 +181,36 @@ pub mod server {
         None
     }
 
+    /// The only commands aborted when a revoked browser's session ends: reads, which leave
+    /// nothing half done. Every other command runs to completion, as it always has: stopping one
+    /// halfway can leave state that lies (a half-made session move, a saved permission mode its
+    /// sandbox never got). A command missing from this list just finishes. Nothing here may
+    /// refresh an OAuth login (a single-use refresh token spent and its successor never saved).
+    /// Adding a command is a reviewed change (a test pins the list).
+    pub(crate) const CANCELLABLE: &[&str] = &[
+        "code_history",
+        "code_is_running",
+        "get_code_transcript",
+        "get_preferences",
+        "get_setting",
+        "list_code_sessions",
+        "list_conversations",
+        "list_mcp_servers",
+        "list_messages",
+        "list_models",
+        "list_permission_rules",
+        "list_project_files",
+        "list_providers",
+        "mesh_status",
+        "search_messages",
+    ];
+
+    fn cancellable(cmd: &str) -> bool {
+        // shortcut: no listed read can be made to hang in a test, so tests also treat
+        // discover_models (a fetch they can stall) as one; production never aborts it.
+        CANCELLABLE.contains(&cmd) || (cfg!(test) && cmd == "discover_models")
+    }
+
     /// Sends `{"chanEnd": n}` when the last handle to channel `n` drops, after its last message,
     /// so the client can forget the channel.
     struct ChanEnd {
@@ -197,13 +227,16 @@ pub mod server {
     /// Serve one signed-in client until `incoming` ends: run each `{"id", "cmd", "args"}` frame
     /// through `api::call`, and queue the replies, channel messages and app events on `out`.
     /// `events` should be subscribed before the client is told it is ready, so it misses nothing.
+    /// Returns the commands still running when `incoming` ended; dropping them (or this future,
+    /// for a revoked browser) cancels them.
     pub async fn serve_session<S>(
         state: AppState,
         caller: api::Caller,
         mut events: broadcast::Receiver<Arc<str>>,
         mut incoming: S,
         out: mpsc::UnboundedSender<Arc<str>>,
-    ) where
+    ) -> tokio::task::JoinSet<()>
+    where
         S: Stream<Item = String> + Unpin,
     {
         // The desktop's socket carries commands only: live agent output, tool output and permission
@@ -211,21 +244,25 @@ pub mod server {
         // paired under Browser access is the full UI and gets them.
         let app_owned = caller == api::Caller::Socket && state.desktop.get().is_some();
         let ev_out = out.clone();
-        let forward = (!app_owned).then(|| tokio::spawn(async move {
-            loop {
-                match events.recv().await {
-                    Ok(e) => {
-                        if ev_out.send(e).is_err() {
-                            break;
+        // A JoinSet so it is aborted when this future is dropped (a revoked browser), not only on return.
+        let mut forward = tokio::task::JoinSet::new();
+        if !app_owned {
+            forward.spawn(async move {
+                loop {
+                    match events.recv().await {
+                        Ok(e) => {
+                            if ev_out.send(e).is_err() {
+                                break;
+                            }
                         }
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            tracing::warn!("a client fell behind; dropped {n} events");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!("a client fell behind; dropped {n} events");
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
                 }
-            }
-        }));
+            });
+        }
 
         let chans: ChanFactory = {
             let out = out.clone();
@@ -238,7 +275,11 @@ pub mod server {
             })
         };
 
+        // Owns the running commands: dropping it aborts them (web.rs does, when a device is removed
+        // or Browser access is switched off, so a revoked caller's work stops).
+        let mut running = tokio::task::JoinSet::new();
         while let Some(text) = incoming.next().await {
+            while running.try_join_next().is_some() {}
             let Ok(mut req) = serde_json::from_str::<Value>(&text) else { continue };
             let id = req["id"].clone();
             let cmd = req["cmd"].as_str().unwrap_or_default().to_owned();
@@ -247,18 +288,23 @@ pub mod server {
                 let _ = out.send(json!({ "id": id, "err": why }).to_string().into());
                 continue;
             }
+            let detach = !cancellable(&cmd);
             let (state, chans, out) = (state.clone(), chans.clone(), out.clone());
-            tokio::spawn(async move {
+            let work = async move {
                 let reply = match api::call(&state, caller, &cmd, args, &chans).await {
                     Ok(v) => json!({ "id": id, "ok": v }),
                     Err(e) => json!({ "id": id, "err": e.0 }),
                 };
                 let _ = out.send(reply.to_string().into());
-            });
+            };
+            if detach {
+                tokio::spawn(work);
+            } else {
+                running.spawn(work);
+            }
         }
-        if let Some(f) = forward {
-            f.abort();
-        }
+        drop(forward);
+        running
     }
 
     /// The security descriptor the Windows pipe is created with: the user running this process and
@@ -531,7 +577,8 @@ pub mod server {
         let lines = futures::stream::unfold(r.lines(), |mut l| async move {
             l.next_line().await.ok().flatten().map(|s| (s, l))
         });
-        serve_session(state, api::Caller::Socket, rx_events, std::pin::pin!(lines), tx).await;
+        // A local tool that hangs up leaves its commands to finish.
+        serve_session(state, api::Caller::Socket, rx_events, std::pin::pin!(lines), tx).await.detach_all();
         writer.abort();
     }
 }
@@ -1052,6 +1099,28 @@ mod tests {
         assert!(matches!(r, Err(client::AttachError::Unreachable(_))), "{:?}", r.err());
         server::cleanup(&dir);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Only reads are aborted with a revoked browser's session (pb-20261202-09); everything else
+    /// finishes. Nothing that can stop halfway or refresh a login may be listed.
+    #[cfg(any(feature = "daemon", feature = "desktop"))]
+    #[test]
+    fn only_reads_are_cancelled_with_a_revoked_session() {
+        let reviewed = [
+            "code_history", "code_is_running", "get_code_transcript", "get_preferences", "get_setting", "list_code_sessions",
+            "list_conversations", "list_mcp_servers", "list_messages", "list_models", "list_permission_rules",
+            "list_project_files", "list_providers", "mesh_status", "search_messages",
+        ];
+        assert_eq!(server::CANCELLABLE, reviewed);
+        for c in server::CANCELLABLE {
+            assert!(crate::api::COMMANDS.contains(c), "{c}");
+        }
+        for unsafe_to_stop in ["code_move", "code_set_permission_mode", "mesh_leave", "team_restart_member", "discover_models",
+            "plan_accounts", "cursor_plan_limits", "antigravity_plan_limits", "session_plan_usage", "code_stop", "code_prompt",
+            "list_shares", "list_roles", "list_teams"]
+        {
+            assert!(!server::CANCELLABLE.contains(&unsafe_to_stop), "{unsafe_to_stop}");
+        }
     }
 
     /// The daemon's socket is unchanged: `mesh_approve` and the rest still reach their commands.
