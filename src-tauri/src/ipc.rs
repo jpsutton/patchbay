@@ -210,47 +210,116 @@ pub mod server {
     #[derive(Clone, PartialEq)]
     enum Turn {
         Code(String),
-        Chat(String),
+        /// `chan` is its event channel, which ends with the stream.
+        Chat { conversation: String, chan: u64 },
     }
 
-    /// The turns one browser session started. Revoking it stops them, and any that finish
-    /// starting afterwards (a command already in flight when the revoke came).
+    #[derive(Default)]
+    struct Log {
+        revoked: bool,
+        /// Turn commands still running: their turn is not in `turns` yet.
+        inflight: usize,
+        turns: Vec<Turn>,
+    }
+
+    /// The turns one browser session started and that are still going. Revoking it stops them,
+    /// and any whose command lands after the revoke.
+    // shortcut: a code turn leaves the log at its session's next promptDone, so a prompt queued
+    // behind a running turn is no longer tracked once that earlier turn ends; upgrade by tracking
+    // prompt ids.
     #[derive(Clone, Default)]
-    pub struct TurnLog(Arc<std::sync::Mutex<(bool, Vec<Turn>)>>);
+    pub struct TurnLog(Arc<(std::sync::Mutex<Log>, tokio::sync::Notify)>);
 
     impl TurnLog {
         fn of(cmd: &str, args: &Value) -> Option<Turn> {
             let s = |k: &str| args[k].as_str().map(str::to_owned);
             match cmd {
                 "code_prompt" | "code_send_now" => s("id").map(Turn::Code),
-                "send_chat_message" | "regenerate_reply" => s("conversationId").map(Turn::Chat),
+                "send_chat_message" | "regenerate_reply" => Some(Turn::Chat {
+                    conversation: s("conversationId")?,
+                    chan: args["onEvent"].as_str()?.strip_prefix("__CHANNEL__:")?.parse().ok()?,
+                }),
                 _ => None,
             }
         }
 
-        async fn started(&self, state: &AppState, t: Turn) {
-            let revoked = {
-                let mut g = self.0.lock().unwrap();
-                if !g.0 && !g.1.contains(&t) {
-                    g.1.push(t.clone());
-                }
-                g.0
-            };
-            if revoked {
-                stop(state, t).await;
+        fn log(&self) -> std::sync::MutexGuard<'_, Log> {
+            self.0.0.lock().unwrap()
+        }
+
+        /// A turn command is about to run. A chat stream is logged now: it can be over before its
+        /// command returns, and its channel ending removes it.
+        fn begin(&self, turn: &Turn) {
+            let mut g = self.log();
+            g.inflight += 1;
+            if !g.revoked && matches!(turn, Turn::Chat { .. }) && !g.turns.contains(turn) {
+                g.turns.push(turn.clone());
             }
         }
 
-        pub fn is_empty(&self) -> bool {
-            self.0.lock().unwrap().1.is_empty()
+        /// The command returned: `ok` says it started its turn.
+        async fn finish(&self, state: &AppState, turn: Turn, ok: bool) {
+            let revoked = {
+                let mut g = self.log();
+                g.inflight -= 1;
+                if !ok {
+                    g.turns.retain(|t| *t != turn);
+                } else if !g.revoked && matches!(turn, Turn::Code(_)) && !g.turns.contains(&turn) {
+                    g.turns.push(turn.clone());
+                }
+                g.revoked
+            };
+            self.0.1.notify_one();
+            if revoked && ok {
+                stop(state, turn).await;
+            }
+        }
+
+        fn chat_ended(&self, n: u64) {
+            self.log().turns.retain(|t| !matches!(t, Turn::Chat { chan, .. } if *chan == n));
+            self.0.1.notify_one();
+        }
+
+        /// An app event frame: a session's turn over ends what the browser started there.
+        pub fn observe(&self, frame: &str) {
+            if !frame.contains("promptDone") {
+                return;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(frame) else { return };
+            let Some(id) = v["payload"]["codeSessionId"].as_str() else { return };
+            if v["payload"]["event"]["type"] == "promptDone" {
+                self.log().turns.retain(|t| !matches!(t, Turn::Code(c) if c == id));
+                self.0.1.notify_one();
+            }
+        }
+
+        /// Nothing the browser started is still going.
+        pub async fn idle(&self) {
+            loop {
+                let n = self.0.1.notified();
+                tokio::pin!(n);
+                n.as_mut().enable();
+                {
+                    let g = self.log();
+                    if g.inflight == 0 && g.turns.is_empty() {
+                        return;
+                    }
+                }
+                n.await;
+            }
+        }
+
+        pub fn is_idle(&self) -> bool {
+            let g = self.log();
+            g.inflight == 0 && g.turns.is_empty()
         }
 
         /// The browser is revoked: stop everything it started.
         pub async fn revoke(&self, state: &AppState) {
             let turns = {
-                let mut g = self.0.lock().unwrap();
-                g.0 = true;
-                std::mem::take(&mut g.1)
+                let mut g = self.log();
+                g.revoked = true;
+                std::mem::take(&mut g.turns)
             };
             for t in turns {
                 stop(state, t).await;
@@ -264,7 +333,7 @@ pub mod server {
                 let none: ChanFactory = Arc::new(|_| None);
                 let _ = api::call(state, api::Caller::Web, "code_cancel", json!({ "id": id }), &none).await;
             }
-            Turn::Chat(conversation) => state.chat.cancel_or_defer(&conversation),
+            Turn::Chat { conversation, .. } => state.chat.cancel_or_defer(&conversation),
         }
     }
 
@@ -284,18 +353,39 @@ pub mod server {
             let mut mine = state.code.attach_test_agent(&mine_id);
             let mut other = state.code.attach_test_agent(&other_id);
             let mut late = state.code.attach_test_agent(&late_id);
+            let chat = Turn::Chat { conversation: "c".into(), chan: 7 };
             assert!(TurnLog::of("code_prompt", &json!({ "id": "x" })) == Some(Turn::Code("x".into())));
-            assert!(TurnLog::of("send_chat_message", &json!({ "conversationId": "c" })) == Some(Turn::Chat("c".into())));
+            assert!(TurnLog::of("send_chat_message", &json!({ "conversationId": "c", "onEvent": "__CHANNEL__:7" })) == Some(chat.clone()));
             assert!(TurnLog::of("list_models", &json!({})).is_none());
 
             let log = TurnLog::default();
-            log.started(&state, Turn::Code(mine_id.clone())).await;
+            let (mine_t, late_t) = (Turn::Code(mine_id.clone()), Turn::Code(late_id.clone()));
+            log.begin(&mine_t);
+            log.begin(&late_t);
+            assert!(!log.is_idle(), "a running turn command keeps the log busy");
+            log.finish(&state, mine_t.clone(), true).await;
             assert!(mine.try_recv().is_err(), "a live browser's turn runs");
+            // The session's turn ending drops it from the log: it is no one's to stop any more.
+            log.observe(&json!({ "event": "code://event", "payload": { "codeSessionId": mine_id, "event": { "type": "promptDone" } } }).to_string());
             log.revoke(&state).await;
-            assert!(matches!(mine.try_recv(), Ok(AgentCmd::Cancel)));
+            assert!(mine.try_recv().is_err(), "a finished turn is left alone");
             assert!(other.try_recv().is_err());
-            log.started(&state, Turn::Code(late_id.clone())).await;
+            log.finish(&state, late_t, true).await;
             assert!(matches!(late.try_recv(), Ok(AgentCmd::Cancel)), "a turn that lands after the revoke is stopped");
+            assert!(log.is_idle());
+
+            // A chat stream is logged as it starts and leaves the log with its channel.
+            let log = TurnLog::default();
+            log.begin(&chat);
+            log.finish(&state, chat, true).await;
+            assert!(!log.is_idle());
+            log.chat_ended(7);
+            assert!(log.is_idle());
+            let live = Turn::Code(mine_id.clone());
+            log.begin(&live);
+            log.finish(&state, live, true).await;
+            log.revoke(&state).await;
+            assert!(matches!(mine.try_recv(), Ok(AgentCmd::Cancel)), "a live turn is stopped on revoke");
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -311,10 +401,12 @@ pub mod server {
     struct ChanEnd {
         n: u64,
         out: mpsc::UnboundedSender<Arc<str>>,
+        turns: TurnLog,
     }
 
     impl Drop for ChanEnd {
         fn drop(&mut self) {
+            self.turns.chat_ended(self.n);
             let _ = self.out.send(json!({ "chanEnd": self.n }).to_string().into());
         }
     }
@@ -340,6 +432,7 @@ pub mod server {
         // paired under Browser access is the full UI and gets them.
         let app_owned = caller == api::Caller::Socket && state.desktop.get().is_some();
         let ev_out = out.clone();
+        let seen = turns.clone();
         // A JoinSet so it is aborted when this future is dropped (a revoked browser), not only on return.
         let mut forward = tokio::task::JoinSet::new();
         if !app_owned {
@@ -347,6 +440,7 @@ pub mod server {
                 loop {
                     match events.recv().await {
                         Ok(e) => {
+                            seen.observe(&e);
                             if ev_out.send(e).is_err() {
                                 break;
                             }
@@ -361,10 +455,10 @@ pub mod server {
         }
 
         let chans: ChanFactory = {
-            let out = out.clone();
+            let (out, turns) = (out.clone(), turns.clone());
             Arc::new(move |id: &str| {
                 let n: u64 = id.strip_prefix("__CHANNEL__:")?.parse().ok()?;
-                let end = ChanEnd { n, out: out.clone() };
+                let end = ChanEnd { n, out: out.clone(), turns: turns.clone() };
                 Some(Arc::new(move |msg: Value| {
                     end.out.send(json!({ "chan": end.n, "msg": msg }).to_string().into()).is_ok()
                 }) as ChanSend)
@@ -387,15 +481,23 @@ pub mod server {
             let detach = !cancellable(&cmd);
             let (state, chans, out, turns) = (state.clone(), chans.clone(), out.clone(), turns.clone());
             let started = (caller == api::Caller::Web).then(|| TurnLog::of(&cmd, &args)).flatten();
+            if let Some(t) = &started {
+                turns.begin(t);
+            }
             let work = async move {
                 let reply = match api::call(&state, caller, &cmd, args, &chans).await {
                     Ok(v) => {
                         if let Some(t) = started {
-                            turns.started(&state, t).await;
+                            turns.finish(&state, t, true).await;
                         }
                         json!({ "id": id, "ok": v })
                     }
-                    Err(e) => json!({ "id": id, "err": e.0 }),
+                    Err(e) => {
+                        if let Some(t) = started {
+                            turns.finish(&state, t, false).await;
+                        }
+                        json!({ "id": id, "err": e.0 })
+                    }
                 };
                 let _ = out.send(reply.to_string().into());
             };

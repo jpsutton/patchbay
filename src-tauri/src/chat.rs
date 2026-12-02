@@ -66,8 +66,9 @@ impl Clone for Emit {
 #[derive(Default)]
 pub struct ChatManager {
     running: Mutex<HashMap<String, CancellationToken>>,
-    /// Stops asked for a reply that has not registered yet (a revoked browser's), with when.
-    early_stops: Mutex<HashMap<String, std::time::Instant>>,
+    /// Replies spawned and not yet over, each with whether a stop was asked for it (a revoked
+    /// browser's) that its registration must still honor.
+    spawned: Mutex<HashMap<String, bool>>,
 }
 
 impl ChatManager {
@@ -77,21 +78,22 @@ impl ChatManager {
         }
     }
 
+    pub fn begin(&self, conversation_id: &str) {
+        self.spawned.lock().unwrap().insert(conversation_id.to_owned(), false);
+    }
+
+    pub fn end(&self, conversation_id: &str) {
+        self.spawned.lock().unwrap().remove(conversation_id);
+    }
+
     /// Like `cancel`, but a reply that is spawned yet not streaming gets stopped as it starts.
     pub fn cancel_or_defer(&self, conversation_id: &str) {
-        let mut running = self.running.lock().unwrap();
-        match running.remove(conversation_id) {
-            Some(t) => t.cancel(),
-            None => {
-                self.early_stops.lock().unwrap().insert(conversation_id.to_owned(), std::time::Instant::now());
-            }
+        if let Some(stop) = self.spawned.lock().unwrap().get_mut(conversation_id) {
+            *stop = true;
         }
+        self.cancel(conversation_id);
     }
 }
-
-/// How long a deferred stop waits for its reply to start; a reply that never started must not
-/// stop a later one.
-const EARLY_STOP_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// `native_pdf`: send PDFs as documents (Anthropic and Gemini read them natively) instead of
 /// our text extraction.
@@ -287,7 +289,7 @@ pub async fn send(
         .lock()
         .unwrap()
         .insert(conversation_id.clone(), token.clone());
-    if manager.early_stops.lock().unwrap().remove(&conversation_id).is_some_and(|t| t.elapsed() < EARLY_STOP_TTL) {
+    if manager.spawned.lock().unwrap().get(&conversation_id) == Some(&true) {
         token.cancel();
     }
 
@@ -492,6 +494,19 @@ fn clean_title(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// A stop for a reply that already ended must not stop the next one (pb-20261202-22).
+    #[test]
+    fn a_deferred_stop_dies_with_its_reply() {
+        let m = super::ChatManager::default();
+        m.begin("c");
+        m.cancel_or_defer("c");
+        assert_eq!(m.spawned.lock().unwrap().get("c"), Some(&true), "a reply still starting is told to stop");
+        m.end("c");
+        m.cancel_or_defer("c");
+        m.begin("c");
+        assert_eq!(m.spawned.lock().unwrap().get("c"), Some(&false), "the next reply starts clean");
+    }
+
     use super::{clean_title, derive_title};
 
     #[test]

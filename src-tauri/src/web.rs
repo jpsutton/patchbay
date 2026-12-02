@@ -216,6 +216,8 @@ async fn conn(ctx: Ctx, socket: WebSocket, permit: OwnedSemaphorePermit) {
 
     // Removing a device, rotating all, or switching Browser access off cuts live sockets too.
     let events = ctx.events.subscribe();
+    // Watched after the browser hangs up, to see its turns end.
+    let mut tail = ctx.events.subscribe();
     let (tx, mut rx) = mpsc::unbounded_channel::<Arc<str>>();
     let _ = tx.send(ready_frame(&ctx.state));
     let writer = tokio::spawn(async move {
@@ -269,10 +271,21 @@ async fn conn(ctx: Ctx, socket: WebSocket, permit: OwnedSemaphorePermit) {
             _ = async { while running.join_next().await.is_some() {} } => {}
         }
     }
-    // Turns outlive the commands that started them: with any left, wait for the revoke.
-    if !revoked && !turns.is_empty() {
-        kick.await;
-    } else if !revoked {
+    // Turns outlive the commands that started them: watch them until they end or it is revoked.
+    while !revoked && !turns.is_idle() {
+        tokio::select! {
+            biased;
+            _ = &mut kick => revoked = true,
+            _ = turns.idle() => {}
+            e = tail.recv() => match e {
+                Ok(e) => turns.observe(&e),
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+        }
+    }
+    // A kick that is only a lag does not name this device: it stays authorized, so its turns go on.
+    if revoked && admitted(&ctx) {
         return;
     }
     turns.revoke(&ctx.state).await;
@@ -591,6 +604,72 @@ mod tests {
             })
             .await;
             assert!(dropped.is_ok(), "the revoked device's chat stream is still running (disable={disable}, hung up={hang_up_first})");
+        }
+    }
+
+    /// A turn a browser queued with `code_prompt` (the command returns once it is queued) is
+    /// cancelled when the device is removed or Browser access is switched off, also after the
+    /// browser hung up; a live browser's turn is not touched.
+    #[tokio::test]
+    async fn revoking_a_device_cancels_its_agent_turns() {
+        use crate::code::acp::{AgentCmd, Delivery};
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        for (disable, hang_up_first) in [(false, false), (true, false), (false, true)] {
+            let (st, dir) = state(&format!("browser-turn-{disable}-{hang_up_first}"));
+            let session = st.db.create_code_session(&dir.to_string_lossy(), None, "patchbay", "default").unwrap().id;
+            let mut agent = st.code.attach_test_agent(&session);
+            let (cancelled, mut cancels) = tokio::sync::mpsc::unbounded_channel::<()>();
+            tokio::spawn(async move {
+                while let Some(cmd) = agent.recv().await {
+                    match cmd {
+                        AgentCmd::Prompt { reply: Some(r), .. } => {
+                            let _ = r.send(Ok(Delivery::Sent));
+                        }
+                        AgentCmd::Cancel => {
+                            let _ = cancelled.send(());
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let devices = Arc::new(Devices::load(&dir));
+            devices.open();
+            let p = devices.start_pairing();
+            let claim = devices.claim(&p.secret, "ua").unwrap();
+            devices.finish("iPad").unwrap();
+            let Poll::Paired(credential) = devices.poll(&claim) else { panic!("not paired") };
+            let ui: crate::browser_access::Assets = Arc::new(|_| None);
+            let cfg = Config { listen: "127.0.0.1:0".parse().unwrap(), ui: Ui::Assets(ui), token: "t".into(), devices: Some(devices.clone()) };
+            let app = router(st, tokio::sync::broadcast::channel(4).0, cfg);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+            ws.send(Ws::text(json!({ "auth": credential }).to_string())).await.unwrap();
+            assert!(ws.next().await.unwrap().unwrap().to_text().unwrap().contains("\"ready\""));
+            let args = json!({ "id": session, "text": "go", "attachmentIds": [] });
+            ws.send(Ws::text(json!({ "id": 1, "cmd": "code_prompt", "args": args }).to_string())).await.unwrap();
+            loop {
+                let m = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
+                if m.to_text().unwrap_or_default().contains("\"id\":1") {
+                    assert!(m.to_text().unwrap().contains("\"ok\""), "{m}");
+                    break;
+                }
+            }
+            assert!(cancels.try_recv().is_err(), "a live browser's turn is not cancelled");
+            if hang_up_first {
+                ws.close(None).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            if disable {
+                devices.close();
+            } else {
+                devices.remove(&devices.list()[0]["id"].as_str().unwrap().to_owned()).unwrap();
+            }
+            let stopped = tokio::time::timeout(Duration::from_secs(5), cancels.recv()).await;
+            assert!(stopped.is_ok(), "the revoked device's agent turn was not cancelled (disable={disable}, hung up={hang_up_first})");
         }
     }
 
