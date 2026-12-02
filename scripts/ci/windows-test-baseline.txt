@@ -29,7 +29,6 @@ src-tauri ipc-test: claude_auth::tests::path_account_key_detects_config_dir_fall
 src-tauri ipc-test: claude_auth::tests::tier_and_token_lookups_pick_the_same_item
 src-tauri ipc-test: code::import_claude::tests::converts_the_main_branch
 src-tauri ipc-test: desktop::file_link_tests::resolves_mentioned_paths
-src-tauri ipc-test: desktop::ipc_tests::window_commands_go_through_the_dispatcher
 src-tauri ipc-test: mesh_app_tests::live_path_upgrade_and_session_config_dir_keep_accounts_apart
 src-tauri ipc-test: mesh_app_tests::load_folds_foreign_path_accounts_into_the_default
 src-tauri ipc-test: mesh_app_tests::move_take_over_and_orphaned_work
