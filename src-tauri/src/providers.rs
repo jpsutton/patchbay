@@ -958,6 +958,7 @@ mod tests {
         assert_eq!(url_for_errors("https://u:PSECRET@h.example:8443/v1/models?k=QSECRET#FSECRET"), "https://h.example:8443/v1/models");
         assert_eq!(url_for_errors("https://h.example/v1"), "https://h.example/v1");
         assert_eq!(url_for_errors("not a url QSECRET"), "the configured URL");
+        assert_eq!(url_for_errors("http://us%40er:P%23SECRET@[::1]:8080/v1?k=QSECRET"), "http://[::1]:8080/v1");
     }
 
     /// Discovery's error, on a refused connection and on an HTTP error, carries no secret from the
