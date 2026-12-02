@@ -313,10 +313,20 @@ async fn token_endpoint(issuer: &str) -> Result<String> {
         return Err(anyhow!("GET {url} returned {}", resp.status()));
     }
     let doc: Discovery = resp.json().await.context("parse Grok OIDC discovery")?;
+    same_origin(&issuer, &doc.token_endpoint)?;
     if let Ok(mut g) = ENDPOINTS.write() {
         g.insert(issuer, doc.token_endpoint.clone());
     }
     Ok(doc.token_endpoint)
+}
+
+/// The refresh token goes only to the issuer's own origin (scheme, host and port): a discovery
+/// document naming another one is refused (pb-20261202-13).
+fn same_origin(issuer: &str, endpoint: &str) -> Result<()> {
+    match (url::Url::parse(issuer), url::Url::parse(endpoint)) {
+        (Ok(i), Ok(e)) if i.origin() == e.origin() && i.origin().is_tuple() => Ok(()),
+        _ => Err(anyhow!("the Grok sign-in server named a token endpoint outside its own origin; not sending the refresh token there")),
+    }
 }
 
 /// Spend the login's refresh token once. Team logins also send their principal, as `grok` does.
@@ -560,6 +570,35 @@ mod tests {
             req
         });
         (format!("http://{addr}/oauth2/token"), handle)
+    }
+
+    /// A token endpoint is accepted only on the issuer's own origin.
+    #[test]
+    fn the_token_endpoint_must_share_the_issuers_origin() {
+        assert!(same_origin("https://auth.x.ai", "https://auth.x.ai/oauth2/token").is_ok());
+        assert!(same_origin("https://auth.x.ai", "https://AUTH.x.ai:443/oauth2/token").is_ok());
+        for other in [
+            "https://evil.example/oauth2/token",
+            "http://auth.x.ai/oauth2/token",
+            "https://auth.x.ai:8443/oauth2/token",
+            "https://auth.x.ai.evil.example/oauth2/token",
+            "not a url",
+        ] {
+            assert!(same_origin("https://auth.x.ai", other).is_err(), "{other}");
+        }
+    }
+
+    /// Discovery that names a token endpoint on another origin fails, and nothing is cached for
+    /// the issuer, so no refresh token is ever sent there.
+    #[tokio::test]
+    async fn discovery_naming_a_foreign_token_endpoint_is_refused() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (url, handle) = token_server(r#"{"token_endpoint":"https://evil.example/oauth2/token"}"#);
+        let issuer = url.trim_end_matches("/oauth2/token").to_owned();
+        let e = token_endpoint(&issuer).await.unwrap_err().to_string();
+        assert!(e.contains("outside its own origin"), "{e}");
+        assert!(handle.join().unwrap().contains("/.well-known/openid-configuration"));
+        assert!(ENDPOINTS.read().unwrap().get(&issuer).is_none(), "a foreign endpoint was cached");
     }
 
     #[test]
