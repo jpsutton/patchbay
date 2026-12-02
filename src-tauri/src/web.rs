@@ -216,8 +216,20 @@ async fn conn(ctx: Ctx, socket: WebSocket, permit: OwnedSemaphorePermit) {
 
     // Removing a device, rotating all, or switching Browser access off cuts live sockets too.
     let events = ctx.events.subscribe();
-    // Watched after the browser hangs up, to see its turns end.
-    let mut tail = ctx.events.subscribe();
+    // Sees its turns end, also after the browser hangs up.
+    let turns = TurnLog::default();
+    let observer = {
+        let (mut tail, turns) = (ctx.events.subscribe(), turns.clone());
+        tokio::spawn(async move {
+            loop {
+                match tail.recv().await {
+                    Ok(e) => turns.observe(&e),
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        })
+    };
     let (tx, mut rx) = mpsc::unbounded_channel::<Arc<str>>();
     let _ = tx.send(ready_frame(&ctx.state));
     let writer = tokio::spawn(async move {
@@ -239,56 +251,55 @@ async fn conn(ctx: Ctx, socket: WebSocket, permit: OwnedSemaphorePermit) {
             })
         });
     let incoming = std::pin::pin!(incoming);
-    let turns = TurnLog::default();
     let session = serve_session(ctx.state.clone(), crate::api::Caller::Web, events, incoming, tx, turns.clone());
-    let kick = async {
-        let Some(rx) = kicked.as_mut() else { return std::future::pending().await };
-        loop {
-            match rx.recv().await {
-                Ok(None) => return,
-                Ok(Some(id)) if id == device_id => return,
-                // Missed kicks may have named this device: close; the browser signs in again.
-                Err(broadcast::error::RecvError::Lagged(_)) => return,
-                Ok(Some(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => return std::future::pending().await,
-            }
-        }
-    };
-    tokio::pin!(kick);
     // Biased: a revoke that is ready wins over a command frame that is ready.
     let running = tokio::select! {
         biased;
-        _ = &mut kick => None,
+        _ = wait_kick(&mut kicked, &device_id) => None,
         r = session => Some(r),
     };
     writer.abort();
     // A browser that hung up keeps its running commands and turns only until it is revoked.
-    let mut revoked = running.is_none();
+    let mut kick_seen = running.is_none();
     if let Some(mut running) = running {
         tokio::select! {
             biased;
-            _ = &mut kick => revoked = true,
+            _ = wait_kick(&mut kicked, &device_id) => kick_seen = true,
             _ = async { while running.join_next().await.is_some() {} } => {}
         }
     }
     // Turns outlive the commands that started them: watch them until they end or it is revoked.
-    while !revoked && !turns.is_idle() {
+    loop {
+        // A kick that is only a lag does not name this device: it stays authorized, so its turns go on.
+        if std::mem::take(&mut kick_seen) && !admitted(&ctx) {
+            turns.revoke(&ctx.state).await;
+            break;
+        }
+        if turns.is_idle() {
+            break;
+        }
         tokio::select! {
             biased;
-            _ = &mut kick => revoked = true,
-            _ = turns.idle() => {}
-            e = tail.recv() => match e {
-                Ok(e) => turns.observe(&e),
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => break,
-            },
+            _ = wait_kick(&mut kicked, &device_id) => kick_seen = true,
+            _ = turns.idle() => break,
         }
     }
-    // A kick that is only a lag does not name this device: it stays authorized, so its turns go on.
-    if revoked && admitted(&ctx) {
-        return;
+    observer.abort();
+}
+
+/// Resolves when this device is removed, Browser access is switched off, or kicks may have been missed.
+async fn wait_kick(kicked: &mut Option<broadcast::Receiver<Option<String>>>, device_id: &str) {
+    let Some(rx) = kicked.as_mut() else { return std::future::pending().await };
+    loop {
+        match rx.recv().await {
+            Ok(None) => return,
+            Ok(Some(id)) if id == device_id => return,
+            // Missed kicks may have named this device: close; the browser signs in again.
+            Err(broadcast::error::RecvError::Lagged(_)) => return,
+            Ok(Some(_)) => {}
+            Err(broadcast::error::RecvError::Closed) => return std::future::pending().await,
+        }
     }
-    turns.revoke(&ctx.state).await;
 }
 
 fn json_response(status: StatusCode, body: Value) -> Response {

@@ -247,12 +247,12 @@ pub mod server {
             self.0.0.lock().unwrap()
         }
 
-        /// A turn command is about to run. A chat stream is logged now: it can be over before its
-        /// command returns, and its channel ending removes it.
+        /// A turn command is about to run. Its turn is logged now: it can be over before the
+        /// command returns, and its ending removes it.
         fn begin(&self, turn: &Turn) {
             let mut g = self.log();
             g.inflight += 1;
-            if !g.revoked && matches!(turn, Turn::Chat { .. }) && !g.turns.contains(turn) {
+            if !g.revoked && !g.turns.contains(turn) {
                 g.turns.push(turn.clone());
             }
         }
@@ -264,8 +264,6 @@ pub mod server {
                 g.inflight -= 1;
                 if !ok {
                     g.turns.retain(|t| *t != turn);
-                } else if !g.revoked && matches!(turn, Turn::Code(_)) && !g.turns.contains(&turn) {
-                    g.turns.push(turn.clone());
                 }
                 g.revoked
             };
@@ -432,7 +430,6 @@ pub mod server {
         // paired under Browser access is the full UI and gets them.
         let app_owned = caller == api::Caller::Socket && state.desktop.get().is_some();
         let ev_out = out.clone();
-        let seen = turns.clone();
         // A JoinSet so it is aborted when this future is dropped (a revoked browser), not only on return.
         let mut forward = tokio::task::JoinSet::new();
         if !app_owned {
@@ -440,7 +437,6 @@ pub mod server {
                 loop {
                     match events.recv().await {
                         Ok(e) => {
-                            seen.observe(&e);
                             if ev_out.send(e).is_err() {
                                 break;
                             }
