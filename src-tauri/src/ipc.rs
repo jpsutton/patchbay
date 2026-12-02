@@ -218,21 +218,25 @@ pub mod server {
         // paired under Browser access is the full UI and gets them.
         let app_owned = caller == api::Caller::Socket && state.desktop.get().is_some();
         let ev_out = out.clone();
-        let forward = (!app_owned).then(|| tokio::spawn(async move {
-            loop {
-                match events.recv().await {
-                    Ok(e) => {
-                        if ev_out.send(e).is_err() {
-                            break;
+        // A JoinSet so it is aborted when this future is dropped (a revoked browser), not only on return.
+        let mut forward = tokio::task::JoinSet::new();
+        if !app_owned {
+            forward.spawn(async move {
+                loop {
+                    match events.recv().await {
+                        Ok(e) => {
+                            if ev_out.send(e).is_err() {
+                                break;
+                            }
                         }
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            tracing::warn!("a client fell behind; dropped {n} events");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!("a client fell behind; dropped {n} events");
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
                 }
-            }
-        }));
+            });
+        }
 
         let chans: ChanFactory = {
             let out = out.clone();
@@ -273,9 +277,7 @@ pub mod server {
                 running.spawn(work);
             }
         }
-        if let Some(f) = forward {
-            f.abort();
-        }
+        drop(forward);
         running
     }
 
