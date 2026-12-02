@@ -265,6 +265,33 @@ pub fn url_for_errors(url: &str) -> String {
     }
 }
 
+/// `text` (a server's error body, which can echo the request it got) with the secret parts of
+/// `url` (user name, password, query and fragment, and each query value) and every `more` value
+/// replaced, raw and percent-encoded. Scrub before truncating, so no prefix of a secret is left.
+pub fn scrub_echo(text: &str, url: &str, more: &[(String, String)]) -> String {
+    let mut secrets: Vec<String> = more.iter().map(|(_, v)| v.clone()).collect();
+    if let Ok(u) = reqwest::Url::parse(url) {
+        secrets.push(u.username().to_owned());
+        secrets.extend(u.password().map(str::to_owned));
+        secrets.extend(u.query().map(str::to_owned));
+        secrets.extend(u.fragment().map(str::to_owned));
+        secrets.extend(u.query_pairs().map(|(_, v)| v.into_owned()));
+    }
+    // Form encoding writes a space as `+`; a request target writes `%20`.
+    let encoded: Vec<String> = secrets.iter().map(|s| url::form_urlencoded::byte_serialize(s.as_bytes()).collect()).collect();
+    let spaces: Vec<String> = encoded.iter().map(|e: &String| e.replace('+', "%20")).collect();
+    secrets.extend(encoded);
+    secrets.extend(spaces);
+    // Longest first, so a whole query string goes before the values inside it.
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let mut out = text.to_owned();
+    // shortcut: values under 4 characters are left alone (they would blank ordinary text); upgrade if one is ever a secret.
+    for s in secrets.iter().filter(|s| s.len() >= 4) {
+        out = out.replace(s.as_str(), "[redacted]");
+    }
+    out
+}
+
 pub fn wire_format(kind: &ProviderKind) -> WireFormat {
     match kind {
         ProviderKind::OpenaiChat => WireFormat::ChatCompletions,
@@ -813,6 +840,7 @@ pub async fn discover_models_for(
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
+        let body = scrub_echo(&body, &url, &extras.query);
         return Err(anyhow!("GET {shown} returned {status}: {}", truncate(&body, 400)));
     }
     if *kind == ProviderKind::Gemini {
@@ -960,6 +988,20 @@ mod tests {
         assert_eq!(url_for_errors("not a url QSECRET"), "the configured URL");
     }
 
+    /// An echoed error body loses every secret part of the URL and the extra query values, raw or
+    /// percent-encoded, and keeps the rest.
+    #[test]
+    fn an_echoed_body_is_scrubbed_of_the_urls_secrets() {
+        use super::*;
+        let url = "https://user1:PSECRET@h.example/v1?k=Q%2BSECRET&n=1#FSECRET";
+        let body = "GET /v1?k=Q%2BSECRET&n=1&code=X%20SECRET HTTP/1.1 from user1, Q+SECRET PSECRET FSECRET X SECRET: denied";
+        let out = scrub_echo(body, url, &[("code".into(), "X SECRET".into())]);
+        for s in ["SECRET", "user1"] {
+            assert!(!out.contains(s), "{s}: {out}");
+        }
+        assert!(out.contains("denied"), "{out}");
+    }
+
     /// Discovery's error, on a refused connection and on an HTTP error, carries no secret from the
     /// configured base URL's user info or query.
     #[tokio::test]
@@ -971,14 +1013,18 @@ mod tests {
         let live = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             let (mut s, _) = listener.accept().await.unwrap();
-            let _ = s.read(&mut [0u8; 16384]).await;
-            let _ = s.write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}").await;
+            // The error body echoes the request, as some servers do.
+            let mut buf = vec![0u8; 16384];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            let body = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = s.write_all(format!("HTTP/1.1 401 Unauthorized\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
         });
+        let extras = Extras { headers: vec![], query: vec![("code".into(), "XSECRET".into())] };
         for port in [refused, live] {
             let base = format!("http://u:PSECRET@127.0.0.1:{port}/v1?k=QSECRET");
-            let e = discover_models_for(&ProviderKind::OpenaiChat, &base, None, Auth::Key, None, &Extras::default()).await.unwrap_err();
+            let e = discover_models_for(&ProviderKind::OpenaiChat, &base, None, Auth::Key, None, &extras).await.unwrap_err();
             let e = format!("{e:#}");
-            assert!(!e.contains("PSECRET") && !e.contains("QSECRET"), "{port}: {e}");
+            assert!(!e.contains("PSECRET") && !e.contains("QSECRET") && !e.contains("XSECRET"), "{port}: {e}");
         }
     }
 

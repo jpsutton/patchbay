@@ -308,9 +308,10 @@ async fn token_endpoint(issuer: &str) -> Result<String> {
     }
     let url = format!("{issuer}/.well-known/openid-configuration");
     let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
-    let resp = client.get(&url).send().await.with_context(|| format!("GET {url}"))?;
+    let shown = crate::providers::url_for_errors(&url);
+    let resp = client.get(&url).send().await.map_err(reqwest::Error::without_url).with_context(|| format!("GET {shown}"))?;
     if !resp.status().is_success() {
-        return Err(anyhow!("GET {url} returned {}", resp.status()));
+        return Err(anyhow!("GET {shown} returned {}", resp.status()));
     }
     let doc: Discovery = resp.json().await.context("parse Grok OIDC discovery")?;
     same_origin(&issuer, &doc.token_endpoint)?;
@@ -348,7 +349,8 @@ async fn refresh_http(endpoint: &str, login: &Login) -> Result<TokenResponse> {
         .form(&params)
         .send()
         .await
-        .with_context(|| format!("POST {endpoint}"))?;
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("POST {}", crate::providers::url_for_errors(endpoint)))?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();

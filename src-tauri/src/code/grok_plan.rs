@@ -132,7 +132,7 @@ async fn billing(base_url: &str, creds: &crate::grok_auth::Credentials) -> Resul
     let resp = req.send().await.map_err(reqwest::Error::without_url).with_context(|| format!("GET {shown}"))?;
     let status = resp.status();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let body = crate::providers::scrub_echo(&resp.text().await.unwrap_or_default(), &url, &[]);
         let clipped: String = body.chars().take(300).collect();
         return Err(anyhow!("GET {shown} returned {status}: {clipped}"));
     }
