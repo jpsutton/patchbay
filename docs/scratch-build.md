@@ -13,8 +13,9 @@ python3 scripts/scratch_rig.py run --hold "src-tauri/target/debug/bundle/macos/P
 ```
 
 `--hold` keeps the scratch app open until you quit it or stop the rig (Ctrl-C, SIGTERM, or closing
-the terminal), then runs the same checks and teardown. The app runs in its own process group and
-teardown kills the whole group, so agents and terminals it started do not outlive it. Its output
+the terminal), then runs the same checks and teardown. Teardown kills the app's process group and
+every process below it (agents and terminals it started in groups of their own); the rig fails if
+any survives. Its output
 goes to a private (0600) temp log that teardown deletes. Teardown deletes the scratch data folder, so providers set up in
 scratch do not survive between runs.
 

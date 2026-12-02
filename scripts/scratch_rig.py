@@ -7,8 +7,9 @@ path (never from /Applications); tears down everything the scratch identifier cr
   scratch_rig.py run <path/to/Patchbay Scratch.app> [--settle SECONDS] [--hold]   # exit 1 on any change
 
 --hold keeps the scratch app running for live testing until it quits or the rig gets Ctrl-C /
-SIGTERM / SIGHUP, then runs the same gates and teardown. The app runs in its own process group,
-and teardown kills the whole group, so agents and PTYs it spawned do not outlive the rig. Its
+SIGTERM / SIGHUP, then runs the same gates and teardown. Teardown kills the app's process group and
+every process below it in the tree (agents and PTYs the app put in groups of their own), and the
+rig fails if any survives. Its
 stdout/stderr go to a private (0600) temp log that teardown deletes.
 
 The scratch app gets its own Claude login: CLAUDE_CONFIG_DIR is set to ~/.claude-patchbay-scratch
@@ -207,6 +208,44 @@ def interrupt(_signum, _frame):
     raise KeyboardInterrupt
 
 
+def descendants(pid):
+    """PIDs below `pid` in the process tree: agents and PTYs the app put in groups or sessions of their own."""
+    kids = {}
+    for line in sh("ps", "-axo", "pid=,ppid=").splitlines():
+        p, pp = map(int, line.split())
+        kids.setdefault(pp, []).append(p)
+    out, todo = [], [pid]
+    while todo:
+        for c in kids.get(todo.pop(), []):
+            out.append(c)
+            todo.append(c)
+    return out
+
+
+def sweep(pids):
+    """SIGTERM, then SIGKILL, each pid; return the ones still alive."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        live = []
+        for p in pids:
+            try:
+                os.kill(p, sig)
+                live.append(p)
+            except OSError:  # gone, or the pid now belongs to someone else
+                pass
+        if not live:
+            return []
+        time.sleep(2)
+        pids = live
+    survivors = []
+    for p in pids:
+        try:
+            os.kill(p, 0)
+            survivors.append(p)
+        except OSError:
+            pass
+    return survivors
+
+
 def free_port(prefer=None, forbid=(FORBIDDEN_MESH_PORT, 4420, 8765)):
     """Pick a free loopback TCP port. Prefer `prefer` when free and allowed; never return forbid."""
     if prefer is not None and prefer not in forbid:
@@ -387,8 +426,14 @@ def launch(app, exe, settle, hold_open, before, control, log, log_path):
         # A second Ctrl-C / SIGTERM / SIGHUP must not cut the teardown short.
         for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(s, signal.SIG_IGN)
+        # The app's own group misses agents it started with process_group(0) and PTYs (setsid),
+        # and SIGTERM skips its shutdown cleanup, so take the tree while the app is still its parent.
+        tree = descendants(proc.pid) if proc else []
         stop_proc(proc, "scratch app")
+        survivors = sweep(tree)
         log.close()
+    print(f"TEARDOWN app descendants={len(tree)} survivors={survivors}")
+    ok &= not survivors
     time.sleep(1)
     after = snapshot()
     # The live app is running and writes its own sqlite/WAL/session files, so mtimes cannot be a
@@ -581,9 +626,10 @@ def gateway(args):
         cleanup()
         raise SystemExit(1)
 
-    # Catch SIGTERM/SIGINT for the whole gateway run (not only --hold).
+    # Catch SIGTERM/SIGINT/SIGHUP for the whole gateway run (not only --hold).
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGHUP, _on_signal)
 
     print(f"GATEWAY starting bin={bin_path} data_dir={data_dir} scope={scope}")
     print(f"GATEWAY ports web={web_port} mesh={mesh_port} mock={mock_port} listen={mesh_listen}")

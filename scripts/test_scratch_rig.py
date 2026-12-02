@@ -249,7 +249,7 @@ class SayTests(unittest.TestCase):
 
 
 class RunTests(SignalRestore):
-    def run_rig(self, hold=False, wait=None, open_paths=None):
+    def run_rig(self, hold=False, wait=None, open_paths=None, tree=(), kill=None):
         tmp = tmpdir(self)
         scratch = tmp / "scratch"
         proc = mock.Mock(pid=4242)
@@ -281,6 +281,8 @@ class RunTests(SignalRestore):
              mock.patch.object(rig.subprocess, "Popen", side_effect=popen) as Popen, \
              mock.patch.object(rig.subprocess, "run"), \
              mock.patch.object(rig.os, "killpg") as killpg, \
+             mock.patch.object(rig, "descendants", return_value=list(tree)), \
+             mock.patch.object(rig.os, "kill", side_effect=kill) as self.kill, \
              mock.patch.dict(os.environ, PLANTED):
             rc = rig.run(str(tmp / "Patchbay Scratch.app"), 0, hold)
         return rc, Popen, killpg, logs
@@ -320,6 +322,34 @@ class RunTests(SignalRestore):
         self.assertEqual(seen, {rig.signal.SIGTERM: rig.interrupt, rig.signal.SIGHUP: rig.interrupt})
         with self.assertRaises(KeyboardInterrupt):
             rig.interrupt(rig.signal.SIGHUP, None)
+
+
+    def test_descendants_in_other_groups_are_swept(self):
+        def kill(pid, sig):
+            if sig == 0:
+                raise ProcessLookupError  # gone after the sweep
+
+        rc, _, _, _ = self.run_rig(tree=[5001, 5002], kill=kill)
+        self.assertEqual(rc, 0)
+        self.kill.assert_any_call(5001, rig.signal.SIGTERM)
+        self.kill.assert_any_call(5002, rig.signal.SIGTERM)
+
+    def test_surviving_descendant_fails_the_rig(self):
+        rc, _, _, _ = self.run_rig(tree=[5001], kill=lambda pid, sig: None)
+        self.assertEqual(rc, 1)
+        self.kill.assert_any_call(5001, rig.signal.SIGKILL)
+
+
+class DescendantsTests(unittest.TestCase):
+    def test_walks_the_whole_tree_only(self):
+        ps = "  1     0\n 100     1\n 101   100\n 102   101\n 200     1\n 103   100\n"
+        with mock.patch.object(rig, "sh", return_value=ps):
+            self.assertEqual(sorted(rig.descendants(100)), [101, 102, 103])
+
+    def test_sweep_skips_gone_pids(self):
+        with mock.patch.object(rig.os, "kill", side_effect=ProcessLookupError), mock.patch.object(rig.time, "sleep") as sleep:
+            self.assertEqual(rig.sweep([7, 8]), [])
+        sleep.assert_not_called()
 
 
 class GatewayEnvTests(SignalRestore):
