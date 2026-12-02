@@ -34,9 +34,9 @@ mod terminal;
 mod usage;
 mod win_path;
 pub mod web_token;
+pub mod browser_access;
 pub mod agent_messaging;
 mod turn_failure;
-#[cfg(feature = "web")]
 pub mod web;
 #[cfg(test)]
 mod agent_live_tests;
@@ -89,6 +89,8 @@ pub struct AppState {
     desktop: Arc<std::sync::OnceLock<Arc<dyn DesktopHooks>>>,
     /// Explicit, revocable, expiring HTTP shares of files on this host (see `shares.rs`).
     shares: Arc<shares::ShareRegistry>,
+    /// Desktop Browser access: paired browsers and the listener that serves them.
+    browser: Arc<browser_access::Hub>,
     /// True from the first line of `shutdown()` on: the app is quitting, so the active-turn
     /// flag must NOT be cleared by the death throes of `stop_all` (pb-20261111-22: Quit now
     /// leaves flags set so the relaunch offers those sessions; only a real turn end clears).
@@ -122,6 +124,7 @@ impl AppState {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| shares::default_base_url(&data_dir));
         let shares = Arc::new(shares::ShareRegistry::load(&data_dir, base_url, mesh.node_id().to_owned()));
+        let data_dir_for_browser = data_dir.clone();
         let state = AppState {
             db,
             data_dir,
@@ -136,6 +139,7 @@ impl AppState {
             remote_terms: Arc::default(),
             desktop: Arc::default(),
             shares,
+            browser: Arc::new(browser_access::Hub::new(&data_dir_for_browser)),
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             session_status: Arc::default(),
         };
@@ -548,11 +552,22 @@ async fn clear_web_search_key(state: &AppState) -> CmdResult<()> {
     Ok(providers::clear_web_search_key(&state.db)?)
 }
 
+/// Browser access settings change only through its own commands (`api::refusal` keeps those
+/// to the desktop window), never through the generic setting commands a browser can call.
+fn browser_access_key(key: &str) -> CmdResult<()> {
+    if key.starts_with("browserAccess.") {
+        return Err(CmdError("Browser access is managed only in the Patchbay app".into()));
+    }
+    Ok(())
+}
+
 async fn get_setting(state: &AppState, key: String) -> CmdResult<Option<String>> {
+    browser_access_key(&key)?;
     Ok(state.db.get_setting(&key)?)
 }
 
 async fn set_setting(state: &AppState, key: String, value: String) -> CmdResult<()> {
+    browser_access_key(&key)?;
     Ok(state.db.set_setting(&key, &value)?)
 }
 

@@ -504,6 +504,28 @@ export interface MeshProblem {
   message: string;
 }
 
+/** Desktop Settings → Browser access: who may open the full UI from a browser, and the pairing. */
+export interface BrowserAccessStatus {
+  /** False when patchbayd runs this folder: only the desktop app itself can serve browsers. */
+  available: boolean;
+  enabled: boolean;
+  listen: string;
+  running: boolean;
+  error: string | null;
+  /** Where browsers can reach this computer. */
+  urls: string[];
+  devices: { id: string; name: string; createdAt: number; lastSeen: number }[];
+  pairing: {
+    code: string;
+    url: string | null;
+    /** The QR code, as an SVG data URI. */
+    qr: string | null;
+    expiresAt: number;
+    /** A browser used the QR or code and waits for a name. */
+    claimed: { ua: string } | null;
+  } | null;
+}
+
 export interface MeshStatus {
   nodeId: string;
   /** On a phone: its connection to the gateway. */
@@ -1541,6 +1563,14 @@ export const api = {
   /** Move a session to `target` into folder `cwd` there; resolves to a note for the user, if any. */
   codeMove: (id: string, target: string, cwd: string) => invoke<string | null>("code_move", { id, target, cwd }),
   codeTakeOver: (id: string, cwd: string) => invoke<string | null>("code_take_over", { id, cwd }),
+
+  browserAccessStatus: () => invoke<BrowserAccessStatus>("browser_access_status"),
+  browserAccessSet: (cfg: { enabled?: boolean; listen?: string }) => invoke<BrowserAccessStatus>("browser_access_set", cfg),
+  browserPairStart: () => invoke<BrowserAccessStatus>("browser_pair_start"),
+  browserPairCancel: () => invoke<BrowserAccessStatus>("browser_pair_cancel"),
+  browserPairFinish: (name: string) => invoke<BrowserAccessStatus>("browser_pair_finish", { name }),
+  browserDeviceRemove: (id: string) => invoke<BrowserAccessStatus>("browser_device_remove", { id }),
+  browserRotateAll: () => invoke<BrowserAccessStatus>("browser_rotate_all"),
 
   meshStatus: () => invoke<MeshStatus>("mesh_status"),
   meshCreate: (passphrase: string, name: string) => invoke<void>("mesh_create", { passphrase, name }),

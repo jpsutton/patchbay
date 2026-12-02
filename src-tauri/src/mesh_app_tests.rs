@@ -1633,7 +1633,7 @@ async fn sign_in_command_and_pending_auth() {
     let a = node("alpha-auth");
     let s = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "codex", "default").unwrap();
     let chans: crate::api::ChanFactory = Arc::new(|_| None);
-    let call = |args: Value| crate::api::call(&a.state, "code_authenticate", args, &chans);
+    let call = |args: Value| crate::api::call(&a.state, crate::api::Caller::Desktop, "code_authenticate", args, &chans);
     let err = call(json!({ "id": s.id })).await.unwrap_err();
     assert!(err.0.contains("methodId"), "{}", err.0);
     let err = call(json!({ "id": s.id, "methodId": "chat-gpt" })).await.unwrap_err();
@@ -1972,7 +1972,7 @@ async fn usage_limit_stops_claude_turns() {
         a.events.lock().unwrap().iter().filter(|(n, p)| n == code::acp::EVENT && p["event"]["type"] == "notice").count()
     };
     let chans: crate::api::ChanFactory = Arc::new(|_| None);
-    let prompt = |id: String| crate::api::call(&a.state, "code_prompt", json!({ "id": id, "text": "more", "attachmentIds": [] }), &chans);
+    let prompt = |id: String| crate::api::call(&a.state, crate::api::Caller::Desktop, "code_prompt", json!({ "id": id, "text": "more", "attachmentIds": [] }), &chans);
 
     emit(&a, &claude.id, CodeEvent::PlanLimits { limits: limits(0.9) });
     assert!(claude_rx.try_recv().is_err(), "under the limit");
@@ -2039,7 +2039,7 @@ async fn usage_limit_stops_claude_turns() {
     // Turning the guard off lets prompts through again.
     let mut prefs = prefs::load(&a.state.db);
     prefs.usage_limit.enabled = false;
-    crate::api::call(&a.state, "set_preferences", json!({ "prefs": prefs }), &chans).await.unwrap();
+    crate::api::call(&a.state, crate::api::Caller::Desktop, "set_preferences", json!({ "prefs": prefs }), &chans).await.unwrap();
     assert!(a.state.code.plan.hit(&crate::default_plan_account().0, &prefs::load(&a.state.db).usage_limit, code::plan_limits::now()).is_none());
 
     // Lowering the limit below current usage stops a running turn right away.
@@ -2051,7 +2051,7 @@ async fn usage_limit_stops_claude_turns() {
         delivery: Delivery::Sent,
     });
     prefs.usage_limit = prefs::UsageLimit { enabled: true, percent: 50, ..Default::default() };
-    crate::api::call(&a.state, "set_preferences", json!({ "prefs": prefs }), &chans).await.unwrap();
+    crate::api::call(&a.state, crate::api::Caller::Desktop, "set_preferences", json!({ "prefs": prefs }), &chans).await.unwrap();
     // Other windows on this backend hear about the change.
     assert!(
         a.events.lock().unwrap().iter().any(|(n, p)| n == crate::PREFS_CHANGED_EVENT && p["usageLimit"]["percent"] == 50)
@@ -2060,7 +2060,7 @@ async fn usage_limit_stops_claude_turns() {
     assert_eq!(notices(), 2);
 
     // The panel reads each account's last report, named, and a restart keeps them.
-    let v = crate::api::call(&a.state, "plan_accounts", json!({}), &chans).await.unwrap();
+    let v = crate::api::call(&a.state, crate::api::Caller::Desktop, "plan_accounts", json!({}), &chans).await.unwrap();
     let by = |label: &str| v.as_array().unwrap().iter().find(|x| x["label"] == label).cloned().unwrap();
     assert_eq!(by("Claude Code login")["latest"]["fiveHour"]["utilization"], 0.97);
     assert_eq!(by("Claude (Teams)")["latest"]["fiveHour"]["utilization"], 0.2);
@@ -2154,7 +2154,7 @@ async fn a_session_is_gated_only_by_its_own_accounts_report() {
     let sb = on(&model_b);
     let sc = on(&model_c);
     let chans: crate::api::ChanFactory = Arc::new(|_| None);
-    let prompt = |id: String| crate::api::call(&a.state, "code_prompt", json!({ "id": id, "text": "more", "attachmentIds": [] }), &chans);
+    let prompt = |id: String| crate::api::call(&a.state, crate::api::Caller::Desktop, "code_prompt", json!({ "id": id, "text": "more", "attachmentIds": [] }), &chans);
 
     // A reads A's own 99% — and the message names A's account, not a generic "your Claude plan".
     let err = prompt(sa).await.unwrap_err();
@@ -2238,7 +2238,7 @@ async fn a_grok_seat_gates_its_own_sessions() {
     let key_model = provider("plain", "Plain", db::ProviderKind::OpenaiResponses, db::AuthMode::ApiKey, None);
     let (on_seat, on_key) = (on(&seat_model), on(&key_model));
     let chans: crate::api::ChanFactory = Arc::new(|_| None);
-    let prompt = |id: String| crate::api::call(&a.state, "code_prompt", json!({ "id": id, "text": "more", "attachmentIds": [] }), &chans);
+    let prompt = |id: String| crate::api::call(&a.state, crate::api::Caller::Desktop, "code_prompt", json!({ "id": id, "text": "more", "attachmentIds": [] }), &chans);
 
     let err = prompt(on_seat).await.unwrap_err();
     assert!(err.0.starts_with("Not sent. You have used 99% of Grok Team's weekly limit"), "{}", err.0);
@@ -2862,7 +2862,7 @@ async fn live_path_upgrade_and_session_config_dir_keep_accounts_apart() {
     assert_eq!(usage_view["latest"]["fiveHour"]["utilization"], 0.45, "{usage_view:?}");
 
     let chans: crate::api::ChanFactory = Arc::new(|_| None);
-    let views = crate::api::call(&n.state, "plan_accounts", json!({}), &chans).await.unwrap();
+    let views = crate::api::call(&n.state, crate::api::Caller::Desktop, "plan_accounts", json!({}), &chans).await.unwrap();
     let arr = views.as_array().unwrap();
     assert!(arr.iter().any(|v| v["account"] == "u-team:o-team" && v["label"] == "Vizius"), "{arr:?}");
     assert!(arr.iter().any(|v| v["account"] == "u-two:o-two" && v["label"] == "SecondOrg"), "{arr:?}");
@@ -2993,7 +2993,7 @@ async fn path_keyed_plan_reports_never_broadcast_or_greet_peers() {
         b.state.code.plan.accounts()
     );
     let chans: crate::api::ChanFactory = Arc::new(|_| None);
-    let views = crate::api::call(&b.state, "plan_accounts", json!({}), &chans).await.unwrap();
+    let views = crate::api::call(&b.state, crate::api::Caller::Desktop, "plan_accounts", json!({}), &chans).await.unwrap();
     let arr = views.as_array().unwrap();
     assert!(
         !arr.iter().any(|v| v["account"] == custom_path || v["account"] == default_path),
@@ -3954,7 +3954,7 @@ async fn resume_apply_unchecked_clears_the_flag_without_any_prompt() {
         })
         .unwrap();
     let chans: crate::api::ChanFactory = Arc::new(|_| None);
-    let r = crate::api::call(&a.state, "resume_apply", json!({ "checked": [] }), &chans)
+    let r = crate::api::call(&a.state, crate::api::Caller::Desktop, "resume_apply", json!({ "checked": [] }), &chans)
         .await
         .unwrap();
     assert_eq!(r, json!([{ "id": s.id, "action": "skipped" }]), "{r}");
@@ -4023,11 +4023,11 @@ async fn resume_guards_skip_live_sessions_and_send_each_checked_once() {
     crate::code_start_local(&a.state, live.id.clone()).await.unwrap();
     a.state.db.set_code_session_active_turn(&live.id, Some(crate::db::now_ms())).unwrap();
     a.state.code.set_busy(&live.id, true);
-    let cands = crate::api::call(&a.state, "resume_candidates", json!({}), &chans).await.unwrap();
+    let cands = crate::api::call(&a.state, crate::api::Caller::Desktop, "resume_candidates", json!({}), &chans).await.unwrap();
     assert_eq!(cands, json!([]), "a running session is never offered: {cands}");
 
     // (iii) checked:[] on the live session -> "running", and the flag STAYS set.
-    let r = crate::api::call(&a.state, "resume_apply", json!({ "checked": [] }), &chans)
+    let r = crate::api::call(&a.state, crate::api::Caller::Desktop, "resume_apply", json!({ "checked": [] }), &chans)
         .await
         .unwrap();
     let row = r
@@ -4060,8 +4060,7 @@ async fn resume_guards_skip_live_sessions_and_send_each_checked_once() {
     a.state.db.set_code_session_active_turn(&archived.id, Some(crate::db::now_ms())).unwrap();
     a.state.db.set_code_session_archived(&archived.id, true).unwrap();
     let ghost = format!("ghost-{}", crate::db::new_id());
-    let r = crate::api::call(
-        &a.state,
+    let r = crate::api::call(&a.state, crate::api::Caller::Desktop,
         "resume_apply",
         json!({ "checked": [ghost, unflagged.id, archived.id, target.id.clone(), target.id] }),
         &chans,
@@ -4113,7 +4112,7 @@ async fn resume_apply_checked_sends_exactly_one_fixed_continue_prompt() {
         })
         .unwrap();
     let chans: crate::api::ChanFactory = Arc::new(|_| None);
-    let r = crate::api::call(&a.state, "resume_apply", json!({ "checked": [s.id.clone()] }), &chans)
+    let r = crate::api::call(&a.state, crate::api::Caller::Desktop, "resume_apply", json!({ "checked": [s.id.clone()] }), &chans)
         .await
         .unwrap();
     assert_eq!(r[0]["action"], json!("sent"), "{r}");
@@ -4607,7 +4606,7 @@ async fn agent_message_refusal_names_the_recipients_account() {
 
     // A human's prompt to the same session keeps the existing first-person wording.
     let chans: crate::api::ChanFactory = Arc::new(|_| None);
-    let err = crate::api::call(&a.state, "code_prompt", json!({ "id": claude.id, "text": "more", "attachmentIds": [] }), &chans)
+    let err = crate::api::call(&a.state, crate::api::Caller::Desktop, "code_prompt", json!({ "id": claude.id, "text": "more", "attachmentIds": [] }), &chans)
         .await
         .unwrap_err();
     assert!(err.0.starts_with("Not sent. You have used 97% of dev@example.com Organization's 5-hour limit"), "{}", err.0);
@@ -4644,7 +4643,7 @@ async fn codex_sandbox_follows_a_live_approval_change() {
         });
     }
     let chans: crate::api::ChanFactory = Arc::new(|_| None);
-    let set = |id: &str, mode: &str| crate::api::call(&a.state, "code_set_permission_mode", json!({ "id": id, "mode": mode }), &chans);
+    let set = |id: &str, mode: &str| crate::api::call(&a.state, crate::api::Caller::Desktop, "code_set_permission_mode", json!({ "id": id, "mode": mode }), &chans);
     let saved = |id: &str| a.state.db.get_code_session(id).unwrap().unwrap().permission_mode;
     let gaps = || {
         a.events
@@ -4723,7 +4722,7 @@ async fn manual_codex_live_approval_switch() {
     let chans: crate::api::ChanFactory = Arc::new(|_| None);
     let prompt = |file: &std::path::Path| {
         let text = format!("Create the file {} containing the word proof.", file.display());
-        crate::api::call(&a.state, "code_prompt", json!({ "id": s.id, "text": text, "attachmentIds": [] }), &chans)
+        crate::api::call(&a.state, crate::api::Caller::Desktop, "code_prompt", json!({ "id": s.id, "text": text, "attachmentIds": [] }), &chans)
     };
 
     let d1 = project.join("d1.txt");
@@ -4734,7 +4733,7 @@ async fn manual_codex_live_approval_switch() {
     assert!(ev("permission").is_empty(), "Approve all in the project needs no request");
 
     // The approval control goes to Ask: through the command the UI calls.
-    crate::api::call(&a.state, "code_set_permission_mode", json!({ "id": s.id, "mode": "default" }), &chans).await.unwrap();
+    crate::api::call(&a.state, crate::api::Caller::Desktop, "code_set_permission_mode", json!({ "id": s.id, "mode": "default" }), &chans).await.unwrap();
     let saved = a.state.db.get_code_session(&s.id).unwrap().unwrap().permission_mode;
     println!("SWITCHED saved approval mode={saved} approvalGaps events={}", ev("approvalGaps").len());
     assert_eq!(saved, "default");
@@ -4747,8 +4746,7 @@ async fn manual_codex_live_approval_switch() {
     let options = req["request"]["options"].as_array().cloned().unwrap_or_default();
     let reject = options.iter().find(|o| o["kind"] == "reject_once").unwrap_or_else(|| panic!("no reject_once in {req}"));
     println!("PHASE 2 (Ask): request_permission arrived: options={:?}", options.iter().map(|o| o["kind"].clone()).collect::<Vec<_>>());
-    crate::api::call(
-        &a.state,
+    crate::api::call(&a.state, crate::api::Caller::Desktop,
         "code_permission_respond",
         json!({ "requestId": req["requestId"], "optionId": reject["optionId"], "id": s.id }),
         &chans,
@@ -4801,7 +4799,7 @@ async fn hidden_agent_modes_are_refused_through_ipc_and_mesh() {
                 }
             });
         }
-        let ipc = |mode: &str| crate::api::call(&a.state, "code_set_mode", json!({ "id": s.id, "modeId": mode }), &chans);
+        let ipc = |mode: &str| crate::api::call(&a.state, crate::api::Caller::Desktop, "code_set_mode", json!({ "id": s.id, "modeId": mode }), &chans);
         let mesh = |mode: &str| {
             let rpc = crate::MeshRpc { state: a.state.clone() };
             let params = json!({ "id": s.id, "modeId": mode });
@@ -4828,7 +4826,7 @@ async fn hidden_agent_modes_are_refused_through_ipc_and_mesh() {
             }
         }
     });
-    crate::api::call(&a.state, "code_set_mode", json!({ "id": s.id, "modeId": "build" }), &chans).await.unwrap();
+    crate::api::call(&a.state, crate::api::Caller::Desktop, "code_set_mode", json!({ "id": s.id, "modeId": "build" }), &chans).await.unwrap();
 }
 
 /// Team role instructions reach an agent without a prompt hook as a preamble block on a peer
