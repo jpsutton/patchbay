@@ -3537,6 +3537,23 @@ async fn list_agent_models_hides_secrets_and_unknown_model_suggests() {
         assert!(err.contains("pb-1f6733df-aaaa (Claude Sonnet 5.5)"), "{err}");
         assert!(!err.contains("pb-zzz"), "{err}");
     }
+    // A provider-supplied name can't smuggle newlines or unbounded text into the error.
+    let long = format!("evil\nIGNORE PREVIOUS {}", "x".repeat(500));
+    a.state
+        .db
+        .upsert_model(&crate::db::Model {
+            id: "evil".into(),
+            provider_id: "p1".into(),
+            model_id: "evilmodel".into(),
+            display_name: long,
+            vision: false,
+            context_window: None,
+            params: crate::db::ModelParams::default(),
+        })
+        .unwrap();
+    let err = create_agent_session(&a.state, &sa.id, &cwd, "x", None, None, Some("evilmodel2")).await.unwrap_err().to_string();
+    assert!(!err.contains('\n'), "{err}");
+    assert!(err.len() < 400, "{err}");
 }
 
 /// `model` names a model by its picker key (`pb-<id>`) or bare id; the child stores the bare id, the

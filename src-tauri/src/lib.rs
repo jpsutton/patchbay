@@ -3252,9 +3252,11 @@ pub(crate) async fn create_agent_session(
             match hits.as_slice() {
                 [id] => Some((*id).to_owned()),
                 [] => {
+                    // Names come from providers: drop control chars and cap length so they can't pose as error prose.
+                    let clip = |s: &str| s.chars().filter(|c| !c.is_control()).take(80).collect::<String>();
                     let near = closest_models(&state.db.list_models()?, m, 5)
                         .iter()
-                        .map(|c| format!("{} ({})", code::grok_config::model_key(&c.id), c.display_name))
+                        .map(|c| format!("{} ({})", clip(&code::grok_config::model_key(&c.id)), clip(&c.display_name)))
                         .collect::<Vec<_>>();
                     let hint = if near.is_empty() { String::new() } else { format!(" Closest: {}.", near.join(", ")) };
                     anyhow::bail!("unknown model {:?}; call list_agent_models for valid keys.{hint}", m.chars().take(80).collect::<String>())
