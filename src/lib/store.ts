@@ -55,6 +55,7 @@ import { slimTranscript } from "./transcriptSlim";
 import { appendText } from "./streamText";
 import { readSteers } from "./readSteers";
 import { appendUserChunk, withoutNote } from "./harness";
+import { confirmUserEntry } from "./confirmUserEntry";
 import { planUpdateOf } from "./todoPlan";
 import { applyChange, type LayoutChange, type SidebarEntry } from "./sidebarLayout";
 import { applySpawned, applyState, stampFailed } from "./subagents";
@@ -1012,7 +1013,7 @@ function stepCodeEvent(id: string, s: CodeState, e: Exclude<CodeEvent, { type: "
           // Sent as a turn of its own (a steer handed back): it is no longer waiting on one.
           entries: shown
             ? s.entries.map((x) =>
-                isIt(x) && x.kind === "user" && x.pending && e.delivery !== "steered" ? { ...x, pending: false } : x,
+                isIt(x) && x.kind === "user" ? confirmUserEntry(x, e.origin, e.delivery) : x,
               )
             : [
                 ...s.entries,
