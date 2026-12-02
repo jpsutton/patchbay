@@ -332,7 +332,11 @@ async fn refresh_http(endpoint: &str, login: &Login) -> Result<TokenResponse> {
     if let Some(p) = login.principal_id.as_deref() {
         params.push(("principal_id", p));
     }
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(15)).build()?;
+    // No redirects: a 307/308 would replay the refresh token to wherever it points (pb-20261124-01).
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
     let resp = client
         .post(endpoint)
         .form(&params)
@@ -462,6 +466,23 @@ mod tests {
     use std::io::Read;
     use std::net::TcpListener;
     use std::sync::Mutex as StdMutex;
+
+    /// The refresh call does not follow a 3xx: a 307/308 would replay the refresh token to the
+    /// redirect target. One hit on the endpoint, none on the target, and an error.
+    #[tokio::test]
+    async fn the_refresh_call_does_not_follow_a_redirect() {
+        use std::sync::atomic::Ordering;
+        let login = Login {
+            scope: "s".into(), access_token: "a".into(), refresh_token: "RSECRET".into(), expires_at_ms: None,
+            issuer: "i".into(), client_id: "c".into(), principal_type: None, principal_id: None,
+            user_id: "u".into(), team_id: None, team_name: None,
+        };
+        for status in [301u16, 302, 303, 307, 308] {
+            let (base, first, second) = crate::test_support::redirect_trap(status).await;
+            assert!(refresh_http(&format!("{base}/token"), &login).await.is_err(), "{status}");
+            assert_eq!((first.load(Ordering::SeqCst), second.load(Ordering::SeqCst)), (1, 0), "{status}: followed");
+        }
+    }
 
     /// Serialize tests that touch the process-wide cache or environment.
     static TEST_LOCK: StdMutex<()> = StdMutex::new(());
