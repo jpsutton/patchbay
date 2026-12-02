@@ -15,7 +15,7 @@
     "tauri": "tauri",
     "notices": "node scripts/third-party-notices.mjs",
     "selftests": "node scripts/selftests.mjs",
-    "ci": "node scripts/selftests.mjs && bash scripts/ci/check-notices.sh"
+    "ci": "node scripts/selftests.mjs && node --test src/lib/rpc.test.ts && bash scripts/ci/check-notices.sh"
   },
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.0",
