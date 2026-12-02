@@ -2478,6 +2478,11 @@ async fn code_start_local(state: &AppState, id: String) -> anyhow::Result<()> {
             }
         }
     }
+    // Every start reloads the session, and the agent replays its conversation. Windows already
+    // showing that conversation (a stopped session opened read-only, a phone or another computer
+    // watching) set it aside first, as the Restart button does, so the replay replaces it instead
+    // of adding a second copy below it.
+    sink(code::acp::Envelope { code_session_id: id.clone(), event: code::acp::CodeEvent::Restarting {} });
     // `start` may block briefly while a previous agent for this session shuts down.
     tokio::task::spawn_blocking(move || code.start(sink, db, &dir, &id, message_bridge)).await??;
     Ok(())
