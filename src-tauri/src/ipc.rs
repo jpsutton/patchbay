@@ -181,6 +181,10 @@ pub mod server {
         None
     }
 
+    /// Commands that are never aborted with their session: a session move is a protocol between
+    /// two hosts, and stopping it halfway would leave the source stopped and marked moving.
+    pub(crate) const UNCANCELLABLE: &[&str] = &["code_move"];
+
     /// Sends `{"chanEnd": n}` when the last handle to channel `n` drops, after its last message,
     /// so the client can forget the channel.
     struct ChanEnd {
@@ -254,14 +258,20 @@ pub mod server {
                 let _ = out.send(json!({ "id": id, "err": why }).to_string().into());
                 continue;
             }
+            let detach = UNCANCELLABLE.contains(&cmd.as_str());
             let (state, chans, out) = (state.clone(), chans.clone(), out.clone());
-            running.spawn(async move {
+            let work = async move {
                 let reply = match api::call(&state, caller, &cmd, args, &chans).await {
                     Ok(v) => json!({ "id": id, "ok": v }),
                     Err(e) => json!({ "id": id, "err": e.0 }),
                 };
                 let _ = out.send(reply.to_string().into());
-            });
+            };
+            if detach {
+                tokio::spawn(work);
+            } else {
+                running.spawn(work);
+            }
         }
         if let Some(f) = forward {
             f.abort();
@@ -1061,6 +1071,15 @@ mod tests {
         assert!(matches!(r, Err(client::AttachError::Unreachable(_))), "{:?}", r.err());
         server::cleanup(&dir);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A session move is never aborted halfway with a revoked browser's session (pb-20261202-09):
+    /// the source would stay stopped and marked moving. Adding a command here is a reviewed change.
+    #[cfg(any(feature = "daemon", feature = "desktop"))]
+    #[test]
+    fn only_a_session_move_outlives_a_revoked_session() {
+        assert_eq!(server::UNCANCELLABLE, &["code_move"]);
+        assert!(crate::api::COMMANDS.contains(&"code_move"));
     }
 
     /// The daemon's socket is unchanged: `mesh_approve` and the rest still reach their commands.
