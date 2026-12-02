@@ -248,7 +248,7 @@ pub struct PendingPermission {
     /// For local worker-restart confirmations, stopping either participant cancels the request.
     pub target_session_id: Option<String>,
     /// Synthetic restart confirmations are answerable only through the local UI command, which
-    /// supplies the owning session id. Mesh replies have no session id and are rejected.
+    /// supplies the owning session id. The mesh `code.permission` handler refuses them outright.
     pub local_human_only: bool,
     /// `optionId` values still offered after enrich (C2). Unknown ids are refused and leave this entry.
     pub offered: Vec<String>,
