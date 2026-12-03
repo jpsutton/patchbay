@@ -12,6 +12,7 @@ import {
   MIN_PANE_HEIGHT,
   MIN_PANE_WIDTH,
   paneKeys,
+  reportHostExtent,
   rowsFor,
   type PaneKeys,
 } from "../lib/panes";
@@ -158,6 +159,7 @@ export function PaneHost({ leading }: { leading?: ReactNode } = {}) {
     const measure = () => {
       const r = el.getBoundingClientRect();
       setExtent(HORIZONTAL ? r.height : r.width);
+      reportHostExtent(HORIZONTAL ? r.height : r.width);
     };
     measure();
     const ro = new ResizeObserver(measure);

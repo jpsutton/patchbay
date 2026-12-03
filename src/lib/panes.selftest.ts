@@ -11,6 +11,8 @@ import {
   MAX_PANES_REMOTE,
   movePane,
   openInSplit,
+  openLinked,
+  splitFits,
   otherSide,
   paneKeys,
   prunePanes,
@@ -144,3 +146,21 @@ eq(restorePanes(["a", "b", "c"], live, 2), ["a", "b"], "remote: restore caps at 
 }
 
 console.log("panes: ok");
+
+// --- session links (pb-20261203-01): beside when a pane is free, else switch and replace nothing ---
+{
+  const fits = () => true;
+  eq(openLinked(st([], "a"), "b", 4, fits), st(["a", "b"], "b"), "single view: opens beside");
+  eq(openLinked(st(["a", "b"], "a"), "c", 4, fits), st(["a", "c", "b"], "c"), "a free pane: opens beside the focused one");
+  const full = st(["a", "b", "c", "d"], "b");
+  eq(openLinked(full, "e", 4, fits), st([], "e"), "every pane in use: switches alone");
+  assert(full.panes.join() === "a,b,c,d", "the full split is not edited in place");
+  eq(openLinked(st(["a", "b"], "a"), "c", 2, fits), st([], "c"), "phone limit of two: switches");
+  eq(openLinked(st([], "a"), "b", 4, () => false), st([], "b"), "a split that does not fit: switches");
+  eq(openLinked(st(["a", "b"], "a"), "b", 2, fits), st(["a", "b"], "b"), "already in a pane: focuses it");
+  eq(openLinked(st([], "a"), "a", 4, fits), st([], "a"), "already the open session: unchanged");
+  eq(openLinked(st([], null), "a", 4, fits), st([], "a"), "nothing open: just opens it");
+  assert(splitFits(2, 0, false), "extent not measured: assumed to fit");
+  assert(splitFits(2, 700, false) && !splitFits(2, 300, false), "columns need room");
+  assert(splitFits(2, 400, true) && !splitFits(2, 200, true), "phone rows need height");
+}

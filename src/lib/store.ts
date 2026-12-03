@@ -535,6 +535,8 @@ interface Store {
   openInSplit: (id: string, side: paneLogic.Side) => void;
   /** Open a Code session beside the open one, replacing the pane you're not in when the split is full. */
   openBeside: (id: string) => void;
+  /** Open a session a link names: beside the open one if a pane is free and fits, else switch to it alone. */
+  openLinked: (id: string) => void;
   closePane: (id: string) => void;
   /** Move focus to the next or previous pane. */
   cyclePane: (delta: 1 | -1) => void;
@@ -1477,6 +1479,12 @@ export const useStore = create<Store>((set, get) => ({
   },
   openInSplit: (id, side) => applyPanes(paneLogic.openInSplit(paneState(), id, side, PANE_MAX)),
   openBeside: (id) => applyPanes(paneLogic.openInSplit(paneState(), id, paneLogic.otherSide(paneState()), PANE_MAX)),
+  openLinked: (id) =>
+    applyPanes(
+      paneLogic.openLinked(paneState(), id, PANE_MAX, (n) =>
+        paneLogic.splitFits(n, paneLogic.currentHostExtent(), paneLogic.defaultOrientation(IS_REMOTE) === "horizontal"),
+      ),
+    ),
   closePane: (id) => applyPanes(paneLogic.closePane(paneState(), id)),
   cyclePane: (delta) => applyPanes(paneLogic.cyclePane(paneState(), delta)),
   swapPanes: () => applyPanes(paneLogic.swapPanes(paneState())),
