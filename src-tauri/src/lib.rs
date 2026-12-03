@@ -4732,7 +4732,13 @@ async fn term_open(
         let params = serde_json::json!({
             "termId": id, "sessionId": sid, "cols": cols, "rows": rows, "authMethod": auth_method,
         });
-        state.mesh.rpc(&host, "term.open", params).await?;
+        let opened = state.mesh.rpc(&host, "term.open", params).await;
+        // Closed while the open was in flight (a revoke), or its reply was lost though the host
+        // may have opened it: close it there.
+        if opened.is_err() || !state.remote_terms.lock().unwrap().contains_key(&id) {
+            let _ = state.mesh.rpc(&host, "term.close", serde_json::json!({ "termId": id })).await;
+        }
+        opened?;
         return Ok(());
     }
     let sink: terminal::TermSink = Arc::new(move |ev| on_event.send(ev));
