@@ -1337,6 +1337,22 @@ async fn the_host_rechecks_a_forwarded_call_against_the_phones_own_record() {
     // An attested scope with no verified record here is refused, not allowed.
     let err = format!("{:#}", call("code.prompt", "ghost", Some("own"), &sid).unwrap_err());
     assert!(err.contains("hasn't synced"), "{err}");
+    // No record here is refused even when nothing is attested (a gateway's `all` is not enough).
+    let err = format!("{:#}", call("code.prompt", "ghost", None, &sid).unwrap_err());
+    assert!(err.contains("hasn't synced"), "{err}");
+    // End to end: a call sent straight to the host, past the gateway's own check, is refused there.
+    let e = a
+        .state
+        .mesh
+        .rpc(&bn, "code.set_permission_mode", json!({ "id": sid, "mode": "always-approve", "origin": pid, "scope": "own" }))
+        .await;
+    assert!(format!("{:#}", e.unwrap_err()).contains("isn't available"));
+    let e = a
+        .state
+        .mesh
+        .rpc(&bn, "code.set_permission_mode", json!({ "id": sid, "mode": "always-approve", "origin": "ghost" }))
+        .await;
+    assert!(format!("{:#}", e.unwrap_err()).contains("hasn't synced"));
     // No origin: not a phone's call, so not judged here.
     assert!(host_gate(&b.state.db, "code.set_permission_mode", &json!({ "id": sid })).is_ok());
     // A chat turn forwarded to this host is judged the same way: by the phone's own record and the

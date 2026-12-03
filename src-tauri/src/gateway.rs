@@ -205,7 +205,7 @@ pub(crate) fn scope_gate(db: &crate::db::Db, from: &str, method: &str, params: &
 /// What a host re-checks for a forwarded call that names a phone in `origin`: the attested scope
 /// (the gateway's reading of the phone's record) AND the phone's own record from this host's trusted
 /// members; the more restrictive wins. An attested scope with no verified record here is refused
-/// ("not synced yet"). With no attestation the gateway said `all`, and a record here may only narrow.
+/// ("not synced yet"), as is a call with no attestation (the gateway's `all`) for a phone with none.
 pub(crate) fn host_gate(db: &crate::db::Db, method: &str, params: &Value) -> Result<()> {
     let Some(origin) = params["origin"].as_str() else { return Ok(()) };
     let me = db.node_id();
@@ -214,7 +214,9 @@ pub(crate) fn host_gate(db: &crate::db::Db, method: &str, params: &Value) -> Res
         Some(t) => Some(Scope::parse(t).map_err(|e| anyhow!("unreadable scope attested ({e})"))?),
         None => None,
     };
-    if attested.is_some() && record.is_none() {
+    // No verified record here (not synced yet, removed, never verified) is refused, attested or not:
+    // a gateway's word that the phone has full access is not enough on its own.
+    if record.is_none() {
         bail!("this device's record hasn't synced to this computer yet");
     }
     // A host can only judge a phone's own limit if it holds the record; a call from a computer or an
