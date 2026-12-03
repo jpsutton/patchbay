@@ -680,6 +680,14 @@ mod tests {
             std::os::unix::fs::symlink(data.join("ipc-token"), cwd.join("l1")).unwrap();
             std::os::unix::fs::symlink(data.join("web-token"), wt.join("l2")).unwrap();
             assert!(protected_refusal(&s, "l1").is_some());
+            // A dangling chain longer than the hop limit fails closed.
+            let mut prev = data.join("web-token");
+            for i in 0..20 {
+                let l = cwd.join(format!("chain{i}"));
+                std::os::unix::fs::symlink(&prev, &l).unwrap();
+                prev = l;
+            }
+            assert!(protected_refusal(&s, &prev.to_string_lossy()).is_some());
             assert!(protected_refusal(&s, &wt.join("l2").to_string_lossy()).is_some());
         }
         // The tools: refused for Write/Edit, allowed in the worktree.

@@ -295,8 +295,9 @@ pub fn foreign_refusal(session: &Session, raw: &str) -> Option<String> {
 const PROTECTED_DATA_FILES: &[&str] = &["db.sqlite", "patchbay.sqlite", "ipc-token", "web-token", "patchbayd.sock", "shares.json"];
 
 /// Resolve `p` as the OS would on open: `..` against the real parent, symlinks (dangling ones
-/// too) followed. Components that do not exist yet are appended as written.
-fn resolve_real(p: &Path, hops: usize) -> PathBuf {
+/// too) followed. Components that do not exist yet are appended as written. `None` when a link
+/// chain outruns `hops`: the caller refuses (fail closed).
+fn resolve_real(p: &Path, hops: usize) -> Option<PathBuf> {
     use std::path::Component;
     let mut cur = PathBuf::new();
     for c in p.components() {
@@ -305,10 +306,13 @@ fn resolve_real(p: &Path, hops: usize) -> PathBuf {
             Component::CurDir => {}
             other => {
                 cur.push(other.as_os_str());
-                if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.is_symlink()) && hops > 0 {
+                if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.is_symlink()) {
+                    if hops == 0 {
+                        return None;
+                    }
                     if let Ok(t) = std::fs::read_link(&cur) {
                         let base = cur.parent().map(Path::to_path_buf).unwrap_or_default();
-                        cur = resolve_real(&base.join(t), hops - 1);
+                        cur = resolve_real(&base.join(t), hops - 1)?;
                     }
                 } else if let Ok(r) = std::fs::canonicalize(&cur) {
                     cur = r;
@@ -316,7 +320,7 @@ fn resolve_real(p: &Path, hops: usize) -> PathBuf {
             }
         }
     }
-    cur
+    Some(cur)
 }
 
 /// Refusal text when `raw` resolves to one of Patchbay's own sensitive files in its data dir.
@@ -324,11 +328,13 @@ fn resolve_real(p: &Path, hops: usize) -> PathBuf {
 /// (Write, Edit, NotebookEdit). Not applied to Bash: a shell can reach these files in ways a path
 /// check cannot see. Hard links are not detected.
 pub fn protected_refusal(session: &Session, raw: &str) -> Option<String> {
-    let target = resolve_real(&session.resolve(raw), LINK_HOPS);
-    let data = resolve_real(&session.host.data_dir(), LINK_HOPS);
+    let refused = || format!("Refused: {raw} is one of Patchbay's own data files and cannot be changed with the file tools.");
+    let (Some(target), Some(data)) = (resolve_real(&session.resolve(raw), LINK_HOPS), resolve_real(&session.host.data_dir(), LINK_HOPS)) else {
+        return Some(refused());
+    };
     let name = target.file_name()?.to_string_lossy().to_lowercase();
     (target.parent() == Some(data.as_path()) && PROTECTED_DATA_FILES.iter().any(|f| name.starts_with(f)))
-        .then(|| format!("Refused: {raw} is one of Patchbay's own data files and cannot be changed with the file tools."))
+        .then(refused)
 }
 
 /// Most links followed in [`foreign_target`]; a chain longer than that is refused, not followed.
