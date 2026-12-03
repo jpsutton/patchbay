@@ -236,6 +236,11 @@ impl Mesh {
         Member::admit(signer_id, signer, &self.0.mesh_id().unwrap(), node_id, &p.name, &p.sign_pub, &p.noise_pub, role)
     }
 
+    /// A member this node itself admitted, signed with its own key: a valid record, unlike one signed by the new member.
+    pub(crate) fn admitted_by_me_for_test(&self, node_id: &str, name: &str, sign_pub: &str, noise_pub: &str, role: Option<&str>) -> Member {
+        Member::admit(&self.0.me, &self.0.ident, &self.0.mesh_id().unwrap(), node_id, name, sign_pub, noise_pub, role)
+    }
+
     /// A scoped phone record for the node waiting here, signed by this computer itself. No command
     /// can mint one yet, so tests do it here.
     pub(crate) fn scoped_admission_for_test(&self, node_id: &str, scope: &str) -> Member {
@@ -1492,9 +1497,7 @@ impl Inner {
                     if !ok {
                         bail!("admission record doesn't match this node");
                     }
-                    for r in &recs {
-                        members::upsert(&self.db, r)?;
-                    }
+                    members::store_admitted(&self.db, &recs, &self.me)?;
                     let pass = self.st.lock().unwrap().joining.take().map(|j| j.passphrase).unwrap_or_default();
                     self.keys.set(PASSPHRASE, &pass);
                     if let Some(dk) = DataKey::decode(&data_key) {
@@ -1955,7 +1958,7 @@ impl Inner {
             Some(_) => String::new(),
             None => self.data_key().ok_or_else(|| anyhow!("no mesh data key"))?.encode(),
         };
-        let recs: Vec<Member> = members::list(&self.db)?.into_iter().filter(|m| m.mesh_id == mesh_id).collect();
+        let recs = members::trusted_list(&self.db, &mesh_id, &self.me)?;
         tx.send(Msg::Admitted { members: recs, data_key }).map_err(|_| anyhow!("the node disconnected"))?;
         Ok(())
     }
