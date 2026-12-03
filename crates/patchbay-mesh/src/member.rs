@@ -210,6 +210,11 @@ pub fn verify_incoming(known: &[Member], m: &Member) -> anyhow::Result<bool> {
         if k.sign_pub != m.sign_pub || k.noise_pub != m.noise_pub {
             anyhow::bail!("the keys of {} cannot change", m.node_id);
         }
+        // Admission history only moves forward, removed or not: an older record replayed first would
+        // otherwise lower the bar a later replay has to clear.
+        if m.admitted_at < k.admitted_at {
+            anyhow::bail!("an older admission of {} cannot replace a newer one", m.node_id);
+        }
         if k.is_removed() && !m.is_removed() && (m.sig == k.sig || m.admitted_at <= k.admitted_at) {
             anyhow::bail!("the removal of {} cannot be undone without a new admission", m.node_id);
         }
@@ -239,7 +244,13 @@ pub fn trusted_baseline(stored: &[Member], me: &str) -> Vec<Member> {
         }
     }
     if let Some(r) = root {
-        if !matches!(verify_incoming(&[], r), Ok(true)) {
+        // The root's own admission anchors the chain. Its removal (a descendant may have removed it)
+        // is not what makes it the root, and checking it would need the chain we are building.
+        let mut admission = r.clone();
+        admission.removed_by = None;
+        admission.removed_at = None;
+        admission.removed_sig = None;
+        if !matches!(verify_incoming(&[], &admission), Ok(true)) {
             return Vec::new();
         }
         known.push(r.clone());
@@ -478,5 +489,29 @@ mod tests {
         assert_eq!(stored[0].node_id, "p");
         let base: Vec<String> = trusted_baseline(&stored, "b").into_iter().map(|m| m.node_id).collect();
         assert!(!base.contains(&"p".to_string()) && base.len() == 3, "{base:?}");
+    }
+    #[test]
+    fn admission_history_cannot_move_backwards_and_a_removed_founder_still_anchors_the_baseline() {
+        let (f, a, _b, recs) = chain();
+        // Cycle: a admitted (t1), removed; re-admitted (t2), removed again.
+        let t1 = recs[1].clone();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let t2 = Member::admit("f", &f, "mesh", "a", "a", &a.sign_pub_hex(), "n", None);
+        let mut t2_removed = t2.clone();
+        t2_removed.mark_removed("f", &f);
+        let mut known = recs.clone();
+        known[1] = t2_removed.clone();
+        // Replaying the removed t1 first, then the active t2, is no way back: t1 cannot replace t2.
+        let mut t1_removed = t1.clone();
+        t1_removed.mark_removed("f", &f);
+        assert!(verify_incoming(&known, &t1_removed).is_err(), "an older admission, even removed, is refused");
+        assert!(verify_incoming(&known, &t2).is_err(), "t2 itself is already the removed generation");
+        // A founder another member removed is still the anchor of the baseline.
+        let mut stored = recs.clone();
+        let mut founder_removed = stored[0].clone();
+        founder_removed.mark_removed("a", &a);
+        stored[0] = founder_removed;
+        let base: Vec<String> = trusted_baseline(&stored, "b").into_iter().map(|m| m.node_id).collect();
+        assert_eq!(base, ["f", "a", "b"], "an established mesh is not an empty baseline");
     }
 }

@@ -546,11 +546,9 @@ fn apply_batch(conn: &mut Connection, ops: &[Op], defaults: &dyn LocalDefaults) 
     let tx = conn.transaction()?;
     tx.execute("UPDATE sync_meta SET applying = 1", [])?;
     // What this node already trusts of its member records, read before the batch can change them.
-    let mut known = if ops.iter().any(|o| o.t == "mesh_members") {
-        patchbay_mesh::member::trusted_baseline(&super::members::list_in(&tx)?, &me)
-    } else {
-        Vec::new()
-    };
+    let stored = if ops.iter().any(|o| o.t == "mesh_members") { super::members::list_in(&tx)? } else { Vec::new() };
+    let established = !stored.is_empty();
+    let mut known = patchbay_mesh::member::trusted_baseline(&stored, &me);
     let mut out = Applied::default();
     // Group by row, keeping first-seen order (the sender sorts by HLC, so parents come first).
     let mut order: Vec<(String, String)> = Vec::new();
@@ -577,7 +575,7 @@ fn apply_batch(conn: &mut Connection, ops: &[Op], defaults: &dyn LocalDefaults) 
                 .unwrap_or((None, None))
             });
         match apply_row(&tx, t, &key.1, group, defaults) {
-            Ok(RowOutcome::Changed) if t.name != "mesh_members" || member_verified(&tx, &mut known, &key.1, group)? => {
+            Ok(RowOutcome::Changed) if t.name != "mesh_members" || member_verified(&tx, &mut known, established, &key.1, group)? => {
                 tx.execute_batch("RELEASE row")?;
                 if let Some((host, cwd)) = prev_host {
                     out.host_changes.push((key.1.clone(), host, cwd));
@@ -641,12 +639,17 @@ impl std::error::Error for MemberRefused {}
 /// follows causality, but a batch can split one row's cells), and it verifies when the approver
 /// arrives and the parked changes are retried. A batch that arrives in the wrong order therefore
 /// still ends up verified in chain order.
-fn member_verified(tx: &Connection, known: &mut Vec<super::members::Member>, pk: &str, group: &[&Op]) -> Result<bool> {
+fn member_verified(tx: &Connection, known: &mut Vec<super::members::Member>, established: bool, pk: &str, group: &[&Op]) -> Result<bool> {
     let refuse = |id: &str| {
         tracing::warn!("mesh: refused a member batch: node {id} failed verification");
         anyhow::Error::new(MemberRefused(id.to_owned()))
     };
     if group.iter().any(|o| o.c == TOMBSTONE) {
+        return Err(refuse(pk));
+    }
+    // A node that holds members but could not rebuild a trusted chain from them has no anchor to
+    // judge new records by: an empty baseline would accept any self-signed record as a new founder.
+    if established && known.is_empty() {
         return Err(refuse(pk));
     }
     let Some(m) = super::members::get_in(tx, pk)? else { return Err(refuse(pk)) };
