@@ -154,6 +154,12 @@ pub fn copy_unscoped_keys(db: &Db) {
 
 const VAULT_MIGRATED: &str = "keyring.vault_migrated";
 
+/// The marker names the combined item it moved this folder's secrets into, so a database copied
+/// or restored into another data folder (another scope, other old items) is migrated again.
+fn vault_migrated(db: &Db, vault_account: &str) -> bool {
+    matches!(db.get_setting(VAULT_MIGRATED), Ok(Some(done)) if done == vault_account)
+}
+
 /// Every account Patchbay's old per-account keychain items can have, under this process's scope:
 /// what the database refers to, plus the mesh passphrase and data key (`OsKeyStore` scopes those).
 fn old_item_accounts(db: &Db, scope: Option<&str>) -> Result<Vec<String>> {
@@ -175,7 +181,7 @@ pub fn migrate_to_vault(db: &Db) {
     if !USE_VAULT {
         return;
     }
-    if matches!(db.get_setting(VAULT_MIGRATED), Ok(Some(_))) {
+    if vault_migrated(db, &scoped(VAULT)) {
         store().stop_legacy_fallback();
         return;
     }
@@ -187,7 +193,7 @@ pub fn migrate_to_vault(db: &Db) {
         }
     };
     if store().migrate(&accounts) {
-        let _ = db.set_setting(VAULT_MIGRATED, "1");
+        let _ = db.set_setting(VAULT_MIGRATED, &scoped(VAULT));
         tracing::info!("Patchbay's secrets now live in one keychain item");
     }
 }
@@ -1749,6 +1755,18 @@ mod tests {
     /// The combined item is per data folder: a non-default folder gets its own, and the live app's
     /// name (`secrets-v1`) is never written by it. (Tests use an in-memory keychain, so this is
     /// checked on the names; `scratch_rig.py` removes every item ending in `#<scope>`.)
+    #[test]
+    fn a_migration_marker_copied_from_another_data_folder_does_not_count() {
+        let (db, dir) = db_with_provider("prov-1");
+        let mine = scoped_with(Some("aa11"), crate::secret_vault::VAULT);
+        assert!(!super::vault_migrated(&db, &mine), "nothing recorded yet");
+        db.set_setting(super::VAULT_MIGRATED, &mine).unwrap();
+        assert!(super::vault_migrated(&db, &mine));
+        assert!(!super::vault_migrated(&db, &scoped_with(Some("bb22"), crate::secret_vault::VAULT)), "another scope's marker");
+        assert!(!super::vault_migrated(&db, &scoped_with(None, crate::secret_vault::VAULT)), "the default folder's name");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn the_combined_item_is_named_per_data_folder() {
         assert_eq!(scoped_with(None, crate::secret_vault::VAULT), "secrets-v1");
