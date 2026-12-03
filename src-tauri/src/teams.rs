@@ -490,6 +490,7 @@ impl TeamsDb {
     /// before the version bump cannot brick reopen.
     pub fn open(data_dir: &Path) -> Result<Self> {
         let conn = Connection::open(data_dir.join("teams.db"))?;
+        conn.busy_timeout(crate::db::BUSY_TIMEOUT)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
