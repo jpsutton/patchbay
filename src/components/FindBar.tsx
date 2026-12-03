@@ -55,8 +55,15 @@ function paint(root: HTMLElement, query: string, rowOf: (el: Element) => number 
  * screen (the virtualizer's scrollToIndex, or scrollIntoView); the matches are then marked in
  * whatever is mounted under `root`. `rowOf` maps a page element to its row index.
  */
+/** `rows` itself when its text is the same as last time: callers build a new array each render. */
+function useStableRows(rows: readonly string[]) {
+  const prev = useRef(rows);
+  if (prev.current !== rows && (prev.current.length !== rows.length || rows.some((t, i) => t !== prev.current[i]))) prev.current = rows;
+  return prev.current;
+}
+
 export function FindBar({
-  rows,
+  rows: given,
   reveal,
   root,
   rowOf,
@@ -71,6 +78,7 @@ export function FindBar({
   const [query, setQuery] = useState("");
   const [cur, setCur] = useState(0);
   const input = useRef<HTMLInputElement>(null);
+  const rows = useStableRows(given);
   const hits = useMemo(() => findHits(rows, query), [rows, query]);
   const i = hits.length ? Math.min(cur, hits.length - 1) : -1;
   const hit = i >= 0 ? hits[i] : null;
@@ -118,7 +126,18 @@ export function FindBar({
   const status = hits.length ? `${i + 1} of ${hits.length}` : query.trim() ? "No results" : "";
   const btn = "flex h-6 w-6 items-center justify-center rounded text-muted hover:bg-panel-2 hover:text-fg disabled:opacity-40";
   return (
-    <div role="search" className="absolute right-4 top-2 z-20 flex items-center gap-1 rounded-lg border border-border bg-panel px-2 py-1 shadow-lg">
+    <div
+      role="search"
+      className="absolute right-4 top-2 z-20 flex items-center gap-1 rounded-lg border border-border bg-panel px-2 py-1 shadow-lg"
+      // Esc closes from any control in the bar; a button has focus after a click, and the global Esc would stop the agent turn.
+      onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          onClose();
+        }
+      }}
+    >
       <input
         ref={input}
         value={query}
@@ -127,11 +146,7 @@ export function FindBar({
           setCur(0);
         }}
         onKeyDown={(e) => {
-          if (e.key === "Escape") {
-            e.preventDefault();
-            e.stopPropagation();
-            onClose();
-          } else if (e.key === "Enter") {
+          if (e.key === "Enter") {
             e.preventDefault();
             step(e.shiftKey ? -1 : 1);
           }

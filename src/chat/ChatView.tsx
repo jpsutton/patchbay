@@ -579,7 +579,7 @@ export function ChatView({ leading, controls }: { leading?: ReactNode; controls?
   useEffect(() => {
     if (!viewActive) setFinding(false);
   }, [viewActive, activeId]);
-  const findRows = messages.map((m) => (running && m.id === stream?.assistantId && stream?.text ? stream.text : m.content));
+  const findRows = !finding ? [] : messages.map((m) => (running && m.id === stream?.assistantId && stream?.text ? stream.text : m.content));
   const findRowOf = useCallback(
     (el: Element) => {
       const id = el.closest("[data-msg-id]")?.getAttribute("data-msg-id");
