@@ -367,6 +367,17 @@ pub fn protected_path(data_dir: &Path, path: &Path) -> bool {
     {
         return true;
     }
+    // A subdirectory entry (mesh/) may itself be a link elsewhere: compare against where it really is,
+    // so a protected file that does not exist yet is refused too.
+    for rel in PROTECTED_DATA_PATHS.iter().filter(|r| r.contains('/')) {
+        let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+        if let Some(real) = resolve_real(&data.join(dir), LINK_HOPS)
+            && target.parent().map(|p| p.to_string_lossy().to_lowercase()) == Some(real.to_string_lossy().to_lowercase())
+            && target.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with(name))
+        {
+            return true;
+        }
+    }
     #[cfg(unix)]
     let meta = {
         use std::os::unix::fs::MetadataExt;

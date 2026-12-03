@@ -703,6 +703,15 @@ mod tests {
             // A link to mesh/secrets.json from the worktrees.
             std::os::unix::fs::symlink(data.join("mesh/secrets.json"), wt.join("ms")).unwrap();
             assert!(protected_refusal(&s, &wt.join("ms").to_string_lossy()).is_some());
+            // mesh/ linked elsewhere, secrets.json not created yet: still refused.
+            let elsewhere = base.join("elsewhere");
+            std::fs::create_dir_all(&elsewhere).unwrap();
+            std::fs::remove_dir_all(data.join("mesh")).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, data.join("mesh")).unwrap();
+            assert!(protected_refusal(&s, &d("mesh/secrets.json")).is_some());
+            assert!(protected_refusal(&s, &d("mesh/secrets.json.tmp")).is_some());
+            assert!(protected_refusal(&s, &elsewhere.join("secrets.json").to_string_lossy()).is_some());
+            assert!(protected_refusal(&s, &d("mesh/other.json")).is_none());
             // A protected entry that is a link loop does not block unrelated files.
             std::os::unix::fs::symlink(data.join("shares.json"), data.join("shares.json")).ok();
             assert!(protected_refusal(&s, &wt.join("f2.txt").to_string_lossy()).is_none());
