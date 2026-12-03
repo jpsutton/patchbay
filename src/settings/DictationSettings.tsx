@@ -13,7 +13,7 @@ export function DictationSettings() {
   const btn = "rounded-md border border-border px-2.5 py-1 text-[13px] text-muted hover:bg-panel-2/60 hover:text-fg disabled:opacity-40";
   return (
     <>
-      <Row label="Send when I let go" hint="Off: the transcript waits in the box so you can check it first. On: it is sent as soon as you release the mic button.">
+      <Row label="Send when I let go" hint="Off: the transcript waits in the box so you can check it first. On: it is sent as soon as you release the mic button. Uses the phone's speech recognizer; on many phones audio goes to Google.">
         <Toggle
           label="Send when I let go"
           checked={autoSend}

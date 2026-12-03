@@ -21,6 +21,9 @@ export function DictationButton({
   const held = useRef(false);
   const starting = useRef(false);
   const releasedEarly = useRef(false);
+  const cancelledEarly = useRef(false);
+  /** Which press the handlers belong to: a late event from a cancelled press must not reach a later one. */
+  const press = useRef(0);
   const cb = useRef(onTranscript);
   cb.current = onTranscript;
 
@@ -33,16 +36,21 @@ export function DictationButton({
     held.current = true;
     starting.current = true;
     releasedEarly.current = false;
+    cancelledEarly.current = false;
     setPhase("starting");
+    const mine = ++press.current;
+    const live = () => mine === press.current && held.current;
     void startDictation({
-      onListening: () => setPhase("listening"),
-      onPartial: (t) => cb.current(t, false),
+      onListening: () => live() && setPhase("listening"),
+      onPartial: (t) => live() && cb.current(t, false),
       onFinal: (t) => {
+        if (!live()) return;
         held.current = false;
         setPhase("idle");
         cb.current(t, true);
       },
       onError: (m) => {
+        if (!live()) return;
         held.current = false;
         setPhase("idle");
         useStore.getState().setToast(m);
@@ -56,8 +64,14 @@ export function DictationButton({
         setPhase("idle");
         return;
       }
-      // Let go before the phone had started: finish at once.
-      if (releasedEarly.current) stopDictation();
+      // Let go (or cancelled) before the phone had started: finish, or drop, at once.
+      if (cancelledEarly.current) {
+        held.current = false;
+        press.current++;
+        setPhase("idle");
+        cancelDictation();
+        cb.current("", true);
+      } else if (releasedEarly.current) stopDictation();
     });
   };
 
@@ -65,6 +79,21 @@ export function DictationButton({
     if (!held.current) return;
     if (starting.current) releasedEarly.current = true;
     else stopDictation();
+  };
+
+  // The system took the gesture (a swipe, an app switch): the user did not let go, so nothing is
+  // finished and nothing is sent, even with "Send when I let go" on.
+  const cancel = () => {
+    if (!held.current) return;
+    if (starting.current) {
+      cancelledEarly.current = true;
+      return;
+    }
+    held.current = false;
+    press.current++;
+    setPhase("idle");
+    cancelDictation();
+    cb.current("", true);
   };
 
   const on = phase !== "idle";
@@ -77,7 +106,7 @@ export function DictationButton({
       }`}
       onPointerDown={down}
       onPointerUp={up}
-      onPointerCancel={up}
+      onPointerCancel={cancel}
       onContextMenu={(e) => e.preventDefault()}
       disabled={disabled}
       title={label}
