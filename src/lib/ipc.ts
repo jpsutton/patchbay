@@ -1158,6 +1158,8 @@ export interface Preferences {
   readAloudRate: "slower" | "normal" | "faster";
   /** Speak each new finished reply while its chat or session is on screen. */
   readAloudListen: boolean;
+  /** Phone dictation: send on release instead of leaving the transcript in the box. */
+  dictationAutoSend: boolean;
   /** OpenAI-compatible speech base URL, used when no provider is chosen. */
   readAloudServerUrl: string;
   readAloudServerModel: string;
@@ -1219,6 +1221,7 @@ export const defaultPreferences: Preferences = {
   readAloudVoice: "",
   readAloudRate: "normal",
   readAloudListen: false,
+  dictationAutoSend: false,
   readAloudServerUrl: "",
   readAloudServerModel: "",
   readAloudServerVoice: "",
@@ -1236,6 +1239,14 @@ export type SpeechEvent =
   | { type: "start"; mime: string; pcm: boolean }
   | { type: "chunk"; data: string }
   | { type: "end" };
+
+/** What the phone's recognizer reports. `text` only on partial and final; `run` is the telemetry JSON (numbers only). */
+export type DictationEvent =
+  | { kind: "listening" }
+  | { kind: "partial"; text: string }
+  | { kind: "final"; text: string }
+  | { kind: "failed"; code: number; reason: string }
+  | { kind: "telemetry"; run: string };
 
 export interface NativeVoice {
   id: string;
@@ -1314,6 +1325,16 @@ export const api = {
   listNativeVoices: () => invoke<NativeVoice[]>("list_native_voices"),
   speakNative: (text: string, voice: string, rate: string) => invoke<void>("speak_native", { text, voice, rate }),
   stopNative: () => invoke<void>("stop_native"),
+  /** Phone dictation. Asks for the microphone when it can be asked. */
+  dictationPermission: () => invoke<{ granted: boolean; available: boolean }>("dictation_permission"),
+  /** Button down: start listening. Events arrive on `onEvent`. */
+  dictationStart: (onEvent: (e: DictationEvent) => void) => {
+    const ch = new Channel<DictationEvent>();
+    ch.onmessage = onEvent;
+    return invoke<void>("dictation_start", { onEvent: ch });
+  },
+  /** Button up (`cancel` false) or abandon the run (`cancel` true). */
+  dictationStop: (cancel: boolean) => invoke<void>("dictation_stop", { cancel }),
   /**
    * Speech from a speech server, streamed to `onAudio` as the server makes it. Resolves once it
    * has all been sent, or after `cancelSpeech(streamId)`. `streamId` names this request.

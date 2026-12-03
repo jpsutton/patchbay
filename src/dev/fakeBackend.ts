@@ -1379,6 +1379,9 @@ export function install() {
         case "list_native_voices": return [];
         case "speak_native": return null;
         case "stop_native": return null;
+        case "dictation_permission": return { granted: true, available: true };
+        case "dictation_start":
+        case "dictation_stop": return null;
         case "rewrite_for_speech": throw "pnpm dev has no model to rewrite speech. Run the app.";
         case "cancel_speech": return null;
         case "synthesize_speech": throw "pnpm dev has no speech server. Use System or Built-in, or run the app.";

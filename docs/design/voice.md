@@ -199,4 +199,20 @@ CI cannot hear the speaker. Each of these is one reply, then Stop during the sec
 - Whether Listen survives restart. Memory is enough until someone asks.
 - Whether the latest reply's action row should stay visible without hover, the way Claude keeps Read aloud on screen. The rest of Patchbay hides that row. Forcing it for the latest message makes the control findable and changes the chrome. Try it on the latest message only.
 - speech-dispatcher as an optional Linux system voice, behind a probe that really speaks. Not part of the first version, and not a package dependency.
-- A Piper file path, a Whisper path, dictation, and hands-free turn-taking. Dropped. A local speaking model is a speech server URL, which is already a setting.
+- A Piper file path, a Whisper path, web/iPad dictation, and hands-free turn-taking. Dropped. (Push-to-talk dictation on the Android phone app is the next section.) A local speaking model is a speech server URL, which is already a setting.
+
+## Push-to-talk dictation (Android phone app)
+
+Hold the mic button beside the attach button, talk, let go. The transcript lands in the box after whatever was already typed; "Send when I let go" (Settings > Dictation, off by default) sends it instead. Android only. Web and iPad have no dictation.
+
+- **Engine.** The phone's own `SpeechRecognizer`. Nothing is sent to Patchbay for recognition; the text then goes through the normal send path. No audio or spoken text is stored.
+- **One press, one utterance.** The recognizer ends on its first natural pause. While the button is still held, a final result is kept and the recognizer is armed again; release asks it to finish, with a 2.5 s watchdog that falls back to the last partial. A press listens for at most 60 s. A silence error while held (`SPEECH_TIMEOUT`, `NO_MATCH`) is not a failure.
+- **Start retries.** `ERROR_SERVER_DISCONNECTED` (11) hit 5 of 10 starts on the Phase 0 phone. Transient errors (network, audio, server, client, busy, disconnected) are retried up to 3 times, after 100, 250 and 600 ms, and the user sees nothing unless all fail. The budget resets once the recognizer is ready.
+- **Silence hints.** `EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS` 2000, `..._POSSIBLY_COMPLETE_...` 1500, `..._MINIMUM_LENGTH_MILLIS` 1000. These are hints that recognizers may ignore; the re-arm is what really keeps the press open.
+- **Half-duplex with Read aloud.** Pressing the button stops any speech first, so the phone does not transcribe itself.
+- **Permission.** `RECORD_AUDIO` is asked on first press. If denied, a message says to allow Microphone in the phone's app settings.
+- **Where the logic lives.** `DictationMachine.kt` has no Android types and takes an injected clock, so `DictationMachineTest` drives retries, re-arm, release and telemetry without a phone. `AndroidDictation.kt` owns the recognizer and timers.
+
+### Telemetry
+
+One `DictationRun` per press: start to ready, ready to begin, begin to end, end to final, partial count, final length, errors with ms since press, retries, re-arms, early-cutoff flag, last partial to end, held time, and an outcome word (`final`, `empty`, `failed`, `cancelled`). Counts and timings only; a test pins that no string field can carry recognizer text. It is written to logcat as one JSON line (tag `PBDictation`, never the text, in every build type: release builds log the numbers too) and kept as the last 50 runs in the app's local storage (Settings > Dictation: Copy, Clear).

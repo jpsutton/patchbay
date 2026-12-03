@@ -70,6 +70,9 @@ pub struct Preferences {
     pub read_aloud_rate: String,
     /// Speak each new finished reply while its chat or session is on screen.
     pub read_aloud_listen: bool,
+    /// Phone dictation: send the message as soon as the button is released, instead of leaving the
+    /// transcript in the box to check first.
+    pub dictation_auto_send: bool,
     /// OpenAI-compatible `POST /v1/audio/speech` base URL, used when no provider is chosen.
     pub read_aloud_server_url: String,
     /// Speech model name (`tts-1`, a local server's model, …). Empty means `tts-1`.
@@ -239,6 +242,7 @@ impl Default for Preferences {
             read_aloud_voice: String::new(),
             read_aloud_rate: "normal".into(),
             read_aloud_listen: false,
+            dictation_auto_send: false,
             read_aloud_server_url: String::new(),
             read_aloud_server_model: String::new(),
             read_aloud_server_voice: String::new(),
@@ -437,6 +441,10 @@ mod tests {
         assert_eq!(p.icon_size, "medium");
         assert_eq!(p.read_aloud_engine, "auto");
         assert!(!p.read_aloud_listen);
+        assert!(!p.dictation_auto_send, "dictation leaves the transcript to check by default");
+        let on: Preferences = serde_json::from_str(r#"{"dictationAutoSend":true}"#).unwrap();
+        assert!(on.dictation_auto_send);
+        assert_eq!(serde_json::to_value(&on).unwrap()["dictationAutoSend"], true);
         assert!(p.background_summaries);
         assert!(p.generate_titles);
         assert!(!p.group_by_project);
