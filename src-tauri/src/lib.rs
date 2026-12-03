@@ -4419,7 +4419,12 @@ impl mesh::RpcHandler for MeshRpc {
             "code.fork" => {
                 let ordinal = p["ordinal"].as_u64().map(|o| o as usize);
                 let preview = p["preview"].as_str().unwrap_or_default().to_owned();
-                code_fork_local(state, &id()?, ordinal, preview).await.map(|s| json!(s))
+                let forked = code_fork_local(state, &id()?, ordinal, preview).await?;
+                // A fork a phone asked for is the phone's (`own` drives only what it owns).
+                if let Some(origin) = p["origin"].as_str() {
+                    state.db.set_code_session_owner(&forked.id, &gateway::owner_key(origin))?;
+                }
+                Ok(json!(forked))
             }
             "code.permission" => {
                 // The answer names its session and must match the request's (mismatch or no id:
