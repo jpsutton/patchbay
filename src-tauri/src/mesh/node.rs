@@ -1433,9 +1433,7 @@ impl Inner {
                     if !ok {
                         bail!("admission record doesn't match this node");
                     }
-                    for r in &recs {
-                        members::upsert(&self.db, r)?;
-                    }
+                    members::store_admitted(&self.db, &recs)?;
                     let pass = self.st.lock().unwrap().joining.take().map(|j| j.passphrase).unwrap_or_default();
                     self.keys.set(PASSPHRASE, &pass);
                     if let Some(dk) = DataKey::decode(&data_key) {

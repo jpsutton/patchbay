@@ -545,6 +545,8 @@ fn apply_batch(conn: &mut Connection, ops: &[Op], defaults: &dyn LocalDefaults) 
     let me = node_id(conn)?;
     let tx = conn.transaction()?;
     tx.execute("UPDATE sync_meta SET applying = 1", [])?;
+    // What this node already trusts, read before the batch can change it.
+    let trusted = if ops.iter().any(|o| o.t == "mesh_members") { Some(super::members::list_in(&tx)?) } else { None };
     let mut out = Applied::default();
     // Group by row, keeping first-seen order (the sender sorts by HLC, so parents come first).
     let mut order: Vec<(String, String)> = Vec::new();
@@ -591,6 +593,9 @@ fn apply_batch(conn: &mut Connection, ops: &[Op], defaults: &dyn LocalDefaults) 
             }
         }
     }
+    if let Some(trusted) = trusted {
+        verify_member_rows(&tx, &trusted, ops, &out)?;
+    }
     let mut max_h = 0;
     let mut by_origin: HashMap<&str, i64> = HashMap::new();
     for op in ops {
@@ -610,6 +615,29 @@ fn apply_batch(conn: &mut Connection, ops: &[Op], defaults: &dyn LocalDefaults) 
     tx.execute("UPDATE sync_meta SET hlc = max(hlc, ?1), applying = 0", [max_h])?;
     tx.commit()?;
     Ok(out)
+}
+
+/// Membership records are what every other check trusts, so a batch that touched any is verified
+/// before it can be committed: in chain order, against what was trusted before the batch. One bad
+/// record fails the whole batch, which rolls back with the transaction (nothing stored, the
+/// version vector unmoved), and the link ends. Only the failing node id is logged. A member row is
+/// never deleted (removal is a signed record), so a tombstone for one is refused too.
+fn verify_member_rows(tx: &Connection, trusted: &[super::members::Member], ops: &[Op], out: &Applied) -> Result<()> {
+    let refuse = |id: &str| {
+        tracing::warn!("mesh: refused a member batch: node {id} failed verification");
+        anyhow::anyhow!("a member record failed verification at {id}")
+    };
+    if let Some(op) = ops.iter().find(|o| o.t == "mesh_members" && o.c == TOMBSTONE) {
+        return Err(refuse(&op.k));
+    }
+    let mut batch = Vec::new();
+    for (_, pk) in out.rows.iter().filter(|(t, _)| t == "mesh_members") {
+        match super::members::get_in(tx, pk)? {
+            Some(m) => batch.push(m),
+            None => return Err(refuse(pk)),
+        }
+    }
+    patchbay_mesh::member::verify_chain(trusted, &batch).map_err(|id| refuse(&id))
 }
 
 fn retry_parked(conn: &mut Connection, defaults: &dyn LocalDefaults, out: &mut Applied) -> Result<()> {
@@ -1095,6 +1123,91 @@ mod tests {
         assert!(ops.iter().all(|o| o.c != "path"));
         b.with_conn(|x| apply(x, &ops, &AttDefaults)).unwrap();
         assert_eq!(b.get_attachment(&att.id).unwrap().unwrap().path, "/local/abc");
+    }
+
+    fn member(id: &str, signer: &patchbay_mesh::keys::Identity, approver: &str, own: &patchbay_mesh::keys::Identity) -> super::super::members::Member {
+        super::super::members::Member::admit(approver, signer, "mesh", id, id, &own.sign_pub_hex(), "n", None)
+    }
+
+    fn mesh_chain() -> (patchbay_mesh::keys::Identity, Vec<super::super::members::Member>) {
+        use patchbay_mesh::keys::Identity;
+        let (f, a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap(), Identity::generate().unwrap());
+        let recs = vec![member("f", &f, "f", &f), member("a", &f, "f", &a), member("b", &a, "a", &b)];
+        (f, recs)
+    }
+
+    fn ops_for(from: &Db, to: &Db) -> Vec<Op> {
+        let vv = to.with_conn(|c| version_vector(c)).unwrap();
+        from.with_conn(|c| ops_since(c, &vv, 1000)).unwrap().ops
+    }
+
+    fn stored(db: &Db) -> Vec<String> {
+        super::super::members::list(db).unwrap().into_iter().map(|m| m.node_id).collect()
+    }
+
+    #[test]
+    fn a_forged_member_refuses_the_whole_batch() {
+        let (a, b) = (temp_db(), temp_db());
+        let (_, mut recs) = mesh_chain();
+        recs[2].sig = recs[1].sig.clone();
+        for r in &recs {
+            super::super::members::upsert(&a, r).unwrap();
+        }
+        let conv = a.create_conversation(None).unwrap();
+        let ops = ops_for(&a, &b);
+        let vv_before = b.with_conn(|c| version_vector(c)).unwrap();
+        assert!(ops.iter().any(|o| o.t == "conversations"), "the batch carries other rows too");
+        let err = b.with_conn(|c| apply(c, &ops, &())).unwrap_err();
+        assert!(format!("{err:#}").contains("failed verification at b"), "{err:#}");
+        assert!(stored(&b).is_empty(), "no member of a refused batch is stored");
+        assert!(b.get_conversation(&conv.id).unwrap().is_none(), "nor anything else from it");
+        assert_eq!(b.with_conn(|c| version_vector(c)).unwrap(), vv_before, "the version vector did not move");
+    }
+
+    #[test]
+    fn a_valid_chain_applies_in_any_order() {
+        let (a, b, c2) = (temp_db(), temp_db(), temp_db());
+        let (_, recs) = mesh_chain();
+        for r in &recs {
+            super::super::members::upsert(&a, r).unwrap();
+        }
+        let mut ops = ops_for(&a, &b);
+        b.with_conn(|c| apply(c, &ops, &())).unwrap();
+        assert_eq!(stored(&b).len(), 3);
+        ops.reverse();
+        c2.with_conn(|c| apply(c, &ops, &())).unwrap();
+        assert_eq!(stored(&c2).len(), 3, "a chain that arrives backwards still verifies in chain order");
+    }
+
+    #[test]
+    fn a_removal_with_a_bad_signature_is_refused() {
+        let (a, b) = (temp_db(), temp_db());
+        let (f, recs) = mesh_chain();
+        for r in &recs {
+            super::super::members::upsert(&a, r).unwrap();
+        }
+        sync(&a, &b);
+        assert_eq!(stored(&b).len(), 3);
+        // A valid removal goes through...
+        let mut left = recs[1].clone();
+        left.mark_removed("f", &f);
+        super::super::members::upsert(&a, &left).unwrap();
+        // ...a forged one does not.
+        let mut bad = recs[2].clone();
+        bad.removed_by = Some("f".into());
+        bad.removed_at = Some(1);
+        bad.removed_sig = Some(recs[2].sig.clone());
+        let a2 = temp_db();
+        for r in &recs {
+            super::super::members::upsert(&a2, r).unwrap();
+        }
+        super::super::members::upsert(&a2, &bad).unwrap();
+        let ops: Vec<Op> = ops_for(&a2, &b);
+        let err = b.with_conn(|c| apply(c, &ops, &())).unwrap_err();
+        assert!(format!("{err:#}").contains("failed verification at b"), "{err:#}");
+        assert!(!super::super::members::get(&b, "b").unwrap().unwrap().is_removed());
+        sync(&a, &b);
+        assert!(super::super::members::get(&b, "a").unwrap().unwrap().is_removed(), "a signed removal still syncs");
     }
 
     #[test]

@@ -183,6 +183,42 @@ pub fn verify_against(known: &[Member], m: &Member) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+/// Verify a batch of records in chain order before any of them is stored (founder first, then each
+/// record against the ones already verified), whatever order the batch arrives in. `trusted` is what
+/// the node already holds; a batch record replaces its own older version once it verifies. All or
+/// nothing: `Err(node_id)` names the first record that failed (bad signature, unknown role, an
+/// approver that never shows up, a repeated node, or a mesh the node does not belong to).
+pub fn verify_chain(trusted: &[Member], batch: &[Member]) -> Result<(), String> {
+    let mut known: Vec<Member> = trusted.to_vec();
+    for (i, m) in batch.iter().enumerate() {
+        let foreign = !known.is_empty() && !known.iter().any(|k| k.mesh_id == m.mesh_id);
+        if foreign || batch[..i].iter().any(|b| b.node_id == m.node_id) {
+            return Err(m.node_id.clone());
+        }
+    }
+    let mut pending: Vec<&Member> = batch.iter().collect();
+    while !pending.is_empty() {
+        let mut next = Vec::new();
+        let mut progressed = false;
+        for m in pending {
+            match verify_against(&known, m) {
+                Ok(true) => {
+                    known.retain(|k| k.node_id != m.node_id);
+                    known.push(m.clone());
+                    progressed = true;
+                }
+                Ok(false) => next.push(m),
+                Err(_) => return Err(m.node_id.clone()),
+            }
+        }
+        if !progressed {
+            return Err(next[0].node_id.clone());
+        }
+        pending = next;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,5 +275,43 @@ mod tests {
         let mut left = obs.clone();
         left.mark_removed("o", &o);
         assert!(verify_against(&[founder, obs], &left).unwrap(), "an observer may still remove itself");
+    }
+    fn chain() -> (Identity, Identity, Identity, Vec<Member>) {
+        let (f, a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap(), Identity::generate().unwrap());
+        let founder = Member::admit("f", &f, "mesh", "f", "founder", &f.sign_pub_hex(), "n", None);
+        let ma = Member::admit("f", &f, "mesh", "a", "a", &a.sign_pub_hex(), "n", None);
+        let mb = Member::admit("a", &a, "mesh", "b", "b", &b.sign_pub_hex(), "n", None);
+        (f, a, b, vec![founder, ma, mb])
+    }
+
+    #[test]
+    fn a_chain_verifies_in_any_order_and_a_broken_one_names_its_node() {
+        let (f, _a, _b, recs) = chain();
+        assert!(verify_chain(&[], &recs).is_ok());
+        let mut rev = recs.clone();
+        rev.reverse();
+        assert!(verify_chain(&[], &rev).is_ok(), "chain order is found, not assumed");
+        // Without the founder nobody's approver is known: refused.
+        assert_eq!(verify_chain(&[], &recs[1..]).unwrap_err(), "a");
+        // A forged signature anywhere refuses the lot.
+        let mut forged = recs.clone();
+        forged[2].sig = forged[1].sig.clone();
+        assert_eq!(verify_chain(&[], &forged).unwrap_err(), "b");
+        // A second self-signed record for a non-founder is refused.
+        let evil = Identity::generate().unwrap();
+        let usurper = Member::admit("e", &evil, "mesh", "e", "evil", &evil.sign_pub_hex(), "n", None);
+        let mut with = recs.clone();
+        with.push(usurper);
+        assert_eq!(verify_chain(&[], &with).unwrap_err(), "e");
+        // A record of another mesh is refused once the node has one; the same node twice is too.
+        let other = Member::admit("o", &evil, "other", "o", "o", &evil.sign_pub_hex(), "n", None);
+        assert_eq!(verify_chain(&recs, &[other]).unwrap_err(), "o");
+        assert_eq!(verify_chain(&[], &[recs[0].clone(), recs[0].clone()]).unwrap_err(), "f");
+        // Removal records follow the same rule.
+        let mut left = recs[1].clone();
+        left.mark_removed("f", &f);
+        assert!(verify_chain(&recs, &[left.clone()]).is_ok());
+        left.removed_sig = Some(recs[1].sig.clone());
+        assert_eq!(verify_chain(&recs, &[left]).unwrap_err(), "a");
     }
 }
