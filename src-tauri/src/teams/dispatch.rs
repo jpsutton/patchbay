@@ -527,7 +527,8 @@ pub fn is_active_dispatched_worker_in(data_dir: &std::path::Path, session: &str)
 }
 
 /// How many of the sessions `desk` created were dispatched workers, which don't count toward the
-/// creator's cap. Only sessions that still exist and are recorded under `desk` are counted.
+/// creator's cap. (The cap itself counts live children: [`dispatched_among`]; this is its test oracle.) Only sessions that still exist and are recorded under `desk` are counted.
+#[cfg(test)]
 pub fn dispatched_by(state: &AppState, desk: &str) -> i64 {
     let Some(t) = open_if_any(state) else { return 0 };
     t.dispatched_sessions(desk)

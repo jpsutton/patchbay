@@ -24,8 +24,10 @@ pub use allow::{
     worker_git_floor_must_ask,
 };
 pub(crate) use dispatch::{claim_fresh_worker_start, refuse_worker_handoff};
+#[cfg(test)]
+pub use dispatch::dispatched_by;
 pub use dispatch::{
-    check_seat_agent, dispatched_among, dispatched_by, is_active_dispatched_worker, is_active_dispatched_worker_in,
+    check_seat_agent, dispatched_among, is_active_dispatched_worker, is_active_dispatched_worker_in,
     is_dispatched, is_dispatched_in, strip_forged_tags,
 };
 

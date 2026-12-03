@@ -137,7 +137,9 @@ permission mode, agent and model unless `agent` or `model` are passed.
   `ApprovalSetup` gaps: Cursor, Claude Code, Codex, ...), unless the creator is in always-approve.
 - **Mode ceiling.** Lowering a creator's mode lowers the modes of the sessions it created, and theirs
   in turn; raising it leaves them as they are.
-- **Limits.** At most 5 LIVE sessions per creator (a child counts while it is not archived and its agent is running; an archived, deleted or stopped one frees its slot, and a restarted one counts again; team-dispatched workers never count), checked under a per-creator lock so
+- **Limits.** At most 5 LIVE sessions per creator: a child counts while it is not archived and its
+  agent is running; an archived, deleted or stopped one frees its slot, a restarted one counts again,
+  and team-dispatched workers never count. Checked under a per-creator lock so
   parallel calls can't pass it together. A session created by an agent that was itself created by an
   agent cannot create, so chains stop at depth 2.
 If the new session's agent fails to start or the brief can't be sent, the half-made session is deleted so
