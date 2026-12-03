@@ -66,6 +66,9 @@ impl Clone for Emit {
 #[derive(Default)]
 pub struct ChatManager {
     running: Mutex<HashMap<String, CancellationToken>>,
+    /// Replies spawned and not yet over, each with whether a stop was asked for it (a revoked
+    /// browser's) that its registration must still honor.
+    spawned: Mutex<HashMap<String, bool>>,
 }
 
 impl ChatManager {
@@ -73,6 +76,22 @@ impl ChatManager {
         if let Some(t) = self.running.lock().unwrap().remove(conversation_id) {
             t.cancel();
         }
+    }
+
+    pub fn begin(&self, conversation_id: &str) {
+        self.spawned.lock().unwrap().insert(conversation_id.to_owned(), false);
+    }
+
+    pub fn end(&self, conversation_id: &str) {
+        self.spawned.lock().unwrap().remove(conversation_id);
+    }
+
+    /// Like `cancel`, but a reply that is spawned yet not streaming gets stopped as it starts.
+    pub fn cancel_or_defer(&self, conversation_id: &str) {
+        if let Some(stop) = self.spawned.lock().unwrap().get_mut(conversation_id) {
+            *stop = true;
+        }
+        self.cancel(conversation_id);
     }
 }
 
@@ -270,6 +289,9 @@ pub async fn send(
         .lock()
         .unwrap()
         .insert(conversation_id.clone(), token.clone());
+    if manager.spawned.lock().unwrap().get(&conversation_id) == Some(&true) {
+        token.cancel();
+    }
 
     let client = Client::new(providers::llm_config(&resolved));
     let mut content = String::new();
@@ -472,6 +494,19 @@ fn clean_title(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// A stop for a reply that already ended must not stop the next one (pb-20261202-22).
+    #[test]
+    fn a_deferred_stop_dies_with_its_reply() {
+        let m = super::ChatManager::default();
+        m.begin("c");
+        m.cancel_or_defer("c");
+        assert_eq!(m.spawned.lock().unwrap().get("c"), Some(&true), "a reply still starting is told to stop");
+        m.end("c");
+        m.cancel_or_defer("c");
+        m.begin("c");
+        assert_eq!(m.spawned.lock().unwrap().get("c"), Some(&false), "the next reply starts clean");
+    }
+
     use super::{clean_title, derive_title};
 
     #[test]

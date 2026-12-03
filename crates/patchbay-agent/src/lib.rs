@@ -21,6 +21,8 @@ mod rpc;
 mod session;
 mod store;
 mod subagent;
+#[cfg(test)]
+mod test_trap;
 mod tools;
 mod turn;
 

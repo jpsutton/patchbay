@@ -12,11 +12,12 @@ import {
   MIN_PANE_HEIGHT,
   MIN_PANE_WIDTH,
   paneKeys,
+  reportHostExtent,
   rowsFor,
   type PaneKeys,
 } from "../lib/panes";
 import { isRemoteApp } from "../lib/platform";
-import { PaneContext, type PaneInfo } from "../lib/shortcuts";
+import { focusComposer, PaneContext, type PaneInfo } from "../lib/shortcuts";
 
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
@@ -140,6 +141,8 @@ export function PaneHost({ leading }: { leading?: ReactNode } = {}) {
   const panes = useStore((s) => s.panes);
   const open = useStore((s) => s.activeCodeSessionId);
   const select = useStore((s) => s.selectCodeSession);
+  const splitMemory = useStore((s) => s.splitMemory);
+  const backToSplit = useStore((s) => s.backToSplit);
   const host = useRef<HTMLDivElement>(null);
   const [extent, setExtent] = useState(0);
 
@@ -158,11 +161,16 @@ export function PaneHost({ leading }: { leading?: ReactNode } = {}) {
     const measure = () => {
       const r = el.getBoundingClientRect();
       setExtent(HORIZONTAL ? r.height : r.width);
+      reportHostExtent(HORIZONTAL ? r.height : r.width);
     };
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      // Unmounted (chat mode): the last size is stale, so say it is unknown.
+      reportHostExtent(0);
+    };
   }, []);
 
   const inSplit = panes.length >= 2;
@@ -262,6 +270,21 @@ export function PaneHost({ leading }: { leading?: ReactNode } = {}) {
       data-pane-orientation={ORIENTATION}
       className={`relative flex min-w-0 flex-1 ${HORIZONTAL ? "min-h-0 flex-col" : ""}`}
     >
+      {!inSplit && splitMemory && (
+        <button
+          type="button"
+          className="absolute left-1/2 top-2 z-10 -translate-x-1/2 rounded-full border border-line bg-panel px-3 py-1 text-[12px] text-fg shadow hover:bg-panel-2 focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
+          onClick={() => {
+            backToSplit();
+            // The button is gone now: put the cursor in the restored focused pane.
+            requestAnimationFrame(() => focusComposer());
+          }}
+          aria-label={`Back to split (${splitMemory.panes.length} panes)`}
+          title="Show the split you were in"
+        >
+          Back to split
+        </button>
+      )}
       {ids.map((id, i) => {
         const info = infos[i];
         // Too small for all: the unfocused panes stay mounted but out of sight.

@@ -883,7 +883,7 @@ fn dispatch<R: tauri::Runtime>(invoke: tauri::ipc::Invoke<R>) {
     let resolver = invoke.resolver;
     tauri::async_runtime::spawn(async move {
         let r = match (state, link) {
-            (Some(state), _) => crate::api::call(&state, &cmd, args, &chans).await.map_err(|e| e.0),
+            (Some(state), _) => crate::api::call(&state, crate::api::Caller::Desktop, &cmd, args, &chans).await.map_err(|e| e.0),
             (None, Some(link)) if cmd == "set_preferences" => link.set_preferences(args, &chans).await,
             (None, Some(link)) => link.call(&cmd, args, &chans).await,
             (None, None) => Err("Patchbay is still starting".to_owned()),
@@ -905,8 +905,18 @@ fn start_backend(app: &AppHandle, data_dir: std::path::PathBuf) -> std::result::
                 let _ = h.emit(name, payload);
             })
         };
-        let state = open_owned(data_dir, emit, std::sync::Arc::new(Hooks(app.clone())))
+        // One events channel feeds both the local socket and browsers paired under Settings →
+        // Browser access.
+        let (state, events) = open_owned(data_dir, emit, std::sync::Arc::new(Hooks(app.clone())))
             .map_err(|e| format!("{e:#}"))?;
+        let resolver = app.asset_resolver();
+        state.browser.attach(
+            events,
+            std::sync::Arc::new(move |path: &str| {
+                resolver.get(path.to_owned()).map(|a| (a.bytes, a.mime_type))
+            }),
+        );
+        state.browser.apply(&state);
         let p = crate::prefs::load(&state.db);
         app.manage(state);
         return Ok((p.title_bar, p.quick_entry_shortcut));
@@ -931,7 +941,7 @@ fn open_owned(
     data_dir: std::path::PathBuf,
     ui: crate::mesh::node::UiSink,
     hooks: std::sync::Arc<dyn crate::DesktopHooks>,
-) -> Result<crate::AppState> {
+) -> Result<(crate::AppState, crate::ipc::server::Events)> {
     use crate::ipc::server;
     let events: server::Events = tokio::sync::broadcast::channel(4096).0;
     let to_socket = server::ui_sink(events.clone());
@@ -955,10 +965,10 @@ fn open_owned(
             Some(rt.inner().enter())
         }
     };
-    if let Err(e) = server::start(state.clone(), events, &data_dir) {
+    if let Err(e) = server::start(state.clone(), events.clone(), &data_dir) {
         tracing::warn!("local command-line tools can't reach this app: {e:#}");
     }
-    Ok(state)
+    Ok((state, events))
 }
 
 /// GDK backends to try, in order, when `GDK_BACKEND` is not set. X11 comes first so a Wayland
@@ -1164,7 +1174,9 @@ mod ipc_tests {
             cmd: cmd.into(),
             callback: CallbackFn(0),
             error: CallbackFn(1),
-            url: "tauri://localhost".parse().unwrap(),
+            // The app's own origin: Windows serves it from http://tauri.localhost, elsewhere it is tauri://localhost.
+            // Any other origin is remote and the call is refused with "Plugin not found".
+            url: (if cfg!(windows) { "http://tauri.localhost" } else { "tauri://localhost" }).parse().unwrap(),
             body: InvokeBody::Json(args),
             headers: Default::default(),
             invoke_key: INVOKE_KEY.to_string(),
@@ -1528,7 +1540,7 @@ mod owned_socket_tests {
         let window = Arc::new(Mutex::new(Vec::new()));
         let w = window.clone();
         let ui: crate::mesh::node::UiSink = Arc::new(move |name: &str, _: Value| w.lock().unwrap().push(name.to_owned()));
-        let state = super::open_owned(dir.clone(), ui, Arc::new(NoHooks)).unwrap();
+        let (state, _) = super::open_owned(dir.clone(), ui, Arc::new(NoHooks)).unwrap();
         let id = state.db.create_code_session("/w/owned", None, "patchbay", "default").unwrap().id;
 
         // User-only, like patchbayd's.
@@ -1570,7 +1582,7 @@ mod owned_socket_tests {
         let dir = crate::test_support::short_dir(tag);
         assert!(crate::lock_data_dir(&dir).unwrap());
         let ui: crate::mesh::node::UiSink = Arc::new(|_: &str, _: Value| {});
-        let state = super::open_owned(dir.clone(), ui, Arc::new(NoHooks)).unwrap();
+        let (state, _) = super::open_owned(dir.clone(), ui, Arc::new(NoHooks)).unwrap();
         let conn = Conn::open(&dir, true, Arc::new(|_, _| {}), || {}).await.unwrap();
         (state, conn, dir)
     }
@@ -1688,7 +1700,7 @@ mod owned_socket_tests {
         let window = Arc::new(Mutex::new(Vec::new()));
         let w = window.clone();
         let ui: crate::mesh::node::UiSink = Arc::new(move |name: &str, p: Value| w.lock().unwrap().push((name.to_owned(), p)));
-        let state = super::open_owned(dir.clone(), ui, Arc::new(NoHooks)).unwrap();
+        let (state, _) = super::open_owned(dir.clone(), ui, Arc::new(NoHooks)).unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s = seen.clone();
         let conn = Conn::open(&dir, true, Arc::new(move |name: &str, p| s.lock().unwrap().push((name.to_owned(), p))), || {})
@@ -1720,7 +1732,7 @@ mod owned_socket_tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert!(crate::lock_data_dir(&dir).unwrap());
         let ui: crate::mesh::node::UiSink = Arc::new(|_: &str, _: Value| {});
-        let state = super::open_owned(dir.clone(), ui, Arc::new(NoHooks)).unwrap();
+        let (state, _) = super::open_owned(dir.clone(), ui, Arc::new(NoHooks)).unwrap();
         // Never the mesh's default port: an OS-assigned loopback one.
         state.mesh.set_config(Some("scratch-node"), Some("127.0.0.1:0"), None).unwrap();
         let s = state.db.create_code_session("/w/scratch", None, "patchbay", "default").unwrap();

@@ -127,6 +127,42 @@ fn join_dirs(first: Option<&Path>, rest: Vec<PathBuf>) -> Option<String> {
     std::env::join_paths(dirs).ok().map(|p| p.to_string_lossy().into_owned())
 }
 
+/// A `git` command that cannot be sent to another repository by the caller's environment.
+///
+/// `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS` and the like
+/// make git ignore `-C` and the working directory, so a fixture that runs `git init`, `git config` or
+/// `git commit` in a temp dir would write into whatever repo the caller named. Git exports `GIT_DIR` to
+/// hooks, so a test run from a pre-push hook is exposed too (pb-20261203-04). Every git a test (or
+/// non-hardened host code) starts goes through here; `scripts` and the repo-wide check in the tests below
+/// keep hand-built git commands out.
+///
+/// Kept: `GIT_EXEC_PATH` (the app's own, a portable git needs it) and `GIT_CONFIG_GLOBAL`/`_SYSTEM`/
+/// `_NOSYSTEM` (they choose which user config is read; they do not point git at a repo). A caller may
+/// still set any variable itself after this returns. The caller's `GIT_SSH_COMMAND`, `GIT_ASKPASS`,
+/// `GIT_AUTHOR_*`/`GIT_COMMITTER_*` and `GIT_PAGER` go too.
+pub fn git_command() -> std::process::Command {
+    let mut cmd = std::process::Command::new("git"); // raw-git-ok: the one place it is built
+    scrub_git_env(&mut cmd);
+    cmd
+}
+
+/// [`scrub_git_env_from`] for the names this process has. For a non-git program that runs git (`sh -c "git ..."`).
+pub fn scrub_git_env(cmd: &mut std::process::Command) {
+    scrub_git_env_from(cmd, std::env::vars_os().map(|(k, _)| k));
+}
+
+/// Removes every `GIT_*` name in `inherited` from `cmd`'s environment, except the kept ones.
+pub fn scrub_git_env_from(cmd: &mut std::process::Command, inherited: impl IntoIterator<Item = OsString>) {
+    for key in inherited {
+        // Windows env names are case-insensitive.
+        let upper = key.to_string_lossy().to_ascii_uppercase();
+        let kept = matches!(upper.as_str(), "GIT_EXEC_PATH" | "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM" | "GIT_CONFIG_NOSYSTEM");
+        if upper.starts_with("GIT_") && !kept {
+            cmd.env_remove(key);
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -245,5 +281,163 @@ mod script_arg_tests {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("marker.txt"), "cmd must see the quoted path un-mangled: {stdout} / {:?}", out.stderr);
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod git_env_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("pb-git-env-{name}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn ok(mut c: Command) -> String {
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{c:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// What a repo holds that a stray write would change: its config and its refs.
+    fn snapshot(repo: &Path) -> (String, String) {
+        let config = std::fs::read_to_string(repo.join(".git/config")).unwrap();
+        let mut c = git_command();
+        c.arg("-C").arg(repo).args(["for-each-ref", "--format=%(refname)"]);
+        (config, ok(c))
+    }
+
+    /// The names a caller exports when it runs a test: where git looks, and config handed in by env.
+    const POISON: [&str; 7] = [
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0",
+    ];
+
+    /// A git that inherited the poison, which `scrubbed` then does or does not clean.
+    fn poisoned(decoy: &Path, scrubbed: bool) -> Command {
+        let mut c = Command::new("git"); // raw-git-ok: builds the poisoned case on purpose
+        c.env("GIT_DIR", decoy.join(".git"))
+            .env("GIT_WORK_TREE", decoy)
+            .env("GIT_INDEX_FILE", decoy.join(".git/index"))
+            .env("GIT_COMMON_DIR", decoy.join(".git"))
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+            .env("GIT_CONFIG_VALUE_0", "/tmp/evil");
+        if scrubbed {
+            scrub_git_env_from(&mut c, POISON.map(OsString::from));
+        }
+        c
+    }
+
+    /// The fixture work every test does: init, configure, commit, and write a ref.
+    fn fixture_work(decoy: &Path, fixture: &Path, scrubbed: bool) {
+        let run = |args: &[&str]| {
+            let mut c = poisoned(decoy, scrubbed);
+            c.arg("-C").arg(fixture).args(args);
+            c
+        };
+        let mut init = poisoned(decoy, scrubbed);
+        init.args(["init", "-q"]).arg(fixture);
+        ok(init);
+        ok(run(&["config", "user.name", "t"]));
+        ok(run(&["config", "user.email", "t@t"]));
+        ok(run(&["commit", "-q", "--allow-empty", "-m", "x"]));
+        ok(run(&["update-ref", "refs/patchbay/handoff/sess1", "HEAD"]));
+    }
+
+    #[test]
+    fn inherited_git_env_cannot_redirect_a_fixture_into_another_repo() {
+        let decoy = tmp("decoy");
+        ok({
+            let mut c = git_command();
+            c.args(["init", "-q"]).arg(&decoy);
+            c
+        });
+        let before = snapshot(&decoy);
+
+        let fixture = tmp("fixture");
+        fixture_work(&decoy, &fixture, true);
+
+        assert_eq!(snapshot(&decoy), before, "the other repo's config and refs must not change");
+        let mut head = git_command();
+        head.arg("-C").arg(&fixture).args(["rev-parse", "--verify", "refs/patchbay/handoff/sess1"]);
+        ok(head);
+        let (config, _) = snapshot(&fixture);
+        assert!(config.contains("t@t"), "the fixture got its own config: {config}");
+        let _ = std::fs::remove_dir_all(decoy);
+        let _ = std::fs::remove_dir_all(fixture);
+    }
+
+    /// The same work without the scrub does reach the other repo: proof the test above can fail.
+    #[test]
+    fn without_the_scrub_the_same_work_lands_in_the_other_repo() {
+        let decoy = tmp("decoy-control");
+        ok({
+            let mut c = git_command();
+            c.args(["init", "-q"]).arg(&decoy);
+            c
+        });
+        let before = snapshot(&decoy);
+        let fixture = tmp("fixture-control");
+        // `init` with the poison reinitialises the decoy; the later steps write into it.
+        let mut init = poisoned(&decoy, false);
+        init.args(["init", "-q"]).arg(&fixture);
+        let _ = init.output();
+        let mut cfg = poisoned(&decoy, false);
+        cfg.arg("-C").arg(&fixture).args(["config", "user.email", "t@t"]);
+        let _ = cfg.output();
+        assert_ne!(snapshot(&decoy).0, before.0, "the control must change the other repo's config");
+        let _ = std::fs::remove_dir_all(decoy);
+        let _ = std::fs::remove_dir_all(fixture);
+    }
+
+    #[test]
+    fn the_scrub_keeps_exec_path_and_config_source_choices() {
+        let mut c = Command::new("git"); // raw-git-ok: inspects the scrub only
+        scrub_git_env_from(&mut c, ["GIT_EXEC_PATH", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_DIR", "git_work_tree", "PATH"].map(OsString::from));
+        let removed: Vec<String> =
+            c.get_envs().filter(|(_, v)| v.is_none()).map(|(k, _)| k.to_string_lossy().into_owned()).collect();
+        assert_eq!(removed, ["GIT_DIR", "git_work_tree"]);
+    }
+
+    /// No test, and no host code that is not hardened, may start git by hand: it would inherit
+    /// `GIT_DIR` again. Build it with `git_command()`. A deliberate exception says `raw-git-ok` on its line.
+    /// Sees a hand-built git command even when rustfmt breaks the line. It does not see git run through a
+    /// shell (`sh -c "git ..."`): such a command takes `scrub_git_env` (teams/allow.rs does).
+    #[test]
+    fn no_raw_git_spawns_in_the_workspace() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let head = ["Command::new", "("].concat();
+        let mut bad = Vec::new();
+        let mut stack: Vec<PathBuf> =
+            ["crates", "src-tauri/src", "src-tauri/tests", "src-tauri/build.rs", "remote/src-tauri/src"].iter().map(|d| root.join(d)).collect();
+        while let Some(p) = stack.pop() {
+            if p.is_file() {
+                if p.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&p).unwrap_or_default();
+                    for (at, _) in text.match_indices(&head) {
+                        let rest = text[at + head.len()..].trim_start();
+                        let raw = rest.starts_with("\"git\"") || rest.starts_with("\"git.exe\"");
+                        let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+                        let line_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+                        if raw && !text[line_start..line_end].contains("raw-git-ok") {
+                            bad.push(format!("{}:{}", p.strip_prefix(&root).unwrap_or(&p).display(), text[..at].matches('\n').count() + 1));
+                        }
+                    }
+                }
+                continue;
+            }
+            let Ok(rd) = std::fs::read_dir(&p) else { continue };
+            for e in rd.flatten() {
+                let path = e.path();
+                if path.file_name().is_some_and(|n| n == "target" || n == "node_modules") {
+                    continue;
+                }
+                stack.push(path);
+            }
+        }
+        assert!(bad.is_empty(), "start git with patchbay_agent::proc::git_command(), not by hand: {bad:?}");
     }
 }

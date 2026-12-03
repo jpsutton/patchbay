@@ -673,7 +673,7 @@ pub(crate) fn hardened_git(cwd: &Path) -> std::process::Command {
 }
 
 fn hardened_git_with(cwd: &Path, inherited: impl IntoIterator<Item = std::ffi::OsString>) -> std::process::Command {
-    let mut cmd = std::process::Command::new("git");
+    let mut cmd = std::process::Command::new("git"); // raw-git-ok: hardened_git_with scrubs its own env
     cmd.args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never"])
         .args(["-c", "filter.lfs.process=", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.clean=", "-c", "filter.lfs.required=false", "-C"])
         .arg(cwd);
@@ -890,6 +890,33 @@ fn remove_worktree(team: &Team, path: &Path, branch: &str) {
     }
 }
 
+/// Delete Cargo build output (`target/` carrying Cargo's CACHEDIR.TAG) at the worktree root or
+/// up to two levels down. A released worker's worktree stays for review, but its build output (6-13 GB
+/// each) is regenerable and filled the disk when nothing removed it. Symlinks are never followed.
+fn remove_build_output(worktree: &Path) -> Vec<PathBuf> {
+    let is_real_dir = |p: &Path| std::fs::symlink_metadata(p).map(|m| m.is_dir()).unwrap_or(false);
+    let mut parents = vec![worktree.to_path_buf()];
+    // Two levels: Patchbay builds in `src-tauri/`, `remote/src-tauri/` and `crates/*/`.
+    let mut level = parents.clone();
+    for _ in 0..2 {
+        level = level.iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten().map(|e| e.path())
+            .filter(|p| is_real_dir(p) && !matches!(p.file_name().and_then(|n| n.to_str()), Some("target" | "node_modules" | ".git")))
+            .collect();
+        parents.extend(level.iter().cloned());
+    }
+    let mut removed = Vec::new();
+    for target in parents.into_iter().map(|p| p.join("target")) {
+        if !is_real_dir(&target) || !target.join("CACHEDIR.TAG").is_file() {
+            continue;
+        }
+        match std::fs::remove_dir_all(&target) {
+            Ok(()) => removed.push(target),
+            Err(e) => tracing::warn!("couldn't remove build output {}: {e:#}", target.display()),
+        }
+    }
+    removed
+}
+
 #[cfg(not(test))]
 pub(crate) async fn start_agent(state: &AppState, id: &str) -> Result<()> {
     crate::code_start_local(state, id.to_owned()).await
@@ -1080,7 +1107,7 @@ async fn start(state: &AppState, p: &Plan) -> Result<Value> {
 
 /// Run `member_release`: stop the worker, revoke its bridge token and free its place.
 pub async fn member_release(state: &AppState, desk: &str, args: &Value) -> Result<Value> {
-    let worker = {
+    let (worker, worktree) = {
         let tdb = TeamsDb::open(&state.data_dir)?;
         let c = Caller::of(&tdb, desk)?;
         if tdb.dispatched(desk)? {
@@ -1097,9 +1124,11 @@ pub async fn member_release(state: &AppState, desk: &str, args: &Value) -> Resul
         if !matches!(item.status.as_str(), "done" | "dropped" | "awaiting-review") {
             bail!("{} is {}; a worker is released once its item is done, dropped or awaiting-review", item.id, item.status);
         }
+        // Looked up before detach; a missing or escaped path only skips the build-output cleanup.
+        let worktree = tdb.assigned_worktree(&c.team, &item_id, Some(&worker)).ok();
         tdb.detach(&c.team.id, &m.session_id)?;
         changed(state, &tdb, &c.team.id, &format!("{worker} released from {}", item.id));
-        worker
+        (worker, worktree)
     };
     if let Some(bridge) = state.agent_message_bridge.get() {
         bridge.revoke(&worker);
@@ -1107,6 +1136,17 @@ pub async fn member_release(state: &AppState, desk: &str, args: &Value) -> Resul
     // Archived, so no later message restarts it with a fresh token (code_start_local and message delivery refuse it).
     crate::archive_code_session(state, &worker, true).await?;
     (state.emit)("mesh://changed", serde_json::json!({ "tables": ["code_sessions"] }));
+    // Archive only queues shutdown; wait for the worker (and its cargo children) before deleting.
+    if let Some(path) = worktree {
+        let (code, id) = (state.code.clone(), worker.clone());
+        tokio::task::spawn_blocking(move || {
+            if code.stop_and_wait(&id, std::time::Duration::from_secs(30)) {
+                remove_build_output(&path);
+            } else {
+                tracing::warn!("{id} did not stop within 30s; left its build output in {}", path.display());
+            }
+        });
+    }
     Ok(json!({ "released": worker }))
 }
 
@@ -1114,6 +1154,33 @@ pub async fn member_release(state: &AppState, desk: &str, args: &Value) -> Resul
 mod tests {
     use super::*;
     use crate::teams::{Ack, NewTeam, TeamsDb};
+
+    #[test]
+    fn released_worktree_loses_only_tagged_cargo_build_output() {
+        let wt = std::env::temp_dir().join(format!("pb-build-out-{}", crate::db::new_id()));
+        let tag = |d: &Path| { std::fs::create_dir_all(d.join("debug")).unwrap(); std::fs::write(d.join("CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55").unwrap(); };
+        tag(&wt.join("target"));
+        tag(&wt.join("src-tauri/target"));
+        tag(&wt.join("remote/src-tauri/target"));
+        tag(&wt.join("crates/agent/target"));
+        tag(&wt.join("a/b/c/target")); // deeper than two levels: kept
+        std::fs::create_dir_all(wt.join("crate/target")).unwrap(); // no tag: not Cargo's, kept
+        std::fs::write(wt.join("src-tauri/main.rs"), "").unwrap();
+        let outside = std::env::temp_dir().join(format!("pb-build-out-ext-{}", crate::db::new_id()));
+        tag(&outside.join("target"));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, wt.join("linked")).unwrap();
+
+        let mut removed = remove_build_output(&wt);
+        removed.sort();
+        assert_eq!(removed, vec![wt.join("crates/agent/target"), wt.join("remote/src-tauri/target"),
+                                 wt.join("src-tauri/target"), wt.join("target")]);
+        assert!(wt.join("src-tauri/main.rs").is_file());
+        assert!(wt.join("a/b/c/target").is_dir() && wt.join("crate/target").is_dir());
+        assert!(outside.join("target").is_dir(), "a symlinked folder is never followed");
+        let _ = std::fs::remove_dir_all(&wt);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
 
     #[test]
     fn stricter_picks_the_less_permissive_mode() {
@@ -1156,12 +1223,12 @@ mod tests {
         let root = std::env::temp_dir().join(format!("pb-config-gate-{}", crate::db::new_id()));
         std::fs::create_dir_all(&root).unwrap();
         let run = |args: &[&str]| {
-            let out = std::process::Command::new("git").arg("-C").arg(&root).args(args).output().unwrap();
+            let out = patchbay_agent::proc::git_command().arg("-C").arg(&root).args(args).output().unwrap();
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
         run(&["init", "-q", "-b", "main"]);
         run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base"]);
-        let out = std::process::Command::new("git").arg("-C").arg(&root).args(["rev-parse", "HEAD"]).output().unwrap();
+        let out = patchbay_agent::proc::git_command().arg("-C").arg(&root).args(["rev-parse", "HEAD"]).output().unwrap();
         (root, String::from_utf8(out.stdout).unwrap().trim().to_owned())
     }
 
@@ -1451,7 +1518,7 @@ mod tests {
         std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         let control = d.join("control");
-        let out = std::process::Command::new("git").arg("-C").arg(&cwd).args(["worktree", "add", "-q", "-b", "control", "--"]).arg(&control).arg("main").output().unwrap();
+        let out = patchbay_agent::proc::git_command().arg("-C").arg(&cwd).args(["worktree", "add", "-q", "-b", "control", "--"]).arg(&control).arg("main").output().unwrap();
         assert!(out.status.success() && marker.exists(), "control: plain git runs the shared hook");
         std::fs::remove_file(&marker).unwrap();
         make_worktree(&team, "DM-20261109-01", "HEAD", false).unwrap();
@@ -1519,11 +1586,11 @@ mod tests {
     fn refresh_refuses_a_non_utf8_changed_name() {
         use std::os::unix::ffi::OsStrExt;
         let (root, base) = config_repo();
-        let blob = std::process::Command::new("git").arg("-C").arg(&root).args(["hash-object", "-w", "--stdin"]).stdin(std::process::Stdio::null()).output().unwrap();
+        let blob = patchbay_agent::proc::git_command().arg("-C").arg(&root).args(["hash-object", "-w", "--stdin"]).stdin(std::process::Stdio::null()).output().unwrap();
         let blob = String::from_utf8(blob.stdout).unwrap().trim().to_owned();
         let name = std::ffi::OsStr::from_bytes(b"bad\xffname");
         // Index entry only: not every filesystem can hold this name on disk.
-        let add = std::process::Command::new("git").arg("-C").arg(&root).args(["update-index", "--add", "--cacheinfo", "100644"]).arg(&blob).arg(name).output().unwrap();
+        let add = patchbay_agent::proc::git_command().arg("-C").arg(&root).args(["update-index", "--add", "--cacheinfo", "100644"]).arg(&blob).arg(name).output().unwrap();
         assert!(add.status.success(), "{}", String::from_utf8_lossy(&add.stderr));
         git(&root, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x"]).unwrap();
         assert!(refresh_err(&root, &base).contains("non-UTF-8"));
@@ -1540,11 +1607,11 @@ mod tests {
         std::fs::write(cwd.join("a.bin"), "x").unwrap();
         // Setup runs without the user's global config (it may hold a real lfs filter) and without our overrides.
         for args in [&["add", "-A", "--"][..], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base"][..]] {
-            assert!(std::process::Command::new("git").env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").arg("-C").arg(&cwd).args(args).status().unwrap().success());
+            assert!(patchbay_agent::proc::git_command().env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").arg("-C").arg(&cwd).args(args).status().unwrap().success());
         }
         git(&cwd, &["config", "filter.lfs.process", &crate::test_support::mark_cmd(&marker)]).unwrap();
         let control = d.join("control");
-        let out = std::process::Command::new("git").env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").arg("-C").arg(&cwd).args(["worktree", "add", "-q", "-b", "control", "--"]).arg(&control).arg("main").output().unwrap();
+        let out = patchbay_agent::proc::git_command().env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").arg("-C").arg(&cwd).args(["worktree", "add", "-q", "-b", "control", "--"]).arg(&control).arg("main").output().unwrap();
         assert!(marker.exists(), "control: plain git starts the filter: {}", String::from_utf8_lossy(&out.stderr));
         std::fs::remove_file(&marker).unwrap();
         let made = make_worktree(&team, "DM-20261109-01", "HEAD", false);
@@ -1563,7 +1630,7 @@ mod tests {
     #[test]
     fn a_missing_blob_does_not_start_a_promisor_fetch_at_checkout() {
         // GIT_NO_LAZY_FETCH is ignored below git 2.44; there the config refusal is the only defence.
-        let version = String::from_utf8(std::process::Command::new("git").arg("--version").output().unwrap().stdout).unwrap();
+        let version = String::from_utf8(patchbay_agent::proc::git_command().arg("--version").output().unwrap().stdout).unwrap();
         let nums: Vec<u32> = version.split_whitespace().nth(2).unwrap_or("").split('.').map_while(|n| n.parse().ok()).collect();
         if nums.len() < 2 || (nums[0], nums[1]) < (2, 44) {
             eprintln!("skipped: git {version:?} ignores GIT_NO_LAZY_FETCH");
@@ -1573,7 +1640,7 @@ mod tests {
         let cwd = d.join("proj");
         git(&cwd, &["init", "-q", "-b", "main"]).unwrap();
         // A commit whose tree names a blob that does not exist.
-        let tree = std::process::Command::new("git").arg("-C").arg(&cwd).args(["mktree", "--missing"]).stdin({
+        let tree = patchbay_agent::proc::git_command().arg("-C").arg(&cwd).args(["mktree", "--missing"]).stdin({
             let f = d.join("tree-in");
             std::fs::write(&f, "100644 blob 1111111111111111111111111111111111111111\tmissing.txt\n").unwrap();
             std::fs::File::open(f).unwrap()
@@ -1589,7 +1656,7 @@ mod tests {
         git(&cwd, &["config", "remote.p.promisor", "true"]).unwrap();
         git(&cwd, &["config", "remote.p.uploadpack", &format!("{}; false #", crate::test_support::mark_cmd(&marker))]).unwrap();
         let control = d.join("control");
-        let out = std::process::Command::new("git").env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").arg("-C").arg(&cwd).args(["worktree", "add", "-q", "-b", "control", "--"]).arg(&control).arg("main").output().unwrap();
+        let out = patchbay_agent::proc::git_command().env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").arg("-C").arg(&cwd).args(["worktree", "add", "-q", "-b", "control", "--"]).arg(&control).arg("main").output().unwrap();
         assert!(marker.exists(), "control: plain git runs the upload-pack for a missing blob: {}", String::from_utf8_lossy(&out.stderr));
         std::fs::remove_file(&marker).unwrap();
         // The wrapper itself, below the config refusal: the env switch is the second line of defence.
@@ -1667,7 +1734,7 @@ mod tests {
     fn a_fresh_spawn_neutralises_the_exact_lfs_filters_at_checkout() {
         let (d, _t, team) = setup();
         let cwd = d.join("proj");
-        let plain = |args: &[&str]| assert!(std::process::Command::new("git").env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").arg("-C").arg(&cwd).args(args).output().unwrap().status.success(), "{args:?}");
+        let plain = |args: &[&str]| assert!(patchbay_agent::proc::git_command().env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").arg("-C").arg(&cwd).args(args).output().unwrap().status.success(), "{args:?}");
         plain(&["init", "-q", "-b", "main"]);
         std::fs::write(cwd.join(".gitattributes"), "* filter=lfs\n").unwrap();
         std::fs::write(cwd.join("a.txt"), "x").unwrap();
@@ -1681,8 +1748,8 @@ mod tests {
         let control = d.join("control");
         // Setup and control run without system config: a runner with `git lfs install --system` would turn the
         // committed .gitattributes (`* filter=lfs` matches itself) into an LFS pointer and break the attributes.
-        let out = std::process::Command::new("git").env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").arg("-C").arg(&cwd).args(["worktree", "add", "-q", "-b", "control", "--"]).arg(&control).arg("main").output().unwrap();
-        let version = String::from_utf8_lossy(&std::process::Command::new("git").arg("--version").output().unwrap().stdout).trim().to_owned();
+        let out = patchbay_agent::proc::git_command().env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").arg("-C").arg(&cwd).args(["worktree", "add", "-q", "-b", "control", "--"]).arg(&control).arg("main").output().unwrap();
+        let version = String::from_utf8_lossy(&patchbay_agent::proc::git_command().arg("--version").output().unwrap().stdout).trim().to_owned();
         assert!(marker.exists(), "control: plain git runs the lfs filter at checkout ({version}; control stderr: {})", String::from_utf8_lossy(&out.stderr));
         std::fs::remove_file(&marker).unwrap();
         let made = make_worktree(&team, "DM-20261109-01", "HEAD", false);
@@ -1717,7 +1784,7 @@ mod tests {
         let esc = std::ffi::OsStr::from_bytes(b"filter.a\x1b[2Jb.smudge");
         let long = format!("filter.{}.smudge", "a".repeat(300));
         for key in [esc.to_os_string(), long.clone().into()] {
-            let out = std::process::Command::new("git").env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").arg("-C").arg(&cwd).args(["config", "--local"]).arg(&key).arg("x").output().unwrap();
+            let out = patchbay_agent::proc::git_command().env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").arg("-C").arg(&cwd).args(["config", "--local"]).arg(&key).arg("x").output().unwrap();
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         }
         for e in [
@@ -1813,7 +1880,7 @@ mod tests {
     fn the_worktree_comes_from_pr_base_inside_the_team_folder() {
         let (d, _t, team) = setup();
         let cwd = d.join("proj");
-        let run = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&cwd).args(args).output().unwrap().status.success(), "{args:?}");
+        let run = |args: &[&str]| assert!(patchbay_agent::proc::git_command().arg("-C").arg(&cwd).args(args).output().unwrap().status.success(), "{args:?}");
         run(&["init", "-q", "-b", "main"]);
         run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base"]);
         let (path, branch) = make_worktree(&team, "DM-20261109-01", "HEAD", false).unwrap();
@@ -1864,7 +1931,7 @@ mod tests {
         let team = t.team(&team.id).unwrap();
         assert!(team.worktree_root.is_empty());
         let cwd = d.join("proj");
-        let run = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&cwd).args(args).output().unwrap().status.success(), "{args:?}");
+        let run = |args: &[&str]| assert!(patchbay_agent::proc::git_command().arg("-C").arg(&cwd).args(args).output().unwrap().status.success(), "{args:?}");
         run(&["init", "-q", "-b", "main"]);
         run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base"]);
         let (path, branch) = make_worktree(&team, "EM-20261112-01", "HEAD", false).unwrap();
@@ -1880,7 +1947,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let (d, _t, team) = setup();
         let cwd = d.join("proj");
-        let run = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&cwd).args(args).output().unwrap().status.success(), "{args:?}");
+        let run = |args: &[&str]| assert!(patchbay_agent::proc::git_command().arg("-C").arg(&cwd).args(args).output().unwrap().status.success(), "{args:?}");
         run(&["init", "-q", "-b", "main"]);
         let marker = d.join("marker");
         std::fs::create_dir_all(cwd.join(".husky")).unwrap();

@@ -1,6 +1,6 @@
 [package]
 name = "patchbay"
-version = "0.28.3"
+version = "0.28.4"
 # `tauri dev` runs `cargo run`, which can't choose between this and `patchbayd` on its own.
 default-run = "patchbay"
 edition = "2024"
@@ -106,10 +106,13 @@ tar = "0.4"
 urlencoding = "2"
 # Already in the lockfile via reqwest; direct dep for prUrl format checks (teams items).
 url = "2.5"
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "query"] }
 zip = { version = "9.1.2", default-features = false, features = ["deflate"] }
 # Lists this computer's addresses, so a wildcard listen address binds only private ones (`net_bind`).
 if-addrs = "0.13"
+qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 
 # The app-drawn title bar on Wayland: KWin keeps its own title bar unless the window announces
 # client-side decorations, which only GDK can do (same 0.18 versions Tauri already links).
@@ -129,9 +132,10 @@ ashpd = { version = "0.11", default-features = false, features = ["tokio"], opti
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"], optional = true }
 
-# The security descriptor of the Windows IPC pipe (`ipc.rs`). The same 0.61 tokio and mio link.
+# The security descriptor of the Windows IPC pipe and its client's impersonation level (`ipc.rs`).
+# The same 0.61 tokio and mio link.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 
 # libc: process-group kill (probe cleanup), open-file limit at startup (see `fd_limit`) and in tests,
 # and O_NOFOLLOW for team export; the tests raise the open-file limit (see `test_support`).

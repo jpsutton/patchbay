@@ -12,6 +12,26 @@ use serde_json::Value;
 
 use crate::*;
 
+/// Who is calling a command. Every caller names itself; there is no default, so a new transport
+/// cannot inherit the desktop window's rights by leaving it out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Caller {
+    /// The desktop app's own window, through Tauri's IPC.
+    Desktop,
+    /// A local command-line tool on the IPC socket (ipc.rs).
+    Socket,
+    /// A browser on a web socket: patchbayd's web UI or a device paired under Browser access.
+    Web,
+}
+
+/// Why `caller` may not run `cmd`, or `None`. Browser access (pairing, devices, listener) is the
+/// desktop window's alone: a paired browser must not mint devices, read the pairing secret or
+/// rebind the listener.
+pub fn refusal(caller: Caller, cmd: &str) -> Option<String> {
+    (cmd.starts_with("browser_") && caller != Caller::Desktop)
+        .then(|| "Browser access is managed only in the Patchbay app".to_owned())
+}
+
 /// Delivers one message to a frontend channel; false once the other end is gone.
 pub type ChanSend = Arc<dyn Fn(Value) -> bool + Send + Sync>;
 /// Opens the frontend channel named by an id (`__CHANNEL__:<n>`, a serialized JS `Channel`).
@@ -88,7 +108,12 @@ macro_rules! commands {
 
         /// Run command `cmd` with `args` (a JSON object).
         #[allow(unused_mut, unused_variables)]
-        pub async fn call(state: &AppState, cmd: &str, mut args: Value, chans: &ChanFactory) -> CmdResult<Value> {
+        pub async fn call(state: &AppState, caller: Caller, cmd: &str, mut args: Value, chans: &ChanFactory) -> CmdResult<Value> {
+            if let Some(why) = refusal(caller, cmd) {
+                return Err(CmdError(why));
+            }
+            // A browser reads a session's pictures only from inside its folder (pb-20261203-06).
+            let cmd = if caller == Caller::Web && cmd == "code_session_image" { "code_session_image_web" } else { cmd };
             match cmd {
                 $(stringify!($name) => {
                     let r = $name(state, $(arg(&mut args, stringify!($a), chans)?),*).await?;
@@ -186,6 +211,7 @@ commands! {
     wire_log_save();
     code_permission_respond(request_id, option_id, id);
     code_session_image(id, path);
+    code_session_image_web(id, path);
     code_question_respond(request_id, answers, id);
     code_move(id, target, cwd);
     code_take_over(id, cwd);
@@ -201,6 +227,13 @@ commands! {
     mesh_add_address(url);
     mesh_set_passphrase(passphrase);
     mesh_chat_streams();
+    browser_access_status();
+    browser_access_set(enabled, listen);
+    browser_pair_start();
+    browser_pair_cancel();
+    browser_pair_finish(name);
+    browser_device_remove(id);
+    browser_rotate_all();
     term_open(id, cwd, cols, rows, on_event, session_id, auth_method);
     term_write(id, data);
     term_resize(id, cols, rows);
@@ -239,6 +272,34 @@ commands! {
     list_dirs(path, host);
     new_session_options(host);
     host_info(host);
+}
+
+async fn browser_access_status(state: &AppState) -> CmdResult<Value> {
+    browser_access::cmd::status(state)
+}
+
+async fn browser_access_set(state: &AppState, enabled: Option<bool>, listen: Option<String>) -> CmdResult<Value> {
+    browser_access::cmd::set(state, enabled, listen)
+}
+
+async fn browser_pair_start(state: &AppState) -> CmdResult<Value> {
+    browser_access::cmd::pair_start(state)
+}
+
+async fn browser_pair_cancel(state: &AppState) -> CmdResult<Value> {
+    browser_access::cmd::pair_cancel(state)
+}
+
+async fn browser_pair_finish(state: &AppState, name: String) -> CmdResult<Value> {
+    browser_access::cmd::pair_finish(state, name)
+}
+
+async fn browser_device_remove(state: &AppState, id: String) -> CmdResult<Value> {
+    browser_access::cmd::device_remove(state, id)
+}
+
+async fn browser_rotate_all(state: &AppState) -> CmdResult<Value> {
+    browser_access::cmd::rotate_all(state)
 }
 
 /// The Patchbay version and operating system of this computer, or with `host` of that computer.

@@ -180,6 +180,30 @@ const scenarios = [
     },
   },
   {
+    name: "find-in-session",
+    needs: () => source("src/components/FindBar.tsx"),
+    note: "Find opens from the header button or, when the header is crowded, from More; it counts hits and Esc closes it",
+    async run(ctx) {
+      const { page } = ctx;
+      // Reachable at every header width: the button, else More -> Find in session.
+      if (!(await click(page, '[aria-label="Find in session"]'))) {
+        await until("the More button", 10_000, () => click(page, '[aria-label="More"]'));
+        await until("Find in session in More", 10_000, () => clickText(page, "Find in session"));
+      }
+      await waitFor(page, "the find box", 'input[aria-label="Find in this session"]');
+      await page.evalJs(
+        `(() => { const el = document.querySelector('input[aria-label="Find in this session"]'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, 'e'); el.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`,
+      );
+      await until("a hit count", 10_000, async () =>
+        /^\d+ of \d+$/.test(await page.evalJs(`document.querySelector('[role=status]')?.textContent ?? ''`)),
+      );
+      await page.evalJs(
+        `document.querySelector('input[aria-label="Find in this session"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`,
+      );
+      await until("the find box closed", 5_000, async () => !(await page.evalJs(`!!document.querySelector('input[aria-label="Find in this session"]')`)));
+    },
+  },
+  {
     name: "group-and-reorder",
     needs: () => source("src/remote/CodeSessionList.tsx", "Reorder"),
     note: "sessions group by project, a group drags to a new place, and the order survives a restart",

@@ -4137,7 +4137,7 @@ checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "patchbay"
-version = "0.28.3"
+version = "0.28.4"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -4152,6 +4152,8 @@ dependencies = [
  "gdkwayland-sys",
  "gtk",
  "hex",
+ "hyper",
+ "hyper-util",
  "if-addrs",
  "ignore",
  "image",
@@ -4164,6 +4166,7 @@ dependencies = [
  "patchbay-mesh",
  "pdf_oxide",
  "portable-pty",
+ "qrcode",
  "rand 0.8.5",
  "reqwest 0.12.24",
  "rusqlite",
@@ -4203,7 +4206,7 @@ dependencies = [
 
 [[package]]
 name = "patchbay-agent"
-version = "0.28.3"
+version = "0.28.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4227,7 +4230,7 @@ dependencies = [
 
 [[package]]
 name = "patchbay-llm"
-version = "0.28.3"
+version = "0.28.4"
 dependencies = [
  "futures",
  "reqwest 0.12.24",
@@ -4241,7 +4244,7 @@ dependencies = [
 
 [[package]]
 name = "patchbay-mesh"
-version = "0.28.3"
+version = "0.28.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4710,6 +4713,12 @@ name = "qcms"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edecfcd5d755a5e5d98e24cf43113e7cdaec5a070edd0f6b250c03a573da30fa"
+
+[[package]]
+name = "qrcode"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ace1a365f55004297f2cf24acfd96d02966246ca423385273b58a7dc873ee14d"
 
 [[package]]
 name = "quick-error"

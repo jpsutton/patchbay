@@ -1,5 +1,5 @@
-import { memo, useEffect, useId, useState } from "react";
-import ReactMarkdown from "react-markdown";
+import { memo, useEffect, useId, useMemo, useState } from "react";
+import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
@@ -9,6 +9,9 @@ import { isExternalUrl, openExternal } from "../lib/external";
 import { SessionImage } from "./AgentImage";
 import { CheckIcon, CopyIcon } from "./icons";
 import { FileLink, InLinkContext } from "./FileLink";
+import { SessionLink } from "./SessionLink";
+import { useStore } from "../lib/store";
+import { remarkSessionLinks, SESSION_LINK_PREFIX } from "../lib/sessionLinks";
 
 /** A link target as a path: `file://` URLs decoded, anything else as written. */
 function fileHref(href: string): string {
@@ -179,10 +182,16 @@ function isLocalImageSrc(src: string | undefined): src is string {
 }
 
 function MarkdownImpl({ text, sessionId, keepBreaks }: { text: string; sessionId?: string; keepBreaks?: boolean }) {
+  // A string, so a session list that reloads with the same ids does not render every message again.
+  const idsKey = useStore((s) => s.codeSessions.map((x) => x.id).join(","));
+  const sessionIds = useMemo(() => (idsKey ? idsKey.split(",") : []), [idsKey]);
+  const sessionLinks = useMemo(() => remarkSessionLinks(sessionIds), [sessionIds]);
   return (
     <div className={keepBreaks ? "prose-chat prose-chat-breaks" : "prose-chat"}>
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, [remarkMath, { singleDollarTextMath: false }]]}
+        remarkPlugins={[remarkGfm, [remarkMath, { singleDollarTextMath: false }], sessionLinks]}
+        // The default drops a scheme it does not know; a session link is checked by SessionLink.
+        urlTransform={(url) => (url.startsWith(SESSION_LINK_PREFIX) ? url : defaultUrlTransform(url))}
         rehypePlugins={[[rehypeKatex, { throwOnError: false, strict: false }]]}
         components={{
           img: ({ src, alt }) => {
@@ -207,6 +216,7 @@ function MarkdownImpl({ text, sessionId, keepBreaks }: { text: string; sessionId
           },
           a: ({ href, children }) => {
             const inner = <InLinkContext.Provider value={true}>{children}</InLinkContext.Provider>;
+            if (href?.startsWith(SESSION_LINK_PREFIX)) return <SessionLink href={href}>{children}</SessionLink>;
             // A link to a file, e.g. `[spec](re/SPEC.md)`, opens it like a mentioned path does.
             if (href && !isExternalUrl(href)) return <FileLink text={fileHref(href)}>{inner}</FileLink>;
             return (

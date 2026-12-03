@@ -416,6 +416,19 @@ impl Gate {
         self.notify_changed();
     }
 
+    fn origins_for(&self, session_id: &str) -> Value {
+        let map = self.activity.lock().unwrap();
+        let (mut person, mut agent, mut unstamped) = (0u64, 0u64, 0u64);
+        for o in map.get(session_id).map(|s| s.origins.values()).into_iter().flatten() {
+            match o.as_str() {
+                "" => unstamped += 1,
+                o if o.starts_with("agent:") => agent += 1,
+                _ => person += 1,
+            }
+        }
+        json!({ "person": person, "agent": agent, "unstamped": unstamped })
+    }
+
     fn preview_for(&self, session_id: &str, wire: WireState) -> Option<ActivityPreview> {
         let map = self.activity.lock().unwrap();
         map.get(session_id).and_then(|s| s.to_preview(wire))
@@ -487,6 +500,8 @@ fn unreached(mut rec: Value) -> Value {
     if let Some(o) = rec.as_object_mut() {
         o.remove("activity_preview");
     }
+    // null, not zeros: nothing this node holds says what the host saw.
+    rec["user_message_origins"] = Value::Null;
     rec["field_provenance"]["state"] = json!("unknown");
     // Do not keep the gateway's own live-memory freshness: that evidence was not about the
     // host's current state (and a leftover turn here would otherwise look freshly observed).
@@ -536,6 +551,10 @@ fn with_host_evidence(rec: Value, host: &Value) -> Value {
         "done" => Done,
         _ => Unknown,
     };
+    let origins = &host["user_message_origins"];
+    if ["person", "agent", "unstamped"].iter().all(|k| origins[*k].is_u64()) {
+        rec["user_message_origins"] = json!({ "person": origins["person"], "agent": origins["agent"], "unstamped": origins["unstamped"] });
+    }
     if let Some(preview) = sanitize_host_preview(host.get("activity_preview"), wire_state)
         && let Ok(val) = serde_json::to_value(preview)
     {
@@ -587,6 +606,7 @@ fn record(state: &AppState, live: &HashMap<String, Live>, s: &CodeSession, surfa
     {
         obj.insert("activity_preview".to_owned(), val);
     }
+    rec["user_message_origins"] = state.session_status.origins_for(&s.id);
     rec
 }
 
@@ -631,6 +651,10 @@ struct SessionActivity {
     streaming_raw: String,
     streaming_open: bool,
     recent: VecDeque<RecentTrack>,
+    /// prompt id -> origin of each user message seen live (`user_message_origins`), so a
+    /// repeated event for one prompt counts once. shortcut: unbounded per session, one short
+    /// string per user message, dropped with the session's live state.
+    origins: HashMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -792,10 +816,11 @@ impl SessionActivity {
     fn apply_event(&mut self, event: &crate::code::acp::CodeEvent, now_ms: i64) -> bool {
         use crate::code::acp::{CodeEvent, Delivery};
         match event {
-            CodeEvent::UserPrompt { text, delivery, .. }
+            CodeEvent::UserPrompt { text, delivery, prompt_id, origin, .. }
                 if matches!(delivery, Delivery::Sent | Delivery::Steered) =>
             {
                 let mut changed = self.streaming_open;
+                changed |= self.origins.insert(prompt_id.clone(), origin.clone()).as_deref() != Some(origin.as_str());
                 self.close_streaming();
                 if matches!(delivery, Delivery::Sent) {
                     changed |= self.drop_stale_active_tools();
@@ -2250,6 +2275,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn user_message_origins_count_live_entries_during_a_first_turn() {
+        use crate::code::acp::{CodeEvent, Delivery, Envelope};
+        let (s, dir) = state();
+        let sess = s.db.create_code_session(std::env::temp_dir().to_str().unwrap(), None, "codex", "default").unwrap();
+        let counts = |s: &AppState| envelope(s, DAEMON).unwrap()["sessions"][0]["user_message_origins"].clone();
+        assert_eq!(counts(&s), json!({ "person": 0, "agent": 0, "unstamped": 0 }));
+        let _rx = s.code.attach_test_agent(&sess.id);
+        let send = |id: &str, origin: &str, delivery| {
+            crate::on_code_event(
+                &s,
+                Envelope {
+                    code_session_id: sess.id.clone(),
+                    event: CodeEvent::UserPrompt {
+                        prompt_id: id.into(),
+                        text: "hi".into(),
+                        origin: origin.into(),
+                        attachments: json!([{ "id": "a" }]),
+                        delivery,
+                    },
+                },
+            )
+        };
+        send("p1", "node-a", Delivery::Sent);
+        send("p2", "agent:node-b:sess-c", Delivery::Steered);
+        send("p3", "", Delivery::Sent);
+        send("p1", "node-a", Delivery::Sent); // a repeat counts once
+        send("p4", "node-a", Delivery::Queued); // not yet a user message
+        // transcript_json is still NULL: the counts come from live memory.
+        assert_eq!(counts(&s), json!({ "person": 1, "agent": 1, "unstamped": 1 }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn live_activity_preview_streams_in_memory_and_tracks_tools() {
         use crate::code::acp::{CodeEvent, Delivery, Envelope};
         let (s, dir) = state();
@@ -2757,10 +2815,13 @@ mod tests {
         // Emit 5 distinct state updates while `slow_res` has not polled a single chunk beyond initial.
         // `cap = 2`: initial snapshot uses slot 1, update 1 uses slot 2, update 2 overflows -> closes stream.
         for i in 1..=5 {
-            let t0 = std::time::Instant::now();
             s.db.set_code_session_title(&sess.id, &format!("Title {i}"), true).unwrap();
+            // Time only the call (not the DB write, which is slow under load). A blocked send on a
+            // full subscriber buffer waits on the unread consumer indefinitely, so a generous bound
+            // still catches the defect without depending on scheduler speed.
+            let t0 = std::time::Instant::now();
             s.session_status.notify_changed();
-            assert!(t0.elapsed() < Duration::from_millis(50), "notify_changed must never block");
+            assert!(t0.elapsed() < Duration::from_secs(2), "notify_changed must never block");
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
 
@@ -2790,6 +2851,12 @@ mod tests {
         // Unreachable clears any leftover local activity_preview.
         let unreached_rec = unreached(base());
         assert!(unreached_rec.get("activity_preview").is_none());
+        assert!(unreached_rec["user_message_origins"].is_null(), "unknown, not a false zero");
+        let counts = json!({ "person": 1, "agent": 2, "unstamped": 3 });
+        let with_counts = with_host_evidence(base(), &json!({ "state": "running", "user_message_origins": counts }));
+        assert_eq!(with_counts["user_message_origins"], counts);
+        let without = with_host_evidence(base(), &json!({ "state": "running" }));
+        assert!(without["user_message_origins"].is_null(), "an older host leaves it unknown");
 
         // Done host sending stale active_tool / tool_running / unknown kinds / thought leaks is scrubbed.
         let host_done = json!({

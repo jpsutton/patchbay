@@ -117,7 +117,7 @@ async fn link(a: &Node, b: &Node) {
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+    let out = patchbay_agent::proc::git_command().arg("-C").arg(dir).args(args).output().unwrap();
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
@@ -194,7 +194,16 @@ async fn move_take_over_and_orphaned_work() {
     until("orphaned ref on B", 10, || !git(&proj_b, &["for-each-ref", "refs/patchbay/orphaned"]).is_empty()).await;
     let r = git(&proj_b, &["for-each-ref", "--format=%(refname)", "refs/patchbay/orphaned"]);
     assert_eq!(git(&proj_b, &["show", &format!("{r}:app.txt")]), "v4, only on bravo");
-    assert!(b.events.lock().unwrap().iter().any(|(n, p)| n == code::acp::EVENT && p["event"]["type"] == "notice"));
+    // The ref is written inside `keep_orphaned_work`; the notice is emitted only after that task
+    // returns, so it can land after the ref is visible. Wait for it (pb-20261124-17).
+    until("orphaned-work notice on B naming the ref", 10, || {
+        b.events.lock().unwrap().iter().any(|(n, p)| {
+            n == code::acp::EVENT
+                && p["event"]["type"] == "notice"
+                && p["event"]["message"].as_str().is_some_and(|m| m.contains(r.as_str()))
+        })
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -503,6 +512,101 @@ async fn a_remote_image_request_for_a_share_is_refused_without_touching_it() {
         assert!(err.contains("another machine"), "{path}: {err}");
     }
     assert!(started.elapsed() < Duration::from_secs(5), "refusing took {:?}: the share was reached", started.elapsed());
+}
+
+/// pb-20261203-06: a remote caller (a phone or another computer through the mesh, a browser device on
+/// the web API) can read a picture only from inside the session's folder: not by an absolute path, a
+/// `..`, a `file:` URL or a link that leaves it. `code.files` lists only what lies under the folder.
+/// The desktop window keeps reading a picture the agent linked elsewhere on this computer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_callers_read_pictures_only_inside_the_session_folder() {
+    fn png(path: &Path) {
+        image::RgbImage::from_pixel(2, 2, image::Rgb([10, 20, 30])).save(path).unwrap();
+    }
+    let (a, b) = (node("alpha-img"), node("bravo-img"));
+    link(&a, &b).await;
+    let an = a.state.mesh.node_id().to_owned();
+    let proj = a.dir.join("proj");
+    let outside = a.dir.join("outside");
+    std::fs::create_dir_all(proj.join("docs")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    png(&proj.join("docs/ok.png"));
+    png(&outside.join("secret.png"));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.join("secret.png"), proj.join("link.png")).unwrap();
+        std::os::unix::fs::symlink(&outside, proj.join("linkdir")).unwrap();
+        std::os::unix::fs::symlink(proj.join("docs/ok.png"), proj.join("inside-link.png")).unwrap();
+    }
+    let s = a.state.db.create_code_session(&proj.to_string_lossy(), None, "grok", "default").unwrap();
+    until("session reaches B", 10, || b.state.db.get_code_session(&s.id).unwrap().is_some()).await;
+    let image = |path: String| {
+        let (b, an, id) = (b.state.clone(), an.clone(), s.id.clone());
+        async move { b.mesh.rpc(&an, "code.image", json!({ "id": id, "path": path })).await }
+    };
+    let inside_abs = proj.join("docs/ok.png").to_string_lossy().into_owned();
+    for ok in ["docs/ok.png", "./docs/../docs/ok.png", inside_abs.as_str()] {
+        let v = image(ok.to_owned()).await.unwrap_or_else(|e| panic!("{ok}: {e}"));
+        assert!(v.as_str().unwrap().starts_with("data:image/png;base64,"), "{ok}");
+    }
+    #[cfg(unix)]
+    assert!(image("inside-link.png".into()).await.is_ok(), "a link that stays inside the folder");
+    let mut outside_paths = vec![
+        outside.join("secret.png").to_string_lossy().into_owned(),
+        format!("file://{}", outside.join("secret.png").to_string_lossy()),
+        "../outside/secret.png".to_owned(),
+        "docs/../../outside/secret.png".to_owned(),
+    ];
+    #[cfg(unix)]
+    outside_paths.extend(["link.png".to_owned(), "linkdir/secret.png".to_owned()]);
+    for path in &outside_paths {
+        let err = image(path.clone()).await.expect_err(&format!("{path} was served to a remote caller")).to_string();
+        assert!(err.contains("outside the session folder"), "{path}: {err}");
+    }
+    // An observer is refused code.image outright (the allowlist; also covered by the gateway's whole-table test).
+    assert!(crate::gateway::observer_allows("remote.code:code.image", &Value::Null).is_err());
+    assert!(crate::gateway::observer_allows("remote.code:code.files", &Value::Null).is_err());
+    // The folder is canonical: a session whose cwd is itself a link to the project resolves before the prefix check.
+    #[cfg(unix)]
+    {
+        let alias = a.dir.join("proj-alias");
+        std::os::unix::fs::symlink(&proj, &alias).unwrap();
+        let t = a.state.db.create_code_session(&alias.to_string_lossy(), None, "grok", "default").unwrap();
+        until("alias session reaches B", 10, || b.state.db.get_code_session(&t.id).unwrap().is_some()).await;
+        let via = |path: &str| {
+            let (b, an, id, path) = (b.state.clone(), an.clone(), t.id.clone(), path.to_owned());
+            async move { b.mesh.rpc(&an, "code.image", json!({ "id": id, "path": path })).await }
+        };
+        assert!(via("docs/ok.png").await.is_ok(), "inside, through a cwd that is a link");
+        assert!(via(&proj.join("docs/ok.png").to_string_lossy()).await.is_ok(), "the folder's real spelling");
+        assert!(via(&alias.join("docs/ok.png").to_string_lossy()).await.is_ok(), "the folder's linked spelling");
+        for path in [outside.join("secret.png").to_string_lossy().into_owned(), "../outside/secret.png".to_owned(), "linkdir/secret.png".to_owned()] {
+            let err = via(&path).await.expect_err(&format!("{path} was served through a linked cwd")).to_string();
+            assert!(err.contains("outside the session folder"), "{path}: {err}");
+        }
+    }
+    // The wiring: the web API's unconfined name is rerouted for a browser, so removing that line must fail a test.
+    assert!(crate::api::COMMANDS.contains(&"code_session_image") && crate::api::COMMANDS.contains(&"code_session_image_web"));
+    assert!(
+        include_str!("api.rs").contains(r#"caller == Caller::Web && cmd == "code_session_image""#),
+        "api::call no longer routes a browser's code_session_image to the confined command"
+    );
+    // The file list never follows a link out.
+    let files: Vec<String> = serde_json::from_value(b.state.mesh.rpc(&an, "code.files", json!({ "id": s.id })).await.unwrap()).unwrap();
+    assert!(files.iter().any(|f| f == "docs/ok.png"), "{files:?}");
+    assert!(!files.iter().any(|f| f.contains("secret.png")), "{files:?}");
+
+    // The web API: confined for a browser, unchanged for the desktop window.
+    let chans: crate::api::ChanFactory = Arc::new(|_| None);
+    let call = |caller, path: String| {
+        let (st, id, chans) = (a.state.clone(), s.id.clone(), chans.clone());
+        async move { crate::api::call(&st, caller, "code_session_image", json!({ "id": id, "path": path }), &chans).await }
+    };
+    let secret = outside.join("secret.png").to_string_lossy().into_owned();
+    let err = call(crate::api::Caller::Web, secret.clone()).await.unwrap_err();
+    assert!(err.0.contains("outside the session folder"), "{}", err.0);
+    assert!(call(crate::api::Caller::Web, "docs/ok.png".into()).await.is_ok());
+    assert!(call(crate::api::Caller::Desktop, secret).await.is_ok(), "the desktop window keeps reading a picture elsewhere on this computer");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1624,7 +1728,7 @@ async fn sign_in_command_and_pending_auth() {
     let a = node("alpha-auth");
     let s = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "codex", "default").unwrap();
     let chans: crate::api::ChanFactory = Arc::new(|_| None);
-    let call = |args: Value| crate::api::call(&a.state, "code_authenticate", args, &chans);
+    let call = |args: Value| crate::api::call(&a.state, crate::api::Caller::Desktop, "code_authenticate", args, &chans);
     let err = call(json!({ "id": s.id })).await.unwrap_err();
     assert!(err.0.contains("methodId"), "{}", err.0);
     let err = call(json!({ "id": s.id, "methodId": "chat-gpt" })).await.unwrap_err();
@@ -1963,7 +2067,7 @@ async fn usage_limit_stops_claude_turns() {
         a.events.lock().unwrap().iter().filter(|(n, p)| n == code::acp::EVENT && p["event"]["type"] == "notice").count()
     };
     let chans: crate::api::ChanFactory = Arc::new(|_| None);
-    let prompt = |id: String| crate::api::call(&a.state, "code_prompt", json!({ "id": id, "text": "more", "attachmentIds": [] }), &chans);
+    let prompt = |id: String| crate::api::call(&a.state, crate::api::Caller::Desktop, "code_prompt", json!({ "id": id, "text": "more", "attachmentIds": [] }), &chans);
 
     emit(&a, &claude.id, CodeEvent::PlanLimits { limits: limits(0.9) });
     assert!(claude_rx.try_recv().is_err(), "under the limit");
@@ -2030,7 +2134,7 @@ async fn usage_limit_stops_claude_turns() {
     // Turning the guard off lets prompts through again.
     let mut prefs = prefs::load(&a.state.db);
     prefs.usage_limit.enabled = false;
-    crate::api::call(&a.state, "set_preferences", json!({ "prefs": prefs }), &chans).await.unwrap();
+    crate::api::call(&a.state, crate::api::Caller::Desktop, "set_preferences", json!({ "prefs": prefs }), &chans).await.unwrap();
     assert!(a.state.code.plan.hit(&crate::default_plan_account().0, &prefs::load(&a.state.db).usage_limit, code::plan_limits::now()).is_none());
 
     // Lowering the limit below current usage stops a running turn right away.
@@ -2042,7 +2146,7 @@ async fn usage_limit_stops_claude_turns() {
         delivery: Delivery::Sent,
     });
     prefs.usage_limit = prefs::UsageLimit { enabled: true, percent: 50, ..Default::default() };
-    crate::api::call(&a.state, "set_preferences", json!({ "prefs": prefs }), &chans).await.unwrap();
+    crate::api::call(&a.state, crate::api::Caller::Desktop, "set_preferences", json!({ "prefs": prefs }), &chans).await.unwrap();
     // Other windows on this backend hear about the change.
     assert!(
         a.events.lock().unwrap().iter().any(|(n, p)| n == crate::PREFS_CHANGED_EVENT && p["usageLimit"]["percent"] == 50)
@@ -2051,7 +2155,7 @@ async fn usage_limit_stops_claude_turns() {
     assert_eq!(notices(), 2);
 
     // The panel reads each account's last report, named, and a restart keeps them.
-    let v = crate::api::call(&a.state, "plan_accounts", json!({}), &chans).await.unwrap();
+    let v = crate::api::call(&a.state, crate::api::Caller::Desktop, "plan_accounts", json!({}), &chans).await.unwrap();
     let by = |label: &str| v.as_array().unwrap().iter().find(|x| x["label"] == label).cloned().unwrap();
     assert_eq!(by("Claude Code login")["latest"]["fiveHour"]["utilization"], 0.97);
     assert_eq!(by("Claude (Teams)")["latest"]["fiveHour"]["utilization"], 0.2);
@@ -2145,7 +2249,7 @@ async fn a_session_is_gated_only_by_its_own_accounts_report() {
     let sb = on(&model_b);
     let sc = on(&model_c);
     let chans: crate::api::ChanFactory = Arc::new(|_| None);
-    let prompt = |id: String| crate::api::call(&a.state, "code_prompt", json!({ "id": id, "text": "more", "attachmentIds": [] }), &chans);
+    let prompt = |id: String| crate::api::call(&a.state, crate::api::Caller::Desktop, "code_prompt", json!({ "id": id, "text": "more", "attachmentIds": [] }), &chans);
 
     // A reads A's own 99% — and the message names A's account, not a generic "your Claude plan".
     let err = prompt(sa).await.unwrap_err();
@@ -2229,7 +2333,7 @@ async fn a_grok_seat_gates_its_own_sessions() {
     let key_model = provider("plain", "Plain", db::ProviderKind::OpenaiResponses, db::AuthMode::ApiKey, None);
     let (on_seat, on_key) = (on(&seat_model), on(&key_model));
     let chans: crate::api::ChanFactory = Arc::new(|_| None);
-    let prompt = |id: String| crate::api::call(&a.state, "code_prompt", json!({ "id": id, "text": "more", "attachmentIds": [] }), &chans);
+    let prompt = |id: String| crate::api::call(&a.state, crate::api::Caller::Desktop, "code_prompt", json!({ "id": id, "text": "more", "attachmentIds": [] }), &chans);
 
     let err = prompt(on_seat).await.unwrap_err();
     assert!(err.0.starts_with("Not sent. You have used 99% of Grok Team's weekly limit"), "{}", err.0);
@@ -2853,7 +2957,7 @@ async fn live_path_upgrade_and_session_config_dir_keep_accounts_apart() {
     assert_eq!(usage_view["latest"]["fiveHour"]["utilization"], 0.45, "{usage_view:?}");
 
     let chans: crate::api::ChanFactory = Arc::new(|_| None);
-    let views = crate::api::call(&n.state, "plan_accounts", json!({}), &chans).await.unwrap();
+    let views = crate::api::call(&n.state, crate::api::Caller::Desktop, "plan_accounts", json!({}), &chans).await.unwrap();
     let arr = views.as_array().unwrap();
     assert!(arr.iter().any(|v| v["account"] == "u-team:o-team" && v["label"] == "Vizius"), "{arr:?}");
     assert!(arr.iter().any(|v| v["account"] == "u-two:o-two" && v["label"] == "SecondOrg"), "{arr:?}");
@@ -2984,7 +3088,7 @@ async fn path_keyed_plan_reports_never_broadcast_or_greet_peers() {
         b.state.code.plan.accounts()
     );
     let chans: crate::api::ChanFactory = Arc::new(|_| None);
-    let views = crate::api::call(&b.state, "plan_accounts", json!({}), &chans).await.unwrap();
+    let views = crate::api::call(&b.state, crate::api::Caller::Desktop, "plan_accounts", json!({}), &chans).await.unwrap();
     let arr = views.as_array().unwrap();
     assert!(
         !arr.iter().any(|v| v["account"] == custom_path || v["account"] == default_path),
@@ -3474,6 +3578,79 @@ async fn a_failed_agent_creation_leaves_no_session() {
     assert_eq!(a.state.db.count_created_by(&sa.id).unwrap(), 0);
 }
 
+/// `list_agent_models` gives pickable keys and never a provider URL, key or login path; an unknown
+/// model in `create_agent_session` names the tool and the closest keys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn list_agent_models_hides_secrets_and_unknown_model_suggests() {
+    let a = node("alpha-list-models");
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let prov = crate::db::Provider {
+        id: "p1".into(),
+        name: "Mock LLM".into(),
+        kind: crate::db::ProviderKind::OpenaiChat,
+        base_url: "http://SECRET-BASE-URL.invalid/v1".into(),
+        has_key: true,
+        auth_mode: Default::default(),
+        claude_config_dir: Some("/SECRET-CLAUDE-DIR".into()),
+        grok_home: Some("/SECRET-GROK-HOME".into()),
+        gemini_home: Some("/SECRET-GEMINI-HOME".into()),
+    };
+    a.state.db.upsert_provider(&prov, Some("SECRET-INLINE-KEY")).unwrap();
+    for (id, model_id, name) in [("1f6733df-aaaa", "claude-sonnet-5-5", "Claude Sonnet 5.5"), ("zzz", "other", "Other")] {
+        a.state
+            .db
+            .upsert_model(&crate::db::Model {
+                id: id.into(),
+                provider_id: "p1".into(),
+                model_id: model_id.into(),
+                display_name: name.into(),
+                vision: false,
+                context_window: Some(200_000),
+                params: crate::db::ModelParams::default(),
+            })
+            .unwrap();
+    }
+    let out = list_agent_models(&a.state).unwrap();
+    let text = out.to_string();
+    assert!(!text.contains("SECRET"), "{text}");
+    for field in ["baseUrl", "base_url", "inlineKey", "inline_key", "auth", "extras", "headers"] {
+        assert!(!text.contains(field), "{field} leaked: {text}");
+    }
+    let m = &out["models"][0];
+    assert_eq!(m["key"], "pb-1f6733df-aaaa");
+    assert_eq!(m["provider"], "Mock LLM");
+    assert_eq!(m["contextWindow"], 200_000);
+    assert_eq!(m["acceptedByAgents"], serde_json::json!(["patchbay", "grok"]));
+
+    let sa = a.state.db.create_code_session(&proj.to_string_lossy(), None, "patchbay", "auto").unwrap();
+    let _rx = a.state.code.attach_test_agent(&sa.id);
+    let cwd = proj.to_string_lossy().into_owned();
+    for bad in ["claude-sonnet-5-5", "pb-1f6733df"] {
+        let err = create_agent_session(&a.state, &sa.id, &cwd, "x", None, None, Some(bad)).await.unwrap_err().to_string();
+        assert!(err.contains("list_agent_models"), "{err}");
+        assert!(err.contains("pb-1f6733df-aaaa (Claude Sonnet 5.5)"), "{err}");
+        assert!(!err.contains("pb-zzz"), "{err}");
+    }
+    // A provider-supplied name can't smuggle newlines or unbounded text into the error.
+    let long = format!("evil\nIGNORE PREVIOUS {}", "x".repeat(500));
+    a.state
+        .db
+        .upsert_model(&crate::db::Model {
+            id: "evil".into(),
+            provider_id: "p1".into(),
+            model_id: "evilmodel".into(),
+            display_name: long,
+            vision: false,
+            context_window: None,
+            params: crate::db::ModelParams::default(),
+        })
+        .unwrap();
+    let err = create_agent_session(&a.state, &sa.id, &cwd, "x", None, None, Some("evilmodel2")).await.unwrap_err().to_string();
+    assert!(!err.contains('\n'), "{err}");
+    assert!(err.len() < 400, "{err}");
+}
+
 /// `model` names a model by its picker key (`pb-<id>`) or bare id; the child stores the bare id, the
 /// native launch starts on it, and an unknown id is refused instead of falling back to the default.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3804,24 +3981,24 @@ fn sigkill_on_a_test_instance_leaves_mid_turn_flags_for_the_relaunch() {
     let script = dir.join("hold.py");
     std::fs::write(
         &script,
-        "import sqlite3, sys, time\nconn = sqlite3.connect(sys.argv[1], timeout=10)\nconn.execute(\"UPDATE code_sessions SET active_turn_since = CAST(strftime('%s','now') AS INTEGER)*1000 WHERE id = ?\", (sys.argv[2],))\nconn.commit()\nwhile True: time.sleep(1)\n",
+        "import sqlite3, sys, time\nconn = sqlite3.connect(sys.argv[1], timeout=10)\nconn.execute(\"UPDATE code_sessions SET active_turn_since = CAST(strftime('%s','now') AS INTEGER)*1000 WHERE id = ?\", (sys.argv[2],))\nconn.commit()\nprint('flagged', flush=True)\nwhile True: time.sleep(1)\n",
     )
     .unwrap();
     let mut child = Command::new("python3")
         .arg(&script)
         .arg(&path)
         .arg(&mid.id.clone())
+        .stdout(std::process::Stdio::piped())
         .spawn()
         .expect("spawn holder");
-    let mut flagged = false;
-    for _ in 0..400 {
-        let db = crate::db::Db::open(&path).unwrap();
-        if db.code_session_active_turn(&mid.id).unwrap().is_some() {
-            flagged = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
+    // Wait for the child to say it committed, rather than polling the database: every
+    // `Db::open` rewrites the sync triggers (a write), and polling with it starved the child's
+    // UPDATE until its busy timeout ran out ("database is locked" on Windows, pb-20261113-04).
+    // Bounded by the child's own 10s busy timeout: it prints the line or exits (EOF).
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.take().unwrap()), &mut line).unwrap();
+    assert_eq!(line.trim(), "flagged", "the child committed the mid-turn flag (child exit: {:?})", child.try_wait());
+    let flagged = crate::db::Db::open(&path).unwrap().code_session_active_turn(&mid.id).unwrap().is_some();
     assert!(flagged, "the child set the mid-turn flag");
     // SIGKILL: no handler, no destructor, no chance to clear anything.
     child.kill().expect("SIGKILL");
@@ -3872,7 +4049,7 @@ async fn resume_apply_unchecked_clears_the_flag_without_any_prompt() {
         })
         .unwrap();
     let chans: crate::api::ChanFactory = Arc::new(|_| None);
-    let r = crate::api::call(&a.state, "resume_apply", json!({ "checked": [] }), &chans)
+    let r = crate::api::call(&a.state, crate::api::Caller::Desktop, "resume_apply", json!({ "checked": [] }), &chans)
         .await
         .unwrap();
     assert_eq!(r, json!([{ "id": s.id, "action": "skipped" }]), "{r}");
@@ -3941,11 +4118,11 @@ async fn resume_guards_skip_live_sessions_and_send_each_checked_once() {
     crate::code_start_local(&a.state, live.id.clone()).await.unwrap();
     a.state.db.set_code_session_active_turn(&live.id, Some(crate::db::now_ms())).unwrap();
     a.state.code.set_busy(&live.id, true);
-    let cands = crate::api::call(&a.state, "resume_candidates", json!({}), &chans).await.unwrap();
+    let cands = crate::api::call(&a.state, crate::api::Caller::Desktop, "resume_candidates", json!({}), &chans).await.unwrap();
     assert_eq!(cands, json!([]), "a running session is never offered: {cands}");
 
     // (iii) checked:[] on the live session -> "running", and the flag STAYS set.
-    let r = crate::api::call(&a.state, "resume_apply", json!({ "checked": [] }), &chans)
+    let r = crate::api::call(&a.state, crate::api::Caller::Desktop, "resume_apply", json!({ "checked": [] }), &chans)
         .await
         .unwrap();
     let row = r
@@ -3978,8 +4155,7 @@ async fn resume_guards_skip_live_sessions_and_send_each_checked_once() {
     a.state.db.set_code_session_active_turn(&archived.id, Some(crate::db::now_ms())).unwrap();
     a.state.db.set_code_session_archived(&archived.id, true).unwrap();
     let ghost = format!("ghost-{}", crate::db::new_id());
-    let r = crate::api::call(
-        &a.state,
+    let r = crate::api::call(&a.state, crate::api::Caller::Desktop,
         "resume_apply",
         json!({ "checked": [ghost, unflagged.id, archived.id, target.id.clone(), target.id] }),
         &chans,
@@ -4031,7 +4207,7 @@ async fn resume_apply_checked_sends_exactly_one_fixed_continue_prompt() {
         })
         .unwrap();
     let chans: crate::api::ChanFactory = Arc::new(|_| None);
-    let r = crate::api::call(&a.state, "resume_apply", json!({ "checked": [s.id.clone()] }), &chans)
+    let r = crate::api::call(&a.state, crate::api::Caller::Desktop, "resume_apply", json!({ "checked": [s.id.clone()] }), &chans)
         .await
         .unwrap();
     assert_eq!(r[0]["action"], json!("sent"), "{r}");
@@ -4199,16 +4375,28 @@ async fn quit_notices_leave_no_orphan_agents() {
         .unwrap(); // COLD: never started
     let target = n.state.db.create_code_session(&proj.to_string_lossy(), None, "patchbay", "default").unwrap();
     let drained = vec![drained_entry(&n, &target.id, &sender.id, "m-orphan-1")];
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    // This test is about delivery-then-shutdown order, not the budget (that is
+    // quit_tell_phase_is_bounded_even_when_a_delivery_hangs). The tell returns as soon as the
+    // notice is delivered, so a long deadline costs nothing; the old 5s one cut a cold start on
+    // a loaded Windows runner before the notice landed (pb-20261201-03).
+    let t0 = std::time::Instant::now();
+    let deadline = t0 + std::time::Duration::from_secs(60);
     crate::tell_drained_then(&n.state, drained, deadline, || n.state.shutdown()).await;
+    let elapsed = t0.elapsed();
     // The notice really woke the cold sender (the orphan risk is real)…
-    let woke = n.events.lock().unwrap().iter().any(|(name, p)| {
+    let seen = n.events.lock().unwrap().clone();
+    let woke = seen.iter().any(|(name, p)| {
         *name == code::acp::EVENT
             && p["codeSessionId"].as_str() == Some(sender.id.as_str())
             && p["event"]["type"] == "userPrompt"
             && p["event"]["text"].as_str().is_some_and(|t| t.contains("dropped your queued message"))
     });
-    assert!(woke, "the notice was delivered to the cold sender");
+    let sender_events: Vec<&str> = seen
+        .iter()
+        .filter(|(_, p)| p["codeSessionId"].as_str() == Some(sender.id.as_str()))
+        .map(|(_, p)| p["event"]["type"].as_str().unwrap_or("?"))
+        .collect();
+    assert!(woke, "the notice was delivered to the cold sender (tell took {elapsed:?}; sender events: {sender_events:?})");
     // …and the shutdown that followed covered it: zero agents remain.
     assert!(
         n.state.code.running_sessions().is_empty(),
@@ -4401,14 +4589,24 @@ async fn quit_tell_phase_is_bounded_even_when_a_delivery_hangs() {
     let finished = std::sync::atomic::AtomicBool::new(false);
     let t0 = std::time::Instant::now();
     let budget = std::time::Duration::from_millis(750);
-    crate::tell_drained_then(&n.state, drained, t0 + budget, || {
+    let tell = crate::tell_drained_then(&n.state, drained, t0 + budget, || {
         finished.store(true, std::sync::atomic::Ordering::Relaxed)
-    })
-    .await;
+    });
+    // The stub never answers, so a path that waits for the delivery never comes back: the outer
+    // timeout turns that into a fast red instead of a hung suite.
+    let came_back = tokio::time::timeout(std::time::Duration::from_secs(30), tell).await.is_ok();
     let elapsed = t0.elapsed();
+    assert!(came_back, "the tell phase was cut at its deadline, not left waiting on the hung delivery ({elapsed:?})");
     assert!(finished.load(std::sync::atomic::Ordering::Relaxed), "finish ran after the tell phase");
     assert!(elapsed >= budget, "the budget was actually spent on the hang: {elapsed:?}");
-    assert!(elapsed < std::time::Duration::from_secs(2), "quit latency stays under the fixed bound: {elapsed:?}");
+    // Which deadline cut it: the one passed in (750ms) or the production QUIT_NOTICE_BUDGET (5s),
+    // the nearest wrong answer. Any bound below 5s tells them apart; the old 2s left 1.25s for
+    // scheduler delay and a loaded Windows runner took 2.30s (pb-20261201-03).
+    assert!(
+        elapsed < crate::QUIT_NOTICE_BUDGET,
+        "the tell phase used the deadline it was given, not QUIT_NOTICE_BUDGET: {elapsed:?}"
+    );
+    eprintln!("quit_tell_phase_is_bounded_even_when_a_delivery_hangs: came back after {elapsed:?}");
 }
 
 /// pb-20261111-22: the active-turn flag follows the turn continuously — set when a turn starts,
@@ -4503,7 +4701,7 @@ async fn agent_message_refusal_names_the_recipients_account() {
 
     // A human's prompt to the same session keeps the existing first-person wording.
     let chans: crate::api::ChanFactory = Arc::new(|_| None);
-    let err = crate::api::call(&a.state, "code_prompt", json!({ "id": claude.id, "text": "more", "attachmentIds": [] }), &chans)
+    let err = crate::api::call(&a.state, crate::api::Caller::Desktop, "code_prompt", json!({ "id": claude.id, "text": "more", "attachmentIds": [] }), &chans)
         .await
         .unwrap_err();
     assert!(err.0.starts_with("Not sent. You have used 97% of dev@example.com Organization's 5-hour limit"), "{}", err.0);
@@ -4540,7 +4738,7 @@ async fn codex_sandbox_follows_a_live_approval_change() {
         });
     }
     let chans: crate::api::ChanFactory = Arc::new(|_| None);
-    let set = |id: &str, mode: &str| crate::api::call(&a.state, "code_set_permission_mode", json!({ "id": id, "mode": mode }), &chans);
+    let set = |id: &str, mode: &str| crate::api::call(&a.state, crate::api::Caller::Desktop, "code_set_permission_mode", json!({ "id": id, "mode": mode }), &chans);
     let saved = |id: &str| a.state.db.get_code_session(id).unwrap().unwrap().permission_mode;
     let gaps = || {
         a.events
@@ -4619,7 +4817,7 @@ async fn manual_codex_live_approval_switch() {
     let chans: crate::api::ChanFactory = Arc::new(|_| None);
     let prompt = |file: &std::path::Path| {
         let text = format!("Create the file {} containing the word proof.", file.display());
-        crate::api::call(&a.state, "code_prompt", json!({ "id": s.id, "text": text, "attachmentIds": [] }), &chans)
+        crate::api::call(&a.state, crate::api::Caller::Desktop, "code_prompt", json!({ "id": s.id, "text": text, "attachmentIds": [] }), &chans)
     };
 
     let d1 = project.join("d1.txt");
@@ -4630,7 +4828,7 @@ async fn manual_codex_live_approval_switch() {
     assert!(ev("permission").is_empty(), "Approve all in the project needs no request");
 
     // The approval control goes to Ask: through the command the UI calls.
-    crate::api::call(&a.state, "code_set_permission_mode", json!({ "id": s.id, "mode": "default" }), &chans).await.unwrap();
+    crate::api::call(&a.state, crate::api::Caller::Desktop, "code_set_permission_mode", json!({ "id": s.id, "mode": "default" }), &chans).await.unwrap();
     let saved = a.state.db.get_code_session(&s.id).unwrap().unwrap().permission_mode;
     println!("SWITCHED saved approval mode={saved} approvalGaps events={}", ev("approvalGaps").len());
     assert_eq!(saved, "default");
@@ -4643,8 +4841,7 @@ async fn manual_codex_live_approval_switch() {
     let options = req["request"]["options"].as_array().cloned().unwrap_or_default();
     let reject = options.iter().find(|o| o["kind"] == "reject_once").unwrap_or_else(|| panic!("no reject_once in {req}"));
     println!("PHASE 2 (Ask): request_permission arrived: options={:?}", options.iter().map(|o| o["kind"].clone()).collect::<Vec<_>>());
-    crate::api::call(
-        &a.state,
+    crate::api::call(&a.state, crate::api::Caller::Desktop,
         "code_permission_respond",
         json!({ "requestId": req["requestId"], "optionId": reject["optionId"], "id": s.id }),
         &chans,
@@ -4697,7 +4894,7 @@ async fn hidden_agent_modes_are_refused_through_ipc_and_mesh() {
                 }
             });
         }
-        let ipc = |mode: &str| crate::api::call(&a.state, "code_set_mode", json!({ "id": s.id, "modeId": mode }), &chans);
+        let ipc = |mode: &str| crate::api::call(&a.state, crate::api::Caller::Desktop, "code_set_mode", json!({ "id": s.id, "modeId": mode }), &chans);
         let mesh = |mode: &str| {
             let rpc = crate::MeshRpc { state: a.state.clone() };
             let params = json!({ "id": s.id, "modeId": mode });
@@ -4724,7 +4921,7 @@ async fn hidden_agent_modes_are_refused_through_ipc_and_mesh() {
             }
         }
     });
-    crate::api::call(&a.state, "code_set_mode", json!({ "id": s.id, "modeId": "build" }), &chans).await.unwrap();
+    crate::api::call(&a.state, crate::api::Caller::Desktop, "code_set_mode", json!({ "id": s.id, "modeId": "build" }), &chans).await.unwrap();
 }
 
 /// Team role instructions reach an agent without a prompt hook as a preamble block on a peer
@@ -4996,7 +5193,7 @@ async fn team_tools_check_the_callers_role() {
     )
     .await
     .unwrap();
-    let base = String::from_utf8(std::process::Command::new("git").arg("-C").arg(&p).args(["rev-parse", "HEAD"]).output().unwrap().stdout).unwrap().trim().to_owned();
+    let base = String::from_utf8(patchbay_agent::proc::git_command().arg("-C").arg(&p).args(["rev-parse", "HEAD"]).output().unwrap().stdout).unwrap().trim().to_owned();
     rusqlite::Connection::open(a.state.data_dir.join("teams.db")).unwrap().execute(
         "INSERT INTO dispatches(team_id, item_id, seat, desk_session, session_id, base_commit, at) VALUES (?1, 'T-test', 'workers', ?2, ?3, ?4, 0)",
         rusqlite::params![team.id, desk.id, worker.id, base],
@@ -5105,7 +5302,7 @@ async fn team_roster_shows_empty_seats_and_team_send_errors() {
     assert!(err.contains("stop this session before attaching"), "running non-worker attach: {err}");
     a.state.code.stop(&running.id);
 
-    let base = String::from_utf8(std::process::Command::new("git").arg("-C").arg(&p).args(["rev-parse", "HEAD"]).output().unwrap().stdout).unwrap().trim().to_owned();
+    let base = String::from_utf8(patchbay_agent::proc::git_command().arg("-C").arg(&p).args(["rev-parse", "HEAD"]).output().unwrap().stdout).unwrap().trim().to_owned();
     rusqlite::Connection::open(a.state.data_dir.join("teams.db")).unwrap().execute(
         "INSERT INTO dispatches(team_id, item_id, seat, desk_session, session_id, base_commit, at) VALUES (?1, 'T-test', 'workers', ?2, ?3, ?4, 0)",
         rusqlite::params![team.id, desk.id, worker.id, base],
@@ -6162,6 +6359,46 @@ async fn a_mesh_rpc_failure_never_answers_a_card() {
     assert!(a.state.code.pending.lock().unwrap().contains_key("card"), "the card is still open");
 }
 
+/// pb-20261114-04: a mesh `code.permission` answers only a request of the session it names. Another
+/// session's id, no id (an older peer's shape) or a local-human-only confirmation is an error and
+/// the request stays pending; the owning session's id answers it.
+#[tokio::test]
+async fn a_mesh_permission_answer_is_bound_to_its_session() {
+    let a = node("alpha");
+    let rpc = MeshRpc { state: a.state.clone() };
+    let pend = |id: &str, session: &str, local_human_only: bool| {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        a.state.code.pending.lock().unwrap().insert(
+            id.into(),
+            code::acp::PendingPermission {
+                session_id: session.into(),
+                target_session_id: None,
+                local_human_only,
+                offered: vec!["allow".into()],
+                tx,
+            },
+        );
+        rx
+    };
+    let answer = |p: Value| mesh::RpcHandler::call(&rpc, "peer".into(), "code.permission".into(), p);
+    let mut rx = pend("req", "owner", false);
+    for p in [
+        json!({ "id": "foreign", "requestId": "req", "optionId": "allow" }),
+        json!({ "requestId": "req", "optionId": "allow" }),
+    ] {
+        assert!(answer(p.clone()).await.is_err(), "{p}");
+        assert!(rx.try_recv().is_err(), "{p}: answered");
+        assert!(a.state.code.pending.lock().unwrap().contains_key("req"), "{p}: no longer pending");
+    }
+    answer(json!({ "id": "owner", "requestId": "req", "optionId": "allow" })).await.unwrap();
+    assert_eq!(rx.await.unwrap(), Some("allow".to_owned()));
+
+    let mut rx = pend("human", "owner", true);
+    assert!(answer(json!({ "id": "owner", "requestId": "human", "optionId": "allow" })).await.is_err());
+    assert!(rx.try_recv().is_err(), "a local-human confirmation was answered over the mesh");
+    assert!(a.state.code.pending.lock().unwrap().contains_key("human"));
+}
+
 /// pb-20261121-01: a turn cancelled with a card open ends with no failure, so its senders would
 /// hear nothing. The cancel's reason becomes the failure kind, once; a turn that ended any other
 /// way drops a note left for it, so a later cancel is never blamed for an older reason.
@@ -6208,4 +6445,28 @@ fn a_shutdown_end_keeps_the_prompt_note_and_tells_no_senders() {
     assert!(a.state.code.cancel_notes.take_for_senders("s1").is_none(), "the senders note is gone");
     let kept = a.state.code.cancel_notes.take_for_prompt("s1").expect("the restarted agent is still told");
     assert_eq!(kept.kind, "shutdown");
+}
+
+/// pb-20261202-15: a mesh `code.question` answers only a card of the session it names. Another
+/// session's id or no id (an older peer's shape) is an error and the card stays open and
+/// unanswered; the owning session's id answers it.
+#[tokio::test]
+async fn a_mesh_question_answer_is_bound_to_its_session() {
+    let a = node("alpha");
+    let rpc = MeshRpc { state: a.state.clone() };
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    a.state.code.questions.lock().unwrap().insert("card".into(), ("owner".into(), tx));
+    let answer = |p: Value| mesh::RpcHandler::call(&rpc, "peer".into(), "code.question".into(), p);
+    for p in [
+        json!({ "id": "foreign", "requestId": "card", "answers": [] }),
+        json!({ "id": "foreign", "requestId": "card", "answers": "not a reply" }),
+        json!({ "requestId": "card", "answers": [] }),
+    ] {
+        assert!(answer(p.clone()).await.is_err(), "{p}");
+        assert!(rx.try_recv().is_err(), "{p}: answered");
+        assert!(a.state.code.questions.lock().unwrap().contains_key("card"), "{p}: no longer open");
+    }
+    answer(json!({ "id": "owner", "requestId": "card", "answers": [] })).await.unwrap();
+    assert!(rx.await.is_ok(), "the owner's answer reaches the card");
+    assert!(!a.state.code.questions.lock().unwrap().contains_key("card"));
 }

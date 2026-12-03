@@ -9,7 +9,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -68,7 +68,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn git_env(dir: &Path, env: &[(&str, &std::ffi::OsStr)], args: &[&str]) -> Result<String> {
-    let mut cmd = Command::new("git");
+    let mut cmd = patchbay_agent::proc::git_command();
     cmd.arg("-C").arg(dir).args(args).env("GIT_TERMINAL_PROMPT", "0");
     for (k, v) in env {
         cmd.env(k, v);
@@ -154,7 +154,7 @@ fn shipped_objects(top: &Path, commit: &str, known: &[String]) -> Result<Vec<(St
     if shas.is_empty() {
         return Ok(Vec::new());
     }
-    let mut cmd = Command::new("git");
+    let mut cmd = patchbay_agent::proc::git_command();
     cmd.arg("-C")
         .arg(top)
         .args(["cat-file", "--batch-check=%(objectname) %(objectsize)"])

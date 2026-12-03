@@ -248,7 +248,7 @@ pub struct PendingPermission {
     /// For local worker-restart confirmations, stopping either participant cancels the request.
     pub target_session_id: Option<String>,
     /// Synthetic restart confirmations are answerable only through the local UI command, which
-    /// supplies the owning session id. Mesh replies have no session id and are rejected.
+    /// supplies the owning session id. The mesh `code.permission` handler refuses them outright.
     pub local_human_only: bool,
     /// `optionId` values still offered after enrich (C2). Unknown ids are refused and leave this entry.
     pub offered: Vec<String>,
@@ -3945,6 +3945,10 @@ def err(i, msg, data=None):
     e = {"code": -32000, "message": msg}
     if data: e["data"] = {"message": data}
     send({"jsonrpc": "2.0", "id": i, "error": e})
+# Atomic: the test reads this file as soon as it exists, so it must never be seen half-written.
+def mark_startup():
+    open("startup-request.tmp", "w").write(str(os.getpid()))
+    os.replace("startup-request.tmp", "startup-request")
 def say(text):
     send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1",
           "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}})
@@ -3969,7 +3973,7 @@ for line in sys.stdin:
     i, meth, p = m["id"], m["method"], m.get("params") or {}
     if meth == "initialize":
         if "--startup-init-hang" in sys.argv:
-            open("startup-request", "w").write(str(os.getpid()))
+            mark_startup()
             if os.fork() == 0:
                 import time
                 while True: time.sleep(60)
@@ -4010,14 +4014,14 @@ for line in sys.stdin:
     elif meth in ("session/set_model", "session/set_mode") and legacy:
         send({"jsonrpc": "2.0", "id": i, "result": {}})
     elif meth == "session/set_model" and "--startup-set-model" in sys.argv:
-        open("startup-request", "w").write(str(os.getpid()))
+        mark_startup()
         if os.fork() == 0:
             import time
             while True: time.sleep(60)
         import time
         while True: time.sleep(60)
     elif meth == "session/set_mode" and "--startup-set-mode" in sys.argv:
-        open("startup-request", "w").write(str(os.getpid()))
+        mark_startup()
         if os.fork() == 0:
             import time
             while True: time.sleep(60)

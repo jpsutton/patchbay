@@ -80,6 +80,55 @@ export function openInSplit(s: PaneState, id: string, side: Side, maxPanes: numb
   return { panes, active: id };
 }
 
+/** A split set aside while a link shows one session alone, so "Back to split" can bring it back as it was. */
+export interface SplitMemory {
+  panes: string[];
+  active: string | null;
+}
+
+/**
+ * Open a session a link names. Beside the open one when a pane is free and the split fits on screen
+ * (`fits(n)`: do `n` panes fit side by side). Otherwise show it alone and keep the split in `remember`,
+ * so no pane is replaced and the split can come back (`restoreSplit`).
+ */
+export function openLinked(
+  s: PaneState,
+  id: string,
+  maxPanes: number,
+  fits: (n: number) => boolean,
+  /** The split already set aside, kept while the view stays alone. */
+  memory: SplitMemory | null = null,
+): { state: PaneState; remember: SplitMemory | null } {
+  const alone = s.panes.length === 0;
+  if (s.panes.includes(id) || s.active === id) {
+    return { state: { panes: s.panes, active: id }, remember: alone ? memory : null };
+  }
+  const n = (s.panes.length > 0 ? s.panes.length : 1) + 1;
+  if (s.active !== null && n <= maxPanes && fits(n)) {
+    return { state: openInSplit(s, id, otherSide(s), maxPanes), remember: null };
+  }
+  const remember = alone ? memory : { panes: s.panes.slice(), active: s.active };
+  return { state: { panes: [], active: id }, remember };
+}
+
+/** The remembered split as it was; sessions gone since (`live` lists the ones left) drop out. */
+export function restoreSplit(m: SplitMemory, live: ReadonlySet<string>): PaneState {
+  return prunePanes({ panes: m.panes, active: m.active }, live);
+}
+
+/** Whether `n` panes show side by side along `extent` pixels (the pane area's width, or height on the phone). */
+export function splitFits(n: number, extent: number, horizontal: boolean): boolean {
+  if (extent <= 0) return true; // not measured yet: assume it does
+  return horizontal ? rowsFor(extent) >= 2 && extent >= n * MIN_PANE_FLOOR_HEIGHT : columnsFor(extent) >= 2 && extent >= n * MIN_PANE_FLOOR;
+}
+
+let hostExtent = 0;
+/** The pane area reports its size here, so a link can tell whether a split would fit. */
+export const reportHostExtent = (extent: number) => {
+  hostExtent = extent;
+};
+export const currentHostExtent = () => hostExtent;
+
 /** Close `id`'s pane. The last pane left becomes the single open session. */
 export function closePane(s: PaneState, id: string | null): PaneState {
   if (id === null || !s.panes.includes(id)) return s;

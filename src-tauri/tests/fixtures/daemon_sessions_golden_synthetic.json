@@ -44,6 +44,7 @@
         "can_answer": false,
         "answer_type": "none"
       },
+      "user_message_origins": { "person": 0, "agent": 0, "unstamped": 0 },
       "teams": null
     },
     {
@@ -88,6 +89,7 @@
         "can_answer": false,
         "answer_type": "none"
       },
+      "user_message_origins": { "person": 0, "agent": 0, "unstamped": 0 },
       "teams": null
     },
     {
@@ -122,6 +124,7 @@
         "can_answer": false,
         "answer_type": "none"
       },
+      "user_message_origins": { "person": 0, "agent": 0, "unstamped": 0 },
       "teams": null
     },
     {
@@ -156,6 +159,7 @@
         "can_answer": false,
         "answer_type": "none"
       },
+      "user_message_origins": { "person": 0, "agent": 0, "unstamped": 0 },
       "teams": null
     }
   ]

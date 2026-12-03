@@ -480,7 +480,7 @@ fn out_of_steps(progress: &[String]) -> String {
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     use crate::proc::NoWindow;
-    let out = std::process::Command::new("git")
+    let out = crate::proc::git_command()
         .arg("-C")
         .arg(dir)
         .args(args)

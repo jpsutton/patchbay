@@ -79,6 +79,8 @@ ssh -N -L 4420:127.0.0.1:4420 you@server
 
 Then open `http://127.0.0.1:4420/` on the laptop.
 
+On a desktop, you don't need `patchbayd` for this: Settings → Browser access serves the same UI from the app and pairs each browser (QR or code) to its own revocable credential. See [Browser access](design/browser-access.md).
+
 `--listen 0.0.0.0:4420` serves it on the network instead, but only over plain HTTP. A wildcard such as `0.0.0.0` or `[::]` binds only this computer's loopback, private (LAN) and VPN (such as Tailscale) addresses. It never binds a public IP address. To serve on a public address you must name it, for example `--listen 203.0.113.7:4420`. **Anyone who gets the token can run commands on the server as you**, through the agents and the terminal. Prefer the SSH tunnel, or put the daemon behind a reverse proxy that adds HTTPS.
 
 ## The read-only session status API
@@ -97,7 +99,12 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:4420/api/v1/sessions
 ```
 
 The body is `{ "observed_at", "provider", "sessions": [...] }`; the version lives in the path,
-not in the body. The record schema and the evidence rules that decide each state are in the
+not in the body. Each record carries `user_message_origins`, `{ "person", "agent", "unstamped" }`:
+how many user messages this running app has seen for the session, split by who sent them (a bare
+node id is a person, `agent:<node>:<session>` another session, no origin is `unstamped`). It is
+counted live in memory, so it is right during a first turn while the saved transcript is still
+empty; it is zero for a session with no live activity since the app started. Through a mesh
+gateway it is `null` when the session's host did not answer or does not report it. The record schema and the evidence rules that decide each state are in the
 session status contract.
 
 A phone in the mesh gets the same envelope from its gateway with the `remote.session_status`

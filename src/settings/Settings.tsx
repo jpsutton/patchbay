@@ -5,6 +5,7 @@ import { ProviderPage } from "./ProviderPage";
 import { ModelPage } from "./ModelPage";
 import { AgentPage, AgentsPage, useAgentList } from "./AgentsPage";
 import { AgentPromptPage } from "./AgentPromptPage";
+import { isWeb } from "../lib/platform";
 import { PREF_SECTIONS, PreferencesPage, type PrefSection } from "./PreferencesPage";
 
 type Selection =
@@ -87,19 +88,19 @@ export function Settings() {
 
   return (
     <div
-      className="fixed inset-0 z-40 flex items-center justify-center bg-black/55 p-6 backdrop-blur-[2px]"
+      className="fixed inset-0 z-40 flex items-center justify-center bg-black/55 p-2 backdrop-blur-[2px] sm:p-6"
       onClick={() => setSettingsOpen(false)}
     >
       <div
-        className="flex h-[min(720px,92vh)] w-[min(1000px,95vw)] overflow-hidden rounded-2xl border border-border bg-bg shadow-float"
+        className="flex h-[min(720px,96vh)] w-[min(1000px,98vw)] flex-col overflow-hidden sm:flex-row rounded-2xl border border-border bg-bg shadow-float"
         onClick={(e) => e.stopPropagation()}
       >
-        <aside className="flex w-60 shrink-0 flex-col border-r border-border bg-panel">
+        <aside className="flex max-h-[34%] w-full shrink-0 flex-col border-b border-border bg-panel sm:max-h-none sm:w-60 sm:border-b-0 sm:border-r">
           <nav className="flex-1 overflow-y-auto pb-2" aria-label="Settings sections">
             <div className="px-4 pb-1.5 pt-4 font-mono text-[11px] uppercase tracking-[0.06em] text-faint">
               Preferences
             </div>
-            {PREF_SECTIONS.map((x) => (
+            {PREF_SECTIONS.filter((x) => x.id !== "browser" || !isWeb()).map((x) => (
               <div key={x.id}>
                 <button
                   className={`mx-2 flex w-[calc(100%-1rem)] items-center rounded-md px-3 py-1.5 text-left text-xs ${
@@ -192,7 +193,7 @@ export function Settings() {
             + Add provider
           </button>
         </aside>
-        <main className="flex min-w-0 flex-1 flex-col">
+        <main className="flex min-h-0 min-w-0 flex-1 flex-col">
           <div className="flex items-center justify-between border-b border-border px-5 py-3">
             <div className="text-sm font-semibold">{title}</div>
             <div className="flex items-center gap-3">

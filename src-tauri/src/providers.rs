@@ -250,6 +250,21 @@ pub fn normalize_base_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_owned()
 }
 
+/// A configured URL as error text shows it: no user name, password, query or fragment, any of which
+/// can carry a secret (pb-20261202-12).
+pub fn url_for_errors(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(mut u) => {
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            u.set_query(None);
+            u.set_fragment(None);
+            u.to_string()
+        }
+        Err(_) => "the configured URL".to_owned(),
+    }
+}
+
 pub fn wire_format(kind: &ProviderKind) -> WireFormat {
     match kind {
         ProviderKind::OpenaiChat => WireFormat::ChatCompletions,
@@ -753,8 +768,11 @@ pub async fn discover_models_for(
     if *kind == ProviderKind::Gemini {
         url.push_str("?pageSize=1000");
     }
+    // No redirects: a 3xx would carry the key, the login token and the extra headers to wherever
+    // the server points (pb-20261124-01). The chat client on the same base URL follows none either.
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let mut req = client.get(&url);
     match (kind, auth, key) {
@@ -793,11 +811,15 @@ pub async fn discover_models_for(
         req = req.query(&extras.query);
     }
     // `without_url`: reqwest prints the full URL, and an extra query value is a secret.
-    let resp = req.send().await.map_err(reqwest::Error::without_url).with_context(|| format!("GET {url}"))?;
+    let shown = url_for_errors(&url);
+    let resp = req.send().await.map_err(reqwest::Error::without_url).with_context(|| format!("GET {shown}"))?;
     let status = resp.status();
+    if status.is_redirection() {
+        bail!("GET {shown} answered a redirect ({status}); Patchbay does not follow redirects with credentials");
+    }
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("GET {url} returned {status}: {}", truncate(&body, 400)));
+        return Err(anyhow!("GET {shown} returned {status}: {}", truncate(&body, 400)));
     }
     if *kind == ProviderKind::Gemini {
         let body: serde_json::Value = resp.json().await.context("parse model list")?;
@@ -932,6 +954,58 @@ mod tests {
             };
             let e = discover_antigravity_models_with_auth(base, &auth, &Extras::default()).await.unwrap_err().to_string();
             assert!(e.contains("Antigravity login refused") && !e.contains("TOKEN"), "{base}: {e}");
+        }
+    }
+
+    /// Error text shows a configured URL without user name, password, query or fragment.
+    #[test]
+    fn a_url_for_errors_drops_what_can_hold_a_secret() {
+        use super::*;
+        assert_eq!(url_for_errors("https://u:PSECRET@h.example:8443/v1/models?k=QSECRET#FSECRET"), "https://h.example:8443/v1/models");
+        assert_eq!(url_for_errors("https://h.example/v1"), "https://h.example/v1");
+        assert_eq!(url_for_errors("not a url QSECRET"), "the configured URL");
+        assert_eq!(url_for_errors("http://us%40er:P%23SECRET@[::1]:8080/v1?k=QSECRET"), "http://[::1]:8080/v1");
+    }
+
+    /// Discovery's error, on a refused connection and on an HTTP error, carries no secret from the
+    /// configured base URL's user info or query.
+    #[tokio::test]
+    async fn discovery_errors_carry_no_secret_from_the_base_url() {
+        use super::*;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = s.read(&mut [0u8; 16384]).await;
+            let _ = s.write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}").await;
+        });
+        for port in [refused, live] {
+            let base = format!("http://u:PSECRET@127.0.0.1:{port}/v1?k=QSECRET");
+            let e = discover_models_for(&ProviderKind::OpenaiChat, &base, None, Auth::Key, None, &Extras::default()).await.unwrap_err();
+            let e = format!("{e:#}");
+            assert!(!e.contains("PSECRET") && !e.contains("QSECRET"), "{port}: {e}");
+        }
+    }
+
+    /// Generic model discovery does not follow any 3xx either: the key header (Gemini's
+    /// x-goog-api-key, a bearer) and the extra headers would go with it. One hit on the origin, none
+    /// on the target, and the error carries neither.
+    #[tokio::test]
+    async fn discovery_does_not_follow_a_redirect() {
+        use super::*;
+        use std::sync::atomic::Ordering;
+        let extras = Extras { headers: vec![("x-extra".into(), "HSECRET".into())], query: vec![] };
+        for kind in [ProviderKind::Gemini, ProviderKind::OpenaiChat] {
+            for status in [301u16, 302, 303, 307, 308] {
+                let (base, first, second) = crate::test_support::redirect_trap(status).await;
+                let base = base.replace("http://", "http://u:PSECRET@") + "?k=QSECRET";
+                let e = discover_models_for(&kind, &base, Some("KSECRET"), Auth::Key, None, &extras).await.unwrap_err();
+                let e = format!("{e:#}");
+                assert!(e.contains("redirect") && !["KSECRET", "HSECRET", "PSECRET", "QSECRET"].iter().any(|x| e.contains(x)), "{kind:?} {status}: {e}");
+                assert_eq!((first.load(Ordering::SeqCst), second.load(Ordering::SeqCst)), (1, 0), "{kind:?} {status}: followed");
+            }
         }
     }
 

@@ -341,8 +341,12 @@ pub async fn synthesize_stream(
         "response_format": "pcm",
     });
     // No total timeout: a long passage streams for as long as it takes. A silent server is cut
-    // off by `SERVER_IDLE_TIMEOUT` below.
-    let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).build()?;
+    // off by `SERVER_IDLE_TIMEOUT` below. No redirects: a 3xx would carry the key elsewhere
+    // (pb-20261124-01).
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
     let mut req = client.post(&url).json(&body);
     if let Some(k) = &key {
         req = req.bearer_auth(k);
@@ -353,7 +357,8 @@ pub async fn synthesize_stream(
     };
     let resp = sent
         .map_err(|_| anyhow!("the speech server did not answer"))?
-        .with_context(|| format!("POST {url}"))?;
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("POST {}", providers::url_for_errors(&url)))?;
     let status = resp.status();
     let mime = resp
         .headers()
@@ -365,6 +370,9 @@ pub async fn synthesize_stream(
         .unwrap_or("audio/pcm")
         .trim()
         .to_owned();
+    if status.is_redirection() {
+        return Err(anyhow!("the speech server answered a redirect ({status}); Patchbay does not follow redirects with a key"));
+    }
     if !status.is_success() {
         let err_body = resp.text().await.unwrap_or_default();
         let err_body = truncate(&err_body, 300);
@@ -490,6 +498,18 @@ mod tests {
         assert!(!is_raw_pcm("audio/wav"));
     }
 
+    /// The speech server's error on a refused connection carries no secret from its URL.
+    #[tokio::test]
+    async fn speech_errors_carry_no_secret_from_the_url() {
+        let dir = crate::test_support::TestDir::new("pb-speech", "url-secret");
+        let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let base = format!("http://u:PSECRET@127.0.0.1:{port}/v1?k=QSECRET");
+        let e = super::synthesize_stream(&db, "", &base, "", "", "hello", "url-secret", |_| true).await.unwrap_err();
+        let e = format!("{e:#}");
+        assert!(!e.contains("PSECRET") && !e.contains("QSECRET"), "{e}");
+    }
+
     #[test]
     fn say_voice_list_keeps_the_name_and_language() {
         let sample = "\
@@ -502,5 +522,23 @@ not a voice line
         assert_eq!(voices[0].id, "Albert");
         assert_eq!(voices[0].name, "Albert (en_US)");
         assert_eq!(voices[1].id, "Samantha");
+    }
+
+    /// A speech server's 3xx is not followed (it would take the key along): one hit on the server,
+    /// none on the redirect target, and the error says so.
+    #[tokio::test]
+    async fn speech_does_not_follow_a_redirect() {
+        use std::sync::atomic::Ordering;
+        let dir = crate::test_support::TestDir::new("pb-speech", "redirect");
+        let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
+        for status in [301u16, 302, 303, 307, 308] {
+            let (base, first, second) = crate::test_support::redirect_trap(status).await;
+            let e = super::synthesize_stream(&db, "", &base, "", "", "hello", &format!("redirect-{status}"), |_| true)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("redirect"), "{status}: {e}");
+            assert_eq!((first.load(Ordering::SeqCst), second.load(Ordering::SeqCst)), (1, 0), "{status}: followed");
+        }
     }
 }

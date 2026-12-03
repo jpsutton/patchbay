@@ -55,6 +55,7 @@ import { slimTranscript } from "./transcriptSlim";
 import { appendText } from "./streamText";
 import { readSteers } from "./readSteers";
 import { appendUserChunk, withoutNote } from "./harness";
+import { confirmUserEntry } from "./confirmUserEntry";
 import { planUpdateOf } from "./todoPlan";
 import { applyChange, type LayoutChange, type SidebarEntry } from "./sidebarLayout";
 import { applySpawned, applyState, stampFailed } from "./subagents";
@@ -534,6 +535,12 @@ interface Store {
   openInSplit: (id: string, side: paneLogic.Side) => void;
   /** Open a Code session beside the open one, replacing the pane you're not in when the split is full. */
   openBeside: (id: string) => void;
+  /** Open a session a link names: beside the open one if a pane is free and fits, else switch to it alone. */
+  openLinked: (id: string) => void;
+  /** The split a link set aside to show one session alone, or null. Any other pane action drops it. */
+  splitMemory: paneLogic.SplitMemory | null;
+  /** Bring the remembered split back as it was. */
+  backToSplit: () => void;
   closePane: (id: string) => void;
   /** Move focus to the next or previous pane. */
   cyclePane: (delta: 1 | -1) => void;
@@ -1012,7 +1019,7 @@ function stepCodeEvent(id: string, s: CodeState, e: Exclude<CodeEvent, { type: "
           // Sent as a turn of its own (a steer handed back): it is no longer waiting on one.
           entries: shown
             ? s.entries.map((x) =>
-                isIt(x) && x.kind === "user" && x.pending && e.delivery !== "steered" ? { ...x, pending: false } : x,
+                isIt(x) && x.kind === "user" ? confirmUserEntry(x, e.origin, e.delivery) : x,
               )
             : [
                 ...s.entries,
@@ -1137,7 +1144,7 @@ function paneState(): paneLogic.PaneState {
 
 /** Sets the panes and the focused session together, and saves the panes (desktop and phone). */
 function applyPanes(next: paneLogic.PaneState) {
-  useStore.setState({ panes: next.panes, activeCodeSessionId: next.active });
+  useStore.setState({ panes: next.panes, activeCodeSessionId: next.active, splitMemory: null });
   saveStringList(PANES_KEY, next.panes);
 }
 
@@ -1247,6 +1254,7 @@ export const useStore = create<Store>((set, get) => ({
   sidebarLayout: null,
   activeCodeSessionId: null,
   panes: [],
+  splitMemory: null,
   code: {},
   chatStreams: {},
   toast: null,
@@ -1471,11 +1479,30 @@ export const useStore = create<Store>((set, get) => ({
     }
   },
   selectCodeSession: (id) => {
-    if (get().panes.length === 0) set({ activeCodeSessionId: id });
+    // Picking a session by hand while one is shown alone drops the remembered split.
+    if (get().panes.length === 0) set({ activeCodeSessionId: id, splitMemory: null });
     else applyPanes(paneLogic.selectPane(paneState(), id));
   },
   openInSplit: (id, side) => applyPanes(paneLogic.openInSplit(paneState(), id, side, PANE_MAX)),
   openBeside: (id) => applyPanes(paneLogic.openInSplit(paneState(), id, paneLogic.otherSide(paneState()), PANE_MAX)),
+  openLinked: (id) => {
+    const { state, remember } = paneLogic.openLinked(
+      paneState(),
+      id,
+      PANE_MAX,
+      (n) => paneLogic.splitFits(n, paneLogic.currentHostExtent(), paneLogic.defaultOrientation(IS_REMOTE) === "horizontal"),
+      get().splitMemory,
+    );
+    // Showing it alone leaves the saved pane list alone, so the split also comes back after a restart.
+    if (remember) set({ panes: state.panes, activeCodeSessionId: state.active, splitMemory: remember });
+    else applyPanes(state);
+  },
+  backToSplit: () => {
+    const m = get().splitMemory;
+    if (!m) return;
+    const live = new Set(get().codeSessions.filter((x) => x.archivedAt == null).map((x) => x.id));
+    applyPanes(paneLogic.restoreSplit(m, live));
+  },
   closePane: (id) => applyPanes(paneLogic.closePane(paneState(), id)),
   cyclePane: (delta) => applyPanes(paneLogic.cyclePane(paneState(), delta)),
   swapPanes: () => applyPanes(paneLogic.swapPanes(paneState())),
