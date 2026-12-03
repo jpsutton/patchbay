@@ -494,6 +494,24 @@ async fn stop_native(app: AppHandle) -> CmdResult<()> {
     app.platform().stop_speech().await.map_err(CmdError)
 }
 
+// Dictation runs on this phone's own recognizer; the transcript goes through the normal send path.
+/// `{ granted, available }`: asks for the microphone when it can be asked.
+#[tauri::command]
+async fn dictation_permission(app: AppHandle) -> CmdResult<Value> {
+    let (granted, available) = app.platform().dictation_permission().await.map_err(CmdError)?;
+    Ok(serde_json::json!({ "granted": granted, "available": available }))
+}
+
+#[tauri::command]
+async fn dictation_start(app: AppHandle, on_event: Channel<Value>) -> CmdResult<()> {
+    app.platform().start_dictation(on_event).await.map_err(CmdError)
+}
+
+#[tauri::command]
+async fn dictation_stop(app: AppHandle, cancel: bool) -> CmdResult<()> {
+    app.platform().stop_dictation(cancel).await.map_err(CmdError)
+}
+
 /// Ask for the phone's fingerprint, face or screen lock. True when it passed (or none exists).
 #[tauri::command]
 async fn remote_unlock(app: AppHandle, reason: String) -> CmdResult<bool> {
@@ -1136,6 +1154,9 @@ pub fn run() {
             list_native_voices,
             speak_native,
             stop_native,
+            dictation_permission,
+            dictation_start,
+            dictation_stop,
             remote_leave,
             remote_kick,
             remote_set_foreground,

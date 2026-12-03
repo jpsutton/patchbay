@@ -136,6 +136,63 @@ impl<R: Runtime> Platform<R> {
         }
     }
 
+    /// The microphone for dictation: asks when it can be asked, waits for the answer. `(granted, recognizer present)`.
+    pub async fn dictation_permission(&self) -> Result<(bool, bool), String> {
+        #[cfg(target_os = "android")]
+        {
+            #[derive(serde::Deserialize)]
+            struct Answer {
+                granted: bool,
+                available: bool,
+            }
+            let r: Answer = self
+                .handle
+                .run_mobile_plugin_async("dictationPermission", serde_json::json!({}))
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok((r.granted, r.available))
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            Err("Dictation is only available on the Android phone app".into())
+        }
+    }
+
+    /// The button went down: start listening. Events (`listening`, `partial`, `final`, `failed`,
+    /// `telemetry`) arrive on `channel`.
+    pub async fn start_dictation(&self, channel: tauri::ipc::Channel<serde_json::Value>) -> Result<(), String> {
+        #[cfg(target_os = "android")]
+        {
+            self.handle
+                .run_mobile_plugin_async::<serde_json::Value>("startDictation", serde_json::json!({ "channel": channel }))
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = channel;
+            Err("Dictation is only available on the Android phone app".into())
+        }
+    }
+
+    /// The button came up (`cancel` false: finish what was heard) or the run is abandoned (`cancel` true).
+    pub async fn stop_dictation(&self, cancel: bool) -> Result<(), String> {
+        #[cfg(target_os = "android")]
+        {
+            self.handle
+                .run_mobile_plugin_async::<serde_json::Value>(if cancel { "cancelDictation" } else { "stopDictation" }, serde_json::json!({}))
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = cancel;
+            Ok(())
+        }
+    }
+
     /// Ask for local network access where the phone requires it (Android 17), waiting for the
     /// answer. True when granted or not needed.
     pub async fn local_network(&self) -> Result<bool, String> {

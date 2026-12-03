@@ -17,6 +17,8 @@ import { ArchivedRow, CodeSessionList, liveNeedsYou, type Live } from "./CodeSes
 import { fmtShort } from "../lib/format";
 import { Dot } from "../components/Dot";
 import { ReadAloudSettings } from "../settings/ReadAloudSettings";
+import { DictationSettings } from "../settings/DictationSettings";
+import { dictationSupported } from "../lib/dictation";
 import { ChatIcon, ChevronLeftIcon, CodeIcon, ListIcon, PlusIcon, SettingsIcon, StarIcon, XIcon } from "../components/icons";
 
 /** The phone backend's own state (see crates/patchbay-mesh/src/client.rs, `status`). */
@@ -993,6 +995,14 @@ function SettingsSheet({
         <div className="mt-2 rounded-xl border border-line bg-panel px-4">
           <ReadAloudSettings />
         </div>
+        {dictationSupported() && (
+          <>
+            <div className="mt-6 font-mono text-[11px] uppercase tracking-[0.06em] text-faint">Dictation</div>
+            <div className="mt-2 rounded-xl border border-line bg-panel px-4">
+              <DictationSettings />
+            </div>
+          </>
+        )}
         <div className="mt-6 font-mono text-[11px] uppercase tracking-[0.06em] text-faint">Computers</div>
         <div className="mt-2 flex flex-col">
           {computers.map((m) => (
