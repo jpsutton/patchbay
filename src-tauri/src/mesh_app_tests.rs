@@ -3640,6 +3640,45 @@ async fn a_message_does_not_wake_a_stopped_child_past_the_creators_cap() {
     assert!(a.state.code.is_running(&ids[2]));
 }
 
+/// pb-20261107-12: two messages waking two stopped children at once, with ONE slot free, start exactly one:
+/// the creator's lock is held from the cap check to the running agent, as a create holds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_wakes_cannot_both_take_the_last_slot() {
+    let a = node("alpha-create-wake-race");
+    let an = a.state.mesh.node_id().to_owned();
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let sa = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx_a = a.state.code.attach_test_agent(&sa.id);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let k = kept.clone();
+    tokio::spawn(async move {
+        while let Some((id, mut rx)) = started.recv().await {
+            take_agent_message(&mut rx).await;
+            k.lock().unwrap().push((id, rx));
+        }
+    });
+    let mut ids = Vec::new();
+    for _ in 0..MAX_CREATED_SESSIONS {
+        ids.push(create_agent_session(&a.state, &sa.id, &cwd, "x", None, None, None).await.unwrap()["sessionId"].as_str().unwrap().to_owned());
+    }
+    // Two stop; a replacement fills one slot: four run, two stopped children wait, one slot is free.
+    kept.lock().unwrap().retain(|(id, _)| id != &ids[0] && id != &ids[1]);
+    create_agent_session(&a.state, &sa.id, &cwd, "x", None, None, None).await.unwrap();
+    let live = || a.state.db.unarchived_created_by(&sa.id).unwrap().iter().filter(|id| a.state.code.is_running(id)).count() as i64;
+    assert_eq!(live(), MAX_CREATED_SESSIONS - 1);
+
+    let (r0, r1) = tokio::join!(
+        send_agent_message(&a.state, &an, &sa.id, &ids[0], "wake"),
+        send_agent_message(&a.state, &an, &sa.id, &ids[1], "wake too"),
+    );
+    assert_eq!(r0.is_ok() as i64 + r1.is_ok() as i64, 1, "exactly one fits: {r0:?} {r1:?}");
+    assert_eq!(live(), MAX_CREATED_SESSIONS, "and the cap holds");
+}
+
 /// A restrictive creator can't spawn a looser session, whatever the global preference or agent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_agent_created_session_is_never_looser_than_its_creator() {

@@ -2048,6 +2048,9 @@ async fn resume_cursor_session(state: &AppState, id: &str) -> anyhow::Result<()>
     if session.archived_at.is_some() || state.code.is_busy(id) || state.code.is_moving(id) {
         return Ok(());
     }
+    // Not capped (pb-20261107-12): this restarts a session that was running when the usage limit hit, so
+    // it is bounded by the earlier live count; it can only exceed a creator's cap by the replacements that
+    // creator made while those children were stopped.
     if !state.code.is_running(id) {
         code_start_local(state, id.to_owned()).await?;
     }
@@ -2396,6 +2399,7 @@ async fn resume_session(state: &AppState, id: &str) -> anyhow::Result<()> {
     if session.archived_at.is_some() || state.code.is_busy(id) || state.code.is_moving(id) {
         return Ok(());
     }
+    // Not capped, for the reason given at the other usage-limit resume above.
     if !state.code.is_running(id) {
         code_start_local(state, id.to_owned()).await?;
     }
@@ -3115,9 +3119,13 @@ async fn deliver_agent_message_local(
         // is told), not queued: a queued message would start the agent at the next launch just the
         // same. A user restarting the session is not this path. A team-dispatched worker is that
         // team's pool, which the cap does not count. A count that fails refuses too.
+        // The creator's lock is held from the check to the running agent, as a create holds it, so two
+        // wakes (or a wake and a create) cannot both pass at four.
+        let mut _slot = None;
         if let Some(creator) = target.created_by.as_deref()
             && teams::dispatched_among(state, creator, &[target_session_id.to_owned()]) == 0
         {
+            _slot = Some(creator_slot_lock(creator).await);
             ensure_creator_slot(state, creator).map_err(|e| anyhow::anyhow!("not delivered, the target session is stopped and cannot be started: {e}"))?;
         }
         code_start_local(state, target_session_id.to_owned()).await?;
@@ -3161,6 +3169,15 @@ async fn deliver_agent_message_local(
 /// Created sessions one agent session may have running at once (see `live_created_count`: archived and
 /// stopped ones don't count, pb-20261107-12).
 pub(crate) const MAX_CREATED_SESSIONS: i64 = 5;
+
+/// The lock every start that counts toward `creator`'s cap holds from its cap check until the agent is
+/// running (a create, or a message waking a stopped child), so two of them cannot both pass at one short.
+async fn creator_slot_lock(creator: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    static LOCKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        std::sync::LazyLock::new(Default::default);
+    let lock = LOCKS.lock().unwrap().entry(creator.to_owned()).or_default().clone();
+    lock.lock_owned().await
+}
 
 /// Refuses when `creator` already has [`MAX_CREATED_SESSIONS`] live created sessions: the one check both
 /// a new session and the restart of a stopped one (a message to it) go through. An error counting is
@@ -3253,10 +3270,7 @@ pub(crate) async fn create_agent_session(
         anyhow::bail!("prompt is longer than 16 KiB");
     }
     // One create at a time per creator, so parallel tool calls can't all pass the cap check.
-    static LOCKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-        std::sync::LazyLock::new(Default::default);
-    let lock = LOCKS.lock().unwrap().entry(creator_id.to_owned()).or_default().clone();
-    let _one_at_a_time = lock.lock().await;
+    let _one_at_a_time = creator_slot_lock(creator_id).await;
     let creator = state
         .db
         .get_code_session(creator_id)?
