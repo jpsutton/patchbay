@@ -1949,6 +1949,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
     ...(showMove && !working ? [{ label: "Move to another computer…", onSelect: () => setMoving("move") }] : []),
     ...(canForkSession ? [{ label: "Fork session", onSelect: () => void forkSession(null) }] : []),
     { label: "Session info…", onSelect: () => useStore.getState().setSessionInfoId(session.id) },
+    ...(isRemoteApp() ? [{ label: "Find in session", onSelect: () => setFinding(true) }] : []),
     { label: "Restart the agent", onSelect: () => start(session.id) },
     ...(teamRole && session && session.archivedAt == null && !remoteHost(session, mesh)
       ? [
@@ -2015,7 +2016,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
             onExport={exportAs}
           />
         )}
-        {isRemoteApp() && (
+        {isRemoteApp() && level < 1 && (
           <HeaderButton label="Find in session" active={finding} onClick={() => setFinding((v) => !v)}>
             <SearchIcon />
           </HeaderButton>
