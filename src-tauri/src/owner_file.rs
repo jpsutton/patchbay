@@ -1,0 +1,145 @@
+//! Files and folders only this user may read (pb-20261201-04, pb-20261202-10): tokens, the share
+//! registry, the data folder itself. Three things are easy to get wrong, so they live here once:
+//! a file must be 0600 from the moment it exists (not chmod-ed after a write under the umask), a
+//! write must never follow a symlink someone planted at the path, and a replace must be atomic.
+//! Windows has no modes: the user's profile folder's ACL applies, as before.
+
+use std::io::{self, Write};
+use std::path::Path;
+
+/// Write `bytes` to `path`, replacing it. The bytes go to a new file made next to it (created
+/// exclusively, so a symlink or old file at that name is never opened, and 0600 from creation),
+/// which is then renamed over `path`: readers see the old file or the new one, never half of one,
+/// and a symlink at `path` is replaced, not written through.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.{}.{}.tmp", std::process::id(), hex::encode(rand::random::<[u8; 4]>())));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let written = opts.open(&tmp).and_then(|mut f| f.write_all(bytes)).and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// Read a file that must be a regular one: a symlink at `path` is an error, not followed. On
+/// unix the mode is also brought to 0600 through the open handle (not the path), so a file left
+/// at a wider mode is tightened and nothing but this file is ever touched.
+pub fn read_private(path: &Path) -> io::Result<String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW);
+    let mut f = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    let mut s = String::new();
+    io::Read::read_to_string(&mut f, &mut s)?;
+    Ok(s)
+}
+
+/// Whether `path` is a symlink itself (not what it points at).
+pub fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Make `dir` (and its parents, as needed) and keep the folder itself to this user: 0700 on unix.
+/// A folder made by an older version, or by the OS default (0755), is tightened. Failing to
+/// tighten one this user does not own is not an error: the files inside are 0600 regardless.
+pub fn private_dir(dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(dir)?.permissions().mode() & 0o077 != 0
+            && let Err(e) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        {
+            tracing::warn!("could not make {} private (0700): {e}", dir.display());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    fn dir(tag: &str) -> std::path::PathBuf {
+        let d = crate::test_support::short_dir(tag);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn mode(p: &Path) -> u32 {
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn a_written_file_is_owner_only_and_leaves_nothing_behind() {
+        let d = dir("owner-write");
+        let f = d.join("secret");
+        write_atomic(&f, b"one").unwrap();
+        write_atomic(&f, b"two").unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "two");
+        assert_eq!(mode(&f), 0o600);
+        let names: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 1, "no temp file left: {names:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_symlink_at_the_path_is_replaced_not_written_through() {
+        let d = dir("owner-symlink");
+        let victim = d.join("victim");
+        std::fs::write(&victim, "keep me").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let f = d.join("token");
+        symlink(&victim, &f).unwrap();
+        write_atomic(&f, b"secret").unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me", "the target is untouched");
+        assert_eq!(mode(&victim), 0o644, "and so is its mode");
+        assert!(!is_symlink(&f), "the symlink is gone");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "secret");
+        assert_eq!(mode(&f), 0o600);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reading_refuses_a_symlink_and_tightens_a_regular_file() {
+        let d = dir("owner-read");
+        let victim = d.join("victim");
+        std::fs::write(&victim, "keep me").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = d.join("link");
+        symlink(&victim, &link).unwrap();
+        assert!(read_private(&link).is_err(), "a symlink is not read");
+        assert_eq!(mode(&victim), 0o644, "its target's mode is not changed");
+        let plain = d.join("plain");
+        std::fs::write(&plain, "tok").unwrap();
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(read_private(&plain).unwrap(), "tok");
+        assert_eq!(mode(&plain), 0o600, "a wider file is tightened");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_data_folder_is_made_and_kept_0700() {
+        let d = dir("owner-dir");
+        let inner = d.join("a").join("data");
+        private_dir(&inner).unwrap();
+        assert_eq!(mode(&inner), 0o700, "new");
+        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        private_dir(&inner).unwrap();
+        assert_eq!(mode(&inner), 0o700, "an older, wider folder is tightened");
+        assert_eq!(std::fs::metadata(&inner).unwrap().uid(), std::fs::metadata(&d).unwrap().uid());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

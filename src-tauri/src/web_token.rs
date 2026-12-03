@@ -13,20 +13,19 @@ use std::path::Path;
 /// persist). The mode is set at creation, never widened.
 pub fn load_token(data_dir: &Path, rotate: bool) -> anyhow::Result<String> {
     let path = data_dir.join("web-token");
+    // `read_private` never follows a symlink and tightens a leftover wider mode through the handle.
     if !rotate
-        && let Ok(t) = std::fs::read_to_string(&path)
+        && let Ok(t) = crate::owner_file::read_private(&path)
         && !t.trim().is_empty()
     {
-        let t = t.trim().to_owned();
-        #[cfg(unix)]
-        let _ = set_private(&path);
-        return Ok(t);
+        return Ok(t.trim().to_owned());
     }
-    std::fs::create_dir_all(data_dir)?;
+    crate::owner_file::private_dir(data_dir)?;
     let token = hex::encode(rand::random::<[u8; 24]>());
-    if rotate {
-        // A replace must be atomic too: fresh 0600 file beside the target, then rename.
-        replace(&path, data_dir, &token)?;
+    // A replace must be atomic too, and it also takes the place of a symlink at the path (which
+    // would otherwise make the exclusive create below fail forever) without touching its target.
+    if rotate || crate::owner_file::is_symlink(&path) {
+        replace(&path, &token)?;
         return Ok(token);
     }
     match create_new(&path, &token) {
@@ -34,13 +33,11 @@ pub fn load_token(data_dir: &Path, rotate: bool) -> anyhow::Result<String> {
         // Another caller won the race: their token is the token — never a second value.
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             if let Some(t) = poll_written(&path) {
-                #[cfg(unix)]
-                let _ = set_private(&path);
                 return Ok(t);
             }
             // Exists but never became a complete token (a writer died mid-create):
             // recover with an atomic replace rather than leave a broken file behind.
-            replace(&path, data_dir, &token)?;
+            replace(&path, &token)?;
             Ok(token)
         }
         Err(e) => Err(e.into()),
@@ -68,24 +65,8 @@ fn create_new(path: &Path, token: &str) -> std::io::Result<()> {
 
 /// Write `token` to a fresh 0600 file beside `path`, then rename it over `path`: readers
 /// see either the old file or the new one, never a half-written token.
-fn replace(path: &Path, data_dir: &Path, token: &str) -> std::io::Result<()> {
-    let tmp = data_dir.join(format!(
-        "web-token.{}.{}.tmp",
-        std::process::id(),
-        hex::encode(rand::random::<[u8; 4]>())
-    ));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let mut f = opts.open(&tmp)?;
-    std::io::Write::write_all(&mut f, token.as_bytes())?;
-    drop(f);
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+fn replace(path: &Path, token: &str) -> std::io::Result<()> {
+    crate::owner_file::write_atomic(path, token.as_bytes())
 }
 
 /// Bounded wait for a racing creator to finish writing: between `create_new` and the
@@ -94,7 +75,7 @@ fn replace(path: &Path, data_dir: &Path, token: &str) -> std::io::Result<()> {
 fn poll_written(path: &Path) -> Option<String> {
     let mut prev = String::new();
     for _ in 0..100 {
-        if let Ok(t) = std::fs::read_to_string(path) {
+        if let Ok(t) = crate::owner_file::read_private(path) {
             let t = t.trim().to_owned();
             if !t.is_empty() && t == prev {
                 return Some(t);
@@ -104,13 +85,6 @@ fn poll_written(path: &Path) -> Option<String> {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     None
-}
-
-/// Best-effort re-assert of 0600 on an existing file (unix only).
-#[cfg(unix)]
-fn set_private(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
 }
 
 #[cfg(test)]
@@ -186,6 +160,40 @@ mod tests {
         assert_eq!(t, existing, "a readable existing token is kept");
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "a pre-existing 0644 must not persist");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// pb-20261201-04 F2: a symlink at the token's path is never read or chmod-ed through; it is
+    /// replaced by a real 0600 file, and the file it pointed at is left as it was.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_at_the_token_path_is_replaced_not_followed() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        for rotate in [false, true] {
+            let dir = crate::test_support::short_dir("web-token-symlink");
+            std::fs::create_dir_all(&dir).unwrap();
+            let victim = dir.join("victim");
+            std::fs::write(&victim, "0123456789abcdef0123456789abcdef0123456789abcdef").unwrap();
+            std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+            symlink(&victim, dir.join("web-token")).unwrap();
+            let token = load_token(&dir, rotate).unwrap();
+            assert_ne!(token, "0123456789abcdef0123456789abcdef0123456789abcdef", "the target's contents are not adopted (rotate={rotate})");
+            let meta = std::fs::symlink_metadata(dir.join("web-token")).unwrap();
+            assert!(!meta.file_type().is_symlink() && meta.permissions().mode() & 0o777 == 0o600, "a real 0600 file (rotate={rotate})");
+            assert_eq!(std::fs::read_to_string(dir.join("web-token")).unwrap().trim(), token);
+            assert_eq!(std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777, 0o644, "the target keeps its mode (rotate={rotate})");
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "0123456789abcdef0123456789abcdef0123456789abcdef");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// pb-20261201-04 F1: the folder the token is made in is this user's alone.
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_the_token_is_made_in_is_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_support::short_dir("web-token-dir");
+        load_token(&dir, false).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

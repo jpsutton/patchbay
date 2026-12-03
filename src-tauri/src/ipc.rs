@@ -955,7 +955,8 @@ pub mod server {
         let token = hex::encode(rand::random::<[u8; 32]>());
         let path = data_dir.join(TOKEN_FILE);
         // A new file (so 0600 applies, not a leftover's mode) renamed into place: a client never
-        // reads a partial token.
+        // reads a partial token. `create_new` is `O_EXCL`, which never opens a symlink, and the
+        // rename replaces one at `path` instead of writing through it (pb-20261201-04 F2).
         let tmp = data_dir.join(format!("{TOKEN_FILE}.tmp"));
         let _ = std::fs::remove_file(&tmp);
         let mut opts = std::fs::OpenOptions::new();
@@ -1058,7 +1059,9 @@ pub mod client {
              version of both, or stop patchbayd to use the app on its own."
         )]
         Version { daemon: String, app: String },
-        /// Another desktop app owns the folder. Only `patchbayd` may be attached to by an app.
+        /// Another desktop app owns the folder. Only `patchbayd` may be attached to by an app. A
+        /// client-side guard against opening two windows' worth of state, not an access control: the
+        /// server never refuses an app, and a client that holds the token needs nothing more from it.
         #[error("Patchbay is already open on this data folder. Use that window (it may be in the tray or menu bar), or quit it first.")]
         AppOwned,
         #[error("{0:#}")]
@@ -1111,6 +1114,8 @@ pub mod client {
                 .map_err(|_| AttachError::Other(anyhow::anyhow!("patchbayd didn't answer")))?
                 .map_err(AttachError::Other)?;
             // Before the version: a second app is refused as such, whatever version the first runs.
+            // A courtesy to the user, not a security boundary: the server answers any client that proves the
+            // token, and the refusal is this client's own check of what the server says it is (pb-20261201-04 F4).
             if owner == "app" && !accept_app {
                 return Err(AttachError::AppOwned);
             }
@@ -1522,6 +1527,30 @@ mod tests {
         std::fs::create_dir_all(dir.join(format!("{TOKEN_FILE}.tmp")).join("x")).unwrap();
         let e = format!("{:#}", server::start(state, events, &dir).unwrap_err());
         assert!(e.contains("listening on") && !e.contains("writing"), "{e}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// pb-20261201-04 F2: a symlink planted where the token goes is replaced, not written through, and
+    /// the token that results is 0600 whatever a leftover file's mode was.
+    #[cfg(all(unix, any(feature = "daemon", feature = "desktop")))]
+    #[tokio::test]
+    async fn the_token_is_not_written_through_a_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = crate::test_support::short_dir("ipc-token-symlink");
+        let events: server::Events = tokio::sync::broadcast::channel(64).0;
+        let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "keep me").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&victim, dir.join(TOKEN_FILE)).unwrap();
+        symlink(&victim, dir.join(format!("{TOKEN_FILE}.tmp"))).unwrap();
+        server::start(state, events, &dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me", "the target is untouched");
+        assert_eq!(std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777, 0o644, "and so is its mode");
+        let token = dir.join(TOKEN_FILE);
+        assert!(!std::fs::symlink_metadata(&token).unwrap().file_type().is_symlink(), "the symlink is replaced");
+        assert_eq!(std::fs::metadata(&token).unwrap().permissions().mode() & 0o777, 0o600);
+        server::cleanup(&dir);
         let _ = std::fs::remove_dir_all(dir);
     }
 
