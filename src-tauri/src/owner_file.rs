@@ -2,6 +2,8 @@
 //! registry, the data folder itself. Three things are easy to get wrong, so they live here once:
 //! a file must be 0600 from the moment it exists (not chmod-ed after a write under the umask), a
 //! write must never follow a symlink someone planted at the path, and a replace must be atomic.
+//! The model is a folder only this user can write (`private_dir`): in a folder others can write, a
+//! temp file could be swapped before its rename, which no path-based API can prevent.
 //! Windows has no modes: the user's profile folder's ACL applies, as before.
 
 use std::io::{self, Write};
@@ -59,13 +61,16 @@ pub fn private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let meta = std::fs::metadata(dir)?;
+        // One open handle for the check and the change, so a path component swapped in between cannot
+        // send the chmod to another folder (the path is followed once, as the user set it up).
+        let handle = std::fs::File::open(dir)?;
+        let meta = handle.metadata()?;
         if meta.permissions().mode() & 0o077 != 0 {
             // SAFETY: geteuid has no preconditions.
             let mine = meta.uid() == unsafe { libc::geteuid() };
             if !mine {
                 tracing::warn!("{} is not owned by this user, so it is left as it is (not made 0700)", dir.display());
-            } else if let Err(e) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) {
+            } else if let Err(e) = handle.set_permissions(std::fs::Permissions::from_mode(0o700)) {
                 tracing::warn!("could not make {} private (0700): {e}", dir.display());
             }
         }

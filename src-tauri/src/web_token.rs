@@ -24,6 +24,9 @@ pub fn load_token(data_dir: &Path, rotate: bool) -> anyhow::Result<String> {
     let token = hex::encode(rand::random::<[u8; 24]>());
     // A replace must be atomic too, and it also takes the place of a symlink at the path (which
     // would otherwise make the exclusive create below fail forever) without touching its target.
+    // shortcut: two callers that both find a planted symlink each replace it, and the first one's token
+    // is then not the file's; it takes two first starts in the same instant on a folder someone planted a
+    // symlink in, and the next start reads the file's token. Upgrade to a lock if this ever matters.
     if rotate || crate::owner_file::is_symlink(&path) {
         replace(&path, &token)?;
         return Ok(token);
