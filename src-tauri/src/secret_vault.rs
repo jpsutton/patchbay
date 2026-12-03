@@ -143,6 +143,12 @@ impl<R: Raw> Store<R> {
         Self { raw, use_vault, vault_account, inner: Mutex::new(Inner { vault: None, legacy: HashMap::new(), fallback: true }) }
     }
 
+    /// The combined item's own account is not a secret's name: as a key it would read, overwrite or
+    /// delete the whole item through the per-account fallback.
+    fn reserved(&self, account: &str) -> bool {
+        self.use_vault && account == self.vault_account
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -188,6 +194,9 @@ impl<R: Raw> Store<R> {
     }
 
     pub fn get(&self, account: &str) -> Option<String> {
+        if self.reserved(account) {
+            return None;
+        }
         if !self.use_vault {
             return present(self.raw.get(account).ok().flatten());
         }
@@ -214,6 +223,9 @@ impl<R: Raw> Store<R> {
     /// `get` that tells "not there" from "could not read": a caller about to overwrite must not
     /// take a read failure for an absent secret.
     pub fn try_get(&self, account: &str) -> Result<Option<String>, String> {
+        if self.reserved(account) {
+            return Ok(None);
+        }
         if !self.use_vault {
             return Ok(present(self.raw.get(account)?));
         }
@@ -237,6 +249,9 @@ impl<R: Raw> Store<R> {
 
     /// False when the secret could not be stored (the caller keeps its own fallback).
     pub fn set(&self, account: &str, value: &str) -> bool {
+        if self.reserved(account) {
+            return false;
+        }
         if !self.use_vault {
             return self.raw.set(account, value).is_ok();
         }
@@ -268,6 +283,9 @@ impl<R: Raw> Store<R> {
     }
 
     pub fn delete(&self, account: &str) {
+        if self.reserved(account) {
+            return;
+        }
         if !self.use_vault {
             let _ = self.raw.delete(account);
             return;
@@ -325,7 +343,7 @@ impl<R: Raw> Store<R> {
         // The whole item as it was: put back if the rewrite does not read back right.
         let before = m.clone();
         let (mut moved, mut added, mut ok) = (Vec::new(), Vec::new(), true);
-        for a in accounts {
+        for a in accounts.iter().filter(|a| !self.reserved(a)) {
             match self.raw.get(a) {
                 Ok(None) => {}
                 Ok(Some(old)) if old.is_empty() => {}
@@ -620,6 +638,22 @@ mod tests {
         let out = LOG.with(|l| l.borrow().join("\n"));
         assert!(out.contains("could NOT put the previous keychain item"), "{out}");
         assert!(!out.contains("only-copy") && !out.contains("\"v\""), "no secret in the log: {out}");
+    }
+
+    #[test]
+    fn a_secret_named_like_the_combined_item_cannot_read_overwrite_or_delete_it() {
+        let m = Mock::with(&[(V, &render(&HashMap::from([("keep".into(), "only-copy".into())])))]);
+        let s = store(&m);
+        assert_eq!(s.get(V), None);
+        assert_eq!(s.try_get(V), Ok(None));
+        assert!(!s.set(V, "x"));
+        s.delete(V);
+        assert!(s.migrate(&accts(&[V, "p1"])), "the colliding name is skipped");
+        assert_eq!(m.vault().get("keep").map(String::as_str), Some("only-copy"), "the item is intact");
+        assert!(m.has(V));
+        // Without the combined item the name is an ordinary account again.
+        let plain = Store::new(Mock::with(&[(V, "legacy")]), false, V.to_owned());
+        assert_eq!(plain.get(V).as_deref(), Some("legacy"));
     }
 
     #[test]
