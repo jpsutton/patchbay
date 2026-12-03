@@ -3518,13 +3518,74 @@ async fn an_agent_creates_a_session_within_its_limits() {
     let err = create_agent_session(&a.state, &grand.id, &cwd, "x", None, None, None).await.unwrap_err();
     assert!(err.to_string().contains("depth"), "{err}");
 
-    // Cap: five created sessions, then no more (the one above counts).
+    // Cap: five running created sessions, then no more (the one above counts, as long as it runs).
+    let _rx_child = a.state.code.attach_test_agent(&child_id);
+    let mut _kept = Vec::new();
     for _ in 0..MAX_CREATED_SESSIONS - 1 {
         let s = a.state.db.create_code_session(&cwd, None, "grok", "auto").unwrap();
         a.state.db.set_code_session_created_by(&s.id, &sa.id).unwrap();
+        _kept.push(a.state.code.attach_test_agent(&s.id));
     }
     let err = create_agent_session(&a.state, &sa.id, &cwd, "x", None, None, None).await.unwrap_err();
     assert!(err.to_string().contains("at most"), "{err}");
+}
+
+/// pb-20261107-12: only LIVE children count toward the creator's cap: not archived, not deleted, agent
+/// running. A stopped child frees its slot and counts again when it is restarted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_live_children_count_toward_the_creation_cap() {
+    let a = node("alpha-create-live");
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let sa = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx_a = a.state.code.attach_test_agent(&sa.id);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    // A child started through the tool keeps its agent running until the test drops its end.
+    let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let k = kept.clone();
+    tokio::spawn(async move {
+        while let Some((id, mut rx)) = started.recv().await {
+            take_agent_message(&mut rx).await;
+            k.lock().unwrap().push((id, rx));
+        }
+    });
+    let create = |a: &Node| {
+        let (state, id, cwd) = (a.state.clone(), sa.id.clone(), cwd.clone());
+        async move { create_agent_session(&state, &id, &cwd, "x", None, None, None).await }
+    };
+    let mut ids = Vec::new();
+    for _ in 0..MAX_CREATED_SESSIONS {
+        ids.push(create(&a).await.unwrap()["sessionId"].as_str().unwrap().to_owned());
+    }
+    let full = create(&a).await.unwrap_err();
+    assert!(full.to_string().contains("at most") && full.to_string().contains("archive or stop"), "{full}");
+
+    // Archived: the slot is free.
+    // (The row, not `archive_code_session`: that also stops the agent and waits on a stand-in that never answers.)
+    a.state.db.set_code_session_archived(&ids[0], true).unwrap();
+    ids.push(create(&a).await.unwrap()["sessionId"].as_str().unwrap().to_owned());
+    assert!(create(&a).await.is_err(), "full again");
+
+    // Stopped (its agent is gone): the slot is free; the session itself is still there.
+    kept.lock().unwrap().retain(|(id, _)| id != &ids[1]);
+    assert!(a.state.db.get_code_session(&ids[1]).unwrap().is_some());
+    assert!(!a.state.code.is_running(&ids[1]));
+    ids.push(create(&a).await.unwrap()["sessionId"].as_str().unwrap().to_owned());
+    assert!(create(&a).await.is_err(), "full again");
+
+    // Restarted: it counts again, so one of the others has to go before a new one fits.
+    let _again = a.state.code.attach_test_agent(&ids[1]);
+    assert!(create(&a).await.is_err(), "a restarted child counts again");
+    // The history is not lost: all of them are still recorded as this creator's.
+    assert_eq!(a.state.db.count_created_by(&sa.id).unwrap(), MAX_CREATED_SESSIONS + 2);
+
+    // Depth is unchanged: a child's own child may not create.
+    let grand = a.state.db.create_code_session(&cwd, None, "grok", "auto").unwrap();
+    a.state.db.set_code_session_created_by(&grand.id, &ids[2]).unwrap();
+    let err = create_agent_session(&a.state, &grand.id, &cwd, "x", None, None, None).await.unwrap_err();
+    assert!(err.to_string().contains("depth"), "{err}");
 }
 
 /// A restrictive creator can't spawn a looser session, whatever the global preference or agent.
@@ -3877,10 +3938,15 @@ async fn concurrent_creates_respect_the_cap() {
     let _rx_a = a.state.code.attach_test_agent(&sa.id);
     let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
     *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    // Each child's agent stays running (its end is kept), as it does in life: only running ones count.
+    let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let k = kept.clone();
     tokio::spawn(async move {
         while let Some((_, mut rx)) = started.recv().await {
+            let k = k.clone();
             tokio::spawn(async move {
                 take_agent_message(&mut rx).await;
+                k.lock().unwrap().push(rx);
             });
         }
     });

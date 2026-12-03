@@ -537,6 +537,13 @@ pub fn dispatched_by(state: &AppState, desk: &str) -> i64 {
         .count() as i64
 }
 
+/// Of `ids`, the sessions `desk` created that were dispatched workers: the ones [`dispatched_by`]
+/// takes out of the cap, restricted to those a live count (see `live_created_count`) holds.
+pub fn dispatched_among(state: &AppState, desk: &str, ids: &[String]) -> i64 {
+    let Some(t) = open_if_any(state) else { return 0 };
+    t.dispatched_sessions(desk).unwrap_or_default().iter().filter(|id| ids.contains(id)).count() as i64
+}
+
 /// Validate that an agent and model choice matches the seat's configured agent or one of its choices,
 /// and that approval gaps are acknowledged if needed.
 pub fn check_seat_agent(

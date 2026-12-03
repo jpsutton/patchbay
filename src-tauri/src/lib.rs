@@ -3148,8 +3148,18 @@ async fn deliver_agent_message_local(
     }))
 }
 
-/// Sessions one agent session may create, ever (archived ones count: a loop can't recycle slots).
+/// Created sessions one agent session may have running at once (see `live_created_count`: archived and
+/// stopped ones don't count, pb-20261107-12).
 pub(crate) const MAX_CREATED_SESSIONS: i64 = 5;
+
+/// How many of `creator`'s created sessions count toward the cap: those that are LIVE, meaning not
+/// archived (a deleted one has no row) and with their agent running now. A stopped child frees its
+/// slot, and counts again once restarted, so the cap still bounds concurrent fan-out. Workers a team
+/// dispatched are that team's pool and never count here.
+fn live_created_count(state: &AppState, creator: &str) -> anyhow::Result<i64> {
+    let live: Vec<String> = state.db.unarchived_created_by(creator)?.into_iter().filter(|id| state.code.is_running(id)).collect();
+    Ok(live.len() as i64 - teams::dispatched_among(state, creator, &live))
+}
 /// A person's session is depth 0; a session it creates is 1, and one that creates is 2. Nothing
 /// at depth 2 may create.
 const MAX_CREATE_DEPTH: usize = 2;
@@ -3265,8 +3275,11 @@ pub(crate) async fn create_agent_session(
         up = state.db.get_code_session(&id)?.and_then(|s| s.created_by);
     }
     // Workers a team dispatched are that team's pool, counted there (teams/dispatch.rs).
-    if state.db.count_created_by(creator_id)? - teams::dispatched_by(state, creator_id) >= MAX_CREATED_SESSIONS {
-        anyhow::bail!("a session may create at most {MAX_CREATED_SESSIONS} sessions");
+    let live = live_created_count(state, creator_id)?;
+    if live >= MAX_CREATED_SESSIONS {
+        anyhow::bail!(
+            "a session may have at most {MAX_CREATED_SESSIONS} running sessions it created ({live} are running now); archive or stop one of them to free a slot"
+        );
     }
     let agent = agent.map(str::to_owned).unwrap_or_else(|| creator.agent.clone());
     // Callers see models as picker keys (`pb-<id>`); the session stores the bare id. An id the
