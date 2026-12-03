@@ -184,4 +184,19 @@ mod tests {
         store_admitted(&db, &ok, "").unwrap();
         assert_eq!(list(&db).unwrap().len(), 2);
     }
+    #[test]
+    fn a_list_from_a_host_whose_founder_was_removed_by_a_descendant_still_joins() {
+        let (f, a) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let mut founder = Member::admit("f", &f, "mesh", "f", "founder", &f.sign_pub_hex(), "n", None);
+        let desc = Member::admit("f", &f, "mesh", "a", "a", &a.sign_pub_hex(), "n", None);
+        founder.mark_removed("a", &a);
+        let host = temp_db();
+        upsert(&host, &founder).unwrap();
+        upsert(&host, &desc).unwrap();
+        let sent = trusted_list(&host, "mesh", "a").unwrap();
+        assert_eq!(sent.len(), 2, "both rows are sent");
+        let joiner = temp_db();
+        store_admitted(&joiner, &sent, "").unwrap();
+        assert!(get(&joiner, "f").unwrap().unwrap().is_removed());
+    }
 }

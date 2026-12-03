@@ -295,15 +295,29 @@ pub fn verify_chain(trusted: &[Member], batch: &[Member]) -> Result<(), String> 
             return Err(m.node_id.clone());
         }
     }
+    // Admissions first, then removals. A removal is signed by another member whose own admission
+    // may trace back to the member being removed (the founder removed by a descendant), so a new
+    // record is first admitted without its removal; the removal is checked once the chain stands.
+    let is_new = |m: &Member| !trusted.iter().any(|t| t.node_id == m.node_id);
+    let admission = |m: &Member| {
+        let mut a = m.clone();
+        if is_new(m) {
+            a.removed_by = None;
+            a.removed_at = None;
+            a.removed_sig = None;
+        }
+        a
+    };
     let mut pending: Vec<&Member> = batch.iter().collect();
     while !pending.is_empty() {
         let mut next = Vec::new();
         let mut progressed = false;
         for m in pending {
-            match verify_incoming(&known, m) {
+            let a = admission(m);
+            match verify_incoming(&known, &a) {
                 Ok(true) => {
                     known.retain(|k| k.node_id != m.node_id);
-                    known.push(m.clone());
+                    known.push(a);
                     progressed = true;
                 }
                 Ok(false) => next.push(m),
@@ -314,6 +328,11 @@ pub fn verify_chain(trusted: &[Member], batch: &[Member]) -> Result<(), String> 
             return Err(next[0].node_id.clone());
         }
         pending = next;
+    }
+    for m in batch.iter().filter(|m| m.is_removed() && is_new(m)) {
+        if !matches!(verify_incoming(&known, m), Ok(true)) {
+            return Err(m.node_id.clone());
+        }
     }
     Ok(())
 }
@@ -548,5 +567,22 @@ mod tests {
         assert!(trusted_baseline(&stored, "b").is_empty());
         // A node with no row of its own still finds the founder.
         assert!(!trusted_baseline(&stored, "").is_empty());
+    }
+    #[test]
+    fn a_founder_removed_by_a_descendant_still_verifies_in_a_fresh_list() {
+        let (f, a, _b, recs) = chain();
+        let mut removed = recs[0].clone();
+        removed.mark_removed("a", &a);
+        let list = vec![removed.clone(), recs[1].clone(), recs[2].clone()];
+        assert!(verify_chain(&[], &list).is_ok(), "the removal needs a, whose admission needs f: admissions first");
+        // A forged removal on that list is still refused.
+        let mut forged = removed.clone();
+        forged.removed_sig = Some(recs[1].sig.clone());
+        let bad = vec![forged, recs[1].clone(), recs[2].clone()];
+        assert_eq!(verify_chain(&[], &bad).unwrap_err(), "f");
+        // And a removal by someone who is not in the list at all.
+        let mut orphan = recs[0].clone();
+        orphan.mark_removed("x", &f);
+        assert!(verify_chain(&[], &[orphan]).is_err());
     }
 }

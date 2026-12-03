@@ -1251,6 +1251,8 @@ mod tests {
         let mut got = stored(&b);
         got.sort();
         assert_eq!(got, ["a", "f"], "the forged member was not stored, the verified ones were");
+        let vv = b.with_conn(|c| version_vector(c)).unwrap();
+        assert!(ops.iter().all(|o| vv.get(&o.o).copied().unwrap_or(0) >= o.s), "dropped ops are acknowledged, so they are not resent");
         assert!(b.get_conversation(&conv.id).unwrap().is_some(), "the rest of the batch arrived");
     }
 
