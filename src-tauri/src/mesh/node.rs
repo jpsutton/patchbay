@@ -2617,6 +2617,12 @@ impl Inner {
         app_version: Option<String>,
         token: CancellationToken,
     ) -> Result<()> {
+        // Fail closed: nothing here limits a phone to its scope yet, so serving a scoped one would
+        // give it full access. The refusal goes when the gateway enforces the scope.
+        if members::get(&self.db, &node)?.is_some_and(|m| m.is_scoped()) {
+            let _ = send(&mut sec, &link, &Msg::Rejected { reason: "this Patchbay can't enforce this device's limit yet; update it".into() });
+            bail!("{} has a scope this build can't enforce yet", name);
+        }
         let (tx, mut rx) = mpsc::unbounded_channel();
         let kill = token.child_token();
         if let Some(v) = app_version {

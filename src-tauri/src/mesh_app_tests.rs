@@ -1029,11 +1029,10 @@ async fn a_scoped_phone_is_not_admitted_while_a_computer_predates_scopes() {
     assert!(!p.client.is_member());
 }
 
-/// With every computer reporting support, a scoped phone is admitted and connects at the scoped
-/// protocol version, the version taken from its record. Nothing limits it yet (PR 1 changes no
-/// behaviour), so it still reads the index.
+/// With every computer reporting support, a scoped phone is admitted, but nothing enforces the
+/// scope yet, so the gateway refuses to serve it at all rather than serve it as a full phone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_scoped_phone_connects_at_the_scoped_version_when_every_computer_supports_it() {
+async fn a_scoped_phone_is_admitted_but_never_served_until_a_gateway_enforces_scopes() {
     let (a, b) = (node("alpha-sc"), node("bravo-sc"));
     link(&a, &b).await;
     let p = phone();
@@ -1049,12 +1048,13 @@ async fn a_scoped_phone_connects_at_the_scoped_version_when_every_computer_suppo
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(admitted, "A never admitted the scoped phone");
-    until("phone admitted", 10, || p.client.is_member()).await;
-    until("phone online", 10, || p.client.status()["phase"] == "online").await;
     let rec = members::get(&a.state.db, &pid).unwrap().unwrap();
     assert!(rec.is_scoped() && rec.is_remote());
     until("B knows the scoped record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
-    p.client.rpc("remote.index", Value::Null).await.unwrap();
+    // The phone connects at the scoped version (taken from its record) and is then turned away.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_ne!(p.client.status()["phase"], "online", "a scoped phone was served without its scope enforced");
+    assert!(p.client.rpc("remote.index", Value::Null).await.is_err());
 }
 
 /// Once a mesh has a scoped phone, a computer that predates scopes may not join: it would read the
