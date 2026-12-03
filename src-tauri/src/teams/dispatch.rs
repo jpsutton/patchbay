@@ -527,7 +527,8 @@ pub fn is_active_dispatched_worker_in(data_dir: &std::path::Path, session: &str)
 }
 
 /// How many of the sessions `desk` created were dispatched workers, which don't count toward the
-/// creator's cap. Only sessions that still exist and are recorded under `desk` are counted.
+/// creator's cap. (The cap itself counts live children: [`dispatched_among`]; this is its test oracle.) Only sessions that still exist and are recorded under `desk` are counted.
+#[cfg(test)]
 pub fn dispatched_by(state: &AppState, desk: &str) -> i64 {
     let Some(t) = open_if_any(state) else { return 0 };
     t.dispatched_sessions(desk)
@@ -535,6 +536,13 @@ pub fn dispatched_by(state: &AppState, desk: &str) -> i64 {
         .iter()
         .filter(|id| state.db.get_code_session(id).ok().flatten().is_some_and(|s| s.created_by.as_deref() == Some(desk)))
         .count() as i64
+}
+
+/// Of `ids`, the sessions `desk` created that were dispatched workers: the ones [`dispatched_by`]
+/// takes out of the cap, restricted to those a live count (see `live_created_count`) holds.
+pub fn dispatched_among(state: &AppState, desk: &str, ids: &[String]) -> i64 {
+    let Some(t) = open_if_any(state) else { return 0 };
+    t.dispatched_sessions(desk).unwrap_or_default().iter().filter(|id| ids.contains(id)).count() as i64
 }
 
 /// Validate that an agent and model choice matches the seat's configured agent or one of its choices,

@@ -1362,6 +1362,13 @@ impl Db {
         Ok(self.conn().query_row("SELECT COUNT(*) FROM code_sessions WHERE created_by = ?1", [creator], |r| r.get(0))?)
     }
 
+    /// The ids of `creator`'s created sessions that are not archived (a deleted one has no row).
+    pub fn unarchived_created_by(&self, creator: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut q = conn.prepare("SELECT id FROM code_sessions WHERE created_by = ?1 AND archived_at IS NULL")?;
+        Ok(q.query_map([creator], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Records the session whose agent created `id`.
     pub fn set_code_session_created_by(&self, id: &str, creator: &str) -> Result<()> {
         self.conn().execute("UPDATE code_sessions SET created_by = ?2 WHERE id = ?1", params![id, creator])?;
