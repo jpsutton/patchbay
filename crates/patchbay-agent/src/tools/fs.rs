@@ -279,6 +279,9 @@ fails. Prefer Edit for partial changes. Do not create documentation files unless
         if let Some(m) = crate::tools::foreign_refusal(&ctx.session, file) {
             return ToolOutput::error(m);
         }
+        if let Some(m) = crate::tools::protected_refusal(&ctx.session, file) {
+            return ToolOutput::error(m);
+        }
         let session = &ctx.session;
         let path = session.resolve(file);
         if let Err(e) = check_fresh(session, &path) {
@@ -319,6 +322,9 @@ fn plan_edit(input: &Value, session: &Session) -> Result<Planned, String> {
         return Err("file_path, old_string and new_string are required".into());
     };
     if let Some(m) = crate::tools::foreign_refusal(session, file) {
+        return Err(m);
+    }
+    if let Some(m) = crate::tools::protected_refusal(session, file) {
         return Err(m);
     }
     let path = session.resolve(file);

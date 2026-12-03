@@ -286,6 +286,11 @@ impl Agent {
             }
             let mut failed = Vec::new();
             if revert_files {
+                // Refuse before touching anything, so history and snapshots survive for a retry.
+                let data = s.host.data_dir();
+                if let Some(path) = prompts[target..].iter().flat_map(|p| p.files.keys()).find(|k| crate::tools::protected_path(&data, k)) {
+                    return Err(RpcError::invalid_params(&format!("cannot revert {}: one of Patchbay's own data files", path.display())));
+                }
                 for p in prompts[target..].iter().rev() {
                     for (path, old) in &p.files {
                         let r = match old {
