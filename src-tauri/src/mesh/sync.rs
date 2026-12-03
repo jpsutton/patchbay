@@ -560,57 +560,33 @@ fn apply_batch(conn: &mut Connection, ops: &[Op], defaults: &dyn LocalDefaults) 
             Vec::new()
         }).push(op);
     }
+    // A member row can wait on another row of this same batch (an offline node may see a member and
+    // the descendant that removed it for the first time together): such rows are put aside and tried
+    // again once the rest has been written, for as long as that makes progress.
+    let mut waiting: Vec<((String, String), Vec<&Op>)> = Vec::new();
     for key in order {
-        let group = &groups[&key];
-        let Some(t) = table(&key.0) else { continue };
-        tx.execute_batch("SAVEPOINT row")?;
-        let prev_host: Option<(Option<String>, Option<String>)> =
-            (t.name == "code_sessions" && group.iter().any(|o| o.c == "host_node")).then(|| {
-                tx.query_row("SELECT host_node, cwd FROM code_sessions WHERE id = ?1", [&key.1], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })
-                .optional()
-                .ok()
-                .flatten()
-                .unwrap_or((None, None))
-            });
-        let outcome = match apply_row(&tx, t, &key.1, group, defaults) {
-            Ok(RowOutcome::Changed) if t.name == "mesh_members" => {
-                match member_verdict(&tx, &mut known, established, &key.1, group)? {
-                    MemberVerdict::Accept => RowOutcome::Changed,
-                    // A member record whose approver isn't known yet waits like any row without its parent.
-                    MemberVerdict::Park => RowOutcome::Park,
-                    // One that can't be verified is dropped alone: older builds stored and synced rows
-                    // like it, and one of them must not stop everything else from arriving.
-                    MemberVerdict::Drop => {
-                        tx.execute_batch("ROLLBACK TO row; RELEASE row")?;
-                        continue;
-                    }
-                }
-            }
-            Ok(o) => o,
-            Err(_) => RowOutcome::Park,
-        };
-        match outcome {
-            RowOutcome::Changed => {
-                tx.execute_batch("RELEASE row")?;
-                if let Some((host, cwd)) = prev_host {
-                    out.host_changes.push((key.1.clone(), host, cwd));
-                }
-                out.tables.insert(key.0.clone());
-                out.rows.push(key);
-            }
-            RowOutcome::Unchanged => tx.execute_batch("RELEASE row")?,
-            RowOutcome::Park => {
-                tx.execute_batch("ROLLBACK TO row; RELEASE row")?;
-                let parked: Vec<Op> = group.iter().map(|o| (*o).clone()).collect();
-                tx.execute(
-                    "INSERT INTO sync_parked (ops_json, created_at) VALUES (?1, ?2)",
-                    params![serde_json::to_string(&parked)?, crate::db::now_ms()],
-                )?;
-                out.parked += 1;
+        let group = groups[&key].clone();
+        if let GroupResult::Waiting = apply_group(&tx, defaults, &mut known, established, &mut out, key.clone(), &group)? {
+            waiting.push((key, group));
+        }
+    }
+    let mut progressed = true;
+    while progressed && !waiting.is_empty() {
+        progressed = false;
+        for (key, group) in std::mem::take(&mut waiting) {
+            match apply_group(&tx, defaults, &mut known, established, &mut out, key.clone(), &group)? {
+                GroupResult::Done => progressed = true,
+                GroupResult::Waiting => waiting.push((key, group)),
             }
         }
+    }
+    for (_, group) in waiting {
+        let parked: Vec<Op> = group.iter().map(|o| (*o).clone()).collect();
+        tx.execute(
+            "INSERT INTO sync_parked (ops_json, created_at) VALUES (?1, ?2)",
+            params![serde_json::to_string(&parked)?, crate::db::now_ms()],
+        )?;
+        out.parked += 1;
     }
     let mut max_h = 0;
     let mut by_origin: HashMap<&str, i64> = HashMap::new();
@@ -631,6 +607,79 @@ fn apply_batch(conn: &mut Connection, ops: &[Op], defaults: &dyn LocalDefaults) 
     tx.execute("UPDATE sync_meta SET hlc = max(hlc, ?1), applying = 0", [max_h])?;
     tx.commit()?;
     Ok(out)
+}
+
+/// What became of one row's changes.
+enum GroupResult {
+    Done,
+    /// A member row whose approver or remover isn't known yet.
+    Waiting,
+}
+
+/// Write one row's changes from a batch, verifying a member row before it is kept: accepted, parked
+/// (its parent or approver is not here yet) or dropped (see [`member_verdict`]).
+fn apply_group(
+    tx: &Connection,
+    defaults: &dyn LocalDefaults,
+    known: &mut Vec<super::members::Member>,
+    established: bool,
+    out: &mut Applied,
+    key: (String, String),
+    group: &[&Op],
+) -> Result<GroupResult> {
+    let Some(t) = table(&key.0) else { return Ok(GroupResult::Done) };
+    tx.execute_batch("SAVEPOINT row")?;
+    let prev_host: Option<(Option<String>, Option<String>)> =
+        (t.name == "code_sessions" && group.iter().any(|o| o.c == "host_node")).then(|| {
+            tx.query_row("SELECT host_node, cwd FROM code_sessions WHERE id = ?1", [&key.1], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or((None, None))
+        });
+    let outcome = match apply_row(tx, t, &key.1, group, defaults) {
+        Ok(RowOutcome::Changed) if t.name == "mesh_members" => {
+            match member_verdict(tx, known, established, &key.1, group)? {
+                MemberVerdict::Accept => RowOutcome::Changed,
+                // A member record whose approver isn't known yet waits like any row without its parent.
+                MemberVerdict::Park => {
+                    tx.execute_batch("ROLLBACK TO row; RELEASE row")?;
+                    return Ok(GroupResult::Waiting);
+                }
+                // One that can't be verified is dropped alone: older builds stored and synced rows
+                // like it, and one of them must not stop everything else from arriving.
+                MemberVerdict::Drop => {
+                    tx.execute_batch("ROLLBACK TO row; RELEASE row")?;
+                    return Ok(GroupResult::Done);
+                }
+            }
+        }
+        Ok(o) => o,
+        Err(_) => RowOutcome::Park,
+    };
+    match outcome {
+        RowOutcome::Changed => {
+            tx.execute_batch("RELEASE row")?;
+            if let Some((host, cwd)) = prev_host {
+                out.host_changes.push((key.1.clone(), host, cwd));
+            }
+            out.tables.insert(key.0.clone());
+            out.rows.push(key);
+        }
+        RowOutcome::Unchanged => tx.execute_batch("RELEASE row")?,
+        RowOutcome::Park => {
+            tx.execute_batch("ROLLBACK TO row; RELEASE row")?;
+            let parked: Vec<Op> = group.iter().map(|o| (*o).clone()).collect();
+            tx.execute(
+                "INSERT INTO sync_parked (ops_json, created_at) VALUES (?1, ?2)",
+                params![serde_json::to_string(&parked)?, crate::db::now_ms()],
+            )?;
+            out.parked += 1;
+        }
+    }
+    Ok(GroupResult::Done)
 }
 
 /// A member batch that cannot be judged and is refused whole (the failing node id only).
@@ -679,7 +728,20 @@ fn member_verdict(tx: &Connection, known: &mut Vec<super::members::Member>, esta
             known.push(m);
             MemberVerdict::Accept
         }
-        Ok(false) => MemberVerdict::Park,
+        Ok(false) => {
+            // Its removal (or its approver) is not known yet, but if its own admission verifies, its
+            // key can already vouch for the rows that wait on it (they may be what its removal needs).
+            if !known.iter().any(|k| k.node_id == m.node_id) {
+                let mut admission = m;
+                admission.removed_by = None;
+                admission.removed_at = None;
+                admission.removed_sig = None;
+                if matches!(patchbay_mesh::member::verify_incoming(known, &admission), Ok(true)) {
+                    known.push(admission);
+                }
+            }
+            MemberVerdict::Park
+        }
         Err(_) => {
             tracing::warn!("mesh: dropped a member record that failed verification: node {pk}");
             MemberVerdict::Drop
@@ -1409,6 +1471,27 @@ mod tests {
         let err = b.with_conn(|c| apply(c, &ops, &())).unwrap_err();
         assert!(format!("{err:#}").contains("failed verification"), "{err:#}");
         assert_eq!(stored(&b), ["junk"], "nothing of the batch was stored, and the new records did not become founders");
+    }
+
+    #[test]
+    fn a_member_removed_by_its_own_descendant_syncs_to_a_node_that_saw_neither() {
+        use patchbay_mesh::keys::Identity;
+        let (a, b) = (temp_db(), temp_db());
+        let (f, a_id, b_id) = (Identity::generate().unwrap(), Identity::generate().unwrap(), Identity::generate().unwrap());
+        let founder = member("f", &f, "f", &f);
+        let mut mid = member("m", &f, "f", &a_id);
+        let desc = member("d", &a_id, "m", &b_id);
+        // "d" (admitted by "m") removes "m", its own approver. A node that missed both sees them first now.
+        mid.mark_removed("d", &b_id);
+        for r in [&founder, &mid, &desc] {
+            super::super::members::upsert(&a, r).unwrap();
+        }
+        let ops = ops_for(&a, &b);
+        b.with_conn(|c| apply(c, &ops, &())).unwrap();
+        let mut got = stored(&b);
+        got.sort();
+        assert_eq!(got, ["d", "f", "m"], "all three arrived, none parked for ever");
+        assert!(super::super::members::get(&b, "m").unwrap().unwrap().is_removed());
     }
 
     #[test]

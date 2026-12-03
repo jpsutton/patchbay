@@ -278,9 +278,21 @@ pub fn trusted_baseline(stored: &[Member], me: &str) -> Vec<Member> {
             _ => true,
         });
         if pending.is_empty() || pending.len() == before {
-            return known;
+            break;
         }
     }
+    // The root was anchored on its admission alone; its removal (if any) is trusted only once it
+    // verifies against the chain built under it, else the row is carried without it.
+    if let Some(r) = root {
+        if r.is_removed() && !matches!(verify_against(&known, r), Ok(true)) {
+            if let Some(k) = known.iter_mut().find(|k| k.node_id == r.node_id) {
+                k.removed_by = None;
+                k.removed_at = None;
+                k.removed_sig = None;
+            }
+        }
+    }
+    known
 }
 
 /// Verify a batch of records in chain order before any of them is stored (founder first, then each
@@ -329,7 +341,8 @@ pub fn verify_chain(trusted: &[Member], batch: &[Member]) -> Result<(), String> 
         }
         pending = next;
     }
-    for m in batch.iter().filter(|m| m.is_removed() && is_new(m)) {
+    let has_removal = |m: &Member| m.removed_by.is_some() || m.removed_at.is_some() || m.removed_sig.is_some();
+    for m in batch.iter().filter(|m| has_removal(m) && is_new(m)) {
         if !matches!(verify_incoming(&known, m), Ok(true)) {
             return Err(m.node_id.clone());
         }
@@ -584,5 +597,26 @@ mod tests {
         let mut orphan = recs[0].clone();
         orphan.mark_removed("x", &f);
         assert!(verify_chain(&[], &[orphan]).is_err());
+    }
+    #[test]
+    fn partial_removal_fields_on_a_new_list_record_are_refused_and_a_forged_root_removal_is_not_trusted() {
+        let (_f, a, _b, recs) = chain();
+        // A new record with only removed_sig set (removed_at absent) cannot sneak in.
+        let mut partial = recs[2].clone();
+        partial.removed_sig = Some(recs[1].sig.clone());
+        let list = vec![recs[0].clone(), recs[1].clone(), partial];
+        assert_eq!(verify_chain(&[], &list).unwrap_err(), "b");
+        // The baseline carries a founder's forged removal without it.
+        let mut stored = recs.clone();
+        stored[0].removed_by = Some("a".into());
+        stored[0].removed_at = Some(1);
+        stored[0].removed_sig = Some(recs[1].sig.clone());
+        let base = trusted_baseline(&stored, "b");
+        assert_eq!(base.len(), 3);
+        assert!(!base.iter().find(|m| m.node_id == "f").unwrap().is_removed(), "unverified removal not trusted");
+        // A valid removal of the founder by a descendant is kept.
+        let mut valid = recs.clone();
+        valid[0].mark_removed("a", &a);
+        assert!(trusted_baseline(&valid, "b").iter().find(|m| m.node_id == "f").unwrap().is_removed());
     }
 }
