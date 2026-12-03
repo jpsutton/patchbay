@@ -51,20 +51,47 @@ pub fn is_symlink(path: &Path) -> bool {
 }
 
 /// Make `dir` (and its parents, as needed) and keep the folder itself to this user: 0700 on unix.
-/// A folder made by an older version, or by the OS default (0755), is tightened. Failing to
-/// tighten one this user does not own is not an error: the files inside are 0600 regardless.
+/// A folder made by an older version, or by the OS default (0755), is tightened, but only one this
+/// user owns: a shared folder set up by someone else is left as it is (the files inside are 0600
+/// regardless) and the app says so in its log. Failing to tighten is not an error for that reason.
 pub fn private_dir(dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if std::fs::metadata(dir)?.permissions().mode() & 0o077 != 0
-            && let Err(e) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-        {
-            tracing::warn!("could not make {} private (0700): {e}", dir.display());
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = std::fs::metadata(dir)?;
+        if meta.permissions().mode() & 0o077 != 0 {
+            // SAFETY: geteuid has no preconditions.
+            let mine = meta.uid() == unsafe { libc::geteuid() };
+            if !mine {
+                tracing::warn!("{} is not owned by this user, so it is left as it is (not made 0700)", dir.display());
+            } else if let Err(e) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) {
+                tracing::warn!("could not make {} private (0700): {e}", dir.display());
+            }
         }
     }
     Ok(())
+}
+
+/// Open (creating) a lock file without following a symlink at its path and without truncating it.
+pub fn open_lock(path: &Path) -> io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW);
+    opts.open(path)
+}
+
+/// Remove temp files a crashed `write_atomic` of `name` left in `dir`.
+pub fn remove_stale_tmp(dir: &Path, name: &str) {
+    let prefix = format!(".{name}.");
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let f = e.file_name().to_string_lossy().into_owned();
+        if f.starts_with(&prefix) && f.ends_with(".tmp") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -140,6 +167,33 @@ mod tests {
         private_dir(&inner).unwrap();
         assert_eq!(mode(&inner), 0o700, "an older, wider folder is tightened");
         assert_eq!(std::fs::metadata(&inner).unwrap().uid(), std::fs::metadata(&d).unwrap().uid());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn a_lock_file_is_not_opened_through_a_symlink_and_keeps_its_content() {
+        let d = dir("owner-lock");
+        let victim = d.join("victim");
+        std::fs::write(&victim, "keep me").unwrap();
+        let lock = d.join("instance.lock");
+        symlink(&victim, &lock).unwrap();
+        assert!(open_lock(&lock).is_err(), "a symlink is not opened");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me", "and its target is not truncated");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::write(&lock, "pid").unwrap();
+        open_lock(&lock).unwrap();
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), "pid", "a real lock file is not truncated");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn stale_temp_files_of_a_crashed_write_are_removed() {
+        let d = dir("owner-stale");
+        std::fs::write(d.join(".shares.json.99.abcd.tmp"), "x").unwrap();
+        std::fs::write(d.join(".other.json.99.abcd.tmp"), "x").unwrap();
+        std::fs::write(d.join("shares.json"), "[]").unwrap();
+        remove_stale_tmp(&d, "shares.json");
+        assert!(!d.join(".shares.json.99.abcd.tmp").exists());
+        assert!(d.join(".other.json.99.abcd.tmp").exists() && d.join("shares.json").exists(), "only that file's leftovers go");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -140,6 +140,8 @@ impl ShareRegistry {
     /// Phase-1 `/share/{token}` link recorded before this build) yields a current, routable link.
     pub fn load(data_dir: &Path, base_url: String, node_id: String) -> Self {
         let file = data_dir.join(SHARES_FILE);
+        // A crash between creating the temp file and renaming it left one behind.
+        crate::owner_file::remove_stale_tmp(data_dir, SHARES_FILE);
         let mut records = HashMap::new();
         if let Ok(text) = std::fs::read_to_string(&file) {
             if let Ok(list) = serde_json::from_str::<Vec<ShareRecord>>(&text) {

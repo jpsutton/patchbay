@@ -5101,7 +5101,7 @@ pub fn lock_data_dir(data_dir: &std::path::Path) -> anyhow::Result<bool> {
     use anyhow::Context as _;
     // 0700: the socket and the tokens in it are for this user (pb-20261201-04 F1).
     owner_file::private_dir(data_dir)?;
-    let lock = std::fs::File::create(data_dir.join("instance.lock"))?;
+    let lock = owner_file::open_lock(&data_dir.join("instance.lock"))?;
     match lock.try_lock() {
         Ok(()) => {
             std::mem::forget(lock);
