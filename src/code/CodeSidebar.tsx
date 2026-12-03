@@ -162,7 +162,11 @@ export function CodeSidebar() {
     (s: CodeSession): SessionStatus => statusOf(rowStatus(code[s.id], codeLive[s.id])),
     [code, codeLive],
   );
-  const agentIds = useMemo(() => [...new Set(sessions.map((s) => s.agent))].sort(), [sessions]);
+  // The saved agent stays listed even with no sessions now, so the select never hides an active filter.
+  const agentIds = useMemo(
+    () => [...new Set([...sessions.map((s) => s.agent), ...(view.agent ? [view.agent] : [])])].sort(),
+    [sessions, view.agent],
+  );
 
   const matching = useMemo(
     () =>
@@ -259,18 +263,25 @@ export function CodeSidebar() {
   );
   const searching = query.trim() !== "";
   // While searching, a group with no match is left out.
-  // Any sort but "My order" lists the folders flat in that order; the saved layout is left alone.
+  // A sort other than "My order" orders the folders, the folders inside each group, and the groups
+  // themselves (by their first folder for a name sort). Which folders sit in which group stays.
   const top = useMemo<TopItem[]>(() => {
     if (byAgent) return [];
-    if (view.sort !== "manual") {
-      const groupOf = new Map(byRecency.map((g) => [g.sessions, g]));
-      return sortFolders(byRecency.map((g) => g.sessions), view.sort, statusFor).map((l) => ({
-        type: "folder" as const,
-        key: groupOf.get(l)!.layoutKey,
-      }));
-    }
-    return arranged.top.filter((t) => t.type === "folder" || !searching || t.children.length > 0);
-  }, [arranged, searching, byAgent, view.sort, byRecency, statusFor]);
+    const base = arranged.top.filter((t) => t.type === "folder" || !searching || t.children.length > 0);
+    if (view.sort === "manual") return base;
+    /** `items` in the sort's order; an item with no sessions goes last. */
+    const order = <T,>(items: T[], sessionsOf: (x: T) => CodeSession[]): T[] => {
+      const lists = new Map(items.map((x) => [x, sortSessions(sessionsOf(x), "folder", statusFor)]));
+      const sorted = sortFolders([...lists.values()].filter((l) => l.length > 0), view.sort, statusFor);
+      const known = sorted.map((l) => items.find((x) => lists.get(x) === l)!);
+      return [...known, ...items.filter((x) => lists.get(x)!.length === 0)];
+    };
+    const sessionsOfKey = (k: string) => byLayoutKey.get(k)?.sessions ?? [];
+    const sortedKeys = (keys: string[]) => order(keys, sessionsOfKey);
+    return order(base, (t) => (t.type === "folder" ? sessionsOfKey(t.key) : t.children.flatMap(sessionsOfKey))).map(
+      (t) => (t.type === "group" ? { ...t, children: sortedKeys(t.children) } : t),
+    );
+  }, [arranged, searching, byAgent, view.sort, byLayoutKey, statusFor]);
   /** Every folder on screen, in the order shown. */
   const groups = useMemo<Group[]>(
     () =>
