@@ -95,6 +95,7 @@ pub const TABLES: &[Table] = &[
             "removed_at",
             "removed_sig",
             "role",
+            "scope",
         ],
     },
     Table { name: "mesh_secrets", pk: &["account"], cols: &["gen", "nonce", "ct", "digest"] },
