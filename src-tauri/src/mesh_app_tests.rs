@@ -1353,6 +1353,14 @@ async fn the_host_rechecks_a_forwarded_call_against_the_phones_own_record() {
         .rpc(&bn, "code.set_permission_mode", json!({ "id": sid, "mode": "always-approve", "origin": "ghost" }))
         .await;
     assert!(format!("{:#}", e.unwrap_err()).contains("hasn't synced"));
+    // Listing folders and host info are judged the same way: no record, or a stricter one, is refused.
+    for method in ["fs.dirs", "host.info", "code.new_options"] {
+        let e = a.state.mesh.rpc(&bn, method, json!({ "origin": "ghost" })).await;
+        assert!(format!("{:#}", e.unwrap_err()).contains("hasn't synced"), "{method}");
+        let e = a.state.mesh.rpc(&bn, method, json!({ "origin": pid, "scope": "folders:/tmp" })).await;
+        assert!(format!("{:#}", e.unwrap_err()).contains("isn't available"), "{method}");
+        a.state.mesh.rpc(&bn, method, json!({ "origin": pid, "scope": "own" })).await.unwrap_or_else(|e| panic!("{method}: {e:#}"));
+    }
     // No origin: not a phone's call, so not judged here.
     assert!(host_gate(&b.state.db, "code.set_permission_mode", &json!({ "id": sid })).is_ok());
     // A chat turn forwarded to this host is judged the same way: by the phone's own record and the

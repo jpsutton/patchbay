@@ -4289,7 +4289,7 @@ impl mesh::RpcHandler for MeshRpc {
         let id = || param(&p, "id").map(str::to_owned);
         // A call a gateway passed on for a scoped phone is re-checked here, against both the scope the
         // gateway attested and the phone's own trusted record (R1). Calls with no phone origin pass.
-        if method.starts_with("code.") {
+        if method.starts_with("code.") || matches!(method.as_str(), "host.info" | "fs.dirs") {
             gateway::host_gate(&state.db, &method, &p)?;
         }
         match method.as_str() {
