@@ -84,6 +84,9 @@ const PRE_AUTH_SLOTS: usize = 8;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// A request must produce its response within this; a body that never arrives is cut here.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// An HTTP connection (not a WebSocket) lives at most this long, so a peer that stops reading a
+/// response cannot hold a slot. Generous: shares can be large files on slow links.
+const CONNECTION_DEADLINE: Duration = Duration::from_secs(300);
 /// Subprotocol the server selects; the credential rides in a second one (`AUTH_PROTOCOL_PREFIX`).
 const WS_PROTOCOL: &str = "patchbay.v1";
 const AUTH_PROTOCOL_PREFIX: &str = "patchbay.auth.";
@@ -170,6 +173,11 @@ impl Drop for Slot {
 /// is a pre-auth slot. Every response but a 101 says `Connection: close`, so a finished request
 /// does not park an unauthenticated connection; browsers just open a new one per request.
 pub(crate) async fn serve_listener(listener: tokio::net::TcpListener, app: Router, slots: Slots) {
+    serve_listener_for(listener, app, slots, CONNECTION_DEADLINE).await
+}
+
+/// `serve_listener` with the HTTP connection lifetime as a parameter (a test shortens it).
+async fn serve_listener_for(listener: tokio::net::TcpListener, app: Router, slots: Slots, deadline: Duration) {
     use hyper_util::rt::{TokioIo, TokioTimer};
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -197,12 +205,14 @@ pub(crate) async fn serve_listener(listener: tokio::net::TcpListener, app: Route
             }))
             .layer(axum::Extension(axum::extract::ConnectInfo(peer)));
         tokio::spawn(async move {
-            let _ = hyper::server::conn::http1::Builder::new()
+            // The deadline also bounds a peer that stops reading a response. It ends at an upgrade
+            // (the connection future completes then), so a WebSocket lives on.
+            let conn = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(HEADER_READ_TIMEOUT)
                 .serve_connection(TokioIo::new(stream), hyper_util::service::TowerToHyperService::new(app))
-                .with_upgrades()
-                .await;
+                .with_upgrades();
+            let _ = tokio::time::timeout(deadline, conn).await;
             drop(slot);
         });
     }
@@ -1055,6 +1065,7 @@ mod tests {
         assert_eq!(PRE_AUTH_SLOTS, 8);
         assert_eq!(HEADER_READ_TIMEOUT, Duration::from_secs(10));
         assert_eq!(REQUEST_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(CONNECTION_DEADLINE, Duration::from_secs(300));
     }
 
     #[tokio::test]
@@ -1215,6 +1226,27 @@ mod tests {
                 break;
             }
             assert!(std::time::Instant::now() < deadline, "slot did not free");
+        }
+    }
+
+    /// A peer that requests a big response and never reads it loses its connection at the deadline.
+    #[tokio::test]
+    async fn a_stalled_reader_is_cut_and_its_slot_freed() {
+        let big = || async { axum::body::Body::from(vec![b'a'; 64 * 1024 * 1024]) };
+        let app = Router::new().route("/big", get(big));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let slots = Slots::counting_loopback();
+        tokio::spawn(serve_listener_for(l, app, slots.clone(), Duration::from_secs(1)));
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("GET /big HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes()).await.unwrap();
+        // Never read. The slot is held until the deadline, then freed.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(slots.0.lock().unwrap().values().sum::<usize>(), 1, "held while the response is stuck");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !slots.0.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "slot not freed after the connection deadline");
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
