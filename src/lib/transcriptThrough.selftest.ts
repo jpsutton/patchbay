@@ -3,7 +3,7 @@
  *
  * pb-20261109-02: a saved transcript says how far it goes (`through`), so the host can send a
  * window the turns after it. The store must stamp the point of the event being applied, and must
- * not stamp one on a view that has a gap in it. The store needs the app to run, so this reads its
+ * not save a view that has a gap in it. The store needs the app to run, so this reads its
  * source, as attachStoppedSession.selftest.ts does.
  */
 // @ts-expect-error — node:fs has no types in this app config
@@ -24,7 +24,8 @@ const between = (from: string, to: string) => {
 
 // The saved view reaches the point of the event the reducer is applying, unless it has a gap.
 const save = between("function saveTranscript(", "/** The saved transcript:");
-assert(/slimTranscript\([^)]*gapped\.has\(id\) \? undefined : stepPoint\)/.test(save), `saveTranscript stamps stepPoint unless gapped: ${save}`);
+assert(/gapped\.has\(id\)\) return;/.test(save), `saveTranscript does not save a view with a gap: ${save}`);
+assert(/slimTranscript\([^)]*, stepPoint\)/.test(save), `saveTranscript stamps the point of the event being applied: ${save}`);
 
 // Each event is applied with its own point.
 const apply = between("applyCodeEvents: (id, events, points) =>", "One store update for the whole batch");

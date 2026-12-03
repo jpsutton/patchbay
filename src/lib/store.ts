@@ -315,9 +315,10 @@ let stepPoint: EventPoint | undefined;
 
 /** Persist what the transcript shows, so the session renders before the agent replays it. */
 function saveTranscript(id: string, s: CodeState) {
-  if (s.entries.length === 0 || s.partial || s.windowed) return;
-  // A view with a gap in it (events missed, the catch-up not in yet) must not claim to reach this far.
-  const { json, tooBig } = slimTranscript(s.entries, s.toolCalls, s.earlier ?? undefined, undefined, gapped.has(id) ? undefined : stepPoint);
+  // A view with a gap in it (events missed, the catch-up not in yet) is not saved: it would replace the
+  // last whole transcript, and its reach, with one that lacks those events.
+  if (s.entries.length === 0 || s.partial || s.windowed || gapped.has(id)) return;
+  const { json, tooBig } = slimTranscript(s.entries, s.toolCalls, s.earlier ?? undefined, undefined, stepPoint);
   if (tooBig) return saveFailed(id, "transcript still over the size limit after dropping every payload");
   api.saveCodeTranscript(id, json).catch((e) => saveFailed(id, e));
 }
