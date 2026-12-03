@@ -154,6 +154,7 @@ commands! {
     list_messages(conversation_id);
     switch_branch(conversation_id, message_id);
     search_messages(query, limit);
+    search_code_sessions(query, limit);
     send_chat_message(conversation_id, model_ref, text, attachment_ids, parent_id, reasoning_effort, on_event);
     regenerate_reply(conversation_id, model_ref, user_message_id, reasoning_effort, on_event);
     cancel_chat(conversation_id);

@@ -616,13 +616,24 @@ impl Mesh {
     /// What a window opening Code session `id` needs besides its saved transcript: the events
     /// since the last finished turn, or, without a saved transcript, the agent's whole run when
     /// the ring still holds it. Merged, with whether the span is whole (`covered`) and the
-    /// stream's latest point. The same choice a phone's subscribe makes.
-    pub fn code_catch_up(&self, id: &str, has_transcript: bool) -> (Vec<Value>, bool, Option<rmt::Point>) {
+    /// stream's latest point. The same choice a phone's subscribe makes. The last item is the reach of the
+    /// saved transcript the events continue from, when they do: the window checks it against the transcript
+    /// it loaded, which another window may have saved again meanwhile.
+    pub fn code_catch_up(&self, id: &str, has_transcript: bool, use_through: bool) -> (Vec<Value>, bool, Option<rmt::Point>, Option<rmt::Point>) {
+        // How far the saved transcript goes: the events after it, when the ring holds them, are
+        // what it lacks, including turns that ended while no window kept it up to date. Not for a
+        // window that reads the session's own history file: that holds the finished turns already.
+        let through = if use_through { self.0.db.code_transcript_through(id) } else { None };
         let (events, covered, last) = {
             let st = self.0.st.lock().unwrap();
             let Some((ring, _, _)) = st.rings.get(&rmt::session_topic(id)) else {
-                return (Vec::new(), true, None);
+                return (Vec::new(), true, None, None);
             };
+            if has_transcript
+                && let Some(after) = through.as_ref().and_then(|t| ring.after_saved(t))
+            {
+                return (rmt::coalesce(after).into_iter().map(|(_, v)| v).collect(), true, ring.last(), through);
+            }
             let (tail, covered) =
                 ring.tail(|_, p| matches!(p["event"]["type"].as_str(), Some("promptDone" | "sessionReady")));
             let (all, complete) = ring.tail(|_, _| false);
@@ -632,7 +643,8 @@ impl Mesh {
                 (tail, covered, ring.last())
             }
         };
-        (rmt::coalesce(events).into_iter().map(|(_, v)| v).collect(), covered, last)
+        // A saved transcript whose reach the ring cannot continue from lacks the turns in between: not whole.
+        (rmt::coalesce(events).into_iter().map(|(_, v)| v).collect(), covered && !(has_transcript && through.is_some()), last, None)
     }
 
     pub fn member_name(&self, node: &str) -> String {
@@ -2731,6 +2743,12 @@ impl Inner {
     /// else gets a snapshot (finished by [`finish_subscribe`] with the app's data).
     fn plan_subscribe(&self, from: &str, params: &Value) -> Vec<Plan> {
         let reqs = params["topics"].as_array().cloned().unwrap_or_default();
+        // How far each session's saved transcript goes (a short database read, kept out of the lock).
+        let throughs: HashMap<String, rmt::Point> = reqs
+            .iter()
+            .filter_map(|r| r["topic"].as_str()?.strip_prefix("session:"))
+            .filter_map(|id| Some((id.to_owned(), self.db.code_transcript_through(id)?)))
+            .collect();
         let mut st = self.st.lock().unwrap();
         let mut plans = Vec::new();
         for r in reqs {
@@ -2759,23 +2777,31 @@ impl Inner {
                     covered: true,
                     full: None,
                     point: last.or(point),
+                    through: None,
                 });
                 continue;
             }
+            // How far the session's saved transcript goes: what comes after it is what a phone is missing.
+            let reach = topic.strip_prefix("session:").and_then(|id| throughs.get(id));
+            let saved = reach.and_then(|t| ring.and_then(|r| r.after_saved(t)));
+            // The reach the tail continues from, or none.
+            let used = saved.as_ref().and(reach.cloned());
             let (tail, covered, full) = match ring {
+                Some(_) if saved.is_some() => (saved.unwrap_or_default(), true, None),
                 Some(ring) if topic.starts_with("session:") => {
                     let (tail, covered) =
                         ring.tail(|_, p| matches!(p["event"]["type"].as_str(), Some("promptDone" | "sessionReady")));
                     // The whole run, for a session no window has saved a transcript of.
                     let (all, complete) = ring.tail(|_, _| false);
-                    (tail, covered, (complete && !all.is_empty()).then_some(all))
+                    // A saved transcript whose reach the ring cannot continue from lacks the turns in between.
+                    (tail, covered && reach.is_none(), (complete && !all.is_empty()).then_some(all))
                 }
                 // No record of this session's events here (this node started after its turn did, or
                 // dropped the ring when it sat idle): the host fills in what the turn has done.
                 None if topic.starts_with("session:") => (Vec::new(), false, None),
                 _ => (Vec::new(), true, None),
             };
-            plans.push(Plan { topic, delta: None, tail, covered, full, point: last });
+            plans.push(Plan { topic, delta: None, tail, covered, full, point: last, through: used });
         }
         plans
     }
@@ -2793,6 +2819,7 @@ impl Inner {
             let mut tail = p.tail;
             let mut covered = p.covered;
             let mut point = p.point;
+            let mut through = p.through;
             if let Some(id) = p.topic.strip_prefix("session:") {
                 let h = self.handler.read().unwrap().clone();
                 if let Some(h) = h {
@@ -2809,6 +2836,8 @@ impl Inner {
                     covered = true;
                     let host_point: Option<rmt::Point> = serde_json::from_value(snapshot["attach"]["point"].clone()).ok().flatten();
                     point = host_point.or(point);
+                    // The host's events continue from the reach it saw.
+                    through = serde_json::from_value(snapshot["attach"]["through"].clone()).ok().flatten();
                 }
                 // Without a saved transcript the earlier turns of this run would be missing.
                 if !caught_up
@@ -2844,6 +2873,7 @@ impl Inner {
                 "tail": tail,
                 "covered": covered,
                 "point": point,
+                "through": through,
             }));
         }
         json!({ "results": results })
@@ -3008,6 +3038,8 @@ struct Plan {
     /// The whole stream, when the ring still holds it from its start.
     full: Option<Vec<(String, Value)>>,
     point: Option<rmt::Point>,
+    /// The reach of the saved transcript the tail continues from, when it does.
+    through: Option<rmt::Point>,
 }
 
 fn hostname() -> Option<String> {

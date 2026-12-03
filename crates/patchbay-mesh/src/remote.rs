@@ -170,6 +170,22 @@ impl Ring {
         Some(self.events.iter().filter(|e| e.0 > pt.n).map(|(_, n, p)| (n.clone(), p.clone())).collect())
     }
 
+    /// For a snapshot of a session whose saved transcript shows every event up to `through`: the
+    /// events after it, which that transcript lacks (turns that ended while no window kept it up to
+    /// date). `through` in an earlier stream (the agent has restarted since) means the whole of this
+    /// stream is newer, which only a ring that holds it from its first event can give. `None` when the
+    /// ring cannot say (stale, or it no longer reaches back to `through`): the caller falls back to
+    /// the turn in progress.
+    pub fn after_saved(&self, through: &Point) -> Option<Vec<(String, Value)>> {
+        if self.stale {
+            return None;
+        }
+        if through.s == self.stream {
+            return self.since(through);
+        }
+        (self.complete && !self.events.is_empty()).then(|| self.events.iter().map(|(_, n, p)| (n.clone(), p.clone())).collect())
+    }
+
     /// For a snapshot: the events after the last one matching `boundary` (a finished turn), or
     /// the whole stream when none matches. `covered` is false when the start of that span is gone.
     pub fn tail(&self, boundary: impl Fn(&str, &Value) -> bool) -> (Vec<(String, Value)>, bool) {
@@ -355,6 +371,13 @@ impl Live {
         self.last = now;
         before != (self.status.clone(), self.busy, self.permissions.len(), self.questions.len(), self.stalled) || moved
     }
+}
+
+/// How far a saved Code transcript goes: the point of the last event its view applied. The
+/// window writes it right after the version, so reading it costs a few bytes, not the transcript.
+pub fn saved_through(head: &str) -> Option<Point> {
+    let rest = head.strip_prefix("{\"v\":1,\"through\":")?;
+    serde_json::Deserializer::from_str(rest).into_iter::<Point>().next()?.ok()
 }
 
 #[cfg(test)]
@@ -554,5 +577,46 @@ mod tests {
                 assert_ne!(topic_of(name, &p).as_deref(), Some(TOPIC_INDEX), "{name} {id}");
             }
         }
+    }
+
+    fn point(s: &str, n: u64) -> Point {
+        Point { s: s.into(), n }
+    }
+
+    fn pushed(ring: &mut Ring, s: &str, ns: std::ops::RangeInclusive<u64>) {
+        for n in ns {
+            ring.push(&point(s, n), EV_CODE, &json!({ "codeSessionId": "s", "event": { "type": "update", "n": n }, "_pt": point(s, n) }));
+        }
+    }
+
+    #[test]
+    fn a_saved_transcripts_reach_is_read_from_its_head() {
+        let j = r#"{"v":1,"through":{"s":"ab","n":7},"entries":[{"kind":"user","text":"hi"}],"toolCalls":{}}"#;
+        assert_eq!(saved_through(j), Some(point("ab", 7)));
+        assert_eq!(saved_through(r#"{"v":1,"entries":[],"toolCalls":{}}"#), None, "an older save has no reach");
+        assert_eq!(saved_through(r#"{"v":1,"through":"junk"}"#), None);
+        assert_eq!(saved_through(""), None);
+    }
+
+    #[test]
+    fn events_after_a_saved_transcripts_reach_come_back_when_the_ring_holds_them() {
+        let mut ring = Ring::default();
+        pushed(&mut ring, "a", 1..=10);
+        let after = |p: Point| ring.after_saved(&p).map(|e| e.iter().map(|x| x.1["event"]["n"].as_u64().unwrap()).collect::<Vec<_>>());
+        assert_eq!(after(point("a", 6)), Some(vec![7, 8, 9, 10]), "the turns after the save");
+        assert_eq!(after(point("a", 10)), Some(vec![]), "a save that is up to date");
+        assert_eq!(after(point("old", 99)), Some((1..=10).collect()), "an earlier stream: this whole run is newer");
+    }
+
+    #[test]
+    fn a_ring_that_cannot_reach_back_says_so() {
+        let mut ring = Ring::default();
+        pushed(&mut ring, "a", 5..=10); // starts mid-stream: not complete
+        assert_eq!(ring.after_saved(&point("a", 2)), None, "the events between the save and the ring are gone");
+        assert_eq!(ring.after_saved(&point("old", 1)), None, "an earlier stream and a ring that lacks its start");
+        let mut whole = Ring::default();
+        pushed(&mut whole, "a", 1..=3);
+        whole.mark_stale();
+        assert_eq!(whole.after_saved(&point("a", 1)), None, "a stale ring cannot say nothing came after");
     }
 }

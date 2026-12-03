@@ -3959,6 +3959,61 @@ async fn remote_window_catches_up_and_saves_through_the_host() {
     assert_eq!(a.state.db.code_transcript(&s.id).unwrap().as_deref(), Some("{\"v\":1}"));
 }
 
+/// pb-20261109-02: a saved transcript says how far it goes (`through`). Turns that ended after that
+/// point, while no window kept the transcript up to date, come back from the host's ring when a
+/// window opens the session, where the old answer held only the turn in progress.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_saved_transcript_gets_the_turns_after_its_reach() {
+    let (a, b) = (node("alpha-through"), node("bravo-through"));
+    link(&a, &b).await;
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let s = a.state.db.create_code_session(&proj.to_string_lossy(), None, "grok", "default").unwrap();
+    until("session reaches B", 10, || b.state.db.get_code_session(&s.id).unwrap().is_some()).await;
+
+    let ev = |e: code::acp::CodeEvent| on_code_event(&a.state, code::acp::Envelope { code_session_id: s.id.clone(), event: e });
+    let turn = |n: &str| {
+        ev(user_prompt(&format!("p-{n}"), "me", code::acp::Delivery::Sent));
+        ev(code::acp::CodeEvent::Update { update: json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": format!("reply-{n}") } }) });
+        ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn") });
+    };
+    ev(code::acp::CodeEvent::Status { state: "starting".into(), message: None });
+    turn("one");
+    // A window saved its view after the first turn, and none was open for the rest.
+    let through = a.state.mesh.code_point(&s.id).expect("a point for the session");
+    let saved = format!("{{\"v\":1,\"through\":{},\"entries\":[],\"toolCalls\":{{}}}}", serde_json::to_string(&through).unwrap());
+    save_code_transcript(&a.state, s.id.clone(), saved).await.unwrap();
+    turn("two");
+    turn("three");
+
+    let texts = |attach: &Value| -> Vec<String> {
+        attach["events"].as_array().unwrap().iter().filter_map(|e| e["update"]["content"]["text"].as_str().map(str::to_owned)).collect()
+    };
+    let attach = code_attach(&b.state, s.id.clone(), None, None).await.unwrap();
+    let got = texts(&attach);
+    assert!(got.iter().any(|t| t == "reply-two") && got.iter().any(|t| t == "reply-three"), "the turns after the save: {attach}");
+    assert!(!got.iter().any(|t| t == "reply-one"), "what the save already holds is not sent again: {attach}");
+    assert_eq!(attach["partial"], false, "{attach}");
+    assert_eq!(attach["through"], serde_json::to_value(&through).unwrap(), "the answer names the reach it continues from: {attach}");
+    // Each replayed event says where it sits, so a window that saves while replaying can say how far its view goes.
+    let two = attach["events"].as_array().unwrap().iter().find(|e| e["update"]["content"]["text"] == "reply-two").unwrap();
+    assert!(two["_pt"]["n"].as_u64().is_some(), "a point on the replayed event: {two}");
+
+    // A window that reads the session's own history file gets no such turns from the ring (they are in the file).
+    let (events, covered, _, used) = a.state.mesh.code_catch_up(&s.id, true, false);
+    assert!(used.is_none());
+    assert!(covered);
+    assert!(!events.iter().any(|e| e["event"]["update"]["content"]["text"] == "reply-two"), "legacy catch-up: only the turn in progress");
+    let (events, _, _, used) = a.state.mesh.code_catch_up(&s.id, true, true);
+    assert_eq!(used, Some(through.clone()), "the reach the events continue from");
+    assert!(events.iter().any(|e| e["event"]["update"]["content"]["text"] == "reply-three"));
+
+    // An older save, with no reach: the old answer, nothing after the last finished turn.
+    save_code_transcript(&a.state, s.id.clone(), "{\"v\":1,\"entries\":[],\"toolCalls\":{}}".into()).await.unwrap();
+    let attach = code_attach(&b.state, s.id.clone(), None, None).await.unwrap();
+    assert!(!texts(&attach).iter().any(|t| t == "reply-two"), "a save without a reach behaves as before: {attach}");
+}
+
 /// pb-20261111-22: SIGKILL on a TEST instance — the mid-turn flag outlives a hard kill of the
 /// process that wrote it, and a relaunch lists exactly the sessions that were mid-turn.
 #[test]
@@ -4435,9 +4490,10 @@ async fn a_dropped_queue_tells_its_senders() {
         },
     );
     // The notice runs on its own thread (the agent's runtime is going away with the loop):
-    // poll for it rather than racing it.
+    // poll for it rather than racing it. 30s, not 5: a timeout only bounds a failure, and the pre-push
+    // gate runs this beside other builds (pb-20261203-10).
     let mut woke = false;
-    for _ in 0..100 {
+    for _ in 0..600 {
         woke = n.events.lock().unwrap().iter().any(|(name, p)| {
             *name == code::acp::EVENT
                 && p["codeSessionId"].as_str() == Some(sender.id.as_str())
@@ -6313,8 +6369,8 @@ async fn a_remote_view_of_a_stopped_session_follows_the_process_its_first_send_s
 
     // B's first send starts it on A and delivers the text.
     let agent = tokio::spawn(async move {
-        let (_, mut rx) = tokio::time::timeout(Duration::from_secs(5), started.recv()).await.expect("no process started").unwrap();
-        match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("no prompt").unwrap() {
+        let (_, mut rx) = tokio::time::timeout(Duration::from_secs(30), started.recv()).await.expect("no process started").unwrap();
+        match tokio::time::timeout(Duration::from_secs(30), rx.recv()).await.expect("no prompt").unwrap() {
             AgentCmd::Prompt { msg, reply, .. } => {
                 assert_eq!(msg.text, "first send");
                 if let Some(reply) = reply {
@@ -6397,6 +6453,66 @@ async fn a_mesh_permission_answer_is_bound_to_its_session() {
     assert!(answer(json!({ "id": "owner", "requestId": "human", "optionId": "allow" })).await.is_err());
     assert!(rx.try_recv().is_err(), "a local-human confirmation was answered over the mesh");
     assert!(a.state.code.pending.lock().unwrap().contains_key("human"));
+}
+
+/// pb-20261202-19: the local commands (the window, a browser paired with this computer) bind an answer
+/// to its session like the mesh does: another session's id, or none, is an error and the request or card
+/// stays open; the owning session's id answers it. Through the web API too.
+#[tokio::test]
+async fn local_answers_are_bound_to_their_session() {
+    let a = node("alpha-bind");
+    let mk = || a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "grok", "default").unwrap().id;
+    let (owner, other) = (mk(), mk());
+    let (ptx, mut prx) = tokio::sync::oneshot::channel();
+    a.state.code.pending.lock().unwrap().insert(
+        "perm".into(),
+        code::acp::PendingPermission { session_id: owner.clone(), target_session_id: None, local_human_only: false, offered: vec!["allow".into()], tx: ptx },
+    );
+    let (qtx, mut qrx) = tokio::sync::oneshot::channel();
+    a.state.code.questions.lock().unwrap().insert("card".into(), (owner.clone(), qtx));
+    let chans: crate::api::ChanFactory = Arc::new(|_| None);
+    for caller in [crate::api::Caller::Desktop, crate::api::Caller::Web] {
+        for args in [json!({ "requestId": "perm", "optionId": "allow" }), json!({ "requestId": "perm", "optionId": "allow", "id": other })] {
+            let err = crate::api::call(&a.state, caller, "code_permission_respond", args.clone(), &chans).await.unwrap_err();
+            assert!(err.0.contains("name its session") || err.0.contains("does not own"), "{caller:?} {args}: {}", err.0);
+            assert!(prx.try_recv().is_err(), "{caller:?} {args}: answered");
+            assert!(a.state.code.pending.lock().unwrap().contains_key("perm"), "{caller:?} {args}: no longer pending");
+        }
+        for args in [json!({ "requestId": "card", "answers": [] }), json!({ "requestId": "card", "answers": [], "id": other })] {
+            let err = crate::api::call(&a.state, caller, "code_question_respond", args.clone(), &chans).await.unwrap_err();
+            assert!(err.0.contains("name its session") || err.0.contains("does not own"), "{caller:?} {args}: {}", err.0);
+            assert!(qrx.try_recv().is_err(), "{caller:?} {args}: answered");
+            assert!(a.state.code.questions.lock().unwrap().contains_key("card"), "{caller:?} {args}: no longer open");
+        }
+    }
+    // The owning session's id answers them, for the window and for a browser alike.
+    crate::api::call(&a.state, crate::api::Caller::Web, "code_permission_respond", json!({ "requestId": "perm", "optionId": "allow", "id": owner }), &chans).await.unwrap();
+    assert_eq!(prx.await.unwrap(), Some("allow".to_owned()));
+    crate::api::call(&a.state, crate::api::Caller::Desktop, "code_question_respond", json!({ "requestId": "card", "answers": [], "id": owner }), &chans).await.unwrap();
+    assert!(qrx.await.is_ok());
+}
+
+/// pb-20261202-20: a local-human-only confirmation is refused for a mesh answer by `respond_permission`
+/// itself, whichever way the answer arrives, and the local human's answer (with its session) still works.
+#[tokio::test]
+async fn a_local_human_confirmation_is_refused_to_the_mesh_inside_respond_permission() {
+    let a = node("alpha-human");
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    a.state.code.pending.lock().unwrap().insert(
+        "human".into(),
+        code::acp::PendingPermission { session_id: "owner".into(), target_session_id: None, local_human_only: true, offered: vec!["allow".into()], tx },
+    );
+    // The handler no longer checks first: the manager is what refuses, and says why.
+    let rpc = MeshRpc { state: a.state.clone() };
+    let err = mesh::RpcHandler::call(&rpc, "peer".into(), "code.permission".into(), json!({ "id": "owner", "requestId": "human", "optionId": "allow" }))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("answered on its local host"), "{err}");
+    let err = a.state.code.respond_permission("human", Some("allow".into()), "owner", code::Answerer::Mesh).unwrap_err();
+    assert!(err.to_string().contains("answered on its local host"), "{err}");
+    assert!(rx.try_recv().is_err() && a.state.code.pending.lock().unwrap().contains_key("human"));
+    a.state.code.respond_permission("human", Some("allow".into()), "owner", code::Answerer::Local).unwrap();
+    assert_eq!(rx.await.unwrap(), Some("allow".to_owned()));
 }
 
 /// pb-20261121-01: a turn cancelled with a card open ends with no failure, so its senders would

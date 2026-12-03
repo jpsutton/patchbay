@@ -271,6 +271,26 @@ CREATE TABLE IF NOT EXISTS session_launch_history (
     session_id TEXT PRIMARY KEY REFERENCES code_sessions(id) ON DELETE CASCADE,
     launched INTEGER NOT NULL CHECK (launched IN (0, 1))
 );
+"#, r#"
+-- Search across Code sessions' saved transcripts (pb-20261203-03). Local and derived: rebuilt in the
+-- background from `code_sessions.transcript_json` (transcript_search.rs), never synced. `transcript_rev`
+-- counts writes to that cell (a trigger, so the window's save, a handoff and mesh sync all count, and
+-- a same-size rewrite does too); `code_search_index.rev` is the one a session was indexed at, so a
+-- missing or different entry is the whole definition of stale. Its `rid` is the FTS row. Deleting a
+-- session drops both.
+ALTER TABLE code_sessions ADD COLUMN transcript_rev INTEGER NOT NULL DEFAULT 0;
+CREATE TRIGGER code_sessions_transcript_rev AFTER UPDATE OF transcript_json ON code_sessions BEGIN
+    UPDATE code_sessions SET transcript_rev = transcript_rev + 1 WHERE id = new.id;
+END;
+CREATE VIRTUAL TABLE code_fts USING fts5(content);
+CREATE TABLE code_search_index (
+    rid INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL UNIQUE REFERENCES code_sessions(id) ON DELETE CASCADE,
+    rev INTEGER NOT NULL
+);
+CREATE TRIGGER code_search_index_ad AFTER DELETE ON code_search_index BEGIN
+    DELETE FROM code_fts WHERE rowid = old.rid;
+END;
 "#];
 
 pub fn now_ms() -> i64 {
@@ -578,6 +598,32 @@ pub struct SearchHit {
     /// Snippet with matches wrapped in \u{1}…\u{2}.
     pub snippet: String,
     pub created_at: i64,
+}
+
+/// One Code session whose saved transcript matches a search.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeSearchHit {
+    pub session_id: String,
+    pub title: String,
+    pub cwd: String,
+    /// Snippet with matches wrapped in \u{1}…\u{2}.
+    pub snippet: String,
+    pub updated_at: i64,
+}
+
+/// Hits, and how many sessions the background indexer has yet to read (so a search made while it
+/// is still catching up can say so).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeSearch {
+    pub hits: Vec<CodeSearchHit>,
+    pub pending: i64,
+}
+
+/// A session whose index entry is missing or out of date.
+pub struct StaleCodeSearch {
+    pub id: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1070,6 +1116,95 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Full-text search over every Code session's saved transcript, newest session first, one hit
+    /// per session. Reads the index only (see `transcript_search`), so it is fast however many
+    /// sessions there are; `pending` is how many it has not read yet.
+    pub fn search_code_sessions(&self, query: &str, limit: usize) -> Result<CodeSearch> {
+        let conn = self.conn();
+        let pending = Self::stale_count(&conn)?;
+        let Some(fts) = fts_query(query) else {
+            return Ok(CodeSearch { hits: Vec::new(), pending });
+        };
+        let terms: Vec<String> = query.split_whitespace().map(|t| t.replace('"', "")).filter(|t| !t.is_empty()).collect();
+        // The snippet is cut here, not by FTS5's `snippet()`: that one costs seconds for a word found tens of
+        // thousands of times in one transcript (measured: 4 s a row at 36 000 hits). The window is a substring
+        // around the longest term (ASCII-lowercased, as SQLite's `lower()` is; a non-ASCII term gets a window from the
+        // start of the text); only the newest `limit` sessions are cut, after they are picked.
+        let focus = terms.iter().max_by_key(|t| t.chars().count()).map(|t| t.to_ascii_lowercase()).unwrap_or_default();
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.title, s.cwd, substr(code_fts.content, max(1, instr(lower(code_fts.content), ?3) - 40), 140),
+                    max(1, instr(lower(code_fts.content), ?3) - 40) > 1, s.updated_at
+             FROM code_fts
+             JOIN code_search_index i ON i.rid = code_fts.rowid
+             JOIN code_sessions s ON s.id = i.session_id
+             WHERE code_fts.rowid IN (
+                   SELECT i2.rid FROM code_search_index i2 JOIN code_sessions s2 ON s2.id = i2.session_id
+                   WHERE i2.rid IN (SELECT rowid FROM code_fts WHERE code_fts MATCH ?1)
+                   ORDER BY s2.updated_at DESC LIMIT ?2)
+             ORDER BY s.updated_at DESC",
+        )?;
+        let rows = stmt.query_map(params![fts, limit as i64, focus], |r| {
+            let (window, cut): (String, bool) = (r.get(3)?, r.get(4)?);
+            Ok(CodeSearchHit {
+                session_id: r.get(0)?,
+                title: r.get(1)?,
+                cwd: r.get(2)?,
+                snippet: mark_snippet(&window, &terms, cut),
+                updated_at: r.get(5)?,
+            })
+        })?;
+        Ok(CodeSearch { hits: rows.collect::<rusqlite::Result<_>>()?, pending })
+    }
+
+    // Stale: never indexed, or written since (`transcript_rev`, bumped by a trigger on every write to the cell).
+    const STALE: &'static str = "FROM code_sessions s LEFT JOIN code_search_index i ON i.session_id = s.id
+         WHERE s.transcript_json IS NOT NULL AND (i.rid IS NULL OR i.rev != s.transcript_rev)";
+
+    fn stale_count(conn: &Connection) -> Result<i64> {
+        Ok(conn.query_row(&format!("SELECT count(*) {}", Self::STALE), [], |r| r.get(0))?)
+    }
+
+    /// Up to `limit` sessions whose search index is missing or out of date, newest first.
+    pub fn stale_code_search(&self, limit: usize) -> Result<Vec<StaleCodeSearch>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT s.id {} ORDER BY s.updated_at DESC LIMIT ?1",
+            Self::STALE
+        ))?;
+        let rows = stmt.query_map([limit as i64], |r| Ok(StaleCodeSearch { id: r.get(0)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A session's saved transcript with the revision it is at, read together so an index entry made from
+    /// it carries the revision of the text it was made from.
+    pub fn code_transcript_rev(&self, id: &str) -> Result<Option<(i64, String)>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT transcript_rev, transcript_json FROM code_sessions WHERE id = ?1", [id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default()))
+            })
+            .optional()?)
+    }
+
+    /// Replace a session's index entry with `text`, read from its transcript at revision `rev`.
+    pub fn put_code_search(&self, id: &str, rev: i64, text: &str) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        // Dropping the entry drops its FTS row (the trigger); a session deleted meanwhile has nothing to add.
+        tx.execute("DELETE FROM code_search_index WHERE session_id = ?1", [id])?;
+        let exists: bool = tx.query_row("SELECT count(*) > 0 FROM code_sessions WHERE id = ?1", [id], |r| r.get(0))?;
+        if exists {
+            tx.execute(
+                "INSERT INTO code_search_index (session_id, rev) VALUES (?1, ?2)",
+                params![id, rev],
+            )?;
+            let rid = tx.last_insert_rowid();
+            tx.execute("INSERT INTO code_fts (rowid, content) VALUES (?1, ?2)", params![rid, text])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Insert a message under `parent_id` and make it the conversation's active leaf.
     pub fn insert_message(
         &self,
@@ -1488,6 +1623,18 @@ impl Db {
             .flatten())
     }
 
+    /// How far the saved transcript goes (see `remote::saved_through`), from its first bytes only.
+    pub fn code_transcript_through(&self, id: &str) -> Option<patchbay_mesh::remote::Point> {
+        let head: Option<String> = self
+            .conn()
+            .query_row("SELECT substr(transcript_json, 1, 200) FROM code_sessions WHERE id = ?1", [id], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+            .flatten();
+        patchbay_mesh::remote::saved_through(&head?)
+    }
+
     pub fn set_code_transcript(&self, id: &str, json: &str) -> Result<()> {
         self.conn().execute(
             "UPDATE code_sessions SET transcript_json = ?2 WHERE id = ?1",
@@ -1737,6 +1884,40 @@ impl Db {
         )?;
         Ok(())
     }
+}
+
+/// `window` (a stretch of a transcript's text) on one line, each of `terms` wrapped in \u{1}…\u{2} (ASCII
+/// case-insensitive), and a leading `…` when `cut` says it starts mid-text.
+fn mark_snippet(window: &str, terms: &[String], cut: bool) -> String {
+    let flat: String = window.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
+    let lower = flat.to_ascii_lowercase();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for t in terms {
+        let t = t.to_ascii_lowercase();
+        let mut from = 0;
+        while let Some(at) = lower[from..].find(&t) {
+            spans.push((from + at, from + at + t.len()));
+            from += at + t.len().max(1);
+        }
+    }
+    spans.sort();
+    let mut out = String::with_capacity(flat.len() + 8);
+    if cut {
+        out.push('…');
+    }
+    let mut at = 0;
+    for (a, b) in spans {
+        if a < at {
+            continue;
+        }
+        out.push_str(&flat[at..a]);
+        out.push('\u{1}');
+        out.push_str(&flat[a..b]);
+        out.push('\u{2}');
+        at = b;
+    }
+    out.push_str(&flat[at..]);
+    out
 }
 
 /// Turn free text into an FTS5 query: each term quoted, the last one a prefix match.

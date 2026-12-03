@@ -1268,10 +1268,15 @@ mod tests {
         }
     }
 
-    /// A peer that requests a big response and never reads it loses its connection at the deadline.
+    /// A peer that requests a response and never reads it loses its connection at the deadline.
+    /// The body never ends: a finite one (it was 64 MiB) fits the socket buffers of some systems
+    /// (Windows loopback), the response then completes and closes the connection on its own.
     #[tokio::test]
     async fn a_stalled_reader_is_cut_and_its_slot_freed() {
-        let big = || async { axum::body::Body::from(vec![b'a'; 64 * 1024 * 1024]) };
+        let big = || async {
+            let chunk = axum::body::Bytes::from(vec![b'a'; 64 * 1024]);
+            axum::body::Body::from_stream(futures::stream::repeat_with(move || Ok::<_, std::convert::Infallible>(chunk.clone())))
+        };
         let app = Router::new().route("/big", get(big));
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();

@@ -20,6 +20,7 @@ mod files;
 mod gateway;
 mod handoff;
 pub mod ipc;
+pub mod owner_file;
 mod mesh;
 pub mod net_bind;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
@@ -30,6 +31,7 @@ pub mod shares;
 mod session_status;
 mod speech;
 mod teams;
+mod transcript_search;
 mod terminal;
 mod usage;
 mod win_path;
@@ -624,6 +626,14 @@ async fn switch_branch(state: &AppState, conversation_id: String, message_id: St
 
 async fn search_messages(state: &AppState, query: String, limit: Option<usize>) -> CmdResult<Vec<SearchHit>> {
     Ok(state.db.search_messages(&query, limit.unwrap_or(30).min(200))?)
+}
+
+/// Search every Code session's saved transcript (the local database, which holds the sessions
+/// other computers sync here too). Reads the index; a search never scans a transcript.
+async fn search_code_sessions(state: &AppState, query: String, limit: Option<usize>) -> CmdResult<db::CodeSearch> {
+    let db = state.db.clone();
+    let limit = limit.unwrap_or(30).min(100);
+    Ok(tokio::task::spawn_blocking(move || db.search_code_sessions(&query, limit)).await??)
 }
 
 /// Run one chat turn; `local` gets its progress (the asking window, or this window on a phone's
@@ -2639,7 +2649,7 @@ fn code_attach_catch_up(state: &AppState, id: &str, with_history: bool) -> serde
     // the newest turns, and the ring only has to give the turn still running.
     let native = with_history && native_session(state, id).is_some();
     let has = has_transcript(state, id);
-    let (mut tail, mut covered, mut point) = state.mesh.code_catch_up(id, native || has);
+    let (mut tail, mut covered, mut point, mut through) = state.mesh.code_catch_up(id, native || has, !native);
     let mut history = None;
     if native {
         let in_flight = state.code.is_busy(id) && covered && !tail.is_empty();
@@ -2648,7 +2658,7 @@ fn code_attach_catch_up(state: &AppState, id: &str, with_history: bool) -> serde
             // Nothing the file lacks: whatever the ring holds is in the page already.
             tail.clear();
         } else if history.is_none() {
-            (tail, covered, point) = state.mesh.code_catch_up(id, has);
+            (tail, covered, point, through) = state.mesh.code_catch_up(id, has, true);
         }
     }
     // The attach events already bring the ready state, usage and open requests.
@@ -2662,6 +2672,11 @@ fn code_attach_catch_up(state: &AppState, id: &str, with_history: bool) -> serde
     }
     for env in tail {
         let mut ev = env["event"].clone();
+        // Where the event sits in the session's stream: a window that saves its view while replaying
+        // says how far that view goes (`through`).
+        if let Some(pt) = env.get(mesh::remote::POINT_KEY) {
+            ev[mesh::remote::POINT_KEY] = pt.clone();
+        }
         let kind = ev["type"].as_str().unwrap_or_default();
         if matches!(kind, "sessionReady" | "usage")
             || (kind == "permission" && ev["requestId"].as_str().is_some_and(|r| open.contains(r)))
@@ -2675,6 +2690,8 @@ fn code_attach_catch_up(state: &AppState, id: &str, with_history: bool) -> serde
     }
     answer["events"] = Value::Array(events);
     answer["point"] = json!(point);
+    // The saved transcript's reach these events continue from: the window compares it with the one it loaded.
+    answer["through"] = json!(through);
     answer["partial"] = json!(!covered && has && history.is_none());
     if let Some(h) = history {
         answer["history"] = h;
@@ -3962,51 +3979,48 @@ async fn code_usage(state: &AppState, id: String) -> CmdResult<usage::UsageView>
     Ok(state.db.code_usage(&id)?.view())
 }
 
-/// Answer a permission request; `id` (the session) routes it to the node running the agent.
+/// Answer a permission request; `id` (the session) routes it to the node running the agent and must
+/// own the request. It is required: leaving it out would skip the binding the mesh answer has
+/// (pb-20261202-19), so the window and a browser both name their session.
 async fn code_permission_respond(
     state: &AppState,
     request_id: String,
     option_id: Option<String>,
     id: Option<String>,
 ) -> CmdResult<()> {
-    if state.code.is_local_human_confirmation(&request_id)
-        && let Some(sid) = id.as_deref()
-        && remote_host(state, sid)?.is_some()
-    {
+    let id = id.ok_or_else(|| CmdError("an answer must name its session".into()))?;
+    let sid = id.as_str();
+    if state.code.is_local_human_confirmation(&request_id) && remote_host(state, sid)?.is_some() {
         return Err(CmdError(
             "this confirmation must be answered on its local host".into(),
         ));
     }
-    if let Some(ref sid) = id
-        && let Some(host) = remote_host(state, sid)?
-    {
+    if let Some(host) = remote_host(state, sid)? {
         // The host checks the session owns the request.
         let params = serde_json::json!({ "id": sid, "requestId": request_id, "optionId": option_id });
         state.mesh.rpc(&host, "code.permission", params).await?;
         return Ok(());
     }
-    state
-        .code
-        .respond_permission(&request_id, option_id, id.as_deref())?;
+    state.code.respond_permission(&request_id, option_id, sid, code::Answerer::Local)?;
     Ok(())
 }
 
-/// Answer a question card. The card stays up until this arrives.
+/// Answer a question card. The card stays up until this arrives. `id` (the session) is required and
+/// must own the card, as for `code_permission_respond`.
 async fn code_question_respond(
     state: &AppState,
     request_id: String,
     answers: serde_json::Value,
     id: Option<String>,
 ) -> CmdResult<()> {
-    if let Some(ref id) = id
-        && let Some(host) = remote_host(state, id)?
-    {
+    let id = id.ok_or_else(|| CmdError("an answer must name its session".into()))?;
+    if let Some(host) = remote_host(state, &id)? {
         // The host checks the session owns the card.
         let params = serde_json::json!({ "id": id, "requestId": request_id, "answers": answers });
         state.mesh.rpc(&host, "code.question", params).await?;
         return Ok(());
     }
-    state.code.respond_question(&request_id, answers, id.as_deref())?;
+    state.code.respond_question(&request_id, answers, &id)?;
     Ok(())
 }
 
@@ -4359,19 +4373,16 @@ impl mesh::RpcHandler for MeshRpc {
             "code.permission" => {
                 // The answer names its session and must match the request's (mismatch or no id:
                 // error, the request stays pending). A session id is no proof of being the local
-                // human, so those confirmations stay unanswerable from here.
-                let request_id = param(&p, "requestId")?;
-                if state.code.is_local_human_confirmation(request_id) {
-                    anyhow::bail!("this confirmation must be answered on its local host");
-                }
+                // human, so `respond_permission` refuses those confirmations for a mesh answer, under
+                // its own lock.
                 let opt = p["optionId"].as_str().map(str::to_owned);
-                state.code.respond_permission(request_id, opt, Some(&id()?))?;
+                state.code.respond_permission(param(&p, "requestId")?, opt, &id()?, code::Answerer::Mesh)?;
                 Ok(Value::Null)
             }
             "code.question" => {
                 // The answer names its session and must match the card's (mismatch or no id:
                 // error, the card stays).
-                state.code.respond_question(param(&p, "requestId")?, p["answers"].clone(), Some(&id()?))?;
+                state.code.respond_question(param(&p, "requestId")?, p["answers"].clone(), &id()?)?;
                 Ok(Value::Null)
             }
             "code.auto_title" => Ok(json!(code_auto_title_local(state, &id()?).await?)),
@@ -5098,8 +5109,9 @@ pub fn open_state(data_dir: PathBuf, emit: mesh::node::UiSink) -> anyhow::Result
 /// patchbayd) holds it; a desktop app then attaches to a daemon that holds it (see ipc.rs).
 pub fn lock_data_dir(data_dir: &std::path::Path) -> anyhow::Result<bool> {
     use anyhow::Context as _;
-    std::fs::create_dir_all(data_dir)?;
-    let lock = std::fs::File::create(data_dir.join("instance.lock"))?;
+    // 0700: the socket and the tokens in it are for this user (pb-20261201-04 F1).
+    owner_file::private_dir(data_dir)?;
+    let lock = owner_file::open_lock(&data_dir.join("instance.lock"))?;
     match lock.try_lock() {
         Ok(()) => {
             std::mem::forget(lock);
@@ -5141,6 +5153,9 @@ pub fn open_locked_state(data_dir: PathBuf, emit: mesh::node::UiSink) -> anyhow:
     if mesh.is_member() {
         api::spawn(async move { mesh.start() });
     }
+    // Not in tests: they open many states, and the indexer has its own.
+    #[cfg(not(test))]
+    transcript_search::spawn(state.db.clone());
     let sweeper = state.clone();
     api::spawn(async move {
         loop {
