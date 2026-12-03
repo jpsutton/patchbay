@@ -1891,7 +1891,8 @@ impl Inner {
             let legacy = st.legacy_peers.contains(&m.node_id);
             #[cfg(not(test))]
             let legacy = false;
-            if legacy || !st.links.get(&m.node_id).is_some_and(|r| r.scopes) {
+            // A report only counts from a computer that is connected now.
+            if legacy || !st.sessions.contains_key(&m.node_id) || !st.links.get(&m.node_id).is_some_and(|r| r.scopes) {
                 bail!("Update {} to this Patchbay version (or newer) before limiting a phone; it hasn't reported support for scopes", m.name);
             }
         }
@@ -1992,6 +1993,9 @@ impl Inner {
             if !keep_new {
                 return Ok(());
             }
+            // What this node reported on an earlier connection says nothing about the build it runs
+            // now; its capabilities are known again once it reports on this one.
+            st.links.remove(&node);
             if let Some(old) = st.sessions.insert(
                 node.clone(),
                 Sess { id, tx: tx.clone(), kill: kill.clone(), via: via.clone(), url: url.clone(), rtt: None, opener },
