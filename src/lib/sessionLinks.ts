@@ -10,8 +10,8 @@
 export const SESSION_LINK_PREFIX = "patchbay://session/";
 
 const FULL_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-/** 8 hex digits, then optional `-hex` groups: a whole id or its leading part. No word character may touch it. */
-const CANDIDATE = /(?<![0-9A-Za-z_-])[0-9a-f]{8}(?:-[0-9a-f]{1,12}){0,4}(?![0-9A-Za-z_-])/gi;
+/** 8 hex digits, then optional `-hex` groups: a whole id or its leading part. No word character, dash or slash may touch it (a path segment is not a session). */
+const CANDIDATE = /(?<![0-9A-Za-z_/-])[0-9a-f]{8}(?:-[0-9a-f]{1,12}){0,4}(?![0-9A-Za-z_-])/gi;
 
 /** The one known id `token` names, or null. `ids` are lowercase canonical ids. */
 export function resolveSessionRef(token: string, ids: readonly string[]): string | null {

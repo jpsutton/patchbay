@@ -11,7 +11,9 @@ import {
   MAX_PANES_REMOTE,
   movePane,
   openInSplit,
+  currentHostExtent,
   openLinked,
+  reportHostExtent,
   splitFits,
   otherSide,
   paneKeys,
@@ -160,6 +162,10 @@ console.log("panes: ok");
   eq(openLinked(st(["a", "b"], "a"), "b", 2, fits), st(["a", "b"], "b"), "already in a pane: focuses it");
   eq(openLinked(st([], "a"), "a", 4, fits), st([], "a"), "already the open session: unchanged");
   eq(openLinked(st([], null), "a", 4, fits), st([], "a"), "nothing open: just opens it");
+  reportHostExtent(500);
+  assert(currentHostExtent() === 500, "the pane area reports its size");
+  reportHostExtent(0);
+  assert(currentHostExtent() === 0, "an unmounted pane area clears it");
   assert(splitFits(2, 0, false), "extent not measured: assumed to fit");
   assert(splitFits(2, 700, false) && !splitFits(2, 300, false), "columns need room");
   assert(splitFits(2, 400, true) && !splitFits(2, 200, true), "phone rows need height");

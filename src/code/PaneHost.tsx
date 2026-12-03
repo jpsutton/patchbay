@@ -164,7 +164,11 @@ export function PaneHost({ leading }: { leading?: ReactNode } = {}) {
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      // Unmounted (chat mode): the last size is stale, so say it is unknown.
+      reportHostExtent(0);
+    };
   }, []);
 
   const inSplit = panes.length >= 2;

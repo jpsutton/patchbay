@@ -32,6 +32,7 @@ assert(refs("xc0ffee12") .length === 0, "hex inside a word");
 assert(refs("c0ffee12x").length === 0, "hex followed by a word character");
 assert(refs("c0ffee12_tail").length === 0, "hex with an underscore");
 assert(refs("a-c0ffee12").length === 0, "hex after a dash");
+assert(refs("/tmp/c0ffee12").length === 0, "a path segment is not a session");
 assert(refs("commit c0ffee1234567890abcdef1234567890abcdef12").length === 0, "a 40-char commit sha");
 assert(refs("commit deadbeef").length === 0, "a short sha that is no session");
 assert(splitSessionRefs("none here", ids).join() === "none here", "no ref keeps the text whole");
