@@ -118,6 +118,25 @@ pub(crate) fn scope_allows(db: &crate::db::Db, from: &str, scope: &Scope, method
             _ => owned_chat(conversation_target(params))?,
         },
     }
+    // A limited device never chooses an approval mode: a new session takes the host's preference.
+    if method == "remote.create_code_session" || method == "code.create" {
+        if !params["permissionMode"].is_null() {
+            bail!("a limited device can't choose a session's approval mode");
+        }
+    }
+    // A message it names (a parent to branch from, one to regenerate) must be in the conversation it
+    // owns: the history is built by following parents, which would otherwise reach another chat.
+    if class == patchbay_mesh::scope::Class::Chat && method != "remote.streams" {
+        if let Some(conv) = conversation_target(params) {
+            for key in ["parentId", "userMessageId", "messageId"] {
+                if let Some(msg) = params[key].as_str().filter(|m| !m.is_empty()) {
+                    if db.message_conversation(msg)?.as_deref() != Some(conv) {
+                        bail!("that message isn't in this conversation");
+                    }
+                }
+            }
+        }
+    }
     if method == "remote.subscribe" {
         let topics = params["topics"].as_array().map(Vec::as_slice).unwrap_or_default();
         for t in topics {
@@ -176,6 +195,16 @@ pub(crate) fn host_gate(db: &crate::db::Db, method: &str, params: &Value) -> Res
         scope_allows(db, origin, &scope, method, params)?;
     }
     Ok(())
+}
+
+/// Whether the call names a phone that is limited: its trusted record carries a scope, or the
+/// gateway attested one. (A call with no phone origin is not.)
+fn origin_is_limited(db: &crate::db::Db, params: &Value) -> Result<bool> {
+    if params["scope"].is_string() {
+        return Ok(true);
+    }
+    let Some(origin) = params["origin"].as_str() else { return Ok(false) };
+    Ok(members::trusted_get(db, origin, &db.node_id())?.is_some_and(|m| m.is_scoped()))
 }
 
 /// Put `origin` and the attested `scope` on `params` for a call passed to a host. Whatever the
@@ -286,6 +315,9 @@ pub(crate) async fn call(state: &AppState, from: &str, method: &str, p: &Value) 
                     let mut params = p.clone();
                     params["kind"] = json!(method.trim_start_matches("remote.chat_"));
                     params["phone"] = json!(from);
+                    // The host re-checks the phone's scope and ownership before it runs the turn (R1).
+                    stamp(state, from, node, &mut params)?;
+                    params["method"] = json!(method);
                     state.mesh.rpc(node, "chat.run", params).await?;
                 }
                 None => run_chat_local(state, from, method == "remote.chat_send", p).await?,
@@ -490,6 +522,9 @@ pub(crate) fn list_dirs_local(path: Option<&str>) -> Result<Value> {
 /// A new Code session hosted on this computer, for a phone.
 pub(crate) fn create_local(state: &AppState, p: &Value) -> Result<crate::db::CodeSession> {
     let cwd = p["cwd"].as_str().ok_or_else(|| anyhow!("missing cwd"))?;
+    if !p["permissionMode"].is_null() && origin_is_limited(&state.db, p)? {
+        bail!("a limited device can't choose a session's approval mode");
+    }
     let agent = p["agent"].as_str().map(str::to_owned);
     let s = crate::create_code_session_local(state, cwd, p["modelRef"].as_str(), agent, p["permissionMode"].as_str())?;
     // A phone that asked owns the session (`own` may drive only what it created).
@@ -566,14 +601,22 @@ pub(crate) async fn run_chat_local(state: &AppState, phone: &str, send: bool, p:
     let attachment_ids: Vec<String> = serde_json::from_value(p["attachmentIds"].clone()).unwrap_or_default();
     let user_message = if send { None } else { Some(s("userMessageId")?) };
     let db = &state.db;
+    // A scoped phone's turn is judged by who owns the conversation, which arrives with the row.
+    let limited = p["scope"].is_string();
     let ready = || -> Result<bool> {
         Ok(db.get_conversation(&conv)?.is_some()
+            && (!limited || db.conversation_owner(&conv)?.is_some())
             && attachment_ids.iter().all(|a| db.get_attachment(a).ok().flatten().is_some())
             && user_message.as_ref().is_none_or(|m| db.path_to(&conv, m).is_ok_and(|path| !path.is_empty())))
     };
     let deadline = std::time::Instant::now() + SYNC_WAIT;
     while !ready()? && std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // Forwarded from a gateway: re-check against the phone's own trusted record and the scope the
+    // gateway attested (a no-op for a turn run on the gateway itself, which `gateway::call` judged).
+    if let Some(m) = p["method"].as_str().filter(|_| p["origin"].is_string()) {
+        host_gate(&state.db, m, p)?;
     }
     let turn = match user_message {
         None => {

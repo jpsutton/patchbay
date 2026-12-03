@@ -1144,6 +1144,11 @@ async fn an_own_phone_drives_only_what_it_created_and_a_read_phone_drives_nothin
     p.client.rpc("remote.session_status", Value::Null).await.unwrap();
     p.client.rpc("remote.transcript", json!({ "id": old.id })).await.unwrap();
 
+    // It never chooses the approval mode of what it creates: that comes from the host's preference.
+    refused(
+        p.client.rpc("remote.create_code_session", json!({ "host": an, "cwd": cwd, "agent": "grok", "permissionMode": "always-approve" })).await,
+        "approval mode",
+    );
     // It creates a session (anywhere under home: R2), which it then owns.
     let s = p.client.rpc("remote.create_code_session", json!({ "host": an, "cwd": cwd, "agent": "grok" })).await.unwrap();
     let mine = s["id"].as_str().unwrap().to_owned();
@@ -1202,6 +1207,17 @@ async fn an_own_phone_sees_only_its_own_conversations() {
     refused(p.client.rpc("remote.switch_branch", json!({ "conversationId": theirs.id, "messageId": "x" })).await, "isn't yours");
     refused(p.client.rpc("remote.update_conversation", json!({ "id": theirs.id, "title": "x" })).await, "isn't yours");
     refused(p.client.rpc("remote.chat_cancel", json!({ "conversationId": theirs.id })).await, "isn't yours");
+    // A parent in another conversation would pull that chat into this one's history.
+    let foreign = a.state.db.insert_message(&theirs.id, None, "user", "secret", None, &[]).unwrap();
+    refused(
+        p.client.rpc("remote.chat_send", json!({ "conversationId": mine, "modelRef": "m", "text": "x", "parentId": foreign })).await,
+        "isn't in this conversation",
+    );
+    refused(
+        p.client.rpc("remote.chat_regenerate", json!({ "conversationId": mine, "modelRef": "m", "userMessageId": foreign })).await,
+        "isn't in this conversation",
+    );
+    refused(p.client.rpc("remote.switch_branch", json!({ "conversationId": mine, "messageId": foreign })).await, "isn't in this conversation");
     refused(p.client.rpc("remote.chat_send", json!({ "conversationId": theirs.id, "modelRef": "m", "text": "x" })).await, "isn't yours");
     // Following another's conversation (and so receiving its EV_CHAT) is refused; following its own is not.
     let topic = |id: &str| patchbay_mesh::remote::chat_topic(id);
@@ -1290,6 +1306,22 @@ async fn the_host_rechecks_a_forwarded_call_against_the_phones_own_record() {
     assert!(err.contains("hasn't synced"), "{err}");
     // No origin: not a phone's call, so not judged here.
     assert!(host_gate(&b.state.db, "code.set_permission_mode", &json!({ "id": sid })).is_ok());
+    // A chat turn forwarded to this host is judged the same way: by the phone's own record and the
+    // attested scope, and by who owns the conversation.
+    let conv = p.client.rpc("remote.create_conversation", json!({ "modelRef": "m" })).await.unwrap()["id"].as_str().unwrap().to_owned();
+    until("B holds the conversation and its owner", 10, || b.state.db.conversation_owner(&conv).unwrap().is_some()).await;
+    let chat = |scope: Option<&str>, origin: &str, conv: &str| {
+        let mut p = json!({ "conversationId": conv, "origin": origin });
+        if let Some(s) = scope {
+            p["scope"] = json!(s);
+        }
+        host_gate(&b.state.db, "remote.chat_send", &p)
+    };
+    assert!(chat(Some("own"), &pid, &conv).is_ok());
+    assert!(chat(Some("read"), &pid, &conv).is_err(), "a stricter attestation than the record wins");
+    let theirs = b.state.db.create_conversation(Some("m")).unwrap();
+    assert!(chat(Some("own"), &pid, &theirs.id).is_err(), "not its conversation");
+    assert!(chat(None, &fid, &theirs.id).is_ok(), "full access is unchanged");
     // R3: a `web:` key with the same id text is not this phone's.
     b.state.db.set_code_session_owner(&other.id, &format!("web:{an}:{pid}")).unwrap();
     assert!(call("code.prompt", &pid, Some("own"), &other.id).is_err());

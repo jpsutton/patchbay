@@ -908,6 +908,11 @@ impl Db {
             .optional()?)
     }
 
+    /// The conversation a message belongs to, if it exists here.
+    pub fn message_conversation(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.conn().query_row("SELECT conversation_id FROM messages WHERE id = ?1", [id], |r| r.get::<_, String>(0)).optional()?)
+    }
+
     /// Who created this conversation (see [`MIGRATIONS`]), if anyone a scoped phone can name.
     pub fn conversation_owner(&self, id: &str) -> Result<Option<String>> {
         Ok(self
