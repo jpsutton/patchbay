@@ -308,10 +308,13 @@ function saveFailed(id: string, why: unknown) {
   );
 }
 
+/** The point of the event the reducer is applying now, while `applyCodeEvents` runs. */
+let stepPoint: EventPoint | undefined;
+
 /** Persist what the transcript shows, so the session renders before the agent replays it. */
 function saveTranscript(id: string, s: CodeState) {
   if (s.entries.length === 0 || s.partial || s.windowed) return;
-  const { json, tooBig } = slimTranscript(s.entries, s.toolCalls, s.earlier ?? undefined);
+  const { json, tooBig } = slimTranscript(s.entries, s.toolCalls, s.earlier ?? undefined, undefined, stepPoint);
   if (tooBig) return saveFailed(id, "transcript still over the size limit after dropping every payload");
   api.saveCodeTranscript(id, json).catch((e) => saveFailed(id, e));
 }
@@ -557,7 +560,8 @@ interface Store {
   setCodeUsage: (id: string, usage: UsageView) => void;
   applyCodeEvent: (id: string, e: CodeEvent) => void;
   /** Applies events in order with one store update, so a replay doesn't re-render per event. */
-  applyCodeEvents: (id: string, events: CodeEvent[]) => void;
+  /** `points`: where each event sits in its session's stream, so a saved transcript can say how far it goes. */
+  applyCodeEvents: (id: string, events: CodeEvent[], points?: (EventPoint | undefined)[]) => void;
   patchChatStream: (convId: string, patch: Partial<ChatStream> | ((s: ChatStream) => Partial<ChatStream>)) => void;
   /** This node's mesh state (null until loaded). */
   mesh: MeshStatus | null;
@@ -1547,17 +1551,19 @@ export const useStore = create<Store>((set, get) => ({
     }),
 
   applyCodeEvent: (id, e) => get().applyCodeEvents(id, [e]),
-  applyCodeEvents: (id, events) => {
+  applyCodeEvents: (id, events, points) => {
     flushCodeEvents(id);
     const start = get().code[id];
     let s = start ?? emptyCode();
     let title: string | null = null;
     let restart = false;
-    for (const e of events) {
+    for (const [i, e] of events.entries()) {
+      stepPoint = points?.[i];
       if (e.type === "title") title = e.title;
       else s = trackStall(e.type, trackTurn(s, stepCodeEvent(id, s, e)));
       if (e.type === "promptDone" || e.type === "permissionResolved") restart = true;
     }
+    stepPoint = undefined;
     // One store update for the whole batch: each one re-renders the open transcript.
     set((st) => ({
       ...(s !== start ? { code: { ...st.code, [id]: s } } : {}),
@@ -1684,7 +1690,7 @@ export const useStore = create<Store>((set, get) => ({
       const held = attaching.get(id) ?? [];
       attaching.delete(id);
       const fresh = held.filter(({ pt }) => !(point && pt && pt.s === point.s && pt.n <= point.n));
-      if (fresh.length) get().applyCodeEvents(id, fresh.map(({ e }) => e));
+      if (fresh.length) get().applyCodeEvents(id, fresh.map(({ e }) => e), fresh.map(({ pt }) => pt));
       const last = fresh.findLast((x) => x.pt)?.pt ?? point;
       if (last) lastPoint.set(id, last);
     };
@@ -1847,7 +1853,7 @@ export async function resyncCode(id: string, from?: EventPoint) {
   let point: EventPoint | null = null;
   if (r?.mode === "delta") {
     const after = r.events.filter((e) => !(start && e._pt && e._pt.s === start.s && e._pt.n <= start.n));
-    if (after.length) st.applyCodeEvents(id, after.map((e) => e.event));
+    if (after.length) st.applyCodeEvents(id, after.map((e) => e.event), after.map((e) => e._pt));
     point = r.point;
   } else if (r?.mode === "snapshot") {
     st.applyCodeResume(id, r);
@@ -1857,7 +1863,7 @@ export async function resyncCode(id: string, from?: EventPoint) {
     lastPoint.set(id, start);
   }
   const fresh = held.filter(({ pt }) => !(point && pt && pt.s === point.s && pt.n <= point.n));
-  if (fresh.length) st.applyCodeEvents(id, fresh.map(({ e }) => e));
+  if (fresh.length) st.applyCodeEvents(id, fresh.map(({ e }) => e), fresh.map(({ pt }) => pt));
   const last = fresh.findLast((x) => x.pt)?.pt ?? point;
   if (last) lastPoint.set(id, last);
 }
@@ -1878,6 +1884,8 @@ export function resyncRemoteCode(busyOnly: boolean) {
 
 /** Live events not applied yet, per session: they go in together on the next flush. */
 const pendingEvents = new Map<string, CodeEvent[]>();
+/** Each waiting event's point, in the same order (undefined for one that carries none). */
+const pendingPoints = new Map<string, (EventPoint | undefined)[]>();
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 /**
  * How long live events gather before they are applied. An agent replaying a long session sends
@@ -1908,8 +1916,13 @@ export function codeEventArrived(env: CodeEnvelope) {
     return;
   }
   const queue = pendingEvents.get(id);
-  if (queue) queue.push(env.event);
-  else pendingEvents.set(id, [env.event]);
+  if (queue) {
+    queue.push(env.event);
+    pendingPoints.get(id)?.push(pt);
+  } else {
+    pendingEvents.set(id, [env.event]);
+    pendingPoints.set(id, [pt]);
+  }
   // A hidden window may run timers late or not at all, and its notifications must not wait.
   if (document.hidden) flushCodeEvents(id);
   else flushTimer ??= setTimeout(() => flushCodeEvents(), EVENT_BATCH_MS);
@@ -1923,8 +1936,10 @@ export function flushCodeEvents(id?: string) {
   const ids = id === undefined ? [...pendingEvents.keys()] : pendingEvents.has(id) ? [id] : [];
   for (const sid of ids) {
     const events = pendingEvents.get(sid)!;
+    const points = pendingPoints.get(sid);
     pendingEvents.delete(sid);
-    useStore.getState().applyCodeEvents(sid, events);
+    pendingPoints.delete(sid);
+    useStore.getState().applyCodeEvents(sid, events, points);
   }
   if (pendingEvents.size === 0 && flushTimer !== null) {
     clearTimeout(flushTimer);

@@ -618,11 +618,19 @@ impl Mesh {
     /// the ring still holds it. Merged, with whether the span is whole (`covered`) and the
     /// stream's latest point. The same choice a phone's subscribe makes.
     pub fn code_catch_up(&self, id: &str, has_transcript: bool) -> (Vec<Value>, bool, Option<rmt::Point>) {
+        // How far the saved transcript goes: the events after it, when the ring holds them, are
+        // what it lacks, including turns that ended while no window kept it up to date.
+        let through = self.0.db.code_transcript_through(id);
         let (events, covered, last) = {
             let st = self.0.st.lock().unwrap();
             let Some((ring, _, _)) = st.rings.get(&rmt::session_topic(id)) else {
                 return (Vec::new(), true, None);
             };
+            if has_transcript
+                && let Some(after) = through.as_ref().and_then(|t| ring.after_saved(t))
+            {
+                return (rmt::coalesce(after).into_iter().map(|(_, v)| v).collect(), true, ring.last());
+            }
             let (tail, covered) =
                 ring.tail(|_, p| matches!(p["event"]["type"].as_str(), Some("promptDone" | "sessionReady")));
             let (all, complete) = ring.tail(|_, _| false);
@@ -2762,7 +2770,13 @@ impl Inner {
                 });
                 continue;
             }
+            // How far the session's saved transcript goes: what comes after it is what a phone is missing.
+            let saved = topic
+                .strip_prefix("session:")
+                .and_then(|id| self.db.code_transcript_through(id))
+                .and_then(|t| ring.and_then(|r| r.after_saved(&t)));
             let (tail, covered, full) = match ring {
+                Some(_) if saved.is_some() => (saved.unwrap_or_default(), true, None),
                 Some(ring) if topic.starts_with("session:") => {
                     let (tail, covered) =
                         ring.tail(|_, p| matches!(p["event"]["type"].as_str(), Some("promptDone" | "sessionReady")));

@@ -113,4 +113,19 @@ const kept = (c: any) => c.content != null || c.rawInput != null || c.rawOutput 
   assert(r.tooBig, "unfixable size is reported");
 }
 
+
+// A saved transcript says how far it goes (`through`, the point of the last event it shows). The host
+// reads it from the first bytes (`saved_through` in crates/patchbay-mesh/src/remote.rs), so it must sit
+// right after the version, whole or slimmed; without one the JSON is what it always was.
+{
+  const through = { s: "ab12", n: 7 };
+  const whole = slimTranscript([{ kind: "user", text: "hi" }], {}, undefined, undefined, through);
+  assert(whole.json.startsWith('{"v":1,"through":{"s":"ab12","n":7},'), `through leads the JSON: ${whole.json.slice(0, 60)}`);
+  const big = build(3, 1000);
+  const slim = slimTranscript(big.entries, big.toolCalls, undefined, 500, through);
+  assert(slim.json.startsWith('{"v":1,"through":{"s":"ab12","n":7},'), "through survives slimming");
+  const plain = slimTranscript([{ kind: "user", text: "hi" }], {});
+  assert(plain.json === '{"v":1,"entries":[{"kind":"user","text":"hi"}],"toolCalls":{}}', `an older shape is unchanged: ${plain.json}`);
+}
+
 console.log("transcriptSlim selftest ok");
