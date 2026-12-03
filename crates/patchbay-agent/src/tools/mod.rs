@@ -292,9 +292,10 @@ pub fn foreign_refusal(session: &Session, raw: &str) -> Option<String> {
 /// Sensitive files, as paths relative to the data dir. Matched by prefix on the last component so
 /// `db.sqlite-wal`, `shares.json.tmp`, `teams.db-wal` are covered. `patchbay.sqlite` is the database's
 /// real name; `db.sqlite` is kept as named in the brief. `teams.db` holds role capabilities;
-/// `mesh` (the whole dir: identity.json and secrets.json hold the mesh keys).
+/// `mesh` (the whole dir: identity.json and secrets.json hold the mesh keys); `browser-devices*` holds
+/// paired-browser credential hashes; `agent/sessions` and `agent/subagents` hold saved transcripts.
 const PROTECTED_DATA_PATHS: &[&str] =
-    &["db.sqlite", "patchbay.sqlite", "teams.db", "ipc-token", "web-token", "patchbayd.sock", "shares.json", "mesh"];
+    &["db.sqlite", "patchbay.sqlite", "teams.db", "ipc-token", "web-token", "patchbayd.sock", "shares.json", "mesh", "browser-devices", "agent/sessions", "agent/subagents"];
 
 /// Existing protected entries in `data` (the directory itself and `data/mesh`), as listed on disk.
 fn protected_entries(data: &Path) -> Vec<PathBuf> {

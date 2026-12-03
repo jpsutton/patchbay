@@ -674,7 +674,7 @@ mod tests {
         let host = Arc::new(TestHost { data: data.clone() });
         let s = Session::new("0b91d1a5-9d5e-4a2b-8c3f-1e2d3c4b5a6b".into(), cwd.clone(), host, peer, "pb-mock".into(), Mode::Default);
         let d = |f: &str| data.join(f).to_string_lossy().into_owned();
-        for f in ["db.sqlite", "db.sqlite-wal", "patchbay.sqlite", "ipc-token", "web-token", "patchbayd.sock", "shares.json", "shares.json.tmp", "teams.db", "teams.db-wal", "mesh", "mesh/secrets.json", "mesh/identity.json", "mesh/secrets.json.tmp"] {
+        for f in ["db.sqlite", "db.sqlite-wal", "patchbay.sqlite", "ipc-token", "web-token", "patchbayd.sock", "shares.json", "shares.json.tmp", "teams.db", "teams.db-wal", "mesh", "mesh/secrets.json", "mesh/identity.json", "mesh/secrets.json.tmp", "browser-devices.json", "browser-devices.tmp", "agent/sessions/x.jsonl", "agent/subagents/s/a.jsonl"] {
             assert!(protected_refusal(&s, &d(f)).is_some(), "{f}");
         }
         // Under a missing protected name: a directory of that name would pre-empt the file.
