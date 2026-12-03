@@ -680,6 +680,9 @@ mod tests {
             std::os::unix::fs::symlink(data.join("ipc-token"), cwd.join("l1")).unwrap();
             std::os::unix::fs::symlink(data.join("web-token"), wt.join("l2")).unwrap();
             assert!(protected_refusal(&s, "l1").is_some());
+            // A hard link to an existing protected file, placed in the worktrees.
+            std::fs::hard_link(data.join("ipc-token"), wt.join("hl")).unwrap();
+            assert!(protected_refusal(&s, &wt.join("hl").to_string_lossy()).is_some());
             // A dangling chain longer than the hop limit fails closed.
             let mut prev = data.join("web-token");
             for i in 0..20 {

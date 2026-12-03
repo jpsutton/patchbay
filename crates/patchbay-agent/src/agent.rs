@@ -288,6 +288,10 @@ impl Agent {
             if revert_files {
                 for p in prompts[target..].iter().rev() {
                     for (path, old) in &p.files {
+                        if crate::tools::protected_path(&s.host.data_dir(), path) {
+                            failed.push(format!("{}: refused, one of Patchbay's own data files", path.display()));
+                            continue;
+                        }
                         let r = match old {
                             Some(bytes) => std::fs::write(path, bytes),
                             None => match std::fs::remove_file(path) {

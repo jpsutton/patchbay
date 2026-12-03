@@ -323,18 +323,41 @@ fn resolve_real(p: &Path, hops: usize) -> Option<PathBuf> {
     Some(cur)
 }
 
-/// Refusal text when `raw` resolves to one of Patchbay's own sensitive files in its data dir.
-/// Only the named files: `data_dir/agent/worktrees` and the rest stay writable. For the write tools
-/// (Write, Edit, NotebookEdit). Not applied to Bash: a shell can reach these files in ways a path
-/// check cannot see. Hard links are not detected.
-pub fn protected_refusal(session: &Session, raw: &str) -> Option<String> {
-    let refused = || format!("Refused: {raw} is one of Patchbay's own data files and cannot be changed with the file tools.");
-    let (Some(target), Some(data)) = (resolve_real(&session.resolve(raw), LINK_HOPS), resolve_real(&session.host.data_dir(), LINK_HOPS)) else {
-        return Some(refused());
+/// True when `path` resolves to one of Patchbay's own sensitive files directly in `data_dir`: by
+/// name after symlinks and `..` are resolved, or (unix) by being a hard link to one that exists.
+/// Only the named files: `data_dir/agent/worktrees` and the rest stay writable. A chain of links
+/// longer than [`LINK_HOPS`] counts as protected (fail closed). Used by Write, Edit, NotebookEdit
+/// and rewind. Not applied to Bash: a shell can reach these files in ways a path check cannot see.
+/// shortcut: check and write are separate opens (TOCTOU), so another local process that can already
+/// write the data dir could swap a path between them; upgrade to opening once and checking the handle.
+pub fn protected_path(data_dir: &Path, path: &Path) -> bool {
+    let (Some(target), Some(data)) = (resolve_real(path, LINK_HOPS), resolve_real(data_dir, LINK_HOPS)) else {
+        return true;
     };
-    let name = target.file_name()?.to_string_lossy().to_lowercase();
-    (target.parent() == Some(data.as_path()) && PROTECTED_DATA_FILES.iter().any(|f| name.starts_with(f)))
-        .then(refused)
+    let is_protected = |n: &std::ffi::OsStr| {
+        let n = n.to_string_lossy().to_lowercase();
+        PROTECTED_DATA_FILES.iter().any(|f| n.starts_with(f))
+    };
+    if target.parent() == Some(data.as_path()) && target.file_name().is_some_and(is_protected) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(m) = std::fs::metadata(&target)
+            && m.nlink() > 1
+            && let Ok(rd) = std::fs::read_dir(&data)
+        {
+            return rd.flatten().filter(|e| is_protected(&e.file_name())).filter_map(|e| e.metadata().ok()).any(|p| p.dev() == m.dev() && p.ino() == m.ino());
+        }
+    }
+    false
+}
+
+/// Refusal text when `raw` is a protected data file ([`protected_path`]).
+pub fn protected_refusal(session: &Session, raw: &str) -> Option<String> {
+    protected_path(&session.host.data_dir(), &session.resolve(raw))
+        .then(|| format!("Refused: {raw} is one of Patchbay's own data files and cannot be changed with the file tools."))
 }
 
 /// Most links followed in [`foreign_target`]; a chain longer than that is refused, not followed.
