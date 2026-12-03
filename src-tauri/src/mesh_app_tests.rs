@@ -117,7 +117,7 @@ async fn link(a: &Node, b: &Node) {
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+    let out = patchbay_agent::proc::git_command().arg("-C").arg(dir).args(args).output().unwrap();
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
@@ -5098,7 +5098,7 @@ async fn team_tools_check_the_callers_role() {
     )
     .await
     .unwrap();
-    let base = String::from_utf8(std::process::Command::new("git").arg("-C").arg(&p).args(["rev-parse", "HEAD"]).output().unwrap().stdout).unwrap().trim().to_owned();
+    let base = String::from_utf8(patchbay_agent::proc::git_command().arg("-C").arg(&p).args(["rev-parse", "HEAD"]).output().unwrap().stdout).unwrap().trim().to_owned();
     rusqlite::Connection::open(a.state.data_dir.join("teams.db")).unwrap().execute(
         "INSERT INTO dispatches(team_id, item_id, seat, desk_session, session_id, base_commit, at) VALUES (?1, 'T-test', 'workers', ?2, ?3, ?4, 0)",
         rusqlite::params![team.id, desk.id, worker.id, base],
@@ -5207,7 +5207,7 @@ async fn team_roster_shows_empty_seats_and_team_send_errors() {
     assert!(err.contains("stop this session before attaching"), "running non-worker attach: {err}");
     a.state.code.stop(&running.id);
 
-    let base = String::from_utf8(std::process::Command::new("git").arg("-C").arg(&p).args(["rev-parse", "HEAD"]).output().unwrap().stdout).unwrap().trim().to_owned();
+    let base = String::from_utf8(patchbay_agent::proc::git_command().arg("-C").arg(&p).args(["rev-parse", "HEAD"]).output().unwrap().stdout).unwrap().trim().to_owned();
     rusqlite::Connection::open(a.state.data_dir.join("teams.db")).unwrap().execute(
         "INSERT INTO dispatches(team_id, item_id, seat, desk_session, session_id, base_commit, at) VALUES (?1, 'T-test', 'workers', ?2, ?3, ?4, 0)",
         rusqlite::params![team.id, desk.id, worker.id, base],

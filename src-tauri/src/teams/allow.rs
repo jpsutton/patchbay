@@ -977,7 +977,7 @@ fn is_safe_worker_command(cmd: &str, worktree: &Path, hooks_path: &Path) -> bool
 /// Inherits the same scrub as F2 via [`crate::code::agents::apply_hardened_git_env`] so daemon-side
 /// `GIT_DIR` / `GIT_CONFIG_*` cannot redirect the probe away from the real repo.
 fn hardened_git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let mut cmd = std::process::Command::new("git");
+    let mut cmd = patchbay_agent::proc::git_command();
     crate::code::agents::apply_hardened_git_env(&mut cmd);
     let out = cmd.args(["-C"]).arg(cwd).args(args).output().ok()?;
     if !out.status.success() {
@@ -2178,7 +2178,7 @@ mod tests {
         // Linked worktree: main repo at proj so .git/config, gitdir, info/attributes sit outside
         // the Codex workspace-write set (worktree cwd + temp) — required for git auto-approve.
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-c", "init.defaultBranch=main", "init", "-q"])
                 .current_dir(&proj)
                 .status()
@@ -2189,12 +2189,12 @@ mod tests {
             ["-C", proj.to_str().unwrap(), "config", "user.name", "t"] as [&str; 5],
             ["-C", proj.to_str().unwrap(), "config", "user.email", "t@t"],
         ] {
-            assert!(std::process::Command::new("git").args(args).status().unwrap().success());
+            assert!(patchbay_agent::proc::git_command().args(args).status().unwrap().success());
         }
         let empty_hooks = proj.join(".pb-test-hooks-empty");
         std::fs::create_dir_all(&empty_hooks).unwrap();
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-C", proj.to_str().unwrap(), "config", "core.hooksPath", empty_hooks.to_str().unwrap()])
                 .status()
                 .unwrap()
@@ -2202,14 +2202,14 @@ mod tests {
         );
         std::fs::write(proj.join("README"), "base").unwrap();
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-C", proj.to_str().unwrap(), "add", "README"])
                 .status()
                 .unwrap()
                 .success()
         );
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-C", proj.to_str().unwrap(), "commit", "-q", "--no-verify", "-m", "base"])
                 .status()
                 .unwrap()
@@ -2217,7 +2217,7 @@ mod tests {
         );
         let branch = format!("worker/{}", item_id.to_lowercase());
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args([
                     "-C",
                     proj.to_str().unwrap(),
@@ -2517,7 +2517,7 @@ mod tests {
         let _ = proj;
 
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-C", &wt, "config", "core.fsmonitor", "/tmp/fsmon"])
                 .status()
                 .unwrap()
@@ -2581,7 +2581,7 @@ mod tests {
 
         // Main .git/hooks with pre-commit after unsetting hooksPath.
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-C", &wt, "config", "--unset", "core.hooksPath"])
                 .status()
                 .unwrap()
@@ -2612,7 +2612,7 @@ mod tests {
         let external = std::path::Path::new(&wt).join("external-hooks");
         write_hook(&external, "pre-push", true);
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-C", &wt, "config", "core.hooksPath", external.to_str().unwrap()])
                 .status()
                 .unwrap()
@@ -2635,7 +2635,7 @@ mod tests {
         let empty2 = std::path::Path::new(&wt).join("empty-hooks-2");
         std::fs::create_dir_all(&empty2).unwrap();
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-C", &wt, "config", "core.hooksPath", empty2.to_str().unwrap()])
                 .status()
                 .unwrap()
@@ -2644,7 +2644,7 @@ mod tests {
         assert!(gates_pass(&d, "w1", GIT_AGENT, &commit_tc, &wt, &safe));
         let missing = std::path::Path::new(&wt).join("missing-hooks-dir");
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-C", &wt, "config", "core.hooksPath", missing.to_str().unwrap()])
                 .status()
                 .unwrap()
@@ -2805,10 +2805,10 @@ mod tests {
             ["-C", wt.as_str(), "config", "user.name", "t"] as [&str; 5],
             ["-C", wt.as_str(), "config", "user.email", "t@t"],
         ] {
-            assert!(std::process::Command::new("git").args(args).status().unwrap().success());
+            assert!(patchbay_agent::proc::git_command().args(args).status().unwrap().success());
         }
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args([
                     "-C",
                     &wt,
@@ -2824,7 +2824,7 @@ mod tests {
                 .success()
         );
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args([
                     "-C",
                     &wt,
@@ -2872,14 +2872,14 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&fsmon, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-C", &wt, "config", "core.hooksPath", planted_hooks.to_str().unwrap()])
                 .status()
                 .unwrap()
                 .success()
         );
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-C", &wt, "config", "core.fsmonitor", fsmon.to_str().unwrap()])
                 .status()
                 .unwrap()
@@ -2889,7 +2889,7 @@ mod tests {
         // Touch a file so commit has something to do.
         std::fs::write(root.join("tracked.txt"), "changed").unwrap();
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args([
                     "-C",
                     &wt,
@@ -2933,13 +2933,13 @@ mod tests {
         let _ = std::fs::remove_file(&marker);
         std::fs::write(root.join("tracked.txt"), "changed-again").unwrap();
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-C", &wt, "add", "tracked.txt"])
                 .status()
                 .unwrap()
                 .success()
         );
-        let without_c = std::process::Command::new("git")
+        let without_c = patchbay_agent::proc::git_command()
             .args(["-C", &wt, "commit", "-m", "no-hardening"])
             .output()
             .unwrap();
@@ -3079,7 +3079,7 @@ mod tests {
         let wt_temp = temp_d.join("proj/trees").join(item.to_lowercase());
         std::fs::create_dir_all(&wt_temp).unwrap();
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-c", "init.defaultBranch=main", "init", "-q"])
                 .current_dir(&wt_temp)
                 .status()
@@ -3089,7 +3089,7 @@ mod tests {
         let empty = wt_temp.join(".pb-test-hooks-empty");
         std::fs::create_dir_all(&empty).unwrap();
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-C", wt_temp.to_str().unwrap(), "config", "core.hooksPath", empty.to_str().unwrap()])
                 .status()
                 .unwrap()
@@ -3321,7 +3321,7 @@ mod tests {
             .unwrap();
         let safe = ensure_worker_safe_hooks_dir(&d, &team.id).unwrap();
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-c", "init.defaultBranch=main", "init", "-q"])
                 .current_dir(&wt)
                 .status()
@@ -3331,7 +3331,7 @@ mod tests {
         let empty = wt.join(".pb-hooks");
         std::fs::create_dir_all(&empty).unwrap();
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-C", wt.to_str().unwrap(), "config", "core.hooksPath", empty.to_str().unwrap()])
                 .status()
                 .unwrap()
@@ -3348,7 +3348,7 @@ mod tests {
         std::fs::set_permissions(&filter, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(wt.join(".gitattributes"), "* filter=evil\n").unwrap();
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-C", wt.to_str().unwrap(), "config", "filter.evil.clean", filter.to_str().unwrap()])
                 .status()
                 .unwrap()
@@ -3367,13 +3367,13 @@ mod tests {
         // With guard: unset filter — add must not write marker.
         let _ = std::fs::remove_file(&marker);
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-C", &wt_s, "config", "--unset", "filter.evil.clean"])
                 .status()
                 .unwrap()
                 .success()
         );
-        let with_guard = std::process::Command::new("git")
+        let with_guard = patchbay_agent::proc::git_command()
             .args(["-C", &wt_s, "add", "LICENSE"])
             .output()
             .unwrap();
@@ -3389,7 +3389,7 @@ mod tests {
         // Without guard: restore filter — add RUNS clean filter → marker PRESENT.
         // Clear any inherited GIT_DIR so -C is honored (parallel tests must not leak process env).
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-C", &wt_s, "config", "filter.evil.clean", filter.to_str().unwrap()])
                 .env_remove("GIT_DIR")
                 .env_remove("GIT_WORK_TREE")
@@ -3400,7 +3400,7 @@ mod tests {
         let _ = std::fs::remove_file(&marker);
         // Need a change so clean filter runs again.
         std::fs::write(wt.join("LICENSE"), "y").unwrap();
-        let without = std::process::Command::new("git")
+        let without = patchbay_agent::proc::git_command()
             .args(["-C", &wt_s, "add", "LICENSE"])
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
@@ -3450,7 +3450,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-C", &proj, "config", "include.path", include.to_str().unwrap()])
                 .status()
                 .unwrap()
@@ -3469,13 +3469,13 @@ mod tests {
         // With guard: remove include — add marker-absent.
         let _ = std::fs::remove_file(&marker);
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-C", &proj, "config", "--unset", "include.path"])
                 .status()
                 .unwrap()
                 .success()
         );
-        let with_guard = std::process::Command::new("git")
+        let with_guard = patchbay_agent::proc::git_command()
             .args(["-C", &wt, "add", "LICENSE"])
             .output()
             .unwrap();
@@ -3490,7 +3490,7 @@ mod tests {
 
         // Without guard: restore include — filter RUNS.
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-C", &proj, "config", "include.path", include.to_str().unwrap()])
                 .status()
                 .unwrap()
@@ -3498,7 +3498,7 @@ mod tests {
         );
         let _ = std::fs::remove_file(&marker);
         std::fs::write(Path::new(&wt).join("LICENSE"), "z").unwrap();
-        let without = std::process::Command::new("git")
+        let without = patchbay_agent::proc::git_command()
             .args(["-C", &wt, "add", "LICENSE"])
             .output()
             .unwrap();
@@ -3542,7 +3542,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-C", &wt, "config", "diff.evil.textconv", driver.to_str().unwrap()])
                 .status()
                 .unwrap()
@@ -3551,14 +3551,14 @@ mod tests {
         std::fs::write(root.join(".gitattributes"), "*.bin diff=evil\n").unwrap();
         std::fs::write(root.join("blob.bin"), "v1").unwrap();
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-C", &wt, "add", "blob.bin", ".gitattributes"])
                 .status()
                 .unwrap()
                 .success()
         );
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args([
                     "-C",
                     &wt,
@@ -3607,7 +3607,7 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&marker);
-        let without = std::process::Command::new("git")
+        let without = patchbay_agent::proc::git_command()
             .args(["-C", &wt, "diff", "--", "blob.bin"])
             .output()
             .unwrap();
@@ -3993,7 +3993,7 @@ mod tests {
         std::fs::create_dir_all(&decoy).unwrap();
 
         // Unhardened child with daemon-like redirectors: GIT_DIR wins over -C.
-        let poisoned = std::process::Command::new("git")
+        let poisoned = patchbay_agent::proc::git_command()
             .args(["-C", &wt, "rev-parse", "--is-inside-work-tree"])
             .env("GIT_DIR", &decoy)
             .env("GIT_CONFIG_COUNT", "1")
@@ -4007,7 +4007,7 @@ mod tests {
         );
 
         // Same redirectors on the Command, then apply_hardened_git_env clears them (F-C).
-        let mut cmd = std::process::Command::new("git");
+        let mut cmd = patchbay_agent::proc::git_command();
         cmd.env("GIT_DIR", &decoy)
             .env("GIT_CONFIG_COUNT", "1")
             .env("GIT_CONFIG_PARAMETERS", "'core.hooksPath=/tmp/evil'");

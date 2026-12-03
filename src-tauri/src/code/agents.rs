@@ -520,7 +520,7 @@ const COMMIT_IDENTITY_ENV: &[&str] = &[
 /// Returns `None` when either value is missing; commits then fail with git's own message (no prompt loop).
 pub fn read_human_commit_identity() -> Option<(String, String)> {
     let get = |key: &str| -> Option<String> {
-        let out = std::process::Command::new("git")
+        let out = patchbay_agent::proc::git_command()
             .args(["config", "--global", "--get", key])
             .env_remove("GIT_CONFIG_GLOBAL")
             .env_remove("GIT_CONFIG_NOSYSTEM")
@@ -3162,7 +3162,7 @@ time.sleep(60)
 
     fn f2_git_init_commit(dir: &Path, file: &str, contents: &str) {
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-c", "init.defaultBranch=main", "init"])
                 .current_dir(dir)
                 .status()
@@ -3171,7 +3171,7 @@ time.sleep(60)
         );
         std::fs::write(dir.join(file), contents).unwrap();
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-c", "core.hooksPath=/dev/null", "add", "--", file])
                 .current_dir(dir)
                 .status()
@@ -3179,7 +3179,7 @@ time.sleep(60)
                 .success()
         );
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-c", "core.hooksPath=/dev/null", "commit", "-m", "t"])
                 .current_dir(dir)
                 .env("GIT_AUTHOR_NAME", "t")
@@ -3195,7 +3195,7 @@ time.sleep(60)
     fn f2_add_worktree(repo: &Path, branch: &str, wt: &Path) {
         let wt_s = wt.to_string_lossy().into_owned();
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["worktree", "add", "-b", branch, "--", &wt_s, "main"])
                 .current_dir(repo)
                 .status()
@@ -3266,7 +3266,7 @@ time.sleep(60)
             assert!(!l.approvals.gaps.iter().any(|g| *g == CODEX_WORKER_TEMP_READONLY_HINT));
         }
 
-        let _ = std::process::Command::new("git")
+        let _ = patchbay_agent::proc::git_command()
             .args(["worktree", "remove", "--force", "--", &wt_s])
             .current_dir(&home)
             .status();
@@ -3357,7 +3357,7 @@ time.sleep(60)
             None,
             "non-temp linked worktree => allowed"
         );
-        let _ = std::process::Command::new("git")
+        let _ = patchbay_agent::proc::git_command()
             .args(["worktree", "remove", "--force", "--", &wt_s])
             .current_dir(&home)
             .status();
@@ -3411,7 +3411,7 @@ time.sleep(60)
         std::fs::create_dir_all(&main).unwrap();
         let gitdir_s = gitdir.to_string_lossy().into_owned();
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-c", "init.defaultBranch=main", "init", "--separate-git-dir", &gitdir_s])
                 .current_dir(&main)
                 .status()
@@ -3420,7 +3420,7 @@ time.sleep(60)
         );
         std::fs::write(main.join("f"), "x").unwrap();
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-c", "core.hooksPath=/dev/null", "add", "f"])
                 .current_dir(&main)
                 .status()
@@ -3428,7 +3428,7 @@ time.sleep(60)
                 .success()
         );
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["-c", "core.hooksPath=/dev/null", "commit", "-m", "t"])
                 .current_dir(&main)
                 .env("GIT_AUTHOR_NAME", "t")
@@ -3460,7 +3460,7 @@ time.sleep(60)
         f2_git_init_commit(&super_repo, "README", "super");
         let other_s = other.to_string_lossy().into_owned();
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args([
                     "-c",
                     "core.hooksPath=/dev/null",
@@ -3501,7 +3501,7 @@ time.sleep(60)
         f2_git_init_commit(&seed, "f", "x");
         let bare_s = bare.to_string_lossy().into_owned();
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["clone", "--bare", "--", &seed.to_string_lossy(), &bare_s])
                 .status()
                 .unwrap()
@@ -3509,7 +3509,7 @@ time.sleep(60)
         );
         let wt_s = wt.to_string_lossy().into_owned();
         assert!(
-            std::process::Command::new("git")
+            patchbay_agent::proc::git_command()
                 .args(["worktree", "add", "-b", "w1", "--", &wt_s, "main"])
                 .current_dir(&bare)
                 .status()
@@ -3529,7 +3529,7 @@ time.sleep(60)
             None,
             "bare+linked worktree outside temp => allowed"
         );
-        let _ = std::process::Command::new("git")
+        let _ = patchbay_agent::proc::git_command()
             .args(["worktree", "remove", "--force", "--", &wt_s])
             .current_dir(&bare)
             .status();
@@ -3597,7 +3597,7 @@ time.sleep(60)
             None,
             "linked worktree subdirectory (non-temp) => currently ALLOW"
         );
-        let _ = std::process::Command::new("git")
+        let _ = patchbay_agent::proc::git_command()
             .args(["worktree", "remove", "--force", "--", &wt_s])
             .current_dir(&home)
             .status();
