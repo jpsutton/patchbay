@@ -127,57 +127,95 @@ fn col_list(cols: &[&str]) -> String {
     cols.iter().map(|c| format!("SELECT '{c}' AS col")).collect::<Vec<_>>().join(" UNION ALL ")
 }
 
-/// Create the change-capture triggers (recreated on every start so they follow `TABLES`) and give
-/// clocks to rows written before sync existed.
-pub fn install(conn: &Connection) -> Result<()> {
+/// The three change-capture triggers of table `t`, as (name, CREATE statement).
+fn trigger_sql(t: &Table) -> [(String, String); 3] {
     let upsert_clock = "ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, origin = excluded.origin, seq = excluded.seq";
-    let mut sql = String::new();
-    for t in TABLES {
-        let n = t.name;
-        let pk_new = pk_expr(t, "new");
-        let pk_old = pk_expr(t, "old");
-        let changed: Vec<String> = t.cols.iter().map(|c| format!("old.{c} IS NOT new.{c}")).collect();
-        let changed_cols: Vec<String> = t
-            .cols
-            .iter()
-            .map(|c| format!("SELECT '{c}' AS col WHERE old.{c} IS NOT new.{c}"))
-            .collect();
-        sql.push_str(&format!(
-            "DROP TRIGGER IF EXISTS sync_ai_{n};
-             DROP TRIGGER IF EXISTS sync_au_{n};
-             DROP TRIGGER IF EXISTS sync_ad_{n};
-             CREATE TRIGGER sync_ai_{n} AFTER INSERT ON {n}
-             WHEN (SELECT applying FROM sync_meta) = 0
-             BEGIN
-               UPDATE sync_meta SET seq = seq + 1, hlc = {HLC_NEXT};
-               INSERT INTO sync_clock (tbl, pk, col, hlc, origin, seq)
-                 SELECT '{n}', {pk_new}, c.col, m.hlc, m.node_id, m.seq
-                 FROM sync_meta m, ({cols}) c WHERE true {upsert_clock};
-               DELETE FROM sync_clock WHERE tbl = '{n}' AND pk = {pk_new} AND col = '{TOMBSTONE}';
-             END;
-             CREATE TRIGGER sync_au_{n} AFTER UPDATE ON {n}
-             WHEN (SELECT applying FROM sync_meta) = 0 AND ({any_changed})
-             BEGIN
-               UPDATE sync_meta SET seq = seq + 1, hlc = {HLC_NEXT};
-               INSERT INTO sync_clock (tbl, pk, col, hlc, origin, seq)
-                 SELECT '{n}', {pk_new}, c.col, m.hlc, m.node_id, m.seq
-                 FROM sync_meta m, ({changed_cols}) c WHERE true {upsert_clock};
-             END;
-             CREATE TRIGGER sync_ad_{n} AFTER DELETE ON {n}
-             WHEN (SELECT applying FROM sync_meta) = 0
-             BEGIN
-               UPDATE sync_meta SET seq = seq + 1, hlc = {HLC_NEXT};
-               DELETE FROM sync_clock WHERE tbl = '{n}' AND pk = {pk_old};
-               INSERT INTO sync_clock (tbl, pk, col, hlc, origin, seq)
-                 SELECT '{n}', {pk_old}, '{TOMBSTONE}', m.hlc, m.node_id, m.seq FROM sync_meta m;
-             END;
-            ",
-            cols = col_list(t.cols),
-            any_changed = changed.join(" OR "),
-            changed_cols = changed_cols.join(" UNION ALL "),
-        ));
+    let n = t.name;
+    let pk_new = pk_expr(t, "new");
+    let pk_old = pk_expr(t, "old");
+    let changed: Vec<String> = t.cols.iter().map(|c| format!("old.{c} IS NOT new.{c}")).collect();
+    let changed_cols: Vec<String> = t
+        .cols
+        .iter()
+        .map(|c| format!("SELECT '{c}' AS col WHERE old.{c} IS NOT new.{c}"))
+        .collect();
+    let (cols, any_changed, changed_cols) = (col_list(t.cols), changed.join(" OR "), changed_cols.join(" UNION ALL "));
+    [
+        (
+            format!("sync_ai_{n}"),
+            format!(
+                "CREATE TRIGGER sync_ai_{n} AFTER INSERT ON {n}
+                 WHEN (SELECT applying FROM sync_meta) = 0
+                 BEGIN
+                   UPDATE sync_meta SET seq = seq + 1, hlc = {HLC_NEXT};
+                   INSERT INTO sync_clock (tbl, pk, col, hlc, origin, seq)
+                     SELECT '{n}', {pk_new}, c.col, m.hlc, m.node_id, m.seq
+                     FROM sync_meta m, ({cols}) c WHERE true {upsert_clock};
+                   DELETE FROM sync_clock WHERE tbl = '{n}' AND pk = {pk_new} AND col = '{TOMBSTONE}';
+                 END"
+            ),
+        ),
+        (
+            format!("sync_au_{n}"),
+            format!(
+                "CREATE TRIGGER sync_au_{n} AFTER UPDATE ON {n}
+                 WHEN (SELECT applying FROM sync_meta) = 0 AND ({any_changed})
+                 BEGIN
+                   UPDATE sync_meta SET seq = seq + 1, hlc = {HLC_NEXT};
+                   INSERT INTO sync_clock (tbl, pk, col, hlc, origin, seq)
+                     SELECT '{n}', {pk_new}, c.col, m.hlc, m.node_id, m.seq
+                     FROM sync_meta m, ({changed_cols}) c WHERE true {upsert_clock};
+                 END"
+            ),
+        ),
+        (
+            format!("sync_ad_{n}"),
+            format!(
+                "CREATE TRIGGER sync_ad_{n} AFTER DELETE ON {n}
+                 WHEN (SELECT applying FROM sync_meta) = 0
+                 BEGIN
+                   UPDATE sync_meta SET seq = seq + 1, hlc = {HLC_NEXT};
+                   DELETE FROM sync_clock WHERE tbl = '{n}' AND pk = {pk_old};
+                   INSERT INTO sync_clock (tbl, pk, col, hlc, origin, seq)
+                     SELECT '{n}', {pk_old}, '{TOMBSTONE}', m.hlc, m.node_id, m.seq FROM sync_meta m;
+                 END"
+            ),
+        ),
+    ]
+}
+
+/// Whitespace folded, so a statement compares equal to what SQLite stored for it.
+fn squash(sql: &str) -> String {
+    sql.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Create the change-capture triggers so they follow `TABLES`, and give clocks to rows written before
+/// sync existed. Triggers that are already what `TABLES` calls for are left alone: dropping and
+/// creating them is a write transaction, and every start did one, which held other connections to
+/// the file (a second process, a test's second `Db`) up to their busy timeout (pb-20261202-04).
+pub fn install(conn: &Connection) -> Result<()> {
+    let want: Vec<(String, String)> = TABLES.iter().flat_map(trigger_sql).collect();
+    let have: HashMap<String, String> = conn
+        .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND substr(name, 1, 8) IN ('sync_ai_', 'sync_au_', 'sync_ad_')")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let current = want.iter().all(|(name, sql)| have.get(name).is_some_and(|h| squash(h) == squash(sql)));
+    if !current {
+        let mut sql = String::from("BEGIN IMMEDIATE;\n");
+        for t in TABLES {
+            let n = t.name;
+            sql.push_str(&format!("DROP TRIGGER IF EXISTS sync_ai_{n}; DROP TRIGGER IF EXISTS sync_au_{n}; DROP TRIGGER IF EXISTS sync_ad_{n};\n"));
+        }
+        for (_, create) in &want {
+            sql.push_str(create);
+            sql.push_str(";\n");
+        }
+        sql.push_str("COMMIT;");
+        if let Err(e) = conn.execute_batch(&sql) {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(e.into());
+        }
     }
-    conn.execute_batch(&sql)?;
     backfill(conn)?;
     resync_new_tables(conn)?;
     Ok(())
