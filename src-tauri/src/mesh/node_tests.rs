@@ -336,9 +336,9 @@ async fn a_phone_signed_admission_is_refused() {
     admit(&a, &b).await;
     // A phone is a member A trusts (admitted by A, a computer).
     let phone = patchbay_mesh::keys::Identity::generate().unwrap();
-    let mesh_id = crate::mesh::members::get(&a.db, a.mesh.node_id()).unwrap().unwrap().mesh_id;
-    let rec = crate::mesh::members::Member::admit(
-        a.mesh.node_id(), &phone, &mesh_id, "phone-1", "pocket", &phone.sign_pub_hex(), &phone.noise_pub_hex(), Some(crate::mesh::members::ROLE_REMOTE),
+    // Signed by A, as a real admission is (a record signed by anyone else is refused on arrival).
+    let rec = a.mesh.admitted_by_me_for_test(
+        "phone-1", "pocket", &phone.sign_pub_hex(), &phone.noise_pub_hex(), Some(crate::mesh::members::ROLE_REMOTE),
     );
     crate::mesh::members::upsert(&a.db, &rec).unwrap();
 
