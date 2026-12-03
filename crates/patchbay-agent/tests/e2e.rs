@@ -637,7 +637,7 @@ async fn a_named_subagent_can_be_continued() {
 async fn a_worktree_subagent_edits_apart_from_the_checkout() {
     let cwd = workdir();
     let git = |args: &[&str]| {
-        let ok = std::process::Command::new("git").arg("-C").arg(&cwd).args(args).status().unwrap().success();
+        let ok = patchbay_agent::proc::git_command().arg("-C").arg(&cwd).args(args).status().unwrap().success();
         assert!(ok, "git {args:?}");
     };
     git(&["init", "-q", "-b", "main"]);

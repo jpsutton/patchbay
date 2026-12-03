@@ -1278,7 +1278,7 @@ fn resolve(path: &Path) -> Result<PathBuf> {
 /// A branch name safe to hand to git later: no leading `-`, and git accepts it as a branch.
 fn check_pr_base(name: &str) -> Result<()> {
     let ok = !name.starts_with('-')
-        && std::process::Command::new("git").args(["check-ref-format", "--branch", name]).output().is_ok_and(|o| o.status.success());
+        && patchbay_agent::proc::git_command().args(["check-ref-format", "--branch", name]).output().is_ok_and(|o| o.status.success());
     if !ok {
         bail!("{name:?} is not a usable branch name");
     }

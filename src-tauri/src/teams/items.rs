@@ -1003,7 +1003,7 @@ mod tests {
             .unwrap();
         let run = |args: &[&str]| {
             assert!(
-                std::process::Command::new("git").arg("-C").arg(&proj).args(args).output().unwrap().status.success(),
+                patchbay_agent::proc::git_command().arg("-C").arg(&proj).args(args).output().unwrap().status.success(),
                 "{args:?}"
             );
         };
@@ -1016,7 +1016,7 @@ mod tests {
         let branch = item_id.to_lowercase();
         let path = Path::new(&team.worktree_root).join(&branch);
         std::fs::create_dir_all(&team.worktree_root).unwrap();
-        let out = std::process::Command::new("git")
+        let out = patchbay_agent::proc::git_command()
             .args(["-C", &team.cwd, "worktree", "add", "-b", &branch, "--", path.to_str().unwrap(), &team.pr_base])
             .output()
             .unwrap();
@@ -1096,7 +1096,7 @@ mod tests {
         let i = t.add_item(&team, Some("desk1"), "20261109", "Filtered", "task", "normal", "").unwrap();
         seed_dispatch(&t, &team, &i.id);
         let wt = add_item_worktree(&team, &i.id);
-        let run = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&wt).args(args).output().unwrap().status.success(), "{args:?}");
+        let run = |args: &[&str]| assert!(patchbay_agent::proc::git_command().arg("-C").arg(&wt).args(args).output().unwrap().status.success(), "{args:?}");
         std::fs::write(wt.join(".gitattributes"), "* filter=x\n").unwrap();
         std::fs::write(wt.join("f.txt"), "one").unwrap();
         run(&["add", "-A"]);
@@ -1104,7 +1104,7 @@ mod tests {
         let marker = d.join("clean-ran");
         run(&["config", "filter.x.clean", &format!("{}; cat", crate::test_support::mark_cmd(&marker))]);
         std::fs::write(wt.join("f.txt"), "one").unwrap(); // same bytes, new stat data: status must hash it
-        let plain = std::process::Command::new("git").env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").arg("-C").arg(&wt).args(["status", "--porcelain"]).output().unwrap();
+        let plain = patchbay_agent::proc::git_command().env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").arg("-C").arg(&wt).args(["status", "--porcelain"]).output().unwrap();
         assert!(plain.status.success() && marker.exists(), "control: plain git status runs the clean filter");
         std::fs::remove_file(&marker).unwrap();
         std::fs::write(wt.join("f.txt"), "one").unwrap();
@@ -1122,20 +1122,20 @@ mod tests {
         std::fs::write(wt.join(".gitattributes"), format!("* filter={driver}\n")).unwrap();
         std::fs::write(wt.join("f.txt"), "one").unwrap();
         for args in [&["add", "-A"][..], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "work"][..]] {
-            assert!(std::process::Command::new("git").env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").arg("-C").arg(&wt).args(args).output().unwrap().status.success());
+            assert!(patchbay_agent::proc::git_command().env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").arg("-C").arg(&wt).args(args).output().unwrap().status.success());
         }
         (d, t, team, i.id, wt)
     }
 
     fn wt_git(wt: &std::path::Path, args: &[&str]) {
-        let out = std::process::Command::new("git").env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").arg("-C").arg(wt).args(args).output().unwrap();
+        let out = patchbay_agent::proc::git_command().env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").arg("-C").arg(wt).args(args).output().unwrap();
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
     /// Plain git must run the planted code on a stat-changed file (so the test cannot pass vacuously).
     fn assert_plain_status_runs_it(wt: &std::path::Path, marker: &std::path::Path) {
         std::fs::write(wt.join("f.txt"), "one").unwrap(); // same bytes, new stat data: status must hash it
-        let _ = std::process::Command::new("git").env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").arg("-C").arg(wt).args(["status", "--porcelain"]).output().unwrap();
+        let _ = patchbay_agent::proc::git_command().env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").arg("-C").arg(wt).args(["status", "--porcelain"]).output().unwrap();
         assert!(marker.exists(), "control: plain git status runs the planted code");
         std::fs::remove_file(marker).unwrap();
         std::fs::write(wt.join("f.txt"), "one").unwrap();
@@ -1171,7 +1171,7 @@ mod tests {
         std::fs::write(wt.join("f.txt"), "POINTER\n").unwrap();
         // GIT_OPTIONAL_LOCKS=0: a plain `git status` otherwise refreshes (writes) the index entry with the file's new
         // stat data, after which the done check would see a stat-clean file and never hash it.
-        let user = std::process::Command::new("git").env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_OPTIONAL_LOCKS", "0").arg("-C").arg(&wt).args(["status", "--porcelain"]).output().unwrap();
+        let user = patchbay_agent::proc::git_command().env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_OPTIONAL_LOCKS", "0").arg("-C").arg(&wt).args(["status", "--porcelain"]).output().unwrap();
         assert!(user.status.success() && String::from_utf8_lossy(&user.stdout).trim().is_empty(), "control: the user's own git calls the file clean: {:?}", String::from_utf8_lossy(&user.stdout));
         std::fs::write(wt.join("f.txt"), "POINTER\n").unwrap(); // new stat data again, like the sibling tests
         let err = t.set_item(&team.id, &id, Some("desk1"), &json!({ "status": "done" })).unwrap_err().to_string();
@@ -1219,7 +1219,7 @@ mod tests {
         wt_git(&wt, &["add", "-A"]);
         wt_git(&wt, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "gitlink"]);
         std::fs::write(sub.join("g.txt"), "g").unwrap(); // stat-changed inside the nested repository
-        let _ = std::process::Command::new("git").env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").arg("-C").arg(&wt).args(["status", "--porcelain"]).output().unwrap();
+        let _ = patchbay_agent::proc::git_command().env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").arg("-C").arg(&wt).args(["status", "--porcelain"]).output().unwrap();
         assert!(marker.exists(), "control: a plain git status enters the nested repository and runs its filter");
         std::fs::remove_file(&marker).unwrap();
         std::fs::write(sub.join("g.txt"), "g").unwrap();
@@ -1259,7 +1259,7 @@ mod tests {
         std::fs::write(wt2.join("README.md"), "done").unwrap();
         let run = |args: &[&str]| {
             assert!(
-                std::process::Command::new("git").arg("-C").arg(&wt2).args(args).output().unwrap().status.success(),
+                patchbay_agent::proc::git_command().arg("-C").arg(&wt2).args(args).output().unwrap().status.success(),
                 "{args:?}"
             );
         };
