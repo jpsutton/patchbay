@@ -360,3 +360,37 @@ async fn a_phone_signed_admission_is_refused() {
     b.mesh.approve(&did).await.unwrap();
     until("delta joins", 10, || d.mesh.is_member()).await;
 }
+
+/// pb-20261203-28 (B1): older builds stored and synced member rows they never verified, e.g. an
+/// admission signed by a phone. A new computer joining through such a node still joins and syncs,
+/// does not store or trust that row, and every other row arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_legacy_unverified_member_row_does_not_stop_a_new_computer_from_joining() {
+    use patchbay_mesh::keys::Identity;
+    let (a, b) = (node("alpha-legacy"), node("bravo-legacy"));
+    a.mesh.create(PASS, "alpha-legacy").unwrap();
+    // A valid phone, and a computer "admitted" by that phone as pre-#596 builds allowed.
+    let phone = Identity::generate().unwrap();
+    let phone_rec = a.mesh.admitted_by_me_for_test(
+        "phone-1", "pocket", &phone.sign_pub_hex(), &phone.noise_pub_hex(), Some(crate::mesh::members::ROLE_REMOTE),
+    );
+    crate::mesh::members::upsert(&a.db, &phone_rec).unwrap();
+    let old = Identity::generate().unwrap();
+    let mesh_id = phone_rec.mesh_id.clone();
+    let legacy = crate::mesh::members::Member::admit(
+        "phone-1", &phone, &mesh_id, "old-desk", "old desk", &old.sign_pub_hex(), &old.noise_pub_hex(), None,
+    );
+    crate::mesh::members::upsert(&a.db, &legacy).unwrap();
+    let conv = a.db.create_conversation(None).unwrap();
+
+    admit(&a, &b).await;
+    until("b is a member", 15, || b.mesh.is_member()).await;
+    until("the conversation reaches b", 15, || b.db.get_conversation(&conv.id).unwrap().is_some()).await;
+    assert!(crate::mesh::members::get(&b.db, "old-desk").unwrap().is_none(), "b did not store the unverified row");
+    for id in [a.mesh.node_id(), "phone-1", b.mesh.node_id()] {
+        assert!(crate::mesh::members::get(&b.db, id).unwrap().is_some(), "{id} reached b");
+    }
+    // Still a working link.
+    let conv2 = a.db.create_conversation(None).unwrap();
+    until("a later row reaches b", 15, || b.db.get_conversation(&conv2.id).unwrap().is_some()).await;
+}

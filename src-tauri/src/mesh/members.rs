@@ -76,6 +76,14 @@ fn upsert_in(c: &Connection, m: &Member) -> Result<()> {
     Ok(())
 }
 
+/// The members a host sends a joiner: those of `mesh_id` that verify in chain order from the host's
+/// own root. A row an older build stored without verifying it never reaches the joiner (who would
+/// refuse the whole list over it).
+pub fn trusted_list(db: &Db, mesh_id: &str, me: &str) -> Result<Vec<Member>> {
+    let of_mesh: Vec<Member> = list(db)?.into_iter().filter(|m| m.mesh_id == mesh_id).collect();
+    Ok(patchbay_mesh::member::trusted_baseline(&of_mesh, me))
+}
+
 /// Store the member list a host sent with `Admitted`, but only if the whole list verifies: one mesh,
 /// every record against the ones before it, and against whatever this node already stored of that
 /// mesh (its own verified chain, so a host cannot re-key a founder or member we already know).

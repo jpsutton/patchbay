@@ -574,8 +574,25 @@ fn apply_batch(conn: &mut Connection, ops: &[Op], defaults: &dyn LocalDefaults) 
                 .flatten()
                 .unwrap_or((None, None))
             });
-        match apply_row(&tx, t, &key.1, group, defaults) {
-            Ok(RowOutcome::Changed) if t.name != "mesh_members" || member_verified(&tx, &mut known, established, &key.1, group)? => {
+        let outcome = match apply_row(&tx, t, &key.1, group, defaults) {
+            Ok(RowOutcome::Changed) if t.name == "mesh_members" => {
+                match member_verdict(&tx, &mut known, established, &key.1, group)? {
+                    MemberVerdict::Accept => RowOutcome::Changed,
+                    // A member record whose approver isn't known yet waits like any row without its parent.
+                    MemberVerdict::Park => RowOutcome::Park,
+                    // One that can't be verified is dropped alone: older builds stored and synced rows
+                    // like it, and one of them must not stop everything else from arriving.
+                    MemberVerdict::Drop => {
+                        tx.execute_batch("ROLLBACK TO row; RELEASE row")?;
+                        continue;
+                    }
+                }
+            }
+            Ok(o) => o,
+            Err(_) => RowOutcome::Park,
+        };
+        match outcome {
+            RowOutcome::Changed => {
                 tx.execute_batch("RELEASE row")?;
                 if let Some((host, cwd)) = prev_host {
                     out.host_changes.push((key.1.clone(), host, cwd));
@@ -583,9 +600,8 @@ fn apply_batch(conn: &mut Connection, ops: &[Op], defaults: &dyn LocalDefaults) 
                 out.tables.insert(key.0.clone());
                 out.rows.push(key);
             }
-            Ok(RowOutcome::Unchanged) => tx.execute_batch("RELEASE row")?,
-            // A member record whose approver isn't known yet waits like any row without its parent.
-            Ok(RowOutcome::Changed) | Ok(RowOutcome::Park) | Err(_) => {
+            RowOutcome::Unchanged => tx.execute_batch("RELEASE row")?,
+            RowOutcome::Park => {
                 tx.execute_batch("ROLLBACK TO row; RELEASE row")?;
                 let parked: Vec<Op> = group.iter().map(|o| (*o).clone()).collect();
                 tx.execute(
@@ -617,7 +633,7 @@ fn apply_batch(conn: &mut Connection, ops: &[Op], defaults: &dyn LocalDefaults) 
     Ok(out)
 }
 
-/// A member batch that failed verification (the failing node id only).
+/// A member batch that cannot be judged and is refused whole (the failing node id only).
 #[derive(Debug)]
 struct MemberRefused(String);
 
@@ -629,39 +645,46 @@ impl std::fmt::Display for MemberRefused {
 
 impl std::error::Error for MemberRefused {}
 
+/// What to do with a member row the batch just wrote.
+enum MemberVerdict {
+    Accept,
+    /// Its approver isn't known yet.
+    Park,
+    /// It can't be verified (bad signature, key change, a phone's admission, ...).
+    Drop,
+}
+
 /// Membership records are what every other check trusts, so each one a batch writes is verified
 /// right after it is written (inside the row's savepoint), in the batch's order and against what was
-/// trusted before it plus the records verified so far. One that fails refuses the whole batch: the
-/// error drops the transaction, so nothing of the batch is stored and the version vector does not
-/// move, and the link ends. Only the failing node id is logged. A member row is never deleted
-/// (removal is a signed record), so a tombstone for one is refused too. `Ok(false)` = its approver
-/// isn't known yet: the row is rolled back and parked, like any row without its parent (HLC time
-/// follows causality, but a batch can split one row's cells), and it verifies when the approver
-/// arrives and the parked changes are retried. A batch that arrives in the wrong order therefore
-/// still ends up verified in chain order.
-fn member_verified(tx: &Connection, known: &mut Vec<super::members::Member>, established: bool, pk: &str, group: &[&Op]) -> Result<bool> {
+/// trusted before it plus the records verified so far. One that fails is dropped alone: its ops are
+/// rolled back (the row and its clocks go back to what they were), the failing node id is logged
+/// (no keys), and the rest of the batch commits. A row whose approver isn't known yet is rolled
+/// back and parked like any row without its parent (a batch can split one row's cells) and verifies
+/// when the approver arrives, so a batch in the wrong order still ends up verified in chain order.
+/// Two cases refuse the whole batch, because nothing can be judged: a tombstone for a member row
+/// (removal is a signed record, never a delete), and a node that holds members but cannot rebuild a
+/// trusted chain from them (an empty baseline would accept any self-signed record as a founder).
+fn member_verdict(tx: &Connection, known: &mut Vec<super::members::Member>, established: bool, pk: &str, group: &[&Op]) -> Result<MemberVerdict> {
     let refuse = |id: &str| {
         tracing::warn!("mesh: refused a member batch: node {id} failed verification");
         anyhow::Error::new(MemberRefused(id.to_owned()))
     };
-    if group.iter().any(|o| o.c == TOMBSTONE) {
-        return Err(refuse(pk));
-    }
-    // A node that holds members but could not rebuild a trusted chain from them has no anchor to
-    // judge new records by: an empty baseline would accept any self-signed record as a new founder.
-    if established && known.is_empty() {
+    if group.iter().any(|o| o.c == TOMBSTONE) || (established && known.is_empty()) {
         return Err(refuse(pk));
     }
     let Some(m) = super::members::get_in(tx, pk)? else { return Err(refuse(pk)) };
-    match patchbay_mesh::member::verify_incoming(known, &m) {
+    Ok(match patchbay_mesh::member::verify_incoming(known, &m) {
         Ok(true) => {
             known.retain(|k| k.node_id != m.node_id);
             known.push(m);
-            Ok(true)
+            MemberVerdict::Accept
         }
-        Ok(false) => Ok(false),
-        Err(_) => Err(refuse(pk)),
-    }
+        Ok(false) => MemberVerdict::Park,
+        Err(_) => {
+            tracing::warn!("mesh: dropped a member record that failed verification: node {pk}");
+            MemberVerdict::Drop
+        }
+    })
 }
 
 fn retry_parked(conn: &mut Connection, defaults: &dyn LocalDefaults, out: &mut Applied) -> Result<()> {
@@ -1214,7 +1237,7 @@ mod tests {
     }
 
     #[test]
-    fn a_forged_member_refuses_the_whole_batch() {
+    fn a_forged_member_is_dropped_alone_and_the_rest_of_the_batch_commits() {
         let (a, b) = (temp_db(), temp_db());
         let (_, mut recs) = mesh_chain();
         recs[2].sig = recs[1].sig.clone();
@@ -1223,13 +1246,31 @@ mod tests {
         }
         let conv = a.create_conversation(None).unwrap();
         let ops = ops_for(&a, &b);
-        let vv_before = b.with_conn(|c| version_vector(c)).unwrap();
         assert!(ops.iter().any(|o| o.t == "conversations"), "the batch carries other rows too");
+        b.with_conn(|c| apply(c, &ops, &())).unwrap();
+        let mut got = stored(&b);
+        got.sort();
+        assert_eq!(got, ["a", "f"], "the forged member was not stored, the verified ones were");
+        assert!(b.get_conversation(&conv.id).unwrap().is_some(), "the rest of the batch arrived");
+    }
+
+    #[test]
+    fn a_member_row_deleted_by_a_peer_refuses_the_whole_batch() {
+        let (a, b) = (temp_db(), temp_db());
+        let (_, recs) = mesh_chain();
+        for r in &recs {
+            super::super::members::upsert(&a, r).unwrap();
+        }
+        sync(&a, &b);
+        assert_eq!(stored(&b).len(), 3);
+        // Removal is a signed record, never a delete.
+        a.with_conn(|c| c.execute("DELETE FROM mesh_members WHERE node_id = 'b'", [])).unwrap();
+        let conv = a.create_conversation(None).unwrap();
+        let ops = ops_for(&a, &b);
         let err = b.with_conn(|c| apply(c, &ops, &())).unwrap_err();
         assert!(format!("{err:#}").contains("failed verification at b"), "{err:#}");
-        assert!(stored(&b).is_empty(), "no member of a refused batch is stored");
-        assert!(b.get_conversation(&conv.id).unwrap().is_none(), "nor anything else from it");
-        assert_eq!(b.with_conn(|c| version_vector(c)).unwrap(), vv_before, "the version vector did not move");
+        assert_eq!(stored(&b).len(), 3, "the member is still there");
+        assert!(b.get_conversation(&conv.id).unwrap().is_none(), "nothing of the batch was stored");
     }
 
     #[test]
@@ -1248,7 +1289,7 @@ mod tests {
     }
 
     #[test]
-    fn a_removal_with_a_bad_signature_is_refused() {
+    fn a_removal_with_a_bad_signature_is_dropped() {
         let (a, b) = (temp_db(), temp_db());
         let (f, recs) = mesh_chain();
         for r in &recs {
@@ -1260,7 +1301,9 @@ mod tests {
         let mut left = recs[1].clone();
         left.mark_removed("f", &f);
         super::super::members::upsert(&a, &left).unwrap();
-        // ...a forged one does not.
+        sync(&a, &b);
+        assert!(super::super::members::get(&b, "a").unwrap().unwrap().is_removed(), "a signed removal syncs");
+        // ...a forged one does not (and a replay that would clear the removal is dropped too).
         let mut bad = recs[2].clone();
         bad.removed_by = Some("f".into());
         bad.removed_at = Some(1);
@@ -1271,11 +1314,9 @@ mod tests {
         }
         super::super::members::upsert(&a2, &bad).unwrap();
         let ops: Vec<Op> = ops_for(&a2, &b);
-        let err = b.with_conn(|c| apply(c, &ops, &())).unwrap_err();
-        assert!(format!("{err:#}").contains("failed verification at b"), "{err:#}");
-        assert!(!super::super::members::get(&b, "b").unwrap().unwrap().is_removed());
-        sync(&a, &b);
-        assert!(super::super::members::get(&b, "a").unwrap().unwrap().is_removed(), "a signed removal still syncs");
+        b.with_conn(|c| apply(c, &ops, &())).unwrap();
+        assert!(!super::super::members::get(&b, "b").unwrap().unwrap().is_removed(), "the forged removal was dropped");
+        assert!(super::super::members::get(&b, "a").unwrap().unwrap().is_removed(), "so was the replay that cleared a removal");
     }
 
     #[test]
@@ -1309,13 +1350,12 @@ mod tests {
         let takeover = member("f", &evil, "f", &evil);
         super::super::members::upsert(&evil_db, &takeover).unwrap();
         let ops = ops_for(&evil_db, &b);
-        let err = b.with_conn(|c| apply(c, &ops, &())).unwrap_err();
-        assert!(format!("{err:#}").contains("failed verification at f"), "{err:#}");
+        b.with_conn(|c| apply(c, &ops, &())).unwrap();
         assert_eq!(super::super::members::get(&b, "f").unwrap().unwrap().sign_pub, recs[0].sign_pub);
     }
 
     #[test]
-    fn a_refused_parked_change_is_dropped_alone_and_does_not_end_the_link() {
+    fn a_forged_parked_member_change_does_not_hold_back_the_innocent_ones() {
         let (a, b) = (temp_db(), temp_db());
         let (_, mut recs) = mesh_chain();
         recs[2].sig = recs[1].sig.clone();
@@ -1341,10 +1381,10 @@ mod tests {
             )
         })
         .unwrap();
-        // The conversation lands: the retry is refused, but the batch itself stands.
+        // The conversation lands; the forged member change is dropped by the retry, alone.
         b.with_conn(|c| apply(c, &conv_ops, &())).unwrap();
         assert!(b.get_conversation(&conv.id).unwrap().is_some());
-        assert!(stored(&b).is_empty(), "the forged member was not stored");
+        assert!(!stored(&b).contains(&"b".to_string()), "the forged member was not stored");
         assert_eq!(b.list_messages(&conv.id).unwrap().len(), 1, "the innocent parked message applied");
         let left: i64 = b.with_conn(|c| c.query_row("SELECT count(*) FROM sync_parked", [], |r| r.get(0))).unwrap();
         assert_eq!(left, 0, "the refused change was dropped, nothing else waits");
