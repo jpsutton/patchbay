@@ -217,22 +217,30 @@ pub mod server {
         Term { id: String, chan: u64 },
     }
 
-    /// The (session, prompt id) of every code turn any browser connection of this process has
-    /// logged and not yet seen end: a prompt id is one prompt's, whichever connection sent it,
-    /// else one connection's turn ending would drop another's from its log.
+    /// The (session, prompt id) of every code turn, and the id of every terminal, any browser
+    /// connection of this process has logged and not yet seen end: such an id is one turn's,
+    /// whichever connection sent it, else one connection's turn ending (or terminal replacing
+    /// another) would drop another's from its log.
     static CLAIMED: std::sync::Mutex<std::collections::BTreeSet<(String, String)>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
 
-    /// False when another log already holds this code turn's prompt id.
-    fn claim(t: &Turn) -> bool {
+    /// What `CLAIMED` holds for a turn: a code turn's (session, prompt id), or a terminal's id
+    /// (no session id is empty, so the two cannot meet).
+    fn claim_key(t: &Turn) -> Option<(String, String)> {
         match t {
-            Turn::Code { session, prompt } => CLAIMED.lock().unwrap().insert((session.clone(), prompt.clone())),
-            _ => true,
+            Turn::Code { session, prompt } => Some((session.clone(), prompt.clone())),
+            Turn::Term { id, .. } => Some((String::new(), id.clone())),
+            Turn::Chat { .. } => None,
         }
     }
 
+    /// False when another log already holds this turn's prompt or terminal id.
+    fn claim(t: &Turn) -> bool {
+        claim_key(t).is_none_or(|k| CLAIMED.lock().unwrap().insert(k))
+    }
+
     fn release(t: &Turn) {
-        if let Turn::Code { session, prompt } = t {
-            CLAIMED.lock().unwrap().remove(&(session.clone(), prompt.clone()));
+        if let Some(k) = claim_key(t) {
+            CLAIMED.lock().unwrap().remove(&k);
         }
     }
 
@@ -339,7 +347,7 @@ pub mod server {
             let mut g = self.log();
             let add = !g.revoked && !g.turns.contains(turn);
             if add && !claim(turn) {
-                return Err("that prompt id is already in use");
+                return Err("that prompt or terminal id is already in use");
             }
             g.inflight += 1;
             if add {
@@ -379,7 +387,7 @@ pub mod server {
         }
 
         fn chat_ended(&self, n: u64) {
-            self.log().turns.retain(|t| !matches!(t, Turn::Chat { chan, .. } | Turn::Term { chan, .. } if *chan == n));
+            self.log().retain(|t| !matches!(t, Turn::Chat { chan, .. } | Turn::Term { chan, .. } if *chan == n));
             self.0.changed.notify_one();
         }
 
@@ -570,6 +578,9 @@ pub mod server {
             let reuse = json!({ "id": "other-session", "promptId": "shared-id" });
             assert!(b.refusal("code_prompt", &reuse).is_some());
             assert!(b.begin(&code("other-session", "shared-id")).await.is_err(), "admission claims atomically");
+            let term = Turn::Term { id: "shared-term".into(), chan: 3 };
+            assert!(a.begin(&term).await.unwrap());
+            assert!(b.begin(&Turn::Term { id: "shared-term".into(), chan: 4 }).await.is_err(), "a terminal id is one terminal's");
             drop(a);
             assert!(b.refusal("code_prompt", &reuse).is_none(), "the claim ends with its connection");
 
