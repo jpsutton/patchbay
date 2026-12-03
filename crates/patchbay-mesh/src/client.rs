@@ -688,7 +688,7 @@ impl Inner {
             name: s.name.clone(),
             sign_pub: self.ident().sign_pub_hex(),
             // Older nodes demand version 1 exactly, so an observer is refused there, not misread.
-            version: crate::wire::expected_version(if observer { Some(ROLE_OBSERVER) } else { Some(ROLE_REMOTE) }, scoped),
+            version: crate::wire::expected_version_scoped(if observer { Some(ROLE_OBSERVER) } else { Some(ROLE_REMOTE) }, scoped),
             mesh_id: if joining { None } else { s.mesh_id.clone() },
             record: if joining { None } else { record },
             joining,

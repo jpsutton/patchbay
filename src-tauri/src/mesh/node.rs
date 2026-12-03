@@ -1373,7 +1373,7 @@ impl Inner {
             Some(mesh_id) => members::get(&self.db, &theirs.node_id)?.is_some_and(|m| m.mesh_id == mesh_id && !m.is_removed() && m.is_scoped()),
             None => false,
         };
-        if theirs.version != super::wire::expected_version(theirs.role.as_deref(), scoped) {
+        if theirs.version != super::wire::expected_version_scoped(theirs.role.as_deref(), scoped) {
             bail!("peer speaks mesh protocol {}", theirs.version);
         }
         if ticket_node.as_ref().is_some_and(|n| n != &theirs.node_id) {
@@ -1993,9 +1993,6 @@ impl Inner {
             if !keep_new {
                 return Ok(());
             }
-            // What this node reported on an earlier connection says nothing about the build it runs
-            // now; its capabilities are known again once it reports on this one.
-            st.links.remove(&node);
             if let Some(old) = st.sessions.insert(
                 node.clone(),
                 Sess { id, tx: tx.clone(), kill: kill.clone(), via: via.clone(), url: url.clone(), rtt: None, opener },

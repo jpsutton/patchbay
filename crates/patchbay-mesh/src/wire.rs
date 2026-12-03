@@ -19,17 +19,16 @@ pub const PROTOCOL_VERSION_OBSERVER: u32 = 2;
 pub const PROTOCOL_VERSION_SCOPED: u32 = 3;
 
 /// The protocol version a node accepts from a peer announcing `role`. Only an observer speaks
-/// [`PROTOCOL_VERSION_OBSERVER`], and it must. `scoped` is whether the peer's signed member
-/// record carries a scope (derived from the record, never from the peer's claim); a scoped
-/// member speaks [`PROTOCOL_VERSION_SCOPED`], and must.
-pub fn expected_version(role: Option<&str>, scoped: bool) -> u32 {
-    if scoped {
-        PROTOCOL_VERSION_SCOPED
-    } else if role == Some(crate::member::ROLE_OBSERVER) {
-        PROTOCOL_VERSION_OBSERVER
-    } else {
-        PROTOCOL_VERSION
-    }
+/// [`PROTOCOL_VERSION_OBSERVER`], and it must.
+pub fn expected_version(role: Option<&str>) -> u32 {
+    if role == Some(crate::member::ROLE_OBSERVER) { PROTOCOL_VERSION_OBSERVER } else { PROTOCOL_VERSION }
+}
+
+/// Like [`expected_version`], for a peer whose signed member record carries a scope (`scoped`,
+/// derived from the record, never from the peer's claim): it speaks [`PROTOCOL_VERSION_SCOPED`],
+/// and must.
+pub fn expected_version_scoped(role: Option<&str>, scoped: bool) -> u32 {
+    if scoped { PROTOCOL_VERSION_SCOPED } else { expected_version(role) }
 }
 
 /// In `Hello::features`: this node enforces member scopes. A computer without it must not
@@ -195,18 +194,26 @@ mod tests {
     #[test]
     fn only_an_observer_speaks_the_higher_version() {
         use crate::member::{ROLE_OBSERVER, ROLE_REMOTE};
-        assert_eq!(expected_version(Some(ROLE_OBSERVER), false), 2);
+        assert_eq!(expected_version(Some(ROLE_OBSERVER)), 2);
         for role in [None, Some(ROLE_REMOTE), Some("anything")] {
-            assert_eq!(expected_version(role, false), PROTOCOL_VERSION, "{role:?}");
-            assert_eq!(expected_version(role, true), PROTOCOL_VERSION_SCOPED, "{role:?}");
+            assert_eq!(expected_version(role), PROTOCOL_VERSION, "{role:?}");
         }
-        assert_eq!(PROTOCOL_VERSION_SCOPED, 3);
         // A node that predates the role checks `version != PROTOCOL_VERSION` and so refuses an
         // observer's Hello instead of reading its unknown role as a full computer.
         assert_ne!(PROTOCOL_VERSION_OBSERVER, PROTOCOL_VERSION);
     }
 
     use super::*;
+
+    #[test]
+    fn only_a_scoped_member_speaks_the_scoped_version() {
+        use crate::member::{ROLE_OBSERVER, ROLE_REMOTE};
+        assert_eq!(PROTOCOL_VERSION_SCOPED, 3);
+        for role in [None, Some(ROLE_REMOTE), Some(ROLE_OBSERVER), Some("anything")] {
+            assert_eq!(expected_version_scoped(role, true), PROTOCOL_VERSION_SCOPED, "{role:?}");
+            assert_eq!(expected_version_scoped(role, false), expected_version(role), "{role:?}");
+        }
+    }
 
     fn links(os: Option<&str>) -> Msg {
         Msg::Links(LinkReport {
