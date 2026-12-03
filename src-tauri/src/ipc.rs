@@ -209,12 +209,9 @@ pub mod server {
     /// stream), so revoking the browser can stop it.
     #[derive(Clone, PartialEq)]
     enum Turn {
-        /// One prompt on a code session.
-        Code { session: String, prompt: String },
+        Code(String),
         /// `chan` is its event channel, which ends with the stream.
         Chat { conversation: String, chan: u64 },
-        /// A terminal (a live shell); `chan` is its output channel, which ends when the shell does.
-        Term { id: String, chan: u64 },
     }
 
     #[derive(Default)]
@@ -223,13 +220,14 @@ pub mod server {
         /// Turn commands still running: their turn is not in `turns` yet.
         inflight: usize,
         turns: Vec<Turn>,
-        /// Per code session, the prompts in the turn now running (its `Sent` prompt and those
-        /// steered into it): its `promptDone` ends exactly these.
-        running: std::collections::HashMap<String, Vec<String>>,
     }
 
     /// The turns one browser session started and that are still going. Revoking it stops them,
     /// and any whose command lands after the revoke.
+    // shortcut: a code turn is tracked per session, not per prompt, and leaves the log at the
+    // session's next promptDone. So a prompt queued behind a running turn, or submitted just as
+    // the previous turn ends, may be dropped from the log and then survive a revoke; upgrade by
+    // tracking prompt ids (needs the agent's turn-start event to carry one).
     #[derive(Clone, Default)]
     pub struct TurnLog(Arc<Shared>);
 
@@ -246,15 +244,13 @@ pub mod server {
 
     impl TurnLog {
         fn of(cmd: &str, args: &Value) -> Option<Turn> {
-            let chan = |a: &Value| a["onEvent"].as_str()?.strip_prefix("__CHANNEL__:")?.parse().ok();
             let s = |k: &str| args[k].as_str().map(str::to_owned);
             match cmd {
-                "code_prompt" | "code_send_now" => Some(Turn::Code { session: s("id")?, prompt: s("promptId").filter(|p| !p.is_empty())? }),
+                "code_prompt" | "code_send_now" => s("id").map(Turn::Code),
                 "send_chat_message" | "regenerate_reply" => Some(Turn::Chat {
                     conversation: s("conversationId")?,
-                    chan: chan(args)?,
+                    chan: args["onEvent"].as_str()?.strip_prefix("__CHANNEL__:")?.parse().ok()?,
                 }),
-                "term_open" => Some(Turn::Term { id: s("id")?, chan: chan(args)? }),
                 _ => None,
             }
         }
@@ -327,58 +323,22 @@ pub mod server {
             }
         }
 
-        /// Why a browser's command must be refused: it reuses a channel a tracked stream or
-        /// terminal still owns (the new channel's end would drop that one from the log), or a
-        /// prompt id of a prompt still tracked (the first's end would drop both).
-        fn refusal(&self, cmd: &str, args: &Value) -> Option<&'static str> {
-            let g = self.log();
-            let chan = args["onEvent"].as_str().and_then(|c| c.strip_prefix("__CHANNEL__:")?.parse::<u64>().ok());
-            if chan.is_some_and(|n| g.turns.iter().any(|t| matches!(t, Turn::Chat { chan, .. } | Turn::Term { chan, .. } if *chan == n))) {
-                return Some("that channel is already in use");
-            }
-            let t = Self::of(cmd, args).filter(|_| cmd == "code_prompt")?;
-            g.turns.contains(&t).then_some("that prompt id is already in use")
-        }
-
         fn chat_ended(&self, n: u64) {
-            self.log().turns.retain(|t| !matches!(t, Turn::Chat { chan, .. } | Turn::Term { chan, .. } if *chan == n));
+            self.log().turns.retain(|t| !matches!(t, Turn::Chat { chan, .. } if *chan == n));
             self.0.changed.notify_one();
         }
 
-        /// An app event frame: a session's turn over ends the prompts that were in it.
+        /// An app event frame: a session's turn over ends what the browser started there.
         fn apply(&self, frame: &str) {
-            if !["promptDone", "userPrompt", "unqueued"].iter().any(|k| frame.contains(k)) {
+            if !frame.contains("promptDone") {
                 return;
             }
             let Ok(v) = serde_json::from_str::<Value>(frame) else { return };
-            let (p, e) = (&v["payload"], &v["payload"]["event"]);
-            let Some(session) = p["codeSessionId"].as_str() else { return };
-            let mut g = self.log();
-            match e["type"].as_str() {
-                Some("userPrompt") => {
-                    let Some(id) = e["promptId"].as_str() else { return };
-                    match e["delivery"].as_str() {
-                        Some("sent") => drop(g.running.insert(session.to_owned(), vec![id.to_owned()])),
-                        Some("steered") => g.running.entry(session.to_owned()).or_default().push(id.to_owned()),
-                        // Pulled back out of the running turn, to run in a later one.
-                        Some("queued") => g.running.entry(session.to_owned()).or_default().retain(|r| r != id),
-                        _ => {}
-                    }
-                    return;
-                }
-                Some("promptDone") => {
-                    let done = g.running.remove(session).unwrap_or_default();
-                    g.turns.retain(|t| !matches!(t, Turn::Code { session: s, prompt } if s == session && done.contains(prompt)));
-                }
-                // Prompts that will never run (removed, or dropped when the turn stopped).
-                Some("unqueued") => {
-                    let ids: Vec<&str> = e["promptIds"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-                    g.turns.retain(|t| !matches!(t, Turn::Code { session: s, prompt } if s == session && ids.contains(&prompt.as_str())));
-                }
-                _ => return,
+            let Some(id) = v["payload"]["codeSessionId"].as_str() else { return };
+            if v["payload"]["event"]["type"] == "promptDone" {
+                self.log().turns.retain(|t| !matches!(t, Turn::Code(c) if c == id));
+                self.0.changed.notify_one();
             }
-            drop(g);
-            self.0.changed.notify_one();
         }
 
         /// Nothing the browser started is still going.
@@ -417,13 +377,9 @@ pub mod server {
 
     async fn stop(state: &AppState, t: Turn) {
         match t {
-            Turn::Code { session, .. } => {
+            Turn::Code(id) => {
                 let none: ChanFactory = Arc::new(|_| None);
-                let _ = api::call(state, api::Caller::Web, "code_cancel", json!({ "id": session }), &none).await;
-            }
-            Turn::Term { id, .. } => {
-                let none: ChanFactory = Arc::new(|_| None);
-                let _ = api::call(state, api::Caller::Web, "term_close", json!({ "id": id }), &none).await;
+                let _ = api::call(state, api::Caller::Web, "code_cancel", json!({ "id": id }), &none).await;
             }
             Turn::Chat { conversation, .. } => state.chat.cancel_or_defer(&conversation),
         }
@@ -446,19 +402,15 @@ pub mod server {
             let mut other = state.code.attach_test_agent(&other_id);
             let mut late = state.code.attach_test_agent(&late_id);
             let chat = Turn::Chat { conversation: "c".into(), chan: 7 };
-            let code = |session: &str, prompt: &str| Turn::Code { session: session.into(), prompt: prompt.into() };
-            assert!(TurnLog::of("code_prompt", &json!({ "id": "x", "promptId": "p" })) == Some(code("x", "p")));
-            assert!(TurnLog::of("code_prompt", &json!({ "id": "x" })).is_none(), "a prompt without an id is not tracked");
-            assert!(TurnLog::of("term_open", &json!({ "id": "t", "onEvent": "__CHANNEL__:9" })) == Some(Turn::Term { id: "t".into(), chan: 9 }));
+            assert!(TurnLog::of("code_prompt", &json!({ "id": "x" })) == Some(Turn::Code("x".into())));
             assert!(TurnLog::of("send_chat_message", &json!({ "conversationId": "c", "onEvent": "__CHANNEL__:7" })) == Some(chat.clone()));
             assert!(TurnLog::of("list_models", &json!({})).is_none());
 
             let done = |id: &str| json!({ "event": "code://event", "payload": { "codeSessionId": id, "event": { "type": "promptDone" } } }).to_string();
-            let prompt = |id: &str, p: &str, delivery: &str| json!({ "event": "code://event", "payload": { "codeSessionId": id, "event": { "type": "userPrompt", "promptId": p, "delivery": delivery } } }).to_string();
             let (events, rx) = broadcast::channel::<Arc<str>>(16);
             let log = TurnLog::default();
             log.attach(rx);
-            let (mine_t, late_t) = (code(&mine_id, "p1"), code(&late_id, "p1"));
+            let (mine_t, late_t) = (Turn::Code(mine_id.clone()), Turn::Code(late_id.clone()));
             let mine_added = log.begin(&mine_t).await;
             let late_added = log.begin(&late_t).await;
             assert!(!log.is_idle(), "a running turn command keeps the log busy");
@@ -469,7 +421,6 @@ pub mod server {
             assert!(!dup_added);
             log.finish(&state, mine_t.clone(), false, dup_added).await;
             // The session's turn ending drops it from the log: it is no one's to stop any more.
-            events.send(prompt(&mine_id, "p1", "sent").into()).unwrap();
             events.send(done(&mine_id).into()).unwrap();
             log.drain().await;
             log.revoke(&state).await;
@@ -479,63 +430,19 @@ pub mod server {
             assert!(matches!(late.try_recv(), Ok(AgentCmd::Cancel)), "a turn that lands after the revoke is stopped");
             assert!(log.is_idle());
 
-            // An earlier turn's end, still unread when the next prompt starts, does not remove it
-            // (pb-20261202-26): the end is read as the turn it follows, not the newer prompt.
+            // An earlier turn's end, still unread when the next turn starts, does not remove it.
             let log = TurnLog::default();
             let (events, rx) = broadcast::channel::<Arc<str>>(16);
             log.attach(rx);
-            let (first, second, third) = (code(&mine_id, "p1"), code(&mine_id, "p2"), code(&mine_id, "p3"));
+            let first = Turn::Code(mine_id.clone());
             let added = log.begin(&first).await;
             log.finish(&state, first.clone(), true, added).await;
-            events.send(prompt(&mine_id, "p1", "sent").into()).unwrap();
-            // p2 is queued behind p1 and p3 steered into it, then p1 ends.
-            let added = log.begin(&second).await;
-            log.finish(&state, second.clone(), true, added).await;
-            let added = log.begin(&third).await;
-            log.finish(&state, third, true, added).await;
-            events.send(prompt(&mine_id, "p3", "steered").into()).unwrap();
             events.send(done(&mine_id).into()).unwrap();
-            log.drain().await;
-            assert!(!log.is_idle(), "the queued prompt outlives the turn that ended");
+            let added = log.begin(&first).await;
+            log.drain().await; // what a late pump would do
+            log.finish(&state, first, true, added).await;
             log.revoke(&state).await;
-            assert!(matches!(mine.try_recv(), Ok(AgentCmd::Cancel)), "the queued prompt is still stopped");
-            // A prompt that is unqueued will never run, so it is no one's to stop.
-            let log = TurnLog::default();
-            let (events, rx) = broadcast::channel::<Arc<str>>(16);
-            log.attach(rx);
-            let added = log.begin(&second).await;
-            log.finish(&state, second.clone(), true, added).await;
-            events.send(json!({ "payload": { "codeSessionId": mine_id, "event": { "type": "unqueued", "promptIds": ["p2"], "restore": false } } }).to_string().into()).unwrap();
-            log.drain().await;
-            assert!(log.is_idle());
-
-            // Reusing a tracked channel or prompt id is refused, not allowed to unseat the first.
-            let log = TurnLog::default();
-            let added = log.begin(&chat).await;
-            log.finish(&state, chat.clone(), true, added).await;
-            let reuse = json!({ "conversationId": "d", "onEvent": "__CHANNEL__:7" });
-            assert!(log.refusal("send_chat_message", &reuse).is_some() && log.refusal("term_open", &reuse).is_some());
-            assert!(log.refusal("send_chat_message", &json!({ "onEvent": "__CHANNEL__:8" })).is_none());
-            let added = log.begin(&second).await;
-            log.finish(&state, second, true, added).await;
-            let again = json!({ "id": mine_id, "promptId": "p2" });
-            assert!(log.refusal("code_prompt", &again).is_some());
-            assert!(log.refusal("code_send_now", &again).is_none(), "forcing a tracked prompt is not a new prompt");
-
-            // A terminal is logged as it opens, closed on revoke, and leaves the log with its channel.
-            let term = Turn::Term { id: "t1".into(), chan: 9 };
-            let log = TurnLog::default();
-            let added = log.begin(&term).await;
-            log.finish(&state, term.clone(), true, added).await;
-            assert!(!log.is_idle());
-            log.chat_ended(9);
-            assert!(log.is_idle());
-            let opened = |id: &str| state.terminals.open(id, &dir.to_string_lossy(), None, 80, 24, Arc::new(|_| true)).unwrap();
-            opened("t1");
-            let added = log.begin(&term).await;
-            log.finish(&state, term, true, added).await;
-            log.revoke(&state).await;
-            assert!(state.terminals.write("t1", "x").is_err(), "revoking closes the browser's terminal");
+            assert!(matches!(mine.try_recv(), Ok(AgentCmd::Cancel)), "the newer turn is still stopped");
 
             // A chat stream is logged as it starts and leaves the log with its channel.
             let log = TurnLog::default();
@@ -629,21 +536,13 @@ pub mod server {
             let Ok(mut req) = serde_json::from_str::<Value>(&text) else { continue };
             let id = req["id"].clone();
             let cmd = req["cmd"].as_str().unwrap_or_default().to_owned();
-            let mut args = req["args"].take();
+            let args = req["args"].take();
             if let Some(why) = socket_refusal(&state, caller, &cmd, &args) {
                 let _ = out.send(json!({ "id": id, "err": why }).to_string().into());
                 continue;
             }
             let detach = !cancellable(&cmd);
             let (state, chans, out, turns) = (state.clone(), chans.clone(), out.clone(), turns.clone());
-            // The turn log names a prompt by its id: give one to a browser prompt that has none.
-            if caller == api::Caller::Web && cmd == "code_prompt" && args["promptId"].as_str().is_none_or(str::is_empty) {
-                args["promptId"] = crate::db::new_id().into();
-            }
-            if caller == api::Caller::Web && let Some(why) = turns.refusal(&cmd, &args) {
-                let _ = out.send(json!({ "id": id, "err": why }).to_string().into());
-                continue;
-            }
             let started = (caller == api::Caller::Web).then(|| TurnLog::of(&cmd, &args)).flatten();
             let started = match started {
                 Some(t) => {
