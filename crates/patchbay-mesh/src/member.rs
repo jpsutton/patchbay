@@ -198,6 +198,8 @@ pub fn verify_against(known: &[Member], m: &Member) -> anyhow::Result<bool> {
 ///    would verify on its own, so anyone able to sign a record could take the identity over; and
 ///    descendants' admissions are checked against their approver's current key). A node id comes
 ///    from one install's keys, so a real rejoin keeps them;
+///  - the founder, once known, stays self-signed: a removed founder is not re-admitted by a descendant
+///    (that would be a cycle with no root);
 ///  - a removal is only undone by a fresh signed admission (a newer `admitted_at` than the one it
 ///    replaces, so an old admission replayed after a removal does not count), never by cells that
 ///    clear it.
@@ -209,6 +211,11 @@ pub fn verify_incoming(known: &[Member], m: &Member) -> anyhow::Result<bool> {
     if let Some(k) = known.iter().find(|k| k.node_id == m.node_id) {
         if k.sign_pub != m.sign_pub || k.noise_pub != m.noise_pub {
             anyhow::bail!("the keys of {} cannot change", m.node_id);
+        }
+        // The founder is the root of every chain: re-admitting it under another member's signature
+        // would make that member's own admission (signed by the founder) a cycle with no root.
+        if k.approver == k.node_id && m.approver != m.node_id {
+            anyhow::bail!("the founder {} cannot be re-admitted by another member", m.node_id);
         }
         // Admission history only moves forward, removed or not: an older record replayed first would
         // otherwise lower the bar a later replay has to clear.
@@ -513,5 +520,17 @@ mod tests {
         stored[0] = founder_removed;
         let base: Vec<String> = trusted_baseline(&stored, "b").into_iter().map(|m| m.node_id).collect();
         assert_eq!(base, ["f", "a", "b"], "an established mesh is not an empty baseline");
+    }
+    #[test]
+    fn a_removed_founder_is_not_re_admitted_by_a_descendant() {
+        let (f, a, _b, recs) = chain();
+        let mut gone = recs[0].clone();
+        gone.mark_removed("a", &a);
+        let mut known = recs.clone();
+        known[0] = gone;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let back = Member::admit("a", &a, "mesh", "f", "founder", &f.sign_pub_hex(), "n", None);
+        assert!(verify_against(&known, &back).unwrap(), "the signature alone would pass");
+        assert!(verify_incoming(&known, &back).is_err());
     }
 }

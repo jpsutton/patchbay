@@ -1352,6 +1352,24 @@ mod tests {
     }
 
     #[test]
+    fn a_node_that_holds_members_but_cannot_trust_any_refuses_new_records() {
+        let (a, b) = (temp_db(), temp_db());
+        let (_, recs) = mesh_chain();
+        for r in &recs {
+            super::super::members::upsert(&a, r).unwrap();
+        }
+        // B holds a legacy row that does not verify, so it has members but no trusted chain.
+        let mut junk = recs[0].clone();
+        junk.node_id = "junk".into();
+        junk.approver = "junk".into();
+        super::super::members::upsert(&b, &junk).unwrap();
+        let ops = ops_for(&a, &b);
+        let err = b.with_conn(|c| apply(c, &ops, &())).unwrap_err();
+        assert!(format!("{err:#}").contains("failed verification"), "{err:#}");
+        assert_eq!(stored(&b), ["junk"], "nothing of the batch was stored, and the new records did not become founders");
+    }
+
+    #[test]
     fn limits_never_split_a_change() {
         let (a, b) = (temp_db(), temp_db());
         for i in 0..5 {
