@@ -545,8 +545,12 @@ fn apply_batch(conn: &mut Connection, ops: &[Op], defaults: &dyn LocalDefaults) 
     let me = node_id(conn)?;
     let tx = conn.transaction()?;
     tx.execute("UPDATE sync_meta SET applying = 1", [])?;
-    // What this node already trusts, read before the batch can change it.
-    let trusted = if ops.iter().any(|o| o.t == "mesh_members") { Some(super::members::list_in(&tx)?) } else { None };
+    // What this node already trusts of its member records, read before the batch can change them.
+    let mut known = if ops.iter().any(|o| o.t == "mesh_members") {
+        patchbay_mesh::member::trusted_baseline(&super::members::list_in(&tx)?)
+    } else {
+        Vec::new()
+    };
     let mut out = Applied::default();
     // Group by row, keeping first-seen order (the sender sorts by HLC, so parents come first).
     let mut order: Vec<(String, String)> = Vec::new();
@@ -573,7 +577,7 @@ fn apply_batch(conn: &mut Connection, ops: &[Op], defaults: &dyn LocalDefaults) 
                 .unwrap_or((None, None))
             });
         match apply_row(&tx, t, &key.1, group, defaults) {
-            Ok(RowOutcome::Changed) => {
+            Ok(RowOutcome::Changed) if t.name != "mesh_members" || member_verified(&tx, &mut known, &key.1, group)? => {
                 tx.execute_batch("RELEASE row")?;
                 if let Some((host, cwd)) = prev_host {
                     out.host_changes.push((key.1.clone(), host, cwd));
@@ -582,7 +586,8 @@ fn apply_batch(conn: &mut Connection, ops: &[Op], defaults: &dyn LocalDefaults) 
                 out.rows.push(key);
             }
             Ok(RowOutcome::Unchanged) => tx.execute_batch("RELEASE row")?,
-            Ok(RowOutcome::Park) | Err(_) => {
+            // A member record whose approver isn't known yet waits like any row without its parent.
+            Ok(RowOutcome::Changed) | Ok(RowOutcome::Park) | Err(_) => {
                 tx.execute_batch("ROLLBACK TO row; RELEASE row")?;
                 let parked: Vec<Op> = group.iter().map(|o| (*o).clone()).collect();
                 tx.execute(
@@ -592,9 +597,6 @@ fn apply_batch(conn: &mut Connection, ops: &[Op], defaults: &dyn LocalDefaults) 
                 out.parked += 1;
             }
         }
-    }
-    if let Some(trusted) = trusted {
-        verify_member_rows(&tx, &trusted, ops, &out)?;
     }
     let mut max_h = 0;
     let mut by_origin: HashMap<&str, i64> = HashMap::new();
@@ -622,22 +624,50 @@ fn apply_batch(conn: &mut Connection, ops: &[Op], defaults: &dyn LocalDefaults) 
 /// record fails the whole batch, which rolls back with the transaction (nothing stored, the
 /// version vector unmoved), and the link ends. Only the failing node id is logged. A member row is
 /// never deleted (removal is a signed record), so a tombstone for one is refused too.
-fn verify_member_rows(tx: &Connection, trusted: &[super::members::Member], ops: &[Op], out: &Applied) -> Result<()> {
+///
+/// An approver that is neither trusted nor in the batch is refused as well, not parked: HLC time
+/// follows causality, so an approver's record always sorts at or before the records it approved,
+/// and a batch never splits one change. Only a record with no valid chain behind it gets here.
+/// A member batch that failed verification (the failing node id only).
+#[derive(Debug)]
+struct MemberRefused(String);
+
+impl std::fmt::Display for MemberRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a member record failed verification at {}", self.0)
+    }
+}
+
+impl std::error::Error for MemberRefused {}
+
+/// Membership records are what every other check trusts, so each one a batch writes is verified
+/// right after it is written (inside the row's savepoint), in the batch's order and against what was
+/// trusted before it plus the records verified so far. One that fails refuses the whole batch: the
+/// error drops the transaction, so nothing of the batch is stored and the version vector does not
+/// move, and the link ends. Only the failing node id is logged. A member row is never deleted
+/// (removal is a signed record), so a tombstone for one is refused too. `Ok(false)` = its approver
+/// isn't known yet: the row is rolled back and parked, like any row without its parent (HLC time
+/// follows causality, but a batch can split one row's cells), and it verifies when the approver
+/// arrives and the parked changes are retried. A batch that arrives in the wrong order therefore
+/// still ends up verified in chain order.
+fn member_verified(tx: &Connection, known: &mut Vec<super::members::Member>, pk: &str, group: &[&Op]) -> Result<bool> {
     let refuse = |id: &str| {
         tracing::warn!("mesh: refused a member batch: node {id} failed verification");
-        anyhow::anyhow!("a member record failed verification at {id}")
+        anyhow::Error::new(MemberRefused(id.to_owned()))
     };
-    if let Some(op) = ops.iter().find(|o| o.t == "mesh_members" && o.c == TOMBSTONE) {
-        return Err(refuse(&op.k));
+    if group.iter().any(|o| o.c == TOMBSTONE) {
+        return Err(refuse(pk));
     }
-    let mut batch = Vec::new();
-    for (_, pk) in out.rows.iter().filter(|(t, _)| t == "mesh_members") {
-        match super::members::get_in(tx, pk)? {
-            Some(m) => batch.push(m),
-            None => return Err(refuse(pk)),
+    let Some(m) = super::members::get_in(tx, pk)? else { return Err(refuse(pk)) };
+    match patchbay_mesh::member::verify_incoming(known, &m) {
+        Ok(true) => {
+            known.retain(|k| k.node_id != m.node_id);
+            known.push(m);
+            Ok(true)
         }
+        Ok(false) => Ok(false),
+        Err(_) => Err(refuse(pk)),
     }
-    patchbay_mesh::member::verify_chain(trusted, &batch).map_err(|id| refuse(&id))
 }
 
 fn retry_parked(conn: &mut Connection, defaults: &dyn LocalDefaults, out: &mut Applied) -> Result<()> {
@@ -645,9 +675,9 @@ fn retry_parked(conn: &mut Connection, defaults: &dyn LocalDefaults, out: &mut A
     conn.execute("DELETE FROM sync_parked WHERE created_at < ?1", [week_ago])?;
     // Each round may unblock more; stop once a round makes no progress.
     for _ in 0..8 {
-        let parked: Vec<(i64, String)> = conn
-            .prepare("SELECT id, ops_json FROM sync_parked ORDER BY id")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        let parked: Vec<(i64, String, i64)> = conn
+            .prepare("SELECT id, ops_json, created_at FROM sync_parked ORDER BY id")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
         if parked.is_empty() {
             break;
@@ -655,13 +685,30 @@ fn retry_parked(conn: &mut Connection, defaults: &dyn LocalDefaults, out: &mut A
         let ids: Vec<i64> = parked.iter().map(|p| p.0).collect();
         let ops: Vec<Op> = parked
             .iter()
-            .flat_map(|(_, j)| serde_json::from_str::<Vec<Op>>(j).unwrap_or_default())
+            .flat_map(|(_, j, _)| serde_json::from_str::<Vec<Op>>(j).unwrap_or_default())
             .collect();
         conn.execute(
             &format!("DELETE FROM sync_parked WHERE id IN ({})", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")),
             [],
         )?;
-        let r = apply_batch(conn, &ops, defaults)?;
+        let r = match apply_batch(conn, &ops, defaults) {
+            Ok(r) => r,
+            Err(e) => {
+                // Nothing was stored. Put the parked changes back (they expire on their own) so an
+                // innocent one is not lost with a bad one; the batch that got us here already
+                // committed, so a refusal here does not end the link.
+                for (id, j, at) in &parked {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO sync_parked (id, ops_json, created_at) VALUES (?1, ?2, ?3)",
+                        params![id, j, at],
+                    )?;
+                }
+                if e.downcast_ref::<MemberRefused>().is_some() {
+                    break;
+                }
+                return Err(e);
+            }
+        };
         let progressed = !r.rows.is_empty();
         out.tables.extend(r.tables);
         out.rows.extend(r.rows);
@@ -1176,7 +1223,7 @@ mod tests {
         assert_eq!(stored(&b).len(), 3);
         ops.reverse();
         c2.with_conn(|c| apply(c, &ops, &())).unwrap();
-        assert_eq!(stored(&c2).len(), 3, "a chain that arrives backwards still verifies in chain order");
+        assert_eq!(stored(&c2).len(), 3, "a chain that arrives backwards still ends up verified in chain order");
     }
 
     #[test]
@@ -1208,6 +1255,78 @@ mod tests {
         assert!(!super::super::members::get(&b, "b").unwrap().unwrap().is_removed());
         sync(&a, &b);
         assert!(super::super::members::get(&b, "a").unwrap().unwrap().is_removed(), "a signed removal still syncs");
+    }
+
+    #[test]
+    fn a_chain_split_across_batches_applies_and_a_member_without_its_approver_is_refused() {
+        let (a, b, c2) = (temp_db(), temp_db(), temp_db());
+        let (_, recs) = mesh_chain();
+        for r in &recs {
+            super::super::members::upsert(&a, r).unwrap();
+        }
+        let ops = ops_for(&a, &b);
+        let (first, second): (Vec<Op>, Vec<Op>) = ops.into_iter().partition(|o| o.k != "b");
+        b.with_conn(|c| apply(c, &first, &())).unwrap();
+        b.with_conn(|c| apply(c, &second, &())).unwrap();
+        assert_eq!(stored(&b).len(), 3, "the approver was trusted from the first batch");
+        // Alone, b's record has no chain behind it: it waits (parked), it is not stored.
+        let out = c2.with_conn(|c| apply(c, &second, &())).unwrap();
+        assert!(stored(&c2).is_empty() && out.parked == 1);
+    }
+
+    #[test]
+    fn a_synced_record_cannot_replace_the_founders_key() {
+        use patchbay_mesh::keys::Identity;
+        let (a, b, evil_db) = (temp_db(), temp_db(), temp_db());
+        let (_, recs) = mesh_chain();
+        for r in &recs {
+            super::super::members::upsert(&a, r).unwrap();
+        }
+        sync(&a, &b);
+        assert_eq!(stored(&b).len(), 3);
+        let evil = Identity::generate().unwrap();
+        let takeover = member("f", &evil, "f", &evil);
+        super::super::members::upsert(&evil_db, &takeover).unwrap();
+        let ops = ops_for(&evil_db, &b);
+        let err = b.with_conn(|c| apply(c, &ops, &())).unwrap_err();
+        assert!(format!("{err:#}").contains("failed verification at f"), "{err:#}");
+        assert_eq!(super::super::members::get(&b, "f").unwrap().unwrap().sign_pub, recs[0].sign_pub);
+    }
+
+    #[test]
+    fn a_refused_parked_change_does_not_lose_the_innocent_ones_or_end_the_link() {
+        let (a, b) = (temp_db(), temp_db());
+        let (_, mut recs) = mesh_chain();
+        recs[2].sig = recs[1].sig.clone();
+        let poison = temp_db();
+        for r in &recs {
+            super::super::members::upsert(&poison, r).unwrap();
+        }
+        let bad_ops = ops_for(&poison, &b);
+        let conv = a.create_conversation(None).unwrap();
+        let u = a.insert_message(&conv.id, None, "user", "hi", None, &[]).unwrap();
+        let all = ops_for(&a, &b);
+        let msg_ops: Vec<Op> = all.iter().filter(|o| o.t == "messages").cloned().collect();
+        let conv_ops: Vec<Op> = all.iter().filter(|o| o.t != "messages").cloned().collect();
+        assert!(!msg_ops.is_empty() && !conv_ops.is_empty());
+        // The message arrives before its conversation: parked. A forged member change sits parked too.
+        let out = b.with_conn(|c| apply(c, &msg_ops, &())).unwrap();
+        assert_eq!(out.parked, 1);
+        let at = crate::db::now_ms();
+        b.with_conn(|c| {
+            c.execute(
+                "INSERT INTO sync_parked (ops_json, created_at) VALUES (?1, ?2)",
+                params![serde_json::to_string(&bad_ops).unwrap(), at],
+            )
+        })
+        .unwrap();
+        // The conversation lands: the retry is refused, but the batch itself stands.
+        b.with_conn(|c| apply(c, &conv_ops, &())).unwrap();
+        assert!(b.get_conversation(&conv.id).unwrap().is_some());
+        assert!(stored(&b).is_empty(), "the forged member was not stored");
+        let left: i64 = b.with_conn(|c| c.query_row("SELECT count(*) FROM sync_parked", [], |r| r.get(0))).unwrap();
+        assert_eq!(left, 2, "both parked changes are kept, not lost");
+        let _ = u;
     }
 
     #[test]

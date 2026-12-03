@@ -88,6 +88,8 @@ pub fn store_admitted(db: &Db, recs: &[Member]) -> Result<()> {
     if let Some(bad) = recs.first().and_then(|f| recs.iter().find(|r| r.mesh_id != f.mesh_id)) {
         return Err(refuse(&bad.node_id));
     }
+    // The host is already trusted by the handshake; with nothing stored yet the first self-signed
+    // record is the founder, so a list is only as good as the host that sent it.
     patchbay_mesh::member::verify_chain(&[], recs).map_err(|id| refuse(&id))?;
     db.with_conn(|c| {
         let tx = c.transaction()?;
@@ -121,6 +123,13 @@ mod tests {
             Member::admit("f", &f, "mesh", "f", "founder", &f.sign_pub_hex(), "n", None),
             Member::admit("f", &f, "mesh", "a", "a", &a.sign_pub_hex(), "n", None),
         ]
+    }
+
+    #[test]
+    fn the_join_path_stores_the_host_list_only_through_store_admitted() {
+        let node = include_str!("node.rs");
+        assert!(node.contains("members::store_admitted(&self.db, &recs)?;"));
+        assert!(!node.contains("for r in &recs {\n                        members::upsert"), "Admitted must not upsert unverified");
     }
 
     #[test]

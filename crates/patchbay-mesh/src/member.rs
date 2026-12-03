@@ -183,6 +183,42 @@ pub fn verify_against(known: &[Member], m: &Member) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+/// [`verify_against`] for a record that arrives from outside (sync, a host's list), with two rules
+/// the signature alone does not give: a record of a mesh this node does not belong to is refused,
+/// and a founder's key can never change (a self-signed record is only as good as its own key, so
+/// a rewrite of the founder's `sign_pub` would hand the mesh to whoever sent it). `Ok(false)` = its
+/// approver or remover isn't known yet.
+pub fn verify_incoming(known: &[Member], m: &Member) -> anyhow::Result<bool> {
+    if !known.is_empty() && !known.iter().any(|k| k.mesh_id == m.mesh_id) {
+        anyhow::bail!("{} belongs to another mesh", m.node_id);
+    }
+    if m.approver == m.node_id && known.iter().any(|k| k.node_id == m.node_id && k.sign_pub != m.sign_pub) {
+        anyhow::bail!("the founder's key cannot change ({})", m.node_id);
+    }
+    verify_against(known, m)
+}
+
+/// What a node may treat as trusted out of the rows it already stores: those that verify in chain
+/// order from a founder. Rows stored before records were verified on arrival, and that do not
+/// verify, are left out rather than made anchors for what arrives next.
+pub fn trusted_baseline(stored: &[Member]) -> Vec<Member> {
+    let mut known: Vec<Member> = Vec::new();
+    let mut pending: Vec<&Member> = stored.iter().collect();
+    loop {
+        let before = pending.len();
+        pending.retain(|m| match verify_incoming(&known, m) {
+            Ok(true) => {
+                known.push((*m).clone());
+                false
+            }
+            _ => true,
+        });
+        if pending.is_empty() || pending.len() == before {
+            return known;
+        }
+    }
+}
+
 /// Verify a batch of records in chain order before any of them is stored (founder first, then each
 /// record against the ones already verified), whatever order the batch arrives in. `trusted` is what
 /// the node already holds; a batch record replaces its own older version once it verifies. All or
@@ -191,8 +227,7 @@ pub fn verify_against(known: &[Member], m: &Member) -> anyhow::Result<bool> {
 pub fn verify_chain(trusted: &[Member], batch: &[Member]) -> Result<(), String> {
     let mut known: Vec<Member> = trusted.to_vec();
     for (i, m) in batch.iter().enumerate() {
-        let foreign = !known.is_empty() && !known.iter().any(|k| k.mesh_id == m.mesh_id);
-        if foreign || batch[..i].iter().any(|b| b.node_id == m.node_id) {
+        if batch[..i].iter().any(|b| b.node_id == m.node_id) {
             return Err(m.node_id.clone());
         }
     }
@@ -201,7 +236,7 @@ pub fn verify_chain(trusted: &[Member], batch: &[Member]) -> Result<(), String> 
         let mut next = Vec::new();
         let mut progressed = false;
         for m in pending {
-            match verify_against(&known, m) {
+            match verify_incoming(&known, m) {
                 Ok(true) => {
                     known.retain(|k| k.node_id != m.node_id);
                     known.push(m.clone());
@@ -313,5 +348,21 @@ mod tests {
         assert!(verify_chain(&recs, &[left.clone()]).is_ok());
         left.removed_sig = Some(recs[1].sig.clone());
         assert_eq!(verify_chain(&recs, &[left]).unwrap_err(), "a");
+    }
+    #[test]
+    fn a_founders_key_cannot_be_replaced_and_unverified_stored_rows_are_not_trusted() {
+        let (_, _, _, recs) = chain();
+        // The founder's record rewritten with an attacker's key, self-signed: refused.
+        let evil = Identity::generate().unwrap();
+        let takeover = Member::admit("f", &evil, "mesh", "f", "founder", &evil.sign_pub_hex(), "n", None);
+        assert!(verify_against(&recs, &takeover).unwrap(), "the signature alone would pass");
+        assert!(verify_incoming(&recs, &takeover).is_err());
+        assert_eq!(verify_chain(&recs, &[takeover]).unwrap_err(), "f");
+        // Rows that were stored without being verified do not become anchors.
+        let mut stored = recs.clone();
+        stored[2].sig = stored[1].sig.clone();
+        let base = trusted_baseline(&stored);
+        assert_eq!(base.iter().map(|m| m.node_id.as_str()).collect::<Vec<_>>(), ["f", "a"]);
+        assert_eq!(trusted_baseline(&recs).len(), 3);
     }
 }
