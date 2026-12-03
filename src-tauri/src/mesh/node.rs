@@ -225,6 +225,24 @@ impl LocalDefaults for Defaults {
     }
 }
 
+#[cfg(test)]
+impl Mesh {
+    /// An admission of the node waiting here, signed by `signer` as `signer_id`.
+    pub(crate) fn signed_admission_for_test(&self, node_id: &str, signer_id: &str, signer: &Identity, role: Option<&str>) -> Member {
+        let st = self.0.st.lock().unwrap();
+        let p = st.pending.get(node_id).expect("pending request");
+        Member::admit(signer_id, signer, &self.0.mesh_id().unwrap(), node_id, &p.name, &p.sign_pub, &p.noise_pub, role)
+    }
+
+    pub(crate) fn admit_record_for_test(&self, rec: Member) -> Result<()> {
+        self.0.admit_record(rec)
+    }
+
+    pub(crate) async fn serve_rpc_for_test(&self, from: &str, method: &str, params: Value) -> Result<Value> {
+        self.0.clone().serve_rpc(from.to_owned(), method.to_owned(), params).await
+    }
+}
+
 impl Mesh {
     pub fn new(db: Arc<Db>, data_dir: PathBuf, keys: Arc<dyn KeyStore>) -> Result<Self> {
         let ident = Identity::load_or_create(&data_dir)?;
@@ -1801,7 +1819,7 @@ impl Inner {
         Ok(())
     }
 
-    /// Admit the node waiting here with `rec`, signed by a member or by a phone. The record has
+    /// Admit the node waiting here with `rec`, signed by a computer member. The record has
     /// to be for this very request, so a signature can't be replayed for other keys.
     fn admit_record(&self, rec: Member) -> Result<()> {
         let _one_at_a_time = self.admit_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1825,11 +1843,11 @@ impl Inner {
         let approver = members::get(&self.db, &rec.approver)?
             .filter(|m| m.mesh_id == mesh_id && !m.is_removed())
             .ok_or_else(|| anyhow!("the approver isn't a member"))?;
+        if approver.is_phone() {
+            bail!("{}", patchbay_mesh::member::PHONE_CANNOT_APPROVE);
+        }
         if !rec.admission_valid(&approver.sign_pub) {
             bail!("bad admission signature");
-        }
-        if approver.is_observer() {
-            bail!("an observer can't approve anyone");
         }
         members::upsert(&self.db, &rec)?;
         self.changed.send_modify(|v| *v += 1);
@@ -2269,11 +2287,10 @@ impl Inner {
                 let path = crate::attachments::stored_path(&self.data_dir, sha, name);
                 read_chunk(path, offset).await
             }
-            // Another member (or a phone, through its gateway) decides a node waiting here.
+            // Another computer member decides a node waiting here.
             "mesh.admit" => {
                 let rec: Member = serde_json::from_value(params["record"].clone()).context("bad admission record")?;
-                let phone = members::get(&self.db, &rec.approver)?.is_some_and(|m| m.is_remote());
-                if rec.approver != from && !phone {
+                if rec.approver != from {
                     bail!("the admission isn't signed by the member that sent it");
                 }
                 self.admit_record(rec).map(|_| Value::Null)
@@ -2671,22 +2688,11 @@ impl Inner {
         Ok(())
     }
 
-    /// A phone decides a join request with its own signature. The record is the phone's own
-    /// admission of that node, so the gateway only passes it to the member the node waits on.
-    async fn phone_admits(&self, from: &str, params: &Value) -> Result<()> {
-        let rec: Member = serde_json::from_value(params["record"].clone()).context("bad admission record")?;
-        if rec.approver != from {
-            bail!("the admission isn't signed by this device");
-        }
-        let host = {
-            let st = self.st.lock().unwrap();
-            match st.foreign.get(&rec.node_id) {
-                Some(r) => r.host.clone(),
-                None if st.pending.contains_key(&rec.node_id) => self.me.clone(),
-                None => bail!("that request is gone"),
-            }
-        };
-        self.admit_via(&host, rec).await
+    /// A phone no longer admits anyone: only computers approve, so a lost phone can't mint
+    /// members. Refused here, typed, before anything is forwarded; `admit_record` and
+    /// `verify_against` refuse a phone-signed record too.
+    async fn phone_admits(&self, _from: &str, _params: &Value) -> Result<()> {
+        bail!("{}", patchbay_mesh::member::PHONE_CANNOT_APPROVE)
     }
 
     async fn phone_rejects(&self, params: &Value) -> Result<()> {
