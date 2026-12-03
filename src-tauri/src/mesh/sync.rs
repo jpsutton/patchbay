@@ -547,7 +547,7 @@ fn apply_batch(conn: &mut Connection, ops: &[Op], defaults: &dyn LocalDefaults) 
     tx.execute("UPDATE sync_meta SET applying = 1", [])?;
     // What this node already trusts of its member records, read before the batch can change them.
     let mut known = if ops.iter().any(|o| o.t == "mesh_members") {
-        patchbay_mesh::member::trusted_baseline(&super::members::list_in(&tx)?)
+        patchbay_mesh::member::trusted_baseline(&super::members::list_in(&tx)?, &me)
     } else {
         Vec::new()
     };
@@ -624,10 +624,6 @@ fn apply_batch(conn: &mut Connection, ops: &[Op], defaults: &dyn LocalDefaults) 
 /// record fails the whole batch, which rolls back with the transaction (nothing stored, the
 /// version vector unmoved), and the link ends. Only the failing node id is logged. A member row is
 /// never deleted (removal is a signed record), so a tombstone for one is refused too.
-///
-/// An approver that is neither trusted nor in the batch is refused as well, not parked: HLC time
-/// follows causality, so an approver's record always sorts at or before the records it approved,
-/// and a batch never splits one change. Only a record with no valid chain behind it gets here.
 /// A member batch that failed verification (the failing node id only).
 #[derive(Debug)]
 struct MemberRefused(String);
@@ -693,18 +689,36 @@ fn retry_parked(conn: &mut Connection, defaults: &dyn LocalDefaults, out: &mut A
         )?;
         let r = match apply_batch(conn, &ops, defaults) {
             Ok(r) => r,
+            Err(e) if e.downcast_ref::<MemberRefused>().is_some() => {
+                // Nothing was stored. A refused change must not take the innocent ones with it, so
+                // each is tried alone: a refused one is dropped (it would be refused again), the
+                // others apply or wait again. The batch that got us here committed, so a refusal
+                // here does not end the link.
+                let mut merged = Applied::default();
+                for (_, j, _) in &parked {
+                    let one: Vec<Op> = serde_json::from_str(j).unwrap_or_default();
+                    match apply_batch(conn, &one, defaults) {
+                        Ok(r) => {
+                            merged.tables.extend(r.tables);
+                            merged.rows.extend(r.rows);
+                            merged.host_changes.extend(r.host_changes);
+                            merged.parked += r.parked;
+                        }
+                        Err(e) if e.downcast_ref::<MemberRefused>().is_some() => {
+                            tracing::warn!("mesh: dropped a parked member change that failed verification");
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                merged
+            }
             Err(e) => {
-                // Nothing was stored. Put the parked changes back (they expire on their own) so an
-                // innocent one is not lost with a bad one; the batch that got us here already
-                // committed, so a refusal here does not end the link.
+                // Nothing was stored: put the parked changes back (they expire on their own).
                 for (id, j, at) in &parked {
                     conn.execute(
                         "INSERT OR REPLACE INTO sync_parked (id, ops_json, created_at) VALUES (?1, ?2, ?3)",
                         params![id, j, at],
                     )?;
-                }
-                if e.downcast_ref::<MemberRefused>().is_some() {
-                    break;
                 }
                 return Err(e);
             }
@@ -1294,7 +1308,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_parked_change_does_not_lose_the_innocent_ones_or_end_the_link() {
+    fn a_refused_parked_change_is_dropped_alone_and_does_not_end_the_link() {
         let (a, b) = (temp_db(), temp_db());
         let (_, mut recs) = mesh_chain();
         recs[2].sig = recs[1].sig.clone();
@@ -1324,8 +1338,9 @@ mod tests {
         b.with_conn(|c| apply(c, &conv_ops, &())).unwrap();
         assert!(b.get_conversation(&conv.id).unwrap().is_some());
         assert!(stored(&b).is_empty(), "the forged member was not stored");
+        assert_eq!(b.list_messages(&conv.id).unwrap().len(), 1, "the innocent parked message applied");
         let left: i64 = b.with_conn(|c| c.query_row("SELECT count(*) FROM sync_parked", [], |r| r.get(0))).unwrap();
-        assert_eq!(left, 2, "both parked changes are kept, not lost");
+        assert_eq!(left, 0, "the refused change was dropped, nothing else waits");
         let _ = u;
     }
 

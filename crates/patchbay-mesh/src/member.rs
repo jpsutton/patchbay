@@ -183,27 +183,58 @@ pub fn verify_against(known: &[Member], m: &Member) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// [`verify_against`] for a record that arrives from outside (sync, a host's list), with two rules
-/// the signature alone does not give: a record of a mesh this node does not belong to is refused,
-/// and a founder's key can never change (a self-signed record is only as good as its own key, so
-/// a rewrite of the founder's `sign_pub` would hand the mesh to whoever sent it). `Ok(false)` = its
-/// approver or remover isn't known yet.
+/// [`verify_against`] for a record that arrives from outside (sync, a host's list), with the rules
+/// the signature alone does not give:
+///  - a record of a mesh this node does not belong to is refused;
+///  - the keys of a member this node already knows never change (a signature made with the new key
+///    would verify on its own, so anyone able to sign a record could take the identity over), except
+///    that a removed member may come back with new keys through a fresh admission, never a founder;
+///  - a removal is only undone by a fresh signed admission, never by cells that clear it.
+/// `Ok(false)` = its approver or remover isn't known yet.
 pub fn verify_incoming(known: &[Member], m: &Member) -> anyhow::Result<bool> {
     if !known.is_empty() && !known.iter().any(|k| k.mesh_id == m.mesh_id) {
         anyhow::bail!("{} belongs to another mesh", m.node_id);
     }
-    if m.approver == m.node_id && known.iter().any(|k| k.node_id == m.node_id && k.sign_pub != m.sign_pub) {
-        anyhow::bail!("the founder's key cannot change ({})", m.node_id);
+    if let Some(k) = known.iter().find(|k| k.node_id == m.node_id) {
+        let founder = k.approver == k.node_id;
+        if (k.sign_pub != m.sign_pub || k.noise_pub != m.noise_pub) && (!k.is_removed() || founder) {
+            anyhow::bail!("the keys of {} cannot change", m.node_id);
+        }
+        if k.is_removed() && !m.is_removed() && m.sig == k.sig {
+            anyhow::bail!("the removal of {} cannot be cleared without a new admission", m.node_id);
+        }
     }
     verify_against(known, m)
 }
 
 /// What a node may treat as trusted out of the rows it already stores: those that verify in chain
-/// order from a founder. Rows stored before records were verified on arrival, and that do not
+/// order from its own root. The root is the founder `me`'s approver links lead to; a node with no
+/// row of its own falls back to the earliest self-signed row, which is the founder rule
+/// [`verify_against`] uses. Rows stored before records were verified on arrival, and that do not
 /// verify, are left out rather than made anchors for what arrives next.
-pub fn trusted_baseline(stored: &[Member]) -> Vec<Member> {
+pub fn trusted_baseline(stored: &[Member], me: &str) -> Vec<Member> {
+    let by = |id: &str| stored.iter().find(|m| m.node_id == id);
     let mut known: Vec<Member> = Vec::new();
-    let mut pending: Vec<&Member> = stored.iter().collect();
+    let mut root: Option<&Member> = None;
+    if let Some(mut cur) = by(me) {
+        for _ in 0..=stored.len() {
+            if cur.approver == cur.node_id {
+                root = Some(cur);
+                break;
+            }
+            match by(&cur.approver) {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+    }
+    if let Some(r) = root {
+        if !matches!(verify_incoming(&[], r), Ok(true)) {
+            return Vec::new();
+        }
+        known.push(r.clone());
+    }
+    let mut pending: Vec<&Member> = stored.iter().filter(|m| root.is_none_or(|r| r.node_id != m.node_id)).collect();
     loop {
         let before = pending.len();
         pending.retain(|m| match verify_incoming(&known, m) {
@@ -361,8 +392,43 @@ mod tests {
         // Rows that were stored without being verified do not become anchors.
         let mut stored = recs.clone();
         stored[2].sig = stored[1].sig.clone();
-        let base = trusted_baseline(&stored);
+        let base = trusted_baseline(&stored, "");
         assert_eq!(base.iter().map(|m| m.node_id.as_str()).collect::<Vec<_>>(), ["f", "a"]);
-        assert_eq!(trusted_baseline(&recs).len(), 3);
+        assert_eq!(trusted_baseline(&recs, "").len(), 3);
+    }
+    #[test]
+    fn a_member_cannot_swap_keys_or_clear_a_removal_and_the_baseline_follows_my_own_chain() {
+        let (f, a, _b, recs) = chain();
+        // Any member able to sign cannot re-key the founder (or anyone) through an admission.
+        let evil = Identity::generate().unwrap();
+        let swap = Member::admit("a", &a, "mesh", "f", "founder", &evil.sign_pub_hex(), "n", None);
+        assert!(verify_against(&recs, &swap).unwrap(), "the signature alone would pass");
+        assert!(verify_incoming(&recs, &swap).is_err());
+        // A removal is not undone by cells that clear it...
+        let mut removed = recs[1].clone();
+        removed.mark_removed("f", &f);
+        let mut known = recs.clone();
+        known[1] = removed.clone();
+        let mut cleared = recs[1].clone();
+        cleared.removed_by = None;
+        cleared.removed_at = None;
+        cleared.removed_sig = None;
+        assert!(verify_incoming(&known, &cleared).is_err(), "unsigned un-removal");
+        // ...only by a fresh admission (new signature), which may carry new keys.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let newkeys = Identity::generate().unwrap();
+        let again = Member::admit("f", &f, "mesh", "a", "a", &newkeys.sign_pub_hex(), "n", None);
+        assert!(verify_incoming(&known, &again).unwrap());
+        // A poisoned self-signed row that sorts first is not the anchor when I have my own chain.
+        let p = Identity::generate().unwrap();
+        let poison = Member::admit("p", &p, "mesh", "p", "poison", &p.sign_pub_hex(), "n", None);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let (_, _, _, later) = chain();
+        let mut stored = vec![poison];
+        stored.extend(later.clone());
+        stored.sort_by_key(|m| m.admitted_at);
+        assert_eq!(stored[0].node_id, "p");
+        let base: Vec<String> = trusted_baseline(&stored, "b").into_iter().map(|m| m.node_id).collect();
+        assert!(!base.contains(&"p".to_string()) && base.len() == 3, "{base:?}");
     }
 }

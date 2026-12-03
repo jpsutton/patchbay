@@ -51,36 +51,38 @@ pub fn upsert(db: &Db, m: &Member) -> Result<()> {
 }
 
 fn upsert_in(c: &Connection, m: &Member) -> Result<()> {
-    {
-        c.execute(
-            &format!(
-                "INSERT INTO mesh_members ({COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                 ON CONFLICT(node_id) DO UPDATE SET name = ?2, sign_pub = ?3, noise_pub = ?4, mesh_id = ?5,
-                   approver = ?6, admitted_at = ?7, sig = ?8, removed_by = ?9, removed_at = ?10,
-                   removed_sig = ?11, role = ?12"
-            ),
-            params![
-                m.node_id,
-                m.name,
-                m.sign_pub,
-                m.noise_pub,
-                m.mesh_id,
-                m.approver,
-                m.admitted_at,
-                m.sig,
-                m.removed_by,
-                m.removed_at,
-                m.removed_sig,
-                m.role
-            ],
-        )?;
-        Ok(())
-    }
+    c.execute(
+        &format!(
+            "INSERT INTO mesh_members ({COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(node_id) DO UPDATE SET name = ?2, sign_pub = ?3, noise_pub = ?4, mesh_id = ?5,
+               approver = ?6, admitted_at = ?7, sig = ?8, removed_by = ?9, removed_at = ?10,
+               removed_sig = ?11, role = ?12"
+        ),
+        params![
+            m.node_id,
+            m.name,
+            m.sign_pub,
+            m.noise_pub,
+            m.mesh_id,
+            m.approver,
+            m.admitted_at,
+            m.sig,
+            m.removed_by,
+            m.removed_at,
+            m.removed_sig,
+            m.role
+        ],
+    )?;
+    Ok(())
 }
 
 /// Store the member list a host sent with `Admitted`, but only if the whole list verifies: one mesh,
-/// founder first, every record against the ones before it. Nothing is stored otherwise.
-pub fn store_admitted(db: &Db, recs: &[Member]) -> Result<()> {
+/// every record against the ones before it, and against whatever this node already stored of that
+/// mesh (its own verified chain, so a host cannot re-key a founder or member we already know).
+/// Nothing is stored otherwise. With nothing stored yet the first self-signed record is the
+/// founder, so a fresh list is only as good as the host that sent it (the handshake authenticated
+/// the host, and the joiner's own record must match its keys).
+pub fn store_admitted(db: &Db, recs: &[Member], me: &str) -> Result<()> {
     let refuse = |id: &str| {
         tracing::warn!("mesh: refused the admission list: node {id} failed verification");
         anyhow::anyhow!("the host's member list failed verification at {id}")
@@ -88,9 +90,12 @@ pub fn store_admitted(db: &Db, recs: &[Member]) -> Result<()> {
     if let Some(bad) = recs.first().and_then(|f| recs.iter().find(|r| r.mesh_id != f.mesh_id)) {
         return Err(refuse(&bad.node_id));
     }
-    // The host is already trusted by the handshake; with nothing stored yet the first self-signed
-    // record is the founder, so a list is only as good as the host that sent it.
-    patchbay_mesh::member::verify_chain(&[], recs).map_err(|id| refuse(&id))?;
+    let same_mesh: Vec<Member> = match recs.first() {
+        Some(f) => list(db)?.into_iter().filter(|m| m.mesh_id == f.mesh_id).collect(),
+        None => Vec::new(),
+    };
+    let trusted = patchbay_mesh::member::trusted_baseline(&same_mesh, me);
+    patchbay_mesh::member::verify_chain(&trusted, recs).map_err(|id| refuse(&id))?;
     db.with_conn(|c| {
         let tx = c.transaction()?;
         for r in recs {
@@ -103,7 +108,7 @@ pub fn store_admitted(db: &Db, recs: &[Member]) -> Result<()> {
 /// Check a record against the members this node already trusts. `Ok(false)` = its approver isn't
 /// known here yet.
 pub fn verify_record(db: &Db, m: &Member) -> Result<bool> {
-    patchbay_mesh::member::verify_against(&list(db)?, m)
+    patchbay_mesh::member::verify_incoming(&list(db)?, m)
 }
 
 #[cfg(test)]
@@ -128,8 +133,8 @@ mod tests {
     #[test]
     fn the_join_path_stores_the_host_list_only_through_store_admitted() {
         let node = include_str!("node.rs");
-        assert!(node.contains("members::store_admitted(&self.db, &recs)?;"));
-        assert!(!node.contains("for r in &recs {\n                        members::upsert"), "Admitted must not upsert unverified");
+        assert!(node.contains("members::store_admitted("));
+        assert!(!node.contains("members::upsert(&self.db, r)"), "Admitted must not upsert unverified");
     }
 
     #[test]
@@ -137,17 +142,25 @@ mod tests {
         let db = temp_db();
         let mut recs = chain();
         recs[1].sig = recs[0].sig.clone();
-        let err = store_admitted(&db, &recs).unwrap_err();
+        let err = store_admitted(&db, &recs, "").unwrap_err();
         assert!(format!("{err:#}").contains("at a"), "{err:#}");
         assert!(list(&db).unwrap().is_empty(), "not even the founder, who verified, was stored");
         // Records of two meshes are refused, not split.
         let mut two = chain();
         two[1].mesh_id = "other".into();
-        assert!(store_admitted(&db, &two).is_err() && list(&db).unwrap().is_empty());
+        assert!(store_admitted(&db, &two, "").is_err() && list(&db).unwrap().is_empty());
+        // A host cannot re-key a founder this node already stored.
+        let good = chain();
+        store_admitted(&db, &good, "").unwrap();
+        let evil = Identity::generate().unwrap();
+        let takeover = vec![Member::admit("f", &evil, "mesh", "f", "founder", &evil.sign_pub_hex(), "n", None)];
+        assert!(store_admitted(&db, &takeover, "").is_err());
+        assert_eq!(get(&db, "f").unwrap().unwrap().sign_pub, good[0].sign_pub);
+        let db = temp_db();
         // A good list in any order is stored whole.
         let mut ok = chain();
         ok.reverse();
-        store_admitted(&db, &ok).unwrap();
+        store_admitted(&db, &ok, "").unwrap();
         assert_eq!(list(&db).unwrap().len(), 2);
     }
 }
