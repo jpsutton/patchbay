@@ -1,0 +1,44 @@
+/**
+ * Run: node --experimental-strip-types src/lib/transcriptThrough.selftest.ts
+ *
+ * pb-20261109-02: a saved transcript says how far it goes (`through`), so the host can send a
+ * window the turns after it. The store must stamp the point of the event being applied, and must
+ * not stamp one on a view that has a gap in it. The store needs the app to run, so this reads its
+ * source, as attachStoppedSession.selftest.ts does.
+ */
+// @ts-expect-error — node:fs has no types in this app config
+import { readFileSync } from "node:fs";
+
+function assert(cond: unknown, msg: string): asserts cond {
+  if (!cond) throw new Error(`transcriptThrough.selftest: ${msg}`);
+}
+
+const src = readFileSync(new URL("./store.ts", import.meta.url), "utf8");
+const between = (from: string, to: string) => {
+  const a = src.indexOf(from);
+  assert(a >= 0, `store.ts has ${from}`);
+  const b = src.indexOf(to, a);
+  assert(b > a, `store.ts has ${to} after ${from}`);
+  return src.slice(a, b);
+};
+
+// The saved view reaches the point of the event the reducer is applying, unless it has a gap.
+const save = between("function saveTranscript(", "/** The saved transcript:");
+assert(/slimTranscript\([^)]*gapped\.has\(id\) \? undefined : stepPoint\)/.test(save), `saveTranscript stamps stepPoint unless gapped: ${save}`);
+
+// Each event is applied with its own point.
+const apply = between("applyCodeEvents: (id, events, points) =>", "One store update for the whole batch");
+assert(apply.includes("stepPoint = points?.[i];"), "applyCodeEvents sets stepPoint per event");
+assert(apply.includes("stepPoint = undefined;"), "and clears it after the batch");
+const flush = between("export function flushCodeEvents", "function notifyCode");
+assert(flush.includes("applyCodeEvents(sid, events, points)"), "queued events carry their points");
+
+// A gap marks the view; a catch-up (attach or resync) clears the mark.
+const arrived = between("export function codeEventArrived", "export function flushCodeEvents");
+assert(/if \(missed\) \{\s*gapped\.add\(id\);/.test(arrived), "a missed event marks the view as gapped");
+const attach = between("attachAgent: async (id) =>", "const attached = api.codeAttach(");
+assert(attach.includes("gapped.delete(id);"), "an attach clears the mark");
+const resync = between("export async function resyncCode", "export function resyncRemoteCode");
+assert(resync.includes("if (r) gapped.delete(id);"), "a resync that brought the events clears it");
+
+console.log("transcriptThrough selftest ok");

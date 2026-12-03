@@ -2639,7 +2639,7 @@ fn code_attach_catch_up(state: &AppState, id: &str, with_history: bool) -> serde
     // the newest turns, and the ring only has to give the turn still running.
     let native = with_history && native_session(state, id).is_some();
     let has = has_transcript(state, id);
-    let (mut tail, mut covered, mut point) = state.mesh.code_catch_up(id, native || has);
+    let (mut tail, mut covered, mut point) = state.mesh.code_catch_up(id, native || has, !native);
     let mut history = None;
     if native {
         let in_flight = state.code.is_busy(id) && covered && !tail.is_empty();
@@ -2648,7 +2648,7 @@ fn code_attach_catch_up(state: &AppState, id: &str, with_history: bool) -> serde
             // Nothing the file lacks: whatever the ring holds is in the page already.
             tail.clear();
         } else if history.is_none() {
-            (tail, covered, point) = state.mesh.code_catch_up(id, has);
+            (tail, covered, point) = state.mesh.code_catch_up(id, has, true);
         }
     }
     // The attach events already bring the ready state, usage and open requests.

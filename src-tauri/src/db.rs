@@ -1492,7 +1492,7 @@ impl Db {
     pub fn code_transcript_through(&self, id: &str) -> Option<patchbay_mesh::remote::Point> {
         let head: Option<String> = self
             .conn()
-            .query_row("SELECT substr(transcript_json, 1, 120) FROM code_sessions WHERE id = ?1", [id], |r| r.get(0))
+            .query_row("SELECT substr(transcript_json, 1, 200) FROM code_sessions WHERE id = ?1", [id], |r| r.get(0))
             .optional()
             .ok()
             .flatten()

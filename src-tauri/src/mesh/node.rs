@@ -617,10 +617,11 @@ impl Mesh {
     /// since the last finished turn, or, without a saved transcript, the agent's whole run when
     /// the ring still holds it. Merged, with whether the span is whole (`covered`) and the
     /// stream's latest point. The same choice a phone's subscribe makes.
-    pub fn code_catch_up(&self, id: &str, has_transcript: bool) -> (Vec<Value>, bool, Option<rmt::Point>) {
+    pub fn code_catch_up(&self, id: &str, has_transcript: bool, use_through: bool) -> (Vec<Value>, bool, Option<rmt::Point>) {
         // How far the saved transcript goes: the events after it, when the ring holds them, are
-        // what it lacks, including turns that ended while no window kept it up to date.
-        let through = self.0.db.code_transcript_through(id);
+        // what it lacks, including turns that ended while no window kept it up to date. Not for a
+        // window that reads the session's own history file: that holds the finished turns already.
+        let through = if use_through { self.0.db.code_transcript_through(id) } else { None };
         let (events, covered, last) = {
             let st = self.0.st.lock().unwrap();
             let Some((ring, _, _)) = st.rings.get(&rmt::session_topic(id)) else {
@@ -2739,6 +2740,12 @@ impl Inner {
     /// else gets a snapshot (finished by [`finish_subscribe`] with the app's data).
     fn plan_subscribe(&self, from: &str, params: &Value) -> Vec<Plan> {
         let reqs = params["topics"].as_array().cloned().unwrap_or_default();
+        // How far each session's saved transcript goes (a short database read, kept out of the lock).
+        let throughs: HashMap<String, rmt::Point> = reqs
+            .iter()
+            .filter_map(|r| r["topic"].as_str()?.strip_prefix("session:"))
+            .filter_map(|id| Some((id.to_owned(), self.db.code_transcript_through(id)?)))
+            .collect();
         let mut st = self.st.lock().unwrap();
         let mut plans = Vec::new();
         for r in reqs {
@@ -2773,8 +2780,8 @@ impl Inner {
             // How far the session's saved transcript goes: what comes after it is what a phone is missing.
             let saved = topic
                 .strip_prefix("session:")
-                .and_then(|id| self.db.code_transcript_through(id))
-                .and_then(|t| ring.and_then(|r| r.after_saved(&t)));
+                .and_then(|id| throughs.get(id))
+                .and_then(|t| ring.and_then(|r| r.after_saved(t)));
             let (tail, covered, full) = match ring {
                 Some(_) if saved.is_some() => (saved.unwrap_or_default(), true, None),
                 Some(ring) if topic.starts_with("session:") => {

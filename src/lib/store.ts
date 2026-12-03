@@ -308,13 +308,16 @@ function saveFailed(id: string, why: unknown) {
   );
 }
 
+/** Sessions whose view missed events that a catch-up has not brought back yet. */
+const gapped = new Set<string>();
 /** The point of the event the reducer is applying now, while `applyCodeEvents` runs. */
 let stepPoint: EventPoint | undefined;
 
 /** Persist what the transcript shows, so the session renders before the agent replays it. */
 function saveTranscript(id: string, s: CodeState) {
   if (s.entries.length === 0 || s.partial || s.windowed) return;
-  const { json, tooBig } = slimTranscript(s.entries, s.toolCalls, s.earlier ?? undefined, undefined, stepPoint);
+  // A view with a gap in it (events missed, the catch-up not in yet) must not claim to reach this far.
+  const { json, tooBig } = slimTranscript(s.entries, s.toolCalls, s.earlier ?? undefined, undefined, gapped.has(id) ? undefined : stepPoint);
   if (tooBig) return saveFailed(id, "transcript still over the size limit after dropping every payload");
   api.saveCodeTranscript(id, json).catch((e) => saveFailed(id, e));
 }
@@ -1689,6 +1692,7 @@ export const useStore = create<Store>((set, get) => ({
     const finish = (point?: EventPoint | null) => {
       const held = attaching.get(id) ?? [];
       attaching.delete(id);
+      gapped.delete(id);
       const fresh = held.filter(({ pt }) => !(point && pt && pt.s === point.s && pt.n <= point.n));
       if (fresh.length) get().applyCodeEvents(id, fresh.map(({ e }) => e), fresh.map(({ pt }) => pt));
       const last = fresh.findLast((x) => x.pt)?.pt ?? point;
@@ -1863,6 +1867,8 @@ export async function resyncCode(id: string, from?: EventPoint) {
     lastPoint.set(id, start);
   }
   const fresh = held.filter(({ pt }) => !(point && pt && pt.s === point.s && pt.n <= point.n));
+  // The catch-up brought what was missed (a failed one leaves the view marked until the next attach).
+  if (r) gapped.delete(id);
   if (fresh.length) st.applyCodeEvents(id, fresh.map(({ e }) => e), fresh.map(({ pt }) => pt));
   const last = fresh.findLast((x) => x.pt)?.pt ?? point;
   if (last) lastPoint.set(id, last);
@@ -1907,7 +1913,10 @@ export function codeEventArrived(env: CodeEnvelope) {
     if (last && last.s === pt.s && pt.n <= last.n) return;
     lastPoint.set(id, pt);
     const missed = last ? (last.s === pt.s ? pt.n > last.n + 1 : pt.n > 1) : false;
-    if (missed) void resyncCode(id, last);
+    if (missed) {
+      gapped.add(id);
+      void resyncCode(id, last);
+    }
   }
   if (LIVE_EVENTS.has(env.event.type)) scheduleCodeLive();
   const held = attaching.get(id);
