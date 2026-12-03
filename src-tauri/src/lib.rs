@@ -27,6 +27,7 @@ pub mod net_bind;
 mod portal_shortcuts;
 mod prefs;
 mod providers;
+mod secret_vault;
 pub mod shares;
 mod session_status;
 mod speech;
@@ -5131,9 +5132,12 @@ pub fn data_dir_busy(data_dir: &std::path::Path) -> String {
 pub fn open_locked_state(data_dir: PathBuf, emit: mesh::node::UiSink) -> anyhow::Result<AppState> {
     let db = Arc::new(Db::open(&data_dir.join("patchbay.sqlite"))?);
     providers::set_keyring_scope(mesh::keys::data_dir_scope(&data_dir))?;
-    // Tests open many states against the real keychain; the copy has its own tests with a fake one.
+    // The migration and the copy have their own tests with a fake keychain.
     #[cfg(not(test))]
-    providers::copy_unscoped_keys(&db);
+    {
+        providers::migrate_to_vault(&db);
+        providers::copy_unscoped_keys(&db);
+    }
     let keys = Arc::new(mesh::keys::OsKeyStore::new(&data_dir));
     let mesh = Mesh::new(db.clone(), data_dir.clone(), keys)?;
     let mcp_log_path = data_dir.join("logs").join("agent-messaging-mcp.log");

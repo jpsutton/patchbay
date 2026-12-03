@@ -1,0 +1,628 @@
+//! Patchbay's own secrets (provider keys, MCP and web-search secrets, the mesh passphrase and data
+//! key) in ONE keychain item on macOS.
+//!
+//! Why: macOS builds are ad-hoc signed, so after every update macOS asks once PER keychain item
+//! Patchbay reads. One item is one prompt. The item holds a JSON map account -> value, read once
+//! per process and kept in memory; every write rewrites the whole item under a process lock.
+//! Windows and Linux keep one item per account: Windows Credential Manager caps a credential blob
+//! at 2560 bytes (a handful of keys would not fit) and Secret Service does not prompt per item.
+//!
+//! The old per-account items are moved by `Store::migrate` (copy, read back, only then delete) and
+//! are read as a fallback until that has fully succeeded.
+//!
+//! shortcut: no cross-process lock. The data-folder lock gives one process per folder and the item
+//! is per folder scope; take a file lock here if two processes ever share a scope.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use serde::Deserialize;
+
+/// The keychain service every Patchbay item lives under.
+pub(crate) const SERVICE: &str = "dev.patchbay.app";
+/// The account of the combined item (scoped by the caller for a non-default data folder).
+pub(crate) const VAULT: &str = "secrets-v1";
+
+/// One keychain, as the store needs it. Errors never carry a secret.
+pub(crate) trait Raw {
+    /// A missing item is `Ok(None)`.
+    fn get(&self, account: &str) -> Result<Option<String>, String>;
+    fn set(&self, account: &str, value: &str) -> Result<(), String>;
+    /// Deleting a missing item is `Ok`.
+    fn delete(&self, account: &str) -> Result<(), String>;
+}
+
+/// The OS keychain. Under `cfg(test)` an in-memory one, so no test run can touch a real keychain.
+pub(crate) struct Os;
+
+#[cfg(not(test))]
+impl Raw for Os {
+    fn get(&self, account: &str) -> Result<Option<String>, String> {
+        match keyring::Entry::new(SERVICE, account).and_then(|e| e.get_password()) {
+            Ok(v) => Ok(Some(v)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn set(&self, account: &str, value: &str) -> Result<(), String> {
+        keyring::Entry::new(SERVICE, account).and_then(|e| e.set_password(value)).map_err(|e| e.to_string())
+    }
+
+    fn delete(&self, account: &str) -> Result<(), String> {
+        match keyring::Entry::new(SERVICE, account).and_then(|e| e.delete_credential()) {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+static MEMORY: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+#[cfg(test)]
+impl Raw for Os {
+    fn get(&self, account: &str) -> Result<Option<String>, String> {
+        Ok(MEMORY.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).get(account).cloned())
+    }
+
+    fn set(&self, account: &str, value: &str) -> Result<(), String> {
+        MEMORY.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(account.to_owned(), value.to_owned());
+        Ok(())
+    }
+
+    fn delete(&self, account: &str) -> Result<(), String> {
+        MEMORY.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).remove(account);
+        Ok(())
+    }
+}
+
+fn parse(s: &str) -> Result<HashMap<String, String>, String> {
+    #[derive(Deserialize)]
+    struct Item {
+        v: u32,
+        secrets: HashMap<String, String>,
+    }
+    // The parse error is dropped: it could quote the item.
+    let item: Item = serde_json::from_str(s).map_err(|_| "the item is not Patchbay's secret map".to_owned())?;
+    if item.v != 1 {
+        return Err(format!("unknown secret map version {}", item.v));
+    }
+    Ok(item.secrets)
+}
+
+fn render(m: &HashMap<String, String>) -> String {
+    serde_json::json!({ "v": 1, "secrets": m }).to_string()
+}
+
+fn present(v: Option<String>) -> Option<String> {
+    v.filter(|v| !v.is_empty())
+}
+
+struct Inner {
+    /// None until read. Err once the read failed or the item is not ours: kept for the whole
+    /// process, so a denied prompt is not asked again and an item we cannot parse is never overwritten.
+    vault: Option<Result<HashMap<String, String>, ()>>,
+    /// Old per-account items already read (a hit or a miss), so each is asked for once.
+    legacy: HashMap<String, Option<String>>,
+    /// Read the old per-account items for accounts the combined item lacks. On until a migration
+    /// has fully succeeded.
+    fallback: bool,
+}
+
+pub(crate) struct Store<R: Raw> {
+    raw: R,
+    /// False: one item per account, as on Windows and Linux.
+    use_vault: bool,
+    vault_account: String,
+    inner: Mutex<Inner>,
+}
+
+impl<R: Raw> Store<R> {
+    pub fn new(raw: R, use_vault: bool, vault_account: String) -> Self {
+        Self { raw, use_vault, vault_account, inner: Mutex::new(Inner { vault: None, legacy: HashMap::new(), fallback: true }) }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Read the combined item once.
+    fn ensure(&self, g: &mut Inner) {
+        if g.vault.is_some() {
+            return;
+        }
+        g.vault = Some(match self.raw.get(&self.vault_account) {
+            Ok(None) => Ok(HashMap::new()),
+            Ok(Some(s)) => parse(&s).map_err(|e| tracing::warn!("secrets: not using the keychain item {}: {e}", self.vault_account)),
+            Err(e) => Err(tracing::warn!("secrets: could not read the keychain item {}: {e}", self.vault_account)),
+        });
+    }
+
+    /// Write the whole map; on failure the caller restores its in-memory change.
+    fn write(&self, m: &HashMap<String, String>) -> bool {
+        match self.raw.set(&self.vault_account, &render(m)) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("secrets: could not write the keychain item {}: {e}", self.vault_account);
+                false
+            }
+        }
+    }
+
+    pub fn get(&self, account: &str) -> Option<String> {
+        if !self.use_vault {
+            return present(self.raw.get(account).ok().flatten());
+        }
+        let mut guard = self.lock();
+        let g = &mut *guard;
+        self.ensure(g);
+        if let Some(Ok(m)) = &g.vault
+            && let Some(v) = present(m.get(account).cloned())
+        {
+            return Some(v);
+        }
+        if !g.fallback {
+            return None;
+        }
+        if let Some(hit) = g.legacy.get(account) {
+            return hit.clone();
+        }
+        let v = present(self.raw.get(account).ok().flatten());
+        g.legacy.insert(account.to_owned(), v.clone());
+        v
+    }
+
+    /// False when the secret could not be stored (the caller keeps its own fallback).
+    pub fn set(&self, account: &str, value: &str) -> bool {
+        if !self.use_vault {
+            return self.raw.set(account, value).is_ok();
+        }
+        let mut guard = self.lock();
+        let g = &mut *guard;
+        self.ensure(g);
+        let Some(Ok(m)) = g.vault.as_mut() else { return false };
+        let prev = m.insert(account.to_owned(), value.to_owned());
+        if self.write(m) {
+            return true;
+        }
+        match prev {
+            Some(p) => m.insert(account.to_owned(), p),
+            None => m.remove(account),
+        };
+        false
+    }
+
+    pub fn delete(&self, account: &str) {
+        if !self.use_vault {
+            let _ = self.raw.delete(account);
+            return;
+        }
+        let mut guard = self.lock();
+        let g = &mut *guard;
+        self.ensure(g);
+        if let Some(Ok(m)) = g.vault.as_mut()
+            && let Some(prev) = m.remove(account)
+            && !self.write(m)
+        {
+            m.insert(account.to_owned(), prev);
+        }
+        if g.fallback {
+            let _ = self.raw.delete(account);
+            g.legacy.insert(account.to_owned(), None);
+        }
+    }
+
+    /// Another folder scope's secret: its combined item `vault_account`, else its old per-account
+    /// item. Not cached; used once at startup to copy the default app's secrets.
+    pub fn get_foreign(&self, vault_account: &str, account: &str) -> Result<Option<String>, String> {
+        if self.use_vault
+            && let Some(s) = self.raw.get(vault_account)?
+            && let Some(v) = present(parse(&s)?.remove(account))
+        {
+            return Ok(Some(v));
+        }
+        Ok(present(self.raw.get(account)?))
+    }
+
+    /// Stop reading old per-account items: they were all moved (recorded by the caller).
+    pub fn stop_legacy_fallback(&self) {
+        let mut guard = self.lock();
+        let g = &mut *guard;
+        g.fallback = false;
+        g.legacy.clear();
+    }
+
+    /// Move the old per-account items `accounts` into the combined item. Copy, read the item back
+    /// and compare, and only then delete the old items. Any failure before the deletes leaves every
+    /// old item in place and keeps reading them. True when every item is moved and gone.
+    pub fn migrate(&self, accounts: &[String]) -> bool {
+        if !self.use_vault {
+            return true;
+        }
+        let mut guard = self.lock();
+        let g = &mut *guard;
+        self.ensure(g);
+        let Some(Ok(m)) = g.vault.as_mut() else { return false };
+        let (mut moved, mut added, mut ok) = (Vec::new(), Vec::new(), true);
+        for a in accounts {
+            match self.raw.get(a) {
+                Ok(None) => {}
+                Ok(Some(old)) if old.is_empty() => {}
+                Ok(Some(old)) => match m.get(a) {
+                    // A partial earlier run already copied it: only the delete is left.
+                    Some(cur) if *cur == old => moved.push(a),
+                    Some(_) => {
+                        tracing::warn!("secrets: {a} differs between its old keychain item and the combined one; keeping both");
+                        ok = false;
+                    }
+                    None => {
+                        m.insert(a.clone(), old);
+                        added.push(a);
+                        moved.push(a);
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!("secrets: could not read the old keychain item {a}: {e}");
+                    ok = false;
+                }
+            }
+        }
+        let undo = |m: &mut HashMap<String, String>| added.iter().for_each(|a| drop(m.remove(*a)));
+        if ok && !added.is_empty() {
+            let verified = self.write(m)
+                && match self.raw.get(&self.vault_account) {
+                    Ok(Some(s)) => parse(&s).is_ok_and(|back| moved.iter().all(|a| back.get(*a) == m.get(*a))),
+                    _ => false,
+                };
+            if !verified {
+                tracing::warn!("secrets: the combined keychain item did not read back; keeping the old items");
+                undo(m);
+                // What is stored is unknown now: read it again on the next use.
+                g.vault = None;
+                return false;
+            }
+        }
+        if !ok {
+            undo(m);
+            return false;
+        }
+        for a in moved {
+            if let Err(e) = self.raw.delete(a) {
+                tracing::warn!("secrets: could not delete the old keychain item {a}: {e}");
+                ok = false;
+            }
+        }
+        if ok {
+            g.fallback = false;
+            g.legacy.clear();
+        }
+        ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    const V: &str = "secrets-v1";
+
+    /// A keychain in memory with an operation log, read counts and failure switches.
+    #[derive(Default)]
+    struct Mock {
+        items: Mutex<HashMap<String, String>>,
+        log: Mutex<Vec<String>>,
+        fail_set: Mutex<Vec<String>>,
+        fail_get: Mutex<Vec<String>>,
+        fail_delete: Mutex<Vec<String>>,
+        /// A write to the combined item is acknowledged but not stored.
+        drop_vault_writes: Mutex<bool>,
+    }
+
+    impl Mock {
+        fn with(items: &[(&str, &str)]) -> Arc<Self> {
+            let m = Mock::default();
+            m.items.lock().unwrap().extend(items.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())));
+            Arc::new(m)
+        }
+        fn reads(&self, account: &str) -> usize {
+            self.log.lock().unwrap().iter().filter(|l| **l == format!("get {account}")).count()
+        }
+        fn has(&self, account: &str) -> bool {
+            self.items.lock().unwrap().contains_key(account)
+        }
+        fn vault(&self) -> HashMap<String, String> {
+            self.items.lock().unwrap().get(V).map(|s| parse(s).unwrap()).unwrap_or_default()
+        }
+        fn pos(&self, op: &str) -> Option<usize> {
+            self.log.lock().unwrap().iter().position(|l| l == op)
+        }
+    }
+
+    impl Raw for Arc<Mock> {
+        fn get(&self, a: &str) -> Result<Option<String>, String> {
+            self.log.lock().unwrap().push(format!("get {a}"));
+            if self.fail_get.lock().unwrap().iter().any(|f| f == a) {
+                return Err("denied".into());
+            }
+            Ok(self.items.lock().unwrap().get(a).cloned())
+        }
+        fn set(&self, a: &str, v: &str) -> Result<(), String> {
+            self.log.lock().unwrap().push(format!("set {a}"));
+            if self.fail_set.lock().unwrap().iter().any(|f| f == a) {
+                return Err("write refused".into());
+            }
+            if a == V && *self.drop_vault_writes.lock().unwrap() {
+                return Ok(());
+            }
+            self.items.lock().unwrap().insert(a.to_owned(), v.to_owned());
+            Ok(())
+        }
+        fn delete(&self, a: &str) -> Result<(), String> {
+            self.log.lock().unwrap().push(format!("delete {a}"));
+            if self.fail_delete.lock().unwrap().iter().any(|f| f == a) {
+                return Err("delete refused".into());
+            }
+            self.items.lock().unwrap().remove(a);
+            Ok(())
+        }
+    }
+
+    fn store(m: &Arc<Mock>) -> Store<Arc<Mock>> {
+        Store::new(m.clone(), true, V.to_owned())
+    }
+
+    fn accts(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn the_item_is_read_once_per_process() {
+        let m = Mock::with(&[(V, &render(&HashMap::from([("a".into(), "1".into()), ("b".into(), "2".into())])))]);
+        let s = store(&m);
+        for _ in 0..5 {
+            assert_eq!(s.get("a").as_deref(), Some("1"));
+            assert_eq!(s.get("b").as_deref(), Some("2"));
+        }
+        assert_eq!(m.reads(V), 1);
+        assert_eq!(m.reads("a"), 0, "a secret the combined item has is never read from its old item");
+    }
+
+    #[test]
+    fn migration_moves_every_old_item_reads_back_then_deletes() {
+        let m = Mock::with(&[("p1", "k1"), ("p2", "k2"), ("mesh:passphrase", "pw")]);
+        let s = store(&m);
+        // "p3" has no old item: nothing to move for it.
+        assert!(s.migrate(&accts(&["p1", "p2", "p3", "mesh:passphrase"])));
+        assert_eq!(m.vault(), HashMap::from([("p1".into(), "k1".into()), ("p2".into(), "k2".into()), ("mesh:passphrase".into(), "pw".into())]));
+        for a in ["p1", "p2", "mesh:passphrase"] {
+            assert!(!m.has(a), "{a} deleted");
+        }
+        let (write, readback) = (m.pos(&format!("set {V}")).unwrap(), m.log.lock().unwrap().iter().rposition(|l| *l == format!("get {V}")).unwrap());
+        let first_delete = m.pos("delete p1").unwrap();
+        assert!(write < readback && readback < first_delete, "write, then read back, then delete: {:?}", m.log.lock().unwrap());
+        assert_eq!(s.get("p1").as_deref(), Some("k1"));
+        assert_eq!(s.get("p3"), None);
+    }
+
+    #[test]
+    fn a_partial_earlier_run_is_finished() {
+        // The earlier run copied p1 and died before deleting; p2 was never copied.
+        let m = Mock::with(&[("p1", "k1"), ("p2", "k2"), (V, &render(&HashMap::from([("p1".into(), "k1".into())])))]);
+        let s = store(&m);
+        assert!(s.migrate(&accts(&["p1", "p2"])));
+        assert_eq!(m.vault().len(), 2);
+        assert!(!m.has("p1") && !m.has("p2"));
+    }
+
+    #[test]
+    fn a_write_failure_keeps_every_old_item_and_keeps_reading_them() {
+        let m = Mock::with(&[("p1", "k1"), ("p2", "k2")]);
+        m.fail_set.lock().unwrap().push(V.into());
+        let s = store(&m);
+        assert!(!s.migrate(&accts(&["p1", "p2"])));
+        assert!(m.has("p1") && m.has("p2"));
+        assert!(!m.has(V));
+        assert_eq!(s.get("p1").as_deref(), Some("k1"), "still read through the old item");
+        assert_eq!(s.get("p2").as_deref(), Some("k2"));
+    }
+
+    #[test]
+    fn a_failed_read_back_keeps_every_old_item() {
+        let m = Mock::with(&[("p1", "k1")]);
+        *m.drop_vault_writes.lock().unwrap() = true;
+        let s = store(&m);
+        assert!(!s.migrate(&accts(&["p1"])));
+        assert!(m.has("p1"));
+        assert_eq!(s.get("p1").as_deref(), Some("k1"));
+    }
+
+    #[test]
+    fn one_unreadable_old_item_means_nothing_is_deleted() {
+        let m = Mock::with(&[("p1", "k1"), ("p2", "k2")]);
+        m.fail_get.lock().unwrap().push("p2".into());
+        let s = store(&m);
+        assert!(!s.migrate(&accts(&["p1", "p2"])));
+        assert!(m.has("p1") && m.has("p2"));
+        assert!(!m.has(V), "nothing half-written");
+    }
+
+    #[test]
+    fn a_failed_delete_leaves_a_complete_combined_item_and_the_fallback_on() {
+        let m = Mock::with(&[("p1", "k1"), ("p2", "k2")]);
+        m.fail_delete.lock().unwrap().push("p2".into());
+        let s = store(&m);
+        assert!(!s.migrate(&accts(&["p1", "p2"])));
+        assert_eq!(m.vault().len(), 2, "everything is in the combined item");
+        assert!(m.has("p2"));
+        // The next start finishes it.
+        m.fail_delete.lock().unwrap().clear();
+        let s2 = store(&m);
+        assert!(s2.migrate(&accts(&["p1", "p2"])));
+        assert!(!m.has("p2"));
+    }
+
+    #[test]
+    fn differing_values_keep_both_items_and_the_newer_combined_value() {
+        let m = Mock::with(&[("p1", "old"), (V, &render(&HashMap::from([("p1".into(), "new".into())])))]);
+        let s = store(&m);
+        assert!(!s.migrate(&accts(&["p1"])));
+        assert!(m.has("p1"));
+        assert_eq!(s.get("p1").as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn a_failed_write_is_undone_in_memory() {
+        let m = Mock::with(&[]);
+        let s = store(&m);
+        assert!(s.set("a", "1"));
+        m.fail_set.lock().unwrap().push(V.into());
+        assert!(!s.set("a", "2"), "the caller sees the failure");
+        assert!(!s.set("b", "3"));
+        assert_eq!(s.get("a").as_deref(), Some("1"), "the previous value is back");
+        assert_eq!(s.get("b"), None);
+    }
+
+    #[test]
+    fn an_item_that_is_not_ours_is_never_overwritten() {
+        for foreign in ["not json", r#"{"v":2,"secrets":{}}"#, r#"["x"]"#] {
+            let m = Mock::with(&[(V, foreign)]);
+            let s = store(&m);
+            assert!(!s.set("a", "1"));
+            assert_eq!(m.items.lock().unwrap().get(V).map(String::as_str), Some(foreign));
+            assert!(!s.migrate(&accts(&["a"])));
+        }
+    }
+
+    #[test]
+    fn a_denied_read_is_not_asked_again() {
+        let m = Mock::with(&[]);
+        m.fail_get.lock().unwrap().push(V.into());
+        let s = store(&m);
+        for _ in 0..4 {
+            assert_eq!(s.get("a"), None);
+            assert!(!s.set("a", "1"));
+        }
+        assert_eq!(m.reads(V), 1);
+    }
+
+    #[test]
+    fn concurrent_writes_keep_every_value() {
+        let m = Mock::with(&[]);
+        let s = Arc::new(store(&m));
+        let threads: Vec<_> = (0..16)
+            .map(|i| {
+                let s = s.clone();
+                std::thread::spawn(move || assert!(s.set(&format!("acct-{i}"), &format!("val-{i}"))))
+            })
+            .collect();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        let stored = m.vault();
+        for i in 0..16 {
+            assert_eq!(stored.get(&format!("acct-{i}")), Some(&format!("val-{i}")));
+            assert_eq!(s.get(&format!("acct-{i}")), Some(format!("val-{i}")));
+        }
+    }
+
+    #[test]
+    fn delete_removes_it_everywhere_and_it_does_not_come_back() {
+        let m = Mock::with(&[("p1", "k1")]);
+        let s = store(&m);
+        s.delete("p1");
+        assert!(!m.has("p1"));
+        assert_eq!(s.get("p1"), None);
+        assert!(s.set("p2", "k2"));
+        s.delete("p2");
+        assert!(!m.vault().contains_key("p2"));
+        assert_eq!(store(&m).get("p2"), None);
+    }
+
+    #[test]
+    fn after_a_full_migration_old_items_are_no_longer_read() {
+        let m = Mock::with(&[("p1", "k1")]);
+        let s = store(&m);
+        assert!(s.migrate(&accts(&["p1"])));
+        let before = m.log.lock().unwrap().len();
+        assert_eq!(s.get("unknown"), None);
+        assert_eq!(m.log.lock().unwrap().len(), before, "a miss does not touch the keychain");
+    }
+
+    #[test]
+    fn foreign_reads_use_the_other_scopes_combined_item_then_its_old_item() {
+        let m = Mock::with(&[
+            ("secrets-v1", &render(&HashMap::from([("p1".into(), "in-vault".into())]))),
+            ("p2", "old-item"),
+        ]);
+        let s = Store::new(m.clone(), true, "secrets-v1#s1".to_owned());
+        assert_eq!(s.get_foreign("secrets-v1", "p1"), Ok(Some("in-vault".into())));
+        assert_eq!(s.get_foreign("secrets-v1", "p2"), Ok(Some("old-item".into())));
+        assert_eq!(s.get_foreign("secrets-v1", "p3"), Ok(None));
+        m.fail_get.lock().unwrap().push("secrets-v1".into());
+        assert!(s.get_foreign("secrets-v1", "p1").is_err(), "an unreadable item is an error, not 'nothing to copy'");
+    }
+
+    #[test]
+    fn without_the_combined_item_each_account_keeps_its_own_item() {
+        let m = Mock::with(&[("p1", "k1")]);
+        let s = Store::new(m.clone(), false, V.to_owned());
+        assert_eq!(s.get("p1").as_deref(), Some("k1"));
+        assert!(s.set("p2", "k2"));
+        assert!(m.has("p2") && !m.has(V));
+        s.delete("p1");
+        assert!(!m.has("p1"));
+        assert!(s.migrate(&accts(&["p1"])), "nothing to migrate");
+    }
+
+    /// Log lines go to a buffer; no secret value may appear in it, on any failure path.
+    #[test]
+    fn secrets_are_never_logged() {
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
+            type Writer = Buf;
+            fn make_writer(&'a self) -> Buf {
+                self.clone()
+            }
+        }
+        let buf = Buf::default();
+        let sub = tracing_subscriber::fmt().with_writer(buf.clone()).with_ansi(false).with_max_level(tracing::Level::TRACE).finish();
+        tracing::subscriber::with_default(sub, || {
+            // Differing values, a refused write, a refused read, a refused delete, a foreign item.
+            let m = Mock::with(&[("p1", "SECRET-OLD"), ("p2", "SECRET-TWO"), (V, &render(&HashMap::from([("p1".into(), "SECRET-NEW".into())])))]);
+            let s = store(&m);
+            s.migrate(&accts(&["p1", "p2"]));
+            m.fail_set.lock().unwrap().push(V.into());
+            s.set("p3", "SECRET-THREE");
+            let m2 = Mock::with(&[("p9", "SECRET-NINE"), (V, "SECRET-JUNK")]);
+            let s2 = store(&m2);
+            s2.set("p4", "SECRET-FOUR");
+            s2.migrate(&accts(&["p9"]));
+            let m3 = Mock::with(&[("p5", "SECRET-FIVE")]);
+            m3.fail_delete.lock().unwrap().push("p5".into());
+            store(&m3).migrate(&accts(&["p5"]));
+            m3.fail_get.lock().unwrap().push("p5".into());
+            store(&m3).migrate(&accts(&["p5"]));
+        });
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(out.contains("secrets:"), "the paths logged something: {out}");
+        assert!(!out.contains("SECRET"), "a secret reached the log: {out}");
+    }
+
+    #[test]
+    fn the_test_keychain_is_in_memory() {
+        Os.set("pb-test-in-memory", "v").unwrap();
+        assert_eq!(Os.get("pb-test-in-memory"), Ok(Some("v".into())));
+        Os.delete("pb-test-in-memory").unwrap();
+        assert_eq!(Os.get("pb-test-in-memory"), Ok(None));
+    }
+}
