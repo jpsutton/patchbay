@@ -222,9 +222,11 @@ pub mod server {
     /// else one connection's turn ending would drop another's from its log.
     static CLAIMED: std::sync::Mutex<std::collections::BTreeSet<(String, String)>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
 
-    fn claim(t: &Turn) {
-        if let Turn::Code { session, prompt } = t {
-            CLAIMED.lock().unwrap().insert((session.clone(), prompt.clone()));
+    /// False when another log already holds this code turn's prompt id.
+    fn claim(t: &Turn) -> bool {
+        match t {
+            Turn::Code { session, prompt } => CLAIMED.lock().unwrap().insert((session.clone(), prompt.clone())),
+            _ => true,
         }
     }
 
@@ -329,17 +331,21 @@ pub mod server {
 
         /// A turn command is about to run. Its turn is logged now: it can be over before the
         /// command returns, and its ending removes it. Events that came before it are applied
-        /// first, so an earlier turn's end never removes this one. True when this logged it.
-        async fn begin(&self, turn: &Turn) -> bool {
+        /// first, so an earlier turn's end never removes this one. True when this logged it; an
+        /// error when another connection holds the turn's prompt id (checked and claimed in one
+        /// step, so two connections cannot both pass), and the command must not run.
+        async fn begin(&self, turn: &Turn) -> Result<bool, &'static str> {
             self.drain().await;
             let mut g = self.log();
-            g.inflight += 1;
             let add = !g.revoked && !g.turns.contains(turn);
+            if add && !claim(turn) {
+                return Err("that prompt id is already in use");
+            }
+            g.inflight += 1;
             if add {
-                claim(turn);
                 g.turns.push(turn.clone());
             }
-            add
+            Ok(add)
         }
 
         /// The command returned: `ok` says it started its turn.
@@ -493,13 +499,13 @@ pub mod server {
             let log = TurnLog::default();
             log.attach(rx);
             let (mine_t, late_t) = (code(&mine_id, "p1"), code(&late_id, "p1"));
-            let mine_added = log.begin(&mine_t).await;
-            let late_added = log.begin(&late_t).await;
+            let mine_added = log.begin(&mine_t).await.unwrap();
+            let late_added = log.begin(&late_t).await.unwrap();
             assert!(!log.is_idle(), "a running turn command keeps the log busy");
             log.finish(&state, mine_t.clone(), true, mine_added).await;
             assert!(mine.try_recv().is_err(), "a live browser's turn runs");
             // A failed command leaves a turn another command logged alone.
-            let dup_added = log.begin(&mine_t).await;
+            let dup_added = log.begin(&mine_t).await.unwrap();
             assert!(!dup_added);
             log.finish(&state, mine_t.clone(), false, dup_added).await;
             // The session's turn ending drops it from the log: it is no one's to stop any more.
@@ -519,13 +525,13 @@ pub mod server {
             let (events, rx) = broadcast::channel::<Arc<str>>(16);
             log.attach(rx);
             let (first, second, third) = (code(&mine_id, "p1"), code(&mine_id, "p2"), code(&mine_id, "p3"));
-            let added = log.begin(&first).await;
+            let added = log.begin(&first).await.unwrap();
             log.finish(&state, first.clone(), true, added).await;
             events.send(prompt(&mine_id, "p1", "sent").into()).unwrap();
             // p2 is queued behind p1 and p3 steered into it, then p1 ends.
-            let added = log.begin(&second).await;
+            let added = log.begin(&second).await.unwrap();
             log.finish(&state, second.clone(), true, added).await;
-            let added = log.begin(&third).await;
+            let added = log.begin(&third).await.unwrap();
             log.finish(&state, third, true, added).await;
             events.send(prompt(&mine_id, "p3", "steered").into()).unwrap();
             events.send(done(&mine_id).into()).unwrap();
@@ -537,7 +543,7 @@ pub mod server {
             let log = TurnLog::default();
             let (events, rx) = broadcast::channel::<Arc<str>>(16);
             log.attach(rx);
-            let added = log.begin(&second).await;
+            let added = log.begin(&second).await.unwrap();
             log.finish(&state, second.clone(), true, added).await;
             events.send(json!({ "payload": { "codeSessionId": mine_id, "event": { "type": "unqueued", "promptIds": ["p2"], "restore": false } } }).to_string().into()).unwrap();
             log.drain().await;
@@ -545,12 +551,12 @@ pub mod server {
 
             // Reusing a tracked channel or prompt id is refused, not allowed to unseat the first.
             let log = TurnLog::default();
-            let added = log.begin(&chat).await;
+            let added = log.begin(&chat).await.unwrap();
             log.finish(&state, chat.clone(), true, added).await;
             let reuse = json!({ "conversationId": "d", "onEvent": "__CHANNEL__:7" });
             assert!(log.refusal("send_chat_message", &reuse).is_some() && log.refusal("term_open", &reuse).is_some());
             assert!(log.refusal("send_chat_message", &json!({ "onEvent": "__CHANNEL__:8" })).is_none());
-            let added = log.begin(&second).await;
+            let added = log.begin(&second).await.unwrap();
             log.finish(&state, second, true, added).await;
             let again = json!({ "id": mine_id, "promptId": "p2" });
             assert!(log.refusal("code_prompt", &again).is_some());
@@ -559,31 +565,32 @@ pub mod server {
             // Another connection cannot reuse a prompt id a connection still has in flight.
             let (a, b) = (TurnLog::default(), TurnLog::default());
             let theirs = code("other-session", "shared-id");
-            let added = a.begin(&theirs).await;
+            let added = a.begin(&theirs).await.unwrap();
             a.finish(&state, theirs, true, added).await;
             let reuse = json!({ "id": "other-session", "promptId": "shared-id" });
             assert!(b.refusal("code_prompt", &reuse).is_some());
+            assert!(b.begin(&code("other-session", "shared-id")).await.is_err(), "admission claims atomically");
             drop(a);
             assert!(b.refusal("code_prompt", &reuse).is_none(), "the claim ends with its connection");
 
             // A terminal is logged as it opens, closed on revoke, and leaves the log with its channel.
             let term = Turn::Term { id: "t1".into(), chan: 9 };
             let log = TurnLog::default();
-            let added = log.begin(&term).await;
+            let added = log.begin(&term).await.unwrap();
             log.finish(&state, term.clone(), true, added).await;
             assert!(!log.is_idle());
             log.chat_ended(9);
             assert!(log.is_idle());
             let opened = |id: &str| state.terminals.open(id, &dir.to_string_lossy(), None, 80, 24, Arc::new(|_| true)).unwrap();
             opened("t1");
-            let added = log.begin(&term).await;
+            let added = log.begin(&term).await.unwrap();
             log.finish(&state, term, true, added).await;
             log.revoke(&state).await;
             assert!(state.terminals.write("t1", "x").is_err(), "revoking closes the browser's terminal");
 
             // A chat stream is logged as it starts and leaves the log with its channel.
             let log = TurnLog::default();
-            let added = log.begin(&chat).await;
+            let added = log.begin(&chat).await.unwrap();
             log.finish(&state, chat, true, added).await;
             assert!(!log.is_idle());
             log.chat_ended(7);
@@ -691,8 +698,13 @@ pub mod server {
             let started = (caller == api::Caller::Web).then(|| TurnLog::of(&cmd, &args)).flatten();
             let started = match started {
                 Some(t) => {
-                    let added = turns.begin(&t).await;
-                    Some((t, added))
+                    match turns.begin(&t).await {
+                        Ok(added) => Some((t, added)),
+                        Err(why) => {
+                            let _ = out.send(json!({ "id": id, "err": why }).to_string().into());
+                            continue;
+                        }
+                    }
                 }
                 None => None,
             };
