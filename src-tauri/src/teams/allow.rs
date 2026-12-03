@@ -2910,12 +2910,11 @@ mod tests {
         );
 
         // Run the approved hardened command — marker must NOT appear.
-        let with_c = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&approved)
-            .current_dir(&wt)
-            .output()
-            .unwrap();
+        let mut sh = std::process::Command::new("sh");
+        sh.arg("-c").arg(&approved).current_dir(&wt);
+        // The approved command runs git: it must not inherit the caller's GIT_DIR.
+        patchbay_agent::proc::scrub_git_env(&mut sh);
+        let with_c = sh.output().unwrap();
         let with_c_raw = format!(
             "status={:?}\nstdout={}\nstderr={}",
             with_c.status.code(),
@@ -3588,12 +3587,10 @@ mod tests {
             "both flags required for gates to pass"
         );
         let _ = std::fs::remove_file(&marker);
-        let out_with = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&with_flags)
-            .current_dir(&wt)
-            .output()
-            .unwrap();
+        let mut sh = std::process::Command::new("sh");
+        sh.arg("-c").arg(&with_flags).current_dir(&wt);
+        patchbay_agent::proc::scrub_git_env(&mut sh);
+        let out_with = sh.output().unwrap();
         let with_raw = format!(
             "status={:?}\nstdout={}\nstderr={}",
             out_with.status.code(),

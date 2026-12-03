@@ -138,11 +138,17 @@ fn join_dirs(first: Option<&Path>, rest: Vec<PathBuf>) -> Option<String> {
 ///
 /// Kept: `GIT_EXEC_PATH` (the app's own, a portable git needs it) and `GIT_CONFIG_GLOBAL`/`_SYSTEM`/
 /// `_NOSYSTEM` (they choose which user config is read; they do not point git at a repo). A caller may
-/// still set any variable itself after this returns.
+/// still set any variable itself after this returns. The caller's `GIT_SSH_COMMAND`, `GIT_ASKPASS`,
+/// `GIT_AUTHOR_*`/`GIT_COMMITTER_*` and `GIT_PAGER` go too.
 pub fn git_command() -> std::process::Command {
     let mut cmd = std::process::Command::new("git"); // raw-git-ok: the one place it is built
-    scrub_git_env_from(&mut cmd, std::env::vars_os().map(|(k, _)| k));
+    scrub_git_env(&mut cmd);
     cmd
+}
+
+/// [`scrub_git_env_from`] for the names this process has. For a non-git program that runs git (`sh -c "git ..."`).
+pub fn scrub_git_env(cmd: &mut std::process::Command) {
+    scrub_git_env_from(cmd, std::env::vars_os().map(|(k, _)| k));
 }
 
 /// Removes every `GIT_*` name in `inherited` from `cmd`'s environment, except the kept ones.
@@ -398,29 +404,38 @@ mod git_env_tests {
 
     /// No test, and no host code that is not hardened, may start git by hand: it would inherit
     /// `GIT_DIR` again. Build it with `git_command()`. A deliberate exception says `raw-git-ok` on its line.
+    /// Sees a hand-built git command even when rustfmt breaks the line. It does not see git run through a
+    /// shell (`sh -c "git ..."`): such a command takes `scrub_git_env` (teams/allow.rs does).
     #[test]
     fn no_raw_git_spawns_in_the_workspace() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let needle = ["Command::new(\"", "git", "\")"].concat();
+        let head = ["Command::new", "("].concat();
         let mut bad = Vec::new();
-        let mut stack: Vec<PathBuf> = ["crates", "src-tauri/src", "src-tauri/tests", "remote/src-tauri/src"].iter().map(|d| root.join(d)).collect();
+        let mut stack: Vec<PathBuf> =
+            ["crates", "src-tauri/src", "src-tauri/tests", "src-tauri/build.rs", "remote/src-tauri/src"].iter().map(|d| root.join(d)).collect();
         while let Some(p) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&p) else { continue };
-            for e in rd.flatten() {
-                let path = e.path();
-                if path.is_dir() {
-                    if path.file_name().is_some_and(|n| n == "target" || n == "node_modules") {
-                        continue;
-                    }
-                    stack.push(path);
-                } else if path.extension().is_some_and(|x| x == "rs") {
-                    let text = std::fs::read_to_string(&path).unwrap_or_default();
-                    for (i, line) in text.lines().enumerate() {
-                        if line.contains(&needle) && !line.contains("raw-git-ok") {
-                            bad.push(format!("{}:{}", path.strip_prefix(&root).unwrap_or(&path).display(), i + 1));
+            if p.is_file() {
+                if p.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&p).unwrap_or_default();
+                    for (at, _) in text.match_indices(&head) {
+                        let rest = text[at + head.len()..].trim_start();
+                        let raw = rest.starts_with("\"git\"") || rest.starts_with("\"git.exe\"");
+                        let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+                        let line_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+                        if raw && !text[line_start..line_end].contains("raw-git-ok") {
+                            bad.push(format!("{}:{}", p.strip_prefix(&root).unwrap_or(&p).display(), text[..at].matches('\n').count() + 1));
                         }
                     }
                 }
+                continue;
+            }
+            let Ok(rd) = std::fs::read_dir(&p) else { continue };
+            for e in rd.flatten() {
+                let path = e.path();
+                if path.file_name().is_some_and(|n| n == "target" || n == "node_modules") {
+                    continue;
+                }
+                stack.push(path);
             }
         }
         assert!(bad.is_empty(), "start git with patchbay_agent::proc::git_command(), not by hand: {bad:?}");
