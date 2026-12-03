@@ -654,23 +654,35 @@ mod tests {
     #[tokio::test]
     async fn protected_data_files_are_refused() {
         use crate::tools::{Tool, protected_refusal};
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).ok();
+            }
+        }
         let base = std::env::temp_dir().join(format!("pb-protect-{}", uuid::Uuid::new_v4()));
+        let _cleanup = Cleanup(base.clone());
         let (cwd, data) = (base.join("work"), base.join("data"));
         let wt = data.join("agent").join("worktrees").join("a-1");
         std::fs::create_dir_all(&cwd).unwrap();
         std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(data.join("mesh")).unwrap();
         std::fs::write(data.join("ipc-token"), "t").unwrap();
+        std::fs::write(data.join("mesh/secrets.json"), "{}").unwrap();
         let (a, b) = tokio::io::duplex(64);
         let (peer, _incoming) = crate::rpc::connect(a, b);
         let host = Arc::new(TestHost { data: data.clone() });
         let s = Session::new("0b91d1a5-9d5e-4a2b-8c3f-1e2d3c4b5a6b".into(), cwd.clone(), host, peer, "pb-mock".into(), Mode::Default);
         let d = |f: &str| data.join(f).to_string_lossy().into_owned();
-        for f in ["db.sqlite", "db.sqlite-wal", "patchbay.sqlite", "ipc-token", "web-token", "patchbayd.sock", "shares.json", "shares.json.tmp"] {
+        for f in ["db.sqlite", "db.sqlite-wal", "patchbay.sqlite", "ipc-token", "web-token", "patchbayd.sock", "shares.json", "shares.json.tmp", "teams.db", "teams.db-wal", "mesh/secrets.json", "mesh/secrets.json.tmp"] {
             assert!(protected_refusal(&s, &d(f)).is_some(), "{f}");
         }
         // `..`, a missing file, and a relative path from the cwd.
         assert!(protected_refusal(&s, &format!("{}/agent/../web-token", data.display())).is_some());
         assert!(protected_refusal(&s, "../data/db.sqlite").is_some());
+        assert!(protected_refusal(&s, &format!("{}/agent/../mesh/secrets.json", data.display())).is_some());
+        assert!(protected_refusal(&s, &format!("{}/DATA/IPC-Token", base.display())).is_some(), "case-flipped dir");
+        assert!(protected_refusal(&s, &d("mesh/other.json")).is_none());
         // Writable: the worktrees, and other data-dir files.
         assert!(protected_refusal(&s, &wt.join("db.sqlite").to_string_lossy()).is_none());
         assert!(protected_refusal(&s, &d("notes.txt")).is_none());
@@ -683,6 +695,14 @@ mod tests {
             // A hard link to an existing protected file, placed in the worktrees.
             std::fs::hard_link(data.join("ipc-token"), wt.join("hl")).unwrap();
             assert!(protected_refusal(&s, &wt.join("hl").to_string_lossy()).is_some());
+            // A protected entry that is itself a link into the worktrees: both ends are protected.
+            std::fs::write(wt.join("real-teams"), "x").unwrap();
+            std::os::unix::fs::symlink(wt.join("real-teams"), data.join("teams.db")).unwrap();
+            assert!(protected_refusal(&s, &d("teams.db")).is_some());
+            assert!(protected_refusal(&s, &wt.join("real-teams").to_string_lossy()).is_some());
+            // A link to mesh/secrets.json from the worktrees.
+            std::os::unix::fs::symlink(data.join("mesh/secrets.json"), wt.join("ms")).unwrap();
+            assert!(protected_refusal(&s, &wt.join("ms").to_string_lossy()).is_some());
             // A dangling chain longer than the hop limit fails closed.
             let mut prev = data.join("web-token");
             for i in 0..20 {
@@ -704,7 +724,6 @@ mod tests {
         let ok = crate::tools::fs::Write.run(serde_json::json!({"file_path": wt.join("f.txt").to_string_lossy(), "content": "x"}), &ctx(&s)).await;
         assert!(!ok.is_error);
         assert!(wt.join("f.txt").exists());
-        std::fs::remove_dir_all(&base).ok();
     }
 
     /// The host a test session runs against: no model is called, only `data_dir`.

@@ -289,10 +289,33 @@ pub fn foreign_refusal(session: &Session, raw: &str) -> Option<String> {
     foreign_target(&session.cwd, Path::new(raw)).then(|| session.prompts().msg("foreign_location", &[("path", raw)]))
 }
 
-/// Files Patchbay keeps directly in its data dir; the file tools never write them. Matched by
-/// prefix so `db.sqlite-wal`, `shares.json.tmp` and the like are covered. `patchbay.sqlite` is the
-/// database's real name; `db.sqlite` is kept as named in the brief.
-const PROTECTED_DATA_FILES: &[&str] = &["db.sqlite", "patchbay.sqlite", "ipc-token", "web-token", "patchbayd.sock", "shares.json"];
+/// Sensitive files, as paths relative to the data dir. Matched by prefix on the last component so
+/// `db.sqlite-wal`, `shares.json.tmp`, `teams.db-wal` are covered. `patchbay.sqlite` is the database's
+/// real name; `db.sqlite` is kept as named in the brief. `teams.db` holds role capabilities;
+/// `mesh/secrets.json` holds mesh keys.
+const PROTECTED_DATA_PATHS: &[&str] =
+    &["db.sqlite", "patchbay.sqlite", "teams.db", "ipc-token", "web-token", "patchbayd.sock", "shares.json", "mesh/secrets.json"];
+
+/// Existing protected entries in `data` (the directory itself and `data/mesh`), as listed on disk.
+fn protected_entries(data: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for dir in [data.to_path_buf(), data.join("mesh")] {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let rel = dir.strip_prefix(data).unwrap_or(&dir).join(e.file_name());
+            if rel_is_protected(&rel.to_string_lossy()) {
+                out.push(e.path());
+            }
+        }
+    }
+    out
+}
+
+/// `rel` (lowercased, `/` separated) names a protected file.
+fn rel_is_protected(rel: &str) -> bool {
+    let rel = rel.to_lowercase().replace('\\', "/");
+    PROTECTED_DATA_PATHS.iter().any(|f| rel.starts_with(f) && !rel[f.len()..].contains('/'))
+}
 
 /// Resolve `p` as the OS would on open: `..` against the real parent, symlinks (dangling ones
 /// too) followed. Components that do not exist yet are appended as written. `None` when a link
@@ -323,35 +346,42 @@ fn resolve_real(p: &Path, hops: usize) -> Option<PathBuf> {
     Some(cur)
 }
 
-/// True when `path` resolves to one of Patchbay's own sensitive files directly in `data_dir`: by
-/// name after symlinks and `..` are resolved, or (unix) by being a hard link to one that exists.
-/// Only the named files: `data_dir/agent/worktrees` and the rest stay writable. A chain of links
-/// longer than [`LINK_HOPS`] counts as protected (fail closed). Used by Write, Edit, NotebookEdit
-/// and rewind. Not applied to Bash: a shell can reach these files in ways a path check cannot see.
+/// True when `path` is one of Patchbay's own sensitive files under `data_dir` ([`PROTECTED_DATA_PATHS`]):
+/// by name after symlinks and `..` are resolved (compared case-insensitively, since the data dir
+/// may sit on a case-insensitive filesystem), or as the resolved target of a protected entry that
+/// is itself a link, or (unix) by being the same file (dev/ino, so hard links) as an existing
+/// protected entry. Only those files: `data_dir/agent/worktrees` and the rest stay writable. A link
+/// chain longer than [`LINK_HOPS`] counts as protected (fail closed). Used by Write, Edit,
+/// NotebookEdit and rewind. Not applied to Bash: a shell can reach these files in ways a path check
+/// cannot see.
 /// shortcut: check and write are separate opens (TOCTOU), so another local process that can already
 /// write the data dir could swap a path between them; upgrade to opening once and checking the handle.
+/// shortcut: no hard-link check on Windows (needs file ids); add one when Windows is a target.
 pub fn protected_path(data_dir: &Path, path: &Path) -> bool {
     let (Some(target), Some(data)) = (resolve_real(path, LINK_HOPS), resolve_real(data_dir, LINK_HOPS)) else {
         return true;
     };
-    let is_protected = |n: &std::ffi::OsStr| {
-        let n = n.to_string_lossy().to_lowercase();
-        PROTECTED_DATA_FILES.iter().any(|f| n.starts_with(f))
-    };
-    if target.parent() == Some(data.as_path()) && target.file_name().is_some_and(is_protected) {
+    let (t, d) = (target.to_string_lossy().to_lowercase(), data.to_string_lossy().to_lowercase());
+    if let Some(rel) = Path::new(&t).strip_prefix(&d).ok().map(|r| r.to_string_lossy().into_owned())
+        && rel_is_protected(&rel)
+    {
         return true;
     }
     #[cfg(unix)]
-    {
+    let meta = {
         use std::os::unix::fs::MetadataExt;
-        if let Ok(m) = std::fs::metadata(&target)
-            && m.nlink() > 1
-            && let Ok(rd) = std::fs::read_dir(&data)
+        std::fs::metadata(&target).ok().map(|m| (m.dev(), m.ino()))
+    };
+    protected_entries(&data).iter().any(|e| {
+        #[cfg(unix)]
         {
-            return rd.flatten().filter(|e| is_protected(&e.file_name())).filter_map(|e| e.metadata().ok()).any(|p| p.dev() == m.dev() && p.ino() == m.ino());
+            use std::os::unix::fs::MetadataExt;
+            if let (Some(m), Ok(em)) = (meta, std::fs::metadata(e)) && m == (em.dev(), em.ino()) {
+                return true;
+            }
         }
-    }
-    false
+        resolve_real(e, LINK_HOPS).is_none_or(|r| r == target)
+    })
 }
 
 /// Refusal text when `raw` is a protected data file ([`protected_path`]).
