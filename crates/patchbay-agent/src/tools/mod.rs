@@ -356,6 +356,8 @@ fn resolve_real(p: &Path, hops: usize) -> Option<PathBuf> {
 /// cannot see.
 /// shortcut: check and write are separate opens (TOCTOU), so another local process that can already
 /// write the data dir could swap a path between them; upgrade to opening once and checking the handle.
+/// shortcut: a protected entry that is itself a link chain over [`LINK_HOPS`] is not followed in reverse (its
+/// final target can be written directly); planting such a link in the data dir needs a shell, which is out of scope.
 /// shortcut: no hard-link check on Windows (needs file ids); add one when Windows is a target.
 pub fn protected_path(data_dir: &Path, path: &Path) -> bool {
     let (Some(target), Some(data)) = (resolve_real(path, LINK_HOPS), resolve_real(data_dir, LINK_HOPS)) else {
@@ -391,7 +393,7 @@ pub fn protected_path(data_dir: &Path, path: &Path) -> bool {
                 return true;
             }
         }
-        resolve_real(e, LINK_HOPS).is_some_and(|r| r == target)
+        resolve_real(e, LINK_HOPS).is_some_and(|r| r.to_string_lossy().to_lowercase() == t)
     })
 }
 
