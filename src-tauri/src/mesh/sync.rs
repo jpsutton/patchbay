@@ -619,11 +619,6 @@ fn apply_batch(conn: &mut Connection, ops: &[Op], defaults: &dyn LocalDefaults) 
     Ok(out)
 }
 
-/// Membership records are what every other check trusts, so a batch that touched any is verified
-/// before it can be committed: in chain order, against what was trusted before the batch. One bad
-/// record fails the whole batch, which rolls back with the transaction (nothing stored, the
-/// version vector unmoved), and the link ends. Only the failing node id is logged. A member row is
-/// never deleted (removal is a signed record), so a tombstone for one is refused too.
 /// A member batch that failed verification (the failing node id only).
 #[derive(Debug)]
 struct MemberRefused(String);
@@ -695,7 +690,7 @@ fn retry_parked(conn: &mut Connection, defaults: &dyn LocalDefaults, out: &mut A
                 // others apply or wait again. The batch that got us here committed, so a refusal
                 // here does not end the link.
                 let mut merged = Applied::default();
-                for (_, j, _) in &parked {
+                for (n, (_, j, _)) in parked.iter().enumerate() {
                     let one: Vec<Op> = serde_json::from_str(j).unwrap_or_default();
                     match apply_batch(conn, &one, defaults) {
                         Ok(r) => {
@@ -707,7 +702,16 @@ fn retry_parked(conn: &mut Connection, defaults: &dyn LocalDefaults, out: &mut A
                         Err(e) if e.downcast_ref::<MemberRefused>().is_some() => {
                             tracing::warn!("mesh: dropped a parked member change that failed verification");
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            // Put back the ones not tried yet (this one included).
+                            for (id, j, at) in &parked[n..] {
+                                conn.execute(
+                                    "INSERT OR REPLACE INTO sync_parked (id, ops_json, created_at) VALUES (?1, ?2, ?3)",
+                                    params![id, j, at],
+                                )?;
+                            }
+                            return Err(e);
+                        }
                     }
                 }
                 merged

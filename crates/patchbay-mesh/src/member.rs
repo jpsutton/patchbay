@@ -144,6 +144,10 @@ pub fn verify_against(known: &[Member], m: &Member) -> anyhow::Result<bool> {
     if !m.role_known() {
         anyhow::bail!("unknown role {:?} for {}", m.role, m.node_id);
     }
+    // A removal is its three fields together; `is_removed` reads only one of them.
+    if m.removed_at.is_some() != m.removed_by.is_some() || m.removed_by.is_some() != m.removed_sig.is_some() {
+        anyhow::bail!("partial removal fields for {}", m.node_id);
+    }
     let key_of = |id: &str| known.iter().find(|x| x.node_id == id).map(|x| x.sign_pub.clone());
     let approver_key = if m.approver == m.node_id {
         let founder = known.iter().filter(|x| x.mesh_id == m.mesh_id).min_by_key(|x| x.admitted_at);
@@ -187,21 +191,23 @@ pub fn verify_against(known: &[Member], m: &Member) -> anyhow::Result<bool> {
 /// the signature alone does not give:
 ///  - a record of a mesh this node does not belong to is refused;
 ///  - the keys of a member this node already knows never change (a signature made with the new key
-///    would verify on its own, so anyone able to sign a record could take the identity over), except
-///    that a removed member may come back with new keys through a fresh admission, never a founder;
-///  - a removal is only undone by a fresh signed admission, never by cells that clear it.
+///    would verify on its own, so anyone able to sign a record could take the identity over; and
+///    descendants' admissions are checked against their approver's current key). A node id comes
+///    from one install's keys, so a real rejoin keeps them;
+///  - a removal is only undone by a fresh signed admission (a newer `admitted_at` than the one it
+///    replaces, so an old admission replayed after a removal does not count), never by cells that
+///    clear it.
 /// `Ok(false)` = its approver or remover isn't known yet.
 pub fn verify_incoming(known: &[Member], m: &Member) -> anyhow::Result<bool> {
     if !known.is_empty() && !known.iter().any(|k| k.mesh_id == m.mesh_id) {
         anyhow::bail!("{} belongs to another mesh", m.node_id);
     }
     if let Some(k) = known.iter().find(|k| k.node_id == m.node_id) {
-        let founder = k.approver == k.node_id;
-        if (k.sign_pub != m.sign_pub || k.noise_pub != m.noise_pub) && (!k.is_removed() || founder) {
+        if k.sign_pub != m.sign_pub || k.noise_pub != m.noise_pub {
             anyhow::bail!("the keys of {} cannot change", m.node_id);
         }
-        if k.is_removed() && !m.is_removed() && m.sig == k.sig {
-            anyhow::bail!("the removal of {} cannot be cleared without a new admission", m.node_id);
+        if k.is_removed() && !m.is_removed() && (m.sig == k.sig || m.admitted_at <= k.admitted_at) {
+            anyhow::bail!("the removal of {} cannot be undone without a new admission", m.node_id);
         }
     }
     verify_against(known, m)
@@ -414,11 +420,28 @@ mod tests {
         cleared.removed_at = None;
         cleared.removed_sig = None;
         assert!(verify_incoming(&known, &cleared).is_err(), "unsigned un-removal");
-        // ...only by a fresh admission (new signature), which may carry new keys.
+        // ...only by a fresh admission (a new signature, later than the one it replaces), same keys.
         std::thread::sleep(std::time::Duration::from_millis(2));
         let newkeys = Identity::generate().unwrap();
-        let again = Member::admit("f", &f, "mesh", "a", "a", &newkeys.sign_pub_hex(), "n", None);
+        let rekeyed = Member::admit("f", &f, "mesh", "a", "a", &newkeys.sign_pub_hex(), "n", None);
+        assert!(verify_incoming(&known, &rekeyed).is_err(), "a rejoin keeps its keys");
+        let again = Member::admit("f", &f, "mesh", "a", "a", &a.sign_pub_hex(), "n", None);
         assert!(verify_incoming(&known, &again).unwrap());
+        assert!(verify_chain(&known, &[again.clone()]).is_ok());
+        // Two cycles later, an admission from the first one replayed is not a fresh admission.
+        let mut again_removed = again.clone();
+        again_removed.mark_removed("f", &f);
+        let mut known2 = recs.clone();
+        known2[1] = again_removed;
+        let mut replay = recs[1].clone();
+        replay.removed_by = None;
+        replay.removed_at = None;
+        replay.removed_sig = None;
+        assert!(verify_incoming(&known2, &replay).is_err(), "old admission replayed after a removal");
+        // A removal timestamp without its signature is not a removal.
+        let mut partial = recs[1].clone();
+        partial.removed_at = Some(1);
+        assert!(verify_against(&recs, &partial).is_err());
         // A poisoned self-signed row that sorts first is not the anchor when I have my own chain.
         let p = Identity::generate().unwrap();
         let poison = Member::admit("p", &p, "mesh", "p", "poison", &p.sign_pub_hex(), "n", None);
