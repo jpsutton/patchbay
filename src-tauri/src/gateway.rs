@@ -11,7 +11,9 @@ use base64::Engine;
 use serde_json::{Value, json};
 
 use crate::chat::{self, ChatEvent};
+use crate::mesh::members;
 use crate::mesh::remote::{EV_CHAT, Live};
+use patchbay_mesh::scope::{Need, Principal, Scope, class_of_call};
 use crate::{AppState, MeshRpc, attachments, code_attach_local, prefs, providers, remote_host, spawn_chat};
 
 /// Code commands a phone may send, each naming its session in `id`.
@@ -63,6 +65,139 @@ pub(crate) fn is_restricted(db: &crate::db::Db, from: &str) -> bool {
         if m.is_remote() && !m.is_removed() && matches!(members::verify_record(db, &m), Ok(true)))
 }
 
+/// The scope phone `from` acts under, read from the ONE trusted source (`members::trusted_get`: a
+/// record that verifies in chain order from this node's own root). A phone whose record is not there
+/// (never verified, not synced yet, removed) is refused rather than guessed at; so is a scope this
+/// build can't read.
+pub(crate) fn scope_of(db: &crate::db::Db, from: &str) -> Result<Scope> {
+    let me = db.node_id();
+    let rec = members::trusted_get(db, from, &me)?.ok_or_else(|| anyhow!("this device's record isn't verified here yet"))?;
+    Scope::from_record(rec.scope.as_deref()).map_err(|e| anyhow!("this device has a limit this Patchbay can't read ({e})"))
+}
+
+/// The owner key a phone's creations carry (`phone:<node_id>`): see [`Principal::owner_key`].
+pub(crate) fn owner_key(phone: &str) -> String {
+    Principal::Phone { node_id: phone.to_owned() }.owner_key()
+}
+
+/// The session a call names: `id`, or for `remote.code` the inner `params.id`.
+fn session_target<'a>(method: &str, params: &'a Value) -> Option<&'a str> {
+    if method == "remote.code" { params["params"]["id"].as_str() } else { params["id"].as_str() }
+}
+
+fn conversation_target(params: &Value) -> Option<&str> {
+    params["conversationId"].as_str().or_else(|| params["id"].as_str())
+}
+
+/// Refuse a call `scope` does not allow. Default deny: a method with no class is refused to every
+/// scope but `all`. Ownership reads the `owner_member` the creator stored; a row that is missing
+/// (not synced here yet) or has no owner is refused.
+pub(crate) fn scope_allows(db: &crate::db::Db, from: &str, scope: &Scope, method: &str, params: &Value) -> Result<()> {
+    if *scope == Scope::All {
+        return Ok(());
+    }
+    let deny = || anyhow!("{method} isn't available with this device's access");
+    let class = class_of_call(method, params).ok_or_else(deny)?;
+    let mine = owner_key(from);
+    // Class Drive and Chat for `own` need the named row to be this phone's.
+    let owned_session = |id: Option<&str>| -> Result<()> {
+        let id = id.ok_or_else(deny)?;
+        (db.code_session_owner(id)?.as_deref() == Some(mine.as_str())).then_some(()).ok_or_else(|| anyhow!("that session isn't yours to change"))
+    };
+    let owned_chat = |id: Option<&str>| -> Result<()> {
+        let id = id.ok_or_else(deny)?;
+        (db.conversation_owner(id)?.as_deref() == Some(mine.as_str())).then_some(()).ok_or_else(|| anyhow!("that conversation isn't yours"))
+    };
+    match scope.need(class) {
+        Need::Deny => return Err(deny()),
+        Need::Allow => {}
+        Need::Owned => match class {
+            patchbay_mesh::scope::Class::DriveSession => owned_session(session_target(method, params))?,
+            // The list of streams has no one conversation to name: the handler filters it.
+            patchbay_mesh::scope::Class::Chat if method == "remote.streams" => {}
+            _ => owned_chat(conversation_target(params))?,
+        },
+    }
+    if method == "remote.subscribe" {
+        let topics = params["topics"].as_array().map(Vec::as_slice).unwrap_or_default();
+        for t in topics {
+            let topic = t["topic"].as_str().ok_or_else(deny)?;
+            if topic == crate::mesh::remote::TOPIC_INDEX {
+                continue;
+            }
+            if topic.starts_with("session:") {
+                // Reads of any session: allowed exactly when ReadSession is.
+                if scope.need(patchbay_mesh::scope::Class::ReadSession) != Need::Allow {
+                    return Err(deny());
+                }
+            } else if let Some(conv) = topic.strip_prefix("chat:") {
+                match scope.need(patchbay_mesh::scope::Class::Chat) {
+                    Need::Allow => {}
+                    Need::Owned => owned_chat(Some(conv))?,
+                    Need::Deny => return Err(deny()),
+                }
+            } else {
+                return Err(deny());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Both gateway choke points run this in front of the observer check: unrestricted phones get
+/// their scope from the trusted record and are held to it.
+pub(crate) fn scope_gate(db: &crate::db::Db, from: &str, method: &str, params: &Value) -> Result<()> {
+    let scope = scope_of(db, from)?;
+    scope_allows(db, from, &scope, method, params)
+}
+
+/// What a host re-checks for a forwarded call that names a phone in `origin`: the attested scope
+/// (the gateway's reading of the phone's record) AND the phone's own record from this host's trusted
+/// members; the more restrictive wins. An attested scope with no verified record here is refused
+/// ("not synced yet"). With no attestation the gateway said `all`, and a record here may only narrow.
+pub(crate) fn host_gate(db: &crate::db::Db, method: &str, params: &Value) -> Result<()> {
+    let Some(origin) = params["origin"].as_str() else { return Ok(()) };
+    let me = db.node_id();
+    let record = members::trusted_get(db, origin, &me)?;
+    let attested = match params["scope"].as_str() {
+        Some(t) => Some(Scope::parse(t).map_err(|e| anyhow!("unreadable scope attested ({e})"))?),
+        None => None,
+    };
+    if attested.is_some() && record.is_none() {
+        bail!("this device's record hasn't synced to this computer yet");
+    }
+    // A host can only judge a phone's own limit if it holds the record; a call from a computer or an
+    // unknown origin with no attestation is not a scoped phone's.
+    let own = match &record {
+        Some(r) => Scope::from_record(r.scope.as_deref()).map_err(|e| anyhow!("unreadable scope on record ({e})"))?,
+        None => Scope::All,
+    };
+    for scope in [Some(own), attested].into_iter().flatten() {
+        scope_allows(db, origin, &scope, method, params)?;
+    }
+    Ok(())
+}
+
+/// Put `origin` and the attested `scope` on `params` for a call passed to a host. Whatever the
+/// phone sent under those names is discarded first: a phone never supplies either. `all` is
+/// attested by no field at all. A host that has not reported scope support is not sent a scoped call.
+pub(crate) fn stamp(state: &AppState, from: &str, host: &str, params: &mut Value) -> Result<()> {
+    let scope = scope_of(&state.db, from)?;
+    if !params.is_object() {
+        *params = json!({});
+    }
+    let obj = params.as_object_mut().expect("object");
+    obj.remove("scope");
+    obj.insert("origin".into(), json!(from));
+    if let Some(t) = scope.to_record() {
+        if host != state.mesh.node_id() && !state.mesh.scopes_supported(host) {
+            bail!("{} must be updated before a limited phone can do this", state.mesh.member_name(host));
+        }
+        obj.insert("scope".into(), json!(t));
+    }
+    Ok(())
+}
+
 /// Allow `method` for an observer, or say why not.
 pub(crate) fn observer_allows(method: &str, params: &Value) -> Result<()> {
     if !OBSERVER_METHODS.contains(&method) {
@@ -85,9 +220,16 @@ pub(crate) async fn call(state: &AppState, from: &str, method: &str, p: &Value) 
     let s = |k: &str| p[k].as_str().map(str::to_owned).ok_or_else(|| anyhow!("missing {k}"));
     let db = &state.db;
     let restricted = is_restricted(db, from);
-    if restricted {
+    // An observer is held to its allowlist; every other phone to the scope of its trusted record.
+    let scope = if restricted {
         observer_allows(method, p)?;
-    }
+        None
+    } else {
+        let sc = scope_of(db, from)?;
+        scope_allows(db, from, &sc, method, p)?;
+        Some(sc)
+    };
+    let limited = scope.as_ref().filter(|s| **s != Scope::All);
     Ok(match method {
         "remote.index" => {
             let mut v = index(state)?;
@@ -96,6 +238,13 @@ pub(crate) async fn call(state: &AppState, from: &str, method: &str, p: &Value) 
             if restricted {
                 v["streams"] = json!([]);
                 v["conversations"] = json!([]);
+            } else if let Some(sc) = limited {
+                // A scoped phone sees only the conversations it may (`own`: the ones it created).
+                let keep = |id: &str| visible_conversation(db, from, sc, id);
+                let convs: Vec<Value> = v["conversations"].as_array().cloned().unwrap_or_default();
+                v["conversations"] = json!(convs.into_iter().filter(|c| c["id"].as_str().is_some_and(&keep)).collect::<Vec<_>>());
+                let streams: Vec<Value> = v["streams"].as_array().cloned().unwrap_or_default();
+                v["streams"] = json!(streams.into_iter().filter(|c| c["conversationId"].as_str().is_some_and(&keep)).collect::<Vec<_>>());
             }
             v
         }
@@ -111,7 +260,11 @@ pub(crate) async fn call(state: &AppState, from: &str, method: &str, p: &Value) 
             db.set_active_leaf(&s("conversationId")?, &leaf)?;
             Value::Null
         }
-        "remote.create_conversation" => json!(db.create_conversation(p["modelRef"].as_str())?),
+        "remote.create_conversation" => {
+            let c = db.create_conversation(p["modelRef"].as_str())?;
+            db.set_conversation_owner(&c.id, &owner_key(from))?;
+            json!(c)
+        }
         "remote.update_conversation" => {
             let id = s("id")?;
             if let Some(pinned) = p["pinned"].as_bool() {
@@ -153,7 +306,13 @@ pub(crate) async fn call(state: &AppState, from: &str, method: &str, p: &Value) 
         // parameters: the reply is the same for every caller, so it is cached once; `from` keys the
         // per-member limit.
         "remote.session_status" => state.session_status.serve(state, from).await?,
-        "remote.streams" => json!(state.mesh.all_streams()),
+        "remote.streams" => {
+            let all = state.mesh.all_streams();
+            json!(match limited {
+                Some(sc) => all.into_iter().filter(|s| visible_conversation(db, from, sc, &s.conversation_id)).collect(),
+                None => all,
+            })
+        }
         "remote.transcript" => json!(db.code_transcript(&s("id")?)?),
         "remote.snapshot" => {
             let id = s("id")?;
@@ -181,10 +340,10 @@ pub(crate) async fn call(state: &AppState, from: &str, method: &str, p: &Value) 
             Value::Null
         }
         // Starting a Code session on a chosen computer.
-        "remote.new_session_options" => on_host(state, p, "code.new_options").await?,
-        "remote.host_info" => on_host(state, p, "host.info").await?,
-        "remote.list_dirs" => on_host(state, p, "fs.dirs").await?,
-        "remote.create_code_session" => on_host(state, p, "code.create").await?,
+        "remote.new_session_options" => on_host_for(state, from, p, "code.new_options").await?,
+        "remote.host_info" => on_host_for(state, from, p, "host.info").await?,
+        "remote.list_dirs" => on_host_for(state, from, p, "fs.dirs").await?,
+        "remote.create_code_session" => on_host_for(state, from, p, "code.create").await?,
         "remote.attach_put" => upload(state, p).await?,
         "remote.thumbnail" => {
             let att = db.get_attachment(&s("id")?)?.ok_or_else(|| anyhow!("attachment not found"))?;
@@ -203,6 +362,24 @@ pub(crate) async fn call(state: &AppState, from: &str, method: &str, p: &Value) 
         }
         other => bail!("unknown request {other}"),
     })
+}
+
+/// Whether a scoped phone may see conversation `id`: `own` the ones it created, others none.
+fn visible_conversation(db: &crate::db::Db, from: &str, scope: &Scope, id: &str) -> bool {
+    match scope {
+        Scope::All => true,
+        Scope::Own => db.conversation_owner(id).ok().flatten().as_deref() == Some(owner_key(from).as_str()),
+        _ => false,
+    }
+}
+
+/// [`on_host`] for a phone's request: stamped with its `origin` and attested scope, so the host can
+/// re-check it (R1).
+async fn on_host_for(state: &AppState, from: &str, p: &Value, method: &str) -> Result<Value> {
+    let host = p["host"].as_str().ok_or_else(|| anyhow!("missing host"))?.to_owned();
+    let mut p = p.clone();
+    stamp(state, from, &host, &mut p)?;
+    on_host(state, &p, method).await
 }
 
 /// Answer a request about the computer named in `host`: here, or passed to it.
@@ -314,7 +491,12 @@ pub(crate) fn list_dirs_local(path: Option<&str>) -> Result<Value> {
 pub(crate) fn create_local(state: &AppState, p: &Value) -> Result<crate::db::CodeSession> {
     let cwd = p["cwd"].as_str().ok_or_else(|| anyhow!("missing cwd"))?;
     let agent = p["agent"].as_str().map(str::to_owned);
-    crate::create_code_session_local(state, cwd, p["modelRef"].as_str(), agent, p["permissionMode"].as_str())
+    let s = crate::create_code_session_local(state, cwd, p["modelRef"].as_str(), agent, p["permissionMode"].as_str())?;
+    // A phone that asked owns the session (`own` may drive only what it created).
+    if let Some(origin) = p["origin"].as_str() {
+        state.db.set_code_session_owner(&s.id, &owner_key(origin))?;
+    }
+    Ok(s)
 }
 
 /// Conversations, Code sessions with what each is doing now, the Code sidebar's layout of groups
@@ -446,9 +628,11 @@ async fn forward_code(state: &AppState, from: &str, p: &Value) -> Result<Value> 
     }
     let mut params = p["params"].clone();
     let id = params["id"].as_str().ok_or_else(|| anyhow!("missing id"))?.to_owned();
-    // The phone shows its own prompts; every other window shows them as the phone's.
-    params["origin"] = json!(from);
-    match remote_host(state, &id).map_err(|e| anyhow!(e.0))? {
+    let host = remote_host(state, &id).map_err(|e| anyhow!(e.0))?;
+    // The phone shows its own prompts; every other window shows them as the phone's. The scope is
+    // the gateway's reading of the phone's record, never what the phone sent (R1).
+    stamp(state, from, host.as_deref().unwrap_or(state.mesh.node_id()), &mut params)?;
+    match host {
         Some(host) => {
             if method == "code.attach" && !state.mesh.connected(&host) {
                 return Ok(json!({ "running": false, "busy": false, "events": [], "offline": true }));
@@ -552,5 +736,40 @@ mod observer_tests {
         assert!(observer_allows("remote.future_method", &Value::Null).is_err());
         assert!(observer_allows("remote.subscribe", &json!({ "topics": [{ "topic": "session:1" }] })).is_err());
         assert!(observer_allows("remote.subscribe", &json!({ "topics": [{ "topic": "index" }, { "topic": "chat:1" }] })).is_err());
+    }
+
+    /// Default deny for scoped phones: every method the phone-facing code answers has a class, so a
+    /// method added later cannot reach a scoped phone before someone decides what it is. (An
+    /// unclassed method is refused to every scope but `all`.)
+    #[test]
+    fn every_phone_method_has_a_class() {
+        use patchbay_mesh::scope::{class_of_call, code_class};
+        let mut table = methods_in(include_str!("gateway.rs").split("#[cfg(test)]").next().unwrap());
+        let node = include_str!("mesh/node.rs");
+        let rpc = node.split("fn remote_rpc").nth(1).unwrap().split("fn plan_subscribe").next().unwrap();
+        table.extend(methods_in(rpc));
+        table.insert("mesh.file".into());
+        table.remove("remote.code"); // classed by its inner command, below
+        table.remove("remote.chat_"); // a prefix the code trims, not a method
+        assert!(table.len() > 25, "scan found too little of the table: {table:?}");
+        for m in &table {
+            assert!(class_of_call(m, &Value::Null).is_some(), "{m} has no class");
+        }
+        for m in CODE_METHODS {
+            assert!(code_class(m).is_some(), "{m} has no class");
+            let call = json!({ "method": m });
+            assert!(class_of_call("remote.code", &call).is_some(), "remote.code:{m}");
+        }
+        // The table names no Code command a phone cannot send.
+        for m in ["code.import", "code.take_over", "code.move", "remote.future_method", "code.future"] {
+            assert!(class_of_call(m, &Value::Null).is_none(), "{m} must stay unclassed");
+        }
+        // A scoped phone is refused an unclassed method, and `all` is not.
+        let dir = std::env::temp_dir().join(format!("pb-gw-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
+        assert!(scope_allows(&db, "p", &Scope::Own, "remote.future_method", &Value::Null).is_err());
+        assert!(scope_allows(&db, "p", &Scope::Read, "remote.code", &json!({ "method": "code.future" })).is_err());
+        assert!(scope_allows(&db, "p", &Scope::All, "remote.future_method", &Value::Null).is_ok());
     }
 }

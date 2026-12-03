@@ -121,6 +121,19 @@ pub fn store_admitted(db: &Db, recs: &[Member], me: &str) -> Result<()> {
     })
 }
 
+/// The record of `node_id` out of the members this node trusts (`me` is this node): one that
+/// verifies in chain order from its own root, and is not removed. This is the ONE place enforcement
+/// reads a phone's scope from: a stored row that was never verified, or that does not chain to this
+/// node's root, is not here, so it can neither grant nor widen anything.
+pub fn trusted_get(db: &Db, node_id: &str, me: &str) -> Result<Option<Member>> {
+    let all = list(db)?;
+    let Some(mesh_id) = all.iter().find(|m| m.node_id == me).map(|m| m.mesh_id.clone()) else {
+        return Ok(None);
+    };
+    let of_mesh: Vec<Member> = all.into_iter().filter(|m| m.mesh_id == mesh_id).collect();
+    Ok(patchbay_mesh::member::trusted_baseline(&of_mesh, me).into_iter().find(|m| m.node_id == node_id && !m.is_removed()))
+}
+
 /// Check a record against the members this node already trusts. `Ok(false)` = its approver isn't
 /// known here yet.
 pub fn verify_record(db: &Db, m: &Member) -> Result<bool> {

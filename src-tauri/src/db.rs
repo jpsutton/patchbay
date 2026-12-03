@@ -297,6 +297,10 @@ END;
 "#,
     // Member scope (a limit on a phone), signed into the record. NULL = unscoped.
     "ALTER TABLE mesh_members ADD COLUMN scope TEXT;",
+    // Who made a session or conversation, as a namespaced key (`phone:<node_id>`; `web:<host>:<device>`
+    // later). NULL = nobody a scoped phone can name (everything made before scopes).
+    "ALTER TABLE code_sessions ADD COLUMN owner_member TEXT;",
+    "ALTER TABLE conversations ADD COLUMN owner_member TEXT;",
 ];
 
 pub fn now_ms() -> i64 {
@@ -902,6 +906,34 @@ impl Db {
                 map_conversation,
             )
             .optional()?)
+    }
+
+    /// Who created this conversation (see [`MIGRATIONS`]), if anyone a scoped phone can name.
+    pub fn conversation_owner(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT owner_member FROM conversations WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_conversation_owner(&self, id: &str, owner: &str) -> Result<()> {
+        self.conn().execute("UPDATE conversations SET owner_member = ?2 WHERE id = ?1", params![id, owner])?;
+        Ok(())
+    }
+
+    /// Who created this Code session, if anyone a scoped phone can name.
+    pub fn code_session_owner(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT owner_member FROM code_sessions WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_code_session_owner(&self, id: &str, owner: &str) -> Result<()> {
+        self.conn().execute("UPDATE code_sessions SET owner_member = ?2 WHERE id = ?1", params![id, owner])?;
+        Ok(())
     }
 
     pub fn create_conversation(&self, model_ref: Option<&str>) -> Result<Conversation> {

@@ -4287,6 +4287,11 @@ impl mesh::RpcHandler for MeshRpc {
         use serde_json::{Value, json};
         let state = &self.state;
         let id = || param(&p, "id").map(str::to_owned);
+        // A call a gateway passed on for a scoped phone is re-checked here, against both the scope the
+        // gateway attested and the phone's own trusted record (R1). Calls with no phone origin pass.
+        if method.starts_with("code.") {
+            gateway::host_gate(&state.db, &method, &p)?;
+        }
         match method.as_str() {
             "code.start" => code_start_local(state, id()?).await.map(|_| Value::Null),
             "code.is_running" => Ok(json!(state.code.is_running(&id()?))),

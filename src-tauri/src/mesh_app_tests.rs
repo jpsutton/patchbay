@@ -1095,9 +1095,226 @@ async fn a_request_from_a_phone_with_a_scoped_record_is_refused_even_without_a_r
     a.state.mesh.approve(&pid).await.unwrap();
     until("phone online", 10, || p.client.status()["phase"] == "online").await;
     p.client.rpc("remote.index", Value::Null).await.unwrap();
-    a.state.mesh.store_scoped_record_silently_for_test(&pid, "own");
+    a.state.mesh.store_scoped_record_silently_for_test(&pid, "folders:/tmp/x");
     let r = tokio::time::timeout(Duration::from_secs(5), p.client.rpc("remote.index", Value::Null)).await;
     assert!(!matches!(r, Ok(Ok(_))), "a scoped phone's request was served");
+}
+
+/// Admit a phone with `scope` through the real admit path (its record is signed with the scope, as
+/// a later command will), and wait until it is online under it.
+async fn scoped_phone(a: &Node, scope: &str, name: &str) -> (Phone, String) {
+    let p = phone();
+    let pid = join_remote(a, &p, name).await;
+    // Other computers must have reported scope support before the record is signed.
+    let mut admitted = false;
+    for _ in 0..100 {
+        let rec = a.state.mesh.scoped_admission_for_test(&pid, scope);
+        if a.state.mesh.admit_record_for_test(rec).is_ok() {
+            admitted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(admitted, "the scoped phone was never admitted");
+    until("scoped phone online", 10, || p.client.status()["phase"] == "online").await;
+    (p, pid)
+}
+
+fn refused(r: anyhow::Result<Value>, needle: &str) {
+    let e = format!("{:#}", r.expect_err("must be refused"));
+    assert!(e.contains(needle), "{e}");
+}
+
+/// `own` reads every session but drives only the ones it created, never raises what an agent may
+/// do, and `read` drives nothing. Sessions made before scopes (no owner) belong to nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_own_phone_drives_only_what_it_created_and_a_read_phone_drives_nothing() {
+    let a = node("alpha-own");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let old = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let an = a.state.mesh.node_id().to_owned();
+
+    let (p, pid) = scoped_phone(&a, "own", "own-phone").await;
+    let idx = p.client.rpc("remote.index", Value::Null).await.unwrap();
+    assert!(idx["codeSessions"].as_array().unwrap().iter().any(|c| c["id"] == old.id.as_str()), "own reads every session");
+    p.client.rpc("remote.session_status", Value::Null).await.unwrap();
+    p.client.rpc("remote.transcript", json!({ "id": old.id })).await.unwrap();
+
+    // It creates a session (anywhere under home: R2), which it then owns.
+    let s = p.client.rpc("remote.create_code_session", json!({ "host": an, "cwd": cwd, "agent": "grok" })).await.unwrap();
+    let mine = s["id"].as_str().unwrap().to_owned();
+    assert_eq!(a.state.db.code_session_owner(&mine).unwrap().as_deref(), Some(format!("phone:{pid}").as_str()));
+    p.client.rpc("remote.update_code_session", json!({ "id": mine, "title": "mine" })).await.unwrap();
+    // The pre-scope session has no owner: readable, not drivable.
+    refused(p.client.rpc("remote.update_code_session", json!({ "id": old.id, "title": "x" })).await, "isn't yours");
+    let drive = |id: &str| json!({ "method": "code.cancel", "params": { "id": id } });
+    refused(p.client.rpc("remote.code", drive(&old.id)).await, "isn't yours");
+    let own_err = format!("{:#}", p.client.rpc("remote.code", drive(&mine)).await.unwrap_err());
+    assert!(!own_err.contains("isn't yours") && !own_err.contains("isn't available"), "its own session passes the gate: {own_err}");
+    // It never raises what an agent may do, on its own session either.
+    for m in ["code.set_permission_mode", "code.set_agent", "code.authenticate", "code.set_mode", "code.set_config_option"] {
+        refused(p.client.rpc("remote.code", json!({ "method": m, "params": { "id": mine } })).await, "isn't available");
+    }
+    // Nothing that approves, and nothing the table does not name.
+    refused(p.client.rpc("remote.admit", json!({})).await, "isn't available");
+    refused(p.client.rpc("remote.future_method", Value::Null).await, "isn't available");
+    refused(p.client.rpc("remote.code", json!({ "method": "code.import", "params": { "id": mine } })).await, "isn't available");
+
+    // `read`: the same reads, no writes of any kind.
+    let (r, _) = scoped_phone(&a, "read", "read-phone").await;
+    r.client.rpc("remote.index", Value::Null).await.unwrap();
+    r.client.rpc("remote.transcript", json!({ "id": old.id })).await.unwrap();
+    r.client.rpc("remote.catalog", Value::Null).await.unwrap();
+    for (m, params) in [
+        ("remote.update_code_session", json!({ "id": mine, "title": "x" })),
+        ("remote.create_code_session", json!({ "host": an, "cwd": cwd })),
+        ("remote.create_conversation", json!({ "modelRef": "m" })),
+        ("remote.code", json!({ "method": "code.prompt", "params": { "id": mine, "text": "hi" } })),
+        ("remote.code", json!({ "method": "code.cancel", "params": { "id": mine } })),
+        ("remote.attach_put", json!({})),
+    ] {
+        refused(r.client.rpc(m, params).await, "isn't available");
+    }
+}
+
+/// `own` sees, reads and writes only the conversations it created: not in the index or streams, not
+/// by id, not by subscription. `read` sees none. A phone with full access still sees all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_own_phone_sees_only_its_own_conversations() {
+    let a = node("alpha-chat");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let theirs = a.state.db.create_conversation(Some("m")).unwrap();
+    let (p, pid) = scoped_phone(&a, "own", "own-chat").await;
+    let mine = p.client.rpc("remote.create_conversation", json!({ "modelRef": "m" })).await.unwrap()["id"].as_str().unwrap().to_owned();
+    assert_eq!(a.state.db.conversation_owner(&mine).unwrap().as_deref(), Some(format!("phone:{pid}").as_str()));
+
+    let idx = p.client.rpc("remote.index", Value::Null).await.unwrap();
+    let ids: Vec<&str> = idx["conversations"].as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).collect();
+    assert_eq!(ids, [mine.as_str()], "own sees only the conversation it created");
+    p.client.rpc("remote.messages", json!({ "conversationId": mine })).await.unwrap();
+    p.client.rpc("remote.update_conversation", json!({ "id": mine, "title": "t" })).await.unwrap();
+    refused(p.client.rpc("remote.messages", json!({ "conversationId": theirs.id })).await, "isn't yours");
+    refused(p.client.rpc("remote.switch_branch", json!({ "conversationId": theirs.id, "messageId": "x" })).await, "isn't yours");
+    refused(p.client.rpc("remote.update_conversation", json!({ "id": theirs.id, "title": "x" })).await, "isn't yours");
+    refused(p.client.rpc("remote.chat_cancel", json!({ "conversationId": theirs.id })).await, "isn't yours");
+    refused(p.client.rpc("remote.chat_send", json!({ "conversationId": theirs.id, "modelRef": "m", "text": "x" })).await, "isn't yours");
+    // Following another's conversation (and so receiving its EV_CHAT) is refused; following its own is not.
+    let topic = |id: &str| patchbay_mesh::remote::chat_topic(id);
+    assert!(p.client.subscribe(&topic(&theirs.id), true).await.is_err());
+    p.client.subscribe(&topic(&mine), true).await.unwrap();
+    assert_eq!(p.client.rpc("remote.streams", Value::Null).await.unwrap(), json!([]));
+
+    let (r, _) = scoped_phone(&a, "read", "read-chat").await;
+    let idx = r.client.rpc("remote.index", Value::Null).await.unwrap();
+    assert!(idx["conversations"].as_array().unwrap().is_empty(), "read sees no conversations");
+    refused(r.client.rpc("remote.messages", json!({ "conversationId": mine })).await, "isn't available");
+    assert!(r.client.subscribe(&topic(&mine), true).await.is_err());
+
+    // A phone with full access is unchanged: it sees both.
+    let all = phone();
+    let allid = join_remote(&a, &all, "full").await;
+    a.state.mesh.approve(&allid).await.unwrap();
+    until("full phone online", 10, || all.client.status()["phase"] == "online").await;
+    let idx = all.client.rpc("remote.index", Value::Null).await.unwrap();
+    assert_eq!(idx["conversations"].as_array().unwrap().len(), 2);
+    all.client.rpc("remote.messages", json!({ "conversationId": theirs.id })).await.unwrap();
+}
+
+/// R1: the host never takes the scope from the phone, and re-checks it against the phone's own
+/// verified record. The gateway overwrites `origin` and `scope`; the host requires both to permit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_host_rechecks_a_forwarded_call_against_the_phones_own_record() {
+    use crate::gateway::{host_gate, stamp};
+    let (a, b) = (node("alpha-r1"), node("bravo-r1"));
+    link(&a, &b).await;
+    let (an, bn) = (a.state.mesh.node_id().to_owned(), b.state.mesh.node_id().to_owned());
+    let (p, pid) = scoped_phone(&a, "own", "own-r1").await;
+    let full = phone();
+    let fid = join_remote(&a, &full, "full-r1").await;
+    a.state.mesh.approve(&fid).await.unwrap();
+    until("full phone online", 10, || full.client.status()["phase"] == "online").await;
+    until("B holds both records", 10, || {
+        members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped()) && members::get(&b.state.db, &fid).unwrap().is_some()
+    })
+    .await;
+
+    // A session the scoped phone creates on B is owned by it there.
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let s = p.client.rpc("remote.create_code_session", json!({ "host": bn, "cwd": cwd, "agent": "grok" })).await.unwrap();
+    let sid = s["id"].as_str().unwrap().to_owned();
+    assert_eq!(b.state.db.code_session_owner(&sid).unwrap().as_deref(), Some(format!("phone:{pid}").as_str()));
+
+    // The gateway overwrites what the phone sent: origin and scope are its own reading of the record.
+    let mut params = json!({ "id": sid, "scope": "all", "origin": "someone-else" });
+    stamp(&a.state, &pid, &bn, &mut params).unwrap();
+    assert_eq!((params["origin"].as_str(), params["scope"].as_str()), (Some(pid.as_str()), Some("own")));
+    let mut params = json!({ "id": sid, "scope": "own", "origin": "someone-else" });
+    stamp(&a.state, &fid, &bn, &mut params).unwrap();
+    assert_eq!(params["origin"].as_str(), Some(fid.as_str()));
+    assert!(params.get("scope").is_none(), "a full phone's call carries no scope, and the phone's own is discarded");
+    // A host that has not reported scope support is not sent a scoped call.
+    a.state.mesh.pretend_legacy(&bn);
+    let mut params = json!({ "id": sid });
+    let err = format!("{:#}", stamp(&a.state, &pid, &bn, &mut params).unwrap_err());
+    assert!(err.contains("must be updated"), "{err}");
+
+    // On the host both must permit (the stricter wins), and a record that is not here refuses.
+    let call = |method: &str, origin: &str, scope: Option<&str>, id: &str| {
+        let mut p = json!({ "id": id, "origin": origin });
+        if let Some(s) = scope {
+            p["scope"] = json!(s);
+        }
+        host_gate(&b.state.db, method, &p)
+    };
+    assert!(call("code.prompt", &pid, Some("own"), &sid).is_ok(), "its own session");
+    // No attestation means `all`, but the phone's own record says `own`: limited to `own`.
+    assert!(call("code.set_permission_mode", &pid, None, &sid).is_err());
+    let other = b.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let e = format!("{:#}", call("code.prompt", &pid, None, &other.id).unwrap_err());
+    assert!(e.contains("isn't yours"), "{e}");
+    // `all` has no text spelling: an attestation that says it is unreadable, so it is refused.
+    let e = format!("{:#}", call("code.prompt", &pid, Some("all"), &sid).unwrap_err());
+    assert!(e.contains("unreadable"), "{e}");
+    // Attested `own` for a phone whose record says `all` is limited to `own`.
+    assert!(call("code.set_permission_mode", &fid, Some("own"), &sid).is_err());
+    assert!(call("code.set_permission_mode", &fid, None, &sid).is_ok(), "full access is unchanged");
+    // An attested scope with no verified record here is refused, not allowed.
+    let err = format!("{:#}", call("code.prompt", "ghost", Some("own"), &sid).unwrap_err());
+    assert!(err.contains("hasn't synced"), "{err}");
+    // No origin: not a phone's call, so not judged here.
+    assert!(host_gate(&b.state.db, "code.set_permission_mode", &json!({ "id": sid })).is_ok());
+    // R3: a `web:` key with the same id text is not this phone's.
+    b.state.db.set_code_session_owner(&other.id, &format!("web:{an}:{pid}")).unwrap();
+    assert!(call("code.prompt", &pid, Some("own"), &other.id).is_err());
+}
+
+/// A computer that connected while it supported scopes, and was then replaced by a build that does
+/// not, is refused on its next Hello, though the mesh already trusts it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_downgraded_after_it_connected_is_refused_once_a_scoped_phone_exists() {
+    let (a, b) = (node("alpha-dg"), node("bravo-dg"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let (_p, _pid) = scoped_phone(&a, "own", "own-dg").await;
+    // Control: the same member reconnects fine while it still supports scopes.
+    b.state.mesh.stop();
+    until("B drops", 15, || !a.state.mesh.connected(&bn)).await;
+    b.state.mesh.start();
+    until("B reconnects", 30, || a.state.mesh.connected(&bn)).await;
+    // Downgrade: B comes back as a build without the feature, and A keeps it out.
+    b.state.mesh.stop();
+    until("B drops again", 15, || !a.state.mesh.connected(&bn)).await;
+    b.state.mesh.pretend_legacy(&bn);
+    b.state.mesh.start();
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(!a.state.mesh.connected(&bn), "a downgraded member must not reconnect to a mesh with a scoped phone");
 }
 
 /// Once a mesh has a scoped phone, a computer that predates scopes may not join: it would read the
