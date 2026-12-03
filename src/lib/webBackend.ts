@@ -41,7 +41,7 @@ function wsUrl(): string {
 async function refusal(token: string): Promise<Error | null> {
   try {
     const r = await fetch("/ws", { headers: { Authorization: `Bearer ${token}`, "X-Patchbay-Origin": location.origin }, cache: "no-store" });
-    if (r.status === 401) return new AuthError("wrong or missing token");
+    if (r.status === 401) return new AuthError("wrong or missing token, or this page is out of date");
     if (r.status === 403) return new OriginError("origin refused: open Patchbay at the address it is served from");
   } catch {
     /* unreachable: the caller's generic error stands */
@@ -229,7 +229,7 @@ async function signInPaired(): Promise<WebSocket> {
         /* storage unavailable */
       }
       credential = null;
-      message = "This browser isn't paired, or was removed. Pair it again.";
+      message = "This browser isn't paired, or was removed. Pair it again. If it was paired a moment ago, reload the page first: this page may be out of date.";
     }
   }
 }
@@ -259,7 +259,7 @@ async function signIn(): Promise<WebSocket> {
         continue;
       }
       token = null;
-      message = "That token didn't work. Enter the current one.";
+      message = "That token didn't work. Enter the current one. If it is right, reload the page: this page may be out of date.";
     }
   }
 }

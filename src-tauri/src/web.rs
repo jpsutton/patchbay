@@ -79,6 +79,9 @@ const WS_MAX_MESSAGE: usize = 28 * 1024 * 1024;
 /// Connections one non-loopback IP may hold open (they are unauthenticated until a WebSocket
 /// upgrade, which ends the HTTP connection). Loopback is exempt.
 const PRE_AUTH_SLOTS: usize = 8;
+/// All non-loopback sources together; the per-source cap alone lets many sources fill the process.
+/// shortcut: many distinct LAN hosts or /64s can still fill this (LAN/VPN only), raise or shed by age if it bites.
+const PRE_AUTH_TOTAL: usize = 256;
 /// A peer gets this long, in total, to send each request head; trickling bytes does not extend it.
 /// Covers the upgrade request too, so nothing waits unauthenticated for longer.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -121,7 +124,8 @@ pub async fn serve(state: AppState, events: Events, cfg: Config) -> Result<()> {
     }
 }
 
-/// Per-IP count of connections still waiting to send a request head (`PRE_AUTH_SLOTS`).
+/// Per-source count of open pre-upgrade connections (`PRE_AUTH_SLOTS`; a source is an IPv4
+/// address or an IPv6 /64) plus a ceiling over all non-loopback sources (`PRE_AUTH_TOTAL`).
 #[derive(Clone)]
 pub(crate) struct Slots(Arc<Mutex<HashMap<IpAddr, usize>>>, bool);
 
@@ -139,18 +143,23 @@ impl Slots {
     fn counting_loopback() -> Self {
         Slots(Default::default(), false)
     }
-    /// None when `ip` already holds `PRE_AUTH_SLOTS`; loopback always gets a free pass.
+    /// None when the source already holds `PRE_AUTH_SLOTS` or the ceiling is reached; loopback
+    /// always gets a free pass.
     fn take(&self, ip: IpAddr) -> Option<Option<Slot>> {
         let ip = ip.to_canonical();
         if self.1 && ip.is_loopback() {
             return Some(None);
         }
+        let ip = match ip {
+            // One host can rotate through its whole /64 (privacy addresses): count the prefix.
+            IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & !(u64::MAX as u128)).into()),
+            v4 => v4,
+        };
         let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let n = m.entry(ip).or_default();
-        if *n >= PRE_AUTH_SLOTS {
+        if m.values().sum::<usize>() >= PRE_AUTH_TOTAL || m.get(&ip).is_some_and(|n| *n >= PRE_AUTH_SLOTS) {
             return None;
         }
-        *n += 1;
+        *m.entry(ip).or_default() += 1;
         Some(Some(Slot(self.clone(), ip)))
     }
 }
@@ -285,12 +294,17 @@ async fn ws(State(ctx): State<Ctx>, headers: HeaderMap, upgrade: Result<WebSocke
         return (StatusCode::FORBIDDEN, "cross-origin WebSocket refused").into_response();
     }
     let Some(device_id) = credential(&headers).and_then(|c| sign_in(&ctx, &c)) else {
-        return (StatusCode::UNAUTHORIZED, "wrong or missing token").into_response();
+        return (StatusCode::UNAUTHORIZED, "wrong or missing token (reload the page if it is right)").into_response();
     };
-    let upgrade = match upgrade {
-        Ok(u) => u,
-        Err(r) => return r.into_response(),
-    };
+    match upgrade {
+        Ok(u) => upgrade_signed_in(ctx, u, device_id),
+        Err(r) => r.into_response(),
+    }
+}
+
+/// The upgrade of a socket whose credential was already accepted. Selects only `WS_PROTOCOL`, so
+/// the credential-bearing subprotocol is never echoed back.
+fn upgrade_signed_in(ctx: Ctx, upgrade: WebSocketUpgrade, device_id: String) -> Response {
     upgrade
         .protocols([WS_PROTOCOL])
         .max_message_size(WS_MAX_MESSAGE)
@@ -310,6 +324,8 @@ fn sign_in(ctx: &Ctx, given: &str) -> Option<String> {
 /// A page on another site must not drive this one through the visitor's browser. Browsers always
 /// send `Origin` on WebSocket upgrades; its host must be the one the page was served from.
 fn same_origin(headers: &HeaderMap) -> bool {
+    // NEVER add `x-patchbay-origin` to any Access-Control-Allow-Headers: it must stay something only
+    // same-origin scripts (which cannot be tricked into it cross-site) can send.
     // `x-patchbay-origin` is the client's own probe (webBackend.ts `refusal`): a same-origin fetch
     // sends no Origin, so it names its page origin here. A socket upgrade cannot carry it.
     let origin = headers.get(header::ORIGIN).or_else(|| headers.get("x-patchbay-origin"));
@@ -1150,6 +1166,29 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_slots_are_keyed_by_the_64_and_the_total_is_capped() {
+        let slots = Slots::default();
+        let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let same64: IpAddr = "2001:db8:1:2:aaaa:bbbb:cccc:dddd".parse().unwrap();
+        let other64: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        let mut held = Vec::new();
+        for i in 0..PRE_AUTH_SLOTS {
+            held.push(slots.take(if i % 2 == 0 { a } else { same64 }).unwrap());
+        }
+        assert!(slots.take(same64).is_none(), "two addresses of one /64 share the 8 slots");
+        assert!(slots.take(other64).is_some(), "another /64 is unaffected");
+        drop(held);
+        // The total: 256 distinct IPv4 sources hold one each; the 257th is refused, loopback is not.
+        let held: Vec<_> = (0..PRE_AUTH_TOTAL)
+            .map(|i| slots.take(IpAddr::from([10, 1, (i / 250) as u8, (i % 250) as u8 + 1])).unwrap())
+            .collect();
+        assert!(slots.take("10.9.9.9".parse().unwrap()).is_none(), "connection 257 is refused");
+        assert!(slots.take("::1".parse().unwrap()).is_some_and(|s| s.is_none()), "loopback still connects");
+        drop(held);
+        assert!(slots.take("10.9.9.9".parse().unwrap()).is_some());
+    }
+
+    #[test]
     fn slots_are_per_ip_loopback_exempt_and_freed_on_drop() {
         let slots = Slots::default();
         let a: IpAddr = "10.0.0.1".parse().unwrap();
@@ -1260,6 +1299,64 @@ mod tests {
         }
         let (_s, status) = raw(addr, &auth_header()).await;
         assert!(status.contains("101"), "{status}");
+    }
+
+    /// The 101 selects only `patchbay.v1`; the credential-bearing subprotocol is never echoed.
+    #[tokio::test]
+    async fn the_credential_subprotocol_is_not_echoed() {
+        let addr = start().await;
+        let hex: String = TOKEN.bytes().map(|b| format!("{b:02x}")).collect();
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /ws HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: {WS_PROTOCOL}, {AUTH_PROTOCOL_PREFIX}{hex}\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 1024];
+        let n = s.read(&mut buf).await.unwrap();
+        let head = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+        assert!(head.starts_with("http/1.1 101"), "{head}");
+        let protos: Vec<_> = head.lines().filter(|l| l.starts_with("sec-websocket-protocol:")).collect();
+        assert_eq!(protos, ["sec-websocket-protocol: patchbay.v1"], "{head}");
+        assert!(!head.contains(&hex), "credential echoed");
+    }
+
+    /// A device removed after its credential was accepted but before the upgrade completes gets a
+    /// socket that closes without ever saying `ready` (the recheck in `conn`).
+    #[tokio::test]
+    async fn a_revoke_between_sign_in_and_upgrade_closes_without_ready() {
+        let (st, dir) = state("web-revoke-race");
+        let devices = Arc::new(Devices::load(&dir));
+        devices.open();
+        let p = devices.start_pairing();
+        let claim = devices.claim(&p.secret, "ua").unwrap();
+        devices.finish("iPad").unwrap();
+        let Poll::Paired(cred) = devices.poll(&claim) else { panic!("not paired") };
+        let ctx = Ctx {
+            state: st,
+            events: tokio::sync::broadcast::channel(4).0,
+            ui: Arc::new(Ui::Dir(PathBuf::new())),
+            token: "t".into(),
+            devices: Some(devices.clone()),
+            epoch: devices.epoch(),
+        };
+        async fn racing(State(ctx): State<Ctx>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
+            let id = credential(&headers).and_then(|c| sign_in(&ctx, &c)).unwrap();
+            // The revoke lands after sign-in, before the upgrade completes.
+            ctx.devices.as_ref().unwrap().remove(&id).unwrap();
+            upgrade_signed_in(ctx, upgrade, id)
+        }
+        let app = Router::new().route("/ws", get(racing)).with_state(ctx);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(serve_listener(l, app, Slots::default()));
+        let mut ws = dial(&format!("ws://{addr}/ws"), &cred).await.unwrap();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), ws.next()).await.expect("socket stayed open") {
+                None | Some(Err(_)) => break,
+                Some(Ok(m)) if m.is_close() => break,
+                Some(Ok(m)) => assert!(!m.to_text().unwrap_or_default().contains("ready"), "revoked device got ready"),
+            }
+        }
     }
 
     /// Both listeners must go through `serve_listener`; a bare `axum::serve` loses the timeout and cap.
