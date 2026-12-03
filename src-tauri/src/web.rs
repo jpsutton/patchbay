@@ -117,16 +117,27 @@ pub async fn serve(state: AppState, events: Events, cfg: Config) -> Result<()> {
 }
 
 /// Per-IP count of connections still waiting to send a request head (`PRE_AUTH_SLOTS`).
-#[derive(Clone, Default)]
-pub(crate) struct Slots(Arc<Mutex<HashMap<IpAddr, usize>>>);
+#[derive(Clone)]
+pub(crate) struct Slots(Arc<Mutex<HashMap<IpAddr, usize>>>, bool);
 
 struct Slot(Slots, IpAddr);
 
+impl Default for Slots {
+    fn default() -> Self {
+        Slots(Default::default(), true)
+    }
+}
+
 impl Slots {
+    /// Tests count loopback too, so the cap can be driven end to end from 127.0.0.1.
+    #[cfg(test)]
+    fn counting_loopback() -> Self {
+        Slots(Default::default(), false)
+    }
     /// None when `ip` already holds `PRE_AUTH_SLOTS`; loopback always gets a free pass.
     fn take(&self, ip: IpAddr) -> Option<Option<Slot>> {
         let ip = ip.to_canonical();
-        if ip.is_loopback() {
+        if self.1 && ip.is_loopback() {
             return Some(None);
         }
         let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -278,7 +289,10 @@ fn sign_in(ctx: &Ctx, given: &str) -> Option<String> {
 /// A page on another site must not drive this one through the visitor's browser. Browsers always
 /// send `Origin` on WebSocket upgrades; its host must be the one the page was served from.
 fn same_origin(headers: &HeaderMap) -> bool {
-    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+    // `x-patchbay-origin` is the client's own probe (webBackend.ts `refusal`): a same-origin fetch
+    // sends no Origin, so it names its page origin here. A socket upgrade cannot carry it.
+    let origin = headers.get(header::ORIGIN).or_else(|| headers.get("x-patchbay-origin"));
+    let Some(origin) = origin.and_then(|v| v.to_str().ok()) else {
         // Not a browser (a script or CLI): the token still guards it.
         return true;
     };
@@ -1127,6 +1141,58 @@ mod tests {
         drop(held);
         assert!(slots.take(a).is_some(), "slots come back");
         assert!(slots.0.lock().unwrap().is_empty(), "no leaked entries");
+    }
+
+    #[tokio::test]
+    async fn the_origin_probe_header_gets_a_403() {
+        let addr = start().await;
+        let (_s, status) = raw(addr, &format!("x-patchbay-origin: https://evil.example\r\n{}", auth_header())).await;
+        assert!(status.contains("403"), "{status}");
+        let (_s, status) = raw(addr, &format!("x-patchbay-origin: http://{addr}\r\n{}", auth_header())).await;
+        assert!(status.contains("101"), "{status}");
+    }
+
+    /// End to end through `serve_listener`: the 9th connection from one IP is dropped before it is
+    /// read, and a slot frees as soon as a connection's request head arrives.
+    #[tokio::test]
+    async fn the_pre_head_cap_drops_the_ninth_and_a_head_frees_a_slot() {
+        let dir = crate::test_support::short_dir("web-slots");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(crate::db::Db::open(&dir.join("db.sqlite")).unwrap());
+        let mesh = crate::mesh::Mesh::new(db.clone(), dir.clone(), Arc::new(crate::mesh::keys::MemKeyStore::default())).unwrap();
+        let emit: crate::mesh::node::UiSink = Arc::new(|_: &str, _: Value| {});
+        let ctx = Ctx {
+            state: AppState::new(db, dir, mesh, emit),
+            events: tokio::sync::broadcast::channel(16).0,
+            ui: Arc::new(Ui::Dir(PathBuf::new())),
+            token: TOKEN.into(),
+            devices: None,
+            epoch: 0,
+        };
+        let app = Router::new().route("/ws", get(ws)).with_state(ctx);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let slots = Slots::counting_loopback();
+        tokio::spawn(serve_listener(l, app, slots.clone()));
+        let mut held = Vec::new();
+        for _ in 0..PRE_AUTH_SLOTS {
+            held.push(TcpStream::connect(addr).await.unwrap());
+        }
+        // Let the accept loop register all eight before the ninth arrives.
+        while slots.0.lock().unwrap().values().sum::<usize>() < PRE_AUTH_SLOTS {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut ninth = TcpStream::connect(addr).await.unwrap();
+        let mut b = [0u8; 8];
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(3), ninth.read(&mut b)).await, Ok(Ok(0) | Err(_))), "ninth was held");
+        // A complete request head on one held connection frees its slot.
+        let mut first = held.remove(0);
+        first.write_all(format!("GET /ws HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes()).await.unwrap();
+        let mut buf = [0u8; 64];
+        let _ = first.read(&mut buf).await.unwrap();
+        let mut again = TcpStream::connect(addr).await.unwrap();
+        again.write_all(format!("GET /ws HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes()).await.unwrap();
+        assert!(again.read(&mut buf).await.unwrap() > 0, "slot did not free");
     }
 
     /// Once signed in, pings are answered and commands still run.

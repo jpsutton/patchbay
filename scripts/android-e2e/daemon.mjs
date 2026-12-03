@@ -49,8 +49,7 @@ class Client {
     const ready = new Promise((resolve, reject) => {
       c.#ws.addEventListener("message", (ev) => {
         const m = JSON.parse(ev.data);
-        if (m.authError) reject(new Error(m.authError));
-        else if (m.ready) resolve();
+        if (m.ready) resolve();
         else c.#dispatch(m);
       });
       setTimeout(() => reject(new Error("the daemon never said ready")), 10_000);

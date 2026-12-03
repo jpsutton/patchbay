@@ -37,10 +37,10 @@ function wsUrl(): string {
 }
 
 /** The daemon checks the credential in the upgrade request, so a refusal reaches a browser only as
- * a failed socket with no status. Ask the same route over plain HTTP to learn why. */
+ * a failed socket with no status. Ask the same route over plain HTTP to learn why; a same-origin fetch sends no Origin, so it names its page in X-Patchbay-Origin. */
 async function refusal(token: string): Promise<Error | null> {
   try {
-    const r = await fetch("/ws", { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" });
+    const r = await fetch("/ws", { headers: { Authorization: `Bearer ${token}`, "X-Patchbay-Origin": location.origin }, cache: "no-store" });
     if (r.status === 401) return new AuthError("wrong or missing token");
     if (r.status === 403) return new OriginError("origin refused: open Patchbay at the address it is served from");
   } catch {
