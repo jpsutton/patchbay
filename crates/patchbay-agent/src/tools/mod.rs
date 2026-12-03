@@ -292,9 +292,9 @@ pub fn foreign_refusal(session: &Session, raw: &str) -> Option<String> {
 /// Sensitive files, as paths relative to the data dir. Matched by prefix on the last component so
 /// `db.sqlite-wal`, `shares.json.tmp`, `teams.db-wal` are covered. `patchbay.sqlite` is the database's
 /// real name; `db.sqlite` is kept as named in the brief. `teams.db` holds role capabilities;
-/// `mesh/secrets.json` holds mesh keys.
+/// `mesh` (the whole dir: identity.json and secrets.json hold the mesh keys).
 const PROTECTED_DATA_PATHS: &[&str] =
-    &["db.sqlite", "patchbay.sqlite", "teams.db", "ipc-token", "web-token", "patchbayd.sock", "shares.json", "mesh/secrets.json"];
+    &["db.sqlite", "patchbay.sqlite", "teams.db", "ipc-token", "web-token", "patchbayd.sock", "shares.json", "mesh"];
 
 /// Existing protected entries in `data` (the directory itself and `data/mesh`), as listed on disk.
 fn protected_entries(data: &Path) -> Vec<PathBuf> {
@@ -370,16 +370,12 @@ pub fn protected_path(data_dir: &Path, path: &Path) -> bool {
     {
         return true;
     }
-    // A subdirectory entry (mesh/) may itself be a link elsewhere: compare against where it really is,
-    // so a protected file that does not exist yet is refused too.
-    for rel in PROTECTED_DATA_PATHS.iter().filter(|r| r.contains('/')) {
-        let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
-        if let Some(real) = resolve_real(&data.join(dir), LINK_HOPS)
-            && let Ok(rest) = Path::new(&t).strip_prefix(real.to_string_lossy().to_lowercase())
-            && rest.components().next().is_some_and(|c| c.as_os_str().to_string_lossy().starts_with(name))
-        {
-            return true;
-        }
+    // mesh/ may itself be a link elsewhere: compare against where it really is, so protected files
+    // (and a regular file or dir pre-empting a missing one) are refused there too.
+    if let Some(real) = resolve_real(&data.join("mesh"), LINK_HOPS)
+        && Path::new(&t).starts_with(real.to_string_lossy().to_lowercase())
+    {
+        return true;
     }
     #[cfg(unix)]
     let meta = {

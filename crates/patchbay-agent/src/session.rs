@@ -674,7 +674,7 @@ mod tests {
         let host = Arc::new(TestHost { data: data.clone() });
         let s = Session::new("0b91d1a5-9d5e-4a2b-8c3f-1e2d3c4b5a6b".into(), cwd.clone(), host, peer, "pb-mock".into(), Mode::Default);
         let d = |f: &str| data.join(f).to_string_lossy().into_owned();
-        for f in ["db.sqlite", "db.sqlite-wal", "patchbay.sqlite", "ipc-token", "web-token", "patchbayd.sock", "shares.json", "shares.json.tmp", "teams.db", "teams.db-wal", "mesh/secrets.json", "mesh/secrets.json.tmp"] {
+        for f in ["db.sqlite", "db.sqlite-wal", "patchbay.sqlite", "ipc-token", "web-token", "patchbayd.sock", "shares.json", "shares.json.tmp", "teams.db", "teams.db-wal", "mesh", "mesh/secrets.json", "mesh/identity.json", "mesh/secrets.json.tmp"] {
             assert!(protected_refusal(&s, &d(f)).is_some(), "{f}");
         }
         // Under a missing protected name: a directory of that name would pre-empt the file.
@@ -685,7 +685,7 @@ mod tests {
         assert!(protected_refusal(&s, "../data/db.sqlite").is_some());
         assert!(protected_refusal(&s, &format!("{}/agent/../mesh/secrets.json", data.display())).is_some());
         assert!(protected_refusal(&s, &format!("{}/DATA/IPC-Token", base.display())).is_some(), "case-flipped dir");
-        assert!(protected_refusal(&s, &d("mesh/other.json")).is_none());
+        assert!(protected_refusal(&s, &d("mesh/other.json")).is_some());
         // Writable: the worktrees, and other data-dir files.
         assert!(protected_refusal(&s, &wt.join("db.sqlite").to_string_lossy()).is_none());
         assert!(protected_refusal(&s, &d("notes.txt")).is_none());
@@ -715,7 +715,7 @@ mod tests {
             assert!(protected_refusal(&s, &d("mesh/secrets.json.tmp")).is_some());
             assert!(protected_refusal(&s, &elsewhere.join("secrets.json/child").to_string_lossy()).is_some());
             assert!(protected_refusal(&s, &elsewhere.join("secrets.json").to_string_lossy()).is_some());
-            assert!(protected_refusal(&s, &d("mesh/other.json")).is_none());
+            assert!(protected_refusal(&s, &d("mesh/other.json")).is_some());
             // A protected entry that is a link loop does not block unrelated files.
             std::os::unix::fs::symlink(data.join("shares.json"), data.join("shares.json")).ok();
             assert!(protected_refusal(&s, &wt.join("f2.txt").to_string_lossy()).is_none());
