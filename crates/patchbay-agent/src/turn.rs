@@ -678,7 +678,7 @@ async fn push_user(session: &Session, parts: Vec<Part>) {
 fn card(tool: Option<&Arc<dyn Tool>>, call: &ToolCall, session: &Session) -> Value {
     let (title, kind, locations) = match tool {
         Some(t) => (
-            t.title(&call.arguments),
+            t.title_in(&call.arguments, session),
             t.kind(),
             t.locations(&call.arguments, session),
         ),
