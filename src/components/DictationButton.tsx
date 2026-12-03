@@ -14,8 +14,8 @@ export function DictationButton({
   onTranscript,
 }: {
   disabled?: boolean;
-  /** `text` is everything heard in this press; `final` when the press is over. */
-  onTranscript: (text: string, final: boolean) => void;
+  /** `text` is everything heard in this press; `final` when the press is over; `cancelled` when it was dropped (the box goes back to what it held before). */
+  onTranscript: (text: string, final: boolean, cancelled?: boolean) => void;
 }) {
   const [phase, setPhase] = useState<"idle" | "starting" | "listening">("idle");
   const held = useRef(false);
@@ -28,7 +28,16 @@ export function DictationButton({
   cb.current = onTranscript;
 
   // Leaving the screen mid-press abandons it.
-  useEffect(() => () => { if (held.current) cancelDictation(); }, []);
+  useEffect(
+    () => () => {
+      if (!held.current) return;
+      press.current++;
+      // Not started yet: the start that is still in flight must be dropped when it lands.
+      if (starting.current) cancelledEarly.current = true;
+      cancelDictation();
+    },
+    [],
+  );
 
   const down = (e: React.PointerEvent) => {
     if (disabled || held.current) return;
@@ -39,7 +48,7 @@ export function DictationButton({
     cancelledEarly.current = false;
     setPhase("starting");
     const mine = ++press.current;
-    const live = () => mine === press.current && held.current;
+    const live = () => mine === press.current && held.current && !cancelledEarly.current;
     void startDictation({
       onListening: () => live() && setPhase("listening"),
       onPartial: (t) => live() && cb.current(t, false),
@@ -70,7 +79,7 @@ export function DictationButton({
         press.current++;
         setPhase("idle");
         cancelDictation();
-        cb.current("", true);
+        cb.current("", true, true);
       } else if (releasedEarly.current) stopDictation();
     });
   };
@@ -93,7 +102,7 @@ export function DictationButton({
     press.current++;
     setPhase("idle");
     cancelDictation();
-    cb.current("", true);
+    cb.current("", true, true);
   };
 
   const on = phase !== "idle";

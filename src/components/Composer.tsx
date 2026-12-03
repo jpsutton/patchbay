@@ -646,8 +646,13 @@ export function Composer({
   const dictBase = useRef<string | null>(null);
   const dictAutoSend = useStore((s) => s.prefs.dictationAutoSend);
   const [sendTick, setSendTick] = useState(0);
-  const onTranscript = (heard: string, final: boolean) => {
+  const onTranscript = (heard: string, final: boolean, cancelled = false) => {
     if (dictBase.current === null) dictBase.current = textNow.current;
+    if (cancelled) {
+      setText(dictBase.current);
+      dictBase.current = null;
+      return;
+    }
     if (heard) setText(appendTranscript(dictBase.current, heard));
     if (final) {
       dictBase.current = null;
