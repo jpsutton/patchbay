@@ -1772,7 +1772,8 @@ export const useStore = create<Store>((set, get) => ({
         },
       },
     }));
-    get().applyCodeEvents(id, info.events);
+    // The host marks each replayed event with its point, so a save while replaying says how far it goes.
+    get().applyCodeEvents(id, info.events, info.events.map((e) => (e as { _pt?: EventPoint })._pt));
     // A replayed "ready" counts as loaded, so the cached transcript becomes the session's.
     const cur = get().code[id];
     if (cur?.history && cur.entries.length === 0) {
@@ -1867,8 +1868,9 @@ export async function resyncCode(id: string, from?: EventPoint) {
     lastPoint.set(id, start);
   }
   const fresh = held.filter(({ pt }) => !(point && pt && pt.s === point.s && pt.n <= point.n));
-  // The catch-up brought what was missed (a failed one leaves the view marked until the next attach).
-  if (r) gapped.delete(id);
+  // A delta brought exactly what was missed. A snapshot only says where things stand now, and a failed
+  // catch-up brought nothing: those leave the view marked until the next attach.
+  if (r?.mode === "delta") gapped.delete(id);
   if (fresh.length) st.applyCodeEvents(id, fresh.map(({ e }) => e), fresh.map(({ pt }) => pt));
   const last = fresh.findLast((x) => x.pt)?.pt ?? point;
   if (last) lastPoint.set(id, last);

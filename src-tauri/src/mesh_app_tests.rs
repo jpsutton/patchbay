@@ -3899,6 +3899,9 @@ async fn a_stale_saved_transcript_gets_the_turns_after_its_reach() {
     assert!(got.iter().any(|t| t == "reply-two") && got.iter().any(|t| t == "reply-three"), "the turns after the save: {attach}");
     assert!(!got.iter().any(|t| t == "reply-one"), "what the save already holds is not sent again: {attach}");
     assert_eq!(attach["partial"], false, "{attach}");
+    // Each replayed event says where it sits, so a window that saves while replaying can say how far its view goes.
+    let two = attach["events"].as_array().unwrap().iter().find(|e| e["update"]["content"]["text"] == "reply-two").unwrap();
+    assert!(two["_pt"]["n"].as_u64().is_some(), "a point on the replayed event: {two}");
 
     // A window that reads the session's own history file gets no such turns from the ring (they are in the file).
     let (events, covered, _) = a.state.mesh.code_catch_up(&s.id, true, false);

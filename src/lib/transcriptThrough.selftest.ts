@@ -39,6 +39,8 @@ assert(/if \(missed\) \{\s*gapped\.add\(id\);/.test(arrived), "a missed event ma
 const attach = between("attachAgent: async (id) =>", "const attached = api.codeAttach(");
 assert(attach.includes("gapped.delete(id);"), "an attach clears the mark");
 const resync = between("export async function resyncCode", "export function resyncRemoteCode");
-assert(resync.includes("if (r) gapped.delete(id);"), "a resync that brought the events clears it");
+assert(resync.includes('if (r?.mode === "delta") gapped.delete(id);'), "only a delta clears the mark: a snapshot does not bring the missed turns");
+const replay = between("// The host marks each replayed event with its point", "// A replayed");
+assert(replay.includes("_pt"), "a replay is applied with the points the host marked its events with");
 
 console.log("transcriptThrough selftest ok");

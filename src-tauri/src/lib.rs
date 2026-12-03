@@ -2662,6 +2662,11 @@ fn code_attach_catch_up(state: &AppState, id: &str, with_history: bool) -> serde
     }
     for env in tail {
         let mut ev = env["event"].clone();
+        // Where the event sits in the session's stream: a window that saves its view while replaying
+        // says how far that view goes (`through`).
+        if let Some(pt) = env.get(mesh::remote::POINT_KEY) {
+            ev[mesh::remote::POINT_KEY] = pt.clone();
+        }
         let kind = ev["type"].as_str().unwrap_or_default();
         if matches!(kind, "sessionReady" | "usage")
             || (kind == "permission" && ev["requestId"].as_str().is_some_and(|r| open.contains(r)))
