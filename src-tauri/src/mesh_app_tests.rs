@@ -514,6 +514,73 @@ async fn a_remote_image_request_for_a_share_is_refused_without_touching_it() {
     assert!(started.elapsed() < Duration::from_secs(5), "refusing took {:?}: the share was reached", started.elapsed());
 }
 
+/// pb-20261203-06: a remote caller (a phone or another computer through the mesh, a browser device on
+/// the web API) can read a picture only from inside the session's folder: not by an absolute path, a
+/// `..`, a `file:` URL or a link that leaves it. `code.files` lists only what lies under the folder.
+/// The desktop window keeps reading a picture the agent linked elsewhere on this computer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_callers_read_pictures_only_inside_the_session_folder() {
+    fn png(path: &Path) {
+        image::RgbImage::from_pixel(2, 2, image::Rgb([10, 20, 30])).save(path).unwrap();
+    }
+    let (a, b) = (node("alpha-img"), node("bravo-img"));
+    link(&a, &b).await;
+    let an = a.state.mesh.node_id().to_owned();
+    let proj = a.dir.join("proj");
+    let outside = a.dir.join("outside");
+    std::fs::create_dir_all(proj.join("docs")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    png(&proj.join("docs/ok.png"));
+    png(&outside.join("secret.png"));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.join("secret.png"), proj.join("link.png")).unwrap();
+        std::os::unix::fs::symlink(&outside, proj.join("linkdir")).unwrap();
+        std::os::unix::fs::symlink(proj.join("docs/ok.png"), proj.join("inside-link.png")).unwrap();
+    }
+    let s = a.state.db.create_code_session(&proj.to_string_lossy(), None, "grok", "default").unwrap();
+    until("session reaches B", 10, || b.state.db.get_code_session(&s.id).unwrap().is_some()).await;
+    let image = |path: String| {
+        let (b, an, id) = (b.state.clone(), an.clone(), s.id.clone());
+        async move { b.mesh.rpc(&an, "code.image", json!({ "id": id, "path": path })).await }
+    };
+    let inside_abs = proj.join("docs/ok.png").to_string_lossy().into_owned();
+    for ok in ["docs/ok.png", "./docs/../docs/ok.png", inside_abs.as_str()] {
+        let v = image(ok.to_owned()).await.unwrap_or_else(|e| panic!("{ok}: {e}"));
+        assert!(v.as_str().unwrap().starts_with("data:image/png;base64,"), "{ok}");
+    }
+    #[cfg(unix)]
+    assert!(image("inside-link.png".into()).await.is_ok(), "a link that stays inside the folder");
+    let mut outside_paths = vec![
+        outside.join("secret.png").to_string_lossy().into_owned(),
+        format!("file://{}", outside.join("secret.png").to_string_lossy()),
+        "../outside/secret.png".to_owned(),
+        "docs/../../outside/secret.png".to_owned(),
+    ];
+    #[cfg(unix)]
+    outside_paths.extend(["link.png".to_owned(), "linkdir/secret.png".to_owned()]);
+    for path in &outside_paths {
+        let err = image(path.clone()).await.expect_err(&format!("{path} was served to a remote caller")).to_string();
+        assert!(err.contains("outside the session folder"), "{path}: {err}");
+    }
+    // The file list never follows a link out.
+    let files: Vec<String> = serde_json::from_value(b.state.mesh.rpc(&an, "code.files", json!({ "id": s.id })).await.unwrap()).unwrap();
+    assert!(files.iter().any(|f| f == "docs/ok.png"), "{files:?}");
+    assert!(!files.iter().any(|f| f.contains("secret.png")), "{files:?}");
+
+    // The web API: confined for a browser, unchanged for the desktop window.
+    let chans: crate::api::ChanFactory = Arc::new(|_| None);
+    let call = |caller, path: String| {
+        let (st, id, chans) = (a.state.clone(), s.id.clone(), chans.clone());
+        async move { crate::api::call(&st, caller, "code_session_image", json!({ "id": id, "path": path }), &chans).await }
+    };
+    let secret = outside.join("secret.png").to_string_lossy().into_owned();
+    let err = call(crate::api::Caller::Web, secret.clone()).await.unwrap_err();
+    assert!(err.0.contains("outside the session folder"), "{}", err.0);
+    assert!(call(crate::api::Caller::Web, "docs/ok.png".into()).await.is_ok());
+    assert!(call(crate::api::Caller::Desktop, secret).await.is_ok(), "the desktop window keeps reading a picture elsewhere on this computer");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_session_commands_and_terminal() {
     let (a, b) = (node("alpha2"), node("bravo2"));
