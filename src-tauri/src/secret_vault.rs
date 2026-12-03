@@ -259,7 +259,9 @@ impl<R: Raw> Store<R> {
         // The old per-account item holds an older value now: drop it, so a later migration does
         // not find two values for one secret.
         if g.fallback {
-            let _ = self.raw.delete(account);
+            if let Err(e) = self.raw.delete(account) {
+                warn(format!("secrets: could not delete the superseded old keychain item {account}: {e}"));
+            }
             g.legacy.insert(account.to_owned(), None);
         }
         true
@@ -272,6 +274,10 @@ impl<R: Raw> Store<R> {
         }
         let mut guard = self.lock();
         let g = &mut *guard;
+        // As in `set`: a refused read is asked again, or the key would come back next start.
+        if g.vault == Some(Err(Fail::Refused)) {
+            g.vault = None;
+        }
         self.ensure(g);
         if let Some(Ok(m)) = g.vault.as_mut() {
             let before = m.clone();
@@ -387,6 +393,8 @@ mod tests {
         drop_vault_writes: Mutex<bool>,
         /// The NEXT write to the combined item is stored without the secret named here.
         lose_in_vault_writes: Mutex<Option<String>>,
+        /// EVERY write to the combined item is stored without the secret named here.
+        always_lose_in_vault_writes: Mutex<Option<String>>,
     }
 
     impl Mock {
@@ -426,7 +434,8 @@ mod tests {
                 return Ok(());
             }
             let mut v = v.to_owned();
-            if a == V && let Some(lost) = self.lose_in_vault_writes.lock().unwrap().take() {
+            let lost = self.lose_in_vault_writes.lock().unwrap().take().or_else(|| self.always_lose_in_vault_writes.lock().unwrap().clone());
+            if a == V && let Some(lost) = lost {
                 let mut map = parse(&v).unwrap();
                 map.remove(&lost);
                 v = render(&map);
@@ -599,6 +608,30 @@ mod tests {
         assert!(s2.set("p2", "new-2"));
         assert!(!m2.has("p2"));
         assert_eq!(s2.get("p2").as_deref(), Some("new-2"));
+    }
+
+    #[test]
+    fn a_restore_that_also_fails_is_said_loudly_and_reported_as_a_failed_set() {
+        LOG.with(|l| l.borrow_mut().clear());
+        let m = Mock::with(&[(V, &render(&HashMap::from([("keep".into(), "only-copy".into())])))]);
+        let s = store(&m);
+        *m.always_lose_in_vault_writes.lock().unwrap() = Some("keep".into());
+        assert!(!s.set("p", "v"));
+        let out = LOG.with(|l| l.borrow().join("\n"));
+        assert!(out.contains("could NOT put the previous keychain item"), "{out}");
+        assert!(!out.contains("only-copy") && !out.contains("\"v\""), "no secret in the log: {out}");
+    }
+
+    #[test]
+    fn a_delete_asks_a_refused_read_again_so_the_key_does_not_come_back() {
+        let m = Mock::with(&[(V, &render(&HashMap::from([("a".into(), "1".into()), ("b".into(), "2".into())])))]);
+        m.fail_get.lock().unwrap().push(V.into());
+        let s = store(&m);
+        assert_eq!(s.get("a"), None, "refused");
+        m.fail_get.lock().unwrap().clear();
+        s.delete("a");
+        assert_eq!(m.vault(), HashMap::from([("b".to_owned(), "2".to_owned())]));
+        assert_eq!(store(&m).get("a"), None, "still gone next process");
     }
 
     #[test]
