@@ -115,9 +115,6 @@ the cell. A replaced code cell loses its outputs."
         if let Some(m) = crate::tools::foreign_refusal(&ctx.session, file) {
             return ToolOutput::error(m);
         }
-        if let Some(m) = crate::tools::protected_refusal(&ctx.session, file) {
-            return ToolOutput::error(m);
-        }
         let session = &ctx.session;
         let path = session.resolve(file);
         if path.extension().and_then(|e| e.to_str()) != Some("ipynb") {
