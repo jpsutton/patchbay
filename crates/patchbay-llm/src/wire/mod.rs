@@ -162,5 +162,9 @@ pub(crate) fn split_results(parts: &[Part]) -> (Vec<&ToolResult>, Vec<&Part>) {
 }
 
 pub(crate) fn json_parse(data: &str) -> Result<Value> {
-    serde_json::from_str(data).map_err(|e| Error::new(format!("bad event from server: {e}: {}", data.chars().take(200).collect::<String>())))
+    serde_json::from_str(data).map_err(|e| {
+        // The event is the server's text, which can echo a credential: only the debug flag quotes it.
+        let quoted = if crate::errbody::debug() { format!(": {}", data.chars().take(200).collect::<String>()) } else { String::new() };
+        Error::new(format!("bad event from server: {e}{quoted}"))
+    })
 }

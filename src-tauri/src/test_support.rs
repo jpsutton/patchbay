@@ -47,6 +47,38 @@ pub async fn redirect_trap(status: u16) -> (String, Arc<AtomicUsize>, Arc<Atomic
     (format!("http://127.0.0.1:{origin_port}"), first, second)
 }
 
+/// A loopback server that answers every request with `status` and the JSON `body` (an error body
+/// that echoes a credential, for the tests that no error text may carry one: pb-20261202-21).
+/// Returns its base URL. Serves until the test's runtime ends.
+pub async fn error_server(status: u16, body: &'static str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 16384];
+            let _ = sock.read(&mut buf).await;
+            let reply = format!(
+                "HTTP/1.1 {status} Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(reply.as_bytes()).await;
+        }
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
+/// What a test sees of the debug flag: `Some` when this process runs with it on. The flag is read
+/// once per process, so a test of the flag-on text re-runs itself with [`run_this_test`].
+pub fn error_bodies_debug_on() -> bool {
+    std::env::var(patchbay_llm::errbody::ENV).is_ok_and(|v| matches!(v.trim(), "1" | "true"))
+}
+
+/// Re-run the named test with the debug flag on, and require that it passes.
+pub fn with_error_bodies_debug(name: &str) {
+    run_this_test(name, &[(patchbay_llm::errbody::ENV, std::path::Path::new("1"))]).unwrap();
+}
+
 /// A fresh folder under the temp dir whose path leaves room for a Unix socket inside it: macOS
 /// puts `temp_dir()` under `/var/folders/…` (about 50 characters) and caps a socket path at
 /// 104, which a full uuid in the name overruns.

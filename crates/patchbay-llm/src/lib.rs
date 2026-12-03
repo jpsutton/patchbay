@@ -6,6 +6,7 @@
 
 mod client;
 mod diag;
+pub mod errbody;
 mod sse;
 mod types;
 pub mod wire;

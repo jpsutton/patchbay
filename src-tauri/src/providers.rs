@@ -819,7 +819,7 @@ pub async fn discover_models_for(
     }
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("GET {shown} returned {status}: {}", truncate(&body, 400)));
+        return Err(anyhow!("GET {shown} returned {status}{}", patchbay_llm::errbody::detail(&body)));
     }
     if *kind == ProviderKind::Gemini {
         let body: serde_json::Value = resp.json().await.context("parse model list")?;
@@ -884,13 +884,6 @@ async fn fetch_antigravity_models(base_url: &str, auth: &crate::antigravity_auth
         }).collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(out)
-}
-
-fn truncate(s: &str, n: usize) -> &str {
-    match s.char_indices().nth(n) {
-        Some((i, _)) => &s[..i],
-        None => s,
-    }
 }
 
 #[cfg(test)]
@@ -1026,6 +1019,22 @@ mod tests {
             let e = fetch_antigravity_models(&base, &auth, &Extras::default()).await.unwrap_err().to_string();
             assert!(e.contains("redirect") && !e.contains("TOKEN"), "{status}: {e}");
             assert_eq!((first.load(Ordering::SeqCst), second.load(Ordering::SeqCst)), (1, 0), "{status}: followed");
+        }
+    }
+
+    /// Model discovery's error names the status and the short code, not the server's body, which can
+    /// echo the key (pb-20261202-21); the debug flag puts the body back.
+    #[tokio::test]
+    async fn discovery_error_hides_the_body_unless_the_debug_flag_is_on() {
+        use super::*;
+        let base = crate::test_support::error_server(401, r#"{"error":{"type":"authentication_error","message":"invalid key KSECRET-ECHOED"}}"#).await;
+        let e = format!("{:#}", discover_models(&ProviderKind::OpenaiChat, &base, Some("KSECRET-ECHOED"), Auth::Key).await.unwrap_err());
+        assert!(e.contains("401"), "{e}");
+        if crate::test_support::error_bodies_debug_on() {
+            assert!(e.contains("KSECRET-ECHOED"), "flag on: {e}");
+        } else {
+            assert!(e.contains("type authentication_error") && !e.contains("ECHOED"), "{e}");
+            crate::test_support::with_error_bodies_debug("providers::tests::discovery_error_hides_the_body_unless_the_debug_flag_is_on");
         }
     }
 

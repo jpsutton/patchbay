@@ -83,6 +83,8 @@ When a provider's stream ends in an error (for example `stream error: error deco
 
 To see the raw bytes too, start Patchbay with `PATCHBAY_LLM_DEBUG=1`. Every reply that fails (a broken stream, an idle timeout, a reply the parser rejects) keeps its response headers and raw body in `<temp dir>/patchbay-llm-debug/` (`/tmp/patchbay-llm-debug/` on Linux), and the error message names the file. Set the variable to a folder path to use that folder instead. A reply that succeeds or is cancelled leaves no file. The files contain the model's output and are readable by their owner only, so delete them when you are done. `0`, `false`, `off` or an empty value turn the capture off.
 
+Error text from a provider, speech, Grok, Cursor, Claude Code login, Brave Search or MCP server shows the HTTP status and the short error code or type the response names, never its body: a server that echoes a credential would put it in your errors and logs. To see the raw (clipped) body while diagnosing locally, start Patchbay with `PATCHBAY_DEBUG_ERROR_BODIES=1`. It logs a warning the first time a body is shown, and the bodies can expose secrets, so leave it off otherwise. The chat client's own error messages (`patchbay-llm` `client.rs`) are not covered.
+
 ## Layout
 
 ```
