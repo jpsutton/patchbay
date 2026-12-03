@@ -2,8 +2,11 @@
 //! `api::call` over one WebSocket per tab.
 //!
 //! Wire format (JSON text frames):
-//! - client → server: `{"auth": token}` first, then `{"id": n, "cmd": name, "args": {...}}`;
-//! - server → client: `{"ready": true, "version": v}` after auth, `{"id": n, "ok": value}`
+//! - sign-in happens in the upgrade request, before any frame: the credential is offered as the
+//!   subprotocol `patchbay.auth.<hex of the utf-8 credential>` next to `patchbay.v1` (browsers cannot
+//!   set headers on a WebSocket), or as `Authorization: Bearer` (scripts, `fetch` probes);
+//! - client → server: `{"id": n, "cmd": name, "args": {...}}`;
+//! - server → client: `{"ready": true, "version": v}` after the upgrade, `{"id": n, "ok": value}`
 //!   or `{"id": n, "err": message}` per command, `{"chan": n, "msg": value}` for a channel passed
 //!   as an argument (`__CHANNEL__:n`), `{"chanEnd": n}` once the daemon is done with that
 //!   channel, and `{"event": name, "payload": value}` for app events.
@@ -11,25 +14,26 @@
 //! The command loop is `ipc::server::serve_session`, shared with the desktop app's local socket.
 //!
 //! Anyone holding the token can run agents and terminals as this user, so the server binds to
-//! loopback unless told otherwise, and every socket must present the token before anything else.
+//! loopback unless told otherwise, and every WebSocket must present the token in its upgrade request.
 //! Even then `0.0.0.0` never reaches a public address; only a public IP named in `--listen` does
 //! (`net_bind`).
 
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
 use axum::Router;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection};
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc};
 
 use crate::AppState;
 use crate::browser_access::{ClaimError, Devices, Poll};
@@ -65,9 +69,6 @@ struct Ctx {
     devices: Option<Arc<Devices>>,
     /// The Browser access listener this router serves (`Devices::live`); 0 for patchbayd.
     epoch: u64,
-    /// Sockets that have not yet presented the token; see `PRE_AUTH_SLOTS`.
-    pre_auth: Arc<Semaphore>,
-    auth_timeout: Duration,
 }
 
 /// WS_MAX_MESSAGE >= base64(attachments::MAX_FILE_BYTES) + JSON envelope (test `ws_limit_covers_the_attachment_cap`).
@@ -75,12 +76,23 @@ struct Ctx {
 /// in one JSON text frame is about 26.7 MiB. tungstenite checks the declared length against this
 /// before buffering, so an oversize frame is refused from its header.
 const WS_MAX_MESSAGE: usize = 28 * 1024 * 1024;
-/// Concurrent sockets allowed to sit before auth. Worst case pre-auth buffering is
-/// `PRE_AUTH_SLOTS * WS_MAX_MESSAGE`, each for at most `AUTH_TIMEOUT`.
+/// Connections one non-loopback IP may hold open (they are unauthenticated until a WebSocket
+/// upgrade, which ends the HTTP connection). Loopback is exempt.
 const PRE_AUTH_SLOTS: usize = 8;
-/// The first frame is `{"auth": token}`; anything bigger is not a login.
-const AUTH_FRAME_MAX: usize = 4096;
-const AUTH_TIMEOUT: Duration = Duration::from_secs(3);
+/// All non-loopback sources together; the per-source cap alone lets many sources fill the process.
+/// shortcut: many distinct LAN hosts or /64s can still fill this (LAN/VPN only), raise or shed by age if it bites.
+const PRE_AUTH_TOTAL: usize = 256;
+/// A peer gets this long, in total, to send each request head; trickling bytes does not extend it.
+/// Covers the upgrade request too, so nothing waits unauthenticated for longer.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// A request must produce its response within this; a body that never arrives is cut here.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// An HTTP connection (not a WebSocket) lives at most this long, so a peer that stops reading a
+/// response cannot hold a slot. Generous: shares can be large files on slow links.
+const CONNECTION_DEADLINE: Duration = Duration::from_secs(300);
+/// Subprotocol the server selects; the credential rides in a second one (`AUTH_PROTOCOL_PREFIX`).
+const WS_PROTOCOL: &str = "patchbay.v1";
+const AUTH_PROTOCOL_PREFIX: &str = "patchbay.auth.";
 /// A `/pair/claim` body is `{"secret": ...}` or `{"code": ...}`.
 const PAIR_BODY_MAX: usize = 4096;
 
@@ -90,15 +102,15 @@ pub async fn serve(state: AppState, events: Events, cfg: Config) -> Result<()> {
     // A wildcard `--listen` binds only private, VPN and loopback addresses, never a public one
     // (`net_bind`); the interface list is re-read every `RESCAN`. A failed first bind is fatal.
     let mut binder = Binder::new(listen);
+    let slots = Slots::default();
     let mut first = true;
     loop {
         let synced = binder
             .sync(|listener| {
                 let app = app.clone();
+                let slots = slots.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = axum::serve(listener, app).await {
-                        tracing::warn!("web UI listener stopped: {e:#}");
-                    }
+                    serve_listener(listener, app, slots.clone()).await;
                 })
             })
             .await;
@@ -112,6 +124,109 @@ pub async fn serve(state: AppState, events: Events, cfg: Config) -> Result<()> {
     }
 }
 
+/// Per-source count of open pre-upgrade connections (`PRE_AUTH_SLOTS`; a source is an IPv4
+/// address or an IPv6 /64) plus a ceiling over all non-loopback sources (`PRE_AUTH_TOTAL`).
+#[derive(Clone)]
+pub(crate) struct Slots(Arc<Mutex<HashMap<IpAddr, usize>>>, bool);
+
+struct Slot(Slots, IpAddr);
+
+impl Default for Slots {
+    fn default() -> Self {
+        Slots(Default::default(), true)
+    }
+}
+
+impl Slots {
+    /// Tests count loopback too, so the cap can be driven end to end from 127.0.0.1.
+    #[cfg(test)]
+    fn counting_loopback() -> Self {
+        Slots(Default::default(), false)
+    }
+    /// None when the source already holds `PRE_AUTH_SLOTS` or the ceiling is reached; loopback
+    /// always gets a free pass.
+    fn take(&self, ip: IpAddr) -> Option<Option<Slot>> {
+        let ip = ip.to_canonical();
+        if self.1 && ip.is_loopback() {
+            return Some(None);
+        }
+        let ip = match ip {
+            // One host can rotate through its whole /64 (privacy addresses): count the prefix.
+            IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & !(u64::MAX as u128)).into()),
+            v4 => v4,
+        };
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if m.values().sum::<usize>() >= PRE_AUTH_TOTAL || m.get(&ip).is_some_and(|n| *n >= PRE_AUTH_SLOTS) {
+            return None;
+        }
+        *m.entry(ip).or_default() += 1;
+        Some(Some(Slot(self.clone(), ip)))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut m = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// `axum::serve` with what it lacks: a header-read timeout (slowloris), a deadline on each request
+/// until its response starts (a stalled body), and a per-IP cap on connections. A connection holds
+/// its slot until it ends or upgrades; an upgrade only succeeds after the token check, so the slot
+/// is a pre-auth slot. Every response but a 101 says `Connection: close`, so a finished request
+/// does not park an unauthenticated connection; browsers just open a new one per request.
+pub(crate) async fn serve_listener(listener: tokio::net::TcpListener, app: Router, slots: Slots) {
+    serve_listener_for(listener, app, slots, CONNECTION_DEADLINE).await
+}
+
+/// `serve_listener` with the HTTP connection lifetime as a parameter (a test shortens it).
+async fn serve_listener_for(listener: tokio::net::TcpListener, app: Router, slots: Slots, deadline: Duration) {
+    use hyper_util::rt::{TokioIo, TokioTimer};
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(c) => c,
+            Err(e) => {
+                // EMFILE and friends: back off instead of spinning.
+                tracing::warn!("web UI accept: {e}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+        };
+        // Over the cap: drop the socket before reading a byte.
+        let Some(slot) = slots.take(peer.ip()) else { continue };
+        let app = app
+            .clone()
+            .layer(axum::middleware::from_fn(|req: Request, next: axum::middleware::Next| async move {
+                let mut res = tokio::time::timeout(REQUEST_TIMEOUT, next.run(req))
+                    .await
+                    .unwrap_or_else(|_| (StatusCode::REQUEST_TIMEOUT, "request timed out").into_response());
+                // `keep_alive(false)` would also strip a 101's `Connection: Upgrade`, so close per response.
+                if res.status() != StatusCode::SWITCHING_PROTOCOLS {
+                    res.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
+                }
+                res
+            }))
+            .layer(axum::Extension(axum::extract::ConnectInfo(peer)));
+        tokio::spawn(async move {
+            // The deadline also bounds a peer that stops reading a response. It ends at an upgrade
+            // (the connection future completes then), so a WebSocket lives on.
+            let conn = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_READ_TIMEOUT)
+                .serve_connection(TokioIo::new(stream), hyper_util::service::TowerToHyperService::new(app))
+                .with_upgrades();
+            let _ = tokio::time::timeout(deadline, conn).await;
+            drop(slot);
+        });
+    }
+}
+
 /// The web UI's routes: the socket, shares, the sessions API and the frontend.
 pub fn router(state: AppState, events: Events, cfg: Config) -> Router {
     // The read-only session-status route (pb-20261110-04), built before the state moves into
@@ -120,8 +235,7 @@ pub fn router(state: AppState, events: Events, cfg: Config) -> Router {
     let surface = if cfg.devices.is_some() { crate::session_status::APP } else { crate::session_status::DAEMON };
     let status = crate::session_status::router(state.clone(), cfg.token.clone(), surface);
     let epoch = cfg.devices.as_ref().map_or(0, |d| d.epoch());
-    let ctx = Ctx { state, events, ui: Arc::new(cfg.ui), token: cfg.token.into(), devices: cfg.devices, epoch,
-        pre_auth: Arc::new(Semaphore::new(PRE_AUTH_SLOTS)), auth_timeout: AUTH_TIMEOUT };
+    let ctx = Ctx { state, events, ui: Arc::new(cfg.ui), token: cfg.token.into(), devices: cfg.devices, epoch };
     // Share tokens are opaque capabilities; this route takes no path argument, so there is nothing
     // to traverse. It is registered before the static fallback so `/share/<token>` is never treated
     // as a UI asset. The sandbox CSP lives in `shares.rs`.
@@ -158,19 +272,44 @@ pub fn router(state: AppState, events: Events, cfg: Config) -> Router {
     }
 }
 
-async fn ws(State(ctx): State<Ctx>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
+/// The credential of an upgrade request: `Authorization: Bearer`, else the `patchbay.auth.<hex>`
+/// subprotocol (the only place a browser can put one).
+fn credential(headers: &HeaderMap) -> Option<String> {
+    if let Some(t) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")) {
+        return Some(t.to_owned());
+    }
+    let offered = headers.get(header::SEC_WEBSOCKET_PROTOCOL)?.to_str().ok()?;
+    let hex = offered.split(',').map(str::trim).find_map(|p| p.strip_prefix(AUTH_PROTOCOL_PREFIX))?;
+    if hex.len() % 2 != 0 || hex.len() > 1024 {
+        return None;
+    }
+    let bytes = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect::<Option<Vec<_>>>()?;
+    String::from_utf8(bytes).ok()
+}
+
+/// Origin, then the token, then the upgrade: an unauthenticated peer never gets a socket, so no
+/// frame of theirs is ever buffered. The 403 and 401 are final; `webBackend.ts` stops retrying on them.
+async fn ws(State(ctx): State<Ctx>, headers: HeaderMap, upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>) -> Response {
     if !same_origin(&headers) {
         return (StatusCode::FORBIDDEN, "cross-origin WebSocket refused").into_response();
     }
-    // Taken before the upgrade so a refused peer costs no socket buffers; dropped in `conn` the
-    // moment auth succeeds or fails.
-    let Ok(permit) = ctx.pre_auth.clone().try_acquire_owned() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "too many unauthenticated sockets").into_response();
+    let Some(device_id) = credential(&headers).and_then(|c| sign_in(&ctx, &c)) else {
+        return (StatusCode::UNAUTHORIZED, "wrong or missing token (reload the page if it is right)").into_response();
     };
+    match upgrade {
+        Ok(u) => upgrade_signed_in(ctx, u, device_id),
+        Err(r) => r.into_response(),
+    }
+}
+
+/// The upgrade of a socket whose credential was already accepted. Selects only `WS_PROTOCOL`, so
+/// the credential-bearing subprotocol is never echoed back.
+fn upgrade_signed_in(ctx: Ctx, upgrade: WebSocketUpgrade, device_id: String) -> Response {
     upgrade
+        .protocols([WS_PROTOCOL])
         .max_message_size(WS_MAX_MESSAGE)
         .max_frame_size(WS_MAX_MESSAGE)
-        .on_upgrade(move |socket| conn(ctx, socket, permit))
+        .on_upgrade(move |socket| conn(ctx, socket, device_id))
 }
 
 /// The id of the device that `given` signs in (empty for the shared token on a daemon). With
@@ -185,7 +324,12 @@ fn sign_in(ctx: &Ctx, given: &str) -> Option<String> {
 /// A page on another site must not drive this one through the visitor's browser. Browsers always
 /// send `Origin` on WebSocket upgrades; its host must be the one the page was served from.
 fn same_origin(headers: &HeaderMap) -> bool {
-    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+    // NEVER add `x-patchbay-origin` to any Access-Control-Allow-Headers: it must stay something only
+    // same-origin scripts (which cannot be tricked into it cross-site) can send.
+    // `x-patchbay-origin` is the client's own probe (webBackend.ts `refusal`): a same-origin fetch
+    // sends no Origin, so it names its page origin here. A socket upgrade cannot carry it.
+    let origin = headers.get(header::ORIGIN).or_else(|| headers.get("x-patchbay-origin"));
+    let Some(origin) = origin.and_then(|v| v.to_str().ok()) else {
         // Not a browser (a script or CLI): the token still guards it.
         return true;
     };
@@ -193,26 +337,15 @@ fn same_origin(headers: &HeaderMap) -> bool {
     origin.split_once("://").is_some_and(|(_, h)| h == host)
 }
 
-async fn conn(ctx: Ctx, socket: WebSocket, permit: OwnedSemaphorePermit) {
-    let (mut sink, mut stream) = socket.split();
-    // Subscribed before sign-in: a remove or switch-off racing the sign-in still reaches this socket.
+async fn conn(ctx: Ctx, socket: WebSocket, device_id: String) {
+    let (mut sink, stream) = socket.split();
+    // Subscribed first, then re-checked: a remove or switch-off racing the upgrade cannot slip between.
     let mut kicked = ctx.devices.as_ref().map(|d| d.subscribe_kick());
-
-    // The first frame must be the token: a paired device's credential when Browser access runs
-    // the server (the shared token is deliberately not accepted there), else the shared token.
-    let device_id = match tokio::time::timeout(ctx.auth_timeout, stream.next()).await {
-        // A token frame is tiny: refuse a big one unparsed (a 28 MiB JSON array would balloon on parse).
-        Ok(Some(Ok(Message::Text(t)))) if t.len() <= AUTH_FRAME_MAX => serde_json::from_str::<Value>(&t)
-            .ok()
-            .and_then(|v| sign_in(&ctx, v["auth"].as_str()?)),
-        _ => None,
-    };
-    drop(permit);
-    let Some(device_id) = device_id else {
-        let _ = sink.send(Message::Text(json!({ "authError": "wrong or missing token" }).to_string().into())).await;
+    // A revoke between `ws` signing this device in and the subscription above was not heard: look again.
+    if ctx.devices.as_ref().is_some_and(|d| !d.authorized(&device_id, ctx.epoch)) {
         let _ = sink.close().await;
         return;
-    };
+    }
 
     // Removing a device, rotating all, or switching Browser access off cuts live sockets too.
     let events = ctx.events.subscribe();
@@ -461,8 +594,6 @@ mod tests {
             token: "sharedtoken".into(),
             devices: Some(devices.clone()),
             epoch: devices.epoch(),
-            pre_auth: Arc::new(Semaphore::new(PRE_AUTH_SLOTS)),
-            auth_timeout: AUTH_TIMEOUT,
         };
         assert!(sign_in(&ctx, &credential).is_some(), "a paired device signs in");
         assert!(sign_in(&ctx, "sharedtoken").is_none(), "the shared token does not open the full UI");
@@ -503,8 +634,7 @@ mod tests {
             let url = format!("ws://{}/ws", listener.local_addr().unwrap());
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-            let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-            ws.send(Ws::text(json!({ "auth": credential }).to_string())).await.unwrap();
+            let mut ws = dial(&url, &credential).await.unwrap();
             assert!(ws.next().await.unwrap().unwrap().to_text().unwrap().contains("\"ready\""));
             ws.send(Ws::text(json!({ "id": 1, "cmd": "discover_models", "args": { "providerId": "hang" } }).to_string()))
                 .await
@@ -579,8 +709,7 @@ mod tests {
             let url = format!("ws://{}/ws", listener.local_addr().unwrap());
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-            let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-            futures::SinkExt::send(&mut ws, Ws::text(json!({ "auth": credential }).to_string())).await.unwrap();
+            let mut ws = dial(&url, &credential).await.unwrap();
             assert!(futures::StreamExt::next(&mut ws).await.unwrap().unwrap().to_text().unwrap().contains("\"ready\""));
             let args = json!({ "conversationId": conv.id, "modelRef": "m", "text": "hi", "attachmentIds": [], "onEvent": "__CHANNEL__:1" });
             ws.send(Ws::text(json!({ "id": 1, "cmd": "send_chat_message", "args": args }).to_string())).await.unwrap();
@@ -647,8 +776,7 @@ mod tests {
             let url = format!("ws://{}/ws", listener.local_addr().unwrap());
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-            let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-            ws.send(Ws::text(json!({ "auth": credential }).to_string())).await.unwrap();
+            let mut ws = dial(&url, &credential).await.unwrap();
             assert!(ws.next().await.unwrap().unwrap().to_text().unwrap().contains("\"ready\""));
             let args = json!({ "id": session, "text": "go", "attachmentIds": [] });
             ws.send(Ws::text(json!({ "id": 1, "cmd": "code_prompt", "args": args }).to_string())).await.unwrap();
@@ -693,12 +821,9 @@ mod tests {
         ) -> String {
             ws.next().await.unwrap().unwrap().into_text().unwrap().to_string()
         }
-        let (mut shared, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-        shared.send(Ws::text(r#"{"auth":"sharedtoken"}"#)).await.unwrap();
-        assert!(first(&mut shared).await.contains("authError"), "the shared token does not open the UI");
+        assert!(dial(&url, "sharedtoken").await.is_err(), "the shared token does not open the UI");
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-        ws.send(Ws::text(json!({ "auth": credential }).to_string())).await.unwrap();
+        let mut ws = dial(&url, &credential).await.unwrap();
         assert!(first(&mut ws).await.contains("\"ready\""));
         devices.remove(&devices.list()[0]["id"].as_str().unwrap().to_owned()).unwrap();
         let end = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -730,8 +855,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let url = format!("ws://{addr}/ws");
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-        ws.send(Ws::text(json!({ "auth": credential }).to_string())).await.unwrap();
+        let mut ws = dial(&url, &credential).await.unwrap();
         assert!(ws.next().await.unwrap().unwrap().to_text().unwrap().contains("\"ready\""));
         async fn get(c: &mut tokio::net::TcpStream) -> String {
             c.write_all(b"GET /pair/info HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
@@ -765,15 +889,6 @@ mod tests {
         if let Ok(mut c) = refused {
             assert!(get(&mut c).await.starts_with("HTTP/1.1 503"));
         }
-    }
-
-    /// #535's pre-auth limits, pinned: Browser access serves through the same `ws`/`conn`.
-    #[test]
-    fn the_pre_auth_limits_are_unchanged() {
-        assert_eq!(WS_MAX_MESSAGE, 28 * 1024 * 1024);
-        assert_eq!(PRE_AUTH_SLOTS, 8);
-        assert_eq!(AUTH_TIMEOUT, Duration::from_secs(3));
-        assert_eq!(AUTH_FRAME_MAX, 4096);
     }
 
     struct NoHooks;
@@ -826,8 +941,7 @@ mod tests {
             let url = format!("ws://{}/ws", listener.local_addr().unwrap());
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-            let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-            ws.send(Ws::text(json!({ "auth": auth }).to_string())).await.unwrap();
+            let mut ws = dial(&url, &auth).await.unwrap();
             assert_eq!(next(&mut ws).await["ready"], true);
             for (id, cmd) in [(1, "browser_access_status"), (2, "browser_pair_start"), (3, "browser_access_set"), (4, "browser_rotate_all")] {
                 ws.send(Ws::text(json!({ "id": id, "cmd": cmd, "args": {} }).to_string())).await.unwrap();
@@ -892,10 +1006,24 @@ mod tests {
     use tokio::net::TcpStream;
     use tokio_tungstenite::tungstenite::Message as Tm;
 
+    type Client = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+    /// A browser-style sign-in: the credential in the upgrade request's subprotocols.
+    async fn dial(url: &str, credential: &str) -> Result<Client, tokio_tungstenite::tungstenite::Error> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let hex: String = credential.bytes().map(|b| format!("{b:02x}")).collect();
+        let mut req = url.into_client_request().unwrap();
+        req.headers_mut().insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_str(&format!("{WS_PROTOCOL}, {AUTH_PROTOCOL_PREFIX}{hex}")).unwrap(),
+        );
+        Ok(tokio_tungstenite::connect_async(req).await?.0)
+    }
+
     const TOKEN: &str = "test-token";
 
     /// A real listener on a free loopback port with its own scratch data dir.
-    async fn start(auth_timeout: Duration) -> (SocketAddr, Arc<Semaphore>) {
+    async fn start() -> SocketAddr {
         let dir = crate::test_support::short_dir("web-ws");
         std::fs::create_dir_all(&dir).unwrap();
         let db = Arc::new(crate::db::Db::open(&dir.join("db.sqlite")).unwrap());
@@ -903,29 +1031,19 @@ mod tests {
         let emit: crate::mesh::node::UiSink = Arc::new(|_: &str, _: Value| {});
         let state = AppState::new(db, dir, mesh, emit);
         let (events, _) = tokio::sync::broadcast::channel(16);
-        let pre_auth = Arc::new(Semaphore::new(PRE_AUTH_SLOTS));
-        let ctx = Ctx {
-            state,
-            events,
-            ui: Arc::new(Ui::Dir(PathBuf::new())),
-            token: TOKEN.into(),
-            devices: None,
-            epoch: 0,
-            pre_auth: pre_auth.clone(),
-            auth_timeout,
-        };
+        let ctx = Ctx { state, events, ui: Arc::new(Ui::Dir(PathBuf::new())), token: TOKEN.into(), devices: None, epoch: 0 };
         let app = Router::new().route("/ws", get(ws)).with_state(ctx);
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        (addr, pre_auth)
+        tokio::spawn(serve_listener(l, app, Slots::counting_loopback()));
+        addr
     }
 
-    /// Raw upgrade; returns the stream and the HTTP status line.
-    async fn raw(addr: SocketAddr) -> (TcpStream, String) {
+    /// Raw GET /ws with extra header lines; returns the stream and the status line.
+    async fn raw(addr: SocketAddr, extra: &str) -> (TcpStream, String) {
         let mut s = TcpStream::connect(addr).await.unwrap();
         let req = format!(
-            "GET /ws HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            "GET /ws HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{extra}\r\n"
         );
         s.write_all(req.as_bytes()).await.unwrap();
         let mut buf = [0u8; 512];
@@ -934,15 +1052,18 @@ mod tests {
         (s, head.lines().next().unwrap_or_default().to_owned())
     }
 
-    async fn authed(addr: SocketAddr) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>> {
-        let (mut c, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
-        c.send(Tm::text(json!({ "auth": TOKEN }).to_string())).await.unwrap();
+    fn auth_header() -> String {
+        format!("Authorization: Bearer {TOKEN}\r\n")
+    }
+
+    async fn authed(addr: SocketAddr) -> Client {
+        let mut c = dial(&format!("ws://{addr}/ws"), TOKEN).await.unwrap();
         let ready = c.next().await.unwrap().unwrap().into_text().unwrap();
         assert!(ready.contains("ready"), "{ready}");
         c
     }
 
-    async fn reply_id(c: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>, id: u64) {
+    async fn reply_id(c: &mut Client, id: u64) {
         loop {
             let m = tokio::time::timeout(Duration::from_secs(20), c.next()).await.unwrap().unwrap().unwrap();
             if let Ok(t) = m.into_text() {
@@ -953,55 +1074,44 @@ mod tests {
         }
     }
 
-    /// A frame HEADER declaring more than the cap, with only 1 KiB of payload sent: the server
-    /// must drop the socket from the header alone, not wait for (or buffer) the rest.
-    #[tokio::test]
-    async fn oversize_first_frame_is_refused_from_its_header() {
-        let (addr, _) = start(Duration::from_secs(30)).await;
-        let (mut s, status) = raw(addr).await;
-        assert!(status.contains("101"), "{status}");
-        let declared = 64 * 1024 * 1024u64; // over the cap, under the old 512 MiB one
-        let mut f = vec![0x81, 0x80 | 127];
-        f.extend_from_slice(&declared.to_be_bytes());
-        f.extend_from_slice(&[1, 2, 3, 4]);
-        f.extend_from_slice(&[0u8; 1024]);
-        s.write_all(&f).await.unwrap();
-        // Far inside the 30 s auth timeout: closed because of the header, not the clock.
-        let mut sink = Vec::new();
-        let r = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut sink)).await;
-        assert!(r.is_ok(), "server kept waiting for the declared payload");
+    /// #535's frame cap still applies after the upgrade; the pre-auth constants are this PR's.
+    #[test]
+    fn the_pre_auth_limits_are_pinned() {
+        assert_eq!(WS_MAX_MESSAGE, 28 * 1024 * 1024);
+        assert_eq!(PRE_AUTH_SLOTS, 8);
+        assert_eq!(HEADER_READ_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(REQUEST_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(CONNECTION_DEADLINE, Duration::from_secs(300));
     }
 
     #[tokio::test]
-    async fn pre_auth_slots_are_capped_and_free_again() {
-        let (addr, _) = start(Duration::from_millis(600)).await;
-        let mut a = authed(addr).await;
-        let mut held = Vec::new();
-        for _ in 0..PRE_AUTH_SLOTS {
-            let (s, status) = raw(addr).await;
-            assert!(status.contains("101"), "{status}");
-            held.push(s);
-        }
-        let (_s, status) = raw(addr).await;
-        assert!(status.contains("503"), "9th pre-auth socket must be refused: {status}");
-        // An authenticated socket is unaffected while every slot is held.
-        a.send(Tm::text(json!({ "id": 1, "cmd": "no_such_cmd", "args": {} }).to_string())).await.unwrap();
-        reply_id(&mut a, 1).await;
-        // The held sockets time out and the slots come back.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let (_s, status) = raw(addr).await;
-            if status.contains("101") {
-                break;
-            }
-            assert!(std::time::Instant::now() < deadline, "slots never freed: {status}");
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+    async fn the_token_is_checked_before_the_upgrade() {
+        let addr = start().await;
+        let (_s, status) = raw(addr, "").await;
+        assert!(status.contains("401"), "no token: {status}");
+        let (_s, status) = raw(addr, "Authorization: Bearer wrong\r\n").await;
+        assert!(status.contains("401"), "wrong token: {status}");
+        // A wrong credential in the subprotocol is refused the same way, and no socket exists.
+        assert!(matches!(
+            dial(&format!("ws://{addr}/ws"), "wrong").await,
+            Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status() == 401
+        ));
+        let (_s, status) = raw(addr, &auth_header()).await;
+        assert!(status.contains("101"), "{status}");
+        authed(addr).await;
+    }
+
+    /// 403 is final: the browser client reads it and stops retrying.
+    #[tokio::test]
+    async fn a_cross_origin_upgrade_is_a_403_even_with_the_token() {
+        let addr = start().await;
+        let (_s, status) = raw(addr, &format!("Origin: https://evil.example\r\n{}", auth_header())).await;
+        assert!(status.contains("403"), "{status}");
     }
 
     #[tokio::test]
     async fn largest_legit_frame_still_works_after_auth() {
-        let (addr, _) = start(Duration::from_secs(30)).await;
+        let addr = start().await;
         let mut c = authed(addr).await;
         // 20 MiB attachment as base64 in one frame (~26.7 MiB), the biggest the UI sends.
         let b64 = "A".repeat(20 * 1024 * 1024 / 3 * 4);
@@ -1018,91 +1128,254 @@ mod tests {
         assert!(WS_MAX_MESSAGE >= b64 + ENVELOPE, "raise WS_MAX_MESSAGE with attachments::MAX_FILE_BYTES");
     }
 
-    /// Every tab reconnects at once after a daemon restart: 12 clients on 8 slots, each retrying
-    /// on a refused upgrade as `webBackend.ts` `signIn` does, all end up authed.
-    #[tokio::test]
-    async fn reconnect_storm_all_end_up_authed() {
-        let (addr, _) = start(Duration::from_millis(300)).await;
-        let mut tasks = Vec::new();
-        for _ in 0..12 {
-            tasks.push(tokio::spawn(async move {
-                let mut attempt = 0u32;
-                loop {
-                    if let Ok((mut c, _)) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await {
-                        c.send(Tm::text(json!({ "auth": TOKEN }).to_string())).await.unwrap();
-                        if c.next().await.unwrap().unwrap().into_text().unwrap().contains("ready") {
-                            return c;
-                        }
-                    }
-                    tokio::time::sleep(Duration::from_millis(50 << attempt.min(4))).await;
-                    attempt += 1;
-                }
-            }));
-        }
-        for t in tasks {
-            tokio::time::timeout(Duration::from_secs(15), t).await.unwrap().unwrap();
-        }
+    #[test]
+    fn credential_parses_both_forms_and_rejects_junk() {
+        let mut h = HeaderMap::new();
+        h.insert(header::SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static("patchbay.v1, patchbay.auth.616263"));
+        assert_eq!(credential(&h).as_deref(), Some("abc"));
+        h.insert(header::SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static("patchbay.auth.6"));
+        assert_eq!(credential(&h), None);
+        h.insert(header::SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static("patchbay.auth.zz"));
+        assert_eq!(credential(&h), None);
+        h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer tok"));
+        assert_eq!(credential(&h).as_deref(), Some("tok"));
     }
 
-    /// A big, legal-sized first frame is refused without being parsed as JSON.
+    /// Slowloris: a head that never finishes is cut at the deadline, and dribbling bytes does not
+    /// move the deadline. Real time (hyper's timer is tokio's, but the socket I/O is real).
     #[tokio::test]
-    async fn big_first_frame_is_not_parsed_as_auth() {
-        let (addr, _) = start(Duration::from_secs(30)).await;
-        let (mut c, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
-        let pad = "[".repeat(AUTH_FRAME_MAX);
-        // Valid token, padded past the auth cap: still refused.
-        c.send(Tm::text(json!({ "auth": TOKEN, "pad": pad }).to_string())).await.unwrap();
-        let reply = c.next().await.unwrap().unwrap().into_text().unwrap();
-        assert!(reply.contains("authError"), "{reply}");
-    }
-
-    /// The permit is an RAII `OwnedSemaphorePermit` moved into `conn` and dropped right after the
-    /// first-frame read, whatever it yields. Every way a pre-auth socket can end must give it back,
-    /// or new UI logins would be refused until restart.
-    #[tokio::test]
-    async fn pre_auth_permits_return_after_every_failure_mode() {
-        let addr_sem = start(Duration::from_millis(300)).await;
-        let (addr, sem) = addr_sem;
-        let url = format!("ws://{addr}/ws");
-        // bad token
-        let (mut c, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-        c.send(Tm::text(json!({ "auth": "wrong" }).to_string())).await.unwrap();
-        let _ = c.next().await;
-        // first frame over the auth cap
-        let (mut c, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-        c.send(Tm::text("x".repeat(AUTH_FRAME_MAX + 1))).await.unwrap();
-        let _ = c.next().await;
-        // not JSON, and a binary frame
-        let (mut c, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-        c.send(Tm::text("not json")).await.unwrap();
-        let _ = c.next().await;
-        let (mut c, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-        c.send(Tm::binary(vec![1, 2, 3])).await.unwrap();
-        let _ = c.next().await;
-        // silence past the auth timeout
-        let (mut c, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(5), c.next()).await.unwrap();
-        // closed before auth (clean close, then an abrupt drop)
-        let (mut c, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-        c.close(None).await.unwrap();
-        let (s, status) = raw(addr).await;
-        assert!(status.contains("101"), "{status}");
-        drop(s);
-        // dropped mid-upgrade: the request is sent and the socket closed before the reply is read,
-        // and another with half a request line (never reaches `ws`, so holds no permit)
-        let mut s = TcpStream::connect(addr).await.unwrap();
-        s.write_all(b"GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await.unwrap();
-        drop(s);
+    async fn a_trickled_request_head_is_cut_at_the_deadline() {
+        let addr = start().await;
         let mut s = TcpStream::connect(addr).await.unwrap();
         s.write_all(b"GET /ws HTTP/1.1\r\nHost: x\r\n").await.unwrap();
-        drop(s);
+        let t0 = std::time::Instant::now();
+        let mut closed = false;
+        while t0.elapsed() < HEADER_READ_TIMEOUT + Duration::from_secs(4) {
+            if s.write_all(b"X-a: ").await.is_err() {
+                closed = true;
+                break;
+            }
+            let mut b = [0u8; 64];
+            if let Ok(Ok(0) | Err(_)) = tokio::time::timeout(Duration::from_millis(500), s.read(&mut b)).await {
+                closed = true;
+                break;
+            }
+        }
+        assert!(closed, "server held a trickling peer past the deadline");
+        assert!(t0.elapsed() >= HEADER_READ_TIMEOUT - Duration::from_secs(1), "cut early: {:?}", t0.elapsed());
+    }
 
-        // A good login still works and every permit comes back.
-        let _good = authed(addr).await;
+    #[test]
+    fn ipv6_slots_are_keyed_by_the_64_and_the_total_is_capped() {
+        let slots = Slots::default();
+        let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let same64: IpAddr = "2001:db8:1:2:aaaa:bbbb:cccc:dddd".parse().unwrap();
+        let other64: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        let mut held = Vec::new();
+        for i in 0..PRE_AUTH_SLOTS {
+            held.push(slots.take(if i % 2 == 0 { a } else { same64 }).unwrap());
+        }
+        assert!(slots.take(same64).is_none(), "two addresses of one /64 share the 8 slots");
+        assert!(slots.take(other64).is_some(), "another /64 is unaffected");
+        drop(held);
+        // The total: 256 distinct IPv4 sources hold one each; the 257th is refused, loopback is not.
+        let held: Vec<_> = (0..PRE_AUTH_TOTAL)
+            .map(|i| slots.take(IpAddr::from([10, 1, (i / 250) as u8, (i % 250) as u8 + 1])).unwrap())
+            .collect();
+        assert!(slots.take("10.9.9.9".parse().unwrap()).is_none(), "connection 257 is refused");
+        assert!(slots.take("::1".parse().unwrap()).is_some_and(|s| s.is_none()), "loopback still connects");
+        drop(held);
+        assert!(slots.take("10.9.9.9".parse().unwrap()).is_some());
+    }
+
+    #[test]
+    fn slots_are_per_ip_loopback_exempt_and_freed_on_drop() {
+        let slots = Slots::default();
+        let a: IpAddr = "10.0.0.1".parse().unwrap();
+        let b: IpAddr = "10.0.0.2".parse().unwrap();
+        let held: Vec<_> = (0..PRE_AUTH_SLOTS).map(|_| slots.take(a).unwrap()).collect();
+        assert!(slots.take(a).is_none(), "an IP past its cap is refused");
+        assert!(slots.take(b).is_some(), "another IP is unaffected");
+        assert!(slots.take("::ffff:10.0.0.1".parse().unwrap()).is_none(), "a v4-mapped v6 address is the same IP");
+        for _ in 0..100 {
+            assert!(slots.take("127.0.0.1".parse().unwrap()).is_some_and(|s| s.is_none()), "loopback is exempt");
+        }
+        drop(held);
+        assert!(slots.take(a).is_some(), "slots come back");
+        assert!(slots.0.lock().unwrap().is_empty(), "no leaked entries");
+    }
+
+    #[tokio::test]
+    async fn the_origin_probe_header_gets_a_403() {
+        let addr = start().await;
+        let (_s, status) = raw(addr, &format!("x-patchbay-origin: https://evil.example\r\n{}", auth_header())).await;
+        assert!(status.contains("403"), "{status}");
+        let (_s, status) = raw(addr, &format!("x-patchbay-origin: http://{addr}\r\n{}", auth_header())).await;
+        assert!(status.contains("101"), "{status}");
+    }
+
+    /// End to end through `serve_listener`: the 9th connection from one IP is dropped unread, also
+    /// when the eight are stalled request bodies; a slot frees when its connection ends; and the
+    /// server closes after each response, so a finished request does not park a connection.
+    #[tokio::test]
+    async fn the_connection_cap_holds_for_stalled_bodies_and_frees_on_close() {
+        let dir = crate::test_support::short_dir("web-slots");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(crate::db::Db::open(&dir.join("db.sqlite")).unwrap());
+        let mesh = crate::mesh::Mesh::new(db.clone(), dir.clone(), Arc::new(crate::mesh::keys::MemKeyStore::default())).unwrap();
+        let emit: crate::mesh::node::UiSink = Arc::new(|_: &str, _: Value| {});
+        let ctx = Ctx {
+            state: AppState::new(db, dir, mesh, emit),
+            events: tokio::sync::broadcast::channel(16).0,
+            ui: Arc::new(Ui::Dir(PathBuf::new())),
+            token: TOKEN.into(),
+            devices: None,
+            epoch: 0,
+        };
+        let app = Router::new().route("/ws", get(ws)).route("/claim", post(|_: axum::body::Bytes| async { "ok" })).with_state(ctx);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let slots = Slots::counting_loopback();
+        tokio::spawn(serve_listener(l, app, slots.clone()));
+        let mut held = Vec::new();
+        for _ in 0..PRE_AUTH_SLOTS {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            // A full head promising a body that never comes.
+            s.write_all(format!("POST /claim HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 10\r\n\r\n").as_bytes()).await.unwrap();
+            held.push(s);
+        }
+        while slots.0.lock().unwrap().values().sum::<usize>() < PRE_AUTH_SLOTS {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut ninth = TcpStream::connect(addr).await.unwrap();
+        let mut b = [0u8; 8];
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(3), ninth.read(&mut b)).await, Ok(Ok(0) | Err(_))), "ninth was held");
+        // Finishing one stalled body ends its request and its connection; the slot comes back.
+        let mut first = held.remove(0);
+        first.write_all(&[b'x'; 10]).await.unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), first.read_to_end(&mut out)).await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 200"), "server must answer then close");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while sem.available_permits() != PRE_AUTH_SLOTS {
-            assert!(std::time::Instant::now() < deadline, "leaked permits: {} of {PRE_AUTH_SLOTS}", sem.available_permits());
+        loop {
+            let mut again = TcpStream::connect(addr).await.unwrap();
+            again.write_all(format!("GET /nope HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes()).await.unwrap();
+            let mut buf = [0u8; 16];
+            if matches!(again.read(&mut buf).await, Ok(n) if n > 0) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "slot did not free");
+        }
+    }
+
+    /// A peer that requests a big response and never reads it loses its connection at the deadline.
+    #[tokio::test]
+    async fn a_stalled_reader_is_cut_and_its_slot_freed() {
+        let big = || async { axum::body::Body::from(vec![b'a'; 64 * 1024 * 1024]) };
+        let app = Router::new().route("/big", get(big));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let slots = Slots::counting_loopback();
+        tokio::spawn(serve_listener_for(l, app, slots.clone(), Duration::from_secs(1)));
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("GET /big HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes()).await.unwrap();
+        // Never read. The slot is held until the deadline, then freed.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(slots.0.lock().unwrap().values().sum::<usize>(), 1, "held while the response is stuck");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !slots.0.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "slot not freed after the connection deadline");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// An upgraded socket no longer holds a pre-auth slot: more than the cap can be signed in at once.
+    #[tokio::test]
+    async fn signed_in_sockets_do_not_count_against_the_cap() {
+        let addr = start().await;
+        let mut socks = Vec::new();
+        for _ in 0..PRE_AUTH_SLOTS + 4 {
+            socks.push(authed(addr).await);
+        }
+        let (_s, status) = raw(addr, &auth_header()).await;
+        assert!(status.contains("101"), "{status}");
+    }
+
+    /// The 101 selects only `patchbay.v1`; the credential-bearing subprotocol is never echoed.
+    #[tokio::test]
+    async fn the_credential_subprotocol_is_not_echoed() {
+        let addr = start().await;
+        let hex: String = TOKEN.bytes().map(|b| format!("{b:02x}")).collect();
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /ws HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: {WS_PROTOCOL}, {AUTH_PROTOCOL_PREFIX}{hex}\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 1024];
+        let n = s.read(&mut buf).await.unwrap();
+        let head = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+        assert!(head.starts_with("http/1.1 101"), "{head}");
+        let protos: Vec<_> = head.lines().filter(|l| l.starts_with("sec-websocket-protocol:")).collect();
+        assert_eq!(protos, ["sec-websocket-protocol: patchbay.v1"], "{head}");
+        assert!(!head.contains(&hex), "credential echoed");
+    }
+
+    /// A device removed after its credential was accepted but before the upgrade completes gets a
+    /// socket that closes without ever saying `ready` (the recheck in `conn`).
+    #[tokio::test]
+    async fn a_revoke_between_sign_in_and_upgrade_closes_without_ready() {
+        let (st, dir) = state("web-revoke-race");
+        let devices = Arc::new(Devices::load(&dir));
+        devices.open();
+        let p = devices.start_pairing();
+        let claim = devices.claim(&p.secret, "ua").unwrap();
+        devices.finish("iPad").unwrap();
+        let Poll::Paired(cred) = devices.poll(&claim) else { panic!("not paired") };
+        let ctx = Ctx {
+            state: st,
+            events: tokio::sync::broadcast::channel(4).0,
+            ui: Arc::new(Ui::Dir(PathBuf::new())),
+            token: "t".into(),
+            devices: Some(devices.clone()),
+            epoch: devices.epoch(),
+        };
+        async fn racing(State(ctx): State<Ctx>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
+            let id = credential(&headers).and_then(|c| sign_in(&ctx, &c)).unwrap();
+            // The revoke lands after sign-in, before the upgrade completes.
+            ctx.devices.as_ref().unwrap().remove(&id).unwrap();
+            upgrade_signed_in(ctx, upgrade, id)
+        }
+        let app = Router::new().route("/ws", get(racing)).with_state(ctx);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(serve_listener(l, app, Slots::default()));
+        let mut ws = dial(&format!("ws://{addr}/ws"), &cred).await.unwrap();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), ws.next()).await.expect("socket stayed open") {
+                None | Some(Err(_)) => break,
+                Some(Ok(m)) if m.is_close() => break,
+                Some(Ok(m)) => assert!(!m.to_text().unwrap_or_default().contains("ready"), "revoked device got ready"),
+            }
+        }
+    }
+
+    /// Both listeners must go through `serve_listener`; a bare `axum::serve` loses the timeout and cap.
+    #[test]
+    fn both_listeners_use_the_protected_serve() {
+        let bare = ["axum::", "serve("].concat();
+        let web = include_str!("web.rs");
+        assert!(!web[..web.find("#[cfg(test)]").unwrap()].contains(&bare));
+        assert!(!include_str!("browser_access.rs").contains(&bare));
+        assert!(include_str!("browser_access.rs").contains("serve_listener"));
+    }
+
+    /// Once signed in, pings are answered and commands still run.
+    #[tokio::test]
+    async fn an_authed_socket_survives_pings() {
+        let addr = start().await;
+        let mut c = authed(addr).await;
+        c.send(Tm::Ping(vec![1].into())).await.unwrap();
+        c.send(Tm::text(json!({ "id": 7, "cmd": "no_such_cmd", "args": {} }).to_string())).await.unwrap();
+        reply_id(&mut c, 7).await;
     }
 }

@@ -4152,6 +4152,8 @@ dependencies = [
  "gdkwayland-sys",
  "gtk",
  "hex",
+ "hyper",
+ "hyper-util",
  "if-addrs",
  "ignore",
  "image",
