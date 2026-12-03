@@ -1353,6 +1353,12 @@ async fn the_host_rechecks_a_forwarded_call_against_the_phones_own_record() {
         .rpc(&bn, "code.set_permission_mode", json!({ "id": sid, "mode": "always-approve", "origin": "ghost" }))
         .await;
     assert!(format!("{:#}", e.unwrap_err()).contains("hasn't synced"));
+    // The snapshot a phone asks of its gateway reaches the host stamped, so it is judged there too.
+    p.client.rpc("remote.snapshot", json!({ "id": sid, "catchUp": true })).await.unwrap();
+    let e = a.state.mesh.rpc(&bn, "code.attach", json!({ "id": sid, "catchUp": true, "origin": "ghost" })).await;
+    assert!(format!("{:#}", e.unwrap_err()).contains("hasn't synced"));
+    let e = a.state.mesh.rpc(&bn, "chat.cancel", json!({ "conversationId": "c1", "origin": "ghost" })).await;
+    assert!(format!("{:#}", e.unwrap_err()).contains("hasn't synced"));
     // Listing folders and host info are judged the same way: no record, or a stricter one, is refused.
     for method in ["fs.dirs", "host.info", "code.new_options"] {
         let e = a.state.mesh.rpc(&bn, method, json!({ "origin": "ghost" })).await;

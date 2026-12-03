@@ -362,7 +362,9 @@ pub(crate) async fn call(state: &AppState, from: &str, method: &str, p: &Value) 
             let conv = s("conversationId")?;
             match state.mesh.streamer_of(&conv).filter(|n| n != state.mesh.node_id()) {
                 Some(node) => {
-                    state.mesh.rpc(&node, "chat.cancel", json!({ "conversationId": conv })).await?;
+                    let mut params = json!({ "conversationId": conv });
+                    stamp(state, from, &node, &mut params)?;
+                    state.mesh.rpc(&node, "chat.cancel", params).await?;
                 }
                 None => state.chat.cancel(&conv),
             }
@@ -385,7 +387,7 @@ pub(crate) async fn call(state: &AppState, from: &str, method: &str, p: &Value) 
             let has = db.code_transcript(&id)?.is_some_and(|t| !t.is_empty());
             // `catchUp`: this gateway's own record of the turn has holes, so the session's host
             // adds what happened since its last finished turn (`caughtUp` when it did).
-            let (attach, caught_up) = attach_any(state, &id, p["catchUp"] == true).await;
+            let (attach, caught_up) = attach_any(state, from, &id, p["catchUp"] == true).await?;
             json!({ "attach": attach, "hasTranscript": has, "caughtUp": caught_up })
         }
         "remote.code" => forward_code(state, from, p).await?,
@@ -687,15 +689,17 @@ fn show_here(state: &AppState, phone: &str, conv: &str) -> chat::ChatSink {
 }
 
 /// What a window opening the session needs, from wherever it runs.
-async fn attach_any(state: &AppState, id: &str, catch_up: bool) -> (Value, bool) {
+async fn attach_any(state: &AppState, from: &str, id: &str, catch_up: bool) -> Result<(Value, bool)> {
     let offline = json!({ "running": false, "busy": false, "events": [], "offline": true });
-    match remote_host(state, id) {
+    Ok(match remote_host(state, id) {
         Ok(None) => (code_attach_local(state, id), false),
         Ok(Some(host)) if state.mesh.connected(&host) => {
             // The host's own event ring holds its turn whole, which this gateway's may not (its
             // link to the host dropped, or it started after the turn did). The answer then
             // carries the events since the last finished turn, and the host's point to continue from.
-            let p = json!({ "id": id, "catchUp": catch_up, "history": false });
+            let mut p = json!({ "id": id, "catchUp": catch_up, "history": false });
+            // On the phone's behalf: the host judges it like a direct `remote.code` attach (R1).
+            stamp(state, from, &host, &mut p)?;
             match state.mesh.rpc(&host, "code.attach", p).await {
                 // An older host ignores the request and answers without a point.
                 Ok(v) => {
@@ -706,7 +710,7 @@ async fn attach_any(state: &AppState, id: &str, catch_up: bool) -> (Value, bool)
             }
         }
         _ => (offline, false),
-    }
+    })
 }
 
 /// Run a Code command here when this node hosts the session, else pass it to the host.

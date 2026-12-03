@@ -4457,6 +4457,10 @@ impl mesh::RpcHandler for MeshRpc {
                 Ok(json!(url))
             }
             "chat.cancel" => {
+                // Passed on for a phone: the host re-checks it like the turn it cancels.
+                if p["origin"].is_string() {
+                    gateway::host_gate(&state.db, "remote.chat_cancel", &p)?;
+                }
                 state.chat.cancel(param(&p, "conversationId")?);
                 Ok(Value::Null)
             }
