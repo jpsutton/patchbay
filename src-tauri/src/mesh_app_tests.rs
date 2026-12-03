@@ -3410,9 +3410,23 @@ async fn phone_rejects_but_cannot_approve_join_requests() {
     until("charlie joins", 10, || c.state.mesh.is_member()).await;
     assert_eq!(members::get(&c.state.db, &cid).unwrap().unwrap().approver, b.state.mesh.node_id(), "a computer's signature");
     until("request clears", 10, || !waiting(&cid)).await;
-    // A forged phone-signed record is refused by the computer too (mesh.admit), not only the gateway.
-    let forged = members::get(&c.state.db, &cid).unwrap().unwrap();
-    assert!(members::verify_record(&a.state.db, &forged).unwrap());
+
+    // A phone-signed admission of a waiting phone is refused by the computer itself (admit_record
+    // and mesh.admit), not only by the gateway.
+    let p2 = phone();
+    let p2id = p2.client.node_id();
+    p2.client.join(&url_a, PASS, "pocket2").unwrap();
+    until("second phone's request", 10, || {
+        a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == p2id && r["role"] == "remote")
+    })
+    .await;
+    let rogue = patchbay_mesh::keys::Identity::generate().unwrap();
+    let by_phone = a.state.mesh.signed_admission_for_test(&p2id, &pid, &rogue, Some(members::ROLE_REMOTE));
+    let err = format!("{:#}", a.state.mesh.admit_record_for_test(by_phone.clone()).unwrap_err());
+    assert!(err.contains(patchbay_mesh::member::PHONE_CANNOT_APPROVE), "admit_record: {err}");
+    let err = format!("{:#}", a.state.mesh.serve_rpc_for_test(&pid, "mesh.admit", json!({ "record": by_phone })).await.unwrap_err());
+    assert!(err.contains(patchbay_mesh::member::PHONE_CANNOT_APPROVE), "mesh.admit: {err}");
+    a.state.mesh.reject(&p2id).await.unwrap();
 
     // And it can turn one away.
     d.state.mesh.join(&url_a, PASS, "d").unwrap();

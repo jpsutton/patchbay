@@ -172,8 +172,8 @@ pub fn verify_against(known: &[Member], m: &Member) -> anyhow::Result<bool> {
         let key = if by == &m.node_id {
             m.sign_pub.clone()
         } else {
-            if known.iter().any(|x| &x.node_id == by && x.is_observer()) {
-                anyhow::bail!("{} was removed by an observer", m.node_id);
+            if known.iter().any(|x| &x.node_id == by && x.is_phone()) {
+                anyhow::bail!("{} was removed by a phone", m.node_id);
             }
             match key_of(by) {
                 Some(k) => k,
@@ -258,6 +258,11 @@ mod tests {
         assert!(verify_against(&[founder.clone(), obs.clone(), other.clone()], &other).is_err());
         let mut left = obs.clone();
         left.mark_removed("o", &o);
-        assert!(verify_against(&[founder, obs], &left).unwrap(), "an observer may still remove itself");
+        assert!(verify_against(&[founder.clone(), obs], &left).unwrap(), "an observer may still remove itself");
+        // A remote phone can't remove another member either.
+        let rp = Member::admit("f", &f, "mesh", "r", "phone", &o.sign_pub_hex(), "n", Some(ROLE_REMOTE));
+        let mut gone = Member::admit("f", &f, "mesh", "d", "desk3", "s", "n", None);
+        gone.mark_removed("r", &o);
+        assert!(verify_against(&[founder, rp, gone.clone()], &gone).is_err());
     }
 }

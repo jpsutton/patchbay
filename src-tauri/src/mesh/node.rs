@@ -228,17 +228,17 @@ impl LocalDefaults for Defaults {
 #[cfg(test)]
 impl Mesh {
     /// An admission of the node waiting here, signed by `signer` as `signer_id`.
-    pub(super) fn signed_admission_for_test(&self, node_id: &str, signer_id: &str, signer: &Identity, role: Option<&str>) -> Member {
+    pub(crate) fn signed_admission_for_test(&self, node_id: &str, signer_id: &str, signer: &Identity, role: Option<&str>) -> Member {
         let st = self.0.st.lock().unwrap();
         let p = st.pending.get(node_id).expect("pending request");
         Member::admit(signer_id, signer, &self.0.mesh_id().unwrap(), node_id, &p.name, &p.sign_pub, &p.noise_pub, role)
     }
 
-    pub(super) fn admit_record_for_test(&self, rec: Member) -> Result<()> {
+    pub(crate) fn admit_record_for_test(&self, rec: Member) -> Result<()> {
         self.0.admit_record(rec)
     }
 
-    pub(super) async fn serve_rpc_for_test(&self, from: &str, method: &str, params: Value) -> Result<Value> {
+    pub(crate) async fn serve_rpc_for_test(&self, from: &str, method: &str, params: Value) -> Result<Value> {
         self.0.clone().serve_rpc(from.to_owned(), method.to_owned(), params).await
     }
 }
@@ -1843,11 +1843,11 @@ impl Inner {
         let approver = members::get(&self.db, &rec.approver)?
             .filter(|m| m.mesh_id == mesh_id && !m.is_removed())
             .ok_or_else(|| anyhow!("the approver isn't a member"))?;
-        if !rec.admission_valid(&approver.sign_pub) {
-            bail!("bad admission signature");
-        }
         if approver.is_phone() {
             bail!("{}", patchbay_mesh::member::PHONE_CANNOT_APPROVE);
+        }
+        if !rec.admission_valid(&approver.sign_pub) {
+            bail!("bad admission signature");
         }
         members::upsert(&self.db, &rec)?;
         self.changed.send_modify(|v| *v += 1);
