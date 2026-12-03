@@ -85,8 +85,10 @@ fn session_target<'a>(method: &str, params: &'a Value) -> Option<&'a str> {
     if method == "remote.code" { params["params"]["id"].as_str() } else { params["id"].as_str() }
 }
 
-fn conversation_target(params: &Value) -> Option<&str> {
-    params["conversationId"].as_str().or_else(|| params["id"].as_str())
+/// The conversation a call acts on: exactly the field its handler reads (`update_conversation` takes
+/// `id`; the rest `conversationId`), so a call naming two cannot be judged on one and run on the other.
+fn conversation_target<'a>(method: &str, params: &'a Value) -> Option<&'a str> {
+    if method == "remote.update_conversation" { params["id"].as_str() } else { params["conversationId"].as_str() }
 }
 
 /// Refuse a call `scope` does not allow. Default deny: a method with no class is refused to every
@@ -115,7 +117,7 @@ pub(crate) fn scope_allows(db: &crate::db::Db, from: &str, scope: &Scope, method
             patchbay_mesh::scope::Class::DriveSession => owned_session(session_target(method, params))?,
             // The list of streams has no one conversation to name: the handler filters it.
             patchbay_mesh::scope::Class::Chat if method == "remote.streams" => {}
-            _ => owned_chat(conversation_target(params))?,
+            _ => owned_chat(conversation_target(method, params))?,
         },
     }
     // A limited device never chooses an approval mode: a new session takes the host's preference.
@@ -127,13 +129,32 @@ pub(crate) fn scope_allows(db: &crate::db::Db, from: &str, scope: &Scope, method
     // A message it names (a parent to branch from, one to regenerate) must be in the conversation it
     // owns: the history is built by following parents, which would otherwise reach another chat.
     if class == patchbay_mesh::scope::Class::Chat && method != "remote.streams" {
-        if let Some(conv) = conversation_target(params) {
+        if let Some(conv) = conversation_target(method, params) {
             for key in ["parentId", "userMessageId", "messageId"] {
                 if let Some(msg) = params[key].as_str().filter(|m| !m.is_empty()) {
                     if db.message_conversation(msg)?.as_deref() != Some(conv) {
                         bail!("that message isn't in this conversation");
                     }
                 }
+            }
+        }
+    }
+    // An attachment that is part of a chat is visible only with that chat; one that is part of none
+    // (a Code session's image) is as readable as the sessions are.
+    if method == "remote.thumbnail" || method == "mesh.file" {
+        let ids = if method == "remote.thumbnail" {
+            params["id"].as_str().map(|i| vec![i.to_owned()]).unwrap_or_default()
+        } else {
+            params["sha"].as_str().map(|h| db.attachment_ids_by_sha(h)).transpose()?.unwrap_or_default()
+        };
+        // An id or hash that names no attachment here is refused rather than guessed at.
+        if ids.is_empty() {
+            return Err(deny());
+        }
+        for id in ids {
+            let convs = db.attachment_conversations(&id)?;
+            if !convs.is_empty() && !convs.iter().any(|c| visible_conversation(db, from, scope, c)) {
+                return Err(anyhow!("that attachment belongs to a conversation you can't see"));
             }
         }
     }

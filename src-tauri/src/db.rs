@@ -908,6 +908,25 @@ impl Db {
             .optional()?)
     }
 
+    /// Ids of the stored attachments with this content hash.
+    pub fn attachment_ids_by_sha(&self, sha: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT id FROM attachments WHERE sha256 = ?1")?;
+        let rows = stmt.query_map([sha], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The conversations whose messages carry this attachment (none: it is not part of any chat).
+    pub fn attachment_conversations(&self, attachment_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT m.conversation_id FROM message_attachments ma JOIN messages m ON m.id = ma.message_id
+             WHERE ma.attachment_id = ?1",
+        )?;
+        let rows = stmt.query_map([attachment_id], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The conversation a message belongs to, if it exists here.
     pub fn message_conversation(&self, id: &str) -> Result<Option<String>> {
         Ok(self.conn().query_row("SELECT conversation_id FROM messages WHERE id = ?1", [id], |r| r.get::<_, String>(0)).optional()?)
