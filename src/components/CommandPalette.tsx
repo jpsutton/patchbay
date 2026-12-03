@@ -27,6 +27,9 @@ function Snippet({ text }: { text: string }) {
   );
 }
 
+/** `next` unless it says what `prev` does: a poll that finds nothing new must not reset the highlighted row. */
+const keepIfSame = <T,>(prev: T[], next: T[]) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next);
+
 export function CommandPalette() {
   const open = useStore((s) => s.paletteOpen);
   const setOpen = useStore((s) => s.setPaletteOpen);
@@ -37,6 +40,8 @@ export function CommandPalette() {
   // Hits in Code sessions' transcripts; `pending`: sessions the indexer has not read yet.
   const [codeHits, setCodeHits] = useState<CodeSearchHit[]>([]);
   const [pending, setPending] = useState(0);
+  // Bumped to ask again while the indexer is still catching up.
+  const [again, setAgain] = useState(0);
   const [idx, setIdx] = useState(0);
   const list = useRef<HTMLDivElement>(null);
 
@@ -60,12 +65,12 @@ export function CommandPalette() {
     // An answer for an older query must not replace the newer one's.
     let stale = false;
     const t = setTimeout(() => {
-      api.searchMessages(q, 30).then((h) => !stale && setHits(h)).catch(() => !stale && setHits([]));
+      api.searchMessages(q, 30).then((h) => !stale && setHits((p) => keepIfSame(p, h))).catch(() => !stale && setHits([]));
       api
         .searchCodeSessions(q, 20)
         .then((r) => {
           if (stale) return;
-          setCodeHits(r.hits);
+          setCodeHits((p) => keepIfSame(p, r.hits));
           setPending(r.pending);
         })
         .catch(() => {
@@ -78,7 +83,13 @@ export function CommandPalette() {
       stale = true;
       clearTimeout(t);
     };
-  }, [q, open]);
+  }, [q, open, again]);
+  // While the host indexes older sessions, look again so their hits turn up and the count runs down.
+  useEffect(() => {
+    if (!open || pending === 0) return;
+    const t = setTimeout(() => setAgain((n) => n + 1), 2500);
+    return () => clearTimeout(t);
+  }, [open, pending, again]);
 
   const close = () => setOpen(false);
 

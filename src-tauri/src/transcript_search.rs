@@ -5,8 +5,10 @@
 //! reader sees (messages, thoughts, notices, tool titles and output) is kept in an FTS5 table
 //! (`code_fts`), built and refreshed in the background: one session at a time, parsing outside the
 //! database lock, so neither the UI nor a search waits on it. A session is stale when its saved
-//! transcript changed size or its `updated_at` moved since it was indexed; that catches every writer
-//! (the window's save, a handoff, mesh sync), none of which needs to know the index exists.
+//! transcript was written (a trigger counts writes in `transcript_rev`) since it was indexed; that
+//! catches every writer (the window's save, a handoff, mesh sync), none of which needs to know the
+//! index exists. Coverage is bounded: the start of each message (32 KiB), of each tool output (4 KiB),
+//! and 1 MiB per session.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +19,9 @@ use crate::db::Db;
 
 /// Most text kept per session, in bytes.
 const TEXT_MAX: usize = 1024 * 1024;
+/// Most of one message kept, in bytes: a pasted log must not use up the session's room (or end the
+/// indexing of everything after it). What is searchable is the start of each message.
+const ENTRY_MAX: usize = 32 * 1024;
 /// Most of one tool call's output kept, in bytes: the start of a long log is what a search is for.
 const OUTPUT_MAX: usize = 4 * 1024;
 /// Sessions indexed per round before the indexer yields; each is a short lock, not one long one.
@@ -44,15 +49,25 @@ pub fn search_text(json: &str) -> String {
                 _ => None,
             };
             if let Some(t) = text.filter(|t| !t.trim().is_empty()) {
+                let t = cut(&t, ENTRY_MAX);
                 if out.len() + t.len() + 1 > TEXT_MAX {
                     return out;
                 }
-                out.push_str(&t);
+                out.push_str(t);
                 out.push('\n');
             }
         }
     }
     out
+}
+
+/// `s` cut to at most `max` bytes, on a character boundary.
+fn cut(s: &str, max: usize) -> &str {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 fn tool_text(tc: &Value) -> String {
@@ -81,11 +96,7 @@ fn tool_text(tc: &Value) -> String {
         if room == 0 {
             break;
         }
-        let mut end = p.len().min(room);
-        while !p.is_char_boundary(end) {
-            end -= 1;
-        }
-        s.push_str(&p[..end]);
+        s.push_str(cut(p, room));
         s.push('\n');
     }
     s
@@ -96,10 +107,13 @@ pub fn index_next(db: &Db) -> anyhow::Result<bool> {
     let Some(stale) = db.stale_code_search(1)?.into_iter().next() else {
         return Ok(false);
     };
-    let json = db.code_transcript(&stale.id)?.unwrap_or_default();
-    // Outside the database lock: a 4 MiB parse must not hold up a search or a save.
+    let Some((rev, json)) = db.code_transcript_rev(&stale.id)? else {
+        return Ok(true);
+    };
+    // Outside the database lock: a 4 MiB parse must not hold up a search or a save. The entry carries the
+    // revision of the text it was made from, so a write made meanwhile leaves it stale, to be done again.
     let text = search_text(&json);
-    db.put_code_search(&stale.id, stale.bytes, stale.updated_at, &text)?;
+    db.put_code_search(&stale.id, rev, &text)?;
     Ok(true)
 }
 
@@ -234,12 +248,21 @@ mod tests {
         })
         .unwrap();
         assert_eq!(db.search_code_sessions("omega", 10).unwrap().pending, 1, "a changed transcript is noticed");
+        // A rewrite to text of exactly the same size, with nothing else touched, is noticed too.
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE code_sessions SET transcript_json = replace(transcript_json, 'omega', 'sigma') WHERE id = ?1",
+                rusqlite::params![a],
+            )
+        })
+        .unwrap();
         catch_up(&db);
-        assert_eq!(db.search_code_sessions("omega", 10).unwrap().hits.len(), 1);
+        assert_eq!(db.search_code_sessions("sigma", 10).unwrap().hits.len(), 1);
+        assert!(db.search_code_sessions("omega", 10).unwrap().hits.is_empty(), "the rewrite replaced the text");
         assert!(db.search_code_sessions("alpha", 10).unwrap().hits.is_empty(), "the old text is gone, not kept beside the new");
         // Deleting the session removes its index entry and its FTS row.
         db.delete_code_session(&a).unwrap();
-        assert!(db.search_code_sessions("omega", 10).unwrap().hits.is_empty());
+        assert!(db.search_code_sessions("sigma", 10).unwrap().hits.is_empty());
         let rows: i64 = db.with_conn(|c| c.query_row("SELECT (SELECT count(*) FROM code_fts) + (SELECT count(*) FROM code_search_index)", [], |r| r.get(0))).unwrap();
         assert_eq!(rows, 0);
         let _ = std::fs::remove_dir_all(&dir);
@@ -286,6 +309,20 @@ mod tests {
         let r = db.search_code_sessions("sits needle", 10).unwrap();
         assert!(r.hits[0].snippet.contains("\u{1}sits\u{2}"), "{}", r.hits[0].snippet);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_huge_message_does_not_end_the_indexing_of_the_rest() {
+        let big = "z".repeat(3 * ENTRY_MAX);
+        let j = json!({ "entries": [
+            { "kind": "user", "text": "before the paste" },
+            { "kind": "user", "text": big },
+            { "kind": "agent", "text": "after the paste" }
+        ] })
+        .to_string();
+        let t = search_text(&j);
+        assert!(t.contains("before the paste") && t.contains("after the paste"), "later messages are kept");
+        assert!(t.len() < 2 * ENTRY_MAX, "the paste was cut to its start: {}", t.len());
     }
 
     #[test]

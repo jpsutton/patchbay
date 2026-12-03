@@ -273,15 +273,20 @@ CREATE TABLE IF NOT EXISTS session_launch_history (
 );
 "#, r#"
 -- Search across Code sessions' saved transcripts (pb-20261203-03). Local and derived: rebuilt in the
--- background from `code_sessions.transcript_json` (transcript_search.rs), never synced. `code_search_index`
--- says what was indexed (the transcript's size and the session's updated_at then), so a changed or
--- missing entry is found by comparing; its `rid` is the FTS row. Deleting a session drops both.
+-- background from `code_sessions.transcript_json` (transcript_search.rs), never synced. `transcript_rev`
+-- counts writes to that cell (a trigger, so the window's save, a handoff and mesh sync all count, and
+-- a same-size rewrite does too); `code_search_index.rev` is the one a session was indexed at, so a
+-- missing or different entry is the whole definition of stale. Its `rid` is the FTS row. Deleting a
+-- session drops both.
+ALTER TABLE code_sessions ADD COLUMN transcript_rev INTEGER NOT NULL DEFAULT 0;
+CREATE TRIGGER code_sessions_transcript_rev AFTER UPDATE OF transcript_json ON code_sessions BEGIN
+    UPDATE code_sessions SET transcript_rev = transcript_rev + 1 WHERE id = new.id;
+END;
 CREATE VIRTUAL TABLE code_fts USING fts5(content);
 CREATE TABLE code_search_index (
     rid INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL UNIQUE REFERENCES code_sessions(id) ON DELETE CASCADE,
-    bytes INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    rev INTEGER NOT NULL
 );
 CREATE TRIGGER code_search_index_ad AFTER DELETE ON code_search_index BEGIN
     DELETE FROM code_fts WHERE rowid = old.rid;
@@ -619,8 +624,6 @@ pub struct CodeSearch {
 /// A session whose index entry is missing or out of date.
 pub struct StaleCodeSearch {
     pub id: String,
-    pub bytes: i64,
-    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1125,8 +1128,9 @@ impl Db {
         let terms: Vec<String> = query.split_whitespace().map(|t| t.replace('"', "")).filter(|t| !t.is_empty()).collect();
         // The snippet is cut here, not by FTS5's `snippet()`: that one costs seconds for a word found tens of
         // thousands of times in one transcript (measured: 4 s a row at 36 000 hits). The window is a substring
-        // around the longest term; only the newest `limit` sessions are cut, after they are picked.
-        let focus = terms.iter().max_by_key(|t| t.chars().count()).map(|t| t.to_lowercase()).unwrap_or_default();
+        // around the longest term (ASCII-lowercased, as SQLite's `lower()` is; a non-ASCII term gets a window from the
+        // start of the text); only the newest `limit` sessions are cut, after they are picked.
+        let focus = terms.iter().max_by_key(|t| t.chars().count()).map(|t| t.to_ascii_lowercase()).unwrap_or_default();
         let mut stmt = conn.prepare(
             "SELECT s.id, s.title, s.cwd, substr(code_fts.content, max(1, instr(lower(code_fts.content), ?3) - 40), 140),
                     max(1, instr(lower(code_fts.content), ?3) - 40) > 1, s.updated_at
@@ -1152,11 +1156,9 @@ impl Db {
         Ok(CodeSearch { hits: rows.collect::<rusqlite::Result<_>>()?, pending })
     }
 
-    // `octet_length` reads the cell's size from its header; `length` or a CAST would read all of every transcript
-    // (measured: 0.1 ms against 200-500 ms for 300 sessions of 3 MB), and this runs at every search and poll.
+    // Stale: never indexed, or written since (`transcript_rev`, bumped by a trigger on every write to the cell).
     const STALE: &'static str = "FROM code_sessions s LEFT JOIN code_search_index i ON i.session_id = s.id
-         WHERE s.transcript_json IS NOT NULL
-           AND (i.rid IS NULL OR i.bytes != octet_length(s.transcript_json) OR i.updated_at != s.updated_at)";
+         WHERE s.transcript_json IS NOT NULL AND (i.rid IS NULL OR i.rev != s.transcript_rev)";
 
     fn stale_count(conn: &Connection) -> Result<i64> {
         Ok(conn.query_row(&format!("SELECT count(*) {}", Self::STALE), [], |r| r.get(0))?)
@@ -1166,16 +1168,26 @@ impl Db {
     pub fn stale_code_search(&self, limit: usize) -> Result<Vec<StaleCodeSearch>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
-            "SELECT s.id, octet_length(s.transcript_json), s.updated_at {} ORDER BY s.updated_at DESC LIMIT ?1",
+            "SELECT s.id {} ORDER BY s.updated_at DESC LIMIT ?1",
             Self::STALE
         ))?;
-        let rows = stmt.query_map([limit as i64], |r| Ok(StaleCodeSearch { id: r.get(0)?, bytes: r.get(1)?, updated_at: r.get(2)? }))?;
+        let rows = stmt.query_map([limit as i64], |r| Ok(StaleCodeSearch { id: r.get(0)? }))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Replace a session's index entry with `text`, read from a transcript of `bytes` bytes when the
-    /// session's `updated_at` was `updated_at`.
-    pub fn put_code_search(&self, id: &str, bytes: i64, updated_at: i64, text: &str) -> Result<()> {
+    /// A session's saved transcript with the revision it is at, read together so an index entry made from
+    /// it carries the revision of the text it was made from.
+    pub fn code_transcript_rev(&self, id: &str) -> Result<Option<(i64, String)>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT transcript_rev, transcript_json FROM code_sessions WHERE id = ?1", [id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default()))
+            })
+            .optional()?)
+    }
+
+    /// Replace a session's index entry with `text`, read from its transcript at revision `rev`.
+    pub fn put_code_search(&self, id: &str, rev: i64, text: &str) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         // Dropping the entry drops its FTS row (the trigger); a session deleted meanwhile has nothing to add.
@@ -1183,8 +1195,8 @@ impl Db {
         let exists: bool = tx.query_row("SELECT count(*) > 0 FROM code_sessions WHERE id = ?1", [id], |r| r.get(0))?;
         if exists {
             tx.execute(
-                "INSERT INTO code_search_index (session_id, bytes, updated_at) VALUES (?1, ?2, ?3)",
-                params![id, bytes, updated_at],
+                "INSERT INTO code_search_index (session_id, rev) VALUES (?1, ?2)",
+                params![id, rev],
             )?;
             let rid = tx.last_insert_rowid();
             tx.execute("INSERT INTO code_fts (rowid, content) VALUES (?1, ?2)", params![rid, text])?;
@@ -1862,7 +1874,6 @@ impl Db {
     }
 }
 
-/// Turn free text into an FTS5 query: each term quoted, the last one a prefix match.
 /// `window` (a stretch of a transcript's text) on one line, each of `terms` wrapped in \u{1}…\u{2} (ASCII
 /// case-insensitive), and a leading `…` when `cut` says it starts mid-text.
 fn mark_snippet(window: &str, terms: &[String], cut: bool) -> String {
@@ -1897,6 +1908,7 @@ fn mark_snippet(window: &str, terms: &[String], cut: bool) -> String {
     out
 }
 
+/// Turn free text into an FTS5 query: each term quoted, the last one a prefix match.
 fn fts_query(q: &str) -> Option<String> {
     let terms: Vec<String> = q
         .split_whitespace()
