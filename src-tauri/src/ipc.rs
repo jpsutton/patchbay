@@ -453,12 +453,13 @@ pub mod server {
             let turns = {
                 let mut g = self.log();
                 g.revoked = true;
-                let turns = std::mem::take(&mut g.turns);
-                turns.iter().for_each(release);
-                turns
+                std::mem::take(&mut g.turns)
             };
+            // Their ids stay claimed until each is stopped, so no other connection can open
+            // one under an id whose stale `term_close` would then close the new owner's.
             for t in turns {
-                stop(state, t).await;
+                stop(state, t.clone()).await;
+                release(&t);
             }
         }
     }
