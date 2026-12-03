@@ -14,6 +14,7 @@ import {
   currentHostExtent,
   openLinked,
   reportHostExtent,
+  restoreSplit,
   splitFits,
   otherSide,
   paneKeys,
@@ -149,19 +150,32 @@ eq(restorePanes(["a", "b", "c"], live, 2), ["a", "b"], "remote: restore caps at 
 
 console.log("panes: ok");
 
-// --- session links (pb-20261203-01): beside when a pane is free, else switch and replace nothing ---
+// --- session links (pb-20261203-01): beside when a pane is free; else alone, with the split remembered ---
 {
   const fits = () => true;
-  eq(openLinked(st([], "a"), "b", 4, fits), st(["a", "b"], "b"), "single view: opens beside");
-  eq(openLinked(st(["a", "b"], "a"), "c", 4, fits), st(["a", "c", "b"], "c"), "a free pane: opens beside the focused one");
+  const open = (state: PaneState, id: string, max = 4, f: (n: number) => boolean = fits) => openLinked(state, id, max, f);
+  // A free slot: beside, nothing remembered (unchanged behaviour).
+  eq(open(st([], "a"), "b"), { state: st(["a", "b"], "b"), remember: null }, "single view: opens beside");
+  eq(open(st(["a", "b"], "a"), "c"), { state: st(["a", "c", "b"], "c"), remember: null }, "a free pane: opens beside the focused one");
+  // Every pane in use: the linked session alone, the split kept for later.
   const full = st(["a", "b", "c", "d"], "b");
-  eq(openLinked(full, "e", 4, fits), st([], "e"), "every pane in use: switches alone");
-  assert(full.panes.join() === "a,b,c,d", "the full split is not edited in place");
-  eq(openLinked(st(["a", "b"], "a"), "c", 2, fits), st([], "c"), "phone limit of two: switches");
-  eq(openLinked(st([], "a"), "b", 4, () => false), st([], "b"), "a split that does not fit: switches");
-  eq(openLinked(st(["a", "b"], "a"), "b", 2, fits), st(["a", "b"], "b"), "already in a pane: focuses it");
-  eq(openLinked(st([], "a"), "a", 4, fits), st([], "a"), "already the open session: unchanged");
-  eq(openLinked(st([], null), "a", 4, fits), st([], "a"), "nothing open: just opens it");
+  const r = open(full, "e");
+  eq(r.state, st([], "e"), "every pane in use: the linked session alone");
+  eq(r.remember, { panes: ["a", "b", "c", "d"], active: "b" }, "the split and its focus are remembered");
+  assert(full.panes.join() === "a,b,c,d", "the input split is not edited");
+  // Back to split: exactly as it was.
+  const live = new Set(["a", "b", "c", "d", "e"]);
+  eq(restoreSplit(r.remember!, live), full, "back to split restores the panes and focus unchanged");
+  // A session gone meanwhile drops out; the rest stay in order.
+  eq(restoreSplit(r.remember!, new Set(["a", "c", "d"])), st(["a", "c", "d"], "a"), "a closed session drops out of the restored split");
+  eq(restoreSplit(r.remember!, new Set(["a"])), st([], "a"), "one left is no split");
+  // Phone: limit of two, and a split that does not fit.
+  eq(open(st(["a", "b"], "a"), "c", 2).remember, { panes: ["a", "b"], active: "a" }, "phone limit of two: alone, split remembered");
+  eq(open(st(["a", "b"], "a"), "c", 4, () => false).state, st([], "c"), "a split that does not fit: alone");
+  eq(open(st([], "a"), "b", 4, () => false), { state: st([], "b"), remember: null }, "single view, no room: switch, nothing to remember");
+  eq(open(st(["a", "b"], "a"), "b", 2), { state: st(["a", "b"], "b"), remember: null }, "already in a pane: focuses it");
+  eq(open(st([], "a"), "a"), { state: st([], "a"), remember: null }, "already the open session: unchanged");
+  eq(open(st([], null), "a"), { state: st([], "a"), remember: null }, "nothing open: just opens it");
   reportHostExtent(500);
   assert(currentHostExtent() === 500, "the pane area reports its size");
   reportHostExtent(0);

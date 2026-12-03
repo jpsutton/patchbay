@@ -80,16 +80,35 @@ export function openInSplit(s: PaneState, id: string, side: Side, maxPanes: numb
   return { panes, active: id };
 }
 
+/** A split set aside while a link shows one session alone, so "Back to split" can bring it back as it was. */
+export interface SplitMemory {
+  panes: string[];
+  active: string | null;
+}
+
 /**
  * Open a session a link names. Beside the open one when a pane is free and the split fits on screen
- * (`fits(n)`: do `n` panes fit side by side). Otherwise switch to it alone: the split is left, no
- * pane is replaced.
+ * (`fits(n)`: do `n` panes fit side by side). Otherwise show it alone and keep the split in `remember`,
+ * so no pane is replaced and the split can come back (`restoreSplit`).
  */
-export function openLinked(s: PaneState, id: string, maxPanes: number, fits: (n: number) => boolean): PaneState {
-  if (s.panes.includes(id) || s.active === id) return { panes: s.panes, active: id };
+export function openLinked(
+  s: PaneState,
+  id: string,
+  maxPanes: number,
+  fits: (n: number) => boolean,
+): { state: PaneState; remember: SplitMemory | null } {
+  if (s.panes.includes(id) || s.active === id) return { state: { panes: s.panes, active: id }, remember: null };
   const n = (s.panes.length > 0 ? s.panes.length : 1) + 1;
-  if (s.active !== null && n <= maxPanes && fits(n)) return openInSplit(s, id, otherSide(s), maxPanes);
-  return { panes: [], active: id };
+  if (s.active !== null && n <= maxPanes && fits(n)) {
+    return { state: openInSplit(s, id, otherSide(s), maxPanes), remember: null };
+  }
+  const remember = s.panes.length > 0 ? { panes: s.panes.slice(), active: s.active } : null;
+  return { state: { panes: [], active: id }, remember };
+}
+
+/** The remembered split as it was; sessions gone since (`live` lists the ones left) drop out. */
+export function restoreSplit(m: SplitMemory, live: ReadonlySet<string>): PaneState {
+  return prunePanes({ panes: m.panes, active: m.active }, live);
 }
 
 /** Whether `n` panes show side by side along `extent` pixels (the pane area's width, or height on the phone). */

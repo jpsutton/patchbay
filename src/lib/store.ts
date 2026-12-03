@@ -537,6 +537,10 @@ interface Store {
   openBeside: (id: string) => void;
   /** Open a session a link names: beside the open one if a pane is free and fits, else switch to it alone. */
   openLinked: (id: string) => void;
+  /** The split a link set aside to show one session alone, or null. Any other pane action drops it. */
+  splitMemory: paneLogic.SplitMemory | null;
+  /** Bring the remembered split back as it was. */
+  backToSplit: () => void;
   closePane: (id: string) => void;
   /** Move focus to the next or previous pane. */
   cyclePane: (delta: 1 | -1) => void;
@@ -1140,7 +1144,7 @@ function paneState(): paneLogic.PaneState {
 
 /** Sets the panes and the focused session together, and saves the panes (desktop and phone). */
 function applyPanes(next: paneLogic.PaneState) {
-  useStore.setState({ panes: next.panes, activeCodeSessionId: next.active });
+  useStore.setState({ panes: next.panes, activeCodeSessionId: next.active, splitMemory: null });
   saveStringList(PANES_KEY, next.panes);
 }
 
@@ -1250,6 +1254,7 @@ export const useStore = create<Store>((set, get) => ({
   sidebarLayout: null,
   activeCodeSessionId: null,
   panes: [],
+  splitMemory: null,
   code: {},
   chatStreams: {},
   toast: null,
@@ -1479,12 +1484,20 @@ export const useStore = create<Store>((set, get) => ({
   },
   openInSplit: (id, side) => applyPanes(paneLogic.openInSplit(paneState(), id, side, PANE_MAX)),
   openBeside: (id) => applyPanes(paneLogic.openInSplit(paneState(), id, paneLogic.otherSide(paneState()), PANE_MAX)),
-  openLinked: (id) =>
-    applyPanes(
-      paneLogic.openLinked(paneState(), id, PANE_MAX, (n) =>
-        paneLogic.splitFits(n, paneLogic.currentHostExtent(), paneLogic.defaultOrientation(IS_REMOTE) === "horizontal"),
-      ),
-    ),
+  openLinked: (id) => {
+    const { state, remember } = paneLogic.openLinked(paneState(), id, PANE_MAX, (n) =>
+      paneLogic.splitFits(n, paneLogic.currentHostExtent(), paneLogic.defaultOrientation(IS_REMOTE) === "horizontal"),
+    );
+    // Showing it alone leaves the saved pane list alone, so the split also comes back after a restart.
+    if (remember) set({ panes: state.panes, activeCodeSessionId: state.active, splitMemory: remember });
+    else applyPanes(state);
+  },
+  backToSplit: () => {
+    const m = get().splitMemory;
+    if (!m) return;
+    const live = new Set(get().codeSessions.filter((x) => x.archivedAt == null).map((x) => x.id));
+    applyPanes(paneLogic.restoreSplit(m, live));
+  },
   closePane: (id) => applyPanes(paneLogic.closePane(paneState(), id)),
   cyclePane: (delta) => applyPanes(paneLogic.cyclePane(paneState(), delta)),
   swapPanes: () => applyPanes(paneLogic.swapPanes(paneState())),

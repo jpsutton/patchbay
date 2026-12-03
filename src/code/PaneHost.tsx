@@ -141,6 +141,8 @@ export function PaneHost({ leading }: { leading?: ReactNode } = {}) {
   const panes = useStore((s) => s.panes);
   const open = useStore((s) => s.activeCodeSessionId);
   const select = useStore((s) => s.selectCodeSession);
+  const splitMemory = useStore((s) => s.splitMemory);
+  const backToSplit = useStore((s) => s.backToSplit);
   const host = useRef<HTMLDivElement>(null);
   const [extent, setExtent] = useState(0);
 
@@ -268,6 +270,17 @@ export function PaneHost({ leading }: { leading?: ReactNode } = {}) {
       data-pane-orientation={ORIENTATION}
       className={`relative flex min-w-0 flex-1 ${HORIZONTAL ? "min-h-0 flex-col" : ""}`}
     >
+      {!inSplit && splitMemory && (
+        <button
+          type="button"
+          className="absolute left-1/2 top-2 z-10 -translate-x-1/2 rounded-full border border-line bg-panel px-3 py-1 text-[12px] text-fg shadow hover:bg-panel-2 focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
+          onClick={backToSplit}
+          aria-label={`Back to split (${splitMemory.panes.length} panes)`}
+          title="Show the split you were in"
+        >
+          Back to split
+        </button>
+      )}
       {ids.map((id, i) => {
         const info = infos[i];
         // Too small for all: the unfocused panes stay mounted but out of sight.
