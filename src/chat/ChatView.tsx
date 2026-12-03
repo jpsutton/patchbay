@@ -13,6 +13,7 @@ import { chatToJson, chatToMarkdown, saveExport } from "../lib/export";
 import { fmtDateTime, fmtTime } from "../lib/format";
 import { MessageTime } from "../components/MessageTime";
 import { useViewAction, ViewActive } from "../lib/shortcuts";
+import { FindBar } from "../components/FindBar";
 import { HeaderButton } from "../components/HeaderButton";
 import { useDragRegion, WindowControls } from "../components/WindowControls";
 import {
@@ -23,6 +24,7 @@ import {
   PencilIcon,
   RestartIcon,
   ScrollTextIcon,
+  SearchIcon,
 } from "../components/icons";
 import { ModelRing } from "../lib/cable";
 import { JumpToBottom, ScrollFade, useStickyScroll } from "../lib/useStickyScroll";
@@ -304,6 +306,9 @@ export function ChatView({ leading, controls }: { leading?: ReactNode; controls?
   const pendingQuickPrompt = useStore((s) => s.pendingQuickPrompt);
   const syncRev = useStore((s) => s.syncRev);
   const sticky = useStickyScroll([messages, stream?.text, stream?.reasoning]);
+  // Find in session (Cmd/Ctrl+F): searches each message's text as shown (the reply being streamed
+  // included); thoughts, attachments and branch switchers are not searched.
+  const [finding, setFinding] = useState(false);
 
   const modelRef = conv?.modelRef && models.some((m) => m.id === conv.modelRef) ? conv.modelRef : defaultModelRef;
   const model = models.find((m) => m.id === modelRef);
@@ -502,6 +507,10 @@ export function ChatView({ leading, controls }: { leading?: ReactNode; controls?
   const amendAfterStop = useRef<string | null>(null);
 
   useViewAction((a) => {
+    if (a === "find") {
+      setFinding(true);
+      return;
+    }
     if (a === "stop") {
       if (speakingNow()) {
         stopSpeech();
@@ -567,6 +576,18 @@ export function ChatView({ leading, controls }: { leading?: ReactNode; controls?
   // title always stay.
   const headerRef = useRef<HTMLElement>(null);
   const level = useHeaderFit(headerRef, 2, activeId);
+  useEffect(() => {
+    if (!viewActive) setFinding(false);
+  }, [viewActive, activeId]);
+  const findRows = messages.map((m) => (running && m.id === stream?.assistantId && stream?.text ? stream.text : m.content));
+  const findRowOf = useCallback(
+    (el: Element) => {
+      const id = el.closest("[data-msg-id]")?.getAttribute("data-msg-id");
+      const i = id ? messages.findIndex((m) => m.id === id) : -1;
+      return i >= 0 ? i : null;
+    },
+    [messages],
+  );
 
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col">
@@ -575,6 +596,11 @@ export function ChatView({ leading, controls }: { leading?: ReactNode; controls?
         <h1 {...drag} className="mr-2 min-w-0 flex-1 truncate text-[15px] font-medium">
           {conv?.title ?? "New chat"}
         </h1>
+        {isRemoteApp() && (
+          <HeaderButton label="Find in session" active={finding} onClick={() => setFinding((v) => !v)}>
+            <SearchIcon />
+          </HeaderButton>
+        )}
         <HeaderButton
           label={conv ? (conv.systemPrompt ? "System prompt (set)" : "System prompt") : "System prompt: send a message first"}
           active={showSystem}
@@ -599,6 +625,18 @@ export function ChatView({ leading, controls }: { leading?: ReactNode; controls?
       {showSystem && conv && <SystemPromptPanel conv={conv} />}
       <div className="relative min-h-0 flex-1">
         <ScrollFade show={!sticky.atTop} />
+        {finding && (
+          <FindBar
+            rows={findRows}
+            reveal={(i) => {
+              const id = messages[i]?.id;
+              if (id) document.querySelector(`[data-msg-id="${id}"]`)?.scrollIntoView({ block: "center" });
+            }}
+            root={sticky.el}
+            rowOf={findRowOf}
+            onClose={() => setFinding(false)}
+          />
+        )}
         <div
           ref={sticky.ref}
           className={`h-full overflow-y-auto [overflow-anchor:none] ${sticky.atTop ? "" : "fade-top"}`}

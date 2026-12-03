@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { RowKeyContext } from "../lib/rowMemory";
 
@@ -8,6 +8,8 @@ export type TranscriptRow = {
   key: string;
   /** Earlier history, drawn faded. */
   dim?: boolean;
+  /** What the row shows as text, for find. Rows without any (rules, spacers) leave it out. */
+  text?: string;
   render: () => ReactNode;
 };
 
@@ -22,7 +24,16 @@ const ESTIMATE_PX = 72;
  * them all out. `scroller` is the scrolling element this list sits in, below whatever comes
  * before it there.
  */
-export function TranscriptRows({ rows, scroller }: { rows: TranscriptRow[]; scroller: HTMLElement | null }) {
+export function TranscriptRows({
+  rows,
+  scroller,
+  handle,
+}: {
+  rows: TranscriptRow[];
+  scroller: HTMLElement | null;
+  /** Filled with a way to scroll a row into view, mounted or not (find uses it). */
+  handle?: MutableRefObject<{ scrollToRow: (i: number) => void } | null>;
+}) {
   const list = useRef<HTMLDivElement>(null);
   // Where the list starts in the scroller's content: the banner and notes above it move it down.
   const [margin, setMargin] = useState(0);
@@ -39,6 +50,7 @@ export function TranscriptRows({ rows, scroller }: { rows: TranscriptRow[]; scro
     overscan: 6,
     scrollMargin: margin,
   });
+  if (handle) handle.current = { scrollToRow: (i) => v.scrollToIndex(i, { align: "center" }) };
   // The library's default skips a row that was measured before while the user scrolls up. Rows
   // grow and shrink after they mount (highlighting, images, a row coming back from unmount), so
   // every such change above the viewport then shoved what the reader was looking at. Keep the
@@ -57,6 +69,7 @@ export function TranscriptRows({ rows, scroller }: { rows: TranscriptRow[]; scro
           <div
             key={item.key}
             data-index={item.index}
+            data-find-row={item.index}
             ref={v.measureElement}
             className={`absolute left-0 top-0 w-full ${row.dim ? "opacity-70" : ""}`}
             style={{ transform: `translateY(${item.start - margin}px)` }}
