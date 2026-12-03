@@ -3963,51 +3963,48 @@ async fn code_usage(state: &AppState, id: String) -> CmdResult<usage::UsageView>
     Ok(state.db.code_usage(&id)?.view())
 }
 
-/// Answer a permission request; `id` (the session) routes it to the node running the agent.
+/// Answer a permission request; `id` (the session) routes it to the node running the agent and must
+/// own the request. It is required: leaving it out would skip the binding the mesh answer has
+/// (pb-20261202-19), so the window and a browser both name their session.
 async fn code_permission_respond(
     state: &AppState,
     request_id: String,
     option_id: Option<String>,
     id: Option<String>,
 ) -> CmdResult<()> {
-    if state.code.is_local_human_confirmation(&request_id)
-        && let Some(sid) = id.as_deref()
-        && remote_host(state, sid)?.is_some()
-    {
+    let id = id.ok_or_else(|| CmdError("an answer must name its session".into()))?;
+    let sid = id.as_str();
+    if state.code.is_local_human_confirmation(&request_id) && remote_host(state, sid)?.is_some() {
         return Err(CmdError(
             "this confirmation must be answered on its local host".into(),
         ));
     }
-    if let Some(ref sid) = id
-        && let Some(host) = remote_host(state, sid)?
-    {
+    if let Some(host) = remote_host(state, sid)? {
         // The host checks the session owns the request.
         let params = serde_json::json!({ "id": sid, "requestId": request_id, "optionId": option_id });
         state.mesh.rpc(&host, "code.permission", params).await?;
         return Ok(());
     }
-    state
-        .code
-        .respond_permission(&request_id, option_id, id.as_deref())?;
+    state.code.respond_permission(&request_id, option_id, sid, code::Answerer::Local)?;
     Ok(())
 }
 
-/// Answer a question card. The card stays up until this arrives.
+/// Answer a question card. The card stays up until this arrives. `id` (the session) is required and
+/// must own the card, as for `code_permission_respond`.
 async fn code_question_respond(
     state: &AppState,
     request_id: String,
     answers: serde_json::Value,
     id: Option<String>,
 ) -> CmdResult<()> {
-    if let Some(ref id) = id
-        && let Some(host) = remote_host(state, id)?
-    {
+    let id = id.ok_or_else(|| CmdError("an answer must name its session".into()))?;
+    if let Some(host) = remote_host(state, &id)? {
         // The host checks the session owns the card.
         let params = serde_json::json!({ "id": id, "requestId": request_id, "answers": answers });
         state.mesh.rpc(&host, "code.question", params).await?;
         return Ok(());
     }
-    state.code.respond_question(&request_id, answers, id.as_deref())?;
+    state.code.respond_question(&request_id, answers, &id)?;
     Ok(())
 }
 
@@ -4360,19 +4357,16 @@ impl mesh::RpcHandler for MeshRpc {
             "code.permission" => {
                 // The answer names its session and must match the request's (mismatch or no id:
                 // error, the request stays pending). A session id is no proof of being the local
-                // human, so those confirmations stay unanswerable from here.
-                let request_id = param(&p, "requestId")?;
-                if state.code.is_local_human_confirmation(request_id) {
-                    anyhow::bail!("this confirmation must be answered on its local host");
-                }
+                // human, so `respond_permission` refuses those confirmations for a mesh answer, under
+                // its own lock.
                 let opt = p["optionId"].as_str().map(str::to_owned);
-                state.code.respond_permission(request_id, opt, Some(&id()?))?;
+                state.code.respond_permission(param(&p, "requestId")?, opt, &id()?, code::Answerer::Mesh)?;
                 Ok(Value::Null)
             }
             "code.question" => {
                 // The answer names its session and must match the card's (mismatch or no id:
                 // error, the card stays).
-                state.code.respond_question(param(&p, "requestId")?, p["answers"].clone(), Some(&id()?))?;
+                state.code.respond_question(param(&p, "requestId")?, p["answers"].clone(), &id()?)?;
                 Ok(Value::Null)
             }
             "code.auto_title" => Ok(json!(code_auto_title_local(state, &id()?).await?)),
