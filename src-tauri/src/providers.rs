@@ -53,8 +53,9 @@ const COPIED_SETTING: &str = "keyring.unscoped_copied";
 
 /// Every keyring account this instance's database refers to: each provider's key and extras, each
 /// MCP secret, and the web-search key. The only accounts a migration may look at. An error reading
-/// the database is an error, not an empty list: it must not read as "nothing to copy".
-fn referenced_accounts(db: &Db) -> Result<Vec<String>> {
+/// the database is an error, not an empty list: it must not read as "nothing to copy". `strict`
+/// also makes an unreadable MCP configuration an error.
+fn referenced_accounts(db: &Db, strict: bool) -> Result<Vec<String>> {
     let mut out = Vec::new();
     // `set_web_search_key` always writes the inline setting (blank when the key is in the keychain),
     // so its presence is this database saying it has a web-search key.
@@ -66,7 +67,12 @@ fn referenced_accounts(db: &Db) -> Result<Vec<String>> {
         out.push(p.id);
     }
     for s in db.list_mcp_servers()? {
-        let Ok(cfg) = serde_json::from_value::<crate::code::mcp::McpConfig>(s.config) else { continue };
+        let cfg = match serde_json::from_value::<crate::code::mcp::McpConfig>(s.config) {
+            Ok(c) => c,
+            // The migration must know every secret it is leaving behind; a copy may skip one.
+            Err(_) if strict => bail!("the configuration of MCP server {} does not parse, so its secrets cannot be listed", s.id),
+            Err(_) => continue,
+        };
         for (section, list) in [("env", &cfg.env), ("header", &cfg.headers)] {
             out.extend(list.iter().filter(|kv| kv.secret).map(|kv| crate::code::mcp::secret_account(&s.id, section, &kv.name)));
         }
@@ -92,7 +98,7 @@ fn copy_unscoped_with(
     if matches!(db.get_setting(COPIED_SETTING), Ok(Some(_))) {
         return 0;
     }
-    let accounts = match referenced_accounts(db) {
+    let accounts = match referenced_accounts(db, false) {
         Ok(a) => a,
         Err(e) => {
             tracing::warn!("keychain copy skipped, could not read the database: {e:#}");
@@ -136,7 +142,7 @@ pub fn copy_unscoped_keys(db: &Db) {
     // A scoped name is this folder's own; an unscoped one is the default app's, in its combined
     // item or its old per-account item.
     let raw_get = |a: &str| match &suffix {
-        Some(sfx) if a.ends_with(sfx.as_str()) => Ok(store().get(a)),
+        Some(sfx) if a.ends_with(sfx.as_str()) => store().try_get(a),
         _ => store().get_foreign(VAULT, a),
     };
     let raw_set = |a: &str, v: &str| store().set(a, v);
@@ -151,7 +157,7 @@ const VAULT_MIGRATED: &str = "keyring.vault_migrated";
 /// Every account Patchbay's old per-account keychain items can have, under this process's scope:
 /// what the database refers to, plus the mesh passphrase and data key (`OsKeyStore` scopes those).
 fn old_item_accounts(db: &Db, scope: Option<&str>) -> Result<Vec<String>> {
-    let mut out: Vec<String> = referenced_accounts(db)?.iter().map(|a| scoped_with(scope, a)).collect();
+    let mut out: Vec<String> = referenced_accounts(db, true)?.iter().map(|a| scoped_with(scope, a)).collect();
     for a in ["mesh:passphrase", "mesh:data_key"] {
         out.push(match scope {
             Some(s) => format!("{a}#{s}"),
@@ -1833,6 +1839,15 @@ mod tests {
             assert!(scoped.contains(&a.to_owned()), "{a} in {scoped:?}");
         }
         assert!(!scoped.contains(&"prov-1".to_owned()), "another scope's names are never touched");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_mcp_server_whose_config_does_not_parse_stops_the_migration_inventory() {
+        let (db, dir) = db_with_provider("prov-1");
+        db.upsert_mcp_server(&crate::db::McpServer { id: "m1".into(), name: "m".into(), enabled: true, config: serde_json::json!("not a config") }).unwrap();
+        assert!(super::old_item_accounts(&db, None).is_err(), "a secret could be left behind unseen");
+        assert!(super::referenced_accounts(&db, false).is_ok(), "the copy still skips it");
         let _ = std::fs::remove_dir_all(dir);
     }
 

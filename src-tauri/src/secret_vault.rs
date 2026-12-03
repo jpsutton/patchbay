@@ -173,6 +173,30 @@ impl<R: Raw> Store<R> {
         v
     }
 
+    /// `get` that tells "not there" from "could not read": a caller about to overwrite must not
+    /// take a read failure for an absent secret.
+    pub fn try_get(&self, account: &str) -> Result<Option<String>, String> {
+        if !self.use_vault {
+            return Ok(present(self.raw.get(account)?));
+        }
+        let mut guard = self.lock();
+        let g = &mut *guard;
+        self.ensure(g);
+        let Some(Ok(m)) = &g.vault else { return Err("the combined keychain item cannot be read".into()) };
+        if let Some(v) = present(m.get(account).cloned()) {
+            return Ok(Some(v));
+        }
+        if !g.fallback {
+            return Ok(None);
+        }
+        if let Some(hit) = g.legacy.get(account) {
+            return Ok(hit.clone());
+        }
+        let v = present(self.raw.get(account)?);
+        g.legacy.insert(account.to_owned(), v.clone());
+        Ok(v)
+    }
+
     /// False when the secret could not be stored (the caller keeps its own fallback).
     pub fn set(&self, account: &str, value: &str) -> bool {
         if !self.use_vault {
@@ -182,14 +206,12 @@ impl<R: Raw> Store<R> {
         let g = &mut *guard;
         self.ensure(g);
         let Some(Ok(m)) = g.vault.as_mut() else { return false };
-        let prev = m.insert(account.to_owned(), value.to_owned());
+        m.insert(account.to_owned(), value.to_owned());
         if self.write(m) {
             return true;
         }
-        match prev {
-            Some(p) => m.insert(account.to_owned(), p),
-            None => m.remove(account),
-        };
+        // What is stored is unknown now: read it again on the next use.
+        g.vault = None;
         false
     }
 
@@ -202,10 +224,10 @@ impl<R: Raw> Store<R> {
         let g = &mut *guard;
         self.ensure(g);
         if let Some(Ok(m)) = g.vault.as_mut()
-            && let Some(prev) = m.remove(account)
+            && m.remove(account).is_some()
             && !self.write(m)
         {
-            m.insert(account.to_owned(), prev);
+            g.vault = None;
         }
         if g.fallback {
             let _ = self.raw.delete(account);
@@ -234,7 +256,7 @@ impl<R: Raw> Store<R> {
     }
 
     /// Move the old per-account items `accounts` into the combined item. Copy, read the item back
-    /// and compare, and only then delete the old items. Any failure before the deletes leaves every
+    /// and compare the whole map, and only then delete the old items. Any failure before the deletes leaves every
     /// old item in place and keeps reading them. True when every item is moved and gone.
     pub fn migrate(&self, accounts: &[String]) -> bool {
         if !self.use_vault {
@@ -272,7 +294,7 @@ impl<R: Raw> Store<R> {
         if ok && !added.is_empty() {
             let verified = self.write(m)
                 && match self.raw.get(&self.vault_account) {
-                    Ok(Some(s)) => parse(&s).is_ok_and(|back| moved.iter().all(|a| back.get(*a) == m.get(*a))),
+                    Ok(Some(s)) => parse(&s).is_ok_and(|back| back == *m),
                     _ => false,
                 };
             if !verified {
@@ -318,6 +340,8 @@ mod tests {
         fail_delete: Mutex<Vec<String>>,
         /// A write to the combined item is acknowledged but not stored.
         drop_vault_writes: Mutex<bool>,
+        /// A write to the combined item is stored without the secret named here.
+        lose_in_vault_writes: Mutex<Option<String>>,
     }
 
     impl Mock {
@@ -356,7 +380,13 @@ mod tests {
             if a == V && *self.drop_vault_writes.lock().unwrap() {
                 return Ok(());
             }
-            self.items.lock().unwrap().insert(a.to_owned(), v.to_owned());
+            let mut v = v.to_owned();
+            if a == V && let Some(lost) = self.lose_in_vault_writes.lock().unwrap().clone() {
+                let mut map = parse(&v).unwrap();
+                map.remove(&lost);
+                v = render(&map);
+            }
+            self.items.lock().unwrap().insert(a.to_owned(), v);
             Ok(())
         }
         fn delete(&self, a: &str) -> Result<(), String> {
@@ -436,6 +466,35 @@ mod tests {
         assert!(!s.migrate(&accts(&["p1"])));
         assert!(m.has("p1"));
         assert_eq!(s.get("p1").as_deref(), Some("k1"));
+    }
+
+    #[test]
+    fn a_partial_write_that_drops_an_existing_secret_keeps_every_old_item() {
+        // "keep" lives only in the combined item; the write keeps p1 but loses it.
+        let m = Mock::with(&[("p1", "k1"), (V, &render(&HashMap::from([("keep".into(), "only-copy".into())])))]);
+        *m.lose_in_vault_writes.lock().unwrap() = Some("keep".into());
+        let s = store(&m);
+        assert!(!s.migrate(&accts(&["p1"])));
+        assert!(m.has("p1"), "the old item stays");
+        *m.lose_in_vault_writes.lock().unwrap() = None;
+        assert_eq!(s.get("p1").as_deref(), Some("k1"));
+    }
+
+    #[test]
+    fn try_get_tells_missing_from_unreadable() {
+        let m = Mock::with(&[("here", "v")]);
+        let s = store(&m);
+        assert_eq!(s.try_get("here"), Ok(Some("v".into())), "through the old item");
+        assert_eq!(s.try_get("gone"), Ok(None));
+        let m2 = Mock::with(&[]);
+        m2.fail_get.lock().unwrap().push("x".into());
+        assert!(store(&m2).try_get("x").is_err(), "an unreadable old item is an error");
+        let m3 = Mock::with(&[]);
+        m3.fail_get.lock().unwrap().push(V.into());
+        assert!(store(&m3).try_get("x").is_err(), "so is an unreadable combined item");
+        let m4 = Mock::with(&[("p", "v")]);
+        m4.fail_get.lock().unwrap().push("p".into());
+        assert!(Store::new(m4.clone(), false, V.to_owned()).try_get("p").is_err());
     }
 
     #[test]
