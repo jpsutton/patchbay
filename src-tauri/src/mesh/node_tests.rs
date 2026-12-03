@@ -325,3 +325,38 @@ async fn any_member_can_decide_a_join_request() {
     until("request clears", 10, || pending(&a).is_empty() && pending(&c).is_empty()).await;
     assert!(c.mesh.approve(&did).await.is_err(), "a decided request can't be approved");
 }
+
+/// pb-20261203-23: a phone approves nothing. Not through `admit_record`, not through `mesh.admit`,
+/// whatever role the record admits; a computer's signature still works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phone_signed_admission_is_refused() {
+    use patchbay_mesh::member::PHONE_CANNOT_APPROVE;
+    let (a, b, d) = (node("alpha-ph"), node("bravo-ph"), node("delta-ph"));
+    a.mesh.create(PASS, "alpha-ph").unwrap();
+    admit(&a, &b).await;
+    // A phone is a member A trusts (admitted by A, a computer).
+    let phone = patchbay_mesh::keys::Identity::generate().unwrap();
+    let mesh_id = crate::mesh::members::get(&a.db, a.mesh.node_id()).unwrap().unwrap().mesh_id;
+    let rec = crate::mesh::members::Member::admit(
+        a.mesh.node_id(), &phone, &mesh_id, "phone-1", "pocket", &phone.sign_pub_hex(), &phone.noise_pub_hex(), Some(crate::mesh::members::ROLE_REMOTE),
+    );
+    crate::mesh::members::upsert(&a.db, &rec).unwrap();
+
+    d.mesh.join(&url(&a).await, PASS, "delta-ph").unwrap();
+    let did = d.mesh.node_id().to_owned();
+    until("request on alpha", 10, || pending(&a).iter().any(|r| r["nodeId"] == did.as_str())).await;
+    {
+        let role = None;
+        let by_phone = a.mesh.signed_admission_for_test(&did, "phone-1", &phone, role);
+        let err = format!("{:#}", a.mesh.admit_record_for_test(by_phone.clone()).unwrap_err());
+        assert!(err.contains(PHONE_CANNOT_APPROVE), "admit_record: {err}");
+        let err = format!("{:#}", a.mesh.serve_rpc_for_test("phone-1", "mesh.admit", json!({ "record": by_phone })).await.unwrap_err());
+        assert!(err.contains(PHONE_CANNOT_APPROVE), "mesh.admit: {err}");
+        // Sync verify refuses the same record.
+        assert!(crate::mesh::members::verify_record(&a.db, &by_phone).is_err(), "sync verify");
+    }
+    assert!(!d.mesh.is_member());
+    // A computer's signature still works.
+    b.mesh.approve(&did).await.unwrap();
+    until("delta joins", 10, || d.mesh.is_member()).await;
+}

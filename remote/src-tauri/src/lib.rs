@@ -28,7 +28,7 @@ const UPLOAD_CHUNK: usize = 3 * 1024 * 1024;
 /// How long the lists stay fresh without a change notice from the gateway.
 const INDEX_TTL: Duration = Duration::from_secs(20);
 const CATALOG_TTL: Duration = Duration::from_secs(120);
-/// The notification action set of a join request: Approve and Decline buttons.
+/// The notification action set of a join request: Decline only; a phone can't approve.
 const JOIN_ACTIONS: &str = "join-request";
 
 #[derive(Debug)]
@@ -150,7 +150,7 @@ impl Remote {
         }
         let name = req["name"].as_str().unwrap_or("A device");
         let phone = if req["role"] == "remote" { " as a phone" } else { "" };
-        let mut body = format!("Approve only if it shows the code {}.", req["code"].as_str().unwrap_or_default());
+        let mut body = format!("Approve on a computer, only if it shows the code {}.", req["code"].as_str().unwrap_or_default());
         if let Some(host) = req["hostName"].as_str() {
             body.push_str(&format!(" Waiting on {host}."));
         }
@@ -1126,10 +1126,10 @@ pub fn run() {
                 question_notified: Mutex::default(),
                 join_action: Mutex::default(),
             }));
-            // Join requests come with Approve and Decline buttons; tapping any of them reports back.
+            // Join requests come with a Decline button; tapping it reports back.
             let notifications = app.notification();
             let buttons = ActionType::builder(JOIN_ACTIONS)
-                .actions(vec![Action::builder("approve", "Approve").build(), Action::builder("reject", "Decline").build()])
+                .actions(vec![Action::builder("reject", "Decline").build()])
                 .build();
             if let Err(e) = notifications.register_action_types(vec![buttons]) {
                 tracing::debug!("notification actions: {e}");

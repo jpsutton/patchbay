@@ -137,6 +137,10 @@ impl Member {
     }
 }
 
+/// Why a phone-signed admission is refused. Only computers approve: a lost phone must not be
+/// able to mint a full member that outlives the phone's removal.
+pub const PHONE_CANNOT_APPROVE: &str = "a phone can't approve members; approve on a computer";
+
 /// Check `m` against records already trusted (`known`), without a database. `Ok(false)` = its
 /// approver or remover isn't among them yet.
 pub fn verify_against(known: &[Member], m: &Member) -> anyhow::Result<bool> {
@@ -152,9 +156,9 @@ pub fn verify_against(known: &[Member], m: &Member) -> anyhow::Result<bool> {
             _ => m.sign_pub.clone(),
         }
     } else {
-        // An observer is read-only: a record it signed would let it mint members.
-        if known.iter().any(|x| x.node_id == m.approver && x.is_observer()) {
-            anyhow::bail!("{} was approved by an observer", m.node_id);
+        // A phone (remote or observer) never approves, whatever role the record admits.
+        if known.iter().any(|x| x.node_id == m.approver && x.is_phone()) {
+            anyhow::bail!("{}: {PHONE_CANNOT_APPROVE}", m.node_id);
         }
         match key_of(&m.approver) {
             Some(k) => k,
@@ -221,16 +225,32 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_cannot_approve_anyone() {
+        let f = Identity::generate().unwrap();
+        let p = Identity::generate().unwrap();
+        let founder = Member::admit("f", &f, "mesh", "f", "desk", &f.sign_pub_hex(), "n", None);
+        let phone = Member::admit("f", &f, "mesh", "r", "phone", &p.sign_pub_hex(), "n", Some(ROLE_REMOTE));
+        let known = [founder.clone(), phone];
+        let computer = Member::admit("r", &p, "mesh", "c", "desk2", "s", "n", None);
+        let other_phone = Member::admit("r", &p, "mesh", "q", "phone2", "s", "n", Some(ROLE_REMOTE));
+        for rec in [&computer, &other_phone] {
+            let e = verify_against(&known, rec).unwrap_err().to_string();
+            assert!(e.contains(PHONE_CANNOT_APPROVE), "{e}");
+        }
+        let by_computer = Member::admit("f", &f, "mesh", "c", "desk2", "s", "n", None);
+        assert!(verify_against(&known, &by_computer).unwrap());
+    }
+
+    #[test]
     fn an_observer_cannot_mint_or_remove_members() {
         let f = Identity::generate().unwrap();
         let o = Identity::generate().unwrap();
         let founder = Member::admit("f", &f, "mesh", "f", "desk", &f.sign_pub_hex(), "n", None);
         let obs = Member::admit("f", &f, "mesh", "o", "viewer", &o.sign_pub_hex(), "n", Some(ROLE_OBSERVER));
         let known = [founder.clone(), obs.clone()];
-        // The same record signed by a remote phone is still fine (phones may approve joins).
         let phone = Member::admit("f", &f, "mesh", "r", "phone", &o.sign_pub_hex(), "n", Some(ROLE_REMOTE));
         let by_phone = Member::admit("r", &o, "mesh", "x", "desk2", "s", "n", None);
-        assert!(verify_against(&[founder.clone(), phone], &by_phone).unwrap());
+        assert!(verify_against(&[founder.clone(), phone], &by_phone).is_err(), "a phone-signed admission must not verify");
         let forged = Member::admit("o", &o, "mesh", "x", "desk2", "s", "n", None);
         assert!(verify_against(&known, &forged).is_err(), "an observer-signed admission must not verify");
         let mut other = Member::admit("f", &f, "mesh", "d", "desk3", "s", "n", None);

@@ -166,8 +166,7 @@ function JoinScreen({ status }: { status: RemoteStatus }) {
       <Screen>
         <Brand line="Approve this phone" />
         <p className="text-muted">
-          Any computer in the mesh can approve it. Open Patchbay on one, go to Settings → Mesh, or approve it from another
-          phone in the mesh, and check it shows this code before you approve:
+          Only a computer in the mesh can approve it. Open Patchbay on one, go to Settings → Mesh, and check it shows this code before you approve:
         </p>
         <div className="rounded-xl border border-border bg-panel py-5 text-center font-mono text-[34px] tracking-[0.12em]">
           {j.code}
@@ -308,9 +307,13 @@ function Main({
     const req = status.pending.find((p) => p.nodeId === nodeId);
     if (req) {
       onJoinActionDone();
-      const done = action === "approve" ? api.meshApprove(nodeId) : api.meshReject(nodeId);
-      done.then(
-        () => setToast(`${action === "approve" ? "Approved" : "Declined"} ${req.name}`),
+      // A phone approves nothing; only Decline acts. The Approve button on the notification just opens the list.
+      if (action === "approve") {
+        setSettings(true);
+        return;
+      }
+      api.meshReject(nodeId).then(
+        () => setToast(`Declined ${req.name}`),
         (e) => setToast(errorText(e)),
       );
       return;
@@ -875,10 +878,10 @@ function IconSizeRow() {
 function JoinRequests({ pending }: { pending: RemoteStatus["pending"] }) {
   const setToast = useStore((s) => s.setToast);
   const [busy, setBusy] = useState<string | null>(null);
-  const decide = async (id: string, approve: boolean) => {
+  const decline = async (id: string) => {
     setBusy(id);
     try {
-      await (approve ? api.meshApprove(id) : api.meshReject(id));
+      await api.meshReject(id);
     } catch (e) {
       setToast(errorText(e));
     } finally {
@@ -896,7 +899,7 @@ function JoinRequests({ pending }: { pending: RemoteStatus["pending"] }) {
               {p.name} asks to join{p.role === "remote" ? " as a phone" : p.role === "observer" ? " as a read-only observer" : ""}
             </div>
             <div className="mt-0.5 text-[12.5px] leading-5 text-muted">
-              Approve only if {p.name} shows this same code.{" "}
+              Approve on a computer, only if {p.name} shows this same code. A phone can't approve.{" "}
               {p.role === "observer"
                 ? "It can read the session list and statuses. It cannot send messages, run commands, start sessions or approve others. No API keys."
                 : p.role === "remote"
@@ -906,14 +909,9 @@ function JoinRequests({ pending }: { pending: RemoteStatus["pending"] }) {
             </div>
           </div>
           <div className="rounded-xl border border-border bg-panel py-3 text-center font-mono text-[28px] tracking-[0.12em]">{p.code}</div>
-          <div className="grid grid-cols-2 gap-2">
-            <button className={ghostCls + " border border-border"} disabled={busy === p.nodeId} onClick={() => decide(p.nodeId, false)}>
-              Decline
-            </button>
-            <button className={primaryCls} disabled={busy === p.nodeId} onClick={() => decide(p.nodeId, true)}>
-              Approve
-            </button>
-          </div>
+          <button className={ghostCls + " border border-border"} disabled={busy === p.nodeId} onClick={() => decline(p.nodeId)}>
+            Decline
+          </button>
         </section>
       ))}
     </div>

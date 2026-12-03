@@ -3372,9 +3372,9 @@ async fn cursor_plan_limits_reach_peers_on_the_same_account() {
     assert_eq!(b.state.code.cursor_plan.latest().unwrap().account_id, "42");
 }
 
-/// A phone can decide a join request that waits on any computer, with its own signature.
+/// A phone sees and can turn away join requests on any computer, but cannot approve them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn phone_decides_join_requests_waiting_on_any_computer() {
+async fn phone_rejects_but_cannot_approve_join_requests() {
     let (a, b, c, d) = (node("alpha8"), node("bravo8"), node("charlie8"), node("delta8"));
     link(&a, &b).await;
     let p = phone();
@@ -3400,10 +3400,19 @@ async fn phone_decides_join_requests_waiting_on_any_computer() {
     let seen = p.client.status()["pending"].as_array().unwrap().iter().find(|r| r["nodeId"] == cid.as_str()).cloned().unwrap();
     assert_eq!(seen["code"], c.state.mesh.status()["joining"]["code"], "the phone shows the joiner's code");
     assert_eq!(seen["host"], b.state.mesh.node_id());
-    p.client.approve(&cid).await.unwrap();
+    // pb-20261203-23: a phone approves nothing. The gateway refuses with a typed message and the
+    // request stays pending, so a computer can still decide it.
+    let err = format!("{:#}", p.client.approve(&cid).await.unwrap_err());
+    assert!(err.contains(patchbay_mesh::member::PHONE_CANNOT_APPROVE), "{err}");
+    assert!(!c.state.mesh.is_member());
+    assert!(waiting(&cid), "the refused request stays pending");
+    b.state.mesh.approve(&cid).await.unwrap();
     until("charlie joins", 10, || c.state.mesh.is_member()).await;
-    assert_eq!(members::get(&c.state.db, &cid).unwrap().unwrap().approver, pid, "the admission carries the phone's signature");
+    assert_eq!(members::get(&c.state.db, &cid).unwrap().unwrap().approver, b.state.mesh.node_id(), "a computer's signature");
     until("request clears", 10, || !waiting(&cid)).await;
+    // A forged phone-signed record is refused by the computer too (mesh.admit), not only the gateway.
+    let forged = members::get(&c.state.db, &cid).unwrap().unwrap();
+    assert!(members::verify_record(&a.state.db, &forged).unwrap());
 
     // And it can turn one away.
     d.state.mesh.join(&url_a, PASS, "d").unwrap();
