@@ -112,6 +112,8 @@ macro_rules! commands {
             if let Some(why) = refusal(caller, cmd) {
                 return Err(CmdError(why));
             }
+            // A browser reads a session's pictures only from inside its folder (pb-20261203-06).
+            let cmd = if caller == Caller::Web && cmd == "code_session_image" { "code_session_image_web" } else { cmd };
             match cmd {
                 $(stringify!($name) => {
                     let r = $name(state, $(arg(&mut args, stringify!($a), chans)?),*).await?;
@@ -209,6 +211,7 @@ commands! {
     wire_log_save();
     code_permission_respond(request_id, option_id, id);
     code_session_image(id, path);
+    code_session_image_web(id, path);
     code_question_respond(request_id, answers, id);
     code_move(id, target, cwd);
     code_take_over(id, cwd);

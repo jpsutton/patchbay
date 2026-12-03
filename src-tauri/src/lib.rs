@@ -4386,7 +4386,7 @@ impl mesh::RpcHandler for MeshRpc {
                 ensure_local_host(state, &id)?;
                 let path = param(&p, "path")?.to_owned();
                 let s = state.db.get_code_session(&id)?.ok_or_else(|| anyhow::anyhow!("no such session"))?;
-                let url = tokio::task::spawn_blocking(move || files::session_image(std::path::Path::new(&s.cwd), &path)).await??;
+                let url = tokio::task::spawn_blocking(move || files::session_image_confined(std::path::Path::new(&s.cwd), &path)).await??;
                 Ok(json!(url))
             }
             "chat.cancel" => {
@@ -4933,12 +4933,26 @@ async fn list_project_files(state: &AppState, cwd: String, session_id: Option<St
 
 /// A picture a reply linked, read on the computer that holds the session.
 async fn code_session_image(state: &AppState, id: String, path: String) -> CmdResult<String> {
+    code_session_image_for(state, id, path, false).await
+}
+
+/// [`code_session_image`] for a browser (`api::call` routes `Caller::Web` here): only a picture inside
+/// the session's folder. On a session hosted elsewhere the host confines it too (`code.image`).
+async fn code_session_image_web(state: &AppState, id: String, path: String) -> CmdResult<String> {
+    code_session_image_for(state, id, path, true).await
+}
+
+async fn code_session_image_for(state: &AppState, id: String, path: String, confine: bool) -> CmdResult<String> {
     if let Some(host) = remote_host(state, &id)? {
         let v = state.mesh.rpc(&host, "code.image", serde_json::json!({ "id": id, "path": path })).await?;
         return v.as_str().map(str::to_owned).ok_or_else(|| CmdError("no image".into()));
     }
     let s = state.db.get_code_session(&id)?.ok_or_else(|| CmdError("no such session".into()))?;
-    Ok(tokio::task::spawn_blocking(move || files::session_image(std::path::Path::new(&s.cwd), &path)).await??)
+    Ok(tokio::task::spawn_blocking(move || {
+        let cwd = std::path::Path::new(&s.cwd);
+        if confine { files::session_image_confined(cwd, &path) } else { files::session_image(cwd, &path) }
+    })
+    .await??)
 }
 
 async fn list_mcp_servers(state: &AppState) -> CmdResult<Vec<McpServer>> {

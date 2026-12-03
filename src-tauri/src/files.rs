@@ -47,9 +47,25 @@ pub fn session_image(cwd: &Path, raw: &str) -> Result<String> {
     session_image_with(cwd, raw, &patchbay_agent::OsLinks)
 }
 
+/// [`session_image`] for a caller that is not this computer's own window: another computer in the
+/// mesh, a phone, a browser. The file must lie inside the session's folder once `..` and every link
+/// are resolved (the folder itself is canonicalized too), so a fixed session cannot be used to read
+/// pictures elsewhere on this computer (pb-20261203-06). This is defense in depth, not confinement of
+/// such a caller: the folder is the session's `cwd`, which a remote caller can choose when it creates
+/// the session, and it can already read files through the agent. The window and the local CLI keep
+/// [`session_image`]: the agent runs here with the user's rights and may link a screenshot in another
+/// checkout, and the user already has those files.
+pub fn session_image_confined(cwd: &Path, raw: &str) -> Result<String> {
+    session_image_in(cwd, raw, &patchbay_agent::OsLinks, true)
+}
+
 /// [`session_image`] with the link reader handed in, so a test can see that the filesystem is not
 /// asked about a source on another machine's share.
 pub fn session_image_with(cwd: &Path, raw: &str, links: &dyn patchbay_agent::LinkReader) -> Result<String> {
+    session_image_in(cwd, raw, links, false)
+}
+
+fn session_image_in(cwd: &Path, raw: &str, links: &dyn patchbay_agent::LinkReader, confine: bool) -> Result<String> {
     if raw.trim().is_empty() || raw.len() > 4096 {
         bail!("bad image path");
     }
@@ -70,6 +86,10 @@ pub fn session_image_with(cwd: &Path, raw: &str, links: &dyn patchbay_agent::Lin
         bail!("the image is on another machine's share or a device path, or behind a link to one");
     }
     let full = joined.canonicalize().context("no such image")?;
+    // Canonical on both sides: `..`, links and the spelling of the folder all fold away first.
+    if confine && !cwd.canonicalize().is_ok_and(|root| full.starts_with(root)) {
+        bail!("the image is outside the session folder");
+    }
     let ext = full.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let mime = match ext.as_str() {
         "png" => "image/png",
@@ -138,6 +158,8 @@ fn magic_ok(bytes: &[u8], ext: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     #[test]
     fn lists_files_and_respects_gitignore() {
         let dir = std::env::temp_dir().join(format!("pb-files-{}", crate::db::new_id()));
@@ -233,6 +255,38 @@ mod tests {
             }
         }
         assert!(started.elapsed() < std::time::Duration::from_secs(1), "deciding took {:?}: a network attempt", started.elapsed());
+    }
+
+    #[test]
+    fn confined_session_image_stays_inside_the_folder() {
+        let dir = std::env::temp_dir().join(format!("pb-img-c-{}", crate::db::new_id()));
+        let outside = std::env::temp_dir().join(format!("pb-img-c-out-{}", crate::db::new_id()));
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        png(&dir, "docs/in.png");
+        png(&outside, "secret.png");
+        let secret = outside.join("secret.png").to_string_lossy().into_owned();
+        assert!(super::session_image_confined(&dir, "docs/in.png").is_ok());
+        assert!(super::session_image_confined(&dir, &dir.join("docs/in.png").to_string_lossy()).is_ok());
+        for raw in [secret.as_str(), &format!("file://{secret}"), &format!("docs/../../{}/secret.png", outside.file_name().unwrap().to_string_lossy())] {
+            let err = super::session_image_confined(&dir, raw).unwrap_err().to_string();
+            assert!(err.contains("outside the session folder"), "{raw}: {err}");
+        }
+        // The window's own reading is unchanged.
+        assert!(super::session_image(&dir, &secret).is_ok());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, dir.join("out")).unwrap();
+            assert!(super::session_image_confined(&dir, "out/secret.png").is_err());
+            std::os::unix::fs::symlink(dir.join("docs"), dir.join("docs-link")).unwrap();
+            assert!(super::session_image_confined(&dir, "docs-link/in.png").is_ok());
+            // The folder itself reached through a link.
+            std::os::unix::fs::symlink(&dir, outside.join("proj-link")).unwrap();
+            let via = outside.join("proj-link").to_string_lossy().into_owned();
+            assert!(super::session_image_confined(Path::new(&via), "docs/in.png").is_ok());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]
