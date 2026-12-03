@@ -217,6 +217,23 @@ pub mod server {
         Term { id: String, chan: u64 },
     }
 
+    /// The (session, prompt id) of every code turn any browser connection of this process has
+    /// logged and not yet seen end: a prompt id is one prompt's, whichever connection sent it,
+    /// else one connection's turn ending would drop another's from its log.
+    static CLAIMED: std::sync::Mutex<std::collections::BTreeSet<(String, String)>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+    fn claim(t: &Turn) {
+        if let Turn::Code { session, prompt } = t {
+            CLAIMED.lock().unwrap().insert((session.clone(), prompt.clone()));
+        }
+    }
+
+    fn release(t: &Turn) {
+        if let Turn::Code { session, prompt } = t {
+            CLAIMED.lock().unwrap().remove(&(session.clone(), prompt.clone()));
+        }
+    }
+
     #[derive(Default)]
     struct Log {
         revoked: bool,
@@ -230,6 +247,19 @@ pub mod server {
 
     /// The turns one browser session started and that are still going. Revoking it stops them,
     /// and any whose command lands after the revoke.
+    impl Log {
+        /// `Vec::retain` on the turns, releasing the code turns it drops.
+        fn retain(&mut self, keep: impl Fn(&Turn) -> bool) {
+            self.turns.retain(|t| keep(t) || { release(t); false });
+        }
+    }
+
+    impl Drop for Log {
+        fn drop(&mut self) {
+            self.turns.iter().for_each(release);
+        }
+    }
+
     #[derive(Clone, Default)]
     pub struct TurnLog(Arc<Shared>);
 
@@ -306,6 +336,7 @@ pub mod server {
             g.inflight += 1;
             let add = !g.revoked && !g.turns.contains(turn);
             if add {
+                claim(turn);
                 g.turns.push(turn.clone());
             }
             add
@@ -317,7 +348,7 @@ pub mod server {
                 let mut g = self.log();
                 g.inflight -= 1;
                 if !ok && added {
-                    g.turns.retain(|t| *t != turn);
+                    g.retain(|t| *t != turn);
                 }
                 g.revoked
             };
@@ -337,7 +368,8 @@ pub mod server {
                 return Some("that channel is already in use");
             }
             let t = Self::of(cmd, args).filter(|_| cmd == "code_prompt")?;
-            g.turns.contains(&t).then_some("that prompt id is already in use")
+            let Turn::Code { session, prompt } = t else { return None };
+            CLAIMED.lock().unwrap().contains(&(session, prompt)).then_some("that prompt id is already in use")
         }
 
         fn chat_ended(&self, n: u64) {
@@ -368,12 +400,12 @@ pub mod server {
                 }
                 Some("promptDone") => {
                     let done = g.running.remove(session).unwrap_or_default();
-                    g.turns.retain(|t| !matches!(t, Turn::Code { session: s, prompt } if s == session && done.contains(prompt)));
+                    g.retain(|t| !matches!(t, Turn::Code { session: s, prompt } if s == session && done.contains(prompt)));
                 }
                 // Prompts that will never run (removed, or dropped when the turn stopped).
                 Some("unqueued") => {
                     let ids: Vec<&str> = e["promptIds"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-                    g.turns.retain(|t| !matches!(t, Turn::Code { session: s, prompt } if s == session && ids.contains(&prompt.as_str())));
+                    g.retain(|t| !matches!(t, Turn::Code { session: s, prompt } if s == session && ids.contains(&prompt.as_str())));
                 }
                 _ => return,
             }
@@ -407,7 +439,9 @@ pub mod server {
             let turns = {
                 let mut g = self.log();
                 g.revoked = true;
-                std::mem::take(&mut g.turns)
+                let turns = std::mem::take(&mut g.turns);
+                turns.iter().for_each(release);
+                turns
             };
             for t in turns {
                 stop(state, t).await;
@@ -521,6 +555,16 @@ pub mod server {
             let again = json!({ "id": mine_id, "promptId": "p2" });
             assert!(log.refusal("code_prompt", &again).is_some());
             assert!(log.refusal("code_send_now", &again).is_none(), "forcing a tracked prompt is not a new prompt");
+
+            // Another connection cannot reuse a prompt id a connection still has in flight.
+            let (a, b) = (TurnLog::default(), TurnLog::default());
+            let theirs = code("other-session", "shared-id");
+            let added = a.begin(&theirs).await;
+            a.finish(&state, theirs, true, added).await;
+            let reuse = json!({ "id": "other-session", "promptId": "shared-id" });
+            assert!(b.refusal("code_prompt", &reuse).is_some());
+            drop(a);
+            assert!(b.refusal("code_prompt", &reuse).is_none(), "the claim ends with its connection");
 
             // A terminal is logged as it opens, closed on revoke, and leaves the log with its channel.
             let term = Turn::Term { id: "t1".into(), chan: 9 };
