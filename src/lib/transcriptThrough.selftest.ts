@@ -27,6 +27,10 @@ const save = between("function saveTranscript(", "/** The saved transcript:");
 assert(/gapped\.has\(id\)\) return;/.test(save), `saveTranscript does not save a view with a gap: ${save}`);
 assert(/slimTranscript\([^)]*, stepPoint\)/.test(save), `saveTranscript stamps the point of the event being applied: ${save}`);
 
+assert(save.includes("writeTranscript(id, json)"), "saves go through the per-session queue");
+const queue = between("function writeTranscript(", "/** The saved transcript:");
+assert(queue.includes("saving.set(id, json)") && queue.includes("run(next)"), `a write in flight holds the newest save and runs it after: ${queue}`);
+
 // Each event is applied with its own point.
 const apply = between("applyCodeEvents: (id, events, points) =>", "One store update for the whole batch");
 assert(apply.includes("stepPoint = points?.[i];"), "applyCodeEvents sets stepPoint per event");

@@ -320,7 +320,29 @@ function saveTranscript(id: string, s: CodeState) {
   if (s.entries.length === 0 || s.partial || s.windowed || gapped.has(id)) return;
   const { json, tooBig } = slimTranscript(s.entries, s.toolCalls, s.earlier ?? undefined, undefined, stepPoint);
   if (tooBig) return saveFailed(id, "transcript still over the size limit after dropping every payload");
-  api.saveCodeTranscript(id, json).catch((e) => saveFailed(id, e));
+  writeTranscript(id, json);
+}
+
+/** Saves per session, one after another: two writes in flight could land out of order and leave the older view. */
+const saving = new Map<string, string | null>();
+function writeTranscript(id: string, json: string) {
+  if (saving.has(id)) {
+    saving.set(id, json); // the newest waits for the write in flight; the ones it passes are not needed
+    return;
+  }
+  saving.set(id, null);
+  const run = (j: string) =>
+    api
+      .saveCodeTranscript(id, j)
+      .catch((e) => saveFailed(id, e))
+      .finally(() => {
+        const next = saving.get(id);
+        if (next != null) {
+          saving.set(id, null);
+          run(next);
+        } else saving.delete(id);
+      });
+  run(json);
 }
 
 /** The saved transcript: the current agent's part (`history`) and earlier agents' (`earlier`). */

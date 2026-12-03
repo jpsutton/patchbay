@@ -858,6 +858,8 @@ async fn code_attach(r: Shared<'_>, id: String) -> CmdResult<Value> {
         "offline": attach["offline"].as_bool().unwrap_or(false),
         "events": events,
         "point": res["point"],
+        // The reach of the saved transcript these events continue from, to compare with the one loaded.
+        "through": res["through"],
     }))
 }
 

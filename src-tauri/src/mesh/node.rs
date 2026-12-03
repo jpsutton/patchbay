@@ -643,7 +643,8 @@ impl Mesh {
                 (tail, covered, ring.last())
             }
         };
-        (rmt::coalesce(events).into_iter().map(|(_, v)| v).collect(), covered, last, None)
+        // A saved transcript whose reach the ring cannot continue from lacks the turns in between: not whole.
+        (rmt::coalesce(events).into_iter().map(|(_, v)| v).collect(), covered && !(has_transcript && through.is_some()), last, None)
     }
 
     pub fn member_name(&self, node: &str) -> String {
@@ -2776,14 +2777,15 @@ impl Inner {
                     covered: true,
                     full: None,
                     point: last.or(point),
+                    through: None,
                 });
                 continue;
             }
             // How far the session's saved transcript goes: what comes after it is what a phone is missing.
-            let saved = topic
-                .strip_prefix("session:")
-                .and_then(|id| throughs.get(id))
-                .and_then(|t| ring.and_then(|r| r.after_saved(t)));
+            let reach = topic.strip_prefix("session:").and_then(|id| throughs.get(id));
+            let saved = reach.and_then(|t| ring.and_then(|r| r.after_saved(t)));
+            // The reach the tail continues from, or none.
+            let used = saved.as_ref().and(reach.cloned());
             let (tail, covered, full) = match ring {
                 Some(_) if saved.is_some() => (saved.unwrap_or_default(), true, None),
                 Some(ring) if topic.starts_with("session:") => {
@@ -2791,14 +2793,15 @@ impl Inner {
                         ring.tail(|_, p| matches!(p["event"]["type"].as_str(), Some("promptDone" | "sessionReady")));
                     // The whole run, for a session no window has saved a transcript of.
                     let (all, complete) = ring.tail(|_, _| false);
-                    (tail, covered, (complete && !all.is_empty()).then_some(all))
+                    // A saved transcript whose reach the ring cannot continue from lacks the turns in between.
+                    (tail, covered && reach.is_none(), (complete && !all.is_empty()).then_some(all))
                 }
                 // No record of this session's events here (this node started after its turn did, or
                 // dropped the ring when it sat idle): the host fills in what the turn has done.
                 None if topic.starts_with("session:") => (Vec::new(), false, None),
                 _ => (Vec::new(), true, None),
             };
-            plans.push(Plan { topic, delta: None, tail, covered, full, point: last });
+            plans.push(Plan { topic, delta: None, tail, covered, full, point: last, through: used });
         }
         plans
     }
@@ -2816,6 +2819,7 @@ impl Inner {
             let mut tail = p.tail;
             let mut covered = p.covered;
             let mut point = p.point;
+            let mut through = p.through;
             if let Some(id) = p.topic.strip_prefix("session:") {
                 let h = self.handler.read().unwrap().clone();
                 if let Some(h) = h {
@@ -2832,6 +2836,8 @@ impl Inner {
                     covered = true;
                     let host_point: Option<rmt::Point> = serde_json::from_value(snapshot["attach"]["point"].clone()).ok().flatten();
                     point = host_point.or(point);
+                    // The host's events continue from the reach it saw.
+                    through = serde_json::from_value(snapshot["attach"]["through"].clone()).ok().flatten();
                 }
                 // Without a saved transcript the earlier turns of this run would be missing.
                 if !caught_up
@@ -2867,6 +2873,7 @@ impl Inner {
                 "tail": tail,
                 "covered": covered,
                 "point": point,
+                "through": through,
             }));
         }
         json!({ "results": results })
@@ -3031,6 +3038,8 @@ struct Plan {
     /// The whole stream, when the ring still holds it from its start.
     full: Option<Vec<(String, Value)>>,
     point: Option<rmt::Point>,
+    /// The reach of the saved transcript the tail continues from, when it does.
+    through: Option<rmt::Point>,
 }
 
 fn hostname() -> Option<String> {
