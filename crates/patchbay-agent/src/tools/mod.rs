@@ -311,10 +311,11 @@ fn protected_entries(data: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// `rel` (lowercased, `/` separated) names a protected file.
+/// `rel` (lowercased, `/` separated) names a protected file, or lies under a name that would be one
+/// (so a protected file cannot be pre-empted by a directory of that name).
 fn rel_is_protected(rel: &str) -> bool {
     let rel = rel.to_lowercase().replace('\\', "/");
-    PROTECTED_DATA_PATHS.iter().any(|f| rel.starts_with(f) && !rel[f.len()..].contains('/'))
+    PROTECTED_DATA_PATHS.iter().any(|f| rel.starts_with(f))
 }
 
 /// Resolve `p` as the OS would on open: `..` against the real parent, symlinks (dangling ones
@@ -374,8 +375,8 @@ pub fn protected_path(data_dir: &Path, path: &Path) -> bool {
     for rel in PROTECTED_DATA_PATHS.iter().filter(|r| r.contains('/')) {
         let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
         if let Some(real) = resolve_real(&data.join(dir), LINK_HOPS)
-            && target.parent().map(|p| p.to_string_lossy().to_lowercase()) == Some(real.to_string_lossy().to_lowercase())
-            && target.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with(name))
+            && let Ok(rest) = Path::new(&t).strip_prefix(real.to_string_lossy().to_lowercase())
+            && rest.components().next().is_some_and(|c| c.as_os_str().to_string_lossy().starts_with(name))
         {
             return true;
         }

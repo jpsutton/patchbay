@@ -677,6 +677,9 @@ mod tests {
         for f in ["db.sqlite", "db.sqlite-wal", "patchbay.sqlite", "ipc-token", "web-token", "patchbayd.sock", "shares.json", "shares.json.tmp", "teams.db", "teams.db-wal", "mesh/secrets.json", "mesh/secrets.json.tmp"] {
             assert!(protected_refusal(&s, &d(f)).is_some(), "{f}");
         }
+        // Under a missing protected name: a directory of that name would pre-empt the file.
+        assert!(protected_refusal(&s, &d("mesh/secrets.json/child")).is_some());
+        assert!(protected_refusal(&s, &d("ipc-token/x/y")).is_some());
         // `..`, a missing file, and a relative path from the cwd.
         assert!(protected_refusal(&s, &format!("{}/agent/../web-token", data.display())).is_some());
         assert!(protected_refusal(&s, "../data/db.sqlite").is_some());
@@ -710,6 +713,7 @@ mod tests {
             std::os::unix::fs::symlink(&elsewhere, data.join("mesh")).unwrap();
             assert!(protected_refusal(&s, &d("mesh/secrets.json")).is_some());
             assert!(protected_refusal(&s, &d("mesh/secrets.json.tmp")).is_some());
+            assert!(protected_refusal(&s, &elsewhere.join("secrets.json/child").to_string_lossy()).is_some());
             assert!(protected_refusal(&s, &elsewhere.join("secrets.json").to_string_lossy()).is_some());
             assert!(protected_refusal(&s, &d("mesh/other.json")).is_none());
             // A protected entry that is a link loop does not block unrelated files.
