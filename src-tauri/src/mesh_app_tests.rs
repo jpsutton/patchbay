@@ -3588,6 +3588,58 @@ async fn only_live_children_count_toward_the_creation_cap() {
     assert!(err.to_string().contains("depth"), "{err}");
 }
 
+/// pb-20261107-12: messaging a stopped child starts it, which is a start like a create: with the creator at
+/// its cap, the message is refused and the agent is not started; with a slot free it is delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_does_not_wake_a_stopped_child_past_the_creators_cap() {
+    let a = node("alpha-create-wake");
+    let an = a.state.mesh.node_id().to_owned();
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let sa = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx_a = a.state.code.attach_test_agent(&sa.id);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let k = kept.clone();
+    tokio::spawn(async move {
+        while let Some((id, mut rx)) = started.recv().await {
+            take_agent_message(&mut rx).await;
+            k.lock().unwrap().push((id, rx));
+        }
+    });
+    let create = || async { create_agent_session(&a.state, &sa.id, &cwd, "x", None, None, None).await };
+    let mut ids = Vec::new();
+    for _ in 0..MAX_CREATED_SESSIONS {
+        ids.push(create().await.unwrap()["sessionId"].as_str().unwrap().to_owned());
+    }
+    // One child's agent stops, and a replacement takes its slot: five are running again.
+    kept.lock().unwrap().retain(|(id, _)| id != &ids[0]);
+    assert!(!a.state.code.is_running(&ids[0]));
+    ids.push(create().await.unwrap()["sessionId"].as_str().unwrap().to_owned());
+    assert!(create().await.is_err(), "at the cap");
+
+    // Messaging the stopped one must not start it: that would be a sixth.
+    let err = send_agent_message(&a.state, &an, &sa.id, &ids[0], "wake up").await.unwrap_err().to_string();
+    assert!(err.contains("not delivered") && err.contains("at most"), "{err}");
+    assert!(!a.state.code.is_running(&ids[0]), "the agent was not started");
+    assert_eq!(a.state.db.unarchived_created_by(&sa.id).unwrap().iter().filter(|id| a.state.code.is_running(id)).count() as i64, MAX_CREATED_SESSIONS);
+
+    // A slot frees up (another child stops): now it is delivered and the child runs.
+    kept.lock().unwrap().retain(|(id, _)| id != &ids[1]);
+    let r = send_agent_message(&a.state, &an, &sa.id, &ids[0], "wake up").await.unwrap();
+    assert_eq!(r["accepted"], true, "{r}");
+    assert!(a.state.code.is_running(&ids[0]), "started once a slot was free");
+
+    // A user restarting the session is not this path: the same stopped session starts with the creator at its cap.
+    let _full = create().await; // back at the cap or refused: either way the next line must work
+    kept.lock().unwrap().retain(|(id, _)| id != &ids[2]);
+    assert!(!a.state.code.is_running(&ids[2]));
+    code_start_local(&a.state, ids[2].clone()).await.unwrap();
+    assert!(a.state.code.is_running(&ids[2]));
+}
+
 /// A restrictive creator can't spawn a looser session, whatever the global preference or agent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_agent_created_session_is_never_looser_than_its_creator() {

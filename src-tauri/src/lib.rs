@@ -3110,6 +3110,16 @@ async fn deliver_agent_message_local(
     }
     // An idle session may have no live agent process; start it so the message can run.
     if !state.code.is_running(target_session_id) {
+        // Waking a stopped child is a start like creating one: without this check a creator could make
+        // five new children and message its old ones back to life, past the cap. Refused (the sender
+        // is told), not queued: a queued message would start the agent at the next launch just the
+        // same. A user restarting the session is not this path. A team-dispatched worker is that
+        // team's pool, which the cap does not count. A count that fails refuses too.
+        if let Some(creator) = target.created_by.as_deref()
+            && teams::dispatched_among(state, creator, &[target_session_id.to_owned()]) == 0
+        {
+            ensure_creator_slot(state, creator).map_err(|e| anyhow::anyhow!("not delivered, the target session is stopped and cannot be started: {e}"))?;
+        }
         code_start_local(state, target_session_id.to_owned()).await?;
     }
     let source_node = state.mesh.member_name(from_node);
@@ -3151,6 +3161,19 @@ async fn deliver_agent_message_local(
 /// Created sessions one agent session may have running at once (see `live_created_count`: archived and
 /// stopped ones don't count, pb-20261107-12).
 pub(crate) const MAX_CREATED_SESSIONS: i64 = 5;
+
+/// Refuses when `creator` already has [`MAX_CREATED_SESSIONS`] live created sessions: the one check both
+/// a new session and the restart of a stopped one (a message to it) go through. An error counting is
+/// an error here, so the caller does not go on (fail closed).
+fn ensure_creator_slot(state: &AppState, creator: &str) -> anyhow::Result<()> {
+    let live = live_created_count(state, creator)?;
+    if live >= MAX_CREATED_SESSIONS {
+        anyhow::bail!(
+            "a session may have at most {MAX_CREATED_SESSIONS} running sessions it created ({live} are running now); archive or stop one of them to free a slot"
+        );
+    }
+    Ok(())
+}
 
 /// How many of `creator`'s created sessions count toward the cap: those that are LIVE, meaning not
 /// archived (a deleted one has no row) and with their agent running now. A stopped child frees its
@@ -3275,12 +3298,7 @@ pub(crate) async fn create_agent_session(
         up = state.db.get_code_session(&id)?.and_then(|s| s.created_by);
     }
     // Workers a team dispatched are that team's pool, counted there (teams/dispatch.rs).
-    let live = live_created_count(state, creator_id)?;
-    if live >= MAX_CREATED_SESSIONS {
-        anyhow::bail!(
-            "a session may have at most {MAX_CREATED_SESSIONS} running sessions it created ({live} are running now); archive or stop one of them to free a slot"
-        );
-    }
+    ensure_creator_slot(state, creator_id)?;
     let agent = agent.map(str::to_owned).unwrap_or_else(|| creator.agent.clone());
     // Callers see models as picker keys (`pb-<id>`); the session stores the bare id. An id the
     // models table doesn't know would be dropped at launch and the agent's default used, so refuse it.
