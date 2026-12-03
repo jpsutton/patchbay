@@ -98,7 +98,7 @@ export function CommandPalette() {
         },
       }));
     const code: Item[] = sessions
-      .filter((s) => matchesQuery(q, s.title, s.cwd))
+      .filter((s) => matchesQuery(q, s.title, s.cwd, s.id))
       .slice(0, q ? 6 : 3)
       .map((s) => ({
         key: `s-${s.id}`,

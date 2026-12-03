@@ -134,7 +134,7 @@ export function CodeSidebar() {
   /** The row a Shift-click extends from: the last one clicked. */
   const anchor = useRef<string | null>(null);
 
-  const matching = useMemo(() => sessions.filter((s) => matchesQuery(query, s.title, s.cwd)), [sessions, query]);
+  const matching = useMemo(() => sessions.filter((s) => matchesQuery(query, s.title, s.cwd, s.id)), [sessions, query]);
   const hits = useMemo(() => matching.filter((s) => s.archivedAt == null), [matching]);
   const archived = useMemo(() => matching.filter((s) => s.archivedAt != null), [matching]);
   const pinned = useMemo(() => hits.filter((s) => s.pinned), [hits]);
