@@ -14,6 +14,7 @@ import type {
   PromptDelivery,
   Prompt,
   SearchHit,
+  CodeSearchHit,
   Attachment,
   ChatEvent,
   CodeEnvelope,
@@ -1501,6 +1502,24 @@ export function install() {
               const snip = m.content.slice(Math.max(0, i - 30), i) + "\u0001" + m.content.slice(i, i + q.length) + "\u0002" + m.content.slice(i + q.length, i + q.length + 40);
               return { conversationId: m.conversationId, conversationTitle: db.conversations.find((c) => c.id === m.conversationId)?.title ?? "", messageId: m.id, role: m.role, snippet: snip, createdAt: m.createdAt };
             });
+        }
+        case "search_code_sessions": {
+          const q = String(a.query).toLowerCase().trim();
+          const text = (id: string) => db.transcripts[id] ?? "";
+          const hits: CodeSearchHit[] =
+            q.length < 2
+              ? []
+              : [...db.code]
+                  .filter((s) => text(s.id).toLowerCase().includes(q))
+                  .sort((x, y) => y.updatedAt - x.updatedAt)
+                  .slice(0, 20)
+                  .map((s) => {
+                    const t = text(s.id);
+                    const i = t.toLowerCase().indexOf(q);
+                    const snippet = t.slice(Math.max(0, i - 30), i) + "\u0001" + t.slice(i, i + q.length) + "\u0002" + t.slice(i + q.length, i + q.length + 40);
+                    return { sessionId: s.id, title: s.title, cwd: s.cwd, snippet, updatedAt: s.updatedAt };
+                  });
+          return { hits, pending: 0 };
         }
         case "send_chat_message": fakeChat(a); return null;
         case "regenerate_reply": fakeChat(a, a.userMessageId as string); return null;
