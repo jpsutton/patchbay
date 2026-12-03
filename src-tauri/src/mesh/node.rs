@@ -256,6 +256,14 @@ impl Mesh {
         self.0.after_apply(&applied);
     }
 
+    /// Store a scoped record for the existing phone `node_id` and do nothing else, as when the
+    /// revocation after a sync was missed.
+    pub(crate) fn store_scoped_record_silently_for_test(&self, node_id: &str, scope: &str) {
+        let old = members::get(&self.0.db, node_id).unwrap().expect("member");
+        let rec = Member::admit_scoped(&self.0.me, &self.0.ident, &old.mesh_id, node_id, &old.name, &old.sign_pub, &old.noise_pub, Some(ROLE_REMOTE), Some(scope));
+        members::upsert(&self.0.db, &rec).unwrap();
+    }
+
     pub(crate) fn admit_record_for_test(&self, rec: Member) -> Result<()> {
         self.0.admit_record(rec)
     }
@@ -1528,6 +1536,12 @@ impl Inner {
         }
     }
 
+    /// Whether `node`'s stored record carries a scope. A record that can't be read counts as scoped:
+    /// fail closed.
+    fn phone_is_scoped(&self, node: &str) -> bool {
+        members::get(&self.db, node).map(|m| m.is_some_and(|m| m.is_scoped())).unwrap_or(true)
+    }
+
     /// A member record just became scoped: end any session it already has here, since that one was
     /// opened as a full phone. It can't reconnect (`remote_session` refuses a scoped record).
     fn revoke_scoped_remote(&self, node: &str) {
@@ -2649,8 +2663,10 @@ impl Inner {
         token: CancellationToken,
     ) -> Result<()> {
         // Fail closed: nothing here limits a phone to its scope yet, so serving a scoped one would
-        // give it full access. The refusal goes when the gateway enforces the scope.
-        if members::get(&self.db, &node)?.is_some_and(|m| m.is_scoped()) {
+        // give it full access. The refusal goes when the gateway enforces the scope. It is checked
+        // again after the session registers and before every request, so a record that turns
+        // scoped meanwhile (or whose revocation was missed) never leaves a full session behind.
+        if self.phone_is_scoped(&node) {
             let _ = send(&mut sec, &link, &Msg::Rejected { reason: "this Patchbay can't enforce this device's limit yet; update it".into() });
             bail!("{} has a scope this build can't enforce yet", name);
         }
@@ -2680,6 +2696,11 @@ impl Inner {
         if let Some(old) = old {
             old.kill.cancel();
         }
+        if self.phone_is_scoped(&node) {
+            let _ = send(&mut sec, &link, &Msg::Rejected { reason: "this device's limit changed; update Patchbay".into() });
+            self.st.lock().unwrap().remotes.retain(|_, r| r.id != id);
+            bail!("{name} has a scope this build can't enforce yet");
+        }
         tracing::info!("mesh: phone {name} connected");
         self.emit_status();
         self.send_links();
@@ -2707,6 +2728,10 @@ impl Inner {
                         let Some(m) = m? else { return Ok(()) };
                         last_seen = Instant::now();
                         match m {
+                            Msg::Rpc { .. } if self.phone_is_scoped(&node) => {
+                                let _ = send(&mut sec, &link, &Msg::Rejected { reason: "this device's limit changed; update Patchbay".into() });
+                                bail!("{name} has a scope this build can't enforce yet");
+                            }
                             Msg::Rpc { id, method, params } => self.clone().remote_rpc(&node, id, method, params, tx.clone()),
                             Msg::Ping { t } => send(&mut sec, &link, &Msg::Pong { t })?,
                             _ => {}

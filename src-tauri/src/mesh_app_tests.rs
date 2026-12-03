@@ -1083,6 +1083,23 @@ async fn a_scoped_record_ends_the_phones_existing_full_session() {
     }
 }
 
+/// Even when nothing revoked the session (a missed or failed sync step), the next request of a
+/// phone whose stored record is scoped is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_from_a_phone_with_a_scoped_record_is_refused_even_without_a_revocation() {
+    let a = node("alpha-sq");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let p = phone();
+    let pid = join_remote(&a, &p, "pocket").await;
+    a.state.mesh.approve(&pid).await.unwrap();
+    until("phone online", 10, || p.client.status()["phase"] == "online").await;
+    p.client.rpc("remote.index", Value::Null).await.unwrap();
+    a.state.mesh.store_scoped_record_silently_for_test(&pid, "own");
+    let r = tokio::time::timeout(Duration::from_secs(5), p.client.rpc("remote.index", Value::Null)).await;
+    assert!(!matches!(r, Ok(Ok(_))), "a scoped phone's request was served");
+}
+
 /// Once a mesh has a scoped phone, a computer that predates scopes may not join: it would read the
 /// phone's synced record as a full member.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
