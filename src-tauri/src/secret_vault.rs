@@ -177,8 +177,10 @@ impl<R: Raw> Store<R> {
             Ok(Some(s)) if parse(&s).is_ok_and(|back| back == *next) => true,
             _ => {
                 warn(format!("secrets: the keychain item {} did not read back; putting the previous one back", self.vault_account));
-                if self.raw.set(&self.vault_account, &render(before)).is_err() {
-                    warn("secrets: could not put the previous keychain item back".to_owned());
+                let restored = self.raw.set(&self.vault_account, &render(before)).is_ok()
+                    && matches!(self.raw.get(&self.vault_account), Ok(Some(s)) if parse(&s).is_ok_and(|back| back == *before));
+                if !restored {
+                    warn(format!("secrets: could NOT put the previous keychain item {} back; its secrets may be missing", self.vault_account));
                 }
                 false
             }
