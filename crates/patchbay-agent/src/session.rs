@@ -703,6 +703,9 @@ mod tests {
             // A link to mesh/secrets.json from the worktrees.
             std::os::unix::fs::symlink(data.join("mesh/secrets.json"), wt.join("ms")).unwrap();
             assert!(protected_refusal(&s, &wt.join("ms").to_string_lossy()).is_some());
+            // A protected entry that is a link loop does not block unrelated files.
+            std::os::unix::fs::symlink(data.join("shares.json"), data.join("shares.json")).ok();
+            assert!(protected_refusal(&s, &wt.join("f2.txt").to_string_lossy()).is_none());
             // A dangling chain longer than the hop limit fails closed.
             let mut prev = data.join("web-token");
             for i in 0..20 {

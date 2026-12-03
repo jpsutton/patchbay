@@ -380,7 +380,7 @@ pub fn protected_path(data_dir: &Path, path: &Path) -> bool {
                 return true;
             }
         }
-        resolve_real(e, LINK_HOPS).is_none_or(|r| r == target)
+        resolve_real(e, LINK_HOPS).is_some_and(|r| r == target)
     })
 }
 
