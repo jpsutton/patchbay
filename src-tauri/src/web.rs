@@ -118,7 +118,7 @@ pub async fn serve(state: AppState, events: Events, cfg: Config) -> Result<()> {
 
 /// Per-IP count of connections still waiting to send a request head (`PRE_AUTH_SLOTS`).
 #[derive(Clone, Default)]
-struct Slots(Arc<Mutex<HashMap<IpAddr, usize>>>);
+pub(crate) struct Slots(Arc<Mutex<HashMap<IpAddr, usize>>>);
 
 struct Slot(Slots, IpAddr);
 
@@ -153,7 +153,7 @@ impl Drop for Slot {
 
 /// `axum::serve` with what it lacks: a header-read timeout (slowloris) and per-IP caps on
 /// connections that have not yet sent a request. Upgrades are allowed (the WebSocket).
-async fn serve_listener(listener: tokio::net::TcpListener, app: Router, slots: Slots) {
+pub(crate) async fn serve_listener(listener: tokio::net::TcpListener, app: Router, slots: Slots) {
     use hyper_util::rt::{TokioIo, TokioTimer};
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -288,8 +288,13 @@ fn same_origin(headers: &HeaderMap) -> bool {
 
 async fn conn(ctx: Ctx, socket: WebSocket, device_id: String) {
     let (mut sink, stream) = socket.split();
-    // Subscribed before sign-in: a remove or switch-off racing the sign-in still reaches this socket.
+    // Subscribed first, then re-checked: a remove or switch-off racing the upgrade cannot slip between.
     let mut kicked = ctx.devices.as_ref().map(|d| d.subscribe_kick());
+    // A revoke between `ws` signing this device in and the subscription above was not heard: look again.
+    if ctx.devices.as_ref().is_some_and(|d| !d.authorized(&device_id, ctx.epoch)) {
+        let _ = sink.close().await;
+        return;
+    }
 
     // Removing a device, rotating all, or switching Browser access off cuts live sockets too.
     let events = ctx.events.subscribe();

@@ -555,15 +555,14 @@ async fn run(state: AppState, listen: String, epoch: u64) {
     }
     let share_addr = crate::shares::share_addr(&state);
     let mut binder = Binder::new(want);
+    // One registry for every bound interface: the per-IP pre-auth cap and header-read timeout.
+    let slots = crate::web::Slots::default();
     loop {
         let synced = binder
             .sync(|listener| {
                 let app = app.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = axum::serve(listener, app).await {
-                        tracing::warn!("browser access listener stopped: {e:#}");
-                    }
-                })
+                let slots = slots.clone();
+                tokio::spawn(crate::web::serve_listener(listener, app, slots))
             })
             .await;
         let addrs: BTreeSet<SocketAddr> = binder.addrs().into_iter().collect();
