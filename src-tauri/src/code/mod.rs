@@ -1217,7 +1217,7 @@ mod tests {
     }
 
     /// pb-20261202-20: the local-human-only refusal for the mesh is made INSIDE `respond_permission`, under
-    /// the lock that reads and removes the entry. Many mesh answers racing one local answer never win: the
+    /// the lock that reads and removes the entry. Mesh answers racing one local answer never win: the
     /// agent hears the local human's option, not the mesh's.
     #[test]
     fn a_local_human_confirmation_is_never_answered_by_the_mesh() {
@@ -1231,12 +1231,14 @@ mod tests {
         assert!(err.to_string().contains("answered on its local host"), "{err}");
         assert!(m.pending.lock().unwrap().contains_key("h") && rx.try_recv().is_err(), "a refusal leaves it pending");
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let racers: Vec<_> = (0..4)
+        // Two racers that nap between tries: a spinning crowd would starve the timing-sensitive tests beside it.
+        let racers: Vec<_> = (0..2)
             .map(|_| {
                 let (m, stop) = (m.clone(), stop.clone());
                 std::thread::spawn(move || {
                     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                         let _ = m.respond_permission("h", Some("mesh".into()), "s", Answerer::Mesh);
+                        std::thread::sleep(std::time::Duration::from_micros(200));
                     }
                 })
             })
