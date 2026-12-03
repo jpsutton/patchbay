@@ -96,13 +96,18 @@ export function openLinked(
   id: string,
   maxPanes: number,
   fits: (n: number) => boolean,
+  /** The split already set aside, kept while the view stays alone. */
+  memory: SplitMemory | null = null,
 ): { state: PaneState; remember: SplitMemory | null } {
-  if (s.panes.includes(id) || s.active === id) return { state: { panes: s.panes, active: id }, remember: null };
+  const alone = s.panes.length === 0;
+  if (s.panes.includes(id) || s.active === id) {
+    return { state: { panes: s.panes, active: id }, remember: alone ? memory : null };
+  }
   const n = (s.panes.length > 0 ? s.panes.length : 1) + 1;
   if (s.active !== null && n <= maxPanes && fits(n)) {
     return { state: openInSplit(s, id, otherSide(s), maxPanes), remember: null };
   }
-  const remember = s.panes.length > 0 ? { panes: s.panes.slice(), active: s.active } : null;
+  const remember = alone ? memory : { panes: s.panes.slice(), active: s.active };
   return { state: { panes: [], active: id }, remember };
 }
 

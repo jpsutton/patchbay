@@ -166,6 +166,10 @@ console.log("panes: ok");
   // Back to split: exactly as it was.
   const live = new Set(["a", "b", "c", "d", "e"]);
   eq(restoreSplit(r.remember!, live), full, "back to split restores the panes and focus unchanged");
+  // Alone with the split remembered: the same link again, or another that has no room, keeps it.
+  eq(openLinked(r.state, "e", 4, fits, r.remember).remember, r.remember, "the same link again keeps the remembered split");
+  eq(openLinked(r.state, "f", 4, () => false, r.remember), { state: st([], "f"), remember: r.remember }, "another link with no room keeps it");
+  assert(openLinked(r.state, "f", 4, fits, r.remember).remember === null, "a link that opens a new split drops it");
   // A session gone meanwhile drops out; the rest stay in order.
   eq(restoreSplit(r.remember!, new Set(["a", "c", "d"])), st(["a", "c", "d"], "a"), "a closed session drops out of the restored split");
   eq(restoreSplit(r.remember!, new Set(["a"])), st([], "a"), "one left is no split");

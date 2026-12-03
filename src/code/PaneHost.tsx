@@ -17,7 +17,7 @@ import {
   type PaneKeys,
 } from "../lib/panes";
 import { isRemoteApp } from "../lib/platform";
-import { PaneContext, type PaneInfo } from "../lib/shortcuts";
+import { focusComposer, PaneContext, type PaneInfo } from "../lib/shortcuts";
 
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
@@ -274,7 +274,11 @@ export function PaneHost({ leading }: { leading?: ReactNode } = {}) {
         <button
           type="button"
           className="absolute left-1/2 top-2 z-10 -translate-x-1/2 rounded-full border border-line bg-panel px-3 py-1 text-[12px] text-fg shadow hover:bg-panel-2 focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
-          onClick={backToSplit}
+          onClick={() => {
+            backToSplit();
+            // The button is gone now: put the cursor in the restored focused pane.
+            requestAnimationFrame(() => focusComposer());
+          }}
           aria-label={`Back to split (${splitMemory.panes.length} panes)`}
           title="Show the split you were in"
         >

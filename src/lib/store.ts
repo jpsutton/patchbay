@@ -1479,14 +1479,19 @@ export const useStore = create<Store>((set, get) => ({
     }
   },
   selectCodeSession: (id) => {
-    if (get().panes.length === 0) set({ activeCodeSessionId: id });
+    // Picking a session by hand while one is shown alone drops the remembered split.
+    if (get().panes.length === 0) set({ activeCodeSessionId: id, splitMemory: null });
     else applyPanes(paneLogic.selectPane(paneState(), id));
   },
   openInSplit: (id, side) => applyPanes(paneLogic.openInSplit(paneState(), id, side, PANE_MAX)),
   openBeside: (id) => applyPanes(paneLogic.openInSplit(paneState(), id, paneLogic.otherSide(paneState()), PANE_MAX)),
   openLinked: (id) => {
-    const { state, remember } = paneLogic.openLinked(paneState(), id, PANE_MAX, (n) =>
-      paneLogic.splitFits(n, paneLogic.currentHostExtent(), paneLogic.defaultOrientation(IS_REMOTE) === "horizontal"),
+    const { state, remember } = paneLogic.openLinked(
+      paneState(),
+      id,
+      PANE_MAX,
+      (n) => paneLogic.splitFits(n, paneLogic.currentHostExtent(), paneLogic.defaultOrientation(IS_REMOTE) === "horizontal"),
+      get().splitMemory,
     );
     // Showing it alone leaves the saved pane list alone, so the split also comes back after a restart.
     if (remember) set({ panes: state.panes, activeCodeSessionId: state.active, splitMemory: remember });
