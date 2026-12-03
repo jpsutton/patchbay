@@ -30,6 +30,7 @@ pub mod shares;
 mod session_status;
 mod speech;
 mod teams;
+mod transcript_search;
 mod terminal;
 mod usage;
 mod win_path;
@@ -624,6 +625,14 @@ async fn switch_branch(state: &AppState, conversation_id: String, message_id: St
 
 async fn search_messages(state: &AppState, query: String, limit: Option<usize>) -> CmdResult<Vec<SearchHit>> {
     Ok(state.db.search_messages(&query, limit.unwrap_or(30).min(200))?)
+}
+
+/// Search every Code session's saved transcript (the local database, which holds the sessions
+/// other computers sync here too). Reads the index; a search never scans a transcript.
+async fn search_code_sessions(state: &AppState, query: String, limit: Option<usize>) -> CmdResult<db::CodeSearch> {
+    let db = state.db.clone();
+    let limit = limit.unwrap_or(30).min(100);
+    Ok(tokio::task::spawn_blocking(move || db.search_code_sessions(&query, limit)).await??)
 }
 
 /// Run one chat turn; `local` gets its progress (the asking window, or this window on a phone's
@@ -5141,6 +5150,9 @@ pub fn open_locked_state(data_dir: PathBuf, emit: mesh::node::UiSink) -> anyhow:
     if mesh.is_member() {
         api::spawn(async move { mesh.start() });
     }
+    // Not in tests: they open many states, and the indexer has its own.
+    #[cfg(not(test))]
+    transcript_search::spawn(state.db.clone());
     let sweeper = state.clone();
     api::spawn(async move {
         loop {

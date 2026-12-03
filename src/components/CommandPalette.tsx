@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, type SearchHit } from "../lib/ipc";
+import { api, type CodeSearchHit, type SearchHit } from "../lib/ipc";
+import { openDeepLinkSession } from "../lib/deepLink";
 import { useStore } from "../lib/store";
 import { fmtTime, matchesQuery } from "../lib/format";
 import { focusSidebarSearch, keyLabel } from "../lib/shortcuts";
@@ -33,6 +34,9 @@ export function CommandPalette() {
   const sessions = useStore((s) => s.codeSessions);
   const [q, setQ] = useState("");
   const [hits, setHits] = useState<SearchHit[]>([]);
+  // Hits in Code sessions' transcripts; `pending`: sessions the indexer has not read yet.
+  const [codeHits, setCodeHits] = useState<CodeSearchHit[]>([]);
+  const [pending, setPending] = useState(0);
   const [idx, setIdx] = useState(0);
   const list = useRef<HTMLDivElement>(null);
 
@@ -40,6 +44,8 @@ export function CommandPalette() {
     if (open) {
       setQ("");
       setHits([]);
+      setCodeHits([]);
+      setPending(0);
       setIdx(0);
     }
   }, [open]);
@@ -47,12 +53,31 @@ export function CommandPalette() {
   useEffect(() => {
     if (!open || q.trim().length < 2) {
       setHits([]);
+      setCodeHits([]);
+      setPending(0);
       return;
     }
+    // An answer for an older query must not replace the newer one's.
+    let stale = false;
     const t = setTimeout(() => {
-      api.searchMessages(q, 30).then(setHits).catch(() => setHits([]));
+      api.searchMessages(q, 30).then((h) => !stale && setHits(h)).catch(() => !stale && setHits([]));
+      api
+        .searchCodeSessions(q, 20)
+        .then((r) => {
+          if (stale) return;
+          setCodeHits(r.hits);
+          setPending(r.pending);
+        })
+        .catch(() => {
+          if (stale) return;
+          setCodeHits([]);
+          setPending(0);
+        });
     }, 120);
-    return () => clearTimeout(t);
+    return () => {
+      stale = true;
+      clearTimeout(t);
+    };
   }, [q, open]);
 
   const close = () => setOpen(false);
@@ -122,11 +147,31 @@ export function CommandPalette() {
         st.selectConversation(h.conversationId);
       },
     }));
+    // What the Code transcripts say: one entry per session. It opens like a session link (beside the
+    // open one when a pane is free, else alone), with find open on the text, at its first match.
+    const transcripts: Item[] = codeHits.map((h) => ({
+      key: `t-${h.sessionId}`,
+      section: "In Code sessions",
+      label: h.title,
+      detail: fmtTime(h.updatedAt),
+      snippet: h.snippet,
+      run: () => {
+        // Find matches the text as typed, and the index matches each word anywhere: open on the most specific word.
+        const word = q.trim().split(/\s+/).reduce((best, w) => (w.length > best.length ? w : best), "");
+        st.setPendingFind({ sessionId: h.sessionId, query: word });
+        // A session that never comes up (deleted meanwhile) must not leave find to pop open later.
+        setTimeout(() => {
+          const now = useStore.getState();
+          if (now.pendingFind?.sessionId === h.sessionId) now.setPendingFind(null);
+        }, 10_000);
+        void openDeepLinkSession(h.sessionId, false);
+      },
+    }));
     // With a query, content first; without one, actions first.
-    return q ? [...chats, ...code, ...messages, ...actions] : [...actions, ...chats, ...code];
-  }, [q, hits, conversations, sessions]);
+    return q ? [...chats, ...code, ...messages, ...transcripts, ...actions] : [...actions, ...chats, ...code];
+  }, [q, hits, codeHits, conversations, sessions]);
 
-  useEffect(() => setIdx(0), [q, hits]);
+  useEffect(() => setIdx(0), [q, hits, codeHits]);
   useEffect(() => {
     list.current?.querySelector(`[data-idx="${idx}"]`)?.scrollIntoView({ block: "nearest" });
   }, [idx]);
@@ -158,7 +203,7 @@ export function CommandPalette() {
           autoFocus
           aria-label="Search"
           className="min-w-0 flex-1 bg-transparent text-[16px] outline-none placeholder:text-faint"
-          placeholder="Search chats, sessions and messages, or run a command"
+          placeholder="Search chats, sessions and what was said in them, or run a command"
           value={q}
           onChange={(e) => setQ(e.target.value)}
           onKeyDown={(e) => {
@@ -215,6 +260,11 @@ export function CommandPalette() {
             <kbd className="font-mono text-[11px] text-muted">Enter</kbd> open
           </span>
           <span className="flex-1" />
+          {pending > 0 && (
+            <span role="status" className="meta">
+              Indexing Code sessions… {pending} left
+            </span>
+          )}
           <span className="meta">
             {items.length} {items.length === 1 ? "result" : "results"}
           </span>

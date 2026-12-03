@@ -317,6 +317,22 @@ export interface Message {
   siblingIds: string[];
 }
 
+/** One Code session whose saved transcript matches a search (one per session). */
+export interface CodeSearchHit {
+  sessionId: string;
+  title: string;
+  cwd: string;
+  /** Matches are wrapped in \u0001…\u0002. */
+  snippet: string;
+  updatedAt: number;
+}
+
+/** `pending`: sessions the host's background indexer has yet to read, so the hits may be incomplete. */
+export interface CodeSearch {
+  hits: CodeSearchHit[];
+  pending: number;
+}
+
 export interface SearchHit {
   conversationId: string;
   conversationTitle: string;
@@ -1333,6 +1349,7 @@ export const api = {
   switchBranch: (conversationId: string, messageId: string) =>
     invoke<void>("switch_branch", { conversationId, messageId }),
   searchMessages: (query: string, limit?: number) => invoke<SearchHit[]>("search_messages", { query, limit }),
+  searchCodeSessions: (query: string, limit?: number) => invoke<CodeSearch>("search_code_sessions", { query, limit }),
   /** `parentId`: omitted = continue the visible branch, `""` = new first message, id = branch under it. */
   sendChatMessage: (
     conversationId: string,

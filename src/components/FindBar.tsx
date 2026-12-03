@@ -64,18 +64,21 @@ function useStableRows(rows: readonly string[]) {
 
 export function FindBar({
   rows: given,
+  initialQuery = "",
   reveal,
   root,
   rowOf,
   onClose,
 }: {
   rows: readonly string[];
+  /** Text to search for as it opens (a hit from search across sessions). */
+  initialQuery?: string;
   reveal: (row: number) => void;
   root: HTMLElement | null;
   rowOf: (el: Element) => number | null;
   onClose: () => void;
 }) {
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(initialQuery);
   const [cur, setCur] = useState(0);
   const input = useRef<HTMLInputElement>(null);
   const rows = useStableRows(given);

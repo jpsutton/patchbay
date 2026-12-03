@@ -409,6 +409,9 @@ interface Store {
   /** Scroll the chat to this message once it is loaded. */
   pendingJump: { conversationId: string; messageId: string } | null;
   setPendingJump: (j: Store["pendingJump"]) => void;
+  /** Open find in this Code session with this text, once its view is up (a hit from search across sessions). */
+  pendingFind: { sessionId: string; query: string } | null;
+  setPendingFind: (f: Store["pendingFind"]) => void;
   /** Text from the quick-entry window, to send as a new chat. */
   pendingQuickPrompt: string | null;
   setPendingQuickPrompt: (t: string | null) => void;
@@ -1177,6 +1180,8 @@ export const useStore = create<Store>((set, get) => ({
   openSettingsAt: (settingsSection) => set({ settingsSection, settingsOpen: true }),
   pendingJump: null,
   setPendingJump: (pendingJump) => set({ pendingJump }),
+  pendingFind: null,
+  setPendingFind: (pendingFind) => set({ pendingFind }),
   pendingQuickPrompt: null,
   setPendingQuickPrompt: (pendingQuickPrompt) => set({ pendingQuickPrompt }),
   chatEffort: {},
