@@ -362,6 +362,12 @@ fn resolve_real(p: &Path, hops: usize) -> Option<PathBuf> {
 /// final target can be written directly); planting such a link in the data dir needs a shell, which is out of scope.
 /// shortcut: no hard-link check on Windows (needs file ids); add one when Windows is a target.
 pub fn protected_path(data_dir: &Path, path: &Path) -> bool {
+    // Every lexical ancestor too, before `..` is folded away: `data/ipc-token/../x` must not get to
+    // create a directory named `ipc-token` on its way.
+    path.ancestors().any(|p| protected_one(data_dir, p))
+}
+
+fn protected_one(data_dir: &Path, path: &Path) -> bool {
     let (Some(target), Some(data)) = (resolve_real(path, LINK_HOPS), resolve_real(data_dir, LINK_HOPS)) else {
         return true;
     };

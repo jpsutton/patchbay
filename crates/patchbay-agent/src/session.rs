@@ -680,6 +680,9 @@ mod tests {
         // Under a missing protected name: a directory of that name would pre-empt the file.
         assert!(protected_refusal(&s, &d("mesh/secrets.json/child")).is_some());
         assert!(protected_refusal(&s, &d("ipc-token/x/y")).is_some());
+        assert!(protected_refusal(&s, &d("ipc-token/../notes.txt")).is_some(), "dotdot after a missing protected name");
+        assert!(protected_refusal(&s, &d("mesh/../notes.txt")).is_some());
+        assert!(protected_refusal(&s, &d("agent/worktrees/../worktrees/a-1/f.txt")).is_none());
         // `..`, a missing file, and a relative path from the cwd.
         assert!(protected_refusal(&s, &format!("{}/agent/../web-token", data.display())).is_some());
         assert!(protected_refusal(&s, "../data/db.sqlite").is_some());
