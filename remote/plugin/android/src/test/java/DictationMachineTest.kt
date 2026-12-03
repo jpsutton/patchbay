@@ -158,6 +158,28 @@ class DictationMachineTest {
         assertEquals("spoken", out.one<DictationAction.Final>().text)
     }
 
+    @Test fun transientErrorAfterReleaseWithNothingHeardFinishesWithoutRestart() {
+        startListening()
+        feed(DictationInput.Release)
+        val out = feed(DictationInput.Error(DictationMachine.ERROR_SERVER_DISCONNECTED))
+        assertFalse(out.has<DictationAction.StartRecognizer>())
+        assertTrue(out.none { it is DictationAction.Schedule })
+        assertEquals("", out.one<DictationAction.Final>().text)
+        assertTrue(out.has<DictationAction.Telemetry>())
+        assertFalse(m.active)
+    }
+
+    @Test fun errorListIsCapped() {
+        startListening()
+        repeat(DictationMachine.MAX_ERRORS + 15) {
+            feed(DictationInput.Error(DictationMachine.ERROR_NO_MATCH))
+            feed(DictationInput.Timer(TimerKind.RESTART))
+            feed(DictationInput.Ready)
+        }
+        val run = feed(DictationInput.Release).let { feed(DictationInput.Timer(TimerKind.WATCHDOG)) }.one<DictationAction.Telemetry>().run
+        assertEquals(DictationMachine.MAX_ERRORS, run.errors.size)
+    }
+
     @Test fun holdLimitActsLikeRelease() {
         startListening()
         val out = feed(DictationInput.Timer(TimerKind.HOLD_LIMIT))

@@ -103,6 +103,8 @@ class DictationMachine(private val now: () -> Long) {
         const val FINISH_WATCHDOG_MS = 2_500L
         /** The longest one press is allowed to listen. */
         const val HOLD_LIMIT_MS = 60_000L
+        /** Errors kept per run, so a long re-arm loop cannot grow the log line. */
+        const val MAX_ERRORS = 20
 
         // SpeechRecognizer error codes (android.speech.SpeechRecognizer), spelled out so no Android class is needed here.
         const val ERROR_NETWORK_TIMEOUT = 1
@@ -232,7 +234,7 @@ class DictationMachine(private val now: () -> Long) {
 
     private fun error(code: Int, out: MutableList<DictationAction>) {
         if (!active) return
-        errors += code to (now() - tPress)
+        if (errors.size < MAX_ERRORS) errors += code to (now() - tPress)
         when {
             quiet(code) -> {
                 // Heard nothing (yet). While held: keep listening. After release: use what there is.
@@ -243,8 +245,8 @@ class DictationMachine(private val now: () -> Long) {
                 failedStarts++
                 retries++
                 if (!held && phase == Phase.FINISHING) {
-                    // Released already: with something heard, do not start over for the sake of it.
-                    if (join(accumulated, partial).isNotEmpty()) finish(out) else scheduleRestart(out, delay)
+                    // Released already: never listen again with nobody holding the button.
+                    finish(out)
                 } else {
                     scheduleRestart(out, delay)
                 }

@@ -48,8 +48,14 @@ export function DictationButton({
         useStore.getState().setToast(m);
         cb.current("", true);
       },
-    }).then(() => {
+    }).then((ok) => {
       starting.current = false;
+      if (!ok) {
+        // It never started (an error was already shown): do not stay on "starting".
+        held.current = false;
+        setPhase("idle");
+        return;
+      }
       // Let go before the phone had started: finish at once.
       if (releasedEarly.current) stopDictation();
     });
