@@ -50,7 +50,7 @@ pub const TABLES: &[Table] = &[
         ],
     },
     // `path` is local: each node keeps the file in its own data directory.
-    Table { name: "attachments", pk: &["id"], cols: &["sha256", "name", "mime", "kind", "size", "created_at"] },
+    Table { name: "attachments", pk: &["id"], cols: &["sha256", "name", "mime", "kind", "size", "created_at", "owner_member"] },
     Table { name: "message_attachments", pk: &["message_id", "attachment_id"], cols: &["ord"] },
     Table {
         name: "code_sessions",

@@ -301,6 +301,9 @@ END;
     // later). NULL = nobody a scoped phone can name (everything made before scopes).
     "ALTER TABLE code_sessions ADD COLUMN owner_member TEXT;",
     "ALTER TABLE conversations ADD COLUMN owner_member TEXT;",
+    // Who uploaded an attachment: what lets a scoped phone use a file it uploaded before the message
+    // that carries it exists.
+    "ALTER TABLE attachments ADD COLUMN owner_member TEXT;",
 ];
 
 pub fn now_ms() -> i64 {
@@ -906,6 +909,19 @@ impl Db {
                 map_conversation,
             )
             .optional()?)
+    }
+
+    pub fn attachment_owner(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT owner_member FROM attachments WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_attachment_owner(&self, id: &str, owner: &str) -> Result<()> {
+        self.conn().execute("UPDATE attachments SET owner_member = ?2 WHERE id = ?1", params![id, owner])?;
+        Ok(())
     }
 
     /// Ids of the stored attachments with this content hash.

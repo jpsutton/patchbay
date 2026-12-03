@@ -139,8 +139,9 @@ pub(crate) fn scope_allows(db: &crate::db::Db, from: &str, scope: &Scope, method
             }
         }
     }
-    // An attachment that is part of a chat is visible only with that chat; one that is part of none
-    // (a Code session's image) is as readable as the sessions are.
+    // An attachment is visible to a scoped phone only if it uploaded it, or it is part of a chat the
+    // phone can see. One that is neither (a file from a chat it cannot see, one whose link or owner has
+    // not synced here yet, a desktop's Code attachment) is refused: absence of a link proves nothing.
     if method == "remote.thumbnail" || method == "mesh.file" {
         let ids = if method == "remote.thumbnail" {
             params["id"].as_str().map(|i| vec![i.to_owned()]).unwrap_or_default()
@@ -151,11 +152,21 @@ pub(crate) fn scope_allows(db: &crate::db::Db, from: &str, scope: &Scope, method
         if ids.is_empty() {
             return Err(deny());
         }
-        for id in ids {
-            let convs = db.attachment_conversations(&id)?;
-            if !convs.is_empty() && !convs.iter().any(|c| visible_conversation(db, from, scope, c)) {
-                return Err(anyhow!("that attachment belongs to a conversation you can't see"));
-            }
+        if !ids.iter().any(|id| attachment_visible(db, from, scope, id).unwrap_or(false)) {
+            return Err(anyhow!("that attachment isn't one you can see"));
+        }
+    }
+    // The same rule applies to the files a message or a Code prompt it sends would carry: reusing
+    // another chat's attachment would otherwise launder it into a conversation the phone can see.
+    let att_ids = match method {
+        "remote.chat_send" | "remote.chat_regenerate" | "code.prompt" => &params["attachmentIds"],
+        "remote.code" if params["method"] == "code.prompt" => &params["params"]["attachmentIds"],
+        _ => &Value::Null,
+    };
+    for id in att_ids.as_array().map(Vec::as_slice).unwrap_or_default() {
+        let id = id.as_str().ok_or_else(deny)?;
+        if !attachment_visible(db, from, scope, id)? {
+            bail!("that attachment isn't yours to send");
         }
     }
     if method == "remote.subscribe" {
@@ -397,7 +408,7 @@ pub(crate) async fn call(state: &AppState, from: &str, method: &str, p: &Value) 
         "remote.host_info" => on_host_for(state, from, p, "host.info").await?,
         "remote.list_dirs" => on_host_for(state, from, p, "fs.dirs").await?,
         "remote.create_code_session" => on_host_for(state, from, p, "code.create").await?,
-        "remote.attach_put" => upload(state, p).await?,
+        "remote.attach_put" => upload(state, from, p).await?,
         "remote.thumbnail" => {
             let att = db.get_attachment(&s("id")?)?.ok_or_else(|| anyhow!("attachment not found"))?;
             if !std::path::Path::new(&att.path).exists() {
@@ -424,6 +435,14 @@ fn visible_conversation(db: &crate::db::Db, from: &str, scope: &Scope, id: &str)
         Scope::Own => db.conversation_owner(id).ok().flatten().as_deref() == Some(owner_key(from).as_str()),
         _ => false,
     }
+}
+
+/// Whether a scoped phone may use attachment `id`: it uploaded it, or a chat it can see carries it.
+fn attachment_visible(db: &crate::db::Db, from: &str, scope: &Scope, id: &str) -> Result<bool> {
+    if db.attachment_owner(id)?.as_deref() == Some(owner_key(from).as_str()) {
+        return Ok(true);
+    }
+    Ok(db.attachment_conversations(id)?.iter().any(|c| visible_conversation(db, from, scope, c)))
 }
 
 /// [`on_host`] for a phone's request: stamped with its `origin` and attested scope, so the host can
@@ -628,6 +647,10 @@ pub(crate) async fn run_chat_local(state: &AppState, phone: &str, send: bool, p:
         Ok(db.get_conversation(&conv)?.is_some()
             && (!limited || db.conversation_owner(&conv)?.is_some())
             && attachment_ids.iter().all(|a| db.get_attachment(a).ok().flatten().is_some())
+            && (!limited
+                || attachment_ids.iter().all(|a| {
+                    db.attachment_owner(a).ok().flatten().is_some() || db.attachment_conversations(a).is_ok_and(|c| !c.is_empty())
+                }))
             && user_message.as_ref().is_none_or(|m| db.path_to(&conv, m).is_ok_and(|path| !path.is_empty())))
     };
     let deadline = std::time::Instant::now() + SYNC_WAIT;
@@ -715,7 +738,7 @@ async fn forward_code(state: &AppState, from: &str, p: &Value) -> Result<Value> 
 }
 
 /// One chunk of an attachment from a phone; the last one stores it like a picked file.
-async fn upload(state: &AppState, p: &Value) -> Result<Value> {
+async fn upload(state: &AppState, from: &str, p: &Value) -> Result<Value> {
     let id = p["uploadId"].as_str().unwrap_or_default();
     if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         bail!("bad upload id");
@@ -742,6 +765,8 @@ async fn upload(state: &AppState, p: &Value) -> Result<Value> {
     let _ = std::fs::remove_file(&path);
     let (db, data_dir) = (state.db.clone(), state.data_dir.clone());
     let att = tokio::task::spawn_blocking(move || attachments::ingest(&db, &data_dir, &name, &bytes)).await??;
+    // The uploader is who may use it before a message carries it.
+    state.db.set_attachment_owner(&att.id, &owner_key(from))?;
     Ok(json!(att))
 }
 

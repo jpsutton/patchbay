@@ -1209,16 +1209,37 @@ async fn an_own_phone_sees_only_its_own_conversations() {
     refused(p.client.rpc("remote.chat_cancel", json!({ "conversationId": theirs.id })).await, "isn't yours");
     // Two ids in one call: it is judged on the field the handler acts on, not the other one.
     refused(p.client.rpc("remote.update_conversation", json!({ "conversationId": mine, "id": theirs.id, "title": "x" })).await, "isn't yours");
-    // An attachment of a chat is as visible as the chat; one of no chat is as readable as sessions.
+    // An attachment is visible to a scoped phone if it uploaded it or a chat it can see carries it.
+    // Anything else is refused, including one of no chat: no link proves nothing (it may not have synced).
     let att = crate::attachments::ingest(&a.state.db, &a.dir, "note.txt", b"private").unwrap();
     a.state.db.insert_message(&theirs.id, None, "user", "see file", None, &[att.id.clone()]).unwrap();
-    refused(p.client.rpc("remote.thumbnail", json!({ "id": att.id })).await, "can't see");
-    refused(p.client.rpc("mesh.file", json!({ "sha": att.sha256, "name": att.name })).await, "can't see");
-    let free = crate::attachments::ingest(&a.state.db, &a.dir, "free.txt", b"session file").unwrap();
-    let ok = crate::gateway::scope_allows(&a.state.db, &pid, &patchbay_mesh::scope::Scope::Own, "remote.thumbnail", &json!({ "id": free.id }));
-    assert!(ok.is_ok(), "{ok:?}");
-    refused(p.client.rpc("remote.thumbnail", json!({ "id": "no-such" })).await, "not found");
+    refused(p.client.rpc("remote.thumbnail", json!({ "id": att.id })).await, "can see");
+    refused(p.client.rpc("mesh.file", json!({ "sha": att.sha256, "name": att.name })).await, "can see");
+    let free = crate::attachments::ingest(&a.state.db, &a.dir, "free.txt", b"unlinked").unwrap();
+    refused(p.client.rpc("remote.thumbnail", json!({ "id": free.id })).await, "can see");
+    refused(p.client.rpc("remote.thumbnail", json!({ "id": "no-such" })).await, "can see");
     refused(p.client.rpc("mesh.file", json!({ "sha": "0".repeat(64), "name": "x" })).await, "isn't available");
+    // It may not carry another chat's attachment into its own conversation (or a Code prompt).
+    refused(
+        p.client.rpc("remote.chat_send", json!({ "conversationId": mine, "modelRef": "m", "text": "x", "attachmentIds": [att.id] })).await,
+        "isn't yours to send",
+    );
+    // What it uploaded itself is its own: visible, and sendable.
+    use base64::Engine;
+    let up = p
+        .client
+        .rpc("remote.attach_put", json!({ "uploadId": "up1", "name": "mine.txt", "offset": 0, "done": true, "data": base64::engine::general_purpose::STANDARD.encode(b"mine") }))
+        .await
+        .unwrap();
+    let up_id = up["id"].as_str().unwrap().to_owned();
+    assert_eq!(a.state.db.attachment_owner(&up_id).unwrap().as_deref(), Some(format!("phone:{pid}").as_str()));
+    // Past the gate: the handler's own answer (a text file has no thumbnail), not a refusal.
+    refused(p.client.rpc("remote.thumbnail", json!({ "id": up_id })).await, "not an image");
+    let ok = crate::gateway::scope_allows(
+        &a.state.db, &pid, &patchbay_mesh::scope::Scope::Own, "remote.chat_send",
+        &json!({ "conversationId": mine, "attachmentIds": [up_id] }),
+    );
+    assert!(ok.is_ok(), "{ok:?}");
     // A parent in another conversation would pull that chat into this one's history.
     let foreign = a.state.db.insert_message(&theirs.id, None, "user", "secret", None, &[]).unwrap();
     refused(
