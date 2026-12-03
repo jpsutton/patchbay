@@ -2,7 +2,7 @@
  * Checks for find-in-session: the matcher and next/previous.
  * Run: node --experimental-strip-types src/lib/findInSession.selftest.ts
  */
-import { findHits, stepHit } from "./findInSession.ts";
+import { findHits, fold, stepHit } from "./findInSession.ts";
 
 function assert(ok: boolean, what: string) {
   if (!ok) throw new Error(`findInSession selftest failed: ${what}`);
@@ -21,6 +21,11 @@ assert(findHits(["abc"], "").length === 0 && findHits(["abc"], "  ").length === 
 assert(findHits(["abc"], "zzz").length === 0 && findHits([], "a").length === 0, "no match, no rows");
 // A multi-word query, spaces kept.
 assert(same(findHits(["a b c", "ab"], "a b"), [{ row: 0, ord: 0 }]), "spaces count");
+
+// Accents do not matter, as in the search index: "cafe" finds "Café", offsets stay those of the text.
+assert(same(findHits(["un Café noir"], "cafe"), [{ row: 0, ord: 0 }]) && same(findHits(["cafe"], "CAFÉ"), [{ row: 0, ord: 0 }]), "accent-insensitive");
+assert(fold("Café") === "cafe" && fold("Café").length === "Café".length, "folding keeps the length");
+assert(fold("Cafe\u0301").length === "Cafe\u0301".length, "text already split into base + mark keeps its accents, so offsets hold");
 
 // Wraparound, both ways; nothing to step to.
 assert(stepHit(0, 3, 1) === 1 && stepHit(2, 3, 1) === 0, "next wraps");

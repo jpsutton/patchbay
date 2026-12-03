@@ -168,7 +168,7 @@ export function CommandPalette() {
       snippet: h.snippet,
       run: () => {
         // Find matches the text as typed, and the index matches each word anywhere: open on the most specific word.
-        const word = q.trim().split(/\s+/).reduce((best, w) => (w.length > best.length ? w : best), "");
+        const word = q.replace(/"/g, " ").trim().split(/\s+/).reduce((best, w) => (w.length > best.length ? w : best), "");
         st.setPendingFind({ sessionId: h.sessionId, query: word });
         // A session that never comes up (deleted meanwhile) must not leave find to pop open later.
         setTimeout(() => {
