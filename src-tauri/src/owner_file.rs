@@ -63,7 +63,11 @@ pub fn private_dir(dir: &Path) -> io::Result<()> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         // One open handle for the check and the change, so a path component swapped in between cannot
         // send the chmod to another folder (the path is followed once, as the user set it up).
-        let handle = std::fs::File::open(dir)?;
+        let Ok(handle) = std::fs::File::open(dir) else {
+            // A folder this user cannot even read is somebody else's: not ours to change, and not a reason to fail.
+            tracing::warn!("{} cannot be opened to check its mode, so it is left as it is", dir.display());
+            return Ok(());
+        };
         let meta = handle.metadata()?;
         if meta.permissions().mode() & 0o077 != 0 {
             // SAFETY: geteuid has no preconditions.
