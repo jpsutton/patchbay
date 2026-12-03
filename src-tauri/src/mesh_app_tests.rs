@@ -1052,9 +1052,35 @@ async fn a_scoped_phone_is_admitted_but_never_served_until_a_gateway_enforces_sc
     assert!(rec.is_scoped() && rec.is_remote());
     until("B knows the scoped record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
     // The phone connects at the scoped version (taken from its record) and is then turned away.
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_ne!(p.client.status()["phase"], "online", "a scoped phone was served without its scope enforced");
-    assert!(p.client.rpc("remote.index", Value::Null).await.is_err());
+    // The phone may show "online" for an instant between the handshake and the refusal; what
+    // matters is that the gateway never answers a request.
+    for _ in 0..12 {
+        let r = tokio::time::timeout(Duration::from_secs(5), p.client.rpc("remote.index", Value::Null)).await;
+        assert!(!matches!(r, Ok(Ok(_))), "a scoped phone was served without its scope enforced");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// A phone already online as a full phone loses that session when its record becomes scoped, and
+/// cannot get another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scoped_record_ends_the_phones_existing_full_session() {
+    let a = node("alpha-sr");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let p = phone();
+    let pid = join_remote(&a, &p, "pocket").await;
+    a.state.mesh.approve(&pid).await.unwrap();
+    until("phone online", 10, || p.client.status()["phase"] == "online").await;
+    p.client.rpc("remote.index", Value::Null).await.unwrap();
+
+    // A scoped record for this device arrives by sync (signed by this computer for the test).
+    a.state.mesh.sync_in_scoped_record_for_test(&pid, "read");
+    for _ in 0..12 {
+        let r = tokio::time::timeout(Duration::from_secs(5), p.client.rpc("remote.index", Value::Null)).await;
+        assert!(!matches!(r, Ok(Ok(_))), "the full session outlived the scoped record");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 }
 
 /// Once a mesh has a scoped phone, a computer that predates scopes may not join: it would read the

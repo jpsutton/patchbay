@@ -244,6 +244,18 @@ impl Mesh {
         Member::admit_scoped(&self.0.me, &self.0.ident, &self.0.mesh_id().unwrap(), node_id, &p.name, &p.sign_pub, &p.noise_pub, Some(ROLE_REMOTE), Some(scope))
     }
 
+    /// As if a scoped record for the existing phone `node_id` had just synced in from another
+    /// computer: stored, then handled as sync applies it.
+    pub(crate) fn sync_in_scoped_record_for_test(&self, node_id: &str, scope: &str) {
+        let old = members::get(&self.0.db, node_id).unwrap().expect("member");
+        let rec = Member::admit_scoped(&self.0.me, &self.0.ident, &old.mesh_id, node_id, &old.name, &old.sign_pub, &old.noise_pub, Some(ROLE_REMOTE), Some(scope));
+        members::upsert(&self.0.db, &rec).unwrap();
+        let mut applied = super::sync::Applied::default();
+        applied.tables.insert("mesh_members".into());
+        applied.rows.push(("mesh_members".into(), node_id.to_owned()));
+        self.0.after_apply(&applied);
+    }
+
     pub(crate) fn admit_record_for_test(&self, rec: Member) -> Result<()> {
         self.0.admit_record(rec)
     }
@@ -1516,6 +1528,20 @@ impl Inner {
         }
     }
 
+    /// A member record just became scoped: end any session it already has here, since that one was
+    /// opened as a full phone. It can't reconnect (`remote_session` refuses a scoped record).
+    fn revoke_scoped_remote(&self, node: &str) {
+        let phone = {
+            let mut st = self.st.lock().unwrap();
+            st.tickets.retain(|_, t| t.node != node);
+            st.remotes.get(node).map(|r| (r.tx.clone(), r.kill.clone()))
+        };
+        if let Some((tx, kill)) = phone {
+            let _ = tx.send(Msg::Rejected { reason: "this device's limit changed; update Patchbay".into() });
+            kill.cancel();
+        }
+    }
+
     fn update_join(&self, f: impl FnOnce(&mut Joining)) {
         if let Some(j) = self.st.lock().unwrap().joining.as_mut() {
             f(j);
@@ -1905,6 +1931,9 @@ impl Inner {
             bail!("bad admission signature");
         }
         members::upsert(&self.db, &rec)?;
+        if rec.is_scoped() {
+            self.revoke_scoped_remote(&rec.node_id);
+        }
         self.changed.send_modify(|v| *v += 1);
         // A phone gets no data key: it holds no secrets and syncs nothing.
         let data_key = match role {
@@ -2147,6 +2176,8 @@ impl Inner {
                     }
                     if m.is_removed() {
                         drop_nodes.push(m.node_id.clone());
+                    } else if m.is_scoped() {
+                        self.revoke_scoped_remote(&m.node_id);
                     }
                 }
             }
