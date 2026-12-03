@@ -616,8 +616,10 @@ impl Mesh {
     /// What a window opening Code session `id` needs besides its saved transcript: the events
     /// since the last finished turn, or, without a saved transcript, the agent's whole run when
     /// the ring still holds it. Merged, with whether the span is whole (`covered`) and the
-    /// stream's latest point. The same choice a phone's subscribe makes.
-    pub fn code_catch_up(&self, id: &str, has_transcript: bool, use_through: bool) -> (Vec<Value>, bool, Option<rmt::Point>) {
+    /// stream's latest point. The same choice a phone's subscribe makes. The last item is the reach of the
+    /// saved transcript the events continue from, when they do: the window checks it against the transcript
+    /// it loaded, which another window may have saved again meanwhile.
+    pub fn code_catch_up(&self, id: &str, has_transcript: bool, use_through: bool) -> (Vec<Value>, bool, Option<rmt::Point>, Option<rmt::Point>) {
         // How far the saved transcript goes: the events after it, when the ring holds them, are
         // what it lacks, including turns that ended while no window kept it up to date. Not for a
         // window that reads the session's own history file: that holds the finished turns already.
@@ -625,12 +627,12 @@ impl Mesh {
         let (events, covered, last) = {
             let st = self.0.st.lock().unwrap();
             let Some((ring, _, _)) = st.rings.get(&rmt::session_topic(id)) else {
-                return (Vec::new(), true, None);
+                return (Vec::new(), true, None, None);
             };
             if has_transcript
                 && let Some(after) = through.as_ref().and_then(|t| ring.after_saved(t))
             {
-                return (rmt::coalesce(after).into_iter().map(|(_, v)| v).collect(), true, ring.last());
+                return (rmt::coalesce(after).into_iter().map(|(_, v)| v).collect(), true, ring.last(), through);
             }
             let (tail, covered) =
                 ring.tail(|_, p| matches!(p["event"]["type"].as_str(), Some("promptDone" | "sessionReady")));
@@ -641,7 +643,7 @@ impl Mesh {
                 (tail, covered, ring.last())
             }
         };
-        (rmt::coalesce(events).into_iter().map(|(_, v)| v).collect(), covered, last)
+        (rmt::coalesce(events).into_iter().map(|(_, v)| v).collect(), covered, last, None)
     }
 
     pub fn member_name(&self, node: &str) -> String {

@@ -3899,15 +3899,18 @@ async fn a_stale_saved_transcript_gets_the_turns_after_its_reach() {
     assert!(got.iter().any(|t| t == "reply-two") && got.iter().any(|t| t == "reply-three"), "the turns after the save: {attach}");
     assert!(!got.iter().any(|t| t == "reply-one"), "what the save already holds is not sent again: {attach}");
     assert_eq!(attach["partial"], false, "{attach}");
+    assert_eq!(attach["through"], serde_json::to_value(&through).unwrap(), "the answer names the reach it continues from: {attach}");
     // Each replayed event says where it sits, so a window that saves while replaying can say how far its view goes.
     let two = attach["events"].as_array().unwrap().iter().find(|e| e["update"]["content"]["text"] == "reply-two").unwrap();
     assert!(two["_pt"]["n"].as_u64().is_some(), "a point on the replayed event: {two}");
 
     // A window that reads the session's own history file gets no such turns from the ring (they are in the file).
-    let (events, covered, _) = a.state.mesh.code_catch_up(&s.id, true, false);
+    let (events, covered, _, used) = a.state.mesh.code_catch_up(&s.id, true, false);
+    assert!(used.is_none());
     assert!(covered);
     assert!(!events.iter().any(|e| e["event"]["update"]["content"]["text"] == "reply-two"), "legacy catch-up: only the turn in progress");
-    let (events, _, _) = a.state.mesh.code_catch_up(&s.id, true, true);
+    let (events, _, _, used) = a.state.mesh.code_catch_up(&s.id, true, true);
+    assert_eq!(used, Some(through.clone()), "the reach the events continue from");
     assert!(events.iter().any(|e| e["event"]["update"]["content"]["text"] == "reply-three"));
 
     // An older save, with no reach: the old answer, nothing after the last finished turn.

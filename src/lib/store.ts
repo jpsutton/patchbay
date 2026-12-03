@@ -323,16 +323,16 @@ function saveTranscript(id: string, s: CodeState) {
 }
 
 /** The saved transcript: the current agent's part (`history`) and earlier agents' (`earlier`). */
-async function loadTranscript(id: string): Promise<{ history: TranscriptPart | null; earlier: TranscriptPart | null }> {
+async function loadTranscript(id: string): Promise<{ history: TranscriptPart | null; earlier: TranscriptPart | null; through: EventPoint | null }> {
   const part = (p?: Partial<TranscriptPart>): TranscriptPart | null =>
     p?.entries?.length ? { entries: p.entries, toolCalls: p.toolCalls ?? {} } : null;
   try {
     const raw = await api.getCodeTranscript(id);
-    if (!raw) return { history: null, earlier: null };
-    const v = JSON.parse(raw) as Partial<TranscriptPart> & { earlier?: Partial<TranscriptPart> };
-    return { history: part(v), earlier: part(v.earlier) };
+    if (!raw) return { history: null, earlier: null, through: null };
+    const v = JSON.parse(raw) as Partial<TranscriptPart> & { earlier?: Partial<TranscriptPart>; through?: EventPoint };
+    return { history: part(v), earlier: part(v.earlier), through: v.through ?? null };
   } catch {
-    return { history: null, earlier: null };
+    return { history: null, earlier: null, through: null };
   }
 }
 
@@ -1707,7 +1707,7 @@ export const useStore = create<Store>((set, get) => ({
     // The phone app keeps to the saved transcript.
     const attached = api.codeAttach(id, isRemoteApp() ? undefined : true, isRemoteApp() ? undefined : true);
     attached.catch(() => {});
-    const { history, earlier } = await loadTranscript(id);
+    const { history, earlier, through } = await loadTranscript(id);
     let info;
     try {
       info = await attached;
@@ -1767,7 +1767,9 @@ export const useStore = create<Store>((set, get) => ({
             : {}),
           status: "ready",
           busy: info.busy,
-          partial: !!info.partial,
+          // The host's events continue from a saved transcript's reach: if the transcript loaded here is
+          // another (a window saved it again meanwhile), this view lacks events between, and must not be saved.
+          partial: !!info.partial || (!!info.through && !(through && through.s === info.through.s && through.n === info.through.n)),
           turnStartedAt: info.busy ? Date.now() : null,
         },
       },
@@ -1857,6 +1859,8 @@ export async function resyncCode(id: string, from?: EventPoint) {
   const st = useStore.getState();
   let point: EventPoint | null = null;
   if (r?.mode === "delta") {
+    // A delta brings exactly what was missed: clear the mark first, so the turns it finishes are saved with their points.
+    gapped.delete(id);
     const after = r.events.filter((e) => !(start && e._pt && e._pt.s === start.s && e._pt.n <= start.n));
     if (after.length) st.applyCodeEvents(id, after.map((e) => e.event), after.map((e) => e._pt));
     point = r.point;
@@ -1868,9 +1872,8 @@ export async function resyncCode(id: string, from?: EventPoint) {
     lastPoint.set(id, start);
   }
   const fresh = held.filter(({ pt }) => !(point && pt && pt.s === point.s && pt.n <= point.n));
-  // A delta brought exactly what was missed. A snapshot only says where things stand now, and a failed
-  // catch-up brought nothing: those leave the view marked until the next attach.
-  if (r?.mode === "delta") gapped.delete(id);
+  // A snapshot only says where things stand now, and a failed catch-up brought nothing: those leave the
+  // view marked until the next attach.
   if (fresh.length) st.applyCodeEvents(id, fresh.map(({ e }) => e), fresh.map(({ pt }) => pt));
   const last = fresh.findLast((x) => x.pt)?.pt ?? point;
   if (last) lastPoint.set(id, last);
