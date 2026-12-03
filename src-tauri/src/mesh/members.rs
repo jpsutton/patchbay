@@ -99,6 +99,10 @@ pub fn store_admitted(db: &Db, recs: &[Member], me: &str) -> Result<()> {
             None => Vec::new(),
         };
         let trusted = patchbay_mesh::member::trusted_baseline(&same_mesh, me);
+        // Rows of this mesh are stored but none can be trusted: nothing here can judge the host's list.
+        if !same_mesh.is_empty() && trusted.is_empty() {
+            return Err(refuse(&same_mesh[0].node_id));
+        }
         patchbay_mesh::member::verify_chain(&trusted, recs).map_err(|id| refuse(&id))?;
         for r in recs {
             upsert_in(&tx, r)?;
@@ -158,6 +162,13 @@ mod tests {
         let takeover = vec![Member::admit("f", &evil, "mesh", "f", "founder", &evil.sign_pub_hex(), "n", None)];
         assert!(store_admitted(&db, &takeover, "").is_err());
         assert_eq!(get(&db, "f").unwrap().unwrap().sign_pub, good[0].sign_pub);
+        // Stored rows of the mesh that cannot be trusted: a host cannot supply a new root over them.
+        let broken = temp_db();
+        let mut junk = chain()[0].clone();
+        junk.sig = chain()[1].sig.clone();
+        upsert(&broken, &junk).unwrap();
+        assert!(store_admitted(&broken, &chain(), "").is_err());
+        assert_eq!(list(&broken).unwrap().len(), 1, "the stored row was not replaced");
         let db = temp_db();
         // A good list in any order is stored whole.
         let mut ok = chain();

@@ -231,7 +231,7 @@ pub fn verify_incoming(known: &[Member], m: &Member) -> anyhow::Result<bool> {
 
 /// What a node may treat as trusted out of the rows it already stores: those that verify in chain
 /// order from its own root. The root is the founder `me`'s approver links lead to; a node with no
-/// row of its own falls back to the earliest self-signed row, which is the founder rule
+/// row of its own (and only such a node) falls back to the earliest self-signed row, which is the founder rule
 /// [`verify_against`] uses. Rows stored before records were verified on arrival, and that do not
 /// verify, are left out rather than made anchors for what arrives next.
 pub fn trusted_baseline(stored: &[Member], me: &str) -> Vec<Member> {
@@ -249,6 +249,11 @@ pub fn trusted_baseline(stored: &[Member], me: &str) -> Vec<Member> {
                 None => break,
             }
         }
+    }
+    // I have a row but my chain does not reach a root: nothing here can be trusted, and falling back
+    // to some other founder would let an unrelated one stand in for mine.
+    if root.is_none() && by(me).is_some() {
+        return Vec::new();
     }
     if let Some(r) = root {
         // The root's own admission anchors the chain. Its removal (a descendant may have removed it)
@@ -532,5 +537,16 @@ mod tests {
         let back = Member::admit("a", &a, "mesh", "f", "founder", &f.sign_pub_hex(), "n", None);
         assert!(verify_against(&known, &back).unwrap(), "the signature alone would pass");
         assert!(verify_incoming(&known, &back).is_err());
+    }
+    #[test]
+    fn a_broken_own_chain_does_not_fall_back_to_an_unrelated_founder() {
+        let (_, _, _, recs) = chain();
+        let other = Identity::generate().unwrap();
+        let unrelated = Member::admit("u", &other, "mesh", "u", "unrelated", &other.sign_pub_hex(), "n", None);
+        // My row ("b") is there but its approver ("a") is not: no chain to a root.
+        let stored = vec![recs[0].clone(), recs[2].clone(), unrelated];
+        assert!(trusted_baseline(&stored, "b").is_empty());
+        // A node with no row of its own still finds the founder.
+        assert!(!trusted_baseline(&stored, "").is_empty());
     }
 }
