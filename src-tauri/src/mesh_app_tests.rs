@@ -4340,9 +4340,10 @@ async fn a_dropped_queue_tells_its_senders() {
         },
     );
     // The notice runs on its own thread (the agent's runtime is going away with the loop):
-    // poll for it rather than racing it.
+    // poll for it rather than racing it. 30s, not 5: a timeout only bounds a failure, and the pre-push
+    // gate runs this beside other builds (pb-20261203-10).
     let mut woke = false;
-    for _ in 0..100 {
+    for _ in 0..600 {
         woke = n.events.lock().unwrap().iter().any(|(name, p)| {
             *name == code::acp::EVENT
                 && p["codeSessionId"].as_str() == Some(sender.id.as_str())
@@ -6218,8 +6219,8 @@ async fn a_remote_view_of_a_stopped_session_follows_the_process_its_first_send_s
 
     // B's first send starts it on A and delivers the text.
     let agent = tokio::spawn(async move {
-        let (_, mut rx) = tokio::time::timeout(Duration::from_secs(5), started.recv()).await.expect("no process started").unwrap();
-        match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("no prompt").unwrap() {
+        let (_, mut rx) = tokio::time::timeout(Duration::from_secs(30), started.recv()).await.expect("no process started").unwrap();
+        match tokio::time::timeout(Duration::from_secs(30), rx.recv()).await.expect("no prompt").unwrap() {
             AgentCmd::Prompt { msg, reply, .. } => {
                 assert_eq!(msg.text, "first send");
                 if let Some(reply) = reply {

@@ -3196,7 +3196,7 @@ time.sleep(60)
         let wt_s = wt.to_string_lossy().into_owned();
         assert!(
             patchbay_agent::proc::git_command()
-                .args(["worktree", "add", "-b", branch, "--", &wt_s, "main"])
+                .args(["worktree", "add", "-q", "-b", branch, "--", &wt_s, "main"])
                 .current_dir(repo)
                 .status()
                 .unwrap()
@@ -3510,7 +3510,7 @@ time.sleep(60)
         let wt_s = wt.to_string_lossy().into_owned();
         assert!(
             patchbay_agent::proc::git_command()
-                .args(["worktree", "add", "-b", "w1", "--", &wt_s, "main"])
+                .args(["worktree", "add", "-q", "-b", "w1", "--", &wt_s, "main"])
                 .current_dir(&bare)
                 .status()
                 .unwrap()
