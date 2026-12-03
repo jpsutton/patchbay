@@ -165,12 +165,21 @@ impl<R: Raw> Store<R> {
         });
     }
 
-    /// Write the whole map; on failure the caller restores its in-memory change.
-    fn write(&self, m: &HashMap<String, String>) -> bool {
-        match self.raw.set(&self.vault_account, &render(m)) {
-            Ok(()) => true,
-            Err(e) => {
-                warn(format!("secrets: could not write the keychain item {}: {e}", self.vault_account));
+    /// Write the whole map, read the item back and compare it with `next`. On a failed or wrong
+    /// write the previous item (`before`) is put back where possible; the caller drops its cache.
+    /// True only when the item verifiably holds `next`.
+    fn commit(&self, next: &HashMap<String, String>, before: &HashMap<String, String>) -> bool {
+        if let Err(e) = self.raw.set(&self.vault_account, &render(next)) {
+            warn(format!("secrets: could not write the keychain item {}: {e}", self.vault_account));
+            return false;
+        }
+        match self.raw.get(&self.vault_account) {
+            Ok(Some(s)) if parse(&s).is_ok_and(|back| back == *next) => true,
+            _ => {
+                warn(format!("secrets: the keychain item {} did not read back; putting the previous one back", self.vault_account));
+                if self.raw.set(&self.vault_account, &render(before)).is_err() {
+                    warn("secrets: could not put the previous keychain item back".to_owned());
+                }
                 false
             }
         }
@@ -238,8 +247,9 @@ impl<R: Raw> Store<R> {
         }
         self.ensure(g);
         let Some(Ok(m)) = g.vault.as_mut() else { return false };
+        let before = m.clone();
         m.insert(account.to_owned(), value.to_owned());
-        if !self.write(m) {
+        if !self.commit(m, &before) {
             // What is stored is unknown now: read it again on the next use.
             g.vault = None;
             return false;
@@ -261,11 +271,11 @@ impl<R: Raw> Store<R> {
         let mut guard = self.lock();
         let g = &mut *guard;
         self.ensure(g);
-        if let Some(Ok(m)) = g.vault.as_mut()
-            && m.remove(account).is_some()
-            && !self.write(m)
-        {
-            g.vault = None;
+        if let Some(Ok(m)) = g.vault.as_mut() {
+            let before = m.clone();
+            if m.remove(account).is_some() && !self.commit(m, &before) {
+                g.vault = None;
+            }
         }
         if g.fallback {
             let _ = self.raw.delete(account);
@@ -331,23 +341,12 @@ impl<R: Raw> Store<R> {
             }
         }
         let undo = |m: &mut HashMap<String, String>| added.iter().for_each(|a| drop(m.remove(*a)));
-        if ok && !added.is_empty() {
-            let wrote = self.write(m);
-            let verified = wrote
-                && match self.raw.get(&self.vault_account) {
-                    Ok(Some(s)) => parse(&s).is_ok_and(|back| back == *m),
-                    _ => false,
-                };
-            if !verified {
-                if wrote && self.raw.set(&self.vault_account, &render(&before)).is_err() {
-                    warn(format!("secrets: could not put the previous combined keychain item back"));
-                }
-                warn(format!("secrets: the combined keychain item did not read back; keeping the old items"));
-                undo(m);
-                // What is stored is unknown now: read it again on the next use.
-                g.vault = None;
-                return false;
-            }
+        if ok && !added.is_empty() && !self.commit(m, &before) {
+            warn("secrets: the combined keychain item is not verified; keeping the old items".to_owned());
+            undo(m);
+            // What is stored is unknown now: read it again on the next use.
+            g.vault = None;
+            return false;
         }
         if !ok {
             undo(m);
@@ -574,6 +573,40 @@ mod tests {
         assert!(!s.migrate(&accts(&["p1"])));
         assert!(m.has("p1"));
         assert_eq!(s.get("p1").as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn a_set_that_does_not_read_back_keeps_the_old_item_and_the_previous_combined_item() {
+        // A write acknowledged but dropped.
+        let m = Mock::with(&[("p1", "old")]);
+        let s = store(&m);
+        *m.drop_vault_writes.lock().unwrap() = true;
+        assert!(!s.set("p1", "new"), "not reported as stored");
+        assert!(m.has("p1"), "the old item is not deleted on an unverified write");
+        *m.drop_vault_writes.lock().unwrap() = false;
+        assert_eq!(s.get("p1").as_deref(), Some("old"));
+        // A partial write that loses a secret only the combined item holds.
+        let m2 = Mock::with(&[("p2", "old-2"), (V, &render(&HashMap::from([("keep".into(), "only-copy".into())])))]);
+        let s2 = store(&m2);
+        *m2.lose_in_vault_writes.lock().unwrap() = Some("keep".into());
+        assert!(!s2.set("p2", "new-2"));
+        assert!(m2.has("p2"));
+        assert_eq!(m2.vault().get("keep").map(String::as_str), Some("only-copy"), "put back");
+        assert_eq!(s2.get("keep").as_deref(), Some("only-copy"));
+        // And a good write still goes through and supersedes the old item.
+        assert!(s2.set("p2", "new-2"));
+        assert!(!m2.has("p2"));
+        assert_eq!(s2.get("p2").as_deref(), Some("new-2"));
+    }
+
+    #[test]
+    fn a_delete_that_does_not_read_back_puts_the_previous_item_back() {
+        let m = Mock::with(&[]);
+        let s = store(&m);
+        assert!(s.set("a", "1") && s.set("b", "2"));
+        *m.lose_in_vault_writes.lock().unwrap() = Some("b".into());
+        s.delete("a");
+        assert_eq!(m.vault().len(), 2, "both secrets are still there");
     }
 
     #[test]
