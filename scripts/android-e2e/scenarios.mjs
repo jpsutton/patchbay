@@ -12,6 +12,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { adb, attach, clickButton, until } from "./phone.mjs";
+import { connect } from "./daemon.mjs";
 
 const APP = "dev.patchbay.remote";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -74,6 +75,72 @@ async function drag(page, from, to) {
   }
   await sleep(300);
   await touch("touchEnd");
+}
+
+
+// ---- turns the phone is not watching ----
+
+/** A daemon-side client, as a desktop window or the CLI would be. */
+async function daemon(ctx) {
+  if (!args.ws || !args["token-file"]) throw new Error("--ws and --token-file are needed to drive the node");
+  return connect(args);
+}
+
+/** One prompt through the node, then wait until the agent is idle again. */
+async function nodeTurn(c, id, text) {
+  await c.call("code_prompt", { id, text, attachmentIds: [], mentions: [], promptId: crypto.randomUUID(), force: false });
+  await sleep(1500);
+  await until(`the turn "${text}" to end`, 90_000, async () => !(await c.call("code_attach", { id })).busy);
+}
+
+/**
+ * Three turns; the phone sees the first and goes back to the list, the node runs two more, and the
+ * phone opens the session again: it must show all of them. `saved`: a window saved the transcript
+ * after the first turn, as the desktop does, and none was open after that.
+ */
+async function awayAndBack(ctx, title, saved) {
+  const c = await daemon(ctx);
+  try {
+    const known = await c.call("list_code_sessions");
+    const cwd = known.find((x) => x.title === ctx.seed.session.title)?.cwd;
+    const models = await c.call("list_models");
+    const model = models.find((m) => m.modelId === "mock-agent");
+    if (!cwd || !model) throw new Error("the seeded session or the mock agent model is missing");
+    const s = await c.call("create_code_session", { cwd, modelRef: model.id, agent: ctx.seed.session.agent ?? "patchbay" });
+    await c.call("update_code_session", { id: s.id, title });
+    await c.call("code_start", { id: s.id });
+    await openSession(ctx, title);
+    await send(ctx, "AWAY-ONE");
+    await until("the first turn's reply", 60_000, async () => ((await ctx.page.text()).match(/AWAY-ONE/g) ?? []).length >= 2);
+    await until("the first turn to end", 30_000, async () => !(await c.call("code_attach", { id: s.id })).busy);
+    if (saved) {
+      // What a desktop window writes at the end of a turn: its view, and the point of the last event it applied.
+      const through = (await c.call("code_attach", { id: s.id, catchUp: true })).point;
+      const entries = [
+        { kind: "user", text: "AWAY-ONE" },
+        { kind: "agent", text: "AWAY-ONE" },
+      ];
+      await c.call("save_code_transcript", { id: s.id, json: JSON.stringify({ v: 1, through, entries, toolCalls: {} }) });
+    }
+    // Back to the list: the phone stops following the session.
+    for (let i = 0; i < 4 && (await ctx.page.evalJs(`!!document.querySelector('[aria-label="Back"]')`)); i++) {
+      await click(ctx.page, '[aria-label="Back"]');
+      await sleep(500);
+    }
+    await nodeTurn(c, s.id, "AWAY-TWO");
+    await nodeTurn(c, s.id, "AWAY-THREE");
+    await openSession(ctx, title);
+    const want = ["AWAY-ONE", "AWAY-TWO", "AWAY-THREE"];
+    await until("all three turns on the phone", 20_000, async () => {
+      const t = await ctx.page.text();
+      return want.every((w) => t.includes(w));
+    }).catch(async (e) => {
+      const t = await ctx.page.text();
+      throw new Error(`${e.message}; the phone shows: ${want.map((w) => `${w}=${t.includes(w)}`).join(" ")}`);
+    });
+  } finally {
+    c.close();
+  }
 }
 
 // ---- the scenarios, in the order they build on each other ----
@@ -241,6 +308,22 @@ const scenarios = [
       await until("the groups again", 20_000, async () => (await labels(ctx.page)).length === after.length);
       const kept = await labels(ctx.page);
       if (kept.join("|") !== after.join("|")) throw new Error(`the order was ${after.join(", ")}, after a restart ${kept.join(", ")}`);
+    },
+  },
+  {
+    name: "away-and-back",
+    needs: () => source("src/remote/RemoteApp.tsx"),
+    note: "turns that finish while the phone is on the list are in the transcript when it opens the session again",
+    async run(ctx) {
+      await awayAndBack(ctx, "E2E away and back", false);
+    },
+  },
+  {
+    name: "away-and-back-saved",
+    needs: () => source("src/remote/RemoteApp.tsx"),
+    note: "the same, when a window saved the transcript after the first turn and none was open for the rest",
+    async run(ctx) {
+      await awayAndBack(ctx, "E2E away and back, saved", true);
     },
   },
 ];

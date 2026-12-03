@@ -8,16 +8,27 @@ export interface Hit {
 }
 
 /**
- * Every case-insensitive, non-overlapping match of `query` in `rows`, in reading order. This runs on
+ * `s` lowercased with accents dropped ("Café" -> "cafe"), the way the search index reads text, so a
+ * session that search finds for `cafe` has a match for find to land on. Offsets into the result are
+ * offsets into `s`: when folding would change the length (text already split into base + mark), the
+ * accents are kept.
+ */
+export function fold(s: string): string {
+  const f = s.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+  return f.length === s.length ? f : s.toLowerCase();
+}
+
+/**
+ * Every case- and accent-insensitive, non-overlapping match of `query` in `rows`, in reading order. This runs on
  * the transcript's data, not the page, so rows the virtualizer has not mounted are found too.
  * An empty (or blank) query finds nothing.
  */
 export function findHits(rows: readonly string[], query: string): Hit[] {
-  const q = query.toLowerCase();
+  const q = fold(query);
   if (!q.trim()) return [];
   const hits: Hit[] = [];
   rows.forEach((text, row) => {
-    const hay = text.toLowerCase();
+    const hay = fold(text);
     let ord = 0;
     for (let at = hay.indexOf(q); at >= 0; at = hay.indexOf(q, at + q.length)) hits.push({ row, ord: ord++ });
   });

@@ -1548,6 +1548,8 @@ mod owned_socket_tests {
             let mode = std::fs::metadata(dir.join(f)).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{f}");
         }
+        // And the folder they sit in (pb-20261201-04 F1): the OS default would leave it 0755.
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700, "the data folder");
 
         // A local tool (accept_app) runs the commands it is allowed, and is sent no app events: the
         // window gets them, the socket carries commands only.

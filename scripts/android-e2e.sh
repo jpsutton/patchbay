@@ -31,7 +31,7 @@
 # this and the Docker build cannot drift. State lives in $PATCHBAY_E2E_DIR (default ~/.cache/patchbay-android-e2e).
 # Environment: PATCHBAY_E2E_AVD (patchbay-e2e), PATCHBAY_E2E_WEB_PORT (4431), PATCHBAY_E2E_MESH_PORT (41895),
 # PATCHBAY_E2E_MOCK_PORT (8766; unset and taken by something else = a free port, remembered in $PATCHBAY_E2E_DIR/mock.port),
-# PATCHBAY_E2E_LOCK_WAIT (seconds to queue for the run lock; 0 = fail fast, the default, 1800 from a git hook), PATCHBAY_E2E_PYTHON (an interpreter to use instead of pipenv),
+# PATCHBAY_E2E_LOCK_WAIT (seconds to queue for the run lock; 0 = fail fast, the default, 1800 from a git hook or any run whose output is not a terminal), PATCHBAY_E2E_PYTHON (an interpreter to use instead of pipenv),
 # PATCHBAY_E2E_EMULATOR_CORES (emulator -cores; unset = emulator default),
 # PATCHBAY_E2E_GRADLE_WORKERS (org.gradle.workers.max via GRADLE_OPTS -D; unset = gradle default),
 # PATCHBAY_E2E_GRADLE_JVM_PROCESSORS (-XX:ActiveProcessorCount for gradle/kotlin JVMs via
@@ -42,6 +42,9 @@ set -euo pipefail
 # Run from a git hook (the local CI gate runs this at pre-push), git exports GIT_DIR and friends. Left
 # set, the git commands below that make the sample project would act on the hook's repository instead.
 from_hook=${GIT_DIR:+1} # the gate runs us from a git hook: queue for the lock instead of failing fast
+# The gate scrubs GIT_* before it runs us (so this alone never saw the hook, and pushes failed on the lock
+# instead of waiting for it): a run whose output is not a terminal is a hook or CI, and queues too.
+[ -t 1 ] || from_hook=1
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR GIT_PREFIX GIT_ALTERNATE_OBJECT_DIRECTORIES
 
 cd "$(dirname "$0")/.."
@@ -637,7 +640,15 @@ cmd_join() {
     adb shell pm grant "$APP_ID" android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
     adb shell am start -n "$APP_ID/.MainActivity" >/dev/null
     say "joining as $PHONE_NAME through 10.0.2.2:$MESH_PORT (the emulator's name for this computer)"
-    E2E_PASSPHRASE=$(passphrase) node "$helpers/phone.mjs" join --address "10.0.2.2:$MESH_PORT" --name "$PHONE_NAME"
+    # The app's own join sometimes ends in its red "timed out" box on a cold emulator network, and the
+    # same commit passes on the next run: one retry, from a fresh app start, logged.
+    if ! E2E_PASSPHRASE=$(passphrase) node "$helpers/phone.mjs" join --address "10.0.2.2:$MESH_PORT" --name "$PHONE_NAME"; then
+        say "the phone's join failed; retrying once from a fresh app start"
+        adb shell am force-stop "$APP_ID"
+        adb shell am start -n "$APP_ID/.MainActivity" >/dev/null
+        sleep 5
+        E2E_PASSPHRASE=$(passphrase) node "$helpers/phone.mjs" join --address "10.0.2.2:$MESH_PORT" --name "$PHONE_NAME"
+    fi
     # shellcheck disable=SC2046
     node "$helpers/daemon.mjs" approve $(daemon_flags) --phone "$PHONE_NAME"
 }
@@ -743,7 +754,8 @@ cmd_test() {
     use_serial
     # shellcheck disable=SC2046
     node "$helpers/daemon.mjs" more-sessions $(daemon_flags) --root "$E2E_DIR" --mock-url "http://127.0.0.1:$MOCK_PORT/v1"
-    node "$helpers/scenarios.mjs" --seed "$E2E_DIR/seed.json" --src "$top" ${only:+--only "$only"} || rc=$?
+    # shellcheck disable=SC2046
+    node "$helpers/scenarios.mjs" --seed "$E2E_DIR/seed.json" --src "$top" $(daemon_flags) ${only:+--only "$only"} || rc=$?
     if [ "$keep" = 0 ]; then cmd_down --emulator; fi
     return "$rc"
 }

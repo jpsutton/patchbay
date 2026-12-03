@@ -819,7 +819,7 @@ pub async fn discover_models_for(
     }
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("GET {shown} returned {status}: {}", truncate(&body, 400)));
+        return Err(anyhow!("GET {shown} returned {status}{}", patchbay_llm::errbody::detail(&body)));
     }
     if *kind == ProviderKind::Gemini {
         let body: serde_json::Value = resp.json().await.context("parse model list")?;
@@ -868,11 +868,13 @@ async fn fetch_antigravity_models(base_url: &str, auth: &crate::antigravity_auth
         .header("Content-Type", "application/json")
         .json(&serde_json::json!({}));
     for (name, value) in &extras.headers { req = req.header(name, value); }
-    let resp = req.send().await.map_err(reqwest::Error::without_url).with_context(|| format!("POST {url}"))?;
+    // An error names the URL without what can hold a secret (credentials, query, fragment).
+    let shown = url_for_errors(&url);
+    let resp = req.send().await.map_err(reqwest::Error::without_url).with_context(|| format!("POST {shown}"))?;
     let status = resp.status();
-    if status.is_redirection() { bail!("POST {url} answered a redirect ({status}); Patchbay does not follow redirects with a login token"); }
+    if status.is_redirection() { bail!("POST {shown} answered a redirect ({status}); Patchbay does not follow redirects with a login token"); }
     let body: serde_json::Value = resp.json().await.context("parse Antigravity model list")?;
-    if !status.is_success() { return Err(anyhow!("POST {url} returned {status}")); }
+    if !status.is_success() { return Err(anyhow!("POST {shown} returned {status}")); }
     let mut out: Vec<_> = body.get("models").and_then(|v| v.as_object()).into_iter().flat_map(|models| models.iter())
         .filter(|(_, model)| model.get("disabled").and_then(|v| v.as_bool()) != Some(true))
         .map(|(id, model)| DiscoveredModel {
@@ -882,13 +884,6 @@ async fn fetch_antigravity_models(base_url: &str, auth: &crate::antigravity_auth
         }).collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(out)
-}
-
-fn truncate(s: &str, n: usize) -> &str {
-    match s.char_indices().nth(n) {
-        Some((i, _)) => &s[..i],
-        None => s,
-    }
 }
 
 #[cfg(test)]
@@ -1025,6 +1020,42 @@ mod tests {
             assert!(e.contains("redirect") && !e.contains("TOKEN"), "{status}: {e}");
             assert_eq!((first.load(Ordering::SeqCst), second.load(Ordering::SeqCst)), (1, 0), "{status}: followed");
         }
+    }
+
+    /// Model discovery's error names the status and the short code, not the server's body, which can
+    /// echo the key (pb-20261202-21); the debug flag puts the body back.
+    #[tokio::test]
+    async fn discovery_error_hides_the_body_unless_the_debug_flag_is_on() {
+        use super::*;
+        let base = crate::test_support::error_server(401, r#"{"error":{"type":"authentication_error","message":"invalid key KSECRET-ECHOED"}}"#).await;
+        let e = format!("{:#}", discover_models(&ProviderKind::OpenaiChat, &base, Some("KSECRET-ECHOED"), Auth::Key).await.unwrap_err());
+        assert!(e.contains("401"), "{e}");
+        if crate::test_support::error_bodies_debug_on() {
+            assert!(e.contains("KSECRET-ECHOED"), "flag on: {e}");
+        } else {
+            assert!(e.contains("type authentication_error") && !e.contains("ECHOED"), "{e}");
+            crate::test_support::with_error_bodies_debug("providers::tests::discovery_error_hides_the_body_unless_the_debug_flag_is_on");
+        }
+    }
+
+    /// Antigravity model discovery's errors name the URL as `url_for_errors` does: a base URL with
+    /// credentials never reaches an error message, on a failed send or a non-success answer
+    /// (pb-20261202-25).
+    #[tokio::test]
+    async fn antigravity_discovery_errors_never_print_url_credentials() {
+        use super::*;
+        let auth = crate::antigravity_auth::AntigravityAuth {
+            access_token: "TOKEN".into(), refresh_token: None, access_expires_at: None,
+            account_id: "account@example.test".into(), email: None, client_version: "9.8.7".into(),
+        };
+        // Nothing listens on port 1: the send fails.
+        let e = format!("{:#}", fetch_antigravity_models("http://u:PSECRET@127.0.0.1:1", &auth, &Extras::default()).await.unwrap_err());
+        assert!(e.contains("POST http://127.0.0.1:1/") && !e.contains("PSECRET"), "{e}");
+        // A server that answers 500: the status error.
+        let (base, ..) = crate::test_support::redirect_trap(500).await;
+        let base = base.replacen("http://", "http://u:PSECRET@", 1);
+        let e = format!("{:#}", fetch_antigravity_models(&base, &auth, &Extras::default()).await.unwrap_err());
+        assert!(!e.contains("PSECRET"), "{e}");
     }
 
     /// A query or fragment on the base URL is refused, and no error text carries it.

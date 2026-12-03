@@ -135,8 +135,7 @@ async fn billing(base_url: &str, creds: &crate::grok_auth::Credentials) -> Resul
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
-        let clipped: String = body.chars().take(300).collect();
-        return Err(anyhow!("GET {shown} returned {status}: {clipped}"));
+        return Err(anyhow!("GET {shown} returned {status}{}", patchbay_llm::errbody::detail(&body)));
     }
     resp.json().await.context("parse Grok billing")
 }
@@ -156,6 +155,23 @@ mod tests {
             let (base, first, second) = crate::test_support::redirect_trap(status).await;
             assert!(billing(&base, &creds).await.is_err(), "{status}");
             assert_eq!((first.load(Ordering::SeqCst), second.load(Ordering::SeqCst)), (1, 0), "{status}: followed");
+        }
+    }
+
+    /// A server that echoes the login token in its error body never shows it in the error, which
+    /// names only the short code; with `PATCHBAY_DEBUG_ERROR_BODIES=1` the body is there
+    /// (pb-20261202-21). The flag is read once per process, so the flag-on half re-runs this test.
+    #[tokio::test]
+    async fn billing_error_hides_the_body_unless_the_debug_flag_is_on() {
+        let creds = crate::grok_auth::Credentials { token: "TSECRET".into(), user_id: "u".into(), team_id: None };
+        let base = crate::test_support::error_server(401, r#"{"error":{"code":"invalid_token","message":"bad token TSECRET-ECHOED"}}"#).await;
+        let e = format!("{:#}", billing(&base, &creds).await.unwrap_err());
+        assert!(e.contains("401"), "{e}");
+        if crate::test_support::error_bodies_debug_on() {
+            assert!(e.contains("TSECRET-ECHOED"), "flag on: {e}");
+        } else {
+            assert!(e.contains("code invalid_token") && !e.contains("ECHOED"), "{e}");
+            crate::test_support::with_error_bodies_debug("code::grok_plan::tests::billing_error_hides_the_body_unless_the_debug_flag_is_on");
         }
     }
 
