@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { AGENT_LABELS, api, type AgentInfo, type CodeSession } from "../lib/ipc";
 import { memberName, remoteHost, useStore } from "../lib/store";
 import { ArchivedToggle, SectionLabel, SidebarItem } from "../components/SidebarItem";
@@ -26,6 +26,23 @@ import {
 } from "../lib/sidebarLayout";
 import { startSessionDrag } from "../lib/paneDrag";
 import { rowStatus } from "../lib/sessionLive";
+import {
+  DEFAULT_VIEW,
+  SORTS,
+  SORT_LABELS,
+  STATUSES,
+  STATUS_LABELS,
+  groupByAgent,
+  isDefaultView,
+  loadView,
+  matchesView,
+  saveView,
+  sortFolders,
+  sortSessions,
+  statusOf,
+  type SessionStatus,
+  type SessionView,
+} from "../lib/sessionView";
 import { focusComposer } from "../lib/shortcuts";
 import { useTeamRoles } from "../lib/teamRoles";
 
@@ -134,7 +151,24 @@ export function CodeSidebar() {
   /** The row a Shift-click extends from: the last one clicked. */
   const anchor = useRef<string | null>(null);
 
-  const matching = useMemo(() => sessions.filter((s) => matchesQuery(query, s.title, s.cwd, s.id)), [sessions, query]);
+  const [view, setView] = useState(loadView);
+  const changeView = (patch: Partial<SessionView>) =>
+    setView((v) => {
+      const next = { ...v, ...patch };
+      saveView(next);
+      return next;
+    });
+  const statusFor = useCallback(
+    (s: CodeSession): SessionStatus => statusOf(rowStatus(code[s.id], codeLive[s.id])),
+    [code, codeLive],
+  );
+  const agentIds = useMemo(() => [...new Set(sessions.map((s) => s.agent))].sort(), [sessions]);
+
+  const matching = useMemo(
+    () =>
+      sessions.filter((s) => matchesQuery(query, s.title, s.cwd, s.id) && matchesView(s, view, statusFor)),
+    [sessions, query, view, statusFor],
+  );
   const hits = useMemo(() => matching.filter((s) => s.archivedAt == null), [matching]);
   const archived = useMemo(() => matching.filter((s) => s.archivedAt != null), [matching]);
   const pinned = useMemo(() => hits.filter((s) => s.pinned), [hits]);
@@ -157,9 +191,9 @@ export function CodeSidebar() {
     }
     return [...by.entries()]
       .map(([key, list]) => {
-        const sorted = [...list].sort((a, b) => b.updatedAt - a.updatedAt);
+        const sorted = sortSessions(list, view.sort, statusFor);
         // A project can span folders: "+" starts a session where its latest one is.
-        const top = sorted[0];
+        const top = [...list].sort((a, b) => b.updatedAt - a.updatedAt)[0];
         const cwd = dirOf(top);
         const host = remoteHost(top, mesh);
         return {
@@ -180,10 +214,16 @@ export function CodeSidebar() {
         };
       })
       .sort((a, b) => b.latest - a.latest);
-  }, [hits, mesh, prefs.groupByProject, prefs.groupByTeam, teamRoles]);
+  }, [hits, mesh, prefs.groupByProject, prefs.groupByTeam, teamRoles, view.sort, statusFor]);
+
+  const byAgent = view.groupBy === "agent";
+  const agentGroups = useMemo(
+    () => (byAgent ? groupByAgent(sortSessions(hits.filter((s) => !s.pinned), view.sort, statusFor)) : []),
+    [byAgent, hits, view.sort, statusFor],
+  );
 
   const teamGroups = useMemo<TeamGroup[]>(() => {
-    if (!prefs.groupByTeam) return [];
+    if (!prefs.groupByTeam || byAgent) return [];
     const map = new Map<string, { name: string; sessions: CodeSession[] }>();
     for (const s of hits) {
       if (s.pinned) continue;
@@ -208,7 +248,7 @@ export function CodeSidebar() {
       result.push({ id, name, sessions });
     }
     return result.sort((a, b) => a.name.localeCompare(b.name));
-  }, [hits, prefs.groupByTeam, teamRoles]);
+  }, [hits, prefs.groupByTeam, byAgent, teamRoles]);
 
   // Folders and groups keep the layout the user gave them, which syncs across the mesh. A folder
   // seen for the first time goes on top, and one that drops out of view keeps its place.
@@ -219,10 +259,18 @@ export function CodeSidebar() {
   );
   const searching = query.trim() !== "";
   // While searching, a group with no match is left out.
-  const top = useMemo<TopItem[]>(
-    () => arranged.top.filter((t) => t.type === "folder" || !searching || t.children.length > 0),
-    [arranged, searching],
-  );
+  // Any sort but "My order" lists the folders flat in that order; the saved layout is left alone.
+  const top = useMemo<TopItem[]>(() => {
+    if (byAgent) return [];
+    if (view.sort !== "manual") {
+      const groupOf = new Map(byRecency.map((g) => [g.sessions, g]));
+      return sortFolders(byRecency.map((g) => g.sessions), view.sort, statusFor).map((l) => ({
+        type: "folder" as const,
+        key: groupOf.get(l)!.layoutKey,
+      }));
+    }
+    return arranged.top.filter((t) => t.type === "folder" || !searching || t.children.length > 0);
+  }, [arranged, searching, byAgent, view.sort, byRecency, statusFor]);
   /** Every folder on screen, in the order shown. */
   const groups = useMemo<Group[]>(
     () =>
@@ -367,7 +415,8 @@ export function CodeSidebar() {
   const listOf = (id: string): CodeSession[] =>
     pinned.some((s) => s.id === id)
       ? pinned
-      : teamGroups.find((tg) => tg.sessions.some((s) => s.id === id))?.sessions
+      : agentGroups.find((ag) => ag.sessions.some((s) => s.id === id))?.sessions
+      ?? teamGroups.find((tg) => tg.sessions.some((s) => s.id === id))?.sessions
       ?? groups.find((g) => g.sessions.some((s) => s.id === id))?.sessions
       ?? [];
 
@@ -423,8 +472,16 @@ export function CodeSidebar() {
   if (sessions.length === 0) {
     return <div className="px-4 py-2 text-xs text-muted">No code sessions yet</div>;
   }
+  const viewBar = (
+    <ViewBar view={view} agentIds={agentIds} onChange={changeView} />
+  );
   if (hits.length === 0 && archived.length === 0) {
-    return <div className="px-4 py-2 text-xs text-muted">No matches</div>;
+    return (
+      <>
+        {viewBar}
+        <div className="px-4 py-2 text-xs text-muted">No matches</div>
+      </>
+    );
   }
 
   /** The other computer hosting `s`, by name. */
@@ -768,8 +825,38 @@ export function CodeSidebar() {
     );
   };
 
+  const renderAgentGroup = (ag: { agent: string; sessions: CodeSession[] }) => {
+    const key = `agent:${ag.agent}`;
+    const isCollapsed = !searching && collapsed.has(key);
+    const hasActive = ag.sessions.some((s) => s.id === activeId);
+    return (
+      <div key={key} className="relative mb-1">
+        <div className="group/header mx-2 mt-2 flex min-w-0 items-center gap-1 rounded-lg py-1 pl-2.5 pr-1 hover:bg-panel-2/50">
+          <button
+            className="flex min-w-0 flex-1 items-baseline gap-1.5 text-left"
+            onClick={() => toggle(key)}
+            aria-expanded={!isCollapsed}
+          >
+            <span className="min-w-0 truncate text-[13px] font-medium text-fg/90">
+              {AGENT_LABELS[ag.agent as keyof typeof AGENT_LABELS] ?? ag.agent}
+            </span>
+            <span className="shrink-0 text-[11px] text-faint">{ag.sessions.length}</span>
+            <span
+              className={`flex shrink-0 self-center text-faint transition-transform ${isCollapsed ? "" : "rotate-90"}`}
+            >
+              <ChevronRightIcon size={12} />
+            </span>
+            {isCollapsed && hasActive && <Dot size={6} className="self-center text-accent" />}
+          </button>
+        </div>
+        {!isCollapsed && ag.sessions.map((s) => item(s, false))}
+      </div>
+    );
+  };
+
   return (
     <>
+      {viewBar}
       {chosen.length > 0 && (
         <div className="sticky top-0 z-10 mx-2 mb-1 flex items-center gap-1 rounded-lg border border-line bg-panel px-2 py-1 text-[13px]">
           <span className="min-w-0 flex-1 truncate text-fg/90">{chosen.length} selected</span>
@@ -793,6 +880,7 @@ export function CodeSidebar() {
           {pinned.map((s) => item(s, true))}
         </div>
       )}
+      {agentGroups.map(renderAgentGroup)}
       {prefs.groupByTeam && teamGroups.map(renderTeamGroup)}
       {pinned.length > 0 && groups.length > 0 && <SectionLabel>Folders</SectionLabel>}
       {top.map((t) => {
@@ -830,5 +918,71 @@ function DropLine({ top }: { top?: boolean }) {
     <div
       className={`pointer-events-none absolute left-3 right-3 h-0.5 rounded-full bg-accent ${top ? "top-0.5" : "-bottom-1"}`}
     />
+  );
+}
+
+const SELECT =
+  "min-w-0 flex-1 rounded-md border border-line bg-panel px-1.5 py-1 text-[12px] text-fg/90 focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent";
+
+/** Filter, group and sort controls. Native selects: keyboard and screen readers work as they are. */
+function ViewBar({
+  view,
+  agentIds,
+  onChange,
+}: {
+  view: SessionView;
+  agentIds: string[];
+  onChange: (patch: Partial<SessionView>) => void;
+}) {
+  return (
+    <div className="mx-2 mb-1 flex flex-wrap gap-1" role="group" aria-label="Filter, group and sort sessions">
+      <select className={SELECT} aria-label="Filter by agent" value={view.agent} onChange={(e) => onChange({ agent: e.target.value })}>
+        <option value="">All agents</option>
+        {agentIds.map((a) => (
+          <option key={a} value={a}>
+            {AGENT_LABELS[a as keyof typeof AGENT_LABELS] ?? a}
+          </option>
+        ))}
+      </select>
+      <select
+        className={SELECT}
+        aria-label="Filter by status"
+        value={view.status}
+        onChange={(e) => onChange({ status: e.target.value as SessionStatus | "" })}
+      >
+        <option value="">Any status</option>
+        {STATUSES.map((st) => (
+          <option key={st} value={st}>
+            {STATUS_LABELS[st]}
+          </option>
+        ))}
+      </select>
+      <select
+        className={SELECT}
+        aria-label="Group by"
+        value={view.groupBy}
+        onChange={(e) => onChange({ groupBy: e.target.value as SessionView["groupBy"] })}
+      >
+        <option value="folder">Group: folder</option>
+        <option value="agent">Group: agent</option>
+      </select>
+      <select
+        className={SELECT}
+        aria-label="Sort by"
+        value={view.sort}
+        onChange={(e) => onChange({ sort: e.target.value as SessionView["sort"] })}
+      >
+        {SORTS.map((m) => (
+          <option key={m} value={m}>
+            Sort: {SORT_LABELS[m]}
+          </option>
+        ))}
+      </select>
+      {!isDefaultView(view) && (
+        <button className="rounded-md px-2 py-1 text-[12px] text-muted hover:bg-panel-2 hover:text-fg" onClick={() => onChange(DEFAULT_VIEW)}>
+          Reset
+        </button>
+      )}
+    </div>
   );
 }
