@@ -308,25 +308,54 @@ function saveFailed(id: string, why: unknown) {
   );
 }
 
+/** Sessions whose view missed events that a catch-up has not brought back yet. */
+const gapped = new Set<string>();
+/** The point of the event the reducer is applying now, while `applyCodeEvents` runs. */
+let stepPoint: EventPoint | undefined;
+
 /** Persist what the transcript shows, so the session renders before the agent replays it. */
 function saveTranscript(id: string, s: CodeState) {
-  if (s.entries.length === 0 || s.partial || s.windowed) return;
-  const { json, tooBig } = slimTranscript(s.entries, s.toolCalls, s.earlier ?? undefined);
+  // A view with a gap in it (events missed, the catch-up not in yet) is not saved: it would replace the
+  // last whole transcript, and its reach, with one that lacks those events.
+  if (s.entries.length === 0 || s.partial || s.windowed || gapped.has(id)) return;
+  const { json, tooBig } = slimTranscript(s.entries, s.toolCalls, s.earlier ?? undefined, undefined, stepPoint);
   if (tooBig) return saveFailed(id, "transcript still over the size limit after dropping every payload");
-  api.saveCodeTranscript(id, json).catch((e) => saveFailed(id, e));
+  writeTranscript(id, json);
+}
+
+/** Saves per session, one after another: two writes in flight could land out of order and leave the older view. */
+const saving = new Map<string, string | null>();
+function writeTranscript(id: string, json: string) {
+  if (saving.has(id)) {
+    saving.set(id, json); // the newest waits for the write in flight; the ones it passes are not needed
+    return;
+  }
+  saving.set(id, null);
+  const run = (j: string) =>
+    api
+      .saveCodeTranscript(id, j)
+      .catch((e) => saveFailed(id, e))
+      .finally(() => {
+        const next = saving.get(id);
+        if (next != null) {
+          saving.set(id, null);
+          run(next);
+        } else saving.delete(id);
+      });
+  run(json);
 }
 
 /** The saved transcript: the current agent's part (`history`) and earlier agents' (`earlier`). */
-async function loadTranscript(id: string): Promise<{ history: TranscriptPart | null; earlier: TranscriptPart | null }> {
+async function loadTranscript(id: string): Promise<{ history: TranscriptPart | null; earlier: TranscriptPart | null; through: EventPoint | null }> {
   const part = (p?: Partial<TranscriptPart>): TranscriptPart | null =>
     p?.entries?.length ? { entries: p.entries, toolCalls: p.toolCalls ?? {} } : null;
   try {
     const raw = await api.getCodeTranscript(id);
-    if (!raw) return { history: null, earlier: null };
-    const v = JSON.parse(raw) as Partial<TranscriptPart> & { earlier?: Partial<TranscriptPart> };
-    return { history: part(v), earlier: part(v.earlier) };
+    if (!raw) return { history: null, earlier: null, through: null };
+    const v = JSON.parse(raw) as Partial<TranscriptPart> & { earlier?: Partial<TranscriptPart>; through?: EventPoint };
+    return { history: part(v), earlier: part(v.earlier), through: v.through ?? null };
   } catch {
-    return { history: null, earlier: null };
+    return { history: null, earlier: null, through: null };
   }
 }
 
@@ -557,7 +586,8 @@ interface Store {
   setCodeUsage: (id: string, usage: UsageView) => void;
   applyCodeEvent: (id: string, e: CodeEvent) => void;
   /** Applies events in order with one store update, so a replay doesn't re-render per event. */
-  applyCodeEvents: (id: string, events: CodeEvent[]) => void;
+  /** `points`: where each event sits in its session's stream, so a saved transcript can say how far it goes. */
+  applyCodeEvents: (id: string, events: CodeEvent[], points?: (EventPoint | undefined)[]) => void;
   patchChatStream: (convId: string, patch: Partial<ChatStream> | ((s: ChatStream) => Partial<ChatStream>)) => void;
   /** This node's mesh state (null until loaded). */
   mesh: MeshStatus | null;
@@ -1547,17 +1577,19 @@ export const useStore = create<Store>((set, get) => ({
     }),
 
   applyCodeEvent: (id, e) => get().applyCodeEvents(id, [e]),
-  applyCodeEvents: (id, events) => {
+  applyCodeEvents: (id, events, points) => {
     flushCodeEvents(id);
     const start = get().code[id];
     let s = start ?? emptyCode();
     let title: string | null = null;
     let restart = false;
-    for (const e of events) {
+    for (const [i, e] of events.entries()) {
+      stepPoint = points?.[i];
       if (e.type === "title") title = e.title;
       else s = trackStall(e.type, trackTurn(s, stepCodeEvent(id, s, e)));
       if (e.type === "promptDone" || e.type === "permissionResolved") restart = true;
     }
+    stepPoint = undefined;
     // One store update for the whole batch: each one re-renders the open transcript.
     set((st) => ({
       ...(s !== start ? { code: { ...st.code, [id]: s } } : {}),
@@ -1683,8 +1715,9 @@ export const useStore = create<Store>((set, get) => ({
     const finish = (point?: EventPoint | null) => {
       const held = attaching.get(id) ?? [];
       attaching.delete(id);
+      gapped.delete(id);
       const fresh = held.filter(({ pt }) => !(point && pt && pt.s === point.s && pt.n <= point.n));
-      if (fresh.length) get().applyCodeEvents(id, fresh.map(({ e }) => e));
+      if (fresh.length) get().applyCodeEvents(id, fresh.map(({ e }) => e), fresh.map(({ pt }) => pt));
       const last = fresh.findLast((x) => x.pt)?.pt ?? point;
       if (last) lastPoint.set(id, last);
     };
@@ -1697,7 +1730,7 @@ export const useStore = create<Store>((set, get) => ({
     // The phone app keeps to the saved transcript.
     const attached = api.codeAttach(id, isRemoteApp() ? undefined : true, isRemoteApp() ? undefined : true);
     attached.catch(() => {});
-    const { history, earlier } = await loadTranscript(id);
+    const { history, earlier, through } = await loadTranscript(id);
     let info;
     try {
       info = await attached;
@@ -1757,12 +1790,15 @@ export const useStore = create<Store>((set, get) => ({
             : {}),
           status: "ready",
           busy: info.busy,
-          partial: !!info.partial,
+          // The host's events continue from a saved transcript's reach: if the transcript loaded here is
+          // another (a window saved it again meanwhile), this view lacks events between, and must not be saved.
+          partial: !!info.partial || (!!info.through && !(through && through.s === info.through.s && through.n === info.through.n)),
           turnStartedAt: info.busy ? Date.now() : null,
         },
       },
     }));
-    get().applyCodeEvents(id, info.events);
+    // The host marks each replayed event with its point, so a save while replaying says how far it goes.
+    get().applyCodeEvents(id, info.events, info.events.map((e) => (e as { _pt?: EventPoint })._pt));
     // A replayed "ready" counts as loaded, so the cached transcript becomes the session's.
     const cur = get().code[id];
     if (cur?.history && cur.entries.length === 0) {
@@ -1846,8 +1882,10 @@ export async function resyncCode(id: string, from?: EventPoint) {
   const st = useStore.getState();
   let point: EventPoint | null = null;
   if (r?.mode === "delta") {
+    // A delta brings exactly what was missed: clear the mark first, so the turns it finishes are saved with their points.
+    gapped.delete(id);
     const after = r.events.filter((e) => !(start && e._pt && e._pt.s === start.s && e._pt.n <= start.n));
-    if (after.length) st.applyCodeEvents(id, after.map((e) => e.event));
+    if (after.length) st.applyCodeEvents(id, after.map((e) => e.event), after.map((e) => e._pt));
     point = r.point;
   } else if (r?.mode === "snapshot") {
     st.applyCodeResume(id, r);
@@ -1857,7 +1895,9 @@ export async function resyncCode(id: string, from?: EventPoint) {
     lastPoint.set(id, start);
   }
   const fresh = held.filter(({ pt }) => !(point && pt && pt.s === point.s && pt.n <= point.n));
-  if (fresh.length) st.applyCodeEvents(id, fresh.map(({ e }) => e));
+  // A snapshot only says where things stand now, and a failed catch-up brought nothing: those leave the
+  // view marked until the next attach.
+  if (fresh.length) st.applyCodeEvents(id, fresh.map(({ e }) => e), fresh.map(({ pt }) => pt));
   const last = fresh.findLast((x) => x.pt)?.pt ?? point;
   if (last) lastPoint.set(id, last);
 }
@@ -1878,6 +1918,8 @@ export function resyncRemoteCode(busyOnly: boolean) {
 
 /** Live events not applied yet, per session: they go in together on the next flush. */
 const pendingEvents = new Map<string, CodeEvent[]>();
+/** Each waiting event's point, in the same order (undefined for one that carries none). */
+const pendingPoints = new Map<string, (EventPoint | undefined)[]>();
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 /**
  * How long live events gather before they are applied. An agent replaying a long session sends
@@ -1899,7 +1941,10 @@ export function codeEventArrived(env: CodeEnvelope) {
     if (last && last.s === pt.s && pt.n <= last.n) return;
     lastPoint.set(id, pt);
     const missed = last ? (last.s === pt.s ? pt.n > last.n + 1 : pt.n > 1) : false;
-    if (missed) void resyncCode(id, last);
+    if (missed) {
+      gapped.add(id);
+      void resyncCode(id, last);
+    }
   }
   if (LIVE_EVENTS.has(env.event.type)) scheduleCodeLive();
   const held = attaching.get(id);
@@ -1908,8 +1953,13 @@ export function codeEventArrived(env: CodeEnvelope) {
     return;
   }
   const queue = pendingEvents.get(id);
-  if (queue) queue.push(env.event);
-  else pendingEvents.set(id, [env.event]);
+  if (queue) {
+    queue.push(env.event);
+    pendingPoints.get(id)?.push(pt);
+  } else {
+    pendingEvents.set(id, [env.event]);
+    pendingPoints.set(id, [pt]);
+  }
   // A hidden window may run timers late or not at all, and its notifications must not wait.
   if (document.hidden) flushCodeEvents(id);
   else flushTimer ??= setTimeout(() => flushCodeEvents(), EVENT_BATCH_MS);
@@ -1923,8 +1973,10 @@ export function flushCodeEvents(id?: string) {
   const ids = id === undefined ? [...pendingEvents.keys()] : pendingEvents.has(id) ? [id] : [];
   for (const sid of ids) {
     const events = pendingEvents.get(sid)!;
+    const points = pendingPoints.get(sid);
     pendingEvents.delete(sid);
-    useStore.getState().applyCodeEvents(sid, events);
+    pendingPoints.delete(sid);
+    useStore.getState().applyCodeEvents(sid, events, points);
   }
   if (pendingEvents.size === 0 && flushTimer !== null) {
     clearTimeout(flushTimer);

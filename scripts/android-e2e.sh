@@ -754,7 +754,7 @@ cmd_test() {
     use_serial
     # shellcheck disable=SC2046
     node "$helpers/daemon.mjs" more-sessions $(daemon_flags) --root "$E2E_DIR" --mock-url "http://127.0.0.1:$MOCK_PORT/v1"
-    node "$helpers/scenarios.mjs" --seed "$E2E_DIR/seed.json" --src "$top" ${only:+--only "$only"} || rc=$?
+    node "$helpers/scenarios.mjs" --seed "$E2E_DIR/seed.json" --src "$top" $(daemon_flags) ${only:+--only "$only"} || rc=$?
     if [ "$keep" = 0 ]; then cmd_down --emulator; fi
     return "$rc"
 }

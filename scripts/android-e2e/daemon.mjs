@@ -11,6 +11,7 @@
 // doesn't show up in `ps`. Needs Node 22 or newer (a global WebSocket).
 
 import { mkdirSync, readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 
 export const CHAT_TITLE = "E2E chat from the desktop";
 export const SESSION_TITLE = "E2E try !edit from the phone";
@@ -31,7 +32,7 @@ function need(f, ...names) {
   for (const n of names) if (!f[n]) throw new Error(`--${n} is required`);
 }
 
-class Client {
+export class Client {
   #ws;
   #next = 1;
   #pending = new Map();
@@ -87,7 +88,7 @@ class Client {
   }
 }
 
-async function connect(f) {
+export async function connect(f) {
   need(f, "ws", "token-file");
   return Client.open(f.ws, readFileSync(f["token-file"], "utf8").trim());
 }
@@ -260,13 +261,16 @@ async function moreSessions(f) {
   }
 }
 
-const [cmd, ...rest] = process.argv.slice(2);
-const commands = { seed, approve, status, "more-sessions": moreSessions };
-if (!commands[cmd]) {
-  console.error("usage: daemon.mjs seed|approve|status|more-sessions --ws URL --token-file FILE ...");
-  process.exit(2);
+// Only a command-line run dispatches; scenarios.mjs imports `connect` to drive the same node.
+if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const [cmd, ...rest] = process.argv.slice(2);
+  const commands = { seed, approve, status, "more-sessions": moreSessions };
+  if (!commands[cmd]) {
+    console.error("usage: daemon.mjs seed|approve|status|more-sessions --ws URL --token-file FILE ...");
+    process.exit(2);
+  }
+  commands[cmd](flags(rest)).catch((e) => {
+    console.error(`daemon.mjs ${cmd}: ${e.message}`);
+    process.exit(1);
+  });
 }
-commands[cmd](flags(rest)).catch((e) => {
-  console.error(`daemon.mjs ${cmd}: ${e.message}`);
-  process.exit(1);
-});

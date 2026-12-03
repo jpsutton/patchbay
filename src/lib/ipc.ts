@@ -591,6 +591,8 @@ export interface CodeAttach {
   offline?: boolean;
   /** The last live event the catch-up covers; later ones continue from here. */
   point?: EventPoint | null;
+  /** The reach of the saved transcript these events continue from (see `transcriptSlim`), when they do. */
+  through?: EventPoint | null;
   /**
    * The catch-up misses part of the turn while a saved transcript exists: this window's view
    * must not be saved over it.

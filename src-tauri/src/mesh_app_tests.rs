@@ -3959,6 +3959,61 @@ async fn remote_window_catches_up_and_saves_through_the_host() {
     assert_eq!(a.state.db.code_transcript(&s.id).unwrap().as_deref(), Some("{\"v\":1}"));
 }
 
+/// pb-20261109-02: a saved transcript says how far it goes (`through`). Turns that ended after that
+/// point, while no window kept the transcript up to date, come back from the host's ring when a
+/// window opens the session, where the old answer held only the turn in progress.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_saved_transcript_gets_the_turns_after_its_reach() {
+    let (a, b) = (node("alpha-through"), node("bravo-through"));
+    link(&a, &b).await;
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let s = a.state.db.create_code_session(&proj.to_string_lossy(), None, "grok", "default").unwrap();
+    until("session reaches B", 10, || b.state.db.get_code_session(&s.id).unwrap().is_some()).await;
+
+    let ev = |e: code::acp::CodeEvent| on_code_event(&a.state, code::acp::Envelope { code_session_id: s.id.clone(), event: e });
+    let turn = |n: &str| {
+        ev(user_prompt(&format!("p-{n}"), "me", code::acp::Delivery::Sent));
+        ev(code::acp::CodeEvent::Update { update: json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": format!("reply-{n}") } }) });
+        ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn") });
+    };
+    ev(code::acp::CodeEvent::Status { state: "starting".into(), message: None });
+    turn("one");
+    // A window saved its view after the first turn, and none was open for the rest.
+    let through = a.state.mesh.code_point(&s.id).expect("a point for the session");
+    let saved = format!("{{\"v\":1,\"through\":{},\"entries\":[],\"toolCalls\":{{}}}}", serde_json::to_string(&through).unwrap());
+    save_code_transcript(&a.state, s.id.clone(), saved).await.unwrap();
+    turn("two");
+    turn("three");
+
+    let texts = |attach: &Value| -> Vec<String> {
+        attach["events"].as_array().unwrap().iter().filter_map(|e| e["update"]["content"]["text"].as_str().map(str::to_owned)).collect()
+    };
+    let attach = code_attach(&b.state, s.id.clone(), None, None).await.unwrap();
+    let got = texts(&attach);
+    assert!(got.iter().any(|t| t == "reply-two") && got.iter().any(|t| t == "reply-three"), "the turns after the save: {attach}");
+    assert!(!got.iter().any(|t| t == "reply-one"), "what the save already holds is not sent again: {attach}");
+    assert_eq!(attach["partial"], false, "{attach}");
+    assert_eq!(attach["through"], serde_json::to_value(&through).unwrap(), "the answer names the reach it continues from: {attach}");
+    // Each replayed event says where it sits, so a window that saves while replaying can say how far its view goes.
+    let two = attach["events"].as_array().unwrap().iter().find(|e| e["update"]["content"]["text"] == "reply-two").unwrap();
+    assert!(two["_pt"]["n"].as_u64().is_some(), "a point on the replayed event: {two}");
+
+    // A window that reads the session's own history file gets no such turns from the ring (they are in the file).
+    let (events, covered, _, used) = a.state.mesh.code_catch_up(&s.id, true, false);
+    assert!(used.is_none());
+    assert!(covered);
+    assert!(!events.iter().any(|e| e["event"]["update"]["content"]["text"] == "reply-two"), "legacy catch-up: only the turn in progress");
+    let (events, _, _, used) = a.state.mesh.code_catch_up(&s.id, true, true);
+    assert_eq!(used, Some(through.clone()), "the reach the events continue from");
+    assert!(events.iter().any(|e| e["event"]["update"]["content"]["text"] == "reply-three"));
+
+    // An older save, with no reach: the old answer, nothing after the last finished turn.
+    save_code_transcript(&a.state, s.id.clone(), "{\"v\":1,\"entries\":[],\"toolCalls\":{}}".into()).await.unwrap();
+    let attach = code_attach(&b.state, s.id.clone(), None, None).await.unwrap();
+    assert!(!texts(&attach).iter().any(|t| t == "reply-two"), "a save without a reach behaves as before: {attach}");
+}
+
 /// pb-20261111-22: SIGKILL on a TEST instance — the mid-turn flag outlives a hard kill of the
 /// process that wrote it, and a relaunch lists exactly the sessions that were mid-turn.
 #[test]

@@ -2640,7 +2640,7 @@ fn code_attach_catch_up(state: &AppState, id: &str, with_history: bool) -> serde
     // the newest turns, and the ring only has to give the turn still running.
     let native = with_history && native_session(state, id).is_some();
     let has = has_transcript(state, id);
-    let (mut tail, mut covered, mut point) = state.mesh.code_catch_up(id, native || has);
+    let (mut tail, mut covered, mut point, mut through) = state.mesh.code_catch_up(id, native || has, !native);
     let mut history = None;
     if native {
         let in_flight = state.code.is_busy(id) && covered && !tail.is_empty();
@@ -2649,7 +2649,7 @@ fn code_attach_catch_up(state: &AppState, id: &str, with_history: bool) -> serde
             // Nothing the file lacks: whatever the ring holds is in the page already.
             tail.clear();
         } else if history.is_none() {
-            (tail, covered, point) = state.mesh.code_catch_up(id, has);
+            (tail, covered, point, through) = state.mesh.code_catch_up(id, has, true);
         }
     }
     // The attach events already bring the ready state, usage and open requests.
@@ -2663,6 +2663,11 @@ fn code_attach_catch_up(state: &AppState, id: &str, with_history: bool) -> serde
     }
     for env in tail {
         let mut ev = env["event"].clone();
+        // Where the event sits in the session's stream: a window that saves its view while replaying
+        // says how far that view goes (`through`).
+        if let Some(pt) = env.get(mesh::remote::POINT_KEY) {
+            ev[mesh::remote::POINT_KEY] = pt.clone();
+        }
         let kind = ev["type"].as_str().unwrap_or_default();
         if matches!(kind, "sessionReady" | "usage")
             || (kind == "permission" && ev["requestId"].as_str().is_some_and(|r| open.contains(r)))
@@ -2676,6 +2681,8 @@ fn code_attach_catch_up(state: &AppState, id: &str, with_history: bool) -> serde
     }
     answer["events"] = Value::Array(events);
     answer["point"] = json!(point);
+    // The saved transcript's reach these events continue from: the window compares it with the one it loaded.
+    answer["through"] = json!(through);
     answer["partial"] = json!(!covered && has && history.is_none());
     if let Some(h) = history {
         answer["history"] = h;

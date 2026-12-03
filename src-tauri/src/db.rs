@@ -1488,6 +1488,18 @@ impl Db {
             .flatten())
     }
 
+    /// How far the saved transcript goes (see `remote::saved_through`), from its first bytes only.
+    pub fn code_transcript_through(&self, id: &str) -> Option<patchbay_mesh::remote::Point> {
+        let head: Option<String> = self
+            .conn()
+            .query_row("SELECT substr(transcript_json, 1, 200) FROM code_sessions WHERE id = ?1", [id], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+            .flatten();
+        patchbay_mesh::remote::saved_through(&head?)
+    }
+
     pub fn set_code_transcript(&self, id: &str, json: &str) -> Result<()> {
         self.conn().execute(
             "UPDATE code_sessions SET transcript_json = ?2 WHERE id = ?1",

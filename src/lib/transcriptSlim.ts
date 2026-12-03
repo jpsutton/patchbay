@@ -39,8 +39,15 @@ const noImage = (): any => ({ kind: "info", text: IMAGE_NOTE });
  * agent's) until it fits, so the recent part of the session stays intact, and a note at the top
  * says how many items went.
  */
-export function slimTranscript(entries: any[], toolCalls: Record<string, AcpToolCall>, earlier?: Part, budget = TRANSCRIPT_BUDGET): SlimResult {
-  const whole = JSON.stringify({ v: 1, earlier, entries, toolCalls });
+export function slimTranscript(
+  entries: any[],
+  toolCalls: Record<string, AcpToolCall>,
+  earlier?: Part,
+  budget = TRANSCRIPT_BUDGET,
+  /** The point of the last live event this transcript shows: events after it are what a view opened later is missing. */
+  through?: { s: string; n: number },
+): SlimResult {
+  const whole = JSON.stringify({ v: 1, through, earlier, entries, toolCalls });
   const none = { toolOutputs: 0, images: 0 };
   if (whole.length <= budget) return { json: whole, dropped: none, tooBig: false };
 
@@ -82,6 +89,7 @@ export function slimTranscript(entries: any[], toolCalls: Record<string, AcpTool
   const main = parts[parts.length - 1];
   const json = JSON.stringify({
     v: 1,
+    through,
     earlier: earlier && { entries: parts[0].entries, toolCalls: parts[0].toolCalls },
     entries: [note, ...main.entries],
     toolCalls: main.toolCalls,
