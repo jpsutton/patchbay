@@ -327,6 +327,19 @@ pub mod server {
             }
         }
 
+        /// Why a browser's command must be refused: it reuses a channel a tracked stream or
+        /// terminal still owns (the new channel's end would drop that one from the log), or a
+        /// prompt id of a prompt still tracked (the first's end would drop both).
+        fn refusal(&self, cmd: &str, args: &Value) -> Option<&'static str> {
+            let g = self.log();
+            let chan = args["onEvent"].as_str().and_then(|c| c.strip_prefix("__CHANNEL__:")?.parse::<u64>().ok());
+            if chan.is_some_and(|n| g.turns.iter().any(|t| matches!(t, Turn::Chat { chan, .. } | Turn::Term { chan, .. } if *chan == n))) {
+                return Some("that channel is already in use");
+            }
+            let t = Self::of(cmd, args).filter(|_| cmd == "code_prompt")?;
+            g.turns.contains(&t).then_some("that prompt id is already in use")
+        }
+
         fn chat_ended(&self, n: u64) {
             self.log().turns.retain(|t| !matches!(t, Turn::Chat { chan, .. } | Turn::Term { chan, .. } if *chan == n));
             self.0.changed.notify_one();
@@ -491,10 +504,23 @@ pub mod server {
             let (events, rx) = broadcast::channel::<Arc<str>>(16);
             log.attach(rx);
             let added = log.begin(&second).await;
-            log.finish(&state, second, true, added).await;
+            log.finish(&state, second.clone(), true, added).await;
             events.send(json!({ "payload": { "codeSessionId": mine_id, "event": { "type": "unqueued", "promptIds": ["p2"], "restore": false } } }).to_string().into()).unwrap();
             log.drain().await;
             assert!(log.is_idle());
+
+            // Reusing a tracked channel or prompt id is refused, not allowed to unseat the first.
+            let log = TurnLog::default();
+            let added = log.begin(&chat).await;
+            log.finish(&state, chat.clone(), true, added).await;
+            let reuse = json!({ "conversationId": "d", "onEvent": "__CHANNEL__:7" });
+            assert!(log.refusal("send_chat_message", &reuse).is_some() && log.refusal("term_open", &reuse).is_some());
+            assert!(log.refusal("send_chat_message", &json!({ "onEvent": "__CHANNEL__:8" })).is_none());
+            let added = log.begin(&second).await;
+            log.finish(&state, second, true, added).await;
+            let again = json!({ "id": mine_id, "promptId": "p2" });
+            assert!(log.refusal("code_prompt", &again).is_some());
+            assert!(log.refusal("code_send_now", &again).is_none(), "forcing a tracked prompt is not a new prompt");
 
             // A terminal is logged as it opens, closed on revoke, and leaves the log with its channel.
             let term = Turn::Term { id: "t1".into(), chan: 9 };
@@ -613,6 +639,10 @@ pub mod server {
             // The turn log names a prompt by its id: give one to a browser prompt that has none.
             if caller == api::Caller::Web && cmd == "code_prompt" && args["promptId"].as_str().is_none_or(str::is_empty) {
                 args["promptId"] = crate::db::new_id().into();
+            }
+            if caller == api::Caller::Web && let Some(why) = turns.refusal(&cmd, &args) {
+                let _ = out.send(json!({ "id": id, "err": why }).to_string().into());
+                continue;
             }
             let started = (caller == api::Caller::Web).then(|| TurnLog::of(&cmd, &args)).flatten();
             let started = match started {
