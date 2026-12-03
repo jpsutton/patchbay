@@ -596,7 +596,11 @@ async fn dashboard_post(client: &reqwest::Client, auth: &CursorAuth, url: &str) 
     let status = resp.status();
     let body: Value = resp.json().await?;
     if !status.is_success() {
-        return Err(anyhow!("Cursor dashboard HTTP {status} ({url}): {body}"));
+        return Err(anyhow!(
+            "Cursor dashboard HTTP {status} ({}){}",
+            crate::providers::url_for_errors(url),
+            patchbay_llm::errbody::detail(&body.to_string())
+        ));
     }
     Ok(body)
 }

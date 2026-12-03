@@ -369,8 +369,7 @@ async fn refresh_http(endpoint: &str, login: &Login) -> Result<TokenResponse> {
         if matches!(code.as_deref(), Some("invalid_grant") | Some("invalid_client")) {
             return Err(anyhow!("Grok login expired or was revoked — run `grok login` to sign in again"));
         }
-        let clipped: String = body.chars().take(300).collect();
-        return Err(anyhow!("Grok token refresh failed ({status}): {clipped}"));
+        return Err(anyhow!("Grok token refresh failed ({status}){}", patchbay_llm::errbody::detail(&body)));
     }
     resp.json::<TokenResponse>().await.context("parse Grok token refresh response")
 }
@@ -512,6 +511,29 @@ mod tests {
             assert!(refresh_http(&format!("{base}/token"), &login).await.is_err(), "{status}");
             assert_eq!((first.load(Ordering::SeqCst), second.load(Ordering::SeqCst)), (1, 0), "{status}: followed");
         }
+    }
+
+    /// The refresh error names the status and the short code, not the server's body, which can echo
+    /// the refresh token (pb-20261202-21); the debug flag puts the body back. The `invalid_grant`
+    /// sign-in message is unchanged.
+    #[tokio::test]
+    async fn the_refresh_error_hides_the_body_unless_the_debug_flag_is_on() {
+        let login = Login {
+            scope: "s".into(), access_token: "a".into(), refresh_token: "RSECRET".into(), expires_at_ms: None,
+            issuer: "i".into(), client_id: "c".into(), principal_type: None, principal_id: None,
+            user_id: "u".into(), team_id: None, team_name: None,
+        };
+        let base = crate::test_support::error_server(400, r#"{"error":"server_error","error_description":"refresh RSECRET-ECHOED rejected"}"#).await;
+        let e = format!("{:#}", refresh_http(&format!("{base}/token"), &login).await.err().expect("an error"));
+        if crate::test_support::error_bodies_debug_on() {
+            assert!(e.contains("RSECRET-ECHOED"), "flag on: {e}");
+        } else {
+            assert!(e.contains("400") && e.contains("code server_error") && !e.contains("ECHOED"), "{e}");
+            crate::test_support::with_error_bodies_debug("grok_auth::tests::the_refresh_error_hides_the_body_unless_the_debug_flag_is_on");
+        }
+        let expired = crate::test_support::error_server(400, r#"{"error":"invalid_grant"}"#).await;
+        let e = format!("{:#}", refresh_http(&format!("{expired}/token"), &login).await.err().expect("an error"));
+        assert!(e.contains("grok login"), "{e}");
     }
 
     /// Serialize tests that touch the process-wide cache or environment.

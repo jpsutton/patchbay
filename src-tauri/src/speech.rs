@@ -375,8 +375,7 @@ pub async fn synthesize_stream(
     }
     if !status.is_success() {
         let err_body = resp.text().await.unwrap_or_default();
-        let err_body = truncate(&err_body, 300);
-        return Err(anyhow!("the speech server returned {status}: {err_body}"));
+        return Err(anyhow!("the speech server returned {status}{}", patchbay_llm::errbody::detail(&err_body)));
     }
     // A server that ignores `response_format` sends a whole file. The page cannot play that as
     // it arrives, so it gets the file at the end, under the old size limit.
@@ -439,13 +438,6 @@ fn resolve_server(db: &Db, provider_id: &str, base_url: &str) -> Result<(String,
         return Err(anyhow!("add a speech server URL in Settings, or choose a provider"));
     }
     Ok((providers::normalize_base_url(url), None))
-}
-
-fn truncate(s: &str, n: usize) -> &str {
-    match s.char_indices().nth(n) {
-        Some((i, _)) => &s[..i],
-        None => s,
-    }
 }
 
 const REWRITE_PROMPT: &str = "You rewrite part of an assistant's reply from a coding session so a \

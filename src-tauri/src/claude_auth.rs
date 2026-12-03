@@ -681,9 +681,9 @@ async fn refresh_http(refresh_token: &str) -> Result<TokenResponse> {
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
-        let clipped: String = body.chars().take(300).collect();
         return Err(anyhow!(
-            "Claude Code token refresh failed ({status}): {clipped}"
+            "Claude Code token refresh failed ({status}){}",
+            patchbay_llm::errbody::detail(&body)
         ));
     }
     resp.json::<TokenResponse>()
