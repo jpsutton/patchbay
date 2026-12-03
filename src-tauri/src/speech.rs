@@ -516,6 +516,22 @@ not a voice line
         assert_eq!(voices[1].id, "Samantha");
     }
 
+    /// The speech server's error names the status and the short code, not the body
+    /// (pb-20261202-21); the debug flag puts the body back.
+    #[tokio::test]
+    async fn speech_error_hides_the_body_unless_the_debug_flag_is_on() {
+        let dir = crate::test_support::TestDir::new("pb-speech", "errbody");
+        let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
+        let base = crate::test_support::error_server(401, r#"{"error":{"code":"invalid_api_key","message":"key KSECRET-ECHOED"}}"#).await;
+        let e = super::synthesize_stream(&db, "", &base, "", "", "hello", "errbody", |_| true).await.unwrap_err().to_string();
+        if crate::test_support::error_bodies_debug_on() {
+            assert!(e.contains("KSECRET-ECHOED"), "flag on: {e}");
+        } else {
+            assert!(e.contains("401") && e.contains("code invalid_api_key") && !e.contains("ECHOED"), "{e}");
+            crate::test_support::with_error_bodies_debug("speech::tests::speech_error_hides_the_body_unless_the_debug_flag_is_on");
+        }
+    }
+
     /// A speech server's 3xx is not followed (it would take the key along): one hit on the server,
     /// none on the redirect target, and the error says so.
     #[tokio::test]

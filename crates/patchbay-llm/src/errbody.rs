@@ -14,10 +14,15 @@ pub const ENV: &str = "PATCHBAY_DEBUG_ERROR_BODIES";
 /// How much of a raw body the debug flag keeps.
 const DEBUG_CHARS: usize = 400;
 
-/// The longest code or type shown, and the longest run of letters and digits in one (a key is
-/// long and unbroken; a code such as `insufficient_quota` is words joined by `_`).
+/// The longest code or type shown, its most words, and the longest word.
 const MAX_CODE: usize = 48;
-const MAX_RUN: usize = 24;
+const MAX_WORDS: usize = 6;
+const MAX_WORD: usize = 20;
+
+/// Whether the debug flag is on in this process.
+pub fn debug() -> bool {
+    debug_on()
+}
 
 fn debug_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -30,19 +35,26 @@ fn debug_on() -> bool {
     })
 }
 
-/// A short token that reads as an error code: nothing a server could use to carry a secret.
+/// A short token that reads as an error code, and nothing a server could use to carry a secret: words
+/// of letters joined by `_` (`invalid_api_key`, `RESOURCE_EXHAUSTED`), all lower or all upper case,
+/// or a number in the HTTP or JSON-RPC server error ranges. A key has digits, mixed case or dashes, so
+/// it never passes; a server that wants to say something can still spell it in code words, but it
+/// is the server: this stops an echoed credential, not a hostile one.
 fn code(v: &Value) -> Option<String> {
-    let s = match v {
-        Value::String(s) => s.clone(),
-        Value::Number(n) => n.to_string(),
-        _ => return None,
-    };
-    let runs_ok = s.split(|c: char| !c.is_ascii_alphanumeric()).all(|r| r.len() <= MAX_RUN);
-    (!s.is_empty()
-        && s.len() <= MAX_CODE
-        && runs_ok
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-')))
-    .then_some(s)
+    match v {
+        Value::Number(n) => n.as_i64().filter(|n| (100..=599).contains(n) || (-32768..=-32000).contains(n)).map(|n| n.to_string()),
+        Value::String(s) => {
+            let words: Vec<&str> = s.split('_').collect();
+            let letters = || s.chars().filter(|c| *c != '_');
+            let one_case = letters().all(|c| c.is_ascii_lowercase()) || letters().all(|c| c.is_ascii_uppercase());
+            (s.len() <= MAX_CODE
+                && (1..=MAX_WORDS).contains(&words.len())
+                && words.iter().all(|w| (1..=MAX_WORD).contains(&w.len()) && w.chars().all(|c| c.is_ascii_alphabetic()))
+                && one_case)
+                .then(|| s.clone())
+        }
+        _ => None,
+    }
 }
 
 /// The code, type and status an error object (or a whole response body) names.
@@ -109,9 +121,11 @@ mod tests {
         // OAuth style, a number, and Google's status.
         assert_eq!(detail(r#"{"error":"invalid_grant","error_description":"key ECHOEDSECRET"}"#), " (code invalid_grant)");
         assert_eq!(detail(r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"ECHOEDSECRET"}}"#), " (code 429, type RESOURCE_EXHAUSTED)");
-        // A long unbroken token is not a code, and prose and non-JSON never show.
-        let key = "x".repeat(40);
-        assert!(!detail(&format!(r#"{{"error":{{"code":"{key}"}}}}"#)).contains(&key));
+        // Anything shaped like a credential is not a code: dashes, digits, mixed case, long words.
+        for key in ["sk-secret_1234567890", "abc123", "Hunter_Two", "9f1c2e7a-3b4d-4e5f-8a6b-7c8d9e0f1a2b", "alllowercasebutwaytoolongforaword", "x".repeat(40).as_str(), "a_b_c_d_e_f_g"] {
+            assert!(!detail(&format!(r#"{{"error":{{"code":"{key}"}}}}"#)).contains(key), "{key}");
+        }
+        assert!(!detail(r#"{"error":{"code":12345}}"#).contains("12345"));
         assert!(!detail("the key ECHOEDSECRET is wrong").contains("ECHOED"));
         assert!(!detail(r#"{"error":{"code":"has spaces ECHOEDSECRET"}}"#).contains("ECHOED"));
         assert_eq!(detail("  "), "");

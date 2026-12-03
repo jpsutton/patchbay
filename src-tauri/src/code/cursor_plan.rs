@@ -657,6 +657,21 @@ mod tests {
         }
     }
 
+    /// The dashboard error names the status and the short code, not the body (pb-20261202-21), and
+    /// not the raw URL either; the debug flag puts the body back.
+    #[tokio::test]
+    async fn the_dashboard_error_hides_the_body_unless_the_debug_flag_is_on() {
+        let auth = CursorAuth { access_token: "TSECRET".into(), account_id: "a".into(), email: None };
+        let base = crate::test_support::error_server(401, r#"{"code":"unauthenticated","message":"token TSECRET-ECHOED"}"#).await;
+        let e = format!("{:#}", dashboard_post(&dashboard_client().unwrap(), &auth, &format!("{base}/usage")).await.unwrap_err());
+        if crate::test_support::error_bodies_debug_on() {
+            assert!(e.contains("TSECRET-ECHOED"), "flag on: {e}");
+        } else {
+            assert!(e.contains("401") && e.contains("code unauthenticated") && !e.contains("ECHOED"), "{e}");
+            crate::test_support::with_error_bodies_debug("code::cursor_plan::tests::the_dashboard_error_hides_the_body_unless_the_debug_flag_is_on");
+        }
+    }
+
     /// Every account-id form `identity` can produce without running `cursor-agent` passes the sender gate
     /// (the `userId` form comes from `cursor-agent status` and is covered by the id table in the mesh
     /// tests): JWT `sub`, JWT email, the email hint, and the last-resort token fingerprint.
