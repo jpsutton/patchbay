@@ -314,3 +314,12 @@ html.rounded-window #root {
 .xterm { padding: 6px; }
 
 .xterm .xterm-viewport { background-color: transparent !important; }
+
+/* Find in session: matches in the text on screen (components/FindBar.tsx). */
+::highlight(find-hit) {
+  background-color: color-mix(in srgb, var(--color-accent) 35%, transparent);
+}
+::highlight(find-active) {
+  background-color: var(--color-accent);
+  color: var(--color-bg);
+}

@@ -49,6 +49,8 @@ import { WorkingIndicator } from "./WorkingIndicator";
 import { workingStatus } from "../lib/workingStatus";
 import { SubagentsPanel } from "./SubagentsPanel";
 import { TranscriptRows, type TranscriptRow } from "./TranscriptRows";
+import { FindBar } from "../components/FindBar";
+import { entryText } from "../lib/findInSession";
 import { DiffView, diffStats } from "./DiffView";
 import { FilesPanel } from "./FilesPanel";
 import { changesKey, collectChanges, normalizePath, type FileChange } from "./changes";
@@ -76,6 +78,7 @@ import {
   ChevronRightIcon,
   CopyIcon,
   FileDiffIcon,
+  SearchIcon,
   FolderIcon,
   hasAgentBadge,
   InfoIcon,
@@ -916,10 +919,11 @@ function runsOf(entries: Entry[], s: Pick<CodeState, "toolCalls" | "permissions"
 }
 
 /** A run as one transcript row: `key` keeps each entry's row (and measured height) across renders. */
-function runRow(r: Run, key: string, dim: boolean, one: (e: Entry, i: number) => ReactNode): TranscriptRow {
+function runRow(r: Run, key: string, dim: boolean, one: (e: Entry, i: number) => ReactNode, calls: Record<string, AcpToolCall>): TranscriptRow {
+  const textOf = (e: Entry) => entryText(e, e.kind === "tool" ? calls[e.id] : undefined);
   return "tools" in r
-    ? { key: `${key}g${r.tools[0].i}`, dim, render: () => <ToolGroup>{r.tools.map(({ e, i }) => one(e, i))}</ToolGroup> }
-    : { key: `${key}${r.i}`, dim, render: () => one(r.e, r.i) };
+    ? { key: `${key}g${r.tools[0].i}`, dim, text: r.tools.map(({ e }) => textOf(e)).join("\n"), render: () => <ToolGroup>{r.tools.map(({ e, i }) => one(e, i))}</ToolGroup> }
+    : { key: `${key}${r.i}`, dim, text: textOf(r.e), render: () => one(r.e, r.i) };
 }
 
 /**
@@ -1104,6 +1108,13 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
   /** Forces a re-render when the post-foreground idle window expires. */
   const [, setIdleTick] = useState(0);
   const sticky = useStickyScroll([state?.entries, state?.toolCalls, state?.permissions, state?.auth]);
+  // Find in session (Cmd/Ctrl+F): the bar is open for this pane only while it has the focus.
+  const [finding, setFinding] = useState(false);
+  const rowsHandle = useRef<{ scrollToRow: (i: number) => void } | null>(null);
+  const findRowOf = useCallback((el: Element) => {
+    const r = el.closest("[data-find-row]");
+    return r ? Number(r.getAttribute("data-find-row")) : null;
+  }, []);
   const mesh = useStore((st) => st.mesh);
   const meshLoaded = !!mesh;
 
@@ -1246,6 +1257,9 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
     return () => window.removeEventListener("keydown", esc);
   }, [isDrawerOpen]);
   const viewActive = useContext(ViewActive) && paneFocused;
+  useEffect(() => {
+    if (!viewActive || !activeId) setFinding(false);
+  }, [viewActive, activeId]);
   // Moving to a session (a click, a new session, back/forward) puts the typing cursor in its
   // composer. A session still starting has the composer disabled, so the focus waits for it to
   // take input, once per session. Not on the phone, where it would raise the keyboard.
@@ -1368,6 +1382,10 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
   }, [remote, working, activeId, viewActive]);
 
   useViewAction((a) => {
+    if (a === "find") {
+      setFinding(true);
+      return;
+    }
     if (!activeId) return;
     const cur = useStore.getState().code[activeId];
     if (a === "stop") {
@@ -1633,7 +1651,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
       rows.push(
         runRow(r, "e", true, (e, i) => (
           <EntryView key={i} e={e} i={i} tc={e.kind === "tool" ? calls[e.id] : undefined} cwd={session.cwd} editing={false} canEdit={false} speechId={`${session.id}:earlier:${i}`} settled sessionId={session.id} />
-        )),
+        ), calls),
       );
     }
     rows.push({ key: "earlier-end", dim: true, render: () => <div className="border-t border-line" /> });
@@ -1653,7 +1671,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
       rows.push(
         runRow(r, `o${page.id}_`, false, (e, i) => (
           <EntryView key={i} e={e} i={i} tc={e.kind === "tool" ? calls[e.id] : undefined} cwd={session.cwd} editing={false} canEdit={false} speechId={`${session.id}:older${page.id}:${i}`} settled sessionId={session.id} />
-        )),
+        ), calls),
       );
     }
   }
@@ -1674,7 +1692,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
       rows.push(
         runRow(r, "h", ready, (e, i) => (
           <EntryView key={i} e={e} i={i} tc={e.kind === "tool" ? calls[e.id] : undefined} cwd={session.cwd} editing={false} canEdit={false} speechId={`${session.id}:history:${i}`} settled sessionId={session.id} />
-        )),
+        ), calls),
       );
     }
     if (ready) rows.push({ key: "history-end", dim: true, render: () => <div className="border-t border-line" /> });
@@ -1710,7 +1728,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
             onFork={onFork}
             sessionId={session.id}
           />
-        )),
+        ), s.toolCalls),
       );
     }
   }
@@ -1931,6 +1949,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
     ...(showMove && !working ? [{ label: "Move to another computer…", onSelect: () => setMoving("move") }] : []),
     ...(canForkSession ? [{ label: "Fork session", onSelect: () => void forkSession(null) }] : []),
     { label: "Session info…", onSelect: () => useStore.getState().setSessionInfoId(session.id) },
+    ...(isRemoteApp() ? [{ label: "Find in session", onSelect: () => setFinding(true) }] : []),
     { label: "Restart the agent", onSelect: () => start(session.id) },
     ...(teamRole && session && session.archivedAt == null && !remoteHost(session, mesh)
       ? [
@@ -1997,6 +2016,11 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
             onExport={exportAs}
           />
         )}
+        {isRemoteApp() && level < 1 && (
+          <HeaderButton label="Find in session" active={finding} onClick={() => setFinding((v) => !v)}>
+            <SearchIcon />
+          </HeaderButton>
+        )}
         {level < 3 && (
         <HeaderButton
           label="Activity: plan and jobs"
@@ -2054,12 +2078,16 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
             <HeaderButton label="Session info: IDs, agent, model" onClick={() => useStore.getState().setSessionInfoId(session.id)}>
               <InfoIcon />
             </HeaderButton>
-            <HeaderButton label="Restart the agent and reload this session" onClick={() => start(session.id)}>
-              <RestartIcon />
-            </HeaderButton>
+            {/* On the phone, level 1 puts More where this button was (same width), so Find, which has no room
+                in the header by then, is always one tap away: button at level 0, More from level 1. */}
+            {!(remote && level === 1) && (
+              <HeaderButton label="Restart the agent and reload this session" onClick={() => start(session.id)}>
+                <RestartIcon />
+              </HeaderButton>
+            )}
           </>
         )}
-        {level >= 2 && (
+        {(level >= 2 || (remote && level === 1)) && (
           <div ref={moreRef} className="shrink-0">
             <HeaderButton
               label="More"
@@ -2099,6 +2127,15 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
         <div className="flex min-w-0 flex-1 flex-col">
           <div className="relative min-h-0 flex-1">
             <ScrollFade show={!sticky.atTop} />
+            {finding && (
+              <FindBar
+                rows={rows.map((r) => r.text ?? "")}
+                reveal={(i) => rowsHandle.current?.scrollToRow(i)}
+                root={sticky.el}
+                rowOf={findRowOf}
+                onClose={() => setFinding(false)}
+              />
+            )}
             <div
               ref={sticky.ref}
               className={`relative h-full overflow-y-auto [overflow-anchor:none] ${sticky.atTop ? "" : "fade-top"}`}
@@ -2118,7 +2155,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
                     <span className="font-mono text-[13px] text-fg/80">{session.cwd}</span>.
                   </div>
                 )}
-                {rows.length > 0 && <TranscriptRows rows={rows} scroller={sticky.el} />}
+                {rows.length > 0 && <TranscriptRows rows={rows} scroller={sticky.el} handle={rowsHandle} />}
                 {s?.permissions
                   .filter((p) => !s.entries.some((e) => e.kind === "tool" && e.id === p.request.toolCall.toolCallId))
                   .map((p) => (

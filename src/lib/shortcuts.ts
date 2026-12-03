@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useRef } from "react";
 
 /** Actions the global shortcut handler asks the active view to perform. */
-export type ViewAction = "stop" | "copy-last";
+export type ViewAction = "stop" | "copy-last" | "find";
 
 const EVENT = "patchbay:action";
 
@@ -95,6 +95,7 @@ export const SHORTCUTS: { keys: string; label: string }[] = [
   { keys: "Mod+N", label: "New chat (Code: new session in this folder)" },
   { keys: "Mod+Shift+N", label: "New window" },
   { keys: "Mod+K", label: "Search everything and run commands" },
+  { keys: "Mod+F", label: "Find in this chat or session" },
   { keys: "Mod+Shift+F", label: "Filter the sidebar" },
   { keys: "Mod+B", label: "Show or hide the sidebar" },
   { keys: isMac ? "Mod+[" : "Alt+←", label: "Back to the previous chat or session" },

@@ -141,6 +141,9 @@ function useGlobalShortcuts() {
         } else if (k === "k" && !e.shiftKey) {
           e.preventDefault();
           st.setPaletteOpen(true);
+        } else if (k === "f" && !e.shiftKey) {
+          e.preventDefault();
+          emitViewAction("find");
         } else if (k === "f" && e.shiftKey) {
           e.preventDefault();
           if (st.sidebarCollapsed) st.setSidebarCollapsed(false);
