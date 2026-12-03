@@ -36,45 +36,35 @@ function wsUrl(): string {
   return `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`;
 }
 
-/** The daemon checks the credential in the upgrade request, so a refusal reaches a browser only as
- * a failed socket with no status. Ask the same route over plain HTTP to learn why; a same-origin fetch sends no Origin, so it names its page in X-Patchbay-Origin. */
-async function refusal(token: string): Promise<Error | null> {
-  try {
-    const r = await fetch("/ws", { headers: { Authorization: `Bearer ${token}`, "X-Patchbay-Origin": location.origin }, cache: "no-store" });
-    if (r.status === 401) return new AuthError("wrong or missing token");
-    if (r.status === 403) return new OriginError("origin refused: open Patchbay at the address it is served from");
-  } catch {
-    /* unreachable: the caller's generic error stands */
-  }
-  return null;
-}
-
-/** Open a socket signed in through its subprotocols; resolves once the daemon says it's ready. */
+/** Open a socket and sign in; resolves once the daemon says it's ready. */
 function connect(token: string): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
-    const hex = Array.from(new TextEncoder().encode(token), (b) => b.toString(16).padStart(2, "0")).join("");
-    const ws = new WebSocket(wsUrl(), ["patchbay.v1", `patchbay.auth.${hex}`]);
+    const ws = new WebSocket(wsUrl());
     let settled = false;
-    const fail = (generic: string) => {
-      if (settled) return;
-      settled = true;
-      void refusal(token).then((e) => reject(e ?? new Error(generic)));
-    };
+    ws.onopen = () => ws.send(JSON.stringify({ auth: token }));
     ws.onmessage = (e) => {
       if (settled) return;
       const m = JSON.parse(e.data as string);
       settled = true;
       if (m.ready) resolve(ws);
-      else reject(new Error("sign-in refused"));
+      else reject(new AuthError(m.authError ?? "sign-in refused"));
     };
-    ws.onerror = () => fail("can't reach patchbayd");
-    ws.onclose = () => fail("patchbayd closed the connection");
+    ws.onerror = () => {
+      if (!settled) {
+        settled = true;
+        reject(new Error("can't reach patchbayd"));
+      }
+    };
+    ws.onclose = () => {
+      if (!settled) {
+        settled = true;
+        reject(new Error("patchbayd closed the connection"));
+      }
+    };
   });
 }
 
 class AuthError extends Error {}
-/** A 403: retrying cannot help. */
-class OriginError extends Error {}
 
 /** A bare page asking for the token, shown before the app when there is none or it's wrong. */
 function askToken(message: string): Promise<string> {
@@ -221,7 +211,6 @@ async function signInPaired(): Promise<WebSocket> {
     try {
       return await connect(credential);
     } catch (e) {
-      if (e instanceof OriginError) showConnectionBanner(e.message);
       if (!(e instanceof AuthError)) throw e;
       try {
         localStorage.removeItem(TOKEN_KEY);
@@ -247,13 +236,10 @@ async function signIn(): Promise<WebSocket> {
       hideBanner?.();
       return ws;
     } catch (e) {
-      if (e instanceof OriginError) {
-        showConnectionBanner(e.message);
-        throw e;
-      }
       if (!(e instanceof AuthError)) {
-        // A down daemon, or one that dropped the connection. Retry with jittered backoff instead of
-        // leaving the page dead.
+        // The daemon refuses an upgrade (503) while its few pre-auth slots are full, e.g. when every
+        // tab reconnects at once after a restart; a down daemon looks the same. Retry with jittered
+        // backoff instead of leaving the page dead.
         hideBanner ??= showConnectionBanner("Waiting for patchbayd…");
         await new Promise((r) => setTimeout(r, Math.min(5000, 300 * 2 ** attempt++) * (0.5 + Math.random())));
         continue;
@@ -267,9 +253,13 @@ async function signIn(): Promise<WebSocket> {
 /** A banner while the daemon is unreachable; reloads once it's back, since streams didn't survive. */
 function onDisconnect() {
   showConnectionBanner("Lost the connection to patchbayd. Reconnecting…");
-  // The socket needs a credential now, so probe the page itself: any answer means the daemon is back.
   const retry = () => {
-    fetch(location.href, { cache: "no-store" }).then(() => location.reload(), () => setTimeout(retry, 2000));
+    const ws = new WebSocket(wsUrl());
+    ws.onopen = () => {
+      ws.close();
+      location.reload();
+    };
+    ws.onerror = () => setTimeout(retry, 2000);
   };
   setTimeout(retry, 1000);
 }

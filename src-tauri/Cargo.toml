@@ -106,8 +106,6 @@ tar = "0.4"
 urlencoding = "2"
 # Already in the lockfile via reqwest; direct dep for prUrl format checks (teams items).
 url = "2.5"
-hyper = { version = "1", default-features = false, features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["tokio", "service"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "query"] }
 zip = { version = "9.1.2", default-features = false, features = ["deflate"] }
 # Lists this computer's addresses, so a wildcard listen address binds only private ones (`net_bind`).

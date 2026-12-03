@@ -41,9 +41,7 @@ class Client {
 
   static async open(url, token) {
     const c = new Client();
-    // The daemon checks the token in the upgrade request (web.rs), as a subprotocol.
-    const hex = Buffer.from(token).toString("hex");
-    c.#ws = new WebSocket(url, ["patchbay.v1", `patchbay.auth.${hex}`]);
+    c.#ws = new WebSocket(url);
     await new Promise((resolve, reject) => {
       c.#ws.addEventListener("error", () => reject(new Error(`cannot reach ${url}`)), { once: true });
       c.#ws.addEventListener("open", resolve, { once: true });
@@ -51,11 +49,13 @@ class Client {
     const ready = new Promise((resolve, reject) => {
       c.#ws.addEventListener("message", (ev) => {
         const m = JSON.parse(ev.data);
-        if (m.ready) resolve();
+        if (m.authError) reject(new Error(m.authError));
+        else if (m.ready) resolve();
         else c.#dispatch(m);
       });
       setTimeout(() => reject(new Error("the daemon never said ready")), 10_000);
     });
+    c.#ws.send(JSON.stringify({ auth: token }));
     await ready;
     return c;
   }
