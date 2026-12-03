@@ -20,6 +20,7 @@ mod files;
 mod gateway;
 mod handoff;
 pub mod ipc;
+pub mod owner_file;
 mod mesh;
 pub mod net_bind;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
@@ -5098,8 +5099,9 @@ pub fn open_state(data_dir: PathBuf, emit: mesh::node::UiSink) -> anyhow::Result
 /// patchbayd) holds it; a desktop app then attaches to a daemon that holds it (see ipc.rs).
 pub fn lock_data_dir(data_dir: &std::path::Path) -> anyhow::Result<bool> {
     use anyhow::Context as _;
-    std::fs::create_dir_all(data_dir)?;
-    let lock = std::fs::File::create(data_dir.join("instance.lock"))?;
+    // 0700: the socket and the tokens in it are for this user (pb-20261201-04 F1).
+    owner_file::private_dir(data_dir)?;
+    let lock = owner_file::open_lock(&data_dir.join("instance.lock"))?;
     match lock.try_lock() {
         Ok(()) => {
             std::mem::forget(lock);
