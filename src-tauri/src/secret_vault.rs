@@ -103,7 +103,7 @@ struct Inner {
     /// None until read. Err once the read failed or the item is not ours: kept for the whole
     /// process, so a denied prompt is not asked again and an item we cannot parse is never overwritten.
     vault: Option<Result<HashMap<String, String>, ()>>,
-    /// Old per-account items already read (a hit or a miss), so each is asked for once.
+    /// Old per-account items already read successfully (a hit or a miss), so each is asked for once.
     legacy: HashMap<String, Option<String>>,
     /// Read the old per-account items for accounts the combined item lacks. On until a migration
     /// has fully succeeded.
@@ -168,7 +168,8 @@ impl<R: Raw> Store<R> {
         if let Some(hit) = g.legacy.get(account) {
             return hit.clone();
         }
-        let v = present(self.raw.get(account).ok().flatten());
+        // Only a successful read is remembered: a refused one must not turn into a "missing" secret.
+        let v = present(self.raw.get(account).ok()?);
         g.legacy.insert(account.to_owned(), v.clone());
         v
     }
@@ -552,6 +553,18 @@ mod tests {
             assert_eq!(m.items.lock().unwrap().get(V).map(String::as_str), Some(foreign));
             assert!(!s.migrate(&accts(&["a"])));
         }
+    }
+
+    #[test]
+    fn a_refused_old_item_read_is_not_remembered_as_missing() {
+        let m = Mock::with(&[("p1", "k1")]);
+        m.fail_get.lock().unwrap().push("p1".into());
+        let s = store(&m);
+        assert_eq!(s.get("p1"), None, "refused now");
+        assert!(s.try_get("p1").is_err());
+        m.fail_get.lock().unwrap().clear();
+        assert_eq!(s.get("p1").as_deref(), Some("k1"), "found once the keychain answers");
+        assert_eq!(s.try_get("p1"), Ok(Some("k1".into())));
     }
 
     #[test]
