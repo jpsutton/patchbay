@@ -443,10 +443,11 @@ export function PermissionCard({
   // The session id routes the answer to whichever node runs the agent. In a split it's this pane's
   // session, which may not be the focused one.
   const sessionId = usePaneSession();
-  const respond = (optionId: string) =>
-    api
-      .codePermissionRespond(requestId, optionId, sessionId ?? undefined)
-      .catch((e) => useStore.getState().setToast(errorText(e)));
+  const respond = (optionId: string) => {
+    // The host binds an answer to the session that owns the request, so it cannot go without one.
+    if (!sessionId) return useStore.getState().setToast("This request has no session to answer for.");
+    api.codePermissionRespond(requestId, optionId, sessionId).catch((e) => useStore.getState().setToast(errorText(e)));
+  };
   const view = permissionCardView(request, live);
   const { workerGit, unverified, command: cmd, cwdDisplay, askReason, templateMatch, actions } = view;
   // Worker git (C2): never offer Patchbay's own "always allow" rule button, and never fall back to allow_always.

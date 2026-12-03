@@ -80,6 +80,16 @@ pub enum TurnEnd {
     Error(String),
 }
 
+/// Who is answering a permission request. A confirmation that only the human at this computer may
+/// give (`PendingPermission::local_human_only`) is refused for [`Answerer::Mesh`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answerer {
+    /// This computer's own app or a browser paired with it, through the local commands.
+    Local,
+    /// Another computer or a phone, through the mesh (`code.permission`).
+    Mesh,
+}
+
 #[derive(Default)]
 pub struct CodeManager {
     agents: Mutex<HashMap<String, Agent>>,
@@ -700,26 +710,26 @@ impl CodeManager {
 
     /// Answer a pending permission. An `optionId` not in the offered set is refused with an
     /// error and the request stays pending (nothing reaches the agent). `None` cancels.
-    /// When `session_id` is supplied it must equal the pending record's session (G3); mismatch
-    /// keeps the request pending. Mesh `code.permission` always supplies it.
+    /// `session_id` is required and must equal the pending record's session (G3): a caller cannot
+    /// leave it out to skip the binding, whoever it is (the window, a browser, a peer over the mesh).
+    /// A local-human-only confirmation is refused for [`Answerer::Mesh`] here, under the same lock that
+    /// reads and removes the entry, so no answer can slip between a check and the reply.
+    /// Every refusal leaves the request pending.
     pub fn respond_permission(
         &self,
         request_id: &str,
         option_id: Option<String>,
-        session_id: Option<&str>,
+        session_id: &str,
+        from: Answerer,
     ) -> Result<()> {
         let mut map = self.pending.lock().unwrap();
         let Some(entry) = map.get(request_id) else {
             return Ok(());
         };
-        if entry.local_human_only && session_id.is_none() {
-            return Err(anyhow!(
-                "this confirmation can only be answered by the local human"
-            ));
+        if entry.local_human_only && from == Answerer::Mesh {
+            return Err(anyhow!("this confirmation must be answered on its local host"));
         }
-        if let Some(sid) = session_id
-            && entry.session_id != sid
-        {
+        if entry.session_id != session_id {
             return Err(anyhow!("session does not own this permission request"));
         }
         if let Some(id) = option_id.as_deref()
@@ -732,6 +742,8 @@ impl CodeManager {
         Ok(())
     }
 
+    /// Whether `request_id` is a local-human-only confirmation. A client-side convenience (a window on
+    /// another computer says so before sending the answer); the host enforces it in `respond_permission`.
     pub(crate) fn is_local_human_confirmation(&self, request_id: &str) -> bool {
         self.pending
             .lock()
@@ -741,12 +753,12 @@ impl CodeManager {
     }
 
     /// Answer a question card. A reply that isn't the card's shape is ignored, so the card stays.
-    /// When `session_id` is supplied it must equal the card's session; mismatch is an error and the
-    /// card stays. Mesh `code.question` always supplies it.
-    pub fn respond_question(&self, request_id: &str, answers: serde_json::Value, session_id: Option<&str>) -> Result<()> {
+    /// `session_id` is required and must equal the card's session; mismatch is an error and the card
+    /// stays, for every caller (the window, a browser, a peer over the mesh).
+    pub fn respond_question(&self, request_id: &str, answers: serde_json::Value, session_id: &str) -> Result<()> {
         let mut map = self.questions.lock().unwrap();
-        if let (Some(sid), Some((owner, _))) = (session_id, map.get(request_id))
-            && owner != sid
+        if let Some((owner, _)) = map.get(request_id)
+            && owner != session_id
         {
             return Err(anyhow!("session does not own this question"));
         }
@@ -1147,7 +1159,7 @@ mod tests {
         let m = CodeManager::default();
         let mut rx = insert_pending(&m, "r1", &["allow_once", "cancel"]);
         let err = m
-            .respond_permission("r1", Some("accept_execpolicy_amendment".into()), None)
+            .respond_permission("r1", Some("accept_execpolicy_amendment".into()), "w1", Answerer::Local)
             .expect_err("stripped id must Err");
         assert!(
             err.to_string().contains("option not offered for this request"),
@@ -1162,10 +1174,10 @@ mod tests {
     async fn allow_once_after_refused_stripped_id_delivers_once() {
         let m = CodeManager::default();
         let rx = insert_pending(&m, "r1", &["allow_once", "cancel"]);
-        m.respond_permission("r1", Some("accept_execpolicy_amendment".into()), None)
+        m.respond_permission("r1", Some("accept_execpolicy_amendment".into()), "w1", Answerer::Local)
             .expect_err("stripped");
         assert!(m.pending.lock().unwrap().contains_key("r1"));
-        m.respond_permission("r1", Some("allow_once".into()), Some("w1")).unwrap();
+        m.respond_permission("r1", Some("allow_once".into()), "w1", Answerer::Local).unwrap();
         assert!(!m.pending.lock().unwrap().contains_key("r1"));
         assert_eq!(rx.await.unwrap(), Some("allow_once".into()));
     }
@@ -1176,7 +1188,7 @@ mod tests {
         let m = CodeManager::default();
         let _rx = insert_pending(&m, "r1", &["allow_once", "cancel"]);
         let err = m
-            .respond_permission("r1", Some("not-a-real-option".into()), None)
+            .respond_permission("r1", Some("not-a-real-option".into()), "w1", Answerer::Local)
             .expect_err("garbage id must Err");
         assert!(err.to_string().contains("option not offered for this request: not-a-real-option"));
         assert!(m.pending.lock().unwrap().contains_key("r1"));
@@ -1192,9 +1204,9 @@ mod tests {
         assert!(db.list_permission_rules().unwrap().is_empty());
         let m = CodeManager::default();
         let _rx = insert_pending(&m, "r1", &["allow_once", "cancel"]);
-        m.respond_permission("r1", Some("accept_execpolicy_amendment".into()), None)
+        m.respond_permission("r1", Some("accept_execpolicy_amendment".into()), "w1", Answerer::Local)
             .expect_err("stripped");
-        m.respond_permission("r1", Some("allow_always".into()), None)
+        m.respond_permission("r1", Some("allow_always".into()), "w1", Answerer::Local)
             .expect_err("allow_always stripped");
         assert!(
             db.list_permission_rules().unwrap().is_empty(),
@@ -1204,13 +1216,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// pb-20261202-20: the local-human-only refusal for the mesh is made INSIDE `respond_permission`, under
+    /// the lock that reads and removes the entry. Many mesh answers racing one local answer never win: the
+    /// agent hears the local human's option, not the mesh's.
+    #[test]
+    fn a_local_human_confirmation_is_never_answered_by_the_mesh() {
+        let m = Arc::new(CodeManager::default());
+        let (tx, mut rx) = oneshot::channel();
+        m.pending.lock().unwrap().insert(
+            "h".into(),
+            PendingPermission { session_id: "s".into(), target_session_id: None, local_human_only: true, offered: vec!["mesh".into(), "local".into()], tx },
+        );
+        let err = m.respond_permission("h", Some("mesh".into()), "s", Answerer::Mesh).unwrap_err();
+        assert!(err.to_string().contains("answered on its local host"), "{err}");
+        assert!(m.pending.lock().unwrap().contains_key("h") && rx.try_recv().is_err(), "a refusal leaves it pending");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let racers: Vec<_> = (0..4)
+            .map(|_| {
+                let (m, stop) = (m.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = m.respond_permission("h", Some("mesh".into()), "s", Answerer::Mesh);
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        m.respond_permission("h", Some("local".into()), "s", Answerer::Local).unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        racers.into_iter().for_each(|h| h.join().unwrap());
+        assert_eq!(rx.try_recv().unwrap(), Some("local".to_owned()), "a mesh answer got through");
+    }
+
+    /// pb-20261202-19: a question card answers only for its own session, for every caller.
+    #[test]
+    fn a_question_answer_for_another_session_leaves_the_card_open() {
+        let m = CodeManager::default();
+        let (tx, mut rx) = oneshot::channel();
+        m.questions.lock().unwrap().insert("q".into(), ("owner".into(), tx));
+        let err = m.respond_question("q", serde_json::json!([]), "other").unwrap_err();
+        assert!(err.to_string().contains("session does not own this question"), "{err}");
+        assert!(m.questions.lock().unwrap().contains_key("q") && rx.try_recv().is_err());
+        m.respond_question("q", serde_json::json!([]), "owner").unwrap();
+        assert!(rx.try_recv().is_ok());
+    }
+
     /// G3: wrong session id => Err + still pending.
     #[test]
     fn respond_permission_wrong_session_stays_pending() {
         let m = CodeManager::default();
         let _rx = insert_pending(&m, "r1", &["allow_once", "cancel"]);
         let err = m
-            .respond_permission("r1", Some("allow_once".into()), Some("other-session"))
+            .respond_permission("r1", Some("allow_once".into()), "other-session", Answerer::Local)
             .expect_err("wrong session");
         assert!(err.to_string().contains("session does not own this permission request"));
         assert!(m.pending.lock().unwrap().contains_key("r1"));

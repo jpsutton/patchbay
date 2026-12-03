@@ -1539,9 +1539,10 @@ export const api = {
   wireLogClear: () => invoke<WireLogStatus>("wire_log_clear"),
   /** Write the log to a file; resolves to its path. */
   wireLogSave: () => invoke<string>("wire_log_save"),
-  codePermissionRespond: (requestId: string, optionId: string | null, sessionId?: string) =>
+  /** `sessionId` must own the request: the host refuses an answer that names another session or none. */
+  codePermissionRespond: (requestId: string, optionId: string | null, sessionId: string) =>
     invoke<void>("code_permission_respond", { requestId, optionId, id: sessionId }),
-  codeQuestionRespond: (requestId: string, answers: AgentQuestionAnswer[], sessionId?: string) =>
+  codeQuestionRespond: (requestId: string, answers: AgentQuestionAnswer[], sessionId: string) =>
     invoke<void>("code_question_respond", { requestId, answers, id: sessionId }),
   /**
    * `catchUp`: also the events since the session's last finished turn, which the saved transcript

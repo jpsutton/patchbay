@@ -6399,6 +6399,66 @@ async fn a_mesh_permission_answer_is_bound_to_its_session() {
     assert!(a.state.code.pending.lock().unwrap().contains_key("human"));
 }
 
+/// pb-20261202-19: the local commands (the window, a browser paired with this computer) bind an answer
+/// to its session like the mesh does: another session's id, or none, is an error and the request or card
+/// stays open; the owning session's id answers it. Through the web API too.
+#[tokio::test]
+async fn local_answers_are_bound_to_their_session() {
+    let a = node("alpha-bind");
+    let mk = || a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "grok", "default").unwrap().id;
+    let (owner, other) = (mk(), mk());
+    let (ptx, mut prx) = tokio::sync::oneshot::channel();
+    a.state.code.pending.lock().unwrap().insert(
+        "perm".into(),
+        code::acp::PendingPermission { session_id: owner.clone(), target_session_id: None, local_human_only: false, offered: vec!["allow".into()], tx: ptx },
+    );
+    let (qtx, mut qrx) = tokio::sync::oneshot::channel();
+    a.state.code.questions.lock().unwrap().insert("card".into(), (owner.clone(), qtx));
+    let chans: crate::api::ChanFactory = Arc::new(|_| None);
+    for caller in [crate::api::Caller::Desktop, crate::api::Caller::Web] {
+        for args in [json!({ "requestId": "perm", "optionId": "allow" }), json!({ "requestId": "perm", "optionId": "allow", "id": other })] {
+            let err = crate::api::call(&a.state, caller, "code_permission_respond", args.clone(), &chans).await.unwrap_err();
+            assert!(err.0.contains("name its session") || err.0.contains("does not own"), "{caller:?} {args}: {}", err.0);
+            assert!(prx.try_recv().is_err(), "{caller:?} {args}: answered");
+            assert!(a.state.code.pending.lock().unwrap().contains_key("perm"), "{caller:?} {args}: no longer pending");
+        }
+        for args in [json!({ "requestId": "card", "answers": [] }), json!({ "requestId": "card", "answers": [], "id": other })] {
+            let err = crate::api::call(&a.state, caller, "code_question_respond", args.clone(), &chans).await.unwrap_err();
+            assert!(err.0.contains("name its session") || err.0.contains("does not own"), "{caller:?} {args}: {}", err.0);
+            assert!(qrx.try_recv().is_err(), "{caller:?} {args}: answered");
+            assert!(a.state.code.questions.lock().unwrap().contains_key("card"), "{caller:?} {args}: no longer open");
+        }
+    }
+    // The owning session's id answers them, for the window and for a browser alike.
+    crate::api::call(&a.state, crate::api::Caller::Web, "code_permission_respond", json!({ "requestId": "perm", "optionId": "allow", "id": owner }), &chans).await.unwrap();
+    assert_eq!(prx.await.unwrap(), Some("allow".to_owned()));
+    crate::api::call(&a.state, crate::api::Caller::Desktop, "code_question_respond", json!({ "requestId": "card", "answers": [], "id": owner }), &chans).await.unwrap();
+    assert!(qrx.await.is_ok());
+}
+
+/// pb-20261202-20: a local-human-only confirmation is refused for a mesh answer by `respond_permission`
+/// itself, whichever way the answer arrives, and the local human's answer (with its session) still works.
+#[tokio::test]
+async fn a_local_human_confirmation_is_refused_to_the_mesh_inside_respond_permission() {
+    let a = node("alpha-human");
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    a.state.code.pending.lock().unwrap().insert(
+        "human".into(),
+        code::acp::PendingPermission { session_id: "owner".into(), target_session_id: None, local_human_only: true, offered: vec!["allow".into()], tx },
+    );
+    // The handler no longer checks first: the manager is what refuses, and says why.
+    let rpc = MeshRpc { state: a.state.clone() };
+    let err = mesh::RpcHandler::call(&rpc, "peer".into(), "code.permission".into(), json!({ "id": "owner", "requestId": "human", "optionId": "allow" }))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("answered on its local host"), "{err}");
+    let err = a.state.code.respond_permission("human", Some("allow".into()), "owner", code::Answerer::Mesh).unwrap_err();
+    assert!(err.to_string().contains("answered on its local host"), "{err}");
+    assert!(rx.try_recv().is_err() && a.state.code.pending.lock().unwrap().contains_key("human"));
+    a.state.code.respond_permission("human", Some("allow".into()), "owner", code::Answerer::Local).unwrap();
+    assert_eq!(rx.await.unwrap(), Some("allow".to_owned()));
+}
+
 /// pb-20261121-01: a turn cancelled with a card open ends with no failure, so its senders would
 /// hear nothing. The cancel's reason becomes the failure kind, once; a turn that ended any other
 /// way drops a note left for it, so a later cancel is never blamed for an older reason.
