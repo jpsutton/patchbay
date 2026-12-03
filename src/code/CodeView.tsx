@@ -2078,12 +2078,16 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
             <HeaderButton label="Session info: IDs, agent, model" onClick={() => useStore.getState().setSessionInfoId(session.id)}>
               <InfoIcon />
             </HeaderButton>
-            <HeaderButton label="Restart the agent and reload this session" onClick={() => start(session.id)}>
-              <RestartIcon />
-            </HeaderButton>
+            {/* On the phone, level 1 puts More where this button was (same width), so Find, which has no room
+                in the header by then, is always one tap away: button at level 0, More from level 1. */}
+            {!(remote && level === 1) && (
+              <HeaderButton label="Restart the agent and reload this session" onClick={() => start(session.id)}>
+                <RestartIcon />
+              </HeaderButton>
+            )}
           </>
         )}
-        {level >= 2 && (
+        {(level >= 2 || (remote && level === 1)) && (
           <div ref={moreRef} className="shrink-0">
             <HeaderButton
               label="More"
