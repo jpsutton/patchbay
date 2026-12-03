@@ -563,6 +563,34 @@ async fn remote_callers_read_pictures_only_inside_the_session_folder() {
         let err = image(path.clone()).await.expect_err(&format!("{path} was served to a remote caller")).to_string();
         assert!(err.contains("outside the session folder"), "{path}: {err}");
     }
+    // An observer is refused code.image outright (the allowlist; also covered by the gateway's whole-table test).
+    assert!(crate::gateway::observer_allows("remote.code:code.image", &Value::Null).is_err());
+    assert!(crate::gateway::observer_allows("remote.code:code.files", &Value::Null).is_err());
+    // The folder is canonical: a session whose cwd is itself a link to the project resolves before the prefix check.
+    #[cfg(unix)]
+    {
+        let alias = a.dir.join("proj-alias");
+        std::os::unix::fs::symlink(&proj, &alias).unwrap();
+        let t = a.state.db.create_code_session(&alias.to_string_lossy(), None, "grok", "default").unwrap();
+        until("alias session reaches B", 10, || b.state.db.get_code_session(&t.id).unwrap().is_some()).await;
+        let via = |path: &str| {
+            let (b, an, id, path) = (b.state.clone(), an.clone(), t.id.clone(), path.to_owned());
+            async move { b.mesh.rpc(&an, "code.image", json!({ "id": id, "path": path })).await }
+        };
+        assert!(via("docs/ok.png").await.is_ok(), "inside, through a cwd that is a link");
+        assert!(via(&proj.join("docs/ok.png").to_string_lossy()).await.is_ok(), "the folder's real spelling");
+        assert!(via(&alias.join("docs/ok.png").to_string_lossy()).await.is_ok(), "the folder's linked spelling");
+        for path in [outside.join("secret.png").to_string_lossy().into_owned(), "../outside/secret.png".to_owned(), "linkdir/secret.png".to_owned()] {
+            let err = via(&path).await.expect_err(&format!("{path} was served through a linked cwd")).to_string();
+            assert!(err.contains("outside the session folder"), "{path}: {err}");
+        }
+    }
+    // The wiring: the web API's unconfined name is rerouted for a browser, so removing that line must fail a test.
+    assert!(crate::api::COMMANDS.contains(&"code_session_image") && crate::api::COMMANDS.contains(&"code_session_image_web"));
+    assert!(
+        include_str!("api.rs").contains(r#"caller == Caller::Web && cmd == "code_session_image""#),
+        "api::call no longer routes a browser's code_session_image to the confined command"
+    );
     // The file list never follows a link out.
     let files: Vec<String> = serde_json::from_value(b.state.mesh.rpc(&an, "code.files", json!({ "id": s.id })).await.unwrap()).unwrap();
     assert!(files.iter().any(|f| f == "docs/ok.png"), "{files:?}");

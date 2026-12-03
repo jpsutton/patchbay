@@ -49,9 +49,12 @@ pub fn session_image(cwd: &Path, raw: &str) -> Result<String> {
 
 /// [`session_image`] for a caller that is not this computer's own window: another computer in the
 /// mesh, a phone, a browser. The file must lie inside the session's folder once `..` and every link
-/// are resolved, so none of them can use a session to read pictures elsewhere on this computer
-/// (pb-20261203-06). The window and the local CLI keep [`session_image`]: the agent runs here with
-/// the user's rights and may link a screenshot in another checkout, and the user already has those files.
+/// are resolved (the folder itself is canonicalized too), so a fixed session cannot be used to read
+/// pictures elsewhere on this computer (pb-20261203-06). This is defense in depth, not confinement of
+/// such a caller: the folder is the session's `cwd`, which a remote caller can choose when it creates
+/// the session, and it can already read files through the agent. The window and the local CLI keep
+/// [`session_image`]: the agent runs here with the user's rights and may link a screenshot in another
+/// checkout, and the user already has those files.
 pub fn session_image_confined(cwd: &Path, raw: &str) -> Result<String> {
     session_image_in(cwd, raw, &patchbay_agent::OsLinks, true)
 }
