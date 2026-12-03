@@ -95,14 +95,34 @@ fn render(m: &HashMap<String, String>) -> String {
     serde_json::json!({ "v": 1, "secrets": m }).to_string()
 }
 
+/// Every message this module logs goes through here, so a test can read what was said.
+fn warn(msg: String) {
+    #[cfg(test)]
+    LOG.with(|l| l.borrow_mut().push(msg.clone()));
+    tracing::warn!("{msg}");
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn present(v: Option<String>) -> Option<String> {
     v.filter(|v| !v.is_empty())
 }
 
+#[derive(PartialEq)]
+enum Fail {
+    /// The keychain refused the read (a denied prompt, a locked keychain): a write asks again.
+    Refused,
+    /// The item is there and is not Patchbay's: never overwrite it.
+    NotOurs,
+}
+
 struct Inner {
-    /// None until read. Err once the read failed or the item is not ours: kept for the whole
-    /// process, so a denied prompt is not asked again and an item we cannot parse is never overwritten.
-    vault: Option<Result<HashMap<String, String>, ()>>,
+    /// None until read. Err once the read failed or the item is not ours: kept, so a denied prompt
+    /// is not asked again by a read and an item we cannot parse is never overwritten.
+    vault: Option<Result<HashMap<String, String>, Fail>>,
     /// Old per-account items already read successfully (a hit or a miss), so each is asked for once.
     legacy: HashMap<String, Option<String>>,
     /// Read the old per-account items for accounts the combined item lacks. On until a migration
@@ -134,8 +154,14 @@ impl<R: Raw> Store<R> {
         }
         g.vault = Some(match self.raw.get(&self.vault_account) {
             Ok(None) => Ok(HashMap::new()),
-            Ok(Some(s)) => parse(&s).map_err(|e| tracing::warn!("secrets: not using the keychain item {}: {e}", self.vault_account)),
-            Err(e) => Err(tracing::warn!("secrets: could not read the keychain item {}: {e}", self.vault_account)),
+            Ok(Some(s)) => parse(&s).map_err(|e| {
+                warn(format!("secrets: not using the keychain item {}: {e}", self.vault_account));
+                Fail::NotOurs
+            }),
+            Err(e) => {
+                warn(format!("secrets: could not read the keychain item {}: {e}", self.vault_account));
+                Err(Fail::Refused)
+            }
         });
     }
 
@@ -144,7 +170,7 @@ impl<R: Raw> Store<R> {
         match self.raw.set(&self.vault_account, &render(m)) {
             Ok(()) => true,
             Err(e) => {
-                tracing::warn!("secrets: could not write the keychain item {}: {e}", self.vault_account);
+                warn(format!("secrets: could not write the keychain item {}: {e}", self.vault_account));
                 false
             }
         }
@@ -205,15 +231,26 @@ impl<R: Raw> Store<R> {
         }
         let mut guard = self.lock();
         let g = &mut *guard;
+        // A refused read is asked again: a denied prompt must not push every new key into the
+        // database (the caller's fallback) for the rest of the process.
+        if g.vault == Some(Err(Fail::Refused)) {
+            g.vault = None;
+        }
         self.ensure(g);
         let Some(Ok(m)) = g.vault.as_mut() else { return false };
         m.insert(account.to_owned(), value.to_owned());
-        if self.write(m) {
-            return true;
+        if !self.write(m) {
+            // What is stored is unknown now: read it again on the next use.
+            g.vault = None;
+            return false;
         }
-        // What is stored is unknown now: read it again on the next use.
-        g.vault = None;
-        false
+        // The old per-account item holds an older value now: drop it, so a later migration does
+        // not find two values for one secret.
+        if g.fallback {
+            let _ = self.raw.delete(account);
+            g.legacy.insert(account.to_owned(), None);
+        }
+        true
     }
 
     pub fn delete(&self, account: &str) {
@@ -267,6 +304,8 @@ impl<R: Raw> Store<R> {
         let g = &mut *guard;
         self.ensure(g);
         let Some(Ok(m)) = g.vault.as_mut() else { return false };
+        // The whole item as it was: put back if the rewrite does not read back right.
+        let before = m.clone();
         let (mut moved, mut added, mut ok) = (Vec::new(), Vec::new(), true);
         for a in accounts {
             match self.raw.get(a) {
@@ -276,7 +315,7 @@ impl<R: Raw> Store<R> {
                     // A partial earlier run already copied it: only the delete is left.
                     Some(cur) if *cur == old => moved.push(a),
                     Some(_) => {
-                        tracing::warn!("secrets: {a} differs between its old keychain item and the combined one; keeping both");
+                        warn(format!("secrets: {a} differs between its old keychain item and the combined one; keeping both"));
                         ok = false;
                     }
                     None => {
@@ -286,20 +325,24 @@ impl<R: Raw> Store<R> {
                     }
                 },
                 Err(e) => {
-                    tracing::warn!("secrets: could not read the old keychain item {a}: {e}");
+                    warn(format!("secrets: could not read the old keychain item {a}: {e}"));
                     ok = false;
                 }
             }
         }
         let undo = |m: &mut HashMap<String, String>| added.iter().for_each(|a| drop(m.remove(*a)));
         if ok && !added.is_empty() {
-            let verified = self.write(m)
+            let wrote = self.write(m);
+            let verified = wrote
                 && match self.raw.get(&self.vault_account) {
                     Ok(Some(s)) => parse(&s).is_ok_and(|back| back == *m),
                     _ => false,
                 };
             if !verified {
-                tracing::warn!("secrets: the combined keychain item did not read back; keeping the old items");
+                if wrote && self.raw.set(&self.vault_account, &render(&before)).is_err() {
+                    warn(format!("secrets: could not put the previous combined keychain item back"));
+                }
+                warn(format!("secrets: the combined keychain item did not read back; keeping the old items"));
                 undo(m);
                 // What is stored is unknown now: read it again on the next use.
                 g.vault = None;
@@ -312,7 +355,7 @@ impl<R: Raw> Store<R> {
         }
         for a in moved {
             if let Err(e) = self.raw.delete(a) {
-                tracing::warn!("secrets: could not delete the old keychain item {a}: {e}");
+                warn(format!("secrets: could not delete the old keychain item {a}: {e}"));
                 ok = false;
             }
         }
@@ -341,7 +384,7 @@ mod tests {
         fail_delete: Mutex<Vec<String>>,
         /// A write to the combined item is acknowledged but not stored.
         drop_vault_writes: Mutex<bool>,
-        /// A write to the combined item is stored without the secret named here.
+        /// The NEXT write to the combined item is stored without the secret named here.
         lose_in_vault_writes: Mutex<Option<String>>,
     }
 
@@ -382,7 +425,7 @@ mod tests {
                 return Ok(());
             }
             let mut v = v.to_owned();
-            if a == V && let Some(lost) = self.lose_in_vault_writes.lock().unwrap().clone() {
+            if a == V && let Some(lost) = self.lose_in_vault_writes.lock().unwrap().take() {
                 let mut map = parse(&v).unwrap();
                 map.remove(&lost);
                 v = render(&map);
@@ -477,7 +520,8 @@ mod tests {
         let s = store(&m);
         assert!(!s.migrate(&accts(&["p1"])));
         assert!(m.has("p1"), "the old item stays");
-        *m.lose_in_vault_writes.lock().unwrap() = None;
+        assert_eq!(m.vault().get("keep").map(String::as_str), Some("only-copy"), "the lost secret is put back");
+        assert_eq!(s.get("keep").as_deref(), Some("only-copy"));
         assert_eq!(s.get("p1").as_deref(), Some("k1"));
     }
 
@@ -568,15 +612,37 @@ mod tests {
     }
 
     #[test]
-    fn a_denied_read_is_not_asked_again() {
+    fn a_denied_read_is_not_asked_again_by_a_get_but_a_set_asks_again() {
         let m = Mock::with(&[]);
         m.fail_get.lock().unwrap().push(V.into());
         let s = store(&m);
         for _ in 0..4 {
             assert_eq!(s.get("a"), None);
-            assert!(!s.set("a", "1"));
         }
-        assert_eq!(m.reads(V), 1);
+        assert_eq!(m.reads(V), 1, "gets do not re-prompt");
+        assert!(!s.set("a", "1"), "still denied");
+        assert_eq!(m.reads(V), 2, "the write asked again");
+        // The user allows it this time: the key goes into the keychain, not the caller's fallback.
+        m.fail_get.lock().unwrap().clear();
+        assert!(s.set("a", "1"));
+        assert_eq!(m.vault().get("a").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn a_set_supersedes_the_old_item_so_a_later_migration_is_not_stuck() {
+        // An earlier migration failed (one old item was refused); the user then changed a key.
+        let m = Mock::with(&[("p1", "old-1"), ("p2", "old-2")]);
+        m.fail_get.lock().unwrap().push("p2".into());
+        let s = store(&m);
+        assert!(!s.migrate(&accts(&["p1", "p2"])));
+        assert!(s.set("p1", "new-1"));
+        assert!(!m.has("p1"), "the stale old item is gone");
+        m.fail_get.lock().unwrap().clear();
+        let s2 = store(&m);
+        assert!(s2.migrate(&accts(&["p1", "p2"])), "no differing values left to get stuck on");
+        assert_eq!(s2.get("p1").as_deref(), Some("new-1"));
+        assert_eq!(s2.get("p2").as_deref(), Some("old-2"));
+        assert!(!m.has("p2"));
     }
 
     #[test]
@@ -646,47 +712,29 @@ mod tests {
         assert!(s.migrate(&accts(&["p1"])), "nothing to migrate");
     }
 
-    /// Log lines go to a buffer; no secret value may appear in it, on any failure path.
+    /// What this module logs (`warn`) never holds a secret value, on any failure path.
     #[test]
     fn secrets_are_never_logged() {
-        #[derive(Clone, Default)]
-        struct Buf(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Buf {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
-            type Writer = Buf;
-            fn make_writer(&'a self) -> Buf {
-                self.clone()
-            }
-        }
-        let buf = Buf::default();
-        let sub = tracing_subscriber::fmt().with_writer(buf.clone()).with_ansi(false).with_max_level(tracing::Level::TRACE).finish();
-        tracing::subscriber::with_default(sub, || {
-            // Differing values, a refused write, a refused read, a refused delete, a foreign item.
-            let m = Mock::with(&[("p1", "SECRET-OLD"), ("p2", "SECRET-TWO"), (V, &render(&HashMap::from([("p1".into(), "SECRET-NEW".into())])))]);
-            let s = store(&m);
-            s.migrate(&accts(&["p1", "p2"]));
-            m.fail_set.lock().unwrap().push(V.into());
-            s.set("p3", "SECRET-THREE");
-            let m2 = Mock::with(&[("p9", "SECRET-NINE"), (V, "SECRET-JUNK")]);
-            let s2 = store(&m2);
-            s2.set("p4", "SECRET-FOUR");
-            s2.migrate(&accts(&["p9"]));
-            let m3 = Mock::with(&[("p5", "SECRET-FIVE")]);
-            m3.fail_delete.lock().unwrap().push("p5".into());
-            store(&m3).migrate(&accts(&["p5"]));
-            m3.fail_get.lock().unwrap().push("p5".into());
-            store(&m3).migrate(&accts(&["p5"]));
-        });
-        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        assert!(out.contains("secrets:"), "the paths logged something: {out}");
+        LOG.with(|l| l.borrow_mut().clear());
+        // Differing values, a refused write, an item that is not ours, a refused delete and read.
+        let m = Mock::with(&[("p1", "SECRET-OLD"), ("p2", "SECRET-TWO"), (V, &render(&HashMap::from([("p1".into(), "SECRET-NEW".into())])))]);
+        let s = store(&m);
+        s.migrate(&accts(&["p1", "p2"]));
+        m.fail_set.lock().unwrap().push(V.into());
+        s.set("p3", "SECRET-THREE");
+        let m2 = Mock::with(&[("p9", "SECRET-NINE"), (V, "SECRET-JUNK")]);
+        let s2 = store(&m2);
+        s2.set("p4", "SECRET-FOUR");
+        s2.migrate(&accts(&["p9"]));
+        let m3 = Mock::with(&[("p5", "SECRET-FIVE")]);
+        m3.fail_delete.lock().unwrap().push("p5".into());
+        store(&m3).migrate(&accts(&["p5"]));
+        m3.fail_get.lock().unwrap().push("p5".into());
+        store(&m3).migrate(&accts(&["p5"]));
+        *m3.drop_vault_writes.lock().unwrap() = true;
+        store(&Mock::with(&[("p6", "SECRET-SIX")])).migrate(&accts(&["p6"]));
+        let out = LOG.with(|l| l.borrow().join("\n"));
+        assert!(out.matches("secrets:").count() >= 5, "the failure paths said something: {out}");
         assert!(!out.contains("SECRET"), "a secret reached the log: {out}");
     }
 

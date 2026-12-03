@@ -66,5 +66,6 @@ Rules for running one:
   database while it runs, so mtimes are reported, not gated; the gates are that the scratch process
   holds no file under the live folder, the unscoped keychain lines are unchanged, and teardown
   leaves nothing named `dev.patchbay.scratch`.
-- `cargo test --lib -- --ignored scoped_keychain` writes one uniquely named probe entry to the
-  real keychain and deletes it; it proves the scoped account is the only one written.
+- On macOS all of a data folder's secrets live in ONE keychain item, `secrets-v1` (`secrets-v1#<scope>`
+  for a scratch folder). Tests never touch a real keychain: under `cfg(test)` the keychain is an
+  in-memory map, and `the_combined_item_is_named_per_data_folder` checks the naming.

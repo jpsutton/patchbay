@@ -1746,36 +1746,14 @@ mod tests {
         assert_eq!(scoped_with(Some("aa11"), "mesh:passphrase#aa11"), "mesh:passphrase#aa11");
     }
 
-    /// Against the real macOS keychain (hence ignored): a process that opened a non-default data
-    /// folder writes ONLY the scoped account, reads it back, and leaves nothing when it deletes it.
-    /// Run by hand or from `scripts/scratch_rig.py`: `cargo test --lib -- --ignored scoped_keychain`.
-    #[cfg(target_os = "macos")]
+    /// The combined item is per data folder: a non-default folder gets its own, and the live app's
+    /// name (`secrets-v1`) is never written by it. (Tests use an in-memory keychain, so this is
+    /// checked on the names; `scratch_rig.py` removes every item ending in `#<scope>`.)
     #[test]
-    #[ignore = "writes the real OS keychain under a unique probe name"]
-    fn scoped_keychain_entry_is_the_only_one_written() {
-        let dir = std::env::temp_dir().join(format!("pb-scope-{}", crate::db::new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let scope = crate::mesh::keys::data_dir_scope(&dir).expect("a temp folder is not the default folder");
-        super::set_keyring_scope(Some(scope.clone())).unwrap();
-        let id = format!("pb67-probe-{}", crate::db::new_id());
-        let exists = |account: &str| {
-            std::process::Command::new("security")
-                .args(["find-generic-password", "-s", "dev.patchbay.app", "-a", account])
-                .output()
-                .unwrap()
-                .status
-                .success()
-        };
-        assert!(super::keyring_set(&id, "probe-value"), "the keychain accepted the write");
-        let (scoped_there, unscoped_there) = (exists(&format!("{id}#{scope}")), exists(&id));
-        let read_back = super::keyring_get(&id);
-        super::keyring_delete(&id);
-        let gone = !exists(&format!("{id}#{scope}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(scoped_there, "the scoped account was written");
-        assert!(!unscoped_there, "the unscoped account (the live app's name) was NOT written");
-        assert_eq!(read_back.as_deref(), Some("probe-value"));
-        assert!(gone, "deleting removed the scoped entry");
+    fn the_combined_item_is_named_per_data_folder() {
+        assert_eq!(scoped_with(None, crate::secret_vault::VAULT), "secrets-v1");
+        assert_eq!(scoped_with(Some("aa11"), crate::secret_vault::VAULT), "secrets-v1#aa11");
+        assert_ne!(scoped_with(Some("aa11"), crate::secret_vault::VAULT), scoped_with(Some("bb22"), crate::secret_vault::VAULT));
     }
 
     use std::cell::RefCell;
