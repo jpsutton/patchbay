@@ -35,11 +35,27 @@ fn debug_on() -> bool {
     })
 }
 
-/// A short token that reads as an error code, and nothing a server could use to carry a secret: words
-/// of letters joined by `_` (`invalid_api_key`, `RESOURCE_EXHAUSTED`), all lower or all upper case,
-/// or a number in the HTTP or JSON-RPC server error ranges. A key has digits, mixed case or dashes, so
-/// it never passes; a server that wants to say something can still spell it in code words, but it
-/// is the server: this stops an echoed credential, not a hostile one.
+/// The error codes, types and statuses the providers and OAuth servers document. Only these show:
+/// a value the server picked (a credential it echoed, a message it spelled in code words) is not
+/// on the list, so it cannot appear. An unknown code costs the user a detail, never a secret.
+const KNOWN: &[&str] = &[
+    // OpenAI-compatible
+    "invalid_api_key", "invalid_request_error", "insufficient_quota", "rate_limit_exceeded", "rate_limit", "model_not_found",
+    "context_length_exceeded", "server_error", "authentication_error", "permission_error", "not_found_error", "billing_not_active",
+    "invalid_organization", "engine_overloaded", "access_terminated", "invalid_authentication", "unsupported_country_region_territory",
+    // Anthropic
+    "request_too_large", "rate_limit_error", "api_error", "overloaded_error", "billing_error", "timeout_error",
+    // Google
+    "invalid_argument", "failed_precondition", "permission_denied", "not_found", "already_exists", "resource_exhausted", "cancelled",
+    "unauthenticated", "unavailable", "deadline_exceeded", "internal", "unknown", "aborted", "out_of_range", "unimplemented", "data_loss",
+    // OAuth and HTTP-style
+    "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type", "invalid_scope", "access_denied",
+    "temporarily_unavailable", "invalid_token", "expired_token", "authorization_pending", "slow_down", "unauthorized", "forbidden",
+    "bad_request", "conflict", "too_many_requests", "internal_error", "service_unavailable",
+];
+
+/// A known error code (case-insensitive: Google writes `RESOURCE_EXHAUSTED`), or a number in the
+/// HTTP or JSON-RPC server error ranges. Nothing else, so nothing a server could use to carry a secret.
 fn code(v: &Value) -> Option<String> {
     match v {
         Value::Number(n) => n.as_i64().filter(|n| (100..=599).contains(n) || (-32768..=-32000).contains(n)).map(|n| n.to_string()),
@@ -50,7 +66,8 @@ fn code(v: &Value) -> Option<String> {
             (s.len() <= MAX_CODE
                 && (1..=MAX_WORDS).contains(&words.len())
                 && words.iter().all(|w| (1..=MAX_WORD).contains(&w.len()) && w.chars().all(|c| c.is_ascii_alphabetic()))
-                && one_case)
+                && one_case
+                && KNOWN.contains(&s.to_ascii_lowercase().as_str()))
                 .then(|| s.clone())
         }
         _ => None,
@@ -122,7 +139,7 @@ mod tests {
         assert_eq!(detail(r#"{"error":"invalid_grant","error_description":"key ECHOEDSECRET"}"#), " (code invalid_grant)");
         assert_eq!(detail(r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"ECHOEDSECRET"}}"#), " (code 429, type RESOURCE_EXHAUSTED)");
         // Anything shaped like a credential is not a code: dashes, digits, mixed case, long words.
-        for key in ["sk-secret_1234567890", "abc123", "Hunter_Two", "9f1c2e7a-3b4d-4e5f-8a6b-7c8d9e0f1a2b", "alllowercasebutwaytoolongforaword", "x".repeat(40).as_str(), "a_b_c_d_e_f_g"] {
+        for key in ["violet_river", "VIOLET_RIVER", "hunter_two", "sk-secret_1234567890", "abc123", "Hunter_Two", "9f1c2e7a-3b4d-4e5f-8a6b-7c8d9e0f1a2b", "alllowercasebutwaytoolongforaword", "x".repeat(40).as_str(), "a_b_c_d_e_f_g"] {
             assert!(!detail(&format!(r#"{{"error":{{"code":"{key}"}}}}"#)).contains(key), "{key}");
         }
         assert!(!detail(r#"{"error":{"code":12345}}"#).contains("12345"));
