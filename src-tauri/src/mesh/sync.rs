@@ -95,6 +95,7 @@ pub const TABLES: &[Table] = &[
             "removed_at",
             "removed_sig",
             "role",
+            "scope",
         ],
     },
     Table { name: "mesh_secrets", pk: &["account"], cols: &["gen", "nonce", "ct", "digest"] },
@@ -1492,6 +1493,29 @@ mod tests {
         got.sort();
         assert_eq!(got, ["d", "f", "m"], "all three arrived, none parked for ever");
         assert!(super::super::members::get(&b, "m").unwrap().unwrap().is_removed());
+    }
+
+    #[test]
+    fn a_scope_on_a_computer_is_dropped_alone_and_a_valid_phone_scope_syncs() {
+        use patchbay_mesh::keys::Identity;
+        let (a, b) = (temp_db(), temp_db());
+        let (f, recs) = mesh_chain();
+        for r in &recs {
+            super::super::members::upsert(&a, r).unwrap();
+        }
+        sync(&a, &b);
+        assert_eq!(stored(&b).len(), 3);
+        let (p, q) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let phone = super::super::members::Member::admit_scoped("f", &f, "mesh", "p", "p", &p.sign_pub_hex(), "n", Some(patchbay_mesh::member::ROLE_REMOTE), Some("own"));
+        let computer = super::super::members::Member::admit_scoped("f", &f, "mesh", "q", "q", &q.sign_pub_hex(), "n", None, Some("own"));
+        super::super::members::upsert(&a, &phone).unwrap();
+        super::super::members::upsert(&a, &computer).unwrap();
+        let ops = ops_for(&a, &b);
+        b.with_conn(|c| apply(c, &ops, &())).unwrap();
+        let got = stored(&b);
+        assert!(got.contains(&"p".to_string()), "the scoped phone arrived");
+        assert!(!got.contains(&"q".to_string()), "a scope on a computer is dropped");
+        assert_eq!(super::super::members::get(&b, "p").unwrap().unwrap().scope.as_deref(), Some("own"));
     }
 
     #[test]

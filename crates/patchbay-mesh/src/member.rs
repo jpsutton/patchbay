@@ -26,6 +26,10 @@ pub struct Member {
     /// `None` for a full member, [`ROLE_REMOTE`] for a remote-only one. Signed with the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// What a [`ROLE_REMOTE`] phone may do (see [`crate::scope`]); `None` is full access, as before
+    /// scopes. Signed with the record. Only a remote phone may carry one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 pub fn now_ms() -> i64 {
@@ -64,6 +68,19 @@ impl Member {
         matches!(self.role.as_deref(), None | Some(ROLE_REMOTE) | Some(ROLE_OBSERVER))
     }
 
+    /// Whether the scope is one this build reads and belongs on this record: none, or a valid one on
+    /// a remote phone. A computer or observer with a scope, and any unreadable text, are refused.
+    pub fn scope_valid(&self) -> bool {
+        match &self.scope {
+            None => true,
+            Some(s) => self.role.as_deref() == Some(ROLE_REMOTE) && crate::scope::Scope::parse(s).is_ok(),
+        }
+    }
+
+    pub fn is_scoped(&self) -> bool {
+        self.scope.is_some()
+    }
+
     fn admit_bytes(&self) -> Vec<u8> {
         let mut s = format!(
             "patchbay-admit\n{}\n{}\n{}\n{}\n{}\n{}",
@@ -73,6 +90,11 @@ impl Member {
         if let Some(r) = &self.role {
             s.push_str("\nrole=");
             s.push_str(r);
+        }
+        // Likewise a scope adds a line only when there is one.
+        if let Some(sc) = &self.scope {
+            s.push_str("\nscope=");
+            s.push_str(sc);
         }
         s.into_bytes()
     }
@@ -100,6 +122,22 @@ impl Member {
         noise_pub: &str,
         role: Option<&str>,
     ) -> Self {
+        Self::admit_scoped(approver_id, approver, mesh_id, node_id, name, sign_pub, noise_pub, role, None)
+    }
+
+    /// [`Member::admit`] with a scope signed into the record.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_scoped(
+        approver_id: &str,
+        approver: &Identity,
+        mesh_id: &str,
+        node_id: &str,
+        name: &str,
+        sign_pub: &str,
+        noise_pub: &str,
+        role: Option<&str>,
+        scope: Option<&str>,
+    ) -> Self {
         let mut m = Member {
             node_id: node_id.to_owned(),
             name: name.to_owned(),
@@ -113,6 +151,7 @@ impl Member {
             removed_at: None,
             removed_sig: None,
             role: role.map(str::to_owned),
+            scope: scope.map(str::to_owned),
         };
         m.sig = approver.sign(&m.admit_bytes());
         m
@@ -151,6 +190,10 @@ pub fn verify_against(known: &[Member], m: &Member) -> anyhow::Result<bool> {
     // A removal is its three fields together; `is_removed` reads only one of them.
     if m.removed_at.is_some() != m.removed_by.is_some() || m.removed_by.is_some() != m.removed_sig.is_some() {
         anyhow::bail!("partial removal fields for {}", m.node_id);
+    }
+    // Fail closed the same way: a scope this build can't read must not be taken as full access.
+    if !m.scope_valid() {
+        anyhow::bail!("unknown or misplaced scope {:?} for {}", m.scope, m.node_id);
     }
     let key_of = |id: &str| known.iter().find(|x| x.node_id == id).map(|x| x.sign_pub.clone());
     let approver_key = if m.approver == m.node_id {
@@ -374,6 +417,47 @@ mod tests {
         assert!(m.is_observer() && m.is_phone() && !m.is_remote());
         m.role = Some(ROLE_REMOTE.into());
         assert!(!m.admission_valid(&a.sign_pub_hex()), "upgrading observer to remote must break the signature");
+    }
+
+    #[test]
+    fn scope_is_signed_and_an_unscoped_record_keeps_its_signature_bytes() {
+        let a = Identity::generate().unwrap();
+        let mut m = Member::admit_scoped("a", &a, "mesh", "p", "phone", "s", "n", Some(ROLE_REMOTE), Some("own"));
+        assert!(m.admission_valid(&a.sign_pub_hex()) && m.is_scoped());
+        let own = m.clone();
+        m.scope = None;
+        assert!(!m.admission_valid(&a.sign_pub_hex()), "dropping the scope must break the signature");
+        let mut wider = own.clone();
+        wider.scope = Some("folders:/".into());
+        assert!(!wider.admission_valid(&a.sign_pub_hex()), "changing the scope must break the signature");
+        // A record without a scope signs exactly the bytes records signed before scopes existed.
+        let plain = Member::admit("a", &a, "mesh", "p", "phone", "s", "n", Some(ROLE_REMOTE));
+        let legacy = format!("patchbay-admit\n{}\n{}\n{}\n{}\n{}\n{}\nrole=remote", "mesh", "p", "s", "n", "a", plain.admitted_at);
+        assert!(verify(&a.sign_pub_hex(), legacy.as_bytes(), &plain.sig));
+        assert!(!plain.is_scoped());
+        // A serialized old record (no `scope` key) reads as unscoped, and an unscoped one writes no key.
+        assert!(!serde_json::to_string(&plain).unwrap().contains("scope"));
+        let back: Member = serde_json::from_str(&serde_json::to_string(&plain).unwrap()).unwrap();
+        assert!(back.scope.is_none() && back.admission_valid(&a.sign_pub_hex()));
+    }
+
+    #[test]
+    fn an_unknown_or_misplaced_scope_is_refused_never_read_as_full_access() {
+        let a = Identity::generate().unwrap();
+        let founder = Member::admit("f", &a, "mesh", "f", "desk", &a.sign_pub_hex(), "n", None);
+        let ok = Member::admit_scoped("f", &a, "mesh", "p", "phone", "s", "n", Some(ROLE_REMOTE), Some("own"));
+        assert!(verify_against(&[founder.clone()], &ok).unwrap());
+        for (role, scope) in [
+            (Some(ROLE_REMOTE), "superuser"),
+            (Some(ROLE_REMOTE), "all"),
+            (Some(ROLE_REMOTE), "folders:relative"),
+            (None, "own"),                 // a computer has no scope
+            (Some(ROLE_OBSERVER), "read"), // an observer has none either
+        ] {
+            let bad = Member::admit_scoped("f", &a, "mesh", "q", "x", "s", "n", role, Some(scope));
+            assert!(!bad.scope_valid(), "{role:?} {scope}");
+            assert!(verify_against(&[founder.clone()], &bad).is_err(), "{role:?} {scope} must not verify");
+        }
     }
 
     #[test]
@@ -618,5 +702,20 @@ mod tests {
         let mut valid = recs.clone();
         valid[0].mark_removed("a", &a);
         assert!(trusted_baseline(&valid, "b").iter().find(|m| m.node_id == "f").unwrap().is_removed());
+    }
+    #[test]
+    fn verify_incoming_keeps_the_scope_rules() {
+        let (f, _a, _b, recs) = chain();
+        let p = Identity::generate().unwrap();
+        // A scope on a remote phone, signed by a computer: fine.
+        let ok = Member::admit_scoped("f", &f, "mesh", "p", "phone", &p.sign_pub_hex(), "n", Some(ROLE_REMOTE), Some("own"));
+        assert!(verify_incoming(&recs, &ok).unwrap());
+        assert!(verify_chain(&recs, &[ok]).is_ok());
+        // A scope on a computer (no role), an observer, or unreadable text: refused.
+        for (role, scope) in [(None, "own"), (Some(ROLE_OBSERVER), "own"), (Some(ROLE_REMOTE), "everything")] {
+            let bad = Member::admit_scoped("f", &f, "mesh", "q", "x", &p.sign_pub_hex(), "n", role, Some(scope));
+            assert!(verify_incoming(&recs, &bad).is_err(), "{role:?} {scope}");
+            assert_eq!(verify_chain(&recs, &[bad]).unwrap_err(), "q");
+        }
     }
 }
