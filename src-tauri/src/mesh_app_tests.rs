@@ -1001,6 +1001,88 @@ async fn a_waiting_older_computer_is_refused_at_approval_once_an_observer_exists
     assert!(members::get(&a.state.db, &oid).unwrap().is_none(), "no record may be signed for it");
 }
 
+/// Join `p` through `a` as a plain remote phone and wait for its request.
+async fn join_remote(a: &Node, p: &Phone, name: &str) -> String {
+    let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
+    p.client.join(&url, PASS, name).unwrap();
+    let pid = p.client.node_id();
+    until("phone's join request", 10, || {
+        a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid && r["role"] == "remote")
+    })
+    .await;
+    pid
+}
+
+/// A computer that predates scopes would serve a limited phone as a full one, so the gateway
+/// refuses to sign a scoped record while one exists, and names the computer to update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scoped_phone_is_not_admitted_while_a_computer_predates_scopes() {
+    let (a, b) = (node("alpha-sc-old"), node("bravo-sc-old"));
+    link(&a, &b).await;
+    a.state.mesh.pretend_legacy(b.state.mesh.node_id());
+    let p = phone();
+    let pid = join_remote(&a, &p, "limited").await;
+    let rec = a.state.mesh.scoped_admission_for_test(&pid, "read");
+    let err = format!("{:#}", a.state.mesh.admit_record_for_test(rec).unwrap_err());
+    assert!(err.contains("Update b "), "the refusal should name the computer: {err}");
+    assert!(members::get(&a.state.db, &pid).unwrap().is_none(), "no record may be signed");
+    assert!(!p.client.is_member());
+}
+
+/// With every computer reporting support, a scoped phone is admitted and connects at the scoped
+/// protocol version, the version taken from its record. Nothing limits it yet (PR 1 changes no
+/// behaviour), so it still reads the index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scoped_phone_connects_at_the_scoped_version_when_every_computer_supports_it() {
+    let (a, b) = (node("alpha-sc"), node("bravo-sc"));
+    link(&a, &b).await;
+    let p = phone();
+    let pid = join_remote(&a, &p, "limited").await;
+    // B must have reported support before A signs a scoped record.
+    let mut admitted = false;
+    for _ in 0..100 {
+        let rec = a.state.mesh.scoped_admission_for_test(&pid, "folders:/tmp/x");
+        if a.state.mesh.admit_record_for_test(rec).is_ok() {
+            admitted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(admitted, "A never admitted the scoped phone");
+    until("phone admitted", 10, || p.client.is_member()).await;
+    until("phone online", 10, || p.client.status()["phase"] == "online").await;
+    let rec = members::get(&a.state.db, &pid).unwrap().unwrap();
+    assert!(rec.is_scoped() && rec.is_remote());
+    until("B knows the scoped record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    p.client.rpc("remote.index", Value::Null).await.unwrap();
+}
+
+/// Once a mesh has a scoped phone, a computer that predates scopes may not join: it would read the
+/// phone's synced record as a full member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_that_predates_scopes_cannot_join_a_mesh_with_a_scoped_phone() {
+    let (a, old) = (node("alpha-sj"), node("bravo-sj"));
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let p = phone();
+    let pid = join_remote(&a, &p, "limited").await;
+    let rec = a.state.mesh.scoped_admission_for_test(&pid, "own");
+    a.state.mesh.admit_record_for_test(rec).unwrap();
+    until("scoped phone admitted", 10, || p.client.is_member()).await;
+
+    let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
+    old.state.mesh.pretend_legacy(old.state.mesh.node_id());
+    old.state.mesh.start();
+    until("old listener", 5, || old.state.mesh.bound_port().is_some()).await;
+    old.state.mesh.join(&url, PASS, "old").unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let oid = old.state.mesh.node_id().to_owned();
+    assert!(
+        !a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == oid.as_str()),
+        "the older computer must not even raise a request"
+    );
+}
+
 fn emit(n: &Node, id: &str, event: code::acp::CodeEvent) {
     code_sink(&n.state)(code::acp::Envelope { code_session_id: id.to_owned(), event });
 }

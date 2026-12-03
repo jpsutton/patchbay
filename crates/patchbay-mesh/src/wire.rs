@@ -13,11 +13,28 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// full computer. Only the observer role may use it.
 pub const PROTOCOL_VERSION_OBSERVER: u32 = 2;
 
+/// What a phone with a scoped member record sends. Nodes that predate scopes require a lower
+/// version exactly and refuse it, rather than serving a limited phone as a full one. Only a
+/// remote (non-observer) member with a scope may use it.
+pub const PROTOCOL_VERSION_SCOPED: u32 = 3;
+
 /// The protocol version a node accepts from a peer announcing `role`. Only an observer speaks
-/// [`PROTOCOL_VERSION_OBSERVER`], and it must.
-pub fn expected_version(role: Option<&str>) -> u32 {
-    if role == Some(crate::member::ROLE_OBSERVER) { PROTOCOL_VERSION_OBSERVER } else { PROTOCOL_VERSION }
+/// [`PROTOCOL_VERSION_OBSERVER`], and it must. `scoped` is whether the peer's signed member
+/// record carries a scope (derived from the record, never from the peer's claim); a scoped
+/// member speaks [`PROTOCOL_VERSION_SCOPED`], and must.
+pub fn expected_version(role: Option<&str>, scoped: bool) -> u32 {
+    if scoped {
+        PROTOCOL_VERSION_SCOPED
+    } else if role == Some(crate::member::ROLE_OBSERVER) {
+        PROTOCOL_VERSION_OBSERVER
+    } else {
+        PROTOCOL_VERSION
+    }
 }
+
+/// In `Hello::features`: this node enforces member scopes. A computer without it must not
+/// admit a scoped phone nor sync a mesh that has one, since it would serve it as a full member.
+pub const FEATURE_SCOPES: &str = "member-scopes";
 
 /// In `Hello::features`: this node enforces the observer role. A computer without it must not
 /// join a mesh that has observers, since it would treat their records as full members.
@@ -117,6 +134,10 @@ pub struct LinkReport {
     /// observer while one is a member (its sync would treat the record as a full member).
     #[serde(default)]
     pub observer_role: bool,
+    /// The origin enforces member scopes. Older nodes omit it, so a gateway won't admit a
+    /// scoped phone while one is a member.
+    #[serde(default)]
+    pub scopes: bool,
     /// The origin's OS (`std::env::consts::OS`: "macos", "windows", "linux"), so a move can
     /// offer a folder in the target's form. Older nodes omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -174,10 +195,12 @@ mod tests {
     #[test]
     fn only_an_observer_speaks_the_higher_version() {
         use crate::member::{ROLE_OBSERVER, ROLE_REMOTE};
-        assert_eq!(expected_version(Some(ROLE_OBSERVER)), 2);
+        assert_eq!(expected_version(Some(ROLE_OBSERVER), false), 2);
         for role in [None, Some(ROLE_REMOTE), Some("anything")] {
-            assert_eq!(expected_version(role), PROTOCOL_VERSION, "{role:?}");
+            assert_eq!(expected_version(role, false), PROTOCOL_VERSION, "{role:?}");
+            assert_eq!(expected_version(role, true), PROTOCOL_VERSION_SCOPED, "{role:?}");
         }
+        assert_eq!(PROTOCOL_VERSION_SCOPED, 3);
         // A node that predates the role checks `version != PROTOCOL_VERSION` and so refuses an
         // observer's Hello instead of reading its unknown role as a full computer.
         assert_ne!(PROTOCOL_VERSION_OBSERVER, PROTOCOL_VERSION);
@@ -196,6 +219,7 @@ mod tests {
             app_version: Some("1.0.0".into()),
             remote_versions: BTreeMap::new(),
             observer_role: true,
+            scopes: true,
             os: os.map(str::to_owned),
         })
     }

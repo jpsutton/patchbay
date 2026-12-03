@@ -21,7 +21,7 @@ use crate::handshake::{self, HandshakeError, Link, Secure, TICKET_ID_LEN};
 use crate::keys::{Identity, KeyStore, hex32, write_private};
 use crate::member::{self, Member, ROLE_OBSERVER, ROLE_REMOTE};
 use crate::remote::{self, Point};
-use crate::wire::{EV_JOIN_REQUEST, EV_JOIN_RESOLVED, FEATURE_GATEWAY, Hello, JoinRequest, Msg};
+use crate::wire::{EV_JOIN_REQUEST, EV_JOIN_RESOLVED, FEATURE_GATEWAY, FEATURE_SCOPES, Hello, JoinRequest, Msg};
 use crate::ws::{self, normalize_url, recv, send};
 
 /// Delivers an event to the app: (event name, payload).
@@ -681,12 +681,14 @@ impl Inner {
         let s = self.saved.lock().unwrap();
         let record = s.members.iter().find(|m| m.node_id == s.node_id && !m.is_removed()).cloned();
         let observer = s.role.as_deref() == Some(ROLE_OBSERVER);
+        // A phone with a scoped record speaks the scoped version; older gateways refuse it.
+        let scoped = record.as_ref().is_some_and(|m| m.is_scoped());
         Hello {
             node_id: s.node_id.clone(),
             name: s.name.clone(),
             sign_pub: self.ident().sign_pub_hex(),
             // Older nodes demand version 1 exactly, so an observer is refused there, not misread.
-            version: crate::wire::expected_version(if observer { Some(ROLE_OBSERVER) } else { Some(ROLE_REMOTE) }),
+            version: crate::wire::expected_version(if observer { Some(ROLE_OBSERVER) } else { Some(ROLE_REMOTE) }, scoped),
             mesh_id: if joining { None } else { s.mesh_id.clone() },
             record: if joining { None } else { record },
             joining,
@@ -694,7 +696,7 @@ impl Inner {
             addrs: Vec::new(),
             listen_port: None,
             role: Some(if observer { ROLE_OBSERVER } else { ROLE_REMOTE }.into()),
-            features: Vec::new(),
+            features: vec![FEATURE_SCOPES.into()],
             app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         }
     }

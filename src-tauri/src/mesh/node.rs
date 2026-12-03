@@ -21,7 +21,7 @@ use super::members::{self, Member, ROLE_OBSERVER, ROLE_REMOTE};
 use super::remote::{self as rmt, Live, Numbering, Ring};
 use super::secrets::{self, DataKey};
 use super::sync::{self, Applied, LocalDefaults, Op, VersionVector};
-use super::wire::{EV_JOIN_REQUEST, EV_JOIN_RESOLVED, FEATURE_GATEWAY, FEATURE_OBSERVER, Hello, JoinRequest, LinkReport, Msg, PROTOCOL_VERSION};
+use super::wire::{EV_JOIN_REQUEST, EV_JOIN_RESOLVED, FEATURE_GATEWAY, FEATURE_OBSERVER, FEATURE_SCOPES, Hello, JoinRequest, LinkReport, Msg, PROTOCOL_VERSION};
 use crate::db::{Db, now_ms};
 use crate::net_bind::{Binder, RESCAN};
 
@@ -180,6 +180,8 @@ struct Pending {
     role: Option<String>,
     /// Its Hello announced [`FEATURE_OBSERVER`]; checked again when it is approved.
     observer_ok: bool,
+    /// Its Hello announced [`FEATURE_SCOPES`]; checked again when it is approved.
+    scopes_ok: bool,
     tx: mpsc::UnboundedSender<Msg>,
 }
 
@@ -232,6 +234,14 @@ impl Mesh {
         let st = self.0.st.lock().unwrap();
         let p = st.pending.get(node_id).expect("pending request");
         Member::admit(signer_id, signer, &self.0.mesh_id().unwrap(), node_id, &p.name, &p.sign_pub, &p.noise_pub, role)
+    }
+
+    /// A scoped phone record for the node waiting here, signed by this computer itself. No command
+    /// can mint one yet, so tests do it here.
+    pub(crate) fn scoped_admission_for_test(&self, node_id: &str, scope: &str) -> Member {
+        let st = self.0.st.lock().unwrap();
+        let p = st.pending.get(node_id).expect("pending request");
+        Member::admit_scoped(&self.0.me, &self.0.ident, &self.0.mesh_id().unwrap(), node_id, &p.name, &p.sign_pub, &p.noise_pub, Some(ROLE_REMOTE), Some(scope))
     }
 
     pub(crate) fn admit_record_for_test(&self, rec: Member) -> Result<()> {
@@ -1337,7 +1347,13 @@ impl Inner {
             bail!("peer has this node's own id (a copied database?)");
         }
         // Only an observer speaks the higher version, and it must: older nodes refuse that version.
-        if theirs.version != super::wire::expected_version(theirs.role.as_deref()) {
+        // Likewise a phone whose signed record carries a scope: read from the record we hold, never
+        // from what the peer claims.
+        let scoped = match self.mesh_id() {
+            Some(mesh_id) => members::get(&self.db, &theirs.node_id)?.is_some_and(|m| m.mesh_id == mesh_id && !m.is_removed() && m.is_scoped()),
+            None => false,
+        };
+        if theirs.version != super::wire::expected_version(theirs.role.as_deref(), scoped) {
             bail!("peer speaks mesh protocol {}", theirs.version);
         }
         if ticket_node.as_ref().is_some_and(|n| n != &theirs.node_id) {
@@ -1364,6 +1380,11 @@ impl Inner {
 
         // Who is this, relative to us?
         if let Some(mesh_id) = my_mesh.clone() {
+            // A computer that can't enforce scopes would serve a limited phone as a full one, so
+            // while a scoped record exists none may connect or join without announcing support.
+            if self.has_scoped_member(&mesh_id)? && !theirs.features.iter().any(|f| f == FEATURE_SCOPES) {
+                bail!("{} must be updated before it can connect to a mesh that has scoped phones", theirs.name);
+            }
             let known = members::get(&self.db, &theirs.node_id)?.filter(|m| m.mesh_id == mesh_id);
             if known.as_ref().is_some_and(Member::is_phone) {
                 bail!("{} is a phone and can't connect as a full member", theirs.name);
@@ -1519,7 +1540,7 @@ impl Inner {
         if self.st.lock().unwrap().legacy_peers.contains(&self.me) {
             return vec![FEATURE_GATEWAY.into()]; // as a node that predates the observer role
         }
-        vec![FEATURE_GATEWAY.into(), FEATURE_OBSERVER.into()]
+        vec![FEATURE_GATEWAY.into(), FEATURE_OBSERVER.into(), FEATURE_SCOPES.into()]
     }
 
     fn hello(&self) -> Hello {
@@ -1572,6 +1593,7 @@ impl Inner {
                 noise_pub,
                 role: role.clone(),
                 observer_ok: theirs.features.iter().any(|f| f == FEATURE_OBSERVER),
+                scopes_ok: theirs.features.iter().any(|f| f == FEATURE_SCOPES),
                 tx,
             },
         );
@@ -1819,22 +1841,55 @@ impl Inner {
         Ok(())
     }
 
+    /// A scoped record syncs to every computer, and one that predates scopes would serve the
+    /// phone as a full member. So admit one only when every computer has reported it enforces them.
+    fn require_scope_support(&self, mesh_id: &str) -> Result<()> {
+        let mems = members::list(&self.db)?;
+        let st = self.st.lock().unwrap();
+        for m in mems.iter().filter(|m| m.mesh_id == mesh_id && m.node_id != self.me && !m.is_removed() && !m.is_phone()) {
+            #[cfg(test)]
+            let legacy = st.legacy_peers.contains(&m.node_id);
+            #[cfg(not(test))]
+            let legacy = false;
+            if legacy || !st.links.get(&m.node_id).is_some_and(|r| r.scopes) {
+                bail!("Update {} to this Patchbay version (or newer) before limiting a phone; it hasn't reported support for scopes", m.name);
+            }
+        }
+        Ok(())
+    }
+
+    fn has_scoped_member(&self, mesh_id: &str) -> Result<bool> {
+        Ok(members::list(&self.db)?.iter().any(|m| m.mesh_id == mesh_id && !m.is_removed() && m.is_scoped()))
+    }
+
     /// Admit the node waiting here with `rec`, signed by a computer member. The record has
     /// to be for this very request, so a signature can't be replayed for other keys.
     fn admit_record(&self, rec: Member) -> Result<()> {
         let _one_at_a_time = self.admit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mesh_id = self.mesh_id().ok_or_else(|| anyhow!("not in a mesh"))?;
-        let (matches, role, tx, observer_ok) = {
+        let (matches, role, tx, observer_ok, scopes_ok) = {
             let st = self.st.lock().unwrap();
             let p = st.pending.get(&rec.node_id).ok_or_else(|| anyhow!("that request is gone"))?;
             let matches = rec.name == p.name && rec.sign_pub == p.sign_pub && rec.noise_pub == p.noise_pub && rec.role == p.role;
-            (matches, p.role.clone(), p.tx.clone(), p.observer_ok)
+            (matches, p.role.clone(), p.tx.clone(), p.observer_ok, p.scopes_ok)
         };
         if !matches || rec.mesh_id != mesh_id || rec.is_removed() || rec.approver == rec.node_id {
             bail!("the admission doesn't match the request");
         }
         if role.as_deref() == Some(ROLE_OBSERVER) {
             self.require_observer_support(&mesh_id)?;
+        }
+        if rec.is_scoped() {
+            // A phone that can't enforce its own limit, or a computer that can't enforce it for
+            // it, must not be handed a record it would read as full access.
+            if !scopes_ok {
+                bail!("the phone must be updated before it can be given a limit");
+            }
+            self.require_scope_support(&mesh_id)?;
+        }
+        // A computer that waited while a scoped phone was admitted must still be able to enforce it.
+        if role.is_none() && !scopes_ok && self.has_scoped_member(&mesh_id)? {
+            bail!("the computer must be updated before it can join a mesh that has scoped phones");
         }
         // A computer that waited while an observer was admitted must still be able to enforce the role.
         if role.is_none() && !observer_ok && members::list(&self.db)?.iter().any(|m| m.mesh_id == mesh_id && !m.is_removed() && m.is_observer()) {
@@ -2377,6 +2432,7 @@ impl Inner {
                 remotes: st.remotes.keys().cloned().collect(),
                 app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
                 observer_role: true,
+                scopes: true,
                 remote_versions: st
                     .remotes
                     .keys()

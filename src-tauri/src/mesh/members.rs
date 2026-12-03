@@ -21,11 +21,12 @@ fn map(r: &rusqlite::Row<'_>) -> rusqlite::Result<Member> {
         removed_at: r.get(9)?,
         removed_sig: r.get(10)?,
         role: r.get(11)?,
+        scope: r.get(12)?,
     })
 }
 
 const COLS: &str =
-    "node_id, name, sign_pub, noise_pub, mesh_id, approver, admitted_at, sig, removed_by, removed_at, removed_sig, role";
+    "node_id, name, sign_pub, noise_pub, mesh_id, approver, admitted_at, sig, removed_by, removed_at, removed_sig, role, scope";
 
 pub fn list(db: &Db) -> Result<Vec<Member>> {
     db.with_conn(|c| {
@@ -46,10 +47,10 @@ pub fn upsert(db: &Db, m: &Member) -> Result<()> {
     db.with_conn(|c| {
         c.execute(
             &format!(
-                "INSERT INTO mesh_members ({COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                "INSERT INTO mesh_members ({COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT(node_id) DO UPDATE SET name = ?2, sign_pub = ?3, noise_pub = ?4, mesh_id = ?5,
                    approver = ?6, admitted_at = ?7, sig = ?8, removed_by = ?9, removed_at = ?10,
-                   removed_sig = ?11, role = ?12"
+                   removed_sig = ?11, role = ?12, scope = ?13"
             ),
             params![
                 m.node_id,
@@ -63,7 +64,8 @@ pub fn upsert(db: &Db, m: &Member) -> Result<()> {
                 m.removed_by,
                 m.removed_at,
                 m.removed_sig,
-                m.role
+                m.role,
+                m.scope
             ],
         )?;
         Ok(())

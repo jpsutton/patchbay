@@ -294,7 +294,10 @@ CREATE TABLE code_search_index (
 CREATE TRIGGER code_search_index_ad AFTER DELETE ON code_search_index BEGIN
     DELETE FROM code_fts WHERE rowid = old.rid;
 END;
-"#];
+"#,
+    // Member scope (a limit on a phone), signed into the record. NULL = unscoped.
+    "ALTER TABLE mesh_members ADD COLUMN scope TEXT;",
+];
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
