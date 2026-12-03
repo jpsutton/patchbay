@@ -90,14 +90,16 @@ pub fn store_admitted(db: &Db, recs: &[Member], me: &str) -> Result<()> {
     if let Some(bad) = recs.first().and_then(|f| recs.iter().find(|r| r.mesh_id != f.mesh_id)) {
         return Err(refuse(&bad.node_id));
     }
-    let same_mesh: Vec<Member> = match recs.first() {
-        Some(f) => list(db)?.into_iter().filter(|m| m.mesh_id == f.mesh_id).collect(),
-        None => Vec::new(),
-    };
-    let trusted = patchbay_mesh::member::trusted_baseline(&same_mesh, me);
-    patchbay_mesh::member::verify_chain(&trusted, recs).map_err(|id| refuse(&id))?;
+    // Read what is stored, verify and write under one transaction, so a removal that syncs in
+    // between cannot be written over by an older list.
     db.with_conn(|c| {
         let tx = c.transaction()?;
+        let same_mesh: Vec<Member> = match recs.first() {
+            Some(f) => list_in(&tx)?.into_iter().filter(|m| m.mesh_id == f.mesh_id).collect(),
+            None => Vec::new(),
+        };
+        let trusted = patchbay_mesh::member::trusted_baseline(&same_mesh, me);
+        patchbay_mesh::member::verify_chain(&trusted, recs).map_err(|id| refuse(&id))?;
         for r in recs {
             upsert_in(&tx, r)?;
         }
