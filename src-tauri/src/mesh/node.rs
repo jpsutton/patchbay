@@ -665,12 +665,6 @@ impl Mesh {
         self.0.st.lock().unwrap().no_direct.insert(node.to_owned());
     }
 
-    /// Undo `block_direct` (tests).
-    #[cfg(test)]
-    pub fn allow_direct(&self, node: &str) {
-        self.0.st.lock().unwrap().no_direct.remove(node);
-    }
-
     /// Treat `node` as a computer that predates the observer role (tests).
     #[cfg(test)]
     pub fn pretend_legacy(&self, node: &str) {

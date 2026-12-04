@@ -1529,7 +1529,7 @@ async fn an_observer_record_is_never_synced_to_a_downgraded_member_over_an_open_
     a.state.mesh.approve(&cn).await.unwrap();
     until("C is a member", 10, || c.state.mesh.is_member()).await;
     // B and C come back on the ports the others already know.
-    for n in [&b, &c] {
+    for n in [&a, &b, &c] {
         let port = n.state.mesh.bound_port().unwrap();
         n.state.mesh.set_config(None, Some(&format!("127.0.0.1:{port}")), None).unwrap();
     }
@@ -1551,18 +1551,19 @@ async fn an_observer_record_is_never_synced_to_a_downgraded_member_over_an_open_
     }
     assert!(approved, "A never approved the observer");
     until("observer admitted", 10, || p.client.is_member()).await;
+    // A phone that reconnects to B or C hands its own record straight to them; keep it off.
+    p.client.shutdown();
     assert!(members::get(&b.state.db, &pid).unwrap().is_none(), "B was offline, so it has no record");
-    // B comes back as a build without the role; A refuses it, but C has no record yet.
+    // A goes offline, so only B and C can meet: B comes back as a build without the role, and C,
+    // which has no record yet, accepts its Hello.
+    a.state.mesh.stop();
     b.state.mesh.pretend_legacy(&bn);
-    // C reaches B first, and A only afterwards.
-    a.state.mesh.block_direct(&cn);
-    c.state.mesh.block_direct(&an);
     b.state.mesh.start();
     c.state.mesh.start();
     until("C accepts the downgraded B", 40, || c.state.mesh.connected(&bn)).await;
     assert!(members::get(&c.state.db, &pid).unwrap().is_none(), "C must not hold the record yet");
-    a.state.mesh.allow_direct(&cn);
-    c.state.mesh.allow_direct(&an);
+    // A returns: C syncs from it and must not pass the record on to B.
+    a.state.mesh.start();
     until("C receives the observer's record from A", 60, || members::get(&c.state.db, &pid).unwrap().is_some_and(|m| m.is_observer())).await;
     until("C drops the downgraded B", 20, || !c.state.mesh.connected(&bn)).await;
     tokio::time::sleep(Duration::from_secs(4)).await;
