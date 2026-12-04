@@ -21,7 +21,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     opts.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let written = opts.open(&tmp).and_then(|mut f| f.write_all(bytes)).and_then(|()| std::fs::rename(&tmp, path));
+    // Synced before the rename: after a power loss the name must not point at an empty or half-written file (a rotated
+    // refresh token, a share registry). The folder is not synced: the rename may then be lost, which leaves the old file.
+    let written = opts
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+        .and_then(|()| std::fs::rename(&tmp, path));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
