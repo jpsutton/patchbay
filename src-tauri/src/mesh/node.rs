@@ -112,6 +112,10 @@ struct State {
     /// Peers to treat as predating the observer role (tests).
     #[cfg(test)]
     legacy_peers: HashSet<String>,
+    /// How many peers a node pretending to be legacy has refused for their protocol version (tests): proof that a peer
+    /// dialed and was turned away, not merely that nothing happened.
+    #[cfg(test)]
+    legacy_refusals: u32,
     /// Whether each computer's LAST Hello announced [`FEATURE_SECRET_REMOVAL`], kept in memory too, so a failed
     /// settings write can never leave an earlier "supported" standing after a downgrade.
     secret_removal_seen: HashMap<String, bool>,
@@ -671,6 +675,12 @@ impl Mesh {
     #[cfg(test)]
     pub fn pretend_legacy(&self, node: &str) {
         self.0.st.lock().unwrap().legacy_peers.insert(node.to_owned());
+    }
+
+    /// How many peers this node, pretending to be legacy, has refused for their protocol version (tests).
+    #[cfg(test)]
+    pub fn legacy_refusals_for_test(&self) -> u32 {
+        self.0.st.lock().unwrap().legacy_refusals
     }
 
     /// Undo `pretend_legacy` (tests).
@@ -1501,7 +1511,18 @@ impl Inner {
             Some(mesh_id) => members::get(&self.db, &theirs.node_id)?.is_some_and(|m| m.mesh_id == mesh_id && !m.is_removed() && m.is_scoped()),
             None => false,
         };
-        if theirs.version != super::wire::expected_version_scoped(theirs.role.as_deref(), scoped) {
+        let expected = super::wire::expected_version_scoped(theirs.role.as_deref(), scoped);
+        // A build that predates the observer role (and so scopes) demands version 1 exactly, from everyone, and does so
+        // before `remote_conn` (`git show b91726c6^:src-tauri/src/mesh/node.rs`, `theirs.version != PROTOCOL_VERSION`):
+        // a phone speaking 2 or 3 is turned away before anything of its (its record in the Hello) is read. Tests model
+        // that with `pretend_legacy` on the node itself.
+        #[cfg(test)]
+        let expected = if self.st.lock().unwrap().legacy_peers.contains(&self.me) { PROTOCOL_VERSION } else { expected };
+        if theirs.version != expected {
+            #[cfg(test)]
+            if self.st.lock().unwrap().legacy_peers.contains(&self.me) {
+                self.st.lock().unwrap().legacy_refusals += 1;
+            }
             bail!("peer speaks mesh protocol {}", theirs.version);
         }
         if ticket_node.as_ref().is_some_and(|n| n != &theirs.node_id) {
