@@ -471,7 +471,7 @@ async fn a_key_removal_reaches_the_other_computer_and_an_older_one_blocks_it_up_
 
     // A key typed on bravo afterwards reaches alpha.
     b.keys.set("p1", "sk-new");
-    secrets::note_local_write(&b.db, "p1");
+    secrets::note_local_write(&b.db, "p1").unwrap();
     b.mesh.secrets_changed();
     until("the new key reaches alpha", 10, || a.keys.get("p1").as_deref() == Some("sk-new")).await;
 }
@@ -500,6 +500,9 @@ async fn nothing_shared_means_no_gate() {
     admit(&a, &b).await;
     a.mesh.pretend_legacy(b.mesh.node_id());
     a.mesh.check_secret_removal("never-shared").unwrap();
+    // A key that exists here is shared state we may be behind on: no row is no proof, the gate still applies.
+    a.keys.set("fresh", "sk-local");
+    assert!(a.mesh.check_secret_removal("fresh").unwrap_err().to_string().starts_with("Update bravo-ns first."));
     // Alone in no mesh: also fine.
     let c = node("charlie-ns");
     c.mesh.check_secret_removal("p1").unwrap();

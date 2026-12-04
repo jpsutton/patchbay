@@ -794,10 +794,17 @@ impl Mesh {
     /// computer has not announced it honours removal markers. An older one keeps the key and would
     /// re-seal it over the marker; this node's own install would then bring it back too.
     pub fn check_secret_removal(&self, account: &str) -> Result<()> {
-        if self.0.data_key().is_none() || !secrets::has_synced_secret(&self.0.db, account)? {
-            return Ok(()); // nothing was shared with the mesh
-        }
         let Some(mesh_id) = self.0.mesh_id() else { return Ok(()) };
+        // Fail closed: this node may be behind on sync, so a missing row is no proof that nobody has the key.
+        // Only a key that is already a marker, or that exists nowhere here, has nothing to propagate.
+        let local = self.0.keys.get(account).is_some()
+            || self.0.db.get_provider(account).ok().flatten().is_some_and(|(_, inline)| inline.is_some_and(|k| !k.is_empty()));
+        if !secrets::has_synced_secret(&self.0.db, account)? && !local {
+            return Ok(());
+        }
+        if self.0.data_key().is_none() {
+            bail!("The mesh key isn't available on this computer yet, so the removal can't be shared. Try again once it is connected to the others.");
+        }
         let blockers = self.0.secret_removal_blockers(&mesh_id);
         if blockers.is_empty() {
             return Ok(());

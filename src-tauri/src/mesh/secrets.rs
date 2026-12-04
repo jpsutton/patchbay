@@ -122,19 +122,22 @@ fn pending_key(account: &str) -> String {
     format!("mesh.secret_removed.{account}")
 }
 
+/// Fail closed: a settings read that errors counts as pending, so a stale key is never sealed over a marker.
 fn pending(db: &Db, account: &str) -> bool {
-    db.get_setting(&pending_key(account)).ok().flatten().is_some_and(|v| v == "1")
-}
-
-fn set_pending(db: &Db, account: &str, on: bool) {
-    if let Err(e) = db.set_setting(&pending_key(account), if on { "1" } else { "" }) {
-        tracing::warn!(account, "mesh: could not record a secret removal marker state: {e:#}");
+    match db.get_setting(&pending_key(account)) {
+        Ok(v) => v.as_deref() == Some("1"),
+        Err(_) => true,
     }
 }
 
+fn set_pending(db: &Db, account: &str, on: bool) -> Result<()> {
+    db.set_setting(&pending_key(account), if on { "1" } else { "" })
+}
+
 /// The user stored a new key for `account` on this computer: it may now replace a removal marker.
-pub fn note_local_write(db: &Db, account: &str) {
-    set_pending(db, account, false);
+/// An error is the caller's to show: a flag that stays set only means the new key does not sync yet.
+pub fn note_local_write(db: &Db, account: &str) -> Result<()> {
+    set_pending(db, account, false)
 }
 
 /// Is there a synced secret (a real row, not a marker) for `account`?
@@ -146,9 +149,19 @@ pub fn has_synced_secret(db: &Db, account: &str) -> Result<bool> {
 /// write, so a later re-add overwrites it (last writer wins) and the new key syncs. Unsigned: the row
 /// only travels between members of the mesh, who can already overwrite any secret row.
 pub fn write_marker(db: &Db, account: &str, generation: u32) -> Result<()> {
-    set_pending(db, account, true);
+    set_pending(db, account, true)?;
     if rows(db)?.get(account).is_some_and(|r| r.marker) {
-        return Ok(()); // already one: rewriting it would only give it a newer clock
+        // Already one, and this is a NEW removal: give every cell a newer clock, or a key another member
+        // typed after the first marker (not yet seen here) would win over this later removal. Changed in
+        // one transaction so no half-written row is ever visible to sync.
+        return db
+            .with_conn(|c| {
+                let tx = c.unchecked_transaction()?;
+                tx.execute("UPDATE mesh_secrets SET gen = ?2, nonce = 'x', ct = 'x', digest = 'x' WHERE account = ?1", params![account, generation])?;
+                tx.execute("UPDATE mesh_secrets SET gen = ?2, nonce = '', ct = '', digest = ?3 WHERE account = ?1", params![account, generation, REMOVED])?;
+                tx.commit()
+            })
+            .map_err(Into::into);
     }
     db.with_conn(|c| {
         c.execute(
@@ -163,7 +176,9 @@ pub fn write_marker(db: &Db, account: &str, generation: u32) -> Result<()> {
 /// Honour a marker here: delete the local key (checked) and the provider's inline copy. On a failed delete
 /// the marker stays pending and is retried; only the account name is logged.
 fn apply_marker(db: &Db, keys: &dyn KeyStore, account: &str) -> bool {
-    set_pending(db, account, true);
+    if let Err(e) = set_pending(db, account, true) {
+        tracing::warn!(account, "mesh: could not record a secret removal marker state: {e:#}");
+    }
     if keys.delete_checked(account).is_err() {
         tracing::warn!(account, "mesh: could not remove a key the mesh removed; will retry");
         return false;
@@ -240,7 +255,10 @@ pub fn install(db: &Db, keys: &dyn KeyStore, dk: &DataKey, account: &str) -> Res
     }
     // Any other empty row is malformed: never read as a key, never a reason to delete one.
     let Some(value) = open(dk, account, &nonce, &ct) else { return Ok(false) };
-    set_pending(db, account, false); // a real key again (a re-add after a removal)
+    if let Err(e) = set_pending(db, account, false) {
+        // Stays set: fail closed, the next local key write clears it.
+        tracing::warn!(account, "mesh: could not record a secret removal marker state: {e:#}");
+    } // a real key again (a re-add after a removal)
     if keys.get(account).as_deref() == Some(value.as_str()) {
         return Ok(true);
     }
@@ -420,7 +438,7 @@ mod tests {
         assert_eq!((kb.get("prov1"), ka.get("prov1")), (None, None), "not resurrected");
         // The user types a new key on B: it replaces the marker and reaches A.
         kb.set("prov1", "sk-2");
-        note_local_write(&b, "prov1");
+        note_local_write(&b, "prov1").unwrap();
         reseal(&b, &kb, &dk).unwrap();
         assert_ne!(row(&b, "prov1").unwrap().2, REMOVED);
         ship(&b, &a);
@@ -459,7 +477,7 @@ mod tests {
         assert_eq!(kb.get("prov1"), None, "and the stale copy is removed again");
         // Only a key written here after the marker may replace it.
         kb.set("prov1", "sk-new");
-        note_local_write(&b, "prov1");
+        note_local_write(&b, "prov1").unwrap();
         reseal(&b, &kb, &dk).unwrap();
         assert_ne!(row(&b, "prov1").unwrap().2, REMOVED);
         assert_eq!(kb.get("prov1").as_deref(), Some("sk-new"));
@@ -511,5 +529,33 @@ mod tests {
         assert_eq!(row(&a, "prov1"), Some((String::new(), String::new(), REMOVED.into())), "still a marker");
         assert_eq!(clock(&a), before, "and keeps its clock");
         assert_eq!(rows(&a).unwrap().get("prov2").map(|r| r.generation), Some(2), "real secrets move to the new key");
+    }
+
+    #[test]
+    fn a_later_removal_beats_a_key_typed_after_the_first_marker() {
+        let (a, b) = (temp_db("la"), temp_db("lb"));
+        let (ka, kb) = (MemKeyStore::default(), MemKeyStore::default());
+        let dk = DataKey { generation: 1, key: random32() };
+        provider(&a, "prov1");
+        ka.set("prov1", "sk-1");
+        reseal(&a, &ka, &dk).unwrap();
+        ship(&a, &b);
+        install_all(&b, &kb, &dk).unwrap();
+        ka.delete("prov1");
+        write_marker(&a, "prov1", 1).unwrap();
+        ship(&a, &b);
+        install(&b, &kb, &dk, "prov1").unwrap();
+        // B types a new key; A has not heard of it yet and removes the key again, later.
+        kb.set("prov1", "sk-2");
+        note_local_write(&b, "prov1").unwrap();
+        reseal(&b, &kb, &dk).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_marker(&a, "prov1", 1).unwrap();
+        ship(&b, &a);
+        ship(&a, &b);
+        assert_eq!(row(&a, "prov1").unwrap().2, REMOVED, "the later removal stands on A");
+        assert_eq!(row(&b, "prov1").unwrap().2, REMOVED, "and on B");
+        install(&b, &kb, &dk, "prov1").unwrap();
+        assert_eq!(kb.get("prov1"), None, "so the earlier re-add is deleted");
     }
 }
