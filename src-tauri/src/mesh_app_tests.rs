@@ -99,6 +99,35 @@ async fn until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
     }
 }
 
+/// pb-20261204-34: a node whose configured port is held for a moment (a restart's old accept task drops its
+/// socket a moment after `stop`) must listen again within seconds, not after a whole 10 s rescan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listener_whose_port_is_briefly_taken_binds_again_within_seconds() {
+    let a = node("alpha-bind-retry");
+    let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = holder.local_addr().unwrap().port();
+    a.state.mesh.set_config(None, Some(&format!("127.0.0.1:{port}")), None).unwrap();
+    a.state.mesh.create(PASS, "a").unwrap();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(a.state.mesh.bound_port(), None, "the port is held, so nothing is bound yet");
+    drop(holder);
+    let t0 = std::time::Instant::now();
+    until("the listener binds the freed port", 5, || a.state.mesh.bound_port() == Some(port)).await;
+    assert!(t0.elapsed() < Duration::from_secs(4), "took {:?}", t0.elapsed());
+}
+
+/// What a node's mesh looks like, for a timeout message: whether it listens (and on what), its problem, who it sees.
+fn mesh_diag(n: &Node) -> String {
+    let st = n.state.mesh.status();
+    let seen: Vec<String> = st["members"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|m| format!("{}={}", m["name"].as_str().unwrap_or("?"), m["connected"]))
+        .collect();
+    format!("running={} port={} listen={} problem={} members=[{}]", st["running"], st["port"], st["listen"], st["problem"], seen.join(" "))
+}
+
 async fn link(a: &Node, b: &Node) {
     a.state.mesh.create(PASS, "a").unwrap();
     until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
@@ -1571,9 +1600,25 @@ async fn an_observer_record_is_never_synced_to_a_downgraded_member_over_an_open_
     // which has no record yet, accepts its Hello.
     a.state.mesh.stop();
     b.state.mesh.pretend_legacy(&bn);
-    b.state.mesh.start();
+    // C listens before B starts, so B's first dial (the one `start` makes at once) reaches it. Starting
+    // both together made that first dial hit a computer that was not listening yet, which costs a 2 s
+    // backoff and then waits for the next 3 s dial round; under load such failures stack (2+4+8+16 s)
+    // and used up the 40 s below (pb-20261204-34). Which side opens the link is unchanged: B, inbound at C.
     c.state.mesh.start();
-    until("C accepts the downgraded B", 40, || c.state.mesh.connected(&bn)).await;
+    until("C's listener", 10, || c.state.mesh.bound_port().is_some()).await;
+    b.state.mesh.start();
+    {
+        let t0 = std::time::Instant::now();
+        while !c.state.mesh.connected(&bn) {
+            assert!(
+                t0.elapsed() < Duration::from_secs(40),
+                "timed out waiting for C accepts the downgraded B; B: {}; C: {}",
+                mesh_diag(&b),
+                mesh_diag(&c)
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
     assert!(members::get(&c.state.db, &pid).unwrap().is_none(), "C must not hold the record yet");
     // A returns: C syncs from it and must not pass the record on to B.
     a.state.mesh.start();
@@ -7594,6 +7639,73 @@ async fn a_successor_lineage_holds_two_unarchived_desks_and_only_depth_zero_name
     let made = sid(r1.as_ref().or(r2.as_ref()).unwrap());
     a.state.db.delete_code_session(&made).unwrap();
     succ(&d2.id, Some("successor")).await.unwrap();
+}
+
+/// Remove a phone's record from `n`'s database, as if `n` had never been told about it.
+fn forget_member_for_test(n: &Node, id: &str) {
+    n.state.db.with_conn(|c| c.execute("DELETE FROM mesh_members WHERE node_id = ?1", [id])).unwrap();
+    assert!(members::get(&n.state.db, id).unwrap().is_none());
+}
+
+/// A computer that predates the observer role and scopes (`pretend_legacy`: it demands protocol version 1 from every
+/// peer) must refuse a phone that speaks version 2 (an observer) or 3 (a scoped phone) BEFORE `remote_conn` reads the
+/// record in its Hello, so the record is never stored there. The same computer WITHOUT the pretence takes the phone and
+/// stores the record, which is what gives the refusal teeth. pb-20261204-28.
+async fn legacy_gateway_refuses_a_phone_that_the_current_build_takes(a: &Node, b: &Node, p: &Phone, pid: &str, what: &str, unknown_first: bool) {
+    let bn = b.state.mesh.node_id().to_owned();
+    // Control: B as it is today takes the phone once A is gone (an observer it has never heard of is stored from its
+    // Hello; a scoped phone must already be in B's records, whose scope B reads, never the phone's claim).
+    if unknown_first {
+        forget_member_for_test(b, pid);
+    }
+    a.state.mesh.stop();
+    // B serves the phone while its own member list shows it attached directly.
+    let b_serves = || b.state.mesh.status()["members"].as_array().is_some_and(|ms| ms.iter().any(|m| m["nodeId"] == pid && m["state"] == "direct"));
+    until(&format!("the current build holds the {what} phone's record and serves it"), 40, || {
+        members::get(&b.state.db, pid).unwrap().is_some() && b_serves()
+    })
+    .await;
+
+    // B turns into a build that predates the role (same address: the phone knows it by it) and the phone's connection
+    // is cut, as a network change would: it dials again and is refused at the handshake, and nothing is stored.
+    b.state.mesh.pretend_legacy(&bn);
+    // (An unknown scoped phone is refused by the current build too, which reads its scope from the record it holds;
+    // so for it the record stays: only the legacy rule can then be what turns it away.)
+    if unknown_first {
+        forget_member_for_test(b, pid);
+    }
+    b.state.mesh.drop_remote(pid);
+    // The phone dials B again (after a back-off) and is turned away: wait for that, so "nothing happened" cannot
+    // be a phone that never came.
+    until(&format!("the legacy computer turns the {what} phone away"), 60, || b.state.mesh.legacy_refusals_for_test() > 0).await;
+    // Judged on B alone: the phone itself may still be served by A while A winds down under load.
+    // The old session's teardown may lag; what must never happen is a NEW one on the legacy computer.
+    until(&format!("the {what} phone's old session on B is gone"), 30, || !b_serves()).await;
+    for _ in 0..8 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!b_serves(), "the {what} phone got a session from a legacy computer");
+        if unknown_first {
+            assert!(members::get(&b.state.db, pid).unwrap().is_none(), "a legacy computer stored the {what} phone's record");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_legacy_computer_refuses_a_v2_observer_phone_before_storing_its_record() {
+    let (a, b) = (node("alpha-lo"), node("bravo-lo"));
+    link(&a, &b).await;
+    let p = online_observer(&a, &b).await;
+    let pid = p.client.node_id();
+    legacy_gateway_refuses_a_phone_that_the_current_build_takes(&a, &b, &p, &pid, "observer", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_legacy_computer_refuses_a_v3_scoped_phone_before_storing_its_record() {
+    let (a, b) = (node("alpha-ls"), node("bravo-ls"));
+    link(&a, &b).await;
+    let (p, pid) = scoped_phone(&a, "own", "own-phone").await;
+    until("B knows the scoped record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    legacy_gateway_refuses_a_phone_that_the_current_build_takes(&a, &b, &p, &pid, "scoped", false).await;
 }
 
 /// pb-20261204-25: a deleted creator leaves `created_by` dangling. The depth walk must not read that as the
