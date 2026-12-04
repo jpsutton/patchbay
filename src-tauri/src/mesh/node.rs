@@ -1525,6 +1525,15 @@ impl Inner {
             if self.has_scoped_member(&mesh_id)? && !theirs.features.iter().any(|f| f == FEATURE_SCOPES) {
                 bail!("{} must be updated before it can connect to a mesh that has scoped phones", theirs.name);
             }
+            // Likewise an observer: a computer that predates the role would read the observer's synced
+            // record as a full member. Every Hello is checked, a member that is already trusted as well
+            // as one asking to join: a member can be replaced by an older build after the observer came.
+            if self.has_observer_member(&mesh_id)? && !theirs.features.iter().any(|f| f == FEATURE_OBSERVER) {
+                if theirs.joining {
+                    bail!("{} must be updated before it can join a mesh that has observers", theirs.name);
+                }
+                bail!("{} must be updated before it can connect to a mesh that has observers", theirs.name);
+            }
             let known = members::get(&self.db, &theirs.node_id)?.filter(|m| m.mesh_id == mesh_id);
             if known.as_ref().is_some_and(Member::is_phone) {
                 bail!("{} is a phone and can't connect as a full member", theirs.name);
@@ -1543,11 +1552,6 @@ impl Inner {
                     // address counts only once it is a member (dial_round dials members only),
                     // but other members and phones learn it from here.
                     self.learn_addrs(&theirs.node_id, addrs);
-                    // An older computer would read an observer's synced record as a full member.
-                    let has_observer = members::list(&self.db)?.iter().any(|m| m.mesh_id == mesh_id && !m.is_removed() && m.is_observer());
-                    if has_observer && !theirs.features.iter().any(|f| f == FEATURE_OBSERVER) {
-                        bail!("{} must be updated before it can join a mesh that has observers", theirs.name);
-                    }
                     return self.pending_join(sec, link, theirs, noise_pub, token).await;
                 }
                 if let Some(m) = &known {
@@ -2031,6 +2035,11 @@ impl Inner {
             }
         }
         Ok(())
+    }
+
+    /// Whether the mesh holds an observer (a read-only phone) that has not been removed.
+    fn has_observer_member(&self, mesh_id: &str) -> Result<bool> {
+        Ok(members::list(&self.db)?.iter().any(|m| m.mesh_id == mesh_id && !m.is_removed() && m.is_observer()))
     }
 
     fn has_scoped_member(&self, mesh_id: &str) -> Result<bool> {
