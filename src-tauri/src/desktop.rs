@@ -543,7 +543,16 @@ fn opener_path(p: std::path::PathBuf) -> std::path::PathBuf {
     let Some(rest) = text.strip_prefix(r"\\?\") else { return p };
     let b = rest.as_bytes();
     let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
-    if drive && rest.len() < 260 { std::path::PathBuf::from(rest) } else { p }
+    // Win32 normalizes a plain path (trailing dots and spaces dropped, device names like `NUL`), a
+    // verbatim one it does not: strip only when no component would change, so the plain form names
+    // the same file and `runs_when_opened` judged that file.
+    let invariant = rest.get(3..).unwrap_or("").split('\\').all(|c| {
+        let stem = c.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+        let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+            || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit());
+        !device && !c.ends_with('.') && !c.ends_with(' ')
+    });
+    if drive && invariant && rest.len() < 260 { std::path::PathBuf::from(rest) } else { p }
 }
 
 /// What a click did, for the toast the page shows.
@@ -1530,6 +1539,11 @@ mod file_link_tests {
         assert_eq!(opener_path(p(r"\\?\Volume{1}\a")), p(r"\\?\Volume{1}\a"));
         assert_eq!(opener_path(p(r"C:\a")), p(r"C:\a"));
         assert_eq!(opener_path(p("/tmp/a")), p("/tmp/a"));
+        // A component the Win32 spelling would change stays verbatim.
+        for odd in [r"\\?\C:\x\a.scf.", r"\\?\C:\x\a ", r"\\?\C:\x\NUL", r"\\?\C:\x\nul.txt", r"\\?\C:\x\COM1", r"\\?\C:\x.\a"] {
+            assert_eq!(opener_path(p(odd)), p(odd), "{odd}");
+        }
+        assert_eq!(opener_path(p(r"\\?\C:\x\com10\a")), p(r"C:\x\com10\a"));
         let long = format!(r"\\?\C:\{}", "a".repeat(300));
         assert_eq!(opener_path(p(&long)), p(&long));
     }
