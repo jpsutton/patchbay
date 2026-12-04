@@ -601,6 +601,16 @@ fn resolve(p: &Path, own: Option<&str>) -> Option<PathBuf> {
     Some(canonical_prefix(real))
 }
 
+/// `p` with every link on the way followed ONCE, by the link's text, and the result canonicalized: the
+/// path to hand an opener instead of the one that was judged. Another machine's share or a device
+/// path (as the path, or as the target of any link on the way) gives `None` before anything on it is
+/// touched, so resolving cannot connect to it. What comes back has no link left in it, so an opener
+/// that follows links has nothing to follow. Residual: a component swapped for a link or junction
+/// after this returns (needs write access to a folder on the path) is still followed by the opener.
+pub fn resolve_for_open(p: &Path) -> Option<PathBuf> {
+    resolve(p, Some(""))
+}
+
 /// `real` with its longest EXISTING ancestor canonicalized and the rest (not there yet, so no
 /// link in it to follow) appended as written. A path that exists is canonicalized whole, as
 /// before. The old code gave up on a path that did not exist and returned it uncanonicalized:

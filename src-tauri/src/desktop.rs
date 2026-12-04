@@ -435,6 +435,8 @@ fn resolve_mentioned(path: &str, cwd: Option<&str>) -> Option<std::path::PathBuf
 
 /// Something the OS would run rather than show: an executable file, a Windows script or
 /// installer, or a macOS app bundle. Agents write these too, so a click reveals them instead.
+/// Also a file that makes Windows connect to a share or host NAMED IN ITS CONTENT when it is opened
+/// (the same credential theft as a UNC path, through the file instead: `SHARE_CONNECTING`).
 fn runs_when_opened(p: &std::path::Path, meta: &std::fs::Metadata) -> bool {
     let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     if meta.is_dir() {
@@ -451,8 +453,19 @@ fn runs_when_opened(p: &std::path::Path, meta: &std::fs::Metadata) -> bool {
         ext.as_str(),
         "exe" | "bat" | "cmd" | "com" | "ps1" | "vbs" | "vbe" | "js" | "jse" | "wsf" | "wsh" | "msi" | "msc"
             | "scr" | "lnk" | "url" | "hta" | "cpl" | "reg" | "desktop" | "command" | "jar"
-    )
+    ) || SHARE_CONNECTING.contains(&ext.as_str())
 }
+
+/// Extensions whose file names a share or host inside it, which the default app or the shell then
+/// connects to, sending the user's credentials (the forced-authentication set, `ntlm_theft`):
+/// `scf` (IconFile), `library-ms` / `searchconnector-ms` / `search-ms` (the location they open),
+/// `theme` / `themepack` (wallpaper and style paths), `rdp` (the host), `application` / `appref-ms`
+/// (ClickOnce: fetches and runs from a URL), `jnlp` (Java Web Start, same), and the playlists
+/// `m3u` / `m3u8` / `asx` / `wax` / `wvx` / `wmx` (entries the player fetches). Revealed, not opened.
+const SHARE_CONNECTING: &[&str] = &[
+    "scf", "library-ms", "searchconnector-ms", "search-ms", "theme", "themepack", "rdp", "application", "appref-ms",
+    "jnlp", "m3u", "m3u8", "asx", "wax", "wvx", "wmx",
+];
 
 /// Whether a path mentioned in a session's transcript exists on this computer, so the view only
 /// links what a click can open.
@@ -506,7 +519,19 @@ fn plan_open_with(path: &str, cwd: Option<&str>, links: &dyn patchbay_agent::Lin
         return Some(ClickPlan::Copy(path.to_string()));
     }
     let p = resolve_mentioned(path, cwd)?;
-    Some(if patchbay_agent::foreign_target_with(home, &p, links) { ClickPlan::Copy(path.to_string()) } else { ClickPlan::Open(p) })
+    if patchbay_agent::foreign_target_with(home, &p, links) {
+        return Some(ClickPlan::Copy(path.to_string()));
+    }
+    // Resolve the links ONCE and open what that gave, not the path that was judged: an opener that
+    // follows links would otherwise follow whatever the link points at by then (a link flipped to
+    // another machine's share between this check and the open). The resolved path is judged again,
+    // and its extension is what `runs_when_opened` sees, not the link's name. A share found on the
+    // way gives `None` before it is touched. Residual: a folder on the path swapped for a link after
+    // this returns is still followed by the opener (needs write access to that folder).
+    Some(match patchbay_agent::resolve_for_open(&p) {
+        Some(real) if !patchbay_agent::foreign_target_with(home, &real, links) => ClickPlan::Open(real),
+        _ => ClickPlan::Copy(path.to_string()),
+    })
 }
 
 /// What a click did, for the toast the page shows.
@@ -1313,13 +1338,14 @@ mod file_link_tests {
         // Everywhere: a path on this computer is opened as before, and nothing is copied.
         let mut ops = Mock::default();
         assert_eq!(click(&here.display().to_string(), None, &mut ops).unwrap(), ClickDone::Opened);
-        assert_eq!(ops.opened, vec![here.clone()]);
+        // The opener gets the resolved (canonical) form of the path.
+        assert_eq!(ops.opened, vec![patchbay_agent::resolve_for_open(&here).unwrap()]);
         assert!(ops.copied.is_empty());
         // A relative path inside the folder opens as before too.
         let mut ops = Mock::default();
         let dir = std::env::temp_dir();
         assert_eq!(click("sub/a.txt", Some(&dir.display().to_string()), &mut ops).unwrap(), ClickDone::Opened);
-        assert_eq!(ops.opened, vec![dir.join("sub/a.txt")]);
+        assert_eq!(ops.opened, vec![patchbay_agent::resolve_for_open(&dir.join("sub/a.txt")).unwrap()]);
         assert!(ops.copied.is_empty());
     }
 
@@ -1439,7 +1465,8 @@ mod file_link_tests {
                 } else {
                     // Not copied is fine; what must never happen is the opener getting the URL.
                     for p in &ops.opened {
-                        assert!(p.starts_with(&proj), "{url} opened outside the project: {}", p.display());
+                        let proj_real = patchbay_agent::resolve_for_open(&proj).unwrap();
+                        assert!(p.starts_with(&proj_real), "{url} opened outside the project: {}", p.display());
                         let text = p.to_string_lossy().to_ascii_lowercase();
                         assert!(!text.starts_with("smb:") && !text.starts_with("file:"), "{url} reached the opener as a URL: {text}");
                         assert!(!p.exists(), "{url} opened an existing path: {}", p.display());
@@ -1476,6 +1503,90 @@ mod file_link_tests {
             std::fs::write(&sh, "#!/bin/sh").unwrap();
             std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert!(runs(&sh));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// pb-20261117-13: a file whose content names a share or host reaches the opener only as a reveal.
+    #[test]
+    fn share_connecting_files_are_revealed_not_opened() {
+        let dir = std::env::temp_dir().join(format!("patchbay-share-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runs = |name: &str| {
+            let f = dir.join(name);
+            std::fs::write(&f, "x").unwrap();
+            runs_when_opened(&f, &std::fs::metadata(&f).unwrap())
+        };
+        for name in [
+            "a.scf", "a.library-ms", "a.searchConnector-ms", "a.search-ms", "a.theme", "a.themepack", "a.rdp", "a.application",
+            "a.appref-ms", "a.jnlp", "a.m3u", "a.m3u8", "a.asx", "a.wax", "a.wvx", "a.wmx", "UPPER.SCF", "Mixed.Library-MS",
+        ] {
+            assert!(runs(name), "{name} must be revealed, not opened");
+        }
+        // Not in the set: a plain document, text and a playlist-lookalike name.
+        for name in ["notes.md", "a.txt", "desktop.ini", "scf", "a.scfx", "a.theme.txt"] {
+            assert!(!runs(name), "{name} opens as before");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// pb-20261117-13: the opener gets the path with every link resolved once, not the path that was
+    /// judged, and the file it names is what `runs_when_opened` sees. A link flipped between two
+    /// local folders is followed at plan time each way.
+    #[cfg(unix)]
+    #[test]
+    fn a_click_opens_the_resolved_path_not_the_link() {
+        let dir = std::env::temp_dir().join(format!("patchbay-click-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let real = |n: &str| std::fs::canonicalize(dir.join(n)).unwrap();
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        std::fs::write(dir.join("a/t.scf"), "x").unwrap();
+        std::fs::write(dir.join("b/t.scf"), "y").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        // A harmless-looking name whose target is a share-connecting file: judged by the TARGET.
+        std::os::unix::fs::symlink(dir.join("a/t.scf"), dir.join("notes.txt")).unwrap();
+        let Some(ClickPlan::Open(p)) = plan_open("notes.txt", Some(&cwd)) else { panic!("not an open") };
+        assert_eq!(p, real("a").join("t.scf"));
+        assert!(runs_when_opened(&p, &std::fs::metadata(&p).unwrap()), "the target decides, not the link name");
+        // Flip a link folder between two local folders: each plan follows where it points now.
+        std::os::unix::fs::symlink(dir.join("a"), dir.join("flip")).unwrap();
+        assert_eq!(plan_open("flip/t.scf", Some(&cwd)), Some(ClickPlan::Open(real("a").join("t.scf"))));
+        std::fs::remove_file(dir.join("flip")).unwrap();
+        std::os::unix::fs::symlink(dir.join("b"), dir.join("flip")).unwrap();
+        assert_eq!(plan_open("flip/t.scf", Some(&cwd)), Some(ClickPlan::Open(real("b").join("t.scf"))));
+        // A plain file opens as itself (canonical form).
+        assert_eq!(plan_open("a/t.scf", Some(&cwd)), Some(ClickPlan::Open(real("a").join("t.scf"))));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// pb-20261117-13, Windows only (needs symlink rights; skipped without them): a link flipped
+    /// between a local folder and another machine's share. The share is never opened or probed (the
+    /// host does not exist); the path is copied, and flipping back opens the local folder.
+    #[cfg(windows)]
+    #[test]
+    fn a_link_flipped_to_a_share_is_copied_and_back_is_opened() {
+        let dir = std::env::temp_dir().join(format!("patchbay-click-flip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("local")).unwrap();
+        std::fs::write(dir.join("local/t.txt"), "x").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let link = dir.join("flip");
+        let share = std::path::Path::new(r"\\patchbay-nonexistent-host.invalid\share");
+        for round in 0..2 {
+            if std::os::windows::fs::symlink_dir(&dir.join("local"), &link).is_err() {
+                eprintln!("no symlink rights: skipped");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            let want = std::fs::canonicalize(dir.join("local")).unwrap().join("t.txt");
+            assert_eq!(plan_open("flip/t.txt", Some(&cwd)), Some(ClickPlan::Open(want)), "round {round}: local");
+            std::fs::remove_dir(&link).unwrap();
+            std::os::windows::fs::symlink_dir(share, &link).unwrap();
+            let started = std::time::Instant::now();
+            assert_eq!(plan_open("flip/t.txt", Some(&cwd)), Some(ClickPlan::Copy("flip/t.txt".into())), "round {round}: share");
+            assert!(started.elapsed() < std::time::Duration::from_secs(2), "the share was probed");
+            std::fs::remove_dir(&link).unwrap();
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
