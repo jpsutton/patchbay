@@ -1477,6 +1477,42 @@ async fn a_member_downgraded_after_it_connected_is_refused_once_a_scoped_phone_e
     assert!(!a.state.mesh.connected(&bn), "a downgraded member must not reconnect to a mesh with a scoped phone");
 }
 
+/// A computer already in the mesh, then replaced by a build that predates the observer role, would read an
+/// observer's synced record as a full member. Its next Hello is refused, though the mesh already trusts it
+/// (the check used to run only for a node asking to join).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_downgraded_after_it_connected_is_refused_once_an_observer_exists() {
+    let (a, b) = (node("alpha-od"), node("bravo-od"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let p = phone();
+    let pid = join_observer(&a, &p, "viewer").await;
+    // B must have reported support before A signs an observer.
+    let mut approved = false;
+    for _ in 0..100 {
+        if a.state.mesh.approve(&pid).await.is_ok() {
+            approved = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(approved, "A never approved the observer");
+    until("observer admitted", 10, || p.client.is_member()).await;
+    until("B holds the observer's record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_observer())).await;
+    // Control: the same member reconnects fine while it still has the feature.
+    b.state.mesh.stop();
+    until("B drops", 15, || !a.state.mesh.connected(&bn)).await;
+    b.state.mesh.start();
+    until("B reconnects", 30, || a.state.mesh.connected(&bn)).await;
+    // Downgrade: B comes back as a build without the observer feature, and A keeps it out.
+    b.state.mesh.stop();
+    until("B drops again", 15, || !a.state.mesh.connected(&bn)).await;
+    b.state.mesh.pretend_legacy(&bn);
+    b.state.mesh.start();
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(!a.state.mesh.connected(&bn), "a downgraded member must not reconnect to a mesh with an observer");
+}
+
 /// Once a mesh has a scoped phone, a computer that predates scopes may not join: it would read the
 /// phone's synced record as a full member.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
