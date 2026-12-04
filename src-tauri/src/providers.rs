@@ -6,7 +6,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{AuthMode, Db, Model, Provider, ProviderKind};
 
-const KEYRING_SERVICE: &str = "dev.patchbay.app";
+use crate::secret_vault::{Os, Store, VAULT};
+
+/// macOS keeps all of Patchbay's secrets in one keychain item (one prompt per update, see
+/// `secret_vault`); other systems keep one item per account. Tests run the combined path against
+/// an in-memory keychain on every system.
+const USE_VAULT: bool = cfg!(any(target_os = "macos", test));
+
+/// This process's keychain: the combined item of its scope (`secret_vault::VAULT`, scoped like any
+/// other account so another data folder gets its own).
+fn store() -> &'static Store<Os> {
+    static STORE: std::sync::OnceLock<Store<Os>> = std::sync::OnceLock::new();
+    STORE.get_or_init(|| Store::new(Os, USE_VAULT, scoped(VAULT)))
+}
 
 /// Set once per process from the data folder (`open_locked_state`): None for the app's default
 /// folder, which keeps the unscoped names existing installs use; otherwise a tag so another
@@ -41,8 +53,9 @@ const COPIED_SETTING: &str = "keyring.unscoped_copied";
 
 /// Every keyring account this instance's database refers to: each provider's key and extras, each
 /// MCP secret, and the web-search key. The only accounts a migration may look at. An error reading
-/// the database is an error, not an empty list: it must not read as "nothing to copy".
-fn referenced_accounts(db: &Db) -> Result<Vec<String>> {
+/// the database is an error, not an empty list: it must not read as "nothing to copy". `strict`
+/// also makes an unreadable MCP configuration an error.
+fn referenced_accounts(db: &Db, strict: bool) -> Result<Vec<String>> {
     let mut out = Vec::new();
     // `set_web_search_key` always writes the inline setting (blank when the key is in the keychain),
     // so its presence is this database saying it has a web-search key.
@@ -54,7 +67,12 @@ fn referenced_accounts(db: &Db) -> Result<Vec<String>> {
         out.push(p.id);
     }
     for s in db.list_mcp_servers()? {
-        let Ok(cfg) = serde_json::from_value::<crate::code::mcp::McpConfig>(s.config) else { continue };
+        let cfg = match serde_json::from_value::<crate::code::mcp::McpConfig>(s.config) {
+            Ok(c) => c,
+            // The migration must know every secret it is leaving behind; a copy may skip one.
+            Err(_) if strict => bail!("the configuration of MCP server {} does not parse, so its secrets cannot be listed", s.id),
+            Err(_) => continue,
+        };
         for (section, list) in [("env", &cfg.env), ("header", &cfg.headers)] {
             out.extend(list.iter().filter(|kv| kv.secret).map(|kv| crate::code::mcp::secret_account(&s.id, section, &kv.name)));
         }
@@ -80,7 +98,7 @@ fn copy_unscoped_with(
     if matches!(db.get_setting(COPIED_SETTING), Ok(Some(_))) {
         return 0;
     }
-    let accounts = match referenced_accounts(db) {
+    let accounts = match referenced_accounts(db, false) {
         Ok(a) => a,
         Err(e) => {
             tracing::warn!("keychain copy skipped, could not read the database: {e:#}");
@@ -119,16 +137,64 @@ fn copy_unscoped_with(
 /// (not in tests, which open states against the real keychain).
 #[cfg_attr(test, allow(dead_code))]
 pub fn copy_unscoped_keys(db: &Db) {
-    let raw_get = |a: &str| match keyring::Entry::new(KEYRING_SERVICE, a).and_then(|e| e.get_password()) {
-        Ok(v) => Ok(Some(v).filter(|v| !v.is_empty())),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => Err(e.to_string()),
-    };
-    let raw_set = |a: &str, v: &str| keyring::Entry::new(KEYRING_SERVICE, a).and_then(|e| e.set_password(v)).is_ok();
     let scope = KEYRING_SCOPE.get().and_then(|s| s.as_deref());
+    let suffix = scope.map(|s| format!("#{s}"));
+    // A scoped name is this folder's own; an unscoped one is the default app's, in its combined
+    // item or its old per-account item.
+    let raw_get = |a: &str| match &suffix {
+        Some(sfx) if a.ends_with(sfx.as_str()) => store().try_get(a),
+        _ => store().get_foreign(VAULT, a),
+    };
+    let raw_set = |a: &str, v: &str| store().set(a, v);
     let n = copy_unscoped_with(db, scope, &raw_get, &raw_set);
     if n > 0 {
         tracing::info!("copied {n} keychain entries from the unscoped names to this data folder's; the originals stay");
+    }
+}
+
+const VAULT_MIGRATED: &str = "keyring.vault_migrated";
+
+/// The marker names the combined item it moved this folder's secrets into, so a database copied
+/// or restored into another data folder (another scope, other old items) is migrated again.
+fn vault_migrated(db: &Db, vault_account: &str) -> bool {
+    matches!(db.get_setting(VAULT_MIGRATED), Ok(Some(done)) if done == vault_account)
+}
+
+/// Every account Patchbay's old per-account keychain items can have, under this process's scope:
+/// what the database refers to, plus the mesh passphrase and data key (`OsKeyStore` scopes those).
+fn old_item_accounts(db: &Db, scope: Option<&str>) -> Result<Vec<String>> {
+    let mut out: Vec<String> = referenced_accounts(db, true)?.iter().map(|a| scoped_with(scope, a)).collect();
+    for a in ["mesh:passphrase", "mesh:data_key"] {
+        out.push(match scope {
+            Some(s) => format!("{a}#{s}"),
+            None => a.to_owned(),
+        });
+    }
+    Ok(out)
+}
+
+/// Move this folder's old per-account keychain items into the combined item (copy, read back,
+/// then delete). Runs at every start until it has fully succeeded once, which is recorded in the
+/// database; until then the old items are still read. Never run in tests (they have their own).
+#[cfg_attr(test, allow(dead_code))]
+pub fn migrate_to_vault(db: &Db) {
+    if !USE_VAULT {
+        return;
+    }
+    if vault_migrated(db, &scoped(VAULT)) {
+        store().stop_legacy_fallback();
+        return;
+    }
+    let accounts = match old_item_accounts(db, KEYRING_SCOPE.get().and_then(|s| s.as_deref())) {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::warn!("keychain migration skipped, could not read the database: {e:#}");
+            return;
+        }
+    };
+    if store().migrate(&accounts) {
+        let _ = db.set_setting(VAULT_MIGRATED, &scoped(VAULT));
+        tracing::info!("Patchbay's secrets now live in one keychain item");
     }
 }
 
@@ -150,10 +216,7 @@ pub const ANTHROPIC_OAUTH_BETA: &str = "oauth-2025-04-20";
 /// Store a provider API key in the OS keyring. Falls back to the DB when no keyring service is
 /// available (e.g. headless Linux without a Secret Service daemon).
 pub fn store_key(db: &Db, provider: &Provider, key: &str) -> Result<()> {
-    let stored = keyring::Entry::new(KEYRING_SERVICE, &scoped(&provider.id))
-        .and_then(|e| e.set_password(key))
-        .is_ok();
-    if stored {
+    if keyring_set(&provider.id, key) {
         db.clear_inline_key(&provider.id)?;
         db.upsert_provider(provider, None)?;
     } else {
@@ -164,39 +227,27 @@ pub fn store_key(db: &Db, provider: &Provider, key: &str) -> Result<()> {
 }
 
 pub fn delete_key(provider_id: &str) {
-    if let Ok(e) = keyring::Entry::new(KEYRING_SERVICE, &scoped(provider_id)) {
-        let _ = e.delete_credential();
-    }
+    keyring_delete(provider_id);
 }
 
 pub fn load_key(provider_id: &str, inline: Option<&str>) -> Option<String> {
     if let Some(k) = inline.filter(|k| !k.is_empty()) {
         return Some(k.to_owned());
     }
-    keyring::Entry::new(KEYRING_SERVICE, &scoped(provider_id))
-        .and_then(|e| e.get_password())
-        .ok()
-        .filter(|k| !k.is_empty())
+    keyring_get(provider_id)
 }
 
 /// Store a secret under `account`; false when no keyring is available.
 pub fn keyring_set(account: &str, value: &str) -> bool {
-    keyring::Entry::new(KEYRING_SERVICE, &scoped(account))
-        .and_then(|e| e.set_password(value))
-        .is_ok()
+    store().set(&scoped(account), value)
 }
 
 pub fn keyring_get(account: &str) -> Option<String> {
-    keyring::Entry::new(KEYRING_SERVICE, &scoped(account))
-        .and_then(|e| e.get_password())
-        .ok()
-        .filter(|v| !v.is_empty())
+    store().get(&scoped(account))
 }
 
 pub fn keyring_delete(account: &str) {
-    if let Ok(e) = keyring::Entry::new(KEYRING_SERVICE, &scoped(account)) {
-        let _ = e.delete_credential();
-    }
+    store().delete(&scoped(account));
 }
 
 const WEB_SEARCH_ACCOUNT: &str = "web-search.brave";
@@ -1701,36 +1752,26 @@ mod tests {
         assert_eq!(scoped_with(Some("aa11"), "mesh:passphrase#aa11"), "mesh:passphrase#aa11");
     }
 
-    /// Against the real macOS keychain (hence ignored): a process that opened a non-default data
-    /// folder writes ONLY the scoped account, reads it back, and leaves nothing when it deletes it.
-    /// Run by hand or from `scripts/scratch_rig.py`: `cargo test --lib -- --ignored scoped_keychain`.
-    #[cfg(target_os = "macos")]
+    /// The combined item is per data folder: a non-default folder gets its own, and the live app's
+    /// name (`secrets-v1`) is never written by it. (Tests use an in-memory keychain, so this is
+    /// checked on the names; `scratch_rig.py` removes every item ending in `#<scope>`.)
     #[test]
-    #[ignore = "writes the real OS keychain under a unique probe name"]
-    fn scoped_keychain_entry_is_the_only_one_written() {
-        let dir = std::env::temp_dir().join(format!("pb-scope-{}", crate::db::new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let scope = crate::mesh::keys::data_dir_scope(&dir).expect("a temp folder is not the default folder");
-        super::set_keyring_scope(Some(scope.clone())).unwrap();
-        let id = format!("pb67-probe-{}", crate::db::new_id());
-        let exists = |account: &str| {
-            std::process::Command::new("security")
-                .args(["find-generic-password", "-s", "dev.patchbay.app", "-a", account])
-                .output()
-                .unwrap()
-                .status
-                .success()
-        };
-        assert!(super::keyring_set(&id, "probe-value"), "the keychain accepted the write");
-        let (scoped_there, unscoped_there) = (exists(&format!("{id}#{scope}")), exists(&id));
-        let read_back = super::keyring_get(&id);
-        super::keyring_delete(&id);
-        let gone = !exists(&format!("{id}#{scope}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(scoped_there, "the scoped account was written");
-        assert!(!unscoped_there, "the unscoped account (the live app's name) was NOT written");
-        assert_eq!(read_back.as_deref(), Some("probe-value"));
-        assert!(gone, "deleting removed the scoped entry");
+    fn a_migration_marker_copied_from_another_data_folder_does_not_count() {
+        let (db, dir) = db_with_provider("prov-1");
+        let mine = scoped_with(Some("aa11"), crate::secret_vault::VAULT);
+        assert!(!super::vault_migrated(&db, &mine), "nothing recorded yet");
+        db.set_setting(super::VAULT_MIGRATED, &mine).unwrap();
+        assert!(super::vault_migrated(&db, &mine));
+        assert!(!super::vault_migrated(&db, &scoped_with(Some("bb22"), crate::secret_vault::VAULT)), "another scope's marker");
+        assert!(!super::vault_migrated(&db, &scoped_with(None, crate::secret_vault::VAULT)), "the default folder's name");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_combined_item_is_named_per_data_folder() {
+        assert_eq!(scoped_with(None, crate::secret_vault::VAULT), "secrets-v1");
+        assert_eq!(scoped_with(Some("aa11"), crate::secret_vault::VAULT), "secrets-v1#aa11");
+        assert_ne!(scoped_with(Some("aa11"), crate::secret_vault::VAULT), scoped_with(Some("bb22"), crate::secret_vault::VAULT));
     }
 
     use std::cell::RefCell;
@@ -1780,6 +1821,42 @@ mod tests {
         };
         db.upsert_provider(&p, None).unwrap();
         (db, dir)
+    }
+
+    #[test]
+    fn the_migration_lists_what_the_database_refers_to_and_the_mesh_secrets_under_the_scope() {
+        let (db, dir) = db_with_provider("prov-1");
+        let default = super::old_item_accounts(&db, None).unwrap();
+        for a in ["prov-1", "extras:prov-1", "mesh:passphrase", "mesh:data_key"] {
+            assert!(default.contains(&a.to_owned()), "{a} in {default:?}");
+        }
+        let scoped = super::old_item_accounts(&db, Some("s1")).unwrap();
+        for a in ["prov-1#s1", "extras:prov-1#s1", "mesh:passphrase#s1", "mesh:data_key#s1"] {
+            assert!(scoped.contains(&a.to_owned()), "{a} in {scoped:?}");
+        }
+        assert!(!scoped.contains(&"prov-1".to_owned()), "another scope's names are never touched");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_mcp_server_whose_config_does_not_parse_stops_the_migration_inventory() {
+        let (db, dir) = db_with_provider("prov-1");
+        db.upsert_mcp_server(&crate::db::McpServer { id: "m1".into(), name: "m".into(), enabled: true, config: serde_json::json!("not a config") }).unwrap();
+        assert!(super::old_item_accounts(&db, None).is_err(), "a secret could be left behind unseen");
+        assert!(super::referenced_accounts(&db, false).is_ok(), "the copy still skips it");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn provider_keys_go_through_the_combined_item() {
+        let (db, dir) = db_with_provider("prov-vault");
+        let p = db.list_providers().unwrap().remove(0).0;
+        super::store_key(&db, &p, "sk-vault").unwrap();
+        assert_eq!(super::load_key("prov-vault", None).as_deref(), Some("sk-vault"));
+        assert!(db.list_providers().unwrap()[0].1.is_none(), "not stored inline when the keychain took it");
+        super::delete_key("prov-vault");
+        assert_eq!(super::load_key("prov-vault", None), None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

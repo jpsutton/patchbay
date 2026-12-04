@@ -21,7 +21,8 @@ use super::members::{self, Member, ROLE_OBSERVER, ROLE_REMOTE};
 use super::remote::{self as rmt, Live, Numbering, Ring};
 use super::secrets::{self, DataKey};
 use super::sync::{self, Applied, LocalDefaults, Op, VersionVector};
-use super::wire::{EV_JOIN_REQUEST, EV_JOIN_RESOLVED, FEATURE_GATEWAY, FEATURE_OBSERVER, Hello, JoinRequest, LinkReport, Msg, PROTOCOL_VERSION};
+use patchbay_mesh::scope::Scope;
+use super::wire::{EV_JOIN_REQUEST, EV_JOIN_RESOLVED, FEATURE_GATEWAY, FEATURE_OBSERVER, FEATURE_SCOPES, Hello, JoinRequest, LinkReport, Msg, PROTOCOL_VERSION};
 use crate::db::{Db, now_ms};
 use crate::net_bind::{Binder, RESCAN};
 
@@ -180,6 +181,8 @@ struct Pending {
     role: Option<String>,
     /// Its Hello announced [`FEATURE_OBSERVER`]; checked again when it is approved.
     observer_ok: bool,
+    /// Its Hello announced [`FEATURE_SCOPES`]; checked again when it is approved.
+    scopes_ok: bool,
     tx: mpsc::UnboundedSender<Msg>,
 }
 
@@ -222,6 +225,57 @@ impl LocalDefaults for Defaults {
         let name = cells.get("name").and_then(Value::as_str).unwrap_or_default();
         let path = crate::attachments::stored_path(&self.data_dir, sha, name);
         vec![("path", Value::String(path.to_string_lossy().into_owned()))]
+    }
+}
+
+#[cfg(test)]
+impl Mesh {
+    /// An admission of the node waiting here, signed by `signer` as `signer_id`.
+    pub(crate) fn signed_admission_for_test(&self, node_id: &str, signer_id: &str, signer: &Identity, role: Option<&str>) -> Member {
+        let st = self.0.st.lock().unwrap();
+        let p = st.pending.get(node_id).expect("pending request");
+        Member::admit(signer_id, signer, &self.0.mesh_id().unwrap(), node_id, &p.name, &p.sign_pub, &p.noise_pub, role)
+    }
+
+    /// A member this node itself admitted, signed with its own key: a valid record, unlike one signed by the new member.
+    pub(crate) fn admitted_by_me_for_test(&self, node_id: &str, name: &str, sign_pub: &str, noise_pub: &str, role: Option<&str>) -> Member {
+        Member::admit(&self.0.me, &self.0.ident, &self.0.mesh_id().unwrap(), node_id, name, sign_pub, noise_pub, role)
+    }
+
+    /// A scoped phone record for the node waiting here, signed by this computer itself. No command
+    /// can mint one yet, so tests do it here.
+    pub(crate) fn scoped_admission_for_test(&self, node_id: &str, scope: &str) -> Member {
+        let st = self.0.st.lock().unwrap();
+        let p = st.pending.get(node_id).expect("pending request");
+        Member::admit_scoped(&self.0.me, &self.0.ident, &self.0.mesh_id().unwrap(), node_id, &p.name, &p.sign_pub, &p.noise_pub, Some(ROLE_REMOTE), Some(scope))
+    }
+
+    /// As if a scoped record for the existing phone `node_id` had just synced in from another
+    /// computer: stored, then handled as sync applies it.
+    pub(crate) fn sync_in_scoped_record_for_test(&self, node_id: &str, scope: &str) {
+        let old = members::get(&self.0.db, node_id).unwrap().expect("member");
+        let rec = Member::admit_scoped(&self.0.me, &self.0.ident, &old.mesh_id, node_id, &old.name, &old.sign_pub, &old.noise_pub, Some(ROLE_REMOTE), Some(scope));
+        members::upsert(&self.0.db, &rec).unwrap();
+        let mut applied = super::sync::Applied::default();
+        applied.tables.insert("mesh_members".into());
+        applied.rows.push(("mesh_members".into(), node_id.to_owned()));
+        self.0.after_apply(&applied);
+    }
+
+    /// Store a scoped record for the existing phone `node_id` and do nothing else, as when the
+    /// revocation after a sync was missed.
+    pub(crate) fn store_scoped_record_silently_for_test(&self, node_id: &str, scope: &str) {
+        let old = members::get(&self.0.db, node_id).unwrap().expect("member");
+        let rec = Member::admit_scoped(&self.0.me, &self.0.ident, &old.mesh_id, node_id, &old.name, &old.sign_pub, &old.noise_pub, Some(ROLE_REMOTE), Some(scope));
+        members::upsert(&self.0.db, &rec).unwrap();
+    }
+
+    pub(crate) fn admit_record_for_test(&self, rec: Member) -> Result<()> {
+        self.0.admit_record(rec)
+    }
+
+    pub(crate) async fn serve_rpc_for_test(&self, from: &str, method: &str, params: Value) -> Result<Value> {
+        self.0.clone().serve_rpc(from.to_owned(), method.to_owned(), params).await
     }
 }
 
@@ -578,6 +632,12 @@ impl Mesh {
         self.0.st.lock().unwrap().legacy_peers.insert(node.to_owned());
     }
 
+    /// Undo `pretend_legacy` (tests).
+    #[cfg(test)]
+    pub fn forget_legacy(&self, node: &str) {
+        self.0.st.lock().unwrap().legacy_peers.remove(node);
+    }
+
     /// Cut a phone's connection, as a network change would (tests).
     #[cfg(test)]
     pub fn drop_remote(&self, node: &str) {
@@ -594,6 +654,17 @@ impl Mesh {
 
     pub fn connected(&self, node: &str) -> bool {
         self.0.st.lock().unwrap().sessions.contains_key(node)
+    }
+
+    /// Whether `node` is connected now and has reported that it enforces member scopes. A call that
+    /// carries a phone's scope is never sent to a host that has not.
+    pub fn scopes_supported(&self, node: &str) -> bool {
+        let st = self.0.st.lock().unwrap();
+        #[cfg(test)]
+        if st.legacy_peers.contains(node) {
+            return false;
+        }
+        st.sessions.contains_key(node) && st.links.get(node).is_some_and(|r| r.scopes)
     }
 
     /// The events of Code session `id` this node recorded after `point`, merged (see
@@ -1319,7 +1390,13 @@ impl Inner {
             bail!("peer has this node's own id (a copied database?)");
         }
         // Only an observer speaks the higher version, and it must: older nodes refuse that version.
-        if theirs.version != super::wire::expected_version(theirs.role.as_deref()) {
+        // Likewise a phone whose signed record carries a scope: read from the record we hold, never
+        // from what the peer claims.
+        let scoped = match self.mesh_id() {
+            Some(mesh_id) => members::get(&self.db, &theirs.node_id)?.is_some_and(|m| m.mesh_id == mesh_id && !m.is_removed() && m.is_scoped()),
+            None => false,
+        };
+        if theirs.version != super::wire::expected_version_scoped(theirs.role.as_deref(), scoped) {
             bail!("peer speaks mesh protocol {}", theirs.version);
         }
         if ticket_node.as_ref().is_some_and(|n| n != &theirs.node_id) {
@@ -1346,6 +1423,11 @@ impl Inner {
 
         // Who is this, relative to us?
         if let Some(mesh_id) = my_mesh.clone() {
+            // A computer that can't enforce scopes would serve a limited phone as a full one, so
+            // while a scoped record exists none may connect or join without announcing support.
+            if self.has_scoped_member(&mesh_id)? && !theirs.features.iter().any(|f| f == FEATURE_SCOPES) {
+                bail!("{} must be updated before it can connect to a mesh that has scoped phones", theirs.name);
+            }
             let known = members::get(&self.db, &theirs.node_id)?.filter(|m| m.mesh_id == mesh_id);
             if known.as_ref().is_some_and(Member::is_phone) {
                 bail!("{} is a phone and can't connect as a full member", theirs.name);
@@ -1433,9 +1515,7 @@ impl Inner {
                     if !ok {
                         bail!("admission record doesn't match this node");
                     }
-                    for r in &recs {
-                        members::upsert(&self.db, r)?;
-                    }
+                    members::store_admitted(&self.db, &recs, &self.me)?;
                     let pass = self.st.lock().unwrap().joining.take().map(|j| j.passphrase).unwrap_or_default();
                     self.keys.set(PASSPHRASE, &pass);
                     if let Some(dk) = DataKey::decode(&data_key) {
@@ -1477,6 +1557,32 @@ impl Inner {
         }
     }
 
+    /// Whether this build can't serve `node` under the scope of its trusted record: `folders` is
+    /// refused wholesale until host-side root confinement exists, and a scope this build can't read
+    /// never counts as `all`. A database error counts too: fail closed. (`all`, `own` and `read` are
+    /// served, and held to their scope per call.)
+    fn phone_unserviceable(&self, node: &str) -> bool {
+        match members::trusted_get(&self.db, node, &self.me) {
+            Ok(Some(m)) => !matches!(Scope::from_record(m.scope.as_deref()), Ok(Scope::All | Scope::Own | Scope::Read)),
+            Ok(None) => false,
+            Err(_) => true,
+        }
+    }
+
+    /// A member record just became scoped: end any session it already has here, since that one was
+    /// opened as a full phone. It can't reconnect (`remote_session` refuses a scoped record).
+    fn revoke_scoped_remote(&self, node: &str) {
+        let phone = {
+            let mut st = self.st.lock().unwrap();
+            st.tickets.retain(|_, t| t.node != node);
+            st.remotes.get(node).map(|r| (r.tx.clone(), r.kill.clone()))
+        };
+        if let Some((tx, kill)) = phone {
+            let _ = tx.send(Msg::Rejected { reason: "this device's limit changed; update Patchbay".into() });
+            kill.cancel();
+        }
+    }
+
     fn update_join(&self, f: impl FnOnce(&mut Joining)) {
         if let Some(j) = self.st.lock().unwrap().joining.as_mut() {
             f(j);
@@ -1501,7 +1607,7 @@ impl Inner {
         if self.st.lock().unwrap().legacy_peers.contains(&self.me) {
             return vec![FEATURE_GATEWAY.into()]; // as a node that predates the observer role
         }
-        vec![FEATURE_GATEWAY.into(), FEATURE_OBSERVER.into()]
+        vec![FEATURE_GATEWAY.into(), FEATURE_OBSERVER.into(), FEATURE_SCOPES.into()]
     }
 
     fn hello(&self) -> Hello {
@@ -1554,6 +1660,7 @@ impl Inner {
                 noise_pub,
                 role: role.clone(),
                 observer_ok: theirs.features.iter().any(|f| f == FEATURE_OBSERVER),
+                scopes_ok: theirs.features.iter().any(|f| f == FEATURE_SCOPES),
                 tx,
             },
         );
@@ -1801,22 +1908,56 @@ impl Inner {
         Ok(())
     }
 
-    /// Admit the node waiting here with `rec`, signed by a member or by a phone. The record has
+    /// A scoped record syncs to every computer, and one that predates scopes would serve the
+    /// phone as a full member. So admit one only when every computer has reported it enforces them.
+    fn require_scope_support(&self, mesh_id: &str) -> Result<()> {
+        let mems = members::list(&self.db)?;
+        let st = self.st.lock().unwrap();
+        for m in mems.iter().filter(|m| m.mesh_id == mesh_id && m.node_id != self.me && !m.is_removed() && !m.is_phone()) {
+            #[cfg(test)]
+            let legacy = st.legacy_peers.contains(&m.node_id);
+            #[cfg(not(test))]
+            let legacy = false;
+            // A report only counts from a computer that is connected now.
+            if legacy || !st.sessions.contains_key(&m.node_id) || !st.links.get(&m.node_id).is_some_and(|r| r.scopes) {
+                bail!("Update {} to this Patchbay version (or newer) before limiting a phone; it hasn't reported support for scopes", m.name);
+            }
+        }
+        Ok(())
+    }
+
+    fn has_scoped_member(&self, mesh_id: &str) -> Result<bool> {
+        Ok(members::list(&self.db)?.iter().any(|m| m.mesh_id == mesh_id && !m.is_removed() && m.is_scoped()))
+    }
+
+    /// Admit the node waiting here with `rec`, signed by a computer member. The record has
     /// to be for this very request, so a signature can't be replayed for other keys.
     fn admit_record(&self, rec: Member) -> Result<()> {
         let _one_at_a_time = self.admit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mesh_id = self.mesh_id().ok_or_else(|| anyhow!("not in a mesh"))?;
-        let (matches, role, tx, observer_ok) = {
+        let (matches, role, tx, observer_ok, scopes_ok) = {
             let st = self.st.lock().unwrap();
             let p = st.pending.get(&rec.node_id).ok_or_else(|| anyhow!("that request is gone"))?;
             let matches = rec.name == p.name && rec.sign_pub == p.sign_pub && rec.noise_pub == p.noise_pub && rec.role == p.role;
-            (matches, p.role.clone(), p.tx.clone(), p.observer_ok)
+            (matches, p.role.clone(), p.tx.clone(), p.observer_ok, p.scopes_ok)
         };
         if !matches || rec.mesh_id != mesh_id || rec.is_removed() || rec.approver == rec.node_id {
             bail!("the admission doesn't match the request");
         }
         if role.as_deref() == Some(ROLE_OBSERVER) {
             self.require_observer_support(&mesh_id)?;
+        }
+        if rec.is_scoped() {
+            // A phone that can't enforce its own limit, or a computer that can't enforce it for
+            // it, must not be handed a record it would read as full access.
+            if !scopes_ok {
+                bail!("the phone must be updated before it can be given a limit");
+            }
+            self.require_scope_support(&mesh_id)?;
+        }
+        // A computer that waited while a scoped phone was admitted must still be able to enforce it.
+        if role.is_none() && !scopes_ok && self.has_scoped_member(&mesh_id)? {
+            bail!("the computer must be updated before it can join a mesh that has scoped phones");
         }
         // A computer that waited while an observer was admitted must still be able to enforce the role.
         if role.is_none() && !observer_ok && members::list(&self.db)?.iter().any(|m| m.mesh_id == mesh_id && !m.is_removed() && m.is_observer()) {
@@ -1825,20 +1966,23 @@ impl Inner {
         let approver = members::get(&self.db, &rec.approver)?
             .filter(|m| m.mesh_id == mesh_id && !m.is_removed())
             .ok_or_else(|| anyhow!("the approver isn't a member"))?;
+        if approver.is_phone() {
+            bail!("{}", patchbay_mesh::member::PHONE_CANNOT_APPROVE);
+        }
         if !rec.admission_valid(&approver.sign_pub) {
             bail!("bad admission signature");
         }
-        if approver.is_observer() {
-            bail!("an observer can't approve anyone");
-        }
         members::upsert(&self.db, &rec)?;
+        if rec.is_scoped() {
+            self.revoke_scoped_remote(&rec.node_id);
+        }
         self.changed.send_modify(|v| *v += 1);
         // A phone gets no data key: it holds no secrets and syncs nothing.
         let data_key = match role {
             Some(_) => String::new(),
             None => self.data_key().ok_or_else(|| anyhow!("no mesh data key"))?.encode(),
         };
-        let recs: Vec<Member> = members::list(&self.db)?.into_iter().filter(|m| m.mesh_id == mesh_id).collect();
+        let recs = members::trusted_list(&self.db, &mesh_id, &self.me)?;
         tx.send(Msg::Admitted { members: recs, data_key }).map_err(|_| anyhow!("the node disconnected"))?;
         Ok(())
     }
@@ -2074,6 +2218,8 @@ impl Inner {
                     }
                     if m.is_removed() {
                         drop_nodes.push(m.node_id.clone());
+                    } else if m.is_scoped() {
+                        self.revoke_scoped_remote(&m.node_id);
                     }
                 }
             }
@@ -2269,11 +2415,10 @@ impl Inner {
                 let path = crate::attachments::stored_path(&self.data_dir, sha, name);
                 read_chunk(path, offset).await
             }
-            // Another member (or a phone, through its gateway) decides a node waiting here.
+            // Another computer member decides a node waiting here.
             "mesh.admit" => {
                 let rec: Member = serde_json::from_value(params["record"].clone()).context("bad admission record")?;
-                let phone = members::get(&self.db, &rec.approver)?.is_some_and(|m| m.is_remote());
-                if rec.approver != from && !phone {
+                if rec.approver != from {
                     bail!("the admission isn't signed by the member that sent it");
                 }
                 self.admit_record(rec).map(|_| Value::Null)
@@ -2360,6 +2505,7 @@ impl Inner {
                 remotes: st.remotes.keys().cloned().collect(),
                 app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
                 observer_role: true,
+                scopes: true,
                 remote_versions: st
                     .remotes
                     .keys()
@@ -2544,6 +2690,14 @@ impl Inner {
         app_version: Option<String>,
         token: CancellationToken,
     ) -> Result<()> {
+        // Fail closed: nothing here limits a phone to its scope yet, so serving a scoped one would
+        // give it full access. The refusal goes when the gateway enforces the scope. It is checked
+        // again after the session registers and before every request, so a record that turns
+        // scoped meanwhile (or whose revocation was missed) never leaves a full session behind.
+        if self.phone_unserviceable(&node) {
+            let _ = send(&mut sec, &link, &Msg::Rejected { reason: "this Patchbay can't enforce this device's limit yet; update it".into() });
+            bail!("{} has a scope this build can't enforce yet", name);
+        }
         let (tx, mut rx) = mpsc::unbounded_channel();
         let kill = token.child_token();
         if let Some(v) = app_version {
@@ -2569,6 +2723,11 @@ impl Inner {
         );
         if let Some(old) = old {
             old.kill.cancel();
+        }
+        if self.phone_unserviceable(&node) {
+            let _ = send(&mut sec, &link, &Msg::Rejected { reason: "this device's limit changed; update Patchbay".into() });
+            self.st.lock().unwrap().remotes.retain(|_, r| r.id != id);
+            bail!("{name} has a scope this build can't enforce yet");
         }
         tracing::info!("mesh: phone {name} connected");
         self.emit_status();
@@ -2597,6 +2756,10 @@ impl Inner {
                         let Some(m) = m? else { return Ok(()) };
                         last_seen = Instant::now();
                         match m {
+                            Msg::Rpc { .. } if self.phone_unserviceable(&node) => {
+                                let _ = send(&mut sec, &link, &Msg::Rejected { reason: "this device's limit changed; update Patchbay".into() });
+                                bail!("{name} has a scope this build can't enforce yet");
+                            }
                             Msg::Rpc { id, method, params } => self.clone().remote_rpc(&node, id, method, params, tx.clone()),
                             Msg::Ping { t } => send(&mut sec, &link, &Msg::Pong { t })?,
                             _ => {}
@@ -2671,22 +2834,11 @@ impl Inner {
         Ok(())
     }
 
-    /// A phone decides a join request with its own signature. The record is the phone's own
-    /// admission of that node, so the gateway only passes it to the member the node waits on.
-    async fn phone_admits(&self, from: &str, params: &Value) -> Result<()> {
-        let rec: Member = serde_json::from_value(params["record"].clone()).context("bad admission record")?;
-        if rec.approver != from {
-            bail!("the admission isn't signed by this device");
-        }
-        let host = {
-            let st = self.st.lock().unwrap();
-            match st.foreign.get(&rec.node_id) {
-                Some(r) => r.host.clone(),
-                None if st.pending.contains_key(&rec.node_id) => self.me.clone(),
-                None => bail!("that request is gone"),
-            }
-        };
-        self.admit_via(&host, rec).await
+    /// A phone no longer admits anyone: only computers approve, so a lost phone can't mint
+    /// members. Refused here, typed, before anything is forwarded; `admit_record` and
+    /// `verify_against` refuse a phone-signed record too.
+    async fn phone_admits(&self, _from: &str, _params: &Value) -> Result<()> {
+        bail!("{}", patchbay_mesh::member::PHONE_CANNOT_APPROVE)
     }
 
     async fn phone_rejects(&self, params: &Value) -> Result<()> {
@@ -2696,10 +2848,14 @@ impl Inner {
 
     fn remote_rpc(self: Arc<Self>, from: &str, id: u64, method: String, params: Value, reply: mpsc::UnboundedSender<Msg>) {
         let from = from.to_owned();
-        // An observer never reaches a handler, not even the ones below, outside its allowlist.
-        if crate::gateway::is_restricted(&self.db, &from)
-            && let Err(e) = crate::gateway::observer_allows(&method, &params)
-        {
+        // An observer never reaches a handler, not even the ones below, outside its allowlist; any
+        // other phone not outside the scope of its trusted record (`gateway::call` repeats this).
+        let gate = if crate::gateway::is_restricted(&self.db, &from) {
+            crate::gateway::observer_allows(&method, &params)
+        } else {
+            crate::gateway::scope_gate(&self.db, &from, &method, &params)
+        };
+        if let Err(e) = gate {
             let _ = reply.send(Msg::RpcResult { id, ok: None, err: Some(format!("{e:#}")) });
             return;
         }

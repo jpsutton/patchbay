@@ -27,6 +27,7 @@ pub mod net_bind;
 mod portal_shortcuts;
 mod prefs;
 mod providers;
+mod secret_vault;
 pub mod shares;
 mod session_status;
 mod speech;
@@ -2048,6 +2049,9 @@ async fn resume_cursor_session(state: &AppState, id: &str) -> anyhow::Result<()>
     if session.archived_at.is_some() || state.code.is_busy(id) || state.code.is_moving(id) {
         return Ok(());
     }
+    // Not capped (pb-20261107-12): this restarts a session that was running when the usage limit hit, so
+    // it is bounded by the earlier live count; it can only exceed a creator's cap by the replacements that
+    // creator made while those children were stopped.
     if !state.code.is_running(id) {
         code_start_local(state, id.to_owned()).await?;
     }
@@ -2396,6 +2400,7 @@ async fn resume_session(state: &AppState, id: &str) -> anyhow::Result<()> {
     if session.archived_at.is_some() || state.code.is_busy(id) || state.code.is_moving(id) {
         return Ok(());
     }
+    // Not capped, for the reason given at the other usage-limit resume above.
     if !state.code.is_running(id) {
         code_start_local(state, id.to_owned()).await?;
     }
@@ -3110,6 +3115,20 @@ async fn deliver_agent_message_local(
     }
     // An idle session may have no live agent process; start it so the message can run.
     if !state.code.is_running(target_session_id) {
+        // Waking a stopped child is a start like creating one: without this check a creator could make
+        // five new children and message its old ones back to life, past the cap. Refused (the sender
+        // is told), not queued: a queued message would start the agent at the next launch just the
+        // same. A user restarting the session is not this path. A team-dispatched worker is that
+        // team's pool, which the cap does not count. A count that fails refuses too.
+        // The creator's lock is held from the check to the running agent, as a create holds it, so two
+        // wakes (or a wake and a create) cannot both pass at four.
+        let mut _slot = None;
+        if let Some(creator) = target.created_by.as_deref()
+            && teams::dispatched_among(state, creator, &[target_session_id.to_owned()]) == 0
+        {
+            _slot = Some(creator_slot_lock(creator).await);
+            ensure_creator_slot(state, creator).map_err(|e| anyhow::anyhow!("not delivered, the target session is stopped and cannot be started: {e}"))?;
+        }
         code_start_local(state, target_session_id.to_owned()).await?;
     }
     let source_node = state.mesh.member_name(from_node);
@@ -3148,8 +3167,40 @@ async fn deliver_agent_message_local(
     }))
 }
 
-/// Sessions one agent session may create, ever (archived ones count: a loop can't recycle slots).
+/// Created sessions one agent session may have running at once (see `live_created_count`: archived and
+/// stopped ones don't count, pb-20261107-12).
 pub(crate) const MAX_CREATED_SESSIONS: i64 = 5;
+
+/// The lock every start that counts toward `creator`'s cap holds from its cap check until the agent is
+/// running (a create, or a message waking a stopped child), so two of them cannot both pass at one short.
+async fn creator_slot_lock(creator: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    static LOCKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        std::sync::LazyLock::new(Default::default);
+    let lock = LOCKS.lock().unwrap().entry(creator.to_owned()).or_default().clone();
+    lock.lock_owned().await
+}
+
+/// Refuses when `creator` already has [`MAX_CREATED_SESSIONS`] live created sessions: the one check both
+/// a new session and the restart of a stopped one (a message to it) go through. An error counting is
+/// an error here, so the caller does not go on (fail closed).
+fn ensure_creator_slot(state: &AppState, creator: &str) -> anyhow::Result<()> {
+    let live = live_created_count(state, creator)?;
+    if live >= MAX_CREATED_SESSIONS {
+        anyhow::bail!(
+            "a session may have at most {MAX_CREATED_SESSIONS} running sessions it created ({live} are running now); archive or stop one of them to free a slot"
+        );
+    }
+    Ok(())
+}
+
+/// How many of `creator`'s created sessions count toward the cap: those that are LIVE, meaning not
+/// archived (a deleted one has no row) and with their agent running now. A stopped child frees its
+/// slot, and counts again once restarted, so the cap still bounds concurrent fan-out. Workers a team
+/// dispatched are that team's pool and never count here.
+fn live_created_count(state: &AppState, creator: &str) -> anyhow::Result<i64> {
+    let live: Vec<String> = state.db.unarchived_created_by(creator)?.into_iter().filter(|id| state.code.is_running(id)).collect();
+    Ok(live.len() as i64 - teams::dispatched_among(state, creator, &live))
+}
 /// A person's session is depth 0; a session it creates is 1, and one that creates is 2. Nothing
 /// at depth 2 may create.
 const MAX_CREATE_DEPTH: usize = 2;
@@ -3220,10 +3271,7 @@ pub(crate) async fn create_agent_session(
         anyhow::bail!("prompt is longer than 16 KiB");
     }
     // One create at a time per creator, so parallel tool calls can't all pass the cap check.
-    static LOCKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-        std::sync::LazyLock::new(Default::default);
-    let lock = LOCKS.lock().unwrap().entry(creator_id.to_owned()).or_default().clone();
-    let _one_at_a_time = lock.lock().await;
+    let _one_at_a_time = creator_slot_lock(creator_id).await;
     let creator = state
         .db
         .get_code_session(creator_id)?
@@ -3265,9 +3313,7 @@ pub(crate) async fn create_agent_session(
         up = state.db.get_code_session(&id)?.and_then(|s| s.created_by);
     }
     // Workers a team dispatched are that team's pool, counted there (teams/dispatch.rs).
-    if state.db.count_created_by(creator_id)? - teams::dispatched_by(state, creator_id) >= MAX_CREATED_SESSIONS {
-        anyhow::bail!("a session may create at most {MAX_CREATED_SESSIONS} sessions");
-    }
+    ensure_creator_slot(state, creator_id)?;
     let agent = agent.map(str::to_owned).unwrap_or_else(|| creator.agent.clone());
     // Callers see models as picker keys (`pb-<id>`); the session stores the bare id. An id the
     // models table doesn't know would be dropped at launch and the agent's default used, so refuse it.
@@ -4241,6 +4287,11 @@ impl mesh::RpcHandler for MeshRpc {
         use serde_json::{Value, json};
         let state = &self.state;
         let id = || param(&p, "id").map(str::to_owned);
+        // A call a gateway passed on for a scoped phone is re-checked here, against both the scope the
+        // gateway attested and the phone's own trusted record (R1). Calls with no phone origin pass.
+        if method.starts_with("code.") || matches!(method.as_str(), "host.info" | "fs.dirs") {
+            gateway::host_gate(&state.db, &method, &p)?;
+        }
         match method.as_str() {
             "code.start" => code_start_local(state, id()?).await.map(|_| Value::Null),
             "code.is_running" => Ok(json!(state.code.is_running(&id()?))),
@@ -4368,7 +4419,12 @@ impl mesh::RpcHandler for MeshRpc {
             "code.fork" => {
                 let ordinal = p["ordinal"].as_u64().map(|o| o as usize);
                 let preview = p["preview"].as_str().unwrap_or_default().to_owned();
-                code_fork_local(state, &id()?, ordinal, preview).await.map(|s| json!(s))
+                let forked = code_fork_local(state, &id()?, ordinal, preview).await?;
+                // A fork a phone asked for is the phone's (`own` drives only what it owns).
+                if let Some(origin) = p["origin"].as_str() {
+                    state.db.set_code_session_owner(&forked.id, &gateway::owner_key(origin))?;
+                }
+                Ok(json!(forked))
             }
             "code.permission" => {
                 // The answer names its session and must match the request's (mismatch or no id:
@@ -4401,6 +4457,10 @@ impl mesh::RpcHandler for MeshRpc {
                 Ok(json!(url))
             }
             "chat.cancel" => {
+                // Passed on for a phone: the host re-checks it like the turn it cancels.
+                if p["origin"].is_string() {
+                    gateway::host_gate(&state.db, "remote.chat_cancel", &p)?;
+                }
                 state.chat.cancel(param(&p, "conversationId")?);
                 Ok(Value::Null)
             }
@@ -5131,9 +5191,12 @@ pub fn data_dir_busy(data_dir: &std::path::Path) -> String {
 pub fn open_locked_state(data_dir: PathBuf, emit: mesh::node::UiSink) -> anyhow::Result<AppState> {
     let db = Arc::new(Db::open(&data_dir.join("patchbay.sqlite"))?);
     providers::set_keyring_scope(mesh::keys::data_dir_scope(&data_dir))?;
-    // Tests open many states against the real keychain; the copy has its own tests with a fake one.
+    // The migration and the copy have their own tests with a fake keychain.
     #[cfg(not(test))]
-    providers::copy_unscoped_keys(&db);
+    {
+        providers::migrate_to_vault(&db);
+        providers::copy_unscoped_keys(&db);
+    }
     let keys = Arc::new(mesh::keys::OsKeyStore::new(&data_dir));
     let mesh = Mesh::new(db.clone(), data_dir.clone(), keys)?;
     let mcp_log_path = data_dir.join("logs").join("agent-messaging-mcp.log");

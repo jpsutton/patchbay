@@ -1,0 +1,101 @@
+/**
+ * Run: node scripts/android-e2e-teardown.selftest.mjs
+ *
+ * pb-20261203-18: the Android e2e left scripts/mock-llm.py running as an orphan (ppid 1) after a run
+ * that failed part way. This starts the mock through the script's real `mock_start`, arms the real
+ * `test` teardown, ends the run each way that used to leak, and asserts by pid that the mock (and its
+ * process group) is gone. A control run that does not arm the teardown must leave it running: a test
+ * that cannot fail would prove nothing.
+ */
+import { spawn, spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const alive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const until = async (what, f, ms = 20000) => {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) if (f()) return;
+  throw new Error(`timed out: ${what}`);
+};
+const freePort = () =>
+  new Promise((res) => {
+    const s = createServer().listen(0, "127.0.0.1", () => {
+      const { port } = s.address();
+      s.close(() => res(port));
+    });
+  });
+
+/** Run `body` in bash after the mock started via the real path; resolves with { pid, child, ready }. */
+async function run(label, body, { arm }) {
+  const dir = mkdtempSync(join(tmpdir(), "pb-e2e-teardown-"));
+  const env = { ...process.env, PATCHBAY_E2E_DIR: dir, PATCHBAY_E2E_PYTHON: "python3", PATCHBAY_E2E_MOCK_PORT: String(await freePort()) };
+  const script = `set -euo pipefail
+source scripts/android-e2e.sh
+mkdir -p "$E2E_DIR"
+mock_start
+${arm ? "arm_test_teardown" : ""}
+echo READY
+${body}`;
+  const child = spawn("bash", ["-c", script], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+  let out = "";
+  child.stdout.on("data", (d) => (out += d));
+  child.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((r) => child.on("exit", (code, sig) => r({ code, sig })));
+  await until(`${label}: mock started`, () => out.includes("READY") || child.exitCode !== null);
+  const pid = Number(readFileSync(join(dir, "mock.pid"), "utf8"));
+  return { dir, pid, child, exited, out: () => out };
+}
+
+const failures = [];
+const check = (ok, msg) => {
+  if (!ok) failures.push(msg);
+  console.log(`${ok ? "ok  " : "FAIL"} ${msg}`);
+};
+
+// Control: no teardown armed, the shell ends, the mock lives on. Then clean it up.
+{
+  const r = await run("control", "exit 0", { arm: false });
+  await r.exited;
+  await sleep(500);
+  check(alive(r.pid), "control: without the teardown the mock survives (the test can fail)");
+  spawnSync("kill", ["--", `-${r.pid}`]);
+  await until("control cleanup", () => !alive(r.pid));
+  rmSync(r.dir, { recursive: true, force: true });
+}
+
+// A run that fails part way: set -e ends the shell, the EXIT trap stops the mock.
+{
+  const r = await run("failing run", "false", { arm: true });
+  await r.exited;
+  await until("failing run: mock gone", () => !alive(r.pid), 15000).catch(() => {});
+  check(!alive(r.pid), "a failing run leaves no mock-llm.py");
+  rmSync(r.dir, { recursive: true, force: true });
+}
+
+// A timeout (SIGTERM) and Ctrl-C (SIGINT) while the run is busy.
+for (const sig of ["SIGTERM", "SIGINT"]) {
+  const r = await run(sig, "sleep 60 & wait", { arm: true });
+  check(alive(r.pid), `${sig}: the mock is up before the signal`);
+  r.child.kill(sig);
+  await r.exited;
+  await until(`${sig}: mock gone`, () => !alive(r.pid), 15000).catch(() => {});
+  check(!alive(r.pid), `${sig} leaves no mock-llm.py`);
+  rmSync(r.dir, { recursive: true, force: true });
+}
+
+if (failures.length) {
+  console.error(`android-e2e teardown selftest: ${failures.length} failed`);
+  process.exit(1);
+}
+console.log("android-e2e teardown selftest: ok");

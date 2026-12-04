@@ -32,7 +32,7 @@ pub const TABLES: &[Table] = &[
     Table {
         name: "conversations",
         pk: &["id"],
-        cols: &["title", "model_ref", "system_prompt", "created_at", "updated_at", "pinned", "active_leaf_id", "archived_at"],
+        cols: &["title", "model_ref", "system_prompt", "created_at", "updated_at", "pinned", "active_leaf_id", "archived_at", "owner_member"],
     },
     Table {
         name: "messages",
@@ -50,7 +50,7 @@ pub const TABLES: &[Table] = &[
         ],
     },
     // `path` is local: each node keeps the file in its own data directory.
-    Table { name: "attachments", pk: &["id"], cols: &["sha256", "name", "mime", "kind", "size", "created_at"] },
+    Table { name: "attachments", pk: &["id"], cols: &["sha256", "name", "mime", "kind", "size", "created_at", "owner_member"] },
     Table { name: "message_attachments", pk: &["message_id", "attachment_id"], cols: &["ord"] },
     Table {
         name: "code_sessions",
@@ -73,6 +73,7 @@ pub const TABLES: &[Table] = &[
             "permission_mode",
             "archived_at",
             "title_manual",
+            "owner_member",
         ],
     },
     Table { name: "mcp_servers", pk: &["id"], cols: &["name", "config_json", "enabled", "created_at"] },
@@ -95,6 +96,7 @@ pub const TABLES: &[Table] = &[
             "removed_at",
             "removed_sig",
             "role",
+            "scope",
         ],
     },
     Table { name: "mesh_secrets", pk: &["account"], cols: &["gen", "nonce", "ct", "digest"] },
@@ -127,57 +129,95 @@ fn col_list(cols: &[&str]) -> String {
     cols.iter().map(|c| format!("SELECT '{c}' AS col")).collect::<Vec<_>>().join(" UNION ALL ")
 }
 
-/// Create the change-capture triggers (recreated on every start so they follow `TABLES`) and give
-/// clocks to rows written before sync existed.
-pub fn install(conn: &Connection) -> Result<()> {
+/// The three change-capture triggers of table `t`, as (name, CREATE statement).
+fn trigger_sql(t: &Table) -> [(String, String); 3] {
     let upsert_clock = "ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, origin = excluded.origin, seq = excluded.seq";
-    let mut sql = String::new();
-    for t in TABLES {
-        let n = t.name;
-        let pk_new = pk_expr(t, "new");
-        let pk_old = pk_expr(t, "old");
-        let changed: Vec<String> = t.cols.iter().map(|c| format!("old.{c} IS NOT new.{c}")).collect();
-        let changed_cols: Vec<String> = t
-            .cols
-            .iter()
-            .map(|c| format!("SELECT '{c}' AS col WHERE old.{c} IS NOT new.{c}"))
-            .collect();
-        sql.push_str(&format!(
-            "DROP TRIGGER IF EXISTS sync_ai_{n};
-             DROP TRIGGER IF EXISTS sync_au_{n};
-             DROP TRIGGER IF EXISTS sync_ad_{n};
-             CREATE TRIGGER sync_ai_{n} AFTER INSERT ON {n}
-             WHEN (SELECT applying FROM sync_meta) = 0
-             BEGIN
-               UPDATE sync_meta SET seq = seq + 1, hlc = {HLC_NEXT};
-               INSERT INTO sync_clock (tbl, pk, col, hlc, origin, seq)
-                 SELECT '{n}', {pk_new}, c.col, m.hlc, m.node_id, m.seq
-                 FROM sync_meta m, ({cols}) c WHERE true {upsert_clock};
-               DELETE FROM sync_clock WHERE tbl = '{n}' AND pk = {pk_new} AND col = '{TOMBSTONE}';
-             END;
-             CREATE TRIGGER sync_au_{n} AFTER UPDATE ON {n}
-             WHEN (SELECT applying FROM sync_meta) = 0 AND ({any_changed})
-             BEGIN
-               UPDATE sync_meta SET seq = seq + 1, hlc = {HLC_NEXT};
-               INSERT INTO sync_clock (tbl, pk, col, hlc, origin, seq)
-                 SELECT '{n}', {pk_new}, c.col, m.hlc, m.node_id, m.seq
-                 FROM sync_meta m, ({changed_cols}) c WHERE true {upsert_clock};
-             END;
-             CREATE TRIGGER sync_ad_{n} AFTER DELETE ON {n}
-             WHEN (SELECT applying FROM sync_meta) = 0
-             BEGIN
-               UPDATE sync_meta SET seq = seq + 1, hlc = {HLC_NEXT};
-               DELETE FROM sync_clock WHERE tbl = '{n}' AND pk = {pk_old};
-               INSERT INTO sync_clock (tbl, pk, col, hlc, origin, seq)
-                 SELECT '{n}', {pk_old}, '{TOMBSTONE}', m.hlc, m.node_id, m.seq FROM sync_meta m;
-             END;
-            ",
-            cols = col_list(t.cols),
-            any_changed = changed.join(" OR "),
-            changed_cols = changed_cols.join(" UNION ALL "),
-        ));
+    let n = t.name;
+    let pk_new = pk_expr(t, "new");
+    let pk_old = pk_expr(t, "old");
+    let changed: Vec<String> = t.cols.iter().map(|c| format!("old.{c} IS NOT new.{c}")).collect();
+    let changed_cols: Vec<String> = t
+        .cols
+        .iter()
+        .map(|c| format!("SELECT '{c}' AS col WHERE old.{c} IS NOT new.{c}"))
+        .collect();
+    let (cols, any_changed, changed_cols) = (col_list(t.cols), changed.join(" OR "), changed_cols.join(" UNION ALL "));
+    [
+        (
+            format!("sync_ai_{n}"),
+            format!(
+                "CREATE TRIGGER sync_ai_{n} AFTER INSERT ON {n}
+                 WHEN (SELECT applying FROM sync_meta) = 0
+                 BEGIN
+                   UPDATE sync_meta SET seq = seq + 1, hlc = {HLC_NEXT};
+                   INSERT INTO sync_clock (tbl, pk, col, hlc, origin, seq)
+                     SELECT '{n}', {pk_new}, c.col, m.hlc, m.node_id, m.seq
+                     FROM sync_meta m, ({cols}) c WHERE true {upsert_clock};
+                   DELETE FROM sync_clock WHERE tbl = '{n}' AND pk = {pk_new} AND col = '{TOMBSTONE}';
+                 END"
+            ),
+        ),
+        (
+            format!("sync_au_{n}"),
+            format!(
+                "CREATE TRIGGER sync_au_{n} AFTER UPDATE ON {n}
+                 WHEN (SELECT applying FROM sync_meta) = 0 AND ({any_changed})
+                 BEGIN
+                   UPDATE sync_meta SET seq = seq + 1, hlc = {HLC_NEXT};
+                   INSERT INTO sync_clock (tbl, pk, col, hlc, origin, seq)
+                     SELECT '{n}', {pk_new}, c.col, m.hlc, m.node_id, m.seq
+                     FROM sync_meta m, ({changed_cols}) c WHERE true {upsert_clock};
+                 END"
+            ),
+        ),
+        (
+            format!("sync_ad_{n}"),
+            format!(
+                "CREATE TRIGGER sync_ad_{n} AFTER DELETE ON {n}
+                 WHEN (SELECT applying FROM sync_meta) = 0
+                 BEGIN
+                   UPDATE sync_meta SET seq = seq + 1, hlc = {HLC_NEXT};
+                   DELETE FROM sync_clock WHERE tbl = '{n}' AND pk = {pk_old};
+                   INSERT INTO sync_clock (tbl, pk, col, hlc, origin, seq)
+                     SELECT '{n}', {pk_old}, '{TOMBSTONE}', m.hlc, m.node_id, m.seq FROM sync_meta m;
+                 END"
+            ),
+        ),
+    ]
+}
+
+/// Whitespace folded, so a statement compares equal to what SQLite stored for it.
+fn squash(sql: &str) -> String {
+    sql.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Create the change-capture triggers so they follow `TABLES`, and give clocks to rows written before
+/// sync existed. Triggers that are already what `TABLES` calls for are left alone: dropping and
+/// creating them is a write transaction, and every start did one, which held other connections to
+/// the file (a second process, a test's second `Db`) up to their busy timeout (pb-20261202-04).
+pub fn install(conn: &Connection) -> Result<()> {
+    let want: Vec<(String, String)> = TABLES.iter().flat_map(trigger_sql).collect();
+    let have: HashMap<String, String> = conn
+        .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND substr(name, 1, 8) IN ('sync_ai_', 'sync_au_', 'sync_ad_')")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let current = want.iter().all(|(name, sql)| have.get(name).is_some_and(|h| squash(h) == squash(sql)));
+    if !current {
+        let mut sql = String::from("BEGIN IMMEDIATE;\n");
+        for t in TABLES {
+            let n = t.name;
+            sql.push_str(&format!("DROP TRIGGER IF EXISTS sync_ai_{n}; DROP TRIGGER IF EXISTS sync_au_{n}; DROP TRIGGER IF EXISTS sync_ad_{n};\n"));
+        }
+        for (_, create) in &want {
+            sql.push_str(create);
+            sql.push_str(";\n");
+        }
+        sql.push_str("COMMIT;");
+        if let Err(e) = conn.execute_batch(&sql) {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(e.into());
+        }
     }
-    conn.execute_batch(&sql)?;
     backfill(conn)?;
     resync_new_tables(conn)?;
     Ok(())
@@ -507,6 +547,10 @@ fn apply_batch(conn: &mut Connection, ops: &[Op], defaults: &dyn LocalDefaults) 
     let me = node_id(conn)?;
     let tx = conn.transaction()?;
     tx.execute("UPDATE sync_meta SET applying = 1", [])?;
+    // What this node already trusts of its member records, read before the batch can change them.
+    let stored = if ops.iter().any(|o| o.t == "mesh_members") { super::members::list_in(&tx)? } else { Vec::new() };
+    let established = !stored.is_empty();
+    let mut known = patchbay_mesh::member::trusted_baseline(&stored, &me);
     let mut out = Applied::default();
     // Group by row, keeping first-seen order (the sender sorts by HLC, so parents come first).
     let mut order: Vec<(String, String)> = Vec::new();
@@ -518,40 +562,33 @@ fn apply_batch(conn: &mut Connection, ops: &[Op], defaults: &dyn LocalDefaults) 
             Vec::new()
         }).push(op);
     }
+    // A member row can wait on another row of this same batch (an offline node may see a member and
+    // the descendant that removed it for the first time together): such rows are put aside and tried
+    // again once the rest has been written, for as long as that makes progress.
+    let mut waiting: Vec<((String, String), Vec<&Op>)> = Vec::new();
     for key in order {
-        let group = &groups[&key];
-        let Some(t) = table(&key.0) else { continue };
-        tx.execute_batch("SAVEPOINT row")?;
-        let prev_host: Option<(Option<String>, Option<String>)> =
-            (t.name == "code_sessions" && group.iter().any(|o| o.c == "host_node")).then(|| {
-                tx.query_row("SELECT host_node, cwd FROM code_sessions WHERE id = ?1", [&key.1], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })
-                .optional()
-                .ok()
-                .flatten()
-                .unwrap_or((None, None))
-            });
-        match apply_row(&tx, t, &key.1, group, defaults) {
-            Ok(RowOutcome::Changed) => {
-                tx.execute_batch("RELEASE row")?;
-                if let Some((host, cwd)) = prev_host {
-                    out.host_changes.push((key.1.clone(), host, cwd));
-                }
-                out.tables.insert(key.0.clone());
-                out.rows.push(key);
-            }
-            Ok(RowOutcome::Unchanged) => tx.execute_batch("RELEASE row")?,
-            Ok(RowOutcome::Park) | Err(_) => {
-                tx.execute_batch("ROLLBACK TO row; RELEASE row")?;
-                let parked: Vec<Op> = group.iter().map(|o| (*o).clone()).collect();
-                tx.execute(
-                    "INSERT INTO sync_parked (ops_json, created_at) VALUES (?1, ?2)",
-                    params![serde_json::to_string(&parked)?, crate::db::now_ms()],
-                )?;
-                out.parked += 1;
+        let group = groups[&key].clone();
+        if let GroupResult::Waiting = apply_group(&tx, defaults, &mut known, established, &mut out, key.clone(), &group)? {
+            waiting.push((key, group));
+        }
+    }
+    let mut progressed = true;
+    while progressed && !waiting.is_empty() {
+        progressed = false;
+        for (key, group) in std::mem::take(&mut waiting) {
+            match apply_group(&tx, defaults, &mut known, established, &mut out, key.clone(), &group)? {
+                GroupResult::Done => progressed = true,
+                GroupResult::Waiting => waiting.push((key, group)),
             }
         }
+    }
+    for (_, group) in waiting {
+        let parked: Vec<Op> = group.iter().map(|o| (*o).clone()).collect();
+        tx.execute(
+            "INSERT INTO sync_parked (ops_json, created_at) VALUES (?1, ?2)",
+            params![serde_json::to_string(&parked)?, crate::db::now_ms()],
+        )?;
+        out.parked += 1;
     }
     let mut max_h = 0;
     let mut by_origin: HashMap<&str, i64> = HashMap::new();
@@ -574,14 +611,154 @@ fn apply_batch(conn: &mut Connection, ops: &[Op], defaults: &dyn LocalDefaults) 
     Ok(out)
 }
 
+/// What became of one row's changes.
+enum GroupResult {
+    Done,
+    /// A member row whose approver or remover isn't known yet.
+    Waiting,
+}
+
+/// Write one row's changes from a batch, verifying a member row before it is kept: accepted, parked
+/// (its parent or approver is not here yet) or dropped (see [`member_verdict`]).
+fn apply_group(
+    tx: &Connection,
+    defaults: &dyn LocalDefaults,
+    known: &mut Vec<super::members::Member>,
+    established: bool,
+    out: &mut Applied,
+    key: (String, String),
+    group: &[&Op],
+) -> Result<GroupResult> {
+    let Some(t) = table(&key.0) else { return Ok(GroupResult::Done) };
+    tx.execute_batch("SAVEPOINT row")?;
+    let prev_host: Option<(Option<String>, Option<String>)> =
+        (t.name == "code_sessions" && group.iter().any(|o| o.c == "host_node")).then(|| {
+            tx.query_row("SELECT host_node, cwd FROM code_sessions WHERE id = ?1", [&key.1], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or((None, None))
+        });
+    let outcome = match apply_row(tx, t, &key.1, group, defaults) {
+        Ok(RowOutcome::Changed) if t.name == "mesh_members" => {
+            match member_verdict(tx, known, established, &key.1, group)? {
+                MemberVerdict::Accept => RowOutcome::Changed,
+                // A member record whose approver isn't known yet waits like any row without its parent.
+                MemberVerdict::Park => {
+                    tx.execute_batch("ROLLBACK TO row; RELEASE row")?;
+                    return Ok(GroupResult::Waiting);
+                }
+                // One that can't be verified is dropped alone: older builds stored and synced rows
+                // like it, and one of them must not stop everything else from arriving.
+                MemberVerdict::Drop => {
+                    tx.execute_batch("ROLLBACK TO row; RELEASE row")?;
+                    return Ok(GroupResult::Done);
+                }
+            }
+        }
+        Ok(o) => o,
+        Err(_) => RowOutcome::Park,
+    };
+    match outcome {
+        RowOutcome::Changed => {
+            tx.execute_batch("RELEASE row")?;
+            if let Some((host, cwd)) = prev_host {
+                out.host_changes.push((key.1.clone(), host, cwd));
+            }
+            out.tables.insert(key.0.clone());
+            out.rows.push(key);
+        }
+        RowOutcome::Unchanged => tx.execute_batch("RELEASE row")?,
+        RowOutcome::Park => {
+            tx.execute_batch("ROLLBACK TO row; RELEASE row")?;
+            let parked: Vec<Op> = group.iter().map(|o| (*o).clone()).collect();
+            tx.execute(
+                "INSERT INTO sync_parked (ops_json, created_at) VALUES (?1, ?2)",
+                params![serde_json::to_string(&parked)?, crate::db::now_ms()],
+            )?;
+            out.parked += 1;
+        }
+    }
+    Ok(GroupResult::Done)
+}
+
+/// A member batch that cannot be judged and is refused whole (the failing node id only).
+#[derive(Debug)]
+struct MemberRefused(String);
+
+impl std::fmt::Display for MemberRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a member record failed verification at {}", self.0)
+    }
+}
+
+impl std::error::Error for MemberRefused {}
+
+/// What to do with a member row the batch just wrote.
+enum MemberVerdict {
+    Accept,
+    /// Its approver isn't known yet.
+    Park,
+    /// It can't be verified (bad signature, key change, a phone's admission, ...).
+    Drop,
+}
+
+/// Membership records are what every other check trusts, so each one a batch writes is verified
+/// right after it is written (inside the row's savepoint), in the batch's order and against what was
+/// trusted before it plus the records verified so far. One that fails is dropped alone: its ops are
+/// rolled back (the row and its clocks go back to what they were), the failing node id is logged
+/// (no keys), and the rest of the batch commits. A row whose approver isn't known yet is rolled
+/// back and parked like any row without its parent (a batch can split one row's cells) and verifies
+/// when the approver arrives, so a batch in the wrong order still ends up verified in chain order.
+/// Two cases refuse the whole batch, because nothing can be judged: a tombstone for a member row
+/// (removal is a signed record, never a delete), and a node that holds members but cannot rebuild a
+/// trusted chain from them (an empty baseline would accept any self-signed record as a founder).
+fn member_verdict(tx: &Connection, known: &mut Vec<super::members::Member>, established: bool, pk: &str, group: &[&Op]) -> Result<MemberVerdict> {
+    let refuse = |id: &str| {
+        tracing::warn!("mesh: refused a member batch: node {id} failed verification");
+        anyhow::Error::new(MemberRefused(id.to_owned()))
+    };
+    if group.iter().any(|o| o.c == TOMBSTONE) || (established && known.is_empty()) {
+        return Err(refuse(pk));
+    }
+    let Some(m) = super::members::get_in(tx, pk)? else { return Err(refuse(pk)) };
+    Ok(match patchbay_mesh::member::verify_incoming(known, &m) {
+        Ok(true) => {
+            known.retain(|k| k.node_id != m.node_id);
+            known.push(m);
+            MemberVerdict::Accept
+        }
+        Ok(false) => {
+            // Its removal (or its approver) is not known yet, but if its own admission verifies, its
+            // key can already vouch for the rows that wait on it (they may be what its removal needs).
+            if !known.iter().any(|k| k.node_id == m.node_id) {
+                let mut admission = m;
+                admission.removed_by = None;
+                admission.removed_at = None;
+                admission.removed_sig = None;
+                if matches!(patchbay_mesh::member::verify_incoming(known, &admission), Ok(true)) {
+                    known.push(admission);
+                }
+            }
+            MemberVerdict::Park
+        }
+        Err(_) => {
+            tracing::warn!("mesh: dropped a member record that failed verification: node {pk}");
+            MemberVerdict::Drop
+        }
+    })
+}
+
 fn retry_parked(conn: &mut Connection, defaults: &dyn LocalDefaults, out: &mut Applied) -> Result<()> {
     let week_ago = crate::db::now_ms() - 7 * 86_400_000;
     conn.execute("DELETE FROM sync_parked WHERE created_at < ?1", [week_ago])?;
     // Each round may unblock more; stop once a round makes no progress.
     for _ in 0..8 {
-        let parked: Vec<(i64, String)> = conn
-            .prepare("SELECT id, ops_json FROM sync_parked ORDER BY id")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        let parked: Vec<(i64, String, i64)> = conn
+            .prepare("SELECT id, ops_json, created_at FROM sync_parked ORDER BY id")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
         if parked.is_empty() {
             break;
@@ -589,13 +766,57 @@ fn retry_parked(conn: &mut Connection, defaults: &dyn LocalDefaults, out: &mut A
         let ids: Vec<i64> = parked.iter().map(|p| p.0).collect();
         let ops: Vec<Op> = parked
             .iter()
-            .flat_map(|(_, j)| serde_json::from_str::<Vec<Op>>(j).unwrap_or_default())
+            .flat_map(|(_, j, _)| serde_json::from_str::<Vec<Op>>(j).unwrap_or_default())
             .collect();
         conn.execute(
             &format!("DELETE FROM sync_parked WHERE id IN ({})", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")),
             [],
         )?;
-        let r = apply_batch(conn, &ops, defaults)?;
+        let r = match apply_batch(conn, &ops, defaults) {
+            Ok(r) => r,
+            Err(e) if e.downcast_ref::<MemberRefused>().is_some() => {
+                // Nothing was stored. A refused change must not take the innocent ones with it, so
+                // each is tried alone: a refused one is dropped (it would be refused again), the
+                // others apply or wait again. The batch that got us here committed, so a refusal
+                // here does not end the link.
+                let mut merged = Applied::default();
+                for (n, (_, j, _)) in parked.iter().enumerate() {
+                    let one: Vec<Op> = serde_json::from_str(j).unwrap_or_default();
+                    match apply_batch(conn, &one, defaults) {
+                        Ok(r) => {
+                            merged.tables.extend(r.tables);
+                            merged.rows.extend(r.rows);
+                            merged.host_changes.extend(r.host_changes);
+                            merged.parked += r.parked;
+                        }
+                        Err(e) if e.downcast_ref::<MemberRefused>().is_some() => {
+                            tracing::warn!("mesh: dropped a parked member change that failed verification");
+                        }
+                        Err(e) => {
+                            // Put back the ones not tried yet (this one included).
+                            for (id, j, at) in &parked[n..] {
+                                conn.execute(
+                                    "INSERT OR REPLACE INTO sync_parked (id, ops_json, created_at) VALUES (?1, ?2, ?3)",
+                                    params![id, j, at],
+                                )?;
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                merged
+            }
+            Err(e) => {
+                // Nothing was stored: put the parked changes back (they expire on their own).
+                for (id, j, at) in &parked {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO sync_parked (id, ops_json, created_at) VALUES (?1, ?2, ?3)",
+                        params![id, j, at],
+                    )?;
+                }
+                return Err(e);
+            }
+        };
         let progressed = !r.rows.is_empty();
         out.tables.extend(r.tables);
         out.rows.extend(r.rows);
@@ -759,7 +980,10 @@ mod tests {
         let mut total = Applied::default();
         let mut vv = vv;
         loop {
-            let b = from.with_conn(|c| ops_since(c, &vv, 7)).unwrap();
+            // Small enough to page, but larger than one row's cells: a batch that ends between a row's
+            // insert and a later edit of one of its NOT NULL cells parks the row (not a bug these
+            // tests are about, and a size just under a row's cell count hits it by chance).
+            let b = from.with_conn(|c| ops_since(c, &vv, 12)).unwrap();
             merge(&mut vv, &b.upto);
             let a = to.with_conn(|c| apply(c, &b.ops, &())).unwrap();
             to.with_conn(|c| record_upto(c, &b.upto)).unwrap();
@@ -1057,6 +1281,245 @@ mod tests {
         assert!(ops.iter().all(|o| o.c != "path"));
         b.with_conn(|x| apply(x, &ops, &AttDefaults)).unwrap();
         assert_eq!(b.get_attachment(&att.id).unwrap().unwrap().path, "/local/abc");
+    }
+
+    fn member(id: &str, signer: &patchbay_mesh::keys::Identity, approver: &str, own: &patchbay_mesh::keys::Identity) -> super::super::members::Member {
+        super::super::members::Member::admit(approver, signer, "mesh", id, id, &own.sign_pub_hex(), "n", None)
+    }
+
+    fn mesh_chain() -> (patchbay_mesh::keys::Identity, Vec<super::super::members::Member>) {
+        use patchbay_mesh::keys::Identity;
+        let (f, a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap(), Identity::generate().unwrap());
+        let recs = vec![member("f", &f, "f", &f), member("a", &f, "f", &a), member("b", &a, "a", &b)];
+        (f, recs)
+    }
+
+    fn ops_for(from: &Db, to: &Db) -> Vec<Op> {
+        let vv = to.with_conn(|c| version_vector(c)).unwrap();
+        from.with_conn(|c| ops_since(c, &vv, 1000)).unwrap().ops
+    }
+
+    fn stored(db: &Db) -> Vec<String> {
+        super::super::members::list(db).unwrap().into_iter().map(|m| m.node_id).collect()
+    }
+
+    #[test]
+    fn a_forged_member_is_dropped_alone_and_the_rest_of_the_batch_commits() {
+        let (a, b) = (temp_db(), temp_db());
+        let (_, mut recs) = mesh_chain();
+        recs[2].sig = recs[1].sig.clone();
+        for r in &recs {
+            super::super::members::upsert(&a, r).unwrap();
+        }
+        let conv = a.create_conversation(None).unwrap();
+        let ops = ops_for(&a, &b);
+        assert!(ops.iter().any(|o| o.t == "conversations"), "the batch carries other rows too");
+        b.with_conn(|c| apply(c, &ops, &())).unwrap();
+        let mut got = stored(&b);
+        got.sort();
+        assert_eq!(got, ["a", "f"], "the forged member was not stored, the verified ones were");
+        let vv = b.with_conn(|c| version_vector(c)).unwrap();
+        assert!(ops.iter().all(|o| vv.get(&o.o).copied().unwrap_or(0) >= o.s), "dropped ops are acknowledged, so they are not resent");
+        assert!(b.get_conversation(&conv.id).unwrap().is_some(), "the rest of the batch arrived");
+    }
+
+    #[test]
+    fn a_member_row_deleted_by_a_peer_refuses_the_whole_batch() {
+        let (a, b) = (temp_db(), temp_db());
+        let (_, recs) = mesh_chain();
+        for r in &recs {
+            super::super::members::upsert(&a, r).unwrap();
+        }
+        sync(&a, &b);
+        assert_eq!(stored(&b).len(), 3);
+        // Removal is a signed record, never a delete.
+        a.with_conn(|c| c.execute("DELETE FROM mesh_members WHERE node_id = 'b'", [])).unwrap();
+        let conv = a.create_conversation(None).unwrap();
+        let ops = ops_for(&a, &b);
+        let err = b.with_conn(|c| apply(c, &ops, &())).unwrap_err();
+        assert!(format!("{err:#}").contains("failed verification at b"), "{err:#}");
+        assert_eq!(stored(&b).len(), 3, "the member is still there");
+        assert!(b.get_conversation(&conv.id).unwrap().is_none(), "nothing of the batch was stored");
+    }
+
+    #[test]
+    fn a_valid_chain_applies_in_any_order() {
+        let (a, b, c2) = (temp_db(), temp_db(), temp_db());
+        let (_, recs) = mesh_chain();
+        for r in &recs {
+            super::super::members::upsert(&a, r).unwrap();
+        }
+        let mut ops = ops_for(&a, &b);
+        b.with_conn(|c| apply(c, &ops, &())).unwrap();
+        assert_eq!(stored(&b).len(), 3);
+        ops.reverse();
+        c2.with_conn(|c| apply(c, &ops, &())).unwrap();
+        assert_eq!(stored(&c2).len(), 3, "a chain that arrives backwards still ends up verified in chain order");
+    }
+
+    #[test]
+    fn a_removal_with_a_bad_signature_is_dropped() {
+        let (a, b) = (temp_db(), temp_db());
+        let (f, recs) = mesh_chain();
+        for r in &recs {
+            super::super::members::upsert(&a, r).unwrap();
+        }
+        sync(&a, &b);
+        assert_eq!(stored(&b).len(), 3);
+        // A valid removal goes through...
+        let mut left = recs[1].clone();
+        left.mark_removed("f", &f);
+        super::super::members::upsert(&a, &left).unwrap();
+        sync(&a, &b);
+        assert!(super::super::members::get(&b, "a").unwrap().unwrap().is_removed(), "a signed removal syncs");
+        // ...a forged one does not (and a replay that would clear the removal is dropped too).
+        let mut bad = recs[2].clone();
+        bad.removed_by = Some("f".into());
+        bad.removed_at = Some(1);
+        bad.removed_sig = Some(recs[2].sig.clone());
+        let a2 = temp_db();
+        for r in &recs {
+            super::super::members::upsert(&a2, r).unwrap();
+        }
+        super::super::members::upsert(&a2, &bad).unwrap();
+        let ops: Vec<Op> = ops_for(&a2, &b);
+        b.with_conn(|c| apply(c, &ops, &())).unwrap();
+        assert!(!super::super::members::get(&b, "b").unwrap().unwrap().is_removed(), "the forged removal was dropped");
+        assert!(super::super::members::get(&b, "a").unwrap().unwrap().is_removed(), "so was the replay that cleared a removal");
+    }
+
+    #[test]
+    fn a_chain_split_across_batches_applies_and_a_member_without_its_approver_is_refused() {
+        let (a, b, c2) = (temp_db(), temp_db(), temp_db());
+        let (_, recs) = mesh_chain();
+        for r in &recs {
+            super::super::members::upsert(&a, r).unwrap();
+        }
+        let ops = ops_for(&a, &b);
+        let (first, second): (Vec<Op>, Vec<Op>) = ops.into_iter().partition(|o| o.k != "b");
+        b.with_conn(|c| apply(c, &first, &())).unwrap();
+        b.with_conn(|c| apply(c, &second, &())).unwrap();
+        assert_eq!(stored(&b).len(), 3, "the approver was trusted from the first batch");
+        // Alone, b's record has no chain behind it: it waits (parked), it is not stored.
+        let out = c2.with_conn(|c| apply(c, &second, &())).unwrap();
+        assert!(stored(&c2).is_empty() && out.parked == 1);
+    }
+
+    #[test]
+    fn a_synced_record_cannot_replace_the_founders_key() {
+        use patchbay_mesh::keys::Identity;
+        let (a, b, evil_db) = (temp_db(), temp_db(), temp_db());
+        let (_, recs) = mesh_chain();
+        for r in &recs {
+            super::super::members::upsert(&a, r).unwrap();
+        }
+        sync(&a, &b);
+        assert_eq!(stored(&b).len(), 3);
+        let evil = Identity::generate().unwrap();
+        let takeover = member("f", &evil, "f", &evil);
+        super::super::members::upsert(&evil_db, &takeover).unwrap();
+        let ops = ops_for(&evil_db, &b);
+        b.with_conn(|c| apply(c, &ops, &())).unwrap();
+        assert_eq!(super::super::members::get(&b, "f").unwrap().unwrap().sign_pub, recs[0].sign_pub);
+    }
+
+    #[test]
+    fn a_forged_parked_member_change_does_not_hold_back_the_innocent_ones() {
+        let (a, b) = (temp_db(), temp_db());
+        let (_, mut recs) = mesh_chain();
+        recs[2].sig = recs[1].sig.clone();
+        let poison = temp_db();
+        for r in &recs {
+            super::super::members::upsert(&poison, r).unwrap();
+        }
+        let bad_ops = ops_for(&poison, &b);
+        let conv = a.create_conversation(None).unwrap();
+        let u = a.insert_message(&conv.id, None, "user", "hi", None, &[]).unwrap();
+        let all = ops_for(&a, &b);
+        let msg_ops: Vec<Op> = all.iter().filter(|o| o.t == "messages").cloned().collect();
+        let conv_ops: Vec<Op> = all.iter().filter(|o| o.t != "messages").cloned().collect();
+        assert!(!msg_ops.is_empty() && !conv_ops.is_empty());
+        // The message arrives before its conversation: parked. A forged member change sits parked too.
+        let out = b.with_conn(|c| apply(c, &msg_ops, &())).unwrap();
+        assert_eq!(out.parked, 1);
+        let at = crate::db::now_ms();
+        b.with_conn(|c| {
+            c.execute(
+                "INSERT INTO sync_parked (ops_json, created_at) VALUES (?1, ?2)",
+                params![serde_json::to_string(&bad_ops).unwrap(), at],
+            )
+        })
+        .unwrap();
+        // The conversation lands; the forged member change is dropped by the retry, alone.
+        b.with_conn(|c| apply(c, &conv_ops, &())).unwrap();
+        assert!(b.get_conversation(&conv.id).unwrap().is_some());
+        assert!(!stored(&b).contains(&"b".to_string()), "the forged member was not stored");
+        assert_eq!(b.list_messages(&conv.id).unwrap().len(), 1, "the innocent parked message applied");
+        let left: i64 = b.with_conn(|c| c.query_row("SELECT count(*) FROM sync_parked", [], |r| r.get(0))).unwrap();
+        assert_eq!(left, 0, "the refused change was dropped, nothing else waits");
+        let _ = u;
+    }
+
+    #[test]
+    fn a_node_that_holds_members_but_cannot_trust_any_refuses_new_records() {
+        let (a, b) = (temp_db(), temp_db());
+        let (_, recs) = mesh_chain();
+        for r in &recs {
+            super::super::members::upsert(&a, r).unwrap();
+        }
+        // B holds a legacy row that does not verify, so it has members but no trusted chain.
+        let mut junk = recs[0].clone();
+        junk.node_id = "junk".into();
+        junk.approver = "junk".into();
+        super::super::members::upsert(&b, &junk).unwrap();
+        let ops = ops_for(&a, &b);
+        let err = b.with_conn(|c| apply(c, &ops, &())).unwrap_err();
+        assert!(format!("{err:#}").contains("failed verification"), "{err:#}");
+        assert_eq!(stored(&b), ["junk"], "nothing of the batch was stored, and the new records did not become founders");
+    }
+
+    #[test]
+    fn a_member_removed_by_its_own_descendant_syncs_to_a_node_that_saw_neither() {
+        use patchbay_mesh::keys::Identity;
+        let (a, b) = (temp_db(), temp_db());
+        let (f, a_id, b_id) = (Identity::generate().unwrap(), Identity::generate().unwrap(), Identity::generate().unwrap());
+        let founder = member("f", &f, "f", &f);
+        let mut mid = member("m", &f, "f", &a_id);
+        let desc = member("d", &a_id, "m", &b_id);
+        // "d" (admitted by "m") removes "m", its own approver. A node that missed both sees them first now.
+        mid.mark_removed("d", &b_id);
+        for r in [&founder, &mid, &desc] {
+            super::super::members::upsert(&a, r).unwrap();
+        }
+        let ops = ops_for(&a, &b);
+        b.with_conn(|c| apply(c, &ops, &())).unwrap();
+        let mut got = stored(&b);
+        got.sort();
+        assert_eq!(got, ["d", "f", "m"], "all three arrived, none parked for ever");
+        assert!(super::super::members::get(&b, "m").unwrap().unwrap().is_removed());
+    }
+
+    #[test]
+    fn a_scope_on_a_computer_is_dropped_alone_and_a_valid_phone_scope_syncs() {
+        use patchbay_mesh::keys::Identity;
+        let (a, b) = (temp_db(), temp_db());
+        let (f, recs) = mesh_chain();
+        for r in &recs {
+            super::super::members::upsert(&a, r).unwrap();
+        }
+        sync(&a, &b);
+        assert_eq!(stored(&b).len(), 3);
+        let (p, q) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let phone = super::super::members::Member::admit_scoped("f", &f, "mesh", "p", "p", &p.sign_pub_hex(), "n", Some(patchbay_mesh::member::ROLE_REMOTE), Some("own"));
+        let computer = super::super::members::Member::admit_scoped("f", &f, "mesh", "q", "q", &q.sign_pub_hex(), "n", None, Some("own"));
+        super::super::members::upsert(&a, &phone).unwrap();
+        super::super::members::upsert(&a, &computer).unwrap();
+        let ops = ops_for(&a, &b);
+        b.with_conn(|c| apply(c, &ops, &())).unwrap();
+        let got = stored(&b);
+        assert!(got.contains(&"p".to_string()), "the scoped phone arrived");
+        assert!(!got.contains(&"q".to_string()), "a scope on a computer is dropped");
+        assert_eq!(super::super::members::get(&b, "p").unwrap().unwrap().scope.as_deref(), Some("own"));
     }
 
     #[test]

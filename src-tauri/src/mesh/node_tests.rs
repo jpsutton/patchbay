@@ -325,3 +325,72 @@ async fn any_member_can_decide_a_join_request() {
     until("request clears", 10, || pending(&a).is_empty() && pending(&c).is_empty()).await;
     assert!(c.mesh.approve(&did).await.is_err(), "a decided request can't be approved");
 }
+
+/// pb-20261203-23: a phone approves nothing. Not through `admit_record`, not through `mesh.admit`,
+/// whatever role the record admits; a computer's signature still works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phone_signed_admission_is_refused() {
+    use patchbay_mesh::member::PHONE_CANNOT_APPROVE;
+    let (a, b, d) = (node("alpha-ph"), node("bravo-ph"), node("delta-ph"));
+    a.mesh.create(PASS, "alpha-ph").unwrap();
+    admit(&a, &b).await;
+    // A phone is a member A trusts (admitted by A, a computer).
+    let phone = patchbay_mesh::keys::Identity::generate().unwrap();
+    // Signed by A, as a real admission is (a record signed by anyone else is refused on arrival).
+    let rec = a.mesh.admitted_by_me_for_test(
+        "phone-1", "pocket", &phone.sign_pub_hex(), &phone.noise_pub_hex(), Some(crate::mesh::members::ROLE_REMOTE),
+    );
+    crate::mesh::members::upsert(&a.db, &rec).unwrap();
+
+    d.mesh.join(&url(&a).await, PASS, "delta-ph").unwrap();
+    let did = d.mesh.node_id().to_owned();
+    until("request on alpha", 10, || pending(&a).iter().any(|r| r["nodeId"] == did.as_str())).await;
+    {
+        let role = None;
+        let by_phone = a.mesh.signed_admission_for_test(&did, "phone-1", &phone, role);
+        let err = format!("{:#}", a.mesh.admit_record_for_test(by_phone.clone()).unwrap_err());
+        assert!(err.contains(PHONE_CANNOT_APPROVE), "admit_record: {err}");
+        let err = format!("{:#}", a.mesh.serve_rpc_for_test("phone-1", "mesh.admit", json!({ "record": by_phone })).await.unwrap_err());
+        assert!(err.contains(PHONE_CANNOT_APPROVE), "mesh.admit: {err}");
+        // Sync verify refuses the same record.
+        assert!(crate::mesh::members::verify_record(&a.db, &by_phone).is_err(), "sync verify");
+    }
+    assert!(!d.mesh.is_member());
+    // A computer's signature still works.
+    b.mesh.approve(&did).await.unwrap();
+    until("delta joins", 10, || d.mesh.is_member()).await;
+}
+
+/// pb-20261203-28 (B1): older builds stored and synced member rows they never verified, e.g. an
+/// admission signed by a phone. A new computer joining through such a node still joins and syncs,
+/// does not store or trust that row, and every other row arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_legacy_unverified_member_row_does_not_stop_a_new_computer_from_joining() {
+    use patchbay_mesh::keys::Identity;
+    let (a, b) = (node("alpha-legacy"), node("bravo-legacy"));
+    a.mesh.create(PASS, "alpha-legacy").unwrap();
+    // A valid phone, and a computer "admitted" by that phone as pre-#596 builds allowed.
+    let phone = Identity::generate().unwrap();
+    let phone_rec = a.mesh.admitted_by_me_for_test(
+        "phone-1", "pocket", &phone.sign_pub_hex(), &phone.noise_pub_hex(), Some(crate::mesh::members::ROLE_REMOTE),
+    );
+    crate::mesh::members::upsert(&a.db, &phone_rec).unwrap();
+    let old = Identity::generate().unwrap();
+    let mesh_id = phone_rec.mesh_id.clone();
+    let legacy = crate::mesh::members::Member::admit(
+        "phone-1", &phone, &mesh_id, "old-desk", "old desk", &old.sign_pub_hex(), &old.noise_pub_hex(), None,
+    );
+    crate::mesh::members::upsert(&a.db, &legacy).unwrap();
+    let conv = a.db.create_conversation(None).unwrap();
+
+    admit(&a, &b).await;
+    until("b is a member", 15, || b.mesh.is_member()).await;
+    until("the conversation reaches b", 15, || b.db.get_conversation(&conv.id).unwrap().is_some()).await;
+    assert!(crate::mesh::members::get(&b.db, "old-desk").unwrap().is_none(), "b did not store the unverified row");
+    for id in [a.mesh.node_id(), "phone-1", b.mesh.node_id()] {
+        assert!(crate::mesh::members::get(&b.db, id).unwrap().is_some(), "{id} reached b");
+    }
+    // Still a working link.
+    let conv2 = a.db.create_conversation(None).unwrap();
+    until("a later row reaches b", 15, || b.db.get_conversation(&conv2.id).unwrap().is_some()).await;
+}

@@ -9,6 +9,11 @@
 # would not. The jobs still report (as skipped), which satisfies the required
 # checks, so the PR can merge.
 #
+# The exception is `static` (shellcheck, bash -n, the PKGBUILD, versions, actionlint): it
+# is quick, needs no build, and a warning merged into staging otherwise first shows up on
+# the release PR (pb-20261203-21: #578 merged a shellcheck warning). It runs on every
+# source PR into staging too.
+#
 # A pull request that only touches docs skips the heavy jobs too, the same way.
 name: checks
 
@@ -119,8 +124,9 @@ jobs:
 
   static:
     needs: changes
-    # Runs unless changes found docs only; if changes itself failed, this still runs.
-    if: ${{ !cancelled() && needs.changes.outputs.heavy != 'false' }}
+    # Runs unless changes found docs only (on staging PRs too, unlike the heavy jobs below, which
+    # key on `heavy`); if changes itself failed, this still runs.
+    if: ${{ !cancelled() && needs.changes.outputs.source != 'false' }}
     runs-on: ubuntu-latest
     container: archlinux:base-devel
     steps:

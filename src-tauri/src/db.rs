@@ -7,6 +7,9 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+/// How long a statement waits on another connection's write lock before failing with SQLITE_BUSY.
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub struct Db(Mutex<Connection>);
 
 const MIGRATIONS: &[&str] = &[r#"
@@ -291,7 +294,17 @@ CREATE TABLE code_search_index (
 CREATE TRIGGER code_search_index_ad AFTER DELETE ON code_search_index BEGIN
     DELETE FROM code_fts WHERE rowid = old.rid;
 END;
-"#];
+"#,
+    // Member scope (a limit on a phone), signed into the record. NULL = unscoped.
+    "ALTER TABLE mesh_members ADD COLUMN scope TEXT;",
+    // Who made a session or conversation, as a namespaced key (`phone:<node_id>`; `web:<host>:<device>`
+    // later). NULL = nobody a scoped phone can name (everything made before scopes).
+    "ALTER TABLE code_sessions ADD COLUMN owner_member TEXT;",
+    "ALTER TABLE conversations ADD COLUMN owner_member TEXT;",
+    // Who uploaded an attachment: what lets a scoped phone use a file it uploaded before the message
+    // that carries it exists.
+    "ALTER TABLE attachments ADD COLUMN owner_member TEXT;",
+];
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -702,6 +715,9 @@ impl Db {
 
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
+        // Set first: the statements below may wait on another connection (a second process, a test's
+        // second `Db`), and must wait a known time, not whatever the driver defaults to.
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -893,6 +909,71 @@ impl Db {
                 map_conversation,
             )
             .optional()?)
+    }
+
+    pub fn attachment_owner(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT owner_member FROM attachments WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_attachment_owner(&self, id: &str, owner: &str) -> Result<()> {
+        self.conn().execute("UPDATE attachments SET owner_member = ?2 WHERE id = ?1", params![id, owner])?;
+        Ok(())
+    }
+
+    /// Ids of the stored attachments with this content hash.
+    pub fn attachment_ids_by_sha(&self, sha: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT id FROM attachments WHERE sha256 = ?1")?;
+        let rows = stmt.query_map([sha], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The conversations whose messages carry this attachment (none: it is not part of any chat).
+    pub fn attachment_conversations(&self, attachment_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT m.conversation_id FROM message_attachments ma JOIN messages m ON m.id = ma.message_id
+             WHERE ma.attachment_id = ?1",
+        )?;
+        let rows = stmt.query_map([attachment_id], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The conversation a message belongs to, if it exists here.
+    pub fn message_conversation(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.conn().query_row("SELECT conversation_id FROM messages WHERE id = ?1", [id], |r| r.get::<_, String>(0)).optional()?)
+    }
+
+    /// Who created this conversation (see [`MIGRATIONS`]), if anyone a scoped phone can name.
+    pub fn conversation_owner(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT owner_member FROM conversations WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_conversation_owner(&self, id: &str, owner: &str) -> Result<()> {
+        self.conn().execute("UPDATE conversations SET owner_member = ?2 WHERE id = ?1", params![id, owner])?;
+        Ok(())
+    }
+
+    /// Who created this Code session, if anyone a scoped phone can name.
+    pub fn code_session_owner(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT owner_member FROM code_sessions WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_code_session_owner(&self, id: &str, owner: &str) -> Result<()> {
+        self.conn().execute("UPDATE code_sessions SET owner_member = ?2 WHERE id = ?1", params![id, owner])?;
+        Ok(())
     }
 
     pub fn create_conversation(&self, model_ref: Option<&str>) -> Result<Conversation> {
@@ -1354,6 +1435,13 @@ impl Db {
     /// How many sessions `creator` has created, archived ones included.
     pub fn count_created_by(&self, creator: &str) -> Result<i64> {
         Ok(self.conn().query_row("SELECT COUNT(*) FROM code_sessions WHERE created_by = ?1", [creator], |r| r.get(0))?)
+    }
+
+    /// The ids of `creator`'s created sessions that are not archived (a deleted one has no row).
+    pub fn unarchived_created_by(&self, creator: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut q = conn.prepare("SELECT id FROM code_sessions WHERE created_by = ?1 AND archived_at IS NULL")?;
+        Ok(q.query_map([creator], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Records the session whose agent created `id`.
@@ -2197,6 +2285,85 @@ mod tests {
         assert!(db.search_messages("\"\"", 10).unwrap().is_empty());
         db.delete_conversation(&c.id).unwrap();
         assert!(db.search_messages("lifetimes", 10).unwrap().is_empty());
+    }
+
+    /// The file's schema version: it moves on every CREATE or DROP, so it shows a start that rewrote triggers.
+    fn schema_version(db: &Db) -> i64 {
+        db.with_conn(|c| c.query_row("PRAGMA schema_version", [], |r| r.get(0))).unwrap()
+    }
+
+    fn sync_triggers(db: &Db) -> Vec<String> {
+        db.with_conn(|c| {
+            c.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'sync\\_a_\\_%' ESCAPE '\\' ORDER BY name")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        })
+    }
+
+    /// pb-20261202-04: opening a database whose sync triggers are current writes nothing, so a second
+    /// connection that is writing is not held up by the open, and every connection has a busy timeout.
+    #[test]
+    fn opening_current_triggers_is_not_a_write_and_the_connection_waits_a_known_time() {
+        let dir = std::env::temp_dir().join(format!("pb-open-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.sqlite");
+        let first = Db::open(&path).unwrap();
+        assert_eq!(first.with_conn(|c| c.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))).unwrap(), 10_000);
+        let before = schema_version(&first);
+        let triggers = sync_triggers(&first);
+        assert_eq!(triggers.len(), 3 * crate::mesh::sync::TABLES.len());
+        drop(first);
+
+        let again = Db::open(&path).unwrap();
+        assert_eq!(schema_version(&again), before, "a start with current triggers rewrites no schema");
+        assert_eq!(sync_triggers(&again), triggers);
+
+        // A writer holds the file's write lock; the open must not wait for it.
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = std::time::Instant::now();
+        let third = Db::open(&path).unwrap();
+        let took = started.elapsed();
+        writer.execute_batch("COMMIT").unwrap();
+        assert!(took < std::time::Duration::from_millis(500), "the open waited {took:?} on another connection's write");
+        drop((again, third));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The compare is not a skip: a trigger that is missing or differs from what `TABLES` calls for is
+    /// rewritten at the next start, and the change capture works after it.
+    #[test]
+    fn a_missing_or_changed_sync_trigger_is_put_right_at_open() {
+        let dir = std::env::temp_dir().join(format!("pb-open-fix-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.sqlite");
+        let db = Db::open(&path).unwrap();
+        let triggers = sync_triggers(&db);
+        let clocks = |db: &Db| -> i64 { db.with_conn(|c| c.query_row("SELECT count(*) FROM sync_clock WHERE tbl = 'prompts'", [], |r| r.get(0))).unwrap() };
+        drop(db);
+        {
+            let conn = Connection::open(&path).unwrap();
+            // One gone (a migration that rebuilt a table does this), one with another body.
+            conn.execute_batch("DROP TRIGGER sync_ai_prompts; DROP TRIGGER sync_au_prompts;
+                 CREATE TRIGGER sync_au_prompts AFTER UPDATE ON prompts BEGIN SELECT 1; END;").unwrap();
+        }
+        let fixed = Db::open(&path).unwrap();
+        assert_eq!(sync_triggers(&fixed), triggers, "all of them are back");
+        let before = clocks(&fixed);
+        fixed.with_conn(|c| c.execute("INSERT INTO prompts (id, name, content, created_at, updated_at) VALUES ('p', 'n', 'c', 1, 1)", [])).unwrap();
+        assert!(clocks(&fixed) > before, "an insert is captured again");
+        let n = clocks(&fixed);
+        fixed.with_conn(|c| c.execute("UPDATE prompts SET content = 'd' WHERE id = 'p'", [])).unwrap();
+        assert!(clocks(&fixed) >= n);
+        let hlc_moved: i64 = fixed
+            .with_conn(|c| c.query_row("SELECT count(*) FROM sync_clock WHERE tbl = 'prompts' AND col = 'content' AND seq = (SELECT seq FROM sync_meta)", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(hlc_moved, 1, "the update is captured with the newest seq");
+        drop(fixed);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
