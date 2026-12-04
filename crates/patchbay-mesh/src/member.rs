@@ -161,13 +161,15 @@ impl Member {
     /// whatever this host's clock says: a rejoin needs a newer `admitted_at` than the removed record's
     /// (see [`verify_incoming`]), and a host whose clock is behind would otherwise be refused. That
     /// is `max(now, stored + 1)`. `approver` is the key that signed it; the signature is redone only
-    /// when the time moves.
-    pub fn admitted_after(mut self, approver: &Identity, stored_admitted_at: i64) -> Self {
+    /// when the time moves. Fails when there is no later time to use (a stored `i64::MAX`).
+    pub fn admitted_after(mut self, approver: &Identity, stored_admitted_at: i64) -> anyhow::Result<Self> {
         if self.admitted_at <= stored_admitted_at {
-            self.admitted_at = stored_admitted_at.saturating_add(1);
+            self.admitted_at = stored_admitted_at
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("the stored admission of {} cannot be replaced by a newer one", self.node_id))?;
             self.sig = approver.sign(&self.admit_bytes());
         }
-        self
+        Ok(self)
     }
 
     pub fn mark_removed(&mut self, by_id: &str, by: &Identity) {
@@ -644,7 +646,7 @@ mod tests {
         let plain = Member::admit("f", &f, "mesh", "a", "a", &a.sign_pub_hex(), "n", None);
         assert!(verify_incoming(&known, &plain).is_err(), "the slow clock alone fails the rejoin");
         // ...max(now, stored + 1) is accepted, and verifies as a whole list on another member.
-        let fixed = plain.admitted_after(&f, ahead.admitted_at);
+        let fixed = plain.clone().admitted_after(&f, ahead.admitted_at).unwrap();
         assert_eq!(fixed.admitted_at, ahead.admitted_at + 1);
         assert!(verify_incoming(&known, &fixed).unwrap());
         assert!(verify_chain(&known, &[fixed.clone()]).is_ok());
@@ -653,8 +655,11 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         let normal = Member::admit("f", &f, "mesh", "a", "a", &a.sign_pub_hex(), "n", None);
         let (at, sig) = (normal.admitted_at, normal.sig.clone());
-        let same = normal.admitted_after(&f, old);
+        let same = normal.admitted_after(&f, old).unwrap();
         assert_eq!((same.admitted_at, same.sig), (at, sig));
+        // No later time than i64::MAX: refused, not a record that cannot win.
+        let top = Member::admit("f", &f, "mesh", "a", "a", &a.sign_pub_hex(), "n", None);
+        assert!(top.admitted_after(&f, i64::MAX).is_err());
     }
     #[test]
     fn admission_history_cannot_move_backwards_and_a_removed_founder_still_anchors_the_baseline() {

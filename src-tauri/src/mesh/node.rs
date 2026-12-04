@@ -279,7 +279,8 @@ impl Mesh {
     pub(crate) fn store_removed_ahead_for_test(&self, node_id: &str, behind_ms: i64) -> i64 {
         let old = members::get(&self.0.db, node_id).unwrap().expect("member");
         let mut rec = Member::admit(&self.0.me, &self.0.ident, &old.mesh_id, node_id, &old.name, &old.sign_pub, &old.noise_pub, old.role.as_deref())
-            .admitted_after(&self.0.ident, patchbay_mesh::member::now_ms() + behind_ms);
+            .admitted_after(&self.0.ident, patchbay_mesh::member::now_ms() + behind_ms)
+            .unwrap();
         rec.mark_removed(&self.0.me, &self.0.ident);
         members::upsert(&self.0.db, &rec).unwrap();
         rec.admitted_at
@@ -1854,7 +1855,7 @@ impl Inner {
         );
         // A rejoin must be newer than the removed record, even if this clock is behind.
         let rec = match members::trusted_admitted_at(&self.db, node_id, &self.me)? {
-            Some(stored) => rec.admitted_after(&self.ident, stored),
+            Some(stored) => rec.admitted_after(&self.ident, stored)?,
             None => rec,
         };
         self.admit_via(&req.host, rec).await
