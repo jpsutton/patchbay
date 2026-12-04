@@ -176,6 +176,25 @@ pub fn trusted_admitted_at(db: &Db, node_id: &str, me: &str) -> Result<Option<i6
     Ok(patchbay_mesh::member::trusted_baseline(&of_mesh, me).into_iter().find(|m| m.node_id == node_id).map(|m| m.admitted_at))
 }
 
+/// A record refused because its approver has been removed since it signed. A distinct type, so the host
+/// can tell the device what to do about it (a member that is still in the mesh approves it again).
+#[derive(Debug)]
+pub struct ApproverNotActive {
+    pub node_id: String,
+}
+
+impl std::fmt::Display for ApproverNotActive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the admission of {} was refused: its approver is not an active member", self.node_id)
+    }
+}
+
+impl std::error::Error for ApproverNotActive {}
+
+/// What a device is told when it is refused for [`ApproverNotActive`]. It has to avoid the word a phone
+/// reads as "this device was removed" (it would forget the mesh): only the approver is gone, not the device.
+pub const APPROVER_NOT_ACTIVE_REASON: &str = "ask a computer in the mesh to approve this device again";
+
 /// Store an admission this node, as the host of a join, was just handed: only if it verifies against
 /// the members it trusts (`verify_incoming`: the approver's chain, unchanged keys, the founder's
 /// root), and only if it is STRICTLY newer than the trusted record of the same node, removed or not.
@@ -235,7 +254,8 @@ fn store_verified(db: &Db, rec: &Member, me: &str, joiner: Option<JoinerFeatures
         }
         // The approver was checked before this call; a removal that committed since still counts.
         if trusted.iter().find(|m| m.node_id == rec.approver).is_none_or(|a| a.is_removed()) {
-            return Err(refuse("its approver is not an active member"));
+            tracing::warn!("mesh: refused the admission of {}: its approver is not an active member", rec.node_id);
+            return Err(anyhow::Error::new(ApproverNotActive { node_id: rec.node_id.clone() }));
         }
         upsert_in(&tx, rec)?;
         let of_mesh: Vec<Member> = list_in(&tx)?.into_iter().filter(|m| m.mesh_id == rec.mesh_id).collect();
@@ -592,6 +612,26 @@ mod tests {
         let plain = temp_db();
         store_admitted(&plain, &[founder.clone()], "f").unwrap();
         admit_for_joiner(&plain, &joiner, "f", none).unwrap();
+    }
+
+    /// pb-20261204-23: the refusal for a removed approver is a distinct error the host can tell the device about,
+    /// and its reason avoids the word a phone reads as "removed".
+    #[test]
+    fn a_removed_approver_refusal_is_typed_and_its_device_message_says_what_to_do() {
+        let (f, h, p) = (Identity::generate().unwrap(), Identity::generate().unwrap(), Identity::generate().unwrap());
+        let founder = Member::admit("f", &f, "mesh", "f", "founder", &f.sign_pub_hex(), "n", None);
+        let helper = Member::admit("f", &f, "mesh", "h", "helper", &h.sign_pub_hex(), "n", None);
+        let db = temp_db();
+        store_admitted(&db, &[founder, helper.clone()], "f").unwrap();
+        remove_member(&db, "h", "f", &f).unwrap().unwrap();
+        let rec = Member::admit("h", &h, "mesh", "p", "phone", &p.sign_pub_hex(), "n", None);
+        let err = admit_checked(&db, &rec, "f").unwrap_err();
+        assert!(err.downcast_ref::<ApproverNotActive>().is_some(), "{err:#}");
+        assert!(format!("{err:#}").contains("approver is not an active member"), "{err:#}");
+        // Any other refusal is not that error.
+        let not_newer = admit_checked(&db, &helper, "f").unwrap_err();
+        assert!(not_newer.downcast_ref::<ApproverNotActive>().is_none() && format!("{not_newer:#}").contains("not newer"), "{not_newer:#}");
+        assert!(APPROVER_NOT_ACTIVE_REASON.contains("approve this device again") && !APPROVER_NOT_ACTIVE_REASON.contains("removed"));
     }
 
     /// Rename: only the name cell is written, so a removal that landed after the caller read its record stays.

@@ -87,9 +87,11 @@ const PRE_AUTH_TOTAL: usize = 256;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// A request must produce its response within this; a body that never arrives is cut here.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// An HTTP connection (not a WebSocket) lives at most this long, so a peer that stops reading a
-/// response cannot hold a slot. Generous: shares can be large files on slow links.
-const CONNECTION_DEADLINE: Duration = Duration::from_secs(300);
+/// Once a response has started, an HTTP connection (not a WebSocket) is cut when no byte of it has
+/// been written for this long, so a peer that stops reading cannot hold a slot, while a long
+/// download on a slow link that keeps moving is never cut. Before the first byte the header and
+/// request timeouts above apply.
+const WRITE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Subprotocol the server selects; the credential rides in a second one (`AUTH_PROTOCOL_PREFIX`).
 const WS_PROTOCOL: &str = "patchbay.v1";
 const AUTH_PROTOCOL_PREFIX: &str = "patchbay.auth.";
@@ -192,11 +194,11 @@ impl Drop for Slot {
 /// is a pre-auth slot. Every response but a 101 says `Connection: close`, so a finished request
 /// does not park an unauthenticated connection; browsers just open a new one per request.
 pub(crate) async fn serve_listener(listener: tokio::net::TcpListener, app: Router, slots: Slots) {
-    serve_listener_for(listener, app, slots, CONNECTION_DEADLINE).await
+    serve_listener_for(listener, app, slots, WRITE_IDLE_TIMEOUT, REQUEST_TIMEOUT).await
 }
 
-/// `serve_listener` with the HTTP connection lifetime as a parameter (a test shortens it).
-async fn serve_listener_for(listener: tokio::net::TcpListener, app: Router, slots: Slots, deadline: Duration) {
+/// `serve_listener` with the write-idle and request timeouts as parameters (a test shortens them).
+async fn serve_listener_for(listener: tokio::net::TcpListener, app: Router, slots: Slots, idle: Duration, request: Duration) {
     use hyper_util::rt::{TokioIo, TokioTimer};
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -212,8 +214,8 @@ async fn serve_listener_for(listener: tokio::net::TcpListener, app: Router, slot
         let Some(slot) = slots.take(peer.ip()) else { continue };
         let app = app
             .clone()
-            .layer(axum::middleware::from_fn(|req: Request, next: axum::middleware::Next| async move {
-                let mut res = tokio::time::timeout(REQUEST_TIMEOUT, next.run(req))
+            .layer(axum::middleware::from_fn(move |req: Request, next: axum::middleware::Next| async move {
+                let mut res = tokio::time::timeout(request, next.run(req))
                     .await
                     .unwrap_or_else(|_| (StatusCode::REQUEST_TIMEOUT, "request timed out").into_response());
                 // `keep_alive(false)` would also strip a 101's `Connection: Upgrade`, so close per response.
@@ -224,16 +226,96 @@ async fn serve_listener_for(listener: tokio::net::TcpListener, app: Router, slot
             }))
             .layer(axum::Extension(axum::extract::ConnectInfo(peer)));
         tokio::spawn(async move {
-            // The deadline also bounds a peer that stops reading a response. It ends at an upgrade
-            // (the connection future completes then), so a WebSocket lives on.
+            // A peer that stops reading a response is cut once nothing has been written for `idle`.
+            // The connection future ends at an upgrade, so a WebSocket lives on.
+            let progress = Arc::new(WriteProgress::default());
             let conn = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(HEADER_READ_TIMEOUT)
-                .serve_connection(TokioIo::new(stream), hyper_util::service::TowerToHyperService::new(app))
+                .serve_connection(TokioIo::new(WriteWatch { inner: stream, progress: progress.clone() }), hyper_util::service::TowerToHyperService::new(app))
                 .with_upgrades();
-            let _ = tokio::time::timeout(deadline, conn).await;
+            tokio::select! {
+                _ = conn => {}
+                _ = progress.idle_for(idle) => {}
+            }
             drop(slot);
         });
+    }
+}
+
+/// When the last byte of a response was written, as milliseconds since the first one (0 = none yet).
+#[derive(Default)]
+struct WriteProgress {
+    started: std::sync::OnceLock<std::time::Instant>,
+    last_ms: std::sync::atomic::AtomicU64,
+}
+
+impl WriteProgress {
+    fn wrote(&self) {
+        let start = *self.started.get_or_init(std::time::Instant::now);
+        let ms = (start.elapsed().as_millis() as u64).max(1);
+        self.last_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Resolves once a response has started and then `idle` passes without a write. Pending while no
+    /// byte has been written: that phase is bounded by the header and request timeouts.
+    async fn idle_for(&self, idle: Duration) {
+        loop {
+            let wait = match self.started.get() {
+                None => idle,
+                Some(start) => {
+                    let last = Duration::from_millis(self.last_ms.load(std::sync::atomic::Ordering::Relaxed));
+                    let quiet = start.elapsed().saturating_sub(last);
+                    if quiet >= idle {
+                        return;
+                    }
+                    idle - quiet
+                }
+            };
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
+
+/// The socket, noting every write that moved bytes.
+struct WriteWatch {
+    inner: tokio::net::TcpStream,
+    progress: Arc<WriteProgress>,
+}
+
+impl tokio::io::AsyncRead for WriteWatch {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for WriteWatch {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        let r = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(r, std::task::Poll::Ready(Ok(n)) if n > 0) {
+            self.progress.wrote();
+        }
+        r
+    }
+
+    fn poll_write_vectored(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, bufs: &[std::io::IoSlice<'_>]) -> std::task::Poll<std::io::Result<usize>> {
+        let r = std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if matches!(r, std::task::Poll::Ready(Ok(n)) if n > 0) {
+            self.progress.wrote();
+        }
+        r
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -1034,6 +1116,10 @@ mod tests {
 
     /// A real listener on a free loopback port with its own scratch data dir.
     async fn start() -> SocketAddr {
+        start_with(WRITE_IDLE_TIMEOUT).await
+    }
+
+    async fn start_with(idle: Duration) -> SocketAddr {
         let dir = crate::test_support::short_dir("web-ws");
         std::fs::create_dir_all(&dir).unwrap();
         let db = Arc::new(crate::db::Db::open(&dir.join("db.sqlite")).unwrap());
@@ -1045,7 +1131,7 @@ mod tests {
         let app = Router::new().route("/ws", get(ws)).with_state(ctx);
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
-        tokio::spawn(serve_listener(l, app, Slots::counting_loopback()));
+        tokio::spawn(serve_listener_for(l, app, Slots::counting_loopback(), idle, REQUEST_TIMEOUT));
         addr
     }
 
@@ -1091,7 +1177,7 @@ mod tests {
         assert_eq!(PRE_AUTH_SLOTS, 8);
         assert_eq!(HEADER_READ_TIMEOUT, Duration::from_secs(10));
         assert_eq!(REQUEST_TIMEOUT, Duration::from_secs(30));
-        assert_eq!(CONNECTION_DEADLINE, Duration::from_secs(300));
+        assert_eq!(WRITE_IDLE_TIMEOUT, Duration::from_secs(30));
     }
 
     #[tokio::test]
@@ -1278,7 +1364,7 @@ mod tests {
         }
     }
 
-    /// A peer that requests a response and never reads it loses its connection at the deadline.
+    /// A peer that requests a response and never reads it loses its connection once nothing has been written for the idle timeout.
     /// The body never ends: a finite one (it was 64 MiB) fits the socket buffers of some systems
     /// (Windows loopback), the response then completes and closes the connection on its own.
     #[tokio::test]
@@ -1291,15 +1377,101 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let slots = Slots::counting_loopback();
-        tokio::spawn(serve_listener_for(l, app, slots.clone(), Duration::from_secs(1)));
+        tokio::spawn(serve_listener_for(l, app, slots.clone(), Duration::from_secs(1), REQUEST_TIMEOUT));
         let mut s = TcpStream::connect(addr).await.unwrap();
         s.write_all(format!("GET /big HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes()).await.unwrap();
-        // Never read. The slot is held until the deadline, then freed.
+        // Never read. The slot is held until the idle timeout, then freed.
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(slots.0.lock().unwrap().values().sum::<usize>(), 1, "held while the response is stuck");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !slots.0.lock().unwrap().is_empty() {
-            assert!(std::time::Instant::now() < deadline, "slot not freed after the connection deadline");
+            assert!(std::time::Instant::now() < deadline, "slot not freed after the write-idle timeout");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A download that keeps moving is not cut at the idle timeout, however long it runs: the old
+    /// absolute connection deadline cut a slow but live transfer.
+    #[tokio::test]
+    async fn a_slow_but_progressing_response_is_not_cut() {
+        let slow = || async {
+            let s = futures::stream::unfold(0u8, |i| async move {
+                if i == 8 {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                Some((Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(vec![b'x'; 1024])), i + 1))
+            });
+            axum::body::Body::from_stream(s)
+        };
+        let app = Router::new().route("/slow", get(slow));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        // 8 chunks 400 ms apart: 3.2 s in all, with the idle timeout at 1 s.
+        tokio::spawn(serve_listener_for(l, app, Slots::counting_loopback(), Duration::from_secs(1), REQUEST_TIMEOUT));
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("GET /slow HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut out)).await.unwrap().unwrap();
+        let body = out.windows(4).position(|w| w == b"\r\n\r\n").map_or(&[][..], |i| &out[i + 4..]);
+        assert_eq!(body.iter().filter(|b| **b == b'x').count(), 8 * 1024, "cut short: {} bytes", out.len());
+    }
+
+    /// The idle timeout is for HTTP responses: an upgraded WebSocket sits silent far longer than it.
+    #[tokio::test]
+    async fn a_silent_web_socket_outlives_the_http_idle_timeout() {
+        let addr = start_with(Duration::from_secs(1)).await;
+        let mut c = authed(addr).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        c.send(Tm::Ping(vec![7].into())).await.unwrap();
+        let m = tokio::time::timeout(Duration::from_secs(5), c.next()).await.expect("no reply: cut").unwrap().unwrap();
+        assert!(matches!(m, Tm::Pong(_)), "{m:?}");
+    }
+
+    /// Before any byte of a response is written the write-idle timer is not running; the request
+    /// timeout bounds that phase, so a request whose body never arrives cannot hold a slot (the
+    /// 300 s connection deadline used to be the only bound on it).
+    #[tokio::test]
+    async fn a_request_whose_body_never_arrives_is_cut_by_the_request_timeout() {
+        let app = Router::new().route("/claim", post(|_: axum::body::Bytes| async { "ok" }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let slots = Slots::counting_loopback();
+        // Idle timeout far longer than the test: only the request timeout can free the slot.
+        tokio::spawn(serve_listener_for(l, app, slots.clone(), Duration::from_secs(600), Duration::from_secs(1)));
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("POST /claim HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 100\r\n\r\n").as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(8), s.read_to_end(&mut out)).await.expect("held open").ok();
+        assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 408"), "{}", String::from_utf8_lossy(&out));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !slots.0.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "slot not freed");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A response that goes quiet part way is cut after the idle timeout, not held open.
+    #[tokio::test]
+    async fn a_response_that_stalls_part_way_is_cut() {
+        let stall = || async {
+            let s = futures::stream::once(async { Ok::<_, std::convert::Infallible>(axum::body::Bytes::from_static(b"first")) }).chain(futures::stream::pending());
+            axum::body::Body::from_stream(s)
+        };
+        let app = Router::new().route("/stall", get(stall));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let slots = Slots::counting_loopback();
+        tokio::spawn(serve_listener_for(l, app, slots.clone(), Duration::from_secs(1), REQUEST_TIMEOUT));
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("GET /stall HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        // The server closes it: read_to_end returns instead of waiting for a body that never ends.
+        tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out)).await.expect("held open").ok();
+        assert!(String::from_utf8_lossy(&out).contains("first"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !slots.0.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "slot not freed");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }

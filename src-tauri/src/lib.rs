@@ -2,6 +2,7 @@ pub mod api;
 mod attachments;
 mod chat;
 mod claude_auth;
+mod confine;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use claude_auth::run_keychain_worker;
@@ -23,6 +24,7 @@ pub mod ipc;
 pub mod owner_file;
 mod mesh;
 pub mod net_bind;
+pub mod panic_log;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 mod portal_shortcuts;
 mod prefs;
@@ -2547,6 +2549,11 @@ async fn code_start_local(state: &AppState, id: String) -> anyhow::Result<()> {
             }
         }
     }
+    // Every start reloads the session, and the agent replays its conversation. Windows already
+    // showing that conversation (a stopped session opened read-only, a phone or another computer
+    // watching) set it aside first, as the Restart button does, so the replay replaces it instead
+    // of adding a second copy below it.
+    sink(code::acp::Envelope { code_session_id: id.clone(), event: code::acp::CodeEvent::Restarting {} });
     // `start` may block briefly while a previous agent for this session shuts down.
     tokio::task::spawn_blocking(move || code.start(sink, db, &dir, &id, message_bridge)).await??;
     Ok(())
@@ -4656,14 +4663,17 @@ impl mesh::RpcHandler for MeshRpc {
                 Ok(json!(note))
             }
             // Starting a session here for a phone, through its gateway.
-            "code.new_options" => gateway::new_session_options_local(state).await,
+            "code.new_options" => {
+                let roots = gateway::host_root_sets(&state.db, &p)?;
+                gateway::new_session_options_local(state, &roots).await
+            }
             "host.info" => Ok(gateway::host_info_local()),
             // A gateway whose link to this node was down: what the list shows for our sessions.
             "code.live" => gateway::live_hosted_here(state),
             // A gateway building `remote.session_status`: the status records of our sessions.
             "session.status" => session_status::hosted_records(state),
             "code.create" => gateway::create_local(state, &p).map(|s| json!(s)),
-            "fs.dirs" => gateway::list_dirs_local(p["path"].as_str()),
+            "fs.dirs" => gateway::list_dirs_local(p["path"].as_str(), &gateway::host_root_sets(&state.db, &p)?),
             // Phase 2: a gateway relays a share fetch HERE (the owning node). Only the opaque
             // token is accepted; expiry/revocation are enforced on this node, never the gateway.
             "share.get" => Ok(json!(shares::fetch_local(&state.shares, param(&p, "token")?).await)),
@@ -5415,6 +5425,9 @@ impl AppState {
 }
 
 pub fn init_tracing() {
+    // A panic leaves a record in `<data dir>/logs/panic.log` even when the process aborts
+    // from it (see `panic_log`); each entry point sets the data dir once it knows it.
+    panic_log::install();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("PATCHBAY_LOG").unwrap_or_else(|_| "info".into()),
