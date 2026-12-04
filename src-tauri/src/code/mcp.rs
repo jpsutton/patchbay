@@ -113,14 +113,39 @@ pub fn save(db: &Db, id: Option<String>, name: &str, enabled: bool, mut cfg: Mcp
 }
 
 pub fn delete(db: &Db, id: &str) -> Result<()> {
+    // One delete at a time: a second one must not run between this one's removals and its restores.
+    static DELETING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = DELETING.lock().unwrap_or_else(|e| e.into_inner());
+    // The secrets of this server as they are now, to put back if one of them will not leave the keychain.
+    let mut removed: Vec<(String, String)> = Vec::new();
+    let mut failed = Ok(());
     if let Some(s) = db.list_mcp_servers()?.into_iter().find(|s| s.id == id)
         && let Ok(cfg) = serde_json::from_value::<McpConfig>(s.config)
     {
-        for (section, list) in [("env", &cfg.env), ("header", &cfg.headers)] {
+        'sections: for (section, list) in [("env", &cfg.env), ("header", &cfg.headers)] {
             for kv in list.iter().filter(|kv| kv.secret) {
-                providers::keyring_delete(&secret_account(id, section, &kv.name));
+                let account = secret_account(id, section, &kv.name);
+                // A secret that cannot be read cannot be put back: stop before removing anything more.
+                let value = match providers::keyring_try_get(&account) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        failed = Err(anyhow!("could not remove from the keychain: could not read it first: {e}"));
+                        break 'sections;
+                    }
+                };
+                match providers::keyring_delete(&account).into_result() {
+                    Ok(()) => removed.extend(value.map(|v| (account, v))),
+                    Err(e) => failed = Err(e),
+                }
             }
         }
+    }
+    if failed.is_err() {
+        // The server stays listed, so it must keep working: restore what was already removed.
+        for (account, value) in removed {
+            let _ = providers::keyring_set(&account, &value);
+        }
+        return failed;
     }
     db.delete_mcp_server(id)
 }
@@ -251,6 +276,60 @@ mod tests {
         let (servers, _) = acp_servers(&db, McpSupport { http: true, sse: false }).unwrap();
         assert_eq!(servers.len(), 2);
         assert_eq!(servers[1]["type"], "http");
+    }
+
+    /// pb-20261203-25: a server whose secret the keychain would not remove stays listed, with the error.
+    #[test]
+    fn deleting_a_server_whose_secret_will_not_leave_the_keychain_fails_and_keeps_it() {
+        // The keychain names carry the process's scope, which the first test to open a folder sets: pin it
+        // first, or it can change between this test's own set and get.
+        providers::set_keyring_scope(Some("pb-test".into())).unwrap();
+        let dir = std::env::temp_dir().join(format!("pb-mcp-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("db.sqlite")).unwrap();
+        let cfg = McpConfig {
+            transport: "stdio".into(),
+            command: "x".into(),
+            env: vec![KeyValue { name: "TOKEN".into(), value: "mcp-secret-value".into(), secret: true, ..Default::default() }],
+            ..Default::default()
+        };
+        let s = save(&db, None, "with-secret", true, cfg).unwrap();
+        let account = secret_account(&s.id, "env", "TOKEN");
+        assert_eq!(providers::keyring_get(&account).as_deref(), Some("mcp-secret-value"), "the keychain took it");
+        crate::secret_vault::fail_vault_writes_on_this_thread(true);
+        let err = delete(&db, &s.id).unwrap_err().to_string();
+        crate::secret_vault::fail_vault_writes_on_this_thread(false);
+        assert!(err.starts_with("could not remove from the keychain"), "{err}");
+        assert!(!err.contains("mcp-secret-value"));
+        assert!(db.list_mcp_servers().unwrap().iter().any(|m| m.id == s.id), "the server stays listed");
+        assert_eq!(providers::keyring_get(&account).as_deref(), Some("mcp-secret-value"), "and so does its secret");
+        delete(&db, &s.id).unwrap();
+        assert!(db.list_mcp_servers().unwrap().is_empty());
+        assert_eq!(providers::keyring_get(&account), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A server that stays listed after a failed delete must keep ALL its secrets, not just those the keychain refused.
+    #[test]
+    fn a_failed_server_delete_puts_back_the_secrets_it_had_already_removed() {
+        providers::set_keyring_scope(Some("pb-test".into())).unwrap();
+        let dir = std::env::temp_dir().join(format!("pb-mcp-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("db.sqlite")).unwrap();
+        let kv = |n: &str, v: &str| KeyValue { name: n.into(), value: v.into(), secret: true, ..Default::default() };
+        let cfg = McpConfig { transport: "stdio".into(), command: "x".into(), env: vec![kv("A", "value-a"), kv("B", "value-b")], ..Default::default() };
+        let s = save(&db, None, "two-secrets", true, cfg).unwrap();
+        let (a, b) = (secret_account(&s.id, "env", "A"), secret_account(&s.id, "env", "B"));
+        // The first secret leaves the keychain, the second is refused: the first must come back.
+        crate::secret_vault::fail_one_vault_write_after(1);
+        let err = delete(&db, &s.id).unwrap_err().to_string();
+        assert!(err.starts_with("could not remove from the keychain"), "{err}");
+        assert_eq!(providers::keyring_get(&a).as_deref(), Some("value-a"), "restored");
+        assert_eq!(providers::keyring_get(&b).as_deref(), Some("value-b"), "never removed");
+        assert!(db.list_mcp_servers().unwrap().iter().any(|m| m.id == s.id), "the server stays listed");
+        delete(&db, &s.id).unwrap();
+        assert_eq!((providers::keyring_get(&a), providers::keyring_get(&b)), (None, None));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

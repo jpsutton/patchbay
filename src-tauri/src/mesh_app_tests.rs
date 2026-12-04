@@ -7269,6 +7269,43 @@ async fn a_mesh_question_answer_is_bound_to_its_session() {
     assert!(!a.state.code.questions.lock().unwrap().contains_key("card"));
 }
 
+/// pb-20261203-25: a provider command that cannot remove a key from the keychain fails and changes nothing else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn provider_commands_fail_cleanly_when_the_keychain_will_not_let_go_of_a_key() {
+    use crate::secret_vault::fail_vault_writes_on_this_thread as fail;
+    crate::providers::set_keyring_scope(Some("pb-test".into())).unwrap();
+    let a = node("alpha-kc");
+    let input = |name: &str, key: Option<&str>| ProviderInput {
+        id: Some("prov-kc".into()),
+        name: name.into(),
+        kind: db::ProviderKind::Anthropic,
+        base_url: "https://example.invalid".into(),
+        api_key: key.map(str::to_owned),
+        auth_mode: Default::default(),
+        claude_config_dir: None,
+        grok_home: None,
+        gemini_home: None,
+    };
+    save_provider(&a.state, input("first", Some("sk-kc-key"))).await.unwrap();
+    assert_eq!(crate::providers::load_key("prov-kc", None).as_deref(), Some("sk-kc-key"));
+    // Clearing the key while the keychain refuses: an error, the key stays, the provider keeps its old name.
+    fail(true);
+    let err = save_provider(&a.state, input("second", Some(""))).await.unwrap_err().0;
+    let del = delete_provider(&a.state, "prov-kc".into()).await.unwrap_err().0;
+    fail(false);
+    assert!(err.starts_with("could not remove from the keychain"), "{err}");
+    assert!(del.starts_with("could not remove from the keychain"), "{del}");
+    assert!(!err.contains("sk-kc") && !del.contains("sk-kc"));
+    let kept = a.state.db.get_provider("prov-kc").unwrap().unwrap().0;
+    assert_eq!(kept.name, "first", "a failed removal leaves the saved settings as they were");
+    assert_eq!(crate::providers::load_key("prov-kc", None).as_deref(), Some("sk-kc-key"), "the key is still there");
+    // The keychain back: the same commands go through.
+    save_provider(&a.state, input("second", Some(""))).await.unwrap();
+    assert_eq!(crate::providers::load_key("prov-kc", None), None);
+    delete_provider(&a.state, "prov-kc".into()).await.unwrap();
+    assert!(a.state.db.get_provider("prov-kc").unwrap().is_none());
+}
+
 /// pb-20261204-07: a test's simulated `start_agent` failure belongs to its own state. It used to be a
 /// process-wide flag, so it also failed another parallel test's start ("simulated start_agent failure").
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

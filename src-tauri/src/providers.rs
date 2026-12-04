@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{AuthMode, Db, Model, Provider, ProviderKind};
 
-use crate::secret_vault::{Os, Store, VAULT};
+use crate::secret_vault::{Deleted, Os, Store, VAULT};
 
 /// macOS keeps all of Patchbay's secrets in one keychain item (one prompt per update, see
 /// `secret_vault`); other systems keep one item per account. Tests run the combined path against
@@ -226,8 +226,9 @@ pub fn store_key(db: &Db, provider: &Provider, key: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn delete_key(provider_id: &str) {
-    keyring_delete(provider_id);
+/// Remove a provider's API key from the keychain; check the outcome before telling the user it is gone.
+pub fn delete_key(provider_id: &str) -> Deleted {
+    keyring_delete(provider_id)
 }
 
 pub fn load_key(provider_id: &str, inline: Option<&str>) -> Option<String> {
@@ -246,8 +247,13 @@ pub fn keyring_get(account: &str) -> Option<String> {
     store().get(&scoped(account))
 }
 
-pub fn keyring_delete(account: &str) {
-    store().delete(&scoped(account));
+/// Like `keyring_get`, but a read the keychain refused is an error, not a missing secret.
+pub fn keyring_try_get(account: &str) -> Result<Option<String>, String> {
+    store().try_get(&scoped(account))
+}
+
+pub fn keyring_delete(account: &str) -> Deleted {
+    store().delete(&scoped(account))
 }
 
 const WEB_SEARCH_ACCOUNT: &str = "web-search.brave";
@@ -281,7 +287,7 @@ pub fn set_web_search_key(db: &Db, key: &str) -> Result<()> {
 }
 
 pub fn clear_web_search_key(db: &Db) -> Result<()> {
-    keyring_delete(WEB_SEARCH_ACCOUNT);
+    keyring_delete(WEB_SEARCH_ACCOUNT).into_result()?;
     db.set_setting(WEB_SEARCH_INLINE, "")?;
     Ok(())
 }
@@ -460,7 +466,11 @@ impl crate::mesh::keys::KeyStore for Keyring {
         keyring_set(account, value)
     }
     fn delete(&self, account: &str) {
-        keyring_delete(account)
+        // Callers that must know use `delete_checked`; this one is for the mesh's cleanup.
+        let _ = keyring_delete(account);
+    }
+    fn delete_checked(&self, account: &str) -> Result<(), String> {
+        keyring_delete(account).into_result().map_err(|e| e.to_string())
     }
 }
 
@@ -503,7 +513,8 @@ pub fn set_extras(
         query: merge(&provider.kind, query, &old.query, "query parameter", false)?,
     };
     if next == Extras::default() {
-        keys.delete(&extras_account(provider_id));
+        // The names are only cleared once the secrets are really gone, or the UI says they are while they come back.
+        keys.delete_checked(&extras_account(provider_id)).map_err(|e| anyhow!(e))?;
     } else if !keys.set(&extras_account(provider_id), &serde_json::to_string(&next)?) {
         bail!("no keyring is available, and header values are never stored in the database");
     }
@@ -511,15 +522,16 @@ pub fn set_extras(
 }
 
 /// Remove a provider's extras (with the provider).
-pub fn delete_extras(keys: &dyn crate::mesh::keys::KeyStore, provider_id: &str) {
-    keys.delete(&extras_account(provider_id));
+pub fn delete_extras(keys: &dyn crate::mesh::keys::KeyStore, provider_id: &str) -> Result<()> {
+    keys.delete_checked(&extras_account(provider_id)).map_err(|e| anyhow!(e))
 }
 
 /// Delete a provider: its extras leave the keyring first, then the row (and its names) go.
 /// A node that learns of the deletion by sync does not run this, so its keyring entry stays (known
 /// limit, no cross-node cleanup in v1).
 pub fn delete_provider_with(db: &crate::db::Db, keys: &dyn crate::mesh::keys::KeyStore, provider_id: &str) -> Result<()> {
-    delete_extras(keys, provider_id);
+    // A keychain that will not let go of the extras keeps the provider listed: retry, rather than orphan them.
+    delete_extras(keys, provider_id)?;
     db.delete_provider(provider_id)
 }
 
@@ -1467,6 +1479,29 @@ mod tests {
         assert!(llm_config(&none).extra_headers.is_empty() && llm_config(&none).extra_query.is_empty());
     }
 
+    /// pb-20261203-25: extras are keychain secrets too; a delete that fails is an error and keeps the provider.
+    #[test]
+    fn extras_that_will_not_leave_the_keychain_fail_clearing_and_deleting_the_provider() {
+        // The names carry the process's keychain scope; pin it before the first keychain call (see the mcp test).
+        set_keyring_scope(Some("pb-test".into())).unwrap();
+        use super::*;
+        use crate::secret_vault::{fail_vault_writes_on_this_thread as fail, Os, Raw};
+        let (db, dir) = provider_in_temp_db();
+        assert!(Keyring.set(&extras_account("azure"), "{\"headers\":[],\"query\":[]}"));
+        Os.set(&scoped(&extras_account("azure")), "old-extras").unwrap();
+        fail(true);
+        let clear = set_extras(&db, &Keyring, "azure", &[], &[]).unwrap_err().to_string();
+        let del = delete_provider_with(&db, &Keyring, "azure").unwrap_err().to_string();
+        fail(false);
+        assert!(clear.starts_with("could not remove from the keychain"), "{clear}");
+        assert!(del.starts_with("could not remove from the keychain"), "{del}");
+        assert!(db.get_provider("azure").unwrap().is_some(), "the provider stays listed");
+        assert_eq!(Os.get(&scoped(&extras_account("azure"))), Ok(Some("old-extras".into())), "the old item stays");
+        delete_provider_with(&db, &Keyring, "azure").unwrap();
+        assert!(db.get_provider("azure").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn deleting_a_provider_removes_its_extras_from_the_keyring() {
         use super::*;
@@ -1847,14 +1882,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// pb-20261203-25: a keychain that refuses the combined item's write must not look like a removal.
+    #[test]
+    fn removing_a_key_reports_a_keychain_that_will_not_commit_and_keeps_the_old_item() {
+        // The names carry the process's keychain scope; pin it before the first keychain call (see the mcp test).
+        super::set_keyring_scope(Some("pb-test".into())).unwrap();
+        use crate::secret_vault::{fail_vault_writes_on_this_thread as fail, Os, Raw};
+        let (db, dir) = db_with_provider("prov-nodel");
+        assert!(super::keyring_set("prov-nodel", "sk-keep"));
+        super::set_web_search_key(&db, "brave-keep").unwrap();
+        // An old per-account item for each, as an install before the combined item has.
+        Os.set(&super::scoped("prov-nodel"), "sk-old").unwrap();
+        Os.set(&super::scoped(super::WEB_SEARCH_ACCOUNT), "brave-old").unwrap();
+        fail(true);
+        let err = super::delete_key("prov-nodel").into_result().unwrap_err().to_string();
+        let web = super::clear_web_search_key(&db).unwrap_err().to_string();
+        fail(false);
+        assert!(err.starts_with("could not remove from the keychain"), "{err}");
+        assert!(web.starts_with("could not remove from the keychain"), "{web}");
+        assert!(!err.contains("sk-") && !web.contains("brave-"), "no secret in the message");
+        assert_eq!(Os.get(&super::scoped("prov-nodel")), Ok(Some("sk-old".into())), "the old item stays");
+        assert_eq!(Os.get(&super::scoped(super::WEB_SEARCH_ACCOUNT)), Ok(Some("brave-old".into())));
+        assert_eq!(super::load_key("prov-nodel", None).as_deref(), Some("sk-keep"), "still stored");
+        // With the keychain back, the same removal succeeds and the key is gone.
+        super::clear_web_search_key(&db).unwrap();
+        assert_eq!(super::delete_key("prov-nodel"), super::Deleted::Removed);
+        assert_eq!(super::load_key("prov-nodel", None), None);
+        assert_eq!(super::web_search_key(&db).map(|k| k.1).filter(|s| *s == "keychain"), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn provider_keys_go_through_the_combined_item() {
+        super::set_keyring_scope(Some("pb-test".into())).unwrap(); // the names carry the process scope; pin it first
         let (db, dir) = db_with_provider("prov-vault");
         let p = db.list_providers().unwrap().remove(0).0;
         super::store_key(&db, &p, "sk-vault").unwrap();
         assert_eq!(super::load_key("prov-vault", None).as_deref(), Some("sk-vault"));
         assert!(db.list_providers().unwrap()[0].1.is_none(), "not stored inline when the keychain took it");
-        super::delete_key("prov-vault");
+        assert_eq!(super::delete_key("prov-vault"), super::Deleted::Removed);
         assert_eq!(super::load_key("prov-vault", None), None);
         let _ = std::fs::remove_dir_all(dir);
     }
