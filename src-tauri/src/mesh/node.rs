@@ -171,6 +171,10 @@ struct Sess {
     rtt: Option<u32>,
     /// Node that opened the connection (decides which of two simultaneous connections survives).
     opener: String,
+    /// Its Hello announced [`FEATURE_OBSERVER`] / [`FEATURE_SCOPES`]. A session without them must
+    /// never be sent an observer or scoped record, nor stay open once one exists (pb-20261204-13).
+    observer_ok: bool,
+    scopes_ok: bool,
 }
 
 struct Pending {
@@ -659,6 +663,12 @@ impl Mesh {
     #[cfg(test)]
     pub fn block_direct(&self, node: &str) {
         self.0.st.lock().unwrap().no_direct.insert(node.to_owned());
+    }
+
+    /// Undo `block_direct` (tests).
+    #[cfg(test)]
+    pub fn allow_direct(&self, node: &str) {
+        self.0.st.lock().unwrap().no_direct.remove(node);
     }
 
     /// Treat `node` as a computer that predates the observer role (tests).
@@ -1515,7 +1525,7 @@ impl Inner {
             {
                 send(&mut sec, &link, &Msg::DataKey { key: dk.encode() })?;
             }
-            return self.session(sec, link, theirs.node_id, theirs.name, opener, via, reach, token).await;
+            return self.session(sec, link, theirs.node_id, theirs.name, theirs.features, opener, via, reach, token).await;
         }
 
         // We are joining: wait for a member to admit us.
@@ -1564,7 +1574,7 @@ impl Inner {
                     self.learn_addrs(&theirs.node_id, addrs);
                     self.emit_status();
                     let opener = self.me.clone();
-                    return self.session(sec, link, theirs.node_id, theirs.name, opener, via, reach, token).await;
+                    return self.session(sec, link, theirs.node_id, theirs.name, theirs.features, opener, via, reach, token).await;
                 }
                 Some(_) => {}
             }
@@ -1741,7 +1751,7 @@ impl Inner {
             Some(()) => {
                 sec.set_max_message(handshake::MAX_MESSAGE);
                 let opener = theirs.node_id.clone();
-                self.session(sec, link, theirs.node_id, theirs.name, opener, None, None, token).await
+                self.session(sec, link, theirs.node_id, theirs.name, theirs.features, opener, None, None, token).await
             }
             None => Ok(()),
         }
@@ -1975,6 +1985,31 @@ impl Inner {
         Ok(members::list(&self.db)?.iter().any(|m| m.mesh_id == mesh_id && !m.is_removed() && m.is_observer()))
     }
 
+    /// Whether a peer with these features is unfit for this mesh as it stands now.
+    fn lacks_feature_for_mesh(&self, observer_ok: bool, scopes_ok: bool) -> Result<bool> {
+        let Some(mesh_id) = self.mesh_id() else { return Ok(false) };
+        Ok((!observer_ok && self.has_observer_member(&mesh_id)?) || (!scopes_ok && self.has_scoped_member(&mesh_id)?))
+    }
+
+    /// An observer or scoped record was just stored: close every open computer session whose Hello
+    /// lacked the matching feature, before any further batch reaches it.
+    fn drop_unsupporting_sessions(&self) {
+        let sessions: Vec<(String, bool, bool, CancellationToken)> = self
+            .st
+            .lock()
+            .unwrap()
+            .sessions
+            .iter()
+            .map(|(n, s)| (n.clone(), s.observer_ok, s.scopes_ok, s.kill.clone()))
+            .collect();
+        for (node, observer_ok, scopes_ok, kill) in sessions {
+            if self.lacks_feature_for_mesh(observer_ok, scopes_ok).unwrap_or(true) {
+                tracing::warn!("mesh: dropping {node}: it can't enforce this mesh's observers or scopes");
+                kill.cancel();
+            }
+        }
+    }
+
     fn has_scoped_member(&self, mesh_id: &str) -> Result<bool> {
         Ok(members::list(&self.db)?.iter().any(|m| m.mesh_id == mesh_id && !m.is_removed() && m.is_scoped()))
     }
@@ -2025,6 +2060,7 @@ impl Inner {
         if rec.is_scoped() {
             self.revoke_scoped_remote(&rec.node_id);
         }
+        self.drop_unsupporting_sessions();
         self.changed.send_modify(|v| *v += 1);
         // A phone gets no data key: it holds no secrets and syncs nothing.
         let data_key = match role {
@@ -2043,11 +2079,14 @@ impl Inner {
         mut link: Link,
         node: String,
         name: String,
+        features: Vec<String>,
         opener: String,
         via: Option<String>,
         url: Option<String>,
         token: CancellationToken,
     ) -> Result<()> {
+        let observer_ok = features.iter().any(|f| f == FEATURE_OBSERVER);
+        let scopes_ok = features.iter().any(|f| f == FEATURE_SCOPES);
         let (tx, mut rx) = mpsc::unbounded_channel();
         let kill = token.child_token();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -2071,7 +2110,7 @@ impl Inner {
             }
             if let Some(old) = st.sessions.insert(
                 node.clone(),
-                Sess { id, tx: tx.clone(), kill: kill.clone(), via: via.clone(), url: url.clone(), rtt: None, opener },
+                Sess { id, tx: tx.clone(), kill: kill.clone(), via: via.clone(), url: url.clone(), rtt: None, opener, observer_ok, scopes_ok },
             ) {
                 old.kill.cancel();
             }
@@ -2126,7 +2165,7 @@ impl Inner {
                         match m {
                             Msg::SyncVv { vv } => {
                                 peer_vv = Some(vv);
-                                self.push_ops(&mut sec, &link, peer_vv.as_mut().unwrap()).await?;
+                                self.push_ops(&mut sec, &link, peer_vv.as_mut().unwrap(), observer_ok, scopes_ok).await?;
                             }
                             Msg::SyncOps { ops, upto } => {
                                 if let Some(pv) = peer_vv.as_mut() {
@@ -2151,7 +2190,7 @@ impl Inner {
                     r = changed.changed() => {
                         if r.is_err() { return Ok(()) }
                         if let Some(pv) = peer_vv.as_mut() {
-                            self.push_ops(&mut sec, &link, pv).await?;
+                            self.push_ops(&mut sec, &link, pv, observer_ok, scopes_ok).await?;
                         }
                     }
                     _ = ping.tick() => {
@@ -2204,8 +2243,15 @@ impl Inner {
     }
 
     /// Send a peer every change it lacks, in batches.
-    async fn push_ops(&self, sec: &mut Secure, link: &Link, peer_vv: &mut VersionVector) -> Result<()> {
+    async fn push_ops(&self, sec: &mut Secure, link: &Link, peer_vv: &mut VersionVector, observer_ok: bool, scopes_ok: bool) -> Result<()> {
         loop {
+            // The records it would be sent may be an observer or a scoped phone it can't enforce.
+            // Refuse before the batch, however the record reached this computer; it reconnects and
+            // the per-Hello check refuses it (pb-20261204-13).
+            if self.lacks_feature_for_mesh(observer_ok, scopes_ok)? {
+                tracing::warn!("mesh: not syncing to a computer that can't enforce this mesh's observers or scopes");
+                bail!("this computer must be updated before it can sync with a mesh that has observers or scoped devices");
+            }
             let db = self.db.clone();
             let vv = peer_vv.clone();
             // Both reads under one lock, so no write can land between them.
@@ -2255,6 +2301,7 @@ impl Inner {
 
     fn after_apply(&self, applied: &Applied) {
         if applied.tables.contains("mesh_members") {
+            self.drop_unsupporting_sessions();
             let mut drop_nodes = Vec::new();
             for (t, pk) in &applied.rows {
                 if t != "mesh_members" {

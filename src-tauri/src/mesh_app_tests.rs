@@ -1513,6 +1513,64 @@ async fn a_member_downgraded_after_it_connected_is_refused_once_an_observer_exis
     assert!(!a.state.mesh.connected(&bn), "a downgraded member must not reconnect to a mesh with an observer");
 }
 
+/// A member replaced by a build without the observer role connects to a computer that has not yet
+/// received the observer's record. That computer must not sync the record to it once it arrives
+/// (the per-Hello check only reads the receiving computer's own member list), and drops the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_observer_record_is_never_synced_to_a_downgraded_member_over_an_open_session() {
+    let (a, b, c) = (node("alpha-lag"), node("bravo-lag"), node("charlie-lag"));
+    link(&a, &b).await;
+    let (an, bn, cn) = (a.state.mesh.node_id().to_owned(), b.state.mesh.node_id().to_owned(), c.state.mesh.node_id().to_owned());
+    let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
+    c.state.mesh.start();
+    until("C's listener", 5, || c.state.mesh.bound_port().is_some()).await;
+    c.state.mesh.join(&url, PASS, "c").unwrap();
+    until("join request", 10, || !a.state.mesh.status()["pending"].as_array().unwrap().is_empty()).await;
+    a.state.mesh.approve(&cn).await.unwrap();
+    until("C is a member", 10, || c.state.mesh.is_member()).await;
+    // B and C come back on the ports the others already know.
+    for n in [&b, &c] {
+        let port = n.state.mesh.bound_port().unwrap();
+        n.state.mesh.set_config(None, Some(&format!("127.0.0.1:{port}")), None).unwrap();
+    }
+    until("A sees B and C", 30, || a.state.mesh.connected(&bn) && a.state.mesh.connected(&cn)).await;
+    until("B and C see each other", 30, || b.state.mesh.connected(&cn)).await;
+    // B and C go offline; A admits an observer (both reported support while they were connected).
+    c.state.mesh.stop();
+    b.state.mesh.stop();
+    until("B and C drop", 15, || !a.state.mesh.connected(&cn) && !a.state.mesh.connected(&bn)).await;
+    let p = phone();
+    let pid = join_observer(&a, &p, "viewer").await;
+    let mut approved = false;
+    for _ in 0..100 {
+        if a.state.mesh.approve(&pid).await.is_ok() {
+            approved = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(approved, "A never approved the observer");
+    until("observer admitted", 10, || p.client.is_member()).await;
+    assert!(members::get(&b.state.db, &pid).unwrap().is_none(), "B was offline, so it has no record");
+    // B comes back as a build without the role; A refuses it, but C has no record yet.
+    b.state.mesh.pretend_legacy(&bn);
+    // C reaches B first, and A only afterwards.
+    a.state.mesh.block_direct(&cn);
+    c.state.mesh.block_direct(&an);
+    b.state.mesh.start();
+    c.state.mesh.start();
+    until("C accepts the downgraded B", 40, || c.state.mesh.connected(&bn)).await;
+    assert!(members::get(&c.state.db, &pid).unwrap().is_none(), "C must not hold the record yet");
+    a.state.mesh.allow_direct(&cn);
+    c.state.mesh.allow_direct(&an);
+    until("C receives the observer's record from A", 60, || members::get(&c.state.db, &pid).unwrap().is_some_and(|m| m.is_observer())).await;
+    until("C drops the downgraded B", 20, || !c.state.mesh.connected(&bn)).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(members::get(&b.state.db, &pid).unwrap().is_none(), "the downgraded member must never be handed the observer's record");
+    // Its next Hello is refused too.
+    assert!(!c.state.mesh.connected(&bn), "the downgraded member must not reconnect to a computer holding the observer");
+}
+
 /// Once a mesh has a scoped phone, a computer that predates scopes may not join: it would read the
 /// phone's synced record as a full member.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
