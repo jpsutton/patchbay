@@ -2101,6 +2101,11 @@ async fn run(
         }
         None => {
             use patchbay_agent::proc::NoWindow;
+            #[cfg(test)]
+            {
+                crate::test_support::isolate_agent_world();
+                crate::test_support::gate_launch("agent", &program.to_string_lossy(), &args).map_err(|e| anyhow!(e))?;
+            }
             let mut cmd = tokio::process::Command::new(&program);
             cmd.args(&args)
                 .current_dir(&cwd)

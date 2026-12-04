@@ -158,6 +158,8 @@ pub fn agent_prompt_preview(
     provider_prefix: Vec<String>,
     minify: Option<bool>,
 ) -> serde_json::Value {
+    #[cfg(test)]
+    crate::test_support::isolate_agent_world();
     let home = patchbay_agent::claude::home();
     let cwd = cwd
         .filter(|p| p.is_dir())
@@ -181,6 +183,8 @@ pub fn agent_prompt_preview(
 pub fn claude_overview(prefs: &crate::prefs::Preferences, cwd: Option<&Path>) -> serde_json::Value {
     use patchbay_agent::claude;
     use serde_json::json;
+    #[cfg(test)]
+    crate::test_support::isolate_agent_world();
     let home = claude::home();
     let home = home.as_deref().filter(|h| h.is_dir());
     let c = &prefs.claude_config;

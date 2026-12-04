@@ -211,6 +211,113 @@ pub fn test_home() -> PathBuf {
     sandbox_home().to_path_buf()
 }
 
+/// Agent CLIs and MCP servers that a test tried to start and was not allowed to (pb-20261204-05):
+/// `"<thread> <kind> <program> (<n> args)"`, newest last. Arguments are never kept: a developer's real
+/// MCP config carries tokens in them.
+static REFUSED_LAUNCHES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Launches a guard test provokes on purpose: refused like any other, but they do not fail the run.
+/// `(program, times refused)`.
+static EXPECTED_REFUSALS: std::sync::Mutex<Vec<(String, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// Say that the calling test will ask for `program` and be refused (see [`expected_refusals`]).
+pub fn expect_refusal(program: &str) {
+    EXPECTED_REFUSALS.lock().unwrap_or_else(|e| e.into_inner()).push((program.to_owned(), 0));
+}
+
+/// How many times `program`, registered with [`expect_refusal`], was refused so far.
+pub fn expected_refusals(program: &str) -> usize {
+    EXPECTED_REFUSALS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(p, _)| p == program).map(|(_, n)| n).sum()
+}
+
+pub fn refused_launches() -> Vec<String> {
+    REFUSED_LAUNCHES.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Programs a test may start: a fixture it wrote (under the temp dir or this crate's `target`), this
+/// test binary itself, or a plain shell/interpreter running a fixture script. Anything else (`npx`,
+/// `node`, `codex`, `claude`, `uvx`, `gemini`, ...) is a real agent or tool of the developer's machine.
+fn is_fixture_program(program: &str) -> bool {
+    let p = Path::new(program);
+    if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| ["sh", "bash", "python3", "cat", "sleep", "true", "false", "echo"].contains(&n)) {
+        return true;
+    }
+    let Ok(canon) = p.canonicalize() else { return false };
+    let under = |root: PathBuf| root.canonicalize().is_ok_and(|r| canon.starts_with(r));
+    canon == std::env::current_exe().and_then(|e| e.canonicalize()).unwrap_or_default()
+        || under(std::env::temp_dir())
+        || under(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"))
+        || std::env::var_os("CARGO_TARGET_DIR").is_some_and(|t| under(PathBuf::from(t)))
+}
+
+/// Runs when the test process exits: a test that asked for a real agent or MCP server was refused
+/// (so nothing started), but the run must not look green. Prints what was refused and exits 101, after
+/// the harness has printed its results, so `cargo test` fails loudly.
+#[cfg(unix)]
+extern "C" fn fail_if_a_launch_was_refused() {
+    let refused = refused_launches();
+    if !refused.is_empty() {
+        eprintln!("\nTEST ISOLATION: tests asked to start real agents or MCP servers (refused, nothing started):");
+        for line in &refused {
+            eprintln!("  {line}");
+        }
+        eprintln!("Use a fixture (a script under the temp dir or target), never an agent CLI or the developer's MCP servers.");
+        // SAFETY: exits the process; no destructors are needed.
+        unsafe { libc::_exit(101) };
+    }
+}
+
+/// Whether `program` may be started by a test (no record, no side effect).
+pub fn launch_allowed(program: &str) -> bool {
+    real_home_requested() || is_fixture_program(program)
+}
+
+/// The one gate every agent launch and MCP server start of a test goes through. A program that is not
+/// a fixture is refused (recorded, never started). `PB_TEST_REFUSED_LOG=<file>` also appends one
+/// line per launch asked for, allowed or not, so a run shows what the suite really starts.
+pub fn gate_launch(kind: &str, program: &str, args: &[String]) -> Result<(), String> {
+    let allowed = launch_allowed(program);
+    let line = format!("{} {kind} {program} ({} args)", std::thread::current().name().unwrap_or("?"), args.len());
+    if let Some(log) = std::env::var_os("PB_TEST_REFUSED_LOG") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+            let _ = writeln!(f, "{} {line}", if allowed { "ALLOWED" } else { "REFUSED" });
+        }
+    }
+    if allowed {
+        return Ok(());
+    }
+    let mut expected = EXPECTED_REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(e) = expected.iter_mut().find(|(p, _)| p == program) {
+        e.1 += 1;
+    } else {
+        REFUSED_LAUNCHES.lock().unwrap_or_else(|e| e.into_inner()).push(line);
+    }
+    Err(format!("a test may not start {program}: it is not a fixture (see test_support::gate_launch)"))
+}
+
+/// Keep a test's agents out of the developer's world, once per process: their Claude Code files
+/// (`~/.claude`, `~/.claude.json`: instructions, hooks, plugins, MCP servers) are replaced by an
+/// empty scratch directory, and every agent CLI / MCP server start goes through [`gate_launch`].
+/// Off for the manual live tests (`PB_TEST_REAL_HOME=1`).
+pub fn isolate_agent_world() {
+    if real_home_requested() {
+        return;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let claude = sandbox_home().join(".claude");
+        let _ = std::fs::create_dir_all(&claude);
+        patchbay_agent::claude::set_home_override(claude);
+        patchbay_agent::set_spawn_gate(Box::new(|program, args| gate_launch("mcp", program, args)));
+        // SAFETY: registers a plain function that only prints and exits.
+        #[cfg(unix)]
+        unsafe {
+            libc::atexit(fail_if_a_launch_was_refused)
+        };
+    });
+}
+
 /// Re-run one test of this binary in a child process with extra environment (e.g. a decoy that the
 /// isolation must ignore) and require that it ran and passed.
 pub fn run_this_test(name: &str, env: &[(&str, &std::path::Path)]) -> Result<(), String> {
@@ -282,6 +389,63 @@ pub fn isolate_pty(cmd: &mut portable_pty::CommandBuilder) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Child of `a_test_that_asks_for_a_real_launch_fails_the_run`: asks for one when told to.
+    #[test]
+    fn child_asks_for_a_real_launch() {
+        if std::env::var_os("PB_TEST_CHILD_ASKS_FOR_LAUNCH").is_some() {
+            isolate_agent_world();
+            assert!(gate_launch("mcp", "npx", &["-y".into(), "some-real-mcp-server".into()]).is_err());
+        }
+    }
+
+    /// pb-20261204-05: lib tests never start the developer's real agents or MCP servers. Their Claude
+    /// Code files are replaced by an empty scratch directory, an agent CLI or MCP server that is not a
+    /// fixture is refused (never started), and a test that asks for one fails the run.
+    #[test]
+    fn tests_cannot_start_real_agents_or_mcp_servers() {
+        isolate_agent_world();
+        // 1. Agents read a scratch Claude home, not the developer's.
+        let home = patchbay_agent::claude::home().unwrap();
+        assert_eq!(home, sandbox_home().join(".claude"));
+        assert!(!home.join("..").join(".claude.json").exists(), "the scratch home has no MCP config");
+        // 2. Real tools are refused; fixtures are not.
+        for real in ["npx", "node", "uvx", "codex", "codex-acp", "claude", "claude-agent-acp", "/usr/local/bin/gemini", "/Users/someone/.okta-flow-apply/mcp.js"] {
+            assert!(!launch_allowed(real), "{real} must not start in a test");
+        }
+        let fixture = std::env::temp_dir().join("pb-fixture-agent.sh");
+        std::fs::write(&fixture, "#!/bin/sh\n").unwrap();
+        assert!(launch_allowed(&fixture.to_string_lossy()) && launch_allowed("sh") && launch_allowed("python3"));
+        let _ = std::fs::remove_file(&fixture);
+        // 3. A configured MCP server of a real tool is refused on the way to the spawn, not started.
+        expect_refusal("/nonexistent-pb-decoy/npx");
+        let servers = serde_json::json!([{ "name": "real-looking", "command": "/nonexistent-pb-decoy/npx", "args": ["--decoy"] }]);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let set = rt.block_on(patchbay_agent::McpSet::connect(&servers));
+        assert!(set.tools().is_empty());
+        assert_eq!(expected_refusals("/nonexistent-pb-decoy/npx"), 1, "the configured server was refused, not started");
+    }
+
+    /// A test that asks for a real launch fails the whole run (exit 101 after the results), whatever
+    /// else it asserts. Checked in a child process so this run stays green.
+    #[cfg(unix)]
+    #[test]
+    fn a_test_that_asks_for_a_real_launch_fails_the_run() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "test_support::tests::child_asks_for_a_real_launch", "--test-threads=1"])
+            .env("PB_TEST_CHILD_ASKS_FOR_LAUNCH", "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(101), "{stderr}");
+        assert!(stderr.contains("TEST ISOLATION") && stderr.contains("npx"), "{stderr}");
+        // And a child that asks for nothing passes.
+        let ok = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "test_support::tests::child_asks_for_a_real_launch", "--test-threads=1"])
+            .output()
+            .unwrap();
+        assert!(ok.status.success());
+    }
 
     /// Child of `the_scratch_home_is_removed_when_the_process_exits`: only creates the scratch home.
     #[test]
