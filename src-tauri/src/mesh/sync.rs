@@ -913,6 +913,12 @@ fn apply_row(conn: &Connection, t: &Table, k: &str, ops: &[&Op], defaults: &dyn 
         .is_some();
 
     if let Some(del) = ops.iter().filter(|o| o.c == TOMBSTONE).max_by_key(|o| (o.h, o.o.clone())) {
+        // Worker provenance is monotonic while its session exists: a peer's tombstone for it is never applied
+        // (it would erase the recognition, and leave a tombstone that blocks the row for good). The row goes
+        // only with its session (FK cascade), so a refused session delete keeps it too.
+        if t.name == WORKER_PROVENANCE_TABLE {
+            return Ok(RowOutcome::Unchanged);
+        }
         // Only the host deletes a Code session everywhere; another node's remove stays there.
         if t.name == "code_sessions" && exists {
             let me = node_id(conn)?;
@@ -1726,6 +1732,25 @@ mod tests {
         sync(&a, &b);
         assert!(b.get_code_session(&s).unwrap().is_none());
         assert!(!synced_row(&b, &s), "the advisory row is deleted with its session");
+    }
+
+    /// Codex: a peer's tombstone for the advisory row must not erase the recognition, alone or alongside a session
+    /// delete the host refuses.
+    #[test]
+    fn a_peer_tombstone_cannot_erase_worker_provenance() {
+        let (a, b) = (temp_db(), temp_db());
+        let s = a.create_code_session("/w", None, "grok", "default").unwrap().id;
+        a.record_worker_provenance(&s).unwrap();
+        sync(&a, &b);
+        assert!(synced_row(&b, &s));
+        b.with_conn(|c| c.execute("UPDATE code_sessions SET host_node = (SELECT node_id FROM sync_meta) WHERE id = ?1", [&s])).unwrap();
+        let tomb = |t: &str, h| Op { t: t.into(), k: s.clone(), c: TOMBSTONE.into(), v: serde_json::Value::Null, h, o: "evil".into(), s: 1 };
+        b.with_conn(|c| apply(c, &[tomb(WORKER_PROVENANCE_TABLE, i64::MAX / 2)], &())).unwrap();
+        assert!(synced_row(&b, &s), "a bare tombstone is ignored");
+        // The same peer also tries to delete the session, which this host refuses: the row stays with it.
+        b.with_conn(|c| apply(c, &[tomb("code_sessions", i64::MAX / 2 + 1), tomb(WORKER_PROVENANCE_TABLE, i64::MAX / 2 + 1)], &())).unwrap();
+        assert!(b.get_code_session(&s).unwrap().is_some(), "the host keeps its session");
+        assert!(synced_row(&b, &s), "and its worker provenance");
     }
 
     /// The synced table is read ONLY by `classify_worker`: nothing that grants authority may read it.
