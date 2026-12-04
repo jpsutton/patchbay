@@ -122,12 +122,13 @@ fn pending_key(account: &str) -> String {
     format!("mesh.secret_removed.{account}")
 }
 
-/// Fail closed: a settings read that errors counts as pending, so a stale key is never sealed over a marker.
+/// `reseal` fails closed on a read error (counts as pending): a stale key is never sealed over a marker.
 fn pending(db: &Db, account: &str) -> bool {
-    match db.get_setting(&pending_key(account)) {
-        Ok(v) => v.as_deref() == Some("1"),
-        Err(_) => true,
-    }
+    pending_checked(db, account).unwrap_or(true)
+}
+
+fn pending_checked(db: &Db, account: &str) -> Result<bool> {
+    Ok(db.get_setting(&pending_key(account))?.as_deref() == Some("1"))
 }
 
 fn set_pending(db: &Db, account: &str, on: bool) -> Result<()> {
@@ -135,7 +136,8 @@ fn set_pending(db: &Db, account: &str, on: bool) -> Result<()> {
 }
 
 /// The user stored a new key for `account` on this computer: it may now replace a removal marker.
-/// An error is the caller's to show: a flag that stays set only means the new key does not sync yet.
+/// An error is the caller's to show: a flag that stays set means the new key does not sync, and a retry of the
+/// removal may delete it again.
 pub fn note_local_write(db: &Db, account: &str) -> Result<()> {
     set_pending(db, account, false)
 }
@@ -199,7 +201,8 @@ fn has_inline_key(db: &Db, account: &str) -> bool {
 /// Try again every marker whose local key is still there.
 pub fn retry_markers(db: &Db, keys: &dyn KeyStore) -> Result<()> {
     for (account, row) in rows(db)? {
-        if row.marker && pending(db, &account) && (keys.get(&account).is_some() || has_inline_key(db, &account)) {
+        // A read error skips this round instead of deleting: deleting is only right when the flag is known to be set.
+        if row.marker && pending_checked(db, &account).unwrap_or(false) && (keys.get(&account).is_some() || has_inline_key(db, &account)) {
             apply_marker(db, keys, &account);
         }
     }
@@ -588,5 +591,23 @@ mod tests {
         retry_markers(&b, &kb).unwrap(); // the keyring has nothing, the database copy still counts
         assert!(!has_inline_key(&b, "prov1"), "the database copy is removed too");
         let _ = dk;
+    }
+
+    #[test]
+    fn a_settings_error_skips_the_retry_instead_of_deleting_a_key() {
+        let b = temp_db("eb");
+        let kb = MemKeyStore::default();
+        provider(&b, "prov1");
+        write_marker(&b, "prov1", 1).unwrap();
+        kb.set("prov1", "sk-typed");
+        // The settings table cannot be read (simulated by renaming it away for the duration).
+        b.with_conn(|c| c.execute_batch("ALTER TABLE settings RENAME TO settings_away")).unwrap();
+        assert!(pending_checked(&b, "prov1").is_err());
+        assert!(pending(&b, "prov1"), "reseal fails closed");
+        retry_markers(&b, &kb).unwrap();
+        assert_eq!(kb.get("prov1").as_deref(), Some("sk-typed"), "a read error never deletes");
+        b.with_conn(|c| c.execute_batch("ALTER TABLE settings_away RENAME TO settings")).unwrap();
+        retry_markers(&b, &kb).unwrap();
+        assert_eq!(kb.get("prov1"), None, "with the flag readable the stale key goes");
     }
 }
