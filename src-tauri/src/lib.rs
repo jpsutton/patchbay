@@ -24,6 +24,7 @@ pub mod ipc;
 pub mod owner_file;
 mod mesh;
 pub mod net_bind;
+pub mod panic_log;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 mod portal_shortcuts;
 mod prefs;
@@ -5419,6 +5420,9 @@ impl AppState {
 }
 
 pub fn init_tracing() {
+    // A panic leaves a record in `<data dir>/logs/panic.log` even when the process aborts
+    // from it (see `panic_log`); each entry point sets the data dir once it knows it.
+    panic_log::install();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("PATCHBAY_LOG").unwrap_or_else(|_| "info".into()),

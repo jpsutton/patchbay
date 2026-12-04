@@ -334,6 +334,7 @@ fn main() -> Result<()> {
         return tokio::runtime::Runtime::new()?.block_on(mesh_cli(words, &args, &data_dir));
     }
 
+    patchbay_lib::panic_log::set_dir(&data_dir);
     patchbay_lib::init_tracing();
     patchbay_lib::fd_limit::raise_at_startup();
     let rt = tokio::runtime::Runtime::new()?;
