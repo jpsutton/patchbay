@@ -2340,23 +2340,23 @@ impl Inner {
     /// Send a peer every change it lacks, in batches.
     async fn push_ops(&self, sec: &mut Secure, link: &Link, peer_vv: &mut VersionVector, observer_ok: bool, scopes_ok: bool) -> Result<()> {
         loop {
-            // Before the read too: a record stored in the instant between read and check, and gone
-            // again before the check, is the only gap left (shortcut: store+remove within one read).
+            // Before the read too: a refusal here costs nothing. The check that decides is the one made on the
+            // batch's own snapshot below.
             if self.lacks_feature_for_mesh(observer_ok, scopes_ok)? {
                 bail!("this computer must be updated before it can sync with a mesh that has observers or scoped devices");
             }
             let db = self.db.clone();
             let vv = peer_vv.clone();
-            // Both reads under one lock, so no write can land between them.
-            let (mine, batch) = tokio::task::spawn_blocking(move || {
-                db.with_conn(|c| -> Result<_> { Ok((sync::version_vector(c)?, sync::ops_since(c, &vv, SYNC_BATCH)?)) })
+            let (me, peer) = (self.me.clone(), sync::PeerFeatures { observers: observer_ok, scopes: scopes_ok });
+            // The reads AND the feature check under one lock, on one snapshot: the batch may hold an
+            // observer or a scoped phone this peer can't enforce, and no write (a removal included) can
+            // land between the read and the check that judges it (pb-20261204-26). The peer reconnects
+            // and the per-Hello check refuses it (pb-20261204-13).
+            let (mine, batch, lacks) = tokio::task::spawn_blocking(move || {
+                db.with_conn(|c| sync::read_batch_for(c, &vv, SYNC_BATCH, &me, peer))
             })
             .await??;
-            // The batch may hold an observer or a scoped phone this peer can't enforce. Checked after
-            // the read: a record stored in between is then in the database, so the check sees it,
-            // however it reached this computer. The peer reconnects and the per-Hello check refuses
-            // it (pb-20261204-13).
-            if self.lacks_feature_for_mesh(observer_ok, scopes_ok)? {
+            if lacks {
                 tracing::warn!("mesh: not syncing to a computer that can't enforce this mesh's observers or scopes");
                 bail!("this computer must be updated before it can sync with a mesh that has observers or scoped devices");
             }
