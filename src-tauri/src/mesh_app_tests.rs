@@ -99,6 +99,18 @@ async fn until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
     }
 }
 
+/// What a node's mesh looks like, for a timeout message: whether it listens (and on what), its problem, who it sees.
+fn mesh_diag(n: &Node) -> String {
+    let st = n.state.mesh.status();
+    let seen: Vec<String> = st["members"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|m| format!("{}={}", m["name"].as_str().unwrap_or("?"), m["connected"]))
+        .collect();
+    format!("running={} port={} listen={} problem={} members=[{}]", st["running"], st["port"], st["listen"], st["problem"], seen.join(" "))
+}
+
 async fn link(a: &Node, b: &Node) {
     a.state.mesh.create(PASS, "a").unwrap();
     until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
@@ -1571,9 +1583,25 @@ async fn an_observer_record_is_never_synced_to_a_downgraded_member_over_an_open_
     // which has no record yet, accepts its Hello.
     a.state.mesh.stop();
     b.state.mesh.pretend_legacy(&bn);
-    b.state.mesh.start();
+    // C listens before B starts, so B's first dial (the one `start` makes at once) reaches it. Starting
+    // both together made that first dial hit a computer that was not listening yet, which costs a 2 s
+    // backoff and then waits for the next 3 s dial round; under load such failures stack (2+4+8+16 s)
+    // and used up the 40 s below (pb-20261204-34). Which side opens the link is unchanged: B, inbound at C.
     c.state.mesh.start();
-    until("C accepts the downgraded B", 40, || c.state.mesh.connected(&bn)).await;
+    until("C's listener", 10, || c.state.mesh.bound_port().is_some()).await;
+    b.state.mesh.start();
+    {
+        let t0 = std::time::Instant::now();
+        while !c.state.mesh.connected(&bn) {
+            assert!(
+                t0.elapsed() < Duration::from_secs(40),
+                "timed out waiting for C accepts the downgraded B; B: {}; C: {}",
+                mesh_diag(&b),
+                mesh_diag(&c)
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
     assert!(members::get(&c.state.db, &pid).unwrap().is_none(), "C must not hold the record yet");
     // A returns: C syncs from it and must not pass the record on to B.
     a.state.mesh.start();
