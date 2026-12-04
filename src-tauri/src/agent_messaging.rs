@@ -994,7 +994,7 @@ fn tools_list_for(can_steer: bool) -> Value {
     ];
     tools.push(json!({
         "name": TOOL_CREATE,
-        "description": "Start a new Patchbay Code session on this computer, in an existing folder, and send it a first prompt (a brief). It appears in Patchbay like any session and has your agent, model and approval mode unless you pass agent or model (find valid models with list_agent_models); it never gets looser approvals than yours. It returns its sessionId: use send_agent_message to follow up, and it can message you back. Limits: at most 5 of the sessions you created may be running at once (archive or stop one to free a slot), and a session created this way can create only one level deeper. Pass purpose \"successor\" to create your own replacement: it does not count toward the 5, but you may have only one unarchived successor at a time (archive the previous one first). Create a session only when the user asked for one or the work clearly needs a separate session.",
+        "description": "Start a new Patchbay Code session on this computer, in an existing folder, and send it a first prompt (a brief). It appears in Patchbay like any session and has your agent, model and approval mode unless you pass agent or model (find valid models with list_agent_models); it never gets looser approvals than yours. It returns its sessionId: use send_agent_message to follow up, and it can message you back. Limits: at most 5 of the sessions you created may be running at once (archive or stop one to free a slot), and a session created this way can create only one level deeper. Pass purpose \"successor\" to create your own replacement: it does not count toward the 5, but a desk and its successors may have at most 2 unarchived at once (a person archives the earlier desk first), and only a session a person started may name one. Create a session only when the user asked for one or the work clearly needs a separate session.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1003,7 +1003,7 @@ fn tools_list_for(can_steer: bool) -> Value {
                 "title": { "type": "string", "description": "Optional session title; defaults to one taken from the prompt." },
                 "agent": { "type": "string", "description": "Optional coding agent id; defaults to your agent." },
                 "model": { "type": "string", "description": "Optional model key or id (pb-<id> or bare), as listed by list_agent_models; defaults to your model. Only applies to the patchbay and grok agents and is refused for any other. The agent defaults to yours, so a session on another agent that passes model must also pass agent." },
-                "purpose": { "type": "string", "enum": ["successor"], "description": "Optional. Omit for an ordinary session. \"successor\" makes your own replacement: it is outside the limit of 5 running sessions, and only one unarchived successor may exist at a time." }
+                "purpose": { "type": "string", "enum": ["successor"], "description": "Optional. Omit for an ordinary session. \"successor\" makes your own replacement: it is outside the limit of 5 running sessions; a desk and its successors may have at most 2 unarchived at once." }
             },
             "required": ["cwd", "prompt"],
             "additionalProperties": false

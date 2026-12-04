@@ -1044,16 +1044,15 @@ pub(crate) async fn archive_code_session(state: &AppState, id: &str, archived: b
             None => stop_with_notices(state, id, "the session was archived").await,
         }
     }
-    // Restoring a successor must not leave its creator with two unarchived ones (checked under the
-    // creator's lock, as a create is).
+    // Restoring a member of a successor lineage must not leave it with three unarchived desks (checked
+    // under the lineage's lock, as a create is). A session that never was in one has no others.
     let mut _slot = None;
-    if !archived
-        && let Some(creator) = state.db.get_code_session(id)?.and_then(|s| s.created_by)
-        && state.db.is_successor(id)?
-    {
-        _slot = Some(creator_slot_lock(&creator).await);
-        if state.db.unarchived_successors_created_by(&creator)?.iter().any(|s| s != id) {
-            anyhow::bail!("a session may have only one successor at a time; archive the other successor first");
+    if !archived {
+        let root = state.db.lineage_of(id)?.unwrap_or_else(|| id.to_owned());
+        _slot = Some(creator_slot_lock(&root).await);
+        let others: Vec<String> = state.db.unarchived_in_lineage(&root)?.into_iter().filter(|s| s != id).collect();
+        if others.len() >= MAX_DESKS_PER_LINEAGE as usize {
+            return Err(lineage_full(state, &others[0]));
         }
     }
     state.db.set_code_session_archived(id, archived)?;
@@ -3201,6 +3200,15 @@ async fn deliver_agent_message_local(
 /// stopped ones don't count, pb-20261107-12).
 pub(crate) const MAX_CREATED_SESSIONS: i64 = 5;
 
+/// Unarchived desks one successor lineage may have at once (a desk and the successor running alongside it).
+const MAX_DESKS_PER_LINEAGE: i64 = 2;
+
+/// The refusal for a lineage that is full, naming the desk to archive.
+fn lineage_full(state: &AppState, other: &str) -> anyhow::Error {
+    let title = state.db.get_code_session(other).ok().flatten().map(|s| s.title).unwrap_or_else(|| other.to_owned());
+    anyhow::anyhow!("Archive '{title}' first: a desk can have only one successor running alongside it.")
+}
+
 /// The lock every start that counts toward `creator`'s cap holds from its cap check until the agent is
 /// running (a create, or a message waking a stopped child), so two of them cannot both pass at one short.
 async fn creator_slot_lock(creator: &str) -> tokio::sync::OwnedMutexGuard<()> {
@@ -3334,8 +3342,16 @@ pub(crate) async fn create_agent_session_for(
     if prompt.len() > 16 * 1024 {
         anyhow::bail!("prompt is longer than 16 KiB");
     }
-    // One create at a time per creator, so parallel tool calls can't all pass the cap check.
+    // One create at a time per creator, so parallel tool calls can't all pass the cap check. A successor is
+    // also checked against its lineage, so that count and the write sit under ONE lock keyed by the lineage
+    // root (a lineage's desks create from different creators). The root never changes, so it is read first;
+    // the creator's own lock is taken before it (the creator may be the root: then it is one lock).
+    let lineage_root = if successor { Some(state.db.lineage_of(creator_id)?.unwrap_or_else(|| creator_id.to_owned())) } else { None };
     let _one_at_a_time = creator_slot_lock(creator_id).await;
+    let _lineage = match &lineage_root {
+        Some(r) if r != creator_id => Some(creator_slot_lock(r).await),
+        _ => None,
+    };
     let creator = state
         .db
         .get_code_session(creator_id)?
@@ -3367,20 +3383,30 @@ pub(crate) async fn create_agent_session_for(
             );
         }
     }
+    // Effective depth: the non-successor hops up the `created_by` chain (a successor adds none, so a desk
+    // and its successors all stay at 0).
     let mut depth = 0;
-    let mut up = creator.created_by.clone();
-    while let Some(id) = up {
-        depth += 1;
-        if depth >= MAX_CREATE_DEPTH {
-            anyhow::bail!("sessions created by agents can't create sessions beyond depth {MAX_CREATE_DEPTH}");
+    let mut cur = creator.clone();
+    while let Some(parent) = cur.created_by.clone() {
+        if !state.db.is_successor(&cur.id)? {
+            depth += 1;
+            if depth >= MAX_CREATE_DEPTH {
+                anyhow::bail!("sessions created by agents can't create sessions beyond depth {MAX_CREATE_DEPTH}");
+            }
         }
-        up = state.db.get_code_session(&id)?.and_then(|s| s.created_by);
+        let Some(next) = state.db.get_code_session(&parent)? else { break };
+        cur = next;
     }
-    // Workers a team dispatched are that team's pool, counted there (teams/dispatch.rs). A successor
-    // is outside the cap but limited to one per creator (checked under the creator's lock, held to the end).
-    if successor {
-        if !state.db.unarchived_successors_created_by(creator_id)?.is_empty() {
-            anyhow::bail!("a session may have only one successor at a time; archive the previous successor first");
+    // Workers a team dispatched are that team's pool, counted there (teams/dispatch.rs). A successor is
+    // outside the cap but limited by its lineage (checked under the lineage lock, held to the end); only
+    // a desk a person started (effective depth 0) may name one.
+    if let Some(root) = &lineage_root {
+        if depth > 0 {
+            anyhow::bail!("only a desk started by a person can name a successor");
+        }
+        let others: Vec<String> = state.db.unarchived_in_lineage(root)?.into_iter().filter(|s| s != creator_id).collect();
+        if !others.is_empty() {
+            return Err(lineage_full(state, &others[0]));
         }
     } else {
         ensure_creator_slot(state, creator_id)?;
@@ -3428,7 +3454,7 @@ pub(crate) async fn create_agent_session_for(
         state.db.set_code_session_permission_mode(&session.id, &creator.permission_mode)?;
         state.db.set_code_session_created_by(&session.id, creator_id)?;
         if successor {
-            state.db.set_code_session_successor(&session.id)?;
+            state.db.set_code_session_successor(&session.id, lineage_root.as_deref().unwrap_or(creator_id))?;
         }
         if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
             let t = teams::strip_forged_tags(t);

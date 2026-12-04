@@ -142,16 +142,24 @@ permission mode, agent and model unless `agent` or `model` are passed.
   and team-dispatched workers never count. Checked under a per-creator lock so
   parallel calls can't pass it together.
 - **Successor.** `purpose: "successor"` (a desk making its own replacement) is outside that cap, so a desk
-  with five live workers can still create one. A creator may have ONE unarchived successor, running or
-  not; archiving it frees the limit ("a session may have only one successor at a time; archive the
-  previous successor first"). It is an ordinary child otherwise: `created_by` is the creator (audit),
-  depth 1, so it can create its own children and the depth rule is unchanged. Waking a stopped
-  successor is not capped either. Stored as `code_sessions.created_purpose` (NULL = ordinary), not
-  mesh-synced, like `created_by`. Any other `purpose` value is refused.
-  Limit: the one-successor rule is enforced on the creator's own node (create and local restore). An
-  archive or restore of the successor made on another computer arrives by mesh sync, which neither
-  checks the rule nor stops the agent first (the same holds for the 5-child cap), so there a second
-  unarchived successor is possible; archive the extra one.
+  with five live workers can still create one. Succession can go on hop after hop, bounded per LINEAGE
+  (the first desk and every successor descended from it, recorded as `code_sessions.lineage` = the root
+  desk's id): at most 2 UNARCHIVED desks at once, running or not, the root included. A successor can name
+  its own only after a person archives the earlier desk, and restoring a member that would make 3 is
+  refused: "Archive '<title>' first: a desk can have only one successor running alongside it." The count
+  and the write sit under one lock keyed by the lineage root; a deleted row counts as archived. Nothing
+  stops the OLD desk from creating (protocol only). Depth counts only non-successor hops up the
+  `created_by` chain, so a desk and all its successors stay at depth 0 and their ordinary children are
+  depth 1 as usual; only a session at effective depth 0 may name a successor ("only a desk started by a
+  person can name a successor"). `created_by` is the immediate predecessor (audit); the permission mode
+  ceiling flows down `created_by` as for any child; if `created_by` is cleared the session is a plain
+  root at depth 0 and keeps its `lineage`. Waking a stopped successor is not capped. Stored as
+  `code_sessions.created_purpose` (NULL = ordinary) and `lineage`, not mesh-synced, like `created_by`.
+  Any other `purpose` value is refused.
+  Limit: the rule is enforced on the creator's own node (create and local restore). An archive or restore
+  made on another computer arrives by mesh sync, which neither checks the lineage count nor stops the
+  agent first (the same holds for the 5-child cap), so there a lineage can hold a third unarchived desk;
+  archive the extra one.
   A session created by an agent that was itself created by an
   agent cannot create, so chains stop at depth 2.
 If the new session's agent fails to start or the brief can't be sent, the half-made session is deleted so
