@@ -223,6 +223,11 @@ pub fn store_key(db: &Db, provider: &Provider, key: &str) -> Result<()> {
         tracing::warn!(provider = %provider.id, "keyring unavailable; storing key in database");
         db.upsert_provider(provider, Some(key))?;
     }
+    // Only once the key is really stored: a key typed here after a mesh removal may replace the removal
+    // marker (see mesh::secrets::write_marker); a failed write must leave the marker's guard in place.
+    crate::mesh::secrets::note_local_write(db, &provider.id).map_err(|e| {
+        anyhow!("The key was saved, but could not be marked as newer than a removal made on another computer ({e:#}); it may be removed again. Save it again to retry.")
+    })?;
     Ok(())
 }
 
