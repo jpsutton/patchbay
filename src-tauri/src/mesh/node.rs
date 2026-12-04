@@ -37,6 +37,8 @@ const RING_IDLE: Duration = Duration::from_secs(2 * 3600);
 const DATA_KEY: &str = "mesh:data_key";
 const SYNC_BATCH: usize = 2000;
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
+/// First wait before retrying a listen that bound nothing (doubles up to `RESCAN`).
+const BIND_RETRY_FIRST: Duration = Duration::from_millis(250);
 /// How long a chat stream may go quiet after its streamer disconnects before it is saved as
 /// interrupted.
 const STREAM_GRACE_MS: i64 = if cfg!(test) { 1_000 } else { 15_000 };
@@ -118,6 +120,10 @@ struct State {
     /// gateway refuses them, and this lets a test exercise what they are sent).
     #[cfg(test)]
     serve_folders: bool,
+    /// How many peers a node pretending to be legacy has refused for their protocol version (tests): proof that a peer
+    /// dialed and was turned away, not merely that nothing happened.
+    #[cfg(test)]
+    legacy_refusals: u32,
     /// Whether each computer's LAST Hello announced [`FEATURE_SECRET_REMOVAL`], kept in memory too, so a failed
     /// settings write can never leave an earlier "supported" standing after a downgrade.
     secret_removal_seen: HashMap<String, bool>,
@@ -683,6 +689,12 @@ impl Mesh {
         self.0.st.lock().unwrap().legacy_peers.insert(node.to_owned());
     }
 
+    /// How many peers this node, pretending to be legacy, has refused for their protocol version (tests).
+    #[cfg(test)]
+    pub fn legacy_refusals_for_test(&self) -> u32 {
+        self.0.st.lock().unwrap().legacy_refusals
+    }
+
     /// Undo `pretend_legacy` (tests).
     #[cfg(test)]
     pub fn forget_legacy(&self, node: &str) {
@@ -1134,6 +1146,7 @@ impl Inner {
         };
         let mut binder = Binder::new(want);
         let mut shown: Option<(Option<u16>, Option<String>)> = None;
+        let mut retry = BIND_RETRY_FIRST;
         loop {
             let result = binder
                 .sync(|listener| {
@@ -1146,21 +1159,33 @@ impl Inner {
             }
             let state = match result {
                 Ok(()) => (binder.port(), None),
-                Err(e) => {
-                    tracing::warn!("mesh: cannot listen on {addr}: {e:#}");
-                    (None, Some(format!("{e:#}")))
-                }
+                Err(e) => (None, Some(format!("{e:#}"))),
             };
             if shown.as_ref() != Some(&state) {
+                if let Some(e) = &state.1 {
+                    tracing::warn!("mesh: cannot listen on {addr}: {e}");
+                }
                 *self.bound_port.lock().unwrap() = state.0;
                 self.st.lock().unwrap().listen_error = state.1.clone();
                 self.check_problem();
                 self.emit_status();
                 shown = Some(state);
             }
+            // Nothing bound: retry soon, backing off to `RESCAN`. The port is often still held by the
+            // listener this node just replaced (a restart aborts its accept task, which drops the socket a
+            // moment later), and waiting a whole `RESCAN` for that left the node unreachable for 10 s
+            // (pb-20261204-34).
+            let wait = if shown.as_ref().is_some_and(|s| s.1.is_some()) {
+                let w = retry;
+                retry = (retry * 2).min(RESCAN);
+                w
+            } else {
+                retry = BIND_RETRY_FIRST;
+                RESCAN
+            };
             tokio::select! {
                 _ = token.cancelled() => return,
-                _ = tokio::time::sleep(RESCAN) => {}
+                _ = tokio::time::sleep(wait) => {}
             }
         }
     }
@@ -1532,7 +1557,18 @@ impl Inner {
             Some(mesh_id) => members::get(&self.db, &theirs.node_id)?.is_some_and(|m| m.mesh_id == mesh_id && !m.is_removed() && m.is_scoped()),
             None => false,
         };
-        if theirs.version != super::wire::expected_version_scoped(theirs.role.as_deref(), scoped) {
+        let expected = super::wire::expected_version_scoped(theirs.role.as_deref(), scoped);
+        // A build that predates the observer role (and so scopes) demands version 1 exactly, from everyone, and does so
+        // before `remote_conn` (`git show b91726c6^:src-tauri/src/mesh/node.rs`, `theirs.version != PROTOCOL_VERSION`):
+        // a phone speaking 2 or 3 is turned away before anything of its (its record in the Hello) is read. Tests model
+        // that with `pretend_legacy` on the node itself.
+        #[cfg(test)]
+        let expected = if self.st.lock().unwrap().legacy_peers.contains(&self.me) { PROTOCOL_VERSION } else { expected };
+        if theirs.version != expected {
+            #[cfg(test)]
+            if self.st.lock().unwrap().legacy_peers.contains(&self.me) {
+                self.st.lock().unwrap().legacy_refusals += 1;
+            }
             bail!("peer speaks mesh protocol {}", theirs.version);
         }
         if ticket_node.as_ref().is_some_and(|n| n != &theirs.node_id) {
@@ -2393,23 +2429,23 @@ impl Inner {
     /// Send a peer every change it lacks, in batches.
     async fn push_ops(&self, sec: &mut Secure, link: &Link, peer_vv: &mut VersionVector, observer_ok: bool, scopes_ok: bool) -> Result<()> {
         loop {
-            // Before the read too: a record stored in the instant between read and check, and gone
-            // again before the check, is the only gap left (shortcut: store+remove within one read).
+            // Before the read too: a refusal here costs nothing. The check that decides is the one made on the
+            // batch's own snapshot below.
             if self.lacks_feature_for_mesh(observer_ok, scopes_ok)? {
                 bail!("this computer must be updated before it can sync with a mesh that has observers or scoped devices");
             }
             let db = self.db.clone();
             let vv = peer_vv.clone();
-            // Both reads under one lock, so no write can land between them.
-            let (mine, batch) = tokio::task::spawn_blocking(move || {
-                db.with_conn(|c| -> Result<_> { Ok((sync::version_vector(c)?, sync::ops_since(c, &vv, SYNC_BATCH)?)) })
+            let (me, peer) = (self.me.clone(), sync::PeerFeatures { observers: observer_ok, scopes: scopes_ok });
+            // The reads AND the feature check under one lock, on one snapshot: the batch may hold an
+            // observer or a scoped phone this peer can't enforce, and no write (a removal included) can
+            // land between the read and the check that judges it (pb-20261204-26). The peer reconnects
+            // and the per-Hello check refuses it (pb-20261204-13).
+            let (mine, batch, lacks) = tokio::task::spawn_blocking(move || {
+                db.with_conn(|c| sync::read_batch_for(c, &vv, SYNC_BATCH, &me, peer))
             })
             .await??;
-            // The batch may hold an observer or a scoped phone this peer can't enforce. Checked after
-            // the read: a record stored in between is then in the database, so the check sees it,
-            // however it reached this computer. The peer reconnects and the per-Hello check refuses
-            // it (pb-20261204-13).
-            if self.lacks_feature_for_mesh(observer_ok, scopes_ok)? {
+            if lacks {
                 tracing::warn!("mesh: not syncing to a computer that can't enforce this mesh's observers or scopes");
                 bail!("this computer must be updated before it can sync with a mesh that has observers or scoped devices");
             }
