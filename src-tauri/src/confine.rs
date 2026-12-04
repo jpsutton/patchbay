@@ -66,8 +66,11 @@ mod tests {
         assert!(confine_to_roots(&r, &root).is_ok(), "the root itself");
         assert!(confine_to_roots(&r, &root.join("a/b")).is_ok());
         assert!(confine_to_roots(&r, &root.join("a/b/..")).is_ok(), "`..` that stays inside");
-        assert!(confine_to_roots(&r, Path::new(&format!("{}/a/", root.display()))).is_ok(), "trailing slash");
-        assert!(confine_to_roots(&[format!("{}/", root.display())], &root.join("a")).is_ok(), "root with a trailing slash");
+        // tmp() is canonical, which on Windows is `\\?\C:\..`: a verbatim path takes no `/` as a separator,
+        // so the trailing-slash inputs are built from the plain form of the root.
+        let plain = crate::win_path::strip_windows_verbatim(root.clone()).unwrap_or_else(|| root.clone());
+        assert!(confine_to_roots(&r, Path::new(&format!("{}/a/", plain.display()))).is_ok(), "trailing slash");
+        assert!(confine_to_roots(&[format!("{}/", plain.display())], &root.join("a")).is_ok(), "root with a trailing slash");
     }
 
     #[test]
