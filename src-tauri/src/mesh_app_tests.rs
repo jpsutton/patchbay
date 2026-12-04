@@ -99,6 +99,23 @@ async fn until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
     }
 }
 
+/// pb-20261204-34: a node whose configured port is held for a moment (a restart's old accept task drops its
+/// socket a moment after `stop`) must listen again within seconds, not after a whole 10 s rescan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listener_whose_port_is_briefly_taken_binds_again_within_seconds() {
+    let a = node("alpha-bind-retry");
+    let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = holder.local_addr().unwrap().port();
+    a.state.mesh.set_config(None, Some(&format!("127.0.0.1:{port}")), None).unwrap();
+    a.state.mesh.create(PASS, "a").unwrap();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(a.state.mesh.bound_port(), None, "the port is held, so nothing is bound yet");
+    drop(holder);
+    let t0 = std::time::Instant::now();
+    until("the listener binds the freed port", 5, || a.state.mesh.bound_port() == Some(port)).await;
+    assert!(t0.elapsed() < Duration::from_secs(4), "took {:?}", t0.elapsed());
+}
+
 /// What a node's mesh looks like, for a timeout message: whether it listens (and on what), its problem, who it sees.
 fn mesh_diag(n: &Node) -> String {
     let st = n.state.mesh.status();
