@@ -248,7 +248,7 @@ fn is_fixture_program(program: &str, args: &[String]) -> bool {
     // the fixture roots) or a short inline script that names no real tool. shortcut: that word list is
     // a net for the obvious, not a sandbox; a hostile test could still hide a command from it.
     if ["sh", "bash"].contains(&base) || base.starts_with("python") {
-        let mut inline = false;
+        let (mut inline, mut script_seen) = (false, false);
         for a in args {
             if inline {
                 inline = false;
@@ -257,8 +257,16 @@ fn is_fixture_program(program: &str, args: &[String]) -> bool {
                 }
             } else if a == "-c" {
                 inline = true;
-            } else if a.contains('/') && !a.starts_with('-') && !under_fixture_root(Path::new(a)) {
+                script_seen = true;
+            } else if a == "-m" {
                 return false;
+            } else if !a.starts_with('-') && !script_seen {
+                // First plain argument is the script: it must be a real file under a fixture root
+                // (a relative name or a module would resolve against the developer's machine).
+                script_seen = true;
+                if !under_fixture_root(Path::new(a)) {
+                    return false;
+                }
             }
         }
         return true;
@@ -478,6 +486,7 @@ mod tests {
         assert!(!launch_allowed("sh", &args(&["-c", "npx -y some-real-mcp-server"])));
         assert!(!launch_allowed("/bin/bash", &args(&["-c", "exec /Users/me/.okta-flow-apply/mcp.js"])));
         assert!(!launch_allowed("python3", &args(&["/Users/me/real-server.py"])));
+        assert!(!launch_allowed("python3", &args(&["server.py"])) && !launch_allowed("python3", &args(&["-m", "some_mcp"])));
         assert!(launch_allowed("/bin/sh", &args(&["-c", "sleep 600 & wait"])));
         let fixture = std::env::temp_dir().join("pb-fixture-agent.sh");
         std::fs::write(&fixture, "#!/bin/sh\n").unwrap();
