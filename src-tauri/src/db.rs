@@ -297,6 +297,13 @@ END;
 "#,
     // Member scope (a limit on a phone), signed into the record. NULL = unscoped.
     "ALTER TABLE mesh_members ADD COLUMN scope TEXT;",
+    // Who made a session or conversation, as a namespaced key (`phone:<node_id>`; `web:<host>:<device>`
+    // later). NULL = nobody a scoped phone can name (everything made before scopes).
+    "ALTER TABLE code_sessions ADD COLUMN owner_member TEXT;",
+    "ALTER TABLE conversations ADD COLUMN owner_member TEXT;",
+    // Who uploaded an attachment: what lets a scoped phone use a file it uploaded before the message
+    // that carries it exists.
+    "ALTER TABLE attachments ADD COLUMN owner_member TEXT;",
 ];
 
 pub fn now_ms() -> i64 {
@@ -902,6 +909,71 @@ impl Db {
                 map_conversation,
             )
             .optional()?)
+    }
+
+    pub fn attachment_owner(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT owner_member FROM attachments WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_attachment_owner(&self, id: &str, owner: &str) -> Result<()> {
+        self.conn().execute("UPDATE attachments SET owner_member = ?2 WHERE id = ?1", params![id, owner])?;
+        Ok(())
+    }
+
+    /// Ids of the stored attachments with this content hash.
+    pub fn attachment_ids_by_sha(&self, sha: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT id FROM attachments WHERE sha256 = ?1")?;
+        let rows = stmt.query_map([sha], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The conversations whose messages carry this attachment (none: it is not part of any chat).
+    pub fn attachment_conversations(&self, attachment_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT m.conversation_id FROM message_attachments ma JOIN messages m ON m.id = ma.message_id
+             WHERE ma.attachment_id = ?1",
+        )?;
+        let rows = stmt.query_map([attachment_id], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The conversation a message belongs to, if it exists here.
+    pub fn message_conversation(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.conn().query_row("SELECT conversation_id FROM messages WHERE id = ?1", [id], |r| r.get::<_, String>(0)).optional()?)
+    }
+
+    /// Who created this conversation (see [`MIGRATIONS`]), if anyone a scoped phone can name.
+    pub fn conversation_owner(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT owner_member FROM conversations WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_conversation_owner(&self, id: &str, owner: &str) -> Result<()> {
+        self.conn().execute("UPDATE conversations SET owner_member = ?2 WHERE id = ?1", params![id, owner])?;
+        Ok(())
+    }
+
+    /// Who created this Code session, if anyone a scoped phone can name.
+    pub fn code_session_owner(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT owner_member FROM code_sessions WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_code_session_owner(&self, id: &str, owner: &str) -> Result<()> {
+        self.conn().execute("UPDATE code_sessions SET owner_member = ?2 WHERE id = ?1", params![id, owner])?;
+        Ok(())
     }
 
     pub fn create_conversation(&self, model_ref: Option<&str>) -> Result<Conversation> {

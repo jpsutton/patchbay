@@ -21,6 +21,7 @@ use super::members::{self, Member, ROLE_OBSERVER, ROLE_REMOTE};
 use super::remote::{self as rmt, Live, Numbering, Ring};
 use super::secrets::{self, DataKey};
 use super::sync::{self, Applied, LocalDefaults, Op, VersionVector};
+use patchbay_mesh::scope::Scope;
 use super::wire::{EV_JOIN_REQUEST, EV_JOIN_RESOLVED, FEATURE_GATEWAY, FEATURE_OBSERVER, FEATURE_SCOPES, Hello, JoinRequest, LinkReport, Msg, PROTOCOL_VERSION};
 use crate::db::{Db, now_ms};
 use crate::net_bind::{Binder, RESCAN};
@@ -647,6 +648,17 @@ impl Mesh {
 
     pub fn connected(&self, node: &str) -> bool {
         self.0.st.lock().unwrap().sessions.contains_key(node)
+    }
+
+    /// Whether `node` is connected now and has reported that it enforces member scopes. A call that
+    /// carries a phone's scope is never sent to a host that has not.
+    pub fn scopes_supported(&self, node: &str) -> bool {
+        let st = self.0.st.lock().unwrap();
+        #[cfg(test)]
+        if st.legacy_peers.contains(node) {
+            return false;
+        }
+        st.sessions.contains_key(node) && st.links.get(node).is_some_and(|r| r.scopes)
     }
 
     /// The events of Code session `id` this node recorded after `point`, merged (see
@@ -1539,10 +1551,16 @@ impl Inner {
         }
     }
 
-    /// Whether `node`'s stored record carries a scope. A record that can't be read counts as scoped:
-    /// fail closed.
-    fn phone_is_scoped(&self, node: &str) -> bool {
-        members::get(&self.db, node).map(|m| m.is_some_and(|m| m.is_scoped())).unwrap_or(true)
+    /// Whether this build can't serve `node` under the scope of its trusted record: `folders` is
+    /// refused wholesale until host-side root confinement exists, and a scope this build can't read
+    /// never counts as `all`. A database error counts too: fail closed. (`all`, `own` and `read` are
+    /// served, and held to their scope per call.)
+    fn phone_unserviceable(&self, node: &str) -> bool {
+        match members::trusted_get(&self.db, node, &self.me) {
+            Ok(Some(m)) => !matches!(Scope::from_record(m.scope.as_deref()), Ok(Scope::All | Scope::Own | Scope::Read)),
+            Ok(None) => false,
+            Err(_) => true,
+        }
     }
 
     /// A member record just became scoped: end any session it already has here, since that one was
@@ -2670,7 +2688,7 @@ impl Inner {
         // give it full access. The refusal goes when the gateway enforces the scope. It is checked
         // again after the session registers and before every request, so a record that turns
         // scoped meanwhile (or whose revocation was missed) never leaves a full session behind.
-        if self.phone_is_scoped(&node) {
+        if self.phone_unserviceable(&node) {
             let _ = send(&mut sec, &link, &Msg::Rejected { reason: "this Patchbay can't enforce this device's limit yet; update it".into() });
             bail!("{} has a scope this build can't enforce yet", name);
         }
@@ -2700,7 +2718,7 @@ impl Inner {
         if let Some(old) = old {
             old.kill.cancel();
         }
-        if self.phone_is_scoped(&node) {
+        if self.phone_unserviceable(&node) {
             let _ = send(&mut sec, &link, &Msg::Rejected { reason: "this device's limit changed; update Patchbay".into() });
             self.st.lock().unwrap().remotes.retain(|_, r| r.id != id);
             bail!("{name} has a scope this build can't enforce yet");
@@ -2732,7 +2750,7 @@ impl Inner {
                         let Some(m) = m? else { return Ok(()) };
                         last_seen = Instant::now();
                         match m {
-                            Msg::Rpc { .. } if self.phone_is_scoped(&node) => {
+                            Msg::Rpc { .. } if self.phone_unserviceable(&node) => {
                                 let _ = send(&mut sec, &link, &Msg::Rejected { reason: "this device's limit changed; update Patchbay".into() });
                                 bail!("{name} has a scope this build can't enforce yet");
                             }
@@ -2824,10 +2842,14 @@ impl Inner {
 
     fn remote_rpc(self: Arc<Self>, from: &str, id: u64, method: String, params: Value, reply: mpsc::UnboundedSender<Msg>) {
         let from = from.to_owned();
-        // An observer never reaches a handler, not even the ones below, outside its allowlist.
-        if crate::gateway::is_restricted(&self.db, &from)
-            && let Err(e) = crate::gateway::observer_allows(&method, &params)
-        {
+        // An observer never reaches a handler, not even the ones below, outside its allowlist; any
+        // other phone not outside the scope of its trusted record (`gateway::call` repeats this).
+        let gate = if crate::gateway::is_restricted(&self.db, &from) {
+            crate::gateway::observer_allows(&method, &params)
+        } else {
+            crate::gateway::scope_gate(&self.db, &from, &method, &params)
+        };
+        if let Err(e) = gate {
             let _ = reply.send(Msg::RpcResult { id, ok: None, err: Some(format!("{e:#}")) });
             return;
         }

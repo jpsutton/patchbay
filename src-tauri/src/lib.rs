@@ -4287,6 +4287,11 @@ impl mesh::RpcHandler for MeshRpc {
         use serde_json::{Value, json};
         let state = &self.state;
         let id = || param(&p, "id").map(str::to_owned);
+        // A call a gateway passed on for a scoped phone is re-checked here, against both the scope the
+        // gateway attested and the phone's own trusted record (R1). Calls with no phone origin pass.
+        if method.starts_with("code.") || matches!(method.as_str(), "host.info" | "fs.dirs") {
+            gateway::host_gate(&state.db, &method, &p)?;
+        }
         match method.as_str() {
             "code.start" => code_start_local(state, id()?).await.map(|_| Value::Null),
             "code.is_running" => Ok(json!(state.code.is_running(&id()?))),
@@ -4414,7 +4419,12 @@ impl mesh::RpcHandler for MeshRpc {
             "code.fork" => {
                 let ordinal = p["ordinal"].as_u64().map(|o| o as usize);
                 let preview = p["preview"].as_str().unwrap_or_default().to_owned();
-                code_fork_local(state, &id()?, ordinal, preview).await.map(|s| json!(s))
+                let forked = code_fork_local(state, &id()?, ordinal, preview).await?;
+                // A fork a phone asked for is the phone's (`own` drives only what it owns).
+                if let Some(origin) = p["origin"].as_str() {
+                    state.db.set_code_session_owner(&forked.id, &gateway::owner_key(origin))?;
+                }
+                Ok(json!(forked))
             }
             "code.permission" => {
                 // The answer names its session and must match the request's (mismatch or no id:
@@ -4447,6 +4457,10 @@ impl mesh::RpcHandler for MeshRpc {
                 Ok(json!(url))
             }
             "chat.cancel" => {
+                // Passed on for a phone: the host re-checks it like the turn it cancels.
+                if p["origin"].is_string() {
+                    gateway::host_gate(&state.db, "remote.chat_cancel", &p)?;
+                }
                 state.chat.cancel(param(&p, "conversationId")?);
                 Ok(Value::Null)
             }
