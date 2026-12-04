@@ -4136,10 +4136,44 @@ async fn code_fork(state: &AppState, id: String, ordinal: Option<usize>, preview
     Ok(code_fork_local(state, &id, ordinal, preview).await?)
 }
 
+/// Data dirs whose forks a test answers itself (no agent runs in tests to copy a conversation). Keyed by the state's
+/// own data dir, never process-wide: tests run in parallel threads in one process.
+#[cfg(test)]
+static FAKE_FORK_DIRS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// While held, a fork in the state whose data dir is `data_dir` succeeds with a stand-in agent session id.
+#[cfg(test)]
+#[must_use = "the stand-in ends when this is dropped"]
+pub(crate) struct FakeFork(std::path::PathBuf);
+
+#[cfg(test)]
+pub(crate) fn fake_fork_in(data_dir: &std::path::Path) -> FakeFork {
+    FAKE_FORK_DIRS.lock().unwrap_or_else(|e| e.into_inner()).push(data_dir.to_path_buf());
+    FakeFork(data_dir.to_path_buf())
+}
+
+#[cfg(test)]
+impl Drop for FakeFork {
+    fn drop(&mut self) {
+        let mut dirs = FAKE_FORK_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = dirs.iter().position(|d| *d == self.0) {
+            dirs.remove(i);
+        }
+    }
+}
+
+async fn fork_agent_session(state: &AppState, id: &str, ordinal: Option<usize>, preview: String) -> anyhow::Result<String> {
+    #[cfg(test)]
+    if FAKE_FORK_DIRS.lock().unwrap_or_else(|e| e.into_inner()).contains(&state.data_dir) {
+        return Ok("fake-forked-agent-session".to_owned());
+    }
+    state.code.fork(id, ordinal, preview).await
+}
+
 async fn code_fork_local(state: &AppState, id: &str, ordinal: Option<usize>, preview: String) -> anyhow::Result<CodeSession> {
     ensure_local_host(state, id)?;
     let src = state.db.get_code_session(id)?.ok_or_else(|| anyhow::anyhow!("no session {id}"))?;
-    let agent_session = state.code.fork(id, ordinal, preview).await?;
+    let agent_session = fork_agent_session(state, id, ordinal, preview).await?;
     let s = state.db.create_code_session(&src.cwd, src.model_ref.as_deref(), &src.agent, &src.permission_mode)?;
     state.db.update_code_session(&s.id, Some(&agent_session), None, None)?;
     if let Some(m) = &src.agent_model {

@@ -8168,3 +8168,63 @@ async fn a_deleted_creator_fails_the_depth_walk_closed_except_for_a_successor() 
     let next = sid(&make(&succ, Some("successor")).await.unwrap());
     assert_eq!(a.state.db.get_code_session(&next).unwrap().unwrap().created_by.as_deref(), Some(succ.as_str()));
 }
+
+/// A fork a limited phone asks for belongs to that phone, and it may fork only a session it owns (blocker 6 of the
+/// option B plan). No agent runs in tests, so the fork's copy of the conversation is stood in for; everything the
+/// gateway and the host decide around it is the real thing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_limited_phone_forks_only_what_it_owns_and_owns_the_fork() {
+    let (a, b) = (node("alpha-fork"), node("bravo-fork"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let _fork = crate::fake_fork_in(&b.dir);
+    let (p, pid) = scoped_phone(&a, "own", "own-fork").await;
+    let full = phone();
+    let fid = join_remote(&a, &full, "full-fork").await;
+    a.state.mesh.approve(&fid).await.unwrap();
+    until("full phone online", 10, || full.client.status()["phase"] == "online").await;
+    until("B holds both records", 10, || {
+        members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped()) && members::get(&b.state.db, &fid).unwrap().is_some()
+    })
+    .await;
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let owner_of = |id: &str| b.state.db.code_session_owner(id).unwrap();
+    let forks = |n: &Node| n.state.db.list_code_sessions().unwrap().iter().filter(|s| s.title.ends_with("(fork)")).count();
+
+    // A session the phone made on B is the phone's; its fork is too, and the phone is told where it is.
+    let made = p.client.rpc("remote.create_code_session", json!({ "host": bn, "cwd": cwd, "agent": "grok" })).await.unwrap();
+    let mine = made["id"].as_str().unwrap().to_owned();
+    assert_eq!(owner_of(&mine).as_deref(), Some(format!("phone:{pid}").as_str()));
+    // The gateway judges ownership from its own copy of the row, so it has to have synced.
+    until("A knows whose session it is", 15, || a.state.db.code_session_owner(&mine).unwrap().as_deref() == Some(format!("phone:{pid}").as_str())).await;
+    let forked = p.client.rpc("remote.code", json!({ "method": "code.fork", "params": { "id": mine } })).await.unwrap();
+    let fork_id = forked["id"].as_str().expect("the fork's session").to_owned();
+    assert_ne!(fork_id, mine);
+    assert_eq!(owner_of(&fork_id).as_deref(), Some(format!("phone:{pid}").as_str()), "the fork is the asking phone's");
+    assert_eq!(forks(&b), 1);
+
+    // A session someone else owns (no owner, or another phone's) is not the phone's to fork: refused, nothing made.
+    let theirs = b.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    b.state.db.set_code_session_host(&theirs.id, &bn, &theirs.cwd, None).unwrap();
+    until("A holds it", 10, || host_of(&a, &theirs.id).is_some()).await;
+    let e = p.client.rpc("remote.code", json!({ "method": "code.fork", "params": { "id": theirs.id } })).await;
+    assert!(e.is_err(), "a phone forked a session it does not own: {e:?}");
+    assert_eq!(forks(&b), 1, "no fork was made");
+    // Past the gateway's own check, straight to the host: refused there too, whoever the phone claims to be.
+    for origin in [pid.as_str(), "someone-else"] {
+        let e = a
+            .state
+            .mesh
+            .rpc(&bn, "code.fork", json!({ "id": theirs.id, "origin": origin, "scope": "own" }))
+            .await
+            .expect_err("the host must refuse");
+        assert!(!format!("{e:#}").is_empty());
+    }
+    assert_eq!(forks(&b), 1, "still no fork");
+
+    // A full phone may fork anything, and the fork is still recorded as its own (the owner is the origin, never a claim).
+    let by_full = full.client.rpc("remote.code", json!({ "method": "code.fork", "params": { "id": theirs.id, "origin": pid } })).await.unwrap();
+    assert_eq!(owner_of(by_full["id"].as_str().unwrap()).as_deref(), Some(format!("phone:{fid}").as_str()), "owner is the caller, not the origin it sent");
+}
