@@ -546,8 +546,8 @@ mod tests {
         assert!(!rename(&db, "nobody", "x").unwrap());
     }
 
-    /// A phone's leave is applied onto the record this node holds NOW: a delayed one cannot roll a newer
-    /// admission back, one older than the admission is refused, and the admission cells are never taken from it.
+    /// A phone's leave is applied onto the record this node holds NOW: only its removal cells are taken, so one
+    /// signed on an older copy cannot roll a newer admission (or its scope) back, whatever the two clocks say.
     #[test]
     fn a_delayed_leave_cannot_roll_back_a_newer_admission() {
         use patchbay_mesh::member::ROLE_REMOTE;
@@ -566,7 +566,6 @@ mod tests {
         let db = temp_db();
         store_admitted(&db, &[founder.clone(), t1.clone()], "f").unwrap();
         admit_checked(&db, &t3, "f").unwrap();
-        let before = serde_json::to_string(&get(&db, "p").unwrap()).unwrap();
         // It arrives over the phone's own live session: applied, but only the removal cells are taken. The
         // admission cells stay T3's (not T1's), the scope is kept, and nothing is rolled back.
         assert!(apply_leave(&db, &early_leave, "f").unwrap());
@@ -575,7 +574,6 @@ mod tests {
         assert_eq!((now.admitted_at, now.sig.as_str(), now.scope.as_deref()), (t3.admitted_at, t3.sig.as_str(), Some("own")));
         assert_ne!(now.admitted_at, t1.admitted_at);
         assert!(!apply_leave(&db, &early_leave, "f").unwrap(), "already removed: nothing to do");
-        let _ = before;
         // Not a phone this node admitted, or someone else's signature: refused.
         let imposter = Identity::generate().unwrap();
         let mut forged = t1.clone();
@@ -672,12 +670,13 @@ mod tests {
         for f in files {
             let name = f.file_name().unwrap().to_string_lossy().into_owned();
             let rel = f.strip_prefix(env!("CARGO_MANIFEST_DIR")).unwrap().to_string_lossy().into_owned();
-            if name == "members.rs" || name == "sync.rs" || name.ends_with("tests.rs") || name.ends_with("_tests.rs") {
+            if ["members.rs", "sync.rs", "node_tests.rs", "mesh_app_tests.rs"].contains(&name.as_str()) {
                 continue;
             }
             let text = strip_cfg_test(&std::fs::read_to_string(&f).unwrap());
+            let lower = text.to_lowercase();
             for n in needles {
-                if text.contains(n) {
+                if lower.contains(&n.to_lowercase()) {
                     bad.push(format!("{rel}: {n}"));
                 }
             }
