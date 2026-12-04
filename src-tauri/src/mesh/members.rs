@@ -134,6 +134,17 @@ pub fn trusted_get(db: &Db, node_id: &str, me: &str) -> Result<Option<Member>> {
     Ok(patchbay_mesh::member::trusted_baseline(&of_mesh, me).into_iter().find(|m| m.node_id == node_id && !m.is_removed()))
 }
 
+/// The `admitted_at` of the record this node holds for `node_id` among the members it trusts,
+/// removed or not (`me` is this node). An approval must be newer than it to count as a rejoin.
+pub fn trusted_admitted_at(db: &Db, node_id: &str, me: &str) -> Result<Option<i64>> {
+    let all = list(db)?;
+    let Some(mesh_id) = all.iter().find(|m| m.node_id == me).map(|m| m.mesh_id.clone()) else {
+        return Ok(None);
+    };
+    let of_mesh: Vec<Member> = all.into_iter().filter(|m| m.mesh_id == mesh_id).collect();
+    Ok(patchbay_mesh::member::trusted_baseline(&of_mesh, me).into_iter().find(|m| m.node_id == node_id).map(|m| m.admitted_at))
+}
+
 /// Check a record against the members this node already trusts. `Ok(false)` = its approver isn't
 /// known here yet.
 pub fn verify_record(db: &Db, m: &Member) -> Result<bool> {
@@ -198,6 +209,24 @@ mod tests {
         ok.reverse();
         store_admitted(&db, &ok, "").unwrap();
         assert_eq!(list(&db).unwrap().len(), 2);
+    }
+    #[test]
+    fn the_admitted_at_to_beat_is_read_through_the_trusted_baseline_and_includes_a_removed_member() {
+        let db = temp_db();
+        let (f, a) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let founder = Member::admit("f", &f, "mesh", "f", "founder", &f.sign_pub_hex(), "n", None);
+        let mut phone = Member::admit("f", &f, "mesh", "a", "a", &a.sign_pub_hex(), "n", None);
+        phone.mark_removed("f", &f);
+        store_admitted(&db, &[founder.clone(), phone.clone()], "f").unwrap();
+        // A removed member's record is the one a rejoin has to beat (trusted_get hides it).
+        assert!(trusted_get(&db, "a", "f").unwrap().is_none());
+        assert_eq!(trusted_admitted_at(&db, "a", "f").unwrap(), Some(phone.admitted_at));
+        assert_eq!(trusted_admitted_at(&db, "nobody", "f").unwrap(), None);
+        // A row that does not verify is not read.
+        let mut forged = phone.clone();
+        forged.node_id = "x".into();
+        upsert(&db, &forged).unwrap();
+        assert_eq!(trusted_admitted_at(&db, "x", "f").unwrap(), None);
     }
     #[test]
     fn a_list_from_a_host_whose_founder_was_removed_by_a_descendant_still_joins() {
