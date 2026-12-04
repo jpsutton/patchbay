@@ -24,6 +24,10 @@ The first and last stdout lines carry the tested tree: `linux: testing tree <sha
 and the verdict line ends with the same label; the digest hashes every copied file, so a tree edited mid-run
 (even an already-dirty file) FAILs. A killed gate removes its container so the released lock never covers a live build.
 
+Disk: after every run (PASS or FAIL), still under the lock, sweep_target() prunes the shared target the way
+rust-cache prunes CI's, and `fstrim -a` in the colima VM returns the freed blocks to the Mac. Neither changes the
+verdict.
+
 The last stdout line is `linux: PASS <secs>s tree <sha> clean|dirty ... content <digest>` (exit 0), `linux: FAIL ...` (exit 1) or
 `linux: NOT RUN (<reason>) <secs>s ...` (exit 0, docker/colima unavailable). A NOT RUN log is NOT
 merge evidence for a Rust diff.
@@ -194,6 +198,91 @@ def take_target_lock(repo):
     return fh
 
 
+SWEEP_KEEP_DAYS = 7
+STAMP = ".gate-stamp"  # touched in the shared target by each run before cargo starts
+
+
+def _dirs(d):
+    try:
+        return [p for p in d.iterdir() if p.is_dir() and not p.is_symlink()]
+    except OSError:
+        return []
+
+
+def _newest(d, attr):
+    try:
+        return max((getattr(p.stat(), attr) for p in d.iterdir()), default=0)
+    except OSError:
+        return 0
+
+
+def _bytes(d):
+    return sum(os.lstat(os.path.join(r, f)).st_blocks * 512 for r, _, fs in os.walk(d) for f in fs)
+
+
+def path_packages(repo, files):
+    """Package names of every Cargo.toml in the copied tree (workspace and vendored path crates): the crates every
+    run rebuilds, because the copy gives them fresh mtimes."""
+    names = set()
+    for rel in (p for p in files.split("\0") if p.endswith("Cargo.toml")):
+        try:
+            m = re.search(r'^\[package\][^\[]*?^name\s*=\s*"([^"]+)"', (repo / rel).read_text(), re.M | re.S)
+        except OSError:
+            continue
+        if m:
+            names.add(m.group(1))
+    return names
+
+
+def sweep_target(root, path_pkgs, now=None):
+    """Prune the shared cargo target after a run, as Swatinem/rust-cache prunes CI's before saving it. Every run
+    rebuilds the path crates (fresh mtimes), and a different dependency graph gives them new unit hashes, so
+    without this each graph leaves ~5 GiB of units no later run reuses. Call it under the target lock.
+    A path crate keeps only the units (build/<pkg>/<unit>) and incremental dirs (incremental/<crate>-<hash>) this
+    run wrote: the others are never reused, since every run rebuilds path crates. Registry dependencies are shared
+    across worktrees, so their units go only once no run has read their fingerprint for SWEEP_KEEP_DAYS (relatime
+    keeps atime within a day). Returns (dirs removed, bytes freed). Raises OSError when the run's stamp is missing."""
+    root = Path(root)
+    stamp = (root / STAMP).stat().st_mtime
+    cutoff = (now or time.time()) - SWEEP_KEEP_DAYS * 86400
+    drop = []
+    for prof in _dirs(root):
+        for pkg in _dirs(prof / "build"):
+            units = _dirs(pkg)
+            written = [u for u in units if _newest(u / "fingerprint", "st_mtime") > stamp]
+            drop += [u for u in units if u not in written] if written and pkg.name in path_pkgs else \
+                [u for u in units if u not in written and _newest(u / "fingerprint", "st_atime") < cutoff]
+        crates = {}
+        for d in _dirs(prof / "incremental"):
+            crates.setdefault(d.name.rsplit("-", 1)[0], []).append(d)
+        for group in crates.values():
+            used = {d: max(_newest(d, "st_mtime"), d.stat().st_mtime) for d in group}
+            if any(t > stamp for t in used.values()):
+                drop += [d for d, t in used.items() if t <= stamp]
+            else:
+                drop += [d for d, t in used.items() if t < cutoff]
+    freed = 0
+    for d in drop:
+        freed += _bytes(d)
+        shutil.rmtree(d, ignore_errors=True)
+    return len(drop), freed
+
+
+def sweep_and_trim(env, image, profile, path_pkgs):
+    """After a run, still under the target lock: sweep the shared target in a container, then fstrim the colima VM
+    so the freed blocks leave the Mac's disk too (the VM's disk file only grows without TRIM). Never changes the
+    verdict; prints one line each."""
+    code = ("import sys; sys.path.insert(0, '/gate'); import linux_gate as g\n"
+            f"n, b = g.sweep_target('/cache/target', {sorted(path_pkgs)!r})\n"
+            "print(f'linux: swept shared target: {n} stale dirs, {b / 2**30:.1f} GiB', flush=True)")
+    r = sh("docker", "run", "--rm", "-v", f"{VOLUMES[1]}:/cache/target", "-v", f"{Path(__file__).resolve().parent}:/gate:ro",
+           image, "python3", "-c", code, env=env)
+    print(r.stdout.strip() if r.returncode == 0 else f"linux: sweep skipped: {(r.stderr or r.stdout).strip()[-200:]}", flush=True)
+    r = sh("colima", "ssh", "-p", profile, "--", "sudo", "fstrim", "-av")
+    print(f"linux: fstrim: {r.stdout.strip().replace(chr(10), '; ')}" if r.returncode == 0
+          else f"linux: fstrim skipped: {(r.stderr or r.stdout).strip()[-200:]}", flush=True)
+
+
 def main():
     t0 = time.time()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -242,7 +331,7 @@ def main():
     # /work is container-local (not a volume), so every run starts from an empty tree: no stale files.
     # The repo is mounted read-only and rsynced into /work, so the checks cannot touch it. No -t: the copy
     # gets "now" as its mtime, newer than every artifact in the shared target, so the workspace rebuilds.
-    inner = ("mkdir -p /work && t=$(date +%s%N) && rsync -rlpgoD --from0 --files-from=- /src/ /work/ && "
+    inner = (f"touch /cache/target/{STAMP} && mkdir -p /work && t=$(date +%s%N) && rsync -rlpgoD --from0 --files-from=- /src/ /work/ && "
              'echo "linux: copied tree in $(( ($(date +%s%N) - t) / 1000000 )) ms" && exec bash -c ' + shlex.quote(script))
     name = f"patchbay-linux-gate-{os.getpid()}"
 
@@ -257,6 +346,7 @@ def main():
                         "-e", f"CARGO_BUILD_JOBS={os.environ.get('CARGO_BUILD_JOBS', '6')}", "-e", "CARGO_TERM_COLOR=never",
                         "-e", "GITHUB_ACTIONS=true", image, "bash", "-c", inner], env=env, input=files, text=True)
     slot.close()
+    sweep_and_trim(env, image, args.colima_profile, path_packages(repo, files))
     target_lock.close()
     if r.returncode == 0 and tree_state(repo, tree_files(repo)) != state:
         return verdict("FAIL", t0, "the worktree changed during the run, so the result is not for one tree")

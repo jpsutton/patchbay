@@ -98,6 +98,47 @@ class LinuxGate(unittest.TestCase):
             self.assertIn(f"pid {os.getpid()}", str(c.exception))
             held.close()
 
+    def test_path_packages_of_live_tree(self):
+        names = linux_gate.path_packages(ROOT, linux_gate.tree_files(ROOT))
+        self.assertIn("patchbay", names)
+        self.assertNotIn("serde", names)
+
+    def test_sweep_target(self):
+        import os, tempfile, time
+        root, now, old = Path(tempfile.mkdtemp()), time.time(), time.time() - 30 * 86400
+
+        def unit(rel, t):  # a unit dir whose fingerprint was written and last read at t
+            fp = root / "debug" / rel / "fingerprint"
+            fp.mkdir(parents=True)
+            (fp / "f").write_text("x")
+            os.utime(fp / "f", (t, t))
+            return fp.parent
+
+        before = now - 3600
+        stale_ws, fresh_ws = unit("build/patchbay/old", before - 60), unit("build/patchbay/new", now)
+        used_dep, new_dep = unit("build/serde/a", before - 60), unit("build/serde/b", now)
+        idle_dep = unit("build/ring/a", old)
+        (root / linux_gate.STAMP).touch()
+        os.utime(root / linux_gate.STAMP, (before, before))
+        inc = root / "debug" / "incremental"
+        for name, t in (("patchbay-aaa", before - 60), ("patchbay-bbb", now), ("other-ccc", old), ("kept-ddd", before - 60)):
+            (inc / name).mkdir(parents=True)
+            os.utime(inc / name, (t, t))
+        n, _ = linux_gate.sweep_target(root, {"patchbay"}, now=now)
+        gone = lambda p: not p.exists()
+        self.assertTrue(gone(stale_ws), "a path crate's units from another graph are never reused")
+        self.assertFalse(gone(fresh_ws))
+        self.assertFalse(gone(used_dep), "a dependency variant another worktree uses must survive a rebuild of its sibling")
+        self.assertFalse(gone(new_dep))
+        self.assertTrue(gone(idle_dep), "a dependency unread for SWEEP_KEEP_DAYS goes")
+        self.assertEqual(sorted(p.name for p in inc.iterdir()), ["kept-ddd", "patchbay-bbb"])
+        self.assertEqual(n, 4)
+
+    def test_sweep_needs_the_run_stamp(self):
+        import tempfile
+        with self.assertRaises(OSError):
+            linux_gate.sweep_target(tempfile.mkdtemp(), set())
+
 
 if __name__ == "__main__":
     unittest.main()
