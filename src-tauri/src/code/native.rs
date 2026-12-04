@@ -24,6 +24,9 @@ pub struct AppHost {
 pub fn launcher(db: Arc<Db>, data_dir: &Path, team_worker: bool) -> NativeAgent {
     let host = Arc::new(AppHost { db, data_dir: data_dir.to_path_buf(), team_worker });
     Arc::new(move |reader, writer| {
+        // A native session started on any path gets the scratch Claude home and the MCP gate first.
+        #[cfg(test)]
+        crate::test_support::isolate_agent_world();
         let host = host.clone();
         Box::pin(patchbay_agent::serve(host, reader, writer))
     })

@@ -1189,6 +1189,62 @@ mod tool_call_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// pb-20261204-05: an agent CLI that is not a fixture is refused before it is spawned, so a test can
+    /// never start a developer's real agent. Pins the gate in `run` (deleting it makes this fail).
+    #[cfg(unix)]
+    #[test]
+    fn a_real_agent_cli_is_refused_before_it_is_spawned() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        let program = "/nonexistent-pb-decoy/codex-acp";
+        crate::test_support::expect_refusal(program);
+        let dir = std::env::temp_dir().join(format!("pb-acp-refused-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pgid = Arc::new(AtomicU32::new(0));
+        let errors: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let seen = errors.clone();
+        let (_tx, thread) = super::spawn(SpawnSpec {
+            sink: Arc::new(move |env| {
+                let text = serde_json::to_string(&env).unwrap_or_default();
+                if text.contains("may not start") {
+                    seen.lock().unwrap().push(text);
+                }
+            }),
+            code_session_id: "refused-test".into(),
+            agent: "codex".into(),
+            launch: crate::code::agents::Launch {
+                program: program.into(),
+                args: vec!["--decoy".into()],
+                env: Vec::new(),
+                env_remove: Vec::new(),
+                ext: Default::default(),
+                session_meta: json!({}),
+                initial_model: None,
+                login_hint: "",
+                approvals: Default::default(),
+                native: None,
+                scrub_git_env: false,
+                launched_as_worker: false,
+            },
+            cwd: dir.clone(),
+            data_dir: dir.clone(),
+            resume: None,
+            pending: Arc::default(),
+            questions: Arc::default(),
+            on_session: Box::new(|_| {}),
+            auto_approve: Arc::new(|_, _| None),
+            permission_mode: Arc::new(|| None),
+            mcp: Box::new(|_| (Vec::new(), Vec::new())),
+            process_group: pgid.clone(),
+            group_stop_failed: Arc::new(AtomicBool::new(false)),
+            stop_requested: Arc::new(AtomicBool::new(false)),
+        });
+        thread.join().unwrap();
+        assert_eq!(crate::test_support::expected_refusals(program), 1, "the launch went through the gate");
+        assert_eq!(pgid.load(Ordering::SeqCst), 0, "nothing was spawned");
+        assert!(!errors.lock().unwrap().is_empty(), "the refusal is reported as the agent's error");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn stop_kills_agent_group_before_restart_gate_can_run() {

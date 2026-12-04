@@ -976,7 +976,11 @@ fn probe_opencode_deny_rules(
     .stderr(Stdio::piped())
     .env_remove("OPENCODE_CONFIG_CONTENT");
     #[cfg(test)]
-    crate::test_support::isolate_std(&mut cmd);
+    {
+        let shown: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        crate::test_support::gate_probe(Path::new(program), &shown)?;
+        crate::test_support::isolate_std(&mut cmd);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

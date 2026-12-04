@@ -237,18 +237,50 @@ pub fn refused_launches() -> Vec<String> {
 /// Programs a test may start: a fixture it wrote (under the temp dir or this crate's `target`), this
 /// test binary itself, or a plain shell/interpreter running a fixture script. Anything else (`npx`,
 /// `node`, `codex`, `claude`, `uvx`, `gemini`, ...) is a real agent or tool of the developer's machine.
-fn is_fixture_program(program: &str) -> bool {
+fn is_fixture_program(program: &str, args: &[String]) -> bool {
     let p = Path::new(program);
-    // `python3` may resolve to `python3.15` and the like (a fixture MCP server or agent is a Python script).
-    if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| ["sh", "bash", "cat", "sleep", "true", "false", "echo"].contains(&n) || n.starts_with("python")) {
+    let base = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let base = base.strip_suffix(".exe").unwrap_or(base);
+    if ["cat", "sleep", "true", "false", "echo"].contains(&base) {
+        return true;
+    }
+    // A shell or interpreter runs whatever it is told: it passes only for a fixture script (a path under
+    // the fixture roots) or a short inline script that names no real tool. shortcut: that word list is
+    // a net for the obvious, not a sandbox; a hostile test could still hide a command from it.
+    if ["sh", "bash"].contains(&base) || base.starts_with("python") {
+        let mut inline = false;
+        for a in args {
+            if inline {
+                inline = false;
+                if !inline_script_is_plain(a) {
+                    return false;
+                }
+            } else if a == "-c" {
+                inline = true;
+            } else if a.contains('/') && !a.starts_with('-') && !under_fixture_root(Path::new(a)) {
+                return false;
+            }
+        }
         return true;
     }
     let Ok(canon) = p.canonicalize() else { return false };
+    canon == std::env::current_exe().and_then(|e| e.canonicalize()).unwrap_or_default() || under_fixture_root(&canon)
+}
+
+fn under_fixture_root(path: &Path) -> bool {
+    let Ok(canon) = path.canonicalize() else { return false };
     let under = |root: PathBuf| root.canonicalize().is_ok_and(|r| canon.starts_with(r));
-    canon == std::env::current_exe().and_then(|e| e.canonicalize()).unwrap_or_default()
-        || under(std::env::temp_dir())
+    under(std::env::temp_dir())
         || under(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"))
         || std::env::var_os("CARGO_TARGET_DIR").is_some_and(|t| under(PathBuf::from(t)))
+}
+
+/// An inline `-c` script that does not name a real agent, MCP server or a path of the developer's.
+fn inline_script_is_plain(script: &str) -> bool {
+    let s = script.to_lowercase();
+    !["npx", "node", "uvx", "codex", "claude", "gemini", "grok", "opencode", "okta", "jira", "entra", "blender", "chrome", "mcp.js", "/users/", "/home/"]
+        .iter()
+        .any(|w| s.contains(w))
 }
 
 /// Runs when the test process exits: a test that asked for a real agent or MCP server was refused
@@ -269,15 +301,15 @@ extern "C" fn fail_if_a_launch_was_refused() {
 }
 
 /// Whether `program` may be started by a test (no record, no side effect).
-pub fn launch_allowed(program: &str) -> bool {
-    real_home_requested() || is_fixture_program(program)
+pub fn launch_allowed(program: &str, args: &[String]) -> bool {
+    real_home_requested() || is_fixture_program(program, args)
 }
 
 /// The one gate every agent launch and MCP server start of a test goes through. A program that is not
 /// a fixture is refused (recorded, never started). `PB_TEST_REFUSED_LOG=<file>` also appends one
 /// line per launch asked for, allowed or not, so a run shows what the suite really starts.
 pub fn gate_launch(kind: &str, program: &str, args: &[String]) -> Result<(), String> {
-    let allowed = launch_allowed(program);
+    let allowed = launch_allowed(program, args);
     let line = format!("{} {kind} {program} ({} args)", std::thread::current().name().unwrap_or("?"), args.len());
     if let Some(log) = std::env::var_os("PB_TEST_REFUSED_LOG") {
         use std::io::Write;
@@ -295,6 +327,33 @@ pub fn gate_launch(kind: &str, program: &str, args: &[String]) -> Result<(), Str
         REFUSED_LAUNCHES.lock().unwrap_or_else(|e| e.into_inner()).push(line);
     }
     Err(format!("a test may not start {program}: it is not a fixture (see test_support::gate_launch)"))
+}
+
+/// Runs before `main` (macOS and Linux), so no test path can reach an MCP server or an agent's Claude
+/// config before the isolation is in place, whatever order the parallel tests start in. Windows
+/// installs it on first use only (`AppState::new`, the agent launch).
+#[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
+extern "C" fn isolate_agent_world_at_load() {
+    isolate_agent_world();
+}
+
+#[cfg(target_os = "macos")]
+#[used]
+#[unsafe(link_section = "__DATA,__mod_init_func")]
+static ISOLATE_AT_LOAD: extern "C" fn() = isolate_agent_world_at_load;
+
+#[cfg(target_os = "linux")]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static ISOLATE_AT_LOAD: extern "C" fn() = isolate_agent_world_at_load;
+
+/// A helper probe a test reaches (`<agent> serve`, `cursor-agent status`): started only if it is a fixture.
+/// `--version` is read-only and runs under the scratch HOME, so it is not gated.
+pub fn gate_probe(program: &Path, args: &[String]) -> Result<(), String> {
+    if args == ["--version"] {
+        return Ok(());
+    }
+    gate_launch("probe", &program.to_string_lossy(), args)
 }
 
 /// Keep a test's agents out of the developer's world, once per process: their Claude Code files
@@ -412,11 +471,18 @@ mod tests {
         assert!(!home.join("..").join(".claude.json").exists(), "the scratch home has no MCP config");
         // 2. Real tools are refused; fixtures are not.
         for real in ["npx", "node", "uvx", "codex", "codex-acp", "claude", "claude-agent-acp", "/usr/local/bin/gemini", "/Users/someone/.okta-flow-apply/mcp.js"] {
-            assert!(!launch_allowed(real), "{real} must not start in a test");
+            assert!(!launch_allowed(real, &[]), "{real} must not start in a test");
         }
+        // A shell or interpreter passes only for a fixture script, not for a real tool run through it.
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(!launch_allowed("sh", &args(&["-c", "npx -y some-real-mcp-server"])));
+        assert!(!launch_allowed("/bin/bash", &args(&["-c", "exec /Users/me/.okta-flow-apply/mcp.js"])));
+        assert!(!launch_allowed("python3", &args(&["/Users/me/real-server.py"])));
+        assert!(launch_allowed("/bin/sh", &args(&["-c", "sleep 600 & wait"])));
         let fixture = std::env::temp_dir().join("pb-fixture-agent.sh");
         std::fs::write(&fixture, "#!/bin/sh\n").unwrap();
-        assert!(launch_allowed(&fixture.to_string_lossy()) && launch_allowed("sh") && launch_allowed("python3") && launch_allowed("/opt/homebrew/opt/python@3.15/bin/python3.15"));
+        assert!(launch_allowed(&fixture.to_string_lossy(), &[]) && launch_allowed("sh", &[]) && launch_allowed("python3", &[]));
+        assert!(launch_allowed("/opt/homebrew/opt/python@3.15/bin/python3.15", &[fixture.to_string_lossy().into_owned()]));
         let _ = std::fs::remove_file(&fixture);
         // 3. A configured MCP server of a real tool is refused on the way to the spawn, not started.
         expect_refusal("/nonexistent-pb-decoy/npx");
