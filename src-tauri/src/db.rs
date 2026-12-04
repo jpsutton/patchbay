@@ -2480,6 +2480,28 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    /// The migration backfills the synced advisory table from existing local worker rows, and the backfilled
+    /// row reaches peers (it shows up in `ops_since`).
+    #[test]
+    fn worker_provenance_backfill_migrates_existing_workers_and_syncs() {
+        let path = std::env::temp_dir().join(format!("pb-provenance-backfill-{}.sqlite", new_id()));
+        {
+            let conn = Connection::open(&path).unwrap();
+            for sql in &MIGRATIONS[..MIGRATIONS.len() - 1] { conn.execute_batch(sql).unwrap(); }
+            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 1) as i64).unwrap();
+            conn.execute("INSERT INTO code_sessions (id, cwd, title, created_at, updated_at) VALUES ('w1', '/tmp', 't', 1, 1), ('p1', '/tmp', 't', 1, 1)", []).unwrap();
+            conn.execute("INSERT INTO worker_spawn_provenance (session_id, claimed) VALUES ('w1', 1)", []).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert!(db.worker_provenance_synced("w1").unwrap(), "an existing worker is backfilled");
+        assert!(!db.worker_provenance_synced("p1").unwrap(), "an ordinary session is not");
+        let ops = db.with_conn(|c| crate::mesh::sync::ops_since(c, &Default::default(), 10_000)).unwrap().ops;
+        assert!(ops.iter().any(|o| o.t == crate::mesh::sync::WORKER_PROVENANCE_TABLE && o.k == "w1" && o.c == "recorded_at"), "the backfilled row syncs");
+        assert!(!ops.iter().any(|o| o.t == crate::mesh::sync::WORKER_PROVENANCE_TABLE && o.k == "p1"));
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn migration_links_existing_messages_into_a_chain() {
         let dir = std::env::temp_dir().join(format!("pb-db-{}", new_id()));
