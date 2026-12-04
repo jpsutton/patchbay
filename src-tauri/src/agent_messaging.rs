@@ -622,7 +622,12 @@ async fn handle_bridge(
             "create" => {
                 let args = request.arguments.as_ref().ok_or_else(|| anyhow!("arguments are required"))?;
                 let text = |k: &str| args[k].as_str();
-                crate::create_agent_session(
+                // A purpose that is not a string is refused, not read as "none": that would be an ordinary child.
+                let purpose = match args.get("purpose") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_str().ok_or_else(|| anyhow!("purpose must be a string"))?),
+                };
+                crate::create_agent_session_for(
                     &state,
                     &request.source_session_id,
                     text("cwd").ok_or_else(|| anyhow!("cwd is required"))?,
@@ -630,6 +635,7 @@ async fn handle_bridge(
                     text("title"),
                     text("agent"),
                     text("model"),
+                    purpose,
                 )
                 .await
             }
@@ -988,7 +994,7 @@ fn tools_list_for(can_steer: bool) -> Value {
     ];
     tools.push(json!({
         "name": TOOL_CREATE,
-        "description": "Start a new Patchbay Code session on this computer, in an existing folder, and send it a first prompt (a brief). It appears in Patchbay like any session and has your agent, model and approval mode unless you pass agent or model (find valid models with list_agent_models); it never gets looser approvals than yours. It returns its sessionId: use send_agent_message to follow up, and it can message you back. Limits: at most 5 of the sessions you created may be running at once (archive or stop one to free a slot), and a session created this way can create only one level deeper. Create a session only when the user asked for one or the work clearly needs a separate session.",
+        "description": "Start a new Patchbay Code session on this computer, in an existing folder, and send it a first prompt (a brief). It appears in Patchbay like any session and has your agent, model and approval mode unless you pass agent or model (find valid models with list_agent_models); it never gets looser approvals than yours. It returns its sessionId: use send_agent_message to follow up, and it can message you back. Limits: at most 5 of the sessions you created may be running at once (archive or stop one to free a slot), and a session created this way can create only one level deeper. Pass purpose \"successor\" to create your own replacement: it does not count toward the 5, but a desk and its successors may have at most 2 unarchived at once (a person archives the earlier desk first), and only a session a person started may name one. Create a session only when the user asked for one or the work clearly needs a separate session.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -996,7 +1002,8 @@ fn tools_list_for(can_steer: bool) -> Value {
                 "prompt": { "type": "string", "description": "The first message: a self-contained brief, as the new session sees nothing of this conversation." },
                 "title": { "type": "string", "description": "Optional session title; defaults to one taken from the prompt." },
                 "agent": { "type": "string", "description": "Optional coding agent id; defaults to your agent." },
-                "model": { "type": "string", "description": "Optional model key or id (pb-<id> or bare), as listed by list_agent_models; defaults to your model. Only applies to the patchbay and grok agents and is refused for any other. The agent defaults to yours, so a session on another agent that passes model must also pass agent." }
+                "model": { "type": "string", "description": "Optional model key or id (pb-<id> or bare), as listed by list_agent_models; defaults to your model. Only applies to the patchbay and grok agents and is refused for any other. The agent defaults to yours, so a session on another agent that passes model must also pass agent." },
+                "purpose": { "type": "string", "enum": ["successor"], "description": "Optional. Omit for an ordinary session. \"successor\" makes your own replacement: it is outside the limit of 5 running sessions; a desk and its successors may have at most 2 unarchived at once." }
             },
             "required": ["cwd", "prompt"],
             "additionalProperties": false
@@ -1879,7 +1886,7 @@ time.sleep(3600)
             assert_eq!(tool["inputSchema"]["required"], json!(["cwd", "prompt"]));
             assert!(tool["description"].as_str().unwrap().contains("list_agent_models"));
             assert!(list["tools"].as_array().unwrap().iter().any(|t| t["name"] == TOOL_LIST_MODELS), "list_agent_models listed");
-            for k in ["cwd", "prompt", "title", "agent", "model"] {
+            for k in ["cwd", "prompt", "title", "agent", "model", "purpose"] {
                 assert!(tool["inputSchema"]["properties"][k].is_object(), "{k}");
             }
         }
