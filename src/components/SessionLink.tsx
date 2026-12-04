@@ -41,8 +41,8 @@ export function SessionLink({ href, children }: { href: string; children: ReactN
           actions={[
             { label: "Open beside", onSelect: () => open(false) },
             { label: "Open here", onSelect: () => open(true) },
-            { label: "Copy session id", onSelect: () => copy(id, "the session id") },
-            { label: "Copy title and id", onSelect: () => copy(sessionLabel(title, id), "the title and id") },
+            { label: "Copy session ID", onSelect: () => copy(id, "the session ID") },
+            { label: "Copy title and ID", onSelect: () => copy(sessionLabel(title, id), "the title and ID") },
           ]}
           onClose={() => setMenu(null)}
         />
