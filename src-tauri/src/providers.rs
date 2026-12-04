@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{AuthMode, Db, Model, Provider, ProviderKind};
 
-use crate::secret_vault::{Os, Store, VAULT};
+use crate::secret_vault::{Deleted, Os, Store, VAULT};
 
 /// macOS keeps all of Patchbay's secrets in one keychain item (one prompt per update, see
 /// `secret_vault`); other systems keep one item per account. Tests run the combined path against
@@ -226,8 +226,9 @@ pub fn store_key(db: &Db, provider: &Provider, key: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn delete_key(provider_id: &str) {
-    keyring_delete(provider_id);
+/// Remove a provider's API key from the keychain; check the outcome before telling the user it is gone.
+pub fn delete_key(provider_id: &str) -> Deleted {
+    keyring_delete(provider_id)
 }
 
 pub fn load_key(provider_id: &str, inline: Option<&str>) -> Option<String> {
@@ -246,8 +247,8 @@ pub fn keyring_get(account: &str) -> Option<String> {
     store().get(&scoped(account))
 }
 
-pub fn keyring_delete(account: &str) {
-    store().delete(&scoped(account));
+pub fn keyring_delete(account: &str) -> Deleted {
+    store().delete(&scoped(account))
 }
 
 const WEB_SEARCH_ACCOUNT: &str = "web-search.brave";
@@ -281,7 +282,7 @@ pub fn set_web_search_key(db: &Db, key: &str) -> Result<()> {
 }
 
 pub fn clear_web_search_key(db: &Db) -> Result<()> {
-    keyring_delete(WEB_SEARCH_ACCOUNT);
+    keyring_delete(WEB_SEARCH_ACCOUNT).into_result()?;
     db.set_setting(WEB_SEARCH_INLINE, "")?;
     Ok(())
 }
@@ -460,7 +461,8 @@ impl crate::mesh::keys::KeyStore for Keyring {
         keyring_set(account, value)
     }
     fn delete(&self, account: &str) {
-        keyring_delete(account)
+        // The mesh's key store has no way to report it; the store already logged a failure.
+        let _ = keyring_delete(account);
     }
 }
 
@@ -1847,6 +1849,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// pb-20261203-25: a keychain that refuses the combined item's write must not look like a removal.
+    #[test]
+    fn removing_a_key_reports_a_keychain_that_will_not_commit_and_keeps_the_old_item() {
+        use crate::secret_vault::{fail_vault_writes_on_this_thread as fail, Os, Raw};
+        let (db, dir) = db_with_provider("prov-nodel");
+        assert!(super::keyring_set("prov-nodel", "sk-keep"));
+        super::set_web_search_key(&db, "brave-keep").unwrap();
+        // An old per-account item for each, as an install before the combined item has.
+        Os.set(&super::scoped("prov-nodel"), "sk-old").unwrap();
+        Os.set(&super::scoped(super::WEB_SEARCH_ACCOUNT), "brave-old").unwrap();
+        fail(true);
+        let err = super::delete_key("prov-nodel").into_result().unwrap_err().to_string();
+        let web = super::clear_web_search_key(&db).unwrap_err().to_string();
+        fail(false);
+        assert!(err.starts_with("could not remove from the keychain"), "{err}");
+        assert!(web.starts_with("could not remove from the keychain"), "{web}");
+        assert!(!err.contains("sk-") && !web.contains("brave-"), "no secret in the message");
+        assert_eq!(Os.get(&super::scoped("prov-nodel")), Ok(Some("sk-old".into())), "the old item stays");
+        assert_eq!(Os.get(&super::scoped(super::WEB_SEARCH_ACCOUNT)), Ok(Some("brave-old".into())));
+        assert_eq!(super::load_key("prov-nodel", None).as_deref(), Some("sk-keep"), "still stored");
+        // With the keychain back, the same removal succeeds and the key is gone.
+        super::clear_web_search_key(&db).unwrap();
+        assert_eq!(super::delete_key("prov-nodel"), super::Deleted::Removed);
+        assert_eq!(super::load_key("prov-nodel", None), None);
+        assert_eq!(super::web_search_key(&db).map(|k| k.1).filter(|s| *s == "keychain"), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn provider_keys_go_through_the_combined_item() {
         let (db, dir) = db_with_provider("prov-vault");
@@ -1854,7 +1884,7 @@ mod tests {
         super::store_key(&db, &p, "sk-vault").unwrap();
         assert_eq!(super::load_key("prov-vault", None).as_deref(), Some("sk-vault"));
         assert!(db.list_providers().unwrap()[0].1.is_none(), "not stored inline when the keychain took it");
-        super::delete_key("prov-vault");
+        assert_eq!(super::delete_key("prov-vault"), super::Deleted::Removed);
         assert_eq!(super::load_key("prov-vault", None), None);
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -304,12 +304,12 @@ async fn save_provider(state: &AppState, input: ProviderInput) -> CmdResult<Prov
     }
     state.db.upsert_provider(&p, None)?;
     if matches!(p.auth_mode, db::AuthMode::ClaudeLogin | db::AuthMode::GrokLogin | db::AuthMode::AntigravityLogin) {
-        providers::delete_key(&p.id);
+        providers::delete_key(&p.id).into_result()?;
         state.db.clear_inline_key(&p.id)?;
     } else {
         match input.api_key.as_deref() {
             Some("") => {
-                providers::delete_key(&p.id);
+                providers::delete_key(&p.id).into_result()?;
                 state.db.clear_inline_key(&p.id)?;
             }
             Some(k) => providers::store_key(&state.db, &p, k.trim())?,
@@ -344,7 +344,8 @@ async fn set_provider_extras(
 }
 
 async fn delete_provider(state: &AppState, id: String) -> CmdResult<()> {
-    providers::delete_key(&id);
+    // A key that could not be removed keeps its provider, so the user can try again.
+    providers::delete_key(&id).into_result()?;
     providers::delete_provider_with(&state.db, &providers::Keyring, &id)?;
     state.mesh.secrets_changed();
     Ok(())

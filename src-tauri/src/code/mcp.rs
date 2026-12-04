@@ -113,15 +113,21 @@ pub fn save(db: &Db, id: Option<String>, name: &str, enabled: bool, mut cfg: Mcp
 }
 
 pub fn delete(db: &Db, id: &str) -> Result<()> {
+    let mut failed = Ok(());
     if let Some(s) = db.list_mcp_servers()?.into_iter().find(|s| s.id == id)
         && let Ok(cfg) = serde_json::from_value::<McpConfig>(s.config)
     {
         for (section, list) in [("env", &cfg.env), ("header", &cfg.headers)] {
             for kv in list.iter().filter(|kv| kv.secret) {
-                providers::keyring_delete(&secret_account(id, section, &kv.name));
+                // Try every secret, then refuse: a server whose secret is still in the keychain stays
+                // listed, so the user can remove it again.
+                if let Err(e) = providers::keyring_delete(&secret_account(id, section, &kv.name)).into_result() {
+                    failed = Err(e);
+                }
             }
         }
     }
+    failed?;
     db.delete_mcp_server(id)
 }
 
@@ -251,6 +257,34 @@ mod tests {
         let (servers, _) = acp_servers(&db, McpSupport { http: true, sse: false }).unwrap();
         assert_eq!(servers.len(), 2);
         assert_eq!(servers[1]["type"], "http");
+    }
+
+    /// pb-20261203-25: a server whose secret the keychain would not remove stays listed, with the error.
+    #[test]
+    fn deleting_a_server_whose_secret_will_not_leave_the_keychain_fails_and_keeps_it() {
+        let dir = std::env::temp_dir().join(format!("pb-mcp-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("db.sqlite")).unwrap();
+        let cfg = McpConfig {
+            transport: "stdio".into(),
+            command: "x".into(),
+            env: vec![KeyValue { name: "TOKEN".into(), value: "mcp-secret-value".into(), secret: true, ..Default::default() }],
+            ..Default::default()
+        };
+        let s = save(&db, None, "with-secret", true, cfg).unwrap();
+        let account = secret_account(&s.id, "env", "TOKEN");
+        assert_eq!(providers::keyring_get(&account).as_deref(), Some("mcp-secret-value"), "the keychain took it");
+        crate::secret_vault::fail_vault_writes_on_this_thread(true);
+        let err = delete(&db, &s.id).unwrap_err().to_string();
+        crate::secret_vault::fail_vault_writes_on_this_thread(false);
+        assert!(err.starts_with("could not remove from the keychain"), "{err}");
+        assert!(!err.contains("mcp-secret-value"));
+        assert!(db.list_mcp_servers().unwrap().iter().any(|m| m.id == s.id), "the server stays listed");
+        assert_eq!(providers::keyring_get(&account).as_deref(), Some("mcp-secret-value"), "and so does its secret");
+        delete(&db, &s.id).unwrap();
+        assert!(db.list_mcp_servers().unwrap().is_empty());
+        assert_eq!(providers::keyring_get(&account), None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
