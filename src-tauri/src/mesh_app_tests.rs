@@ -1632,6 +1632,47 @@ async fn a_folders_phone_is_sent_the_live_state_of_its_own_sessions_only() {
     assert_eq!(sent(&s_in.id), before, "an event for a session that moved outside the roots was sent");
 }
 
+/// A phone connected with full access and then narrowed to folders (a record that syncs in) loses
+/// that connection and its subscriptions at once: nothing it was following is sent after the change,
+/// and it cannot come back (this build does not serve a folders device) until it is minted properly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn narrowing_a_connected_phone_to_folders_ends_its_session_and_its_events() {
+    let a = node("alpha-narrow");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let base = a.dir.join("narrow");
+    let (root, other) = (base.join("proj"), base.join("other"));
+    for d in [&root, &other] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let cwd = |p: &Path| p.to_string_lossy().into_owned();
+    let s_out = a.state.db.create_code_session(&cwd(&other), None, "grok", "default").unwrap();
+    let p = phone();
+    let pid = join_remote(&a, &p, "was-full").await;
+    a.state.mesh.approve(&pid).await.unwrap();
+    until("phone online", 10, || p.client.status()["phase"] == "online").await;
+    p.client.subscribe("index", true).await.unwrap();
+    p.client.subscribe(&patchbay_mesh::remote::session_topic(&s_out.id), true).await.unwrap();
+    let status = |state: &str| code::acp::CodeEvent::Status { state: state.into(), message: None };
+    let sent = || p.count(|_, e| e["codeSessionId"] == s_out.id.as_str() || e["id"] == s_out.id.as_str());
+    emit(&a, &s_out.id, status("busy"));
+    until("it is sent what it follows", 10, || sent() > 0).await;
+
+    a.state.mesh.sync_in_scoped_record_for_test(&pid, &format!("folders:{}", root.display()));
+    until("its connection ends", 10, || p.client.status()["phase"] != "online").await;
+    let before = sent();
+    emit(&a, &s_out.id, status("ready"));
+    emit(&a, &s_out.id, chunk("outside"));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(sent(), before, "an event outside the new folders reached a phone narrowed to them");
+    // It may show "online" for an instant after it reconnects; what matters is that nothing is answered.
+    for _ in 0..8 {
+        let r = tokio::time::timeout(Duration::from_secs(5), p.client.rpc("remote.index", Value::Null)).await;
+        assert!(!matches!(r, Ok(Ok(_))), "a folders device was served in a build that does not serve them");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 /// The host holds a folders device to the intersection of the scope the gateway attested and the
 /// scope on the device's own record: a path has to be inside the roots of both, and a host with no
 /// record of the device refuses to create, list or drive anything for it.
