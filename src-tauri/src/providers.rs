@@ -247,6 +247,11 @@ pub fn keyring_get(account: &str) -> Option<String> {
     store().get(&scoped(account))
 }
 
+/// Like `keyring_get`, but a read the keychain refused is an error, not a missing secret.
+pub fn keyring_try_get(account: &str) -> Result<Option<String>, String> {
+    store().try_get(&scoped(account))
+}
+
 pub fn keyring_delete(account: &str) -> Deleted {
     store().delete(&scoped(account))
 }

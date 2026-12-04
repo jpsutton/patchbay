@@ -305,10 +305,17 @@ async fn save_provider(state: &AppState, input: ProviderInput) -> CmdResult<Prov
     let drop_key = matches!(p.auth_mode, db::AuthMode::ClaudeLogin | db::AuthMode::GrokLogin | db::AuthMode::AntigravityLogin)
         || input.api_key.as_deref() == Some("");
     // Before the row is saved: a keychain that will not let go fails the save with the old settings intact.
+    let old_key = if drop_key { providers::keyring_get(&p.id) } else { None };
     if drop_key {
         providers::delete_key(&p.id).into_result()?;
     }
-    state.db.upsert_provider(&p, None)?;
+    if let Err(e) = state.db.upsert_provider(&p, None) {
+        // The row did not change, so the key it had must not be lost either.
+        if let Some(k) = old_key {
+            let _ = providers::keyring_set(&p.id, &k);
+        }
+        return Err(e.into());
+    }
     if drop_key {
         state.db.clear_inline_key(&p.id)?;
     } else if let Some(k) = input.api_key.as_deref() {
@@ -344,7 +351,8 @@ async fn set_provider_extras(
 async fn delete_provider(state: &AppState, id: String) -> CmdResult<()> {
     // A key that could not be removed keeps its provider, so the user can try again; and a provider kept
     // because its extras would not go gets its key back, so it still works.
-    let key = providers::keyring_get(&id);
+    let key = providers::keyring_try_get(&id)
+        .map_err(|e| anyhow::anyhow!("could not remove from the keychain: could not read it first: {e}"))?;
     providers::delete_key(&id).into_result()?;
     if let Err(e) = providers::delete_provider_with(&state.db, &providers::Keyring, &id) {
         if let Some(k) = key {

@@ -119,10 +119,17 @@ pub fn delete(db: &Db, id: &str) -> Result<()> {
     if let Some(s) = db.list_mcp_servers()?.into_iter().find(|s| s.id == id)
         && let Ok(cfg) = serde_json::from_value::<McpConfig>(s.config)
     {
-        for (section, list) in [("env", &cfg.env), ("header", &cfg.headers)] {
+        'sections: for (section, list) in [("env", &cfg.env), ("header", &cfg.headers)] {
             for kv in list.iter().filter(|kv| kv.secret) {
                 let account = secret_account(id, section, &kv.name);
-                let value = providers::keyring_get(&account);
+                // A secret that cannot be read cannot be put back: stop before removing anything more.
+                let value = match providers::keyring_try_get(&account) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        failed = Err(anyhow!("could not remove from the keychain: could not read it first: {e}"));
+                        break 'sections;
+                    }
+                };
                 match providers::keyring_delete(&account).into_result() {
                     Ok(()) => removed.extend(value.map(|v| (account, v))),
                     Err(e) => failed = Err(e),

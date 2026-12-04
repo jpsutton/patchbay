@@ -356,9 +356,10 @@ impl<R: Raw> Store<R> {
             g.vault = None;
         }
         self.ensure(g);
+        let mut before = HashMap::new();
         let had_vault = match g.vault.as_mut() {
             Some(Ok(m)) => {
-                let before = m.clone();
+                before = m.clone();
                 let had = m.remove(account).is_some();
                 if had && !self.commit(m, &before) {
                     g.vault = None;
@@ -379,6 +380,15 @@ impl<R: Raw> Store<R> {
             had_old = !matches!(g.legacy.get(account), Some(None));
             if let Err(e) = self.raw.delete(account) {
                 warn(format!("secrets: could not delete the old keychain item {account}: {e}"));
+                // The value stays where it was: put it back in the combined item, or a stale old item would win.
+                if had_vault {
+                    let removed = g.vault.as_ref().and_then(|v| v.as_ref().ok()).cloned().unwrap_or_default();
+                    if self.commit(&before, &removed) {
+                        g.vault = Some(Ok(before));
+                    } else {
+                        g.vault = None;
+                    }
+                }
                 return Deleted::Failed(format!("the old keychain item could not be deleted: {e}"));
             }
             g.legacy.insert(account.to_owned(), None);
@@ -902,10 +912,12 @@ mod tests {
     fn a_failed_old_item_delete_is_a_failed_delete() {
         let m = Mock::with(&[("a", "old"), (V, &render(&HashMap::from([("a".into(), "1".into())])))]);
         m.fail_delete.lock().unwrap().push("a".into());
-        let out = store(&m).delete("a");
+        let s = store(&m);
+        let out = s.delete("a");
         assert!(matches!(out, Deleted::Failed(_)), "{out:?}");
-        assert!(!m.vault().contains_key("a"), "the combined item no longer has it");
-        assert!(m.has("a"));
+        assert_eq!(m.vault().get("a").map(String::as_str), Some("1"), "the current value is put back in the combined item");
+        assert!(m.has("a"), "the old item stays");
+        assert_eq!(s.get("a").as_deref(), Some("1"), "and the current value wins over the stale old item");
     }
 
     #[test]
