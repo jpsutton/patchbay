@@ -6222,6 +6222,12 @@ async fn the_coordinator_fills_a_pool_and_releases_workers() {
     // The workers don't count toward the coordinator's 5-per-creator cap.
     assert_eq!(a.state.db.count_created_by(&coord.id).unwrap(), 2);
     assert_eq!(teams::dispatched_by(&a.state, &coord.id), 2);
+    // pb-20261204-15: a successor is no way around the team rule: a team member (coordinator or worker) still
+    // can't create ad-hoc sessions, successor or not, and the dispatch accounting is unchanged.
+    let err = create_agent_session_for(&a.state, &coord.id, &cwd, "x", None, None, None, Some("successor")).await.unwrap_err().to_string();
+    assert!(err.contains("must dispatch workers through dispatch_item"), "{err}");
+    assert_eq!(a.state.db.count_created_by(&coord.id).unwrap(), 2);
+    assert_eq!(teams::dispatched_by(&a.state, &coord.id), 2);
     // A dispatched worker (active team member) can't create ad-hoc sessions.
     let err = create_agent_session(&a.state, &s1, &cwd, "x", None, None, None).await.unwrap_err().to_string();
     assert!(err.contains("dispatch_item") && err.contains("raise the blocker"), "{err}");
