@@ -660,6 +660,12 @@ impl Mesh {
         self.0.clone().finish_subscribe(from, plans).await
     }
 
+    /// [`Inner::withhold_unreachable`] for `from`, as a `folders` device limited to `roots` (tests).
+    #[cfg(test)]
+    pub(crate) fn withhold_unreachable_for_test(&self, from: &str, roots: &[String], results: Vec<Value>) -> Vec<Value> {
+        self.0.withhold_unreachable(from, Some(roots), results)
+    }
+
     /// Let this node serve `folders` devices (tests): production refuses them until they can be minted.
     #[cfg(test)]
     pub fn serve_folders_for_test(&self) {
@@ -3102,7 +3108,30 @@ impl Inner {
                 "through": through,
             }));
         }
-        json!({ "results": results })
+        json!({ "results": self.withhold_unreachable(from, roots.as_deref(), results) })
+    }
+
+    /// The last look before a subscription's answer leaves: awaiting the host's snapshot, or an earlier
+    /// topic, takes time in which a folder may move or a link be retargeted. Whatever is for a session
+    /// a `folders` device (`roots`) can no longer reach is replaced by a refusal and the topic dropped,
+    /// so what was captured earlier is never handed over.
+    fn withhold_unreachable(&self, from: &str, roots: Option<&[String]>, results: Vec<Value>) -> Vec<Value> {
+        let Some(roots) = roots else { return results };
+        results
+            .into_iter()
+            .map(|r| {
+                let topic = r["topic"].as_str().unwrap_or_default().to_owned();
+                let ok = topic == rmt::TOPIC_INDEX
+                    || topic.strip_prefix("session:").is_some_and(|id| crate::gateway::session_reachable_by_folders(&self.db, roots, id));
+                if ok {
+                    return r;
+                }
+                if let Some(rs) = self.st.lock().unwrap().remotes.get_mut(from) {
+                    rs.subs.remove(&topic);
+                }
+                json!({ "topic": topic, "mode": "denied" })
+            })
+            .collect()
     }
 
     /// Record a live event for resuming, update the session list's summary, and pass it to the

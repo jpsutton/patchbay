@@ -1605,6 +1605,18 @@ async fn a_folders_phone_is_sent_the_live_state_of_its_own_sessions_only() {
         .await;
     assert!(res.to_string().contains("denied"), "{res}");
 
+    // Whatever was captured for a session that moved out while the snapshot was awaited is not handed over.
+    let s_late = a.state.db.create_code_session(&cwd(&root), None, "grok", "default").unwrap();
+    let topic_late = patchbay_mesh::remote::session_topic(&s_late.id);
+    let roots = vec![cwd(&root)];
+    let captured = || vec![json!({ "topic": topic_late, "mode": "snapshot", "tail": [["x", { "secret": 1 }]] }), json!({ "topic": "index", "mode": "snapshot" })];
+    let kept = a.state.mesh.withhold_unreachable_for_test(&_pid, &roots, captured());
+    assert_eq!(kept[0]["mode"], "snapshot", "inside: handed over");
+    a.state.db.set_code_session_host(&s_late.id, &an, &cwd(&other), None).unwrap();
+    let out = a.state.mesh.withhold_unreachable_for_test(&_pid, &roots, captured());
+    assert_eq!(out[0], json!({ "topic": topic_late, "mode": "denied" }), "the capture was discarded: {out:?}");
+    assert_eq!(out[1]["mode"], "snapshot", "the index carries no session data");
+
     // The subscription does not outlive where the session is: once its folder resolves outside the
     // roots, what happens in it is no longer sent, and neither is its live state, though nothing
     // unsubscribed.
