@@ -7595,3 +7595,95 @@ async fn a_successor_lineage_holds_two_unarchived_desks_and_only_depth_zero_name
     a.state.db.delete_code_session(&made).unwrap();
     succ(&d2.id, Some("successor")).await.unwrap();
 }
+
+/// pb-20261204-25: a deleted creator leaves `created_by` dangling. The depth walk must not read that as the
+/// root: an ordinary child of a deleted creator can't create (its depth can't be checked), while a successor
+/// whose predecessor was deleted still can (the predecessor was depth 0, so the walk is exact).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_creator_fails_the_depth_walk_closed_except_for_a_successor() {
+    let a = node("alpha-depth-missing");
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let d = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx_d = a.state.code.attach_test_agent(&d.id);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let k = kept.clone();
+    tokio::spawn(async move {
+        while let Some((id, mut rx)) = started.recv().await {
+            take_agent_message(&mut rx).await;
+            k.lock().unwrap().push((id, rx));
+        }
+    });
+    let sid = |v: &serde_json::Value| v["sessionId"].as_str().unwrap().to_owned();
+    let make = |by: &str, purpose: Option<&'static str>| {
+        let (state, by, cwd) = (&a.state, by.to_owned(), cwd.clone());
+        async move { create_agent_session_for(state, &by, &cwd, "x", None, None, None, purpose).await }
+    };
+
+    // Control: an intact depth-1 child may create (its child is depth 2); a successor of the same desk too.
+    let child = sid(&make(&d.id, None).await.unwrap());
+    let succ = sid(&make(&d.id, Some("successor")).await.unwrap());
+    make(&child, None).await.unwrap();
+
+    // The creator is deleted: the ordinary child's chain is broken, so it may no longer create.
+    a.state.db.delete_code_session(&d.id).unwrap();
+    let err = make(&child, None).await.unwrap_err().to_string();
+    assert!(err.contains("creator no longer exists, so its depth can't be checked"), "{err}");
+    let err = make(&child, Some("successor")).await.unwrap_err().to_string();
+    assert!(err.contains("creator no longer exists") || err.contains("only a desk started by a person"), "{err}");
+
+    // A failed create whose cleanup could not delete the row detaches it from its creator; that must not
+    // promote it to a root either (a NULL created_by would read as depth 0).
+    let kept_child = sid(&make(&succ, None).await.unwrap());
+    let kept_grand = a.state.db.create_code_session(&cwd, None, "grok", "auto").unwrap();
+    a.state.db.set_code_session_created_by(&kept_grand.id, &kept_child).unwrap();
+    assert!(make(&kept_grand.id, None).await.is_err(), "depth 2 may not create");
+    a.state.db.clear_code_session_created_by(&kept_grand.id).unwrap();
+    assert!(a.state.db.get_code_session(&kept_grand.id).unwrap().unwrap().created_by.is_some(), "still marked as created by something");
+    let err = make(&kept_grand.id, None).await.unwrap_err().to_string();
+    assert!(err.contains("creator no longer exists"), "a retained leftover stays fail-closed: {err}");
+    let err = make(&kept_grand.id, Some("successor")).await.unwrap_err().to_string();
+    assert!(err.contains("creator no longer exists") || err.contains("only a desk started by a person"), "{err}");
+    assert_eq!(live_created_count(&a.state, &kept_child).unwrap(), 0, "and it no longer counts toward its creator's cap");
+
+    // A leftover successor (failed create, delete failed) releases its lineage slot as well as the cap.
+    let d2 = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx_d2 = a.state.code.attach_test_agent(&d2.id);
+    let left = sid(&make(&d2.id, Some("successor")).await.unwrap());
+    assert!(make(&d2.id, Some("successor")).await.is_err(), "the lineage is full");
+    a.state.db.clear_code_session_created_by(&left).unwrap();
+    make(&d2.id, Some("successor")).await.unwrap();
+
+    // A team restart's replacement keeps its place: a root that has a successor hands its id on as the
+    // lineage, a successor stays a successor, an ordinary child keeps its creator.
+    let (root_new, succ_new) = (
+        a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap(),
+        a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap(),
+    );
+    a.state.db.inherit_code_session_provenance(&d2.id, &root_new.id).unwrap();
+    assert_eq!(a.state.db.lineage_of(&root_new.id).unwrap().as_deref(), Some(d2.id.as_str()), "the replaced root's id is the lineage");
+    let succ_of_d2 = a.state.db.unarchived_successors_created_by(&d2.id).unwrap().remove(0);
+    a.state.db.inherit_code_session_provenance(&succ_of_d2, &succ_new.id).unwrap();
+    let row = a.state.db.get_code_session(&succ_new.id).unwrap().unwrap();
+    assert_eq!(row.created_by.as_deref(), Some(d2.id.as_str()));
+    assert!(a.state.db.is_successor(&succ_new.id).unwrap());
+    assert_eq!(a.state.db.lineage_of(&succ_new.id).unwrap().as_deref(), Some(d2.id.as_str()));
+    // A root restarted before it has any successor stays one lineage with its replacement too.
+    let (lone, lone_new) = (
+        a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap(),
+        a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap(),
+    );
+    a.state.db.inherit_code_session_provenance(&lone.id, &lone_new.id).unwrap();
+    assert_eq!(a.state.db.lineage_of(&lone_new.id).unwrap().as_deref(), Some(lone.id.as_str()));
+    // So the replacement root can't name a second successor beside the (still unarchived) first.
+    a.state.db.set_code_session_archived(&d2.id, true).unwrap();
+    assert!(make(&root_new.id, Some("successor")).await.is_err(), "the lineage still counts its members");
+
+    // A successor whose predecessor was deleted is still depth 0: it may create, and name its own successor.
+    make(&succ, None).await.unwrap();
+    let next = sid(&make(&succ, Some("successor")).await.unwrap());
+    assert_eq!(a.state.db.get_code_session(&next).unwrap().unwrap().created_by.as_deref(), Some(succ.as_str()));
+}
