@@ -239,7 +239,8 @@ pub fn refused_launches() -> Vec<String> {
 /// `node`, `codex`, `claude`, `uvx`, `gemini`, ...) is a real agent or tool of the developer's machine.
 fn is_fixture_program(program: &str) -> bool {
     let p = Path::new(program);
-    if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| ["sh", "bash", "python3", "cat", "sleep", "true", "false", "echo"].contains(&n)) {
+    // `python3` may resolve to `python3.15` and the like (a fixture MCP server or agent is a Python script).
+    if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| ["sh", "bash", "cat", "sleep", "true", "false", "echo"].contains(&n) || n.starts_with("python")) {
         return true;
     }
     let Ok(canon) = p.canonicalize() else { return false };
@@ -415,7 +416,7 @@ mod tests {
         }
         let fixture = std::env::temp_dir().join("pb-fixture-agent.sh");
         std::fs::write(&fixture, "#!/bin/sh\n").unwrap();
-        assert!(launch_allowed(&fixture.to_string_lossy()) && launch_allowed("sh") && launch_allowed("python3"));
+        assert!(launch_allowed(&fixture.to_string_lossy()) && launch_allowed("sh") && launch_allowed("python3") && launch_allowed("/opt/homebrew/opt/python@3.15/bin/python3.15"));
         let _ = std::fs::remove_file(&fixture);
         // 3. A configured MCP server of a real tool is refused on the way to the spawn, not started.
         expect_refusal("/nonexistent-pb-decoy/npx");
