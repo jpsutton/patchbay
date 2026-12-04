@@ -23,8 +23,8 @@ pub const RESCAN: Duration = Duration::from_secs(10);
 /// First wait before retrying a listen that bound nothing (see [`BindRetry`]).
 pub const BIND_RETRY_FIRST: Duration = Duration::from_millis(250);
 
-/// How long a listen loop waits before its next `Binder::sync`. A bind that bound nothing is retried
-/// soon (250 ms, doubling up to [`RESCAN`]): the port is often still held by the listener this loop
+/// How long a listen loop waits before its next `Binder::sync`. A sync that missed an address (bound
+/// nothing, or only some) is retried soon (250 ms, doubling up to [`RESCAN`]): the port is often still held by the listener this loop
 /// just replaced, because aborting its task drops the socket a moment later, and waiting a whole
 /// [`RESCAN`] left the node unreachable for 10 s (pb-20261204-34). After a success the wait is
 /// [`RESCAN`] again and the next failure starts from the short wait.
@@ -38,9 +38,9 @@ impl BindRetry {
         Self { next: BIND_RETRY_FIRST }
     }
 
-    /// The wait after a sync; `bound_nothing` is whether it failed to bind anything.
-    pub fn wait(&mut self, bound_nothing: bool) -> Duration {
-        if bound_nothing {
+    /// The wait after a sync; `missed` is [`Binder::missed`]: whether any wanted address is still unbound.
+    pub fn wait(&mut self, missed: bool) -> Duration {
+        if missed {
             let w = self.next;
             self.next = (self.next * 2).min(RESCAN);
             w
@@ -139,6 +139,13 @@ impl Binder {
     /// The addresses wanted but not bound (in use, or unavailable).
     pub fn failed(&self) -> Vec<SocketAddr> {
         self.failed.iter().copied().collect()
+    }
+
+    /// Whether the sync that gave `synced` left any wanted address unbound: it failed outright, or bound some
+    /// addresses but not all (a wildcard whose other address is still held by the listener this one replaces).
+    /// Either way the loop should look again soon ([`BindRetry`]), not after a whole [`RESCAN`].
+    pub fn missed(&self, synced: &Result<()>) -> bool {
+        synced.is_err() || !self.failed.is_empty()
     }
 
     /// Bind the addresses that are missing and stop the ones that are gone. `spawn` takes a new
@@ -299,6 +306,37 @@ mod tests {
         assert_eq!(b.bound.len(), 2);
         b.sync_with(&[ip("127.0.0.1")], idle).await.unwrap();
         assert_eq!(b.bound.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_sync_that_missed_any_address_is_reported_so_the_loop_looks_again_soon() {
+        let mut b = Binder::new(sa("0.0.0.0:0"));
+        assert!(b.missed(&Err(anyhow!("nothing bound"))), "bound nothing");
+        assert!(!b.missed(&Ok(())), "everything bound");
+        b.failed.insert(sa("127.0.0.2:4000"));
+        assert!(b.missed(&Ok(())), "bound some, missed one");
+    }
+
+    /// A wildcard whose second address is held when the loop first looks: the first address binds, the second does
+    /// not (Ok, but missed), and once the holder lets go the next look, a short wait later, binds it too.
+    #[tokio::test]
+    async fn a_partial_bind_is_retried_soon_and_completes_when_the_holder_lets_go() {
+        // 127.0.0.2 is also loopback on Linux; skip where it can't bind.
+        let Ok(holder) = std::net::TcpListener::bind("127.0.0.2:0") else { return };
+        let port = holder.local_addr().unwrap().port();
+        let local = [ip("127.0.0.1"), ip("127.0.0.2")];
+        let mut b = Binder::new(sa(&format!("0.0.0.0:{port}")));
+        let mut retry = BindRetry::new();
+        let first = b.sync_with(&local, idle).await;
+        assert!(first.is_ok(), "127.0.0.1 binds");
+        assert_eq!(b.bound.len(), 1, "127.0.0.2 is held");
+        assert!(b.missed(&first));
+        assert_eq!(retry.wait(b.missed(&first)), BIND_RETRY_FIRST, "a partial bind is looked at again soon, not after a rescan");
+        drop(holder);
+        let second = b.sync_with(&local, idle).await;
+        assert!(second.is_ok() && b.bound.len() == 2, "the held address binds once it is free");
+        assert!(!b.missed(&second));
+        assert_eq!(retry.wait(b.missed(&second)), RESCAN);
     }
 
     #[tokio::test]

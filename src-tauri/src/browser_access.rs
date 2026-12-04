@@ -588,7 +588,7 @@ async fn run(state: AppState, listen: String, epoch: u64) {
         } else if !covered && !sharing {
             crate::shares::spawn(&state);
         }
-        tokio::time::sleep(retry.wait(synced.is_err())).await;
+        tokio::time::sleep(retry.wait(binder.missed(&synced))).await;
     }
 }
 

@@ -116,7 +116,7 @@ pub async fn serve(state: AppState, events: Events, cfg: Config) -> Result<()> {
                 })
             })
             .await;
-        let bound_nothing = synced.is_err();
+        let missed = binder.missed(&synced);
         match synced {
             Ok(()) => warned = None,
             Err(e) if first => return Err(e.context(format!("listening on {listen}"))),
@@ -130,7 +130,7 @@ pub async fn serve(state: AppState, events: Events, cfg: Config) -> Result<()> {
             }
         }
         first = false;
-        tokio::time::sleep(retry.wait(bound_nothing)).await;
+        tokio::time::sleep(retry.wait(missed)).await;
     }
 }
 

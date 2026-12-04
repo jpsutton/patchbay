@@ -1124,6 +1124,7 @@ impl Inner {
             if token.is_cancelled() {
                 return;
             }
+            let missed = binder.missed(&result);
             let state = match result {
                 Ok(()) => (binder.port(), None),
                 Err(e) => (None, Some(format!("{e:#}"))),
@@ -1140,7 +1141,7 @@ impl Inner {
             }
             // Nothing bound: retry soon (`BindRetry`): the port is often still held by the listener this node
             // just replaced, and waiting a whole `RESCAN` left the node unreachable for 10 s (pb-20261204-34).
-            let wait = retry.wait(shown.as_ref().is_some_and(|s| s.1.is_some()));
+            let wait = retry.wait(missed);
             tokio::select! {
                 _ = token.cancelled() => return,
                 _ = tokio::time::sleep(wait) => {}
