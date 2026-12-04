@@ -1909,6 +1909,7 @@ mod tests {
 
     #[test]
     fn provider_keys_go_through_the_combined_item() {
+        super::set_keyring_scope(Some("pb-test".into())).unwrap(); // the names carry the process scope; pin it first
         let (db, dir) = db_with_provider("prov-vault");
         let p = db.list_providers().unwrap().remove(0).0;
         super::store_key(&db, &p, "sk-vault").unwrap();
