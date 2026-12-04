@@ -75,13 +75,6 @@ export function createDictation(d: DictationDeps) {
     const live = () => running && mine === run;
     // Read aloud starting while the mic is held, or the app going to the background: the press is dropped.
     unwatch = [d.onSpeaking(() => d.speakingNow() !== null && abort(h)), d.onHidden(() => abort(h))];
-    // The channel can drop with no final or failed event: free the button when the press cannot still be going.
-    timer = d.setTimer(() => {
-      if (!live()) return;
-      settle();
-      void d.stop(true).catch(() => {});
-      h.onError(STOPPED_RESPONDING);
-    }, RUN_LIMIT_MS);
     try {
       // Half-duplex: stop the phone talking before the mic opens, or it transcribes itself.
       if (d.speakingNow() !== null) d.stopSpeech();
@@ -89,6 +82,14 @@ export function createDictation(d: DictationDeps) {
       if (!perm.granted) throw new Error(MIC_DENIED);
       if (!perm.available) throw new Error(NO_RECOGNIZER);
       if (!live()) return true; // dropped while the permission was asked
+      // The channel can drop with no final or failed event: free the button when the press cannot still be going.
+      // Armed once the prompt is answered, so a slow tap on it is not a drop.
+      timer = d.setTimer(() => {
+        if (!live()) return;
+        settle();
+        void d.stop(true).catch(() => {});
+        h.onError(STOPPED_RESPONDING);
+      }, RUN_LIMIT_MS);
       await d.start((e) => {
         if (!live()) return;
         switch (e.kind) {
