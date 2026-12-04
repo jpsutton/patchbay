@@ -86,6 +86,10 @@ struct Inner {
     /// One admission at a time on this node, so "no older computer beside an observer" is checked
     /// and written atomically here. Across gateways it holds only once records sync.
     admit_lock: Mutex<()>,
+    /// Serializes [`Inner::fanout`] (see there).
+    fanout_order: Mutex<()>,
+    /// When a `folders` device was last found able to reach a session: (node, session) -> (when, yes/no).
+    reach_cache: Mutex<HashMap<(String, String), (Instant, bool)>>,
 }
 
 #[derive(Default)]
@@ -306,6 +310,8 @@ impl Mesh {
             run: Mutex::new(None),
             bound_port: Mutex::new(None),
             admit_lock: Mutex::new(()),
+            fanout_order: Mutex::new(()),
+            reach_cache: Mutex::new(HashMap::new()),
         });
         inner.load_addrs();
         Ok(Mesh(inner))
@@ -3070,6 +3076,9 @@ impl Inner {
     /// phones following its topic.
     fn fanout(&self, from: Option<&str>, name: &str, payload: &Value) {
         let Some(topic) = rmt::topic_of(name, payload) else { return };
+        // Events reach a phone in the order they were recorded: the state lock is released while a
+        // `folders` device's folders are resolved, and this keeps another event from passing it.
+        let _in_order = self.fanout_order.lock().unwrap_or_else(|e| e.into_inner());
         let mut st = self.st.lock().unwrap();
         if let Some(pt) = rmt::point_of(payload) {
             let e = st.rings.entry(topic.clone()).or_insert_with(|| (Ring::default(), Instant::now(), None));
@@ -3089,28 +3098,69 @@ impl Inner {
         if st.remotes.is_empty() {
             return;
         }
-        // A `folders` device is told the live state of its own sessions only. Which those are is asked
-        // of the database and the filesystem, so that is done before this lock is taken again.
-        let limited: Vec<(String, Vec<String>)> = match &live {
-            Some(_) => st.remotes.iter().filter_map(|(n, r)| r.live_roots.clone().map(|roots| (n.clone(), roots))).collect(),
-            None => Vec::new(),
-        };
+        // Who gets what is decided on a snapshot taken here. A device that connects after it is not in
+        // it and is sent nothing by this event, and one limited to folders is sent only what is
+        // affirmatively checked below: absence from a list of the refused is never permission.
+        struct To {
+            node: String,
+            tx: mpsc::UnboundedSender<Msg>,
+            topic: bool,
+            index: bool,
+            roots: Option<Vec<String>>,
+        }
+        let to: Vec<To> = st
+            .remotes
+            .iter()
+            .map(|(n, r)| To {
+                node: n.clone(),
+                tx: r.tx.clone(),
+                topic: r.subs.contains(&topic),
+                index: live.is_some() && r.subs.contains(rmt::TOPIC_INDEX),
+                roots: r.live_roots.clone(),
+            })
+            .collect();
         drop(st);
-        let sid = payload["codeSessionId"].as_str().unwrap_or_default();
-        let denied: HashSet<String> =
-            limited.into_iter().filter(|(_, roots)| !crate::gateway::session_reachable_by_folders(&self.db, roots, sid)).map(|(n, _)| n).collect();
-        let st = self.st.lock().unwrap();
-        for (node, r) in st.remotes.iter() {
-            if r.subs.contains(&topic) {
-                let _ = r.tx.send(Msg::Event { name: name.to_owned(), payload: payload.clone() });
+        // Which sessions a `folders` device may be sent is asked of the database and the filesystem, so it
+        // is done with the state lock released, and again for every event (a short cache bounds the cost),
+        // so a folder that moves, or a link that is retargeted, ends delivery without a new subscription.
+        let session = payload["codeSessionId"].as_str().map(str::to_owned).or_else(|| topic.strip_prefix("session:").map(str::to_owned));
+        for t in to {
+            let may = |wanted: bool| match (&t.roots, wanted) {
+                (_, false) => false,
+                (None, true) => true,
+                (Some(roots), true) => {
+                    let same = topic.strip_prefix("session:").is_none_or(|id| Some(id) == session.as_deref());
+                    same && session.as_deref().is_some_and(|id| self.folders_may_reach(&t.node, roots, id))
+                }
+            };
+            if may(t.topic) {
+                let _ = t.tx.send(Msg::Event { name: name.to_owned(), payload: payload.clone() });
             }
             if let Some(l) = &live
-                && r.subs.contains(rmt::TOPIC_INDEX)
-                && !denied.contains(node)
+                && may(t.index)
             {
-                let _ = r.tx.send(Msg::Event { name: rmt::EV_LIVE.into(), payload: l.clone() });
+                let _ = t.tx.send(Msg::Event { name: rmt::EV_LIVE.into(), payload: l.clone() });
             }
         }
+    }
+
+    /// Whether `node`, limited to `roots`, may be sent what happens in session `id` right now. Asked of
+    /// the database and the filesystem, at most once a second per device and session.
+    fn folders_may_reach(&self, node: &str, roots: &[String], id: &str) -> bool {
+        const TTL: Duration = Duration::from_millis(1000);
+        let key = (node.to_owned(), id.to_owned());
+        if let Some((at, ok)) = self.reach_cache.lock().unwrap().get(&key)
+            && at.elapsed() < TTL
+        {
+            return *ok;
+        }
+        let ok = crate::gateway::session_reachable_by_folders(&self.db, roots, id);
+        let mut cache = self.reach_cache.lock().unwrap();
+        if cache.len() > 4096 {
+            cache.retain(|_, (at, _)| at.elapsed() < TTL);
+        }
+        cache.insert(key, (Instant::now(), ok));
+        ok
     }
 
     // ---------------- chat streams ----------------

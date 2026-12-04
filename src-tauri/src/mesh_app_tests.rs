@@ -1569,6 +1569,7 @@ async fn a_folders_phone_is_sent_the_live_state_of_its_own_sessions_only() {
     let cwd = |p: &Path| p.to_string_lossy().into_owned();
     let s_in = a.state.db.create_code_session(&cwd(&root), None, "grok", "default").unwrap();
     let s_out = a.state.db.create_code_session(&cwd(&other), None, "grok", "default").unwrap();
+    let an = a.state.mesh.node_id().to_owned();
     let (p, _pid) = folders_phone(&a, &root, "folders-live").await;
     until("the folders phone is online", 10, || p.client.status()["phase"] == "online").await;
     p.client.subscribe("index", true).await.unwrap();
@@ -1586,6 +1587,20 @@ async fn a_folders_phone_is_sent_the_live_state_of_its_own_sessions_only() {
     let e = p.client.rpc("remote.transcript", json!({ "id": s_out.id })).await;
     assert!(e.is_err());
     p.client.rpc("remote.transcript", json!({ "id": s_in.id })).await.unwrap();
+
+    // The subscription does not outlive where the session is: once its folder resolves outside the
+    // roots, what happens in it is no longer sent, and neither is its live state, though nothing
+    // unsubscribed.
+    let sent = |id: &str| p.count(|_, e| e["codeSessionId"] == id || e["id"] == id);
+    emit(&a, &s_in.id, chunk("still inside"));
+    until("an event for its session arrives while it is inside", 10, || sent(&s_in.id) > 0).await;
+    a.state.db.set_code_session_host(&s_in.id, &an, &cwd(&other), None).unwrap();
+    tokio::time::sleep(Duration::from_millis(1300)).await; // the reachability answer is kept for a second
+    let before = sent(&s_in.id);
+    emit(&a, &s_in.id, chunk("now outside"));
+    emit(&a, &s_in.id, status("ready"));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(sent(&s_in.id), before, "an event for a session that moved outside the roots was sent");
 }
 
 /// The host holds a folders device to the intersection of the scope the gateway attested and the
