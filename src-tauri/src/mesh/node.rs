@@ -270,8 +270,43 @@ impl Mesh {
         members::upsert(&self.0.db, &rec).unwrap();
     }
 
+    /// This node's own copy of phone `node_id`'s record, replaced by one it signs itself with `scope`
+    /// (`None`: unscoped), without telling the other computers: they keep the record they have.
+    pub(crate) fn replace_record_here_only_for_test(&self, node_id: &str, scope: Option<&str>) {
+        let old = members::get(&self.0.db, node_id).unwrap().expect("member");
+        let rec = Member::admit_scoped(&self.0.me, &self.0.ident, &old.mesh_id, node_id, &old.name, &old.sign_pub, &old.noise_pub, Some(ROLE_REMOTE), scope);
+        members::upsert_unsynced(&self.0.db, &rec).unwrap();
+    }
+
+    /// This node's copy of phone `node_id`'s record, as it is (to put back later).
+    pub(crate) fn record_for_test(&self, node_id: &str) -> Member {
+        members::get(&self.0.db, node_id).unwrap().expect("member")
+    }
+
+    /// Put `rec` back as this node's copy of a record, without telling the other computers.
+    pub(crate) fn put_record_here_only_for_test(&self, rec: &Member) {
+        members::upsert_unsynced(&self.0.db, rec).unwrap();
+    }
+
+    /// Forget phone `node_id`'s record on this node alone, as if it had never synced here.
+    pub(crate) fn forget_record_here_only_for_test(&self, node_id: &str) {
+        members::remove_unsynced(&self.0.db, node_id).unwrap();
+    }
+
     pub(crate) fn admit_record_for_test(&self, rec: Member) -> Result<()> {
         self.0.admit_record(rec)
+    }
+
+    /// As if this node's clock were `behind_ms` behind the one that admitted and removed `node_id`:
+    /// its stored record, removed, is re-signed with an `admitted_at` that far ahead of now.
+    pub(crate) fn store_removed_ahead_for_test(&self, node_id: &str, behind_ms: i64) -> i64 {
+        let old = members::get(&self.0.db, node_id).unwrap().expect("member");
+        let mut rec = Member::admit(&self.0.me, &self.0.ident, &old.mesh_id, node_id, &old.name, &old.sign_pub, &old.noise_pub, old.role.as_deref())
+            .admitted_after(&self.0.ident, patchbay_mesh::member::now_ms() + behind_ms)
+            .unwrap();
+        rec.mark_removed(&self.0.me, &self.0.ident);
+        members::upsert(&self.0.db, &rec).unwrap();
+        rec.admitted_at
     }
 
     pub(crate) async fn serve_rpc_for_test(&self, from: &str, method: &str, params: Value) -> Result<Value> {
@@ -630,6 +665,12 @@ impl Mesh {
     #[cfg(test)]
     pub fn pretend_legacy(&self, node: &str) {
         self.0.st.lock().unwrap().legacy_peers.insert(node.to_owned());
+    }
+
+    /// Undo `pretend_legacy` (tests).
+    #[cfg(test)]
+    pub fn forget_legacy(&self, node: &str) {
+        self.0.st.lock().unwrap().legacy_peers.remove(node);
     }
 
     /// Cut a phone's connection, as a network change would (tests).
@@ -1841,6 +1882,11 @@ impl Inner {
             &req.noise_pub,
             req.role.as_deref(),
         );
+        // A rejoin must be newer than the removed record, even if this clock is behind.
+        let rec = match members::trusted_admitted_at(&self.db, node_id, &self.me)? {
+            Some(stored) => rec.admitted_after(&self.ident, stored)?,
+            None => rec,
+        };
         self.admit_via(&req.host, rec).await
     }
 

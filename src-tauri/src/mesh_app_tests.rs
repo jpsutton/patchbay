@@ -1313,6 +1313,8 @@ async fn the_host_rechecks_a_forwarded_call_against_the_phones_own_record() {
     let mut params = json!({ "id": sid });
     let err = format!("{:#}", stamp(&a.state, &pid, &bn, &mut params).unwrap_err());
     assert!(err.contains("must be updated"), "{err}");
+    a.state.mesh.forget_legacy(&bn);
+    assert!(a.state.mesh.scopes_supported(&bn), "B reports scope support again");
 
     // On the host both must permit (the stricter wins), and a record that is not here refuses.
     let call = |method: &str, origin: &str, scope: Option<&str>, id: &str| {
@@ -1354,7 +1356,10 @@ async fn the_host_rechecks_a_forwarded_call_against_the_phones_own_record() {
         .await;
     assert!(format!("{:#}", e.unwrap_err()).contains("hasn't synced"));
     // The snapshot a phone asks of its gateway reaches the host stamped, so it is judged there too.
-    p.client.rpc("remote.snapshot", json!({ "id": sid, "catchUp": true })).await.unwrap();
+    // A must hold B's session row, or the gateway answers `offline` without asking the host.
+    until("A holds B's session", 10, || a.state.db.get_code_session(&sid).unwrap().is_some()).await;
+    let snap = p.client.rpc("remote.snapshot", json!({ "id": sid, "catchUp": true })).await.unwrap();
+    assert!(snap["attach"].get("offline").is_none(), "the snapshot reached the host: {snap}");
     let e = a.state.mesh.rpc(&bn, "code.attach", json!({ "id": sid, "catchUp": true, "origin": "ghost" })).await;
     assert!(format!("{:#}", e.unwrap_err()).contains("hasn't synced"));
     let e = a.state.mesh.rpc(&bn, "chat.cancel", json!({ "conversationId": "c1", "origin": "ghost" })).await;
@@ -1388,6 +1393,66 @@ async fn the_host_rechecks_a_forwarded_call_against_the_phones_own_record() {
     // R3: a `web:` key with the same id text is not this phone's.
     b.state.db.set_code_session_owner(&other.id, &format!("web:{an}:{pid}")).unwrap();
     assert!(call("code.prompt", &pid, Some("own"), &other.id).is_err());
+}
+
+/// R1 through the phone path: the gateway thinks the phone has full access, but the host's own copy of the
+/// phone's record is stricter, or missing. The snapshot the phone asks of its gateway is passed on stamped,
+/// and the host refuses it, so the phone is shown the session as unreachable, never its events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_host_refuses_a_phones_snapshot_when_its_own_record_is_stricter_or_missing() {
+    use crate::gateway::stamp;
+    let (a, b) = (node("alpha-snap"), node("bravo-snap"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let p = phone();
+    let pid = join_remote(&a, &p, "full-snap").await;
+    a.state.mesh.approve(&pid).await.unwrap();
+    until("the phone is online", 10, || p.client.status()["phase"] == "online").await;
+    until("B holds the phone's record", 10, || members::get(&b.state.db, &pid).unwrap().is_some()).await;
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let s = b.state.db.create_code_session(&proj.to_string_lossy(), None, "grok", "default").unwrap();
+    until("A holds B's session", 10, || a.state.db.get_code_session(&s.id).unwrap().is_some()).await;
+    assert!(a.state.mesh.connected(&bn), "so an `offline` answer below can only be the host's refusal");
+    let snapshot = || p.client.rpc("remote.snapshot", json!({ "id": s.id, "catchUp": true }));
+    // What A sends B for this phone, stamped the way the gateway stamps it.
+    let stamped = || {
+        let mut params = json!({ "id": s.id, "catchUp": true, "history": false });
+        stamp(&a.state, &pid, &bn, &mut params).unwrap();
+        params
+    };
+
+    // Control: both copies of the record agree (full access), and the snapshot reaches the host.
+    let snap = snapshot().await.unwrap();
+    assert!(snap["attach"].get("offline").is_none(), "the host answers while the records agree: {snap}");
+    a.state.mesh.rpc(&bn, "code.attach", stamped()).await.unwrap();
+
+    // The host's copy is stricter (limited to a folder this session is not in); A's is still full access.
+    let mine = a.state.mesh.record_for_test(&pid);
+    let elsewhere = b.dir.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    b.state.mesh.replace_record_here_only_for_test(&pid, Some(&format!("folders:{}", elsewhere.display())));
+    assert!(members::get(&a.state.db, &pid).unwrap().unwrap().scope.is_none(), "the gateway still sees full access");
+    let e = a.state.mesh.rpc(&bn, "code.attach", stamped()).await.unwrap_err();
+    // (Worded for the scope that refuses it: "isn't available with this device's access" while a folders
+    // scope is refused wholesale, "isn't in this device's folders" once it is enforced by folder.)
+    assert!(format!("{e:#}").contains("this device's"), "{e:#}");
+    let snap = snapshot().await.unwrap();
+    assert_eq!(snap["attach"]["offline"], true, "the host's refusal leaves the phone with nothing: {snap}");
+    assert!(snap["attach"]["events"].as_array().unwrap().is_empty());
+
+    // The host has no copy of the record at all (it never synced there).
+    b.state.mesh.forget_record_here_only_for_test(&pid);
+    let e = a.state.mesh.rpc(&bn, "code.attach", stamped()).await.unwrap_err();
+    assert!(format!("{e:#}").contains("hasn't synced"), "{e:#}");
+    let snap = snapshot().await.unwrap();
+    assert_eq!(snap["attach"]["offline"], true, "a host with no record refuses too: {snap}");
+
+    // Put the host's copy back and the same call works again: the refusals above were about the record.
+    b.state.mesh.put_record_here_only_for_test(&mine);
+    a.state.mesh.rpc(&bn, "code.attach", stamped()).await.unwrap();
+    let snap = snapshot().await.unwrap();
+    assert!(snap["attach"].get("offline").is_none(), "with the record back the host answers: {snap}");
 }
 
 /// A computer that connected while it supported scopes, and was then replaced by a build that does
@@ -6702,9 +6767,9 @@ async fn restart_member_failure_rollback_leaves_one_live_session() {
     let s1 = w1["sessionId"].as_str().unwrap().to_owned();
 
     // Trigger failure during start_agent in restart
-    crate::teams::FAIL_START_AGENT.store(true, std::sync::atomic::Ordering::SeqCst);
+    let failing = crate::teams::fail_start_agent_in(&a.state.data_dir);
     let err = teams::team_restart_member(&a.state, team.id.clone(), s1.clone()).await.unwrap_err();
-    crate::teams::FAIL_START_AGENT.store(false, std::sync::atomic::Ordering::SeqCst);
+    drop(failing);
     assert!(err.0.contains("simulated start_agent failure"), "{err:?}");
 
     // Rollback checks:
@@ -7239,4 +7304,27 @@ async fn provider_commands_fail_cleanly_when_the_keychain_will_not_let_go_of_a_k
     assert_eq!(crate::providers::load_key("prov-kc", None), None);
     delete_provider(&a.state, "prov-kc".into()).await.unwrap();
     assert!(a.state.db.get_provider("prov-kc").unwrap().is_none());
+}
+
+/// pb-20261204-07: a test's simulated `start_agent` failure belongs to its own state. It used to be a
+/// process-wide flag, so it also failed another parallel test's start ("simulated start_agent failure").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_simulated_start_failure_is_scoped_to_its_own_state() {
+    let (a, b) = (node("alpha-failstart"), node("bravo-failstart"));
+    let session = |n: &Node| {
+        let p = n.dir.join("proj");
+        repo(&p);
+        n.state.db.create_code_session(&p.to_string_lossy(), None, "grok", "default").unwrap().id
+    };
+    let (sa, sb) = (session(&a), session(&b));
+    let simulated = |r: &anyhow::Result<()>| format!("{r:?}").contains("simulated start_agent failure");
+    {
+        let _a_fails = crate::teams::fail_start_agent_in(&a.state.data_dir);
+        let ra = crate::teams::start_agent(&a.state, &sa).await;
+        assert!(simulated(&ra), "the state that asked for it fails: {ra:?}");
+        let rb = crate::teams::start_agent(&b.state, &sb).await;
+        assert!(!simulated(&rb), "another state's start is not failed by it: {rb:?}");
+    }
+    let ra = crate::teams::start_agent(&a.state, &sa).await;
+    assert!(!simulated(&ra), "the failure ends with its guard: {ra:?}");
 }
