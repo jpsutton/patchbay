@@ -258,7 +258,8 @@ fn is_fixture_program(program: &str, args: &[String]) -> bool {
             } else if a == "-c" {
                 inline = true;
                 script_seen = true;
-            } else if a == "-m" {
+            } else if a == "-m" || (a.len() > 2 && (a.starts_with("-c") || a.starts_with("-m"))) {
+                // `-m mod`, or an attached option value (`-cCODE`): not inspectable, so refuse.
                 return false;
             } else if !a.starts_with('-') && !script_seen {
                 // First plain argument is the script: it must be a real file under a fixture root
@@ -293,7 +294,7 @@ fn under_fixture_root(path: &Path) -> bool {
 /// An inline `-c` script that does not name a real agent, MCP server or a path of the developer's.
 fn inline_script_is_plain(script: &str) -> bool {
     let s = script.to_lowercase();
-    !["npx", "node", "uvx", "codex", "claude", "gemini", "grok", "opencode", "okta", "jira", "entra", "blender", "chrome", "mcp.js", "/users/", "/home/"]
+    !["npx", "node", "uvx", "codex", "claude", "gemini", "grok", "opencode", "cursor", "okta", "jira", "entra", "blender", "chrome", "mcp.js", "/users/", "/home/"]
         .iter()
         .any(|w| s.contains(w))
 }
@@ -494,6 +495,7 @@ mod tests {
         assert!(!launch_allowed("/bin/bash", &args(&["-c", "exec /Users/me/.okta-flow-apply/mcp.js"])));
         assert!(!launch_allowed("python3", &args(&["/Users/me/real-server.py"])));
         assert!(launch_allowed("python3", &args(&[&format!("{}/../scripts/mock-mcp.py", env!("CARGO_MANIFEST_DIR"))])));
+        assert!(!launch_allowed("sh", &args(&["-c", "cursor-agent acp"])) && !launch_allowed("python3", &args(&["-cimport os"])));
         assert!(!launch_allowed("python3", &args(&["server.py"])) && !launch_allowed("python3", &args(&["-m", "some_mcp"])));
         assert!(launch_allowed("/bin/sh", &args(&["-c", "sleep 600 & wait"])));
         let fixture = std::env::temp_dir().join("pb-fixture-agent.sh");
