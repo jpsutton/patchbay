@@ -93,5 +93,6 @@ async fn http_errors_surface_with_status() {
         .await
         .unwrap_err();
     assert_eq!(e.status, Some(403));
-    assert!(e.message.contains("API key missing"), "{e}");
+    // The server's own words are not kept (pb-20261203-17): the status and its documented code are.
+    assert!(e.message.starts_with("error response") && !e.message.contains("API key missing"), "{e}");
 }
