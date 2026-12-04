@@ -1673,6 +1673,59 @@ async fn narrowing_a_connected_phone_to_folders_ends_its_session_and_its_events(
     }
 }
 
+/// pb-20261204-12: the stale notice. A folders device follows a session while it is hosted here; the session
+/// is then handed to another computer, and when that computer's link comes back this node sends every
+/// follower of the session's topic a `remote://stale` notice (`notify_stale`), with no check that the
+/// follower may still reach the session. It carries only the topic the device already followed, but the
+/// desired behaviour (nothing about a session outside its reach) is not what happens: this test states
+/// the desired behaviour and FAILS today. Run it with `-- --ignored`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "pb-20261204-12: demonstrates that EV_STALE reaches a folders device for a session moved off this computer"]
+async fn a_folders_phone_is_not_sent_a_stale_notice_for_a_session_that_left_this_computer() {
+    let (a, b) = (node("alpha-stale"), node("bravo-stale"));
+    link(&a, &b).await;
+    a.state.mesh.serve_folders_for_test();
+    let (an, bn) = (a.state.mesh.node_id().to_owned(), b.state.mesh.node_id().to_owned());
+    let root = a.dir.join("stale-root");
+    std::fs::create_dir_all(&root).unwrap();
+    let cwd = root.to_string_lossy().into_owned();
+    let s = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    until("B holds the session", 10, || b.state.db.get_code_session(&s.id).unwrap().is_some()).await;
+    let (p, _pid) = folders_phone(&a, &root, "folders-stale").await;
+    until("the folders phone is online", 10, || p.client.status()["phase"] == "online").await;
+    let topic = patchbay_mesh::remote::session_topic(&s.id);
+    p.client.subscribe(&topic, true).await.unwrap(); // allowed: hosted here, inside its folder
+    // Control: a phone with full access follows the same topic; it is told when the ring goes stale.
+    let full = phone();
+    let fid = join_remote(&a, &full, "full-stale").await;
+    a.state.mesh.approve(&fid).await.unwrap();
+    until("the full phone is online", 10, || full.client.status()["phase"] == "online").await;
+    full.client.subscribe(&topic, true).await.unwrap();
+
+    // The session is handed to B; B feeds A the session's events, so A's ring for it has B as its source.
+    a.state.db.set_code_session_host(&s.id, &bn, &cwd, None).unwrap();
+    until("B knows it hosts the session", 10, || b.state.db.get_code_session(&s.id).unwrap().is_some_and(|x| x.host_node.as_deref() == Some(bn.as_str()))).await;
+    emit(&b, &s.id, chunk("fed by B"));
+    until("A recorded B's event for the session", 10, || a.state.mesh.code_point(&s.id).is_some()).await;
+    // (the phone is sent none of it: the session is no longer hosted here)
+    // The client turns the gateway's `remote://stale` into a `remote://resync` {mode: "stale"} for its UI.
+    let stale = || p.count(|n, e| n == patchbay_mesh::client::EV_RESYNC && e["mode"] == "stale" && e["topic"] == topic.as_str());
+    assert_eq!(stale(), 0);
+
+    // B's link drops and comes back: A marks the ring stale and, on reconnect, notifies the followers.
+    b.state.mesh.stop();
+    until("B drops", 15, || !a.state.mesh.connected(&bn)).await;
+    b.state.mesh.start();
+    until("B reconnects", 30, || a.state.mesh.connected(&bn)).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let control = full.count(|n, e| n == patchbay_mesh::client::EV_RESYNC && e["mode"] == "stale" && e["topic"] == topic.as_str());
+    assert!(control >= 1, "the control phone is told the ring went stale (else this scenario proves nothing): {control}");
+    // Enforcement is intact: what the notice invites (starting the view over) is refused.
+    assert!(p.client.subscribe(&topic, true).await.is_err(), "a resubscribe to a session outside its reach is refused");
+    assert_eq!(stale(), 0, "a stale notice about a session outside its reach was sent to a folders device");
+    let _ = an;
+}
+
 /// The host holds a folders device to the intersection of the scope the gateway attested and the
 /// scope on the device's own record: a path has to be inside the roots of both, and a host with no
 /// record of the device refuses to create, list or drive anything for it.
