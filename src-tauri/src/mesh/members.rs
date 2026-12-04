@@ -497,6 +497,25 @@ mod tests {
         assert!(trusted_get(&db, "c", "f").unwrap().is_none() && trusted_get(&db, "p", "f").unwrap().is_none());
     }
 
+    /// A removed approver mints nothing: a record it signs after its removal is refused, whether it is a fresh
+    /// approval or one a device presents on connecting (both go through `admit_checked`). The guard looks at the approver's removal, not at the
+    /// record's clock, so a backdated `admitted_at` gains nothing. (Cost, accepted: a member whose approver was
+    /// removed before its record reached this node arrives through sync or a fresh approval.)
+    #[test]
+    fn a_removed_approver_cannot_admit_anyone() {
+        use patchbay_mesh::member::ROLE_REMOTE;
+        let (f, h, p) = (Identity::generate().unwrap(), Identity::generate().unwrap(), Identity::generate().unwrap());
+        let founder = Member::admit("f", &f, "mesh", "f", "founder", &f.sign_pub_hex(), "n", None);
+        let helper = Member::admit("f", &f, "mesh", "h", "helper", &h.sign_pub_hex(), "n", None);
+        let db = temp_db();
+        store_admitted(&db, &[founder, helper], "f").unwrap();
+        remove_member(&db, "h", "f", &f).unwrap().unwrap();
+        let after = Member::admit("h", &h, "mesh", "p", "phone", &p.sign_pub_hex(), "n", Some(ROLE_REMOTE));
+        let err = admit_checked(&db, &after, "f").unwrap_err();
+        assert!(format!("{err:#}").contains("approver"), "{err:#}");
+        assert!(get(&db, "p").unwrap().is_none());
+    }
+
     /// Rename: only the name cell is written, so a removal that landed after the caller read its record stays.
     #[test]
     fn a_rename_writes_the_name_cell_only_and_never_restores_a_removal() {
