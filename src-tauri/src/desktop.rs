@@ -529,9 +529,21 @@ fn plan_open_with(path: &str, cwd: Option<&str>, links: &dyn patchbay_agent::Lin
     // way gives `None` before it is touched. Residual: a folder on the path swapped for a link after
     // this returns is still followed by the opener (needs write access to that folder).
     Some(match patchbay_agent::resolve_for_open(&p) {
-        Some(real) if !patchbay_agent::foreign_target_with(home, &real, links) => ClickPlan::Open(real),
+        Some(real) if !patchbay_agent::foreign_target_with(home, &real, links) => ClickPlan::Open(opener_path(real)),
         _ => ClickPlan::Copy(path.to_string()),
     })
+}
+
+/// A resolved path in the form the shell opens reliably: canonicalizing on Windows gives `\\?\C:\x`, which
+/// ShellExecute and the folder-reveal call handle badly, so a verbatim DRIVE path goes back to `C:\x`
+/// (when it is short enough to need no verbatim form). `\\?\UNC\...` and every other shape stay as they
+/// are. Judged first, in the verbatim form; the plain form names the same file.
+fn opener_path(p: std::path::PathBuf) -> std::path::PathBuf {
+    let text = p.to_string_lossy();
+    let Some(rest) = text.strip_prefix(r"\\?\") else { return p };
+    let b = rest.as_bytes();
+    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
+    if drive && rest.len() < 260 { std::path::PathBuf::from(rest) } else { p }
 }
 
 /// What a click did, for the toast the page shows.
@@ -1339,13 +1351,13 @@ mod file_link_tests {
         let mut ops = Mock::default();
         assert_eq!(click(&here.display().to_string(), None, &mut ops).unwrap(), ClickDone::Opened);
         // The opener gets the resolved (canonical) form of the path.
-        assert_eq!(ops.opened, vec![patchbay_agent::resolve_for_open(&here).unwrap()]);
+        assert_eq!(ops.opened, vec![opener_path(patchbay_agent::resolve_for_open(&here).unwrap())]);
         assert!(ops.copied.is_empty());
         // A relative path inside the folder opens as before too.
         let mut ops = Mock::default();
         let dir = std::env::temp_dir();
         assert_eq!(click("sub/a.txt", Some(&dir.display().to_string()), &mut ops).unwrap(), ClickDone::Opened);
-        assert_eq!(ops.opened, vec![patchbay_agent::resolve_for_open(&dir.join("sub/a.txt")).unwrap()]);
+        assert_eq!(ops.opened, vec![opener_path(patchbay_agent::resolve_for_open(&dir.join("sub/a.txt")).unwrap())]);
         assert!(ops.copied.is_empty());
     }
 
@@ -1465,7 +1477,7 @@ mod file_link_tests {
                 } else {
                     // Not copied is fine; what must never happen is the opener getting the URL.
                     for p in &ops.opened {
-                        let proj_real = patchbay_agent::resolve_for_open(&proj).unwrap();
+                        let proj_real = opener_path(patchbay_agent::resolve_for_open(&proj).unwrap());
                         assert!(p.starts_with(&proj_real), "{url} opened outside the project: {}", p.display());
                         let text = p.to_string_lossy().to_ascii_lowercase();
                         assert!(!text.starts_with("smb:") && !text.starts_with("file:"), "{url} reached the opener as a URL: {text}");
@@ -1505,6 +1517,21 @@ mod file_link_tests {
             assert!(runs(&sh));
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// pb-20261117-13: only a short verbatim drive path is turned back into a plain one.
+    #[test]
+    fn the_opener_gets_a_plain_drive_path_not_a_verbatim_one() {
+        let p = |s: &str| std::path::PathBuf::from(s);
+        assert_eq!(opener_path(p(r"\\?\C:\Users\x\a.txt")), p(r"C:\Users\x\a.txt"));
+        assert_eq!(opener_path(p(r"\\?\d:\a")), p(r"d:\a"));
+        // Not a drive path, or too long for the plain form: unchanged.
+        assert_eq!(opener_path(p(r"\\?\UNC\h\s\a")), p(r"\\?\UNC\h\s\a"));
+        assert_eq!(opener_path(p(r"\\?\Volume{1}\a")), p(r"\\?\Volume{1}\a"));
+        assert_eq!(opener_path(p(r"C:\a")), p(r"C:\a"));
+        assert_eq!(opener_path(p("/tmp/a")), p("/tmp/a"));
+        let long = format!(r"\\?\C:\{}", "a".repeat(300));
+        assert_eq!(opener_path(p(&long)), p(&long));
     }
 
     /// pb-20261117-13: a file whose content names a share or host reaches the opener only as a reveal.
@@ -1579,7 +1606,7 @@ mod file_link_tests {
                 let _ = std::fs::remove_dir_all(&dir);
                 return;
             }
-            let want = std::fs::canonicalize(dir.join("local")).unwrap().join("t.txt");
+            let want = opener_path(std::fs::canonicalize(dir.join("local")).unwrap().join("t.txt"));
             assert_eq!(plan_open("flip/t.txt", Some(&cwd)), Some(ClickPlan::Open(want)), "round {round}: local");
             std::fs::remove_dir(&link).unwrap();
             std::os::windows::fs::symlink_dir(share, &link).unwrap();
