@@ -92,19 +92,94 @@ fn open(dk: &DataKey, account: &str, nonce: &str, ct: &str) -> Option<String> {
     String::from_utf8(plain).ok()
 }
 
+/// The digest of a removal marker: not hex, so no real digest can equal it. A row with an empty
+/// nonce and ciphertext is a marker ONLY with this digest; any other empty row is malformed and ignored.
+pub const REMOVED: &str = "removed";
+
 struct Row {
     generation: u32,
     digest: String,
+    /// A removal marker (see [`REMOVED`]).
+    marker: bool,
 }
 
 fn rows(db: &Db) -> Result<HashMap<String, Row>> {
     db.with_conn(|c| {
-        let mut stmt = c.prepare("SELECT account, gen, digest FROM mesh_secrets")?;
+        let mut stmt = c.prepare("SELECT account, gen, digest, nonce, ct FROM mesh_secrets")?;
         let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, Row { generation: r.get(1)?, digest: r.get(2)? }))
+            let (digest, nonce, ct): (String, String, String) = (r.get(2)?, r.get(3)?, r.get(4)?);
+            let marker = nonce.is_empty() && ct.is_empty() && digest == REMOVED;
+            Ok((r.get::<_, String>(0)?, Row { generation: r.get(1)?, digest, marker }))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     })
+}
+
+/// Local, never synced: a removal marker for `account` was applied or written HERE and no key has been
+/// typed here since. While it is set `reseal` never seals a local value over the marker, so a stale key
+/// whose delete failed cannot come back; a key the user writes afterwards clears it ([`note_local_write`]).
+fn pending_key(account: &str) -> String {
+    format!("mesh.secret_removed.{account}")
+}
+
+fn pending(db: &Db, account: &str) -> bool {
+    db.get_setting(&pending_key(account)).ok().flatten().is_some_and(|v| v == "1")
+}
+
+fn set_pending(db: &Db, account: &str, on: bool) {
+    if let Err(e) = db.set_setting(&pending_key(account), if on { "1" } else { "" }) {
+        tracing::warn!(account, "mesh: could not record a secret removal marker state: {e:#}");
+    }
+}
+
+/// The user stored a new key for `account` on this computer: it may now replace a removal marker.
+pub fn note_local_write(db: &Db, account: &str) {
+    set_pending(db, account, false);
+}
+
+/// Is there a synced secret (a real row, not a marker) for `account`?
+pub fn has_synced_secret(db: &Db, account: &str) -> Result<bool> {
+    Ok(rows(db)?.get(account).is_some_and(|r| !r.marker))
+}
+
+/// The user removed `account`'s key: replace its row with a removal marker. It is an ordinary cell
+/// write, so a later re-add overwrites it (last writer wins) and the new key syncs. Unsigned: the row
+/// only travels between members of the mesh, who can already overwrite any secret row.
+pub fn write_marker(db: &Db, account: &str, generation: u32) -> Result<()> {
+    set_pending(db, account, true);
+    if rows(db)?.get(account).is_some_and(|r| r.marker) {
+        return Ok(()); // already one: rewriting it would only give it a newer clock
+    }
+    db.with_conn(|c| {
+        c.execute(
+            "INSERT INTO mesh_secrets (account, gen, nonce, ct, digest) VALUES (?1, ?2, '', '', ?3)
+             ON CONFLICT(account) DO UPDATE SET gen = ?2, nonce = '', ct = '', digest = ?3",
+            params![account, generation, REMOVED],
+        )
+    })?;
+    Ok(())
+}
+
+/// Honour a marker here: delete the local key (checked) and the provider's inline copy. On a failed delete
+/// the marker stays pending and is retried; only the account name is logged.
+fn apply_marker(db: &Db, keys: &dyn KeyStore, account: &str) -> bool {
+    set_pending(db, account, true);
+    if keys.delete_checked(account).is_err() {
+        tracing::warn!(account, "mesh: could not remove a key the mesh removed; will retry");
+        return false;
+    }
+    let _ = db.clear_inline_key(account);
+    true
+}
+
+/// Try again every marker whose local key is still there.
+pub fn retry_markers(db: &Db, keys: &dyn KeyStore) -> Result<()> {
+    for (account, row) in rows(db)? {
+        if row.marker && pending(db, &account) && keys.get(&account).is_some() {
+            apply_marker(db, keys, &account);
+        }
+    }
+    Ok(())
 }
 
 /// Bring `mesh_secrets` in line with this node's local secrets: seal new or changed ones (and
@@ -115,6 +190,11 @@ pub fn reseal(db: &Db, keys: &dyn KeyStore, dk: &DataKey) -> Result<()> {
     for (account, value) in &local {
         let digest = dk.digest(account, value);
         if stored.get(account).is_some_and(|r| r.generation == dk.generation && r.digest == digest) {
+            continue;
+        }
+        // A removal marker stands until the user writes a key here after it (a stale local key whose
+        // delete failed must not resurrect the secret mesh-wide).
+        if stored.get(account).is_some_and(|r| r.marker) && pending(db, account) {
             continue;
         }
         let (nonce, ct) = seal(dk, account, value)?;
@@ -138,21 +218,29 @@ pub fn reseal(db: &Db, keys: &dyn KeyStore, dk: &DataKey) -> Result<()> {
             db.with_conn(|c| c.execute("DELETE FROM mesh_secrets WHERE account = ?1", [account]))?;
         }
     }
-    Ok(())
+    retry_markers(db, keys)
 }
 
 /// Put a received secret into the local keyring. Returns false when it can't be read yet (sealed
 /// under a data key this node doesn't have).
 pub fn install(db: &Db, keys: &dyn KeyStore, dk: &DataKey, account: &str) -> Result<bool> {
-    let row: Option<(String, String)> = db.with_conn(|c| {
-        c.query_row("SELECT nonce, ct FROM mesh_secrets WHERE account = ?1", [account], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()
+    let row: Option<(String, String, String)> = db.with_conn(|c| {
+        c.query_row("SELECT nonce, ct, digest FROM mesh_secrets WHERE account = ?1", [account], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()
     })?;
-    let Some((nonce, ct)) = row else {
+    let Some((nonce, ct, digest)) = row else {
         keys.delete(account);
         return Ok(true);
     };
+    if nonce.is_empty() && ct.is_empty() && digest == REMOVED {
+        apply_marker(db, keys, account);
+        return Ok(true);
+    }
+    // Any other empty row is malformed: never read as a key, never a reason to delete one.
     let Some(value) = open(dk, account, &nonce, &ct) else { return Ok(false) };
+    set_pending(db, account, false); // a real key again (a re-add after a removal)
     if keys.get(account).as_deref() == Some(value.as_str()) {
         return Ok(true);
     }
@@ -239,5 +327,189 @@ mod tests {
         let before = a.with_conn(|c| super::super::sync::version_vector(c)).unwrap();
         reseal(&a, &ka, &dk).unwrap();
         assert_eq!(a.with_conn(|c| super::super::sync::version_vector(c)).unwrap(), before);
+    }
+
+    // ---- pb-20261204-10: removal markers ----
+
+    fn temp_db(n: &str) -> Db {
+        let d = std::env::temp_dir().join(format!("pb-sec-{n}-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&d).unwrap();
+        Db::open(&d.join("db.sqlite")).unwrap()
+    }
+
+    fn provider(db: &Db, id: &str) {
+        let p = crate::db::Provider {
+            id: id.into(),
+            name: "P".into(),
+            kind: crate::db::ProviderKind::OpenaiChat,
+            base_url: "http://x".into(),
+            has_key: false,
+            auth_mode: Default::default(),
+            claude_config_dir: None, grok_home: None, gemini_home: None,
+        };
+        db.upsert_provider(&p, None).unwrap();
+    }
+
+    fn ship(from: &Db, to: &Db) {
+        let ops = from.with_conn(|c| super::super::sync::ops_since(c, &Default::default(), 1000)).unwrap().ops;
+        to.with_conn(|c| super::super::sync::apply(c, &ops, &())).unwrap();
+    }
+
+    /// A key store whose delete can be made to fail, like a locked keychain.
+    #[derive(Default)]
+    struct Stuck {
+        inner: MemKeyStore,
+        stuck: std::sync::atomic::AtomicBool,
+        sets: std::sync::atomic::AtomicUsize,
+    }
+
+    impl KeyStore for Stuck {
+        fn get(&self, a: &str) -> Option<String> {
+            self.inner.get(a)
+        }
+        fn set(&self, a: &str, v: &str) -> bool {
+            self.sets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.set(a, v)
+        }
+        fn delete(&self, a: &str) {
+            if !self.stuck.load(std::sync::atomic::Ordering::SeqCst) {
+                self.inner.delete(a);
+            }
+        }
+        fn delete_checked(&self, a: &str) -> Result<(), String> {
+            if self.stuck.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("locked".into());
+            }
+            self.inner.delete(a);
+            Ok(())
+        }
+    }
+
+    fn row(db: &Db, account: &str) -> Option<(String, String, String)> {
+        db.with_conn(|c| {
+            c.query_row("SELECT nonce, ct, digest FROM mesh_secrets WHERE account = ?1", [account], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_removal_marker_deletes_the_key_on_the_peer_stays_deleted_and_a_re_add_syncs_back() {
+        let (a, b) = (temp_db("ma"), temp_db("mb"));
+        let (ka, kb) = (MemKeyStore::default(), MemKeyStore::default());
+        let dk = DataKey { generation: 1, key: random32() };
+        provider(&a, "prov1");
+        ka.set("prov1", "sk-1");
+        reseal(&a, &ka, &dk).unwrap();
+        ship(&a, &b);
+        install_all(&b, &kb, &dk).unwrap();
+        assert_eq!(kb.get("prov1").as_deref(), Some("sk-1"));
+        // The user removes it on A.
+        ka.delete("prov1");
+        write_marker(&a, "prov1", dk.generation).unwrap();
+        reseal(&a, &ka, &dk).unwrap();
+        assert_eq!(row(&a, "prov1"), Some((String::new(), String::new(), REMOVED.into())));
+        ship(&a, &b);
+        install(&b, &kb, &dk, "prov1").unwrap();
+        assert_eq!(kb.get("prov1"), None, "the peer's key is gone");
+        // B restarts: reseal and install_all bring nothing back, on either side.
+        reseal(&b, &kb, &dk).unwrap();
+        install_all(&b, &kb, &dk).unwrap();
+        ship(&b, &a);
+        install_all(&a, &ka, &dk).unwrap();
+        assert_eq!((kb.get("prov1"), ka.get("prov1")), (None, None), "not resurrected");
+        // The user types a new key on B: it replaces the marker and reaches A.
+        kb.set("prov1", "sk-2");
+        note_local_write(&b, "prov1");
+        reseal(&b, &kb, &dk).unwrap();
+        assert_ne!(row(&b, "prov1").unwrap().2, REMOVED);
+        ship(&b, &a);
+        install_all(&a, &ka, &dk).unwrap();
+        assert_eq!(ka.get("prov1").as_deref(), Some("sk-2"), "a re-add after a removal syncs");
+    }
+
+    #[test]
+    fn a_stale_key_whose_delete_failed_is_never_sealed_over_the_marker() {
+        let (a, b) = (temp_db("sa"), temp_db("sb"));
+        let (ka, kb) = (MemKeyStore::default(), Stuck::default());
+        let dk = DataKey { generation: 1, key: random32() };
+        provider(&a, "prov1");
+        ka.set("prov1", "sk-1");
+        reseal(&a, &ka, &dk).unwrap();
+        ship(&a, &b);
+        install_all(&b, &kb, &dk).unwrap();
+        ka.delete("prov1");
+        write_marker(&a, "prov1", 1).unwrap();
+        ship(&a, &b);
+        kb.stuck.store(true, std::sync::atomic::Ordering::SeqCst);
+        install(&b, &kb, &dk, "prov1").unwrap();
+        assert_eq!(kb.get("prov1").as_deref(), Some("sk-1"), "the delete failed: the stale key is still here");
+        // Value differs from the marker's digest, yet reseal must not seal it over the marker.
+        reseal(&b, &kb, &dk).unwrap();
+        assert_eq!(row(&b, "prov1").unwrap().2, REMOVED, "the marker stands");
+        // The keychain lets go: the next retry deletes it.
+        kb.stuck.store(false, std::sync::atomic::Ordering::SeqCst);
+        retry_markers(&b, &kb).unwrap();
+        assert_eq!(kb.get("prov1"), None);
+        // A value that appears without a local write since the marker (a stale copy) never wins: it is
+        // not sealed, and the next retry removes it again.
+        kb.set("prov1", "sk-stale");
+        reseal(&b, &kb, &dk).unwrap();
+        assert_eq!(row(&b, "prov1").unwrap().2, REMOVED, "no local write since: the marker stands");
+        assert_eq!(kb.get("prov1"), None, "and the stale copy is removed again");
+        // Only a key written here after the marker may replace it.
+        kb.set("prov1", "sk-new");
+        note_local_write(&b, "prov1");
+        reseal(&b, &kb, &dk).unwrap();
+        assert_ne!(row(&b, "prov1").unwrap().2, REMOVED);
+        assert_eq!(kb.get("prov1").as_deref(), Some("sk-new"));
+    }
+
+    #[test]
+    fn only_the_exact_marker_is_a_marker_and_it_never_installs_a_key() {
+        let b = temp_db("ob");
+        let kb = Stuck::default();
+        let dk = DataKey { generation: 1, key: random32() };
+        provider(&b, "prov1");
+        kb.set("prov1", "sk-keep");
+        let sets_before = kb.sets.load(std::sync::atomic::Ordering::SeqCst);
+        // Empty nonce and ciphertext with any other digest: malformed, ignored, the key stays.
+        for digest in ["", "abc123", "REMOVED", "removed "] {
+            b.with_conn(|c| {
+                c.execute("INSERT OR REPLACE INTO mesh_secrets (account, gen, nonce, ct, digest) VALUES ('prov1', 1, '', '', ?1)", [digest])
+            })
+            .unwrap();
+            assert!(!install(&b, &kb, &dk, "prov1").unwrap(), "malformed row {digest:?}");
+            assert_eq!(kb.get("prov1").as_deref(), Some("sk-keep"), "never deletes on {digest:?}");
+        }
+        // The real marker deletes, and installing it never writes a key (nothing like \"removed\" as a key).
+        b.with_conn(|c| c.execute("UPDATE mesh_secrets SET digest = ?1", [REMOVED])).unwrap();
+        assert!(install(&b, &kb, &dk, "prov1").unwrap());
+        assert_eq!(kb.get("prov1"), None);
+        assert_eq!(kb.sets.load(std::sync::atomic::Ordering::SeqCst), sets_before, "a marker writes no key");
+        assert_eq!(open(&dk, "prov1", "", ""), None, "an empty row never decrypts to a key");
+    }
+
+    #[test]
+    fn a_data_key_rotation_keeps_the_marker_and_its_clock() {
+        let a = temp_db("ra");
+        let ka = MemKeyStore::default();
+        let dk1 = DataKey { generation: 1, key: random32() };
+        provider(&a, "prov1");
+        provider(&a, "prov2");
+        ka.set("prov2", "sk-2");
+        reseal(&a, &ka, &dk1).unwrap();
+        write_marker(&a, "prov1", 1).unwrap();
+        let clock = |db: &Db| {
+            db.with_conn(|c| c.query_row("SELECT group_concat(hlc) FROM sync_clock WHERE tbl = 'mesh_secrets' AND pk = 'prov1'", [], |r| r.get::<_, Option<String>>(0)))
+                .unwrap()
+        };
+        let before = clock(&a);
+        assert!(before.is_some());
+        let dk2 = DataKey { generation: 2, key: random32() };
+        reseal(&a, &ka, &dk2).unwrap();
+        assert_eq!(row(&a, "prov1"), Some((String::new(), String::new(), REMOVED.into())), "still a marker");
+        assert_eq!(clock(&a), before, "and keeps its clock");
+        assert_eq!(rows(&a).unwrap().get("prov2").map(|r| r.generation), Some(2), "real secrets move to the new key");
     }
 }

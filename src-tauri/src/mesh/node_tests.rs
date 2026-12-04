@@ -417,3 +417,90 @@ async fn a_removed_member_rejoins_when_the_approving_clock_is_behind() {
     })
     .await;
 }
+
+fn provider_row(db: &Db, id: &str) {
+    let p = crate::db::Provider {
+        id: id.into(),
+        name: "P".into(),
+        kind: crate::db::ProviderKind::OpenaiChat,
+        base_url: "http://x".into(),
+        has_key: false,
+        auth_mode: Default::default(),
+        claude_config_dir: None, grok_home: None, gemini_home: None,
+    };
+    db.upsert_provider(&p, None).unwrap();
+}
+
+/// pb-20261204-10: removing a synced key removes it from every computer, an older computer refuses the whole
+/// removal first (naming it, touching nothing), and a key typed afterwards syncs back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_removal_reaches_the_other_computer_and_an_older_one_blocks_it_up_front() {
+    use crate::mesh::secrets;
+    let (a, b) = (node("alpha-rm"), node("bravo-rm"));
+    a.mesh.create(PASS, "alpha-rm").unwrap();
+    admit(&a, &b).await;
+    let bid = b.mesh.node_id().to_owned();
+    provider_row(&a.db, "p1");
+    a.keys.set("p1", "sk-live");
+    a.mesh.secrets_changed();
+    until("the key reaches bravo", 10, || b.keys.get("p1").as_deref() == Some("sk-live")).await;
+    // Bravo announced support in its Hello when it joined.
+    until("bravo announced support", 10, || a.mesh.check_secret_removal("p1").is_ok()).await;
+
+    // An older computer (or one never seen): the WHOLE removal is refused, naming it, and nothing changes.
+    a.mesh.pretend_legacy(&bid);
+    let err = a.mesh.check_secret_removal("p1").unwrap_err().to_string();
+    assert_eq!(err, "Update bravo-rm first. Rotate the key at the provider now if it leaked.");
+    assert_eq!(a.keys.get("p1").as_deref(), Some("sk-live"), "this keychain is untouched");
+    assert_eq!(b.keys.get("p1").as_deref(), Some("sk-live"), "so is the other computer's");
+    assert!(secrets::has_synced_secret(&a.db, "p1").unwrap(), "and the row is still a real secret");
+    a.mesh.forget_legacy(&bid);
+    // Never seen at all counts as unsupported too.
+    a.db.set_setting(&format!("mesh.secret_removal_support.{bid}"), "").unwrap();
+    assert!(a.mesh.check_secret_removal("p1").unwrap_err().to_string().starts_with("Update bravo-rm first."));
+    a.db.set_setting(&format!("mesh.secret_removal_support.{bid}"), "1").unwrap();
+
+    // Supported: the user removes it on alpha; bravo's copy goes, and a restart-like reseal brings nothing back.
+    a.mesh.check_secret_removal("p1").unwrap();
+    a.keys.delete("p1");
+    a.mesh.secret_removed("p1").unwrap();
+    until("the key leaves bravo", 10, || b.keys.get("p1").is_none()).await;
+    b.mesh.secrets_changed();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!((a.keys.get("p1"), b.keys.get("p1")), (None, None), "nothing resurrects it");
+
+    // A key typed on bravo afterwards reaches alpha.
+    b.keys.set("p1", "sk-new");
+    secrets::note_local_write(&b.db, "p1");
+    b.mesh.secrets_changed();
+    until("the new key reaches alpha", 10, || a.keys.get("p1").as_deref() == Some("sk-new")).await;
+}
+
+/// A phone holds no secrets and syncs nothing: it never blocks a removal, and a marker has nothing to install there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_phone_never_blocks_a_key_removal() {
+    use crate::mesh::members::{Member, ROLE_REMOTE};
+    let a = node("alpha-ph2");
+    a.mesh.create(PASS, "alpha-ph2").unwrap();
+    provider_row(&a.db, "p1");
+    a.keys.set("p1", "sk-live");
+    a.mesh.secrets_changed();
+    let phone = patchbay_mesh::keys::Identity::generate().unwrap();
+    let mesh_id = crate::mesh::members::get(&a.db, a.mesh.node_id()).unwrap().unwrap().mesh_id;
+    let rec = Member::admit(a.mesh.node_id(), &phone, &mesh_id, "phone-2", "pocket", &phone.sign_pub_hex(), &phone.noise_pub_hex(), Some(ROLE_REMOTE));
+    crate::mesh::members::upsert(&a.db, &rec).unwrap();
+    a.mesh.check_secret_removal("p1").unwrap();
+}
+
+/// A key the mesh never held, or that is only a marker already, has nothing to propagate: no gate, no marker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_shared_means_no_gate() {
+    let (a, b) = (node("alpha-ns"), node("bravo-ns"));
+    a.mesh.create(PASS, "alpha-ns").unwrap();
+    admit(&a, &b).await;
+    a.mesh.pretend_legacy(b.mesh.node_id());
+    a.mesh.check_secret_removal("never-shared").unwrap();
+    // Alone in no mesh: also fine.
+    let c = node("charlie-ns");
+    c.mesh.check_secret_removal("p1").unwrap();
+}

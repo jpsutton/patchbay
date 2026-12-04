@@ -305,6 +305,10 @@ async fn save_provider(state: &AppState, input: ProviderInput) -> CmdResult<Prov
     let drop_key = matches!(p.auth_mode, db::AuthMode::ClaudeLogin | db::AuthMode::GrokLogin | db::AuthMode::AntigravityLogin)
         || input.api_key.as_deref() == Some("");
     // Before the row is saved: a keychain that will not let go fails the save with the old settings intact.
+    if drop_key {
+        // Before the keychain is touched: with an older computer in the mesh the removal cannot propagate.
+        state.mesh.check_secret_removal(&p.id)?;
+    }
     let old_key = if drop_key { providers::keyring_get(&p.id) } else { None };
     if drop_key {
         providers::delete_key(&p.id).into_result()?;
@@ -318,6 +322,9 @@ async fn save_provider(state: &AppState, input: ProviderInput) -> CmdResult<Prov
     }
     if drop_key {
         state.db.clear_inline_key(&p.id)?;
+        if let Err(e) = state.mesh.secret_removed(&p.id) {
+            tracing::warn!(provider = %p.id, "mesh: could not write the key removal marker: {e:#}");
+        }
     } else if let Some(k) = input.api_key.as_deref() {
         providers::store_key(&state.db, &p, k.trim())?;
     }
