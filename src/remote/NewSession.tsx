@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { errorText, usesPatchbayModels, type AgentId, type AgentInfo, type CodeSession, type MeshMember } from "../lib/ipc";
+import { api, errorText, usesPatchbayModels, type AgentId, type AgentInfo, type CodeSession, type MeshMember } from "../lib/ipc";
 import { useStore } from "../lib/store";
 import { ChevronLeftIcon, ChevronRightIcon, MonitorIcon, XIcon } from "../components/icons";
 import { Dot } from "../components/Dot";
@@ -128,6 +128,9 @@ export function NewSessionSheet({
     try {
       const st = useStore.getState();
       const s = await call.create(host, folder, pickModel ? modelRef : st.defaultModelRef, agent);
+      // A new session is an explicit start: opening a stopped session starts nothing (pb-20261117-08),
+      // and without a running agent the composer's model and option chips stay empty until a restart.
+      await api.codeStart(s.id).catch((e) => st.setToast(`The session was made but its agent did not start: ${errorText(e)}`));
       await st.refreshCodeSessions();
       // The gateway's list can lag the host that made it: show the new session either way.
       if (!useStore.getState().codeSessions.some((x) => x.id === s.id)) {

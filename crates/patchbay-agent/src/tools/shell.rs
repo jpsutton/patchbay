@@ -57,6 +57,8 @@ struct Background {
 #[derive(Default)]
 pub struct Registry {
     shells: Mutex<HashMap<String, Arc<Background>>>,
+    /// What each background command is, by id: the card title of the Bash call that started it.
+    titles: Mutex<HashMap<String, String>>,
     next: AtomicU64,
     /// Where commands run next: a `cd` in one command carries to the next.
     cwd: Mutex<Option<PathBuf>>,
@@ -67,6 +69,11 @@ pub struct Registry {
 impl Registry {
     pub fn cwd(&self, fallback: &Path) -> PathBuf {
         self.cwd.lock().unwrap().clone().filter(|p| p.is_dir()).unwrap_or_else(|| fallback.to_path_buf())
+    }
+
+    /// The card title of the Bash call that started this background command.
+    fn title_of(&self, id: &str) -> Option<String> {
+        self.titles.lock().unwrap().get(id).cloned()
     }
 
     /// Stop one background command; false when there is none with this id.
@@ -443,7 +450,7 @@ itself; a pattern that does is refused."
         let session = &ctx.session;
         let dir = session.shells.cwd(&session.cwd);
         if bool_arg(&input, "run_in_background") {
-            return start_background(session, &ctx.call_id, command, &dir);
+            return start_background(session, &ctx.call_id, self.title(&input), command, &dir);
         }
         let timeout_ms = u64_arg(&input, "timeout").unwrap_or(ctx.session.host.settings().limits.shell_timeout_ms).clamp(1, MAX_TIMEOUT_MS);
         let cwd_file = std::env::temp_dir().join(format!("pb-cwd-{}", uuid::Uuid::new_v4()));
@@ -473,7 +480,7 @@ itself; a pattern that does is refused."
                 let _ = std::fs::remove_file(&cwd_file);
                 // What it printed so far goes to the model now, so BashOutput starts after it.
                 let so_far = run.output();
-                let id = adopt(session, &ctx.call_id, run, so_far.len());
+                let id = adopt(session, &ctx.call_id, self.title(&input), run, so_far.len());
                 let mut text = clip_middle(so_far.trim_end(), MODEL_OUTPUT_CHARS);
                 if !text.is_empty() {
                     text.push('\n');
@@ -526,7 +533,7 @@ itself; a pattern that does is refused."
 
 /// Register a running command as a background one: the client hears when it ends, on the card
 /// of the call that started it. Returns its id.
-fn adopt(session: &Arc<Session>, call_id: &str, run: Running, read: usize) -> String {
+fn adopt(session: &Arc<Session>, call_id: &str, title: String, run: Running, read: usize) -> String {
     let id = format!("bash_{}", session.shells.next.fetch_add(1, Ordering::Relaxed) + 1);
     let done = run.done.clone();
     let (watcher, card, job) = (session.clone(), call_id.to_owned(), id.clone());
@@ -538,6 +545,7 @@ fn adopt(session: &Arc<Session>, call_id: &str, run: Running, read: usize) -> St
             "_meta": {"background_shell": {"id": job, "done": true, "exit_code": code}},
         }));
     });
+    session.shells.titles.lock().unwrap().insert(id.clone(), title);
     session
         .shells
         .shells
@@ -547,17 +555,26 @@ fn adopt(session: &Arc<Session>, call_id: &str, run: Running, read: usize) -> St
     id
 }
 
-fn start_background(session: &Arc<Session>, call_id: &str, command: &str, dir: &Path) -> ToolOutput {
+fn start_background(session: &Arc<Session>, call_id: &str, title: String, command: &str, dir: &Path) -> ToolOutput {
     let run = match spawn_shell(command, dir, None, None) {
         Ok(r) => r,
         Err(e) => return ToolOutput::error(e),
     };
-    let id = adopt(session, call_id, run, 0);
+    let id = adopt(session, call_id, title, run, 0);
     let mut out = ToolOutput::text(format!(
         "Command running in background with ID: {id}. Read its output with BashOutput, stop it with KillShell."
     ));
     out.meta = Some(json!({"background_shell": {"id": id}}));
     out
+}
+
+/// `title` followed by what the background command in `input[key]` is, so a card that names only
+/// an id (`bash_1`) also says which command it means.
+fn with_command(title: String, input: &Value, key: &str, session: &Session) -> String {
+    match str_arg(input, key).and_then(|id| session.shells.title_of(id)) {
+        Some(what) => format!("{title}: {what}"),
+        None => title,
+    }
 }
 
 // --- BashOutput ---
@@ -596,6 +613,10 @@ to end before reading, instead of sleeping."
 
     fn title(&self, input: &Value) -> String {
         format!("Read output of {}", str_arg(input, "bash_id").unwrap_or("background command"))
+    }
+
+    fn title_in(&self, input: &Value, session: &Session) -> String {
+        with_command(self.title(input), input, "bash_id", session)
     }
 
     async fn run(&self, input: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -667,6 +688,10 @@ impl Tool for KillShell {
         format!("Stop {}", str_arg(input, "shell_id").unwrap_or("background command"))
     }
 
+    fn title_in(&self, input: &Value, session: &Session) -> String {
+        with_command(self.title(input), input, "shell_id", session)
+    }
+
     fn needs_permission(&self, _: &Value, _: &Session) -> bool { true }
 
     async fn run(&self, input: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -701,6 +726,14 @@ mod tests {
         run.kill.cancel();
         let code = tokio::time::timeout(Duration::from_secs(3), finished(&mut run)).await.expect("stopped");
         assert_eq!(code, -1);
+    }
+
+    #[test]
+    fn registry_names_a_job_by_its_card_title() {
+        let reg = Registry::default();
+        reg.titles.lock().unwrap().insert("bash_1".into(), "Run the tests".into());
+        assert_eq!(reg.title_of("bash_1").as_deref(), Some("Run the tests"));
+        assert_eq!(reg.title_of("bash_2"), None);
     }
 
     #[tokio::test]

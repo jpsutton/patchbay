@@ -24,7 +24,7 @@ use super::sync::{self, Applied, LocalDefaults, Op, VersionVector};
 use patchbay_mesh::scope::Scope;
 use super::wire::{EV_JOIN_REQUEST, EV_JOIN_RESOLVED, FEATURE_GATEWAY, FEATURE_OBSERVER, FEATURE_SCOPES, FEATURE_SECRET_REMOVAL, Hello, JoinRequest, LinkReport, Msg, PROTOCOL_VERSION};
 use crate::db::{Db, now_ms};
-use crate::net_bind::{Binder, RESCAN};
+use crate::net_bind::{BindRetry, Binder};
 
 pub use patchbay_mesh::ws::DEFAULT_PORT;
 const PASSPHRASE: &str = "mesh:passphrase";
@@ -37,8 +37,6 @@ const RING_IDLE: Duration = Duration::from_secs(2 * 3600);
 const DATA_KEY: &str = "mesh:data_key";
 const SYNC_BATCH: usize = 2000;
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
-/// First wait before retrying a listen that bound nothing (doubles up to `RESCAN`).
-const BIND_RETRY_FIRST: Duration = Duration::from_millis(250);
 /// How long a chat stream may go quiet after its streamer disconnects before it is saved as
 /// interrupted.
 const STREAM_GRACE_MS: i64 = if cfg!(test) { 1_000 } else { 15_000 };
@@ -1166,7 +1164,7 @@ impl Inner {
         };
         let mut binder = Binder::new(want);
         let mut shown: Option<(Option<u16>, Option<String>)> = None;
-        let mut retry = BIND_RETRY_FIRST;
+        let mut retry = BindRetry::new();
         loop {
             let result = binder
                 .sync(|listener| {
@@ -1177,6 +1175,7 @@ impl Inner {
             if token.is_cancelled() {
                 return;
             }
+            let missed = binder.missed(&result);
             let state = match result {
                 Ok(()) => (binder.port(), None),
                 Err(e) => (None, Some(format!("{e:#}"))),
@@ -1191,18 +1190,9 @@ impl Inner {
                 self.emit_status();
                 shown = Some(state);
             }
-            // Nothing bound: retry soon, backing off to `RESCAN`. The port is often still held by the
-            // listener this node just replaced (a restart aborts its accept task, which drops the socket a
-            // moment later), and waiting a whole `RESCAN` for that left the node unreachable for 10 s
-            // (pb-20261204-34).
-            let wait = if shown.as_ref().is_some_and(|s| s.1.is_some()) {
-                let w = retry;
-                retry = (retry * 2).min(RESCAN);
-                w
-            } else {
-                retry = BIND_RETRY_FIRST;
-                RESCAN
-            };
+            // Nothing bound: retry soon (`BindRetry`): the port is often still held by the listener this node
+            // just replaced, and waiting a whole `RESCAN` left the node unreachable for 10 s (pb-20261204-34).
+            let wait = retry.wait(missed);
             tokio::select! {
                 _ = token.cancelled() => return,
                 _ = tokio::time::sleep(wait) => {}

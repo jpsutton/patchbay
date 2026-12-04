@@ -151,8 +151,9 @@ pub enum CodeEvent {
     },
     /// The agent no longer knows this session (it lost its own backend). The app restarts the agent,
     /// which reloads the session, and sends `message` again. Never reaches a window.
-    /// The app is restarting the agent itself: windows set the transcript aside, as the Restart
-    /// button does, so the reloaded session's replay replaces it instead of adding to it.
+    /// The app is (re)starting the agent itself (sent before every start): windows set the
+    /// transcript aside, as the Restart button does, so the reloaded session's replay replaces it
+    /// instead of adding to it.
     Restarting {},
     #[serde(skip)]
     SessionLost {

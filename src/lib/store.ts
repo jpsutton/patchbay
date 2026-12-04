@@ -1707,7 +1707,18 @@ export const useStore = create<Store>((set, get) => ({
     const replay = attach.events.filter(
       (e) => (e.type === "permission" && !shown.has(e.requestId)) || e.type === "usage" || e.type === "update",
     );
-    if (replay.length) get().applyCodeEvents(id, replay);
+    if (!replay.length) return;
+    const { lastForegroundAt, lastPhase } = get().code[id] ?? s;
+    get().applyCodeEvents(id, replay);
+    // The snapshot replays standing state (the plan, say), not agent work. Applied as updates it
+    // stamps `lastForegroundAt`, and an idle session flashes "Waiting for the model…" each time a
+    // resync lands (the host keeps no event ring for it, so every resync is a snapshot). Only a
+    // busy session is working.
+    if (!busy) {
+      set((st) =>
+        st.code[id] ? { code: { ...st.code, [id]: { ...st.code[id], lastForegroundAt, lastPhase } } } : {},
+      );
+    }
   },
   attachAgent: async (id) => {
     // Two attaches at once would each reset the held events and apply the other's, showing
