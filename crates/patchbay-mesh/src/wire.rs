@@ -39,6 +39,11 @@ pub const FEATURE_SCOPES: &str = "member-scopes";
 /// join a mesh that has observers, since it would treat their records as full members.
 pub const FEATURE_OBSERVER: &str = "observer-role";
 
+/// In `Hello::features`: this node honours a secret removal marker (`mesh_secrets` row with the
+/// `removed` digest). A computer without it keeps the key and re-seals it over the marker, so a removal
+/// is refused while any member has not announced this.
+pub const FEATURE_SECRET_REMOVAL: &str = "secret-removal";
+
 /// In `Hello::features`: this node serves remote members (see docs/design/mobile.md).
 pub const FEATURE_GATEWAY: &str = "remote-gateway";
 

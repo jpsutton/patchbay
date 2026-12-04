@@ -124,13 +124,17 @@ export const clickButton = (label, exact) => `(() => {
 
 const inMain = (t) => /\bChats\b/.test(t) && /\bCode\b/.test(t);
 
+// Under load (load average 20-60) the app takes far longer than on an idle Mac to show a screen or to be heard
+// by the node: 90 s, not 30 (pb-20261204-08). E2E_JOIN_WAIT_MS overrides it.
+const JOIN_WAIT_MS = Number(process.env.E2E_JOIN_WAIT_MS) || 90_000;
+
 async function join(f) {
   const pass = process.env.E2E_PASSPHRASE;
   if (!pass) throw new Error("E2E_PASSPHRASE is not set");
   if (!f.address || !f.name) throw new Error("--address and --name are required");
   const page = await attach();
   try {
-    const t = await until("the join screen, a code, or the lists", 30_000, async () => {
+    const t = await until("the join screen, a code, or the lists", JOIN_WAIT_MS, async () => {
       const s = await page.text();
       return /Join your mesh|Approve this phone/.test(s) || inMain(s) ? s : null;
     });
@@ -142,7 +146,7 @@ async function join(f) {
     await page.evalJs(setInput(2, f.name));
     await until("the Join button to enable", 5_000, () => page.evalJs(clickButton("Join", true)));
     // Either the code screen, the lists (the mesh needed no approval), or the app's red error box.
-    await until("the phone to ask for approval", 30_000, async () => {
+    await until("the phone to ask for approval", JOIN_WAIT_MS, async () => {
       const s = await page.text();
       if (/Approve this phone/.test(s) || inMain(s)) return true;
       const problem = await page.evalJs(`document.querySelector('[class*="text-danger"]')?.textContent ?? null`);

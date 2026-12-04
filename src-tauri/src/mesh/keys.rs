@@ -85,12 +85,17 @@ impl KeyStore for OsKeyStore {
     }
 
     fn delete(&self, account: &str) {
-        // The mesh key store reports nothing; callers that must know use `Store::delete`.
-        let _ = crate::providers::keyring_delete(&self.keyring_account(account));
+        // The mesh key store reports nothing; callers that must know use `delete_checked`.
+        let _ = self.delete_checked(account);
+    }
+
+    fn delete_checked(&self, account: &str) -> Result<(), String> {
+        let keychain = crate::providers::keyring_delete(&self.keyring_account(account)).into_result().map_err(|e| e.to_string());
         let mut m = self.read_fallback();
         if m.remove(account).is_some() {
             self.write_fallback(&m);
         }
+        keychain
     }
 }
 
@@ -128,5 +133,24 @@ mod tests {
         assert_ne!(a.keyring_account("mesh:data_key"), b.keyring_account("mesh:data_key"));
         // Provider keys keep their ids: the providers module reads them by id directly.
         assert_eq!(a.keyring_account("prov-1"), "prov-1");
+    }
+
+    /// pb-20261204-10: the mesh's own store reports a keychain that will not let go (the trait default cannot).
+    #[test]
+    fn the_os_store_reports_a_failed_delete_and_keeps_the_key() {
+        use crate::secret_vault::fail_vault_writes_on_this_thread as fail;
+        crate::providers::set_keyring_scope(Some("pb-test".into())).unwrap();
+        let base = std::env::temp_dir().join(format!("pb-keys-{}", crate::db::new_id()));
+        let s = store(&base.join("daemon"), &base.join("dev.patchbay.app"));
+        let account = format!("prov-{}", crate::db::new_id());
+        assert!(s.set(&account, "sk-held"));
+        fail(true);
+        let r = s.delete_checked(&account);
+        fail(false);
+        assert!(r.is_err_and(|e| e.starts_with("could not remove from the keychain")));
+        assert_eq!(s.get(&account).as_deref(), Some("sk-held"), "still stored");
+        assert!(s.delete_checked(&account).is_ok());
+        assert_eq!(s.get(&account), None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
