@@ -37,6 +37,8 @@ const RING_IDLE: Duration = Duration::from_secs(2 * 3600);
 const DATA_KEY: &str = "mesh:data_key";
 const SYNC_BATCH: usize = 2000;
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
+/// First wait before retrying a listen that bound nothing (doubles up to `RESCAN`).
+const BIND_RETRY_FIRST: Duration = Duration::from_millis(250);
 /// How long a chat stream may go quiet after its streamer disconnects before it is saved as
 /// interrupted.
 const STREAM_GRACE_MS: i64 = if cfg!(test) { 1_000 } else { 15_000 };
@@ -1113,6 +1115,7 @@ impl Inner {
         };
         let mut binder = Binder::new(want);
         let mut shown: Option<(Option<u16>, Option<String>)> = None;
+        let mut retry = BIND_RETRY_FIRST;
         loop {
             let result = binder
                 .sync(|listener| {
@@ -1125,21 +1128,33 @@ impl Inner {
             }
             let state = match result {
                 Ok(()) => (binder.port(), None),
-                Err(e) => {
-                    tracing::warn!("mesh: cannot listen on {addr}: {e:#}");
-                    (None, Some(format!("{e:#}")))
-                }
+                Err(e) => (None, Some(format!("{e:#}"))),
             };
             if shown.as_ref() != Some(&state) {
+                if let Some(e) = &state.1 {
+                    tracing::warn!("mesh: cannot listen on {addr}: {e}");
+                }
                 *self.bound_port.lock().unwrap() = state.0;
                 self.st.lock().unwrap().listen_error = state.1.clone();
                 self.check_problem();
                 self.emit_status();
                 shown = Some(state);
             }
+            // Nothing bound: retry soon, backing off to `RESCAN`. The port is often still held by the
+            // listener this node just replaced (a restart aborts its accept task, which drops the socket a
+            // moment later), and waiting a whole `RESCAN` for that left the node unreachable for 10 s
+            // (pb-20261204-34).
+            let wait = if shown.as_ref().is_some_and(|s| s.1.is_some()) {
+                let w = retry;
+                retry = (retry * 2).min(RESCAN);
+                w
+            } else {
+                retry = BIND_RETRY_FIRST;
+                RESCAN
+            };
             tokio::select! {
                 _ = token.cancelled() => return,
-                _ = tokio::time::sleep(RESCAN) => {}
+                _ = tokio::time::sleep(wait) => {}
             }
         }
     }
