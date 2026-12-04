@@ -1395,6 +1395,66 @@ async fn the_host_rechecks_a_forwarded_call_against_the_phones_own_record() {
     assert!(call("code.prompt", &pid, Some("own"), &other.id).is_err());
 }
 
+/// R1 through the phone path: the gateway thinks the phone has full access, but the host's own copy of the
+/// phone's record is stricter, or missing. The snapshot the phone asks of its gateway is passed on stamped,
+/// and the host refuses it, so the phone is shown the session as unreachable, never its events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_host_refuses_a_phones_snapshot_when_its_own_record_is_stricter_or_missing() {
+    use crate::gateway::stamp;
+    let (a, b) = (node("alpha-snap"), node("bravo-snap"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let p = phone();
+    let pid = join_remote(&a, &p, "full-snap").await;
+    a.state.mesh.approve(&pid).await.unwrap();
+    until("the phone is online", 10, || p.client.status()["phase"] == "online").await;
+    until("B holds the phone's record", 10, || members::get(&b.state.db, &pid).unwrap().is_some()).await;
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let s = b.state.db.create_code_session(&proj.to_string_lossy(), None, "grok", "default").unwrap();
+    until("A holds B's session", 10, || a.state.db.get_code_session(&s.id).unwrap().is_some()).await;
+    assert!(a.state.mesh.connected(&bn), "so an `offline` answer below can only be the host's refusal");
+    let snapshot = || p.client.rpc("remote.snapshot", json!({ "id": s.id, "catchUp": true }));
+    // What A sends B for this phone, stamped the way the gateway stamps it.
+    let stamped = || {
+        let mut params = json!({ "id": s.id, "catchUp": true, "history": false });
+        stamp(&a.state, &pid, &bn, &mut params).unwrap();
+        params
+    };
+
+    // Control: both copies of the record agree (full access), and the snapshot reaches the host.
+    let snap = snapshot().await.unwrap();
+    assert!(snap["attach"].get("offline").is_none(), "the host answers while the records agree: {snap}");
+    a.state.mesh.rpc(&bn, "code.attach", stamped()).await.unwrap();
+
+    // The host's copy is stricter (limited to a folder this session is not in); A's is still full access.
+    let mine = a.state.mesh.record_for_test(&pid);
+    let elsewhere = b.dir.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    b.state.mesh.replace_record_here_only_for_test(&pid, Some(&format!("folders:{}", elsewhere.display())));
+    assert!(members::get(&a.state.db, &pid).unwrap().unwrap().scope.is_none(), "the gateway still sees full access");
+    let e = a.state.mesh.rpc(&bn, "code.attach", stamped()).await.unwrap_err();
+    // (Worded for the scope that refuses it: "isn't available with this device's access" while a folders
+    // scope is refused wholesale, "isn't in this device's folders" once it is enforced by folder.)
+    assert!(format!("{e:#}").contains("this device's"), "{e:#}");
+    let snap = snapshot().await.unwrap();
+    assert_eq!(snap["attach"]["offline"], true, "the host's refusal leaves the phone with nothing: {snap}");
+    assert!(snap["attach"]["events"].as_array().unwrap().is_empty());
+
+    // The host has no copy of the record at all (it never synced there).
+    b.state.mesh.forget_record_here_only_for_test(&pid);
+    let e = a.state.mesh.rpc(&bn, "code.attach", stamped()).await.unwrap_err();
+    assert!(format!("{e:#}").contains("hasn't synced"), "{e:#}");
+    let snap = snapshot().await.unwrap();
+    assert_eq!(snap["attach"]["offline"], true, "a host with no record refuses too: {snap}");
+
+    // Put the host's copy back and the same call works again: the refusals above were about the record.
+    b.state.mesh.put_record_here_only_for_test(&mine);
+    a.state.mesh.rpc(&bn, "code.attach", stamped()).await.unwrap();
+    let snap = snapshot().await.unwrap();
+    assert!(snap["attach"].get("offline").is_none(), "with the record back the host answers: {snap}");
+}
+
 /// A computer that connected while it supported scopes, and was then replaced by a build that does
 /// not, is refused on its next Hello, though the mesh already trusts it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

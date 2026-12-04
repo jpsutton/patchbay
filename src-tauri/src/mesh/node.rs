@@ -270,6 +270,29 @@ impl Mesh {
         members::upsert(&self.0.db, &rec).unwrap();
     }
 
+    /// This node's own copy of phone `node_id`'s record, replaced by one it signs itself with `scope`
+    /// (`None`: unscoped), without telling the other computers: they keep the record they have.
+    pub(crate) fn replace_record_here_only_for_test(&self, node_id: &str, scope: Option<&str>) {
+        let old = members::get(&self.0.db, node_id).unwrap().expect("member");
+        let rec = Member::admit_scoped(&self.0.me, &self.0.ident, &old.mesh_id, node_id, &old.name, &old.sign_pub, &old.noise_pub, Some(ROLE_REMOTE), scope);
+        members::upsert_unsynced(&self.0.db, &rec).unwrap();
+    }
+
+    /// This node's copy of phone `node_id`'s record, as it is (to put back later).
+    pub(crate) fn record_for_test(&self, node_id: &str) -> Member {
+        members::get(&self.0.db, node_id).unwrap().expect("member")
+    }
+
+    /// Put `rec` back as this node's copy of a record, without telling the other computers.
+    pub(crate) fn put_record_here_only_for_test(&self, rec: &Member) {
+        members::upsert_unsynced(&self.0.db, rec).unwrap();
+    }
+
+    /// Forget phone `node_id`'s record on this node alone, as if it had never synced here.
+    pub(crate) fn forget_record_here_only_for_test(&self, node_id: &str) {
+        members::remove_unsynced(&self.0.db, node_id).unwrap();
+    }
+
     pub(crate) fn admit_record_for_test(&self, rec: Member) -> Result<()> {
         self.0.admit_record(rec)
     }
