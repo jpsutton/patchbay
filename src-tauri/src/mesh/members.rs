@@ -47,6 +47,11 @@ pub fn get_in(c: &Connection, node_id: &str) -> Result<Option<Member>> {
     Ok(c.query_row(&format!("SELECT {COLS} FROM mesh_members WHERE node_id = ?1"), [node_id], map).optional()?)
 }
 
+/// Tests seed rows with this. Production code never writes `mesh_members` through a bare upsert: every
+/// writer outside sync apply is one of the guarded ones below ([`admit_checked`], [`remove_member`],
+/// [`apply_leave`], [`rename`], [`found_mesh`]), each of which reads and writes in one transaction. This
+/// is not compiled outside tests, so a new caller does not build (and see the grep test in this file).
+#[cfg(test)]
 pub fn upsert(db: &Db, m: &Member) -> Result<()> {
     db.with_conn(|c| upsert_in(c, m))
 }
@@ -228,6 +233,68 @@ pub fn remove_member(db: &Db, node_id: &str, by_id: &str, by: &patchbay_mesh::ke
     })
 }
 
+/// Record `node_id`'s own signed leave (`rec`, a removal the phone signed with its own key) onto the
+/// record this node holds NOW, in one transaction. Only the removal cells are taken from `rec`: its
+/// admission cells (which a removal's signature does not cover) are never written, so a delayed leave
+/// cannot roll a newer admission back. A leave older than the admission this node holds is refused (the
+/// phone rejoined since). `false` = already removed. Trust is read through `trusted_baseline` only.
+pub fn apply_leave(db: &Db, rec: &Member, me: &str) -> Result<bool> {
+    let refuse = |why: &str| {
+        tracing::warn!("mesh: refused the leave of {}: {why}", rec.node_id);
+        anyhow::anyhow!("the removal record doesn't match this device: {why}")
+    };
+    db.with_conn(|c| {
+        let tx = c.transaction()?;
+        let of_mesh: Vec<Member> = list_in(&tx)?.into_iter().filter(|m| m.mesh_id == rec.mesh_id).collect();
+        let trusted = patchbay_mesh::member::trusted_baseline(&of_mesh, me);
+        let Some(k) = trusted.iter().find(|m| m.node_id == rec.node_id) else {
+            return Err(refuse("this node holds no trusted record of it"));
+        };
+        if k.is_removed() {
+            return Ok(false);
+        }
+        if !k.is_phone() || rec.sign_pub != k.sign_pub || rec.noise_pub != k.noise_pub {
+            return Err(refuse("not the phone this node admitted"));
+        }
+        let mut cur = k.clone();
+        cur.removed_by = rec.removed_by.clone();
+        cur.removed_at = rec.removed_at;
+        cur.removed_sig = rec.removed_sig.clone();
+        if !cur.has_left() || !cur.removal_valid(&k.sign_pub) {
+            return Err(refuse("it is not the device's own signed leave"));
+        }
+        if cur.removed_at.is_none_or(|at| at < k.admitted_at) {
+            return Err(refuse("it is older than the admission this node holds"));
+        }
+        if !patchbay_mesh::member::verify_incoming(&trusted, &cur).map_err(|e| refuse(&format!("{e:#}")))? {
+            return Err(refuse("its approver is not known here"));
+        }
+        upsert_in(&tx, &cur)?;
+        tx.commit()?;
+        Ok(true)
+    })
+}
+
+/// Change this node's own display name, and nothing else of its record. The name is not covered by the
+/// admission or removal signatures, and it syncs as its own cell, so renaming never writes back
+/// (and so never restores) an admission or a removal read earlier. Returns whether a row was changed.
+pub fn rename(db: &Db, node_id: &str, name: &str) -> Result<bool> {
+    Ok(db.with_conn(|c| c.execute("UPDATE mesh_members SET name = ?2 WHERE node_id = ?1", params![node_id, name]))? > 0)
+}
+
+/// Store the first record of a mesh this node has just founded (self-signed, not removed), replacing
+/// whatever it held of an earlier mesh: the one write that has no stored record to be newer than.
+pub fn found_mesh(db: &Db, rec: &Member) -> Result<()> {
+    if rec.approver != rec.node_id || rec.is_removed() {
+        anyhow::bail!("a founding record is self-signed and not removed");
+    }
+    db.with_conn(|c| {
+        let tx = c.transaction()?;
+        upsert_in(&tx, rec)?;
+        Ok(tx.commit()?)
+    })
+}
+
 /// Check a record against the members this node already trusts. `Ok(false)` = its approver isn't
 /// known here yet.
 pub fn verify_record(db: &Db, m: &Member) -> Result<bool> {
@@ -395,6 +462,189 @@ mod tests {
         let err = admit_checked(&db, &by_removed, "f").unwrap_err();
         assert!(format!("{err:#}").contains("approver"), "{err:#}");
         assert!(get(&db, "q").unwrap().is_none());
+    }
+
+    fn cells(db: &Db, pk: &str) -> Vec<(String, i64)> {
+        db.with_conn(|c| {
+            let mut q = c.prepare("SELECT col, hlc FROM sync_clock WHERE tbl = 'mesh_members' AND pk = ?1 ORDER BY col").unwrap();
+            q.query_map([pk], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+        })
+    }
+
+    /// Connection admission: a removal that lands between the check and the write is not written over.
+    #[test]
+    fn a_connection_admission_cannot_undo_a_removal_that_landed_first() {
+        use patchbay_mesh::member::ROLE_REMOTE;
+        let (f, c) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let founder = Member::admit("f", &f, "mesh", "f", "founder", &f.sign_pub_hex(), "n", None);
+        let comp = Member::admit("f", &f, "mesh", "c", "desk2", &c.sign_pub_hex(), "n", None);
+        let phone = Member::admit("f", &f, "mesh", "p", "phone", &c.sign_pub_hex(), "n", Some(ROLE_REMOTE));
+        let db = temp_db();
+        store_admitted(&db, &[founder, comp.clone(), phone.clone()], "f").unwrap();
+        // The presented records were fine when they were checked; then the removals commit.
+        remove_member(&db, "c", "f", &f).unwrap().unwrap();
+        remove_member(&db, "p", "f", &f).unwrap().unwrap();
+        let before = serde_json::to_string(&list(&db).unwrap()).unwrap();
+        for presented in [&comp, &phone] {
+            let err = admit_checked(&db, presented, "f").unwrap_err();
+            assert!(format!("{err:#}").contains("not newer"), "{err:#}");
+        }
+        assert_eq!(serde_json::to_string(&list(&db).unwrap()).unwrap(), before, "both removals stand");
+        assert!(trusted_get(&db, "c", "f").unwrap().is_none() && trusted_get(&db, "p", "f").unwrap().is_none());
+    }
+
+    /// Rename: only the name cell is written, so a removal that landed after the caller read its record stays.
+    #[test]
+    fn a_rename_writes_the_name_cell_only_and_never_restores_a_removal() {
+        let (f, h) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let founder = Member::admit("f", &f, "mesh", "f", "founder", &f.sign_pub_hex(), "n", None);
+        let helper = Member::admit("f", &f, "mesh", "h", "helper", &h.sign_pub_hex(), "n", None);
+        let db = temp_db();
+        store_admitted(&db, &[founder, helper], "f").unwrap();
+        let stale_read = get(&db, "h").unwrap().unwrap();
+        assert!(!stale_read.is_removed());
+        // The removal lands after that read; the rename then runs.
+        remove_member(&db, "h", "f", &f).unwrap().unwrap();
+        let removed = get(&db, "h").unwrap().unwrap();
+        let clocks_before = cells(&db, "h");
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        assert!(rename(&db, "h", "helper (renamed)").unwrap());
+        let after = get(&db, "h").unwrap().unwrap();
+        assert!(after.is_removed(), "the removal was not restored away");
+        assert_eq!(Member { name: removed.name.clone(), ..after.clone() }, removed, "nothing but the name changed");
+        assert_eq!(after.name, "helper (renamed)");
+        // And it syncs as its own cell: only `name` moved on the clock.
+        let moved: Vec<String> = cells(&db, "h")
+            .into_iter()
+            .filter(|(col, hlc)| clocks_before.iter().find(|(c, _)| c == col).is_none_or(|(_, old)| old != hlc))
+            .map(|(col, _)| col)
+            .collect();
+        assert_eq!(moved, vec!["name".to_string()]);
+        assert!(!rename(&db, "nobody", "x").unwrap());
+    }
+
+    /// A phone's leave is applied onto the record this node holds NOW: a delayed one cannot roll a newer
+    /// admission back, one older than the admission is refused, and the admission cells are never taken from it.
+    #[test]
+    fn a_delayed_leave_cannot_roll_back_a_newer_admission() {
+        use patchbay_mesh::member::ROLE_REMOTE;
+        let (f, p) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let pk = p.sign_pub_hex();
+        let tick = || std::thread::sleep(std::time::Duration::from_millis(3));
+        let founder = Member::admit("f", &f, "mesh", "f", "founder", &f.sign_pub_hex(), "n", None);
+        let t1 = Member::admit("f", &f, "mesh", "p", "phone", &pk, "n", Some(ROLE_REMOTE));
+        tick();
+        // The phone leaves (signed on its copy of the T1 admission) ...
+        let mut early_leave = t1.clone();
+        early_leave.mark_removed("p", &p);
+        tick();
+        // ... but a newer admission got here first.
+        let t3 = Member::admit_scoped("f", &f, "mesh", "p", "phone", &pk, "n", Some(ROLE_REMOTE), Some("own"));
+        let db = temp_db();
+        store_admitted(&db, &[founder.clone(), t1.clone()], "f").unwrap();
+        admit_checked(&db, &t3, "f").unwrap();
+        let before = serde_json::to_string(&get(&db, "p").unwrap()).unwrap();
+        let err = apply_leave(&db, &early_leave, "f").unwrap_err();
+        assert!(format!("{err:#}").contains("older than the admission"), "{err:#}");
+        assert_eq!(serde_json::to_string(&get(&db, "p").unwrap()).unwrap(), before, "the newer admission stands");
+
+        // A leave made after T3 but on the phone's stale copy of T1: the removal is applied, the
+        // admission cells stay T3's (not T1's, and the scope is kept).
+        tick();
+        let mut late_leave = t1.clone();
+        late_leave.mark_removed("p", &p);
+        assert!(apply_leave(&db, &late_leave, "f").unwrap());
+        let now = get(&db, "p").unwrap().unwrap();
+        assert!(now.has_left());
+        assert_eq!((now.admitted_at, now.sig.as_str(), now.scope.as_deref()), (t3.admitted_at, t3.sig.as_str(), Some("own")));
+        assert!(!apply_leave(&db, &late_leave, "f").unwrap(), "already removed: nothing to do");
+        // Not a phone this node admitted, or someone else's signature: refused.
+        let imposter = Identity::generate().unwrap();
+        let mut forged = t1.clone();
+        forged.mark_removed("p", &imposter);
+        let db2 = temp_db();
+        store_admitted(&db2, &[founder, t1.clone()], "f").unwrap();
+        assert!(apply_leave(&db2, &forged, "f").is_err());
+        assert!(!get(&db2, "p").unwrap().unwrap().is_removed());
+    }
+
+    /// The single-writer rule, kept by grep: outside this file and sync apply, no production code writes
+    /// `mesh_members` (a bare upsert, an unsynced one, or SQL). `upsert` is also test-only, so a new caller
+    /// would not even build; this catches SQL, and the day someone un-gates it.
+    #[test]
+    fn nothing_outside_members_rs_and_sync_writes_mesh_members() {
+        // Everything under a `#[cfg(test)]` item is skipped: from the attribute to the closing brace
+        // at the attribute's own indentation (the sources are rustfmt-ed), or to the `;` of a one-liner.
+        fn strip_cfg_test(src: &str) -> String {
+            let mut out = String::new();
+            let mut skip_indent: Option<usize> = None;
+            let mut pending: Option<usize> = None;
+            for line in src.lines() {
+                let indent = line.len() - line.trim_start().len();
+                let t = line.trim();
+                if let Some(n) = skip_indent {
+                    if indent == n && t.starts_with('}') {
+                        skip_indent = None;
+                    }
+                    continue;
+                }
+                if let Some(n) = pending {
+                    if t.starts_with("#[") {
+                        continue;
+                    }
+                    pending = None;
+                    if t.ends_with(';') {
+                        continue;
+                    }
+                    if !t.ends_with('}') {
+                        skip_indent = Some(n);
+                    }
+                    continue;
+                }
+                if t.starts_with("#[cfg(test)]") {
+                    pending = Some(indent);
+                    continue;
+                }
+                out.push_str(line);
+                out.push('\n');
+            }
+            out
+        }
+        let needles = ["members::upsert", "upsert_in(", "INTO mesh_members", "UPDATE mesh_members", "DELETE FROM mesh_members"];
+        // The scanner itself: a test-only caller is skipped, a production one is found.
+        let sample = "fn a() {\n    members::upsert(x);\n}\n#[cfg(test)]\nmod t {\n    fn b() {\n        members::upsert(\"}\");\n    }\n}\n#[cfg(test)]\nuse x::upsert_in;\nfn c() {}\n";
+        let stripped = strip_cfg_test(sample);
+        assert_eq!(stripped.matches("members::upsert").count(), 1, "{stripped}");
+        assert!(stripped.contains("fn c()") && !stripped.contains("upsert_in"), "{stripped}");
+
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        assert!(files.len() > 50, "found the sources");
+        let mut bad = Vec::new();
+        for f in files {
+            let name = f.file_name().unwrap().to_string_lossy().into_owned();
+            let rel = f.strip_prefix(env!("CARGO_MANIFEST_DIR")).unwrap().to_string_lossy().into_owned();
+            if name == "members.rs" || name == "sync.rs" || name.ends_with("tests.rs") || name.ends_with("_tests.rs") {
+                continue;
+            }
+            let text = strip_cfg_test(&std::fs::read_to_string(&f).unwrap());
+            for n in needles {
+                if text.contains(n) {
+                    bad.push(format!("{rel}: {n}"));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "only members.rs and sync apply may write mesh_members: {bad:?}");
     }
 
     #[test]
