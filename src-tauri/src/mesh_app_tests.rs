@@ -117,7 +117,11 @@ async fn link(a: &Node, b: &Node) {
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = patchbay_agent::proc::git_command().arg("-C").arg(dir).args(args).output().unwrap();
+    // Not `output()`: a long-lived child another test forks at the same moment can hold its pipe open
+    // (pb-20261204-14), and that blocking read would park the whole test run.
+    let mut cmd = patchbay_agent::proc::git_command();
+    cmd.arg("-C").arg(dir).args(args);
+    let out = patchbay_agent::proc::output_after_exit(&mut cmd, b"").unwrap();
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
@@ -136,6 +140,15 @@ fn host_of(n: &Node, id: &str) -> Option<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn move_take_over_and_orphaned_work() {
+    // Backstop, not a guarantee: it fires only while the body yields (a blocked `spawn_blocking` thread would
+    // still hold the runtime's drop). The hang itself is fixed in `proc::output_after_exit` (pb-20261204-14,
+    // where the run parked 75 minutes).
+    tokio::time::timeout(Duration::from_secs(180), move_take_over_and_orphaned_work_body())
+        .await
+        .expect("move_take_over_and_orphaned_work did not finish in 180 s");
+}
+
+async fn move_take_over_and_orphaned_work_body() {
     let (a, b) = (node("alpha"), node("bravo"));
     link(&a, &b).await;
     let (an, bn) = (a.state.mesh.node_id().to_owned(), b.state.mesh.node_id().to_owned());
@@ -1398,6 +1411,66 @@ async fn the_host_rechecks_a_forwarded_call_against_the_phones_own_record() {
     assert!(call("code.prompt", &pid, Some("own"), &other.id).is_err());
 }
 
+/// R1 through the phone path: the gateway thinks the phone has full access, but the host's own copy of the
+/// phone's record is stricter, or missing. The snapshot the phone asks of its gateway is passed on stamped,
+/// and the host refuses it, so the phone is shown the session as unreachable, never its events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_host_refuses_a_phones_snapshot_when_its_own_record_is_stricter_or_missing() {
+    use crate::gateway::stamp;
+    let (a, b) = (node("alpha-snap"), node("bravo-snap"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let p = phone();
+    let pid = join_remote(&a, &p, "full-snap").await;
+    a.state.mesh.approve(&pid).await.unwrap();
+    until("the phone is online", 10, || p.client.status()["phase"] == "online").await;
+    until("B holds the phone's record", 10, || members::get(&b.state.db, &pid).unwrap().is_some()).await;
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let s = b.state.db.create_code_session(&proj.to_string_lossy(), None, "grok", "default").unwrap();
+    until("A holds B's session", 10, || a.state.db.get_code_session(&s.id).unwrap().is_some()).await;
+    assert!(a.state.mesh.connected(&bn), "so an `offline` answer below can only be the host's refusal");
+    let snapshot = || p.client.rpc("remote.snapshot", json!({ "id": s.id, "catchUp": true }));
+    // What A sends B for this phone, stamped the way the gateway stamps it.
+    let stamped = || {
+        let mut params = json!({ "id": s.id, "catchUp": true, "history": false });
+        stamp(&a.state, &pid, &bn, &mut params).unwrap();
+        params
+    };
+
+    // Control: both copies of the record agree (full access), and the snapshot reaches the host.
+    let snap = snapshot().await.unwrap();
+    assert!(snap["attach"].get("offline").is_none(), "the host answers while the records agree: {snap}");
+    a.state.mesh.rpc(&bn, "code.attach", stamped()).await.unwrap();
+
+    // The host's copy is stricter (limited to a folder this session is not in); A's is still full access.
+    let mine = a.state.mesh.record_for_test(&pid);
+    let elsewhere = b.dir.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    b.state.mesh.replace_record_here_only_for_test(&pid, Some(&format!("folders:{}", elsewhere.display())));
+    assert!(members::get(&a.state.db, &pid).unwrap().unwrap().scope.is_none(), "the gateway still sees full access");
+    let e = a.state.mesh.rpc(&bn, "code.attach", stamped()).await.unwrap_err();
+    // (Worded for the scope that refuses it: "isn't available with this device's access" while a folders
+    // scope is refused wholesale, "isn't in this device's folders" once it is enforced by folder.)
+    assert!(format!("{e:#}").contains("this device's"), "{e:#}");
+    let snap = snapshot().await.unwrap();
+    assert_eq!(snap["attach"]["offline"], true, "the host's refusal leaves the phone with nothing: {snap}");
+    assert!(snap["attach"]["events"].as_array().unwrap().is_empty());
+
+    // The host has no copy of the record at all (it never synced there).
+    b.state.mesh.forget_record_here_only_for_test(&pid);
+    let e = a.state.mesh.rpc(&bn, "code.attach", stamped()).await.unwrap_err();
+    assert!(format!("{e:#}").contains("hasn't synced"), "{e:#}");
+    let snap = snapshot().await.unwrap();
+    assert_eq!(snap["attach"]["offline"], true, "a host with no record refuses too: {snap}");
+
+    // Put the host's copy back and the same call works again: the refusals above were about the record.
+    b.state.mesh.put_record_here_only_for_test(&mine);
+    a.state.mesh.rpc(&bn, "code.attach", stamped()).await.unwrap();
+    let snap = snapshot().await.unwrap();
+    assert!(snap["attach"].get("offline").is_none(), "with the record back the host answers: {snap}");
+}
+
 /// A computer that connected while it supported scopes, and was then replaced by a build that does
 /// not, is refused on its next Hello, though the mesh already trusts it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1752,6 +1825,101 @@ async fn the_host_holds_a_folders_phone_to_both_its_record_and_the_attested_root
     let mut params = json!({ "cwd": cwd(&both), "scope": "folders:/etc" });
     stamp(&a.state, &pid, &bn, &mut params).unwrap();
     assert_eq!(params["scope"], format!("folders:{}", r1.display()));
+}
+
+/// A computer already in the mesh, then replaced by a build that predates the observer role, would read an
+/// observer's synced record as a full member. Its next Hello is refused, though the mesh already trusts it
+/// (the check used to run only for a node asking to join).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_downgraded_after_it_connected_is_refused_once_an_observer_exists() {
+    let (a, b) = (node("alpha-od"), node("bravo-od"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let p = phone();
+    let pid = join_observer(&a, &p, "viewer").await;
+    // B must have reported support before A signs an observer.
+    let mut approved = false;
+    for _ in 0..100 {
+        if a.state.mesh.approve(&pid).await.is_ok() {
+            approved = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(approved, "A never approved the observer");
+    until("observer admitted", 10, || p.client.is_member()).await;
+    until("B holds the observer's record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_observer())).await;
+    // Control: the same member reconnects fine while it still has the feature.
+    b.state.mesh.stop();
+    until("B drops", 15, || !a.state.mesh.connected(&bn)).await;
+    b.state.mesh.start();
+    until("B reconnects", 30, || a.state.mesh.connected(&bn)).await;
+    // Downgrade: B comes back as a build without the observer feature, and A keeps it out.
+    b.state.mesh.stop();
+    until("B drops again", 15, || !a.state.mesh.connected(&bn)).await;
+    b.state.mesh.pretend_legacy(&bn);
+    b.state.mesh.start();
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(!a.state.mesh.connected(&bn), "a downgraded member must not reconnect to a mesh with an observer");
+}
+
+/// A member replaced by a build without the observer role connects to a computer that has not yet
+/// received the observer's record. That computer must not sync the record to it once it arrives
+/// (the per-Hello check only reads the receiving computer's own member list), and drops the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_observer_record_is_never_synced_to_a_downgraded_member_over_an_open_session() {
+    let (a, b, c) = (node("alpha-lag"), node("bravo-lag"), node("charlie-lag"));
+    link(&a, &b).await;
+    let (an, bn, cn) = (a.state.mesh.node_id().to_owned(), b.state.mesh.node_id().to_owned(), c.state.mesh.node_id().to_owned());
+    let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
+    c.state.mesh.start();
+    until("C's listener", 5, || c.state.mesh.bound_port().is_some()).await;
+    c.state.mesh.join(&url, PASS, "c").unwrap();
+    until("join request", 10, || !a.state.mesh.status()["pending"].as_array().unwrap().is_empty()).await;
+    a.state.mesh.approve(&cn).await.unwrap();
+    until("C is a member", 10, || c.state.mesh.is_member()).await;
+    // B and C come back on the ports the others already know.
+    for n in [&a, &b, &c] {
+        let port = n.state.mesh.bound_port().unwrap();
+        n.state.mesh.set_config(None, Some(&format!("127.0.0.1:{port}")), None).unwrap();
+    }
+    until("A sees B and C", 30, || a.state.mesh.connected(&bn) && a.state.mesh.connected(&cn)).await;
+    until("B and C see each other", 30, || b.state.mesh.connected(&cn)).await;
+    // B and C go offline; A admits an observer (both reported support while they were connected).
+    c.state.mesh.stop();
+    b.state.mesh.stop();
+    until("B and C drop", 15, || !a.state.mesh.connected(&cn) && !a.state.mesh.connected(&bn)).await;
+    let p = phone();
+    let pid = join_observer(&a, &p, "viewer").await;
+    let mut approved = false;
+    for _ in 0..100 {
+        if a.state.mesh.approve(&pid).await.is_ok() {
+            approved = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(approved, "A never approved the observer");
+    until("observer admitted", 10, || p.client.is_member()).await;
+    // A phone that reconnects to B or C hands its own record straight to them; keep it off.
+    p.client.shutdown();
+    assert!(members::get(&b.state.db, &pid).unwrap().is_none(), "B was offline, so it has no record");
+    // A goes offline, so only B and C can meet: B comes back as a build without the role, and C,
+    // which has no record yet, accepts its Hello.
+    a.state.mesh.stop();
+    b.state.mesh.pretend_legacy(&bn);
+    b.state.mesh.start();
+    c.state.mesh.start();
+    until("C accepts the downgraded B", 40, || c.state.mesh.connected(&bn)).await;
+    assert!(members::get(&c.state.db, &pid).unwrap().is_none(), "C must not hold the record yet");
+    // A returns: C syncs from it and must not pass the record on to B.
+    a.state.mesh.start();
+    until("C receives the observer's record from A", 60, || members::get(&c.state.db, &pid).unwrap().is_some_and(|m| m.is_observer())).await;
+    until("C drops the downgraded B", 20, || !c.state.mesh.connected(&bn)).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(members::get(&b.state.db, &pid).unwrap().is_none(), "the downgraded member must never be handed the observer's record");
+    // Its next Hello is refused too.
+    assert!(!c.state.mesh.connected(&bn), "the downgraded member must not reconnect to a computer holding the observer");
 }
 
 /// Once a mesh has a scoped phone, a computer that predates scopes may not join: it would read the
@@ -6463,6 +6631,12 @@ async fn the_coordinator_fills_a_pool_and_releases_workers() {
     // The workers don't count toward the coordinator's 5-per-creator cap.
     assert_eq!(a.state.db.count_created_by(&coord.id).unwrap(), 2);
     assert_eq!(teams::dispatched_by(&a.state, &coord.id), 2);
+    // pb-20261204-15: a successor is no way around the team rule: a team member (coordinator or worker) still
+    // can't create ad-hoc sessions, successor or not, and the dispatch accounting is unchanged.
+    let err = create_agent_session_for(&a.state, &coord.id, &cwd, "x", None, None, None, Some("successor")).await.unwrap_err().to_string();
+    assert!(err.contains("must dispatch workers through dispatch_item"), "{err}");
+    assert_eq!(a.state.db.count_created_by(&coord.id).unwrap(), 2);
+    assert_eq!(teams::dispatched_by(&a.state, &coord.id), 2);
     // A dispatched worker (active team member) can't create ad-hoc sessions.
     let err = create_agent_session(&a.state, &s1, &cwd, "x", None, None, None).await.unwrap_err().to_string();
     assert!(err.contains("dispatch_item") && err.contains("raise the blocker"), "{err}");
@@ -7044,9 +7218,9 @@ async fn restart_member_failure_rollback_leaves_one_live_session() {
     let s1 = w1["sessionId"].as_str().unwrap().to_owned();
 
     // Trigger failure during start_agent in restart
-    crate::teams::FAIL_START_AGENT.store(true, std::sync::atomic::Ordering::SeqCst);
+    let failing = crate::teams::fail_start_agent_in(&a.state.data_dir);
     let err = teams::team_restart_member(&a.state, team.id.clone(), s1.clone()).await.unwrap_err();
-    crate::teams::FAIL_START_AGENT.store(false, std::sync::atomic::Ordering::SeqCst);
+    drop(failing);
     assert!(err.0.contains("simulated start_agent failure"), "{err:?}");
 
     // Rollback checks:
@@ -7544,4 +7718,217 @@ async fn a_mesh_question_answer_is_bound_to_its_session() {
     answer(json!({ "id": "owner", "requestId": "card", "answers": [] })).await.unwrap();
     assert!(rx.await.is_ok(), "the owner's answer reaches the card");
     assert!(!a.state.code.questions.lock().unwrap().contains_key("card"));
+}
+
+/// pb-20261203-25: a provider command that cannot remove a key from the keychain fails and changes nothing else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn provider_commands_fail_cleanly_when_the_keychain_will_not_let_go_of_a_key() {
+    use crate::secret_vault::fail_vault_writes_on_this_thread as fail;
+    crate::providers::set_keyring_scope(Some("pb-test".into())).unwrap();
+    let a = node("alpha-kc");
+    let input = |name: &str, key: Option<&str>| ProviderInput {
+        id: Some("prov-kc".into()),
+        name: name.into(),
+        kind: db::ProviderKind::Anthropic,
+        base_url: "https://example.invalid".into(),
+        api_key: key.map(str::to_owned),
+        auth_mode: Default::default(),
+        claude_config_dir: None,
+        grok_home: None,
+        gemini_home: None,
+    };
+    save_provider(&a.state, input("first", Some("sk-kc-key"))).await.unwrap();
+    assert_eq!(crate::providers::load_key("prov-kc", None).as_deref(), Some("sk-kc-key"));
+    // Clearing the key while the keychain refuses: an error, the key stays, the provider keeps its old name.
+    fail(true);
+    let err = save_provider(&a.state, input("second", Some(""))).await.unwrap_err().0;
+    let del = delete_provider(&a.state, "prov-kc".into()).await.unwrap_err().0;
+    fail(false);
+    assert!(err.starts_with("could not remove from the keychain"), "{err}");
+    assert!(del.starts_with("could not remove from the keychain"), "{del}");
+    assert!(!err.contains("sk-kc") && !del.contains("sk-kc"));
+    let kept = a.state.db.get_provider("prov-kc").unwrap().unwrap().0;
+    assert_eq!(kept.name, "first", "a failed removal leaves the saved settings as they were");
+    assert_eq!(crate::providers::load_key("prov-kc", None).as_deref(), Some("sk-kc-key"), "the key is still there");
+    // The keychain back: the same commands go through.
+    save_provider(&a.state, input("second", Some(""))).await.unwrap();
+    assert_eq!(crate::providers::load_key("prov-kc", None), None);
+    delete_provider(&a.state, "prov-kc".into()).await.unwrap();
+    assert!(a.state.db.get_provider("prov-kc").unwrap().is_none());
+}
+
+/// pb-20261204-07: a test's simulated `start_agent` failure belongs to its own state. It used to be a
+/// process-wide flag, so it also failed another parallel test's start ("simulated start_agent failure").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_simulated_start_failure_is_scoped_to_its_own_state() {
+    let (a, b) = (node("alpha-failstart"), node("bravo-failstart"));
+    let session = |n: &Node| {
+        let p = n.dir.join("proj");
+        repo(&p);
+        n.state.db.create_code_session(&p.to_string_lossy(), None, "grok", "default").unwrap().id
+    };
+    let (sa, sb) = (session(&a), session(&b));
+    let simulated = |r: &anyhow::Result<()>| format!("{r:?}").contains("simulated start_agent failure");
+    {
+        let _a_fails = crate::teams::fail_start_agent_in(&a.state.data_dir);
+        let ra = crate::teams::start_agent(&a.state, &sa).await;
+        assert!(simulated(&ra), "the state that asked for it fails: {ra:?}");
+        let rb = crate::teams::start_agent(&b.state, &sb).await;
+        assert!(!simulated(&rb), "another state's start is not failed by it: {rb:?}");
+    }
+    let ra = crate::teams::start_agent(&a.state, &sa).await;
+    assert!(!simulated(&ra), "the failure ends with its guard: {ra:?}");
+}
+
+/// pb-20261204-15: `purpose: "successor"` is a desk's replacement for itself. It is outside the cap of
+/// live children, but only ONE unarchived successor may exist per creator (running or not); it is an
+/// ordinary depth-1 child otherwise; an unknown purpose is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_successor_is_outside_the_cap_but_only_one_may_exist() {
+    let a = node("alpha-successor");
+    let an = a.state.mesh.node_id().to_owned();
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let sa = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx_a = a.state.code.attach_test_agent(&sa.id);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let k = kept.clone();
+    tokio::spawn(async move {
+        while let Some((id, mut rx)) = started.recv().await {
+            take_agent_message(&mut rx).await;
+            k.lock().unwrap().push((id, rx));
+        }
+    });
+    let make = |purpose: Option<&'static str>| {
+        let (state, id, cwd) = (&a.state, sa.id.clone(), cwd.clone());
+        async move { create_agent_session_for(state, &id, &cwd, "x", None, None, None, purpose).await }
+    };
+    let sid = |v: &serde_json::Value| v["sessionId"].as_str().unwrap().to_owned();
+
+    let mut ids = Vec::new();
+    for _ in 0..MAX_CREATED_SESSIONS {
+        ids.push(sid(&make(None).await.unwrap()));
+    }
+    let err = make(None).await.unwrap_err().to_string();
+    assert!(err.contains("at most"), "a normal create is refused at the cap: {err}");
+
+    // An unknown purpose is refused, and nothing is created.
+    let before = a.state.db.count_created_by(&sa.id).unwrap();
+    let err = make(Some("heir")).await.unwrap_err().to_string();
+    assert!(err.contains("unknown purpose"), "{err}");
+    assert_eq!(a.state.db.count_created_by(&sa.id).unwrap(), before);
+
+    // At five live children a successor still succeeds, once. Its creator is on record, and it is not counted.
+    let made = make(Some("successor")).await.unwrap();
+    assert_eq!(made["purpose"], "successor");
+    let succ = sid(&made);
+    let row = a.state.db.get_code_session(&succ).unwrap().unwrap();
+    assert_eq!(row.created_by.as_deref(), Some(sa.id.as_str()), "created_by is still set");
+    assert!(a.state.db.is_successor(&succ).unwrap() && !a.state.db.is_successor(&ids[0]).unwrap());
+    assert!(a.state.code.is_running(&succ));
+    assert_eq!(live_created_count(&a.state, &sa.id).unwrap(), MAX_CREATED_SESSIONS, "the successor does not count");
+    let err = make(Some("successor")).await.unwrap_err().to_string();
+    assert!(err.contains("only one successor running alongside it"), "{err}");
+    assert!(make(None).await.is_err(), "and the successor opened no normal slot");
+
+    // The limit is about unarchived successors, not running ones: a stopped one still holds it.
+    kept.lock().unwrap().retain(|(id, _)| id != &succ);
+    assert!(!a.state.code.is_running(&succ));
+    assert!(make(Some("successor")).await.is_err(), "a stopped successor still holds the limit");
+    // Waking it with the creator at its cap is allowed: it never counted.
+    let r = send_agent_message(&a.state, &an, &sa.id, &succ, "wake up").await.unwrap();
+    assert_eq!(r["accepted"], true, "{r}");
+    assert!(a.state.code.is_running(&succ), "a successor is woken past the cap");
+
+    // Archiving a normal child frees a normal slot (and only a normal one).
+    a.state.db.set_code_session_archived(&ids[0], true).unwrap();
+    ids.push(sid(&make(None).await.unwrap()));
+    assert!(make(None).await.is_err(), "full again");
+    assert!(make(Some("successor")).await.is_err(), "that did not free the successor limit");
+
+    // Depth is unchanged: a successor is depth 1, so it may create; its child may not.
+    let own = create_agent_session(&a.state, &succ, &cwd, "x", None, None, None).await.unwrap();
+    let grand = a.state.db.create_code_session(&cwd, None, "grok", "auto").unwrap();
+    a.state.db.set_code_session_created_by(&grand.id, &sid(&own)).unwrap();
+    let err = create_agent_session(&a.state, &grand.id, &cwd, "x", None, None, None).await.unwrap_err();
+    assert!(err.to_string().contains("depth"), "{err}");
+
+    // Archiving the successor frees the limit: a new one fits at the same time as five live children.
+    a.state.db.set_code_session_archived(&succ, true).unwrap();
+    let next = sid(&make(Some("successor")).await.unwrap());
+    assert_ne!(next, succ);
+    // Restoring the old successor while the new one is unarchived is refused (it would make two).
+    let err = crate::archive_code_session(&a.state, &succ, false).await.unwrap_err().to_string();
+    assert!(err.contains("only one successor running alongside it"), "{err}");
+    assert!(a.state.db.get_code_session(&succ).unwrap().unwrap().archived_at.is_some(), "still archived");
+    assert_eq!(live_created_count(&a.state, &sa.id).unwrap(), MAX_CREATED_SESSIONS);
+}
+
+/// pb-20261204-15 (multi-hop): a lineage is a desk and its successors; at most 2 are unarchived at once.
+/// A successor can name its own only after its predecessor is archived; restoring a member that would make
+/// 3 is refused; only effective depth 0 (a successor adds no hop) may name one; concurrent creates serialise.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_successor_lineage_holds_two_unarchived_desks_and_only_depth_zero_names_one() {
+    let a = node("alpha-lineage");
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let d = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    a.state.db.set_code_session_title(&d.id, "desk D", true).unwrap();
+    let _rx_d = a.state.code.attach_test_agent(&d.id);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let k = kept.clone();
+    tokio::spawn(async move {
+        while let Some((id, mut rx)) = started.recv().await {
+            take_agent_message(&mut rx).await;
+            k.lock().unwrap().push((id, rx));
+        }
+    });
+    let sid = |v: &serde_json::Value| v["sessionId"].as_str().unwrap().to_owned();
+    let succ = |by: &str, purpose: Option<&'static str>| {
+        let (state, by, cwd) = (&a.state, by.to_owned(), cwd.clone());
+        async move { create_agent_session_for(state, &by, &cwd, "x", None, None, None, purpose).await }
+    };
+
+    // 1. D names S; S cannot name S2 while D is unarchived (naming D), and can once D is archived.
+    let s1 = sid(&succ(&d.id, Some("successor")).await.unwrap());
+    assert_eq!(a.state.db.lineage_of(&s1).unwrap().as_deref(), Some(d.id.as_str()));
+    assert_eq!(a.state.db.get_code_session(&s1).unwrap().unwrap().created_by.as_deref(), Some(d.id.as_str()));
+    let err = succ(&s1, Some("successor")).await.unwrap_err().to_string();
+    assert!(err.contains("Archive 'desk D' first") && err.contains("only one successor running alongside it"), "{err}");
+    let err = succ(&d.id, Some("successor")).await.unwrap_err().to_string();
+    assert!(err.contains("alongside it"), "D cannot name a second one either: {err}");
+    a.state.db.set_code_session_archived(&d.id, true).unwrap();
+    let s2 = sid(&succ(&s1, Some("successor")).await.unwrap());
+    assert_eq!(a.state.db.lineage_of(&s2).unwrap().as_deref(), Some(d.id.as_str()), "the lineage root is carried down");
+    assert_eq!(a.state.db.get_code_session(&s2).unwrap().unwrap().created_by.as_deref(), Some(s1.as_str()), "created_by is the immediate predecessor");
+
+    // 4. Restoring D while S and S2 are unarchived would make 3: refused.
+    let err = crate::archive_code_session(&a.state, &d.id, false).await.unwrap_err().to_string();
+    assert!(err.contains("alongside it"), "{err}");
+    assert!(a.state.db.get_code_session(&d.id).unwrap().unwrap().archived_at.is_some());
+
+    // 2. S2 is depth 0 (a successor adds no hop): its ordinary child is depth 1 and may create; that child's
+    //    child is depth 2 and may not.
+    let c1 = sid(&succ(&s2, None).await.unwrap());
+    let c2 = sid(&succ(&c1, None).await.unwrap());
+    let err = succ(&c2, None).await.unwrap_err().to_string();
+    assert!(err.contains("depth"), "{err}");
+
+    // 3. A depth-1 worker may not name a successor.
+    let err = succ(&c1, Some("successor")).await.unwrap_err().to_string();
+    assert!(err.contains("only a desk started by a person can name a successor"), "{err}");
+
+    // Two concurrent creates in one lineage serialise: exactly one gets the slot. A deleted row counts as archived.
+    let d2 = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let (r1, r2) = tokio::join!(succ(&d2.id, Some("successor")), succ(&d2.id, Some("successor")));
+    assert_eq!(r1.is_ok() as u8 + r2.is_ok() as u8, 1, "{r1:?} {r2:?}");
+    let made = sid(r1.as_ref().or(r2.as_ref()).unwrap());
+    a.state.db.delete_code_session(&made).unwrap();
+    succ(&d2.id, Some("successor")).await.unwrap();
 }

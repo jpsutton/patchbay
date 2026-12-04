@@ -74,6 +74,12 @@ fn code(v: &Value) -> Option<String> {
     }
 }
 
+/// `s` when it is a documented error code (see [`KNOWN`]), else `None`: the only form a server-chosen
+/// code string may take once it is stored on an error.
+pub fn known_code(s: &str) -> Option<String> {
+    code(&Value::String(s.to_owned()))
+}
+
 /// The code, type and status an error object (or a whole response body) names.
 fn known(v: &Value) -> Vec<String> {
     let e = v.get("error").filter(|e| e.is_object()).unwrap_or(v);

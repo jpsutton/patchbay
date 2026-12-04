@@ -61,12 +61,44 @@ impl Raw for Os {
 static MEMORY: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
 #[cfg(test)]
+thread_local! {
+    /// Writes to the combined item fail on this thread (tests of callers that use the process keychain).
+    static FAIL_VAULT_WRITES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// This many more writes work on this thread, then ONE fails and writes work again.
+    static FAIL_VAULT_WRITE_AFTER: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Make this thread's writes to the combined item fail (true) or work again (false).
+#[cfg(test)]
+pub(crate) fn fail_vault_writes_on_this_thread(on: bool) {
+    FAIL_VAULT_WRITES.with(|f| f.set(on));
+}
+
+/// Let `n` writes to the combined item work on this thread, fail the next one, then work again.
+#[cfg(test)]
+pub(crate) fn fail_one_vault_write_after(n: u32) {
+    FAIL_VAULT_WRITE_AFTER.with(|f| f.set(Some(n)));
+}
+
+#[cfg(test)]
 impl Raw for Os {
     fn get(&self, account: &str) -> Result<Option<String>, String> {
         Ok(MEMORY.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).get(account).cloned())
     }
 
     fn set(&self, account: &str, value: &str) -> Result<(), String> {
+        if account.starts_with(VAULT) {
+            if FAIL_VAULT_WRITES.with(|f| f.get()) {
+                return Err("write refused".into());
+            }
+            if let Some(n) = FAIL_VAULT_WRITE_AFTER.with(|f| f.get()) {
+                if n == 0 {
+                    FAIL_VAULT_WRITE_AFTER.with(|f| f.set(None));
+                    return Err("write refused".into());
+                }
+                FAIL_VAULT_WRITE_AFTER.with(|f| f.set(Some(n - 1)));
+            }
+        }
         MEMORY.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(account.to_owned(), value.to_owned());
         Ok(())
     }
@@ -109,6 +141,28 @@ thread_local! {
 
 fn present(v: Option<String>) -> Option<String> {
     v.filter(|v| !v.is_empty())
+}
+
+/// What `Store::delete` did. Never carries a secret; `Failed` carries the keychain's own reason.
+#[derive(Debug, PartialEq)]
+#[must_use = "a failed delete means the secret is still stored"]
+pub(crate) enum Deleted {
+    /// It was stored and is gone from every item that could return it.
+    Removed,
+    /// Nothing was stored under that name.
+    NotFound,
+    /// Something that could bring the secret back is still there (or could not be checked).
+    Failed(String),
+}
+
+impl Deleted {
+    /// For a caller that removes a key at the user's request: the error to show, or Ok.
+    pub fn into_result(self) -> anyhow::Result<()> {
+        match self {
+            Deleted::Failed(why) => Err(anyhow::anyhow!("could not remove from the keychain: {why}")),
+            _ => Ok(()),
+        }
+    }
 }
 
 #[derive(PartialEq)]
@@ -282,13 +336,18 @@ impl<R: Raw> Store<R> {
         true
     }
 
-    pub fn delete(&self, account: &str) {
+    /// Remove a secret. Nothing else is touched when the combined item cannot be updated and read
+    /// back: the old per-account item is then the only copy the next start could use, and deleting
+    /// it would leave the key half removed while the user is told it is gone.
+    pub fn delete(&self, account: &str) -> Deleted {
         if self.reserved(account) {
-            return;
+            return Deleted::NotFound;
         }
         if !self.use_vault {
-            let _ = self.raw.delete(account);
-            return;
+            return match self.raw.delete(account) {
+                Ok(()) => Deleted::Removed,
+                Err(e) => Deleted::Failed(e),
+            };
         }
         let mut guard = self.lock();
         let g = &mut *guard;
@@ -297,16 +356,44 @@ impl<R: Raw> Store<R> {
             g.vault = None;
         }
         self.ensure(g);
-        if let Some(Ok(m)) = g.vault.as_mut() {
-            let before = m.clone();
-            if m.remove(account).is_some() && !self.commit(m, &before) {
-                g.vault = None;
+        let mut before = HashMap::new();
+        let had_vault = match g.vault.as_mut() {
+            Some(Ok(m)) => {
+                before = m.clone();
+                let had = m.remove(account).is_some();
+                if had && !self.commit(m, &before) {
+                    g.vault = None;
+                    warn(format!("secrets: could not remove {account} from the keychain item {}", self.vault_account));
+                    return Deleted::Failed("the combined keychain item could not be updated".into());
+                }
+                had
             }
-        }
+            // Unreadable, or not ours: the key may still be in it, so nothing is removed.
+            _ => {
+                warn(format!("secrets: not removing {account}: the keychain item {} could not be read", self.vault_account));
+                return Deleted::Failed("the combined keychain item could not be read".into());
+            }
+        };
+        let mut had_old = false;
         if g.fallback {
-            let _ = self.raw.delete(account);
+            // Unknown (never read) counts as present: the delete below cannot tell.
+            had_old = !matches!(g.legacy.get(account), Some(None));
+            if let Err(e) = self.raw.delete(account) {
+                warn(format!("secrets: could not delete the old keychain item {account}: {e}"));
+                // The value stays where it was: put it back in the combined item, or a stale old item would win.
+                if had_vault {
+                    let removed = g.vault.as_ref().and_then(|v| v.as_ref().ok()).cloned().unwrap_or_default();
+                    if self.commit(&before, &removed) {
+                        g.vault = Some(Ok(before));
+                    } else {
+                        g.vault = None;
+                    }
+                }
+                return Deleted::Failed(format!("the old keychain item could not be deleted: {e}"));
+            }
             g.legacy.insert(account.to_owned(), None);
         }
+        if had_vault || had_old { Deleted::Removed } else { Deleted::NotFound }
     }
 
     /// Another folder scope's secret: its combined item `vault_account`, else its old per-account
@@ -647,7 +734,7 @@ mod tests {
         assert_eq!(s.get(V), None);
         assert_eq!(s.try_get(V), Ok(None));
         assert!(!s.set(V, "x"));
-        s.delete(V);
+        assert_eq!(s.delete(V), Deleted::NotFound);
         assert!(s.migrate(&accts(&[V, "p1"])), "the colliding name is skipped");
         assert_eq!(m.vault().get("keep").map(String::as_str), Some("only-copy"), "the item is intact");
         assert!(m.has(V));
@@ -663,7 +750,7 @@ mod tests {
         let s = store(&m);
         assert_eq!(s.get("a"), None, "refused");
         m.fail_get.lock().unwrap().clear();
-        s.delete("a");
+        assert_eq!(s.delete("a"), Deleted::Removed);
         assert_eq!(m.vault(), HashMap::from([("b".to_owned(), "2".to_owned())]));
         assert_eq!(store(&m).get("a"), None, "still gone next process");
     }
@@ -674,7 +761,7 @@ mod tests {
         let s = store(&m);
         assert!(s.set("a", "1") && s.set("b", "2"));
         *m.lose_in_vault_writes.lock().unwrap() = Some("b".into());
-        s.delete("a");
+        assert!(matches!(s.delete("a"), Deleted::Failed(_)));
         assert_eq!(m.vault().len(), 2, "both secrets are still there");
     }
 
@@ -769,13 +856,87 @@ mod tests {
     fn delete_removes_it_everywhere_and_it_does_not_come_back() {
         let m = Mock::with(&[("p1", "k1")]);
         let s = store(&m);
-        s.delete("p1");
+        assert_eq!(s.delete("p1"), Deleted::Removed);
         assert!(!m.has("p1"));
         assert_eq!(s.get("p1"), None);
         assert!(s.set("p2", "k2"));
-        s.delete("p2");
+        assert_eq!(s.delete("p2"), Deleted::Removed);
         assert!(!m.vault().contains_key("p2"));
         assert_eq!(store(&m).get("p2"), None);
+    }
+
+    /// pb-20261203-25: a delete says what happened, and a failed one leaves the old item alone.
+    #[test]
+    fn a_failed_vault_commit_keeps_the_old_item_and_says_so() {
+        // The combined item holds "a" AND an old per-account item still exists for it.
+        let m = Mock::with(&[("a", "old"), (V, &render(&HashMap::from([("a".into(), "new".into()), ("b".into(), "2".into())])))]);
+        let s = store(&m);
+        m.fail_set.lock().unwrap().push(V.into());
+        let out = s.delete("a");
+        assert!(matches!(out, Deleted::Failed(_)), "{out:?}");
+        assert!(m.has("a"), "the old per-account item is NOT deleted when the vault write failed");
+        assert_eq!(m.vault().get("a").map(String::as_str), Some("new"), "the combined item still holds it");
+        assert!(out.into_result().unwrap_err().to_string().starts_with("could not remove from the keychain"));
+        // The write recovers: the same delete now goes through.
+        m.fail_set.lock().unwrap().clear();
+        assert_eq!(s.delete("a"), Deleted::Removed);
+        assert!(!m.has("a") && !m.vault().contains_key("a"));
+    }
+
+    #[test]
+    fn a_vault_that_does_not_read_back_is_a_failed_delete_and_keeps_the_old_item() {
+        let m = Mock::with(&[("a", "old")]);
+        let s = store(&m);
+        assert!(s.set("b", "2") && s.set("a", "1"));
+        assert!(!m.has("a"), "set superseded the old item");
+        m.items.lock().unwrap().insert("a".into(), "old-again".into());
+        *m.lose_in_vault_writes.lock().unwrap() = Some("b".into());
+        assert!(matches!(s.delete("a"), Deleted::Failed(_)));
+        assert!(m.has("a"), "the old item stays");
+        assert_eq!(m.vault().len(), 2, "the previous combined item was put back");
+    }
+
+    #[test]
+    fn an_unreadable_or_foreign_vault_is_a_failed_delete_and_touches_nothing() {
+        let m = Mock::with(&[("a", "old"), (V, &render(&HashMap::from([("a".into(), "1".into())])))]);
+        m.fail_get.lock().unwrap().push(V.into());
+        let out = store(&m).delete("a");
+        assert!(matches!(out, Deleted::Failed(_)), "{out:?}");
+        assert!(m.has("a") && m.has(V), "nothing was deleted");
+        let m = Mock::with(&[("a", "old"), (V, "not ours")]);
+        assert!(matches!(store(&m).delete("a"), Deleted::Failed(_)));
+        assert!(m.has("a") && m.has(V));
+    }
+
+    #[test]
+    fn a_failed_old_item_delete_is_a_failed_delete() {
+        let m = Mock::with(&[("a", "old"), (V, &render(&HashMap::from([("a".into(), "1".into())])))]);
+        m.fail_delete.lock().unwrap().push("a".into());
+        let s = store(&m);
+        let out = s.delete("a");
+        assert!(matches!(out, Deleted::Failed(_)), "{out:?}");
+        assert_eq!(m.vault().get("a").map(String::as_str), Some("1"), "the current value is put back in the combined item");
+        assert!(m.has("a"), "the old item stays");
+        assert_eq!(s.get("a").as_deref(), Some("1"), "and the current value wins over the stale old item");
+    }
+
+    #[test]
+    fn deleting_what_is_not_there_is_not_found_and_reserved_names_are_untouched() {
+        let m = Mock::with(&[(V, &render(&HashMap::from([("b".into(), "2".into())])))]);
+        let s = store(&m);
+        s.stop_legacy_fallback();
+        assert_eq!(s.delete("nope"), Deleted::NotFound);
+        assert_eq!(s.delete(V), Deleted::NotFound, "the reserved account is not a secret");
+        assert_eq!(m.vault().len(), 1);
+        assert!(!m.log.lock().unwrap().iter().any(|l| l == &format!("delete {V}")));
+    }
+
+    #[test]
+    fn a_failed_delete_message_holds_no_secret() {
+        let m = Mock::with(&[(V, &render(&HashMap::from([("a".into(), "SECRET-DEL".into())])))]);
+        m.fail_set.lock().unwrap().push(V.into());
+        let msg = format!("{:?}", store(&m).delete("a"));
+        assert!(!msg.contains("SECRET"), "{msg}");
     }
 
     #[test]
@@ -809,7 +970,7 @@ mod tests {
         assert_eq!(s.get("p1").as_deref(), Some("k1"));
         assert!(s.set("p2", "k2"));
         assert!(m.has("p2") && !m.has(V));
-        s.delete("p1");
+        assert_eq!(s.delete("p1"), Deleted::Removed);
         assert!(!m.has("p1"));
         assert!(s.migrate(&accts(&["p1"])), "nothing to migrate");
     }
