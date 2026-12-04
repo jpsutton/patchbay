@@ -235,9 +235,11 @@ pub fn remove_member(db: &Db, node_id: &str, by_id: &str, by: &patchbay_mesh::ke
 
 /// Record `node_id`'s own signed leave (`rec`, a removal the phone signed with its own key) onto the
 /// record this node holds NOW, in one transaction. Only the removal cells are taken from `rec`: its
-/// admission cells (which a removal's signature does not cover) are never written, so a delayed leave
-/// cannot roll a newer admission back. A leave older than the admission this node holds is refused (the
-/// phone rejoined since). `false` = already removed. Trust is read through `trusted_baseline` only.
+/// admission cells (which a removal's signature does not cover) are never written, so a leave signed on an
+/// older copy cannot roll a newer admission (or its scope) back. No clock comparison is made between the
+/// phone's removal time and the admission: the two clocks differ, and this arrives over the phone's own
+/// live, authenticated session, so it is its intent to leave now. `false` = already removed. Trust is
+/// read through `trusted_baseline` only.
 pub fn apply_leave(db: &Db, rec: &Member, me: &str) -> Result<bool> {
     let refuse = |why: &str| {
         tracing::warn!("mesh: refused the leave of {}: {why}", rec.node_id);
@@ -263,9 +265,6 @@ pub fn apply_leave(db: &Db, rec: &Member, me: &str) -> Result<bool> {
         if !cur.has_left() || !cur.removal_valid(&k.sign_pub) {
             return Err(refuse("it is not the device's own signed leave"));
         }
-        if cur.removed_at.is_none_or(|at| at < k.admitted_at) {
-            return Err(refuse("it is older than the admission this node holds"));
-        }
         if !patchbay_mesh::member::verify_incoming(&trusted, &cur).map_err(|e| refuse(&format!("{e:#}")))? {
             return Err(refuse("its approver is not known here"));
         }
@@ -283,13 +282,18 @@ pub fn rename(db: &Db, node_id: &str, name: &str) -> Result<bool> {
 }
 
 /// Store the first record of a mesh this node has just founded (self-signed, not removed), replacing
-/// whatever it held of an earlier mesh: the one write that has no stored record to be newer than.
+/// the removed record it held of an earlier mesh, if any; refused while it holds a live one.
 pub fn found_mesh(db: &Db, rec: &Member) -> Result<()> {
     if rec.approver != rec.node_id || rec.is_removed() {
         anyhow::bail!("a founding record is self-signed and not removed");
     }
     db.with_conn(|c| {
         let tx = c.transaction()?;
+        // Checked here, in the same transaction as the write: a join that completed (or another create)
+        // after the caller's own check must not be overwritten by a different mesh's founder record.
+        if get_in(&tx, &rec.node_id)?.is_some_and(|k| !k.is_removed()) {
+            anyhow::bail!("this node already holds a live membership; leave it first");
+        }
         upsert_in(&tx, rec)?;
         Ok(tx.commit()?)
     })
@@ -544,20 +548,15 @@ mod tests {
         store_admitted(&db, &[founder.clone(), t1.clone()], "f").unwrap();
         admit_checked(&db, &t3, "f").unwrap();
         let before = serde_json::to_string(&get(&db, "p").unwrap()).unwrap();
-        let err = apply_leave(&db, &early_leave, "f").unwrap_err();
-        assert!(format!("{err:#}").contains("older than the admission"), "{err:#}");
-        assert_eq!(serde_json::to_string(&get(&db, "p").unwrap()).unwrap(), before, "the newer admission stands");
-
-        // A leave made after T3 but on the phone's stale copy of T1: the removal is applied, the
-        // admission cells stay T3's (not T1's, and the scope is kept).
-        tick();
-        let mut late_leave = t1.clone();
-        late_leave.mark_removed("p", &p);
-        assert!(apply_leave(&db, &late_leave, "f").unwrap());
+        // It arrives over the phone's own live session: applied, but only the removal cells are taken. The
+        // admission cells stay T3's (not T1's), the scope is kept, and nothing is rolled back.
+        assert!(apply_leave(&db, &early_leave, "f").unwrap());
         let now = get(&db, "p").unwrap().unwrap();
         assert!(now.has_left());
         assert_eq!((now.admitted_at, now.sig.as_str(), now.scope.as_deref()), (t3.admitted_at, t3.sig.as_str(), Some("own")));
-        assert!(!apply_leave(&db, &late_leave, "f").unwrap(), "already removed: nothing to do");
+        assert_ne!(now.admitted_at, t1.admitted_at);
+        assert!(!apply_leave(&db, &early_leave, "f").unwrap(), "already removed: nothing to do");
+        let _ = before;
         // Not a phone this node admitted, or someone else's signature: refused.
         let imposter = Identity::generate().unwrap();
         let mut forged = t1.clone();
@@ -566,6 +565,26 @@ mod tests {
         store_admitted(&db2, &[founder, t1.clone()], "f").unwrap();
         assert!(apply_leave(&db2, &forged, "f").is_err());
         assert!(!get(&db2, "p").unwrap().unwrap().is_removed());
+    }
+
+    /// Founding a mesh replaces a removed record of an earlier one, and refuses to overwrite a live one.
+    #[test]
+    fn founding_a_mesh_never_overwrites_a_live_membership() {
+        let (f, g) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let db = temp_db();
+        let first = Member::admit("f", &f, "mesh-1", "f", "founder", &f.sign_pub_hex(), "n", None);
+        found_mesh(&db, &first).unwrap();
+        let second = Member::admit("f", &f, "mesh-2", "f", "founder", &f.sign_pub_hex(), "n", None);
+        let err = found_mesh(&db, &second).unwrap_err();
+        assert!(format!("{err:#}").contains("live membership"), "{err:#}");
+        assert_eq!(get(&db, "f").unwrap().unwrap().mesh_id, "mesh-1", "the live membership stands");
+        // Not self-signed, or already removed: not a founding record.
+        let joined = Member::admit("g", &g, "mesh-2", "f", "founder", &f.sign_pub_hex(), "n", None);
+        assert!(found_mesh(&temp_db(), &joined).is_err());
+        // After leaving (its own record removed), a new mesh can be founded.
+        remove_member(&db, "f", "f", &f).unwrap().unwrap();
+        found_mesh(&db, &second).unwrap();
+        assert_eq!(get(&db, "f").unwrap().unwrap().mesh_id, "mesh-2");
     }
 
     /// The single-writer rule, kept by grep: outside this file and sync apply, no production code writes
