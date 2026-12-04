@@ -492,6 +492,7 @@ impl TeamsDb {
     /// before the version bump cannot brick reopen.
     pub fn open(data_dir: &Path) -> Result<Self> {
         let conn = Connection::open(data_dir.join("teams.db"))?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -1919,6 +1920,16 @@ mod tests {
         let d = std::env::temp_dir().join(format!("pb-teams-{}", new_id()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// pb-20261203-19: the connection waits a known time (10 s, as `Db` does) for another
+    /// connection's write lock, instead of whatever the SQLite wrapper happens to default to.
+    #[test]
+    fn teams_db_waits_a_known_time_for_a_write_lock() {
+        let d = dir();
+        let db = TeamsDb::open(&d).unwrap();
+        let ms: i64 = db.0.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        assert_eq!(ms, 10_000);
     }
 
     /// A project folder inside `d`, apart from the export folders.
