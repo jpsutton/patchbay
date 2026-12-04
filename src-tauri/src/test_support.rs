@@ -264,7 +264,7 @@ fn is_fixture_program(program: &str, args: &[String]) -> bool {
                 // First plain argument is the script: it must be a real file under a fixture root
                 // (a relative name or a module would resolve against the developer's machine).
                 script_seen = true;
-                if !under_fixture_root(Path::new(a)) {
+                if !under_fixture_root(Path::new(a)) && !is_repo_mock_script(Path::new(a)) {
                     return false;
                 }
             }
@@ -273,6 +273,13 @@ fn is_fixture_program(program: &str, args: &[String]) -> bool {
     }
     let Ok(canon) = p.canonicalize() else { return false };
     canon == std::env::current_exe().and_then(|e| e.canonicalize()).unwrap_or_default() || under_fixture_root(&canon)
+}
+
+/// A `mock-*` script the repo itself ships in its `scripts/` dir (e.g. `mock-mcp.py`): a fixture, not a developer tool.
+fn is_repo_mock_script(path: &Path) -> bool {
+    let Ok(canon) = path.canonicalize() else { return false };
+    let Ok(dir) = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../scripts").canonicalize() else { return false };
+    canon.parent() == Some(dir.as_path()) && canon.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("mock-"))
 }
 
 fn under_fixture_root(path: &Path) -> bool {
@@ -486,6 +493,7 @@ mod tests {
         assert!(!launch_allowed("sh", &args(&["-c", "npx -y some-real-mcp-server"])));
         assert!(!launch_allowed("/bin/bash", &args(&["-c", "exec /Users/me/.okta-flow-apply/mcp.js"])));
         assert!(!launch_allowed("python3", &args(&["/Users/me/real-server.py"])));
+        assert!(launch_allowed("python3", &args(&[&format!("{}/../scripts/mock-mcp.py", env!("CARGO_MANIFEST_DIR"))])));
         assert!(!launch_allowed("python3", &args(&["server.py"])) && !launch_allowed("python3", &args(&["-m", "some_mcp"])));
         assert!(launch_allowed("/bin/sh", &args(&["-c", "sleep 600 & wait"])));
         let fixture = std::env::temp_dir().join("pb-fixture-agent.sh");
