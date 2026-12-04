@@ -631,6 +631,7 @@ mod tests {
         stored.sort_by_key(|m| m.admitted_at);
         assert_eq!(stored[0].node_id, "p");
         let base: Vec<String> = trusted_baseline(&stored, "b").into_iter().map(|m| m.node_id).collect();
+        assert!(!base.contains(&"p".to_string()) && base.len() == 3, "{base:?}");
     }
     #[test]
     fn a_rejoin_approved_by_a_host_with_a_slow_clock_is_still_newer_than_the_removed_record() {
