@@ -395,6 +395,17 @@ pub struct Error {
     pub cancelled: bool,
     /// The server's `Retry-After`, in seconds: it knows when the limit resets, a backoff only guesses.
     pub retry_after: Option<u64>,
+    /// What the server's own text said that a caller acts on, read before the words were dropped.
+    pub hint: Option<Hint>,
+}
+
+/// A recovery the text of a server's error asks for (read from the raw text in [`Error::from_response`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hint {
+    /// Cloud Code wants a project id: look it up and ask again.
+    ProjectRequired,
+    /// The model cannot do adaptive thinking: ask again with a token budget.
+    AdaptiveThinkingRefused,
 }
 
 /// The `code` an error carries once its HTTP status and text say the prompt did not fit.
@@ -405,6 +416,15 @@ const GROK_HINT: &str = " (the plan's usage is used up, or this account has no G
 /// Grok's proxy answers a spent plan, or an account without one, with a bare 403.
 fn grok_hint(status: u16, raw: &str) -> &'static str {
     if status == 403 && raw.contains("active Grok subscription") { GROK_HINT } else { "" }
+}
+
+/// The recovery a 400/403 answer's own text asks for.
+fn hint(status: u16, raw: &str) -> Option<Hint> {
+    let lower = raw.to_ascii_lowercase();
+    if matches!(status, 400 | 403) && lower.contains("project") && ["required", "missing", "provide"].iter().any(|w| lower.contains(w)) {
+        return Some(Hint::ProjectRequired);
+    }
+    crate::wire::anthropic::refuses_adaptive(raw).then_some(Hint::AdaptiveThinkingRefused)
 }
 
 /// Whether a 400/413 answer says the prompt did not fit: the provider's phrases, read from its own text.
@@ -427,11 +447,11 @@ fn says_overflow(status: u16, raw: &str) -> bool {
 
 impl Error {
     pub fn new(message: impl Into<String>) -> Self {
-        Error { message: message.into(), status: None, code: None, retryable: false, cancelled: false, retry_after: None }
+        Error { message: message.into(), status: None, code: None, retryable: false, cancelled: false, retry_after: None, hint: None }
     }
 
     pub fn cancelled() -> Self {
-        Error { message: "cancelled".into(), status: None, code: None, retryable: false, cancelled: true, retry_after: None }
+        Error { message: "cancelled".into(), status: None, code: None, retryable: false, cancelled: true, retry_after: None, hint: None }
     }
 
     /// An HTTP error whose `message` is our own text or a provider's, taken as it is. What a server
@@ -446,7 +466,7 @@ impl Error {
             code,
             retryable: matches!(status, 408 | 409 | 425 | 429) || status >= 500,
             cancelled: false,
-            retry_after: None,
+            retry_after: None, hint: None,
         }
     }
 
@@ -464,6 +484,7 @@ impl Error {
     /// [`Error::from_response`] with the debug flag given (it is read once per process, so tests pass it).
     pub fn from_response_with(status: u16, server_code: Option<&str>, raw: &str, body: &str, debug: bool) -> Self {
         let mut e = Error::http(status, raw);
+        e.hint = hint(status, raw);
         e.message = format!("error response{}{}", errbody::detail_with(body, debug), grok_hint(status, raw));
         if e.code.is_none() {
             e.code = server_code.and_then(errbody::known_code);
@@ -513,6 +534,13 @@ mod tests {
         assert_eq!((e.code.clone(), e.is_context_overflow()), (None, false));
         // Not a 400/413: never overflow, whatever it says.
         assert!(!Error::from_response_with(429, None, raw, echo, false).is_context_overflow());
+        // The recoveries the text asks for are read before it is dropped.
+        let p = Error::from_response_with(403, None, "Cloud Code: a project is required KSECRET", "{}", false);
+        assert_eq!((p.hint, p.message.contains("KSECRET")), (Some(Hint::ProjectRequired), false));
+        let a = Error::from_response_with(400, None, "adaptive thinking is not supported on this model KSECRET", "{}", false);
+        assert_eq!((a.hint, a.message.contains("KSECRET")), (Some(Hint::AdaptiveThinkingRefused), false));
+        assert_eq!(Error::from_response_with(401, None, "a project is required", "{}", false).hint, None, "only on 400/403");
+        assert_eq!(Error::from_response_with(400, None, "nothing special", "{}", false).hint, None);
         // The Grok hint is ours, added after the words are dropped.
         let g = Error::from_response_with(403, None, "no active Grok subscription ECHOED", "no active Grok subscription ECHOED", false);
         assert!(g.message.contains("usage is used up") && !g.message.contains("ECHOED"), "{}", g.message);

@@ -376,7 +376,7 @@ impl Client {
                     if cfg.cloud_code
                         && cfg.cloud_code_project.as_deref().is_none_or(str::is_empty)
                         && !project_fallback_attempted
-                        && project_required(&e) =>
+                        && e.hint == Some(Hint::ProjectRequired) =>
                 {
                     project_fallback_attempted = true;
                     let Some(project) = self.load_code_assist_project().await? else {
@@ -388,7 +388,7 @@ impl Client {
                 // Some Anthropic models refuse adaptive thinking; ask again with a token budget.
                 Err(e)
                     if cfg.format == WireFormat::Anthropic
-                        && wire::anthropic::refuses_adaptive(&e.message)
+                        && e.hint == Some(Hint::AdaptiveThinkingRefused)
                         && wire::anthropic::downgrade_thinking(&mut body) =>
                 {
                     continue;
@@ -463,7 +463,7 @@ impl Client {
                     code: None,
                     retryable: true,
                     cancelled: false,
-                    retry_after: None,
+                    retry_after: None, hint: None,
                 }),
                 // `without_url`: reqwest prints the full URL, and the query may hold a secret. The
                 // host and path (no query) are put back, so the message still says where it failed.
@@ -476,7 +476,7 @@ impl Client {
                         code: None,
                         retryable,
                         cancelled: false,
-                        retry_after: None,
+                        retry_after: None, hint: None,
                     }
                 })?,
             },
@@ -513,7 +513,7 @@ impl Client {
                         code: None,
                         retryable: true,
                         cancelled: false,
-                        retry_after: None,
+                        retry_after: None, hint: None,
                     }),
                     Ok(c) => c,
                 },
@@ -530,7 +530,7 @@ impl Client {
                         code: None,
                         retryable: true,
                         cancelled: false,
-                        retry_after: None,
+                        retry_after: None, hint: None,
                     });
                 }
                 None => (sse.flush().into_iter().collect::<Vec<_>>(), true),
@@ -626,14 +626,6 @@ impl Client {
 fn cloud_code_project_cache() -> &'static Mutex<BTreeMap<String, String>> {
     static PROJECTS: OnceLock<Mutex<BTreeMap<String, String>>> = OnceLock::new();
     PROJECTS.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-fn project_required(error: &Error) -> bool {
-    if !matches!(error.status, Some(400 | 403)) {
-        return false;
-    }
-    let message = error.message.to_ascii_lowercase();
-    message.contains("project") && (message.contains("required") || message.contains("missing") || message.contains("provide"))
 }
 
 #[cfg(test)]
@@ -758,6 +750,67 @@ mod tests {
         let plain = answer(401, "bad key KSECRET-ECHOED").await;
         assert_eq!(plain.status, Some(401));
         assert!(!shown(&plain).contains("ECHOED") && !plain.is_context_overflow(), "{}", shown(&plain));
+    }
+
+    /// A stream that stalls or breaks in the middle of an event the server wrote with an echoed secret in
+    /// it: the error names how far the stream got, never the event's text (pb-20261203-17).
+    #[tokio::test]
+    async fn a_broken_stream_error_does_not_quote_the_unfinished_event() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16384];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream; x=KSECRET-HEADER\r\ntransfer-encoding: chunked\r\n\r\n29\r\ndata: {\"error\": \"KSECRET-ECHOED\r\n")
+                .await;
+            // then the connection drops
+        });
+        let mut cfg = Config::new(WireFormat::ChatCompletions, format!("http://127.0.0.1:{port}/v1"), "m");
+        cfg.max_retries = 0;
+        let req = Request { messages: vec![Message::user("hi")], ..Default::default() };
+        let err = Client::new(cfg).complete(&req, &CancellationToken::new(), |_| {}).await.unwrap_err();
+        assert!(!err.message.contains("ECHOED") && !err.message.contains("KSECRET"), "{}", err.message);
+        assert!(err.message.contains("stream error") || err.message.contains("bytes"), "{}", err.message);
+    }
+
+    /// Adaptive thinking refused: the text that says so is read before it is dropped, so the request is
+    /// still asked again with a token budget (and the error text, had it been shown, kept no body).
+    #[tokio::test]
+    async fn an_adaptive_thinking_refusal_is_still_retried_with_a_budget() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = bodies.clone();
+        tokio::spawn(async move {
+            for n in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let len = sock.read(&mut buf).await.unwrap_or(0);
+                seen.lock().unwrap().push(String::from_utf8_lossy(&buf[..len]).into_owned());
+                let reply = if n == 0 {
+                    let body = r#"{"error":{"type":"invalid_request_error","message":"adaptive thinking is not supported on this model; KSECRET-ECHOED"}}"#;
+                    format!("HTTP/1.1 400 X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+                } else {
+                    let body = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"m\",\"usage\":{\"input_tokens\":3}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+                    format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+                };
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        let mut cfg = Config::new(WireFormat::Anthropic, format!("http://127.0.0.1:{port}/v1"), "claude-future-x");
+        cfg.effort = Some(Effort::High);
+        cfg.max_output_tokens = Some(8000);
+        cfg.max_retries = 0;
+        let req = Request { messages: vec![Message::user("hi")], ..Default::default() };
+        let res = Client::new(cfg).complete(&req, &CancellationToken::new(), |_| {}).await;
+        assert!(res.is_ok(), "{res:?}");
+        let sent = bodies.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "asked again once");
+        assert!(sent[0].contains("\"adaptive\"") && sent[1].contains("budget_tokens") && !sent[1].contains("\"adaptive\""), "{sent:?}");
     }
 
     #[tokio::test]

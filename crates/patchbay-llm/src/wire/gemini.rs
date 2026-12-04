@@ -191,7 +191,10 @@ impl Parser for GeminiParser {
             return Err(e);
         }
         if let Some(r) = v.pointer("/promptFeedback/blockReason").and_then(Value::as_str) {
-            return Err(Error::new(format!("the prompt was blocked: {r}")));
+            // Only the reasons Google documents are shown; a server cannot put its own text here.
+            const REASONS: &[&str] = &["BLOCK_REASON_UNSPECIFIED", "SAFETY", "OTHER", "BLOCKLIST", "PROHIBITED_CONTENT", "IMAGE_SAFETY"];
+            let shown = if REASONS.contains(&r) || crate::errbody::debug() { r } else { "reason not shown" };
+            return Err(Error::new(format!("the prompt was blocked: {shown}")));
         }
         if let Some(m) = v.get("modelVersion").and_then(Value::as_str) {
             self.model = Some(m.to_owned());
@@ -260,7 +263,7 @@ impl Parser for GeminiParser {
                 code: None,
                 retryable: true,
                 cancelled: false,
-                retry_after: None,
+                retry_after: None, hint: None,
             });
         }
         let has_calls = self.calls > 0;

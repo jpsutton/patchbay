@@ -197,7 +197,7 @@ impl Parser for ResponsesParser {
                     Some(e) => super::safe_error("the response failed", e),
                     None => ("the response failed".to_owned(), None),
                 };
-                return Err(Error { message, status: None, code, retryable: false, cancelled: false, retry_after: None });
+                return Err(Error { message, status: None, code, retryable: false, cancelled: false, retry_after: None, hint: None });
             }
             "error" => {
                 return Err(stream_error(&json!({"error": v.clone()}))
@@ -216,7 +216,7 @@ impl Parser for ResponsesParser {
                 code: None,
                 retryable: true,
                 cancelled: false,
-                retry_after: None,
+                retry_after: None, hint: None,
             });
         }
         let has_calls = self.parts.iter().any(|p| matches!(p, Part::ToolCall(_)));

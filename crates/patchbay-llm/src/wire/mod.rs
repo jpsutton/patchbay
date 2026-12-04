@@ -106,7 +106,7 @@ pub(crate) fn stream_error(v: &Value) -> Option<Error> {
         code,
         retryable: matches!(kind, "overloaded_error" | "api_error" | "server_error"),
         cancelled: false,
-        retry_after: None,
+        retry_after: None, hint: None,
     })
 }
 
@@ -169,6 +169,21 @@ pub(crate) fn json_parse(data: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Gemini block reason is shown only when Google documents it (pb-20261203-17).
+    #[test]
+    fn a_gemini_block_reason_shows_only_a_documented_value() {
+        use crate::{Config, WireFormat};
+        let cfg = Config::new(WireFormat::Gemini, "http://127.0.0.1:1/v1", "m");
+        let blocked = |reason: &str| {
+            let mut p = parser(&cfg);
+            let data = serde_json::json!({"promptFeedback": {"blockReason": reason}}).to_string();
+            p.event(None, &data, &mut Vec::new()).unwrap_err().message
+        };
+        assert_eq!(blocked("PROHIBITED_CONTENT"), "the prompt was blocked: PROHIBITED_CONTENT");
+        let hidden = blocked("KSECRET-ECHOED");
+        assert!(!hidden.contains("ECHOED") && hidden.contains("reason not shown"), "{hidden}");
+    }
 
     /// A server's error event in a stream keeps no words of its own (pb-20261203-17).
     #[test]

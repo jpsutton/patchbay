@@ -343,7 +343,7 @@ impl Parser for AnthropicParser {
                 code: None,
                 retryable: true,
                 cancelled: false,
-                retry_after: None,
+                retry_after: None, hint: None,
             });
         }
         let mut parts = Vec::new();
