@@ -2245,13 +2245,6 @@ impl Inner {
     /// Send a peer every change it lacks, in batches.
     async fn push_ops(&self, sec: &mut Secure, link: &Link, peer_vv: &mut VersionVector, observer_ok: bool, scopes_ok: bool) -> Result<()> {
         loop {
-            // The records it would be sent may be an observer or a scoped phone it can't enforce.
-            // Refuse before the batch, however the record reached this computer; it reconnects and
-            // the per-Hello check refuses it (pb-20261204-13).
-            if self.lacks_feature_for_mesh(observer_ok, scopes_ok)? {
-                tracing::warn!("mesh: not syncing to a computer that can't enforce this mesh's observers or scopes");
-                bail!("this computer must be updated before it can sync with a mesh that has observers or scoped devices");
-            }
             let db = self.db.clone();
             let vv = peer_vv.clone();
             // Both reads under one lock, so no write can land between them.
@@ -2259,6 +2252,14 @@ impl Inner {
                 db.with_conn(|c| -> Result<_> { Ok((sync::version_vector(c)?, sync::ops_since(c, &vv, SYNC_BATCH)?)) })
             })
             .await??;
+            // The batch may hold an observer or a scoped phone this peer can't enforce. Checked after
+            // the read: a record stored in between is then in the database, so the check sees it,
+            // however it reached this computer. The peer reconnects and the per-Hello check refuses
+            // it (pb-20261204-13).
+            if self.lacks_feature_for_mesh(observer_ok, scopes_ok)? {
+                tracing::warn!("mesh: not syncing to a computer that can't enforce this mesh's observers or scopes");
+                bail!("this computer must be updated before it can sync with a mesh that has observers or scoped devices");
+            }
             if batch.ops.is_empty() && !batch.more {
                 // The peer lacks nothing that still matters (gaps are superseded changes):
                 // adopt our view so the next check starts from here.
