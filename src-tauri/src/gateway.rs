@@ -134,6 +134,14 @@ pub(crate) fn scope_allows(db: &crate::db::Db, from: &str, scope: &Scope, method
             _ => session_in_roots(db, scope, session_target(method, params).ok_or_else(deny)?)?,
         },
     }
+    // v1: a `folders` device acts on this computer only (the one it is connected to), so the computer a
+    // call names must be this one; a session or folder on another computer is not judged by text here.
+    if matches!(scope, Scope::Folders(_)) {
+        if let Some(host) = params["host"].as_str().filter(|h| *h != db.node_id()) {
+            let _ = host;
+            bail!("a limited device can use only the computer it is connected to");
+        }
+    }
     // v1: a `folders` device is not shown the status of every session, only those its index lists.
     if matches!(scope, Scope::Folders(_)) && method == "remote.session_status" {
         return Err(deny());
@@ -223,21 +231,28 @@ pub(crate) fn scope_allows(db: &crate::db::Db, from: &str, scope: &Scope, method
     Ok(())
 }
 
-/// Whether session `id` is in a `folders` scope: its folder, as the host recorded it, is inside the
-/// roots by text. A session not synced here yet is refused.
+/// Whether a `folders` device may reach `session` through this node: the session is hosted HERE and
+/// its folder, resolved here, is inside the roots. v1: a session hosted on another computer is not
+/// reachable (this node holds only a cached copy of it and cannot resolve its folder; the device
+/// can connect to that computer instead), so nothing it is shown rests on text alone.
+fn folders_reach(db: &crate::db::Db, roots: &[String], s: &crate::db::CodeSession) -> bool {
+    s.host_node.as_deref().is_none_or(|h| h == db.node_id())
+        && lexically_under(roots, &s.cwd)
+        && crate::confine::confine_to_roots(roots, std::path::Path::new(&s.cwd)).is_ok()
+}
+
+/// [`folders_reach`] for a session by id; a session not synced here is not reachable.
+pub(crate) fn session_reachable_by_folders(db: &crate::db::Db, roots: &[String], id: &str) -> bool {
+    db.get_code_session(id).ok().flatten().is_some_and(|s| folders_reach(db, roots, &s))
+}
+
 fn session_in_roots(db: &crate::db::Db, scope: &Scope, id: &str) -> Result<()> {
     let s = db.get_code_session(id)?.ok_or_else(|| anyhow!("that session isn't one this device can reach"))?;
-    if !lexically_under(scope.roots(), &s.cwd) {
-        bail!("that session isn't in this device's folders");
+    if folders_reach(db, scope.roots(), &s) {
+        Ok(())
+    } else {
+        bail!("that session isn't in this device's folders, or isn't on this computer")
     }
-    // A session this node hosts is also resolved here, so a link inside a root that leads out does not
-    // let its transcript be read through the gateway; one hosted elsewhere is judged by the host on
-    // every call to it, and here only by the text it was recorded with.
-    if s.host_node.as_deref().is_none_or(|h| h == db.node_id()) {
-        crate::confine::confine_to_roots(scope.roots(), std::path::Path::new(&s.cwd))
-            .map_err(|e| anyhow!("that session isn't in this device's folders: {e:#}"))?;
-    }
-    Ok(())
 }
 
 /// Both gateway choke points run this in front of the observer check: unrestricted phones get
@@ -395,7 +410,7 @@ pub(crate) async fn call(state: &AppState, from: &str, method: &str, p: &Value) 
                 if let Scope::Folders(roots) = sc {
                     let sessions: Vec<Value> = v["codeSessions"].as_array().cloned().unwrap_or_default();
                     let sessions: Vec<Value> =
-                        sessions.into_iter().filter(|s| s["cwd"].as_str().is_some_and(|c| lexically_under(roots, c))).collect();
+                        sessions.into_iter().filter(|s| s["id"].as_str().is_some_and(|id| session_reachable_by_folders(db, roots, id))).collect();
                     if let Some(live) = v["live"].as_object_mut() {
                         let kept: std::collections::HashSet<&str> = sessions.iter().filter_map(|s| s["id"].as_str()).collect();
                         live.retain(|id, _| kept.contains(id.as_str()));
@@ -1008,13 +1023,15 @@ mod observer_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
         let scope = Scope::Folders(vec!["/srv/proj".into()]);
-        let call = |m: &str, k: &str, v: &str| scope_allows(&db, "p", &scope, m, &json!({ k: v, "host": "h" }));
+        let me = db.node_id();
+        let call = |m: &str, k: &str, v: &str| scope_allows(&db, "p", &scope, m, &json!({ k: v, "host": me }));
         for (m, k) in [("remote.create_code_session", "cwd"), ("remote.list_dirs", "path")] {
             assert!(call(m, k, "/srv/proj/sub").is_ok(), "{m} inside");
             for outside in ["/srv", "/srv/proj2", "/srv/proj/../other", "/srv/proj/./x", "relative"] {
                 assert!(call(m, k, outside).is_err(), "{m} {outside:?}");
             }
         }
-        assert!(scope_allows(&db, "p", &scope, "remote.create_code_session", &json!({ "host": "h" })).is_err(), "no folder named");
+        assert!(scope_allows(&db, "p", &scope, "remote.create_code_session", &json!({ "host": me })).is_err(), "no folder named");
+        assert!(scope_allows(&db, "p", &scope, "remote.create_code_session", &json!({ "host": "elsewhere", "cwd": "/srv/proj/x" })).is_err(), "another computer");
     }
 }

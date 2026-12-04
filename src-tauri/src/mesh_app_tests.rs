@@ -1418,7 +1418,7 @@ async fn a_member_downgraded_after_it_connected_is_refused_once_a_scoped_phone_e
 /// Admit a phone limited to `folders:<root>` (its record is signed with the scope, as a later command
 /// will). The gateway still refuses to serve it a connection until that command exists, so tests
 /// reach it through `gateway::call` and the host calls instead of a live link.
-async fn folders_phone(a: &Node, root: &Path, name: &str) -> String {
+async fn folders_phone(a: &Node, root: &Path, name: &str) -> (Phone, String) {
     let p = phone();
     let pid = join_remote(a, &p, name).await;
     let scope = format!("folders:{}", root.display());
@@ -1432,8 +1432,7 @@ async fn folders_phone(a: &Node, root: &Path, name: &str) -> String {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(admitted, "the folders phone was never admitted");
-    std::mem::forget(p); // keep its client (and its refused reconnects) alive for the whole test
-    pid
+    (p, pid)
 }
 
 async fn gw(a: &Node, pid: &str, method: &str, params: Value) -> anyhow::Result<Value> {
@@ -1466,7 +1465,7 @@ async fn a_folders_phone_reaches_only_what_is_inside_its_roots() {
     let s_in = a.state.db.create_code_session(&cwd(&sub), None, "grok", "default").unwrap();
     let s_out = a.state.db.create_code_session(&cwd(&other), None, "grok", "default").unwrap();
     let conv = a.state.db.create_conversation(Some("m")).unwrap();
-    let pid = folders_phone(&a, &root, "folders-phone").await;
+    let (_phone, pid) = folders_phone(&a, &root, "folders-phone").await;
 
     // The index lists only the sessions inside the roots, no conversations, no sidebar groups.
     let idx = gw(&a, &pid, "remote.index", Value::Null).await.unwrap();
@@ -1508,14 +1507,14 @@ async fn a_folders_phone_reaches_only_what_is_inside_its_roots() {
     assert!(sub_to(json!([{ "topic": format!("chat:{}", conv.id) }])).is_err());
     assert!(sub_to(json!([{ "topic": "anything" }])).is_err());
 
-    // A session recorded inside the root whose folder is a link that leads out is not readable or drivable.
+    // A session recorded inside the root whose folder is a link that leads out is not listed, readable or drivable.
     #[cfg(unix)]
     {
         let linked = a.state.db.create_code_session(&cwd(&root.join("escape")), None, "grok", "default").unwrap();
         refused_with(gw(&a, &pid, "remote.transcript", json!({ "id": linked.id })).await, "isn't in this device's folders");
         refused_with(gw(&a, &pid, "remote.code", cancel(&linked.id)).await, "isn't in this device's folders");
         let idx = gw(&a, &pid, "remote.index", Value::Null).await.unwrap();
-        assert!(idx["codeSessions"].as_array().unwrap().iter().any(|c| c["id"] == linked.id.as_str()), "the index filters by text only");
+        assert!(idx["codeSessions"].as_array().unwrap().iter().all(|c| c["id"] != linked.id.as_str()), "the index resolves a local session's folder too");
     }
     // A new session: only into a folder inside the roots, and never with a chosen approval mode.
     let made = gw(&a, &pid, "remote.create_code_session", json!({ "host": an, "cwd": cwd(&sub), "agent": "grok" })).await.unwrap();
@@ -1553,6 +1552,42 @@ async fn a_folders_phone_reaches_only_what_is_inside_its_roots() {
     assert!(o["recent"].as_array().unwrap().iter().all(|f| f.as_str().is_some_and(|f| f.starts_with(&cwd(&root)))), "{o}");
 }
 
+/// A `folders` device that follows the index is told the live state of its own sessions only; the
+/// gateway serves it a connection here only because the test turns that on (production refuses until
+/// the minting command exists), so what it is sent is already right when that day comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folders_phone_is_sent_the_live_state_of_its_own_sessions_only() {
+    let a = node("alpha-live");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    a.state.mesh.serve_folders_for_test();
+    let base = a.dir.join("live");
+    let (root, other) = (base.join("proj"), base.join("other"));
+    for d in [&root, &other] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let cwd = |p: &Path| p.to_string_lossy().into_owned();
+    let s_in = a.state.db.create_code_session(&cwd(&root), None, "grok", "default").unwrap();
+    let s_out = a.state.db.create_code_session(&cwd(&other), None, "grok", "default").unwrap();
+    let (p, _pid) = folders_phone(&a, &root, "folders-live").await;
+    until("the folders phone is online", 10, || p.client.status()["phase"] == "online").await;
+    p.client.subscribe("index", true).await.unwrap();
+    // It may follow a session in its folders, and is refused one outside.
+    p.client.subscribe(&patchbay_mesh::remote::session_topic(&s_in.id), true).await.unwrap();
+    assert!(p.client.subscribe(&patchbay_mesh::remote::session_topic(&s_out.id), true).await.is_err());
+    let status = |state: &str| code::acp::CodeEvent::Status { state: state.into(), message: None };
+    emit(&a, &s_out.id, status("busy"));
+    emit(&a, &s_in.id, status("busy"));
+    let live = |id: &str| p.count(|n, e| n == patchbay_mesh::remote::EV_LIVE && e["id"] == id);
+    until("its own session's live state arrives", 10, || live(&s_in.id) >= 1).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(live(&s_out.id), 0, "the live state of a session outside its folders was sent");
+    // Its requests are held to the folders too, now that it is connected.
+    let e = p.client.rpc("remote.transcript", json!({ "id": s_out.id })).await;
+    assert!(e.is_err());
+    p.client.rpc("remote.transcript", json!({ "id": s_in.id })).await.unwrap();
+}
+
 /// The host holds a folders device to the intersection of the scope the gateway attested and the
 /// scope on the device's own record: a path has to be inside the roots of both, and a host with no
 /// record of the device refuses to create, list or drive anything for it.
@@ -1568,23 +1603,25 @@ async fn the_host_holds_a_folders_phone_to_both_its_record_and_the_attested_root
         std::fs::create_dir_all(d).unwrap();
     }
     let cwd = |p: &Path| p.to_string_lossy().into_owned();
-    let pid = folders_phone(&a, &r1, "folders-fi").await;
+    let (_phone, pid) = folders_phone(&a, &r1, "folders-fi").await;
     until("B holds the record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
     until("A knows B supports scopes", 10, || a.state.mesh.scopes_supported(&bn)).await;
 
-    // Through the gateway to a real second host: inside works, a link that leads out is refused by B.
-    let made = gw(&a, &pid, "remote.create_code_session", json!({ "host": bn, "cwd": cwd(&both), "agent": "grok" })).await.unwrap();
-    assert_eq!(made["hostNode"], bn.as_str());
-    #[cfg(unix)]
-    {
-        let secret = base.join("secret");
-        std::fs::create_dir_all(&secret).unwrap();
-        std::os::unix::fs::symlink(&secret, r1.join("escape")).unwrap();
-        refused_with(
-            gw(&a, &pid, "remote.create_code_session", json!({ "host": bn, "cwd": cwd(&r1.join("escape")) })).await,
-            "outside this device's folders",
-        );
-    }
+    // v1: a folders device acts on the computer it is connected to only. Another computer is refused at
+    // the gateway, and a session B hosts is neither listed nor readable here (this node holds a copy
+    // it cannot resolve), whatever its recorded folder says.
+    refused_with(
+        gw(&a, &pid, "remote.create_code_session", json!({ "host": bn, "cwd": cwd(&both), "agent": "grok" })).await,
+        "only the computer it is connected to",
+    );
+    refused_with(gw(&a, &pid, "remote.list_dirs", json!({ "host": bn })).await, "only the computer it is connected to");
+    let theirs = b.state.db.create_code_session(&cwd(&both), None, "grok", "default").unwrap();
+    until("A holds B's session", 10, || a.state.db.get_code_session(&theirs.id).unwrap().is_some()).await;
+    let idx = gw(&a, &pid, "remote.index", Value::Null).await.unwrap();
+    assert!(idx["codeSessions"].as_array().unwrap().iter().all(|c| c["id"] != theirs.id.as_str()), "a remote session is not listed");
+    refused_with(gw(&a, &pid, "remote.transcript", json!({ "id": theirs.id })).await, "isn't on this computer");
+    let sub = crate::gateway::scope_gate(&a.state.db, &pid, "remote.subscribe", &json!({ "topics": [{ "topic": format!("session:{}", theirs.id) }] }));
+    assert!(sub.is_err());
 
     // On the host, straight from the wire: the record says `folders:one`; whatever is attested, a path
     // must be under both.
