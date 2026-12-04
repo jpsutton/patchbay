@@ -317,6 +317,22 @@ export interface Message {
   siblingIds: string[];
 }
 
+/** One Code session whose saved transcript matches a search (one per session). */
+export interface CodeSearchHit {
+  sessionId: string;
+  title: string;
+  cwd: string;
+  /** Matches are wrapped in \u0001…\u0002. */
+  snippet: string;
+  updatedAt: number;
+}
+
+/** `pending`: sessions the host's background indexer has yet to read, so the hits may be incomplete. */
+export interface CodeSearch {
+  hits: CodeSearchHit[];
+  pending: number;
+}
+
 export interface SearchHit {
   conversationId: string;
   conversationTitle: string;
@@ -591,6 +607,8 @@ export interface CodeAttach {
   offline?: boolean;
   /** The last live event the catch-up covers; later ones continue from here. */
   point?: EventPoint | null;
+  /** The reach of the saved transcript these events continue from (see `transcriptSlim`), when they do. */
+  through?: EventPoint | null;
   /**
    * The catch-up misses part of the turn while a saved transcript exists: this window's view
    * must not be saved over it.
@@ -1140,6 +1158,8 @@ export interface Preferences {
   readAloudRate: "slower" | "normal" | "faster";
   /** Speak each new finished reply while its chat or session is on screen. */
   readAloudListen: boolean;
+  /** Phone dictation: send on release instead of leaving the transcript in the box. */
+  dictationAutoSend: boolean;
   /** OpenAI-compatible speech base URL, used when no provider is chosen. */
   readAloudServerUrl: string;
   readAloudServerModel: string;
@@ -1201,6 +1221,7 @@ export const defaultPreferences: Preferences = {
   readAloudVoice: "",
   readAloudRate: "normal",
   readAloudListen: false,
+  dictationAutoSend: false,
   readAloudServerUrl: "",
   readAloudServerModel: "",
   readAloudServerVoice: "",
@@ -1218,6 +1239,14 @@ export type SpeechEvent =
   | { type: "start"; mime: string; pcm: boolean }
   | { type: "chunk"; data: string }
   | { type: "end" };
+
+/** What the phone's recognizer reports. `text` only on partial and final; `run` is the telemetry JSON (numbers only). */
+export type DictationEvent =
+  | { kind: "listening" }
+  | { kind: "partial"; text: string }
+  | { kind: "final"; text: string }
+  | { kind: "failed"; code: number; reason: string }
+  | { kind: "telemetry"; run: string };
 
 export interface NativeVoice {
   id: string;
@@ -1296,6 +1325,16 @@ export const api = {
   listNativeVoices: () => invoke<NativeVoice[]>("list_native_voices"),
   speakNative: (text: string, voice: string, rate: string) => invoke<void>("speak_native", { text, voice, rate }),
   stopNative: () => invoke<void>("stop_native"),
+  /** Phone dictation. Asks for the microphone when it can be asked. */
+  dictationPermission: () => invoke<{ granted: boolean; available: boolean }>("dictation_permission"),
+  /** Button down: start listening. Events arrive on `onEvent`. */
+  dictationStart: (onEvent: (e: DictationEvent) => void) => {
+    const ch = new Channel<DictationEvent>();
+    ch.onmessage = onEvent;
+    return invoke<void>("dictation_start", { onEvent: ch });
+  },
+  /** Button up (`cancel` false) or abandon the run (`cancel` true). */
+  dictationStop: (cancel: boolean) => invoke<void>("dictation_stop", { cancel }),
   /**
    * Speech from a speech server, streamed to `onAudio` as the server makes it. Resolves once it
    * has all been sent, or after `cancelSpeech(streamId)`. `streamId` names this request.
@@ -1333,6 +1372,7 @@ export const api = {
   switchBranch: (conversationId: string, messageId: string) =>
     invoke<void>("switch_branch", { conversationId, messageId }),
   searchMessages: (query: string, limit?: number) => invoke<SearchHit[]>("search_messages", { query, limit }),
+  searchCodeSessions: (query: string, limit?: number) => invoke<CodeSearch>("search_code_sessions", { query, limit }),
   /** `parentId`: omitted = continue the visible branch, `""` = new first message, id = branch under it. */
   sendChatMessage: (
     conversationId: string,
@@ -1539,9 +1579,10 @@ export const api = {
   wireLogClear: () => invoke<WireLogStatus>("wire_log_clear"),
   /** Write the log to a file; resolves to its path. */
   wireLogSave: () => invoke<string>("wire_log_save"),
-  codePermissionRespond: (requestId: string, optionId: string | null, sessionId?: string) =>
+  /** `sessionId` must own the request: the host refuses an answer that names another session or none. */
+  codePermissionRespond: (requestId: string, optionId: string | null, sessionId: string) =>
     invoke<void>("code_permission_respond", { requestId, optionId, id: sessionId }),
-  codeQuestionRespond: (requestId: string, answers: AgentQuestionAnswer[], sessionId?: string) =>
+  codeQuestionRespond: (requestId: string, answers: AgentQuestionAnswer[], sessionId: string) =>
     invoke<void>("code_question_respond", { requestId, answers, id: sessionId }),
   /**
    * `catchUp`: also the events since the session's last finished turn, which the saved transcript

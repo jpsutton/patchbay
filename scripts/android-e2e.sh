@@ -31,7 +31,7 @@
 # this and the Docker build cannot drift. State lives in $PATCHBAY_E2E_DIR (default ~/.cache/patchbay-android-e2e).
 # Environment: PATCHBAY_E2E_AVD (patchbay-e2e), PATCHBAY_E2E_WEB_PORT (4431), PATCHBAY_E2E_MESH_PORT (41895),
 # PATCHBAY_E2E_MOCK_PORT (8766; unset and taken by something else = a free port, remembered in $PATCHBAY_E2E_DIR/mock.port),
-# PATCHBAY_E2E_LOCK_WAIT (seconds to queue for the run lock; 0 = fail fast, the default, 1800 from a git hook), PATCHBAY_E2E_PYTHON (an interpreter to use instead of pipenv),
+# PATCHBAY_E2E_LOCK_WAIT (seconds to queue for the run lock; 0 = fail fast, the default, 1800 from a git hook or any run whose output is not a terminal), PATCHBAY_E2E_PYTHON (an interpreter to use instead of pipenv),
 # PATCHBAY_E2E_EMULATOR_CORES (emulator -cores; unset = emulator default),
 # PATCHBAY_E2E_GRADLE_WORKERS (org.gradle.workers.max via GRADLE_OPTS -D; unset = gradle default),
 # PATCHBAY_E2E_GRADLE_JVM_PROCESSORS (-XX:ActiveProcessorCount for gradle/kotlin JVMs via
@@ -42,9 +42,12 @@ set -euo pipefail
 # Run from a git hook (the local CI gate runs this at pre-push), git exports GIT_DIR and friends. Left
 # set, the git commands below that make the sample project would act on the hook's repository instead.
 from_hook=${GIT_DIR:+1} # the gate runs us from a git hook: queue for the lock instead of failing fast
+# The gate scrubs GIT_* before it runs us (so this alone never saw the hook, and pushes failed on the lock
+# instead of waiting for it): a run whose output is not a terminal is a hook or CI, and queues too.
+[ -t 1 ] || from_hook=1
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR GIT_PREFIX GIT_ALTERNATE_OBJECT_DIRECTORIES
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 top=$(pwd -P)
 helpers=$top/scripts/android-e2e
 
@@ -432,6 +435,21 @@ detach() { # logfile command [args...]
     perl -MPOSIX -e 'POSIX::setsid(); open(STDIN, "<", "/dev/null"); open(STDOUT, ">", shift @ARGV); open(STDERR, ">&", \*STDOUT); exec @ARGV or die "exec $ARGV[0]: $!\n"' "$@" &
 }
 
+# Stop a process we started and everything in its group. `detach` makes the pid its own group leader
+# (pb-20261203-18: killing only the port's listener left the rest of the group, and a mock that never
+# got as far as listening, running for hours as an orphan). Never a process that merely reuses the pid.
+stop_group() { # pid pattern
+    local pid=$1 pg target i
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 0
+    ps -p "$pid" -o command= | grep -q -- "$2" || { warn "pid $pid is not $2; leaving it alone"; return 0; }
+    pg=$(ps -o pgid= -p "$pid" | tr -d ' ')
+    target=$pid
+    [ "$pg" != "$pid" ] || target=-$pid
+    kill -- "$target" 2>/dev/null || true
+    for ((i = 0; i < 20; i++)); do kill -0 "$pid" 2>/dev/null || return 0; sleep 0.5; done
+    kill -9 -- "$target" 2>/dev/null || true
+}
+
 is_mock() { ps -p "$1" -o command= 2>/dev/null | grep -q -- mock-llm.py; } # pid
 mock_start() {
     local pid
@@ -452,10 +470,17 @@ mock_start() {
     else
         detach "$E2E_DIR/logs/mock.log" "$PATCHBAY_E2E_PYTHON" "$top/scripts/mock-llm.py" --port "$MOCK_PORT"
     fi
+    echo $! >"$E2E_DIR/mock.pid"
     say "starting the mock model on $MOCK_PORT"
-    wait_port "$MOCK_PORT" 120 || { tail -n 20 "$E2E_DIR/logs/mock.log" >&2; die "the mock model did not start"; }
+    wait_port "$MOCK_PORT" 120 || { tail -n 20 "$E2E_DIR/logs/mock.log" >&2; mock_stop; die "the mock model did not start"; }
 }
-mock_stop() { stop_pid "$(listening_pid "$MOCK_PORT")" mock-llm.py; rm -f "$E2E_DIR/mock.port"; }
+# By the recorded pid first (it survives a MOCK_PORT this shell never learned, and a mock not yet listening), then
+# by the port for a mock an earlier `up` left running.
+mock_stop() {
+    stop_group "$(cat "$E2E_DIR/mock.pid" 2>/dev/null || true)" mock-llm.py
+    stop_pid "$(listening_pid "$MOCK_PORT")" mock-llm.py
+    rm -f "$E2E_DIR/mock.port" "$E2E_DIR/mock.pid"
+}
 
 node_running() {
     local pid
@@ -553,7 +578,8 @@ emulator_start() { # headless cold
         ensure_state
         args=(-avd "$AVD" -netdelay none -netspeed full -no-boot-anim)
         if [ -n "$EMULATOR_CORES" ]; then args+=(-cores "$EMULATOR_CORES"); fi
-        if [ "$1" = 1 ]; then args+=(-no-window -no-audio -gpu swiftshader_indirect); fi
+        # Headless runs are throwaway: saving a snapshot at exit costs ~12 s of qemu, which overlapped the next run's start.
+        if [ "$1" = 1 ]; then args+=(-no-window -no-audio -gpu swiftshader_indirect -no-snapshot-save); fi
         if [ "$2" = 1 ]; then args+=(-no-snapshot-load); fi
         if [ -n "$EMULATOR_CORES" ]; then say "starting the emulator $AVD (cores=$EMULATOR_CORES)"; else say "starting the emulator $AVD"; fi
         detach "$E2E_DIR/logs/emulator.log" "$sdk/emulator/emulator" "${args[@]}"
@@ -577,8 +603,16 @@ emulator_start() { # headless cold
     adb shell settings put global transition_animation_scale 0
     adb shell settings put global animator_duration_scale 0
 }
+# Is `pid` still the emulator we started (never a process that merely reuses the pid)?
+emulator_alive() { # pid
+    [ -n "$1" ] && kill -0 "$1" 2>/dev/null && ps -p "$1" -o command= 2>/dev/null | grep -qE 'emulator|qemu'
+}
+# pb-20261204-08: adb drops the serial well before qemu has exited (and written its snapshot), and a start right
+# after then raced the dying one under load. So also wait for the process itself, up to PATCHBAY_E2E_EMULATOR_EXIT_WAIT
+# seconds (default 60); past that it is said, not silently ignored.
 emulator_stop() {
-    local serial i
+    local serial i pid wait=${PATCHBAY_E2E_EMULATOR_EXIT_WAIT:-60}
+    pid=$(cat "$E2E_DIR/emulator.pid" 2>/dev/null || true)
     if serial=$(emulator_serial); then
         adb -s "$serial" emu kill >/dev/null 2>&1 || true
         # It leaves adb a few seconds later; a start right after must not mistake it for a live one.
@@ -587,6 +621,11 @@ emulator_stop() {
             sleep 1
         done
     fi
+    for ((i = 0; i < wait; i++)); do
+        emulator_alive "$pid" || break
+        sleep 1
+    done
+    if emulator_alive "$pid"; then warn "the emulator process $pid is still running after ${wait}s; the next start may race it"; fi
     rm -f "$E2E_DIR/emulator.pid"
 }
 
@@ -637,7 +676,19 @@ cmd_join() {
     adb shell pm grant "$APP_ID" android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
     adb shell am start -n "$APP_ID/.MainActivity" >/dev/null
     say "joining as $PHONE_NAME through 10.0.2.2:$MESH_PORT (the emulator's name for this computer)"
-    E2E_PASSPHRASE=$(passphrase) node "$helpers/phone.mjs" join --address "10.0.2.2:$MESH_PORT" --name "$PHONE_NAME"
+    # The app's own join sometimes ends in its red "timed out" box on a cold emulator network, or times out under
+    # load (load average 20-60 on a busy Mac), and the same commit passes on the next run: up to two retries, each
+    # from a fresh app start after a 10 s gap, each failure logged with the load average (pb-20261204-08).
+    local attempt
+    for attempt in 1 2 3; do
+        if E2E_PASSPHRASE=$(passphrase) node "$helpers/phone.mjs" join --address "10.0.2.2:$MESH_PORT" --name "$PHONE_NAME"; then break; fi
+        say "the phone's join failed (attempt $attempt of 3); load average:$(uptime | sed 's/.*load averages*://')"
+        [ "$attempt" -lt 3 ] || die "the phone could not join after 3 attempts"
+        sleep 10
+        adb shell am force-stop "$APP_ID"
+        adb shell am start -n "$APP_ID/.MainActivity" >/dev/null
+        sleep 5
+    done
     # shellcheck disable=SC2046
     node "$helpers/daemon.mjs" approve $(daemon_flags) --phone "$PHONE_NAME"
 }
@@ -719,6 +770,16 @@ cmd_up() {
     cmd_status
 }
 
+# `test` stops what it started on every way out: success, a failing scenario, `die`, set -e, Ctrl-C, SIGTERM
+# (a timeout). A subshell keeps `die`'s exit from skipping the lock release below.
+TEARDOWN=0
+arm_test_teardown() {
+    TEARDOWN=1
+    trap '[ "$TEARDOWN" = 0 ] || ( cmd_down --emulator ) || true; rm -rf "$E2E_LOCK"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+}
+
 cmd_test() {
     local only="" up=1 keep=0 build_flag=""
     while [ $# -gt 0 ]; do
@@ -733,18 +794,20 @@ cmd_test() {
         shift
     done
     local rc=0
+    arm_test_teardown
     if [ "$up" = 1 ]; then
         # shellcheck disable=SC2086
-        # In a subshell: `die` exits, and that must not skip stopping what `up` already started.
-        ( cmd_up --fresh --headless $build_flag ) || { cmd_down --emulator; die "the stack did not come up; no scenario ran"; }
+        # In a subshell: `die` exits, and the EXIT trap then stops what `up` already started.
+        ( cmd_up --fresh --headless $build_flag ) || die "the stack did not come up; no scenario ran"
         MOCK_PORT=${PATCHBAY_E2E_MOCK_PORT:-$(cat "$E2E_DIR/mock.port" 2>/dev/null || echo 8766)} # up may have picked another port in the subshell
     fi
     use_env
     use_serial
     # shellcheck disable=SC2046
     node "$helpers/daemon.mjs" more-sessions $(daemon_flags) --root "$E2E_DIR" --mock-url "http://127.0.0.1:$MOCK_PORT/v1"
-    node "$helpers/scenarios.mjs" --seed "$E2E_DIR/seed.json" --src "$top" ${only:+--only "$only"} || rc=$?
-    if [ "$keep" = 0 ]; then cmd_down --emulator; fi
+    # shellcheck disable=SC2046
+    node "$helpers/scenarios.mjs" --seed "$E2E_DIR/seed.json" --src "$top" $(daemon_flags) ${only:+--only "$only"} || rc=$?
+    [ "$keep" = 0 ] || TEARDOWN=0
     return "$rc"
 }
 
@@ -791,6 +854,8 @@ cmd_down() {
 
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
 
+# Sourced (scripts/android-e2e-teardown.selftest.sh), not run: stop at the function definitions.
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 cmd=${1:-help}
 [ $# -gt 0 ] && shift
 

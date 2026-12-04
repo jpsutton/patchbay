@@ -527,7 +527,8 @@ pub fn is_active_dispatched_worker_in(data_dir: &std::path::Path, session: &str)
 }
 
 /// How many of the sessions `desk` created were dispatched workers, which don't count toward the
-/// creator's cap. Only sessions that still exist and are recorded under `desk` are counted.
+/// creator's cap. (The cap itself counts live children: [`dispatched_among`]; this is its test oracle.) Only sessions that still exist and are recorded under `desk` are counted.
+#[cfg(test)]
 pub fn dispatched_by(state: &AppState, desk: &str) -> i64 {
     let Some(t) = open_if_any(state) else { return 0 };
     t.dispatched_sessions(desk)
@@ -535,6 +536,13 @@ pub fn dispatched_by(state: &AppState, desk: &str) -> i64 {
         .iter()
         .filter(|id| state.db.get_code_session(id).ok().flatten().is_some_and(|s| s.created_by.as_deref() == Some(desk)))
         .count() as i64
+}
+
+/// Of `ids`, the sessions `desk` created that were dispatched workers: the ones [`dispatched_by`]
+/// takes out of the cap, restricted to those a live count (see `live_created_count`) holds.
+pub fn dispatched_among(state: &AppState, desk: &str, ids: &[String]) -> i64 {
+    let Some(t) = open_if_any(state) else { return 0 };
+    t.dispatched_sessions(desk).unwrap_or_default().iter().filter(|id| ids.contains(id)).count() as i64
 }
 
 /// Validate that an agent and model choice matches the seat's configured agent or one of its choices,
@@ -926,12 +934,36 @@ pub(crate) async fn start_agent(state: &AppState, id: &str) -> Result<()> {
 #[cfg(test)]
 pub(crate) static FAKE_PROMPTS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
 
+/// Data dirs whose agent starts a test has asked to fail. Keyed by the state's own data dir (unique
+/// per test node), never process-wide: tests run in parallel threads in one process, and a global
+/// switch made another test's `start_agent` fail with "simulated start_agent failure".
 #[cfg(test)]
-pub(crate) static FAIL_START_AGENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FAIL_START_AGENT_DIRS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// While held, `start_agent` fails for the state whose data dir is `data_dir`, and for no other.
+#[cfg(test)]
+#[must_use = "the simulated failure ends when this is dropped"]
+pub(crate) struct FailStartAgent(std::path::PathBuf);
+
+#[cfg(test)]
+pub(crate) fn fail_start_agent_in(data_dir: &Path) -> FailStartAgent {
+    FAIL_START_AGENT_DIRS.lock().unwrap_or_else(|e| e.into_inner()).push(data_dir.to_path_buf());
+    FailStartAgent(data_dir.to_path_buf())
+}
+
+#[cfg(test)]
+impl Drop for FailStartAgent {
+    fn drop(&mut self) {
+        let mut dirs = FAIL_START_AGENT_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = dirs.iter().position(|d| *d == self.0) {
+            dirs.remove(i);
+        }
+    }
+}
 
 #[cfg(test)]
 pub(crate) async fn start_agent(state: &AppState, id: &str) -> Result<()> {
-    if FAIL_START_AGENT.load(std::sync::atomic::Ordering::SeqCst) {
+    if FAIL_START_AGENT_DIRS.lock().unwrap_or_else(|e| e.into_inner()).contains(&state.data_dir) {
         bail!("simulated start_agent failure");
     }
     if let Ok(tdb) = TeamsDb::open(&state.data_dir)

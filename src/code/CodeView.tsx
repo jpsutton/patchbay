@@ -1110,6 +1110,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
   const sticky = useStickyScroll([state?.entries, state?.toolCalls, state?.permissions, state?.auth]);
   // Find in session (Cmd/Ctrl+F): the bar is open for this pane only while it has the focus.
   const [finding, setFinding] = useState(false);
+  /** The text find opens with, and a key that restarts the bar when search across sessions sends a new one. */
+  const [findSeed, setFindSeed] = useState({ text: "", n: 0 });
   const rowsHandle = useRef<{ scrollToRow: (i: number) => void } | null>(null);
   const findRowOf = useCallback((el: Element) => {
     const r = el.closest("[data-find-row]");
@@ -1260,6 +1262,14 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
   useEffect(() => {
     if (!viewActive || !activeId) setFinding(false);
   }, [viewActive, activeId]);
+  // A hit from search across sessions: find opens here, on its text, once this view is the one on screen.
+  const pendingFind = useStore((st) => st.pendingFind);
+  useEffect(() => {
+    if (!pendingFind || pendingFind.sessionId !== activeId || !viewActive) return;
+    setFindSeed((f) => ({ text: pendingFind.query, n: f.n + 1 }));
+    setFinding(true);
+    useStore.getState().setPendingFind(null);
+  }, [pendingFind, activeId, viewActive]);
   // Moving to a session (a click, a new session, back/forward) puts the typing cursor in its
   // composer. A session still starting has the composer disabled, so the focus waits for it to
   // take input, once per session. Not on the phone, where it would raise the keyboard.
@@ -2129,6 +2139,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
             <ScrollFade show={!sticky.atTop} />
             {finding && (
               <FindBar
+                key={findSeed.n}
+                initialQuery={findSeed.text}
                 rows={rows.map((r) => r.text ?? "")}
                 reveal={(i) => rowsHandle.current?.scrollToRow(i)}
                 root={sticky.el}

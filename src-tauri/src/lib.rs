@@ -20,6 +20,7 @@ mod files;
 mod gateway;
 mod handoff;
 pub mod ipc;
+pub mod owner_file;
 mod mesh;
 pub mod net_bind;
 pub mod panic_log;
@@ -27,10 +28,12 @@ pub mod panic_log;
 mod portal_shortcuts;
 mod prefs;
 mod providers;
+mod secret_vault;
 pub mod shares;
 mod session_status;
 mod speech;
 mod teams;
+mod transcript_search;
 mod terminal;
 mod usage;
 mod win_path;
@@ -116,6 +119,8 @@ impl AppState {
         emit: mesh::node::UiSink,
     ) -> Self {
         claude_auth::warn_unmodelled_env();
+        #[cfg(test)]
+        test_support::isolate_agent_world();
         // The public base URL for share links is a per-node setting (default loopback). Phase 2
         // can point it at the gateway proxy without changing the share mechanism.
         let base_url = db
@@ -300,19 +305,33 @@ async fn save_provider(state: &AppState, input: ProviderInput) -> CmdResult<Prov
     if p.auth_mode == db::AuthMode::AntigravityLogin {
         antigravity_auth::check(p.gemini_home.as_deref()).await?;
     }
-    state.db.upsert_provider(&p, None)?;
-    if matches!(p.auth_mode, db::AuthMode::ClaudeLogin | db::AuthMode::GrokLogin | db::AuthMode::AntigravityLogin) {
-        providers::delete_key(&p.id);
-        state.db.clear_inline_key(&p.id)?;
-    } else {
-        match input.api_key.as_deref() {
-            Some("") => {
-                providers::delete_key(&p.id);
-                state.db.clear_inline_key(&p.id)?;
-            }
-            Some(k) => providers::store_key(&state.db, &p, k.trim())?,
-            None => {}
+    let drop_key = matches!(p.auth_mode, db::AuthMode::ClaudeLogin | db::AuthMode::GrokLogin | db::AuthMode::AntigravityLogin)
+        || input.api_key.as_deref() == Some("");
+    // Before the row is saved: a keychain that will not let go fails the save with the old settings intact.
+    if drop_key {
+        // Before the keychain is touched: with an older computer in the mesh the removal cannot propagate.
+        state.mesh.check_secret_removal(&p.id)?;
+    }
+    let old_key = if drop_key { providers::keyring_get(&p.id) } else { None };
+    if drop_key {
+        providers::delete_key(&p.id).into_result()?;
+    }
+    if let Err(e) = state.db.upsert_provider(&p, None) {
+        // The row did not change, so the key it had must not be lost either.
+        if let Some(k) = old_key {
+            let _ = providers::keyring_set(&p.id, &k);
         }
+        return Err(e.into());
+    }
+    if drop_key {
+        // Not swallowed: the key is gone here, so a failed marker would let the next install bring it back
+        // from the stale row. Removing it again retries (the gate passes, the delete finds nothing).
+        state.mesh.secret_removed(&p.id).map_err(|e| {
+            anyhow::anyhow!("The key was removed here, but the other computers could not be told ({e:#}). Remove it again to retry.")
+        })?;
+        state.db.clear_inline_key(&p.id)?;
+    } else if let Some(k) = input.api_key.as_deref() {
+        providers::store_key(&state.db, &p, k.trim())?;
     }
     state.mesh.secrets_changed();
     let saved = providers::list_with_key_flag(&state.db)?
@@ -342,8 +361,17 @@ async fn set_provider_extras(
 }
 
 async fn delete_provider(state: &AppState, id: String) -> CmdResult<()> {
-    providers::delete_key(&id);
-    providers::delete_provider_with(&state.db, &providers::Keyring, &id)?;
+    // A key that could not be removed keeps its provider, so the user can try again; and a provider kept
+    // because its extras would not go gets its key back, so it still works.
+    let key = providers::keyring_try_get(&id)
+        .map_err(|e| anyhow::anyhow!("could not remove from the keychain: could not read it first: {e}"))?;
+    providers::delete_key(&id).into_result()?;
+    if let Err(e) = providers::delete_provider_with(&state.db, &providers::Keyring, &id) {
+        if let Some(k) = key {
+            let _ = providers::keyring_set(&id, &k);
+        }
+        return Err(e.into());
+    }
     state.mesh.secrets_changed();
     Ok(())
 }
@@ -625,6 +653,14 @@ async fn switch_branch(state: &AppState, conversation_id: String, message_id: St
 
 async fn search_messages(state: &AppState, query: String, limit: Option<usize>) -> CmdResult<Vec<SearchHit>> {
     Ok(state.db.search_messages(&query, limit.unwrap_or(30).min(200))?)
+}
+
+/// Search every Code session's saved transcript (the local database, which holds the sessions
+/// other computers sync here too). Reads the index; a search never scans a transcript.
+async fn search_code_sessions(state: &AppState, query: String, limit: Option<usize>) -> CmdResult<db::CodeSearch> {
+    let db = state.db.clone();
+    let limit = limit.unwrap_or(30).min(100);
+    Ok(tokio::task::spawn_blocking(move || db.search_code_sessions(&query, limit)).await??)
 }
 
 /// Run one chat turn; `local` gets its progress (the asking window, or this window on a phone's
@@ -1016,6 +1052,17 @@ pub(crate) async fn archive_code_session(state: &AppState, id: &str, archived: b
             }
             Some(_) => {}
             None => stop_with_notices(state, id, "the session was archived").await,
+        }
+    }
+    // Restoring a member of a successor lineage must not leave it with three unarchived desks (checked
+    // under the lineage's lock, as a create is). A session that never was in one has no others.
+    let mut _slot = None;
+    if !archived {
+        let root = state.db.lineage_of(id)?.unwrap_or_else(|| id.to_owned());
+        _slot = Some(creator_slot_lock(&root).await);
+        let others: Vec<String> = state.db.unarchived_in_lineage(&root)?.into_iter().filter(|s| s != id).collect();
+        if others.len() >= MAX_DESKS_PER_LINEAGE as usize {
+            return Err(lineage_full(state, &others[0]));
         }
     }
     state.db.set_code_session_archived(id, archived)?;
@@ -2039,6 +2086,9 @@ async fn resume_cursor_session(state: &AppState, id: &str) -> anyhow::Result<()>
     if session.archived_at.is_some() || state.code.is_busy(id) || state.code.is_moving(id) {
         return Ok(());
     }
+    // Not capped (pb-20261107-12): this restarts a session that was running when the usage limit hit, so
+    // it is bounded by the earlier live count; it can only exceed a creator's cap by the replacements that
+    // creator made while those children were stopped.
     if !state.code.is_running(id) {
         code_start_local(state, id.to_owned()).await?;
     }
@@ -2387,6 +2437,7 @@ async fn resume_session(state: &AppState, id: &str) -> anyhow::Result<()> {
     if session.archived_at.is_some() || state.code.is_busy(id) || state.code.is_moving(id) {
         return Ok(());
     }
+    // Not capped, for the reason given at the other usage-limit resume above.
     if !state.code.is_running(id) {
         code_start_local(state, id.to_owned()).await?;
     }
@@ -2640,7 +2691,7 @@ fn code_attach_catch_up(state: &AppState, id: &str, with_history: bool) -> serde
     // the newest turns, and the ring only has to give the turn still running.
     let native = with_history && native_session(state, id).is_some();
     let has = has_transcript(state, id);
-    let (mut tail, mut covered, mut point) = state.mesh.code_catch_up(id, native || has);
+    let (mut tail, mut covered, mut point, mut through) = state.mesh.code_catch_up(id, native || has, !native);
     let mut history = None;
     if native {
         let in_flight = state.code.is_busy(id) && covered && !tail.is_empty();
@@ -2649,7 +2700,7 @@ fn code_attach_catch_up(state: &AppState, id: &str, with_history: bool) -> serde
             // Nothing the file lacks: whatever the ring holds is in the page already.
             tail.clear();
         } else if history.is_none() {
-            (tail, covered, point) = state.mesh.code_catch_up(id, has);
+            (tail, covered, point, through) = state.mesh.code_catch_up(id, has, true);
         }
     }
     // The attach events already bring the ready state, usage and open requests.
@@ -2663,6 +2714,11 @@ fn code_attach_catch_up(state: &AppState, id: &str, with_history: bool) -> serde
     }
     for env in tail {
         let mut ev = env["event"].clone();
+        // Where the event sits in the session's stream: a window that saves its view while replaying
+        // says how far that view goes (`through`).
+        if let Some(pt) = env.get(mesh::remote::POINT_KEY) {
+            ev[mesh::remote::POINT_KEY] = pt.clone();
+        }
         let kind = ev["type"].as_str().unwrap_or_default();
         if matches!(kind, "sessionReady" | "usage")
             || (kind == "permission" && ev["requestId"].as_str().is_some_and(|r| open.contains(r)))
@@ -2676,6 +2732,8 @@ fn code_attach_catch_up(state: &AppState, id: &str, with_history: bool) -> serde
     }
     answer["events"] = Value::Array(events);
     answer["point"] = json!(point);
+    // The saved transcript's reach these events continue from: the window compares it with the one it loaded.
+    answer["through"] = json!(through);
     answer["partial"] = json!(!covered && has && history.is_none());
     if let Some(h) = history {
         answer["history"] = h;
@@ -3094,6 +3152,22 @@ async fn deliver_agent_message_local(
     }
     // An idle session may have no live agent process; start it so the message can run.
     if !state.code.is_running(target_session_id) {
+        // Waking a stopped child is a start like creating one: without this check a creator could make
+        // five new children and message its old ones back to life, past the cap. Refused (the sender
+        // is told), not queued: a queued message would start the agent at the next launch just the
+        // same. A user restarting the session is not this path. A team-dispatched worker is that
+        // team's pool, which the cap does not count. A count that fails refuses too.
+        // The creator's lock is held from the check to the running agent, as a create holds it, so two
+        // wakes (or a wake and a create) cannot both pass at four.
+        let mut _slot = None;
+        // A successor is outside the cap (it never counted toward it), so waking it is no sixth child.
+        if let Some(creator) = target.created_by.as_deref()
+            && teams::dispatched_among(state, creator, &[target_session_id.to_owned()]) == 0
+            && !state.db.is_successor(target_session_id)?
+        {
+            _slot = Some(creator_slot_lock(creator).await);
+            ensure_creator_slot(state, creator).map_err(|e| anyhow::anyhow!("not delivered, the target session is stopped and cannot be started: {e}"))?;
+        }
         code_start_local(state, target_session_id.to_owned()).await?;
     }
     let source_node = state.mesh.member_name(from_node);
@@ -3132,8 +3206,55 @@ async fn deliver_agent_message_local(
     }))
 }
 
-/// Sessions one agent session may create, ever (archived ones count: a loop can't recycle slots).
+/// Created sessions one agent session may have running at once (see `live_created_count`: archived and
+/// stopped ones don't count, pb-20261107-12).
 pub(crate) const MAX_CREATED_SESSIONS: i64 = 5;
+
+/// Unarchived desks one successor lineage may have at once (a desk and the successor running alongside it).
+const MAX_DESKS_PER_LINEAGE: i64 = 2;
+
+/// The refusal for a lineage that is full, naming the desk to archive.
+fn lineage_full(state: &AppState, other: &str) -> anyhow::Error {
+    let title = state.db.get_code_session(other).ok().flatten().map(|s| s.title).unwrap_or_else(|| other.to_owned());
+    anyhow::anyhow!("Archive '{title}' first: a desk can have only one successor running alongside it.")
+}
+
+/// The lock every start that counts toward `creator`'s cap holds from its cap check until the agent is
+/// running (a create, or a message waking a stopped child), so two of them cannot both pass at one short.
+async fn creator_slot_lock(creator: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    static LOCKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        std::sync::LazyLock::new(Default::default);
+    let lock = LOCKS.lock().unwrap().entry(creator.to_owned()).or_default().clone();
+    lock.lock_owned().await
+}
+
+/// Refuses when `creator` already has [`MAX_CREATED_SESSIONS`] live created sessions: the one check both
+/// a new session and the restart of a stopped one (a message to it) go through. An error counting is
+/// an error here, so the caller does not go on (fail closed).
+fn ensure_creator_slot(state: &AppState, creator: &str) -> anyhow::Result<()> {
+    let live = live_created_count(state, creator)?;
+    if live >= MAX_CREATED_SESSIONS {
+        anyhow::bail!(
+            "a session may have at most {MAX_CREATED_SESSIONS} running sessions it created ({live} are running now); archive or stop one of them to free a slot"
+        );
+    }
+    Ok(())
+}
+
+/// How many of `creator`'s created sessions count toward the cap: those that are LIVE, meaning not
+/// archived (a deleted one has no row) and with their agent running now. A stopped child frees its
+/// slot, and counts again once restarted, so the cap still bounds concurrent fan-out. Workers a team
+/// dispatched are that team's pool and never count here, and neither does the creator's successor.
+fn live_created_count(state: &AppState, creator: &str) -> anyhow::Result<i64> {
+    let successors = state.db.unarchived_successors_created_by(creator)?;
+    let live: Vec<String> = state
+        .db
+        .unarchived_created_by(creator)?
+        .into_iter()
+        .filter(|id| !successors.contains(id) && state.code.is_running(id))
+        .collect();
+    Ok(live.len() as i64 - teams::dispatched_among(state, creator, &live))
+}
 /// A person's session is depth 0; a session it creates is 1, and one that creates is 2. Nothing
 /// at depth 2 may create.
 const MAX_CREATE_DEPTH: usize = 2;
@@ -3196,6 +3317,34 @@ pub(crate) async fn create_agent_session(
     agent: Option<&str>,
     model: Option<&str>,
 ) -> anyhow::Result<serde_json::Value> {
+    create_agent_session_for(state, creator_id, cwd, prompt, title, agent, model, None).await
+}
+
+/// [`create_agent_session`] with a `purpose`: `None` is an ordinary child; `"successor"` is a desk's
+/// replacement for itself. A successor does not count toward the creator's cap of
+/// [`MAX_CREATED_SESSIONS`] live children, but a creator may have only ONE unarchived successor
+/// (archiving it frees the limit, whether or not it is running). Everything else is the same: its
+/// `created_by` is the creator, so it sits at depth 1 like any child and the depth rule is unchanged.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn create_agent_session_for(
+    state: &AppState,
+    creator_id: &str,
+    cwd: &str,
+    prompt: &str,
+    title: Option<&str>,
+    agent: Option<&str>,
+    model: Option<&str>,
+    purpose: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    let successor = match purpose {
+        None => false,
+        Some(db::PURPOSE_SUCCESSOR) => true,
+        Some(other) => anyhow::bail!(
+            "unknown purpose {:?}; the only value is \"{}\" (omit purpose for an ordinary session)",
+            other.chars().take(40).collect::<String>(),
+            db::PURPOSE_SUCCESSOR
+        ),
+    };
     let prompt = prompt.trim();
     if prompt.is_empty() {
         anyhow::bail!("prompt cannot be empty");
@@ -3203,11 +3352,16 @@ pub(crate) async fn create_agent_session(
     if prompt.len() > 16 * 1024 {
         anyhow::bail!("prompt is longer than 16 KiB");
     }
-    // One create at a time per creator, so parallel tool calls can't all pass the cap check.
-    static LOCKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-        std::sync::LazyLock::new(Default::default);
-    let lock = LOCKS.lock().unwrap().entry(creator_id.to_owned()).or_default().clone();
-    let _one_at_a_time = lock.lock().await;
+    // One create at a time per creator, so parallel tool calls can't all pass the cap check. A successor is
+    // also checked against its lineage, so that count and the write sit under ONE lock keyed by the lineage
+    // root (a lineage's desks create from different creators). The root never changes, so it is read first;
+    // the creator's own lock is taken before it (the creator may be the root: then it is one lock).
+    let lineage_root = if successor { Some(state.db.lineage_of(creator_id)?.unwrap_or_else(|| creator_id.to_owned())) } else { None };
+    let _one_at_a_time = creator_slot_lock(creator_id).await;
+    let _lineage = match &lineage_root {
+        Some(r) if r != creator_id => Some(creator_slot_lock(r).await),
+        _ => None,
+    };
     let creator = state
         .db
         .get_code_session(creator_id)?
@@ -3239,18 +3393,42 @@ pub(crate) async fn create_agent_session(
             );
         }
     }
+    // Effective depth: the non-successor hops up the `created_by` chain (a successor adds none, so a desk
+    // and its successors all stay at 0).
     let mut depth = 0;
-    let mut up = creator.created_by.clone();
-    while let Some(id) = up {
-        depth += 1;
-        if depth >= MAX_CREATE_DEPTH {
-            anyhow::bail!("sessions created by agents can't create sessions beyond depth {MAX_CREATE_DEPTH}");
+    let mut cur = creator.clone();
+    while let Some(parent) = cur.created_by.clone() {
+        let successor_link = state.db.is_successor(&cur.id)?;
+        if !successor_link {
+            depth += 1;
+            if depth >= MAX_CREATE_DEPTH {
+                anyhow::bail!("sessions created by agents can't create sessions beyond depth {MAX_CREATE_DEPTH}");
+            }
         }
-        up = state.db.get_code_session(&id)?.and_then(|s| s.created_by);
+        let Some(next) = state.db.get_code_session(&parent)? else {
+            // A deleted creator leaves its children's `created_by` dangling. A successor's predecessor was at
+            // depth 0 (only depth 0 may name one), so the walk ends there with nothing to add. Any other
+            // session's creator could have been at depth 1 or 2: unknown, so fail closed (never read as the root).
+            if !successor_link {
+                anyhow::bail!("this session's creator no longer exists, so its depth can't be checked; it can't create sessions");
+            }
+            break;
+        };
+        cur = next;
     }
-    // Workers a team dispatched are that team's pool, counted there (teams/dispatch.rs).
-    if state.db.count_created_by(creator_id)? - teams::dispatched_by(state, creator_id) >= MAX_CREATED_SESSIONS {
-        anyhow::bail!("a session may create at most {MAX_CREATED_SESSIONS} sessions");
+    // Workers a team dispatched are that team's pool, counted there (teams/dispatch.rs). A successor is
+    // outside the cap but limited by its lineage (checked under the lineage lock, held to the end); only
+    // a desk a person started (effective depth 0) may name one.
+    if let Some(root) = &lineage_root {
+        if depth > 0 {
+            anyhow::bail!("only a desk started by a person can name a successor");
+        }
+        let others: Vec<String> = state.db.unarchived_in_lineage(root)?.into_iter().filter(|s| s != creator_id).collect();
+        if !others.is_empty() {
+            return Err(lineage_full(state, &others[0]));
+        }
+    } else {
+        ensure_creator_slot(state, creator_id)?;
     }
     let agent = agent.map(str::to_owned).unwrap_or_else(|| creator.agent.clone());
     // Callers see models as picker keys (`pb-<id>`); the session stores the bare id. An id the
@@ -3294,6 +3472,9 @@ pub(crate) async fn create_agent_session(
         // Inherit rather than seed from prefs: a restricted creator can't spawn a looser session.
         state.db.set_code_session_permission_mode(&session.id, &creator.permission_mode)?;
         state.db.set_code_session_created_by(&session.id, creator_id)?;
+        if successor {
+            state.db.set_code_session_successor(&session.id, lineage_root.as_deref().unwrap_or(creator_id))?;
+        }
         if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
             let t = teams::strip_forged_tags(t);
             state.db.set_code_session_title(&session.id, &t, true)?;
@@ -3329,13 +3510,17 @@ pub(crate) async fn create_agent_session(
     }
     let created = state.db.get_code_session(&session.id)?.unwrap_or(session);
     (state.emit)("mesh://changed", serde_json::json!({ "tables": ["code_sessions"] }));
-    Ok(serde_json::json!({
+    let mut out = serde_json::json!({
         "sessionId": created.id,
         "title": created.title,
         "agent": created.agent,
         "permissionMode": created.permission_mode,
         "note": "Created and started; the brief was sent. Use send_agent_message with this sessionId to follow up.",
-    }))
+    });
+    if successor {
+        out["purpose"] = serde_json::json!(db::PURPOSE_SUCCESSOR);
+    }
+    Ok(out)
 }
 
 /// The fixed continue prompt the relaunch picker sends for a checked session (pb-20261111-22):
@@ -3963,51 +4148,48 @@ async fn code_usage(state: &AppState, id: String) -> CmdResult<usage::UsageView>
     Ok(state.db.code_usage(&id)?.view())
 }
 
-/// Answer a permission request; `id` (the session) routes it to the node running the agent.
+/// Answer a permission request; `id` (the session) routes it to the node running the agent and must
+/// own the request. It is required: leaving it out would skip the binding the mesh answer has
+/// (pb-20261202-19), so the window and a browser both name their session.
 async fn code_permission_respond(
     state: &AppState,
     request_id: String,
     option_id: Option<String>,
     id: Option<String>,
 ) -> CmdResult<()> {
-    if state.code.is_local_human_confirmation(&request_id)
-        && let Some(sid) = id.as_deref()
-        && remote_host(state, sid)?.is_some()
-    {
+    let id = id.ok_or_else(|| CmdError("an answer must name its session".into()))?;
+    let sid = id.as_str();
+    if state.code.is_local_human_confirmation(&request_id) && remote_host(state, sid)?.is_some() {
         return Err(CmdError(
             "this confirmation must be answered on its local host".into(),
         ));
     }
-    if let Some(ref sid) = id
-        && let Some(host) = remote_host(state, sid)?
-    {
+    if let Some(host) = remote_host(state, sid)? {
         // The host checks the session owns the request.
         let params = serde_json::json!({ "id": sid, "requestId": request_id, "optionId": option_id });
         state.mesh.rpc(&host, "code.permission", params).await?;
         return Ok(());
     }
-    state
-        .code
-        .respond_permission(&request_id, option_id, id.as_deref())?;
+    state.code.respond_permission(&request_id, option_id, sid, code::Answerer::Local)?;
     Ok(())
 }
 
-/// Answer a question card. The card stays up until this arrives.
+/// Answer a question card. The card stays up until this arrives. `id` (the session) is required and
+/// must own the card, as for `code_permission_respond`.
 async fn code_question_respond(
     state: &AppState,
     request_id: String,
     answers: serde_json::Value,
     id: Option<String>,
 ) -> CmdResult<()> {
-    if let Some(ref id) = id
-        && let Some(host) = remote_host(state, id)?
-    {
+    let id = id.ok_or_else(|| CmdError("an answer must name its session".into()))?;
+    if let Some(host) = remote_host(state, &id)? {
         // The host checks the session owns the card.
         let params = serde_json::json!({ "id": id, "requestId": request_id, "answers": answers });
         state.mesh.rpc(&host, "code.question", params).await?;
         return Ok(());
     }
-    state.code.respond_question(&request_id, answers, id.as_deref())?;
+    state.code.respond_question(&request_id, answers, &id)?;
     Ok(())
 }
 
@@ -4228,6 +4410,11 @@ impl mesh::RpcHandler for MeshRpc {
         use serde_json::{Value, json};
         let state = &self.state;
         let id = || param(&p, "id").map(str::to_owned);
+        // A call a gateway passed on for a scoped phone is re-checked here, against both the scope the
+        // gateway attested and the phone's own trusted record (R1). Calls with no phone origin pass.
+        if method.starts_with("code.") || matches!(method.as_str(), "host.info" | "fs.dirs") {
+            gateway::host_gate(&state.db, &method, &p)?;
+        }
         match method.as_str() {
             "code.start" => code_start_local(state, id()?).await.map(|_| Value::Null),
             "code.is_running" => Ok(json!(state.code.is_running(&id()?))),
@@ -4355,24 +4542,26 @@ impl mesh::RpcHandler for MeshRpc {
             "code.fork" => {
                 let ordinal = p["ordinal"].as_u64().map(|o| o as usize);
                 let preview = p["preview"].as_str().unwrap_or_default().to_owned();
-                code_fork_local(state, &id()?, ordinal, preview).await.map(|s| json!(s))
+                let forked = code_fork_local(state, &id()?, ordinal, preview).await?;
+                // A fork a phone asked for is the phone's (`own` drives only what it owns).
+                if let Some(origin) = p["origin"].as_str() {
+                    state.db.set_code_session_owner(&forked.id, &gateway::owner_key(origin))?;
+                }
+                Ok(json!(forked))
             }
             "code.permission" => {
                 // The answer names its session and must match the request's (mismatch or no id:
                 // error, the request stays pending). A session id is no proof of being the local
-                // human, so those confirmations stay unanswerable from here.
-                let request_id = param(&p, "requestId")?;
-                if state.code.is_local_human_confirmation(request_id) {
-                    anyhow::bail!("this confirmation must be answered on its local host");
-                }
+                // human, so `respond_permission` refuses those confirmations for a mesh answer, under
+                // its own lock.
                 let opt = p["optionId"].as_str().map(str::to_owned);
-                state.code.respond_permission(request_id, opt, Some(&id()?))?;
+                state.code.respond_permission(param(&p, "requestId")?, opt, &id()?, code::Answerer::Mesh)?;
                 Ok(Value::Null)
             }
             "code.question" => {
                 // The answer names its session and must match the card's (mismatch or no id:
                 // error, the card stays).
-                state.code.respond_question(param(&p, "requestId")?, p["answers"].clone(), Some(&id()?))?;
+                state.code.respond_question(param(&p, "requestId")?, p["answers"].clone(), &id()?)?;
                 Ok(Value::Null)
             }
             "code.auto_title" => Ok(json!(code_auto_title_local(state, &id()?).await?)),
@@ -4391,6 +4580,10 @@ impl mesh::RpcHandler for MeshRpc {
                 Ok(json!(url))
             }
             "chat.cancel" => {
+                // Passed on for a phone: the host re-checks it like the turn it cancels.
+                if p["origin"].is_string() {
+                    gateway::host_gate(&state.db, "remote.chat_cancel", &p)?;
+                }
                 state.chat.cancel(param(&p, "conversationId")?);
                 Ok(Value::Null)
             }
@@ -5099,8 +5292,9 @@ pub fn open_state(data_dir: PathBuf, emit: mesh::node::UiSink) -> anyhow::Result
 /// patchbayd) holds it; a desktop app then attaches to a daemon that holds it (see ipc.rs).
 pub fn lock_data_dir(data_dir: &std::path::Path) -> anyhow::Result<bool> {
     use anyhow::Context as _;
-    std::fs::create_dir_all(data_dir)?;
-    let lock = std::fs::File::create(data_dir.join("instance.lock"))?;
+    // 0700: the socket and the tokens in it are for this user (pb-20261201-04 F1).
+    owner_file::private_dir(data_dir)?;
+    let lock = owner_file::open_lock(&data_dir.join("instance.lock"))?;
     match lock.try_lock() {
         Ok(()) => {
             std::mem::forget(lock);
@@ -5120,9 +5314,12 @@ pub fn data_dir_busy(data_dir: &std::path::Path) -> String {
 pub fn open_locked_state(data_dir: PathBuf, emit: mesh::node::UiSink) -> anyhow::Result<AppState> {
     let db = Arc::new(Db::open(&data_dir.join("patchbay.sqlite"))?);
     providers::set_keyring_scope(mesh::keys::data_dir_scope(&data_dir))?;
-    // Tests open many states against the real keychain; the copy has its own tests with a fake one.
+    // The migration and the copy have their own tests with a fake keychain.
     #[cfg(not(test))]
-    providers::copy_unscoped_keys(&db);
+    {
+        providers::migrate_to_vault(&db);
+        providers::copy_unscoped_keys(&db);
+    }
     let keys = Arc::new(mesh::keys::OsKeyStore::new(&data_dir));
     let mesh = Mesh::new(db.clone(), data_dir.clone(), keys)?;
     let mcp_log_path = data_dir.join("logs").join("agent-messaging-mcp.log");
@@ -5142,6 +5339,9 @@ pub fn open_locked_state(data_dir: PathBuf, emit: mesh::node::UiSink) -> anyhow:
     if mesh.is_member() {
         api::spawn(async move { mesh.start() });
     }
+    // Not in tests: they open many states, and the indexer has its own.
+    #[cfg(not(test))]
+    transcript_search::spawn(state.db.clone());
     let sweeper = state.clone();
     api::spawn(async move {
         loop {

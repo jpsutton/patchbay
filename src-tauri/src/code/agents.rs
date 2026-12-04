@@ -976,7 +976,11 @@ fn probe_opencode_deny_rules(
     .stderr(Stdio::piped())
     .env_remove("OPENCODE_CONFIG_CONTENT");
     #[cfg(test)]
-    crate::test_support::isolate_std(&mut cmd);
+    {
+        let shown: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        crate::test_support::gate_probe(Path::new(program), &shown)?;
+        crate::test_support::isolate_std(&mut cmd);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -1819,11 +1823,21 @@ fn cursor_preload(data_dir: &Path, user_opts: Option<String>) -> Vec<(String, St
     ]
 }
 
+/// A session pinned to a model that was removed after it was chosen does not launch: falling back
+/// to the default would run it on a model nobody picked (pb-20261130-06).
+fn require_model(db: &crate::db::Db, session: &CodeSession) -> Result<()> {
+    match session.model_ref.as_deref() {
+        Some(r) if db.get_model(r)?.is_none() => Err(anyhow!("model was removed")),
+        _ => Ok(()),
+    }
+}
+
 /// Patchbay's own agent: no process, and its models arrive through the host, not a config file.
 fn prepare_patchbay(db: &std::sync::Arc<Db>, data_dir: &Path, session: &CodeSession) -> Result<Launch> {
     if db.list_models()?.is_empty() {
         return Err(anyhow!("add a provider and model in Settings first"));
     }
+    require_model(db, session)?;
     let initial_model = session
         .model_ref
         .as_deref()
@@ -1866,6 +1880,7 @@ fn prepare_grok(
     if db.list_models()?.is_empty() {
         return Err(anyhow!("add a provider and model in Settings first"));
     }
+    require_model(db, session)?;
     let grok_home = data_dir.join("grok");
     let rendered = grok_config::render(db, session.model_ref.as_deref())?;
     grok_config::write(&grok_home, &rendered)?;
@@ -2037,6 +2052,45 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&dir);
             },
         );
+    }
+
+    /// pb-20261130-06: a session whose model was removed fails to launch, on the agents that run on
+    /// Patchbay's models, instead of falling back to the default (or the first model).
+    #[test]
+    fn a_session_whose_model_was_removed_does_not_launch() {
+        use crate::db::{Model, Provider, ProviderKind};
+        let dir = std::env::temp_dir().join(format!("pb-gone-model-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = std::sync::Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
+        db.upsert_provider(
+            &Provider {
+                id: "p".into(), name: "p".into(), kind: ProviderKind::OpenaiResponses, base_url: "http://x/v1".into(),
+                has_key: false, auth_mode: Default::default(), claude_config_dir: None, grok_home: None, gemini_home: None,
+            },
+            None,
+        )
+        .unwrap();
+        let model = |id: &str| Model {
+            id: id.into(), provider_id: "p".into(), model_id: format!("gpt-{id}"), display_name: "X".into(),
+            vision: false, context_window: None, params: Default::default(),
+        };
+        db.upsert_model(&model("kept")).unwrap();
+        db.upsert_model(&model("gone")).unwrap();
+        let mut paths = AgentPaths::new();
+        paths.insert("grok".into(), std::env::current_exe().unwrap().to_string_lossy().into_owned());
+        crate::prefs::save(&db, &crate::prefs::Preferences { agent_paths: paths, ..Default::default() }).unwrap();
+        for agent in ["patchbay", "grok"] {
+            let launch = |model: &str| {
+                let s = db.create_code_session(&dir.to_string_lossy(), Some(model), agent, "default").unwrap();
+                prepare(&db, &dir, &s)
+            };
+            assert!(launch("kept").is_ok(), "{agent}: a live model launches");
+            db.delete_model("gone").unwrap();
+            let err = launch("gone").err().unwrap_or_else(|| panic!("{agent}: launched on a removed model"));
+            assert_eq!(err.to_string(), "model was removed", "{agent}");
+            db.upsert_model(&model("gone")).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// pb-20261107-32 E/B: missing/bad probe => NO allows in prepare() output.
@@ -3196,7 +3250,7 @@ time.sleep(60)
         let wt_s = wt.to_string_lossy().into_owned();
         assert!(
             patchbay_agent::proc::git_command()
-                .args(["worktree", "add", "-b", branch, "--", &wt_s, "main"])
+                .args(["worktree", "add", "-q", "-b", branch, "--", &wt_s, "main"])
                 .current_dir(repo)
                 .status()
                 .unwrap()
@@ -3510,7 +3564,7 @@ time.sleep(60)
         let wt_s = wt.to_string_lossy().into_owned();
         assert!(
             patchbay_agent::proc::git_command()
-                .args(["worktree", "add", "-b", "w1", "--", &wt_s, "main"])
+                .args(["worktree", "add", "-q", "-b", "w1", "--", &wt_s, "main"])
                 .current_dir(&bare)
                 .status()
                 .unwrap()

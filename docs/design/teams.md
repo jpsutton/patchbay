@@ -456,8 +456,8 @@ Members report progress with `item_note`; the coordinator keeps sole ownership o
     before the worktree or session exists; a failed start gives the place back, though the
     attempt still counts toward the rate. Released members stop counting. Manual `attach` takes
     the same lock.
-  - **Cap.** Dispatched workers are exempt from `MAX_CREATED_SESSIONS` (the coordinator's count
-    subtracts them) and a dispatched worker's own `create_agent_session` is refused.
+  - **Cap.** Dispatched workers are exempt from `MAX_CREATED_SESSIONS` (the coordinator's count of
+    live children, which is what the cap counts, subtracts them) and a dispatched worker's own `create_agent_session` is refused.
   - **Worktree.** `git worktree add -b <item id lowercased> -- <worktree_root>/<item id> <pr_base>`,
     from the local or `origin` branch; removed again if the start fails.
   - **Brief.** The item's title and plan go inside an `untrusted-item-content` fence, with forged

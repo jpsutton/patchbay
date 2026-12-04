@@ -325,3 +325,242 @@ async fn any_member_can_decide_a_join_request() {
     until("request clears", 10, || pending(&a).is_empty() && pending(&c).is_empty()).await;
     assert!(c.mesh.approve(&did).await.is_err(), "a decided request can't be approved");
 }
+
+/// pb-20261203-23: a phone approves nothing. Not through `admit_record`, not through `mesh.admit`,
+/// whatever role the record admits; a computer's signature still works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phone_signed_admission_is_refused() {
+    use patchbay_mesh::member::PHONE_CANNOT_APPROVE;
+    let (a, b, d) = (node("alpha-ph"), node("bravo-ph"), node("delta-ph"));
+    a.mesh.create(PASS, "alpha-ph").unwrap();
+    admit(&a, &b).await;
+    // A phone is a member A trusts (admitted by A, a computer).
+    let phone = patchbay_mesh::keys::Identity::generate().unwrap();
+    // Signed by A, as a real admission is (a record signed by anyone else is refused on arrival).
+    let rec = a.mesh.admitted_by_me_for_test(
+        "phone-1", "pocket", &phone.sign_pub_hex(), &phone.noise_pub_hex(), Some(crate::mesh::members::ROLE_REMOTE),
+    );
+    crate::mesh::members::upsert(&a.db, &rec).unwrap();
+
+    d.mesh.join(&url(&a).await, PASS, "delta-ph").unwrap();
+    let did = d.mesh.node_id().to_owned();
+    until("request on alpha", 10, || pending(&a).iter().any(|r| r["nodeId"] == did.as_str())).await;
+    {
+        let role = None;
+        let by_phone = a.mesh.signed_admission_for_test(&did, "phone-1", &phone, role);
+        let err = format!("{:#}", a.mesh.admit_record_for_test(by_phone.clone()).unwrap_err());
+        assert!(err.contains(PHONE_CANNOT_APPROVE), "admit_record: {err}");
+        let err = format!("{:#}", a.mesh.serve_rpc_for_test("phone-1", "mesh.admit", json!({ "record": by_phone })).await.unwrap_err());
+        assert!(err.contains(PHONE_CANNOT_APPROVE), "mesh.admit: {err}");
+        // Sync verify refuses the same record.
+        assert!(crate::mesh::members::verify_record(&a.db, &by_phone).is_err(), "sync verify");
+    }
+    assert!(!d.mesh.is_member());
+    // A computer's signature still works.
+    b.mesh.approve(&did).await.unwrap();
+    until("delta joins", 10, || d.mesh.is_member()).await;
+}
+
+/// pb-20261203-28 (B1): older builds stored and synced member rows they never verified, e.g. an
+/// admission signed by a phone. A new computer joining through such a node still joins and syncs,
+/// does not store or trust that row, and every other row arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_legacy_unverified_member_row_does_not_stop_a_new_computer_from_joining() {
+    use patchbay_mesh::keys::Identity;
+    let (a, b) = (node("alpha-legacy"), node("bravo-legacy"));
+    a.mesh.create(PASS, "alpha-legacy").unwrap();
+    // A valid phone, and a computer "admitted" by that phone as pre-#596 builds allowed.
+    let phone = Identity::generate().unwrap();
+    let phone_rec = a.mesh.admitted_by_me_for_test(
+        "phone-1", "pocket", &phone.sign_pub_hex(), &phone.noise_pub_hex(), Some(crate::mesh::members::ROLE_REMOTE),
+    );
+    crate::mesh::members::upsert(&a.db, &phone_rec).unwrap();
+    let old = Identity::generate().unwrap();
+    let mesh_id = phone_rec.mesh_id.clone();
+    let legacy = crate::mesh::members::Member::admit(
+        "phone-1", &phone, &mesh_id, "old-desk", "old desk", &old.sign_pub_hex(), &old.noise_pub_hex(), None,
+    );
+    crate::mesh::members::upsert(&a.db, &legacy).unwrap();
+    let conv = a.db.create_conversation(None).unwrap();
+
+    admit(&a, &b).await;
+    until("b is a member", 15, || b.mesh.is_member()).await;
+    until("the conversation reaches b", 15, || b.db.get_conversation(&conv.id).unwrap().is_some()).await;
+    assert!(crate::mesh::members::get(&b.db, "old-desk").unwrap().is_none(), "b did not store the unverified row");
+    for id in [a.mesh.node_id(), "phone-1", b.mesh.node_id()] {
+        assert!(crate::mesh::members::get(&b.db, id).unwrap().is_some(), "{id} reached b");
+    }
+    // Still a working link.
+    let conv2 = a.db.create_conversation(None).unwrap();
+    until("a later row reaches b", 15, || b.db.get_conversation(&conv2.id).unwrap().is_some()).await;
+}
+
+/// pb-20261203-29: a removed member rejoins although this computer's clock is behind the one that
+/// admitted it. The new admission is `max(now, stored + 1)`, so it still replaces the removal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_member_rejoins_when_the_approving_clock_is_behind() {
+    let (a, c) = (node("alpha-sk"), node("charlie-sk"));
+    a.mesh.create(PASS, "alpha-sk").unwrap();
+    admit(&a, &c).await;
+    let cid = c.mesh.node_id().to_owned();
+    a.mesh.remove(&cid).unwrap();
+    until("charlie stops", 10, || !c.mesh.running()).await;
+    // Alpha's stored removal carries an admitted_at an hour ahead of alpha's clock.
+    let stored = a.mesh.store_removed_ahead_for_test(&cid, 3_600_000);
+    c.mesh.leave().await.unwrap();
+    admit(&a, &c).await;
+    let rec = crate::mesh::members::get(&a.db, &cid).unwrap().unwrap();
+    assert!(!rec.is_removed(), "the rejoin replaced the removal");
+    assert_eq!(rec.admitted_at, stored + 1, "max(now, stored + 1)");
+    until("charlie holds the new record", 10, || {
+        crate::mesh::members::get(&c.db, &cid).unwrap().is_some_and(|m| !m.is_removed() && m.admitted_at == stored + 1)
+    })
+    .await;
+}
+
+fn provider_row(db: &Db, id: &str) {
+    let p = crate::db::Provider {
+        id: id.into(),
+        name: "P".into(),
+        kind: crate::db::ProviderKind::OpenaiChat,
+        base_url: "http://x".into(),
+        has_key: false,
+        auth_mode: Default::default(),
+        claude_config_dir: None, grok_home: None, gemini_home: None,
+    };
+    db.upsert_provider(&p, None).unwrap();
+}
+
+/// pb-20261204-10: removing a synced key removes it from every computer, an older computer refuses the whole
+/// removal first (naming it, touching nothing), and a key typed afterwards syncs back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_removal_reaches_the_other_computer_and_an_older_one_blocks_it_up_front() {
+    use crate::mesh::secrets;
+    let (a, b) = (node("alpha-rm"), node("bravo-rm"));
+    a.mesh.create(PASS, "alpha-rm").unwrap();
+    admit(&a, &b).await;
+    let bid = b.mesh.node_id().to_owned();
+    provider_row(&a.db, "p1");
+    a.keys.set("p1", "sk-live");
+    a.mesh.secrets_changed();
+    until("the key reaches bravo", 10, || b.keys.get("p1").as_deref() == Some("sk-live")).await;
+    // Bravo announced support in its Hello when it joined.
+    until("bravo announced support", 10, || a.mesh.check_secret_removal("p1").is_ok()).await;
+
+    // An older computer (or one never seen): the WHOLE removal is refused, naming it, and nothing changes.
+    a.mesh.pretend_legacy(&bid);
+    let err = a.mesh.check_secret_removal("p1").unwrap_err().to_string();
+    assert_eq!(err, "Update bravo-rm first. Rotate the key at the provider now if it leaked.");
+    assert_eq!(a.keys.get("p1").as_deref(), Some("sk-live"), "this keychain is untouched");
+    assert_eq!(b.keys.get("p1").as_deref(), Some("sk-live"), "so is the other computer's");
+    assert!(secrets::has_synced_secret(&a.db, "p1").unwrap(), "and the row is still a real secret");
+    a.mesh.forget_legacy(&bid);
+    // A Hello without the feature (a downgrade) counts as unsupported again, even if the stored flag still says yes.
+    a.mesh.note_secret_removal_support_for_test(&bid, false);
+    a.db.set_setting(&format!("mesh.secret_removal_support.{bid}"), "1").unwrap();
+    assert!(a.mesh.check_secret_removal("p1").unwrap_err().to_string().starts_with("Update bravo-rm first."));
+    a.mesh.note_secret_removal_support_for_test(&bid, true);
+
+    // Supported: the user removes it on alpha; bravo's copy goes, and a restart-like reseal brings nothing back.
+    a.mesh.check_secret_removal("p1").unwrap();
+    a.keys.delete("p1");
+    a.mesh.secret_removed("p1").unwrap();
+    until("the key leaves bravo", 10, || b.keys.get("p1").is_none()).await;
+    b.mesh.secrets_changed();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!((a.keys.get("p1"), b.keys.get("p1")), (None, None), "nothing resurrects it");
+
+    // A key typed on bravo afterwards reaches alpha.
+    b.keys.set("p1", "sk-new");
+    secrets::note_local_write(&b.db, "p1").unwrap();
+    b.mesh.secrets_changed();
+    until("the new key reaches alpha", 10, || a.keys.get("p1").as_deref() == Some("sk-new")).await;
+}
+
+/// A phone holds no secrets and syncs nothing: it never blocks a removal, and a marker has nothing to install there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_phone_never_blocks_a_key_removal() {
+    use crate::mesh::members::{Member, ROLE_REMOTE};
+    let a = node("alpha-ph2");
+    a.mesh.create(PASS, "alpha-ph2").unwrap();
+    provider_row(&a.db, "p1");
+    a.keys.set("p1", "sk-live");
+    a.mesh.secrets_changed();
+    let phone = patchbay_mesh::keys::Identity::generate().unwrap();
+    let mesh_id = crate::mesh::members::get(&a.db, a.mesh.node_id()).unwrap().unwrap().mesh_id;
+    let rec = Member::admit(a.mesh.node_id(), &phone, &mesh_id, "phone-2", "pocket", &phone.sign_pub_hex(), &phone.noise_pub_hex(), Some(ROLE_REMOTE));
+    crate::mesh::members::upsert(&a.db, &rec).unwrap();
+    a.mesh.check_secret_removal("p1").unwrap();
+}
+
+/// A key the mesh never held, or that is only a marker already, has nothing to propagate: no gate, no marker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_shared_means_no_gate() {
+    let (a, b) = (node("alpha-ns"), node("bravo-ns"));
+    a.mesh.create(PASS, "alpha-ns").unwrap();
+    admit(&a, &b).await;
+    a.mesh.pretend_legacy(b.mesh.node_id());
+    a.mesh.check_secret_removal("never-shared").unwrap();
+    // A key that exists here is shared state we may be behind on: no row is no proof, the gate still applies.
+    a.keys.set("fresh", "sk-local");
+    assert!(a.mesh.check_secret_removal("fresh").unwrap_err().to_string().starts_with("Update bravo-ns first."));
+    // Alone in no mesh: also fine.
+    let c = node("charlie-ns");
+    c.mesh.check_secret_removal("p1").unwrap();
+}
+
+/// Support is read from the last Hello only: a computer that stops announcing it (a downgrade) counts as
+/// unsupported again, and removing twice is a retry, not a new gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_hello_decides_and_a_second_removal_is_a_retry() {
+    let (a, b) = (node("alpha-lh"), node("bravo-lh"));
+    a.mesh.create(PASS, "alpha-lh").unwrap();
+    admit(&a, &b).await;
+    let bid = b.mesh.node_id().to_owned();
+    provider_row(&a.db, "p1");
+    a.keys.set("p1", "sk-live");
+    a.mesh.secrets_changed();
+    until("bravo announced support", 10, || a.mesh.check_secret_removal("p1").is_ok()).await;
+    a.mesh.note_secret_removal_support_for_test(&bid, false); // its next Hello lacked the feature
+    assert!(a.mesh.check_secret_removal("p1").unwrap_err().to_string().starts_with("Update bravo-lh first."));
+    a.mesh.note_secret_removal_support_for_test(&bid, true);
+    a.mesh.check_secret_removal("p1").unwrap();
+    // First removal wrote the marker; a retry (after a swallowed-looking failure) passes the gate and is idempotent.
+    a.keys.delete("p1");
+    a.mesh.secret_removed("p1").unwrap();
+    a.mesh.check_secret_removal("p1").unwrap();
+    a.mesh.secret_removed("p1").unwrap();
+    until("the key leaves bravo", 10, || b.keys.get("p1").is_none()).await;
+}
+
+/// pb-20261204-03: the host of a join refuses an approval that is not newer than the record it holds
+/// (here a removal), leaves the stored row byte-for-byte alone, and still takes a valid newer one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_approval_does_not_overwrite_the_hosts_newer_record() {
+    let (a, c) = (node("alpha-st"), node("charlie-st"));
+    a.mesh.create(PASS, "alpha-st").unwrap();
+    admit(&a, &c).await;
+    let cid = c.mesh.node_id().to_owned();
+    a.mesh.remove(&cid).unwrap();
+    until("charlie stops", 10, || !c.mesh.running()).await;
+    // The host's record of charlie is newer than anything this clock can sign now.
+    a.mesh.store_removed_ahead_for_test(&cid, 3_600_000);
+    c.mesh.leave().await.unwrap();
+    c.mesh.join(&url(&a).await, PASS, &c.mesh.name()).unwrap();
+    until("join request", 10, || pending(&a).iter().any(|r| r["nodeId"] == cid.as_str())).await;
+
+    let held = crate::mesh::members::get(&a.db, &cid).unwrap().unwrap();
+    assert!(held.is_removed());
+    let stale = a.mesh.admitted_by_me_for_test(&cid, &held.name, &held.sign_pub, &held.noise_pub, held.role.as_deref());
+    assert!(stale.admitted_at < held.admitted_at);
+    let err = a.mesh.admit_record_for_test(stale).unwrap_err();
+    assert!(format!("{err:#}").contains("not newer"), "{err:#}");
+    assert_eq!(crate::mesh::members::get(&a.db, &cid).unwrap().unwrap(), held, "stored row unchanged");
+    assert!(!c.mesh.is_member());
+
+    // The host's own approval is bumped past the stored record (pb-20261203-29) and goes through.
+    a.mesh.approve(&cid).await.unwrap();
+    until("membership", 10, || c.mesh.is_member()).await;
+    let now = crate::mesh::members::get(&a.db, &cid).unwrap().unwrap();
+    assert!(!now.is_removed() && now.admitted_at == held.admitted_at + 1);
+}

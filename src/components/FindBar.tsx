@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { findHits, stepHit, type Hit } from "../lib/findInSession";
+import { findHits, fold, stepHit, type Hit } from "../lib/findInSession";
 import { ChevronDownIcon, CloseIcon } from "./icons";
 
 const HIT = "find-hit";
@@ -21,7 +21,7 @@ function clear() {
 function paint(root: HTMLElement, query: string, rowOf: (el: Element) => number | null, active: Hit | null): Range | null {
   const H = HighlightCtor();
   const r = reg();
-  const q = query.toLowerCase();
+  const q = fold(query);
   if (!H || !r || !q.trim()) {
     clear();
     return null;
@@ -31,7 +31,7 @@ function paint(root: HTMLElement, query: string, rowOf: (el: Element) => number 
   const seen = new Map<number, number>();
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-    const text = (n.nodeValue ?? "").toLowerCase();
+    const text = fold(n.nodeValue ?? "");
     let at = text.indexOf(q);
     if (at < 0) continue;
     const row = n.parentElement ? rowOf(n.parentElement) : null;
@@ -64,18 +64,21 @@ function useStableRows(rows: readonly string[]) {
 
 export function FindBar({
   rows: given,
+  initialQuery = "",
   reveal,
   root,
   rowOf,
   onClose,
 }: {
   rows: readonly string[];
+  /** Text to search for as it opens (a hit from search across sessions). */
+  initialQuery?: string;
   reveal: (row: number) => void;
   root: HTMLElement | null;
   rowOf: (el: Element) => number | null;
   onClose: () => void;
 }) {
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(initialQuery);
   const [cur, setCur] = useState(0);
   const input = useRef<HTMLInputElement>(null);
   const rows = useStableRows(given);

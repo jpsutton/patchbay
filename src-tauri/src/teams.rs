@@ -24,8 +24,10 @@ pub use allow::{
     worker_git_floor_must_ask,
 };
 pub(crate) use dispatch::{claim_fresh_worker_start, refuse_worker_handoff};
+#[cfg(test)]
+pub use dispatch::dispatched_by;
 pub use dispatch::{
-    check_seat_agent, dispatched_by, is_active_dispatched_worker, is_active_dispatched_worker_in,
+    check_seat_agent, dispatched_among, is_active_dispatched_worker, is_active_dispatched_worker_in,
     is_dispatched, is_dispatched_in, strip_forged_tags,
 };
 
@@ -33,7 +35,7 @@ pub(crate) fn gate_session_start(db: &crate::db::Db, data_dir: &Path, manager: &
     dispatch::gate_session_root(data_dir, db, manager, &session.id, None)
 }
 #[cfg(test)]
-pub(crate) use dispatch::FAIL_START_AGENT;
+pub(crate) use dispatch::{FailStartAgent, fail_start_agent_in, start_agent};
 /// The prompt each refreshed session was sent, so a test can see what the new worker is told.
 #[cfg(test)]
 pub(crate) static REFRESH_PROMPTS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
@@ -490,6 +492,7 @@ impl TeamsDb {
     /// before the version bump cannot brick reopen.
     pub fn open(data_dir: &Path) -> Result<Self> {
         let conn = Connection::open(data_dir.join("teams.db"))?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -1819,9 +1822,9 @@ async fn restart_member_inner(
     if let Err(e) = (|| -> Result<()> {
         state.db.set_code_session_permission_mode(&new_session.id, &mode)?;
         if is_worker { state.db.record_worker_provenance(&new_session.id)?; }
-        if let Some(created_by) = &old_session.created_by {
-            state.db.set_code_session_created_by(&new_session.id, created_by)?;
-        }
+        // Its place in the creation tree: creator, successor purpose and lineage (so a restarted desk keeps its
+        // depth and still counts with its successors).
+        state.db.inherit_code_session_provenance(old_session_id, &new_session.id)?;
         state.db.set_code_session_title(&new_session.id, &old_session.title, true)?;
         Ok(())
     })() {
@@ -1917,6 +1920,16 @@ mod tests {
         let d = std::env::temp_dir().join(format!("pb-teams-{}", new_id()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// pb-20261203-19: the connection waits a known time (10 s, as `Db` does) for another
+    /// connection's write lock, instead of whatever the SQLite wrapper happens to default to.
+    #[test]
+    fn teams_db_waits_a_known_time_for_a_write_lock() {
+        let d = dir();
+        let db = TeamsDb::open(&d).unwrap();
+        let ms: i64 = db.0.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        assert_eq!(ms, 10_000);
     }
 
     /// A project folder inside `d`, apart from the export folders.

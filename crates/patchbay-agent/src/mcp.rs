@@ -63,6 +63,18 @@ pub type McpObserver = Arc<dyn Fn(McpChildEvent) + Send + Sync>;
 
 static OBSERVER: OnceLock<McpObserver> = OnceLock::new();
 
+/// Decides whether a stdio MCP server may be started: `Err(reason)` refuses it. For a test binary,
+/// so a test that reaches a configured server cannot launch it for real (pb-20261204-05).
+pub type SpawnGate = Box<dyn Fn(&str, &[String]) -> Result<(), String> + Send + Sync>;
+
+static SPAWN_GATE: OnceLock<SpawnGate> = OnceLock::new();
+
+/// Register the process-wide gate checked before every stdio MCP server starts. First one wins;
+/// `false` if one was already set.
+pub fn set_spawn_gate(gate: SpawnGate) -> bool {
+    SPAWN_GATE.set(gate).is_ok()
+}
+
 /// Register the process-wide observer used by [`McpSet::connect`]. First one wins; `false` if one
 /// was already set.
 pub fn set_observer(observer: McpObserver) -> bool {
@@ -206,7 +218,7 @@ async fn http_request(
             return None;
         }
         Some(match v.get("error") {
-            Some(e) => Err(e["message"].as_str().unwrap_or("error").to_owned()),
+            Some(e) => Err(format!("the server answered with an error{}", patchbay_llm::errbody::detail_value(e))),
             None => Ok(v["result"].clone()),
         })
     };
@@ -244,6 +256,10 @@ async fn connect_one(cfg: &Value, observer: Option<McpObserver>) -> Result<McpSe
         "sse" => return Err("the legacy SSE transport is not supported; use streamable HTTP".into()),
         _ => {
             let program = cfg["command"].as_str().ok_or("no command")?;
+            if let Some(gate) = SPAWN_GATE.get() {
+                let args: Vec<String> = cfg["args"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+                gate(program, &args).map_err(|e| format!("cannot start {program}: {e}"))?;
+            }
             use crate::proc::NoWindow;
             let mut cmd = tokio::process::Command::new(program);
             cmd.args(cfg["args"].as_array().into_iter().flatten().filter_map(Value::as_str))
@@ -511,6 +527,44 @@ mod tests {
         assert!(!set.problems.is_empty());
         for p in &set.problems {
             assert!(!p.contains("PSECRET") && !p.contains("QSECRET"), "{p}");
+        }
+    }
+
+    /// An HTTP MCP server's JSON-RPC error shows its code, not its message, which can echo a header
+    /// credential (pb-20261202-21); `PATCHBAY_DEBUG_ERROR_BODIES=1` shows it. The flag is read once
+    /// per process, so the flag-on half re-runs this test.
+    #[tokio::test]
+    async fn a_json_rpc_error_hides_its_message_unless_the_debug_flag_is_on() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 16384];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let id = req.split("\"id\":").nth(1).map(|r| r.chars().take_while(char::is_ascii_digit).collect::<String>()).unwrap_or_default();
+                let body = format!(r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32602,"message":"bad header KSECRET-ECHOED"}}}}"#);
+                let reply = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        let cfg = json!([{"name": "h", "type": "http", "url": format!("http://127.0.0.1:{port}/mcp"),
+            "headers": [{"name": "x-api-key", "value": "KSECRET-ECHOED"}]}]);
+        let set = McpSet::connect(&cfg).await;
+        let problems = set.problems.join("\n");
+        assert!(!set.problems.is_empty(), "no error reported");
+        if std::env::var(patchbay_llm::errbody::ENV).is_ok() {
+            assert!(problems.contains("KSECRET-ECHOED"), "flag on: {problems}");
+        } else {
+            assert!(problems.contains("code -32602") && !problems.contains("ECHOED"), "{problems}");
+            let me = "mcp::tests::a_json_rpc_error_hides_its_message_unless_the_debug_flag_is_on";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", me, "--test-threads=1"])
+                .env(patchbay_llm::errbody::ENV, "1")
+                .output()
+                .unwrap();
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{}", String::from_utf8_lossy(&out.stdout));
         }
     }
 

@@ -7,6 +7,9 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+/// How long a statement waits on another connection's write lock before failing with SQLITE_BUSY.
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub struct Db(Mutex<Connection>);
 
 const MIGRATIONS: &[&str] = &[r#"
@@ -271,7 +274,44 @@ CREATE TABLE IF NOT EXISTS session_launch_history (
     session_id TEXT PRIMARY KEY REFERENCES code_sessions(id) ON DELETE CASCADE,
     launched INTEGER NOT NULL CHECK (launched IN (0, 1))
 );
-"#];
+"#, r#"
+-- Search across Code sessions' saved transcripts (pb-20261203-03). Local and derived: rebuilt in the
+-- background from `code_sessions.transcript_json` (transcript_search.rs), never synced. `transcript_rev`
+-- counts writes to that cell (a trigger, so the window's save, a handoff and mesh sync all count, and
+-- a same-size rewrite does too); `code_search_index.rev` is the one a session was indexed at, so a
+-- missing or different entry is the whole definition of stale. Its `rid` is the FTS row. Deleting a
+-- session drops both.
+ALTER TABLE code_sessions ADD COLUMN transcript_rev INTEGER NOT NULL DEFAULT 0;
+CREATE TRIGGER code_sessions_transcript_rev AFTER UPDATE OF transcript_json ON code_sessions BEGIN
+    UPDATE code_sessions SET transcript_rev = transcript_rev + 1 WHERE id = new.id;
+END;
+CREATE VIRTUAL TABLE code_fts USING fts5(content);
+CREATE TABLE code_search_index (
+    rid INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL UNIQUE REFERENCES code_sessions(id) ON DELETE CASCADE,
+    rev INTEGER NOT NULL
+);
+CREATE TRIGGER code_search_index_ad AFTER DELETE ON code_search_index BEGIN
+    DELETE FROM code_fts WHERE rowid = old.rid;
+END;
+"#,
+    // Member scope (a limit on a phone), signed into the record. NULL = unscoped.
+    "ALTER TABLE mesh_members ADD COLUMN scope TEXT;",
+    // Who made a session or conversation, as a namespaced key (`phone:<node_id>`; `web:<host>:<device>`
+    // later). NULL = nobody a scoped phone can name (everything made before scopes).
+    "ALTER TABLE code_sessions ADD COLUMN owner_member TEXT;",
+    "ALTER TABLE conversations ADD COLUMN owner_member TEXT;",
+    // Who uploaded an attachment: what lets a scoped phone use a file it uploaded before the message
+    // that carries it exists.
+    "ALTER TABLE attachments ADD COLUMN owner_member TEXT;",
+    // Why an agent created a session: NULL = an ordinary child, `successor` = a desk's replacement for
+    // itself (does not count toward the creator's live cap; at most one unarchived per creator).
+    // Not mesh-synced, like `created_by`.
+    "ALTER TABLE code_sessions ADD COLUMN created_purpose TEXT;",
+    // The root desk of a successor chain (the first desk's id), set on a successor when it is created and
+    // kept if `created_by` is later cleared. Local, not mesh-synced. At most 2 unarchived desks per lineage.
+    "ALTER TABLE code_sessions ADD COLUMN lineage TEXT;",
+];
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -580,6 +620,32 @@ pub struct SearchHit {
     pub created_at: i64,
 }
 
+/// One Code session whose saved transcript matches a search.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeSearchHit {
+    pub session_id: String,
+    pub title: String,
+    pub cwd: String,
+    /// Snippet with matches wrapped in \u{1}…\u{2}.
+    pub snippet: String,
+    pub updated_at: i64,
+}
+
+/// Hits, and how many sessions the background indexer has yet to read (so a search made while it
+/// is still catching up can say so).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeSearch {
+    pub hits: Vec<CodeSearchHit>,
+    pub pending: i64,
+}
+
+/// A session whose index entry is missing or out of date.
+pub struct StaleCodeSearch {
+    pub id: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatUsageRow {
@@ -635,6 +701,9 @@ pub struct CodeSession {
     pub created_by: Option<String>,
 }
 
+/// `code_sessions.created_purpose` of a desk's own successor (see `create_agent_session`).
+pub const PURPOSE_SUCCESSOR: &str = "successor";
+
 /// Values `code_sessions.activity` may hold.
 pub const CODE_ACTIVITIES: &[&str] = &["chat", "edit", "commit", "branch", "pr"];
 
@@ -656,6 +725,9 @@ impl Db {
 
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
+        // Set first: the statements below may wait on another connection (a second process, a test's
+        // second `Db`), and must wait a known time, not whatever the driver defaults to.
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -847,6 +919,71 @@ impl Db {
                 map_conversation,
             )
             .optional()?)
+    }
+
+    pub fn attachment_owner(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT owner_member FROM attachments WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_attachment_owner(&self, id: &str, owner: &str) -> Result<()> {
+        self.conn().execute("UPDATE attachments SET owner_member = ?2 WHERE id = ?1", params![id, owner])?;
+        Ok(())
+    }
+
+    /// Ids of the stored attachments with this content hash.
+    pub fn attachment_ids_by_sha(&self, sha: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT id FROM attachments WHERE sha256 = ?1")?;
+        let rows = stmt.query_map([sha], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The conversations whose messages carry this attachment (none: it is not part of any chat).
+    pub fn attachment_conversations(&self, attachment_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT m.conversation_id FROM message_attachments ma JOIN messages m ON m.id = ma.message_id
+             WHERE ma.attachment_id = ?1",
+        )?;
+        let rows = stmt.query_map([attachment_id], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The conversation a message belongs to, if it exists here.
+    pub fn message_conversation(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.conn().query_row("SELECT conversation_id FROM messages WHERE id = ?1", [id], |r| r.get::<_, String>(0)).optional()?)
+    }
+
+    /// Who created this conversation (see [`MIGRATIONS`]), if anyone a scoped phone can name.
+    pub fn conversation_owner(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT owner_member FROM conversations WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_conversation_owner(&self, id: &str, owner: &str) -> Result<()> {
+        self.conn().execute("UPDATE conversations SET owner_member = ?2 WHERE id = ?1", params![id, owner])?;
+        Ok(())
+    }
+
+    /// Who created this Code session, if anyone a scoped phone can name.
+    pub fn code_session_owner(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT owner_member FROM code_sessions WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_code_session_owner(&self, id: &str, owner: &str) -> Result<()> {
+        self.conn().execute("UPDATE code_sessions SET owner_member = ?2 WHERE id = ?1", params![id, owner])?;
+        Ok(())
     }
 
     pub fn create_conversation(&self, model_ref: Option<&str>) -> Result<Conversation> {
@@ -1070,6 +1207,95 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Full-text search over every Code session's saved transcript, newest session first, one hit
+    /// per session. Reads the index only (see `transcript_search`), so it is fast however many
+    /// sessions there are; `pending` is how many it has not read yet.
+    pub fn search_code_sessions(&self, query: &str, limit: usize) -> Result<CodeSearch> {
+        let conn = self.conn();
+        let pending = Self::stale_count(&conn)?;
+        let Some(fts) = fts_query(query) else {
+            return Ok(CodeSearch { hits: Vec::new(), pending });
+        };
+        let terms: Vec<String> = query.split_whitespace().map(|t| t.replace('"', "")).filter(|t| !t.is_empty()).collect();
+        // The snippet is cut here, not by FTS5's `snippet()`: that one costs seconds for a word found tens of
+        // thousands of times in one transcript (measured: 4 s a row at 36 000 hits). The window is a substring
+        // around the longest term (ASCII-lowercased, as SQLite's `lower()` is; a non-ASCII term gets a window from the
+        // start of the text); only the newest `limit` sessions are cut, after they are picked.
+        let focus = terms.iter().max_by_key(|t| t.chars().count()).map(|t| t.to_ascii_lowercase()).unwrap_or_default();
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.title, s.cwd, substr(code_fts.content, max(1, instr(lower(code_fts.content), ?3) - 40), 140),
+                    max(1, instr(lower(code_fts.content), ?3) - 40) > 1, s.updated_at
+             FROM code_fts
+             JOIN code_search_index i ON i.rid = code_fts.rowid
+             JOIN code_sessions s ON s.id = i.session_id
+             WHERE code_fts.rowid IN (
+                   SELECT i2.rid FROM code_search_index i2 JOIN code_sessions s2 ON s2.id = i2.session_id
+                   WHERE i2.rid IN (SELECT rowid FROM code_fts WHERE code_fts MATCH ?1)
+                   ORDER BY s2.updated_at DESC LIMIT ?2)
+             ORDER BY s.updated_at DESC",
+        )?;
+        let rows = stmt.query_map(params![fts, limit as i64, focus], |r| {
+            let (window, cut): (String, bool) = (r.get(3)?, r.get(4)?);
+            Ok(CodeSearchHit {
+                session_id: r.get(0)?,
+                title: r.get(1)?,
+                cwd: r.get(2)?,
+                snippet: mark_snippet(&window, &terms, cut),
+                updated_at: r.get(5)?,
+            })
+        })?;
+        Ok(CodeSearch { hits: rows.collect::<rusqlite::Result<_>>()?, pending })
+    }
+
+    // Stale: never indexed, or written since (`transcript_rev`, bumped by a trigger on every write to the cell).
+    const STALE: &'static str = "FROM code_sessions s LEFT JOIN code_search_index i ON i.session_id = s.id
+         WHERE s.transcript_json IS NOT NULL AND (i.rid IS NULL OR i.rev != s.transcript_rev)";
+
+    fn stale_count(conn: &Connection) -> Result<i64> {
+        Ok(conn.query_row(&format!("SELECT count(*) {}", Self::STALE), [], |r| r.get(0))?)
+    }
+
+    /// Up to `limit` sessions whose search index is missing or out of date, newest first.
+    pub fn stale_code_search(&self, limit: usize) -> Result<Vec<StaleCodeSearch>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT s.id {} ORDER BY s.updated_at DESC LIMIT ?1",
+            Self::STALE
+        ))?;
+        let rows = stmt.query_map([limit as i64], |r| Ok(StaleCodeSearch { id: r.get(0)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A session's saved transcript with the revision it is at, read together so an index entry made from
+    /// it carries the revision of the text it was made from.
+    pub fn code_transcript_rev(&self, id: &str) -> Result<Option<(i64, String)>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT transcript_rev, transcript_json FROM code_sessions WHERE id = ?1", [id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default()))
+            })
+            .optional()?)
+    }
+
+    /// Replace a session's index entry with `text`, read from its transcript at revision `rev`.
+    pub fn put_code_search(&self, id: &str, rev: i64, text: &str) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        // Dropping the entry drops its FTS row (the trigger); a session deleted meanwhile has nothing to add.
+        tx.execute("DELETE FROM code_search_index WHERE session_id = ?1", [id])?;
+        let exists: bool = tx.query_row("SELECT count(*) > 0 FROM code_sessions WHERE id = ?1", [id], |r| r.get(0))?;
+        if exists {
+            tx.execute(
+                "INSERT INTO code_search_index (session_id, rev) VALUES (?1, ?2)",
+                params![id, rev],
+            )?;
+            let rid = tx.last_insert_rowid();
+            tx.execute("INSERT INTO code_fts (rowid, content) VALUES (?1, ?2)", params![rid, text])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Insert a message under `parent_id` and make it the conversation's active leaf.
     pub fn insert_message(
         &self,
@@ -1209,16 +1435,80 @@ impl Db {
         Ok(s)
     }
 
-    /// Forgets who created `id`, so a session that couldn't be removed stops counting toward its
-    /// creator's cap.
+    /// Detaches `id` from its creator, so a session that couldn't be removed stops counting toward its
+    /// creator's cap and its lineage's. `created_by` is pointed at a row that never exists (`cleared:<id>`),
+    /// NOT set to NULL: NULL reads as "started by a person", depth 0, which would let a retained depth-2
+    /// worker create as a root. The create-depth walk fails closed on a missing creator.
     pub fn clear_code_session_created_by(&self, id: &str) -> Result<()> {
-        self.conn().execute("UPDATE code_sessions SET created_by = NULL WHERE id = ?1", [id])?;
+        self.conn().execute(
+            "UPDATE code_sessions SET created_by = 'cleared:' || ?1, created_purpose = NULL, lineage = NULL WHERE id = ?1",
+            [id],
+        )?;
         Ok(())
+    }
+
+    /// A replacement session (a team restart) takes over `old`'s place in the creation tree: its creator, its
+    /// successor purpose and its lineage. A root hands its own id on as the lineage (even before it has a
+    /// successor), so the replacement and the archived original stay one lineage and the 2-desk cap holds
+    /// across a restore.
+    pub fn inherit_code_session_provenance(&self, old: &str, new: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE code_sessions SET
+                 created_by = (SELECT created_by FROM code_sessions WHERE id = ?1),
+                 created_purpose = (SELECT created_purpose FROM code_sessions WHERE id = ?1),
+                 lineage = COALESCE((SELECT lineage FROM code_sessions WHERE id = ?1), ?1)
+             WHERE id = ?2",
+            params![old, new],
+        )?;
+        Ok(())
+    }
+
+    /// Records that `id` was created as a successor in the lineage rooted at `root` ([`PURPOSE_SUCCESSOR`]).
+    pub fn set_code_session_successor(&self, id: &str, root: &str) -> Result<()> {
+        self.conn().execute("UPDATE code_sessions SET created_purpose = ?2, lineage = ?3 WHERE id = ?1", params![id, PURPOSE_SUCCESSOR, root])?;
+        Ok(())
+    }
+
+    /// The ids of `creator`'s successors that are not archived (running state does not matter).
+    pub fn unarchived_successors_created_by(&self, creator: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut q = conn.prepare("SELECT id FROM code_sessions WHERE created_by = ?1 AND created_purpose = ?2 AND archived_at IS NULL")?;
+        Ok(q.query_map(params![creator, PURPOSE_SUCCESSOR], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The lineage root recorded on `id` (a successor), `None` for a session that never was one.
+    pub fn lineage_of(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.conn().query_row("SELECT lineage FROM code_sessions WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten())
+    }
+
+    /// The unarchived members of the lineage rooted at `root`, the root included. A deleted row is absent,
+    /// so it counts as archived.
+    pub fn unarchived_in_lineage(&self, root: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut q = conn.prepare("SELECT id FROM code_sessions WHERE (id = ?1 OR lineage = ?1) AND archived_at IS NULL ORDER BY created_at, id")?;
+        Ok(q.query_map([root], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Whether `id` was created as a successor.
+    pub fn is_successor(&self, id: &str) -> Result<bool> {
+        let n: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM code_sessions WHERE id = ?1 AND created_purpose = ?2",
+            params![id, PURPOSE_SUCCESSOR],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
     }
 
     /// How many sessions `creator` has created, archived ones included.
     pub fn count_created_by(&self, creator: &str) -> Result<i64> {
         Ok(self.conn().query_row("SELECT COUNT(*) FROM code_sessions WHERE created_by = ?1", [creator], |r| r.get(0))?)
+    }
+
+    /// The ids of `creator`'s created sessions that are not archived (a deleted one has no row).
+    pub fn unarchived_created_by(&self, creator: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut q = conn.prepare("SELECT id FROM code_sessions WHERE created_by = ?1 AND archived_at IS NULL")?;
+        Ok(q.query_map([creator], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Records the session whose agent created `id`.
@@ -1488,6 +1778,18 @@ impl Db {
             .flatten())
     }
 
+    /// How far the saved transcript goes (see `remote::saved_through`), from its first bytes only.
+    pub fn code_transcript_through(&self, id: &str) -> Option<patchbay_mesh::remote::Point> {
+        let head: Option<String> = self
+            .conn()
+            .query_row("SELECT substr(transcript_json, 1, 200) FROM code_sessions WHERE id = ?1", [id], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+            .flatten();
+        patchbay_mesh::remote::saved_through(&head?)
+    }
+
     pub fn set_code_transcript(&self, id: &str, json: &str) -> Result<()> {
         self.conn().execute(
             "UPDATE code_sessions SET transcript_json = ?2 WHERE id = ?1",
@@ -1737,6 +2039,40 @@ impl Db {
         )?;
         Ok(())
     }
+}
+
+/// `window` (a stretch of a transcript's text) on one line, each of `terms` wrapped in \u{1}…\u{2} (ASCII
+/// case-insensitive), and a leading `…` when `cut` says it starts mid-text.
+fn mark_snippet(window: &str, terms: &[String], cut: bool) -> String {
+    let flat: String = window.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
+    let lower = flat.to_ascii_lowercase();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for t in terms {
+        let t = t.to_ascii_lowercase();
+        let mut from = 0;
+        while let Some(at) = lower[from..].find(&t) {
+            spans.push((from + at, from + at + t.len()));
+            from += at + t.len().max(1);
+        }
+    }
+    spans.sort();
+    let mut out = String::with_capacity(flat.len() + 8);
+    if cut {
+        out.push('…');
+    }
+    let mut at = 0;
+    for (a, b) in spans {
+        if a < at {
+            continue;
+        }
+        out.push_str(&flat[at..a]);
+        out.push('\u{1}');
+        out.push_str(&flat[a..b]);
+        out.push('\u{2}');
+        at = b;
+    }
+    out.push_str(&flat[at..]);
+    out
 }
 
 /// Turn free text into an FTS5 query: each term quoted, the last one a prefix match.
@@ -2016,6 +2352,85 @@ mod tests {
         assert!(db.search_messages("\"\"", 10).unwrap().is_empty());
         db.delete_conversation(&c.id).unwrap();
         assert!(db.search_messages("lifetimes", 10).unwrap().is_empty());
+    }
+
+    /// The file's schema version: it moves on every CREATE or DROP, so it shows a start that rewrote triggers.
+    fn schema_version(db: &Db) -> i64 {
+        db.with_conn(|c| c.query_row("PRAGMA schema_version", [], |r| r.get(0))).unwrap()
+    }
+
+    fn sync_triggers(db: &Db) -> Vec<String> {
+        db.with_conn(|c| {
+            c.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'sync\\_a_\\_%' ESCAPE '\\' ORDER BY name")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        })
+    }
+
+    /// pb-20261202-04: opening a database whose sync triggers are current writes nothing, so a second
+    /// connection that is writing is not held up by the open, and every connection has a busy timeout.
+    #[test]
+    fn opening_current_triggers_is_not_a_write_and_the_connection_waits_a_known_time() {
+        let dir = std::env::temp_dir().join(format!("pb-open-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.sqlite");
+        let first = Db::open(&path).unwrap();
+        assert_eq!(first.with_conn(|c| c.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))).unwrap(), 10_000);
+        let before = schema_version(&first);
+        let triggers = sync_triggers(&first);
+        assert_eq!(triggers.len(), 3 * crate::mesh::sync::TABLES.len());
+        drop(first);
+
+        let again = Db::open(&path).unwrap();
+        assert_eq!(schema_version(&again), before, "a start with current triggers rewrites no schema");
+        assert_eq!(sync_triggers(&again), triggers);
+
+        // A writer holds the file's write lock; the open must not wait for it.
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = std::time::Instant::now();
+        let third = Db::open(&path).unwrap();
+        let took = started.elapsed();
+        writer.execute_batch("COMMIT").unwrap();
+        assert!(took < std::time::Duration::from_millis(500), "the open waited {took:?} on another connection's write");
+        drop((again, third));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The compare is not a skip: a trigger that is missing or differs from what `TABLES` calls for is
+    /// rewritten at the next start, and the change capture works after it.
+    #[test]
+    fn a_missing_or_changed_sync_trigger_is_put_right_at_open() {
+        let dir = std::env::temp_dir().join(format!("pb-open-fix-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.sqlite");
+        let db = Db::open(&path).unwrap();
+        let triggers = sync_triggers(&db);
+        let clocks = |db: &Db| -> i64 { db.with_conn(|c| c.query_row("SELECT count(*) FROM sync_clock WHERE tbl = 'prompts'", [], |r| r.get(0))).unwrap() };
+        drop(db);
+        {
+            let conn = Connection::open(&path).unwrap();
+            // One gone (a migration that rebuilt a table does this), one with another body.
+            conn.execute_batch("DROP TRIGGER sync_ai_prompts; DROP TRIGGER sync_au_prompts;
+                 CREATE TRIGGER sync_au_prompts AFTER UPDATE ON prompts BEGIN SELECT 1; END;").unwrap();
+        }
+        let fixed = Db::open(&path).unwrap();
+        assert_eq!(sync_triggers(&fixed), triggers, "all of them are back");
+        let before = clocks(&fixed);
+        fixed.with_conn(|c| c.execute("INSERT INTO prompts (id, name, content, created_at, updated_at) VALUES ('p', 'n', 'c', 1, 1)", [])).unwrap();
+        assert!(clocks(&fixed) > before, "an insert is captured again");
+        let n = clocks(&fixed);
+        fixed.with_conn(|c| c.execute("UPDATE prompts SET content = 'd' WHERE id = 'p'", [])).unwrap();
+        assert!(clocks(&fixed) >= n);
+        let hlc_moved: i64 = fixed
+            .with_conn(|c| c.query_row("SELECT count(*) FROM sync_clock WHERE tbl = 'prompts' AND col = 'content' AND seq = (SELECT seq FROM sync_meta)", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(hlc_moved, 1, "the update is captured with the newest seq");
+        drop(fixed);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -21,7 +21,6 @@
 
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -209,25 +208,13 @@ fn apply_refresh(mut root: Value, scope: &str, access_token: &str, refresh_token
     Ok(root)
 }
 
-/// Atomically rewrite `path` (through a symlink, as dotfile setups use): a temp file in the same
-/// directory, owner-only, synced, then renamed over it.
+/// Atomically rewrite `path` (through a symlink, as dotfile setups use: the file it points at is replaced, the link
+/// stays): owner-only from creation, synced, then renamed over it. The write itself is `owner_file::write_atomic`.
 fn write_atomic(path: &Path, root: &Value) -> Result<()> {
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let parent = target.parent().ok_or_else(|| anyhow!("auth.json has no parent directory"))?;
-    let tmp = parent.join(format!(".auth.json.patchbay.{}.tmp", std::process::id()));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(&tmp).with_context(|| format!("write {}", tmp.display()))?;
-    f.write_all(&serde_json::to_vec_pretty(root)?).with_context(|| format!("write {}", tmp.display()))?;
-    f.sync_all().with_context(|| format!("sync {}", tmp.display()))?;
-    drop(f);
-    std::fs::rename(&tmp, &target).with_context(|| format!("replace {}", target.display()))?;
-    Ok(())
+    target.parent().ok_or_else(|| anyhow!("auth.json has no parent directory"))?;
+    crate::owner_file::write_atomic(&target, &serde_json::to_vec_pretty(root)?)
+        .with_context(|| format!("replace {}", target.display()))
 }
 
 /// Holds `auth.json.lock` until dropped (closing the file releases the lock).
@@ -369,8 +356,7 @@ async fn refresh_http(endpoint: &str, login: &Login) -> Result<TokenResponse> {
         if matches!(code.as_deref(), Some("invalid_grant") | Some("invalid_client")) {
             return Err(anyhow!("Grok login expired or was revoked — run `grok login` to sign in again"));
         }
-        let clipped: String = body.chars().take(300).collect();
-        return Err(anyhow!("Grok token refresh failed ({status}): {clipped}"));
+        return Err(anyhow!("Grok token refresh failed ({status}){}", patchbay_llm::errbody::detail(&body)));
     }
     resp.json::<TokenResponse>().await.context("parse Grok token refresh response")
 }
@@ -512,6 +498,29 @@ mod tests {
             assert!(refresh_http(&format!("{base}/token"), &login).await.is_err(), "{status}");
             assert_eq!((first.load(Ordering::SeqCst), second.load(Ordering::SeqCst)), (1, 0), "{status}: followed");
         }
+    }
+
+    /// The refresh error names the status and the short code, not the server's body, which can echo
+    /// the refresh token (pb-20261202-21); the debug flag puts the body back. The `invalid_grant`
+    /// sign-in message is unchanged.
+    #[tokio::test]
+    async fn the_refresh_error_hides_the_body_unless_the_debug_flag_is_on() {
+        let login = Login {
+            scope: "s".into(), access_token: "a".into(), refresh_token: "RSECRET".into(), expires_at_ms: None,
+            issuer: "i".into(), client_id: "c".into(), principal_type: None, principal_id: None,
+            user_id: "u".into(), team_id: None, team_name: None,
+        };
+        let base = crate::test_support::error_server(400, r#"{"error":"server_error","error_description":"refresh RSECRET-ECHOED rejected"}"#).await;
+        let e = format!("{:#}", refresh_http(&format!("{base}/token"), &login).await.err().expect("an error"));
+        if crate::test_support::error_bodies_debug_on() {
+            assert!(e.contains("RSECRET-ECHOED"), "flag on: {e}");
+        } else {
+            assert!(e.contains("400") && e.contains("code server_error") && !e.contains("ECHOED"), "{e}");
+            crate::test_support::with_error_bodies_debug("grok_auth::tests::the_refresh_error_hides_the_body_unless_the_debug_flag_is_on");
+        }
+        let expired = crate::test_support::error_server(400, r#"{"error":"invalid_grant"}"#).await;
+        let e = format!("{:#}", refresh_http(&format!("{expired}/token"), &login).await.err().expect("an error"));
+        assert!(e.contains("grok login"), "{e}");
     }
 
     /// Serialize tests that touch the process-wide cache or environment.
@@ -755,6 +764,33 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .count();
         assert_eq!(leftovers, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// pb-20261203-15: the shared helper keeps the old guarantees: a file left at a wider mode ends up 0600, a symlink
+    /// at a temp name is never followed, the link's target (not the link) is replaced and stays 0600.
+    #[cfg(unix)]
+    #[test]
+    fn a_wide_file_ends_up_owner_only_and_a_link_target_stays_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_home();
+        write_login(&dir, "a", "r", 1000);
+        let path = dir.join("auth.json");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (root, _) = read_login(&path).unwrap();
+        write_atomic(&path, &root).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600, "tightened by the replace");
+        // Through a dotfile-style link.
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        write_login(&real, "a", "r", 1000);
+        std::fs::set_permissions(real.join("auth.json"), std::fs::Permissions::from_mode(0o666)).unwrap();
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::os::unix::fs::symlink(real.join("auth.json"), home.join("auth.json")).unwrap();
+        write_atomic(&home.join("auth.json"), &root).unwrap();
+        assert!(std::fs::symlink_metadata(home.join("auth.json")).unwrap().file_type().is_symlink(), "the link stays");
+        assert_eq!(std::fs::metadata(real.join("auth.json")).unwrap().permissions().mode() & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

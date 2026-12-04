@@ -13,15 +13,36 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// full computer. Only the observer role may use it.
 pub const PROTOCOL_VERSION_OBSERVER: u32 = 2;
 
+/// What a phone with a scoped member record sends. Nodes that predate scopes require a lower
+/// version exactly and refuse it, rather than serving a limited phone as a full one. Only a
+/// remote (non-observer) member with a scope may use it.
+pub const PROTOCOL_VERSION_SCOPED: u32 = 3;
+
 /// The protocol version a node accepts from a peer announcing `role`. Only an observer speaks
 /// [`PROTOCOL_VERSION_OBSERVER`], and it must.
 pub fn expected_version(role: Option<&str>) -> u32 {
     if role == Some(crate::member::ROLE_OBSERVER) { PROTOCOL_VERSION_OBSERVER } else { PROTOCOL_VERSION }
 }
 
+/// Like [`expected_version`], for a peer whose signed member record carries a scope (`scoped`,
+/// derived from the record, never from the peer's claim): it speaks [`PROTOCOL_VERSION_SCOPED`],
+/// and must.
+pub fn expected_version_scoped(role: Option<&str>, scoped: bool) -> u32 {
+    if scoped { PROTOCOL_VERSION_SCOPED } else { expected_version(role) }
+}
+
+/// In `Hello::features`: this node enforces member scopes. A computer without it must not
+/// admit a scoped phone nor sync a mesh that has one, since it would serve it as a full member.
+pub const FEATURE_SCOPES: &str = "member-scopes";
+
 /// In `Hello::features`: this node enforces the observer role. A computer without it must not
 /// join a mesh that has observers, since it would treat their records as full members.
 pub const FEATURE_OBSERVER: &str = "observer-role";
+
+/// In `Hello::features`: this node honours a secret removal marker (`mesh_secrets` row with the
+/// `removed` digest). A computer without it keeps the key and re-seals it over the marker, so a removal
+/// is refused while any member has not announced this.
+pub const FEATURE_SECRET_REMOVAL: &str = "secret-removal";
 
 /// In `Hello::features`: this node serves remote members (see docs/design/mobile.md).
 pub const FEATURE_GATEWAY: &str = "remote-gateway";
@@ -117,6 +138,10 @@ pub struct LinkReport {
     /// observer while one is a member (its sync would treat the record as a full member).
     #[serde(default)]
     pub observer_role: bool,
+    /// The origin enforces member scopes. Older nodes omit it, so a gateway won't admit a
+    /// scoped phone while one is a member.
+    #[serde(default)]
+    pub scopes: bool,
     /// The origin's OS (`std::env::consts::OS`: "macos", "windows", "linux"), so a move can
     /// offer a folder in the target's form. Older nodes omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -185,6 +210,16 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn only_a_scoped_member_speaks_the_scoped_version() {
+        use crate::member::{ROLE_OBSERVER, ROLE_REMOTE};
+        assert_eq!(PROTOCOL_VERSION_SCOPED, 3);
+        for role in [None, Some(ROLE_REMOTE), Some(ROLE_OBSERVER), Some("anything")] {
+            assert_eq!(expected_version_scoped(role, true), PROTOCOL_VERSION_SCOPED, "{role:?}");
+            assert_eq!(expected_version_scoped(role, false), expected_version(role), "{role:?}");
+        }
+    }
+
     fn links(os: Option<&str>) -> Msg {
         Msg::Links(LinkReport {
             origin: "a".into(),
@@ -196,6 +231,7 @@ mod tests {
             app_version: Some("1.0.0".into()),
             remote_versions: BTreeMap::new(),
             observer_role: true,
+            scopes: true,
             os: os.map(str::to_owned),
         })
     }
