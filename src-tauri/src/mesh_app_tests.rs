@@ -6707,9 +6707,9 @@ async fn restart_member_failure_rollback_leaves_one_live_session() {
     let s1 = w1["sessionId"].as_str().unwrap().to_owned();
 
     // Trigger failure during start_agent in restart
-    crate::teams::FAIL_START_AGENT.store(true, std::sync::atomic::Ordering::SeqCst);
+    let failing = crate::teams::fail_start_agent_in(&a.state.data_dir);
     let err = teams::team_restart_member(&a.state, team.id.clone(), s1.clone()).await.unwrap_err();
-    crate::teams::FAIL_START_AGENT.store(false, std::sync::atomic::Ordering::SeqCst);
+    drop(failing);
     assert!(err.0.contains("simulated start_agent failure"), "{err:?}");
 
     // Rollback checks:
@@ -7207,4 +7207,27 @@ async fn a_mesh_question_answer_is_bound_to_its_session() {
     answer(json!({ "id": "owner", "requestId": "card", "answers": [] })).await.unwrap();
     assert!(rx.await.is_ok(), "the owner's answer reaches the card");
     assert!(!a.state.code.questions.lock().unwrap().contains_key("card"));
+}
+
+/// pb-20261204-07: a test's simulated `start_agent` failure belongs to its own state. It used to be a
+/// process-wide flag, so it also failed another parallel test's start ("simulated start_agent failure").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_simulated_start_failure_is_scoped_to_its_own_state() {
+    let (a, b) = (node("alpha-failstart"), node("bravo-failstart"));
+    let session = |n: &Node| {
+        let p = n.dir.join("proj");
+        repo(&p);
+        n.state.db.create_code_session(&p.to_string_lossy(), None, "grok", "default").unwrap().id
+    };
+    let (sa, sb) = (session(&a), session(&b));
+    let simulated = |r: &anyhow::Result<()>| format!("{r:?}").contains("simulated start_agent failure");
+    {
+        let _a_fails = crate::teams::fail_start_agent_in(&a.state.data_dir);
+        let ra = crate::teams::start_agent(&a.state, &sa).await;
+        assert!(simulated(&ra), "the state that asked for it fails: {ra:?}");
+        let rb = crate::teams::start_agent(&b.state, &sb).await;
+        assert!(!simulated(&rb), "another state's start is not failed by it: {rb:?}");
+    }
+    let ra = crate::teams::start_agent(&a.state, &sa).await;
+    assert!(!simulated(&ra), "the failure ends with its guard: {ra:?}");
 }
