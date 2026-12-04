@@ -1630,8 +1630,15 @@ async fn a_folders_phone_is_sent_the_live_state_of_its_own_sessions_only() {
     let before = sent(&s_in.id);
     emit(&a, &s_in.id, chunk("now outside"));
     emit(&a, &s_in.id, status("ready"));
+    emit(&a, &s_in.id, chunk("after move"));
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(sent(&s_in.id), before, "an event for a session that moved outside the roots was sent");
+    // By content too, so a late "still inside" event can never explain away a leak: nothing emitted
+    // after the move reaches the phone.
+    let carrying = |marker: &str| p.count(|_, e| e.to_string().contains(marker));
+    assert!(carrying("still inside") > 0, "control: the pre-move chunk's text is visible to this check");
+    assert_eq!(carrying("now outside"), 0, "the post-move chunk reached the phone");
+    assert_eq!(carrying("after move"), 0, "the second post-move chunk reached the phone");
 }
 
 /// A phone connected with full access and then narrowed to folders (a record that syncs in) loses
