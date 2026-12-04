@@ -2740,22 +2740,17 @@ impl Inner {
         if !observer {
             sec.set_max_message(handshake::MAX_MESSAGE);
         }
+        // Read before the state lock is taken: it asks the database.
+        let live_roots = match members::trusted_get(&self.db, &node, &self.me) {
+            Ok(Some(m)) => match Scope::from_record(m.scope.as_deref()) {
+                Ok(Scope::Folders(roots)) => Some(roots),
+                _ => None,
+            },
+            _ => None,
+        };
         let old = self.st.lock().unwrap().remotes.insert(
             node.clone(),
-            RemoteSess {
-                id,
-                tx: tx.clone(),
-                kill: kill.clone(),
-                subs: HashSet::new(),
-                observer,
-                live_roots: match members::trusted_get(&self.db, &node, &self.me) {
-                    Ok(Some(m)) => match Scope::from_record(m.scope.as_deref()) {
-                        Ok(Scope::Folders(roots)) => Some(roots),
-                        _ => None,
-                    },
-                    _ => None,
-                },
-            },
+            RemoteSess { id, tx: tx.clone(), kill: kill.clone(), subs: HashSet::new(), observer, live_roots },
         );
         if let Some(old) = old {
             old.kill.cancel();
