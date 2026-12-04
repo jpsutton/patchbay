@@ -151,9 +151,18 @@ permission mode, agent and model unless `agent` or `model` are passed.
   stops the OLD desk from creating (protocol only). Depth counts only non-successor hops up the
   `created_by` chain, so a desk and all its successors stay at depth 0 and their ordinary children are
   depth 1 as usual; only a session at effective depth 0 may name a successor ("only a desk started by a
-  person can name a successor"). `created_by` is the immediate predecessor (audit); the permission mode
-  ceiling flows down `created_by` as for any child; if `created_by` is cleared the session is a plain
-  root at depth 0 and keeps its `lineage`. Waking a stopped successor is not capped. Stored as
+  person can name a successor").
+  A creator that was deleted leaves its children's `created_by` dangling: an ordinary child of a deleted
+  creator can't create ("its creator no longer exists, so its depth can't be checked"; the creator might
+  have been at depth 1), while a successor whose predecessor was deleted still can (the predecessor was
+  depth 0, since only depth 0 names a successor). `created_by` is the immediate predecessor (audit); the permission mode
+  ceiling flows down `created_by` as for any child; when a failed create's leftover can't be
+  deleted, its `created_by` is pointed at a never-existing `cleared:<id>` (not NULL, which would read as a
+  root): it stops counting toward its creator's cap and its lineage's, and can't create (fails closed like a
+  deleted creator). A team restart's replacement inherits the old session's `created_by`, successor purpose
+  and lineage (a root hands its own id on as the lineage), so it keeps its depth and its place. Limit: a
+  restart isn't serialised with the lineage lock (its own rollback restores the old session under it), so a
+  restore of the old desk racing the restart can briefly leave a third unarchived desk; archive the extra one. Waking a stopped successor is not capped. Stored as
   `code_sessions.created_purpose` (NULL = ordinary) and `lineage`, not mesh-synced, like `created_by`.
   Any other `purpose` value is refused.
   Limit: the rule is enforced on the creator's own node (create and local restore). An archive or restore
