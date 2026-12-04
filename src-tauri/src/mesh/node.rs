@@ -2124,10 +2124,11 @@ impl Inner {
         }
         // Everything that can still refuse comes BEFORE the admission is stored: a refused joiner leaves
         // no row. A phone gets no data key: it holds no secrets and syncs nothing.
-        let data_key = match role {
-            Some(_) => String::new(),
-            None => self.data_key().ok_or_else(|| anyhow!("no mesh data key"))?.encode(),
-        };
+        // A computer with no data key to hand over is refused here, before the write; the key itself is read
+        // again right before the send (a rotation in between must not hand the joiner a stale one).
+        if role.is_none() {
+            self.data_key().ok_or_else(|| anyhow!("no mesh data key"))?;
+        }
         // A sync may have stored a gated record since the checks above: the list the joiner is sent
         // must pass, judged in the same transaction as the write (a computer only; a phone enforces
         // nothing of the others).
@@ -2157,6 +2158,10 @@ impl Inner {
             now
         } else {
             recs
+        };
+        let data_key = match role {
+            Some(_) => String::new(),
+            None => self.data_key().ok_or_else(|| anyhow!("no mesh data key"))?.encode(),
         };
         tx.send(Msg::Admitted { members: recs, data_key }).map_err(|_| anyhow!("the node disconnected"))?;
         Ok(())
