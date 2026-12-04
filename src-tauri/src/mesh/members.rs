@@ -171,6 +171,63 @@ pub fn trusted_admitted_at(db: &Db, node_id: &str, me: &str) -> Result<Option<i6
     Ok(patchbay_mesh::member::trusted_baseline(&of_mesh, me).into_iter().find(|m| m.node_id == node_id).map(|m| m.admitted_at))
 }
 
+/// Store an admission this node, as the host of a join, was just handed: only if it verifies against
+/// the members it trusts (`verify_incoming`: the approver's chain, unchanged keys, the founder's
+/// root), and only if it is STRICTLY newer than the trusted record of the same node, removed or not.
+/// An older (or equal) approval that was delayed or replayed would otherwise overwrite a newer
+/// admission, a removal, or a narrower scope, and widen what the phone may do on this host. The
+/// check and the write share one transaction, so a removal that syncs in between cannot be written
+/// over. Trust is read through `trusted_baseline` only.
+pub fn admit_checked(db: &Db, rec: &Member, me: &str) -> Result<()> {
+    let refuse = |why: &str| {
+        tracing::warn!("mesh: refused the admission of {}: {why}", rec.node_id);
+        anyhow::anyhow!("the admission of {} was refused: {why}", rec.node_id)
+    };
+    db.with_conn(|c| {
+        let tx = c.transaction()?;
+        let of_mesh: Vec<Member> = list_in(&tx)?.into_iter().filter(|m| m.mesh_id == rec.mesh_id).collect();
+        let trusted = patchbay_mesh::member::trusted_baseline(&of_mesh, me);
+        // Rows of this mesh are stored but none can be trusted: nothing here can judge the record.
+        if !of_mesh.is_empty() && trusted.is_empty() {
+            return Err(refuse("this node has no trusted members"));
+        }
+        if let Some(k) = trusted.iter().find(|k| k.node_id == rec.node_id) {
+            if rec.admitted_at <= k.admitted_at {
+                return Err(refuse("it is not newer than the record this node holds"));
+            }
+        }
+        match patchbay_mesh::member::verify_incoming(&trusted, rec) {
+            Ok(true) => {}
+            Ok(false) => return Err(refuse("its approver is not known here")),
+            Err(e) => return Err(refuse(&format!("{e:#}"))),
+        }
+        // The approver was checked before this call; a removal that committed since still counts.
+        if trusted.iter().find(|m| m.node_id == rec.approver).is_none_or(|a| a.is_removed()) {
+            return Err(refuse("its approver is not an active member"));
+        }
+        upsert_in(&tx, rec)?;
+        Ok(tx.commit()?)
+    })
+}
+
+/// Sign `node_id`'s removal over the record this node holds NOW and store it, in one transaction
+/// (the same one [`admit_checked`] runs in), so a concurrent admission is never rolled back to the
+/// older admission time a removal read earlier would carry. `None` = already removed; an error
+/// when `node_id` is no member.
+pub fn remove_member(db: &Db, node_id: &str, by_id: &str, by: &patchbay_mesh::keys::Identity) -> Result<Option<Member>> {
+    db.with_conn(|c| {
+        let tx = c.transaction()?;
+        let mut m = get_in(&tx, node_id)?.ok_or_else(|| anyhow::anyhow!("not a member"))?;
+        if m.is_removed() {
+            return Ok(None);
+        }
+        m.mark_removed(by_id, by);
+        upsert_in(&tx, &m)?;
+        tx.commit()?;
+        Ok(Some(m))
+    })
+}
+
 /// Check a record against the members this node already trusts. `Ok(false)` = its approver isn't
 /// known here yet.
 pub fn verify_record(db: &Db, m: &Member) -> Result<bool> {
@@ -254,6 +311,92 @@ mod tests {
         upsert(&db, &forged).unwrap();
         assert_eq!(trusted_admitted_at(&db, "x", "f").unwrap(), None);
     }
+    #[test]
+    fn a_stale_or_equal_approval_never_overwrites_a_newer_record_a_removal_or_a_narrower_scope() {
+        use patchbay_mesh::member::ROLE_REMOTE;
+        let (f, p) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let founder = Member::admit("f", &f, "mesh", "f", "founder", &f.sign_pub_hex(), "n", None);
+        let pk = p.sign_pub_hex();
+        let tick = || std::thread::sleep(std::time::Duration::from_millis(3));
+        // The approval that was delayed: signed first, so older than everything below.
+        let stale_unscoped = Member::admit("f", &f, "mesh", "p", "phone", &pk, "n", Some(ROLE_REMOTE));
+        tick();
+        let scoped = Member::admit_scoped("f", &f, "mesh", "p", "phone", &pk, "n", Some(ROLE_REMOTE), Some("own"));
+        let bytes = |db: &Db| serde_json::to_string(&get(db, "p").unwrap()).unwrap();
+
+        // Newer scoped record stored: the older, unscoped approval would widen the phone. Refused, row unchanged.
+        let db = temp_db();
+        store_admitted(&db, &[founder.clone(), scoped.clone()], "f").unwrap();
+        let before = bytes(&db);
+        let err = admit_checked(&db, &stale_unscoped, "f").unwrap_err();
+        assert!(format!("{err:#}").contains("not newer"), "{err:#}");
+        assert_eq!(bytes(&db), before, "stored row byte-unchanged");
+        assert!(admit_checked(&db, &scoped, "f").is_err(), "the same record again is not newer");
+        assert_eq!(bytes(&db), before);
+
+        // A stored removal is not undone by an older or equal approval either.
+        let db = temp_db();
+        let mut gone = scoped.clone();
+        gone.mark_removed("f", &f);
+        store_admitted(&db, &[founder.clone(), gone.clone()], "f").unwrap();
+        let before = bytes(&db);
+        assert!(admit_checked(&db, &stale_unscoped, "f").is_err());
+        assert!(admit_checked(&db, &scoped, "f").is_err());
+        assert_eq!(bytes(&db), before, "the removal is untouched");
+
+        // A valid, strictly newer re-admission still works, over a removal and over a live record.
+        tick();
+        let again = Member::admit("f", &f, "mesh", "p", "phone", &pk, "n", Some(ROLE_REMOTE));
+        admit_checked(&db, &again, "f").unwrap();
+        assert!(!get(&db, "p").unwrap().unwrap().is_removed());
+        assert_eq!(get(&db, "p").unwrap().unwrap().admitted_at, again.admitted_at);
+        tick();
+        let narrowed = Member::admit_scoped("f", &f, "mesh", "p", "phone", &pk, "n", Some(ROLE_REMOTE), Some("own"));
+        admit_checked(&db, &narrowed, "f").unwrap();
+        assert!(get(&db, "p").unwrap().unwrap().is_scoped());
+
+        // An approval whose approver this node does not know, or one for another mesh's members, stores nothing.
+        let stranger = Identity::generate().unwrap();
+        let by_stranger = Member::admit("zz", &stranger, "mesh", "q", "phone", &stranger.sign_pub_hex(), "n", Some(ROLE_REMOTE));
+        assert!(admit_checked(&db, &by_stranger, "f").is_err());
+        assert!(get(&db, "q").unwrap().is_none());
+    }
+
+    #[test]
+    fn removal_is_signed_over_the_current_record_and_a_removed_approver_approves_nothing() {
+        use patchbay_mesh::member::ROLE_REMOTE;
+        let (f, h, p) = (Identity::generate().unwrap(), Identity::generate().unwrap(), Identity::generate().unwrap());
+        let pk = p.sign_pub_hex();
+        let tick = || std::thread::sleep(std::time::Duration::from_millis(3));
+        let founder = Member::admit("f", &f, "mesh", "f", "founder", &f.sign_pub_hex(), "n", None);
+        let helper = Member::admit("f", &f, "mesh", "h", "helper", &h.sign_pub_hex(), "n", None);
+        let t1 = Member::admit("f", &f, "mesh", "p", "phone", &pk, "n", Some(ROLE_REMOTE));
+        tick();
+        let t2 = Member::admit("f", &f, "mesh", "p", "phone", &pk, "n", Some(ROLE_REMOTE));
+        tick();
+        let t3 = Member::admit("f", &f, "mesh", "p", "phone", &pk, "n", Some(ROLE_REMOTE));
+        let db = temp_db();
+        store_admitted(&db, &[founder.clone(), helper.clone(), t1.clone()], "f").unwrap();
+        // The newer admission lands, then a removal: it is signed over T3, not over the T1 read earlier.
+        admit_checked(&db, &t3, "f").unwrap();
+        let gone = remove_member(&db, "p", "f", &f).unwrap().expect("removed now");
+        assert_eq!(gone.admitted_at, t3.admitted_at);
+        assert!(remove_member(&db, "p", "f", &f).unwrap().is_none(), "already removed");
+        assert!(remove_member(&db, "nobody", "f", &f).is_err());
+        // The delayed approval between T1 and T3 cannot undo it.
+        let before = serde_json::to_string(&get(&db, "p").unwrap()).unwrap();
+        assert!(admit_checked(&db, &t2, "f").is_err());
+        assert_eq!(serde_json::to_string(&get(&db, "p").unwrap()).unwrap(), before);
+
+        // An approver removed since the host's own check approves nothing.
+        remove_member(&db, "h", "f", &f).unwrap();
+        tick();
+        let by_removed = Member::admit("h", &h, "mesh", "q", "phone2", &p.sign_pub_hex(), "n", Some(ROLE_REMOTE));
+        let err = admit_checked(&db, &by_removed, "f").unwrap_err();
+        assert!(format!("{err:#}").contains("approver"), "{err:#}");
+        assert!(get(&db, "q").unwrap().is_none());
+    }
+
     #[test]
     fn a_list_from_a_host_whose_founder_was_removed_by_a_descendant_still_joins() {
         let (f, a) = (Identity::generate().unwrap(), Identity::generate().unwrap());
