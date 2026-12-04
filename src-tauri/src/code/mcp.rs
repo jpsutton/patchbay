@@ -113,21 +113,30 @@ pub fn save(db: &Db, id: Option<String>, name: &str, enabled: bool, mut cfg: Mcp
 }
 
 pub fn delete(db: &Db, id: &str) -> Result<()> {
+    // The secrets of this server as they are now, to put back if one of them will not leave the keychain.
+    let mut removed: Vec<(String, String)> = Vec::new();
     let mut failed = Ok(());
     if let Some(s) = db.list_mcp_servers()?.into_iter().find(|s| s.id == id)
         && let Ok(cfg) = serde_json::from_value::<McpConfig>(s.config)
     {
         for (section, list) in [("env", &cfg.env), ("header", &cfg.headers)] {
             for kv in list.iter().filter(|kv| kv.secret) {
-                // Try every secret, then refuse: a server whose secret is still in the keychain stays
-                // listed, so the user can remove it again.
-                if let Err(e) = providers::keyring_delete(&secret_account(id, section, &kv.name)).into_result() {
-                    failed = Err(e);
+                let account = secret_account(id, section, &kv.name);
+                let value = providers::keyring_get(&account);
+                match providers::keyring_delete(&account).into_result() {
+                    Ok(()) => removed.extend(value.map(|v| (account, v))),
+                    Err(e) => failed = Err(e),
                 }
             }
         }
     }
-    failed?;
+    if failed.is_err() {
+        // The server stays listed, so it must keep working: restore what was already removed.
+        for (account, value) in removed {
+            let _ = providers::keyring_set(&account, &value);
+        }
+        return failed;
+    }
     db.delete_mcp_server(id)
 }
 
@@ -287,6 +296,29 @@ mod tests {
         delete(&db, &s.id).unwrap();
         assert!(db.list_mcp_servers().unwrap().is_empty());
         assert_eq!(providers::keyring_get(&account), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A server that stays listed after a failed delete must keep ALL its secrets, not just those the keychain refused.
+    #[test]
+    fn a_failed_server_delete_puts_back_the_secrets_it_had_already_removed() {
+        providers::set_keyring_scope(Some("pb-test".into())).unwrap();
+        let dir = std::env::temp_dir().join(format!("pb-mcp-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("db.sqlite")).unwrap();
+        let kv = |n: &str, v: &str| KeyValue { name: n.into(), value: v.into(), secret: true, ..Default::default() };
+        let cfg = McpConfig { transport: "stdio".into(), command: "x".into(), env: vec![kv("A", "value-a"), kv("B", "value-b")], ..Default::default() };
+        let s = save(&db, None, "two-secrets", true, cfg).unwrap();
+        let (a, b) = (secret_account(&s.id, "env", "A"), secret_account(&s.id, "env", "B"));
+        // The first secret leaves the keychain, the second is refused: the first must come back.
+        crate::secret_vault::fail_one_vault_write_after(1);
+        let err = delete(&db, &s.id).unwrap_err().to_string();
+        assert!(err.starts_with("could not remove from the keychain"), "{err}");
+        assert_eq!(providers::keyring_get(&a).as_deref(), Some("value-a"), "restored");
+        assert_eq!(providers::keyring_get(&b).as_deref(), Some("value-b"), "never removed");
+        assert!(db.list_mcp_servers().unwrap().iter().any(|m| m.id == s.id), "the server stays listed");
+        delete(&db, &s.id).unwrap();
+        assert_eq!((providers::keyring_get(&a), providers::keyring_get(&b)), (None, None));
         let _ = std::fs::remove_dir_all(dir);
     }
 

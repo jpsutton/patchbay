@@ -64,12 +64,20 @@ static MEMORY: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 thread_local! {
     /// Writes to the combined item fail on this thread (tests of callers that use the process keychain).
     static FAIL_VAULT_WRITES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// This many more writes work on this thread, then ONE fails and writes work again.
+    static FAIL_VAULT_WRITE_AFTER: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// Make this thread's writes to the combined item fail (true) or work again (false).
 #[cfg(test)]
 pub(crate) fn fail_vault_writes_on_this_thread(on: bool) {
     FAIL_VAULT_WRITES.with(|f| f.set(on));
+}
+
+/// Let `n` writes to the combined item work on this thread, fail the next one, then work again.
+#[cfg(test)]
+pub(crate) fn fail_one_vault_write_after(n: u32) {
+    FAIL_VAULT_WRITE_AFTER.with(|f| f.set(Some(n)));
 }
 
 #[cfg(test)]
@@ -79,8 +87,17 @@ impl Raw for Os {
     }
 
     fn set(&self, account: &str, value: &str) -> Result<(), String> {
-        if account.starts_with(VAULT) && FAIL_VAULT_WRITES.with(|f| f.get()) {
-            return Err("write refused".into());
+        if account.starts_with(VAULT) {
+            if FAIL_VAULT_WRITES.with(|f| f.get()) {
+                return Err("write refused".into());
+            }
+            if let Some(n) = FAIL_VAULT_WRITE_AFTER.with(|f| f.get()) {
+                if n == 0 {
+                    FAIL_VAULT_WRITE_AFTER.with(|f| f.set(None));
+                    return Err("write refused".into());
+                }
+                FAIL_VAULT_WRITE_AFTER.with(|f| f.set(Some(n - 1)));
+            }
         }
         MEMORY.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(account.to_owned(), value.to_owned());
         Ok(())

@@ -302,19 +302,17 @@ async fn save_provider(state: &AppState, input: ProviderInput) -> CmdResult<Prov
     if p.auth_mode == db::AuthMode::AntigravityLogin {
         antigravity_auth::check(p.gemini_home.as_deref()).await?;
     }
-    state.db.upsert_provider(&p, None)?;
-    if matches!(p.auth_mode, db::AuthMode::ClaudeLogin | db::AuthMode::GrokLogin | db::AuthMode::AntigravityLogin) {
+    let drop_key = matches!(p.auth_mode, db::AuthMode::ClaudeLogin | db::AuthMode::GrokLogin | db::AuthMode::AntigravityLogin)
+        || input.api_key.as_deref() == Some("");
+    // Before the row is saved: a keychain that will not let go fails the save with the old settings intact.
+    if drop_key {
         providers::delete_key(&p.id).into_result()?;
+    }
+    state.db.upsert_provider(&p, None)?;
+    if drop_key {
         state.db.clear_inline_key(&p.id)?;
-    } else {
-        match input.api_key.as_deref() {
-            Some("") => {
-                providers::delete_key(&p.id).into_result()?;
-                state.db.clear_inline_key(&p.id)?;
-            }
-            Some(k) => providers::store_key(&state.db, &p, k.trim())?,
-            None => {}
-        }
+    } else if let Some(k) = input.api_key.as_deref() {
+        providers::store_key(&state.db, &p, k.trim())?;
     }
     state.mesh.secrets_changed();
     let saved = providers::list_with_key_flag(&state.db)?
@@ -344,9 +342,16 @@ async fn set_provider_extras(
 }
 
 async fn delete_provider(state: &AppState, id: String) -> CmdResult<()> {
-    // A key that could not be removed keeps its provider, so the user can try again.
+    // A key that could not be removed keeps its provider, so the user can try again; and a provider kept
+    // because its extras would not go gets its key back, so it still works.
+    let key = providers::keyring_get(&id);
     providers::delete_key(&id).into_result()?;
-    providers::delete_provider_with(&state.db, &providers::Keyring, &id)?;
+    if let Err(e) = providers::delete_provider_with(&state.db, &providers::Keyring, &id) {
+        if let Some(k) = key {
+            let _ = providers::keyring_set(&id, &k);
+        }
+        return Err(e.into());
+    }
     state.mesh.secrets_changed();
     Ok(())
 }
