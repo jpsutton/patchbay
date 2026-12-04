@@ -345,12 +345,16 @@ impl<R: Raw> Store<R> {
                 let had = m.remove(account).is_some();
                 if had && !self.commit(m, &before) {
                     g.vault = None;
+                    warn(format!("secrets: could not remove {account} from the keychain item {}", self.vault_account));
                     return Deleted::Failed("the combined keychain item could not be updated".into());
                 }
                 had
             }
             // Unreadable, or not ours: the key may still be in it, so nothing is removed.
-            _ => return Deleted::Failed("the combined keychain item could not be read".into()),
+            _ => {
+                warn(format!("secrets: not removing {account}: the keychain item {} could not be read", self.vault_account));
+                return Deleted::Failed("the combined keychain item could not be read".into());
+            }
         };
         let mut had_old = false;
         if g.fallback {

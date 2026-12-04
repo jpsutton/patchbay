@@ -85,7 +85,7 @@ impl KeyStore for OsKeyStore {
     }
 
     fn delete(&self, account: &str) {
-        // The mesh key store reports nothing; the keychain store logs a failure itself.
+        // The mesh key store reports nothing; callers that must know use `Store::delete`.
         let _ = crate::providers::keyring_delete(&self.keyring_account(account));
         let mut m = self.read_fallback();
         if m.remove(account).is_some() {

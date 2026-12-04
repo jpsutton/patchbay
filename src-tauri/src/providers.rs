@@ -461,8 +461,11 @@ impl crate::mesh::keys::KeyStore for Keyring {
         keyring_set(account, value)
     }
     fn delete(&self, account: &str) {
-        // The mesh's key store has no way to report it; the store already logged a failure.
+        // Callers that must know use `delete_checked`; this one is for the mesh's cleanup.
         let _ = keyring_delete(account);
+    }
+    fn delete_checked(&self, account: &str) -> Result<(), String> {
+        keyring_delete(account).into_result().map_err(|e| e.to_string())
     }
 }
 
@@ -505,7 +508,8 @@ pub fn set_extras(
         query: merge(&provider.kind, query, &old.query, "query parameter", false)?,
     };
     if next == Extras::default() {
-        keys.delete(&extras_account(provider_id));
+        // The names are only cleared once the secrets are really gone, or the UI says they are while they come back.
+        keys.delete_checked(&extras_account(provider_id)).map_err(|e| anyhow!(e))?;
     } else if !keys.set(&extras_account(provider_id), &serde_json::to_string(&next)?) {
         bail!("no keyring is available, and header values are never stored in the database");
     }
@@ -513,15 +517,16 @@ pub fn set_extras(
 }
 
 /// Remove a provider's extras (with the provider).
-pub fn delete_extras(keys: &dyn crate::mesh::keys::KeyStore, provider_id: &str) {
-    keys.delete(&extras_account(provider_id));
+pub fn delete_extras(keys: &dyn crate::mesh::keys::KeyStore, provider_id: &str) -> Result<()> {
+    keys.delete_checked(&extras_account(provider_id)).map_err(|e| anyhow!(e))
 }
 
 /// Delete a provider: its extras leave the keyring first, then the row (and its names) go.
 /// A node that learns of the deletion by sync does not run this, so its keyring entry stays (known
 /// limit, no cross-node cleanup in v1).
 pub fn delete_provider_with(db: &crate::db::Db, keys: &dyn crate::mesh::keys::KeyStore, provider_id: &str) -> Result<()> {
-    delete_extras(keys, provider_id);
+    // A keychain that will not let go of the extras keeps the provider listed: retry, rather than orphan them.
+    delete_extras(keys, provider_id)?;
     db.delete_provider(provider_id)
 }
 
@@ -1467,6 +1472,27 @@ mod tests {
         assert!(!shown.contains(HEADER_SECRET) && !shown.contains("2024-10-21") && !shown.contains("the-key"), "{shown}");
         let none = Resolved { extras: Extras::default(), ..r };
         assert!(llm_config(&none).extra_headers.is_empty() && llm_config(&none).extra_query.is_empty());
+    }
+
+    /// pb-20261203-25: extras are keychain secrets too; a delete that fails is an error and keeps the provider.
+    #[test]
+    fn extras_that_will_not_leave_the_keychain_fail_clearing_and_deleting_the_provider() {
+        use super::*;
+        use crate::secret_vault::{fail_vault_writes_on_this_thread as fail, Os, Raw};
+        let (db, dir) = provider_in_temp_db();
+        assert!(Keyring.set(&extras_account("azure"), "{\"headers\":[],\"query\":[]}"));
+        Os.set(&scoped(&extras_account("azure")), "old-extras").unwrap();
+        fail(true);
+        let clear = set_extras(&db, &Keyring, "azure", &[], &[]).unwrap_err().to_string();
+        let del = delete_provider_with(&db, &Keyring, "azure").unwrap_err().to_string();
+        fail(false);
+        assert!(clear.starts_with("could not remove from the keychain"), "{clear}");
+        assert!(del.starts_with("could not remove from the keychain"), "{del}");
+        assert!(db.get_provider("azure").unwrap().is_some(), "the provider stays listed");
+        assert_eq!(Os.get(&scoped(&extras_account("azure"))), Ok(Some("old-extras".into())), "the old item stays");
+        delete_provider_with(&db, &Keyring, "azure").unwrap();
+        assert!(db.get_provider("azure").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
