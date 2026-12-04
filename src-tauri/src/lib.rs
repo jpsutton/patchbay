@@ -118,6 +118,8 @@ impl AppState {
         emit: mesh::node::UiSink,
     ) -> Self {
         claude_auth::warn_unmodelled_env();
+        #[cfg(test)]
+        test_support::isolate_agent_world();
         // The public base URL for share links is a per-node setting (default loopback). Phase 2
         // can point it at the gateway proxy without changing the share mechanism.
         let base_url = db
