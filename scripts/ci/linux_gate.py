@@ -346,7 +346,10 @@ def main():
                         "-e", f"CARGO_BUILD_JOBS={os.environ.get('CARGO_BUILD_JOBS', '6')}", "-e", "CARGO_TERM_COLOR=never",
                         "-e", "GITHUB_ACTIONS=true", image, "bash", "-c", inner], env=env, input=files, text=True)
     slot.close()
-    sweep_and_trim(env, image, args.colima_profile, path_packages(repo, files))
+    try:  # housekeeping: nothing in it may cost the verdict line
+        sweep_and_trim(env, image, args.colima_profile, path_packages(repo, files))
+    except Exception as e:
+        print(f"linux: sweep skipped: {e}", flush=True)
     target_lock.close()
     if r.returncode == 0 and tree_state(repo, tree_files(repo)) != state:
         return verdict("FAIL", t0, "the worktree changed during the run, so the result is not for one tree")

@@ -134,6 +134,25 @@ class LinuxGate(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in inc.iterdir()), ["kept-ddd", "patchbay-bbb"])
         self.assertEqual(n, 4)
 
+    def test_a_crashing_sweep_still_prints_the_verdict(self):
+        import io, os, subprocess, tempfile
+        from contextlib import redirect_stdout
+        d = Path(tempfile.mkdtemp())
+        (d / "scripts/ci").mkdir(parents=True)
+        (d / "scripts/ci/deps-ubuntu.sh").write_text("packages=(\n  a\n)\n")
+        ok = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", ["x", "--repo", str(d), "--cmd", "true"]), \
+                mock.patch.dict(os.environ, {"PATCHBAY_GATE_LOCK_DIR": tempfile.mkdtemp(), "CARGO_SLOT_ROOT": tempfile.mkdtemp()}), \
+                mock.patch.object(linux_gate, "ensure_docker", return_value={}), \
+                mock.patch.object(linux_gate.subprocess, "run", return_value=ok), \
+                mock.patch.object(linux_gate, "sweep_and_trim", side_effect=FileNotFoundError("colima")), \
+                redirect_stdout(out):
+            self.assertEqual(linux_gate.main(), 0)
+        lines = out.getvalue().splitlines()
+        self.assertIn("linux: sweep skipped: colima", lines)
+        self.assertTrue(lines[-1].startswith("linux: PASS"), lines[-1])
+
     def test_sweep_needs_the_run_stamp(self):
         import tempfile
         with self.assertRaises(OSError):
