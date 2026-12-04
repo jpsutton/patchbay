@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::chat::{self, ChatEvent};
 use crate::mesh::members;
 use crate::mesh::remote::{EV_CHAT, Live};
-use patchbay_mesh::scope::{Need, Principal, Scope, class_of_call};
+use patchbay_mesh::scope::{Need, Principal, Scope, class_of_call, lexically_under};
 use crate::{AppState, MeshRpc, attachments, code_attach_local, prefs, providers, remote_host, spawn_chat};
 
 /// Code commands a phone may send, each naming its session in `id`.
@@ -119,6 +119,32 @@ pub(crate) fn scope_allows(db: &crate::db::Db, from: &str, scope: &Scope, method
             patchbay_mesh::scope::Class::Chat if method == "remote.streams" => {}
             _ => owned_chat(conversation_target(method, params))?,
         },
+        // `folders`: the session, or the folder a new one is made in, has to be inside the roots. The
+        // gateway can only compare text, so this is the early turn-away; the host canonicalizes.
+        Need::InRoots => match class {
+            patchbay_mesh::scope::Class::Create => {
+                let cwd = params["cwd"].as_str().ok_or_else(deny)?;
+                if !lexically_under(scope.roots(), cwd) {
+                    bail!("that folder is outside this device's folders");
+                }
+            }
+            // An attachment is judged by who uploaded it, below; a share has no session to judge.
+            patchbay_mesh::scope::Class::ReadSession if matches!(method, "remote.thumbnail" | "mesh.file") => {}
+            patchbay_mesh::scope::Class::ReadSession if method == "remote.share_get" => return Err(deny()),
+            _ => session_in_roots(db, scope, session_target(method, params).ok_or_else(deny)?)?,
+        },
+    }
+    // v1: a `folders` device is not shown the status of every session, only those its index lists.
+    if matches!(scope, Scope::Folders(_)) && method == "remote.session_status" {
+        return Err(deny());
+    }
+    // A folder it asks to look into is turned away early when its text is outside the roots.
+    if matches!(scope, Scope::Folders(_)) && matches!(method, "remote.list_dirs" | "fs.dirs") {
+        if let Some(path) = params["path"].as_str().filter(|p| !p.is_empty()) {
+            if !lexically_under(scope.roots(), path) {
+                bail!("that folder is outside this device's folders");
+            }
+        }
     }
     // A limited device never chooses an approval mode: a new session takes the host's preference.
     if method == "remote.create_code_session" || method == "code.create" {
@@ -176,21 +202,40 @@ pub(crate) fn scope_allows(db: &crate::db::Db, from: &str, scope: &Scope, method
             if topic == crate::mesh::remote::TOPIC_INDEX {
                 continue;
             }
-            if topic.starts_with("session:") {
-                // Reads of any session: allowed exactly when ReadSession is.
-                if scope.need(patchbay_mesh::scope::Class::ReadSession) != Need::Allow {
-                    return Err(deny());
+            if let Some(session) = topic.strip_prefix("session:") {
+                // Reads of a session: allowed exactly when ReadSession is, for `folders` inside its roots.
+                match scope.need(patchbay_mesh::scope::Class::ReadSession) {
+                    Need::Allow => {}
+                    Need::InRoots => session_in_roots(db, scope, session)?,
+                    Need::Deny | Need::Owned => return Err(deny()),
                 }
             } else if let Some(conv) = topic.strip_prefix("chat:") {
                 match scope.need(patchbay_mesh::scope::Class::Chat) {
                     Need::Allow => {}
                     Need::Owned => owned_chat(Some(conv))?,
-                    Need::Deny => return Err(deny()),
+                    Need::Deny | Need::InRoots => return Err(deny()),
                 }
             } else {
                 return Err(deny());
             }
         }
+    }
+    Ok(())
+}
+
+/// Whether session `id` is in a `folders` scope: its folder, as the host recorded it, is inside the
+/// roots by text. A session not synced here yet is refused.
+fn session_in_roots(db: &crate::db::Db, scope: &Scope, id: &str) -> Result<()> {
+    let s = db.get_code_session(id)?.ok_or_else(|| anyhow!("that session isn't one this device can reach"))?;
+    if !lexically_under(scope.roots(), &s.cwd) {
+        bail!("that session isn't in this device's folders");
+    }
+    // A session this node hosts is also resolved here, so a link inside a root that leads out does not
+    // let its transcript be read through the gateway; one hosted elsewhere is judged by the host on
+    // every call to it, and here only by the text it was recorded with.
+    if s.host_node.as_deref().is_none_or(|h| h == db.node_id()) {
+        crate::confine::confine_to_roots(scope.roots(), std::path::Path::new(&s.cwd))
+            .map_err(|e| anyhow!("that session isn't in this device's folders: {e:#}"))?;
     }
     Ok(())
 }
@@ -202,33 +247,70 @@ pub(crate) fn scope_gate(db: &crate::db::Db, from: &str, method: &str, params: &
     scope_allows(db, from, &scope, method, params)
 }
 
-/// What a host re-checks for a forwarded call that names a phone in `origin`: the attested scope
-/// (the gateway's reading of the phone's record) AND the phone's own record from this host's trusted
-/// members; the more restrictive wins. An attested scope with no verified record here is refused
-/// ("not synced yet"), as is a call with no attestation (the gateway's `all`) for a phone with none.
-pub(crate) fn host_gate(db: &crate::db::Db, method: &str, params: &Value) -> Result<()> {
-    let Some(origin) = params["origin"].as_str() else { return Ok(()) };
+/// The scopes a host holds a forwarded call to: the phone's own trusted record AND the scope the
+/// gateway attested; the more restrictive wins, so each must permit the call (for `folders`, a path
+/// has to be under the roots of both). No verified record here (not synced yet, removed, never
+/// verified) is an error, attested or not: a gateway's word that the phone has full access is not
+/// enough. A call with no phone origin is not a phone's, and has none.
+fn host_scopes(db: &crate::db::Db, params: &Value) -> Result<Vec<Scope>> {
+    let Some(origin) = params["origin"].as_str() else { return Ok(Vec::new()) };
     let me = db.node_id();
-    let record = members::trusted_get(db, origin, &me)?;
-    let attested = match params["scope"].as_str() {
-        Some(t) => Some(Scope::parse(t).map_err(|e| anyhow!("unreadable scope attested ({e})"))?),
-        None => None,
-    };
-    // No verified record here (not synced yet, removed, never verified) is refused, attested or not:
-    // a gateway's word that the phone has full access is not enough on its own.
-    if record.is_none() {
-        bail!("this device's record hasn't synced to this computer yet");
+    let record = members::trusted_get(db, origin, &me)?
+        .ok_or_else(|| anyhow!("this device's record hasn't synced to this computer yet"))?;
+    let own = Scope::from_record(record.scope.as_deref()).map_err(|e| anyhow!("unreadable scope on record ({e})"))?;
+    let mut scopes = vec![own];
+    if let Some(t) = params["scope"].as_str() {
+        scopes.push(Scope::parse(t).map_err(|e| anyhow!("unreadable scope attested ({e})"))?);
     }
-    // A host can only judge a phone's own limit if it holds the record; a call from a computer or an
-    // unknown origin with no attestation is not a scoped phone's.
-    let own = match &record {
-        Some(r) => Scope::from_record(r.scope.as_deref()).map_err(|e| anyhow!("unreadable scope on record ({e})"))?,
-        None => Scope::All,
-    };
-    for scope in [Some(own), attested].into_iter().flatten() {
+    Ok(scopes)
+}
+
+/// The root sets a `folders` device is held to on this host for this call (one per scope that is
+/// `folders`); empty when nothing confines it to folders.
+pub(crate) fn host_root_sets(db: &crate::db::Db, params: &Value) -> Result<Vec<Vec<String>>> {
+    Ok(host_scopes(db, params)?.into_iter().filter(|s| matches!(s, Scope::Folders(_))).map(|s| s.roots().to_vec()).collect())
+}
+
+/// What a host re-checks for a forwarded call that names a phone in `origin` (see [`host_scopes`]):
+/// the class rules of each scope, and for `folders` the real folders: a session's recorded folder, or
+/// the folder a new session is made in or a listing looks into, resolved on this computer and found
+/// inside the roots (`confine_to_roots`), which catches `..` and links the gateway's text check cannot.
+pub(crate) fn host_gate(db: &crate::db::Db, method: &str, params: &Value) -> Result<()> {
+    for scope in host_scopes(db, params)? {
+        let origin = params["origin"].as_str().unwrap_or_default();
         scope_allows(db, origin, &scope, method, params)?;
+        if let Scope::Folders(roots) = &scope {
+            confine_on_host(db, roots, method, params)?;
+        }
     }
     Ok(())
+}
+
+fn confine_on_host(db: &crate::db::Db, roots: &[String], method: &str, params: &Value) -> Result<()> {
+    use crate::confine::confine_to_roots;
+    use patchbay_mesh::scope::Class;
+    let outside = |e: anyhow::Error| anyhow!("outside this device's folders: {e:#}");
+    match method {
+        "code.create" | "remote.create_code_session" => {
+            let cwd = params["cwd"].as_str().ok_or_else(|| anyhow!("missing cwd"))?;
+            confine_to_roots(roots, std::path::Path::new(crate::gateway::folder_key(cwd))).map(drop).map_err(outside)
+        }
+        "fs.dirs" | "remote.list_dirs" => match params["path"].as_str().filter(|p| !p.is_empty()) {
+            Some(path) => confine_to_roots(roots, std::path::Path::new(path)).map(drop).map_err(outside),
+            None => Ok(()),
+        },
+        m => {
+            // A call on one session: where the session is, here, not what the gateway's copy says.
+            if matches!(class_of_call(m, params), Some(Class::ReadSession | Class::DriveSession))
+                && !matches!(m, "remote.thumbnail" | "mesh.file")
+            {
+                let id = session_target(m, params).ok_or_else(|| anyhow!("missing id"))?;
+                let s = db.get_code_session(id)?.ok_or_else(|| anyhow!("that session isn't one this device can reach"))?;
+                confine_to_roots(roots, std::path::Path::new(&s.cwd)).map(drop).map_err(outside)?;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Whether the call names a phone that is limited: its trusted record carries a scope, or the
@@ -308,6 +390,19 @@ pub(crate) async fn call(state: &AppState, from: &str, method: &str, p: &Value) 
                 v["conversations"] = json!(convs.into_iter().filter(|c| c["id"].as_str().is_some_and(&keep)).collect::<Vec<_>>());
                 let streams: Vec<Value> = v["streams"].as_array().cloned().unwrap_or_default();
                 v["streams"] = json!(streams.into_iter().filter(|c| c["conversationId"].as_str().is_some_and(&keep)).collect::<Vec<_>>());
+                // A `folders` device sees only the sessions in its folders (and what runs in them), and
+                // none of the sidebar's groups, whose names say what else exists.
+                if let Scope::Folders(roots) = sc {
+                    let sessions: Vec<Value> = v["codeSessions"].as_array().cloned().unwrap_or_default();
+                    let sessions: Vec<Value> =
+                        sessions.into_iter().filter(|s| s["cwd"].as_str().is_some_and(|c| lexically_under(roots, c))).collect();
+                    if let Some(live) = v["live"].as_object_mut() {
+                        let kept: std::collections::HashSet<&str> = sessions.iter().filter_map(|s| s["id"].as_str()).collect();
+                        live.retain(|id, _| kept.contains(id.as_str()));
+                    }
+                    v["codeSessions"] = json!(sessions);
+                    v["sidebarLayout"] = json!([]);
+                }
             }
             v
         }
@@ -462,11 +557,14 @@ async fn on_host_for(state: &AppState, from: &str, p: &Value, method: &str) -> R
 pub(crate) async fn on_host(state: &AppState, p: &Value, method: &str) -> Result<Value> {
     let host = p["host"].as_str().ok_or_else(|| anyhow!("missing host"))?;
     if host == state.mesh.node_id() {
+        // This node is the host: the same re-check a remote host runs (a no-op without a phone origin).
+        host_gate(&state.db, method, p)?;
+        let roots = host_root_sets(&state.db, p)?;
         return match method {
-            "code.new_options" => new_session_options_local(state).await,
+            "code.new_options" => new_session_options_local(state, &roots).await,
             "host.info" => Ok(host_info_local()),
             "code.create" => create_local(state, p).map(|s| json!(s)),
-            "fs.dirs" => list_dirs_local(p["path"].as_str()),
+            "fs.dirs" => list_dirs_local(p["path"].as_str(), &roots),
             other => bail!("unknown request {other}"),
         };
     }
@@ -494,7 +592,7 @@ fn has_folder(list: &[String], path: &str) -> bool {
 
 /// What a phone needs to start a Code session on this computer: the agents installed here,
 /// the default one, the home folder to browse from, and folders recent sessions here used.
-pub(crate) async fn new_session_options_local(state: &AppState) -> Result<Value> {
+pub(crate) async fn new_session_options_local(state: &AppState, roots: &[Vec<String>]) -> Result<Value> {
     let prefs = prefs::load(&state.db);
     let paths = prefs.agent_paths.clone();
     let agents = tokio::task::spawn_blocking(move || crate::code::agents::detect_all(&paths)).await?;
@@ -509,10 +607,17 @@ pub(crate) async fn new_session_options_local(state: &AppState) -> Result<Value>
             break;
         }
     }
+    // A `folders` device is offered only folders inside its roots, and starts from the first one.
+    let mut home = crate::code::agents::home_dir().map(|h| h.to_string_lossy().into_owned());
+    if !roots.is_empty() {
+        let within = |p: &std::path::Path| roots.iter().all(|set| crate::confine::confine_to_roots(set, p).is_ok());
+        recent.retain(|f| within(std::path::Path::new(f)));
+        home = roots[0].iter().find(|r| within(std::path::Path::new(r))).cloned();
+    }
     Ok(json!({
         "agents": agents,
         "defaultAgent": prefs.default_agent,
-        "home": crate::code::agents::home_dir().map(|h| h.to_string_lossy().into_owned()),
+        "home": home,
         "recent": recent,
     }))
 }
@@ -529,10 +634,26 @@ pub(crate) fn host_info_local() -> Value {
 
 /// The folders in `path` (default: home), for picking where a session runs. Only folders, only
 /// inside the home folder, and no hidden ones: a phone gets no more of the disk than it needs.
-pub(crate) fn list_dirs_local(path: Option<&str>) -> Result<Value> {
-    let home = crate::code::agents::home_dir()
+///
+/// A `folders` device (`roots`: one set per scope that limits it) lists only inside its roots: with no
+/// path it starts at the first root, it cannot step above a root, and `home` names that root.
+pub(crate) fn list_dirs_local(path: Option<&str>, roots: &[Vec<String>]) -> Result<Value> {
+    use crate::confine::confine_to_roots;
+    let real_home = crate::code::agents::home_dir()
         .ok_or_else(|| anyhow!("no home folder"))?
         .canonicalize()?;
+    let within = |p: &std::path::Path| roots.iter().all(|set| confine_to_roots(set, p).is_ok());
+    // What the listing treats as the top: the home folder, or for a `folders` device its first root
+    // that every scope accepts.
+    let home = if roots.is_empty() {
+        real_home.clone()
+    } else {
+        roots[0]
+            .iter()
+            .filter_map(|r| std::path::Path::new(r).canonicalize().ok())
+            .find(|r| r.is_dir() && within(r))
+            .ok_or_else(|| anyhow!("this device has no folder it can list here"))?
+    };
     let dir = match path.filter(|p| !p.is_empty()) {
         Some(p) => {
             // Named by a phone or a mesh peer: judged before the canonicalize that would touch it.
@@ -541,8 +662,12 @@ pub(crate) fn list_dirs_local(path: Option<&str>) -> Result<Value> {
         }
         None => home.clone(),
     };
-    if !dir.starts_with(&home) {
+    // A `folders` device browses inside its roots instead of the home folder (a root need not be in it).
+    if roots.is_empty() && !dir.starts_with(&real_home) {
         bail!("only folders inside your home folder can be listed");
+    }
+    for set in roots {
+        confine_to_roots(set, &dir)?;
     }
     let mut dirs: Vec<String> = std::fs::read_dir(&dir)?
         .filter_map(|e| e.ok())
@@ -553,14 +678,21 @@ pub(crate) fn list_dirs_local(path: Option<&str>) -> Result<Value> {
     dirs.sort_by_key(|n| n.to_lowercase());
     let truncated = dirs.len() > MAX_DIRS;
     dirs.truncate(MAX_DIRS);
-    let parent = (dir != home).then(|| dir.parent().map(|p| p.to_string_lossy().into_owned())).flatten();
-    Ok(json!({
+    // Above a root there is nothing to show a `folders` device: it stops at its roots.
+    let parent = (dir != home)
+        .then(|| dir.parent().filter(|p| roots.is_empty() || within(p)).map(|p| p.to_string_lossy().into_owned()))
+        .flatten();
+    let mut out = json!({
         "path": dir.to_string_lossy(),
         "parent": parent,
         "home": home.to_string_lossy(),
         "dirs": dirs,
         "truncated": truncated,
-    }))
+    });
+    if let Some(set) = roots.first() {
+        out["roots"] = json!(set);
+    }
+    Ok(out)
 }
 
 /// A new Code session hosted on this computer, for a phone.
@@ -866,5 +998,23 @@ mod observer_tests {
         assert!(scope_allows(&db, "p", &Scope::Own, "remote.future_method", &Value::Null).is_err());
         assert!(scope_allows(&db, "p", &Scope::Read, "remote.code", &json!({ "method": "code.future" })).is_err());
         assert!(scope_allows(&db, "p", &Scope::All, "remote.future_method", &Value::Null).is_ok());
+    }
+
+    /// The gateway's own early check, by text alone (the host's canonical check is separate): a folder
+    /// outside the roots, or reached through `..`, is turned away before anything is forwarded.
+    #[test]
+    fn the_gateway_turns_a_folder_outside_the_roots_away_by_its_text() {
+        let dir = std::env::temp_dir().join(format!("pb-gw-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
+        let scope = Scope::Folders(vec!["/srv/proj".into()]);
+        let call = |m: &str, k: &str, v: &str| scope_allows(&db, "p", &scope, m, &json!({ k: v, "host": "h" }));
+        for (m, k) in [("remote.create_code_session", "cwd"), ("remote.list_dirs", "path")] {
+            assert!(call(m, k, "/srv/proj/sub").is_ok(), "{m} inside");
+            for outside in ["/srv", "/srv/proj2", "/srv/proj/../other", "/srv/proj/./x", "relative"] {
+                assert!(call(m, k, outside).is_err(), "{m} {outside:?}");
+            }
+        }
+        assert!(scope_allows(&db, "p", &scope, "remote.create_code_session", &json!({ "host": "h" })).is_err(), "no folder named");
     }
 }

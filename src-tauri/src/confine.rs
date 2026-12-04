@@ -1,0 +1,142 @@
+//! Host-side confinement of a folder to a `folders` scope's roots (member scopes, option B).
+//!
+//! The gateway can only compare the text of a path with the text of a root (`lexically_under`), and
+//! `/root/../etc` or a link inside a root that points out passes such a test. Only the host, which can
+//! resolve links and `..` in its own filesystem, can say where a path really is, so it has the final
+//! say here: the path and each root are canonicalized and the path has to be inside one of them.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use patchbay_agent::{LinkReader, OsLinks, foreign_target_with};
+
+/// `path` resolved, if it is inside one of `roots` after both are resolved. Refuses, in this order and
+/// before the filesystem is asked anything about a share: a path that is not full, one written as
+/// another machine's share or a device path (or behind a link to one), a path that does not exist, and
+/// one outside every root. A root that is on a share, missing, or not a folder is skipped: it grants
+/// nothing, so a bad root fails closed instead of widening.
+pub(crate) fn confine_to_roots(roots: &[String], path: &Path) -> Result<PathBuf> {
+    confine_with(roots, path, &OsLinks)
+}
+
+pub(crate) fn confine_with(roots: &[String], path: &Path, links: &dyn LinkReader) -> Result<PathBuf> {
+    if roots.is_empty() {
+        bail!("this device has no folders it may use");
+    }
+    if !path.is_absolute() {
+        bail!("{} isn't a full path", path.display());
+    }
+    // Each root judged on its own text first: a root that is another machine's share is never opened.
+    let usable: Vec<&String> = roots.iter().filter(|r| !foreign_target_with(Path::new(r), Path::new(r), links)).collect();
+    let Some(first) = usable.first() else { bail!("none of this device's folders can be used here") };
+    // Before `canonicalize` touches it, which on Windows would connect to a share named here.
+    if foreign_target_with(Path::new(first), path, links) {
+        bail!("{} is on another machine's share or a device path, or behind a link to one", path.display());
+    }
+    let full = path.canonicalize().with_context(|| format!("{} isn't a folder here", path.display()))?;
+    for r in usable {
+        let Ok(root) = Path::new(r).canonicalize() else { continue };
+        if root.is_dir() && full.starts_with(&root) {
+            return Ok(full);
+        }
+    }
+    bail!("{} is outside this device's folders", path.display())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("pb-confine-{name}-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d.canonicalize().unwrap()
+    }
+
+    fn roots(p: &Path) -> Vec<String> {
+        vec![p.to_string_lossy().into_owned()]
+    }
+
+    #[test]
+    fn a_folder_inside_a_root_is_allowed_and_dots_and_slashes_fold_away() {
+        let t = tmp("in");
+        let root = t.join("proj");
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        let r = roots(&root);
+        assert!(confine_to_roots(&r, &root).is_ok(), "the root itself");
+        assert!(confine_to_roots(&r, &root.join("a/b")).is_ok());
+        assert!(confine_to_roots(&r, &root.join("a/b/..")).is_ok(), "`..` that stays inside");
+        assert!(confine_to_roots(&r, Path::new(&format!("{}/a/", root.display()))).is_ok(), "trailing slash");
+        assert!(confine_to_roots(&[format!("{}/", root.display())], &root.join("a")).is_ok(), "root with a trailing slash");
+    }
+
+    #[test]
+    fn dots_siblings_and_missing_folders_are_refused() {
+        let t = tmp("out");
+        let root = t.join("proj");
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(t.join("proj2")).unwrap();
+        std::fs::create_dir_all(t.join("other")).unwrap();
+        let r = roots(&root);
+        let no = |p: PathBuf| assert!(confine_to_roots(&r, &p).is_err(), "{} must be refused", p.display());
+        no(root.join("../other"));
+        no(root.join("a/../../other"));
+        no(t.join("proj2")); // shares the prefix, is not inside
+        no(t.clone());
+        no(root.join("missing"));
+        assert!(confine_to_roots(&r, Path::new("proj")).is_err(), "not a full path");
+        assert!(confine_to_roots(&[], &root).is_err(), "no roots, no folders");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_inside_a_root_that_points_out_is_refused_and_one_that_stays_in_is_not() {
+        let t = tmp("link");
+        let root = t.join("proj");
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::fs::create_dir_all(t.join("secret")).unwrap();
+        std::os::unix::fs::symlink(t.join("secret"), root.join("escape")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("inside")).unwrap();
+        let r = roots(&root);
+        assert!(confine_to_roots(&r, &root.join("escape")).is_err(), "text says inside, the folder is not");
+        // `..` after a link is taken from where the link leads (the secret's parent), not from the text.
+        assert!(confine_to_roots(&r, &root.join("escape/..")).is_err());
+        assert!(confine_to_roots(&r, &root.join("inside")).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_that_is_a_link_means_where_it_points_and_a_missing_or_file_root_grants_nothing() {
+        let t = tmp("rootlink");
+        std::fs::create_dir_all(t.join("real/x")).unwrap();
+        std::os::unix::fs::symlink(t.join("real"), t.join("alias")).unwrap();
+        let r = roots(&t.join("alias"));
+        assert!(confine_to_roots(&r, &t.join("real/x")).is_ok(), "a root that is a link is where it points");
+        assert!(confine_to_roots(&roots(&t.join("gone")), &t.join("real")).is_err(), "a missing root grants nothing");
+        std::fs::write(t.join("file"), "x").unwrap();
+        assert!(confine_to_roots(&roots(&t.join("file")), &t.join("file")).is_err(), "a file is not a root");
+        // One good root among bad ones still works; the bad ones do not widen anything.
+        let mixed = vec![t.join("gone").to_string_lossy().into_owned(), t.join("real").to_string_lossy().into_owned()];
+        assert!(confine_to_roots(&mixed, &t.join("real/x")).is_ok());
+        assert!(confine_to_roots(&mixed, &t).is_err());
+    }
+
+    /// What the host must do on Windows, where this module has not been run by the author: a drive-relative
+    /// or share-shaped path is refused from its text, a verbatim local path inside the root works, and
+    /// case does not matter. Run on a Windows machine before relying on it.
+    #[cfg(windows)]
+    #[test]
+    fn windows_forms_are_refused_from_their_text_and_case_does_not_matter() {
+        let t = tmp("win");
+        let root = t.join("Work");
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        let r = roots(&root);
+        assert!(confine_to_roots(&r, Path::new("C:foo")).is_err(), "drive-relative is not a full path");
+        for text in [r"\\server\share\a", r"\\?\UNC\server\share\a", r"\\.\pipe\x", r"\\?\GLOBALROOT\Device\x"] {
+            assert!(confine_to_roots(&r, Path::new(text)).is_err(), "{text}");
+        }
+        let lower = root.join("a").to_string_lossy().to_lowercase();
+        assert!(confine_to_roots(&r, Path::new(&lower)).is_ok(), "case does not matter on Windows");
+        assert!(confine_to_roots(&roots(&Path::new(r"\\server\share\x").to_path_buf()), &root).is_err(), "a root on a share");
+    }
+}
