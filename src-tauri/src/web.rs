@@ -184,11 +184,11 @@ impl Drop for Slot {
 /// is a pre-auth slot. Every response but a 101 says `Connection: close`, so a finished request
 /// does not park an unauthenticated connection; browsers just open a new one per request.
 pub(crate) async fn serve_listener(listener: tokio::net::TcpListener, app: Router, slots: Slots) {
-    serve_listener_for(listener, app, slots, WRITE_IDLE_TIMEOUT).await
+    serve_listener_for(listener, app, slots, WRITE_IDLE_TIMEOUT, REQUEST_TIMEOUT).await
 }
 
-/// `serve_listener` with the write-idle timeout as a parameter (a test shortens it).
-async fn serve_listener_for(listener: tokio::net::TcpListener, app: Router, slots: Slots, idle: Duration) {
+/// `serve_listener` with the write-idle and request timeouts as parameters (a test shortens them).
+async fn serve_listener_for(listener: tokio::net::TcpListener, app: Router, slots: Slots, idle: Duration, request: Duration) {
     use hyper_util::rt::{TokioIo, TokioTimer};
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -204,8 +204,8 @@ async fn serve_listener_for(listener: tokio::net::TcpListener, app: Router, slot
         let Some(slot) = slots.take(peer.ip()) else { continue };
         let app = app
             .clone()
-            .layer(axum::middleware::from_fn(|req: Request, next: axum::middleware::Next| async move {
-                let mut res = tokio::time::timeout(REQUEST_TIMEOUT, next.run(req))
+            .layer(axum::middleware::from_fn(move |req: Request, next: axum::middleware::Next| async move {
+                let mut res = tokio::time::timeout(request, next.run(req))
                     .await
                     .unwrap_or_else(|_| (StatusCode::REQUEST_TIMEOUT, "request timed out").into_response());
                 // `keep_alive(false)` would also strip a 101's `Connection: Upgrade`, so close per response.
@@ -1121,7 +1121,7 @@ mod tests {
         let app = Router::new().route("/ws", get(ws)).with_state(ctx);
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
-        tokio::spawn(serve_listener_for(l, app, Slots::counting_loopback(), idle));
+        tokio::spawn(serve_listener_for(l, app, Slots::counting_loopback(), idle, REQUEST_TIMEOUT));
         addr
     }
 
@@ -1367,7 +1367,7 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let slots = Slots::counting_loopback();
-        tokio::spawn(serve_listener_for(l, app, slots.clone(), Duration::from_secs(1)));
+        tokio::spawn(serve_listener_for(l, app, slots.clone(), Duration::from_secs(1), REQUEST_TIMEOUT));
         let mut s = TcpStream::connect(addr).await.unwrap();
         s.write_all(format!("GET /big HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes()).await.unwrap();
         // Never read. The slot is held until the idle timeout, then freed.
@@ -1398,7 +1398,7 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         // 8 chunks 400 ms apart: 3.2 s in all, with the idle timeout at 1 s.
-        tokio::spawn(serve_listener_for(l, app, Slots::counting_loopback(), Duration::from_secs(1)));
+        tokio::spawn(serve_listener_for(l, app, Slots::counting_loopback(), Duration::from_secs(1), REQUEST_TIMEOUT));
         let mut s = TcpStream::connect(addr).await.unwrap();
         s.write_all(format!("GET /slow HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes()).await.unwrap();
         let mut out = Vec::new();
@@ -1418,6 +1418,29 @@ mod tests {
         assert!(matches!(m, Tm::Pong(_)), "{m:?}");
     }
 
+    /// Before any byte of a response is written the write-idle timer is not running; the request
+    /// timeout bounds that phase, so a request whose body never arrives cannot hold a slot (the
+    /// 300 s connection deadline used to be the only bound on it).
+    #[tokio::test]
+    async fn a_request_whose_body_never_arrives_is_cut_by_the_request_timeout() {
+        let app = Router::new().route("/claim", post(|_: axum::body::Bytes| async { "ok" }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let slots = Slots::counting_loopback();
+        // Idle timeout far longer than the test: only the request timeout can free the slot.
+        tokio::spawn(serve_listener_for(l, app, slots.clone(), Duration::from_secs(600), Duration::from_secs(1)));
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("POST /claim HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 100\r\n\r\n").as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(8), s.read_to_end(&mut out)).await.expect("held open").ok();
+        assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 408"), "{}", String::from_utf8_lossy(&out));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !slots.0.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "slot not freed");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// A response that goes quiet part way is cut after the idle timeout, not held open.
     #[tokio::test]
     async fn a_response_that_stalls_part_way_is_cut() {
@@ -1429,7 +1452,7 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let slots = Slots::counting_loopback();
-        tokio::spawn(serve_listener_for(l, app, slots.clone(), Duration::from_secs(1)));
+        tokio::spawn(serve_listener_for(l, app, slots.clone(), Duration::from_secs(1), REQUEST_TIMEOUT));
         let mut s = TcpStream::connect(addr).await.unwrap();
         s.write_all(format!("GET /stall HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes()).await.unwrap();
         let mut out = Vec::new();
