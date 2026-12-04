@@ -1479,6 +1479,7 @@ async fn a_folders_phone_reaches_only_what_is_inside_its_roots() {
     assert!(idx["conversations"].as_array().unwrap().is_empty() && idx["sidebarLayout"].as_array().unwrap().is_empty());
     assert!(idx["live"].as_object().unwrap().keys().all(|k| k == &s_in.id));
     refused_with(gw(&a, &pid, "remote.session_status", Value::Null).await, "isn't available");
+    refused_with(gw(&a, &pid, "remote.catalog", Value::Null).await, "isn't available");
 
     // Reads and drives: inside yes, outside no (and a session this gateway has no row for, no).
     gw(&a, &pid, "remote.transcript", json!({ "id": s_in.id })).await.unwrap();

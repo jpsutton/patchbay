@@ -143,7 +143,8 @@ pub(crate) fn scope_allows(db: &crate::db::Db, from: &str, scope: &Scope, method
         }
     }
     // v1: a `folders` device is not shown the status of every session, only those its index lists.
-    if matches!(scope, Scope::Folders(_)) && method == "remote.session_status" {
+    // Nor the chat catalog (providers, models, the default system prompt): it is about chats, which it has none of.
+    if matches!(scope, Scope::Folders(_)) && matches!(method, "remote.session_status" | "remote.catalog") {
         return Err(deny());
     }
     // A folder it asks to look into is turned away early when its text is outside the roots.
