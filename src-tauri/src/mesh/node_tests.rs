@@ -394,3 +394,26 @@ async fn a_legacy_unverified_member_row_does_not_stop_a_new_computer_from_joinin
     let conv2 = a.db.create_conversation(None).unwrap();
     until("a later row reaches b", 15, || b.db.get_conversation(&conv2.id).unwrap().is_some()).await;
 }
+
+/// pb-20261203-29: a removed member rejoins although this computer's clock is behind the one that
+/// admitted it. The new admission is `max(now, stored + 1)`, so it still replaces the removal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_member_rejoins_when_the_approving_clock_is_behind() {
+    let (a, c) = (node("alpha-sk"), node("charlie-sk"));
+    a.mesh.create(PASS, "alpha-sk").unwrap();
+    admit(&a, &c).await;
+    let cid = c.mesh.node_id().to_owned();
+    a.mesh.remove(&cid).unwrap();
+    until("charlie stops", 10, || !c.mesh.running()).await;
+    // Alpha's stored removal carries an admitted_at an hour ahead of alpha's clock.
+    let stored = a.mesh.store_removed_ahead_for_test(&cid, 3_600_000);
+    c.mesh.leave().await.unwrap();
+    admit(&a, &c).await;
+    let rec = crate::mesh::members::get(&a.db, &cid).unwrap().unwrap();
+    assert!(!rec.is_removed(), "the rejoin replaced the removal");
+    assert_eq!(rec.admitted_at, stored + 1, "max(now, stored + 1)");
+    until("charlie holds the new record", 10, || {
+        crate::mesh::members::get(&c.db, &cid).unwrap().is_some_and(|m| !m.is_removed() && m.admitted_at == stored + 1)
+    })
+    .await;
+}
