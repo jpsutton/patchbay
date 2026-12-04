@@ -396,16 +396,17 @@ pub struct Error {
     /// The server's `Retry-After`, in seconds: it knows when the limit resets, a backoff only guesses.
     pub retry_after: Option<u64>,
     /// What the server's own text said that a caller acts on, read before the words were dropped.
-    pub hint: Option<Hint>,
+    pub hints: Hints,
 }
 
-/// A recovery the text of a server's error asks for (read from the raw text in [`Error::from_response`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Hint {
+/// The recoveries the text of a server's error asks for (read from the raw text in
+/// [`Error::from_response`]). Independent: one text can say both, and each caller takes its own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Hints {
     /// Cloud Code wants a project id: look it up and ask again.
-    ProjectRequired,
+    pub project_required: bool,
     /// The model cannot do adaptive thinking: ask again with a token budget.
-    AdaptiveThinkingRefused,
+    pub adaptive_refused: bool,
 }
 
 /// The `code` an error carries once its HTTP status and text say the prompt did not fit.
@@ -419,12 +420,14 @@ fn grok_hint(status: u16, raw: &str) -> &'static str {
 }
 
 /// The recovery an error's own text asks for (a stream error has no status: only the status-free one applies).
-pub(crate) fn hint(status: Option<u16>, raw: &str) -> Option<Hint> {
+pub(crate) fn hints(status: Option<u16>, raw: &str) -> Hints {
     let lower = raw.to_ascii_lowercase();
-    if matches!(status, Some(400 | 403)) && lower.contains("project") && ["required", "missing", "provide"].iter().any(|w| lower.contains(w)) {
-        return Some(Hint::ProjectRequired);
+    Hints {
+        project_required: matches!(status, Some(400 | 403))
+            && lower.contains("project")
+            && ["required", "missing", "provide"].iter().any(|w| lower.contains(w)),
+        adaptive_refused: crate::wire::anthropic::refuses_adaptive(raw),
     }
-    crate::wire::anthropic::refuses_adaptive(raw).then_some(Hint::AdaptiveThinkingRefused)
 }
 
 /// Whether a 400/413 answer says the prompt did not fit: the provider's phrases, read from its own text.
@@ -447,11 +450,11 @@ fn says_overflow(status: u16, raw: &str) -> bool {
 
 impl Error {
     pub fn new(message: impl Into<String>) -> Self {
-        Error { message: message.into(), status: None, code: None, retryable: false, cancelled: false, retry_after: None, hint: None }
+        Error { message: message.into(), status: None, code: None, retryable: false, cancelled: false, retry_after: None, hints: Hints::default() }
     }
 
     pub fn cancelled() -> Self {
-        Error { message: "cancelled".into(), status: None, code: None, retryable: false, cancelled: true, retry_after: None, hint: None }
+        Error { message: "cancelled".into(), status: None, code: None, retryable: false, cancelled: true, retry_after: None, hints: Hints::default() }
     }
 
     /// An HTTP error whose `message` is our own text or a provider's, taken as it is. What a server
@@ -466,7 +469,7 @@ impl Error {
             code,
             retryable: matches!(status, 408 | 409 | 425 | 429) || status >= 500,
             cancelled: false,
-            retry_after: None, hint: None,
+            retry_after: None, hints: Hints::default(),
         }
     }
 
@@ -484,8 +487,10 @@ impl Error {
     /// [`Error::from_response`] with the debug flag given (it is read once per process, so tests pass it).
     pub fn from_response_with(status: u16, server_code: Option<&str>, raw: &str, body: &str, debug: bool) -> Self {
         let mut e = Error::http(status, raw);
-        e.hint = hint(Some(status), raw);
-        e.message = format!("error response{}{}", errbody::detail_with(body, debug), grok_hint(status, raw));
+        e.hints = hints(Some(status), raw);
+        // Overflow read from the provider's words (it named no code) is still said, in our own words.
+        let overflow = if e.is_context_overflow() { " (the prompt did not fit the model's context window)" } else { "" };
+        e.message = format!("error response{}{overflow}{}", errbody::detail_with(body, debug), grok_hint(status, raw));
         if e.code.is_none() {
             e.code = server_code.and_then(errbody::known_code);
         }
@@ -520,7 +525,7 @@ mod tests {
         let raw = "bad key sk-ant-ECHOED; prompt is too long";
         let echo = r#"{"error":{"message":"bad key sk-ant-ECHOED; prompt is too long","code":"violet_river","type":"invalid_request_error"}}"#;
         let e = Error::from_response_with(400, Some("violet_river"), raw, echo, false);
-        assert_eq!(e.to_string(), "error response (type invalid_request_error) (HTTP 400)");
+        assert_eq!(e.to_string(), "error response (type invalid_request_error) (the prompt did not fit the model's context window) (HTTP 400)");
         assert!(!format!("{e:?}").contains("ECHOED") && !format!("{e:?}").contains("violet_river"), "{e:?}");
         assert!(e.is_context_overflow(), "read from the phrase before the words were dropped");
         assert_eq!(e.code.as_deref(), Some(CONTEXT_OVERFLOW_CODE));
@@ -536,11 +541,17 @@ mod tests {
         assert!(!Error::from_response_with(429, None, raw, echo, false).is_context_overflow());
         // The recoveries the text asks for are read before it is dropped.
         let p = Error::from_response_with(403, None, "Cloud Code: a project is required KSECRET", "{}", false);
-        assert_eq!((p.hint, p.message.contains("KSECRET")), (Some(Hint::ProjectRequired), false));
+        assert_eq!((p.hints, p.message.contains("KSECRET")), (Hints { project_required: true, adaptive_refused: false }, false));
         let a = Error::from_response_with(400, None, "adaptive thinking is not supported on this model KSECRET", "{}", false);
-        assert_eq!((a.hint, a.message.contains("KSECRET")), (Some(Hint::AdaptiveThinkingRefused), false));
-        assert_eq!(Error::from_response_with(401, None, "a project is required", "{}", false).hint, None, "only on 400/403");
-        assert_eq!(Error::from_response_with(400, None, "nothing special", "{}", false).hint, None);
+        assert_eq!((a.hints, a.message.contains("KSECRET")), (Hints { project_required: false, adaptive_refused: true }, false));
+        assert_eq!(Error::from_response_with(401, None, "a project is required", "{}", false).hints, Hints::default(), "only on 400/403");
+        assert_eq!(Error::from_response_with(400, None, "nothing special", "{}", false).hints, Hints::default());
+        // One text can say both: each recovery is judged on its own.
+        let both = Error::from_response_with(400, None, "the project field is required; adaptive thinking is not supported", "{}", false);
+        assert_eq!(both.hints, Hints { project_required: true, adaptive_refused: true });
+        // An overflow the provider only worded (no code) is still named in the message, in our words.
+        let worded = Error::from_response_with(400, None, "KSECRET: prompt is too long", r#"{"error":{"message":"KSECRET: prompt is too long"}}"#, false);
+        assert!(worded.is_context_overflow() && worded.to_string().contains("did not fit") && !worded.to_string().contains("KSECRET"), "{worded}");
         // The Grok hint is ours, added after the words are dropped.
         let g = Error::from_response_with(403, None, "no active Grok subscription ECHOED", "no active Grok subscription ECHOED", false);
         assert!(g.message.contains("usage is used up") && !g.message.contains("ECHOED"), "{}", g.message);

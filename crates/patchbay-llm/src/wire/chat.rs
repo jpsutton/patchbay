@@ -236,7 +236,7 @@ impl Parser for ChatParser {
                 code: None,
                 retryable: true,
                 cancelled: false,
-                retry_after: None, hint: None,
+                retry_after: None, hints: Hints::default(),
             });
         }
         let stop = match self.finish.as_deref() {

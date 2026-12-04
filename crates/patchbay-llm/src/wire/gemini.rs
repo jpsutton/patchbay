@@ -263,7 +263,7 @@ impl Parser for GeminiParser {
                 code: None,
                 retryable: true,
                 cancelled: false,
-                retry_after: None, hint: None,
+                retry_after: None, hints: Hints::default(),
             });
         }
         let has_calls = self.calls > 0;

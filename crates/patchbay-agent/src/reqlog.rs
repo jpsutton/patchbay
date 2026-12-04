@@ -116,7 +116,7 @@ mod tests {
             code: None,
             retryable: true,
             cancelled: false,
-            retry_after: None, hint: None,
+            retry_after: None, hints: patchbay_llm::Hints::default(),
         });
         let rec = ReqTimer::start().finish(&cfg(), Some("compact"), &err);
         assert_eq!(rec.outcome, ReqOutcome::Error);

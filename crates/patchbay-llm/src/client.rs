@@ -376,7 +376,7 @@ impl Client {
                     if cfg.cloud_code
                         && cfg.cloud_code_project.as_deref().is_none_or(str::is_empty)
                         && !project_fallback_attempted
-                        && e.hint == Some(Hint::ProjectRequired) =>
+                        && e.hints.project_required =>
                 {
                     project_fallback_attempted = true;
                     let Some(project) = self.load_code_assist_project().await? else {
@@ -388,7 +388,7 @@ impl Client {
                 // Some Anthropic models refuse adaptive thinking; ask again with a token budget.
                 Err(e)
                     if cfg.format == WireFormat::Anthropic
-                        && e.hint == Some(Hint::AdaptiveThinkingRefused)
+                        && e.hints.adaptive_refused
                         && wire::anthropic::downgrade_thinking(&mut body) =>
                 {
                     continue;
@@ -463,7 +463,7 @@ impl Client {
                     code: None,
                     retryable: true,
                     cancelled: false,
-                    retry_after: None, hint: None,
+                    retry_after: None, hints: Hints::default(),
                 }),
                 // `without_url`: reqwest prints the full URL, and the query may hold a secret. The
                 // host and path (no query) are put back, so the message still says where it failed.
@@ -476,7 +476,7 @@ impl Client {
                         code: None,
                         retryable,
                         cancelled: false,
-                        retry_after: None, hint: None,
+                        retry_after: None, hints: Hints::default(),
                     }
                 })?,
             },
@@ -513,7 +513,7 @@ impl Client {
                         code: None,
                         retryable: true,
                         cancelled: false,
-                        retry_after: None, hint: None,
+                        retry_after: None, hints: Hints::default(),
                     }),
                     Ok(c) => c,
                 },
@@ -530,7 +530,7 @@ impl Client {
                         code: None,
                         retryable: true,
                         cancelled: false,
-                        retry_after: None, hint: None,
+                        retry_after: None, hints: Hints::default(),
                     });
                 }
                 None => (sse.flush().into_iter().collect::<Vec<_>>(), true),
@@ -788,7 +788,7 @@ mod tests {
         assert!(sent[0].contains("\"adaptive\"") && sent[1].contains("budget_tokens"), "{sent:?}");
         // And the error itself, had it been shown, kept no text of the server's.
         let e = wire::stream_error(&serde_json::json!({"error": {"message": "adaptive thinking is not supported KSECRET-ECHOED"}})).unwrap();
-        assert!(!e.message.contains("ECHOED") && e.hint == Some(Hint::AdaptiveThinkingRefused), "{e:?}");
+        assert!(!e.message.contains("ECHOED") && e.hints.adaptive_refused, "{e:?}");
     }
 
     /// A stream that stalls or breaks in the middle of an event the server wrote with an echoed secret in

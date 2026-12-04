@@ -108,7 +108,7 @@ pub(crate) fn stream_error(v: &Value) -> Option<Error> {
         code,
         retryable: matches!(kind, "overloaded_error" | "api_error" | "server_error"),
         cancelled: false,
-        retry_after: None, hint: crate::types::hint(None, raw),
+        retry_after: None, hints: crate::types::hints(None, raw),
     })
 }
 
