@@ -418,10 +418,10 @@ fn grok_hint(status: u16, raw: &str) -> &'static str {
     if status == 403 && raw.contains("active Grok subscription") { GROK_HINT } else { "" }
 }
 
-/// The recovery a 400/403 answer's own text asks for.
-fn hint(status: u16, raw: &str) -> Option<Hint> {
+/// The recovery an error's own text asks for (a stream error has no status: only the status-free one applies).
+pub(crate) fn hint(status: Option<u16>, raw: &str) -> Option<Hint> {
     let lower = raw.to_ascii_lowercase();
-    if matches!(status, 400 | 403) && lower.contains("project") && ["required", "missing", "provide"].iter().any(|w| lower.contains(w)) {
+    if matches!(status, Some(400 | 403)) && lower.contains("project") && ["required", "missing", "provide"].iter().any(|w| lower.contains(w)) {
         return Some(Hint::ProjectRequired);
     }
     crate::wire::anthropic::refuses_adaptive(raw).then_some(Hint::AdaptiveThinkingRefused)
@@ -484,7 +484,7 @@ impl Error {
     /// [`Error::from_response`] with the debug flag given (it is read once per process, so tests pass it).
     pub fn from_response_with(status: u16, server_code: Option<&str>, raw: &str, body: &str, debug: bool) -> Self {
         let mut e = Error::http(status, raw);
-        e.hint = hint(status, raw);
+        e.hint = hint(Some(status), raw);
         e.message = format!("error response{}{}", errbody::detail_with(body, debug), grok_hint(status, raw));
         if e.code.is_none() {
             e.code = server_code.and_then(errbody::known_code);

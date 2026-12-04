@@ -752,6 +752,45 @@ mod tests {
         assert!(!shown(&plain).contains("ECHOED") && !plain.is_context_overflow(), "{}", shown(&plain));
     }
 
+    /// The same refusal arriving as a stream error event (a proxy can report it there): still retried
+    /// with a budget, and its text kept out of the error.
+    #[tokio::test]
+    async fn a_streamed_adaptive_thinking_refusal_is_still_retried_with_a_budget() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = sent.clone();
+        tokio::spawn(async move {
+            for n in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let len = sock.read(&mut buf).await.unwrap_or(0);
+                seen.lock().unwrap().push(String::from_utf8_lossy(&buf[..len]).into_owned());
+                let body = if n == 0 {
+                    "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"adaptive thinking is not supported on this model; KSECRET-ECHOED\"}}\n\n"
+                } else {
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"m\",\"usage\":{\"input_tokens\":3}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+                };
+                let reply = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        let mut cfg = Config::new(WireFormat::Anthropic, format!("http://127.0.0.1:{port}/v1"), "claude-future-x");
+        cfg.effort = Some(Effort::High);
+        cfg.max_output_tokens = Some(8000);
+        cfg.max_retries = 0;
+        let req = Request { messages: vec![Message::user("hi")], ..Default::default() };
+        let res = Client::new(cfg).complete(&req, &CancellationToken::new(), |_| {}).await;
+        assert!(res.is_ok(), "{res:?}");
+        let sent = sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "asked again once");
+        assert!(sent[0].contains("\"adaptive\"") && sent[1].contains("budget_tokens"), "{sent:?}");
+        // And the error itself, had it been shown, kept no text of the server's.
+        let e = wire::stream_error(&serde_json::json!({"error": {"message": "adaptive thinking is not supported KSECRET-ECHOED"}})).unwrap();
+        assert!(!e.message.contains("ECHOED") && e.hint == Some(Hint::AdaptiveThinkingRefused), "{e:?}");
+    }
+
     /// A stream that stalls or breaks in the middle of an event the server wrote with an echoed secret in
     /// it: the error names how far the stream got, never the event's text (pb-20261203-17).
     #[tokio::test]

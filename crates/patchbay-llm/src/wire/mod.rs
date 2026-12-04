@@ -100,13 +100,15 @@ pub(crate) fn stream_error(v: &Value) -> Option<Error> {
     }
     let (message, code) = safe_error("provider error", e);
     let kind = e.get("type").and_then(Value::as_str).unwrap_or("");
+    // What the text asks for is read before it is dropped (an adaptive-thinking refusal can arrive as a stream event).
+    let raw = e.get("message").and_then(Value::as_str).or_else(|| e.as_str()).unwrap_or("");
     Some(Error {
         message,
         status: None,
         code,
         retryable: matches!(kind, "overloaded_error" | "api_error" | "server_error"),
         cancelled: false,
-        retry_after: None, hint: None,
+        retry_after: None, hint: crate::types::hint(None, raw),
     })
 }
 
