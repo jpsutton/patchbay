@@ -2961,7 +2961,16 @@ impl Inner {
                 r.node_id == theirs.node_id && r.mesh_id == mesh_id && r.noise_pub == noise_pub && r.is_phone() && !r.is_removed()
             });
             match rec {
-                Some(r) => members::admit_checked(&self.db, &r, &self.me).with_context(|| format!("can't verify the admission of {} yet", theirs.name))?,
+                Some(r) => members::admit_checked(&self.db, &r, &self.me)
+                    .map_err(|e| {
+                        // The phone can still be admitted again by a member that is in the mesh: say so, so its
+                        // app shows that instead of a failed connection (pb-20261204-23).
+                        if e.downcast_ref::<members::ApproverNotActive>().is_some() {
+                            let _ = send(&mut sec, &link, &Msg::Rejected { reason: members::APPROVER_NOT_ACTIVE_REASON.into() });
+                        }
+                        e
+                    })
+                    .with_context(|| format!("can't verify the admission of {} yet", theirs.name))?,
                 None => bail!("{} is not a member of this mesh", theirs.name),
             }
         }
