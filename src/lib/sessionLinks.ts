@@ -13,6 +13,11 @@ const FULL_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 /** 8 hex digits, then optional `-hex` groups: a whole id or its leading part. No word character, dash or slash may touch it (a path segment is not a session). */
 const CANDIDATE = /(?<![0-9A-Za-z_/-])[0-9a-f]{8}(?:-[0-9a-f]{1,12}){0,4}(?![0-9A-Za-z_-])/gi;
 
+/** The tooltip's first line, and what "Copy title and id" copies: the title (or "Session") and the full id. */
+export function sessionLabel(title: string | undefined, id: string): string {
+  return `${title || "Session"} (${id})`;
+}
+
 /** The one known id `token` names, or null. `ids` are lowercase canonical ids. */
 export function resolveSessionRef(token: string, ids: readonly string[]): string | null {
   const t = token.toLowerCase();

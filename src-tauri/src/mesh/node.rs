@@ -22,7 +22,7 @@ use super::remote::{self as rmt, Live, Numbering, Ring};
 use super::secrets::{self, DataKey};
 use super::sync::{self, Applied, LocalDefaults, Op, VersionVector};
 use patchbay_mesh::scope::Scope;
-use super::wire::{EV_JOIN_REQUEST, EV_JOIN_RESOLVED, FEATURE_GATEWAY, FEATURE_OBSERVER, FEATURE_SCOPES, Hello, JoinRequest, LinkReport, Msg, PROTOCOL_VERSION};
+use super::wire::{EV_JOIN_REQUEST, EV_JOIN_RESOLVED, FEATURE_GATEWAY, FEATURE_OBSERVER, FEATURE_SCOPES, FEATURE_SECRET_REMOVAL, Hello, JoinRequest, LinkReport, Msg, PROTOCOL_VERSION};
 use crate::db::{Db, now_ms};
 use crate::net_bind::{Binder, RESCAN};
 
@@ -112,6 +112,9 @@ struct State {
     /// Peers to treat as predating the observer role (tests).
     #[cfg(test)]
     legacy_peers: HashSet<String>,
+    /// Whether each computer's LAST Hello announced [`FEATURE_SECRET_REMOVAL`], kept in memory too, so a failed
+    /// settings write can never leave an earlier "supported" standing after a downgrade.
+    secret_removal_seen: HashMap<String, bool>,
     /// Known URLs per node.
     addrs: HashMap<String, BTreeSet<String>>,
     streams: HashMap<String, Stream>,
@@ -183,6 +186,8 @@ struct Pending {
     observer_ok: bool,
     /// Its Hello announced [`FEATURE_SCOPES`]; checked again when it is approved.
     scopes_ok: bool,
+    /// Its Hello announced [`FEATURE_SECRET_REMOVAL`]; recorded when it is approved (it does not say Hello again).
+    secret_removal_ok: bool,
     tx: mpsc::UnboundedSender<Msg>,
 }
 
@@ -779,6 +784,42 @@ impl Mesh {
         self.0.st.lock().unwrap().streams.get(conversation_id).filter(|s| !s.done).map(|s| s.streamer.clone())
     }
 
+    /// What a Hello would have recorded (tests).
+    #[cfg(test)]
+    pub fn note_secret_removal_support_for_test(&self, node: &str, yes: bool) {
+        self.0.note_secret_removal_support(node, yes);
+    }
+
+    /// Before removing the synced key `account`: refuse the whole removal, touching nothing, while any
+    /// computer has not announced it honours removal markers. An older one keeps the key and would
+    /// re-seal it over the marker; this node's own install would then bring it back too.
+    pub fn check_secret_removal(&self, account: &str) -> Result<()> {
+        let Some(mesh_id) = self.0.mesh_id() else { return Ok(()) };
+        // Fail closed: this node may be behind on sync, so a missing row is no proof that nobody has the key.
+        // Only a key that is already a marker, or that exists nowhere here, has nothing to propagate.
+        let local = self.0.keys.get(account).is_some()
+            || self.0.db.get_provider(account).ok().flatten().is_some_and(|(_, inline)| inline.is_some_and(|k| !k.is_empty()));
+        if !secrets::has_synced_secret(&self.0.db, account)? && !local {
+            return Ok(());
+        }
+        if self.0.data_key().is_none() {
+            bail!("The mesh key isn't available on this computer yet, so the removal can't be shared. Try again once it is connected to the others.");
+        }
+        let blockers = self.0.secret_removal_blockers(&mesh_id);
+        if blockers.is_empty() {
+            return Ok(());
+        }
+        bail!("Update {} first. Rotate the key at the provider now if it leaked.", blockers.join(", "))
+    }
+
+    /// The user removed the key `account` here (after a verified delete): tell the mesh.
+    pub fn secret_removed(&self, account: &str) -> Result<()> {
+        match self.0.data_key() {
+            Some(dk) if self.0.mesh_id().is_some() => secrets::write_marker(&self.0.db, account, dk.generation),
+            _ => Ok(()),
+        }
+    }
+
     /// Re-seal local secrets after the user changed a key.
     pub fn secrets_changed(&self) {
         if let Some(dk) = self.0.data_key()
@@ -842,6 +883,34 @@ impl Inner {
 
     fn member_name(&self, node: &str) -> String {
         members::get(&self.db, node).ok().flatten().map(|m| m.name).unwrap_or_else(|| node.chars().take(8).collect())
+    }
+
+    /// Persist, per computer, whether its last Hello announced [`FEATURE_SECRET_REMOVAL`] (local, not synced).
+    fn note_secret_removal_support(&self, node_id: &str, yes: bool) {
+        self.st.lock().unwrap().secret_removal_seen.insert(node_id.to_owned(), yes);
+        if let Err(e) = self.db.set_setting(&format!("mesh.secret_removal_support.{node_id}"), if yes { "1" } else { "" }) {
+            tracing::warn!("mesh: could not record a peer's secret-removal support: {e:#}");
+        }
+    }
+
+    /// The computers that have not announced support for removal markers (never seen, or downgraded).
+    fn secret_removal_blockers(&self, mesh_id: &str) -> Vec<String> {
+        let Ok(mems) = members::list(&self.db) else { return vec!["every other computer".into()] };
+        let st = self.st.lock().unwrap();
+        mems.iter()
+            .filter(|m| m.mesh_id == mesh_id && m.node_id != self.me && !m.is_removed() && !m.is_phone())
+            .filter(|m| {
+                #[cfg(test)]
+                if st.legacy_peers.contains(&m.node_id) {
+                    return true;
+                }
+                match st.secret_removal_seen.get(&m.node_id) {
+                    Some(seen) => !*seen,
+                    None => self.db.get_setting(&format!("mesh.secret_removal_support.{}", m.node_id)).ok().flatten().as_deref() != Some("1"),
+                }
+            })
+            .map(|m| m.name.clone())
+            .collect()
     }
 
     fn data_key(&self) -> Option<DataKey> {
@@ -1476,6 +1545,10 @@ impl Inner {
             let trusted = known
                 .as_ref()
                 .is_some_and(|m| !m.is_removed() && m.noise_pub == noise_pub && m.sign_pub == theirs.sign_pub);
+            if trusted && !theirs.joining {
+                // The last Hello decides: a computer that stops announcing it (a downgrade) is unsupported again.
+                self.note_secret_removal_support(&theirs.node_id, theirs.features.iter().any(|f| f == FEATURE_SECRET_REMOVAL));
+            }
             // A node that asks to join has left, even if its removal never reached us.
             if !trusted || theirs.joining {
                 if theirs.joining {
@@ -1644,7 +1717,7 @@ impl Inner {
         if self.st.lock().unwrap().legacy_peers.contains(&self.me) {
             return vec![FEATURE_GATEWAY.into()]; // as a node that predates the observer role
         }
-        vec![FEATURE_GATEWAY.into(), FEATURE_OBSERVER.into(), FEATURE_SCOPES.into()]
+        vec![FEATURE_GATEWAY.into(), FEATURE_OBSERVER.into(), FEATURE_SCOPES.into(), FEATURE_SECRET_REMOVAL.into()]
     }
 
     fn hello(&self) -> Hello {
@@ -1698,6 +1771,7 @@ impl Inner {
                 role: role.clone(),
                 observer_ok: theirs.features.iter().any(|f| f == FEATURE_OBSERVER),
                 scopes_ok: theirs.features.iter().any(|f| f == FEATURE_SCOPES),
+                secret_removal_ok: theirs.features.iter().any(|f| f == FEATURE_SECRET_REMOVAL),
                 tx,
             },
         );
@@ -1982,11 +2056,11 @@ impl Inner {
     fn admit_record(&self, rec: Member) -> Result<()> {
         let _one_at_a_time = self.admit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mesh_id = self.mesh_id().ok_or_else(|| anyhow!("not in a mesh"))?;
-        let (matches, role, tx, observer_ok, scopes_ok) = {
+        let (matches, role, tx, observer_ok, scopes_ok, secret_removal_ok) = {
             let st = self.st.lock().unwrap();
             let p = st.pending.get(&rec.node_id).ok_or_else(|| anyhow!("that request is gone"))?;
             let matches = rec.name == p.name && rec.sign_pub == p.sign_pub && rec.noise_pub == p.noise_pub && rec.role == p.role;
-            (matches, p.role.clone(), p.tx.clone(), p.observer_ok, p.scopes_ok)
+            (matches, p.role.clone(), p.tx.clone(), p.observer_ok, p.scopes_ok, p.secret_removal_ok)
         };
         if !matches || rec.mesh_id != mesh_id || rec.is_removed() || rec.approver == rec.node_id {
             bail!("the admission doesn't match the request");
@@ -2020,6 +2094,9 @@ impl Inner {
             bail!("bad admission signature");
         }
         members::admit_checked(&self.db, &rec, &self.me)?;
+        if role.is_none() {
+            self.note_secret_removal_support(&rec.node_id, secret_removal_ok);
+        }
         if rec.is_scoped() {
             self.revoke_scoped_remote(&rec.node_id);
         }
@@ -2291,6 +2368,10 @@ impl Inner {
                 }
             }
             self.emit_status();
+        }
+        if applied.tables.contains("mesh_secrets") {
+            // A marker whose key could not be deleted is tried again on every apply.
+            let _ = secrets::retry_markers(&self.db, self.keys.as_ref());
         }
         if applied.tables.contains("mesh_secrets")
             && let Some(dk) = self.data_key()

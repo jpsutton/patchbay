@@ -1,8 +1,9 @@
 import { useState, type ReactNode } from "react";
 import { ContextMenu } from "./ItemMenu";
+import { copyText } from "./CopyButton";
 import { openDeepLinkSession } from "../lib/deepLink";
 import { normalizeUuid } from "../lib/deepLinkLogic";
-import { SESSION_LINK_PREFIX, sessionOfHref } from "../lib/sessionLinks";
+import { SESSION_LINK_PREFIX, sessionLabel, sessionOfHref } from "../lib/sessionLinks";
 import { useStore } from "../lib/store";
 
 /**
@@ -18,12 +19,13 @@ export function SessionLink({ href, children }: { href: string; children: ReactN
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   if (!id) return <>{children}</>;
   const open = (here: boolean) => void openDeepLinkSession(id, here);
+  const copy = (text: string, what: string) => void copyText(text).then((ok) => ok && useStore.getState().setToast(`Copied ${what}`));
   return (
     <>
       <button
         type="button"
         className="mx-0.5 inline-flex max-w-full items-center gap-1 rounded-md border border-line bg-panel-2 px-1.5 py-0.5 align-baseline text-[0.92em] text-accent-ink hover:border-accent/50"
-        title={`${title ?? "Session"} (${id})\nClick: open beside · Shift-click: open here`}
+        title={`${sessionLabel(title, id)}\nClick: open beside · Shift-click: open here`}
         onClick={(e) => open(e.shiftKey)}
         onContextMenu={(e) => {
           e.preventDefault();
@@ -39,6 +41,8 @@ export function SessionLink({ href, children }: { href: string; children: ReactN
           actions={[
             { label: "Open beside", onSelect: () => open(false) },
             { label: "Open here", onSelect: () => open(true) },
+            { label: "Copy session ID", onSelect: () => copy(id, "the session ID") },
+            { label: "Copy title and ID", onSelect: () => copy(sessionLabel(title, id), "the title and ID") },
           ]}
           onClose={() => setMenu(null)}
         />
