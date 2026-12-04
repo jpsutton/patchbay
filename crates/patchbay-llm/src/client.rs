@@ -389,6 +389,7 @@ impl Client {
                 Err(e)
                     if cfg.format == WireFormat::Anthropic
                         && e.hints.adaptive_refused
+                        && !emitted
                         && wire::anthropic::downgrade_thinking(&mut body) =>
                 {
                     continue;
@@ -789,6 +790,44 @@ mod tests {
         // And the error itself, had it been shown, kept no text of the server's.
         let e = wire::stream_error(&serde_json::json!({"error": {"message": "adaptive thinking is not supported KSECRET-ECHOED"}})).unwrap();
         assert!(!e.message.contains("ECHOED") && e.hints.adaptive_refused, "{e:?}");
+    }
+
+    /// A refusal that arrives after text already reached the caller is not retried: the second attempt
+    /// would append a fresh reply to the partial one.
+    #[tokio::test]
+    async fn an_adaptive_refusal_after_output_is_not_retried() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 65536];
+                let _ = sock.read(&mut buf).await;
+                n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"m\",\"usage\":{\"input_tokens\":3}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"adaptive thinking is not supported on this model\"}}\n\n";
+                let reply = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        let mut cfg = Config::new(WireFormat::Anthropic, format!("http://127.0.0.1:{port}/v1"), "claude-future-x");
+        cfg.effort = Some(Effort::High);
+        cfg.max_output_tokens = Some(8000);
+        cfg.max_retries = 0;
+        let req = Request { messages: vec![Message::user("hi")], ..Default::default() };
+        let texts = std::sync::Mutex::new(Vec::<String>::new());
+        let err = Client::new(cfg)
+            .complete(&req, &CancellationToken::new(), |ev| {
+                if let Event::Text(t) = ev {
+                    texts.lock().unwrap().push(t);
+                }
+            })
+            .await
+            .unwrap_err();
+        assert!(err.hints.adaptive_refused, "{err:?}");
+        assert_eq!(texts.lock().unwrap().join(""), "partial");
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1, "not asked again after output");
     }
 
     /// A stream that stalls or breaks in the middle of an event the server wrote with an echoed secret in
