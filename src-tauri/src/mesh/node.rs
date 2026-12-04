@@ -88,6 +88,8 @@ struct Inner {
     /// One admission at a time on this node, so "no older computer beside an observer" is checked
     /// and written atomically here. Across gateways it holds only once records sync.
     admit_lock: Mutex<()>,
+    /// Serializes [`Inner::fanout`] (see there).
+    fanout_order: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -114,6 +116,10 @@ struct State {
     /// Peers to treat as predating the observer role (tests).
     #[cfg(test)]
     legacy_peers: HashSet<String>,
+    /// Serve `folders` devices a connection (tests only: until the minting command exists the
+    /// gateway refuses them, and this lets a test exercise what they are sent).
+    #[cfg(test)]
+    serve_folders: bool,
     /// How many peers a node pretending to be legacy has refused for their protocol version (tests): proof that a peer
     /// dialed and was turned away, not merely that nothing happened.
     #[cfg(test)]
@@ -162,6 +168,9 @@ struct RemoteSess {
     subs: HashSet<String>,
     /// A read-only phone: it is not shown join requests or their codes.
     observer: bool,
+    /// The folders a `folders` device is limited to; its index subscription is sent the live state of
+    /// the sessions inside them only. `None`: every session's, as for everyone else.
+    live_roots: Option<Vec<String>>,
 }
 
 struct Ticket {
@@ -349,6 +358,7 @@ impl Mesh {
             run: Mutex::new(None),
             bound_port: Mutex::new(None),
             admit_lock: Mutex::new(()),
+            fanout_order: Mutex::new(()),
         });
         inner.load_addrs();
         Ok(Mesh(inner))
@@ -689,6 +699,27 @@ impl Mesh {
     #[cfg(test)]
     pub fn forget_legacy(&self, node: &str) {
         self.0.st.lock().unwrap().legacy_peers.remove(node);
+    }
+
+    /// Subscribe in the two steps the real path takes (register, then build the replay), with `gap` run
+    /// between them: what a folder moving in that interval does (tests).
+    #[cfg(test)]
+    pub(crate) async fn subscribe_with_gap_for_test(&self, from: &str, params: &Value, gap: impl FnOnce()) -> Value {
+        let plans = self.0.plan_subscribe(from, params);
+        gap();
+        self.0.clone().finish_subscribe(from, plans).await
+    }
+
+    /// [`Inner::withhold_unreachable`] for `from`, as a `folders` device limited to `roots` (tests).
+    #[cfg(test)]
+    pub(crate) fn withhold_unreachable_for_test(&self, from: &str, roots: &[String], results: Vec<Value>) -> Vec<Value> {
+        self.0.withhold_unreachable(from, Some(roots), results)
+    }
+
+    /// Let this node serve `folders` devices (tests): production refuses them until they can be minted.
+    #[cfg(test)]
+    pub fn serve_folders_for_test(&self) {
+        self.0.st.lock().unwrap().serve_folders = true;
     }
 
     /// Cut a phone's connection, as a network change would (tests).
@@ -1712,8 +1743,16 @@ impl Inner {
     /// never counts as `all`. A database error counts too: fail closed. (`all`, `own` and `read` are
     /// served, and held to their scope per call.)
     fn phone_unserviceable(&self, node: &str) -> bool {
+        #[cfg(test)]
+        let folders_ok = self.st.lock().unwrap().serve_folders;
+        #[cfg(not(test))]
+        let folders_ok = false;
         match members::trusted_get(&self.db, node, &self.me) {
-            Ok(Some(m)) => !matches!(Scope::from_record(m.scope.as_deref()), Ok(Scope::All | Scope::Own | Scope::Read)),
+            Ok(Some(m)) => match Scope::from_record(m.scope.as_deref()) {
+                Ok(Scope::All | Scope::Own | Scope::Read) => false,
+                Ok(Scope::Folders(_)) => !folders_ok,
+                Err(_) => true,
+            },
             Ok(None) => false,
             Err(_) => true,
         }
@@ -1909,14 +1948,28 @@ impl Inner {
         // Only what that node hosts: it speaks for no other session.
         let hosted: HashSet<String> =
             sessions.into_iter().filter(|s| s.host_node.as_deref() == Some(node.as_str())).map(|s| s.id).collect();
-        let mut st = self.st.lock().unwrap();
-        for (id, live) in theirs.into_iter().filter(|(id, _)| hosted.contains(id)) {
-            if st.live.get(&id).is_some_and(|cur| cur.same_as_shown(&live)) {
-                continue;
+        // What changed, and who follows the index, are taken under the lock; what a `folders` device may
+        // be told about a session is asked of the database and the filesystem after it is released.
+        let (changed, followers) = {
+            let mut st = self.st.lock().unwrap();
+            let mut changed: Vec<(String, Live)> = Vec::new();
+            for (id, live) in theirs.into_iter().filter(|(id, _)| hosted.contains(id)) {
+                if st.live.get(&id).is_some_and(|cur| cur.same_as_shown(&live)) {
+                    continue;
+                }
+                st.live.insert(id.clone(), live.clone());
+                changed.push((id, live));
             }
-            st.live.insert(id.clone(), live.clone());
-            for r in st.remotes.values().filter(|r| r.subs.contains(rmt::TOPIC_INDEX)) {
-                let _ = r.tx.send(Msg::Event { name: rmt::EV_LIVE.into(), payload: json!({ "id": id, "live": live }) });
+            let followers: Vec<(Option<Vec<String>>, mpsc::UnboundedSender<Msg>)> =
+                st.remotes.values().filter(|r| r.subs.contains(rmt::TOPIC_INDEX)).map(|r| (r.live_roots.clone(), r.tx.clone())).collect();
+            (changed, followers)
+        };
+        for (id, live) in changed {
+            for (roots, tx) in &followers {
+                if roots.as_ref().is_some_and(|roots| !crate::gateway::session_reachable_by_folders(&self.db, roots, &id)) {
+                    continue;
+                }
+                let _ = tx.send(Msg::Event { name: rmt::EV_LIVE.into(), payload: json!({ "id": id, "live": live }) });
             }
         }
     }
@@ -2956,15 +3009,21 @@ impl Inner {
         if !observer {
             sec.set_max_message(handshake::MAX_MESSAGE);
         }
+        // Read before the state lock is taken: it asks the database.
+        // A record that can't be read, or a scope this build can't parse, ends the connection: `None` means
+        // "limited to nothing in particular", never "couldn't tell".
+        let live_roots = match members::trusted_get(&self.db, &node, &self.me) {
+            Ok(Some(m)) => match Scope::from_record(m.scope.as_deref()) {
+                Ok(Scope::Folders(roots)) => Some(roots),
+                Ok(_) => None,
+                Err(e) => bail!("{name} has a scope this build can't read ({e})"),
+            },
+            Ok(None) => None,
+            Err(e) => bail!("can't read {name}'s record: {e:#}"),
+        };
         let old = self.st.lock().unwrap().remotes.insert(
             node.clone(),
-            RemoteSess {
-                id,
-                tx: tx.clone(),
-                kill: kill.clone(),
-                subs: HashSet::new(),
-                observer,
-            },
+            RemoteSess { id, tx: tx.clone(), kill: kill.clone(), subs: HashSet::new(), observer, live_roots },
         );
         if let Some(old) = old {
             old.kill.cancel();
@@ -3203,7 +3262,21 @@ impl Inner {
 
     async fn finish_subscribe(self: Arc<Self>, from: &str, plans: Vec<Plan>) -> Value {
         let mut results = Vec::new();
+        let roots = self.st.lock().unwrap().remotes.get(from).and_then(|r| r.live_roots.clone());
         for p in plans {
+            // A replay or tail captured when the topic was registered is handed to a `folders` device only if
+            // its session is inside its roots right now: the folder may have moved since it subscribed.
+            if let Some(roots) = &roots {
+                let ok = p.topic == rmt::TOPIC_INDEX
+                    || p.topic.strip_prefix("session:").is_some_and(|id| crate::gateway::session_reachable_by_folders(&self.db, roots, id));
+                if !ok {
+                    if let Some(r) = self.st.lock().unwrap().remotes.get_mut(from) {
+                        r.subs.remove(&p.topic);
+                    }
+                    results.push(json!({ "topic": p.topic, "mode": "denied" }));
+                    continue;
+                }
+            }
             let pair = |(n, v): (String, Value)| json!([n, v]);
             if let Some(events) = p.delta {
                 let events: Vec<Value> = rmt::coalesce(events).into_iter().map(pair).collect();
@@ -3271,13 +3344,39 @@ impl Inner {
                 "through": through,
             }));
         }
-        json!({ "results": results })
+        json!({ "results": self.withhold_unreachable(from, roots.as_deref(), results) })
+    }
+
+    /// The last look before a subscription's answer leaves: awaiting the host's snapshot, or an earlier
+    /// topic, takes time in which a folder may move or a link be retargeted. Whatever is for a session
+    /// a `folders` device (`roots`) can no longer reach is replaced by a refusal and the topic dropped,
+    /// so what was captured earlier is never handed over.
+    fn withhold_unreachable(&self, from: &str, roots: Option<&[String]>, results: Vec<Value>) -> Vec<Value> {
+        let Some(roots) = roots else { return results };
+        results
+            .into_iter()
+            .map(|r| {
+                let topic = r["topic"].as_str().unwrap_or_default().to_owned();
+                let ok = topic == rmt::TOPIC_INDEX
+                    || topic.strip_prefix("session:").is_some_and(|id| crate::gateway::session_reachable_by_folders(&self.db, roots, id));
+                if ok {
+                    return r;
+                }
+                if let Some(rs) = self.st.lock().unwrap().remotes.get_mut(from) {
+                    rs.subs.remove(&topic);
+                }
+                json!({ "topic": topic, "mode": "denied" })
+            })
+            .collect()
     }
 
     /// Record a live event for resuming, update the session list's summary, and pass it to the
     /// phones following its topic.
     fn fanout(&self, from: Option<&str>, name: &str, payload: &Value) {
         let Some(topic) = rmt::topic_of(name, payload) else { return };
+        // Events reach a phone in the order they were recorded: the state lock is released while a
+        // `folders` device's folders are resolved, and this keeps another event from passing it.
+        let _in_order = self.fanout_order.lock().unwrap_or_else(|e| e.into_inner());
         let mut st = self.st.lock().unwrap();
         if let Some(pt) = rmt::point_of(payload) {
             let e = st.rings.entry(topic.clone()).or_insert_with(|| (Ring::default(), Instant::now(), None));
@@ -3297,14 +3396,48 @@ impl Inner {
         if st.remotes.is_empty() {
             return;
         }
-        for r in st.remotes.values() {
-            if r.subs.contains(&topic) {
-                let _ = r.tx.send(Msg::Event { name: name.to_owned(), payload: payload.clone() });
+        // Who gets what is decided on a snapshot taken here. A device that connects after it is not in
+        // it and is sent nothing by this event, and one limited to folders is sent only what is
+        // affirmatively checked below: absence from a list of the refused is never permission.
+        struct To {
+            node: String,
+            tx: mpsc::UnboundedSender<Msg>,
+            topic: bool,
+            index: bool,
+            roots: Option<Vec<String>>,
+        }
+        let to: Vec<To> = st
+            .remotes
+            .iter()
+            .map(|(n, r)| To {
+                node: n.clone(),
+                tx: r.tx.clone(),
+                topic: r.subs.contains(&topic),
+                index: live.is_some() && r.subs.contains(rmt::TOPIC_INDEX),
+                roots: r.live_roots.clone(),
+            })
+            .collect();
+        drop(st);
+        // Which sessions a `folders` device may be sent is asked of the database and the filesystem, so it
+        // is done with the state lock released, and again for every event (nothing is cached), so a folder
+        // that moves, or a link that is retargeted, ends delivery with the very next event.
+        let session = payload["codeSessionId"].as_str().map(str::to_owned).or_else(|| topic.strip_prefix("session:").map(str::to_owned));
+        for t in to {
+            let may = |wanted: bool| match (&t.roots, wanted) {
+                (_, false) => false,
+                (None, true) => true,
+                (Some(roots), true) => {
+                    let same = topic.strip_prefix("session:").is_none_or(|id| Some(id) == session.as_deref());
+                    same && session.as_deref().is_some_and(|id| crate::gateway::session_reachable_by_folders(&self.db, roots, id))
+                }
+            };
+            if may(t.topic) {
+                let _ = t.tx.send(Msg::Event { name: name.to_owned(), payload: payload.clone() });
             }
             if let Some(l) = &live
-                && r.subs.contains(rmt::TOPIC_INDEX)
+                && may(t.index)
             {
-                let _ = r.tx.send(Msg::Event { name: rmt::EV_LIVE.into(), payload: l.clone() });
+                let _ = t.tx.send(Msg::Event { name: rmt::EV_LIVE.into(), payload: l.clone() });
             }
         }
     }

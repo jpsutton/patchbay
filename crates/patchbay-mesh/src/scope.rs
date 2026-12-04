@@ -56,22 +56,82 @@ fn parse_roots(list: &str) -> Result<Vec<String>, String> {
         return Err(format!("a scope names at most {MAX_ROOTS} folders"));
     }
     for r in &roots {
-        if r.is_empty() || r.len() > MAX_ROOT_LEN {
-            return Err("a scope folder is empty or too long".into());
-        }
-        if r.contains('\0') {
-            return Err("a scope folder has a NUL".into());
-        }
-        // Absolute in either form (POSIX, or a drive or UNC path): a relative root means nothing on the host.
-        let drive = r.as_bytes().get(1) == Some(&b':') && r.as_bytes()[0].is_ascii_alphabetic();
-        if !(r.starts_with('/') || r.starts_with("\\\\") || drive) {
-            return Err(format!("a scope folder must be an absolute path, got {r:?}"));
-        }
-        if r.split(['/', '\\']).any(|c| c == "..") {
-            return Err(format!("a scope folder may not contain '..', got {r:?}"));
-        }
+        check_root(r)?;
     }
     Ok(roots.into_iter().map(str::to_owned).collect())
+}
+
+/// The text of a root must say, on its own and the same way on every OS, which folder it is: a full
+/// POSIX path (`/a/b`) or a full drive path (`C:\a` or `C:/a`). Everything that names a place by
+/// something other than a plain path is refused here, not left to a filesystem call later:
+/// `C:foo` (relative to the drive's current folder), `\\?\` and `\\.\` (device and verbatim
+/// paths), `\\server\share` and `//server/share` (another machine), a bare filesystem root (that
+/// would be "everything"), and any `.` or `..` part.
+fn check_root(r: &str) -> Result<(), String> {
+    let bad = |why: &str| Err(format!("a scope folder {why}, got {r:?}"));
+    if r.is_empty() || r.len() > MAX_ROOT_LEN {
+        return Err("a scope folder is empty or too long".into());
+    }
+    if r.contains('\0') {
+        return Err("a scope folder has a NUL".into());
+    }
+    let b = r.as_bytes();
+    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/');
+    if r.starts_with("\\\\") || r.starts_with("//") {
+        return bad("may not be a network share or a device path");
+    }
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && !drive {
+        return bad("must give the folder after the drive, as C:\\folder");
+    }
+    if !(r.starts_with('/') || drive) {
+        return bad("must be an absolute path");
+    }
+    let rest = if drive { &r[3..] } else { &r[1..] };
+    let parts: Vec<&str> = rest.split(['/', '\\']).collect();
+    if parts.iter().all(|c| c.is_empty()) {
+        return bad("may not be a whole drive or the filesystem root");
+    }
+    if parts.iter().any(|c| *c == ".." || *c == ".") {
+        return bad("may not contain '.' or '..'");
+    }
+    Ok(())
+}
+
+/// `a/b/` -> `a/b`: separators folded to `/`, doubled and trailing ones dropped, the drive letter's
+/// case folded (`c:` and `C:` are one drive). Purely lexical, so it gives the same answer on every
+/// OS; `None` if the text has a `.` or `..` part or a NUL, which no honest path needs here.
+fn lexical_form(p: &str) -> Option<String> {
+    if p.contains('\0') {
+        return None;
+    }
+    let folded = p.replace('\\', "/");
+    let mut out = String::new();
+    let mut parts = folded.split('/').peekable();
+    if let Some(first) = parts.peek()
+        && first.len() == 2
+        && first.as_bytes()[1] == b':'
+        && first.as_bytes()[0].is_ascii_alphabetic()
+    {
+        out.push_str(&first.to_ascii_uppercase());
+        parts.next();
+    }
+    for c in parts.filter(|c| !c.is_empty()) {
+        if c == "." || c == ".." {
+            return None;
+        }
+        out.push('/');
+        out.push_str(c);
+    }
+    Some(out)
+}
+
+/// Whether `path` is one of `roots` or inside one, judged on the text alone. The gateway uses this
+/// to turn a call away early; only the host, which can resolve links and `..` in its own filesystem,
+/// has the final say (`confine_to_roots` in the app). Case-sensitive on purpose: where the answer
+/// is unsure it is "no".
+pub fn lexically_under(roots: &[String], path: &str) -> bool {
+    let Some(p) = lexical_form(path) else { return false };
+    roots.iter().filter_map(|r| lexical_form(r)).any(|r| p == r || p.strip_prefix(r.as_str()).is_some_and(|rest| rest.starts_with('/')))
 }
 
 /// What kind of thing a phone method does. Policy is by class, so a method added later has to be
@@ -86,8 +146,12 @@ pub enum Class {
     DriveSession,
     /// Raises what an agent may do (approval mode, agent, sign-in).
     Privileged,
-    /// Makes something new (a session, a conversation, an upload).
+    /// Makes a new Code session, in a folder named by the call.
     Create,
+    /// Makes a new conversation.
+    NewChat,
+    /// Uploads a file (an attachment, owned by the uploader).
+    Upload,
     /// Decides who joins. No scoped phone may.
     Approve,
     /// Reads or writes one conversation.
@@ -101,11 +165,14 @@ pub enum Need {
     Deny,
     /// Only on a session or conversation this member created (the `owner_member` column).
     Owned,
+    /// Only in a session whose folder, or for a new session the folder it is made in, is inside the
+    /// scope's roots (`Scope::roots`).
+    InRoots,
 }
 
 impl Scope {
-    /// What this scope needs for `class`. `folders` is refused everything until the host-side
-    /// root confinement exists.
+    /// What this scope needs for `class`. `folders` reaches only sessions and new sessions inside
+    /// its roots, and no chats (v1).
     pub fn need(&self, class: Class) -> Need {
         use Class::*;
         match self {
@@ -115,11 +182,23 @@ impl Scope {
                 _ => Need::Deny,
             },
             Scope::Own => match class {
-                ReadGlobal | ReadSession | Create => Need::Allow,
+                ReadGlobal | ReadSession | Create | NewChat | Upload => Need::Allow,
                 DriveSession | Chat => Need::Owned,
                 Privileged | Approve => Need::Deny,
             },
-            Scope::Folders(_) => Need::Deny,
+            Scope::Folders(_) => match class {
+                ReadGlobal | Upload => Need::Allow,
+                ReadSession | DriveSession | Create => Need::InRoots,
+                Privileged | Approve | NewChat | Chat => Need::Deny,
+            },
+        }
+    }
+
+    /// The folders of a `folders` scope; none for any other.
+    pub fn roots(&self) -> &[String] {
+        match self {
+            Scope::Folders(r) => r,
+            _ => &[],
         }
     }
 }
@@ -135,7 +214,9 @@ pub fn class_of(method: &str) -> Option<Class> {
         "remote.transcript" | "remote.snapshot" | "remote.usage" | "remote.session_plan_usage" | "remote.thumbnail"
         | "remote.share_get" | "mesh.file" => ReadSession,
         "remote.update_code_session" => DriveSession,
-        "remote.create_code_session" | "remote.create_conversation" | "remote.attach_put" | "code.create" => Create,
+        "remote.create_code_session" | "code.create" => Create,
+        "remote.create_conversation" => NewChat,
+        "remote.attach_put" => Upload,
         "remote.admit" | "remote.reject" => Approve,
         "remote.messages" | "remote.switch_branch" | "remote.update_conversation" | "remote.chat_send"
         | "remote.chat_regenerate" | "remote.chat_cancel" | "remote.streams" => Chat,
@@ -190,7 +271,7 @@ mod tests {
 
     #[test]
     fn a_scope_round_trips_and_all_is_the_absence_of_one() {
-        for s in [Scope::Own, Scope::Read, Scope::Folders(vec!["/a/b".into()]), Scope::Folders(vec!["/a".into(), r"C:\x".into(), r"\\h\s".into()])] {
+        for s in [Scope::Own, Scope::Read, Scope::Folders(vec!["/a/b".into()]), Scope::Folders(vec!["/a".into(), r"C:\x".into(), "D:/y/z".into()])] {
             let text = s.to_record().unwrap();
             assert_eq!(Scope::parse(&text), Ok(s.clone()), "{text}");
         }
@@ -216,19 +297,33 @@ mod tests {
     #[test]
     fn policy_by_scope_and_class() {
         use Class::*;
-        let all = [ReadGlobal, ReadSession, DriveSession, Privileged, Create, Approve, Chat];
+        let all = [ReadGlobal, ReadSession, DriveSession, Privileged, Create, NewChat, Upload, Approve, Chat];
         for c in all {
             assert_eq!(Scope::All.need(c), Need::Allow, "{c:?}");
-            assert_eq!(Scope::Folders(vec!["/a".into()]).need(c), Need::Deny, "{c:?}");
         }
+        // `folders`: sessions and new sessions inside the roots only; no chats, nothing privileged.
+        let f = Scope::Folders(vec!["/a".into()]);
+        for c in [ReadSession, DriveSession, Create] {
+            assert_eq!(f.need(c), Need::InRoots, "{c:?}");
+        }
+        for c in [ReadGlobal, Upload] {
+            assert_eq!(f.need(c), Need::Allow, "{c:?}");
+        }
+        for c in [Privileged, Approve, NewChat, Chat] {
+            assert_eq!(f.need(c), Need::Deny, "{c:?}");
+        }
+        assert_eq!(f.roots(), ["/a".to_owned()]);
+        assert!(Scope::Own.roots().is_empty());
         for c in [ReadGlobal, ReadSession] {
             assert_eq!(Scope::Read.need(c), Need::Allow);
             assert_eq!(Scope::Own.need(c), Need::Allow);
         }
-        for c in [DriveSession, Privileged, Create, Approve, Chat] {
+        for c in [DriveSession, Privileged, Create, NewChat, Upload, Approve, Chat] {
             assert_eq!(Scope::Read.need(c), Need::Deny, "{c:?}");
         }
         assert_eq!(Scope::Own.need(Create), Need::Allow);
+        assert_eq!(Scope::Own.need(NewChat), Need::Allow);
+        assert_eq!(Scope::Own.need(Upload), Need::Allow);
         assert_eq!(Scope::Own.need(DriveSession), Need::Owned);
         assert_eq!(Scope::Own.need(Chat), Need::Owned);
         assert_eq!(Scope::Own.need(Privileged), Need::Deny);
@@ -242,5 +337,59 @@ mod tests {
         assert_eq!(class_of_call("remote.code", &serde_json::json!({ "method": "code.future" })), None);
         assert_eq!(class_of_call("remote.code", &serde_json::json!({ "method": "code.set_permission_mode" })), Some(Class::Privileged));
         assert_eq!(class_of_call("remote.code", &none), None);
+    }
+
+    /// The text of a root is judged the same on every OS, so this is the Windows matrix too: the
+    /// forms below are refused whatever machine parses them.
+    #[test]
+    fn a_root_must_name_a_plain_full_folder_on_every_os() {
+        for ok in ["/a", "/a/b/", "C:\\a", "C:/a/b", "c:\\Users\\me\\proj", "/with space/x"] {
+            assert!(Scope::parse(&format!("folders:{ok}")).is_ok(), "{ok}");
+        }
+        for bad in [
+            "C:foo",              // relative to the drive's current folder
+            "C:",                 // a drive with no folder
+            "C:\\",               // a whole drive
+            "C:/",
+            "/",                  // the filesystem root
+            "\\\\?\\C:\\a",    // verbatim path
+            "\\\\.\\pipe\\x",   // device path
+            "\\\\server\\share\\a", // another machine
+            "//server/share/a",
+            "relative/dir",
+            "./a",
+            "/a/./b",
+            "/a/../b",
+            "C:\\a\\..\\b",
+            "",
+            "/a\0b",
+        ] {
+            assert!(Scope::parse(&format!("folders:{bad}")).is_err(), "{bad:?} must be refused");
+        }
+        // One bad root spoils the list, and an empty element is a bad root.
+        assert!(Scope::parse("folders:/a;C:foo").is_err());
+        assert!(Scope::parse("folders:/a;;/b").is_err());
+    }
+
+    #[test]
+    fn under_a_root_is_judged_on_whole_parts_and_never_through_dots() {
+        let roots = vec!["/home/me/proj".to_owned(), "C:\\Work".to_owned()];
+        for yes in ["/home/me/proj", "/home/me/proj/", "/home/me/proj/src/x", "//home//me//proj/a", "C:\\Work\\a", "c:/work_not".replace("work_not", "Work/a").as_str()] {
+            assert!(lexically_under(&roots, yes), "{yes}");
+        }
+        for no in [
+            "/home/me/project",      // a sibling that shares the prefix
+            "/home/me",
+            "/home/me/proj/../other",
+            "/home/me/proj/./x",
+            "/home/me/PROJ/x",       // case-sensitive: unsure is no
+            "C:\\Workshop",
+            "D:\\Work\\a",
+            "",
+            "relative",
+            "/home/me/proj\0",
+        ] {
+            assert!(!lexically_under(&roots, no), "{no:?}");
+        }
     }
 }

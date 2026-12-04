@@ -2,6 +2,7 @@ pub mod api;
 mod attachments;
 mod chat;
 mod claude_auth;
+mod confine;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use claude_auth::run_keychain_worker;
@@ -4656,14 +4657,17 @@ impl mesh::RpcHandler for MeshRpc {
                 Ok(json!(note))
             }
             // Starting a session here for a phone, through its gateway.
-            "code.new_options" => gateway::new_session_options_local(state).await,
+            "code.new_options" => {
+                let roots = gateway::host_root_sets(&state.db, &p)?;
+                gateway::new_session_options_local(state, &roots).await
+            }
             "host.info" => Ok(gateway::host_info_local()),
             // A gateway whose link to this node was down: what the list shows for our sessions.
             "code.live" => gateway::live_hosted_here(state),
             // A gateway building `remote.session_status`: the status records of our sessions.
             "session.status" => session_status::hosted_records(state),
             "code.create" => gateway::create_local(state, &p).map(|s| json!(s)),
-            "fs.dirs" => gateway::list_dirs_local(p["path"].as_str()),
+            "fs.dirs" => gateway::list_dirs_local(p["path"].as_str(), &gateway::host_root_sets(&state.db, &p)?),
             // Phase 2: a gateway relays a share fetch HERE (the owning node). Only the opaque
             // token is accepted; expiry/revocation are enforced on this node, never the gateway.
             "share.get" => Ok(json!(shares::fetch_local(&state.shares, param(&p, "token")?).await)),
