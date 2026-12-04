@@ -1533,7 +1533,8 @@ mod tests {
         let prompt = json!([{"type": "text", "text": "task prompt"}]);
         let err = run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap_err();
 
-        assert!(err.contains("maximum context length"), "expected overflow error, got: {err}");
+        // The server's words are not kept (pb-20261203-17); the documented code and the status say it.
+        assert!(err.contains("context_length_exceeded") && err.contains("HTTP 400") && !err.contains("maximum context length"), "expected overflow error, got: {err}");
         assert_eq!(request_count.load(Ordering::SeqCst), 3, "must make exactly 3 requests (no loop)");
 
         let _ = server.await;
