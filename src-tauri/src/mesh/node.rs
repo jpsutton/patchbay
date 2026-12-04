@@ -1501,8 +1501,8 @@ impl Inner {
                 });
                 match rec {
                     // Checked against the trusted members and stored in one transaction: a removal that
-                    // lands in between is not written over.
-                    Some(r) => members::admit_checked(&self.db, &r, &self.me).with_context(|| format!("can't verify the admission of {} yet", theirs.name))?,
+                    // lands in between is not written over. Its approver may have been removed since.
+                    Some(r) => members::store_presented(&self.db, &r, &self.me).with_context(|| format!("can't verify the admission of {} yet", theirs.name))?,
                     None => bail!("{} is not a member of this mesh", theirs.name),
                 }
             }
@@ -2718,7 +2718,7 @@ impl Inner {
                 r.node_id == theirs.node_id && r.mesh_id == mesh_id && r.noise_pub == noise_pub && r.is_phone() && !r.is_removed()
             });
             match rec {
-                Some(r) => members::admit_checked(&self.db, &r, &self.me).with_context(|| format!("can't verify the admission of {} yet", theirs.name))?,
+                Some(r) => members::store_presented(&self.db, &r, &self.me).with_context(|| format!("can't verify the admission of {} yet", theirs.name))?,
                 None => bail!("{} is not a member of this mesh", theirs.name),
             }
         }

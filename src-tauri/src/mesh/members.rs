@@ -184,6 +184,18 @@ pub fn trusted_admitted_at(db: &Db, node_id: &str, me: &str) -> Result<Option<i6
 /// check and the write share one transaction, so a removal that syncs in between cannot be written
 /// over. Trust is read through `trusted_baseline` only.
 pub fn admit_checked(db: &Db, rec: &Member, me: &str) -> Result<()> {
+    store_verified(db, rec, me, true)
+}
+
+/// A record a connecting member PRESENTS because its admission has not reached this node yet: the same
+/// check and single transaction as [`admit_checked`], but its approver may since have been removed. A
+/// removed approver still anchors the chain (`trusted_baseline` keeps it, as it does for sync), so a member
+/// it admitted before its removal is not locked out of this host (a phone has no other way to arrive).
+pub fn store_presented(db: &Db, rec: &Member, me: &str) -> Result<()> {
+    store_verified(db, rec, me, false)
+}
+
+fn store_verified(db: &Db, rec: &Member, me: &str, fresh_approval: bool) -> Result<()> {
     let refuse = |why: &str| {
         tracing::warn!("mesh: refused the admission of {}: {why}", rec.node_id);
         anyhow::anyhow!("the admission of {} was refused: {why}", rec.node_id)
@@ -206,8 +218,9 @@ pub fn admit_checked(db: &Db, rec: &Member, me: &str) -> Result<()> {
             Ok(false) => return Err(refuse("its approver is not known here")),
             Err(e) => return Err(refuse(&format!("{e:#}"))),
         }
-        // The approver was checked before this call; a removal that committed since still counts.
-        if trusted.iter().find(|m| m.node_id == rec.approver).is_none_or(|a| a.is_removed()) {
+        // A fresh approval: the approver was checked before this call; a removal that committed since
+        // still counts. (A presented record keeps its removed approver: see `store_presented`.)
+        if fresh_approval && trusted.iter().find(|m| m.node_id == rec.approver).is_none_or(|a| a.is_removed()) {
             return Err(refuse("its approver is not an active member"));
         }
         upsert_in(&tx, rec)?;
@@ -495,6 +508,27 @@ mod tests {
         }
         assert_eq!(serde_json::to_string(&list(&db).unwrap()).unwrap(), before, "both removals stand");
         assert!(trusted_get(&db, "c", "f").unwrap().is_none() && trusted_get(&db, "p", "f").unwrap().is_none());
+    }
+
+    /// A member admitted by an approver who was removed afterwards still connects (its record is stored), while a
+    /// FRESH approval by that removed approver is refused.
+    #[test]
+    fn a_member_whose_approver_was_removed_since_still_connects() {
+        use patchbay_mesh::member::ROLE_REMOTE;
+        let (f, h, p) = (Identity::generate().unwrap(), Identity::generate().unwrap(), Identity::generate().unwrap());
+        let founder = Member::admit("f", &f, "mesh", "f", "founder", &f.sign_pub_hex(), "n", None);
+        let helper = Member::admit("f", &f, "mesh", "h", "helper", &h.sign_pub_hex(), "n", None);
+        // The phone was admitted by the helper, whose admission this node holds; the phone's record has not reached it.
+        let phone = Member::admit("h", &h, "mesh", "p", "phone", &p.sign_pub_hex(), "n", Some(ROLE_REMOTE));
+        let db = temp_db();
+        store_admitted(&db, &[founder, helper], "f").unwrap();
+        remove_member(&db, "h", "f", &f).unwrap().unwrap();
+        assert!(admit_checked(&db, &phone, "f").is_err(), "a fresh approval by a removed approver is refused");
+        assert!(get(&db, "p").unwrap().is_none());
+        store_presented(&db, &phone, "f").unwrap();
+        assert_eq!(get(&db, "p").unwrap().unwrap().approver, "h", "stored: the admission predates the removal");
+        // Still not undoable by an older or equal record afterwards.
+        assert!(store_presented(&db, &phone, "f").is_err());
     }
 
     /// Rename: only the name cell is written, so a removal that landed after the caller read its record stays.
