@@ -304,6 +304,13 @@ END;
     // Who uploaded an attachment: what lets a scoped phone use a file it uploaded before the message
     // that carries it exists.
     "ALTER TABLE attachments ADD COLUMN owner_member TEXT;",
+    // Why an agent created a session: NULL = an ordinary child, `successor` = a desk's replacement for
+    // itself (does not count toward the creator's live cap; at most one unarchived per creator).
+    // Not mesh-synced, like `created_by`.
+    "ALTER TABLE code_sessions ADD COLUMN created_purpose TEXT;",
+    // The root desk of a successor chain (the first desk's id), set on a successor when it is created and
+    // kept if `created_by` is later cleared. Local, not mesh-synced. At most 2 unarchived desks per lineage.
+    "ALTER TABLE code_sessions ADD COLUMN lineage TEXT;",
 ];
 
 pub fn now_ms() -> i64 {
@@ -693,6 +700,9 @@ pub struct CodeSession {
     #[serde(default)]
     pub created_by: Option<String>,
 }
+
+/// `code_sessions.created_purpose` of a desk's own successor (see `create_agent_session`).
+pub const PURPOSE_SUCCESSOR: &str = "successor";
 
 /// Values `code_sessions.activity` may hold.
 pub const CODE_ACTIVITIES: &[&str] = &["chat", "edit", "commit", "branch", "pr"];
@@ -1428,8 +1438,44 @@ impl Db {
     /// Forgets who created `id`, so a session that couldn't be removed stops counting toward its
     /// creator's cap.
     pub fn clear_code_session_created_by(&self, id: &str) -> Result<()> {
-        self.conn().execute("UPDATE code_sessions SET created_by = NULL WHERE id = ?1", [id])?;
+        self.conn().execute("UPDATE code_sessions SET created_by = NULL, created_purpose = NULL WHERE id = ?1", [id])?;
         Ok(())
+    }
+
+    /// Records that `id` was created as a successor in the lineage rooted at `root` ([`PURPOSE_SUCCESSOR`]).
+    pub fn set_code_session_successor(&self, id: &str, root: &str) -> Result<()> {
+        self.conn().execute("UPDATE code_sessions SET created_purpose = ?2, lineage = ?3 WHERE id = ?1", params![id, PURPOSE_SUCCESSOR, root])?;
+        Ok(())
+    }
+
+    /// The ids of `creator`'s successors that are not archived (running state does not matter).
+    pub fn unarchived_successors_created_by(&self, creator: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut q = conn.prepare("SELECT id FROM code_sessions WHERE created_by = ?1 AND created_purpose = ?2 AND archived_at IS NULL")?;
+        Ok(q.query_map(params![creator, PURPOSE_SUCCESSOR], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The lineage root recorded on `id` (a successor), `None` for a session that never was one.
+    pub fn lineage_of(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.conn().query_row("SELECT lineage FROM code_sessions WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten())
+    }
+
+    /// The unarchived members of the lineage rooted at `root`, the root included. A deleted row is absent,
+    /// so it counts as archived.
+    pub fn unarchived_in_lineage(&self, root: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut q = conn.prepare("SELECT id FROM code_sessions WHERE (id = ?1 OR lineage = ?1) AND archived_at IS NULL ORDER BY created_at, id")?;
+        Ok(q.query_map([root], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Whether `id` was created as a successor.
+    pub fn is_successor(&self, id: &str) -> Result<bool> {
+        let n: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM code_sessions WHERE id = ?1 AND created_purpose = ?2",
+            params![id, PURPOSE_SUCCESSOR],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
     }
 
     /// How many sessions `creator` has created, archived ones included.
