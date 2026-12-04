@@ -2062,6 +2062,13 @@ impl Inner {
             None => self.data_key().ok_or_else(|| anyhow!("no mesh data key"))?.encode(),
         };
         let recs = members::trusted_list(&self.db, &mesh_id, &self.me)?;
+        // A sync may have stored a gated record since the checks above: the list itself must pass.
+        if role.is_none()
+            && ((!observer_ok && recs.iter().any(|m| !m.is_removed() && m.is_observer()))
+                || (!scopes_ok && recs.iter().any(|m| !m.is_removed() && m.is_scoped())))
+        {
+            bail!("the computer must be updated before it can join a mesh that has observers or scoped phones");
+        }
         tx.send(Msg::Admitted { members: recs, data_key }).map_err(|_| anyhow!("the node disconnected"))?;
         Ok(())
     }
@@ -2239,6 +2246,11 @@ impl Inner {
     /// Send a peer every change it lacks, in batches.
     async fn push_ops(&self, sec: &mut Secure, link: &Link, peer_vv: &mut VersionVector, observer_ok: bool, scopes_ok: bool) -> Result<()> {
         loop {
+            // Before the read too: a record stored in the instant between read and check, and gone
+            // again before the check, is the only gap left (shortcut: store+remove within one read).
+            if self.lacks_feature_for_mesh(observer_ok, scopes_ok)? {
+                bail!("this computer must be updated before it can sync with a mesh that has observers or scoped devices");
+            }
             let db = self.db.clone();
             let vv = peer_vv.clone();
             // Both reads under one lock, so no write can land between them.
