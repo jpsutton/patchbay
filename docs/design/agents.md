@@ -140,7 +140,15 @@ permission mode, agent and model unless `agent` or `model` are passed.
 - **Limits.** At most 5 LIVE sessions per creator: a child counts while it is not archived and its
   agent is running; an archived, deleted or stopped one frees its slot, a restarted one counts again,
   and team-dispatched workers never count. Checked under a per-creator lock so
-  parallel calls can't pass it together. A session created by an agent that was itself created by an
+  parallel calls can't pass it together.
+- **Successor.** `purpose: "successor"` (a desk making its own replacement) is outside that cap, so a desk
+  with five live workers can still create one. A creator may have ONE unarchived successor, running or
+  not; archiving it frees the limit ("a session may have only one successor at a time; archive the
+  previous successor first"). It is an ordinary child otherwise: `created_by` is the creator (audit),
+  depth 1, so it can create its own children and the depth rule is unchanged. Waking a stopped
+  successor is not capped either. Stored as `code_sessions.created_purpose` (NULL = ordinary), not
+  mesh-synced, like `created_by`. Any other `purpose` value is refused.
+  A session created by an agent that was itself created by an
   agent cannot create, so chains stop at depth 2.
 If the new session's agent fails to start or the brief can't be sent, the half-made session is deleted so
 it does not use up the cap; if the delete itself fails it is logged and the session stops counting.

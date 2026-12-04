@@ -3139,8 +3139,10 @@ async fn deliver_agent_message_local(
         // The creator's lock is held from the check to the running agent, as a create holds it, so two
         // wakes (or a wake and a create) cannot both pass at four.
         let mut _slot = None;
+        // A successor is outside the cap (it never counted toward it), so waking it is no sixth child.
         if let Some(creator) = target.created_by.as_deref()
             && teams::dispatched_among(state, creator, &[target_session_id.to_owned()]) == 0
+            && !state.db.is_successor(target_session_id)?
         {
             _slot = Some(creator_slot_lock(creator).await);
             ensure_creator_slot(state, creator).map_err(|e| anyhow::anyhow!("not delivered, the target session is stopped and cannot be started: {e}"))?;
@@ -3212,9 +3214,15 @@ fn ensure_creator_slot(state: &AppState, creator: &str) -> anyhow::Result<()> {
 /// How many of `creator`'s created sessions count toward the cap: those that are LIVE, meaning not
 /// archived (a deleted one has no row) and with their agent running now. A stopped child frees its
 /// slot, and counts again once restarted, so the cap still bounds concurrent fan-out. Workers a team
-/// dispatched are that team's pool and never count here.
+/// dispatched are that team's pool and never count here, and neither does the creator's successor.
 fn live_created_count(state: &AppState, creator: &str) -> anyhow::Result<i64> {
-    let live: Vec<String> = state.db.unarchived_created_by(creator)?.into_iter().filter(|id| state.code.is_running(id)).collect();
+    let successors = state.db.unarchived_successors_created_by(creator)?;
+    let live: Vec<String> = state
+        .db
+        .unarchived_created_by(creator)?
+        .into_iter()
+        .filter(|id| !successors.contains(id) && state.code.is_running(id))
+        .collect();
     Ok(live.len() as i64 - teams::dispatched_among(state, creator, &live))
 }
 /// A person's session is depth 0; a session it creates is 1, and one that creates is 2. Nothing
@@ -3279,6 +3287,34 @@ pub(crate) async fn create_agent_session(
     agent: Option<&str>,
     model: Option<&str>,
 ) -> anyhow::Result<serde_json::Value> {
+    create_agent_session_for(state, creator_id, cwd, prompt, title, agent, model, None).await
+}
+
+/// [`create_agent_session`] with a `purpose`: `None` is an ordinary child; `"successor"` is a desk's
+/// replacement for itself. A successor does not count toward the creator's cap of
+/// [`MAX_CREATED_SESSIONS`] live children, but a creator may have only ONE unarchived successor
+/// (archiving it frees the limit, whether or not it is running). Everything else is the same: its
+/// `created_by` is the creator, so it sits at depth 1 like any child and the depth rule is unchanged.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn create_agent_session_for(
+    state: &AppState,
+    creator_id: &str,
+    cwd: &str,
+    prompt: &str,
+    title: Option<&str>,
+    agent: Option<&str>,
+    model: Option<&str>,
+    purpose: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    let successor = match purpose {
+        None => false,
+        Some(db::PURPOSE_SUCCESSOR) => true,
+        Some(other) => anyhow::bail!(
+            "unknown purpose {:?}; the only value is \"{}\" (omit purpose for an ordinary session)",
+            other.chars().take(40).collect::<String>(),
+            db::PURPOSE_SUCCESSOR
+        ),
+    };
     let prompt = prompt.trim();
     if prompt.is_empty() {
         anyhow::bail!("prompt cannot be empty");
@@ -3328,8 +3364,15 @@ pub(crate) async fn create_agent_session(
         }
         up = state.db.get_code_session(&id)?.and_then(|s| s.created_by);
     }
-    // Workers a team dispatched are that team's pool, counted there (teams/dispatch.rs).
-    ensure_creator_slot(state, creator_id)?;
+    // Workers a team dispatched are that team's pool, counted there (teams/dispatch.rs). A successor
+    // is outside the cap but limited to one per creator (checked under the creator's lock, held to the end).
+    if successor {
+        if !state.db.unarchived_successors_created_by(creator_id)?.is_empty() {
+            anyhow::bail!("a session may have only one successor at a time; archive the previous successor first");
+        }
+    } else {
+        ensure_creator_slot(state, creator_id)?;
+    }
     let agent = agent.map(str::to_owned).unwrap_or_else(|| creator.agent.clone());
     // Callers see models as picker keys (`pb-<id>`); the session stores the bare id. An id the
     // models table doesn't know would be dropped at launch and the agent's default used, so refuse it.
@@ -3372,6 +3415,9 @@ pub(crate) async fn create_agent_session(
         // Inherit rather than seed from prefs: a restricted creator can't spawn a looser session.
         state.db.set_code_session_permission_mode(&session.id, &creator.permission_mode)?;
         state.db.set_code_session_created_by(&session.id, creator_id)?;
+        if successor {
+            state.db.set_code_session_successor(&session.id)?;
+        }
         if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
             let t = teams::strip_forged_tags(t);
             state.db.set_code_session_title(&session.id, &t, true)?;
@@ -3407,13 +3453,17 @@ pub(crate) async fn create_agent_session(
     }
     let created = state.db.get_code_session(&session.id)?.unwrap_or(session);
     (state.emit)("mesh://changed", serde_json::json!({ "tables": ["code_sessions"] }));
-    Ok(serde_json::json!({
+    let mut out = serde_json::json!({
         "sessionId": created.id,
         "title": created.title,
         "agent": created.agent,
         "permissionMode": created.permission_mode,
         "note": "Created and started; the brief was sent. Use send_agent_message with this sessionId to follow up.",
-    }))
+    });
+    if successor {
+        out["purpose"] = serde_json::json!(db::PURPOSE_SUCCESSOR);
+    }
+    Ok(out)
 }
 
 /// The fixed continue prompt the relaunch picker sends for a checked session (pb-20261111-22):

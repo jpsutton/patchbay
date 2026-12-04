@@ -7364,3 +7364,86 @@ async fn a_simulated_start_failure_is_scoped_to_its_own_state() {
     let ra = crate::teams::start_agent(&a.state, &sa).await;
     assert!(!simulated(&ra), "the failure ends with its guard: {ra:?}");
 }
+
+/// pb-20261204-15: `purpose: "successor"` is a desk's replacement for itself. It is outside the cap of
+/// live children, but only ONE unarchived successor may exist per creator (running or not); it is an
+/// ordinary depth-1 child otherwise; an unknown purpose is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_successor_is_outside_the_cap_but_only_one_may_exist() {
+    let a = node("alpha-successor");
+    let an = a.state.mesh.node_id().to_owned();
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let sa = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx_a = a.state.code.attach_test_agent(&sa.id);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let k = kept.clone();
+    tokio::spawn(async move {
+        while let Some((id, mut rx)) = started.recv().await {
+            take_agent_message(&mut rx).await;
+            k.lock().unwrap().push((id, rx));
+        }
+    });
+    let make = |purpose: Option<&'static str>| {
+        let (state, id, cwd) = (&a.state, sa.id.clone(), cwd.clone());
+        async move { create_agent_session_for(state, &id, &cwd, "x", None, None, None, purpose).await }
+    };
+    let sid = |v: &serde_json::Value| v["sessionId"].as_str().unwrap().to_owned();
+
+    let mut ids = Vec::new();
+    for _ in 0..MAX_CREATED_SESSIONS {
+        ids.push(sid(&make(None).await.unwrap()));
+    }
+    let err = make(None).await.unwrap_err().to_string();
+    assert!(err.contains("at most"), "a normal create is refused at the cap: {err}");
+
+    // An unknown purpose is refused, and nothing is created.
+    let before = a.state.db.count_created_by(&sa.id).unwrap();
+    let err = make(Some("heir")).await.unwrap_err().to_string();
+    assert!(err.contains("unknown purpose"), "{err}");
+    assert_eq!(a.state.db.count_created_by(&sa.id).unwrap(), before);
+
+    // At five live children a successor still succeeds, once. Its creator is on record, and it is not counted.
+    let made = make(Some("successor")).await.unwrap();
+    assert_eq!(made["purpose"], "successor");
+    let succ = sid(&made);
+    let row = a.state.db.get_code_session(&succ).unwrap().unwrap();
+    assert_eq!(row.created_by.as_deref(), Some(sa.id.as_str()), "created_by is still set");
+    assert!(a.state.db.is_successor(&succ).unwrap() && !a.state.db.is_successor(&ids[0]).unwrap());
+    assert!(a.state.code.is_running(&succ));
+    assert_eq!(live_created_count(&a.state, &sa.id).unwrap(), MAX_CREATED_SESSIONS, "the successor does not count");
+    let err = make(Some("successor")).await.unwrap_err().to_string();
+    assert!(err.contains("one successor at a time") && err.contains("archive the previous"), "{err}");
+    assert!(make(None).await.is_err(), "and the successor opened no normal slot");
+
+    // The limit is about unarchived successors, not running ones: a stopped one still holds it.
+    kept.lock().unwrap().retain(|(id, _)| id != &succ);
+    assert!(!a.state.code.is_running(&succ));
+    assert!(make(Some("successor")).await.is_err(), "a stopped successor still holds the limit");
+    // Waking it with the creator at its cap is allowed: it never counted.
+    let r = send_agent_message(&a.state, &an, &sa.id, &succ, "wake up").await.unwrap();
+    assert_eq!(r["accepted"], true, "{r}");
+    assert!(a.state.code.is_running(&succ), "a successor is woken past the cap");
+
+    // Archiving a normal child frees a normal slot (and only a normal one).
+    a.state.db.set_code_session_archived(&ids[0], true).unwrap();
+    ids.push(sid(&make(None).await.unwrap()));
+    assert!(make(None).await.is_err(), "full again");
+    assert!(make(Some("successor")).await.is_err(), "that did not free the successor limit");
+
+    // Depth is unchanged: a successor is depth 1, so it may create; its child may not.
+    let own = create_agent_session(&a.state, &succ, &cwd, "x", None, None, None).await.unwrap();
+    let grand = a.state.db.create_code_session(&cwd, None, "grok", "auto").unwrap();
+    a.state.db.set_code_session_created_by(&grand.id, &sid(&own)).unwrap();
+    let err = create_agent_session(&a.state, &grand.id, &cwd, "x", None, None, None).await.unwrap_err();
+    assert!(err.to_string().contains("depth"), "{err}");
+
+    // Archiving the successor frees the limit: a new one fits at the same time as five live children.
+    a.state.db.set_code_session_archived(&succ, true).unwrap();
+    let next = sid(&make(Some("successor")).await.unwrap());
+    assert_ne!(next, succ);
+    assert_eq!(live_created_count(&a.state, &sa.id).unwrap(), MAX_CREATED_SESSIONS);
+}
