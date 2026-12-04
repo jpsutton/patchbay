@@ -3397,13 +3397,22 @@ pub(crate) async fn create_agent_session_for(
     let mut depth = 0;
     let mut cur = creator.clone();
     while let Some(parent) = cur.created_by.clone() {
-        if !state.db.is_successor(&cur.id)? {
+        let successor_link = state.db.is_successor(&cur.id)?;
+        if !successor_link {
             depth += 1;
             if depth >= MAX_CREATE_DEPTH {
                 anyhow::bail!("sessions created by agents can't create sessions beyond depth {MAX_CREATE_DEPTH}");
             }
         }
-        let Some(next) = state.db.get_code_session(&parent)? else { break };
+        let Some(next) = state.db.get_code_session(&parent)? else {
+            // A deleted creator leaves its children's `created_by` dangling. A successor's predecessor was at
+            // depth 0 (only depth 0 may name one), so the walk ends there with nothing to add. Any other
+            // session's creator could have been at depth 1 or 2: unknown, so fail closed (never read as the root).
+            if !successor_link {
+                anyhow::bail!("this session's creator no longer exists, so its depth can't be checked; it can't create sessions");
+            }
+            break;
+        };
         cur = next;
     }
     // Workers a team dispatched are that team's pool, counted there (teams/dispatch.rs). A successor is
