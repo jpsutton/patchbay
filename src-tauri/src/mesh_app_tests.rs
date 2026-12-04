@@ -117,7 +117,11 @@ async fn link(a: &Node, b: &Node) {
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = patchbay_agent::proc::git_command().arg("-C").arg(dir).args(args).output().unwrap();
+    // Not `output()`: a long-lived child another test forks at the same moment can hold its pipe open
+    // (pb-20261204-14), and that blocking read would park the whole test run.
+    let mut cmd = patchbay_agent::proc::git_command();
+    cmd.arg("-C").arg(dir).args(args);
+    let out = patchbay_agent::proc::output_after_exit(&mut cmd, b"").unwrap();
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
@@ -136,6 +140,15 @@ fn host_of(n: &Node, id: &str) -> Option<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn move_take_over_and_orphaned_work() {
+    // Backstop, not a guarantee: it fires only while the body yields (a blocked `spawn_blocking` thread would
+    // still hold the runtime's drop). The hang itself is fixed in `proc::output_after_exit` (pb-20261204-14,
+    // where the run parked 75 minutes).
+    tokio::time::timeout(Duration::from_secs(180), move_take_over_and_orphaned_work_body())
+        .await
+        .expect("move_take_over_and_orphaned_work did not finish in 180 s");
+}
+
+async fn move_take_over_and_orphaned_work_body() {
     let (a, b) = (node("alpha"), node("bravo"));
     link(&a, &b).await;
     let (an, bn) = (a.state.mesh.node_id().to_owned(), b.state.mesh.node_id().to_owned());
@@ -1511,6 +1524,65 @@ async fn a_member_downgraded_after_it_connected_is_refused_once_an_observer_exis
     b.state.mesh.start();
     tokio::time::sleep(Duration::from_secs(8)).await;
     assert!(!a.state.mesh.connected(&bn), "a downgraded member must not reconnect to a mesh with an observer");
+}
+
+/// A member replaced by a build without the observer role connects to a computer that has not yet
+/// received the observer's record. That computer must not sync the record to it once it arrives
+/// (the per-Hello check only reads the receiving computer's own member list), and drops the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_observer_record_is_never_synced_to_a_downgraded_member_over_an_open_session() {
+    let (a, b, c) = (node("alpha-lag"), node("bravo-lag"), node("charlie-lag"));
+    link(&a, &b).await;
+    let (an, bn, cn) = (a.state.mesh.node_id().to_owned(), b.state.mesh.node_id().to_owned(), c.state.mesh.node_id().to_owned());
+    let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
+    c.state.mesh.start();
+    until("C's listener", 5, || c.state.mesh.bound_port().is_some()).await;
+    c.state.mesh.join(&url, PASS, "c").unwrap();
+    until("join request", 10, || !a.state.mesh.status()["pending"].as_array().unwrap().is_empty()).await;
+    a.state.mesh.approve(&cn).await.unwrap();
+    until("C is a member", 10, || c.state.mesh.is_member()).await;
+    // B and C come back on the ports the others already know.
+    for n in [&a, &b, &c] {
+        let port = n.state.mesh.bound_port().unwrap();
+        n.state.mesh.set_config(None, Some(&format!("127.0.0.1:{port}")), None).unwrap();
+    }
+    until("A sees B and C", 30, || a.state.mesh.connected(&bn) && a.state.mesh.connected(&cn)).await;
+    until("B and C see each other", 30, || b.state.mesh.connected(&cn)).await;
+    // B and C go offline; A admits an observer (both reported support while they were connected).
+    c.state.mesh.stop();
+    b.state.mesh.stop();
+    until("B and C drop", 15, || !a.state.mesh.connected(&cn) && !a.state.mesh.connected(&bn)).await;
+    let p = phone();
+    let pid = join_observer(&a, &p, "viewer").await;
+    let mut approved = false;
+    for _ in 0..100 {
+        if a.state.mesh.approve(&pid).await.is_ok() {
+            approved = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(approved, "A never approved the observer");
+    until("observer admitted", 10, || p.client.is_member()).await;
+    // A phone that reconnects to B or C hands its own record straight to them; keep it off.
+    p.client.shutdown();
+    assert!(members::get(&b.state.db, &pid).unwrap().is_none(), "B was offline, so it has no record");
+    // A goes offline, so only B and C can meet: B comes back as a build without the role, and C,
+    // which has no record yet, accepts its Hello.
+    a.state.mesh.stop();
+    b.state.mesh.pretend_legacy(&bn);
+    b.state.mesh.start();
+    c.state.mesh.start();
+    until("C accepts the downgraded B", 40, || c.state.mesh.connected(&bn)).await;
+    assert!(members::get(&c.state.db, &pid).unwrap().is_none(), "C must not hold the record yet");
+    // A returns: C syncs from it and must not pass the record on to B.
+    a.state.mesh.start();
+    until("C receives the observer's record from A", 60, || members::get(&c.state.db, &pid).unwrap().is_some_and(|m| m.is_observer())).await;
+    until("C drops the downgraded B", 20, || !c.state.mesh.connected(&bn)).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(members::get(&b.state.db, &pid).unwrap().is_none(), "the downgraded member must never be handed the observer's record");
+    // Its next Hello is refused too.
+    assert!(!c.state.mesh.connected(&bn), "the downgraded member must not reconnect to a computer holding the observer");
 }
 
 /// Once a mesh has a scoped phone, a computer that predates scopes may not join: it would read the
@@ -7522,4 +7594,96 @@ async fn a_successor_lineage_holds_two_unarchived_desks_and_only_depth_zero_name
     let made = sid(r1.as_ref().or(r2.as_ref()).unwrap());
     a.state.db.delete_code_session(&made).unwrap();
     succ(&d2.id, Some("successor")).await.unwrap();
+}
+
+/// pb-20261204-25: a deleted creator leaves `created_by` dangling. The depth walk must not read that as the
+/// root: an ordinary child of a deleted creator can't create (its depth can't be checked), while a successor
+/// whose predecessor was deleted still can (the predecessor was depth 0, so the walk is exact).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_creator_fails_the_depth_walk_closed_except_for_a_successor() {
+    let a = node("alpha-depth-missing");
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let d = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx_d = a.state.code.attach_test_agent(&d.id);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let k = kept.clone();
+    tokio::spawn(async move {
+        while let Some((id, mut rx)) = started.recv().await {
+            take_agent_message(&mut rx).await;
+            k.lock().unwrap().push((id, rx));
+        }
+    });
+    let sid = |v: &serde_json::Value| v["sessionId"].as_str().unwrap().to_owned();
+    let make = |by: &str, purpose: Option<&'static str>| {
+        let (state, by, cwd) = (&a.state, by.to_owned(), cwd.clone());
+        async move { create_agent_session_for(state, &by, &cwd, "x", None, None, None, purpose).await }
+    };
+
+    // Control: an intact depth-1 child may create (its child is depth 2); a successor of the same desk too.
+    let child = sid(&make(&d.id, None).await.unwrap());
+    let succ = sid(&make(&d.id, Some("successor")).await.unwrap());
+    make(&child, None).await.unwrap();
+
+    // The creator is deleted: the ordinary child's chain is broken, so it may no longer create.
+    a.state.db.delete_code_session(&d.id).unwrap();
+    let err = make(&child, None).await.unwrap_err().to_string();
+    assert!(err.contains("creator no longer exists, so its depth can't be checked"), "{err}");
+    let err = make(&child, Some("successor")).await.unwrap_err().to_string();
+    assert!(err.contains("creator no longer exists") || err.contains("only a desk started by a person"), "{err}");
+
+    // A failed create whose cleanup could not delete the row detaches it from its creator; that must not
+    // promote it to a root either (a NULL created_by would read as depth 0).
+    let kept_child = sid(&make(&succ, None).await.unwrap());
+    let kept_grand = a.state.db.create_code_session(&cwd, None, "grok", "auto").unwrap();
+    a.state.db.set_code_session_created_by(&kept_grand.id, &kept_child).unwrap();
+    assert!(make(&kept_grand.id, None).await.is_err(), "depth 2 may not create");
+    a.state.db.clear_code_session_created_by(&kept_grand.id).unwrap();
+    assert!(a.state.db.get_code_session(&kept_grand.id).unwrap().unwrap().created_by.is_some(), "still marked as created by something");
+    let err = make(&kept_grand.id, None).await.unwrap_err().to_string();
+    assert!(err.contains("creator no longer exists"), "a retained leftover stays fail-closed: {err}");
+    let err = make(&kept_grand.id, Some("successor")).await.unwrap_err().to_string();
+    assert!(err.contains("creator no longer exists") || err.contains("only a desk started by a person"), "{err}");
+    assert_eq!(live_created_count(&a.state, &kept_child).unwrap(), 0, "and it no longer counts toward its creator's cap");
+
+    // A leftover successor (failed create, delete failed) releases its lineage slot as well as the cap.
+    let d2 = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx_d2 = a.state.code.attach_test_agent(&d2.id);
+    let left = sid(&make(&d2.id, Some("successor")).await.unwrap());
+    assert!(make(&d2.id, Some("successor")).await.is_err(), "the lineage is full");
+    a.state.db.clear_code_session_created_by(&left).unwrap();
+    make(&d2.id, Some("successor")).await.unwrap();
+
+    // A team restart's replacement keeps its place: a root that has a successor hands its id on as the
+    // lineage, a successor stays a successor, an ordinary child keeps its creator.
+    let (root_new, succ_new) = (
+        a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap(),
+        a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap(),
+    );
+    a.state.db.inherit_code_session_provenance(&d2.id, &root_new.id).unwrap();
+    assert_eq!(a.state.db.lineage_of(&root_new.id).unwrap().as_deref(), Some(d2.id.as_str()), "the replaced root's id is the lineage");
+    let succ_of_d2 = a.state.db.unarchived_successors_created_by(&d2.id).unwrap().remove(0);
+    a.state.db.inherit_code_session_provenance(&succ_of_d2, &succ_new.id).unwrap();
+    let row = a.state.db.get_code_session(&succ_new.id).unwrap().unwrap();
+    assert_eq!(row.created_by.as_deref(), Some(d2.id.as_str()));
+    assert!(a.state.db.is_successor(&succ_new.id).unwrap());
+    assert_eq!(a.state.db.lineage_of(&succ_new.id).unwrap().as_deref(), Some(d2.id.as_str()));
+    // A root restarted before it has any successor stays one lineage with its replacement too.
+    let (lone, lone_new) = (
+        a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap(),
+        a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap(),
+    );
+    a.state.db.inherit_code_session_provenance(&lone.id, &lone_new.id).unwrap();
+    assert_eq!(a.state.db.lineage_of(&lone_new.id).unwrap().as_deref(), Some(lone.id.as_str()));
+    // So the replacement root can't name a second successor beside the (still unarchived) first.
+    a.state.db.set_code_session_archived(&d2.id, true).unwrap();
+    assert!(make(&root_new.id, Some("successor")).await.is_err(), "the lineage still counts its members");
+
+    // A successor whose predecessor was deleted is still depth 0: it may create, and name its own successor.
+    make(&succ, None).await.unwrap();
+    let next = sid(&make(&succ, Some("successor")).await.unwrap());
+    assert_eq!(a.state.db.get_code_session(&next).unwrap().unwrap().created_by.as_deref(), Some(succ.as_str()));
 }
