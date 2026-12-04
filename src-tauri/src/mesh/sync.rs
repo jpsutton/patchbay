@@ -597,8 +597,10 @@ fn apply_batch(conn: &mut Connection, ops: &[Op], defaults: &dyn LocalDefaults) 
             // Monotonic while its session exists: a peer's tombstone for the row is dropped from the batch
             // (it would erase the recognition and leave a tombstone that blocks the row for good), and the
             // row's other cells still apply. The row goes only with its session (FK cascade), so a session
-            // delete the host refuses keeps it too.
-            if op.c == TOMBSTONE {
+            // delete the host refuses keeps it too. Only a well-formed `recorded_at` (an integer) is kept: a
+            // malformed or null cell with a higher clock would otherwise win the row's grouping, fail the
+            // insert and park it, taking the legitimate insert down with it.
+            if op.c == TOMBSTONE || op.c != "recorded_at" || !op.v.is_i64() {
                 continue;
             }
             let lim = match limited.get(op.o.as_str()) {
@@ -1766,6 +1768,24 @@ mod tests {
         let batch = [op(TOMBSTONE, serde_json::Value::Null, "evil"), op("recorded_at", serde_json::json!(1), "peer")];
         b.with_conn(|c| apply(c, &batch, &())).unwrap();
         assert!(synced_row(&b, &s), "the insert applied, the tombstone did not");
+    }
+
+    /// Codex 3: a malformed cell with a higher clock must not win the row's grouping and park the legitimate insert.
+    #[test]
+    fn a_malformed_provenance_cell_cannot_poison_a_legitimate_insert() {
+        let (a, b) = (temp_db(), temp_db());
+        let s = a.create_code_session("/w", None, "grok", "default").unwrap().id;
+        sync(&a, &b);
+        let op = |c: &str, v: serde_json::Value, h: i64, o: &str| Op { t: WORKER_PROVENANCE_TABLE.into(), k: s.clone(), c: c.into(), v, h, o: o.into(), s: 1 };
+        let batch = [
+            op("recorded_at", serde_json::Value::Null, i64::MAX / 2 + 5, "evil"),
+            op("recorded_at", serde_json::json!("junk"), i64::MAX / 2 + 4, "evil"),
+            op("other_col", serde_json::json!(1), i64::MAX / 2 + 3, "evil"),
+            op("recorded_at", serde_json::json!(7), i64::MAX / 2, "peer"),
+        ];
+        let got = b.with_conn(|c| apply(c, &batch, &())).unwrap();
+        assert_eq!(got.parked, 0, "nothing parked");
+        assert!(synced_row(&b, &s), "the legitimate insert applied");
     }
 
     /// The synced table is read ONLY by `classify_worker`: nothing that grants authority may read it.
