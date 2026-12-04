@@ -1657,7 +1657,8 @@ async fn a_folders_phone_reaches_only_what_is_inside_its_roots() {
     // The options it is offered start from its root and list only recent folders inside it.
     let o = gw(&a, &pid, "remote.new_session_options", json!({ "host": an })).await.unwrap();
     assert_eq!(o["home"], cwd(&root).as_str());
-    let real_root = cwd(&root.canonicalize().unwrap());
+    // The plain form of the real root: on Windows `canonicalize` is `\\?\C:\..`, and a recorded folder is the plain long name.
+    let real_root = cwd(&crate::win_path::strip_windows_verbatim(root.canonicalize().unwrap()).unwrap());
     // A session a limited phone makes is recorded at the real folder (a link is resolved), which may spell the root differently.
     assert!(o["recent"].as_array().unwrap().iter().all(|f| f.as_str().is_some_and(|f| f.starts_with(&cwd(&root)) || f.starts_with(&real_root))), "{o}");
 }
