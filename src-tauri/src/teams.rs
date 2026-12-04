@@ -1822,9 +1822,9 @@ async fn restart_member_inner(
     if let Err(e) = (|| -> Result<()> {
         state.db.set_code_session_permission_mode(&new_session.id, &mode)?;
         if is_worker { state.db.record_worker_provenance(&new_session.id)?; }
-        if let Some(created_by) = &old_session.created_by {
-            state.db.set_code_session_created_by(&new_session.id, created_by)?;
-        }
+        // Its place in the creation tree: creator, successor purpose and lineage (so a restarted desk keeps its
+        // depth and still counts with its successors).
+        state.db.inherit_code_session_provenance(old_session_id, &new_session.id)?;
         state.db.set_code_session_title(&new_session.id, &old_session.title, true)?;
         Ok(())
     })() {

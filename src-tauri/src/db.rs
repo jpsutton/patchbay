@@ -1435,10 +1435,31 @@ impl Db {
         Ok(s)
     }
 
-    /// Forgets who created `id`, so a session that couldn't be removed stops counting toward its
-    /// creator's cap.
+    /// Detaches `id` from its creator, so a session that couldn't be removed stops counting toward its
+    /// creator's cap and its lineage's. `created_by` is pointed at a row that never exists (`cleared:<id>`),
+    /// NOT set to NULL: NULL reads as "started by a person", depth 0, which would let a retained depth-2
+    /// worker create as a root. The create-depth walk fails closed on a missing creator.
     pub fn clear_code_session_created_by(&self, id: &str) -> Result<()> {
-        self.conn().execute("UPDATE code_sessions SET created_by = NULL, created_purpose = NULL WHERE id = ?1", [id])?;
+        self.conn().execute(
+            "UPDATE code_sessions SET created_by = 'cleared:' || ?1, created_purpose = NULL, lineage = NULL WHERE id = ?1",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    /// A replacement session (a team restart) takes over `old`'s place in the creation tree: its creator, its
+    /// successor purpose and its lineage. A root hands its own id on as the lineage (even before it has a
+    /// successor), so the replacement and the archived original stay one lineage and the 2-desk cap holds
+    /// across a restore.
+    pub fn inherit_code_session_provenance(&self, old: &str, new: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE code_sessions SET
+                 created_by = (SELECT created_by FROM code_sessions WHERE id = ?1),
+                 created_purpose = (SELECT created_purpose FROM code_sessions WHERE id = ?1),
+                 lineage = COALESCE((SELECT lineage FROM code_sessions WHERE id = ?1), ?1)
+             WHERE id = ?2",
+            params![old, new],
+        )?;
         Ok(())
     }
 

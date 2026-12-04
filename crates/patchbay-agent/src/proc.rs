@@ -158,6 +158,11 @@ pub fn git_command() -> std::process::Command {
 /// a piped stdin open, so `stdin` is a file too. Files are created exclusively and `0600`, then removed.
 /// For modest output (it is held in memory, as `output()` does).
 pub fn output_after_exit(cmd: &mut std::process::Command, stdin: &[u8]) -> std::io::Result<std::process::Output> {
+    output_after_exit_in(&std::env::temp_dir(), cmd, stdin)
+}
+
+/// [`output_after_exit`] with the scratch files in `dir` (a test gives each call its own, so it can see exactly its files).
+fn output_after_exit_in(dir: &std::path::Path, cmd: &mut std::process::Command, stdin: &[u8]) -> std::io::Result<std::process::Output> {
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::process::Stdio;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -175,7 +180,7 @@ pub fn output_after_exit(cmd: &mut std::process::Command, stdin: &[u8]) -> std::
         // A name left behind by a crashed process (or a reused pid) is stepped over, never reused or failed on.
         for _ in 0..16 {
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
-            let path = std::env::temp_dir().join(format!("pb-proc-{}-{}-{nanos}-{tag}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            let path = dir.join(format!("pb-proc-{}-{}-{nanos}-{tag}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
             let mut o = std::fs::OpenOptions::new();
             o.read(true).write(true).create_new(true);
             #[cfg(unix)]
@@ -540,11 +545,18 @@ mod output_after_exit_tests {
         assert_eq!(out.stdout, big);
     }
 
+    /// Its own scratch directory, so a sibling test running at the same moment cannot add files to the count.
     #[test]
     fn the_scratch_files_are_removed() {
-        let before = |tag: &str| std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&format!("pb-proc-{}-", std::process::id())) && e.file_name().to_string_lossy().ends_with(tag)).count();
-        let mut cmd = std::process::Command::new("true");
-        output_after_exit(&mut cmd, b"x").unwrap();
-        assert_eq!((before("-in"), before("-out"), before("-err")), (0, 0, 0));
+        let dir = std::env::temp_dir().join(format!("pb-proc-scratch-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = || std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        // Control: while the child runs the three files exist (so the check below can fail).
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg(format!("ls '{}' | wc -l", dir.display()));
+        let out = output_after_exit_in(&dir, &mut cmd, b"x").unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "3", "the child sees its in/out/err files");
+        assert_eq!(names(), Vec::<String>::new(), "left behind");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
