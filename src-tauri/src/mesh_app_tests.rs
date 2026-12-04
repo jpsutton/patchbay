@@ -1545,6 +1545,9 @@ async fn an_observer_record_is_never_synced_to_a_downgraded_member_over_an_open_
     for n in [&a, &b, &c] {
         let port = n.state.mesh.bound_port().unwrap();
         n.state.mesh.set_config(None, Some(&format!("127.0.0.1:{port}")), None).unwrap();
+        // The restart rebinds the same port and can lose the race with the closing socket ("Address in
+        // use"); the listener retries on its next rescan, so wait for it rather than read a port that is gone.
+        until("the pinned listener is back", 30, || n.state.mesh.bound_port() == Some(port)).await;
     }
     until("A sees B and C", 30, || a.state.mesh.connected(&bn) && a.state.mesh.connected(&cn)).await;
     until("B and C see each other", 30, || b.state.mesh.connected(&cn)).await;
