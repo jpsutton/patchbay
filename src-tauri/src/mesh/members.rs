@@ -184,6 +184,25 @@ pub fn trusted_admitted_at(db: &Db, node_id: &str, me: &str) -> Result<Option<i6
 /// check and the write share one transaction, so a removal that syncs in between cannot be written
 /// over. Trust is read through `trusted_baseline` only.
 pub fn admit_checked(db: &Db, rec: &Member, me: &str) -> Result<()> {
+    store_verified(db, rec, me, None).map(drop)
+}
+
+/// What a joining COMPUTER can enforce (the features it announced), for [`admit_for_joiner`].
+#[derive(Debug, Clone, Copy)]
+pub struct JoinerFeatures {
+    pub observers: bool,
+    pub scopes: bool,
+}
+
+/// [`admit_checked`] for a computer joining: refuses, BEFORE anything is stored and in the same
+/// transaction as the write, when the mesh's members include an observer or a scoped phone the joiner
+/// cannot enforce. Returns the members the joiner is sent (the trusted list including its own record).
+/// The refusal rolls the transaction back, so a joiner that lacks a feature leaves no admission row.
+pub fn admit_for_joiner(db: &Db, rec: &Member, me: &str, joiner: JoinerFeatures) -> Result<Vec<Member>> {
+    store_verified(db, rec, me, Some(joiner))
+}
+
+fn store_verified(db: &Db, rec: &Member, me: &str, joiner: Option<JoinerFeatures>) -> Result<Vec<Member>> {
     let refuse = |why: &str| {
         tracing::warn!("mesh: refused the admission of {}: {why}", rec.node_id);
         anyhow::anyhow!("the admission of {} was refused: {why}", rec.node_id)
@@ -211,7 +230,17 @@ pub fn admit_checked(db: &Db, rec: &Member, me: &str) -> Result<()> {
             return Err(refuse("its approver is not an active member"));
         }
         upsert_in(&tx, rec)?;
-        Ok(tx.commit()?)
+        let of_mesh: Vec<Member> = list_in(&tx)?.into_iter().filter(|m| m.mesh_id == rec.mesh_id).collect();
+        let list = patchbay_mesh::member::trusted_baseline(&of_mesh, me);
+        // The list the joiner will be sent, judged on the same rows the write just made, before it commits.
+        if let Some(j) = joiner
+            && ((!j.observers && list.iter().any(|m| !m.is_removed() && m.is_observer()))
+                || (!j.scopes && list.iter().any(|m| !m.is_removed() && m.is_scoped())))
+        {
+            return Err(refuse("the computer must be updated before it can join a mesh that has observers or scoped phones"));
+        }
+        tx.commit()?;
+        Ok(list)
     })
 }
 
@@ -514,6 +543,48 @@ mod tests {
         let err = admit_checked(&db, &after, "f").unwrap_err();
         assert!(format!("{err:#}").contains("approver"), "{err:#}");
         assert!(get(&db, "p").unwrap().is_none());
+    }
+
+    /// pb-20261204-27: a computer that cannot enforce an observer or a scoped phone is refused BEFORE its
+    /// admission is stored, in the same transaction as the write: a refusal leaves no row, and the list
+    /// it would have been sent is the one judged.
+    #[test]
+    fn a_joiner_that_cannot_enforce_a_feature_leaves_no_admission_row() {
+        use patchbay_mesh::member::{ROLE_OBSERVER, ROLE_REMOTE};
+        let (f, o, s, c) = (Identity::generate().unwrap(), Identity::generate().unwrap(), Identity::generate().unwrap(), Identity::generate().unwrap());
+        let founder = Member::admit("f", &f, "mesh", "f", "founder", &f.sign_pub_hex(), "n", None);
+        let observer = Member::admit("f", &f, "mesh", "o", "viewer", &o.sign_pub_hex(), "n", Some(ROLE_OBSERVER));
+        let scoped = Member::admit_scoped("f", &f, "mesh", "s", "limited", &s.sign_pub_hex(), "n", Some(ROLE_REMOTE), Some("own"));
+        let joiner = Member::admit("f", &f, "mesh", "c", "old-desk", &c.sign_pub_hex(), "n", None);
+        let none = JoinerFeatures { observers: false, scopes: false };
+        let all = JoinerFeatures { observers: true, scopes: true };
+        let rows = |db: &Db| serde_json::to_string(&list(db).unwrap()).unwrap();
+
+        // An observer the joiner cannot enforce, then a scoped phone it cannot enforce.
+        for (gated, lacks) in [
+            (observer.clone(), JoinerFeatures { observers: false, scopes: true }),
+            (scoped.clone(), JoinerFeatures { observers: true, scopes: false }),
+        ] {
+            let db = temp_db();
+            store_admitted(&db, &[founder.clone(), gated.clone()], "f").unwrap();
+            let before = rows(&db);
+            let err = admit_for_joiner(&db, &joiner, "f", lacks).unwrap_err();
+            assert!(format!("{err:#}").contains("must be updated"), "{err:#}");
+            assert!(get(&db, "c").unwrap().is_none(), "a refused joiner leaves no admission row");
+            assert_eq!(rows(&db), before, "nothing else moved either");
+            // With the feature, the same admission is stored and the list it is sent holds it.
+            let sent = admit_for_joiner(&db, &joiner, "f", all).unwrap();
+            assert!(sent.iter().any(|m| m.node_id == "c") && sent.iter().any(|m| m.node_id == gated.node_id));
+            assert!(get(&db, "c").unwrap().is_some());
+        }
+        // A removed observer is nothing to enforce; a plain mesh needs no feature at all.
+        let db = temp_db();
+        store_admitted(&db, &[founder.clone(), observer.clone()], "f").unwrap();
+        remove_member(&db, "o", "f", &f).unwrap().unwrap();
+        admit_for_joiner(&db, &joiner, "f", none).unwrap();
+        let plain = temp_db();
+        store_admitted(&plain, &[founder.clone()], "f").unwrap();
+        admit_for_joiner(&plain, &joiner, "f", none).unwrap();
     }
 
     /// Rename: only the name cell is written, so a removal that landed after the caller read its record stays.

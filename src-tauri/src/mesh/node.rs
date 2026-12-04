@@ -2122,7 +2122,21 @@ impl Inner {
         if !rec.admission_valid(&approver.sign_pub) {
             bail!("bad admission signature");
         }
-        members::admit_checked(&self.db, &rec, &self.me)?;
+        // Everything that can still refuse comes BEFORE the admission is stored: a refused joiner leaves
+        // no row. A phone gets no data key: it holds no secrets and syncs nothing.
+        let data_key = match role {
+            Some(_) => String::new(),
+            None => self.data_key().ok_or_else(|| anyhow!("no mesh data key"))?.encode(),
+        };
+        // A sync may have stored a gated record since the checks above: the list the joiner is sent
+        // must pass, judged in the same transaction as the write (a computer only; a phone enforces
+        // nothing of the others).
+        let recs = if role.is_none() {
+            members::admit_for_joiner(&self.db, &rec, &self.me, members::JoinerFeatures { observers: observer_ok, scopes: scopes_ok })?
+        } else {
+            members::admit_checked(&self.db, &rec, &self.me)?;
+            members::trusted_list(&self.db, &mesh_id, &self.me)?
+        };
         if role.is_none() {
             self.note_secret_removal_support(&rec.node_id, secret_removal_ok);
         }
@@ -2131,19 +2145,6 @@ impl Inner {
         }
         self.drop_unsupporting_sessions();
         self.changed.send_modify(|v| *v += 1);
-        // A phone gets no data key: it holds no secrets and syncs nothing.
-        let data_key = match role {
-            Some(_) => String::new(),
-            None => self.data_key().ok_or_else(|| anyhow!("no mesh data key"))?.encode(),
-        };
-        let recs = members::trusted_list(&self.db, &mesh_id, &self.me)?;
-        // A sync may have stored a gated record since the checks above: the list itself must pass.
-        if role.is_none()
-            && ((!observer_ok && recs.iter().any(|m| !m.is_removed() && m.is_observer()))
-                || (!scopes_ok && recs.iter().any(|m| !m.is_removed() && m.is_scoped())))
-        {
-            bail!("the computer must be updated before it can join a mesh that has observers or scoped phones");
-        }
         tx.send(Msg::Admitted { members: recs, data_key }).map_err(|_| anyhow!("the node disconnected"))?;
         Ok(())
     }
