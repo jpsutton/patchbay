@@ -51,6 +51,32 @@ pub fn upsert(db: &Db, m: &Member) -> Result<()> {
     db.with_conn(|c| upsert_in(c, m))
 }
 
+/// Store `m` on this node only, as if it had arrived by sync and been captured nowhere: the change is
+/// not recorded for other nodes, so they keep the record they have (tests: a node whose copy of a
+/// record differs from its peers').
+#[cfg(test)]
+pub(crate) fn upsert_unsynced(db: &Db, m: &Member) -> Result<()> {
+    db.with_conn(|c| {
+        let tx = c.unchecked_transaction()?;
+        tx.execute("UPDATE sync_meta SET applying = 1", [])?;
+        upsert_in(&tx, m)?;
+        tx.execute("UPDATE sync_meta SET applying = 0", [])?;
+        Ok(tx.commit()?)
+    })
+}
+
+/// Drop the record of `node_id` from this node only (tests; see [`upsert_unsynced`]).
+#[cfg(test)]
+pub(crate) fn remove_unsynced(db: &Db, node_id: &str) -> Result<()> {
+    db.with_conn(|c| {
+        let tx = c.unchecked_transaction()?;
+        tx.execute("UPDATE sync_meta SET applying = 1", [])?;
+        tx.execute("DELETE FROM mesh_members WHERE node_id = ?1", [node_id])?;
+        tx.execute("UPDATE sync_meta SET applying = 0", [])?;
+        Ok(tx.commit()?)
+    })
+}
+
 fn upsert_in(c: &Connection, m: &Member) -> Result<()> {
     c.execute(
         &format!(
