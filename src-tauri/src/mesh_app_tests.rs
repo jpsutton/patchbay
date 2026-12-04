@@ -1588,6 +1588,18 @@ async fn a_folders_phone_is_sent_the_live_state_of_its_own_sessions_only() {
     assert!(e.is_err());
     p.client.rpc("remote.transcript", json!({ "id": s_in.id })).await.unwrap();
 
+    // The replay built when it subscribed is not handed over if the folder moved in between.
+    let s_mid = a.state.db.create_code_session(&cwd(&root), None, "grok", "default").unwrap();
+    let topic = patchbay_mesh::remote::session_topic(&s_mid.id);
+    let res = a
+        .state
+        .mesh
+        .subscribe_with_gap_for_test(&_pid, &json!({ "topics": [{ "topic": topic }] }), || {
+            a.state.db.set_code_session_host(&s_mid.id, &an, &cwd(&other), None).unwrap();
+        })
+        .await;
+    assert!(res.to_string().contains("denied"), "{res}");
+
     // The subscription does not outlive where the session is: once its folder resolves outside the
     // roots, what happens in it is no longer sent, and neither is its live state, though nothing
     // unsubscribed.
@@ -1657,6 +1669,13 @@ async fn the_host_holds_a_folders_phone_to_both_its_record_and_the_attested_root
     assert!(call("code.create", &pid, None, &both).is_ok());
     assert!(call("code.create", &pid, Some("own".into()), &both).is_ok(), "a looser attestation never widens the record");
     assert!(call("code.create", &pid, Some("own".into()), &r2).is_err(), "the record still decides");
+    // What it is told it may browse is the intersection too: the top is a folder both accept.
+    let canon = |p: &Path| p.canonicalize().unwrap().to_string_lossy().into_owned();
+    let l = a.state.mesh.rpc(&bn, "fs.dirs", json!({ "origin": pid, "scope": format!("folders:{}", both.display()) })).await.unwrap();
+    assert_eq!((l["path"].clone(), l["roots"].clone()), (json!(canon(&both)), json!([canon(&both)])), "{l}");
+    let wider = format!("folders:{}", base.display());
+    let l = a.state.mesh.rpc(&bn, "fs.dirs", json!({ "origin": pid, "scope": wider })).await.unwrap();
+    assert_eq!(l["roots"], json!([canon(&r1)]), "a broader attestation does not widen the record: {l}");
     // A host with no record of the device refuses, attested or not.
     for scope in [None, folders(&r1)] {
         let e = format!("{:#}", call("code.create", "ghost", scope, &both).unwrap_err());

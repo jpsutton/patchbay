@@ -627,7 +627,7 @@ pub(crate) async fn new_session_options_local(state: &AppState, roots: &[Vec<Str
     if !roots.is_empty() {
         let within = |p: &std::path::Path| roots.iter().all(|set| crate::confine::confine_to_roots(set, p).is_ok());
         recent.retain(|f| within(std::path::Path::new(f)));
-        home = roots[0].iter().find(|r| within(std::path::Path::new(r))).cloned();
+        home = roots.iter().flatten().find(|r| within(std::path::Path::new(r))).cloned();
     }
     Ok(json!({
         "agents": agents,
@@ -660,14 +660,21 @@ pub(crate) fn list_dirs_local(path: Option<&str>, roots: &[Vec<String>]) -> Resu
     let within = |p: &std::path::Path| roots.iter().all(|set| confine_to_roots(set, p).is_ok());
     // What the listing treats as the top: the home folder, or for a `folders` device its first root
     // that every scope accepts.
+    let usable: Vec<std::path::PathBuf> = roots
+        .iter()
+        .flatten()
+        .filter_map(|r| std::path::Path::new(r).canonicalize().ok())
+        .filter(|r| r.is_dir() && within(r))
+        .fold(Vec::new(), |mut v, r| {
+            if !v.contains(&r) {
+                v.push(r);
+            }
+            v
+        });
     let home = if roots.is_empty() {
         real_home.clone()
     } else {
-        roots[0]
-            .iter()
-            .filter_map(|r| std::path::Path::new(r).canonicalize().ok())
-            .find(|r| r.is_dir() && within(r))
-            .ok_or_else(|| anyhow!("this device has no folder it can list here"))?
+        usable.first().cloned().ok_or_else(|| anyhow!("this device has no folder it can list here"))?
     };
     let dir = match path.filter(|p| !p.is_empty()) {
         Some(p) => {
@@ -704,8 +711,10 @@ pub(crate) fn list_dirs_local(path: Option<&str>, roots: &[Vec<String>]) -> Resu
         "dirs": dirs,
         "truncated": truncated,
     });
-    if let Some(set) = roots.first() {
-        out["roots"] = json!(set);
+    // The folders it may use: those of its first set that every set accepts, never one only the host's
+    // record (or only the gateway's attestation) allows.
+    if !roots.is_empty() {
+        out["roots"] = json!(usable.iter().map(|r| r.to_string_lossy().into_owned()).collect::<Vec<_>>());
     }
     Ok(out)
 }

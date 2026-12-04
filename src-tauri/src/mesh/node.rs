@@ -645,6 +645,15 @@ impl Mesh {
         self.0.st.lock().unwrap().legacy_peers.insert(node.to_owned());
     }
 
+    /// Subscribe in the two steps the real path takes (register, then build the replay), with `gap` run
+    /// between them: what a folder moving in that interval does (tests).
+    #[cfg(test)]
+    pub(crate) async fn subscribe_with_gap_for_test(&self, from: &str, params: &Value, gap: impl FnOnce()) -> Value {
+        let plans = self.0.plan_subscribe(from, params);
+        gap();
+        self.0.clone().finish_subscribe(from, plans).await
+    }
+
     /// Let this node serve `folders` devices (tests): production refuses them until they can be minted.
     #[cfg(test)]
     pub fn serve_folders_for_test(&self) {
@@ -2747,12 +2756,16 @@ impl Inner {
             sec.set_max_message(handshake::MAX_MESSAGE);
         }
         // Read before the state lock is taken: it asks the database.
+        // A record that can't be read, or a scope this build can't parse, ends the connection: `None` means
+        // "limited to nothing in particular", never "couldn't tell".
         let live_roots = match members::trusted_get(&self.db, &node, &self.me) {
             Ok(Some(m)) => match Scope::from_record(m.scope.as_deref()) {
                 Ok(Scope::Folders(roots)) => Some(roots),
-                _ => None,
+                Ok(_) => None,
+                Err(e) => bail!("{name} has a scope this build can't read ({e})"),
             },
-            _ => None,
+            Ok(None) => None,
+            Err(e) => bail!("can't read {name}'s record: {e:#}"),
         };
         let old = self.st.lock().unwrap().remotes.insert(
             node.clone(),
@@ -3001,7 +3014,21 @@ impl Inner {
 
     async fn finish_subscribe(self: Arc<Self>, from: &str, plans: Vec<Plan>) -> Value {
         let mut results = Vec::new();
+        let roots = self.st.lock().unwrap().remotes.get(from).and_then(|r| r.live_roots.clone());
         for p in plans {
+            // A replay or tail captured when the topic was registered is handed to a `folders` device only if
+            // its session is inside its roots right now: the folder may have moved since it subscribed.
+            if let Some(roots) = &roots {
+                let ok = p.topic == rmt::TOPIC_INDEX
+                    || p.topic.strip_prefix("session:").is_some_and(|id| crate::gateway::session_reachable_by_folders(&self.db, roots, id));
+                if !ok {
+                    if let Some(r) = self.st.lock().unwrap().remotes.get_mut(from) {
+                        r.subs.remove(&p.topic);
+                    }
+                    results.push(json!({ "topic": p.topic, "mode": "denied" }));
+                    continue;
+                }
+            }
             let pair = |(n, v): (String, Value)| json!([n, v]);
             if let Some(events) = p.delta {
                 let events: Vec<Value> = rmt::coalesce(events).into_iter().map(pair).collect();
