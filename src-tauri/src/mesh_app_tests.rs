@@ -1490,6 +1490,38 @@ async fn a_member_downgraded_after_it_connected_is_refused_once_a_scoped_phone_e
     assert!(!a.state.mesh.connected(&bn), "a downgraded member must not reconnect to a mesh with a scoped phone");
 }
 
+/// pb-20261204-23: a phone admitted by a computer that was removed before the host had the phone's record is
+/// refused (a removed approver admits nobody) and told what to do about it, not shown a failed connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phone_whose_approver_was_removed_is_told_to_ask_for_approval_again() {
+    let (a, b) = (node("alpha-ar"), node("bravo-ar"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let p = phone();
+    let pid = join_remote(&a, &p, "orphan").await;
+    // B decides the request, so the record is signed by B.
+    b.state.mesh.approve(&pid).await.unwrap();
+    until("phone online", 15, || p.client.status()["phase"] == "online").await;
+    assert_eq!(members::get(&a.state.db, &pid).unwrap().unwrap().approver, bn);
+
+    // The host has no copy of the phone's record, and its approver is removed there.
+    a.state.mesh.forget_record_here_only_for_test(&pid);
+    a.state.mesh.remove(&bn).unwrap();
+    // The host drops the phone's session, so the phone connects again and presents its record.
+    a.state.mesh.drop_remote(&pid);
+    let mut told = false;
+    for _ in 0..80 {
+        p.client.kick();
+        if p.client.status()["error"].as_str().is_some_and(|e| e.contains("ask a computer in the mesh to approve this device again")) {
+            told = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(told, "the phone was not told: {}", p.client.status());
+    assert!(members::get(&a.state.db, &pid).unwrap().is_none(), "the refused record is not stored");
+}
+
 /// A computer already in the mesh, then replaced by a build that predates the observer role, would read an
 /// observer's synced record as a full member. Its next Hello is refused, though the mesh already trusts it
 /// (the check used to run only for a node asking to join).
