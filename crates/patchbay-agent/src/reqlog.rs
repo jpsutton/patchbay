@@ -96,6 +96,18 @@ mod tests {
         assert_eq!(rec.model, "claude-fable-5-1");
     }
 
+    /// The request log keeps `e.message`; an error built from a server's answer carries no part of its
+    /// body there (pb-20261203-17).
+    #[test]
+    fn a_logged_error_carries_no_server_body() {
+        let body = r#"{"error":{"message":"bad key sk-ECHOED","type":"authentication_error"}}"#;
+        let err = Err(patchbay_llm::Error::from_response_with(401, None, "bad key sk-ECHOED", body, false));
+        let rec = ReqTimer::start().finish(&cfg(), None, &err);
+        assert_eq!(rec.status, Some(401));
+        let logged = serde_json::to_string(&rec).unwrap();
+        assert!(!logged.contains("ECHOED") && logged.contains("authentication_error"), "{logged}");
+    }
+
     #[test]
     fn records_a_failure_and_a_stop() {
         let err = Err(patchbay_llm::Error {

@@ -1,5 +1,6 @@
 //! The neutral conversation model shared by every wire format.
 
+use crate::errbody;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -396,6 +397,34 @@ pub struct Error {
     pub retry_after: Option<u64>,
 }
 
+/// The `code` an error carries once its HTTP status and text say the prompt did not fit.
+pub const CONTEXT_OVERFLOW_CODE: &str = "context_length_exceeded";
+
+const GROK_HINT: &str = " (the plan's usage is used up, or this account has no Grok subscription)";
+
+/// Grok's proxy answers a spent plan, or an account without one, with a bare 403.
+fn grok_hint(status: u16, raw: &str) -> &'static str {
+    if status == 403 && raw.contains("active Grok subscription") { GROK_HINT } else { "" }
+}
+
+/// Whether a 400/413 answer says the prompt did not fit: the provider's phrases, read from its own text.
+fn says_overflow(status: u16, raw: &str) -> bool {
+    if status != 400 && status != 413 {
+        return false;
+    }
+    let lower = raw.to_ascii_lowercase();
+    const PHRASES: &[&str] = &[
+        "context_length_exceeded",
+        "prompt is too long",
+        "maximum context length",
+        "context length exceeded",
+        "context window exceeded",
+        "input is too long",
+        "exceeds context length",
+    ];
+    PHRASES.iter().any(|p| lower.contains(p))
+}
+
 impl Error {
     pub fn new(message: impl Into<String>) -> Self {
         Error { message: message.into(), status: None, code: None, retryable: false, cancelled: false, retry_after: None }
@@ -405,43 +434,47 @@ impl Error {
         Error { message: "cancelled".into(), status: None, code: None, retryable: false, cancelled: true, retry_after: None }
     }
 
+    /// An HTTP error whose `message` is our own text or a provider's, taken as it is. What a server
+    /// answered goes through [`Error::from_response`], which never keeps its words.
     pub fn http(status: u16, message: impl Into<String>) -> Self {
         let mut message: String = message.into();
-        // Grok's proxy answers a spent plan, or an account without one, with a bare 403.
-        if status == 403 && message.contains("active Grok subscription") {
-            message.push_str(" (the plan's usage is used up, or this account has no Grok subscription)");
-        }
+        let code = says_overflow(status, &message).then(|| CONTEXT_OVERFLOW_CODE.to_owned());
+        message.push_str(grok_hint(status, &message));
         Error {
             message,
             status: Some(status),
-            code: None,
+            code,
             retryable: matches!(status, 408 | 409 | 425 | 429) || status >= 500,
             cancelled: false,
             retry_after: None,
         }
     }
 
-    /// Whether an API error indicates provider context overflow / prompt-too-long.
-    /// Strictly gates on HTTP 400 or 413 and specific provider phrases / error code.
+    /// The error for a server's answer `status` with `body` (`raw` is the human text it carries, and
+    /// `server_code` the code it named), classified here from the RAW text and then reduced: the
+    /// message keeps only what [`errbody`] allows (the status, and a documented code or type), so a
+    /// credential the server echoed reaches no chat error, request log or synced row. Overflow (a
+    /// `code`), the Grok hint and `retryable` are read before the words are dropped; the caller reads
+    /// `Retry-After` and the retry phrases from the same raw text. `PATCHBAY_DEBUG_ERROR_BODIES=1`
+    /// keeps the raw (clipped) body in the message.
+    pub fn from_response(status: u16, server_code: Option<&str>, raw: &str, body: &str) -> Self {
+        Self::from_response_with(status, server_code, raw, body, errbody::debug())
+    }
+
+    /// [`Error::from_response`] with the debug flag given (it is read once per process, so tests pass it).
+    pub fn from_response_with(status: u16, server_code: Option<&str>, raw: &str, body: &str, debug: bool) -> Self {
+        let mut e = Error::http(status, raw);
+        e.message = format!("error response{}{}", errbody::detail_with(body, debug), grok_hint(status, raw));
+        if e.code.is_none() {
+            e.code = server_code.and_then(errbody::known_code);
+        }
+        e
+    }
+
+    /// Whether an API error says the prompt did not fit (provider context overflow). Gates on HTTP 400
+    /// or 413 and a code set at construction, from the provider's code or its phrases.
     pub fn is_context_overflow(&self) -> bool {
-        let Some(status) = self.status else { return false };
-        if status != 400 && status != 413 {
-            return false;
-        }
-        if self.code.as_deref() == Some("context_length_exceeded") {
-            return true;
-        }
-        let lower = self.message.to_ascii_lowercase();
-        const PHRASES: &[&str] = &[
-            "context_length_exceeded",
-            "prompt is too long",
-            "maximum context length",
-            "context length exceeded",
-            "context window exceeded",
-            "input is too long",
-            "exceeds context length",
-        ];
-        PHRASES.iter().any(|p| lower.contains(p))
+        matches!(self.status, Some(400 | 413)) && self.code.as_deref() == Some(CONTEXT_OVERFLOW_CODE)
     }
 }
 
@@ -457,6 +490,37 @@ mod tests {
         assert!(e.message.contains("usage is used up"), "{}", e.message);
         assert!(!e.retryable);
         assert_eq!(Error::http(403, "forbidden").message, "forbidden");
+    }
+
+    /// pb-20261203-17: a server's answer keeps its status and a documented code or type, never its words;
+    /// what the words said (overflow, the Grok hint) is read before they are dropped.
+    #[test]
+    fn a_response_keeps_its_status_and_a_known_code_never_its_words() {
+        let raw = "bad key sk-ant-ECHOED; prompt is too long";
+        let echo = r#"{"error":{"message":"bad key sk-ant-ECHOED; prompt is too long","code":"violet_river","type":"invalid_request_error"}}"#;
+        let e = Error::from_response_with(400, Some("violet_river"), raw, echo, false);
+        assert_eq!(e.to_string(), "error response (type invalid_request_error) (HTTP 400)");
+        assert!(!format!("{e:?}").contains("ECHOED") && !format!("{e:?}").contains("violet_river"), "{e:?}");
+        assert!(e.is_context_overflow(), "read from the phrase before the words were dropped");
+        assert_eq!(e.code.as_deref(), Some(CONTEXT_OVERFLOW_CODE));
+
+        // The server's own documented code is kept, and says overflow too.
+        let by_code = r#"{"error":{"message":"ECHOED","code":"context_length_exceeded"}}"#;
+        let e = Error::from_response_with(400, Some("context_length_exceeded"), "ECHOED", by_code, false);
+        assert!(e.is_context_overflow() && !e.to_string().contains("ECHOED"), "{e}");
+        // A code that is not documented is dropped, and then there is no overflow to read.
+        let e = Error::from_response_with(400, Some("violet_river"), "ECHOED", r#"{"error":{"code":"violet_river"}}"#, false);
+        assert_eq!((e.code.clone(), e.is_context_overflow()), (None, false));
+        // Not a 400/413: never overflow, whatever it says.
+        assert!(!Error::from_response_with(429, None, raw, echo, false).is_context_overflow());
+        // The Grok hint is ours, added after the words are dropped.
+        let g = Error::from_response_with(403, None, "no active Grok subscription ECHOED", "no active Grok subscription ECHOED", false);
+        assert!(g.message.contains("usage is used up") && !g.message.contains("ECHOED"), "{}", g.message);
+        // Retryable is read from the status as before.
+        assert!(Error::from_response_with(429, None, "x", "{}", false).retryable);
+        // Only the debug flag brings the body back.
+        let d = Error::from_response_with(401, None, "ECHOED", r#"{"error":{"message":"ECHOED"}}"#, true);
+        assert!(d.message.contains("ECHOED"), "{}", d.message);
     }
 
     #[test]

@@ -1090,6 +1090,47 @@ mod tests {
         }
     }
 
+    /// A chat error reaches `messages.error` (a synced column) as `e.to_string()` (chat.rs). With the
+    /// server echoing a key in its body, the text the row stores, and the one the request log keeps, has
+    /// neither the body nor the key unless the debug flag is on; overflow is still detected from it
+    /// (pb-20261203-17). Rows stored before this change are not rewritten.
+    #[tokio::test]
+    async fn a_chat_error_hides_the_body_in_the_synced_row_unless_the_debug_flag_is_on() {
+        use super::*;
+        let base = crate::test_support::error_server(
+            400,
+            r#"{"error":{"type":"invalid_request_error","message":"bad key KSECRET-ECHOED; prompt is too long"}}"#,
+        )
+        .await;
+        let mut cfg = llm_config(&azure_resolved(&format!("{base}/openai/deployments/d"), Extras::default()));
+        cfg.max_retries = 0;
+        let req = patchbay_llm::Request { messages: vec![patchbay_llm::Message::user("hi")], ..Default::default() };
+        let err = patchbay_llm::Client::new(cfg)
+            .complete(&req, &tokio_util::sync::CancellationToken::new(), |_| {})
+            .await
+            .unwrap_err();
+        assert!(err.is_context_overflow(), "{err}");
+
+        // What chat.rs stores: `error = Some(e.to_string())`, through `finish_message`, read back as a row.
+        let dir = std::env::temp_dir().join(format!("pb-chat-err-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
+        let conv = db.create_conversation(None).unwrap();
+        let id = db.insert_message(&conv.id, None, "assistant", "", None, &[]).unwrap();
+        db.finish_message(&id, "", None, Some(&err.to_string()), None).unwrap();
+        let stored = db.list_messages(&conv.id).unwrap().remove(0).error.expect("the error is stored");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(stored.contains("HTTP 400"), "{stored}");
+        if crate::test_support::error_bodies_debug_on() {
+            assert!(stored.contains("KSECRET-ECHOED"), "flag on: {stored}");
+        } else {
+            assert!(!stored.contains("ECHOED") && !err.message.contains("ECHOED") && !format!("{err:?}").contains("ECHOED"), "{stored}");
+            assert!(stored.contains("type invalid_request_error"), "{stored}");
+            crate::test_support::with_error_bodies_debug("providers::tests::a_chat_error_hides_the_body_in_the_synced_row_unless_the_debug_flag_is_on");
+        }
+    }
+
     /// Model discovery's error names the status and the short code, not the server's body, which can
     /// echo the key (pb-20261202-21); the debug flag puts the body back.
     #[tokio::test]

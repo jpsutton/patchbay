@@ -61,7 +61,8 @@ pub fn default_headers(cfg: &Config) -> Vec<(String, String)> {
     }
 }
 
-/// The human-readable part of an error response body, along with any error code.
+/// The human-readable part of an error response body, along with any error code. RAW: for reading
+/// retry hints only. Never store it, show it or log it; `Error::from_response` is what keeps an error.
 pub fn error_details(body: &str) -> (Option<String>, String) {
     let body = body.trim();
     if let Ok(v) = serde_json::from_str::<Value>(body) {
@@ -84,9 +85,11 @@ pub fn error_details(body: &str) -> (Option<String>, String) {
     (None, body.chars().take(400).collect())
 }
 
-/// The human-readable part of an error response body.
-pub fn error_message(body: &str) -> String {
-    error_details(body).1
+/// The message and the documented code of an error object a server sent inside a stream, without the
+/// server's own words (see `errbody`).
+pub(crate) fn safe_error(what: &str, e: &Value) -> (String, Option<String>) {
+    let code = e.get("code").and_then(Value::as_str).and_then(crate::errbody::known_code);
+    (format!("{what}{}", crate::errbody::detail_value(e)), code)
 }
 
 /// An error carried inside a stream event (`{"error": {...}}`).
@@ -95,16 +98,10 @@ pub(crate) fn stream_error(v: &Value) -> Option<Error> {
     if e.is_null() {
         return None;
     }
-    let msg = e
-        .get("message")
-        .and_then(Value::as_str)
-        .or_else(|| e.as_str())
-        .unwrap_or("provider error")
-        .to_owned();
+    let (message, code) = safe_error("provider error", e);
     let kind = e.get("type").and_then(Value::as_str).unwrap_or("");
-    let code = e.get("code").and_then(Value::as_str).map(ToOwned::to_owned);
     Some(Error {
-        message: msg,
+        message,
         status: None,
         code,
         retryable: matches!(kind, "overloaded_error" | "api_error" | "server_error"),
@@ -167,4 +164,25 @@ pub(crate) fn json_parse(data: &str) -> Result<Value> {
         let quoted = if crate::errbody::debug() { format!(": {}", data.chars().take(200).collect::<String>()) } else { String::new() };
         Error::new(format!("bad event from server: {e}{quoted}"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server's error event in a stream keeps no words of its own (pb-20261203-17).
+    #[test]
+    fn a_stream_error_keeps_only_a_known_code_and_type() {
+        let ev = serde_json::json!({"error": {"message": "bad key sk-ant-ECHOED", "type": "overloaded_error", "code": "violet_river"}});
+        let e = stream_error(&ev).unwrap();
+        assert_eq!(e.message, "provider error (type overloaded_error)");
+        assert_eq!(e.code, None);
+        assert!(e.retryable, "retryable is still read from the type");
+        let known = serde_json::json!({"error": {"message": "ECHOED", "code": "rate_limit_exceeded"}});
+        let e = stream_error(&known).unwrap();
+        assert_eq!((e.message.as_str(), e.code.as_deref()), ("provider error (code rate_limit_exceeded)", Some("rate_limit_exceeded")));
+        let bare = serde_json::json!({"error": "bad key ECHOED"});
+        assert!(!stream_error(&bare).unwrap().message.contains("ECHOED"));
+        assert!(stream_error(&serde_json::json!({"error": null})).is_none());
+    }
 }

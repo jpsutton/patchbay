@@ -488,13 +488,12 @@ impl Client {
         if !status.is_success() {
             let headers = resp.headers().clone();
             let text = resp.text().await.unwrap_or_default();
-            let (code, msg) = wire::error_details(&text);
-            let mut e = Error::http(status.as_u16(), msg);
-            e.code = code;
+            // `raw` is the server's own text: read for classification and the retry hint, never kept.
+            let (code, raw) = wire::error_details(&text);
+            let mut e = Error::from_response(status.as_u16(), code.as_deref(), &raw, &text);
             // Carried on the error instead of slept here: only `complete` knows whether the call is
             // retried at all, and it can be cancelled while it waits.
-            e.retry_after = retry_hint(&headers, &text, &e.message).filter(|_| e.retryable);
-            e.message = e.message.trim().to_owned();
+            e.retry_after = retry_hint(&headers, &text, &raw).filter(|_| e.retryable);
             return Err(e);
         }
 
@@ -723,6 +722,44 @@ mod tests {
     }
 
     /// The same for a body that breaks after the headers: the stream error must not carry the URL.
+    /// pb-20261203-17: a chat error's text never carries the server's body; overflow and `Retry-After`
+    /// style hints are still read from it first.
+    #[tokio::test]
+    async fn an_error_body_never_reaches_the_error_text_but_overflow_and_retry_hints_still_work() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn answer(status: u16, body: &'static str) -> Error {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 16384];
+                let _ = sock.read(&mut buf).await;
+                let reply = format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(reply.as_bytes()).await;
+            });
+            let mut cfg = Config::new(WireFormat::ChatCompletions, format!("http://127.0.0.1:{port}/v1"), "m");
+            cfg.max_retries = 0;
+            let req = Request { messages: vec![Message::user("hi")], ..Default::default() };
+            Client::new(cfg).complete(&req, &CancellationToken::new(), |_| {}).await.unwrap_err()
+        }
+        let shown = |e: &Error| format!("{e} {e:?}");
+
+        let overflow = answer(400, r#"{"error":{"message":"bad key KSECRET-ECHOED: prompt is too long","code":"context_length_exceeded"}}"#).await;
+        assert!(overflow.is_context_overflow(), "{overflow}");
+        assert!(!shown(&overflow).contains("ECHOED"), "{}", shown(&overflow));
+
+        let by_phrase = answer(400, r#"{"error":{"message":"KSECRET-ECHOED: maximum context length is 8192 tokens"}}"#).await;
+        assert!(by_phrase.is_context_overflow() && !shown(&by_phrase).contains("ECHOED"), "{}", shown(&by_phrase));
+
+        let limited = answer(429, r#"{"error":{"message":"KSECRET-ECHOED. Rate limited, try again in 12.5s","code":"rate_limit_exceeded"}}"#).await;
+        assert!(limited.retryable && limited.retry_after.is_some(), "{limited:?}");
+        assert!(!shown(&limited).contains("ECHOED") && limited.to_string().contains("rate_limit_exceeded"), "{}", shown(&limited));
+
+        let plain = answer(401, "bad key KSECRET-ECHOED").await;
+        assert_eq!(plain.status, Some(401));
+        assert!(!shown(&plain).contains("ECHOED") && !plain.is_context_overflow(), "{}", shown(&plain));
+    }
+
     #[tokio::test]
     async fn a_broken_stream_does_not_leak_query_values_into_error_text() {
         use tokio::io::AsyncWriteExt;
