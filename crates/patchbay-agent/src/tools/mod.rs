@@ -75,6 +75,10 @@ pub trait Tool: Send + Sync {
     /// ACP tool kind: read, edit, delete, move, search, execute, think, fetch, switch_mode, other.
     fn kind(&self) -> &'static str;
     fn title(&self, input: &Value) -> String;
+    /// The card title when the session can add to it (a call that names an earlier one by id).
+    fn title_in(&self, input: &Value, _session: &Session) -> String {
+        self.title(input)
+    }
     fn locations(&self, _input: &Value, _session: &Session) -> Vec<String> {
         Vec::new()
     }
@@ -121,6 +125,9 @@ impl Tool for Refused {
     }
     fn title(&self, input: &Value) -> String {
         self.0.title(input)
+    }
+    fn title_in(&self, input: &Value, session: &Session) -> String {
+        self.0.title_in(input, session)
     }
     fn allowed_in_plan(&self) -> bool {
         self.0.allowed_in_plan()
