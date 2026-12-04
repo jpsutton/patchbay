@@ -433,7 +433,7 @@ impl Mesh {
             &inner.ident.noise_pub_hex(),
             None,
         );
-        members::upsert(&inner.db, &rec)?;
+        members::found_mesh(&inner.db, &rec)?;
         if !inner.keys.set(PASSPHRASE, passphrase) {
             bail!("could not store the mesh passphrase");
         }
@@ -532,11 +532,9 @@ impl Mesh {
     pub fn set_config(&self, name: Option<&str>, listen: Option<&str>, advertise: Option<Vec<String>>) -> Result<()> {
         if let Some(n) = name {
             self.0.set_name(n)?;
-            // Members show each other's names from the synced record.
-            if let Some(mut rec) = self.0.my_record() {
-                rec.name = self.0.name();
-                members::upsert(&self.0.db, &rec)?;
-            }
+            // Members show each other's names from the synced record. Only the name cell is written:
+            // writing the whole row back could restore an admission or a removal read earlier.
+            members::rename(&self.0.db, &self.0.me, &self.0.name())?;
         }
         let mut restart = false;
         if let Some(l) = listen {
@@ -1575,8 +1573,9 @@ impl Inner {
                         && !r.is_phone()
                 });
                 match rec {
-                    Some(r) if members::verify_record(&self.db, &r)? => members::upsert(&self.db, &r)?,
-                    Some(_) => bail!("can't verify the admission of {} yet", theirs.name),
+                    // Checked against the trusted members and stored in one transaction: a removal that
+                    // lands in between is not written over.
+                    Some(r) => members::admit_checked(&self.db, &r, &self.me).with_context(|| format!("can't verify the admission of {} yet", theirs.name))?,
                     None => bail!("{} is not a member of this mesh", theirs.name),
                 }
             }
@@ -2800,8 +2799,7 @@ impl Inner {
                 r.node_id == theirs.node_id && r.mesh_id == mesh_id && r.noise_pub == noise_pub && r.is_phone() && !r.is_removed()
             });
             match rec {
-                Some(r) if members::verify_record(&self.db, &r)? => members::upsert(&self.db, &r)?,
-                Some(_) => bail!("can't verify the admission of {} yet", theirs.name),
+                Some(r) => members::admit_checked(&self.db, &r, &self.me).with_context(|| format!("can't verify the admission of {} yet", theirs.name))?,
                 None => bail!("{} is not a member of this mesh", theirs.name),
             }
         }
@@ -2942,20 +2940,14 @@ impl Inner {
     /// void its resume tickets. The phone closes the connection itself.
     fn remote_left(&self, from: &str, params: &Value) -> Result<()> {
         let rec: Member = serde_json::from_value(params["record"].clone()).context("bad removal record")?;
-        let known = members::get(&self.db, from)?.ok_or_else(|| anyhow!("not a member"))?;
-        let same = rec.node_id == from
-            && rec.mesh_id == known.mesh_id
-            && rec.sign_pub == known.sign_pub
-            && rec.noise_pub == known.noise_pub
-            && rec.is_phone()
-            && rec.has_left();
-        if !same || !members::verify_record(&self.db, &rec)? {
+        if rec.node_id != from || !rec.is_phone() || !rec.has_left() {
             bail!("the removal record doesn't match this device");
         }
-        if known.is_removed() {
+        // Applied onto the record this node holds now, in one transaction (a delayed leave never
+        // rolls a newer admission back); an already-removed phone is nothing to do.
+        if !members::apply_leave(&self.db, &rec, &self.me)? {
             return Ok(());
         }
-        members::upsert(&self.db, &rec)?;
         self.st.lock().unwrap().tickets.retain(|_, t| t.node != from);
         tracing::info!("mesh: {} left the mesh", rec.name);
         self.changed.send_modify(|v| *v += 1);
