@@ -127,20 +127,33 @@ fn pending(db: &Db, account: &str) -> bool {
     pending_checked(db, account).unwrap_or(true)
 }
 
-/// Local, never synced: the marker now in the row has already been honoured here. `install_all` (join, data-key
-/// adoption) re-reads every row, and an old marker must not delete a key the user typed after it.
+/// Local, never synced: WHICH marker (its clock) was last honoured here. `install_all` (join, data-key adoption)
+/// re-reads every row; an old marker must not delete a key typed after it, but a NEWER marker (new clock) must
+/// still be applied, even if an earlier one was honoured.
 fn applied_key(account: &str) -> String {
     format!("mesh.secret_marker_applied.{account}")
 }
 
-fn marker_applied(db: &Db, account: &str) -> bool {
-    db.get_setting(&applied_key(account)).ok().flatten().as_deref() == Some("1")
+/// The clock of the marker now in `account`'s row (its digest cell is rewritten by every removal).
+fn marker_token(db: &Db, account: &str) -> Option<String> {
+    db.with_conn(|c| {
+        c.query_row(
+            "SELECT hlc || ':' || origin FROM sync_clock WHERE tbl = 'mesh_secrets' AND pk = ?1 AND col = 'digest'",
+            [account],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+    })
+    .ok()
+    .flatten()
 }
 
-fn set_applied(db: &Db, account: &str, on: bool) {
-    if let Err(e) = db.set_setting(&applied_key(account), if on { "1" } else { "" }) {
-        tracing::warn!(account, "mesh: could not record a secret removal marker state: {e:#}");
-    }
+fn marker_applied(db: &Db, account: &str, token: &Option<String>) -> bool {
+    token.is_some() && db.get_setting(&applied_key(account)).ok().flatten() == *token
+}
+
+fn set_applied(db: &Db, account: &str, token: Option<&str>) -> Result<()> {
+    db.set_setting(&applied_key(account), token.unwrap_or(""))
 }
 
 fn pending_checked(db: &Db, account: &str) -> Result<bool> {
@@ -168,19 +181,17 @@ pub fn has_synced_secret(db: &Db, account: &str) -> Result<bool> {
 /// only travels between members of the mesh, who can already overwrite any secret row.
 pub fn write_marker(db: &Db, account: &str, generation: u32) -> Result<()> {
     set_pending(db, account, true)?;
-    set_applied(db, account, true); // this computer's own removal: honoured here already
     if rows(db)?.get(account).is_some_and(|r| r.marker) {
         // Already one, and this is a NEW removal: give every cell a newer clock, or a key another member
         // typed after the first marker (not yet seen here) would win over this later removal. Changed in
         // one transaction so no half-written row is ever visible to sync.
-        return db
-            .with_conn(|c| {
-                let tx = c.unchecked_transaction()?;
-                tx.execute("UPDATE mesh_secrets SET gen = ?2, nonce = 'x', ct = 'x', digest = 'x' WHERE account = ?1", params![account, generation])?;
-                tx.execute("UPDATE mesh_secrets SET gen = ?2, nonce = '', ct = '', digest = ?3 WHERE account = ?1", params![account, generation, REMOVED])?;
-                tx.commit()
-            })
-            .map_err(Into::into);
+        db.with_conn(|c| {
+            let tx = c.unchecked_transaction()?;
+            tx.execute("UPDATE mesh_secrets SET gen = ?2, nonce = 'x', ct = 'x', digest = 'x' WHERE account = ?1", params![account, generation])?;
+            tx.execute("UPDATE mesh_secrets SET gen = ?2, nonce = '', ct = '', digest = ?3 WHERE account = ?1", params![account, generation, REMOVED])?;
+            tx.commit()
+        })?;
+        return set_applied(db, account, marker_token(db, account).as_deref()); // our own removal: honoured here already
     }
     db.with_conn(|c| {
         c.execute(
@@ -189,13 +200,18 @@ pub fn write_marker(db: &Db, account: &str, generation: u32) -> Result<()> {
             params![account, generation, REMOVED],
         )
     })?;
-    Ok(())
+    set_applied(db, account, marker_token(db, account).as_deref()) // our own removal: honoured here already
 }
 
 /// Honour a marker here: delete the local key (checked) and the provider's inline copy. On a failed delete
 /// the marker stays pending and is retried; only the account name is logged.
 fn apply_marker(db: &Db, keys: &dyn KeyStore, account: &str) -> bool {
-    set_applied(db, account, true);
+    // Recorded FIRST and checked: if it cannot be recorded nothing is deleted, and the next retry starts over
+    // (otherwise a later `install_all` could not tell this marker was already honoured).
+    if let Err(e) = set_applied(db, account, marker_token(db, account).as_deref()) {
+        tracing::warn!(account, "mesh: could not record that a removal marker was applied; will retry: {e:#}");
+        return false;
+    }
     if let Err(e) = set_pending(db, account, true) {
         tracing::warn!(account, "mesh: could not record a secret removal marker state: {e:#}");
     }
@@ -219,8 +235,18 @@ fn has_inline_key(db: &Db, account: &str) -> bool {
 /// Try again every marker whose local key is still there.
 pub fn retry_markers(db: &Db, keys: &dyn KeyStore) -> Result<()> {
     for (account, row) in rows(db)? {
-        // A read error skips this round instead of deleting: deleting is only right when the flag is known to be set.
-        if row.marker && pending_checked(db, &account).unwrap_or(false) && (keys.get(&account).is_some() || has_inline_key(db, &account)) {
+        if !row.marker {
+            continue;
+        }
+        // A marker never applied here (or whose clock is newer than the one applied) is applied now, key or no key:
+        // that does not need the data key, so a removal received before it is adopted still counts.
+        if !marker_applied(db, &account, &marker_token(db, &account)) {
+            apply_marker(db, keys, &account);
+            continue;
+        }
+        // Applied, but its delete failed: a read error skips this round instead of deleting; deleting is only
+        // right when the flag is known to be set.
+        if pending_checked(db, &account).unwrap_or(false) && (keys.get(&account).is_some() || has_inline_key(db, &account)) {
             apply_marker(db, keys, &account);
         }
     }
@@ -280,7 +306,11 @@ pub fn install(db: &Db, keys: &dyn KeyStore, dk: &DataKey, account: &str) -> Res
         return Ok(true);
     };
     if nonce.is_empty() && ct.is_empty() && digest == REMOVED {
-        apply_marker(db, keys, account);
+        // A marker honoured already is not applied again: a key typed after it (whose reseal has not landed yet)
+        // must survive a re-read of every row. A failed delete is retried by `retry_markers`.
+        if !marker_applied(db, account, &marker_token(db, account)) {
+            apply_marker(db, keys, account);
+        }
         return Ok(true);
     }
     // Any other empty row is malformed: never read as a key, never a reason to delete one.
@@ -289,7 +319,7 @@ pub fn install(db: &Db, keys: &dyn KeyStore, dk: &DataKey, account: &str) -> Res
         // Stays set: fail closed, the next local key write clears it.
         tracing::warn!(account, "mesh: could not record a secret removal marker state: {e:#}");
     } // a real key again (a re-add after a removal)
-    set_applied(db, account, false);
+    let _ = set_applied(db, account, None); // best effort: a newer marker has a new clock and is applied anyway
     if keys.get(account).as_deref() == Some(value.as_str()) {
         return Ok(true);
     }
@@ -308,11 +338,6 @@ pub fn install(db: &Db, keys: &dyn KeyStore, dk: &DataKey, account: &str) -> Res
 /// Install every synced secret (after joining, or after receiving a newer data key).
 pub fn install_all(db: &Db, keys: &dyn KeyStore, dk: &DataKey) -> Result<()> {
     for (account, row) in rows(db)? {
-        // A marker already honoured here is not applied again: a key typed after it (whose reseal has not
-        // landed yet) must survive. A failed delete is retried by `retry_markers`.
-        if row.marker && marker_applied(db, &account) {
-            continue;
-        }
         install(db, keys, dk, &account)?;
     }
     Ok(())
@@ -662,5 +687,32 @@ mod tests {
         kc.set("prov1", "sk-stale");
         install_all(&c, &kc, &dk).unwrap();
         assert_eq!(kc.get("prov1"), None, "a fresh node honours the marker");
+    }
+
+    #[test]
+    fn a_newer_marker_is_applied_even_after_an_older_one_was_honoured() {
+        let (a, b) = (temp_db("na"), temp_db("nb"));
+        let (ka, kb) = (MemKeyStore::default(), MemKeyStore::default());
+        let dk = DataKey { generation: 1, key: random32() };
+        provider(&a, "prov1");
+        ka.set("prov1", "sk-1");
+        reseal(&a, &ka, &dk).unwrap();
+        ship(&a, &b);
+        install_all(&b, &kb, &dk).unwrap();
+        ka.delete("prov1");
+        write_marker(&a, "prov1", 1).unwrap();
+        ship(&a, &b);
+        retry_markers(&b, &kb).unwrap(); // received before the data key: applied without it
+        assert_eq!(kb.get("prov1"), None);
+        // B types a key (the reseal has not landed), then a second, later removal arrives from A.
+        kb.set("prov1", "sk-typed");
+        note_local_write(&b, "prov1").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_marker(&a, "prov1", 1).unwrap();
+        ship(&a, &b);
+        // The old marker alone would be skipped, but this one has a newer clock: it is applied on adoption.
+        install_all(&b, &kb, &dk).unwrap();
+        assert_eq!(kb.get("prov1"), None, "the newer removal is honoured");
+        assert_eq!(row(&b, "prov1").unwrap().2, REMOVED);
     }
 }
