@@ -2131,8 +2131,9 @@ impl Inner {
         // A sync may have stored a gated record since the checks above: the list the joiner is sent
         // must pass, judged in the same transaction as the write (a computer only; a phone enforces
         // nothing of the others).
+        let joiner = members::JoinerFeatures { observers: observer_ok, scopes: scopes_ok };
         let recs = if role.is_none() {
-            members::admit_for_joiner(&self.db, &rec, &self.me, members::JoinerFeatures { observers: observer_ok, scopes: scopes_ok })?
+            members::admit_for_joiner(&self.db, &rec, &self.me, joiner)?
         } else {
             members::admit_checked(&self.db, &rec, &self.me)?;
             members::trusted_list(&self.db, &mesh_id, &self.me)?
@@ -2145,6 +2146,18 @@ impl Inner {
         }
         self.drop_unsupporting_sessions();
         self.changed.send_modify(|v| *v += 1);
+        // A sync can still store a gated record between the transaction and this send: the list it gets
+        // is judged once more. (A refusal here leaves the row, which every Hello of this computer is
+        // refused against while the mesh holds a feature it lacks; the common case never gets here.)
+        let recs = if role.is_none() {
+            let now = members::trusted_list(&self.db, &mesh_id, &self.me)?;
+            if joiner.lacks_for(&now) {
+                bail!("the computer must be updated before it can join a mesh that has observers or scoped phones");
+            }
+            now
+        } else {
+            recs
+        };
         tx.send(Msg::Admitted { members: recs, data_key }).map_err(|_| anyhow!("the node disconnected"))?;
         Ok(())
     }

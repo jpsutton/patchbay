@@ -194,6 +194,14 @@ pub struct JoinerFeatures {
     pub scopes: bool,
 }
 
+impl JoinerFeatures {
+    /// Whether `list` holds a member (not removed) this joiner cannot enforce: an observer, or a scoped phone.
+    pub fn lacks_for(&self, list: &[Member]) -> bool {
+        (!self.observers && list.iter().any(|m| !m.is_removed() && m.is_observer()))
+            || (!self.scopes && list.iter().any(|m| !m.is_removed() && m.is_scoped()))
+    }
+}
+
 /// [`admit_checked`] for a computer joining: refuses, BEFORE anything is stored and in the same
 /// transaction as the write, when the mesh's members include an observer or a scoped phone the joiner
 /// cannot enforce. Returns the members the joiner is sent (the trusted list including its own record).
@@ -234,8 +242,7 @@ fn store_verified(db: &Db, rec: &Member, me: &str, joiner: Option<JoinerFeatures
         let list = patchbay_mesh::member::trusted_baseline(&of_mesh, me);
         // The list the joiner will be sent, judged on the same rows the write just made, before it commits.
         if let Some(j) = joiner
-            && ((!j.observers && list.iter().any(|m| !m.is_removed() && m.is_observer()))
-                || (!j.scopes && list.iter().any(|m| !m.is_removed() && m.is_scoped())))
+            && j.lacks_for(&list)
         {
             return Err(refuse("the computer must be updated before it can join a mesh that has observers or scoped phones"));
         }
