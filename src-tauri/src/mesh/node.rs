@@ -1989,7 +1989,7 @@ impl Inner {
         if !rec.admission_valid(&approver.sign_pub) {
             bail!("bad admission signature");
         }
-        members::upsert(&self.db, &rec)?;
+        members::admit_checked(&self.db, &rec, &self.me)?;
         if rec.is_scoped() {
             self.revoke_scoped_remote(&rec.node_id);
         }

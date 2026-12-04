@@ -417,3 +417,35 @@ async fn a_removed_member_rejoins_when_the_approving_clock_is_behind() {
     })
     .await;
 }
+
+/// pb-20261204-03: the host of a join refuses an approval that is not newer than the record it holds
+/// (here a removal), leaves the stored row byte-for-byte alone, and still takes a valid newer one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_approval_does_not_overwrite_the_hosts_newer_record() {
+    let (a, c) = (node("alpha-st"), node("charlie-st"));
+    a.mesh.create(PASS, "alpha-st").unwrap();
+    admit(&a, &c).await;
+    let cid = c.mesh.node_id().to_owned();
+    a.mesh.remove(&cid).unwrap();
+    until("charlie stops", 10, || !c.mesh.running()).await;
+    // The host's record of charlie is newer than anything this clock can sign now.
+    a.mesh.store_removed_ahead_for_test(&cid, 3_600_000);
+    c.mesh.leave().await.unwrap();
+    c.mesh.join(&url(&a).await, PASS, &c.mesh.name()).unwrap();
+    until("join request", 10, || pending(&a).iter().any(|r| r["nodeId"] == cid.as_str())).await;
+
+    let held = crate::mesh::members::get(&a.db, &cid).unwrap().unwrap();
+    assert!(held.is_removed());
+    let stale = a.mesh.admitted_by_me_for_test(&cid, &held.name, &held.sign_pub, &held.noise_pub, held.role.as_deref());
+    assert!(stale.admitted_at < held.admitted_at);
+    let err = a.mesh.admit_record_for_test(stale).unwrap_err();
+    assert!(format!("{err:#}").contains("not newer"), "{err:#}");
+    assert_eq!(crate::mesh::members::get(&a.db, &cid).unwrap().unwrap(), held, "stored row unchanged");
+    assert!(!c.mesh.is_member());
+
+    // The host's own approval is bumped past the stored record (pb-20261203-29) and goes through.
+    a.mesh.approve(&cid).await.unwrap();
+    until("membership", 10, || c.mesh.is_member()).await;
+    let now = crate::mesh::members::get(&a.db, &cid).unwrap().unwrap();
+    assert!(!now.is_removed() && now.admitted_at == held.admitted_at + 1);
+}
