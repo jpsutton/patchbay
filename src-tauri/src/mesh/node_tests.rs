@@ -504,3 +504,27 @@ async fn nothing_shared_means_no_gate() {
     let c = node("charlie-ns");
     c.mesh.check_secret_removal("p1").unwrap();
 }
+
+/// Support is read from the last Hello only: a computer that stops announcing it (a downgrade) counts as
+/// unsupported again, and removing twice is a retry, not a new gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_hello_decides_and_a_second_removal_is_a_retry() {
+    let (a, b) = (node("alpha-lh"), node("bravo-lh"));
+    a.mesh.create(PASS, "alpha-lh").unwrap();
+    admit(&a, &b).await;
+    let bid = b.mesh.node_id().to_owned();
+    provider_row(&a.db, "p1");
+    a.keys.set("p1", "sk-live");
+    a.mesh.secrets_changed();
+    until("bravo announced support", 10, || a.mesh.check_secret_removal("p1").is_ok()).await;
+    a.mesh.note_secret_removal_support_for_test(&bid, false); // its next Hello lacked the feature
+    assert!(a.mesh.check_secret_removal("p1").unwrap_err().to_string().starts_with("Update bravo-lh first."));
+    a.mesh.note_secret_removal_support_for_test(&bid, true);
+    a.mesh.check_secret_removal("p1").unwrap();
+    // First removal wrote the marker; a retry (after a swallowed-looking failure) passes the gate and is idempotent.
+    a.keys.delete("p1");
+    a.mesh.secret_removed("p1").unwrap();
+    a.mesh.check_secret_removal("p1").unwrap();
+    a.mesh.secret_removed("p1").unwrap();
+    until("the key leaves bravo", 10, || b.keys.get("p1").is_none()).await;
+}

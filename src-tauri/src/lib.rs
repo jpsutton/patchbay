@@ -321,10 +321,12 @@ async fn save_provider(state: &AppState, input: ProviderInput) -> CmdResult<Prov
         return Err(e.into());
     }
     if drop_key {
+        // Not swallowed: the key is gone here, so a failed marker would let the next install bring it back
+        // from the stale row. Removing it again retries (the gate passes, the delete finds nothing).
+        state.mesh.secret_removed(&p.id).map_err(|e| {
+            anyhow::anyhow!("The key was removed here, but the other computers could not be told ({e:#}). Remove it again to retry.")
+        })?;
         state.db.clear_inline_key(&p.id)?;
-        if let Err(e) = state.mesh.secret_removed(&p.id) {
-            tracing::warn!(provider = %p.id, "mesh: could not write the key removal marker: {e:#}");
-        }
     } else if let Some(k) = input.api_key.as_deref() {
         providers::store_key(&state.db, &p, k.trim())?;
     }

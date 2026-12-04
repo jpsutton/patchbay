@@ -784,6 +784,12 @@ impl Mesh {
         self.0.st.lock().unwrap().streams.get(conversation_id).filter(|s| !s.done).map(|s| s.streamer.clone())
     }
 
+    /// What a Hello would have recorded (tests).
+    #[cfg(test)]
+    pub fn note_secret_removal_support_for_test(&self, node: &str, yes: bool) {
+        self.0.note_secret_removal_support(node, yes);
+    }
+
     /// Before removing the synced key `account`: refuse the whole removal, touching nothing, while any
     /// computer has not announced it honours removal markers. An older one keeps the key and would
     /// re-seal it over the marker; this node's own install would then bring it back too.
