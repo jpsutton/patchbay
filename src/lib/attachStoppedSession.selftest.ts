@@ -52,6 +52,20 @@ const startAt = forkBlock.indexOf("api.codeStart(made.id)");
 const selectAt = forkBlock.indexOf("selectCodeSession(made.id)");
 assert(madeAt >= 0 && startAt > madeAt && selectAt > startAt, `forkSession must start the new fork between creating and showing it: ${forkBlock}`);
 
+// (2c) A new session is an explicit start too: every "new session" action starts its agent before
+// showing it, so the composer's model and option chips work without a restart.
+for (const [file, create] of [
+  ["../code/CodeView.tsx", "api.createCodeSession("],
+  ["../code/NewSessionDialog.tsx", "api.createCodeSession("],
+  ["../remote/NewSession.tsx", "call.create("],
+] as const) {
+  const src = readFileSync(new URL(file, import.meta.url), "utf8");
+  const madeAt = src.indexOf(create);
+  const startAt = src.indexOf("api.codeStart(s.id)", madeAt);
+  const refreshAt = src.indexOf("refreshCodeSessions()", madeAt);
+  assert(madeAt >= 0 && startAt > madeAt && refreshAt > startAt, `${file} must start a new session's agent before showing it`);
+}
+
 // (3) Executable flow: attach on a stopped session with mock API
 async function simulateAttach(id: string, codeAttachResponse: { running: boolean; offline?: boolean }) {
   let codeStartCalls = 0;
