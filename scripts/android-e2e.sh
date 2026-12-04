@@ -578,7 +578,8 @@ emulator_start() { # headless cold
         ensure_state
         args=(-avd "$AVD" -netdelay none -netspeed full -no-boot-anim)
         if [ -n "$EMULATOR_CORES" ]; then args+=(-cores "$EMULATOR_CORES"); fi
-        if [ "$1" = 1 ]; then args+=(-no-window -no-audio -gpu swiftshader_indirect); fi
+        # Headless runs are throwaway: saving a snapshot at exit costs ~12 s of qemu, which overlapped the next run's start.
+        if [ "$1" = 1 ]; then args+=(-no-window -no-audio -gpu swiftshader_indirect -no-snapshot-save); fi
         if [ "$2" = 1 ]; then args+=(-no-snapshot-load); fi
         if [ -n "$EMULATOR_CORES" ]; then say "starting the emulator $AVD (cores=$EMULATOR_CORES)"; else say "starting the emulator $AVD"; fi
         detach "$E2E_DIR/logs/emulator.log" "$sdk/emulator/emulator" "${args[@]}"
@@ -602,8 +603,16 @@ emulator_start() { # headless cold
     adb shell settings put global transition_animation_scale 0
     adb shell settings put global animator_duration_scale 0
 }
+# Is `pid` still the emulator we started (never a process that merely reuses the pid)?
+emulator_alive() { # pid
+    [ -n "$1" ] && kill -0 "$1" 2>/dev/null && ps -p "$1" -o command= 2>/dev/null | grep -qE 'emulator|qemu'
+}
+# pb-20261204-08: adb drops the serial well before qemu has exited (and written its snapshot), and a start right
+# after then raced the dying one under load. So also wait for the process itself, up to PATCHBAY_E2E_EMULATOR_EXIT_WAIT
+# seconds (default 60); past that it is said, not silently ignored.
 emulator_stop() {
-    local serial i
+    local serial i pid wait=${PATCHBAY_E2E_EMULATOR_EXIT_WAIT:-60}
+    pid=$(cat "$E2E_DIR/emulator.pid" 2>/dev/null || true)
     if serial=$(emulator_serial); then
         adb -s "$serial" emu kill >/dev/null 2>&1 || true
         # It leaves adb a few seconds later; a start right after must not mistake it for a live one.
@@ -612,6 +621,11 @@ emulator_stop() {
             sleep 1
         done
     fi
+    for ((i = 0; i < wait; i++)); do
+        emulator_alive "$pid" || break
+        sleep 1
+    done
+    if emulator_alive "$pid"; then warn "the emulator process $pid is still running after ${wait}s; the next start may race it"; fi
     rm -f "$E2E_DIR/emulator.pid"
 }
 
@@ -662,15 +676,19 @@ cmd_join() {
     adb shell pm grant "$APP_ID" android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
     adb shell am start -n "$APP_ID/.MainActivity" >/dev/null
     say "joining as $PHONE_NAME through 10.0.2.2:$MESH_PORT (the emulator's name for this computer)"
-    # The app's own join sometimes ends in its red "timed out" box on a cold emulator network, and the
-    # same commit passes on the next run: one retry, from a fresh app start, logged.
-    if ! E2E_PASSPHRASE=$(passphrase) node "$helpers/phone.mjs" join --address "10.0.2.2:$MESH_PORT" --name "$PHONE_NAME"; then
-        say "the phone's join failed; retrying once from a fresh app start"
+    # The app's own join sometimes ends in its red "timed out" box on a cold emulator network, or times out under
+    # load (load average 20-60 on a busy Mac), and the same commit passes on the next run: up to two retries, each
+    # from a fresh app start after a 10 s gap, each failure logged with the load average (pb-20261204-08).
+    local attempt
+    for attempt in 1 2 3; do
+        if E2E_PASSPHRASE=$(passphrase) node "$helpers/phone.mjs" join --address "10.0.2.2:$MESH_PORT" --name "$PHONE_NAME"; then break; fi
+        say "the phone's join failed (attempt $attempt of 3); load average:$(uptime | sed 's/.*load averages*://')"
+        [ "$attempt" -lt 3 ] || die "the phone could not join after 3 attempts"
+        sleep 10
         adb shell am force-stop "$APP_ID"
         adb shell am start -n "$APP_ID/.MainActivity" >/dev/null
         sleep 5
-        E2E_PASSPHRASE=$(passphrase) node "$helpers/phone.mjs" join --address "10.0.2.2:$MESH_PORT" --name "$PHONE_NAME"
-    fi
+    done
     # shellcheck disable=SC2046
     node "$helpers/daemon.mjs" approve $(daemon_flags) --phone "$PHONE_NAME"
 }
