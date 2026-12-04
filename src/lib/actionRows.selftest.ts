@@ -19,7 +19,9 @@ const read = (rel: string): string => readFileSync(new URL(rel, import.meta.url)
 const css = read("../index.css");
 const rule = /@media\s*\(hover:\s*none\)\s*\{\s*\.action-row\s*\{\s*opacity:\s*1;?\s*\}\s*\}/.exec(css);
 assert(rule, "index.css has no `@media (hover: none) { .action-row { opacity: 1 } }`");
-assert(css.indexOf("@layer", rule.index) === -1 || css.lastIndexOf("@layer", rule.index) < css.lastIndexOf("}", rule.index), "the rule must not sit inside an @layer");
+// Unlayered = at brace depth 0 (a rule inside `@layer x { ... }` would lose to the layered opacity-0 utility's priority rules the other way round).
+const depth = [...css.slice(0, rule.index).replace(/\/\*[\s\S]*?\*\//g, "")].reduce((d, c) => d + (c === "{" ? 1 : c === "}" ? -1 : 0), 0);
+assert(depth === 0, `the rule must not sit inside a block such as an @layer (depth ${depth})`);
 assert(/\.action-row\s*\{\s*opacity:\s*1;?\s*\}/.test(read("../remote/remote.css")), "the phone shows the row always");
 
 // (2) The Code agent reply row: Read aloud and Copy Markdown, in a row that carries `action-row`.
