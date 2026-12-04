@@ -47,7 +47,7 @@ from_hook=${GIT_DIR:+1} # the gate runs us from a git hook: queue for the lock i
 [ -t 1 ] || from_hook=1
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR GIT_PREFIX GIT_ALTERNATE_OBJECT_DIRECTORIES
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 top=$(pwd -P)
 helpers=$top/scripts/android-e2e
 
@@ -435,6 +435,21 @@ detach() { # logfile command [args...]
     perl -MPOSIX -e 'POSIX::setsid(); open(STDIN, "<", "/dev/null"); open(STDOUT, ">", shift @ARGV); open(STDERR, ">&", \*STDOUT); exec @ARGV or die "exec $ARGV[0]: $!\n"' "$@" &
 }
 
+# Stop a process we started and everything in its group. `detach` makes the pid its own group leader
+# (pb-20261203-18: killing only the port's listener left the rest of the group, and a mock that never
+# got as far as listening, running for hours as an orphan). Never a process that merely reuses the pid.
+stop_group() { # pid pattern
+    local pid=$1 pg target i
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 0
+    ps -p "$pid" -o command= | grep -q -- "$2" || { warn "pid $pid is not $2; leaving it alone"; return 0; }
+    pg=$(ps -o pgid= -p "$pid" | tr -d ' ')
+    target=$pid
+    [ "$pg" != "$pid" ] || target=-$pid
+    kill -- "$target" 2>/dev/null || true
+    for ((i = 0; i < 20; i++)); do kill -0 "$pid" 2>/dev/null || return 0; sleep 0.5; done
+    kill -9 -- "$target" 2>/dev/null || true
+}
+
 is_mock() { ps -p "$1" -o command= 2>/dev/null | grep -q -- mock-llm.py; } # pid
 mock_start() {
     local pid
@@ -455,10 +470,17 @@ mock_start() {
     else
         detach "$E2E_DIR/logs/mock.log" "$PATCHBAY_E2E_PYTHON" "$top/scripts/mock-llm.py" --port "$MOCK_PORT"
     fi
+    echo $! >"$E2E_DIR/mock.pid"
     say "starting the mock model on $MOCK_PORT"
-    wait_port "$MOCK_PORT" 120 || { tail -n 20 "$E2E_DIR/logs/mock.log" >&2; die "the mock model did not start"; }
+    wait_port "$MOCK_PORT" 120 || { tail -n 20 "$E2E_DIR/logs/mock.log" >&2; mock_stop; die "the mock model did not start"; }
 }
-mock_stop() { stop_pid "$(listening_pid "$MOCK_PORT")" mock-llm.py; rm -f "$E2E_DIR/mock.port"; }
+# By the recorded pid first (it survives a MOCK_PORT this shell never learned, and a mock not yet listening), then
+# by the port for a mock an earlier `up` left running.
+mock_stop() {
+    stop_group "$(cat "$E2E_DIR/mock.pid" 2>/dev/null || true)" mock-llm.py
+    stop_pid "$(listening_pid "$MOCK_PORT")" mock-llm.py
+    rm -f "$E2E_DIR/mock.port" "$E2E_DIR/mock.pid"
+}
 
 node_running() {
     local pid
@@ -730,6 +752,16 @@ cmd_up() {
     cmd_status
 }
 
+# `test` stops what it started on every way out: success, a failing scenario, `die`, set -e, Ctrl-C, SIGTERM
+# (a timeout). A subshell keeps `die`'s exit from skipping the lock release below.
+TEARDOWN=0
+arm_test_teardown() {
+    TEARDOWN=1
+    trap '[ "$TEARDOWN" = 0 ] || ( cmd_down --emulator ) || true; rm -rf "$E2E_LOCK"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+}
+
 cmd_test() {
     local only="" up=1 keep=0 build_flag=""
     while [ $# -gt 0 ]; do
@@ -744,10 +776,11 @@ cmd_test() {
         shift
     done
     local rc=0
+    arm_test_teardown
     if [ "$up" = 1 ]; then
         # shellcheck disable=SC2086
-        # In a subshell: `die` exits, and that must not skip stopping what `up` already started.
-        ( cmd_up --fresh --headless $build_flag ) || { cmd_down --emulator; die "the stack did not come up; no scenario ran"; }
+        # In a subshell: `die` exits, and the EXIT trap then stops what `up` already started.
+        ( cmd_up --fresh --headless $build_flag ) || die "the stack did not come up; no scenario ran"
         MOCK_PORT=${PATCHBAY_E2E_MOCK_PORT:-$(cat "$E2E_DIR/mock.port" 2>/dev/null || echo 8766)} # up may have picked another port in the subshell
     fi
     use_env
@@ -756,7 +789,7 @@ cmd_test() {
     node "$helpers/daemon.mjs" more-sessions $(daemon_flags) --root "$E2E_DIR" --mock-url "http://127.0.0.1:$MOCK_PORT/v1"
     # shellcheck disable=SC2046
     node "$helpers/scenarios.mjs" --seed "$E2E_DIR/seed.json" --src "$top" $(daemon_flags) ${only:+--only "$only"} || rc=$?
-    if [ "$keep" = 0 ]; then cmd_down --emulator; fi
+    [ "$keep" = 0 ] || TEARDOWN=0
     return "$rc"
 }
 
@@ -803,6 +836,8 @@ cmd_down() {
 
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
 
+# Sourced (scripts/android-e2e-teardown.selftest.sh), not run: stop at the function definitions.
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 cmd=${1:-help}
 [ $# -gt 0 ] && shift
 
