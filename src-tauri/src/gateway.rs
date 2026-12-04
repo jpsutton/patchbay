@@ -292,28 +292,47 @@ pub(crate) fn host_root_sets(db: &crate::db::Db, params: &Value) -> Result<Vec<V
 /// the folder a new session is made in or a listing looks into, resolved on this computer and found
 /// inside the roots (`confine_to_roots`), which catches `..` and links the gateway's text check cannot.
 pub(crate) fn host_gate(db: &crate::db::Db, method: &str, params: &Value) -> Result<()> {
+    host_gate_canonical(db, method, &mut params.clone())
+}
+
+/// [`host_gate`] for a call that goes on to USE the folder it named: the folder in `params` is replaced by
+/// the real one `confine_to_roots` resolved, so what is created is what was checked (a link swapped in
+/// between the check and the create cannot move it). Only the folder-making calls carry one.
+pub(crate) fn host_gate_canonical(db: &crate::db::Db, method: &str, params: &mut Value) -> Result<()> {
+    // Every scope judges the folder as it was named; only then is it replaced (a second scope's text check
+    // would otherwise be run against the real path, which spells the roots differently).
+    let mut real = None;
     for scope in host_scopes(db, params)? {
         let origin = params["origin"].as_str().unwrap_or_default();
         scope_allows(db, origin, &scope, method, params)?;
         if let Scope::Folders(roots) = &scope {
-            confine_on_host(db, roots, method, params)?;
+            if let Some(path) = confine_on_host(db, roots, method, params)? {
+                real = Some(path);
+            }
         }
+    }
+    if let Some(path) = real.filter(|_| matches!(method, "code.create" | "remote.create_code_session")) {
+        params["cwd"] = json!(path);
     }
     Ok(())
 }
 
-fn confine_on_host(db: &crate::db::Db, roots: &[String], method: &str, params: &Value) -> Result<()> {
+/// The real folder a folder-naming call resolved to, when it names one.
+fn confine_on_host(db: &crate::db::Db, roots: &[String], method: &str, params: &Value) -> Result<Option<String>> {
     use crate::confine::confine_to_roots;
     use patchbay_mesh::scope::Class;
     let outside = |e: anyhow::Error| anyhow!("outside this device's folders: {e:#}");
     match method {
         "code.create" | "remote.create_code_session" => {
             let cwd = params["cwd"].as_str().ok_or_else(|| anyhow!("missing cwd"))?;
-            confine_to_roots(roots, std::path::Path::new(crate::gateway::folder_key(cwd))).map(drop).map_err(outside)
+            let real = confine_to_roots(roots, std::path::Path::new(crate::gateway::folder_key(cwd))).map_err(outside)?;
+            // Windows resolves to `\\?\C:\..`, which git and the agents do not take: the plain form of the same folder.
+            let plain = crate::win_path::strip_windows_verbatim(real).ok_or_else(|| anyhow!("outside this device's folders: that folder has no plain path"))?;
+            Ok(Some(plain.to_string_lossy().into_owned()))
         }
         "fs.dirs" | "remote.list_dirs" => match params["path"].as_str().filter(|p| !p.is_empty()) {
-            Some(path) => confine_to_roots(roots, std::path::Path::new(path)).map(drop).map_err(outside),
-            None => Ok(()),
+            Some(path) => confine_to_roots(roots, std::path::Path::new(path)).map(|_| None).map_err(outside),
+            None => Ok(None),
         },
         m => {
             // A call on one session: where the session is, here, not what the gateway's copy says.
@@ -324,7 +343,7 @@ fn confine_on_host(db: &crate::db::Db, roots: &[String], method: &str, params: &
                 let s = db.get_code_session(id)?.ok_or_else(|| anyhow!("that session isn't one this device can reach"))?;
                 confine_to_roots(roots, std::path::Path::new(&s.cwd)).map(drop).map_err(outside)?;
             }
-            Ok(())
+            Ok(None)
         }
     }
 }
@@ -513,7 +532,7 @@ pub(crate) async fn call(state: &AppState, from: &str, method: &str, p: &Value) 
                 db.set_code_session_pinned(&id, pinned)?;
             }
             if let Some(archived) = p["archived"].as_bool() {
-                crate::archive_code_session(state, &id, archived).await?;
+                crate::archive_code_session_for(state, &id, archived, Some(from)).await?;
             }
             state.session_status.notify_changed();
             Value::Null
@@ -527,7 +546,8 @@ pub(crate) async fn call(state: &AppState, from: &str, method: &str, p: &Value) 
         "remote.thumbnail" => {
             let att = db.get_attachment(&s("id")?)?.ok_or_else(|| anyhow!("attachment not found"))?;
             if !std::path::Path::new(&att.path).exists() {
-                state.mesh.ensure_file(&att.sha256, &att.name).await?;
+                let scope = scope_of(db, from)?.to_record();
+                state.mesh.ensure_file_for(&att.sha256, &att.name, (from, scope.as_deref())).await?;
             }
             json!(tokio::task::spawn_blocking(move || attachments::thumbnail(&att)).await??)
         }
@@ -537,7 +557,7 @@ pub(crate) async fn call(state: &AppState, from: &str, method: &str, p: &Value) 
         "remote.share_get" => {
             let node = s("nodeId")?;
             let token = s("token")?;
-            json!(crate::shares::gateway_fetch(state, &node, &token).await)
+            json!(crate::shares::gateway_fetch_for(state, &node, &token, Some(from)).await)
         }
         other => bail!("unknown request {other}"),
     })
@@ -574,8 +594,9 @@ pub(crate) async fn on_host(state: &AppState, p: &Value, method: &str) -> Result
     let host = p["host"].as_str().ok_or_else(|| anyhow!("missing host"))?;
     if host == state.mesh.node_id() {
         // This node is the host: the same re-check a remote host runs (a no-op without a phone origin).
-        host_gate(&state.db, method, p)?;
-        let roots = host_root_sets(&state.db, p)?;
+        let mut p = p.clone();
+        host_gate_canonical(&state.db, method, &mut p)?;
+        let (p, roots) = (&p, host_root_sets(&state.db, &p)?);
         return match method {
             "code.new_options" => new_session_options_local(state, &roots).await,
             "host.info" => Ok(host_info_local()),

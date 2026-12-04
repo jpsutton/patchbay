@@ -1046,10 +1046,20 @@ async fn delete_code_session(state: &AppState, id: String) -> CmdResult<()> {
 /// Archive or restore a Code session. Archiving ends its agent first, wherever it runs; a host
 /// that's offline has nothing reachable to stop, and the archive still syncs to it.
 pub(crate) async fn archive_code_session(state: &AppState, id: &str, archived: bool) -> anyhow::Result<()> {
+    archive_code_session_for(state, id, archived, None).await
+}
+
+/// [`archive_code_session`] for a phone (`caller`): the stop passed on to the session's host names the
+/// phone and the scope the gateway attested, so the host re-checks it like any other forwarded call (R1).
+pub(crate) async fn archive_code_session_for(state: &AppState, id: &str, archived: bool, caller: Option<&str>) -> anyhow::Result<()> {
     if archived {
         match remote_host(state, id).map_err(|e| anyhow::anyhow!(e.0))? {
             Some(host) if state.mesh.connected(&host) => {
-                state.mesh.rpc(&host, "code.stop", serde_json::json!({ "id": id })).await?;
+                let mut params = serde_json::json!({ "id": id });
+                if let Some(from) = caller {
+                    gateway::stamp(state, from, &host, &mut params)?;
+                }
+                state.mesh.rpc(&host, "code.stop", params).await?;
             }
             Some(_) => {}
             None => stop_with_notices(state, id, "the session was archived").await,
@@ -4407,15 +4417,16 @@ fn param<'a>(p: &'a serde_json::Value, k: &str) -> anyhow::Result<&'a str> {
 
 #[async_trait::async_trait]
 impl mesh::RpcHandler for MeshRpc {
-    async fn call(&self, from: String, method: String, p: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    async fn call(&self, from: String, method: String, mut p: serde_json::Value) -> anyhow::Result<serde_json::Value> {
         use serde_json::{Value, json};
         let state = &self.state;
-        let id = || param(&p, "id").map(str::to_owned);
         // A call a gateway passed on for a scoped phone is re-checked here, against both the scope the
-        // gateway attested and the phone's own trusted record (R1). Calls with no phone origin pass.
+        // gateway attested and the phone's own trusted record (R1). Calls with no phone origin pass. A
+        // folder-making call goes on with the real folder the check resolved, not the text it named.
         if method.starts_with("code.") || matches!(method.as_str(), "host.info" | "fs.dirs") {
-            gateway::host_gate(&state.db, &method, &p)?;
+            gateway::host_gate_canonical(&state.db, &method, &mut p)?;
         }
+        let id = || param(&p, "id").map(str::to_owned);
         match method.as_str() {
             "code.start" => code_start_local(state, id()?).await.map(|_| Value::Null),
             "code.is_running" => Ok(json!(state.code.is_running(&id()?))),
@@ -4671,7 +4682,11 @@ impl mesh::RpcHandler for MeshRpc {
             "fs.dirs" => gateway::list_dirs_local(p["path"].as_str(), &gateway::host_root_sets(&state.db, &p)?),
             // Phase 2: a gateway relays a share fetch HERE (the owning node). Only the opaque
             // token is accepted; expiry/revocation are enforced on this node, never the gateway.
-            "share.get" => Ok(json!(shares::fetch_local(&state.shares, param(&p, "token")?).await)),
+            "share.get" => {
+                // Relayed for a phone: this computer judges whether that phone may be given a share (the gateway named it).
+                gateway::host_gate(&state.db, "remote.share_get", &p)?;
+                Ok(json!(shares::fetch_local(&state.shares, param(&p, "token")?).await))
+            }
             m if m.starts_with("remote.") => gateway::call(state, &from, m, &p).await,
             other => anyhow::bail!("unknown request {other}"),
         }
