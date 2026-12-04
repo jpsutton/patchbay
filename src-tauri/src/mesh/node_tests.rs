@@ -455,10 +455,11 @@ async fn a_key_removal_reaches_the_other_computer_and_an_older_one_blocks_it_up_
     assert_eq!(b.keys.get("p1").as_deref(), Some("sk-live"), "so is the other computer's");
     assert!(secrets::has_synced_secret(&a.db, "p1").unwrap(), "and the row is still a real secret");
     a.mesh.forget_legacy(&bid);
-    // Never seen at all counts as unsupported too.
-    a.db.set_setting(&format!("mesh.secret_removal_support.{bid}"), "").unwrap();
-    assert!(a.mesh.check_secret_removal("p1").unwrap_err().to_string().starts_with("Update bravo-rm first."));
+    // A Hello without the feature (a downgrade) counts as unsupported again, even if the stored flag still says yes.
+    a.mesh.note_secret_removal_support_for_test(&bid, false);
     a.db.set_setting(&format!("mesh.secret_removal_support.{bid}"), "1").unwrap();
+    assert!(a.mesh.check_secret_removal("p1").unwrap_err().to_string().starts_with("Update bravo-rm first."));
+    a.mesh.note_secret_removal_support_for_test(&bid, true);
 
     // Supported: the user removes it on alpha; bravo's copy goes, and a restart-like reseal brings nothing back.
     a.mesh.check_secret_removal("p1").unwrap();

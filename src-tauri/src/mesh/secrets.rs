@@ -183,14 +183,23 @@ fn apply_marker(db: &Db, keys: &dyn KeyStore, account: &str) -> bool {
         tracing::warn!(account, "mesh: could not remove a key the mesh removed; will retry");
         return false;
     }
-    let _ = db.clear_inline_key(account);
+    // Part of applying the marker: a provider that keeps its database copy keeps using the removed key.
+    if let Err(e) = db.clear_inline_key(account) {
+        tracing::warn!(account, "mesh: could not clear a removed key's database copy; will retry: {e:#}");
+        return false;
+    }
     true
+}
+
+/// Does the provider `account` still hold a key in the database (the no-keyring fallback)?
+fn has_inline_key(db: &Db, account: &str) -> bool {
+    db.get_provider(account).ok().flatten().is_some_and(|(_, inline)| inline.is_some_and(|k| !k.is_empty()))
 }
 
 /// Try again every marker whose local key is still there.
 pub fn retry_markers(db: &Db, keys: &dyn KeyStore) -> Result<()> {
     for (account, row) in rows(db)? {
-        if row.marker && pending(db, &account) && keys.get(&account).is_some() {
+        if row.marker && pending(db, &account) && (keys.get(&account).is_some() || has_inline_key(db, &account)) {
             apply_marker(db, keys, &account);
         }
     }
@@ -557,5 +566,27 @@ mod tests {
         assert_eq!(row(&b, "prov1").unwrap().2, REMOVED, "and on B");
         install(&b, &kb, &dk, "prov1").unwrap();
         assert_eq!(kb.get("prov1"), None, "so the earlier re-add is deleted");
+    }
+
+    #[test]
+    fn a_marker_also_clears_and_retries_the_database_copy_of_a_key() {
+        let b = temp_db("ib");
+        let kb = MemKeyStore::default();
+        let dk = DataKey { generation: 1, key: random32() };
+        let p = crate::db::Provider {
+            id: "prov1".into(),
+            name: "P".into(),
+            kind: crate::db::ProviderKind::OpenaiChat,
+            base_url: "http://x".into(),
+            has_key: false,
+            auth_mode: Default::default(),
+            claude_config_dir: None, grok_home: None, gemini_home: None,
+        };
+        b.upsert_provider(&p, Some("sk-inline")).unwrap(); // no keyring: the key lives in the database
+        write_marker(&b, "prov1", 1).unwrap();
+        assert!(has_inline_key(&b, "prov1"));
+        retry_markers(&b, &kb).unwrap(); // the keyring has nothing, the database copy still counts
+        assert!(!has_inline_key(&b, "prov1"), "the database copy is removed too");
+        let _ = dk;
     }
 }

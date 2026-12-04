@@ -216,8 +216,6 @@ pub const ANTHROPIC_OAUTH_BETA: &str = "oauth-2025-04-20";
 /// Store a provider API key in the OS keyring. Falls back to the DB when no keyring service is
 /// available (e.g. headless Linux without a Secret Service daemon).
 pub fn store_key(db: &Db, provider: &Provider, key: &str) -> Result<()> {
-    // A key typed here after a mesh removal replaces the removal marker (see mesh::secrets::write_marker).
-    crate::mesh::secrets::note_local_write(db, &provider.id)?;
     if keyring_set(&provider.id, key) {
         db.clear_inline_key(&provider.id)?;
         db.upsert_provider(provider, None)?;
@@ -225,6 +223,9 @@ pub fn store_key(db: &Db, provider: &Provider, key: &str) -> Result<()> {
         tracing::warn!(provider = %provider.id, "keyring unavailable; storing key in database");
         db.upsert_provider(provider, Some(key))?;
     }
+    // Only once the key is really stored: a key typed here after a mesh removal may replace the removal
+    // marker (see mesh::secrets::write_marker); a failed write must leave the marker's guard in place.
+    crate::mesh::secrets::note_local_write(db, &provider.id)?;
     Ok(())
 }
 

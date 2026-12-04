@@ -112,6 +112,9 @@ struct State {
     /// Peers to treat as predating the observer role (tests).
     #[cfg(test)]
     legacy_peers: HashSet<String>,
+    /// Whether each computer's LAST Hello announced [`FEATURE_SECRET_REMOVAL`], kept in memory too, so a failed
+    /// settings write can never leave an earlier "supported" standing after a downgrade.
+    secret_removal_seen: HashMap<String, bool>,
     /// Known URLs per node.
     addrs: HashMap<String, BTreeSet<String>>,
     streams: HashMap<String, Stream>,
@@ -887,6 +890,7 @@ impl Inner {
 
     /// Persist, per computer, whether its last Hello announced [`FEATURE_SECRET_REMOVAL`] (local, not synced).
     fn note_secret_removal_support(&self, node_id: &str, yes: bool) {
+        self.st.lock().unwrap().secret_removal_seen.insert(node_id.to_owned(), yes);
         if let Err(e) = self.db.set_setting(&format!("mesh.secret_removal_support.{node_id}"), if yes { "1" } else { "" }) {
             tracing::warn!("mesh: could not record a peer's secret-removal support: {e:#}");
         }
@@ -903,7 +907,10 @@ impl Inner {
                 if st.legacy_peers.contains(&m.node_id) {
                     return true;
                 }
-                self.db.get_setting(&format!("mesh.secret_removal_support.{}", m.node_id)).ok().flatten().as_deref() != Some("1")
+                match st.secret_removal_seen.get(&m.node_id) {
+                    Some(seen) => !*seen,
+                    None => self.db.get_setting(&format!("mesh.secret_removal_support.{}", m.node_id)).ok().flatten().as_deref() != Some("1"),
+                }
             })
             .map(|m| m.name.clone())
             .collect()
