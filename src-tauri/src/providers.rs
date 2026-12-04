@@ -1477,6 +1477,8 @@ mod tests {
     /// pb-20261203-25: extras are keychain secrets too; a delete that fails is an error and keeps the provider.
     #[test]
     fn extras_that_will_not_leave_the_keychain_fail_clearing_and_deleting_the_provider() {
+        // The names carry the process's keychain scope; pin it before the first keychain call (see the mcp test).
+        set_keyring_scope(Some("pb-test".into())).unwrap();
         use super::*;
         use crate::secret_vault::{fail_vault_writes_on_this_thread as fail, Os, Raw};
         let (db, dir) = provider_in_temp_db();
@@ -1878,6 +1880,8 @@ mod tests {
     /// pb-20261203-25: a keychain that refuses the combined item's write must not look like a removal.
     #[test]
     fn removing_a_key_reports_a_keychain_that_will_not_commit_and_keeps_the_old_item() {
+        // The names carry the process's keychain scope; pin it before the first keychain call (see the mcp test).
+        super::set_keyring_scope(Some("pb-test".into())).unwrap();
         use crate::secret_vault::{fail_vault_writes_on_this_thread as fail, Os, Raw};
         let (db, dir) = db_with_provider("prov-nodel");
         assert!(super::keyring_set("prov-nodel", "sk-keep"));

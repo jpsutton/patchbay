@@ -262,6 +262,9 @@ mod tests {
     /// pb-20261203-25: a server whose secret the keychain would not remove stays listed, with the error.
     #[test]
     fn deleting_a_server_whose_secret_will_not_leave_the_keychain_fails_and_keeps_it() {
+        // The keychain names carry the process's scope, which the first test to open a folder sets: pin it
+        // first, or it can change between this test's own set and get.
+        providers::set_keyring_scope(Some("pb-test".into())).unwrap();
         let dir = std::env::temp_dir().join(format!("pb-mcp-{}", crate::db::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(&dir.join("db.sqlite")).unwrap();
