@@ -113,6 +113,9 @@ pub fn save(db: &Db, id: Option<String>, name: &str, enabled: bool, mut cfg: Mcp
 }
 
 pub fn delete(db: &Db, id: &str) -> Result<()> {
+    // One delete at a time: a second one must not run between this one's removals and its restores.
+    static DELETING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = DELETING.lock().unwrap_or_else(|e| e.into_inner());
     // The secrets of this server as they are now, to put back if one of them will not leave the keychain.
     let mut removed: Vec<(String, String)> = Vec::new();
     let mut failed = Ok(());
