@@ -1625,7 +1625,6 @@ async fn a_folders_phone_is_sent_the_live_state_of_its_own_sessions_only() {
     emit(&a, &s_in.id, chunk("still inside"));
     until("an event for its session arrives while it is inside", 10, || sent(&s_in.id) > 0).await;
     a.state.db.set_code_session_host(&s_in.id, &an, &cwd(&other), None).unwrap();
-    tokio::time::sleep(Duration::from_millis(1300)).await; // the reachability answer is kept for a second
     let before = sent(&s_in.id);
     emit(&a, &s_in.id, chunk("now outside"));
     emit(&a, &s_in.id, status("ready"));

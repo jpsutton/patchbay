@@ -88,8 +88,6 @@ struct Inner {
     admit_lock: Mutex<()>,
     /// Serializes [`Inner::fanout`] (see there).
     fanout_order: Mutex<()>,
-    /// When a `folders` device was last found able to reach a session: (node, session) -> (when, yes/no).
-    reach_cache: Mutex<HashMap<(String, String), (Instant, bool)>>,
 }
 
 #[derive(Default)]
@@ -311,7 +309,6 @@ impl Mesh {
             bound_port: Mutex::new(None),
             admit_lock: Mutex::new(()),
             fanout_order: Mutex::new(()),
-            reach_cache: Mutex::new(HashMap::new()),
         });
         inner.load_addrs();
         Ok(Mesh(inner))
@@ -3183,8 +3180,8 @@ impl Inner {
             .collect();
         drop(st);
         // Which sessions a `folders` device may be sent is asked of the database and the filesystem, so it
-        // is done with the state lock released, and again for every event (a short cache bounds the cost),
-        // so a folder that moves, or a link that is retargeted, ends delivery without a new subscription.
+        // is done with the state lock released, and again for every event (nothing is cached), so a folder
+        // that moves, or a link that is retargeted, ends delivery with the very next event.
         let session = payload["codeSessionId"].as_str().map(str::to_owned).or_else(|| topic.strip_prefix("session:").map(str::to_owned));
         for t in to {
             let may = |wanted: bool| match (&t.roots, wanted) {
@@ -3192,7 +3189,7 @@ impl Inner {
                 (None, true) => true,
                 (Some(roots), true) => {
                     let same = topic.strip_prefix("session:").is_none_or(|id| Some(id) == session.as_deref());
-                    same && session.as_deref().is_some_and(|id| self.folders_may_reach(&t.node, roots, id))
+                    same && session.as_deref().is_some_and(|id| crate::gateway::session_reachable_by_folders(&self.db, roots, id))
                 }
             };
             if may(t.topic) {
@@ -3204,25 +3201,6 @@ impl Inner {
                 let _ = t.tx.send(Msg::Event { name: rmt::EV_LIVE.into(), payload: l.clone() });
             }
         }
-    }
-
-    /// Whether `node`, limited to `roots`, may be sent what happens in session `id` right now. Asked of
-    /// the database and the filesystem, at most once a second per device and session.
-    fn folders_may_reach(&self, node: &str, roots: &[String], id: &str) -> bool {
-        const TTL: Duration = Duration::from_millis(1000);
-        let key = (node.to_owned(), id.to_owned());
-        if let Some((at, ok)) = self.reach_cache.lock().unwrap().get(&key)
-            && at.elapsed() < TTL
-        {
-            return *ok;
-        }
-        let ok = crate::gateway::session_reachable_by_folders(&self.db, roots, id);
-        let mut cache = self.reach_cache.lock().unwrap();
-        if cache.len() > 4096 {
-            cache.retain(|_, (at, _)| at.elapsed() < TTL);
-        }
-        cache.insert(key, (Instant::now(), ok));
-        ok
     }
 
     // ---------------- chat streams ----------------
