@@ -91,6 +91,9 @@ export function createDictation(d: DictationDeps) {
         h.onError(STOPPED_RESPONDING);
       }, RUN_LIMIT_MS);
       await d.start((e) => {
+        // The phone sends the run's numbers right AFTER the final or failed event (the press is already
+        // settled by then) and after a cancel: they belong to this press's own channel, so always keep them.
+        if (e.kind === "telemetry") return d.recordRun(e.run);
         if (!live()) return;
         switch (e.kind) {
           case "listening":
@@ -106,9 +109,6 @@ export function createDictation(d: DictationDeps) {
           case "failed":
             settle();
             h.onError(`Dictation failed: ${e.reason}`);
-            break;
-          case "telemetry":
-            d.recordRun(e.run);
             break;
         }
       });

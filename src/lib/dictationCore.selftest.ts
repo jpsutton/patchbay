@@ -140,6 +140,36 @@ function rig() {
   assert(r.timers.size === 0 && !r.core.isRunning(), "(c) final settles the press");
   assert(r.ev.at(-1) === "final:ok", "final delivered");
 }
+// The phone sends telemetry AFTER final/failed (DictationMachine.kt): it must still be recorded, once.
+{
+  const r = rig();
+  await r.core.start(r.h);
+  r.emit({ kind: "final", text: "ok" });
+  r.emit({ kind: "telemetry", run: '{"outcome":"final","heldMs":900}' });
+  assert(r.log.filter((l) => l === "run").length === 1, "telemetry after final is recorded once");
+  assert(r.ev.join() === "final:ok", "telemetry never reaches the handlers as text");
+  await r.core.start(r.h);
+  r.emit({ kind: "failed", code: 7, reason: "no match" });
+  r.emit({ kind: "telemetry", run: '{"outcome":"failed"}' });
+  assert(r.log.filter((l) => l === "run").length === 2, "telemetry after failed is recorded");
+}
+// Telemetry after a cancel is recorded as the run's own numbers, and is never passed on as text.
+{
+  const r = rig();
+  const seen: string[] = [];
+  const core = createDictation({
+    speakingNow: () => null, stopSpeech() {}, permission: async () => ({ granted: true, available: true }),
+    start: async (onEvent) => { emitCancel = onEvent; }, stop: async () => {}, recordRun: (j) => seen.push(j),
+    onSpeaking: () => () => {}, onHidden: (fn) => ((hide = fn), () => {}), setTimer: () => 1, clearTimer() {},
+  });
+  let emitCancel: (e: DictationEvent) => void = () => {};
+  let hide: () => void = () => {};
+  await core.start(r.h);
+  hide();
+  emitCancel({ kind: "telemetry", run: '{"outcome":"cancelled","heldMs":1200}' });
+  assert(seen.length === 1 && seen[0].includes('"cancelled"'), "telemetry after a cancel is recorded as cancelled");
+  assert(r.ev.join() === "cancelled", "and nothing else reaches the handlers");
+}
 // A failed start (permission refused) leaves nothing stuck.
 {
   const r = rig();
