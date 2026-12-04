@@ -380,6 +380,33 @@ fn pk_where(t: &Table) -> String {
     t.pk.iter().enumerate().map(|(i, c)| format!("{c} = ?{}", i + 1)).collect::<Vec<_>>().join(" AND ")
 }
 
+/// What a peer can enforce: the features its Hello announced.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerFeatures {
+    pub observers: bool,
+    pub scopes: bool,
+}
+
+/// One read for a push, from ONE connection snapshot: this node's version vector, the next batch for a
+/// peer with `vv`, and whether that peer lacks a feature this mesh's members need (a live observer, a live
+/// scoped phone) as the database stands in that same snapshot. Judging the batch's own snapshot means no
+/// write can land between the read and the check: a record stored before the read and removed after it
+/// can no longer pass a later check while its live cells sit in the batch. The members are the raw rows,
+/// as `Node::lacks_feature_for_mesh` reads them (stricter than the trusted set: fail-closed).
+pub fn read_batch_for(conn: &Connection, vv: &VersionVector, limit: usize, me: &str, peer: PeerFeatures) -> Result<(VersionVector, Batch, bool)> {
+    let mine = version_vector(conn)?;
+    let batch = ops_since(conn, vv, limit)?;
+    let lacks = match super::members::get_in(conn, me)?.filter(|m| !m.is_removed()) {
+        None => false,
+        Some(my) => {
+            let all = super::members::list_in(conn)?;
+            let live = || all.iter().filter(|m| m.mesh_id == my.mesh_id && !m.is_removed());
+            (!peer.observers && live().any(|m| m.is_observer())) || (!peer.scopes && live().any(|m| m.is_scoped()))
+        }
+    };
+    Ok((mine, batch, lacks))
+}
+
 /// One batch of changes for a peer.
 #[derive(Debug, Default)]
 pub struct Batch {
@@ -1301,6 +1328,56 @@ mod tests {
 
     fn stored(db: &Db) -> Vec<String> {
         super::super::members::list(db).unwrap().into_iter().map(|m| m.node_id).collect()
+    }
+
+    /// pb-20261204-26: the feature check is made on the batch's own snapshot. An observer stored before the
+    /// read and removed after it must not pass a later check while its live cells are in the batch.
+    #[test]
+    fn a_batch_is_judged_on_the_snapshot_it_was_read_from() {
+        use super::super::members::{self, Member, ROLE_OBSERVER};
+        use patchbay_mesh::keys::Identity;
+        let (f, o) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let db = temp_db();
+        members::upsert(&db, &Member::admit("f", &f, "mesh", "f", "founder", &f.sign_pub_hex(), "n", None)).unwrap();
+        members::upsert(&db, &Member::admit("f", &f, "mesh", "o", "viewer", &o.sign_pub_hex(), "n", Some(ROLE_OBSERVER))).unwrap();
+        let old_peer = PeerFeatures { observers: false, scopes: true };
+        let new_peer = PeerFeatures { observers: true, scopes: true };
+        let empty = VersionVector::new();
+        let read = |peer: PeerFeatures| db.with_conn(|c| read_batch_for(c, &empty, 1000, "f", peer)).unwrap();
+        let cell = |b: &Batch, col: &str| b.ops.iter().any(|op| op.t == "mesh_members" && op.k == "o" && op.c == col && !op.v.is_null());
+
+        // The live observer is in the batch, so a peer that cannot enforce it is refused; one that can is not.
+        let (_, live_batch, lacks) = read(old_peer);
+        assert!(lacks && cell(&live_batch, "role"));
+        assert!(!read(new_peer).2);
+
+        // The removal lands AFTER that read. The old flow checked the database again here, saw no live observer
+        // and sent the batch with the live record in it; the snapshot check had already refused it.
+        members::remove_member(&db, "o", "f", &f).unwrap().unwrap();
+        let after = members::list(&db).unwrap();
+        assert!(!after.iter().any(|m| !m.is_removed() && m.is_observer()), "a second read would pass (the old gap)");
+
+        // Read once the removal is stored: the batch carries the removed record, which no peer has to enforce.
+        let (_, removed_batch, lacks) = read(old_peer);
+        assert!(!lacks && cell(&removed_batch, "removed_by"));
+    }
+
+    /// A scoped phone is judged the same way, and a node with no record of its own (not in a mesh) is not.
+    #[test]
+    fn the_snapshot_check_covers_scoped_phones_and_a_node_outside_a_mesh() {
+        use super::super::members::{self, Member, ROLE_REMOTE};
+        use patchbay_mesh::keys::Identity;
+        let (f, p) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let db = temp_db();
+        let empty = VersionVector::new();
+        let check = |me: &str, peer: PeerFeatures| db.with_conn(|c| read_batch_for(c, &empty, 1000, me, peer)).unwrap().2;
+        let no_scopes = PeerFeatures { observers: true, scopes: false };
+        assert!(!check("f", no_scopes), "no mesh yet");
+        members::upsert(&db, &Member::admit("f", &f, "mesh", "f", "founder", &f.sign_pub_hex(), "n", None)).unwrap();
+        assert!(!check("f", no_scopes), "no scoped phone yet");
+        members::upsert(&db, &Member::admit_scoped("f", &f, "mesh", "s", "limited", &p.sign_pub_hex(), "n", Some(ROLE_REMOTE), Some("own"))).unwrap();
+        assert!(check("f", no_scopes) && !check("f", PeerFeatures { observers: false, scopes: true }));
+        assert!(!check("zz", no_scopes), "a node with no record of its own is not in a mesh");
     }
 
     #[test]
