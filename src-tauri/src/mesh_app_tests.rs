@@ -117,7 +117,11 @@ async fn link(a: &Node, b: &Node) {
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = patchbay_agent::proc::git_command().arg("-C").arg(dir).args(args).output().unwrap();
+    // Not `output()`: a long-lived child another test forks at the same moment can hold its pipe open
+    // (pb-20261204-14), and that blocking read would park the whole test run.
+    let mut cmd = patchbay_agent::proc::git_command();
+    cmd.arg("-C").arg(dir).args(args);
+    let out = patchbay_agent::proc::output_after_exit(&mut cmd, b"").unwrap();
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
@@ -136,6 +140,15 @@ fn host_of(n: &Node, id: &str) -> Option<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn move_take_over_and_orphaned_work() {
+    // Backstop, not a guarantee: it fires only while the body yields (a blocked `spawn_blocking` thread would
+    // still hold the runtime's drop). The hang itself is fixed in `proc::output_after_exit` (pb-20261204-14,
+    // where the run parked 75 minutes).
+    tokio::time::timeout(Duration::from_secs(180), move_take_over_and_orphaned_work_body())
+        .await
+        .expect("move_take_over_and_orphaned_work did not finish in 180 s");
+}
+
+async fn move_take_over_and_orphaned_work_body() {
     let (a, b) = (node("alpha"), node("bravo"));
     link(&a, &b).await;
     let (an, bn) = (a.state.mesh.node_id().to_owned(), b.state.mesh.node_id().to_owned());

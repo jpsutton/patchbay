@@ -146,6 +146,66 @@ pub fn git_command() -> std::process::Command {
     cmd
 }
 
+/// `Command::output()` for a child that no stray process can hold up: stdin, stdout and stderr are private
+/// temp files, not pipes.
+///
+/// `output()` reads to EOF, and EOF needs every holder of the pipe's write end gone. On macOS std makes a
+/// pipe with `pipe()` and then sets close-on-exec, so a long-lived child forked by another thread in that
+/// gap inherits the write end, and `output()` blocks for as long as that child lives (pb-20261204-14: a
+/// handoff `git` read parked for 75 minutes behind a test fixture; in the app, behind an agent or MCP
+/// server started at the same moment). A file has no EOF to wait for: the output is complete when the
+/// child has exited, with no reader threads and nothing left running afterwards. The same race would keep
+/// a piped stdin open, so `stdin` is a file too. Files are created exclusively and `0600`, then removed.
+/// For modest output (it is held in memory, as `output()` does).
+pub fn output_after_exit(cmd: &mut std::process::Command, stdin: &[u8]) -> std::io::Result<std::process::Output> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    struct Scratch(Vec<PathBuf>);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = std::fs::remove_file(p); // best effort: Windows refuses while a stray still has it open
+            }
+        }
+    }
+    let mut scratch = Scratch(Vec::new());
+    let mut open = |tag: &str| -> std::io::Result<std::fs::File> {
+        // A name left behind by a crashed process (or a reused pid) is stepped over, never reused or failed on.
+        for _ in 0..16 {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+            let path = std::env::temp_dir().join(format!("pb-proc-{}-{}-{nanos}-{tag}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            let mut o = std::fs::OpenOptions::new();
+            o.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+            match o.open(&path) {
+                Ok(f) => {
+                    scratch.0.push(path);
+                    return Ok(f);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free scratch file name"))
+    };
+    let mut input = open("in")?;
+    input.write_all(stdin)?;
+    input.seek(SeekFrom::Start(0))?;
+    let (out, err) = (open("out")?, open("err")?);
+    cmd.stdin(Stdio::from(input)).stdout(Stdio::from(out.try_clone()?)).stderr(Stdio::from(err.try_clone()?));
+    let status = cmd.status()?;
+    let read = |mut f: std::fs::File| -> std::io::Result<Vec<u8>> {
+        let mut v = Vec::new();
+        f.seek(SeekFrom::Start(0))?;
+        f.read_to_end(&mut v)?;
+        Ok(v)
+    };
+    Ok(std::process::Output { status, stdout: read(out)?, stderr: read(err)? })
+}
+
 /// [`scrub_git_env_from`] for the names this process has. For a non-git program that runs git (`sh -c "git ..."`).
 pub fn scrub_git_env(cmd: &mut std::process::Command) {
     scrub_git_env_from(cmd, std::env::vars_os().map(|(k, _)| k));
@@ -439,5 +499,52 @@ mod git_env_tests {
             }
         }
         assert!(bad.is_empty(), "start git with patchbay_agent::proc::git_command(), not by hand: {bad:?}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod output_after_exit_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A background child that inherits the output (what the macOS pipe race does by accident) must not
+    /// hold `output_after_exit` up; plain `output()` waits for it.
+    #[test]
+    fn a_child_that_keeps_the_output_open_does_not_hold_up_the_read() {
+        let script = "echo hi; sleep 6 &";
+        let t = Instant::now();
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg(script);
+        let out = output_after_exit(&mut cmd, b"").unwrap();
+        assert!(t.elapsed() < Duration::from_secs(4), "returned after {:?}", t.elapsed());
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hi");
+        // The control: the std call really does wait for the stray holder.
+        let t = Instant::now();
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg(script);
+        cmd.output().unwrap();
+        assert!(t.elapsed() >= Duration::from_secs(5), "std output() returned after {:?}: the control no longer shows the hang", t.elapsed());
+    }
+
+    #[test]
+    fn output_status_and_stdin_match_a_plain_run() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg("echo out; echo err >&2; exit 3");
+        let out = output_after_exit(&mut cmd, b"").unwrap();
+        assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stdout).trim(), String::from_utf8_lossy(&out.stderr).trim()), (Some(3), "out", "err"));
+        // Input goes in whole and a large output comes back whole (a pipe would need a reader and a feeder).
+        let big = vec![b'x'; 3_000_000];
+        let mut cmd = std::process::Command::new("cat");
+        let out = output_after_exit(&mut cmd, &big).unwrap();
+        assert_eq!(out.stdout, big);
+    }
+
+    #[test]
+    fn the_scratch_files_are_removed() {
+        let before = |tag: &str| std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&format!("pb-proc-{}-", std::process::id())) && e.file_name().to_string_lossy().ends_with(tag)).count();
+        let mut cmd = std::process::Command::new("true");
+        output_after_exit(&mut cmd, b"x").unwrap();
+        assert_eq!((before("-in"), before("-out"), before("-err")), (0, 0, 0));
     }
 }
