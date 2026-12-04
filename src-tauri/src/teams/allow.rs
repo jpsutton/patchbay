@@ -1531,13 +1531,6 @@ pub fn daemon_known_worker_sessions() -> Vec<String> {
     known_worker_sessions().lock().map(|g| g.iter().cloned().collect()).unwrap_or_default()
 }
 
-#[cfg(test)]
-pub fn clear_known_worker_sessions_for_test() {
-    if let Ok(mut g) = known_worker_sessions().lock() {
-        g.clear();
-    }
-}
-
 /// Whether the worker-git floor / always-approve refusal applies to `session` (X1/U1/T1/T2/S1).
 ///
 /// `process_launched_as_worker`: immutable per ACP connection — true when this process was
@@ -4712,7 +4705,6 @@ mod tests {
         if skip_without_clean_git() {
             return;
         }
-        clear_known_worker_sessions_for_test();
         let (d, wt, _proj, _item, safe) = worker_commit_fixture(true);
         let db = crate::db::Db::open(&d.join("pb.sqlite")).unwrap();
         let worker = db.create_code_session(&wt, None, "codex", "auto").unwrap();
@@ -4784,7 +4776,6 @@ mod tests {
         );
 
         // (d) non-worker, no DB ⇒ ordinary.
-        clear_known_worker_sessions_for_test();
         let d2 = allow_non_temp_data_dir("u1-d");
         let cwd2 = d2.to_string_lossy().into_owned();
         let db2 = crate::db::Db::open(&d2.join("pb.sqlite")).unwrap();
@@ -4810,7 +4801,6 @@ mod tests {
             !worker_floor_applies(&d, &outsider.id, false),
             "outsider never under floor"
         );
-        clear_known_worker_sessions_for_test();
     }
 
     /// X1: attach-only worker (daemon memory, no process-launch flag); teams.db replaced by a
@@ -4820,7 +4810,6 @@ mod tests {
         if skip_without_clean_git() {
             return;
         }
-        clear_known_worker_sessions_for_test();
         let (d, wt, _proj, _item, safe) = worker_commit_fixture(true);
         let db = crate::db::Db::open(&d.join("pb.sqlite")).unwrap();
         let worker = db.create_code_session(&wt, None, "codex", "auto").unwrap();
@@ -4857,7 +4846,9 @@ mod tests {
                 .is_none(),
             "X1: decide asks for worker git"
         );
-        clear_known_worker_sessions_for_test();
+        // Only this test's own session: the set is process-wide and tests run in parallel, so a
+        // clear-all here (or at the start) wiped other tests' sessions mid-run (pb-20261203-19).
+        forget_worker_session(&worker.id);
     }
 
     /// G2: agent-supplied patchbayCommand is stripped; host meta wins.
