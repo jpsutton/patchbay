@@ -645,6 +645,12 @@ impl Mesh {
         self.0.st.lock().unwrap().legacy_peers.insert(node.to_owned());
     }
 
+    /// Undo `pretend_legacy` (tests).
+    #[cfg(test)]
+    pub fn forget_legacy(&self, node: &str) {
+        self.0.st.lock().unwrap().legacy_peers.remove(node);
+    }
+
     /// Subscribe in the two steps the real path takes (register, then build the replay), with `gap` run
     /// between them: what a folder moving in that interval does (tests).
     #[cfg(test)]

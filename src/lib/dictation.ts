@@ -3,9 +3,10 @@
  * listening; this is the app side: ask for the microphone, start and stop a press, hand back the text,
  * keep the run log. Half-duplex with Read aloud: the mic is not used while the phone is speaking.
  */
-import { api, type DictationEvent } from "./ipc";
+import { api } from "./ipc";
 import { isAndroidApp } from "./platform";
-import { speakingNow, stopSpeech } from "./speech";
+import { speakingNow, stopSpeech, subscribeSpeaking } from "./speech";
+import { createDictation, MIC_DENIED, NO_RECOGNIZER, type DictationHandlers } from "./dictationCore";
 import { loadRuns, parseRun, pushRun, formatRuns, type DictationRunLog } from "./dictationLog";
 
 const KEY = "pb.dictation.runs";
@@ -14,9 +15,8 @@ export function dictationSupported(): boolean {
   return isAndroidApp();
 }
 
-export const MIC_DENIED =
-  "Microphone access is off. Allow it for Patchbay in the phone's Settings > Apps > Patchbay > Permissions, then try again.";
-export const NO_RECOGNIZER = "This phone has no speech recognizer. Install or enable Google's speech services.";
+export { MIC_DENIED, NO_RECOGNIZER };
+export type { DictationHandlers };
 
 export function loadLog(): DictationRunLog[] {
   try {
@@ -48,64 +48,33 @@ function recordRun(json: string) {
   }
 }
 
-export interface DictationHandlers {
-  /** The recognizer is listening: the user may speak. */
-  onListening: () => void;
-  /** Everything heard so far in this press. */
-  onPartial: (text: string) => void;
-  /** The press is over. Empty when nothing was heard or the press was cancelled. */
-  onFinal: (text: string) => void;
-  onError: (message: string) => void;
-}
-
-let running = false;
+const core = createDictation({
+  speakingNow,
+  stopSpeech,
+  permission: () => api.dictationPermission(),
+  start: (onEvent) => api.dictationStart(onEvent),
+  stop: (cancel) => api.dictationStop(cancel),
+  recordRun,
+  onSpeaking: subscribeSpeaking,
+  onHidden: (fn) => {
+    // The app paused or the page hid: Android WebViews report both as `visibilitychange` / `pagehide`.
+    const hidden = () => document.visibilityState === "hidden" && fn();
+    document.addEventListener("visibilitychange", hidden);
+    window.addEventListener("pagehide", fn);
+    return () => {
+      document.removeEventListener("visibilitychange", hidden);
+      window.removeEventListener("pagehide", fn);
+    };
+  },
+  setTimer: (fn, ms) => setTimeout(fn, ms),
+  clearTimer: (t) => clearTimeout(t as ReturnType<typeof setTimeout>),
+});
 
 /** Button down. Returns false (after calling `onError`) when it could not start. */
-export async function startDictation(h: DictationHandlers): Promise<boolean> {
-  if (running) return false;
-  running = true;
-  try {
-    // Half-duplex: stop the phone talking before the mic opens, or it transcribes itself.
-    if (speakingNow()) stopSpeech();
-    const perm = await api.dictationPermission();
-    if (!perm.granted) throw new Error(MIC_DENIED);
-    if (!perm.available) throw new Error(NO_RECOGNIZER);
-    await api.dictationStart((e: DictationEvent) => {
-      switch (e.kind) {
-        case "listening":
-          h.onListening();
-          break;
-        case "partial":
-          h.onPartial(e.text);
-          break;
-        case "final":
-          running = false;
-          h.onFinal(e.text);
-          break;
-        case "failed":
-          running = false;
-          h.onError(`Dictation failed: ${e.reason}`);
-          break;
-        case "telemetry":
-          recordRun(e.run);
-          break;
-      }
-    });
-    return true;
-  } catch (err) {
-    running = false;
-    h.onError(typeof err === "string" ? err : err instanceof Error ? err.message : "Dictation could not start");
-    return false;
-  }
-}
+export const startDictation = core.start;
 
 /** Button up: finish what was heard. */
-export function stopDictation() {
-  void api.dictationStop(false).catch(() => {});
-}
+export const stopDictation = core.stop;
 
 /** Abandon the press (the screen went away). */
-export function cancelDictation() {
-  running = false;
-  void api.dictationStop(true).catch(() => {});
-}
+export const cancelDictation = core.cancel;

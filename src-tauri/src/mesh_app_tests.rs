@@ -1313,6 +1313,8 @@ async fn the_host_rechecks_a_forwarded_call_against_the_phones_own_record() {
     let mut params = json!({ "id": sid });
     let err = format!("{:#}", stamp(&a.state, &pid, &bn, &mut params).unwrap_err());
     assert!(err.contains("must be updated"), "{err}");
+    a.state.mesh.forget_legacy(&bn);
+    assert!(a.state.mesh.scopes_supported(&bn), "B reports scope support again");
 
     // On the host both must permit (the stricter wins), and a record that is not here refuses.
     let call = |method: &str, origin: &str, scope: Option<&str>, id: &str| {
@@ -1354,7 +1356,10 @@ async fn the_host_rechecks_a_forwarded_call_against_the_phones_own_record() {
         .await;
     assert!(format!("{:#}", e.unwrap_err()).contains("hasn't synced"));
     // The snapshot a phone asks of its gateway reaches the host stamped, so it is judged there too.
-    p.client.rpc("remote.snapshot", json!({ "id": sid, "catchUp": true })).await.unwrap();
+    // A must hold B's session row, or the gateway answers `offline` without asking the host.
+    until("A holds B's session", 10, || a.state.db.get_code_session(&sid).unwrap().is_some()).await;
+    let snap = p.client.rpc("remote.snapshot", json!({ "id": sid, "catchUp": true })).await.unwrap();
+    assert!(snap["attach"].get("offline").is_none(), "the snapshot reached the host: {snap}");
     let e = a.state.mesh.rpc(&bn, "code.attach", json!({ "id": sid, "catchUp": true, "origin": "ghost" })).await;
     assert!(format!("{:#}", e.unwrap_err()).contains("hasn't synced"));
     let e = a.state.mesh.rpc(&bn, "chat.cancel", json!({ "conversationId": "c1", "origin": "ghost" })).await;

@@ -58,6 +58,18 @@ export function DictationButton({
         setPhase("idle");
         cb.current(t, true);
       },
+      // Read aloud began, or the app went to the background, mid-press: dropped, nothing sent.
+      onCancelled: () => {
+        if (mine !== press.current || !held.current) return;
+        if (starting.current) {
+          cancelledEarly.current = true; // dropped when the start that is in flight lands
+          return;
+        }
+        held.current = false;
+        press.current++;
+        setPhase("idle");
+        cb.current("", true, true);
+      },
       onError: (m) => {
         if (!live()) return;
         held.current = false;
