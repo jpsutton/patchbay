@@ -644,6 +644,12 @@ impl Mesh {
         self.0.st.lock().unwrap().legacy_peers.insert(node.to_owned());
     }
 
+    /// Undo `pretend_legacy` (tests).
+    #[cfg(test)]
+    pub fn forget_legacy(&self, node: &str) {
+        self.0.st.lock().unwrap().legacy_peers.remove(node);
+    }
+
     /// Cut a phone's connection, as a network change would (tests).
     #[cfg(test)]
     pub fn drop_remote(&self, node: &str) {
