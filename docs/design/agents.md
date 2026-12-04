@@ -148,6 +148,10 @@ permission mode, agent and model unless `agent` or `model` are passed.
   depth 1, so it can create its own children and the depth rule is unchanged. Waking a stopped
   successor is not capped either. Stored as `code_sessions.created_purpose` (NULL = ordinary), not
   mesh-synced, like `created_by`. Any other `purpose` value is refused.
+  Limit: the one-successor rule is enforced on the creator's own node (create and local restore). An
+  archive or restore of the successor made on another computer arrives by mesh sync, which neither
+  checks the rule nor stops the agent first (the same holds for the 5-child cap), so there a second
+  unarchived successor is possible; archive the extra one.
   A session created by an agent that was itself created by an
   agent cannot create, so chains stop at depth 2.
 If the new session's agent fails to start or the brief can't be sent, the half-made session is deleted so
