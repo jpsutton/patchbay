@@ -213,7 +213,11 @@ fn apply_marker(db: &Db, keys: &dyn KeyStore, account: &str) -> bool {
         return false;
     }
     if let Err(e) = set_pending(db, account, true) {
-        tracing::warn!(account, "mesh: could not record a secret removal marker state: {e:#}");
+        // Without the flag a failed delete could not be retried and reseal could seal the stale key over the
+        // marker: undo the record so the whole application starts over next time.
+        tracing::warn!(account, "mesh: could not record a secret removal marker state; will retry: {e:#}");
+        let _ = set_applied(db, account, None);
+        return false;
     }
     if keys.delete_checked(account).is_err() {
         tracing::warn!(account, "mesh: could not remove a key the mesh removed; will retry");
@@ -240,7 +244,11 @@ pub fn retry_markers(db: &Db, keys: &dyn KeyStore) -> Result<()> {
         }
         // A marker never applied here (or whose clock is newer than the one applied) is applied now, key or no key:
         // that does not need the data key, so a removal received before it is adopted still counts.
-        if !marker_applied(db, &account, &marker_token(db, &account)) {
+        let token = marker_token(db, &account);
+        if token.is_none() {
+            continue; // no clock to tell this marker by: never guess, never delete
+        }
+        if !marker_applied(db, &account, &token) {
             apply_marker(db, keys, &account);
             continue;
         }
@@ -337,7 +345,7 @@ pub fn install(db: &Db, keys: &dyn KeyStore, dk: &DataKey, account: &str) -> Res
 
 /// Install every synced secret (after joining, or after receiving a newer data key).
 pub fn install_all(db: &Db, keys: &dyn KeyStore, dk: &DataKey) -> Result<()> {
-    for (account, row) in rows(db)? {
+    for account in rows(db)?.into_keys() {
         install(db, keys, dk, &account)?;
     }
     Ok(())
@@ -714,5 +722,19 @@ mod tests {
         install_all(&b, &kb, &dk).unwrap();
         assert_eq!(kb.get("prov1"), None, "the newer removal is honoured");
         assert_eq!(row(&b, "prov1").unwrap().2, REMOVED);
+    }
+
+    #[test]
+    fn a_marker_with_no_clock_is_never_applied_by_the_retry() {
+        let b = temp_db("tb");
+        let kb = MemKeyStore::default();
+        provider(&b, "prov1");
+        write_marker(&b, "prov1", 1).unwrap();
+        kb.set("prov1", "sk-typed");
+        note_local_write(&b, "prov1").unwrap();
+        b.with_conn(|c| c.execute("DELETE FROM sync_clock WHERE tbl = 'mesh_secrets'", [])).unwrap();
+        assert_eq!(marker_token(&b, "prov1"), None);
+        retry_markers(&b, &kb).unwrap();
+        assert_eq!(kb.get("prov1").as_deref(), Some("sk-typed"), "no clock, no guess, no delete");
     }
 }
