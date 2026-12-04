@@ -47,7 +47,7 @@ pub fn path() -> Option<PathBuf> {
     DIR.get().map(|d| d.join("logs").join(FILE))
 }
 
-/// Log one panic. Never panics itself: a hook that panics aborts the process.
+/// Log one panic. Must not panic: a panic inside a panic hook aborts the process.
 fn record(info: &PanicHookInfo<'_>) {
     let thread = std::thread::current();
     let backtrace = std::backtrace::Backtrace::force_capture().to_string();
@@ -59,10 +59,11 @@ fn record(info: &PanicHookInfo<'_>) {
         &payload_message(info.payload()),
         &backtrace,
     );
-    tracing::error!(target: "panic", "{}", report.trim_end());
+    // File first: if the tracing layer misbehaves, the entry is already on disk.
     if let Some(path) = path() {
         let _ = append(&path, &report);
     }
+    tracing::error!(target: "panic", "{}", report.trim_end());
 }
 
 /// The text a panic carries: `panic!("literal")` is a `&str`, `panic!("{x}")` a `String`.
@@ -87,7 +88,7 @@ fn now_ms() -> u128 {
 /// as in the other Patchbay logs); the backtrace follows indented.
 fn format_report(ts_ms: u128, thread: &str, location: Option<&str>, message: &str, backtrace: &str) -> String {
     let mut out = format!(
-        "ts={ts_ms} event=panic thread={thread} location={} message={message:?}\n",
+        "ts={ts_ms} event=panic thread={thread:?} location={} message={message:?}\n",
         location.unwrap_or("<unknown>")
     );
     for line in backtrace.lines() {
@@ -108,7 +109,20 @@ fn append(path: &Path, entry: &str) -> std::io::Result<()> {
         old.push(".1");
         let _ = std::fs::rename(path, PathBuf::from(old));
     }
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    // Owner-only, like the other files in `logs/`: a panic message can carry user text.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
     file.write_all(entry.as_bytes())
 }
 
@@ -135,7 +149,7 @@ mod tests {
         let mut lines = r.lines();
         assert_eq!(
             lines.next().unwrap(),
-            "ts=1796302509285 event=panic thread=main location=src/a.rs:1:2 message=\"boom \\\"x\\\"\""
+            "ts=1796302509285 event=panic thread=\"main\" location=src/a.rs:1:2 message=\"boom \\\"x\\\"\""
         );
         assert_eq!(lines.next().unwrap(), "    0: foo");
         assert_eq!(lines.next().unwrap(), "    1: bar");
@@ -150,6 +164,11 @@ mod tests {
         append(&path, "one\n").unwrap();
         append(&path, "two\n").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
