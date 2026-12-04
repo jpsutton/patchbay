@@ -8302,3 +8302,25 @@ async fn a_folders_phone_creates_at_the_real_folder_not_the_one_it_named() {
     crate::gateway::host_gate_canonical(&a.state.db, "code.prompt", &mut params).ok();
     assert!(params.get("cwd").is_none());
 }
+
+/// The same on the host's side of the mesh: a `code.create` another computer forwards for a `folders` phone is made at
+/// the real folder (the `MeshRpc` path, not the gateway's own).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forwarded_create_is_made_at_the_real_folder_on_the_host() {
+    let (a, b) = (node("alpha-fwd"), node("bravo-fwd"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let root = b.dir.join("granted");
+    let real = root.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, root.join("alias")).unwrap();
+    let (_p, pid) = folders_phone(&a, &root, "folders-fwd").await;
+    until("B holds the folders record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    let named = root.join("alias").to_string_lossy().into_owned();
+    let params = json!({ "cwd": named, "agent": "grok", "origin": pid, "scope": format!("folders:{}", root.display()) });
+    let made = a.state.mesh.rpc(&bn, "code.create", params).await.unwrap();
+    assert_eq!(Path::new(made["cwd"].as_str().unwrap()), real.canonicalize().unwrap(), "{made}");
+    let stored = b.state.db.get_code_session(made["id"].as_str().unwrap()).unwrap().unwrap().cwd;
+    assert_eq!(Path::new(&stored), real.canonicalize().unwrap());
+}
