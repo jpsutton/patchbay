@@ -594,6 +594,13 @@ fn apply_batch(conn: &mut Connection, ops: &[Op], defaults: &dyn LocalDefaults) 
     let mut limited: HashMap<&str, bool> = HashMap::new();
     for op in ops {
         if op.t == WORKER_PROVENANCE_TABLE {
+            // Monotonic while its session exists: a peer's tombstone for the row is dropped from the batch
+            // (it would erase the recognition and leave a tombstone that blocks the row for good), and the
+            // row's other cells still apply. The row goes only with its session (FK cascade), so a session
+            // delete the host refuses keeps it too.
+            if op.c == TOMBSTONE {
+                continue;
+            }
             let lim = match limited.get(op.o.as_str()) {
                 Some(l) => *l,
                 None => {
@@ -913,12 +920,6 @@ fn apply_row(conn: &Connection, t: &Table, k: &str, ops: &[&Op], defaults: &dyn 
         .is_some();
 
     if let Some(del) = ops.iter().filter(|o| o.c == TOMBSTONE).max_by_key(|o| (o.h, o.o.clone())) {
-        // Worker provenance is monotonic while its session exists: a peer's tombstone for it is never applied
-        // (it would erase the recognition, and leave a tombstone that blocks the row for good). The row goes
-        // only with its session (FK cascade), so a refused session delete keeps it too.
-        if t.name == WORKER_PROVENANCE_TABLE {
-            return Ok(RowOutcome::Unchanged);
-        }
         // Only the host deletes a Code session everywhere; another node's remove stays there.
         if t.name == "code_sessions" && exists {
             let me = node_id(conn)?;
@@ -1751,6 +1752,20 @@ mod tests {
         b.with_conn(|c| apply(c, &[tomb("code_sessions", i64::MAX / 2 + 1), tomb(WORKER_PROVENANCE_TABLE, i64::MAX / 2 + 1)], &())).unwrap();
         assert!(b.get_code_session(&s).unwrap().is_some(), "the host keeps its session");
         assert!(synced_row(&b, &s), "and its worker provenance");
+    }
+
+    /// Codex 2: a tombstone in the same batch as a legitimate insert for the same session must not take the
+    /// insert down with it.
+    #[test]
+    fn a_tombstone_in_the_same_batch_does_not_drop_a_legitimate_provenance_insert() {
+        let (a, b) = (temp_db(), temp_db());
+        let s = a.create_code_session("/w", None, "grok", "default").unwrap().id;
+        sync(&a, &b);
+        assert!(!synced_row(&b, &s));
+        let op = |c: &str, v: serde_json::Value, o: &str| Op { t: WORKER_PROVENANCE_TABLE.into(), k: s.clone(), c: c.into(), v, h: i64::MAX / 2, o: o.into(), s: 1 };
+        let batch = [op(TOMBSTONE, serde_json::Value::Null, "evil"), op("recorded_at", serde_json::json!(1), "peer")];
+        b.with_conn(|c| apply(c, &batch, &())).unwrap();
+        assert!(synced_row(&b, &s), "the insert applied, the tombstone did not");
     }
 
     /// The synced table is read ONLY by `classify_worker`: nothing that grants authority may read it.
