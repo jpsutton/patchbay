@@ -458,14 +458,24 @@ fn runs_when_opened(p: &std::path::Path, meta: &std::fs::Metadata) -> bool {
 
 /// Extensions whose file names a share or host inside it, which the default app or the shell then
 /// connects to, sending the user's credentials (the forced-authentication set, `ntlm_theft`):
-/// `scf` (IconFile), `library-ms` / `searchconnector-ms` / `search-ms` (the location they open),
+/// `search-ms` (the location it opens),
 /// `theme` / `themepack` (wallpaper and style paths), `rdp` (the host), `application` / `appref-ms`
 /// (ClickOnce: fetches and runs from a URL), `jnlp` (Java Web Start, same), and the playlists
 /// `m3u` / `m3u8` / `asx` / `wax` / `wvx` / `wmx` (entries the player fetches). Revealed, not opened.
 const SHARE_CONNECTING: &[&str] = &[
-    "scf", "library-ms", "searchconnector-ms", "search-ms", "theme", "themepack", "rdp", "application", "appref-ms",
-    "jnlp", "m3u", "m3u8", "asx", "wax", "wvx", "wmx",
+    "search-ms", "theme", "themepack", "rdp", "application", "appref-ms", "jnlp", "m3u", "m3u8", "asx", "wax", "wvx", "wmx",
 ];
+
+/// Files whose icon the shell fetches when it merely DRAWS the folder holding them, so even revealing
+/// one can make Windows connect to the share the file names: `lnk`, `url`, `scf` (IconFile),
+/// `library-ms`, `searchconnector-ms`. A click copies the path instead of opening or revealing.
+const COPY_ONLY: &[&str] = &["lnk", "url", "scf", "library-ms", "searchconnector-ms"];
+
+/// Whether `p` (the resolved path) is one of [`COPY_ONLY`], by extension, case-insensitively.
+fn copy_only(p: &std::path::Path) -> bool {
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    COPY_ONLY.contains(&ext.as_str())
+}
 
 /// Whether a path mentioned in a session's transcript exists on this computer, so the view only
 /// links what a click can open.
@@ -529,6 +539,7 @@ fn plan_open_with(path: &str, cwd: Option<&str>, links: &dyn patchbay_agent::Lin
     // way gives `None` before it is touched. Residual: a folder on the path swapped for a link after
     // this returns is still followed by the opener (needs write access to that folder).
     Some(match patchbay_agent::resolve_for_open(&p) {
+        Some(real) if copy_only(&real) => ClickPlan::Copy(path.to_string()),
         Some(real) if !patchbay_agent::foreign_target_with(home, &real, links) => ClickPlan::Open(opener_path(real)),
         _ => ClickPlan::Copy(path.to_string()),
     })
@@ -1528,6 +1539,30 @@ mod file_link_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// pb-20261117-13: files the shell fetches an icon for when it draws their folder are copied, never
+    /// opened and not even revealed (the folder view alone can connect); this includes a link whose
+    /// TARGET is one, and `.lnk` / `.url`, which used to be revealed.
+    #[test]
+    fn icon_fetching_files_are_copied_not_opened_or_revealed() {
+        let dir = std::env::temp_dir().join(format!("patchbay-copy-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        for name in ["a.scf", "a.library-ms", "a.searchConnector-ms", "a.lnk", "a.url", "UPPER.LNK", "Mixed.Library-MS"] {
+            std::fs::write(dir.join(name), "x").unwrap();
+            assert_eq!(plan_open(name, Some(&cwd)), Some(ClickPlan::Copy(name.to_string())), "{name}");
+        }
+        // Neighbours keep their action: a theme is revealed (still an Open plan, judged by `runs_when_opened`).
+        std::fs::write(dir.join("a.theme"), "x").unwrap();
+        assert!(matches!(plan_open("a.theme", Some(&cwd)), Some(ClickPlan::Open(_))));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("a.scf"), dir.join("notes.txt")).unwrap();
+            assert_eq!(plan_open("notes.txt", Some(&cwd)), Some(ClickPlan::Copy("notes.txt".into())), "a link to a .scf");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// pb-20261117-13: only a short verbatim drive path is turned back into a plain one.
     #[test]
     fn the_opener_gets_a_plain_drive_path_not_a_verbatim_one() {
@@ -1559,8 +1594,8 @@ mod file_link_tests {
             runs_when_opened(&f, &std::fs::metadata(&f).unwrap())
         };
         for name in [
-            "a.scf", "a.library-ms", "a.searchConnector-ms", "a.search-ms", "a.theme", "a.themepack", "a.rdp", "a.application",
-            "a.appref-ms", "a.jnlp", "a.m3u", "a.m3u8", "a.asx", "a.wax", "a.wvx", "a.wmx", "UPPER.SCF", "Mixed.Library-MS",
+            "a.search-ms", "a.theme", "a.themepack", "a.rdp", "a.application", "a.appref-ms", "a.jnlp", "a.m3u", "a.m3u8",
+            "a.asx", "a.wax", "a.wvx", "a.wmx", "UPPER.THEME", "Mixed.Search-MS",
         ] {
             assert!(runs(name), "{name} must be revealed, not opened");
         }
@@ -1582,22 +1617,22 @@ mod file_link_tests {
         let real = |n: &str| std::fs::canonicalize(dir.join(n)).unwrap();
         std::fs::create_dir_all(dir.join("a")).unwrap();
         std::fs::create_dir_all(dir.join("b")).unwrap();
-        std::fs::write(dir.join("a/t.scf"), "x").unwrap();
-        std::fs::write(dir.join("b/t.scf"), "y").unwrap();
+        std::fs::write(dir.join("a/t.theme"), "x").unwrap();
+        std::fs::write(dir.join("b/t.theme"), "y").unwrap();
         let cwd = dir.to_string_lossy().into_owned();
         // A harmless-looking name whose target is a share-connecting file: judged by the TARGET.
-        std::os::unix::fs::symlink(dir.join("a/t.scf"), dir.join("notes.txt")).unwrap();
+        std::os::unix::fs::symlink(dir.join("a/t.theme"), dir.join("notes.txt")).unwrap();
         let Some(ClickPlan::Open(p)) = plan_open("notes.txt", Some(&cwd)) else { panic!("not an open") };
-        assert_eq!(p, real("a").join("t.scf"));
+        assert_eq!(p, real("a").join("t.theme"));
         assert!(runs_when_opened(&p, &std::fs::metadata(&p).unwrap()), "the target decides, not the link name");
         // Flip a link folder between two local folders: each plan follows where it points now.
         std::os::unix::fs::symlink(dir.join("a"), dir.join("flip")).unwrap();
-        assert_eq!(plan_open("flip/t.scf", Some(&cwd)), Some(ClickPlan::Open(real("a").join("t.scf"))));
+        assert_eq!(plan_open("flip/t.theme", Some(&cwd)), Some(ClickPlan::Open(real("a").join("t.theme"))));
         std::fs::remove_file(dir.join("flip")).unwrap();
         std::os::unix::fs::symlink(dir.join("b"), dir.join("flip")).unwrap();
-        assert_eq!(plan_open("flip/t.scf", Some(&cwd)), Some(ClickPlan::Open(real("b").join("t.scf"))));
+        assert_eq!(plan_open("flip/t.theme", Some(&cwd)), Some(ClickPlan::Open(real("b").join("t.theme"))));
         // A plain file opens as itself (canonical form).
-        assert_eq!(plan_open("a/t.scf", Some(&cwd)), Some(ClickPlan::Open(real("a").join("t.scf"))));
+        assert_eq!(plan_open("a/t.theme", Some(&cwd)), Some(ClickPlan::Open(real("a").join("t.theme"))));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
