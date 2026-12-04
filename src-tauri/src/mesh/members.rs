@@ -175,8 +175,30 @@ pub fn admit_checked(db: &Db, rec: &Member, me: &str) -> Result<()> {
             Ok(false) => return Err(refuse("its approver is not known here")),
             Err(e) => return Err(refuse(&format!("{e:#}"))),
         }
+        // The approver was checked before this call; a removal that committed since still counts.
+        if trusted.iter().find(|m| m.node_id == rec.approver).is_none_or(|a| a.is_removed()) {
+            return Err(refuse("its approver is not an active member"));
+        }
         upsert_in(&tx, rec)?;
         Ok(tx.commit()?)
+    })
+}
+
+/// Sign `node_id`'s removal over the record this node holds NOW and store it, in one transaction
+/// (the same one [`admit_checked`] runs in), so a concurrent admission is never rolled back to the
+/// older admission time a removal read earlier would carry. `None` = already removed; an error
+/// when `node_id` is no member.
+pub fn remove_member(db: &Db, node_id: &str, by_id: &str, by: &patchbay_mesh::keys::Identity) -> Result<Option<Member>> {
+    db.with_conn(|c| {
+        let tx = c.transaction()?;
+        let mut m = get_in(&tx, node_id)?.ok_or_else(|| anyhow::anyhow!("not a member"))?;
+        if m.is_removed() {
+            return Ok(None);
+        }
+        m.mark_removed(by_id, by);
+        upsert_in(&tx, &m)?;
+        tx.commit()?;
+        Ok(Some(m))
     })
 }
 
@@ -311,6 +333,41 @@ mod tests {
         let stranger = Identity::generate().unwrap();
         let by_stranger = Member::admit("zz", &stranger, "mesh", "q", "phone", &stranger.sign_pub_hex(), "n", Some(ROLE_REMOTE));
         assert!(admit_checked(&db, &by_stranger, "f").is_err());
+        assert!(get(&db, "q").unwrap().is_none());
+    }
+
+    #[test]
+    fn removal_is_signed_over_the_current_record_and_a_removed_approver_approves_nothing() {
+        use patchbay_mesh::member::ROLE_REMOTE;
+        let (f, h, p) = (Identity::generate().unwrap(), Identity::generate().unwrap(), Identity::generate().unwrap());
+        let pk = p.sign_pub_hex();
+        let tick = || std::thread::sleep(std::time::Duration::from_millis(3));
+        let founder = Member::admit("f", &f, "mesh", "f", "founder", &f.sign_pub_hex(), "n", None);
+        let helper = Member::admit("f", &f, "mesh", "h", "helper", &h.sign_pub_hex(), "n", None);
+        let t1 = Member::admit("f", &f, "mesh", "p", "phone", &pk, "n", Some(ROLE_REMOTE));
+        tick();
+        let t2 = Member::admit("f", &f, "mesh", "p", "phone", &pk, "n", Some(ROLE_REMOTE));
+        tick();
+        let t3 = Member::admit("f", &f, "mesh", "p", "phone", &pk, "n", Some(ROLE_REMOTE));
+        let db = temp_db();
+        store_admitted(&db, &[founder.clone(), helper.clone(), t1.clone()], "f").unwrap();
+        // The newer admission lands, then a removal: it is signed over T3, not over the T1 read earlier.
+        admit_checked(&db, &t3, "f").unwrap();
+        let gone = remove_member(&db, "p", "f", &f).unwrap().expect("removed now");
+        assert_eq!(gone.admitted_at, t3.admitted_at);
+        assert!(remove_member(&db, "p", "f", &f).unwrap().is_none(), "already removed");
+        assert!(remove_member(&db, "nobody", "f", &f).is_err());
+        // The delayed approval between T1 and T3 cannot undo it.
+        let before = serde_json::to_string(&get(&db, "p").unwrap()).unwrap();
+        assert!(admit_checked(&db, &t2, "f").is_err());
+        assert_eq!(serde_json::to_string(&get(&db, "p").unwrap()).unwrap(), before);
+
+        // An approver removed since the host's own check approves nothing.
+        remove_member(&db, "h", "f", &f).unwrap();
+        tick();
+        let by_removed = Member::admit("h", &h, "mesh", "q", "phone2", &p.sign_pub_hex(), "n", Some(ROLE_REMOTE));
+        let err = admit_checked(&db, &by_removed, "f").unwrap_err();
+        assert!(format!("{err:#}").contains("approver"), "{err:#}");
         assert!(get(&db, "q").unwrap().is_none());
     }
 

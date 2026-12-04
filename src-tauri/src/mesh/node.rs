@@ -460,12 +460,11 @@ impl Mesh {
     /// Remove a member: sign its removal, drop its connection and rotate the data key.
     pub fn remove(&self, node_id: &str) -> Result<()> {
         let inner = &self.0;
-        let mut m = members::get(&inner.db, node_id)?.ok_or_else(|| anyhow!("not a member"))?;
-        if m.is_removed() {
+        // Read, sign and write in one transaction, so an admission that lands in between is not
+        // rolled back to the older admission this removal would otherwise have been signed over.
+        let Some(m) = members::remove_member(&inner.db, node_id, &inner.me, &inner.ident)? else {
             return Ok(());
-        }
-        m.mark_removed(&inner.me, &inner.ident);
-        members::upsert(&inner.db, &m)?;
+        };
         if node_id == inner.me {
             return Ok(());
         }
