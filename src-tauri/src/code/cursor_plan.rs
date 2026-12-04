@@ -544,7 +544,11 @@ fn agent_status(cursor_agent: Option<&Path>) -> Option<Value> {
     let mut cmd = Command::new(program);
     cmd.args(["status", "--format", "json"]).no_window();
     #[cfg(test)]
-    crate::test_support::isolate_std(&mut cmd);
+    {
+        let shown: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        crate::test_support::gate_probe(cmd.get_program().as_ref(), &shown).ok()?;
+        crate::test_support::isolate_std(&mut cmd);
+    }
     let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
@@ -679,6 +683,8 @@ mod tests {
     fn every_identity_form_passes_the_sender_gate() {
         use base64::Engine as _;
         let gone = Path::new("/nonexistent/cursor-agent");
+        // `cursor-agent status` is a launch the test gate refuses (it is no fixture): the identity falls back as intended.
+        crate::test_support::expect_refusal("/nonexistent/cursor-agent");
         let jwt = |claims: &str| format!("h.{}.s", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims));
         let forms = [
             identity(Some(gone), &jwt(r#"{"sub":"user_01HXYZ","email":"a@b.c"}"#), None).0,

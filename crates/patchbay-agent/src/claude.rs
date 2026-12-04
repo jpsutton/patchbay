@@ -11,8 +11,21 @@ use serde_json::{Value, json};
 
 use crate::host::ClaudeConfig;
 
-/// `~/.claude`, or `PATCHBAY_CLAUDE_HOME` (tests point it at a temporary directory).
+static HOME_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Pin [`home`] for this process: a test binary's agents must read a scratch directory, never the
+/// developer's own `~/.claude` and `~/.claude.json` (their MCP servers, hooks, plugins). First one
+/// wins; `false` if one was already set.
+pub fn set_home_override(dir: PathBuf) -> bool {
+    HOME_OVERRIDE.set(dir).is_ok()
+}
+
+/// `~/.claude`, `PATCHBAY_CLAUDE_HOME` (tests point it at a temporary directory), or the process-wide
+/// [`set_home_override`].
 pub fn home() -> Option<PathBuf> {
+    if let Some(h) = HOME_OVERRIDE.get() {
+        return Some(h.clone());
+    }
     if let Some(h) = std::env::var_os("PATCHBAY_CLAUDE_HOME").filter(|h| !h.is_empty()) {
         return Some(PathBuf::from(h));
     }
