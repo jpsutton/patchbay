@@ -1106,6 +1106,10 @@ mod tests {
 
     /// A real listener on a free loopback port with its own scratch data dir.
     async fn start() -> SocketAddr {
+        start_with(WRITE_IDLE_TIMEOUT).await
+    }
+
+    async fn start_with(idle: Duration) -> SocketAddr {
         let dir = crate::test_support::short_dir("web-ws");
         std::fs::create_dir_all(&dir).unwrap();
         let db = Arc::new(crate::db::Db::open(&dir.join("db.sqlite")).unwrap());
@@ -1117,7 +1121,7 @@ mod tests {
         let app = Router::new().route("/ws", get(ws)).with_state(ctx);
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
-        tokio::spawn(serve_listener(l, app, Slots::counting_loopback()));
+        tokio::spawn(serve_listener_for(l, app, Slots::counting_loopback(), idle));
         addr
     }
 
@@ -1399,7 +1403,19 @@ mod tests {
         s.write_all(format!("GET /slow HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes()).await.unwrap();
         let mut out = Vec::new();
         tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut out)).await.unwrap().unwrap();
-        assert!(out.ends_with(&[b'x'; 16]) && out.len() > 8 * 1024, "cut short: {} bytes", out.len());
+        let body = out.windows(4).position(|w| w == b"\r\n\r\n").map_or(&[][..], |i| &out[i + 4..]);
+        assert_eq!(body.iter().filter(|b| **b == b'x').count(), 8 * 1024, "cut short: {} bytes", out.len());
+    }
+
+    /// The idle timeout is for HTTP responses: an upgraded WebSocket sits silent far longer than it.
+    #[tokio::test]
+    async fn a_silent_web_socket_outlives_the_http_idle_timeout() {
+        let addr = start_with(Duration::from_secs(1)).await;
+        let mut c = authed(addr).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        c.send(Tm::Ping(vec![7].into())).await.unwrap();
+        let m = tokio::time::timeout(Duration::from_secs(5), c.next()).await.expect("no reply: cut").unwrap().unwrap();
+        assert!(matches!(m, Tm::Pong(_)), "{m:?}");
     }
 
     /// A response that goes quiet part way is cut after the idle timeout, not held open.
