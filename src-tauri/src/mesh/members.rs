@@ -176,13 +176,6 @@ pub fn trusted_admitted_at(db: &Db, node_id: &str, me: &str) -> Result<Option<i6
     Ok(patchbay_mesh::member::trusted_baseline(&of_mesh, me).into_iter().find(|m| m.node_id == node_id).map(|m| m.admitted_at))
 }
 
-/// Store an admission this node, as the host of a join, was just handed: only if it verifies against
-/// the members it trusts (`verify_incoming`: the approver's chain, unchanged keys, the founder's
-/// root), and only if it is STRICTLY newer than the trusted record of the same node, removed or not.
-/// An older (or equal) approval that was delayed or replayed would otherwise overwrite a newer
-/// admission, a removal, or a narrower scope, and widen what the phone may do on this host. The
-/// check and the write share one transaction, so a removal that syncs in between cannot be written
-/// over. Trust is read through `trusted_baseline` only.
 /// A record refused because its approver has been removed since it signed. A distinct type, so the host
 /// can tell the device what to do about it (a member that is still in the mesh approves it again).
 #[derive(Debug)]
@@ -202,6 +195,13 @@ impl std::error::Error for ApproverNotActive {}
 /// reads as "this device was removed" (it would forget the mesh): only the approver is gone, not the device.
 pub const APPROVER_NOT_ACTIVE_REASON: &str = "ask a computer in the mesh to approve this device again";
 
+/// Store an admission this node, as the host of a join, was just handed: only if it verifies against
+/// the members it trusts (`verify_incoming`: the approver's chain, unchanged keys, the founder's
+/// root), and only if it is STRICTLY newer than the trusted record of the same node, removed or not.
+/// An older (or equal) approval that was delayed or replayed would otherwise overwrite a newer
+/// admission, a removal, or a narrower scope, and widen what the phone may do on this host. The
+/// check and the write share one transaction, so a removal that syncs in between cannot be written
+/// over. Trust is read through `trusted_baseline` only.
 pub fn admit_checked(db: &Db, rec: &Member, me: &str) -> Result<()> {
     store_verified(db, rec, me, None).map(drop)
 }
