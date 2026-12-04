@@ -7445,5 +7445,9 @@ async fn a_successor_is_outside_the_cap_but_only_one_may_exist() {
     a.state.db.set_code_session_archived(&succ, true).unwrap();
     let next = sid(&make(Some("successor")).await.unwrap());
     assert_ne!(next, succ);
+    // Restoring the old successor while the new one is unarchived is refused (it would make two).
+    let err = crate::archive_code_session(&a.state, &succ, false).await.unwrap_err().to_string();
+    assert!(err.contains("one successor at a time"), "{err}");
+    assert!(a.state.db.get_code_session(&succ).unwrap().unwrap().archived_at.is_some(), "still archived");
     assert_eq!(live_created_count(&a.state, &sa.id).unwrap(), MAX_CREATED_SESSIONS);
 }

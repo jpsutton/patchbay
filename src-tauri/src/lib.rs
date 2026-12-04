@@ -1044,6 +1044,18 @@ pub(crate) async fn archive_code_session(state: &AppState, id: &str, archived: b
             None => stop_with_notices(state, id, "the session was archived").await,
         }
     }
+    // Restoring a successor must not leave its creator with two unarchived ones (checked under the
+    // creator's lock, as a create is).
+    let mut _slot = None;
+    if !archived
+        && let Some(creator) = state.db.get_code_session(id)?.and_then(|s| s.created_by)
+        && state.db.is_successor(id)?
+    {
+        _slot = Some(creator_slot_lock(&creator).await);
+        if state.db.unarchived_successors_created_by(&creator)?.iter().any(|s| s != id) {
+            anyhow::bail!("a session may have only one successor at a time; archive the other successor first");
+        }
+    }
     state.db.set_code_session_archived(id, archived)?;
     state.session_status.notify_changed();
     Ok(())
