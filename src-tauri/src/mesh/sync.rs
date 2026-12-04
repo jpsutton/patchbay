@@ -15,6 +15,9 @@ use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::Value;
 
+/// The advisory worker-provenance table (see the migration in db.rs). Only `classify_worker` may read it.
+pub const WORKER_PROVENANCE_TABLE: &str = "worker_provenance_synced";
+
 pub struct Table {
     pub name: &'static str,
     pub pk: &'static [&'static str],
@@ -76,6 +79,10 @@ pub const TABLES: &[Table] = &[
             "owner_member",
         ],
     },
+    // Advisory worker provenance (pb-20261124-09): presence of a row = "created as a worker". Read only by
+    // `classify_worker`; written only by computers (`apply_batch` drops a phone's or observer's op). The local
+    // `created_by` / `created_purpose` / `lineage` and `worker_spawn_provenance.claimed` stay out of sync.
+    Table { name: "worker_provenance_synced", pk: &["session_id"], cols: &["recorded_at"] },
     Table { name: "mcp_servers", pk: &["id"], cols: &["name", "config_json", "enabled", "created_at"] },
     Table { name: "permission_rules", pk: &["id"], cols: &["cwd", "tool_kind", "pattern", "created_at"] },
     Table { name: "prompts", pk: &["id"], cols: &["name", "content", "created_at", "updated_at"] },
@@ -582,7 +589,23 @@ fn apply_batch(conn: &mut Connection, ops: &[Op], defaults: &dyn LocalDefaults) 
     // Group by row, keeping first-seen order (the sender sorts by HLC, so parents come first).
     let mut order: Vec<(String, String)> = Vec::new();
     let mut groups: HashMap<(String, String), Vec<&Op>> = HashMap::new();
+    // Advisory worker provenance is written by computers only: an op for it from a node whose record has a
+    // role (a phone, an observer) is dropped. Its seq still counts below, so the batch is not re-sent.
+    let mut limited: HashMap<&str, bool> = HashMap::new();
     for op in ops {
+        if op.t == WORKER_PROVENANCE_TABLE {
+            let lim = match limited.get(op.o.as_str()) {
+                Some(l) => *l,
+                None => {
+                    let l = super::members::get_in(&tx, &op.o)?.is_some_and(|m| m.role.is_some());
+                    limited.insert(&op.o, l);
+                    l
+                }
+            };
+            if lim {
+                continue;
+            }
+        }
         let key = (op.t.clone(), op.k.clone());
         groups.entry(key.clone()).or_insert_with(|| {
             order.push(key.clone());
@@ -1620,5 +1643,131 @@ mod tests {
         }
         assert!(batches >= 5);
         assert_eq!(b.list_prompts().unwrap().len(), 5);
+    }
+
+    fn synced_row(db: &Db, id: &str) -> bool {
+        db.worker_provenance_synced(id).unwrap()
+    }
+
+    /// pb-20261124-09: a worker recorded on A is recognisable on B, and nothing local to A's enforcement
+    /// (creator, purpose, lineage, the claim) comes with it.
+    #[test]
+    fn worker_provenance_syncs_as_presence_and_local_enforcement_rows_stay_local() {
+        let (a, b) = (temp_db(), temp_db());
+        let s = a.create_code_session("/w", None, "grok", "default").unwrap().id;
+        a.set_code_session_created_by(&s, "desk").unwrap();
+        a.set_code_session_successor(&s, "root").unwrap();
+        a.record_worker_provenance(&s).unwrap();
+        sync(&a, &b);
+        assert!(synced_row(&b, &s), "B recognises the worker");
+        assert_eq!(b.worker_provenance_claimed(&s).unwrap(), None, "the claim is local: B has none");
+        assert_eq!(b.get_code_session(&s).unwrap().unwrap().created_by, None, "created_by is not synced");
+        assert_eq!(b.lineage_of(&s).unwrap(), None, "lineage is not synced");
+        assert!(b.unarchived_successors_created_by("desk").unwrap().is_empty(), "no successor purpose arrives");
+        assert_eq!(b.count_created_by("desk").unwrap(), 0, "the creator's cap count on B is unchanged");
+        assert!(b.unarchived_created_by("desk").unwrap().is_empty());
+    }
+
+    /// Hostile peer cells for the local enforcement columns are not in the allowlist, so they are ignored; the
+    /// guard also pins the allowlist itself.
+    #[test]
+    fn a_peer_cell_for_creator_purpose_or_lineage_is_ignored() {
+        let b = temp_db();
+        let s = b.create_code_session("/w", None, "grok", "default").unwrap().id;
+        let ops: Vec<Op> = [("created_by", "ghost"), ("created_purpose", "successor"), ("lineage", "x")]
+            .iter()
+            .map(|(c, v)| Op { t: "code_sessions".into(), k: s.clone(), c: (*c).into(), v: serde_json::json!(v), h: i64::MAX / 2, o: "evil".into(), s: 1 })
+            .collect();
+        let got = b.with_conn(|c| apply(c, &ops, &())).unwrap();
+        assert!(got.rows.is_empty(), "nothing applied: {:?}", got.rows);
+        assert_eq!(b.get_code_session(&s).unwrap().unwrap().created_by, None);
+        assert_eq!(b.lineage_of(&s).unwrap(), None);
+        assert!(b.unarchived_successors_created_by("ghost").unwrap().is_empty());
+        for t in TABLES {
+            for c in ["created_by", "created_purpose", "lineage", "claimed"] {
+                assert!(!t.cols.contains(&c), "{} must not sync {c}", t.name);
+            }
+        }
+        let t = table(WORKER_PROVENANCE_TABLE).unwrap();
+        assert_eq!((t.pk, t.cols), (&["session_id"][..], &["recorded_at"][..]), "presence only");
+    }
+
+    /// (d): an op for the table from a node whose record has a role (a phone, an observer) is dropped; one from a
+    /// computer is applied.
+    #[test]
+    fn worker_provenance_from_a_phone_or_observer_is_dropped() {
+        use super::super::members::Member;
+        use patchbay_mesh::keys::Identity;
+        let (a, b) = (temp_db(), temp_db());
+        let (f, recs) = mesh_chain();
+        for r in &recs {
+            super::super::members::upsert(&b, r).unwrap();
+        }
+        let (p, o) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        super::super::members::upsert(&b, &Member::admit_scoped("f", &f, "mesh", "p", "p", &p.sign_pub_hex(), "n", Some(patchbay_mesh::member::ROLE_REMOTE), Some("own"))).unwrap();
+        super::super::members::upsert(&b, &Member::admit_scoped("f", &f, "mesh", "o", "o", &o.sign_pub_hex(), "n", Some(patchbay_mesh::member::ROLE_OBSERVER), None)).unwrap();
+        let s = a.create_code_session("/w", None, "grok", "default").unwrap().id;
+        sync(&a, &b);
+        let op = |origin: &str, seq| Op { t: WORKER_PROVENANCE_TABLE.into(), k: s.clone(), c: "recorded_at".into(), v: serde_json::json!(1), h: i64::MAX / 2, o: origin.into(), s: seq };
+        b.with_conn(|c| apply(c, &[op("p", 1), op("o", 1)], &())).unwrap();
+        assert!(!synced_row(&b, &s), "a phone's and an observer's op is dropped");
+        b.with_conn(|c| apply(c, &[op("a", 1)], &())).unwrap();
+        assert!(synced_row(&b, &s), "a computer's op is applied");
+    }
+
+    #[test]
+    fn worker_provenance_goes_with_its_session() {
+        let (a, b) = (temp_db(), temp_db());
+        let s = a.create_code_session("/w", None, "grok", "default").unwrap().id;
+        a.record_worker_provenance(&s).unwrap();
+        sync(&a, &b);
+        assert!(synced_row(&b, &s));
+        a.delete_code_session(&s).unwrap();
+        sync(&a, &b);
+        assert!(b.get_code_session(&s).unwrap().is_none());
+        assert!(!synced_row(&b, &s), "the advisory row is deleted with its session");
+    }
+
+    /// The synced table is read ONLY by `classify_worker`: nothing that grants authority may read it.
+    #[test]
+    fn only_classify_worker_reads_the_synced_worker_provenance() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk(&root, &mut files);
+        let mut readers = Vec::new();
+        for f in files {
+            let name = f.file_name().unwrap().to_string_lossy().into_owned();
+            if name == "db.rs" || name == "sync.rs" || name.ends_with("_tests.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&f).unwrap();
+            for needle in ["worker_provenance_synced", "WORKER_PROVENANCE_TABLE"] {
+                if text.contains(needle) {
+                    readers.push((name.clone(), needle, text.clone()));
+                }
+            }
+        }
+        assert!(!readers.is_empty(), "the guard found no reader: it scans the wrong place");
+        for (name, _, text) in &readers {
+            assert_eq!(name, "dispatch.rs", "only teams/dispatch.rs may read the synced worker provenance");
+            let start = text.find("fn classify_worker").expect("classify_worker");
+            let end = start + text[start..].find("\n}\n").unwrap();
+            let outside = format!("{}{}", &text[..start], &text[end..]);
+            assert!(!outside.contains("worker_provenance_synced"), "read outside classify_worker");
+        }
+        // In db.rs the only SQL touching it is its own insert, the one read accessor and the migration.
+        let db = std::fs::read_to_string(root.join("db.rs")).unwrap();
+        let reads = db.matches("FROM worker_provenance_synced").count();
+        assert_eq!(reads, 1, "db.rs reads the table in one accessor only");
     }
 }

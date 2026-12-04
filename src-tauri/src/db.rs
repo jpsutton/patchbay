@@ -311,6 +311,19 @@ END;
     // The root desk of a successor chain (the first desk's id), set on a successor when it is created and
     // kept if `created_by` is later cleared. Local, not mesh-synced. At most 2 unarchived desks per lineage.
     "ALTER TABLE code_sessions ADD COLUMN lineage TEXT;",
+    // Mesh-synced, ADVISORY worker provenance (pb-20261124-09): "this session was created as a worker", so a
+    // computer that takes the session over can recognise it. Presence only; `recorded_at` exists because a
+    // synced row needs one synced cell, and nothing reads it. Read ONLY by `classify_worker` (teams/dispatch.rs)
+    // and nothing that grants authority (cap, depth, mode ceiling, successor checks, messaging): a source-scan
+    // test enforces it. Not the local `worker_spawn_provenance` (its `claimed` bit stays local).
+    r#"
+CREATE TABLE IF NOT EXISTS worker_provenance_synced (
+    session_id TEXT PRIMARY KEY REFERENCES code_sessions(id) ON DELETE CASCADE,
+    recorded_at INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO worker_provenance_synced(session_id, recorded_at)
+    SELECT p.session_id, CAST(strftime('%s','now') AS INTEGER) * 1000 FROM worker_spawn_provenance p;
+"#,
 ];
 
 pub fn now_ms() -> i64 {
@@ -1676,8 +1689,17 @@ impl Db {
 
     /// Record a newly created worker before any launch. Never reset an existing claim.
     pub fn record_worker_provenance(&self, id: &str) -> Result<()> {
-        self.conn().execute("INSERT INTO worker_spawn_provenance(session_id, claimed) VALUES (?1, 0)", [id])?;
+        let conn = self.conn();
+        conn.execute("INSERT INTO worker_spawn_provenance(session_id, claimed) VALUES (?1, 0)", [id])?;
+        // The advisory copy other computers sync (see the migration). Never reset, never read for authority.
+        conn.execute("INSERT OR IGNORE INTO worker_provenance_synced(session_id, recorded_at) VALUES (?1, ?2)", params![id, now_ms()])?;
         Ok(())
+    }
+
+    /// Whether a computer recorded `id` as a worker and that reached this one by sync (or was recorded here).
+    /// ADVISORY: only worker recognition on take-over may read this ([`classify_worker`]); see the migration.
+    pub fn worker_provenance_synced(&self, id: &str) -> Result<bool> {
+        Ok(self.conn().query_row("SELECT 1 FROM worker_provenance_synced WHERE session_id=?1", [id], |_| Ok(())).optional()?.is_some())
     }
 
     pub fn worker_provenance_claimed(&self, id: &str) -> Result<Option<bool>> {
