@@ -20,6 +20,37 @@ use tokio::task::JoinHandle;
 /// How often a long-running listener calls [`Binder::sync`] to follow interface changes.
 pub const RESCAN: Duration = Duration::from_secs(10);
 
+/// First wait before retrying a listen that bound nothing (see [`BindRetry`]).
+pub const BIND_RETRY_FIRST: Duration = Duration::from_millis(250);
+
+/// How long a listen loop waits before its next `Binder::sync`. A bind that bound nothing is retried
+/// soon (250 ms, doubling up to [`RESCAN`]): the port is often still held by the listener this loop
+/// just replaced, because aborting its task drops the socket a moment later, and waiting a whole
+/// [`RESCAN`] left the node unreachable for 10 s (pb-20261204-34). After a success the wait is
+/// [`RESCAN`] again and the next failure starts from the short wait.
+#[derive(Debug)]
+pub struct BindRetry {
+    next: Duration,
+}
+
+impl BindRetry {
+    pub fn new() -> Self {
+        Self { next: BIND_RETRY_FIRST }
+    }
+
+    /// The wait after a sync; `bound_nothing` is whether it failed to bind anything.
+    pub fn wait(&mut self, bound_nothing: bool) -> Duration {
+        if bound_nothing {
+            let w = self.next;
+            self.next = (self.next * 2).min(RESCAN);
+            w
+        } else {
+            self.next = BIND_RETRY_FIRST;
+            RESCAN
+        }
+    }
+}
+
 /// True for an address that is routable on the internet. Loopback, private (RFC 1918), carrier-grade
 /// NAT (`100.64.0.0/10`, which Tailscale uses), link-local and IPv6 unique-local addresses are not.
 pub fn is_public(ip: IpAddr) -> bool {
@@ -171,6 +202,15 @@ impl Drop for Binder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_bind_retries_soon_backs_off_to_the_rescan_and_resets_after_a_success() {
+        let mut r = BindRetry::new();
+        let waits: Vec<u64> = (0..8).map(|_| r.wait(true).as_millis() as u64).collect();
+        assert_eq!(waits, [250, 500, 1000, 2000, 4000, 8000, 10_000, 10_000]);
+        assert_eq!(r.wait(false), RESCAN, "after a success the next look is a whole rescan away");
+        assert_eq!(r.wait(true), BIND_RETRY_FIRST, "and the next failure starts over");
+    }
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()

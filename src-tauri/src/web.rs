@@ -39,7 +39,7 @@ use crate::AppState;
 use crate::browser_access::{ClaimError, Devices, Poll};
 use crate::ipc::server::{Events, TurnLog, ready_frame, serve_session};
 use crate::ipc::token_matches;
-use crate::net_bind::{Binder, RESCAN};
+use crate::net_bind::{BindRetry, Binder};
 
 /// Where the built frontend comes from.
 pub enum Ui {
@@ -104,6 +104,8 @@ pub async fn serve(state: AppState, events: Events, cfg: Config) -> Result<()> {
     let mut binder = Binder::new(listen);
     let slots = Slots::default();
     let mut first = true;
+    let mut retry = BindRetry::new();
+    let mut warned: Option<String> = None;
     loop {
         let synced = binder
             .sync(|listener| {
@@ -114,13 +116,21 @@ pub async fn serve(state: AppState, events: Events, cfg: Config) -> Result<()> {
                 })
             })
             .await;
+        let bound_nothing = synced.is_err();
         match synced {
-            Ok(()) => {}
+            Ok(()) => warned = None,
             Err(e) if first => return Err(e.context(format!("listening on {listen}"))),
-            Err(e) => tracing::warn!("web UI: {e:#}"),
+            Err(e) => {
+                // Once per change, not at every (now quicker) retry.
+                let msg = format!("{e:#}");
+                if warned.as_ref() != Some(&msg) {
+                    tracing::warn!("web UI: {msg}");
+                    warned = Some(msg);
+                }
+            }
         }
         first = false;
-        tokio::time::sleep(RESCAN).await;
+        tokio::time::sleep(retry.wait(bound_nothing)).await;
     }
 }
 

@@ -28,7 +28,7 @@ use tokio::sync::{Notify, broadcast};
 use crate::AppState;
 use crate::ipc::server::Events;
 use crate::ipc::token_matches;
-use crate::net_bind::{Binder, RESCAN, is_public};
+use crate::net_bind::{BindRetry, Binder, is_public};
 
 pub const ENABLED_KEY: &str = "browserAccess.enabled";
 pub const LISTEN_KEY: &str = "browserAccess.listen";
@@ -557,6 +557,7 @@ async fn run(state: AppState, listen: String, epoch: u64) {
     let mut binder = Binder::new(want);
     // One registry for every bound interface: the per-IP pre-auth cap and header-read timeout.
     let slots = crate::web::Slots::default();
+    let mut retry = BindRetry::new();
     loop {
         let synced = binder
             .sync(|listener| {
@@ -587,7 +588,7 @@ async fn run(state: AppState, listen: String, epoch: u64) {
         } else if !covered && !sharing {
             crate::shares::spawn(&state);
         }
-        tokio::time::sleep(RESCAN).await;
+        tokio::time::sleep(retry.wait(synced.is_err())).await;
     }
 }
 
@@ -807,6 +808,26 @@ mod tests {
         assert!(d.finish("iPad").is_err());
         assert!(matches!(d.poll(&claim), Poll::Waiting), "no credential handed out");
         assert!(d.list().is_empty());
+    }
+
+    /// pb-20261204-38: a port held for a moment (the listener this one replaces drops its socket a moment after
+    /// it is aborted) is bound again within seconds, not after a whole 10 s rescan.
+    #[tokio::test]
+    async fn a_port_held_for_a_moment_is_bound_again_within_seconds() {
+        let state = attached_state("browser-retry");
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let epoch = state.browser.devices.open();
+        let task = tokio::spawn(run(state.clone(), format!("127.0.0.1:{port}"), epoch));
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert!(!lock(&state.browser.status).running, "the port is held, so nothing listens yet");
+        drop(holder);
+        let t0 = std::time::Instant::now();
+        while !lock(&state.browser.status).running {
+            assert!(t0.elapsed() < Duration::from_secs(5), "still not listening {:?} after the port was freed", t0.elapsed());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        task.abort();
     }
 
     /// A listener whose start was overtaken by a switch-off (or a restart) never binds.
