@@ -535,6 +535,20 @@ mod tests {
         assert_eq!(reset_seconds(1_794_449_520_000), 1_794_449_520);
     }
 
+    /// The exact message Codex sent for a usage limit: the clock text is read past the links in front of it, as the next
+    /// occurrence of 1:44 PM local (a later time is today, an earlier or equal one tomorrow).
+    #[test]
+    fn the_codex_usage_limit_message_gives_its_reset_time() {
+        const TEXT: &str = "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 1:44 PM.";
+        let day = 1_794_441_600; // a UTC midnight
+        let tz = -5 * 3600;
+        let local = |h: i64, m: i64| day + h * 3600 + m * 60 - i64::from(tz);
+        assert_eq!(parse_local_reset(TEXT, local(10, 0), tz), Some(local(13, 44) as u64), "later today");
+        assert_eq!(parse_local_reset(TEXT, local(15, 0), tz), Some(local(13, 44) as u64 + 86_400), "already passed: tomorrow");
+        assert_eq!(parse_local_reset(TEXT, local(13, 44), tz), Some(local(13, 44) as u64 + 86_400), "exactly now: tomorrow");
+        assert_eq!(parse_local_reset("You've hit your usage limit.", local(10, 0), tz), None, "no time given");
+    }
+
     /// `try again at H:MM AM/PM` is the NEXT occurrence of that local time: later today, or
     /// tomorrow when it already passed (across midnight), in the zone given.
     #[test]
