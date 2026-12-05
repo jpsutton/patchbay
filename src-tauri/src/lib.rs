@@ -3728,8 +3728,24 @@ async fn tell_senders_of_dropped(
     for m in dropped {
         let Some(sender) = m.origin.strip_prefix("agent:") else { continue };
         let Some((_, session)) = sender.split_once(':') else { continue };
-        if session.is_empty() || session == target_id {
+        // A dropped message that was itself a notice is not answered with another: by the id it was
+        // sent under, and by its text for one whose id this node never saw (the preview is the
+        // start of the wrapped prompt).
+        if session.is_empty()
+            || session == target_id
+            || state.turn_notices.was_notice(&m.message_id)
+            || turn_failure::is_notice_text(&m.preview)
+        {
             continue;
+        }
+        // The same budget per (session, sender) pair as the turn-failure notices.
+        match state.turn_notices.admit_notice(target_id, session, now_secs()) {
+            turn_failure::Admit::Send => {}
+            turn_failure::Admit::Silent => continue,
+            turn_failure::Admit::Suppress { remaining_secs } => {
+                send_suppression_line(state, target_id, &target_title, session, remaining_secs).await;
+                continue;
+            }
         }
         let text = format!(
             "Patchbay dropped your queued message {} to session '{}' ({}): {}. It was never delivered.",
@@ -3801,6 +3817,15 @@ async fn notify_turn_failure(state: &AppState, ended: turn_failure::TurnEnded) {
         if !state.turn_notices.first_notice(&m.id) {
             continue;
         }
+        // The backstop that needs neither the text nor the id: a few notices per pair per window.
+        match state.turn_notices.admit_notice(target_id, sender_session, now_secs()) {
+            turn_failure::Admit::Send => {}
+            turn_failure::Admit::Silent => continue,
+            turn_failure::Admit::Suppress { remaining_secs } => {
+                send_suppression_line(state, target_id, &title, sender_session, remaining_secs).await;
+                continue;
+            }
+        }
         let rewake_at = match failure.resets_at.map(turn_failure::reset_seconds) {
             Some(at) if may_rewake && !m.text.is_empty() && state.turn_notices.first_rewake(&m.id, target_id, &m.text) => {
                 let at = at.max(now_secs()) + u64::from(rand::random::<u8>() % 61);
@@ -3817,6 +3842,16 @@ async fn notify_turn_failure(state: &AppState, ended: turn_failure::TurnEnded) {
         mark_notice_sent(&state.turn_notices, &sent);
         note_notice_failure(state, sender_session, target_id, sent);
     }
+}
+
+/// The one line a sender gets when notices from `target_id` to it pass the cap (turn-failure and
+/// drop notices share one budget per pair).
+async fn send_suppression_line(state: &AppState, target_id: &str, title: &str, sender_session: &str, remaining_secs: u64) {
+    let notice = turn_failure::suppressed_json(target_id, title, remaining_secs);
+    let text = format!("{} {notice}", turn_failure::NOTICE_TAG);
+    let sent = send_agent_message(state, state.mesh.node_id(), target_id, sender_session, &text).await;
+    mark_notice_sent(&state.turn_notices, &sent);
+    note_notice_failure(state, sender_session, target_id, sent);
 }
 
 /// Remember the prompt id a notice went out under, so the loop guard recognises the message it
