@@ -856,6 +856,23 @@ impl TeamsDb {
         Ok(self.members(team_id)?.into_iter().find(|m| m.session_id == session_id).expect("just inserted"))
     }
 
+    /// The session that dispatched workers of `worker_seat`: the standing dispatcher of its lane, or
+    /// for a laneless seat the member in the seat named "coordinator".
+    pub(crate) fn worker_coordinator(&self, team: &Team, worker_seat: &str) -> Result<Option<String>> {
+        let lane = self.seat_lane(team, worker_seat).ok().flatten();
+        Ok(self
+            .members(&team.id)?
+            .into_iter()
+            .find(|m| match &lane {
+                Some(l) => {
+                    self.role(&m.role_id).is_ok_and(|r| r.standing && r.caps.dispatches)
+                        && self.seat_lane(team, &m.seat).ok().flatten().as_ref() == Some(l)
+                }
+                None => m.seat == "coordinator",
+            })
+            .map(|m| m.session_id))
+    }
+
     /// Places taken in `seat`, reserved ones (a dispatch in progress) included.
     pub fn seat_load(&self, team_id: &str, seat: &str) -> Result<i64> {
         Ok(self.0.query_row("SELECT COUNT(*) FROM members WHERE team_id = ?1 AND seat = ?2 AND left_at IS NULL", params![team_id, seat], |r| r.get(0))?)
@@ -1822,20 +1839,7 @@ async fn restart_member_inner(
         )
     };
 
-    // The worker's own coordinator: the standing dispatcher of its lane, or the seat named "coordinator".
-    let team_row = tdb.team(team_id)?;
-    let worker_lane = tdb.seat_lane(&team_row, &old_member.seat).ok().flatten();
-    let coord_session_id = tdb
-        .members(team_id)?
-        .into_iter()
-        .find(|m| match &worker_lane {
-            Some(l) => {
-                tdb.role(&m.role_id).is_ok_and(|r| r.standing && r.caps.dispatches)
-                    && tdb.seat_lane(&team_row, &m.seat).ok().flatten().as_ref() == Some(l)
-            }
-            None => m.seat == "coordinator",
-        })
-        .map(|m| m.session_id);
+    let coord_session_id = tdb.worker_coordinator(&tdb.team(team_id)?, &old_member.seat)?;
     let coord_session = coord_session_id.as_deref().and_then(|id| state.db.get_code_session(id).ok().flatten());
 
     // (3) Worker mode: strictest of seat's mode, coordinator's mode from teams.db, and old worker's own mode.

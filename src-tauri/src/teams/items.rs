@@ -1130,6 +1130,19 @@ mod tests {
     }
 
     #[test]
+    fn a_restarted_worker_reports_to_its_own_lanes_coordinator() {
+        let (_d, t, team) = tiered();
+        assert_eq!(t.worker_coordinator(&team, "workers-a").unwrap().as_deref(), Some("ca"));
+        assert_eq!(t.worker_coordinator(&team, "workers-b").unwrap().as_deref(), Some("cb"));
+        // Lane c has no coordinator attached, and never falls back to another lane's.
+        assert_eq!(t.worker_coordinator(&team, "workers-c").unwrap(), None);
+        // A laneless worker seat still finds the seat named "coordinator".
+        let (_d2, t2, team2) = setup();
+        t2.attach(&team2.id, "desk1", "coordinator").unwrap();
+        assert_eq!(t2.worker_coordinator(&team2, "workers").unwrap().as_deref(), Some("desk1"));
+    }
+
+    #[test]
     fn every_tool_has_a_definition() {
         let defs: Vec<String> = tool_defs().iter().map(|d| d["name"].as_str().unwrap().to_owned()).collect();
         assert_eq!(defs, TOOLS);
