@@ -319,24 +319,48 @@ mod tests {
 
     /// A wildcard whose second address is held when the loop first looks: the first address binds, the second does
     /// not (Ok, but missed), and once the holder lets go the next look, a short wait later, binds it too.
+    ///
+    /// The kernel hands out a free port per address, so the port the holder gets on 127.0.0.2 can be in use on
+    /// 127.0.0.1 (or taken there a moment after the holder closes) by another test running in parallel. That is the
+    /// environment, not what this test proves, so such an attempt starts over with a new port. What each attempt
+    /// asserts is unchanged, and the test fails unless one attempt completes: a retry that never binds the released
+    /// address fails every attempt.
     #[tokio::test]
     async fn a_partial_bind_is_retried_soon_and_completes_when_the_holder_lets_go() {
         // 127.0.0.2 is also loopback on Linux; skip where it can't bind.
-        let Ok(holder) = std::net::TcpListener::bind("127.0.0.2:0") else { return };
-        let port = holder.local_addr().unwrap().port();
+        if std::net::TcpListener::bind("127.0.0.2:0").is_err() {
+            return;
+        }
         let local = [ip("127.0.0.1"), ip("127.0.0.2")];
-        let mut b = Binder::new(sa(&format!("0.0.0.0:{port}")));
-        let mut retry = BindRetry::new();
-        let first = b.sync_with(&local, idle).await;
-        assert!(first.is_ok(), "127.0.0.1 binds");
-        assert_eq!(b.bound.len(), 1, "127.0.0.2 is held");
-        assert!(b.missed(&first));
-        assert_eq!(retry.wait(b.missed(&first)), BIND_RETRY_FIRST, "a partial bind is looked at again soon, not after a rescan");
-        drop(holder);
-        let second = b.sync_with(&local, idle).await;
-        assert!(second.is_ok() && b.bound.len() == 2, "the held address binds once it is free");
-        assert!(!b.missed(&second));
-        assert_eq!(retry.wait(b.missed(&second)), RESCAN);
+        for _attempt in 0..10 {
+            let Ok(holder) = std::net::TcpListener::bind("127.0.0.2:0") else { continue };
+            let port = holder.local_addr().unwrap().port();
+            let mut b = Binder::new(sa(&format!("0.0.0.0:{port}")));
+            let mut retry = BindRetry::new();
+            let first = b.sync_with(&local, idle).await;
+            if first.is_err() {
+                continue; // 127.0.0.1:port is in use elsewhere: pick another port
+            }
+            assert_eq!(b.bound.len(), 1, "127.0.0.2 is held");
+            assert!(b.missed(&first));
+            assert_eq!(retry.wait(b.missed(&first)), BIND_RETRY_FIRST, "a partial bind is looked at again soon, not after a rescan");
+            drop(holder);
+            // Look again, as the loop does, until the released address binds.
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut second = b.sync_with(&local, idle).await;
+            while b.bound.len() < 2 && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                second = b.sync_with(&local, idle).await;
+            }
+            if b.bound.len() < 2 {
+                continue; // another test took the freed port first: pick another port
+            }
+            assert!(second.is_ok() && b.bound.len() == 2, "the held address binds once it is free");
+            assert!(!b.missed(&second));
+            assert_eq!(retry.wait(b.missed(&second)), RESCAN);
+            return;
+        }
+        panic!("the held address never bound once it was free, in any of 10 attempts");
     }
 
     #[tokio::test]
