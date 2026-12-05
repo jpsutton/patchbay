@@ -92,7 +92,9 @@ fn opencode(db: &Db, model_ref: &str) -> Result<Setup> {
         let mut entries = Map::new();
         for m in models.iter().filter(|m| m.provider_id == p.id) {
             let mut e = json!({ "name": m.display_name });
-            if let (Some(context), Some(output)) = (m.context_window, m.params.max_output_tokens) {
+            if m.params_error.is_none()
+                && let (Some(context), Some(output)) = (m.context_window, m.params.max_output_tokens)
+            {
                 e["limit"] = json!({ "context": context, "output": output });
             }
             entries.insert(m.model_id.clone(), e);
@@ -176,6 +178,34 @@ mod tests {
         assert!(s.config["provider"]["patchbay-ant"]["models"]["claude-sonnet-5-5"].get("limit").is_none());
         assert_eq!(s.config["model"], "patchbay-fw/accounts/fireworks/models/glm-5");
         assert!(!serde_json::to_string(&s.config).unwrap().contains("key-"), "no key in the config");
+    }
+
+    #[test]
+    fn invalid_stored_params_export_no_opencode_or_kilo_overrides() {
+        let (db, dir) = db();
+        let baseline = setup(&db, AgentKind::Opencode, "glm").unwrap();
+        for kind in [AgentKind::Opencode, AgentKind::Kilo] {
+            let valid = setup(&db, kind, "glm").unwrap();
+            assert_eq!(valid.config["provider"]["patchbay-fw"]["models"]["accounts/fireworks/models/glm-5"]["limit"],
+                json!({"context": 200000, "output": 16384}), "valid limits must export for {kind:?}");
+        }
+        let mut raw = serde_json::to_value(&db.get_model("glm").unwrap().unwrap().params).unwrap();
+        raw["temperature"] = json!(0.5);
+        raw["topP"] = json!(0.9);
+        raw["autoCompactPercent"] = json!(70);
+        raw["extraBody"] = json!({"messages": []});
+        let writer = rusqlite::Connection::open(dir.join("db.sqlite")).unwrap();
+        writer.execute("UPDATE models SET params_json = ?1 WHERE id = 'glm'", [raw.to_string()]).unwrap();
+        assert!(db.get_model("glm").unwrap().unwrap().params_error.is_some(), "fixture must be refused on read");
+        for kind in [AgentKind::Opencode, AgentKind::Kilo] {
+            let exported = setup(&db, kind, "glm").unwrap();
+            assert_eq!(exported.config["provider"]["patchbay-fw"]["models"]["accounts/fireworks/models/glm-5"],
+                json!({"name": "accounts/fireworks/models/glm-5"}), "invalid ACP row must export metadata only for {kind:?}");
+            assert_eq!(exported.config["provider"]["patchbay-ant"], baseline.config["provider"]["patchbay-ant"], "valid provider must be unchanged");
+            assert_eq!(exported.config["model"], baseline.config["model"], "model stays listed and selection stays stable");
+        }
+        drop(writer); drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

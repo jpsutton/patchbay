@@ -151,24 +151,27 @@ pub fn render(db: &Db, default_model_ref: Option<&str>) -> Result<Rendered> {
         if let Some(cw) = m.context_window {
             t.insert("context_window".into(), Value::Integer(cw));
         }
-        let p = &m.params;
-        if let Some(v) = p.max_output_tokens {
-            t.insert("max_completion_tokens".into(), Value::Integer(v.into()));
-        }
-        if let Some(v) = p.temperature {
-            t.insert("temperature".into(), Value::Float(f32_to_f64(v)));
-        }
-        if let Some(v) = p.top_p {
-            t.insert("top_p".into(), Value::Float(f32_to_f64(v)));
-        }
-        if let Some(v) = p.reasoning_effort.as_deref().filter(|_| p.reasoning_effort().is_some()) {
-            t.insert("reasoning_effort".into(), s(v));
-        }
-        if let Some(v) = p.reasoning_summary.as_deref().filter(|_| p.reasoning_summary().is_some()) {
-            t.insert("reasoning_summary".into(), s(v));
-        }
-        if let Some(v) = p.auto_compact_percent {
-            t.insert("auto_compact_threshold_percent".into(), Value::Integer(v.into()));
+        // Keep catalog identity visible, but never export overrides from an invalid row.
+        if m.params_error.is_none() {
+            let p = &m.params;
+            if let Some(v) = p.max_output_tokens {
+                t.insert("max_completion_tokens".into(), Value::Integer(v.into()));
+            }
+            if let Some(v) = p.temperature {
+                t.insert("temperature".into(), Value::Float(f32_to_f64(v)));
+            }
+            if let Some(v) = p.top_p {
+                t.insert("top_p".into(), Value::Float(f32_to_f64(v)));
+            }
+            if let Some(v) = p.reasoning_effort.as_deref().filter(|_| p.reasoning_effort().is_some()) {
+                t.insert("reasoning_effort".into(), s(v));
+            }
+            if let Some(v) = p.reasoning_summary.as_deref().filter(|_| p.reasoning_summary().is_some()) {
+                t.insert("reasoning_summary".into(), s(v));
+            }
+            if let Some(v) = p.auto_compact_percent {
+                t.insert("auto_compact_threshold_percent".into(), Value::Integer(v.into()));
+            }
         }
         model_tables.insert(model_key(&m.id), Value::Table(t));
     }
@@ -287,6 +290,44 @@ mod tests {
         ] {
             assert!(t.contains(want), "missing {want} in\n{t}");
         }
+    }
+
+    #[test]
+    fn invalid_stored_params_export_no_grok_overrides() {
+        let dir = std::env::temp_dir().join(format!("pb-gc-invalid-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.sqlite");
+        let db = Db::open(&path).unwrap();
+        db.upsert_provider(&Provider {
+            id: "p".into(), name: "provider".into(), kind: ProviderKind::OpenaiResponses,
+            base_url: "http://local/v1".into(), has_key: false, auth_mode: Default::default(),
+            claude_config_dir: None, grok_home: None, gemini_home: None,
+        }, None).unwrap();
+        let params = ModelParams {
+            max_output_tokens: Some(4096), temperature: Some(0.5), top_p: Some(0.9),
+            reasoning_effort: Some("high".into()), reasoning_summary: Some("detailed".into()),
+            auto_compact_percent: Some(70), ..Default::default()
+        };
+        for id in ["valid", "invalid"] {
+            db.upsert_model(&Model {
+                id: id.into(), provider_id: "p".into(), model_id: id.into(), display_name: id.into(),
+                vision: false, context_window: Some(64000), params: params.clone(), params_error: None,
+            }).unwrap();
+        }
+        let before: toml::Table = toml::from_str(&super::render(&db, Some("valid")).unwrap().toml).unwrap();
+        let mut raw = serde_json::to_value(&params).unwrap();
+        raw["extraBody"] = serde_json::json!({"instructions": "reserved"});
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute("UPDATE models SET params_json = ?1 WHERE id = 'invalid'", [raw.to_string()]).unwrap();
+        assert!(db.get_model("invalid").unwrap().unwrap().params_error.is_some(), "fixture must be refused on read");
+        let after: toml::Table = toml::from_str(&super::render(&db, Some("valid")).unwrap().toml).unwrap();
+        assert_eq!(after["model"]["pb-valid"], before["model"]["pb-valid"], "valid overrides must be unchanged");
+        let invalid = after["model"]["pb-invalid"].as_table().unwrap();
+        assert_eq!(invalid["model"].as_str(), Some("invalid"));
+        assert_eq!(invalid["context_window"].as_integer(), Some(64000));
+        assert_eq!(invalid.keys().map(String::as_str).collect::<Vec<_>>(), vec!["context_window", "model", "model_provider", "name"], "invalid Grok row must export metadata only");
+        drop(writer); drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
