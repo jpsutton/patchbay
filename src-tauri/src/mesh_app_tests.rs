@@ -1657,7 +1657,10 @@ async fn a_folders_phone_reaches_only_what_is_inside_its_roots() {
     // The options it is offered start from its root and list only recent folders inside it.
     let o = gw(&a, &pid, "remote.new_session_options", json!({ "host": an })).await.unwrap();
     assert_eq!(o["home"], cwd(&root).as_str());
-    assert!(o["recent"].as_array().unwrap().iter().all(|f| f.as_str().is_some_and(|f| f.starts_with(&cwd(&root)))), "{o}");
+    // The plain form of the real root: on Windows `canonicalize` is `\\?\C:\..`, and a recorded folder is the plain long name.
+    let real_root = cwd(&crate::win_path::strip_windows_verbatim(root.canonicalize().unwrap()).unwrap());
+    // A session a limited phone makes is recorded at the real folder (a link is resolved), which may spell the root differently.
+    assert!(o["recent"].as_array().unwrap().iter().all(|f| f.as_str().is_some_and(|f| f.starts_with(&cwd(&root)) || f.starts_with(&real_root))), "{o}");
 }
 
 /// A `folders` device that follows the index is told the live state of its own sessions only; the
@@ -8272,6 +8275,160 @@ async fn a_deleted_creator_fails_the_depth_walk_closed_except_for_a_successor() 
     make(&succ, None).await.unwrap();
     let next = sid(&make(&succ, Some("successor")).await.unwrap());
     assert_eq!(a.state.db.get_code_session(&next).unwrap().unwrap().created_by.as_deref(), Some(succ.as_str()));
+}
+
+/// The three calls a gateway used to pass on without naming the phone (an archive's `code.stop`, the file
+/// fetch behind a thumbnail, a share relay) now carry it, so the computer that does the work re-checks them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gateway_names_the_phone_on_the_three_calls_it_passed_on_blind() {
+    use sha2::{Digest, Sha256};
+    let (a, b) = (node("alpha-hops"), node("bravo-hops"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let root = a.dir.join("granted");
+    std::fs::create_dir_all(&root).unwrap();
+    let (_p, pid) = folders_phone(&a, &root, "folders-hops").await;
+    until("B holds the folders record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    let scope = format!("folders:{}", root.display());
+
+    // 1. Archiving a session B runs: B is told whose request it is, and refuses a folder the phone was not given.
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let mk = || {
+        let s = b.state.db.create_code_session(&proj.to_string_lossy(), None, "grok", "default").unwrap();
+        b.state.db.set_code_session_host(&s.id, &bn, &s.cwd, None).unwrap();
+        s.id
+    };
+    let (blind, named) = (mk(), mk());
+    until("A holds both sessions", 10, || host_of(&a, &blind).is_some() && host_of(&a, &named).is_some()).await;
+    let e = crate::archive_code_session_for(&a.state, &named, true, Some(&pid)).await.expect_err("B must refuse the phone's stop");
+    assert!(format!("{e:#}").contains("folders"), "{e:#}");
+    assert!(b.state.db.get_code_session(&named).unwrap().is_some_and(|s| s.archived_at.is_none()), "refused: not archived");
+    // Control: the same stop with no phone named (an archive from this computer's own window) goes through.
+    crate::archive_code_session_for(&a.state, &blind, true, None).await.unwrap();
+
+    // 2. The bytes behind an attachment B holds: B is told whose request it is and sees no attachment this phone may read.
+    let bytes = b"the file behind a thumbnail".to_vec();
+    let sha = hex::encode(Sha256::digest(&bytes));
+    let stored = crate::attachments::stored_path(&b.dir, &sha, "pic.png");
+    std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+    std::fs::write(&stored, &bytes).unwrap();
+    let e = a.state.mesh.ensure_file_for(&sha, "pic.png", (&pid, Some(&scope))).await.expect_err("B must refuse the phone");
+    assert!(format!("{e:#}").contains("no connected node has it"), "{e:#}");
+    assert!(!crate::attachments::stored_path(&a.dir, &sha, "pic.png").exists(), "nothing was copied for the phone");
+    // Control: this computer's own fetch (no phone) still gets it.
+    let got = a.state.mesh.ensure_file(&sha, "pic.png").await.unwrap();
+    assert_eq!(std::fs::read(got).unwrap(), bytes);
+
+    // 3. A share B owns, relayed for the phone: B refuses a device limited to folders; a browser's relay has no phone to name.
+    let file = b.dir.join("report.html");
+    std::fs::write(&file, "<h1>from B</h1>").unwrap();
+    let share = b.state.shares.create(&file.to_string_lossy(), None, None).unwrap();
+    let via = |from: Option<&str>| {
+        let (state, token, bn) = (a.state.clone(), share.token.clone(), bn.clone());
+        let from = from.map(str::to_owned);
+        async move { crate::shares::gateway_fetch_for(&state, &bn, &token, from.as_deref()).await.status }
+    };
+    assert_eq!(via(None).await, 200, "a browser's relay is unchanged");
+    assert_eq!(via(Some(&pid)).await, 404, "B refused the folders phone: the relay named it");
+}
+
+/// A device limited to a scope is not shown who is waiting to join, nor the other phones of the mesh; `all` is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_limited_phone_is_not_shown_join_requests_or_the_member_list() {
+    use patchbay_mesh::wire::EV_JOIN_REQUEST;
+    let (a, b, c) = (node("alpha-jr"), node("bravo-jr"), node("charlie-jr"));
+    link(&a, &b).await;
+    let (an, bn) = (a.state.mesh.node_id().to_owned(), b.state.mesh.node_id().to_owned());
+    let (own, own_id) = scoped_phone(&a, "own", "own-jr").await;
+    let full = phone();
+    let fid = join_remote(&a, &full, "full-jr").await;
+    a.state.mesh.approve(&fid).await.unwrap();
+    until("the full phone is online", 10, || full.client.status()["phase"] == "online").await;
+
+    // The member list: a limited device sees the computers and itself (to move to another computer when its gateway goes
+    // away), not the other phones; `all` sees everyone.
+    let ids = |v: &Value| {
+        let mut ids: Vec<String> = v["members"].as_array().unwrap().iter().map(|m| m["nodeId"].as_str().unwrap().to_owned()).collect();
+        ids.sort();
+        ids
+    };
+    let l = own.client.rpc("remote.members", Value::Null).await.unwrap();
+    let mut want = vec![an.clone(), bn.clone(), own_id.clone()];
+    want.sort();
+    assert_eq!(ids(&l), want, "{l}");
+    assert!(!ids(&l).contains(&fid), "another phone's record was shown to a limited one: {l}");
+    let f = full.client.rpc("remote.members", Value::Null).await.unwrap();
+    assert!(ids(&f).contains(&bn) && ids(&f).contains(&fid), "the full phone still sees the mesh: {f}");
+
+    // A node asks to join while both are connected: the full phone is told, the limited one is not.
+    let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
+    c.state.mesh.start();
+    until("C's listener", 5, || c.state.mesh.bound_port().is_some()).await;
+    c.state.mesh.join(&url, PASS, "c").unwrap();
+    until("the full phone is told", 10, || full.count(|n, _| n == EV_JOIN_REQUEST) >= 1).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(own.count(|n, _| n == EV_JOIN_REQUEST), 0, "a limited phone was told who is waiting to join");
+
+    // And when it connects later, with that request still waiting: the full phone is told then, the limited one is not.
+    let (own2, _) = scoped_phone(&a, "own", "own2-jr").await;
+    let full2 = phone();
+    let f2 = join_remote(&a, &full2, "full2-jr").await;
+    a.state.mesh.approve(&f2).await.unwrap();
+    until("the second full phone is online", 10, || full2.client.status()["phase"] == "online").await;
+    until("it is told who waits", 10, || full2.count(|n, _| n == EV_JOIN_REQUEST) >= 1).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(own2.count(|n, _| n == EV_JOIN_REQUEST), 0, "a limited phone that connected later was told who is waiting");
+}
+
+/// What a `folders` device makes is made where the check found it: the session records the real folder, so a link
+/// swapped in after the check cannot move it, and a link that stays inside the roots is resolved, not trusted.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folders_phone_creates_at_the_real_folder_not_the_one_it_named() {
+    let a = node("alpha-canon");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let an = a.state.mesh.node_id().to_owned();
+    let root = a.dir.join("granted");
+    let real = root.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, root.join("alias")).unwrap();
+    let (_p, pid) = folders_phone(&a, &root, "folders-canon").await;
+    let named = root.join("alias").to_string_lossy().into_owned();
+    let made = gw(&a, &pid, "remote.create_code_session", json!({ "host": an, "cwd": named, "agent": "grok" })).await.unwrap();
+    let stored = a.state.db.get_code_session(made["id"].as_str().unwrap()).unwrap().unwrap().cwd;
+    assert_eq!(Path::new(&stored), real.canonicalize().unwrap(), "recorded the folder the link leads to, not the link ({stored})");
+    // The host's own check hands back the same real folder for any scope that names it.
+    let mut params = json!({ "cwd": named, "origin": pid, "scope": format!("folders:{}", root.display()) });
+    crate::gateway::host_gate_canonical(&a.state.db, "code.create", &mut params).unwrap();
+    assert_eq!(Path::new(params["cwd"].as_str().unwrap()), real.canonicalize().unwrap());
+    // A call that makes no folder is left as it was.
+    let mut params = json!({ "id": made["id"], "origin": pid });
+    crate::gateway::host_gate_canonical(&a.state.db, "code.prompt", &mut params).ok();
+    assert!(params.get("cwd").is_none());
+}
+
+/// The same on the host's side of the mesh: a `code.create` another computer forwards for a `folders` phone is made at
+/// the real folder (the `MeshRpc` path, not the gateway's own).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forwarded_create_is_made_at_the_real_folder_on_the_host() {
+    let (a, b) = (node("alpha-fwd"), node("bravo-fwd"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let root = b.dir.join("granted");
+    let real = root.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, root.join("alias")).unwrap();
+    let (_p, pid) = folders_phone(&a, &root, "folders-fwd").await;
+    until("B holds the folders record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    let named = root.join("alias").to_string_lossy().into_owned();
+    let params = json!({ "cwd": named, "agent": "grok", "origin": pid, "scope": format!("folders:{}", root.display()) });
+    let made = a.state.mesh.rpc(&bn, "code.create", params).await.unwrap();
+    assert_eq!(Path::new(made["cwd"].as_str().unwrap()), real.canonicalize().unwrap(), "{made}");
+    let stored = b.state.db.get_code_session(made["id"].as_str().unwrap()).unwrap().unwrap().cwd;
+    assert_eq!(Path::new(&stored), real.canonicalize().unwrap());
 }
 
 /// A fork a limited phone asks for belongs to that phone, and it may fork only a session it owns (blocker 6 of the
