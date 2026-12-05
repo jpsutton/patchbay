@@ -2495,6 +2495,7 @@ impl Inner {
                 send(&mut sec, &link, &Msg::Event { name, payload })?;
             }
             let mut peer_vv: Option<VersionVector> = None;
+            let mut split_warned = false;
             let mut changed = self.changed.subscribe();
             let mut ping = tokio::time::interval(Duration::from_secs(5));
             let mut last_seen = Instant::now();
@@ -2507,7 +2508,7 @@ impl Inner {
                         match m {
                             Msg::SyncVv { vv } => {
                                 peer_vv = Some(vv);
-                                self.push_ops(&mut sec, &link, peer_vv.as_mut().unwrap(), observer_ok, scopes_ok).await?;
+                                self.push_ops(&mut sec, &link, peer_vv.as_mut().unwrap(), observer_ok, scopes_ok, &mut split_warned).await?;
                             }
                             Msg::SyncOps { ops, upto } => {
                                 if let Some(pv) = peer_vv.as_mut() {
@@ -2532,7 +2533,7 @@ impl Inner {
                     r = changed.changed() => {
                         if r.is_err() { return Ok(()) }
                         if let Some(pv) = peer_vv.as_mut() {
-                            self.push_ops(&mut sec, &link, pv, observer_ok, scopes_ok).await?;
+                            self.push_ops(&mut sec, &link, pv, observer_ok, scopes_ok, &mut split_warned).await?;
                         }
                     }
                     _ = ping.tick() => {
@@ -2585,7 +2586,7 @@ impl Inner {
     }
 
     /// Send a peer every change it lacks, in batches.
-    async fn push_ops(&self, sec: &mut Secure, link: &Link, peer_vv: &mut VersionVector, observer_ok: bool, scopes_ok: bool) -> Result<()> {
+    async fn push_ops(&self, sec: &mut Secure, link: &Link, peer_vv: &mut VersionVector, observer_ok: bool, scopes_ok: bool, split_warned: &mut bool) -> Result<()> {
         loop {
             // Before the read too: a refusal here costs nothing. The check that decides is the one made on the
             // batch's own snapshot below.
@@ -2606,6 +2607,10 @@ impl Inner {
             if lacks {
                 tracing::warn!("mesh: not syncing to a computer that can't enforce this mesh's observers or scopes");
                 bail!("this computer must be updated before it can sync with a mesh that has observers or scoped devices");
+            }
+            if batch.split && !*split_warned {
+                *split_warned = true;
+                tracing::warn!("mesh: member record split across batches: link too far behind");
             }
             if batch.ops.is_empty() && !batch.more {
                 // The peer lacks nothing that still matters (gaps are superseded changes):
