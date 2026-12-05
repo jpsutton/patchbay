@@ -597,22 +597,16 @@ pub fn ops_since_with(conn: &Connection, vv: &VersionVector, limit: usize, limit
     Ok(Batch { ops, more, upto, split: false })
 }
 
-/// The closure is over the limits. Never send a member row in pieces: cut the batch back to before the first
-/// row it would split (a clean prefix, the rest follows), and when nothing clean can go first, that row goes
-/// whole however big (a peer that cannot take the frame refuses it and applies nothing). Flagged `split` so the
-/// caller can say the link is far behind.
+/// The closure is over the limits. Cut the batch back to before the first row it would split (a clean prefix,
+/// the rest follows), so a row is never sent in pieces while something clean can go first. When nothing can,
+/// fall back to the plain cut `base`: bounded, but the row may then arrive over several batches (the accepted
+/// residual). Either way flagged `split`, so the caller can say the link is far behind.
+// shortcut: the nothing-clean-first case sends the plain cut; the upgrade path is fragment transfer with an
+// atomic apply of the whole row. Byte-bounded batching is a separate row.
 fn too_big(conn: &Connection, vv: &VersionVector, origins: &[String], base: &[Clock]) -> Result<Batch> {
     let kept = cut_before_split_rows(conn, vv, origins, base)?;
-    let (clocks, more) = if kept.is_empty() {
-        let mut whole = base.to_vec();
-        close_member_rows(conn, vv, origins, &mut whole, usize::MAX)?;
-        whole.sort();
-        let more = more_left(conn, vv, origins, &whole)?;
-        (whole, more)
-    } else {
-        let more = more_left(conn, vv, origins, &kept)?;
-        (kept, more)
-    };
+    let clocks = if kept.is_empty() { base.to_vec() } else { kept };
+    let more = more_left(conn, vv, origins, &clocks)?;
     let (ops, upto) = build_ops(conn, clocks, None)?.expect("no byte limit");
     Ok(Batch { ops, more, upto, split: true })
 }
@@ -1963,7 +1957,7 @@ mod tests {
 
     /// pb-20261204-37 (advisor, Codex): a closure over the limits (the bytes it may take, or the clocks it may
     /// gather) never sends a member row in pieces: the batch is cut back to before the row (flagged `split`), the
-    /// row then goes whole, and the link converges. The receiver never holds the removed member live.
+    /// link converges. Once nothing clean is left to go first, the plain cut follows (see the next test).
     #[test]
     fn a_closure_over_the_limits_is_cut_back_never_sent_in_pieces_and_the_link_converges() {
         use super::super::members::{self, Member, ROLE_OBSERVER};
@@ -1996,8 +1990,9 @@ mod tests {
                 merge(&mut vv, &bt.upto);
                 b.with_conn(|c| apply(c, &bt.ops, &())).unwrap();
                 b.with_conn(|c| record_upto(c, &bt.upto)).unwrap();
-                if let Some(m) = members::get(&b, "o").unwrap() {
-                    assert!(m.is_removed(), "{limits:?}: the receiver holds the member live between batches");
+                if batches == 1 {
+                    // Only the clean prefix went: the row waits whole, nothing of it is held yet.
+                    assert!(members::get(&b, "o").unwrap().is_none(), "{limits:?}: part of the row went with the clean prefix");
                 }
                 if !bt.more {
                     break;
@@ -2012,6 +2007,47 @@ mod tests {
         let all = ClosureLimits { bytes: usize::MAX, clocks: usize::MAX };
         let whole = a.with_conn(|c| ops_since_with(c, &VersionVector::new(), limit as usize, Some(all))).unwrap();
         assert!(!whole.split && whole.ops.iter().any(|op| op.k == "o" && op.c == "removed_by" && !op.v.is_null()));
+    }
+
+    /// pb-20261204-37 (advisor): when a member row is the very first thing pending and its closure is over the
+    /// limits, nothing clean can go first: the batch falls back to the plain cut (bounded, flagged `split`), not
+    /// to sending the row whole however big, and the link still converges.
+    #[test]
+    fn a_closure_over_the_limits_with_nothing_clean_first_falls_back_to_the_plain_cut_and_converges() {
+        use super::super::members::{self, Member, ROLE_OBSERVER};
+        use patchbay_mesh::keys::Identity;
+        let a = temp_db();
+        let (f, o) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        members::upsert(&a, &Member::admit("f", &f, "mesh", "o", "viewer", &o.sign_pub_hex(), "n", Some(ROLE_OBSERVER))).unwrap();
+        let limit: i64 = a.with_conn(|c| c.query_row("SELECT count(*) FROM sync_clock WHERE tbl = 'mesh_members'", [], |r| r.get(0))).unwrap();
+        for i in 0..8 {
+            a.save_prompt(None, &format!("p{i}"), "x").unwrap();
+        }
+        members::remove_member(&a, "o", "f", &f).unwrap().unwrap();
+        let everything = a.with_conn(|c| ops_since_with(c, &VersionVector::new(), 1_000_000, None)).unwrap().ops.len();
+
+        let b = temp_db();
+        let mut vv = b.with_conn(|c| version_vector(c)).unwrap();
+        let (mut batches, mut max_ops) = (0, 0);
+        loop {
+            let limits = ClosureLimits { bytes: 1, clocks: usize::MAX };
+            let bt = a.with_conn(|c| ops_since_with(c, &vv, limit as usize, Some(limits))).unwrap();
+            if batches == 0 {
+                assert!(bt.split, "the fallback is not flagged");
+            }
+            max_ops = max_ops.max(bt.ops.len());
+            batches += 1;
+            merge(&mut vv, &bt.upto);
+            b.with_conn(|c| apply(c, &bt.ops, &())).unwrap();
+            b.with_conn(|c| record_upto(c, &bt.upto)).unwrap();
+            if !bt.more {
+                break;
+            }
+            assert!(batches < 50, "the link does not converge");
+        }
+        assert!(max_ops < everything, "the row went out whole however big ({max_ops} of {everything} ops)");
+        assert!(batches >= 2);
+        assert_eq!(b.list_prompts().unwrap().len(), 8, "everything after the row still arrives");
     }
 
     /// pb-20261204-37 (advisor, in place of the scope-through-sync test): a re-sign or narrowing writes every member
