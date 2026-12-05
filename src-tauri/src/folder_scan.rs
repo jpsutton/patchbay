@@ -10,7 +10,9 @@
 //! The scan is one folder, not recursive, local only (a folder that is itself a network location is
 //! refused unread), reads at most [`MAX_FILE_BYTES`] of each file of those types, and looks at no more
 //! than [`MAX_ENTRIES`] directory entries. It FAILS CLOSED: anything it cannot judge (a folder it cannot
-//! list, a file that is a link, too big or unreadable, too many entries) is a refusal.
+//! list, a file that is a link, too big or unreadable, too many entries) is a refusal. "Local" is
+//! judged by the folder's text: a folder on a mapped network drive letter is scanned like a local one.
+//! Subfolders are not looked into, so a subfolder's own `desktop.ini` is not read.
 
 use std::io::Read;
 use std::path::Path;
@@ -94,11 +96,11 @@ fn names_remote_location(bytes: &[u8]) -> bool {
 /// `\??\UNC\`), `file://host` (but not `file:///C:/...`), `smb://`, and `http(s)://`.
 fn text_names_remote(text: &str) -> bool {
     let lower = strip_xmlns(&text.to_ascii_lowercase());
-    if ["http://", "https://", "smb://"].iter().any(|s| lower.contains(s)) {
+    let slashed = lower.replace('\\', "/");
+    if ["http://", "https://", "smb://"].iter().any(|s| slashed.contains(s)) {
         return true;
     }
     // `file://` then no slash is a host; one slash is a local path; more is a UNC path. Either separator.
-    let slashed = lower.replace('\\', "/");
     for (at, _) in slashed.match_indices("file://") {
         let rest = &slashed[at + "file://".len()..];
         let slashes = rest.chars().take_while(|c| matches!(c, '/' | '\\')).count();
@@ -107,7 +109,7 @@ fn text_names_remote(text: &str) -> bool {
         }
     }
     let n = slashed.replace("file:///", "file:").replace('/', "\\");
-    if n.contains(r"\??\unc\") {
+    if DEVICE_REMOTE.iter().any(|d| n.contains(&format!(r"\??{d}"))) {
         return true;
     }
     // Every run of two or more separators: the character after it decides, except behind a colon
@@ -127,9 +129,10 @@ fn text_names_remote(text: &str) -> bool {
             continue;
         }
         match chars.get(i) {
-            Some('?') => {
-                let rest: String = chars[i..].iter().take(r"?\unc\".len()).collect();
-                if rest == r"?\unc\" {
+            // `\\?\` and `\\.\` name the device namespace: local, unless the next part reaches a share.
+            Some('?' | '.') => {
+                let rest: String = chars.get(i + 1..).unwrap_or(&[]).iter().take(20).collect();
+                if DEVICE_REMOTE.iter().any(|d| rest.starts_with(d)) {
                     return true;
                 }
             }
@@ -140,26 +143,26 @@ fn text_names_remote(text: &str) -> bool {
     false
 }
 
+/// What follows `\\?\`, `\\.\` or `\??\` when it reaches a share: `UNC`, or the object-manager path to the
+/// redirector (`GLOBALROOT\Device\Mup`, `\Device\LanmanRedirector`). All of `GLOBALROOT` is refused.
+const DEVICE_REMOTE: &[&str] = &[r"\unc\", r"\globalroot\", r"\mup\", r"\lanmanredirector\"];
+
 fn host_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '-' | '[' | '%')
 }
 
-/// Drop the value of every well-formed `xmlns="..."` attribute: `.library-ms` and `.searchConnector-ms`
-/// files declare `http://schemas.microsoft.com/...` namespaces, which nothing fetches. A value that is
-/// not closed, or that runs into markup, is left in place and judged like the rest.
+/// Drop the value of every namespace declaration (`xmlns="..."`, `xmlns:p='...'`): `.library-ms` and
+/// `.searchConnector-ms` files declare `http://schemas.microsoft.com/...` namespaces, which nothing
+/// fetches. Only a real attribute counts: `xmlns` after whitespace, an optional `:prefix`, `=`, a quote,
+/// a value of one token (no whitespace, markup or control byte) and the closing quote. Anything else
+/// (`xmlns=1`, `<!-- xmlns -->`, an INI line, a value that spans lines) stays and is judged like the rest.
 fn strip_xmlns(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(at) = rest.find("xmlns") {
         out.push_str(&rest[..at]);
         let tail = &rest[at..];
-        let value = tail.find(['"', '\'']).and_then(|q| {
-            let quote = tail.as_bytes()[q] as char;
-            let end = tail[q + 1..].find(quote)?;
-            let body = &tail[q + 1..q + 1 + end];
-            (!body.contains(['<', '>'])).then_some(q + 1 + end + 1)
-        });
-        match value {
+        match out.ends_with(char::is_whitespace).then(|| namespace_declaration_len(tail)).flatten() {
             Some(len) => rest = &tail[len..],
             None => {
                 out.push_str("xmlns");
@@ -169,6 +172,33 @@ fn strip_xmlns(s: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// The length of the `xmlns[:prefix]="value"` that `tail` starts with, or `None` when it is not one.
+fn namespace_declaration_len(tail: &str) -> Option<usize> {
+    let b = tail.as_bytes();
+    let mut i = "xmlns".len();
+    if b.get(i) == Some(&b':') {
+        i += 1;
+        while b.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')) {
+            i += 1;
+        }
+    }
+    let skip_space = |mut i: usize| {
+        while b.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        i
+    };
+    i = skip_space(i);
+    if b.get(i) != Some(&b'=') {
+        return None;
+    }
+    i = skip_space(i + 1);
+    let quote = *b.get(i).filter(|c| matches!(c, b'"' | b'\''))?;
+    let start = i + 1;
+    let end = start + b[start..].iter().position(|&c| c == quote)?;
+    b[start..end].iter().all(|&c| c > b' ' && c != b'<' && c != b'>').then_some(end + 1)
 }
 
 #[cfg(test)]
@@ -211,6 +241,15 @@ mod tests {
             ("nt.scf", br"IconFile=\??\UNC\203.0.113.1\x.ico".to_vec()),
             ("mixed.scf", br"IconFile=\/203.0.113.1/x.ico".to_vec()),
             ("trailing.scf.", b"IconFile=\\\\203.0.113.1\\x.ico".to_vec()),
+            ("device.scf", br"IconFile=\\.\UNC\203.0.113.1\x.ico".to_vec()),
+            ("mup.scf", br"IconFile=\\?\GLOBALROOT\Device\Mup\203.0.113.1\x.ico".to_vec()),
+            ("backslash-scheme.url", br"IconFile=http:\\203.0.113.1\x.ico".to_vec()),
+            // A bare `xmlns` word, key or comment must not hide what follows it.
+            ("key.scf", b"[Shell]\r\nxmlns=1\r\nIconFile=\\\\203.0.113.1\\x.ico\r\nA=\"b\"\r\n".to_vec()),
+            ("comment.library-ms", br#"<libraryDescription><!-- xmlns --><url>\\203.0.113.1\share</url><x a="1"/></libraryDescription>"#.to_vec()),
+            ("semi.scf", b";xmlns\r\nIconFile=\\\\203.0.113.1\\x.ico\r\nB='a'\r\n".to_vec()),
+            ("multiline.scf", b"xmlns=\"\r\nIconFile=\\\\203.0.113.1\\x.ico\r\n\"\r\n".to_vec()),
+            ("attr-in-value.library-ms", br#"<a xmlns="x<url>\\203.0.113.1\s</url>">"#.to_vec()),
         ];
         for (name, body) in &cases {
             let dir = folder(&[("notes.txt", b"hello"), (name, body)]);
@@ -304,12 +343,13 @@ mod tests {
         for remote in [
             r"\\host\share", "//host/share", r"\/host/share", r"x \\host", "=\\\\host", r"\\%computername%\x",
             r"\\[::1]\x", r"\\?\UNC\host\x", r"\\?\unc\host\x", r"\??\UNC\host\x", "http://h/x", "HTTPS://h/x", "smb://h/x",
-            "file://host/x", "file:////host/x", r"file:\\host\x",
+            "file://host/x", "file:////host/x", r"file:\\host\x", r"\\.\UNC\host\x", r"\\?\GLOBALROOT\Device\Mup\host\x",
+            r"\\.\GLOBALROOT\Device\LanmanRedirector\;x\host\x", r"http:\\host\x", r"\??\GLOBALROOT\Device\Mup\host",
         ] {
             assert!(text_names_remote(remote), "not caught: {remote}");
         }
         for local in [
-            r"C:\x\y", r"C:\\x", r"\\?\C:\x", r"\\.\C:\x", r"\\ ", "\\\\", "file:///C:/x", "file:///", "ftp:x", "res://shell32.dll/1",
+            r"C:\x\y", r"C:\\x", r"\\?\C:\x", r"\\.\C:\x", r"\\.\pipe\x", r"\\?\Volume{00000000-0000-0000-0000-000000000000}\x", r"\\ ", "\\\\", "file:///C:/x", "file:///", "ftp:x", "res://shell32.dll/1",
             "[Shell]\r\nCommand=2\r\n", "",
         ] {
             assert!(!text_names_remote(local), "wrongly caught: {local}");
