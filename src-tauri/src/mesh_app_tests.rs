@@ -2634,6 +2634,7 @@ async fn phone_chat_runs_on_the_picked_computer() {
         };
     db.upsert_provider(&prov, Some("k")).unwrap();
     let model = db::Model {
+        params_error: None,
         id: "m".into(),
         provider_id: "dead".into(),
         model_id: "m".into(),
@@ -2709,6 +2710,7 @@ async fn manual_phone_gateway() {
     db.upsert_provider(&p, Some("mock-key")).unwrap();
     for (id, model) in [("m-echo", "mock-echo"), ("m-agent", "mock-agent")] {
         db.upsert_model(&db::Model {
+            params_error: None,
             id: id.into(),
             provider_id: "mock".into(),
             model_id: model.into(),
@@ -3133,6 +3135,7 @@ async fn usage_limit_stops_claude_turns() {
     };
     a.state.db.upsert_provider(&teams, None).unwrap();
     let model = db::Model {
+        params_error: None,
         id: "tm".into(),
         provider_id: "teams".into(),
         model_id: "claude-x".into(),
@@ -3251,6 +3254,7 @@ async fn a_session_is_gated_only_by_its_own_accounts_report() {
             )
             .unwrap();
         let model = db::Model {
+            params_error: None,
             id: format!("m-{id}"),
             provider_id: id.into(),
             model_id: "claude-x".into(),
@@ -3339,6 +3343,7 @@ async fn a_grok_seat_gates_its_own_sessions() {
             )
             .unwrap();
         let model = db::Model {
+            params_error: None,
             id: format!("m-{id}"),
             provider_id: id.into(),
             model_id: "grok-4.7".into(),
@@ -4811,6 +4816,7 @@ async fn list_agent_models_hides_secrets_and_unknown_model_suggests() {
         a.state
             .db
             .upsert_model(&crate::db::Model {
+                params_error: None,
                 id: id.into(),
                 provider_id: "p1".into(),
                 model_id: model_id.into(),
@@ -4847,6 +4853,7 @@ async fn list_agent_models_hides_secrets_and_unknown_model_suggests() {
     a.state
         .db
         .upsert_model(&crate::db::Model {
+            params_error: None,
             id: "evil".into(),
             provider_id: "p1".into(),
             model_id: "evilmodel".into(),
@@ -4883,6 +4890,7 @@ async fn create_agent_session_model_is_stored_launched_or_refused() {
         a.state
             .db
             .upsert_model(&crate::db::Model {
+                params_error: None,
                 id: id.into(),
                 provider_id: "mock".into(),
                 model_id: id.into(),
@@ -5309,6 +5317,7 @@ async fn resume_apply_unchecked_clears_the_flag_without_any_prompt() {
     a.state
         .db
         .upsert_model(&crate::db::Model {
+            params_error: None,
             id: "test-model".into(),
             provider_id: "mock".into(),
             model_id: "test-model".into(),
@@ -5368,6 +5377,7 @@ async fn resume_guards_skip_live_sessions_and_send_each_checked_once() {
     a.state
         .db
         .upsert_model(&crate::db::Model {
+            params_error: None,
             id: "test-model".into(),
             provider_id: "mock".into(),
             model_id: "test-model".into(),
@@ -5467,6 +5477,7 @@ async fn resume_apply_checked_sends_exactly_one_fixed_continue_prompt() {
     a.state
         .db
         .upsert_model(&crate::db::Model {
+            params_error: None,
             id: "test-model".into(),
             provider_id: "mock".into(),
             model_id: "test-model".into(),
@@ -5528,6 +5539,7 @@ async fn dropped_peer_messages_notify_each_sender_with_id_and_reason() {
     n.state
         .db
         .upsert_model(&crate::db::Model {
+            params_error: None,
             id: "test-model".into(),
             provider_id: "mock".into(),
             model_id: "test-model".into(),
@@ -5605,6 +5617,7 @@ fn seed_mock_model(n: &Node) {
     n.state
         .db
         .upsert_model(&crate::db::Model {
+            params_error: None,
             id: "test-model".into(),
             provider_id: "mock".into(),
             model_id: "test-model".into(),

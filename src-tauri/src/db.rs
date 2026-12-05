@@ -446,6 +446,23 @@ pub struct Model {
     pub context_window: Option<i64>,
     #[serde(default)]
     pub params: ModelParams,
+    /// Read-time diagnostic, computed locally; never trusted from a synced model row.
+    #[serde(default, skip_deserializing)]
+    pub params_error: Option<String>,
+}
+
+impl Model {
+    fn params_error_message(&self, reason: &str) -> String {
+        format!("Model \"{}\" has invalid parameters: {reason}", self.display_name)
+    }
+
+    /// Shared by catalog reads and request construction, including newly added parameters.
+    pub fn validate_params(&self, format: patchbay_llm::WireFormat) -> Result<()> {
+        if let Some(error) = &self.params_error {
+            anyhow::bail!("{error}");
+        }
+        self.params.validate(format).map_err(|reason| anyhow::anyhow!(self.params_error_message(&reason)))
+    }
 }
 
 /// Optional per-model request parameters and user-entered pricing. `None` = provider default.
@@ -892,23 +909,36 @@ impl Db {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT m.id, m.provider_id, m.model_id, m.display_name, m.vision, m.context_window,
-                    m.params_json
+                    m.params_json, p.kind
              FROM models m JOIN providers p ON p.id = m.provider_id
              ORDER BY p.created_at, m.display_name",
         )?;
         let rows = stmt.query_map([], |r| {
-            Ok(Model {
+            let raw = r.get::<_, Option<String>>(6)?;
+            let (params, parse_error) = match raw {
+                None => (ModelParams::default(), None),
+                Some(json) => match serde_json::from_str(&json) {
+                    Ok(params) => (params, None),
+                    // Do not echo the JSON or serde's offending value in a user-visible error.
+                    Err(_) => (ModelParams::default(), Some("parameters JSON is malformed or has invalid types")),
+                },
+            };
+            let mut model = Model {
                 id: r.get(0)?,
                 provider_id: r.get(1)?,
                 model_id: r.get(2)?,
                 display_name: r.get(3)?,
                 vision: r.get::<_, i64>(4)? != 0,
                 context_window: r.get(5)?,
-                params: r
-                    .get::<_, Option<String>>(6)?
-                    .and_then(|j| serde_json::from_str(&j).ok())
-                    .unwrap_or_default(),
-            })
+                params,
+                params_error: None,
+            };
+            model.params_error = match parse_error {
+                Some(reason) => Some(model.params_error_message(reason)),
+                None => model.validate_params(crate::providers::wire_format(&ProviderKind::parse(&r.get::<_, String>(7)?)))
+                    .err().map(|error| error.to_string()),
+            };
+            Ok(model)
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
