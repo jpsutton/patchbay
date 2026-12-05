@@ -162,26 +162,40 @@ _CHILDREN = []  # the docker/lease child while it runs, so a signal can stop it
 _LEASE_DIRS = []  # temp dirs holding the lease "granted" flag
 
 
-def stop_child(p):
-    """Stop a child started by run_child and everything it started (build-lease.sh may still be queued)."""
+def stop_child(p, in_handler=False):
+    """Stop a child started by run_child and everything it started (build-lease.sh may still be queued).
+    In a signal handler the interrupted frame may be inside Popen.wait() holding its non-reentrant lock, so
+    there the child is reaped with os.waitpid directly and never through p.wait()."""
     try:
         os.killpg(p.pid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError):
         return
-    try:
-        p.wait(10)
-    except subprocess.TimeoutExpired:
-        pass
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        if in_handler:
+            try:
+                if os.waitpid(p.pid, os.WNOHANG)[0]:
+                    break
+            except ChildProcessError:
+                break
+            time.sleep(0.05)
+        else:
+            try:
+                p.wait(0.2)
+                break
+            except subprocess.TimeoutExpired:
+                pass
     try:  # whatever still holds the group (the leader may be gone while a member ignores TERM)
         os.killpg(p.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass
-    p.wait()
+    if not in_handler:
+        p.wait()
 
 
-def kill_children():
+def kill_children(in_handler=False):
     for p in list(_CHILDREN):
-        stop_child(p)
+        stop_child(p, in_handler)
     for d in list(_LEASE_DIRS):
         shutil.rmtree(d, ignore_errors=True)
 
@@ -410,7 +424,7 @@ def main():
     name = f"patchbay-linux-gate-{os.getpid()}"
 
     def kill_container(*_):  # a killed gate must not leave its container building under a released lock
-        kill_children()  # first: a lease still queued would otherwise start the container after we are gone
+        kill_children(in_handler=True)  # first: a lease still queued would otherwise start the container after we are gone
         subprocess.run(["docker", "rm", "-f", name], env=env, capture_output=True)
         os._exit(143)
 

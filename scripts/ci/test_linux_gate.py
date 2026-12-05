@@ -361,6 +361,30 @@ class BuildLease(unittest.TestCase):
             ex.assert_called_once_with(143)
             self.assertTrue(any(c[:3] == ["docker", "rm", "-f"] for c in calls), f"docker rm -f on {sig}")
 
+    def test_sigterm_while_waiting_on_the_child_stops_it_and_exits(self):
+        """The real signal path: SIGTERM arrives while the main thread sits in Popen.wait() (a lease still queued).
+        It once deadlocked on Popen's own wait lock, leaving the gate and its lock stuck."""
+        import os, subprocess, tempfile, time
+        pidfile = os.path.join(tempfile.mkdtemp(), "child.pid")
+        code = (
+            "import os, signal, sys, threading\n"
+            "sys.path.insert(0, %r)\n"
+            "import linux_gate\n"
+            "def h(*_):\n"
+            "    linux_gate.kill_children(in_handler=True)\n"
+            "    os._exit(143)\n"
+            "signal.signal(signal.SIGTERM, h)\n"
+            "threading.Timer(1, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()\n"
+            "linux_gate.run_child(['sh', '-c', 'echo $$ > %s; sleep 60 & wait'], None, 'x')\n"
+        ) % (str(Path(__file__).resolve().parent), pidfile)
+        t0 = time.time()
+        r = subprocess.run([sys.executable, "-c", code], timeout=30)
+        self.assertEqual(r.returncode, 143)
+        self.assertLess(time.time() - t0, 25)
+        child = int(Path(pidfile).read_text())
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(child, 0)  # the queued child's whole group is gone
+
 
 if __name__ == "__main__":
     unittest.main()
