@@ -1,89 +1,243 @@
-# ChatGPT / Codex subscription login
+# ChatGPT subscription login for Patchbay's native agent
 
-A ChatGPT/Codex subscription login lets an OpenAI provider run on the sign-in that the `codex` CLI already holds, so a ChatGPT plan can power Chat and Patchbay's native agent without an API key. This document records the locked v1 design for `pb-20261111-33`; it describes intended behavior, not a completed implementation. It follows the shape of [`grok-login.md`](grok-login.md) and [`antigravity-login.md`](antigravity-login.md).
+Status: **PROPOSED design delta**, not implemented or permission for live sign-in.
+Delivery `pb-20261121-04`; original design `pb-20261111-33`,
+[#500](https://github.com/jpsutton/patchbay/pull/500). David endorsed the supported
+direction on 2026-12-04. Advisor CLEAR through the triage desk precedes a spike.
 
-Status words used below: **UNVERIFIED** marks a claim that no official OpenAI page cited here supports, and an endpoint or payload shape that no fixture in this repository backs. Nothing in this document is backed by an official OpenAI page, so every terms claim is UNVERIFIED.
+## Evidence vocabulary
 
-## Goal
+All external sources below were retrieved **2026-12-04 (America/New_York)**.
+**Documented** means supported by the linked primary OpenAI page, not tested in
+Patchbay. **Proposed** means a Patchbay choice. **UNVERIFIED** identifies missing
+evidence. No live credentials were inspected.
 
-- An OpenAI provider can use the Codex login instead of an API key.
-- Patchbay only reads the login. It never writes, refreshes or deletes it.
-- A missing or expired login shows "run `codex login`" and nothing else happens.
-- The provider shows a subscription badge. There is no usage meter.
+## Outcome and changed decisions
 
-## Decisions
+Patchbay's native agent and Chat use the user's eligible ChatGPT plan while
+retaining Patchbay's agent loop, local tools, permissions and history.
 
-These are David's rulings of 2026-11-20.
+| Original ruling | Proposed disposition |
+| --- | --- |
+| D2: existing OpenAI kind, separate auth mode | Keep `ProviderKind::OpenaiResponses`; add `AuthMode::ChatgptLogin` (`chatgpt_login`), not `CodexLogin`. |
+| D3: CLI login only, no Patchbay OAuth | Replace with Patchbay-owned Sign in with ChatGPT (SIWC), dynamic registration and user consent. |
+| Read-only CLI credentials, no refresh | Replace with renewal of Patchbay's own credentials. Never read, refresh, write or delete Codex credentials. |
+| D5: subscription badge, no meter | Keep; add official usage-settings link and limit recovery. |
+| Internal `chatgpt.com/backend-api/codex` routes | Retire; use public Responses with a token authorized for this flow. |
 
-- **Provider kind (D2):** reuse the existing OpenAI provider kind and distinguish the login by `auth_mode`, the way `GrokLogin` does. In the code today the Grok precedent is `ProviderKind::OpenaiResponses` with `AuthMode::GrokLogin` (`src-tauri/src/lib.rs:248`). There is no variant literally named `ProviderKind::OpenAi`; the build maps D2 onto `OpenaiResponses` unless a different variant is decided first. A new `AuthMode::CodexLogin` is added next to `GrokLogin`.
-- **v1 reuses the CLI login only (D3):** no in-app OAuth flow, no browser callback server, no OAuth client registration owned by Patchbay.
-- **Read-only (token ruling):** Patchbay never writes `<codex_home>/auth.json` and never spends the refresh token. There is no lock file, no atomic write-back and no refresh request. This replaces the write-back design the plan first sketched.
-- **Badge, not meter (D5):** the provider shows a subscription badge only. No usage endpoint is called.
+The old endpoint and CLI-format assumptions are retired, not validated. Codex
+tokens are not assumed interchangeable with SIWC tokens. No Codex subprocess,
+ACP bridge, first-party identity impersonation or backend-api proxy is required.
 
-## The login
+## Program, terms and entitlement gates
 
-`codex_home` is a non-secret, provider-local directory setting. If it is unset, resolve `$CODEX_HOME` when set and non-empty, otherwise `~/.codex` (`%USERPROFILE%\.codex` on Windows). A configured provider's home takes precedence over the environment default. Each home is one login, so several ChatGPT accounts can sit side by side, one `codex_home` each.
+**Documented:** OpenAI describes ChatGPT-plan use for open-source/local apps and
+a separate onboarding route for paid/remotely hosted offerings. The quickstart
+identifies eligible Plus/Pro users, without API keys. Identity sign-in alone does
+not authorize inference. [Program overview](https://developers.openai.com/siwc/token-sharing-open-source),
+[quickstart](https://developers.openai.com/siwc/quickstart).
 
-The credential file is `<codex_home>/auth.json`. Observed on one machine with `codex-cli 0.162.1` (macOS, file mode `0600`, key names only; no value was read into this document): the top-level keys are `OPENAI_API_KEY`, `auth_mode`, `last_refresh` and `tokens`, and `tokens` holds `access_token`, `account_id`, `id_token` and `refresh_token`. This is one observation of one CLI version, not a specification. **UNVERIFIED:** that other `codex` versions or platforms keep the same layout, and the meaning of each key (including whether `auth_mode` is the value `chatgpt` for every subscription login).
+**Documented terms:** use Patchbay's own name and supported authorization; keep
+tokens local and under user control. Supply required privacy notices, disclosures
+and controls. Requests must serve the authenticated user from their local runtime
+or one only they control; background use needs express consent. Do not pool
+subscriptions, serve another user's requests, bypass limits, or expose unrelated
+tools to general-purpose API access. SIWC plan use must not require payment to
+Patchbay or an upgrade. Integration accepts the terms on the developer's behalf;
+an organization needs an authorized representative.
+[SIWC Terms, sections 1–3.1](https://openai.com/policies/sign-in-with-chatgpt-terms/)
+(effective 2026-11-04).
 
-Resolution is a plain read:
+**David's open decision:** Does Patchbay's actual distribution fit the
+open-source/local onboarding, including **a desktop app we ship as an allowed
+client under those terms**, or require the separate paid/hosted onboarding?
+Recommendation: confirm distribution, free access to this capability, runtime
+ownership and terms acceptance before choosing the direct local route. Otherwise
+seek separate onboarding. **Patchbay-specific eligibility is UNVERIFIED**; an
+OAuth success would not establish it.
 
-1. Read `<codex_home>/auth.json` in `spawn_blocking`.
-2. Use `tokens.access_token` as the bearer and `tokens.account_id` for routing, when present.
-3. If the file is absent, unreadable, not the expected shape, or holds no `access_token`, the provider is **not logged in**.
-4. If the token is expired, the provider is **expired**. Expiry is judged from the access token's own `exp` claim when it parses, and otherwise from the first 401 on use. **UNVERIFIED:** that the access token is a JWT with an `exp` claim on every login.
+No spike starts without accepted primary-source evidence for (a) the local
+token-sharing program and its terms and (b) ChatGPT-plan entitlement on public
+Responses. Sources here and under Requests supply documentary evidence for
+advisor review; if either remains UNVERIFIED, stop. Resolve distribution fit
+before live use as well.
 
-Both states show "run `codex login`". Patchbay re-reads the file on every request (cheap, and it picks up a `codex login` run in another terminal without a restart); it caches nothing to disk.
+## Registration and local host identity
 
-The key `OPENAI_API_KEY` in the same file is for API-key logins of the CLI. A provider in `codex_login` mode ignores it; a user with an API key uses the ordinary `api_key` mode.
+**Documented flow:** start the loopback listener, generate fresh state, nonce and
+PKCE S256, then open the system browser. Initial authorization uses
+`client_id=dynamic_agent_client`, `agent_name_hint=Patchbay` and `ext_agent_host_id`.
+Request `openid profile email offline_access resource.invoke chatgpt.tokens.use.direct`
+for resource `https://api.openai.com/v1`. Retain the issued callback client ID;
+exchange the code using that ID, verifier and exact callback URI. Validate state
+and the ID-token signature, issuer, audience, expiry and nonce. Activate only a
+verified identity with granted plan scope; declined/missing consent disables
+inference. No client secret or partner API key is needed for this flow.
+[Registration and sign-in](https://developers.openai.com/siwc/token-sharing-open-source/sign-in).
 
-### Identity
+**Proposed layout:** backend-owned, atomic, owner-only `chatgpt-host.json` in the
+locked Patchbay data folder holds only a version and a UUIDv4 URI host ID.
+Generate once before sign-in; reuse across restart/reauthorization. Independent
+runtime provisioning gets a new ID; copying a data folder must not clone an
+active host identity. The data-folder lock enforces one runtime writer.
 
-The account key is derived from `tokens.account_id` when present. When it is absent, derive a short stable id from a hash of the access token's non-secret claims or, failing that, of the token itself (`sha256(...)[..12]`). Never slice a raw token string, and never log or display one.
+The issued client ID is bound to user/workspace. OpenAI permits multiple hosts
+under one registration. **Patchbay v1 login is per-computer only**, a stricter
+product choice: authorize locally; never sync host IDs, registration credentials
+or token records through the mesh. Keep the verified identity/client association
+in protected storage; do not use email alone as identity. A provider references
+an opaque local registration ID. [Client/host distinction](https://developers.openai.com/siwc/token-sharing-open-source).
 
-### Open question: keychain storage
+## Credential storage and ownership
 
-`codex` may store its login in the OS keychain (or another store) instead of `auth.json`, depending on a credential-store setting. If it does, `<codex_home>/auth.json` is absent or stale and v1 shows **not logged in**, which is the correct and safe v1 behavior (Patchbay does not read the keychain for this login).
+Binding `pb-20261111-34` rule: secret values stay in the OS keyring, never synced
+rows, logs or transcripts. Reuse `providers::keyring_*` and `secret_vault::Store`
+from [#592](https://github.com/jpsutton/patchbay/pull/592) and
+[#609](https://github.com/jpsutton/patchbay/pull/609). macOS combines secrets into
+one vault item **per data-folder scope**, not a new OS item per token; other
+platforms retain the store's existing per-account behavior.
 
-**UNVERIFIED:** whether `codex` has such a setting, its name, its values, and its default. The remediation plan names a `cli_auth_credentials_store` option; a search of the installed `codex` 0.162.1 native binary for that string found nothing, and `~/.codex/config.toml` on the observing machine does not set it, so neither the name nor the behavior is confirmed here. Resolve this against OpenAI's published `codex` documentation or source before the build, and decide then whether a keychain-backed login needs its own row.
+Proposed logical account `chatgpt-login:<local-registration-id>` stores a complete
+serialized identity/client/token record, including retained ID token, access and
+refresh tokens, scopes and expiry. Provider rows hold only the auth mode and
+opaque reference. Do not use `store_key`'s inline-DB fallback. Keyring refusal or
+unavailability fails visibly. Secret types use redacted Debug output.
 
-## Requests
+Use `keyring_try_get` to distinguish refused from missing. Check `Store::delete`'s
+`Deleted` outcome before claiming removal. Write/read-back success precedes
+removal of an older sole recoverable copy. Failed deletion must not resurrect an
+old token on restart; never delete unrelated registrations or the whole vault.
+These are requirements following the existing store, not new proven behavior.
+See [`providers.rs`](../../src-tauri/src/providers.rs) and
+[`secret_vault.rs`](../../src-tauri/src/secret_vault.rs).
 
-All of this section is **UNVERIFIED**: no fixture in this repository captures these exchanges, and no official OpenAI page is cited. It records what the plan expects, to be confirmed against recorded fixtures before the build.
+**UNVERIFIED capacity gate:** `secret_vault.rs` documents Windows' 2,560-byte
+credential-blob limit; a full OAuth record may exceed it. Prove representative
+storage on every supported platform before shipping auth/storage. Any capacity
+extension needs security review of replacement/deletion; no unsafe splitting or
+plaintext fallback to claim support.
 
-- The wire format is the OpenAI Responses API, which Patchbay's `responses` adapter already speaks (the same adapter the Grok login uses).
-- Inference is expected at `https://chatgpt.com/backend-api/codex/responses` and model discovery at `https://chatgpt.com/backend-api/codex/models`.
-- Headers are expected to be `Authorization: Bearer <access_token>`, `ChatGPT-Account-ID: <account_id>` when an account id is present, and a `User-Agent` naming the client. The exact `User-Agent` the service expects, if it checks one, is not known.
+Backend refresh is serialized per registration, re-reading after locking; the
+data-folder lock excludes a competing process. Replace the whole token record
+and verify persistence before durable success. Renewal uses the issued client ID,
+not the dynamic entrypoint. Sign-out stops requests, attempts revocation, checks
+local deletion and discloses unconfirmed remote revocation. Retain non-token
+registration mapping and host ID for later sign-in.
+[Accounts and sessions](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions).
 
-The provider preset is `ChatGPT / Codex (subscription)`: OpenAI kind, `auth_mode: codex_login`, and a base URL from the allowlist below. The preset's base URL is **UNVERIFIED** until the endpoints above are fixture-confirmed.
+Use returned expiry and `earliest_refresh_at` for renewal scheduling. Persist the
+returned rotating refresh token with its access token; do not assume a CLI token
+layout or hardcode lifetimes. [Token reference](https://developers.openai.com/siwc/token-sharing-open-source/token-reference).
 
-### Host allowlist
+**Fail loud (`pb-20261205-01`):** failed refresh stops the request. No stale token,
+account rotation, API-key fallback or silent billing change. Temporary failure
+preserves stored credentials for bounded retry; terminal invalidation requires
+reauthorization. If rotation succeeds but persistence fails, report durability
+failure, keep the replacement only in protected memory for a persistence retry,
+block inference and never retry the spent refresh token. Serialize sign-out with
+refresh. [Error recovery](https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery).
 
-A request is refused before the credential is read unless the base URL is `https://` and its host is exactly `chatgpt.com`. Plain HTTP, IP addresses, other ports, userinfo, and look-alike or suffix hosts (for example `chatgpt.com.example.test`) are refused. Enterprise or tenant hosts are out of scope for v1. The check runs on the parsed URL, not on a string prefix.
+Precedents for account isolation/resolution, not permission to copy plaintext or
+stale-token fallbacks: [`grok-login.md`](grok-login.md),
+[`antigravity-login.md`](antigravity-login.md),
+[`grok_auth.rs`](../../src-tauri/src/grok_auth.rs) and
+[`antigravity_auth.rs`](../../src-tauri/src/antigravity_auth.rs).
 
-### Secrets
+## Network, errors and mesh boundaries
 
-The access token, `id_token`, `refresh_token` and `account_id` never appear in a log line, an error message, a panic message, or a mesh message. The login is never synced over the mesh (`mesh/secrets.rs`); each machine reads its own `codex_home`. Tests use temp directories and fake files and never touch the real `~/.codex`, the real keychain, or the network.
+Proposed fixed HTTPS origins: `api.openai.com:443` for `/v1/models` and
+`/v1/responses`; `auth.openai.com:443` for authorization, exchange and validated
+OIDC/JWKS/revocation metadata. Validate metadata destinations against the auth
+origin. Additional hosts need review. Reject userinfo, non-default ports, IPs,
+look-alike/suffix hosts, arbitrary paths and provider extras overriding auth or
+destinations. Validate before resolving a credential; no custom gateway here.
 
-## Plan usage
+Every backend client uses `redirect::Policy::none()` and refuses 3xx, including
+metadata, refresh and revocation (`pb-20261124-01`). Browser OAuth redirects are
+separate: the short-lived listener binds only `127.0.0.1` and accepts the pending
+exact `http://127.0.0.1:<port>/auth/callback` with state validation. Browser login
+pages do not expand the backend allowlist.
 
-The provider shows a **subscription badge** (a plain "ChatGPT subscription" indicator when the login resolves). It does not show a numeric gauge, history, or "Stop at plan limit" behavior. A usage endpoint exists in the plan's notes (`/backend-api/wham/usage`); it is **UNVERIFIED**, not stable or public as far as this design knows, and is deliberately not used in v1. A usage meter is a separate row if wanted later.
+HTTP provider/auth failures use `patchbay_llm::Error::from_response` per
+[#622](https://github.com/jpsutton/patchbay/pull/622): status and sanitized known
+code, no provider words or raw body. Sanitize streaming errors and OAuth callback
+failures too. New auth diagnostics must remain credential-safe even under debug;
+the spike never enables the existing debug-body opt-in.
 
-## Terms and undocumented endpoint posture
+Tokens, authorization URLs/hints, account IDs and email never enter logs,
+request evidence, error messages, transcripts or mesh payloads. Local UI receives
+only a minimal verified account label. Exclude records from `mesh/secrets.rs`
+transfers and provider-row sync. An incoming provider reference is not a local
+login. Another person's mesh activity must not charge this account. Background
+and team use stays disabled until express consent and enforceable same-user
+origin checks exist; current code is not claimed to enforce these new guards.
 
-`chatgpt.com/backend-api/codex` is treated here as an internal service route used by OpenAI's own first-party clients, not as part of the public developer API at `api.openai.com`. No official OpenAI page is cited in this document, so each of the following is **UNVERIFIED**:
+## Requests and model discovery
 
-- that `chatgpt.com/backend-api/codex` is intentionally undocumented rather than documented somewhere this design did not find;
-- that OpenAI's terms permit a third-party application to call it with a token read from `~/.codex/auth.json`, and whether the subscription terms cover this use;
-- whether OpenAI applies client identification, TLS fingerprinting, bot detection or rate limits that could reject Patchbay's requests;
-- whether a terms violation would produce a warning, an API denial, an account restriction, or nothing. No enforcement outcome for this specific integration is established.
+**Documented entitlement route:** the separately authorized bearer token calls
+`GET https://api.openai.com/v1/models` and
+`POST https://api.openai.com/v1/responses` using ChatGPT-plan permission, not API
+key billing. OpenAI explicitly excludes backend-api endpoints for this flow.
+Discovery parses `models[]`, keeps `visibility == "list"` in server order,
+displays `display_name` and sends `slug`. Refresh on registration change; listing
+does not prove a completed Patchbay inference.
+[Models and inference](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference).
 
-The user takes on this risk by choosing the `codex_login` mode, and v1 does not claim the use is permitted because the endpoint is callable. The residual risks are that OpenAI changes or removes the route without notice, rejects Patchbay's client identity, or revokes the login, in which case requests fail with an authorization or service error and the user runs `codex login` again in the official CLI. Because Patchbay never writes or refreshes the credential, it cannot invalidate the CLI's own login through a refresh race. That risk (the rotating refresh token being spent by a second client) was the main reason for the read-only ruling.
+Auth-specific Responses profile, leaving API-key providers' behavior intact:
 
-## Not covered
+- Send `stream: true`, `store: false`, full history in `input`, and instructions
+  through `instructions` or developer messages.
+- Omit `max_output_tokens`, `temperature`, `top_p`, `previous_response_id` and
+  every other unsupported field in the linked preview limitations.
+- Namespace function/custom declarations or use supported `additional_tools`
+  input items. Preserve local tool/call-result mapping; today's flat declarations
+  are not sufficient proof of compatibility.
+- No hosted MCP/connectors, `tool_search`, native computer-use tool, file search,
+  image generation, Code Interpreter, audio/video or Files uploads in v1. A local
+  executor still needs a supported function-call representation.
 
-- GitHub Copilot is out of scope.
-- An in-app sign-in flow, refresh, or any write to `auth.json`.
-- A usage meter, history or plan-limit stop for this login.
-- Enterprise or custom hosts.
-- Keychain-backed logins (see the open question above).
+[Preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations).
+
+Success requires `response.completed` with completed status; failed, incomplete,
+interrupted or truncated streams fail. Replay matching tool-call results by ID.
+Text streaming alone cannot establish native-agent compatibility.
+[Inference completion example](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference).
+
+Integration points: `db::AuthMode`, provider validation/discovery in `lib.rs`,
+`providers::{resolve, ensure_token, llm_config}`, `code/native.rs`'s `AppHost`,
+and `crates/patchbay-llm/src/wire/responses.rs`. Audit token renewal inside long
+tool loops, not just turn start. Eventual coverage includes Chat, compaction,
+model switching and concurrent native sessions. These are proposed changes.
+
+## Badge and retained scope
+
+Show **Using ChatGPT plan**, confirm first plan-enabled sign-in once, and link
+**Manage usage** to `https://chatgpt.com/settings/usage`. A limit stops new plan
+requests and offers that link, without inventing a reset time or allowance.
+[UI/UX guidelines](https://developers.openai.com/siwc/ui-ux-guidelines),
+[error recovery](https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery).
+
+Retain v1's existing OpenAI kind, subscription badge without numeric meter/history,
+no private usage endpoint/polling, local-only credentials, no enterprise/custom
+hosts and no change to API-key providers or ACP Codex. No CLI directory field or
+keychain scraping. Switching provider/account is explicit, never an error fallback.
+
+## Delivery and acceptance
+
+1. Docs-only design PR, draft against `staging`; advisor CLEAR via desk
+   `41f80055-f868-40af-af4e-8620100e704f`. Release freeze applies. This is partial
+   delivery of the feature, not feature completion.
+2. Separate throwaway spike after evidence/distribution gates, doc CLEAR and
+   David's explicit per-run go for his own account. Never push or merge it. Prove
+   discovery, a completed stream, one native Patchbay tool/result round trip and
+   renewal. Output only HTTP status codes and field names; no account-bearing
+   bodies or token values. Evidence mode `0600`, deleted after review. Clear
+   scratch credentials with checked deletion; report failures without secrets.
+3. Bounded build PRs: auth/storage needs advisor security CLEAR; others normal
+   review. Mock tests use fake accounts/stores, never real credentials/network.
+   Cover denied/missing/oversized storage, concurrent refresh/rotation/persistence
+   failure, checked deletion, metadata/redirect traps, consent/limit/revocation,
+   mesh exclusion, no silent fallback and no secret-bearing diagnostics.
+
+Runtime entitlement, native tool compatibility, platform storage capacity and
+availability for David's account remain **UNVERIFIED** pending authorized proof.
