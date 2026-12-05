@@ -444,7 +444,9 @@ async fn save_model(state: &AppState, input: ModelInput) -> CmdResult<Model> {
         .cloned();
     let params = match input.params {
         Some(p) => {
-            p.validate().map_err(CmdError)?;
+            // The reserved request fields depend on the provider's wire format.
+            let (provider, _) = state.db.get_provider(&input.provider_id)?.ok_or_else(|| CmdError("unknown provider".into()))?;
+            p.validate(providers::wire_format(&provider.kind)).map_err(CmdError)?;
             p
         }
         None => existing.as_ref().map(|e| e.params.clone()).unwrap_or_default(),

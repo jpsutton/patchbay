@@ -6,9 +6,11 @@ import {
   type Model,
   type ModelParams,
   type Provider,
+  type ProviderKind,
   type ReasoningEffort,
   type ReasoningSummary,
 } from "../lib/ipc";
+import { RESERVED_BODY_FIELDS } from "../lib/reservedBodyFields";
 import { useStore } from "../lib/store";
 import { Field, input } from "./ProviderPage";
 
@@ -80,22 +82,8 @@ function num(v: string, label: string, int = false, min = 0, max = Infinity): nu
   return n;
 }
 
-/** Fields Patchbay sets itself; the extra body can't replace them (the backend refuses them too). */
-const RESERVED_BODY_FIELDS = [
-  "model",
-  "messages",
-  "input",
-  "contents",
-  "system",
-  "systemInstruction",
-  "system_instruction",
-  "tools",
-  "stream",
-  "stream_options",
-];
-
 /** "" → null; otherwise a JSON object, or throws. */
-function parseExtraBody(text: string): Record<string, unknown> | null {
+function parseExtraBody(text: string, kind: ProviderKind | undefined): Record<string, unknown> | null {
   const t = text.trim();
   if (!t) return null;
   let v: unknown;
@@ -107,12 +95,12 @@ function parseExtraBody(text: string): Record<string, unknown> | null {
   if (typeof v !== "object" || v === null || Array.isArray(v)) {
     throw new Error("Extra request body must be a JSON object, like {\"top_k\": 20}");
   }
-  const reserved = Object.keys(v).find((k) => RESERVED_BODY_FIELDS.includes(k));
+  const reserved = Object.keys(v).find((k) => (kind ? RESERVED_BODY_FIELDS[kind] : []).includes(k));
   if (reserved) throw new Error(`Extra request body can't set ${reserved}: Patchbay sets it`);
   return Object.keys(v).length ? (v as Record<string, unknown>) : null;
 }
 
-function fromDraft(d: Draft): { model: Partial<Model>; params: ModelParams } {
+function fromDraft(d: Draft, kind: ProviderKind | undefined): { model: Partial<Model>; params: ModelParams } {
   return {
     model: {
       displayName: d.displayName.trim(),
@@ -133,7 +121,7 @@ function fromDraft(d: Draft): { model: Partial<Model>; params: ModelParams } {
       maxConcurrent: num(d.maxConcurrent, "Concurrent requests", true, 1, 64),
       // On is the default, so only the opt-out is saved.
       sendCacheKey: d.sendCacheKey ? null : false,
-      extraBody: parseExtraBody(d.extraBody),
+      extraBody: parseExtraBody(d.extraBody, kind),
       pricing: {
         input: num(d.priceInput, "Input price"),
         cachedInput: num(d.priceCached, "Cached input price"),
@@ -198,7 +186,7 @@ export function ModelPage({
   // A worked example so prices per million are easy to sanity-check.
   const example = useMemo(() => {
     try {
-      const { params } = fromDraft(draft);
+      const { params } = fromDraft(draft, provider?.kind);
       const c = estimateCost(
         { input: 10_000, cachedRead: 0, cacheWrite: 0, output: 1_000, reasoning: 0, costUsd: null, apiMs: 0 },
         params.pricing,
@@ -207,13 +195,13 @@ export function ModelPage({
     } catch {
       return null;
     }
-  }, [draft]);
+  }, [draft, provider?.kind]);
 
   const save = async () => {
     setError(null);
     let parsed;
     try {
-      parsed = fromDraft(draft);
+      parsed = fromDraft(draft, provider?.kind);
     } catch (e) {
       setError(errorText(e));
       return;
