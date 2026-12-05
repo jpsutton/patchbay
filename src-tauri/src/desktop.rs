@@ -1438,7 +1438,9 @@ mod file_link_tests {
     fn reveal_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("pb-reveal-{tag}-{}", crate::db::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
-        dir.canonicalize().unwrap()
+        // The form the product asks about: canonicalized, then a verbatim drive path (`\\?\C:\x`, Windows)
+        // back to the plain one, as `plan_open` hands it on.
+        opener_path(dir.canonicalize().unwrap())
     }
 
     /// pb-20261205-16: revealing a path asks the same scan about the folder HOLDING it (the one the file

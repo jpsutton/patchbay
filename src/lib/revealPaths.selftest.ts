@@ -9,7 +9,7 @@
 // @ts-expect-error node:fs is not part of the app tsconfig (types: [vite/client])
 import { readFileSync, readdirSync } from "node:fs";
 // @ts-expect-error node:path is not part of the app tsconfig
-import { join, relative } from "node:path";
+import { join, relative, sep } from "node:path";
 // @ts-expect-error node:url is not part of the app tsconfig
 import { fileURLToPath } from "node:url";
 
@@ -24,7 +24,8 @@ const read = (rel: string): string => readFileSync(join(root, rel), "utf8");
 function walk(dir: string, keep: (rel: string) => boolean): string[] {
   const out: string[] = [];
   for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
-    const rel = relative(root, join(root, dir, entry.name));
+    // Forward slashes whatever the platform, so the names compared below are the same everywhere.
+    const rel = relative(root, join(root, dir, entry.name)).split(sep).join("/");
     if (entry.isDirectory()) out.push(...walk(rel, keep));
     else if (keep(rel)) out.push(rel);
   }
