@@ -46,7 +46,7 @@ tools to general-purpose API access. SIWC plan use must not require payment to
 Patchbay or an upgrade. Integration accepts the terms on the developer's behalf;
 an organization needs an authorized representative.
 [SIWC Terms, sections 1–3.1](https://openai.com/policies/sign-in-with-chatgpt-terms/)
-(effective 2026-11-04).
+(version effective 2026-11-04 as shown on the page on 2026-12-04).
 
 **David's open decision:** Does Patchbay's actual distribution fit the
 open-source/local onboarding, including **a desktop app we ship as an allowed
@@ -55,6 +55,10 @@ Recommendation: confirm distribution, free access to this capability, runtime
 ownership and terms acceptance before choosing the direct local route. Otherwise
 seek separate onboarding. **Patchbay-specific eligibility is UNVERIFIED**; an
 OAuth success would not establish it.
+
+**David's second open decision:** Who is authorized to accept the SIWC Terms on
+Patchbay's behalf? The distribution decision and this acceptance decision remain
+open human gates; this design does not accept terms for Patchbay or its users.
 
 No spike starts without accepted primary-source evidence for (a) the local
 token-sharing program and its terms and (b) ChatGPT-plan entitlement on public
@@ -113,8 +117,9 @@ See [`providers.rs`](../../src-tauri/src/providers.rs) and
 
 **UNVERIFIED capacity gate:** `secret_vault.rs` documents Windows' 2,560-byte
 credential-blob limit; a full OAuth record may exceed it. Prove representative
-storage on every supported platform before shipping auth/storage. Any capacity
-extension needs security review of replacement/deletion; no unsafe splitting or
+storage on every supported platform before shipping auth/storage. This gate
+blocks the auth/storage build PR, not the separately authorized throwaway spike.
+Any capacity extension needs security review of replacement/deletion; no unsafe splitting or
 plaintext fallback to claim support.
 
 Backend refresh is serialized per registration, re-reading after locking; the
@@ -168,9 +173,18 @@ Tokens, authorization URLs/hints, account IDs and email never enter logs,
 request evidence, error messages, transcripts or mesh payloads. Local UI receives
 only a minimal verified account label. Exclude records from `mesh/secrets.rs`
 transfers and provider-row sync. An incoming provider reference is not a local
-login. Another person's mesh activity must not charge this account. Background
-and team use stays disabled until express consent and enforceable same-user
-origin checks exist; current code is not claimed to enforce these new guards.
+login. Another person's mesh activity must not charge this account.
+
+**V1 acceptance rule:** `ChatgptLogin` refuses any session not started locally
+by this computer's user. Specifically, refuse mesh-forwarded creates/prompts
+with an origin present, phone-gateway sessions, agent-created sessions with
+`created_by` set (including workers, desks and Task subagents), and scheduled or
+unattended runs. Apply the fence to session creation and every prompt/model use,
+so a later forwarded prompt or provider switch cannot bypass it. Missing origin
+and `created_by` alone do not prove a local user start; phone-gateway and
+scheduled/unattended provenance must also be excluded. Current code is not
+claimed to enforce these new guards. Phone and team support requires a later,
+consent-gated design.
 
 ## Requests and model discovery
 
@@ -227,17 +241,23 @@ keychain scraping. Switching provider/account is explicit, never an error fallba
 1. Docs-only design PR, draft against `staging`; advisor CLEAR via desk
    `41f80055-f868-40af-af4e-8620100e704f`. Release freeze applies. This is partial
    delivery of the feature, not feature completion.
-2. Separate throwaway spike after evidence/distribution gates, doc CLEAR and
-   David's explicit per-run go for his own account. Never push or merge it. Prove
+2. Separate throwaway spike after evidence, distribution and terms-acceptance
+   gates, doc CLEAR and David's explicit per-run go for his own account. Never
+   push or merge it. Prove
    discovery, a completed stream, one native Patchbay tool/result round trip and
    renewal. Output only HTTP status codes and field names; no account-bearing
    bodies or token values. Evidence mode `0600`, deleted after review. Clear
    scratch credentials with checked deletion; report failures without secrets.
+   Its first step re-reads the primary SIWC Terms page and records the effective
+   date shown there; a change is re-evaluated before sign-in.
 3. Bounded build PRs: auth/storage needs advisor security CLEAR; others normal
    review. Mock tests use fake accounts/stores, never real credentials/network.
    Cover denied/missing/oversized storage, concurrent refresh/rotation/persistence
    failure, checked deletion, metadata/redirect traps, consent/limit/revocation,
-   mesh exclusion, no silent fallback and no secret-bearing diagnostics.
+   mesh exclusion, no silent fallback and no secret-bearing diagnostics. Include
+   a test that a `ChatgptLogin` provider refuses an origin-stamped or agent-created
+   session, plus phone-gateway, scheduled/unattended, forwarded-prompt and
+   provider-switch refusal cases; locally user-started sessions are the control.
 
 Runtime entitlement, native tool compatibility, platform storage capacity and
 availability for David's account remain **UNVERIFIED** pending authorized proof.
