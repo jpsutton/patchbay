@@ -1,12 +1,12 @@
 // What you can do with a chat or Code session from its row: the desktop's right-click menu and
 // the phone's hold-to-open sheet share these lists.
-import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import type { ItemAction } from "../components/ItemMenu";
 import { isWeb } from "./platform";
 import { copyText } from "../components/CopyButton";
 import { api, errorText, type CodeSession, type Conversation } from "./ipc";
 import { restartTeamMember } from "./teamRoles";
 import { useStore } from "./store";
+import { REVEAL_COPIED_NOTICE } from "./revealNotice";
 
 /** Run an action, turning a failure into a toast. */
 function attempt(f: () => Promise<unknown>): () => void {
@@ -185,7 +185,13 @@ export function sessionActions(
     }),
   });
   if (desktop && local && !isWeb()) {
-    actions.push({ label: "Show in file manager", onSelect: attempt(() => revealItemInDir(s.cwd)) });
+    actions.push({
+      label: "Show in file manager",
+      onSelect: attempt(async () => {
+        // Through the app, which checks the folder first; it copies the path when the folder is not safe to show.
+        if ((await api.revealLocalPath(s.cwd)) === "copied") st().setToast(REVEAL_COPIED_NOTICE);
+      }),
+    });
   }
   if (desktop) {
     actions.push({

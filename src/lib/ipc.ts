@@ -1690,6 +1690,8 @@ export const api = {
   localPathExists: (path: string, cwd: string | null) => invoke<boolean>("local_path_exists", { path, cwd }),
   /** Native app only: open that path in the OS's default app, or reveal it if it would run. */
   openLocalPath: (path: string, cwd: string | null) => invoke<"opened" | "copied">("open_local_path", { path, cwd }),
+  /** Native app only: show that path in the file manager, or copy it when the folder is not safe to show. */
+  revealLocalPath: (path: string, cwd: string | null = null) => invoke<"opened" | "copied">("reveal_local_path", { path, cwd }),
   /** Native app only: a newer release it can install itself, or null. */
   updateCheck: () => invoke<UpdateInfo | null>("update_check"),
   /** Native app only: install what `updateCheck` found and restart. */
