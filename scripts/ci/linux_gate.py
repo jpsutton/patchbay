@@ -8,7 +8,10 @@ crates/, Cargo.lock, checks.yml). Every `run:` step of the repo's `linux` job ex
 container, in order, so the steps cannot drift from CI; the apt packages come from the repo's
 scripts/ci/deps-ubuntu.sh. An empty list of steps parsed from checks.yml is a FAIL, not a pass.
 The repo is mounted read-only. Cargo registry and target live in named volumes (warm runs are
-incremental). One of the shared cargo-slot build slots is held for the run. Docker is addressed
+incremental). One of the shared cargo-slot build slots is held for the run, and so is one machine-wide
+build-lease (weight 6, label `patchbay:<worktree>:gate`) around the docker run only, so `build-lease.sh status`
+counts gates (pb-20261205-24). A lease wait that times out (build-lease exit 75) FAILs loudly; a missing
+build-lease.sh (CI, other machines) is said on stderr and the gate runs unleased. Docker is addressed
 through DOCKER_CONTEXT (default colima-<profile>). The colima profile is started when stopped and
 never stopped.
 
@@ -42,6 +45,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -129,6 +133,33 @@ def sh(*a, **kw):
 def verdict(word, t0, why=""):
     print(f"linux: {word}{' (' + why + ')' if why else ''} {time.time() - t0:.0f}s{' ' + TREE if TREE else ''}", flush=True)
     return 1 if word == "FAIL" else 0
+
+
+LEASE_WEIGHT = 6
+LEASE_TIMEOUT_EXIT = 75  # build-lease's exit code when it gave up waiting for capacity
+# Runs the command after recording that the lease was granted: an exit 75 with no record is the lease timing
+# out, not the container's own exit code.
+_GRANTED = "import os,sys;open(sys.argv[1],'w').close();os.execvp(sys.argv[2],sys.argv[2:])"
+
+
+def lease_tool():
+    """Path of build-lease.sh, or None when this machine has none. PATCHBAY_BUILD_LEASE overrides it (an
+    empty value turns the lease off)."""
+    given = os.environ.get("PATCHBAY_BUILD_LEASE")
+    if given is not None:
+        return given or None
+    p = Path.home() / ".local" / "bin" / "build-lease.sh"
+    return str(p) if p.is_file() and os.access(p, os.X_OK) else None
+
+
+def lease_argv(tool, repo, flag, cmd):
+    """`cmd` under one build-lease. `flag` is created once the lease is granted and the command starts."""
+    label = f"patchbay:{Path(repo).name}:gate"
+    return [tool, "run", "--weight", str(LEASE_WEIGHT), "--label", label, "--", sys.executable, "-c", _GRANTED, flag, *cmd]
+
+
+def lease_timed_out(tool, rc, flag):
+    return tool is not None and rc == LEASE_TIMEOUT_EXIT and not os.path.exists(flag)
 
 
 def ensure_docker(profile):
@@ -341,11 +372,23 @@ def main():
 
     signal.signal(signal.SIGTERM, kill_container)
     signal.signal(signal.SIGHUP, kill_container)
-    r = subprocess.run(["docker", "run", "--rm", "-i", "--name", name, "-v", f"{repo}:/src:ro", "-v", f"{VOLUMES[0]}:/cache/cargo",
-                        "-v", f"{VOLUMES[1]}:/cache/target", "-e", "CARGO_TARGET_DIR=/cache/target",
-                        "-e", f"CARGO_BUILD_JOBS={os.environ.get('CARGO_BUILD_JOBS', '6')}", "-e", "CARGO_TERM_COLOR=never",
-                        "-e", "GITHUB_ACTIONS=true", image, "bash", "-c", inner], env=env, input=files, text=True)
+    docker_run = ["docker", "run", "--rm", "-i", "--name", name, "-v", f"{repo}:/src:ro", "-v", f"{VOLUMES[0]}:/cache/cargo",
+                  "-v", f"{VOLUMES[1]}:/cache/target", "-e", "CARGO_TARGET_DIR=/cache/target",
+                  "-e", f"CARGO_BUILD_JOBS={os.environ.get('CARGO_BUILD_JOBS', '6')}", "-e", "CARGO_TERM_COLOR=never",
+                  "-e", "GITHUB_ACTIONS=true", image, "bash", "-c", inner]
+    tool = lease_tool()
+    flag = os.path.join(tempfile.mkdtemp(prefix="gate-lease-"), "granted")
+    if tool is None:
+        print("linux: build-lease.sh not found; running the docker step unleased", file=sys.stderr, flush=True)
+    r = subprocess.run(lease_argv(tool, repo, flag, docker_run) if tool else docker_run, env=env, input=files, text=True)
     slot.close()
+    timed_out = lease_timed_out(tool, r.returncode, flag)
+    shutil.rmtree(os.path.dirname(flag), ignore_errors=True)
+    if timed_out:
+        target_lock.close()
+        print("linux: build-lease timed out waiting for capacity (exit 75); the gate did not run. "
+              "Run `build-lease.sh status` to see who holds it, then retry.", file=sys.stderr, flush=True)
+        return verdict("FAIL", t0, "build-lease timed out; nothing ran")
     try:  # housekeeping: nothing in it may cost the verdict line
         sweep_and_trim(env, image, args.colima_profile, path_packages(repo, files))
     except Exception as e:

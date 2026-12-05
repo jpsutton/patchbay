@@ -159,5 +159,116 @@ class LinuxGate(unittest.TestCase):
             linux_gate.sweep_target(tempfile.mkdtemp(), set())
 
 
+class BuildLease(unittest.TestCase):
+    """The docker run holds one build-lease (pb-20261205-24); a fake lease command stands in for build-lease.sh."""
+
+    FAKE = "#!/bin/sh\n# fake build-lease: log argv, then run the command after --\necho \"$@\" >> \"$FAKE_LEASE_LOG\"\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n"
+
+    def fake_tool(self):
+        import os, stat, tempfile
+        d = Path(tempfile.mkdtemp())
+        tool = d / "build-lease.sh"
+        tool.write_text(self.FAKE)
+        tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
+        return str(tool), str(d / "log")
+
+    def test_tool_present_absent_and_off(self):
+        import os, tempfile
+        with mock.patch.dict(os.environ, {"PATCHBAY_BUILD_LEASE": "/x/build-lease.sh"}):
+            self.assertEqual(linux_gate.lease_tool(), "/x/build-lease.sh")
+        with mock.patch.dict(os.environ, {"PATCHBAY_BUILD_LEASE": ""}):
+            self.assertIsNone(linux_gate.lease_tool())
+        home = Path(tempfile.mkdtemp())
+        env = {k: v for k, v in os.environ.items() if k != "PATCHBAY_BUILD_LEASE"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(Path, "home", return_value=home):
+            self.assertIsNone(linux_gate.lease_tool(), "no build-lease.sh in ~/.local/bin")
+            (home / ".local/bin").mkdir(parents=True)
+            t = home / ".local/bin/build-lease.sh"
+            t.write_text("#!/bin/sh\n")
+            t.chmod(0o755)
+            self.assertEqual(linux_gate.lease_tool(), str(t))
+
+    def test_lease_runs_the_command_with_weight_6_and_a_label(self):
+        import os, subprocess, tempfile
+        tool, log = self.fake_tool()
+        flag = os.path.join(tempfile.mkdtemp(), "granted")
+        argv = linux_gate.lease_argv(tool, "/some/dir/pb-20261205-24", flag, ["sh", "-c", "exit 3"])
+        with mock.patch.dict(os.environ, {"FAKE_LEASE_LOG": log}):
+            rc = subprocess.run(argv).returncode
+        self.assertEqual(rc, 3, "the command's own exit code comes back")
+        self.assertTrue(os.path.exists(flag), "the command started under the lease")
+        logged = Path(log).read_text()
+        self.assertIn("run --weight 6 --label patchbay:pb-20261205-24:gate --", logged)
+        self.assertFalse(linux_gate.lease_timed_out(tool, rc, flag))
+
+    def test_exit_75_is_a_lease_timeout_only_when_the_command_never_started(self):
+        import os, tempfile
+        flag = os.path.join(tempfile.mkdtemp(), "granted")
+        self.assertTrue(linux_gate.lease_timed_out("/t", 75, flag))
+        Path(flag).write_text("")
+        self.assertFalse(linux_gate.lease_timed_out("/t", 75, flag), "the container itself exited 75")
+        os.remove(flag)
+        self.assertFalse(linux_gate.lease_timed_out("/t", 1, flag))
+        self.assertFalse(linux_gate.lease_timed_out(None, 75, flag), "unleased: 75 is the container's")
+
+    def run_main(self, tool_env, docker_rc, grant):
+        """main() with docker mocked: returns (exit code, stdout, stderr, argv of the docker step)."""
+        import io, os, subprocess, tempfile
+        from contextlib import redirect_stdout, redirect_stderr
+        d = Path(tempfile.mkdtemp())
+        (d / "scripts/ci").mkdir(parents=True)
+        (d / "scripts/ci/deps-ubuntu.sh").write_text("packages=(\n  a\n)\n")
+        seen = []
+
+        def fake_run(argv, *a, **kw):
+            argv = list(argv)
+            if any(x == "docker" for x in argv) and "run" in argv:
+                seen.append(argv)
+                if grant and "-c" in argv:  # the lease wrapper: record that the command started
+                    open(argv[argv.index("-c") + 2], "w").close()
+                return subprocess.CompletedProcess(argv, docker_rc, stdout="", stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        out, err = io.StringIO(), io.StringIO()
+        env = {"PATCHBAY_GATE_LOCK_DIR": tempfile.mkdtemp(), "CARGO_SLOT_ROOT": tempfile.mkdtemp(), "PATCHBAY_BUILD_LEASE": tool_env}
+        with mock.patch.object(sys, "argv", ["x", "--repo", str(d), "--cmd", "true"]), \
+                mock.patch.dict(os.environ, env), \
+                mock.patch.object(linux_gate, "ensure_docker", return_value={}), \
+                mock.patch.object(linux_gate.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(linux_gate, "sweep_and_trim"), \
+                redirect_stdout(out), redirect_stderr(err):
+            code = linux_gate.main()
+        return code, out.getvalue(), err.getvalue(), seen[0] if seen else None
+
+    def test_gate_takes_the_lease_around_the_docker_run(self):
+        code, out, err, argv = self.run_main("/fake/build-lease.sh", 0, grant=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(argv[:6], ["/fake/build-lease.sh", "run", "--weight", "6", "--label", argv[5]])
+        self.assertTrue(argv[5].startswith("patchbay:") and argv[5].endswith(":gate"))
+        self.assertIn("docker", argv)
+        self.assertTrue(out.splitlines()[-1].startswith("linux: PASS"), out)
+        self.assertNotIn("unleased", err)
+
+    def test_gate_without_build_lease_says_so_and_runs_unleased(self):
+        code, out, err, argv = self.run_main("", 0, grant=False)
+        self.assertEqual(code, 0)
+        self.assertEqual(argv[:2], ["docker", "run"], "no lease prefix")
+        self.assertIn("build-lease.sh not found", err)
+        self.assertTrue(out.splitlines()[-1].startswith("linux: PASS"), out)
+
+    def test_gate_fails_loudly_when_the_lease_times_out(self):
+        code, out, err, argv = self.run_main("/fake/build-lease.sh", 75, grant=False)
+        self.assertEqual(code, 1)
+        self.assertIn("build-lease timed out", err)
+        last = out.splitlines()[-1]
+        self.assertTrue(last.startswith("linux: FAIL (build-lease timed out; nothing ran)"), last)
+
+    def test_a_container_exit_75_is_a_normal_fail_not_a_lease_timeout(self):
+        code, out, err, _ = self.run_main("/fake/build-lease.sh", 75, grant=True)
+        self.assertEqual(code, 1)
+        self.assertNotIn("timed out", err + out)
+        self.assertTrue(out.splitlines()[-1].startswith("linux: FAIL"), out)
+
+
 if __name__ == "__main__":
     unittest.main()
