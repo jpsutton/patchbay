@@ -2553,7 +2553,6 @@ async fn a_hung_or_dropped_fan_out_releases_the_lock() {
     assert_eq!(state_of_session(&env, &r.sid), "running", "the next window must not serve the hung answer");
 }
 
-/// A computer that answers every request with the same value, after a wait.
 /// A computer that is asked and never answers until released: it records when it was asked, so a test can measure
 /// the wait from there and not from the phone's own start (connection, dispatch and a loaded scheduler are not
 /// the silent host's doing).
@@ -2572,6 +2571,7 @@ impl mesh::node::RpcHandler for Silent {
     }
 }
 
+/// A computer that answers every request with the same value, after a wait.
 struct Liar(Value, Duration);
 
 #[async_trait::async_trait]
