@@ -10,7 +10,9 @@ scripts/ci/deps-ubuntu.sh. An empty list of steps parsed from checks.yml is a FA
 The repo is mounted read-only. Cargo registry and target live in named volumes (warm runs are
 incremental). One of the shared cargo-slot build slots is held for the run, and so is one machine-wide
 build-lease (weight 6, label `patchbay:<worktree>:gate`) around the docker run only, so `build-lease.sh status`
-counts gates (pb-20261205-24). A lease wait that times out (build-lease exit 75) FAILs loudly; a missing
+counts gates (pb-20261205-24). The order is: gate lock, then lease, then docker (gates serialize on the lock anyway, so
+a gate queued for the lease blocks nothing that could have run). The lease wait is bounded by
+PATCHBAY_GATE_LEASE_TIMEOUT (default 1800 s). A lease wait that times out (build-lease exit 75) FAILs loudly; a missing
 build-lease.sh (CI, other machines) is said on stderr and the gate runs unleased. Docker is addressed
 through DOCKER_CONTEXT (default colima-<profile>). The colima profile is started when stopped and
 never stopped.
@@ -152,10 +154,16 @@ def lease_tool():
     return str(p) if p.is_file() and os.access(p, os.X_OK) else None
 
 
+def lease_timeout():
+    """Seconds the gate waits for lease capacity (PATCHBAY_GATE_LEASE_TIMEOUT, default 1800, like the target lock)."""
+    return int(float(os.environ.get("PATCHBAY_GATE_LEASE_TIMEOUT") or 1800))
+
+
 def lease_argv(tool, repo, flag, cmd):
     """`cmd` under one build-lease. `flag` is created once the lease is granted and the command starts."""
     label = f"patchbay:{Path(repo).name}:gate"
-    return [tool, "run", "--weight", str(LEASE_WEIGHT), "--label", label, "--", sys.executable, "-c", _GRANTED, flag, *cmd]
+    return [tool, "run", "--weight", str(LEASE_WEIGHT), "--label", label, "--timeout", str(lease_timeout()), "--",
+            sys.executable, "-c", _GRANTED, flag, *cmd]
 
 
 _CHILDREN = []  # the docker/lease child while it runs, so a signal can stop it
@@ -443,6 +451,8 @@ def main():
         lease_dir = tempfile.mkdtemp(prefix="gate-lease-")
         _LEASE_DIRS.append(lease_dir)
         flag = os.path.join(lease_dir, "granted")
+        print(f"linux: taking a build-lease (weight {LEASE_WEIGHT}, waits up to {lease_timeout()}s; the target lock stays held "
+              "meanwhile, build-lease prints the holders if it must wait)", flush=True)
     try:
         rc = run_child(lease_argv(tool, repo, flag, docker_run) if tool else docker_run, env, files)
         timed_out = lease_timed_out(tool, rc, flag)  # before the flag's directory goes

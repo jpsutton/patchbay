@@ -199,8 +199,14 @@ class BuildLease(unittest.TestCase):
         self.assertEqual(rc, 3, "the command's own exit code comes back")
         self.assertTrue(os.path.exists(flag), "the command started under the lease")
         logged = Path(log).read_text()
-        self.assertIn("run --weight 6 --label patchbay:pb-20261205-24:gate --", logged)
+        self.assertIn("run --weight 6 --label patchbay:pb-20261205-24:gate --timeout 1800 --", logged)
         self.assertFalse(linux_gate.lease_timed_out(tool, rc, flag))
+
+    def test_lease_wait_is_bounded_and_configurable(self):
+        import os
+        with mock.patch.dict(os.environ, {"PATCHBAY_GATE_LEASE_TIMEOUT": "90"}):
+            argv = linux_gate.lease_argv("/t", "/wt/x", "/f", ["docker"])
+        self.assertEqual(argv[argv.index("--timeout") + 1], "90")
 
     def test_exit_75_is_a_lease_timeout_only_when_the_command_never_started(self):
         import os, tempfile
@@ -250,6 +256,7 @@ class BuildLease(unittest.TestCase):
         self.assertIn("docker", argv)
         self.assertTrue(out.splitlines()[-1].startswith("linux: PASS"), out)
         self.assertNotIn("unleased", err)
+        self.assertIn("linux: taking a build-lease (weight 6, waits up to 1800s", out)
 
     def test_gate_without_build_lease_says_so_and_runs_unleased(self):
         code, out, err, argv = self.run_main("", 0, grant=False)
