@@ -8511,3 +8511,414 @@ async fn a_limited_phone_forks_only_what_it_owns_and_owns_the_fork() {
     let by_full = full.client.rpc("remote.code", json!({ "method": "code.fork", "params": { "id": theirs.id, "origin": pid } })).await.unwrap();
     assert_eq!(owner_of(by_full["id"].as_str().unwrap()).as_deref(), Some(format!("phone:{fid}").as_str()), "owner is the caller, not the origin it sent");
 }
+
+/// A fork keeps the source session's agent, so a limited phone forks a session only when it could start that agent
+/// (Codex round 2: forking was a way round the agent restriction). Decided on the host, whatever the gateway said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_limited_phone_cannot_fork_its_way_to_an_agent_it_may_not_start() {
+    let (a, b) = (node("alpha-forkagent"), node("bravo-forkagent"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let _fork = crate::fake_fork_in(&b.dir);
+    let (_p, pid) = scoped_phone(&a, "own", "own-forkagent").await;
+    until("B holds the record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let mine = |agent: &str| {
+        let s = b.state.db.create_code_session(&cwd, None, agent, "default").unwrap();
+        b.state.db.set_code_session_owner(&s.id, &format!("phone:{pid}")).unwrap();
+        s.id
+    };
+    let forks = || b.state.db.list_code_sessions().unwrap().iter().filter(|s| s.title.ends_with("(fork)")).count();
+    let fork = |id: String| {
+        let (a, bn, pid) = (a.state.mesh.clone(), bn.clone(), pid.clone());
+        async move { a.rpc(&bn, "code.fork", json!({ "id": id, "origin": pid, "scope": "own" })).await }
+    };
+    let (bad, good) = (mine("claude-code"), mine("grok"));
+    let e = format!("{:#}", fork(bad).await.expect_err("the host must refuse a fork of a disallowed agent"));
+    assert!(e.contains("can't be used from a limited phone"), "{e}");
+    assert_eq!(forks(), 0, "no fork was made");
+    fork(good).await.expect("an allowed agent's session forks");
+    assert_eq!(forks(), 1);
+}
+
+/// David, row pb-20261202-16, 'DAVID DECIDED 2026-12-05 view only': a limited phone may view, stop and cancel an
+/// EXISTING session whose stored agent is not on the allowed list, and nothing else (prompt, steer, queue, answer
+/// prompts, switch model). Judged on the computer running the session, also for a call relayed through a gateway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_limited_phone_may_only_view_stop_and_cancel_a_session_on_an_agent_it_may_not_use() {
+    let (a, b) = (node("alpha-viewonly"), node("bravo-viewonly"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let (_p, pid) = scoped_phone(&a, "own", "own-viewonly").await;
+    until("B holds the record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let mine = |agent: &str| {
+        let s = b.state.db.create_code_session(&cwd, None, agent, "default").unwrap();
+        b.state.db.set_code_session_owner(&s.id, &format!("phone:{pid}")).unwrap();
+        b.state.db.set_code_session_host(&s.id, &bn, &s.cwd, None).unwrap();
+        s.id
+    };
+    let (bad, good) = (mine("claude-code"), mine("grok"));
+    until("A holds both", 10, || host_of(&a, &bad).is_some() && host_of(&a, &good).is_some()).await;
+    // (method, params, also tried on the allowed-agent session). `auto_title` and `image` are refused too, and are not
+    // tried on the allowed one (a title call would reach for a model).
+    let steering = [
+        ("code.start", json!({}), true),
+        ("code.prompt", json!({ "text": "hi" }), true),
+        ("code.unqueue", json!({ "promptId": "x" }), true),
+        ("code.send_now", json!({ "promptId": "x" }), true),
+        ("code.set_model", json!({ "modelId": "m" }), true),
+        ("code.rewind", json!({ "ordinal": 0 }), true),
+        ("code.permission", json!({ "requestId": "r" }), true),
+        ("code.question", json!({ "requestId": "r", "answers": [] }), true),
+        ("code.auto_title", json!({}), false),
+        ("code.image", json!({ "path": "x.png" }), false),
+    ];
+    let host_call = |id: &str, method: &str, extra: &Value| {
+        let mut p = extra.clone();
+        p["id"] = json!(id);
+        p["origin"] = json!(pid);
+        p["scope"] = json!("own");
+        let (a, bn, method) = (a.state.mesh.clone(), bn.clone(), method.to_owned());
+        async move { a.rpc(&bn, &method, p).await }
+    };
+    let title_before = b.state.db.get_code_session(&bad).unwrap().unwrap().title;
+    for (method, extra, try_good) in &steering {
+        // Straight to the host (past the gateway), and through the gateway's relay.
+        let e = format!("{:#}", host_call(&bad, method, extra).await.expect_err(method));
+        assert!(e.contains("you can view it, stop it or cancel its work, nothing else"), "{method}: {e}");
+        let mut inner = extra.clone();
+        inner["id"] = json!(bad);
+        let e = gw(&a, &pid, "remote.code", json!({ "method": method, "params": inner })).await.expect_err(method);
+        assert!(format!("{e:#}").contains("nothing else"), "{method} via the gateway: {e:#}");
+        // The same call on a session whose agent is allowed is not turned away for its agent.
+        if *try_good {
+            if let Err(e) = host_call(&good, method, extra).await {
+                assert!(!format!("{e:#}").contains("nothing else"), "{method} on an allowed agent: {e:#}");
+            }
+        }
+    }
+    assert_eq!(b.state.db.get_code_session(&bad).unwrap().unwrap().title, title_before, "a refused auto_title changed the title");
+    // Viewing, stopping and cancelling stay open.
+    for method in ["code.stop", "code.cancel", "code.is_running", "code.attach", "code.commands"] {
+        if let Err(e) = host_call(&bad, method, &json!({})).await {
+            assert!(!format!("{e:#}").contains("nothing else"), "{method} is refused as view-only: {e:#}");
+        }
+    }
+    // One refusal type for creating, forking and driving.
+    let created = crate::gateway::limited_agent_allowed(&a.state.db, Some("claude-code")).unwrap_err();
+    assert!(created.downcast_ref::<crate::gateway::LimitedAgentRefused>().is_some(), "{created:#}");
+    let driven = crate::gateway::limited_may_steer(&b.state.db, &bad).unwrap_err();
+    assert!(driven.downcast_ref::<crate::gateway::LimitedAgentRefused>().is_some(), "{driven:#}");
+}
+
+/// Codex round 5: the host's check and the start it lets through are two reads of the stored agent. A desktop switching the
+/// agent in between must not get a disallowed agent launched for a limited phone: the start re-judges the row it launches from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_switched_between_the_check_and_the_start_is_not_launched_for_a_limited_phone() {
+    let (a, b) = (node("alpha-startrace"), node("bravo-startrace"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let (_p, pid) = scoped_phone(&a, "own", "own-startrace").await;
+    until("B holds the record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    for (method, extra) in [("code.start", json!({})), ("code.prompt", json!({ "text": "hi" }))] {
+        let s = b.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+        b.state.db.set_code_session_owner(&s.id, &format!("phone:{pid}")).unwrap();
+        b.state.db.set_code_session_host(&s.id, &bn, &s.cwd, None).unwrap();
+        let (reached, release) = crate::hold_next_in("start", &b.dir);
+        let mut p = extra.clone();
+        p["id"] = json!(s.id);
+        p["origin"] = json!(pid);
+        p["scope"] = json!("own");
+        let call = tokio::spawn({
+            let (mesh, bn) = (a.state.mesh.clone(), bn.clone());
+            async move { mesh.rpc(&bn, method, p).await }
+        });
+        // The check passed (grok is allowed); the start is held. Another window switches the agent.
+        tokio::time::timeout(Duration::from_secs(20), reached.notified()).await.expect("the start was held");
+        b.state.db.set_code_session_agent(&s.id, "claude-code").unwrap();
+        release.notify_one();
+        let e = format!("{:#}", call.await.unwrap().expect_err(method));
+        assert!(e.contains("nothing else"), "{method}: a disallowed agent was started for a limited phone: {e}");
+    }
+}
+
+/// Codex final round: a prompt for a session that is already running is judged by the host before it is prepared; the agent
+/// may be switched (and started) before it is delivered. A limited phone's prompt is judged again right before delivery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_switched_while_a_limited_phones_prompt_is_prepared_gets_no_prompt() {
+    let (a, b) = (node("alpha-promptrace"), node("bravo-promptrace"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let (_p, pid) = scoped_phone(&a, "own", "own-promptrace").await;
+    until("B holds the record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let s = b.state.db.create_code_session(&proj.to_string_lossy(), None, "grok", "default").unwrap();
+    b.state.db.set_code_session_owner(&s.id, &format!("phone:{pid}")).unwrap();
+    b.state.db.set_code_session_host(&s.id, &bn, &s.cwd, None).unwrap();
+    let mut agent = b.state.code.attach_test_agent(&s.id);
+    let (reached, release) = crate::hold_next_in("prompt", &b.dir);
+    let call = tokio::spawn({
+        let (mesh, bn, id, pid) = (a.state.mesh.clone(), bn.clone(), s.id.clone(), pid.clone());
+        async move { mesh.rpc(&bn, "code.prompt", json!({ "id": id, "text": "hi", "origin": pid, "scope": "own" })).await }
+    });
+    tokio::time::timeout(Duration::from_secs(20), reached.notified()).await.expect("the prompt was held");
+    b.state.db.set_code_session_agent(&s.id, "claude-code").unwrap();
+    release.notify_one();
+    let e = format!("{:#}", call.await.unwrap().expect_err("the prompt must be refused"));
+    assert!(e.contains("nothing else"), "{e}");
+    assert!(agent.try_recv().is_err(), "the disallowed agent was handed the prompt");
+}
+
+/// Wait for `n` to be connected to `peer` again after a restart.
+async fn reconnected(n: &Node, peer: &str) {
+    until("reconnected", 40, || n.state.mesh.connected(peer)).await;
+}
+
+/// PR 4 note 4: `member-scopes` alone (a v0.29.0 build) does not say a computer can hold a scoped phone; the scope-hops bit
+/// does. While a computer's LAST Hello lacks it, no scope is minted and no scoped call is sent to it; once it
+/// announces the bit again, both work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scope_is_not_minted_while_a_computers_last_hello_lacks_scope_hops() {
+    let (a, b) = (node("alpha-hops"), node("bravo-hops"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let p = phone();
+    let pid = join_remote(&a, &p, "to-be-limited").await;
+    // B comes back as a build with member-scopes but without scope-hops.
+    b.state.mesh.stop();
+    until("B drops", 15, || !a.state.mesh.connected(&bn)).await;
+    b.state.mesh.pretend_pre_hops(true);
+    b.state.mesh.start();
+    reconnected(&a, &bn).await;
+    assert!(!a.state.mesh.scopes_supported(&bn), "no scoped call is sent to a computer without the bit");
+    // A record of a Hello that no live session carries (a discarded connection's) does not vouch for the session in use.
+    a.state.mesh.record_hello_for_test(&bn, &["remote-gateway", "observer-role", "member-scopes", "scope-hops"]);
+    assert!(!a.state.mesh.scopes_supported(&bn), "the live session decides, not a node-level record");
+    let rec = a.state.mesh.scoped_admission_for_test(&pid, "own");
+    let e = a.state.mesh.admit_record_for_test(rec).expect_err("no scope while B's last Hello lacks the bit");
+    assert!(format!("{e:#}").contains("hasn't reported support for scopes"), "{e:#}");
+    assert!(members::get(&a.state.db, &pid).unwrap().is_none_or(|m| !m.is_scoped()), "nothing scoped was stored");
+    // B upgrades: its next Hello announces the bit, and the same admission now goes through.
+    b.state.mesh.stop();
+    until("B drops again", 15, || !a.state.mesh.connected(&bn)).await;
+    b.state.mesh.pretend_pre_hops(false);
+    b.state.mesh.start();
+    reconnected(&a, &bn).await;
+    assert!(a.state.mesh.scopes_supported(&bn));
+    let rec = a.state.mesh.scoped_admission_for_test(&pid, "own");
+    a.state.mesh.admit_record_for_test(rec).expect("every computer announced the bit");
+}
+
+/// PR 4 notes 2 and 4: a computer whose Hello lacks scope-hops cannot reconnect while a scoped record lives, and one that is
+/// already connected when the record is stored is dropped (and stays out).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_without_scope_hops_is_refused_and_dropped_while_a_scoped_phone_lives() {
+    let (a, b) = (node("alpha-hopd"), node("bravo-hopd"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    // B is connected, pre-hops, before any scoped record exists: A accepts it.
+    b.state.mesh.stop();
+    until("B drops", 15, || !a.state.mesh.connected(&bn)).await;
+    b.state.mesh.pretend_pre_hops(true);
+    b.state.mesh.start();
+    reconnected(&a, &bn).await;
+    // A scoped record then reaches A (as sync delivers one): B's session is dropped, and it cannot come back.
+    let p = phone();
+    let pid = join_remote(&a, &p, "limited-later").await;
+    a.state.mesh.approve(&pid).await.unwrap();
+    until("phone is a member", 10, || p.client.is_member()).await;
+    a.state.mesh.sync_in_scoped_record_for_test(&pid, "own");
+    until("B is dropped when the scoped record is stored", 15, || !a.state.mesh.connected(&bn)).await;
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(!a.state.mesh.connected(&bn), "a computer without the bit must not reconnect while a scoped record lives");
+    // Once it announces the bit it is welcome again.
+    b.state.mesh.pretend_pre_hops(false);
+    b.state.mesh.stop();
+    b.state.mesh.start();
+    reconnected(&a, &bn).await;
+}
+
+/// Codex round 4: a computer's Hello is checked before its session is inserted. A scoped record stored in between
+/// finds no session to drop, and the late session must not stay (the post-insert `drop_unsupporting_sessions`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_whose_hello_passed_before_a_scoped_record_is_dropped_when_it_is_inserted() {
+    let (a, b) = (node("alpha-race"), node("bravo-race"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    b.state.mesh.stop();
+    until("B drops", 15, || !a.state.mesh.connected(&bn)).await;
+    let p = phone();
+    let pid = join_remote(&a, &p, "limited-race").await;
+    a.state.mesh.approve(&pid).await.unwrap();
+    until("phone is a member", 10, || p.client.is_member()).await;
+    // B comes back without scope-hops: no scoped record yet, so its Hello passes; A holds its session before insertion.
+    let (reached, release) = a.state.mesh.hold_next_session_for_test();
+    let (inserted, finish) = a.state.mesh.hold_next_session_after_insert_for_test();
+    b.state.mesh.pretend_pre_hops(true);
+    b.state.mesh.start();
+    tokio::time::timeout(Duration::from_secs(20), reached.notified()).await.expect("B's session reached A and was held");
+    // The scoped record arrives while it is held: there is no session of B's to drop yet.
+    a.state.mesh.sync_in_scoped_record_for_test(&pid, "own");
+    assert!(!a.state.mesh.connected(&bn));
+    release.notify_one();
+    // Inserted and judged again BEFORE its loop (and so any sync, which would end it on its own) has started:
+    // told to end right there, not by something later.
+    tokio::time::timeout(Duration::from_secs(20), inserted.notified()).await.expect("the session was inserted");
+    assert_eq!(a.state.mesh.session_cancelled_for_test(&bn), Some(true), "the late session was left standing beside a scoped phone");
+    finish.notify_one();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(!a.state.mesh.connected(&bn), "a computer without the bit stayed connected beside a scoped phone");
+}
+
+/// PR 4 note 4: a computer that announces member-scopes without scope-hops is refused at the door of a mesh that has a
+/// scoped phone (it does not even raise a join request).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_without_scope_hops_cannot_join_a_mesh_with_a_scoped_phone() {
+    let (a, old) = (node("alpha-hopj"), node("bravo-hopj"));
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let p = phone();
+    let pid = join_remote(&a, &p, "limited-j").await;
+    let rec = a.state.mesh.scoped_admission_for_test(&pid, "own");
+    a.state.mesh.admit_record_for_test(rec).unwrap();
+    until("scoped phone admitted", 10, || p.client.is_member()).await;
+    let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
+    old.state.mesh.pretend_pre_hops(true);
+    old.state.mesh.start();
+    until("old listener", 5, || old.state.mesh.bound_port().is_some()).await;
+    old.state.mesh.join(&url, PASS, "old").unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let oid = old.state.mesh.node_id().to_owned();
+    assert!(
+        !a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == oid.as_str()),
+        "a computer without scope-hops must not even raise a request"
+    );
+}
+
+/// PR 4 note 1: what a node can enforce is read from its last Hello, never from the flooded LinkReport. A report that
+/// claims a legacy computer enforces scopes and observers, with a far-future version, lifts no refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forged_link_report_does_not_say_a_computer_can_enforce_a_limit() {
+    let (a, b) = (node("alpha-forge"), node("bravo-forge"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    // B comes back as a build that announces neither the observer role nor scopes; A reads that from its Hello.
+    b.state.mesh.stop();
+    until("B drops", 15, || !a.state.mesh.connected(&bn)).await;
+    b.state.mesh.pretend_legacy(&bn);
+    b.state.mesh.start();
+    reconnected(&a, &bn).await;
+    let forged: patchbay_mesh::wire::LinkReport = serde_json::from_value(json!({
+        "origin": bn, "ver": 9_999_999_999_999i64, "links": [], "addrs": [], "scopes": true, "observerRole": true
+    }))
+    .unwrap();
+    a.state.mesh.deliver_for_test(&bn, patchbay_mesh::wire::Msg::Links(forged));
+    assert!(!a.state.mesh.scopes_supported(&bn), "a flooded report says nothing about what B enforces (its Hello announced nothing)");
+    // A scoped phone is still not given a limit while B is judged legacy by its Hello.
+    let p = phone();
+    let pid = join_remote(&a, &p, "forge-phone").await;
+    let rec = a.state.mesh.scoped_admission_for_test(&pid, "own");
+    let e = a.state.mesh.admit_record_for_test(rec).expect_err("the forged report must not lift the refusal");
+    assert!(format!("{e:#}").contains("hasn't reported support for scopes"), "{e:#}");
+    // Nor is an observer.
+    let o = phone();
+    let oid = join_observer(&a, &o, "forge-observer").await;
+    let e = a.state.mesh.approve(&oid).await.expect_err("nor an observer");
+    assert!(format!("{e:#}").contains("before adding an observer"), "{e:#}");
+}
+
+/// PR 4 note 3 (David's decision): a limited phone starts Grok, OpenCode, Kilo or Patchbay's own agent. Another agent,
+/// or an omitted agent when the host's default is another agent, is refused: at the gateway for a named one, and on the host
+/// whatever the gateway said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_limited_phone_starts_only_the_agents_it_may() {
+    let (a, b) = (node("alpha-agents"), node("bravo-agents"));
+    link(&a, &b).await;
+    let (an, bn) = (a.state.mesh.node_id().to_owned(), b.state.mesh.node_id().to_owned());
+    let (_p, pid) = scoped_phone(&a, "own", "own-agents").await;
+    until("B holds the record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let mk = |agent: Option<&str>| {
+        let mut p = json!({ "host": bn, "cwd": cwd });
+        if let Some(agent) = agent {
+            p["agent"] = json!(agent);
+        }
+        p
+    };
+    // Allowed agents work through the gateway.
+    for agent in ["grok", "opencode", "kilo", "patchbay"] {
+        gw(&a, &pid, "remote.create_code_session", mk(Some(agent))).await.unwrap_or_else(|e| panic!("{agent}: {e:#}"));
+    }
+    // The others are turned away at the gateway, naming what is allowed.
+    for agent in ["claude-code", "codex", "cursor", "antigravity"] {
+        let e = gw(&a, &pid, "remote.create_code_session", mk(Some(agent))).await.expect_err(agent);
+        let e = format!("{e:#}");
+        assert!(e.contains("can't be used from a limited phone") && e.contains("Patchbay, Grok Build, OpenCode or Kilo Code"), "{agent}: {e}");
+    }
+    // Straight to the host, past the gateway: refused there too (attested scope as the gateway would stamp it).
+    let direct = |agent: Option<&str>| {
+        let mut p = mk(agent);
+        p["cwd"] = json!(cwd);
+        p["origin"] = json!(pid);
+        p["scope"] = json!("own");
+        let (a, bn) = (a.state.mesh.clone(), bn.clone());
+        async move { a.rpc(&bn, "code.create", p).await }
+    };
+    assert!(direct(Some("grok")).await.is_ok());
+    let e = format!("{:#}", direct(Some("claude-code")).await.expect_err("host must refuse"));
+    assert!(e.contains("can't be used from a limited phone"), "{e}");
+    // An omitted agent means the host's default: fine while it is allowed, refused when it is not.
+    assert!(direct(None).await.is_ok(), "the host default (Patchbay's own agent) is allowed");
+    let mut prefs = prefs::load(&b.state.db);
+    prefs.default_agent = "claude-code".into();
+    prefs::save(&b.state.db, &prefs).unwrap();
+    let e = format!("{:#}", direct(None).await.expect_err("a default that is not allowed"));
+    assert!(e.contains("this computer's default agent can't be used from a limited phone"), "{e}");
+    // The gateway's own check, alone: a named agent a limited phone may not start is turned away before any host is asked.
+    let e = crate::gateway::scope_gate(&a.state.db, &pid, "remote.create_code_session", &mk(Some("claude-code"))).expect_err("gateway pre-check");
+    assert!(format!("{e:#}").contains("can't be used from a limited phone"), "{e:#}");
+    crate::gateway::scope_gate(&a.state.db, &pid, "remote.create_code_session", &mk(Some("grok"))).unwrap();
+    // The options offered say which agents a limited phone may pick.
+    let o = gw(&a, &pid, "remote.new_session_options", json!({ "host": an })).await.unwrap();
+    let flag = |id: &str| o["agents"].as_array().unwrap().iter().find(|x| x["id"] == id).map(|x| x["allowedForLimited"].clone());
+    assert_eq!((flag("grok"), flag("claude-code")), (Some(json!(true)), Some(json!(false))), "{o}");
+
+    // A phone with full access is unaffected: any agent, and an omitted agent whatever the host's default is
+    // (which is still the disallowed claude-code here).
+    let full = phone();
+    let fid = join_remote(&a, &full, "full-agents").await;
+    a.state.mesh.approve(&fid).await.unwrap();
+    until("the full phone is online", 10, || full.client.status()["phase"] == "online").await;
+    for agent in [Some("claude-code"), Some("codex"), None] {
+        gw(&a, &fid, "remote.create_code_session", mk(agent)).await.unwrap_or_else(|e| panic!("a full phone, agent {agent:?}: {e:#}"));
+    }
+}
+
+/// PR 4 note 4, phone side (defence in depth for an honest phone, not the control): a scoped phone does not stay on a gateway
+/// whose Hello lacks scope-hops, and comes back once it announces the bit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scoped_phone_does_not_stay_on_a_gateway_without_scope_hops() {
+    let a = node("alpha-phonehop");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let (p, pid) = scoped_phone(&a, "own", "own-phonehop").await;
+    a.state.mesh.pretend_pre_hops(true);
+    let before = a.state.mesh.phone_sessions_for_test();
+    a.state.mesh.drop_remote(&pid);
+    until("the phone dials the gateway again", 60, || a.state.mesh.phone_sessions_for_test() > before).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_ne!(p.client.status()["phase"], "online", "a scoped phone stayed on a gateway without scope-hops");
+    a.state.mesh.pretend_pre_hops(false);
+    until("it returns once the gateway announces the bit", 60, || p.client.status()["phase"] == "online").await;
+}

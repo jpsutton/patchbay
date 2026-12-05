@@ -2547,6 +2547,13 @@ async fn code_auto_title(state: &AppState, id: String) -> CmdResult<String> {
 }
 
 async fn code_start_local(state: &AppState, id: String) -> anyhow::Result<()> {
+    code_start_as(state, id, false).await
+}
+
+/// `limited`: a limited phone's start; the agent is re-judged on the row the session is launched from.
+async fn code_start_as(state: &AppState, id: String, limited: bool) -> anyhow::Result<()> {
+    #[cfg(test)]
+    hold_point(state, "start").await;
     ensure_local_host(state, &id)?;
     if state.db.get_code_session(&id)?.is_some_and(|s| s.archived_at.is_some()) {
         anyhow::bail!("this session is archived; restore it first");
@@ -2572,7 +2579,7 @@ async fn code_start_local(state: &AppState, id: String) -> anyhow::Result<()> {
     // of adding a second copy below it.
     sink(code::acp::Envelope { code_session_id: id.clone(), event: code::acp::CodeEvent::Restarting {} });
     // `start` may block briefly while a previous agent for this session shuts down.
-    tokio::task::spawn_blocking(move || code.start(sink, db, &dir, &id, message_bridge)).await??;
+    tokio::task::spawn_blocking(move || code.start_as(sink, db, &dir, &id, message_bridge, limited)).await??;
     Ok(())
 }
 
@@ -2856,6 +2863,22 @@ async fn code_prompt_local(
     prompt_id: Option<String>,
     force: bool,
 ) -> anyhow::Result<code::acp::Delivery> {
+    code_prompt_as(state, id, text, attachment_ids, mentions, origin, prompt_id, force, false).await
+}
+
+/// `limited`: a limited phone's prompt; a start it causes re-judges the agent on the row it launches from.
+#[allow(clippy::too_many_arguments)]
+async fn code_prompt_as(
+    state: &AppState,
+    id: String,
+    text: String,
+    attachment_ids: Vec<String>,
+    mentions: Vec<String>,
+    origin: String,
+    prompt_id: Option<String>,
+    force: bool,
+    limited: bool,
+) -> anyhow::Result<code::acp::Delivery> {
     ensure_local_host(state, &id)?;
     let prefs = prefs::load(&state.db);
     // The session's own account, and no other: a report recorded under a different account's
@@ -2882,7 +2905,7 @@ async fn code_prompt_local(
     }
     // An idle session may have no live agent process; start it so the message can run.
     if !state.code.is_running(&id) {
-        code_start_local(state, id.clone()).await?;
+        code_start_as(state, id.clone(), limited).await?;
     }
     // Stage 6d: one prompt boundary for team seats (dispatch brief, team_send → send_agent_message,
     // create brief, seat swap handoff, mesh agent message, human prompts). Agent-origin text is
@@ -2952,6 +2975,13 @@ async fn code_prompt_local(
         origin,
         attachments: serde_json::to_value(&atts)?,
     };
+    // The agent may have been switched since the host's check (a prompt prepared over several awaits): a limited phone's
+    // prompt is judged once more on the stored agent right before delivery, with no await between this and the send.
+    #[cfg(test)]
+    hold_point(state, "prompt").await;
+    if limited {
+        gateway::limited_may_steer(&state.db, &id)?;
+    }
     let delivery = state.code.prompt(&id, msg, force).await?;
     if note.is_some() {
         state.db.with_conn(|c| c.execute("DELETE FROM settings WHERE key = ?1", [&note_key]))?;
@@ -4150,7 +4180,7 @@ async fn code_fork(state: &AppState, id: String, ordinal: Option<usize>, preview
         let new_id = made["id"].as_str().ok_or_else(|| CmdError("the host returned no session".into()))?;
         return wait_for_session_row(state, new_id, &host).await;
     }
-    Ok(code_fork_local(state, &id, ordinal, preview).await?)
+    Ok(code_fork_local(state, &id, ordinal, preview, false).await?)
 }
 
 /// Data dirs whose forks a test answers itself (no agent runs in tests to copy a conversation). Keyed by the state's
@@ -4179,6 +4209,33 @@ impl Drop for FakeFork {
     }
 }
 
+/// Data dirs whose next `code.start` (or prompt delivery) waits for a test between the host's check and the act (tests):
+/// `(point, data dir, reached, release)`.
+#[cfg(test)]
+type Hold = (&'static str, std::path::PathBuf, std::sync::Arc<tokio::sync::Notify>, std::sync::Arc<tokio::sync::Notify>);
+#[cfg(test)]
+static HOLDS: std::sync::Mutex<Vec<Hold>> = std::sync::Mutex::new(Vec::new());
+
+/// Hold the next start (`"start"`) or prompt delivery (`"prompt"`) in `data_dir`'s state; returns `(reached, release)`.
+#[cfg(test)]
+pub(crate) fn hold_next_in(point: &'static str, data_dir: &std::path::Path) -> (std::sync::Arc<tokio::sync::Notify>, std::sync::Arc<tokio::sync::Notify>) {
+    let pair = (std::sync::Arc::new(tokio::sync::Notify::new()), std::sync::Arc::new(tokio::sync::Notify::new()));
+    HOLDS.lock().unwrap_or_else(|e| e.into_inner()).push((point, data_dir.to_path_buf(), pair.0.clone(), pair.1.clone()));
+    pair
+}
+
+#[cfg(test)]
+async fn hold_point(state: &AppState, point: &'static str) {
+    let hold = {
+        let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        holds.iter().position(|h| h.0 == point && h.1 == state.data_dir).map(|i| holds.remove(i))
+    };
+    if let Some((_, _, reached, release)) = hold {
+        reached.notify_one();
+        release.notified().await;
+    }
+}
+
 async fn fork_agent_session(state: &AppState, id: &str, ordinal: Option<usize>, preview: String) -> anyhow::Result<String> {
     #[cfg(test)]
     if FAKE_FORK_DIRS.lock().unwrap_or_else(|e| e.into_inner()).contains(&state.data_dir) {
@@ -4187,9 +4244,14 @@ async fn fork_agent_session(state: &AppState, id: &str, ordinal: Option<usize>, 
     state.code.fork(id, ordinal, preview).await
 }
 
-async fn code_fork_local(state: &AppState, id: &str, ordinal: Option<usize>, preview: String) -> anyhow::Result<CodeSession> {
+/// `limited`: the fork is for a phone limited to a scope. The agent it may fork is judged on the very row the new
+/// session is created from (one snapshot), so an agent switched meanwhile can't be forked into.
+async fn code_fork_local(state: &AppState, id: &str, ordinal: Option<usize>, preview: String, limited: bool) -> anyhow::Result<CodeSession> {
     ensure_local_host(state, id)?;
     let src = state.db.get_code_session(id)?.ok_or_else(|| anyhow::anyhow!("no session {id}"))?;
+    if limited {
+        gateway::limited_agent_allowed(&state.db, Some(&src.agent))?;
+    }
     let agent_session = fork_agent_session(state, id, ordinal, preview).await?;
     let s = state.db.create_code_session(&src.cwd, src.model_ref.as_deref(), &src.agent, &src.permission_mode)?;
     state.db.update_code_session(&s.id, Some(&agent_session), None, None)?;
@@ -4474,7 +4536,10 @@ impl mesh::RpcHandler for MeshRpc {
         }
         let id = || param(&p, "id").map(str::to_owned);
         match method.as_str() {
-            "code.start" => code_start_local(state, id()?).await.map(|_| Value::Null),
+            "code.start" => {
+                let limited = gateway::origin_is_limited(&state.db, &p)?;
+                code_start_as(state, id()?, limited).await.map(|_| Value::Null)
+            }
             "code.is_running" => Ok(json!(state.code.is_running(&id()?))),
             "code.attach" if p["catchUp"] == true => Ok(code_attach_catch_up(state, &id()?, p["history"] == true)),
             "code.history" => {
@@ -4513,7 +4578,8 @@ impl mesh::RpcHandler for MeshRpc {
                 let origin = p["origin"].as_str().map(str::to_owned).unwrap_or(from);
                 let prompt_id = p["promptId"].as_str().map(str::to_owned);
                 let force = p["force"].as_bool().unwrap_or(false);
-                code_prompt_local(state, id()?, text, atts, mentions, origin, prompt_id, force)
+                let limited = gateway::origin_is_limited(&state.db, &p)?;
+                code_prompt_as(state, id()?, text, atts, mentions, origin, prompt_id, force, limited)
                     .await
                     .map(|_| Value::Null)
             }
@@ -4600,7 +4666,9 @@ impl mesh::RpcHandler for MeshRpc {
             "code.fork" => {
                 let ordinal = p["ordinal"].as_u64().map(|o| o as usize);
                 let preview = p["preview"].as_str().unwrap_or_default().to_owned();
-                let forked = code_fork_local(state, &id()?, ordinal, preview).await?;
+                // A fork keeps the source's agent, so a limited phone may fork only what it could start.
+                let limited = gateway::origin_is_limited(&state.db, &p)?;
+                let forked = code_fork_local(state, &id()?, ordinal, preview, limited).await?;
                 // A fork a phone asked for is the phone's (`own` drives only what it owns).
                 if let Some(origin) = p["origin"].as_str() {
                     state.db.set_code_session_owner(&forked.id, &gateway::owner_key(origin))?;

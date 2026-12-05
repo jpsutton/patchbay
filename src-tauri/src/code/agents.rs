@@ -67,6 +67,29 @@ impl AgentKind {
         Self::ALL.into_iter().find(|k| k.id() == id)
     }
 
+    /// Whether a phone limited to a scope (`own`, `read`, `folders`) may start a session with this agent. David's
+    /// decision (row pb-20261202-16, 2026-12-04): Grok, OpenCode, Kilo (they act on nothing without asking) and Patchbay's
+    /// own agent (it reads and searches inside the project unprompted, and says so). Every other agent acts on
+    /// something without asking whatever the approval mode (`ApprovalSetup::gaps`), outside what a limited phone can see.
+    /// David, row pb-20261202-16, 'DAVID DECIDED 2026-12-05 view only': the same list also says which EXISTING sessions
+    /// a limited phone may drive; on any other agent's session it may view, stop and cancel, nothing else.
+    /// Exhaustive on purpose: a new agent does not compile until someone decides.
+    pub(crate) fn allowed_for_limited(self) -> bool {
+        match self {
+            AgentKind::Patchbay | AgentKind::Grok | AgentKind::Opencode | AgentKind::Kilo => true,
+            AgentKind::ClaudeCode | AgentKind::Cursor | AgentKind::Codex | AgentKind::Antigravity => false,
+        }
+    }
+
+    /// The agents a limited phone may start, as a sentence part: "Patchbay, Grok Build, OpenCode or Kilo Code".
+    pub(crate) fn allowed_for_limited_list() -> String {
+        let labels: Vec<&str> = Self::ALL.into_iter().filter(|k| k.allowed_for_limited()).map(Self::label).collect();
+        match labels.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+            _ => labels.join(""),
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             AgentKind::Patchbay => "Patchbay",
@@ -3002,6 +3025,21 @@ time.sleep(60)
             let gaps = codex_gaps_for(Some("auto"), true, Some(Path::new(r"C:\any"))).join(" ");
             assert!(gaps.contains("Windows"), "{gaps}");
         }
+    }
+
+    /// David's decision (row pb-20261202-16, 2026-12-04; 'DAVID DECIDED 2026-12-05 view only' for existing sessions): a
+    /// phone limited to a scope may start, and drive, Grok, OpenCode, Kilo and Patchbay's own agent. Pinned against `ApprovalSetup::for_agent`: an agent whose gap list changes, or a new agent,
+    /// fails here until the list is decided again.
+    #[test]
+    fn a_limited_phone_may_start_only_the_agents_david_allowed() {
+        let allowed: Vec<AgentKind> = AgentKind::ALL.into_iter().filter(|k| k.allowed_for_limited()).collect();
+        assert_eq!(allowed, [AgentKind::Patchbay, AgentKind::Grok, AgentKind::Opencode, AgentKind::Kilo]);
+        for kind in AgentKind::ALL {
+            let gaps = !ApprovalSetup::for_agent(kind).gaps.is_empty();
+            // Allowed means: no gap at all, or Patchbay's own (its gap is reads inside the project, and the dialog says so).
+            assert_eq!(kind.allowed_for_limited(), !gaps || kind == AgentKind::Patchbay, "{kind:?}: gaps = {gaps}");
+        }
+        assert_eq!(AgentKind::allowed_for_limited_list(), "Patchbay, Grok Build, OpenCode or Kilo Code");
     }
 
     /// The header says what is true in each state: Ask asks for edits and network; Approve all
