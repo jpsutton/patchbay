@@ -757,6 +757,39 @@ struct Unsaved {
 /// Unsaved rotations by config directory. Lost if Patchbay quits before a retry saves them.
 static UNSAVED: std::sync::Mutex<BTreeMap<PathBuf, Unsaved>> = std::sync::Mutex::new(BTreeMap::new());
 
+/// Held while this process rotates a login. The app and a daemon are two processes with a cache each: both
+/// can find one login stale, and both rotate it, the second one spending a refresh token the first
+/// already replaced (and the second's write is then refused, but the rotation is wasted). One at a time,
+/// and the one that waited looks at the store again before rotating anything.
+struct RefreshFlock(#[allow(dead_code)] Option<std::fs::File>);
+
+async fn refresh_flock(dir: &Path) -> RefreshFlock {
+    #[cfg(unix)]
+    {
+        use sha2::{Digest, Sha256};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        let name = format!("patchbay-claude-refresh-{}.lock", &hex::encode(Sha256::digest(dir.as_os_str().as_bytes()))[..16]);
+        let Ok(file) = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(std::env::temp_dir().join(name)) else {
+            return RefreshFlock(None);
+        };
+        for _ in 0..600 {
+            // SAFETY: flock on a descriptor this function owns.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return RefreshFlock(Some(file));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+    // shortcut: after 60 s (or on Windows, where there is no flock here) the refresh goes on unserialised; the
+    // write is still refused over a login that moved on, so the cost is one wasted rotation. Upgrade: a Windows lock.
+    RefreshFlock(None)
+}
+
+/// Test hook: runs right after the first read of the store, where another process could rotate the login.
+#[cfg(test)]
+static AFTER_FIRST_READ: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> = std::sync::Mutex::new(None);
+
 async fn token_from(dir: &Path, setting: Option<&str>) -> Result<String> {
     let (store, root, stored) = Store::load(dir, setting).await?;
     let unsaved = UNSAVED.lock().unwrap_or_else(|e| e.into_inner()).remove(dir);
@@ -767,13 +800,30 @@ async fn token_from(dir: &Path, setting: Option<&str>) -> Result<String> {
             save(dir, &store, root.clone(), &u.spent, &u.access, &u.refresh, u.expires_at).await;
             (u.access, u.refresh, u.expires_at)
         }
-        _ => (stored.access_token, stored.refresh_token.clone(), stored.expires_at),
+        _ => (stored.access_token.clone(), stored.refresh_token.clone(), stored.expires_at),
     };
     if expires_at - now_ms() > REFRESH_SKEW_MS {
         cache_set(dir, access.clone(), expires_at);
         return Ok(access);
     }
 
+    #[cfg(test)]
+    if let Some(hook) = AFTER_FIRST_READ.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        hook();
+    }
+    let _one_at_a_time = refresh_flock(dir).await;
+    // Another process may have rotated the login while this one waited: its login stands, nothing is rotated again.
+    let (store, root, stored, refresh) = match Store::load(dir, setting).await {
+        Ok((s, r, now)) if now.refresh_token != stored.refresh_token => {
+            if now.expires_at - now_ms() > REFRESH_SKEW_MS {
+                cache_set(dir, now.access_token.clone(), now.expires_at);
+                return Ok(now.access_token);
+            }
+            let refresh = now.refresh_token.clone();
+            (s, r, now, refresh)
+        }
+        _ => (store, root, stored, refresh),
+    };
     let tokens = refresh_http(&refresh).await?;
     let expires_at_ms = now_ms() + tokens.expires_in.saturating_mul(1000);
     let rotated = tokens.refresh_token.unwrap_or(refresh);
@@ -1509,6 +1559,45 @@ mod tests {
         server.join().unwrap();
         clear_cache();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Another process rotated the login between this one's first read and its refresh: that login is used,
+    /// no refresh call goes out and nothing is written.
+    #[tokio::test]
+    async fn a_login_another_process_just_rotated_is_used_not_rotated_again() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_cache();
+        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".credentials.json");
+        write_creds(&path, "stale", "old-refresh", now_ms() - 1000);
+        let rewrite = path.clone();
+        *AFTER_FIRST_READ.lock().unwrap() = Some(Box::new(move || write_creds(&rewrite, "their-access", "their-refresh", now_ms() + 3_600_000)));
+        // SAFETY: serialised by TEST_LOCK; no refresh may be made, so the endpoint is unreachable on purpose.
+        unsafe { std::env::set_var("PATCHBAY_CLAUDE_TOKEN_URL", "http://127.0.0.1:9/never") };
+        let got = access_token(dir.to_str()).await;
+        unsafe { std::env::remove_var("PATCHBAY_CLAUDE_TOKEN_URL") };
+        *AFTER_FIRST_READ.lock().unwrap() = None;
+        assert_eq!(got.unwrap(), "their-access");
+        let stored: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(stored["claudeAiOauth"]["refreshToken"], "their-refresh", "their login was left as it is");
+        clear_cache();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two refreshes of one login in two processes (two descriptors here) run one at a time.
+    #[tokio::test]
+    async fn a_second_refresh_of_one_login_waits_for_the_first() {
+        let dir = std::env::temp_dir().join(format!("pb-claude-flock-{}", crate::db::new_id()));
+        let first = refresh_flock(&dir).await;
+        assert!(first.0.is_some(), "the lock was taken");
+        let blocked = tokio::time::timeout(std::time::Duration::from_millis(300), refresh_flock(&dir)).await;
+        assert!(blocked.is_err(), "the second waits while the first is held");
+        let other = tokio::time::timeout(std::time::Duration::from_secs(2), refresh_flock(&dir.join("other"))).await;
+        assert!(other.is_ok(), "another login is not held up");
+        drop(first);
+        let second = tokio::time::timeout(std::time::Duration::from_secs(3), refresh_flock(&dir)).await.expect("the second proceeds once the first is released");
+        assert!(second.0.is_some());
     }
 
     #[test]
