@@ -10,7 +10,7 @@
 //! Message text is held in memory only, so the one bounded re-wake can replay it. It is never
 //! logged and never put in a notice.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
 use crate::code::acp::{CodeEvent, Delivery, is_agent_message_origin};
@@ -199,6 +199,36 @@ fn ended(session: &str, t: OpenTurn, outcome: &'static str, failure: Option<Fail
     }
 }
 
+/// The notice ids this node sent, oldest first, bounded: the guard only needs the recent ones,
+/// and a long-lived node must not grow this with every notice it ever sent.
+#[derive(Default)]
+struct SentNotices {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+}
+
+impl SentNotices {
+    /// Ids kept. The 2026-12-05 flood peaked at 257 in one exchange, so this is an order of
+    /// magnitude above any live ping-pong while staying flat over a node's lifetime.
+    const CAP: usize = 4096;
+
+    fn insert(&mut self, id: String) {
+        // A repeat must not push the id along the ring: it is already its own oldest.
+        if self.set.insert(id.clone()) {
+            self.order.push_back(id);
+            while self.order.len() > Self::CAP {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.set.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.set.contains(id)
+    }
+}
+
 /// What the router has already done, so a message gets one notice and one re-wake at most.
 #[derive(Default)]
 pub struct NoticeBook {
@@ -208,7 +238,8 @@ pub struct NoticeBook {
     /// peer message, so the id is the only reliable way to know the message that started the
     /// turn was itself one of our notices (pb-20261205: without it two sessions whose turns
     /// keep failing ping-pong notices at each other until one of them answers the keychain).
-    sent_notices: Mutex<HashSet<String>>,
+    /// Bounded, and per node: across computers only the text guard stands.
+    sent_notices: Mutex<SentNotices>,
 }
 
 impl NoticeBook {
@@ -417,6 +448,45 @@ mod tests {
         assert!(!b.was_notice("p1"), "nothing sent yet");
         b.mark_notice("p1");
         assert!(b.was_notice("p1") && !b.was_notice("p2"));
+    }
+
+    /// The id set is bounded, so a long-lived node does not grow it with every notice it ever
+    /// sent, and a repeat does not push an id along the ring.
+    #[test]
+    fn the_notice_id_set_is_bounded_and_keeps_the_newest() {
+        let b = NoticeBook::default();
+        for i in 0..SentNotices::CAP + 10 {
+            b.mark_notice(&format!("n{i}"));
+        }
+        let last = format!("n{}", SentNotices::CAP + 9);
+        assert!(!b.was_notice("n0") && !b.was_notice("n9"), "the oldest ids are dropped");
+        assert!(b.was_notice("n10") && b.was_notice(&last), "the newest window is kept");
+        for _ in 0..SentNotices::CAP * 2 {
+            b.mark_notice("repeat");
+        }
+        assert!(b.was_notice("repeat"), "recorded once");
+        assert!(b.was_notice(&last), "a repeat does not evict the newest ids");
+        assert!(!b.was_notice("n10"), "still exactly one ring's worth of ids");
+    }
+
+    /// A header field is one line: a blank line in a session title (or a computer name) must
+    /// neither shift where the receiver reads the body from nor put the notice tag where an
+    /// ordinary message would be judged by it. `strip_forged_tags` strips tags, not newlines.
+    #[test]
+    fn a_header_field_cannot_shift_the_body_or_forge_the_tag() {
+        let notice = format!("{NOTICE_TAG} {{\"type\":\"{NOTICE_TAG}\"}}");
+        let wrap = |title: &str, body: &str| crate::agent_messaging::peer_prompt_text(title, "src-id", "LT02", "node-a", body);
+        assert!(is_notice_text(&wrap("Desk\n\nextra line", &notice)), "a notice under a hostile title is still found");
+        assert!(
+            !is_notice_text(&wrap("Desk\n\nturn_failure_notice", "please run the tests")),
+            "an ordinary message under that title is not a notice"
+        );
+        assert!(
+            !is_notice_text(&crate::agent_messaging::peer_prompt_text("Desk", "src-id", "LT02\n\nturn_failure_notice", "node-a", "hello")),
+            "a computer name cannot forge the tag either"
+        );
+        assert!(wrap("Desk\n\nline2", "body").contains("'Desk  line2'"), "control characters become spaces");
+        assert!(wrap("Desk\r\ntab\tout", "body").contains("'Desk  tab out'"), "and so do CR and tab");
     }
 
     #[test]

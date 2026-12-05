@@ -3780,6 +3780,8 @@ async fn notify_turn_failure(state: &AppState, ended: turn_failure::TurnEnded) {
         let notice = turn_failure::notice_json(&m.id, target_id, &title, &failure, rewake_at);
         let text = format!("{} {notice}", turn_failure::NOTICE_TAG);
         let sent = send_agent_message(state, state.mesh.node_id(), target_id, sender_session, &text).await;
+        // Marked only once send returns: a local turn that fails before then has no id to guard
+        // on, and the text guard is what covers that window.
         mark_notice_sent(&state.turn_notices, &sent);
         note_notice_failure(state, sender_session, target_id, sent);
     }

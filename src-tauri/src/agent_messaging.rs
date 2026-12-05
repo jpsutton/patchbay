@@ -861,6 +861,10 @@ pub(crate) fn delivery_note(delivery: &str) -> &'static str {
 /// The prompt text a peer message is delivered as: the sender's header line, the body, and the
 /// reply footer. THE one builder — `send_agent_message` and the loop-guard tests in
 /// `turn_failure.rs` both use it, so the guard cannot drift from the shape it has to recognise.
+///
+/// Every header field is one line: the receiver finds the body at the first blank line, so a
+/// control character in a session title or a computer name would shift it — and would let a
+/// title forge the header or the reply footer framing. The message body keeps its newlines.
 pub(crate) fn peer_prompt_text(
     source_title: &str,
     source_session_id: &str,
@@ -868,9 +872,15 @@ pub(crate) fn peer_prompt_text(
     from_node: &str,
     message: &str,
 ) -> String {
+    let one_line = |s: &str| -> String { s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect() };
     format!(
         "Patchbay agent message from Code session '{}' ({}) on {} ({}):\n\n{}\n\nTo reply, use the Patchbay send_agent_message tool and target session {}. Do not resend just because a prior delivery was queued or steered — that means it was accepted. Only message them when you have new information.",
-        source_title, source_session_id, source_node, from_node, message, source_session_id
+        one_line(source_title),
+        one_line(source_session_id),
+        one_line(source_node),
+        one_line(from_node),
+        message,
+        one_line(source_session_id)
     )
 }
 
