@@ -7,12 +7,16 @@
 //! authentication set, `ntlm_theft`). Before one of those, the folder is scanned here, and a hit means
 //! the click copies the path instead (`desktop::click`).
 //!
-//! The scan is one folder, not recursive, local only (a folder that is itself a network location is
-//! refused unread), reads at most [`MAX_FILE_BYTES`] of each file of those types, and looks at no more
-//! than [`MAX_ENTRIES`] directory entries. It FAILS CLOSED: anything it cannot judge (a folder it cannot
-//! list, a file that is a link, too big or unreadable, too many entries) is a refusal. "Local" is
-//! judged by the folder's text: a folder on a mapped network drive letter is scanned like a local one.
-//! Subfolders are not looked into, so a subfolder's own `desktop.ini` is not read.
+//! The scan is one folder, local only (a folder that is itself a network location is refused unread),
+//! reads at most [`MAX_FILE_BYTES`] of each file of those types, and looks at no more than
+//! [`MAX_ENTRIES`] directory entries (subfolders count). It FAILS CLOSED: anything it cannot judge (a
+//! folder it cannot list, a file that is a link, too big or unreadable, too many entries) is a refusal.
+//! "Local" is judged by the folder's text; the click hands this the resolved path, where a mapped
+//! network drive or a junction to a share already reads as a `\\?\UNC\` path.
+//!
+//! One level down is read in one case only: Explorer draws a subfolder's icon from that subfolder's own
+//! `desktop.ini` when the subfolder is marked read-only or system, so such a subfolder's `desktop.ini`
+//! is judged like the folder's own files. Nothing deeper, and nothing from an unmarked subfolder.
 
 use std::io::Read;
 use std::path::Path;
@@ -26,19 +30,47 @@ pub const MAX_FILE_BYTES: u64 = 64 * 1024;
 /// Look at no more directory entries than this; a bigger folder is refused rather than half-read.
 pub const MAX_ENTRIES: usize = 4096;
 
+/// Windows file attributes that make Explorer read a folder's own `desktop.ini` for its icon.
+const ATTR_READONLY: u32 = 0x1;
+const ATTR_SYSTEM: u32 = 0x4;
+
+/// The Windows file attributes of a directory entry (the entry itself, a link is not followed).
+type Attributes = dyn Fn(&std::fs::DirEntry, &std::fs::Metadata) -> u32;
+
+/// The real attributes: on Windows what the file system says, elsewhere none. The scan only runs on
+/// Windows, so elsewhere no subfolder is ever read.
+fn real_attributes(_entry: &std::fs::DirEntry, meta: &std::fs::Metadata) -> u32 {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        0
+    }
+}
+
 /// Why revealing or opening `dir` must not go ahead, or `None` when the scan found nothing.
 pub fn refuse_reason(dir: &Path) -> Option<String> {
     refuse_reason_with(dir, MAX_ENTRIES, MAX_FILE_BYTES)
 }
 
 fn refuse_reason_with(dir: &Path, max_entries: usize, max_bytes: u64) -> Option<String> {
-    match scan(dir, max_entries, max_bytes) {
+    refuse_reason_attrs(dir, max_entries, max_bytes, &real_attributes)
+}
+
+/// [`refuse_reason`] with the limits and the attribute reader handed in, so a test can plant a
+/// "read-only subfolder" on a file system that has no such attribute.
+fn refuse_reason_attrs(dir: &Path, max_entries: usize, max_bytes: u64, attrs: &Attributes) -> Option<String> {
+    match scan(dir, max_entries, max_bytes, attrs) {
         Ok(found) => found,
         Err(e) => Some(format!("could not scan the folder: {e}")),
     }
 }
 
-fn scan(dir: &Path, max_entries: usize, max_bytes: u64) -> std::io::Result<Option<String>> {
+fn scan(dir: &Path, max_entries: usize, max_bytes: u64, attrs: &Attributes) -> std::io::Result<Option<String>> {
     // Never list a network folder: reading it is what connects. Lexical, calls nothing.
     if patchbay_agent::foreign_location(Path::new(""), dir) {
         return Ok(Some("the folder is on another machine".into()));
@@ -53,30 +85,55 @@ fn scan(dir: &Path, max_entries: usize, max_bytes: u64) -> std::io::Result<Optio
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
         // Win32 drops trailing dots and spaces from a name, so `a.scf.` is `a.scf` to the shell.
         let name = name.trim_end_matches(['.', ' ']);
+        // A subfolder (or a link standing for one) marked read-only or system gets its icon from its own
+        // `desktop.ini`. A link cannot be read through safely, so a marked one refuses.
+        let kind = entry.file_type()?;
+        if (kind.is_dir() || kind.is_symlink()) && attrs(&entry, &entry.metadata()?) & (ATTR_READONLY | ATTR_SYSTEM) != 0 {
+            if kind.is_symlink() {
+                return Ok(Some(format!("{name} is a link marked read-only or system")));
+            }
+            let label = format!("{name}/desktop.ini");
+            match judge_file(&entry.path().join("desktop.ini"), &label, max_bytes) {
+                Ok(Some(why)) => return Ok(Some(why)),
+                Ok(None) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
         // Not `Path::extension`, which reads `.scf` (no stem) as having none.
         let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
         if name != "desktop.ini" && !ICON_FILES.contains(&ext) {
             continue;
         }
-        let kind = entry.file_type()?;
-        if kind.is_symlink() {
-            // Reading it would follow it, possibly off this machine.
-            return Ok(Some(format!("{name} is a link")));
+        if let Some(why) = judge_file(&entry.path(), name, max_bytes)? {
+            return Ok(Some(why));
         }
-        if !kind.is_file() {
-            continue;
-        }
-        if entry.metadata()?.len() > max_bytes {
-            return Ok(Some(format!("{name} is larger than {max_bytes} bytes")));
-        }
-        let mut bytes = Vec::new();
-        std::fs::File::open(entry.path())?.take(max_bytes + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > max_bytes {
-            return Ok(Some(format!("{name} is larger than {max_bytes} bytes")));
-        }
-        if names_remote_location(&bytes) {
-            return Ok(Some(format!("{name} names another machine")));
-        }
+    }
+    Ok(None)
+}
+
+/// Judge one file: a link, a file too big to read, or one that names another machine refuses. Not
+/// being a regular file (a folder with the name) is nothing to read. An error (not found included) is
+/// the caller's to decide.
+fn judge_file(path: &Path, name: &str, max_bytes: u64) -> std::io::Result<Option<String>> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        // Reading it would follow it, possibly off this machine.
+        return Ok(Some(format!("{name} is a link")));
+    }
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    if meta.len() > max_bytes {
+        return Ok(Some(format!("{name} is larger than {max_bytes} bytes")));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Ok(Some(format!("{name} is larger than {max_bytes} bytes")));
+    }
+    if names_remote_location(&bytes) {
+        return Ok(Some(format!("{name} names another machine")));
     }
     Ok(None)
 }
@@ -287,13 +344,118 @@ mod tests {
         assert_eq!(refuse_reason(&sub), None);
     }
 
-    /// One folder, not recursive: a planted file one level down is not looked at.
+    /// A planted file one level down is not looked at, and neither is an unmarked subfolder's `desktop.ini`.
     #[test]
-    fn a_subfolder_is_not_scanned() {
+    fn an_unmarked_subfolder_is_not_scanned() {
         let dir = folder(&[]);
         std::fs::create_dir(dir.join("deeper")).unwrap();
         std::fs::write(dir.join("deeper").join("a.scf"), br"IconFile=\\203.0.113.1\x.ico").unwrap();
+        std::fs::write(dir.join("deeper").join("desktop.ini"), br"IconResource=\\203.0.113.1\x.ico,0").unwrap();
         assert_eq!(refuse_reason(&dir), None);
+        assert_eq!(refuse_reason_attrs(&dir, MAX_ENTRIES, MAX_FILE_BYTES, &|_, _| 0), None);
+    }
+
+    const REMOTE_INI: &[u8] = br"[.ShellClassInfo]
+IconResource=\\203.0.113.1\x.ico,0
+";
+
+    /// The classic variant: one planted subfolder marked read-only or system, whose own `desktop.ini`
+    /// names a share. The attribute reader is injected, since only Windows has the attributes.
+    #[test]
+    fn a_marked_subfolder_has_its_desktop_ini_judged() {
+        let marked = |name: &'static str, attr: u32| move |e: &std::fs::DirEntry, _: &std::fs::Metadata| if e.file_name() == name { attr } else { 0 };
+        let dir = folder(&[("notes.txt", b"x")]);
+        std::fs::create_dir(dir.join("planted")).unwrap();
+        std::fs::write(dir.join("planted").join("desktop.ini"), REMOTE_INI).unwrap();
+        let scan = |attrs: &Attributes| refuse_reason_attrs(&dir, MAX_ENTRIES, MAX_FILE_BYTES, attrs);
+        for attr in [ATTR_READONLY, ATTR_SYSTEM, ATTR_READONLY | ATTR_SYSTEM, 0x2 | ATTR_SYSTEM] {
+            assert!(scan(&marked("planted", attr)).is_some_and(|w| w.contains("planted/desktop.ini names another machine")), "attr {attr:#x}");
+        }
+        // Hidden or archive alone does not make Explorer read it.
+        assert_eq!(scan(&marked("planted", 0x2 | 0x20)), None);
+        assert_eq!(scan(&marked("other", ATTR_READONLY)), None, "another folder's mark is not this folder's");
+
+        // Marked, with nothing to read or nothing remote: allowed.
+        let quiet = folder(&[]);
+        std::fs::create_dir(quiet.join("empty")).unwrap();
+        std::fs::create_dir(quiet.join("local")).unwrap();
+        std::fs::write(quiet.join("local").join("desktop.ini"), b"[.ShellClassInfo]\r\nIconResource=C:\\x.ico,0\r\n").unwrap();
+        let both = |e: &std::fs::DirEntry, _: &std::fs::Metadata| if e.path().is_dir() { ATTR_READONLY } else { 0 };
+        assert_eq!(refuse_reason_attrs(&quiet, MAX_ENTRIES, MAX_FILE_BYTES, &both), None);
+
+        // Marked, but what is inside cannot be judged: refused (too big; a folder named desktop.ini is nothing to read).
+        let big = folder(&[]);
+        std::fs::create_dir(big.join("sub")).unwrap();
+        std::fs::write(big.join("sub").join("desktop.ini"), vec![b'x'; MAX_FILE_BYTES as usize + 1]).unwrap();
+        assert!(refuse_reason_attrs(&big, MAX_ENTRIES, MAX_FILE_BYTES, &both).is_some_and(|w| w.contains("larger than")));
+        let odd = folder(&[]);
+        std::fs::create_dir_all(odd.join("sub").join("desktop.ini")).unwrap();
+        assert_eq!(refuse_reason_attrs(&odd, MAX_ENTRIES, MAX_FILE_BYTES, &both), None);
+    }
+
+    /// Subfolders count toward the entry cap.
+    #[test]
+    fn subfolders_count_toward_the_entry_cap() {
+        let dir = folder(&[("a.txt", b"x")]);
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        assert!(refuse_reason_attrs(&dir, 1, MAX_FILE_BYTES, &|_, _| 0).is_some_and(|w| w.contains("more than 1 entries")));
+        assert_eq!(refuse_reason_attrs(&dir, 2, MAX_FILE_BYTES, &|_, _| 0), None);
+    }
+
+    /// Elsewhere there are no such attributes, so nothing below the folder is ever read: unchanged.
+    #[cfg(not(windows))]
+    #[test]
+    fn off_windows_a_subfolder_is_never_read() {
+        let dir = folder(&[]);
+        std::fs::create_dir(dir.join("planted")).unwrap();
+        std::fs::write(dir.join("planted").join("desktop.ini"), REMOTE_INI).unwrap();
+        assert_eq!(refuse_reason(&dir), None);
+    }
+
+    /// Windows: a really read-only subfolder, as `attrib +r` makes it. Run by the Windows leg only.
+    #[cfg(windows)]
+    #[test]
+    fn a_read_only_subfolder_on_windows_has_its_desktop_ini_judged() {
+        let dir = folder(&[]);
+        let sub = dir.join("planted");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("desktop.ini"), REMOTE_INI).unwrap();
+        assert_eq!(refuse_reason(&dir), None, "unmarked: not read");
+        let mut perms = std::fs::metadata(&sub).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&sub, perms).unwrap();
+        let why = refuse_reason(&dir);
+        let mut perms = std::fs::metadata(&sub).unwrap().permissions();
+        perms.set_readonly(false);
+        std::fs::set_permissions(&sub, perms).unwrap();
+        assert!(why.is_some_and(|w| w.contains("planted/desktop.ini names another machine")), "marked: judged");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_marked_subfolder_that_cannot_be_read_or_is_a_link_refuses() {
+        use std::os::unix::fs::PermissionsExt;
+        let both = |_: &std::fs::DirEntry, _: &std::fs::Metadata| ATTR_READONLY;
+        // desktop.ini is a link.
+        let linked = folder(&[("target.txt", b"x")]);
+        std::fs::create_dir(linked.join("sub")).unwrap();
+        std::os::unix::fs::symlink(linked.join("target.txt"), linked.join("sub").join("desktop.ini")).unwrap();
+        assert!(refuse_reason_attrs(&linked, MAX_ENTRIES, MAX_FILE_BYTES, &both).is_some_and(|w| w.contains("sub/desktop.ini is a link")));
+        // desktop.ini cannot be read.
+        let locked = folder(&[]);
+        std::fs::create_dir(locked.join("sub")).unwrap();
+        std::fs::write(locked.join("sub").join("desktop.ini"), b"[.ShellClassInfo]").unwrap();
+        std::fs::set_permissions(locked.join("sub").join("desktop.ini"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(locked.join("sub").join("desktop.ini")).is_err() {
+            assert!(refuse_reason_attrs(&locked, MAX_ENTRIES, MAX_FILE_BYTES, &both).is_some_and(|w| w.contains("could not scan")));
+        }
+        // The subfolder itself is a link marked read-only or system.
+        let target = folder(&[]);
+        let holder = folder(&[]);
+        std::os::unix::fs::symlink(&target, holder.join("sub")).unwrap();
+        assert!(refuse_reason_attrs(&holder, MAX_ENTRIES, MAX_FILE_BYTES, &both).is_some_and(|w| w.contains("is a link marked")));
+        // An unmarked link to a folder is not read through and does not refuse.
+        assert_eq!(refuse_reason_attrs(&holder, MAX_ENTRIES, MAX_FILE_BYTES, &|_, _| 0), None);
     }
 
     #[test]
