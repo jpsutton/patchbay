@@ -716,6 +716,14 @@ impl Mesh {
         self.0.st.lock().unwrap().pre_hops = yes;
     }
 
+    /// Record `features` as the last Hello of `node` without a session behind it (tests): stands for a Hello of a
+    /// connection that was discarded or lost arbitration.
+    #[cfg(test)]
+    pub(crate) fn record_hello_for_test(&self, node: &str, features: &[&str]) {
+        let f: Vec<String> = features.iter().map(|x| (*x).to_owned()).collect();
+        self.0.note_hello_features(node, &f);
+    }
+
     /// Hand this node a message as if `from` had sent it over a session (tests).
     #[cfg(test)]
     pub(crate) fn deliver_for_test(&self, from: &str, m: Msg) {
@@ -991,7 +999,7 @@ impl Inner {
     }
 
     /// Record the features `node`'s LAST Hello announced (local, not synced). Authorization asks this about
-    /// another node's abilities ([`Inner::peer_enforces_scopes`], [`Inner::peer_enforces_observer`]); the flooded
+    /// another node's abilities ([`Inner::session_enforces_scopes`], [`Inner::peer_enforces_observer`]); the flooded
     /// [`LinkReport`] is unsigned and ordered by its sender's clock, so nothing that decides access reads it.
     fn note_hello_features(&self, node_id: &str, features: &[String]) {
         let mut f: Vec<String> = features.to_vec();
@@ -1012,22 +1020,27 @@ impl Inner {
         Some(raw.split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect())
     }
 
-    /// Whether `node`'s last Hello said it can hold a scoped phone ([`enforces_scopes`]).
-    fn peer_enforces_scopes(&self, node_id: &str) -> bool {
+    /// Whether the LIVE session with `node_id` can hold a scoped phone ([`enforces_scopes`] of the Hello that session
+    /// was opened with). Bound to the session in use, not to a node-level record: a connection that lost arbitration
+    /// or was discarded must not vouch for the one that stayed. Not connected reads as unsupported.
+    fn session_enforces_scopes(&self, node_id: &str) -> bool {
+        let st = self.st.lock().unwrap();
         #[cfg(test)]
-        if self.st.lock().unwrap().legacy_peers.contains(node_id) {
+        if st.legacy_peers.contains(node_id) {
             return false;
         }
-        self.last_hello_features(node_id).is_some_and(|f| enforces_scopes(&f))
+        st.sessions.get(node_id).is_some_and(|s| s.scopes_ok)
     }
 
-    /// Whether `node`'s last Hello said it enforces the observer role.
+    /// Whether `node`'s Hello said it enforces the observer role: the live session's when connected, else the last
+    /// one recorded (an offline computer is judged by what it last said; unknown reads as unsupported).
     fn peer_enforces_observer(&self, node_id: &str) -> bool {
         #[cfg(test)]
         if self.st.lock().unwrap().legacy_peers.contains(node_id) {
             return false;
         }
-        self.last_hello_features(node_id).is_some_and(|f| f.iter().any(|x| x == FEATURE_OBSERVER))
+        let live = self.st.lock().unwrap().sessions.get(node_id).map(|s| s.observer_ok);
+        live.unwrap_or_else(|| self.last_hello_features(node_id).is_some_and(|f| f.iter().any(|x| x == FEATURE_OBSERVER)))
     }
 
     /// The computers that have not announced support for removal markers (never seen, or downgraded).
@@ -1701,7 +1714,6 @@ impl Inner {
             if trusted && !theirs.joining {
                 // The last Hello decides: a computer that stops announcing it (a downgrade) is unsupported again.
                 self.note_secret_removal_support(&theirs.node_id, theirs.features.iter().any(|f| f == FEATURE_SECRET_REMOVAL));
-                self.note_hello_features(&theirs.node_id, &theirs.features);
             }
             // A node that asks to join has left, even if its removal never reached us.
             if !trusted || theirs.joining {
@@ -2205,12 +2217,11 @@ impl Inner {
 
     /// A scoped record syncs to every computer, and one that predates scopes would serve the
     /// phone as a full member. So admit one only when every computer has reported it enforces them: its last
-    /// Hello announced [`enforces_scopes`], and it is connected now.
+    /// Hello announced [`enforces_scopes`], and it is connected now (the live session's).
     fn require_scope_support(&self, mesh_id: &str) -> Result<()> {
         let mems = members::list(&self.db)?;
         for m in mems.iter().filter(|m| m.mesh_id == mesh_id && m.node_id != self.me && !m.is_removed() && !m.is_phone()) {
-            let connected = self.st.lock().unwrap().sessions.contains_key(&m.node_id);
-            if !connected || !self.peer_enforces_scopes(&m.node_id) {
+            if !self.session_enforces_scopes(&m.node_id) {
                 bail!("Update {} to this Patchbay version (or newer) before limiting a phone; it hasn't reported support for scopes", m.name);
             }
         }
@@ -2389,6 +2400,9 @@ impl Inner {
                 st.auth_failed.remove(u);
             }
         }
+        // The Hello of the session that won arbitration is the one on record: a connection that lost it, or was
+        // discarded, never describes what this node can do.
+        self.note_hello_features(&node, &features);
         self.check_problem();
         tracing::info!("mesh: connected to {name}{}", via.as_ref().map(|v| format!(" via {v}")).unwrap_or_default());
         self.emit_status();
@@ -2811,7 +2825,7 @@ impl Inner {
     }
 
     fn scopes_supported(&self, node: &str) -> bool {
-        self.st.lock().unwrap().sessions.contains_key(node) && self.peer_enforces_scopes(node)
+        self.session_enforces_scopes(node)
     }
 
     async fn ensure_file(self: Arc<Self>, sha: &str, name: &str, for_phone: Option<(String, Option<String>)>) -> Result<PathBuf> {

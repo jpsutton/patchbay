@@ -8521,6 +8521,9 @@ async fn a_scope_is_not_minted_while_a_computers_last_hello_lacks_scope_hops() {
     b.state.mesh.start();
     reconnected(&a, &bn).await;
     assert!(!a.state.mesh.scopes_supported(&bn), "no scoped call is sent to a computer without the bit");
+    // A record of a Hello that no live session carries (a discarded connection's) does not vouch for the session in use.
+    a.state.mesh.record_hello_for_test(&bn, &["remote-gateway", "observer-role", "member-scopes", "scope-hops"]);
+    assert!(!a.state.mesh.scopes_supported(&bn), "the live session decides, not a node-level record");
     let rec = a.state.mesh.scoped_admission_for_test(&pid, "own");
     let e = a.state.mesh.admit_record_for_test(rec).expect_err("no scope while B's last Hello lacks the bit");
     assert!(format!("{e:#}").contains("hasn't reported support for scopes"), "{e:#}");
