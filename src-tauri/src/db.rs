@@ -311,6 +311,19 @@ END;
     // The root desk of a successor chain (the first desk's id), set on a successor when it is created and
     // kept if `created_by` is later cleared. Local, not mesh-synced. At most 2 unarchived desks per lineage.
     "ALTER TABLE code_sessions ADD COLUMN lineage TEXT;",
+    // Mesh-synced, ADVISORY worker provenance (pb-20261124-09): "this session was created as a worker", so a
+    // computer that takes the session over can recognise it. Presence only; `recorded_at` exists because a
+    // synced row needs one synced cell, and nothing reads it. Read ONLY by `classify_worker` (teams/dispatch.rs)
+    // and nothing that grants authority (cap, depth, mode ceiling, successor checks, messaging): a source-scan
+    // test enforces it. Not the local `worker_spawn_provenance` (its `claimed` bit stays local).
+    r#"
+CREATE TABLE IF NOT EXISTS worker_provenance_synced (
+    session_id TEXT PRIMARY KEY REFERENCES code_sessions(id) ON DELETE CASCADE,
+    recorded_at INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO worker_provenance_synced(session_id, recorded_at)
+    SELECT p.session_id, CAST(strftime('%s','now') AS INTEGER) * 1000 FROM worker_spawn_provenance p;
+"#,
 ];
 
 pub fn now_ms() -> i64 {
@@ -1721,8 +1734,17 @@ impl Db {
 
     /// Record a newly created worker before any launch. Never reset an existing claim.
     pub fn record_worker_provenance(&self, id: &str) -> Result<()> {
-        self.conn().execute("INSERT INTO worker_spawn_provenance(session_id, claimed) VALUES (?1, 0)", [id])?;
+        let conn = self.conn();
+        conn.execute("INSERT INTO worker_spawn_provenance(session_id, claimed) VALUES (?1, 0)", [id])?;
+        // The advisory copy other computers sync (see the migration). Never reset, never read for authority.
+        conn.execute("INSERT OR IGNORE INTO worker_provenance_synced(session_id, recorded_at) VALUES (?1, ?2)", params![id, now_ms()])?;
         Ok(())
+    }
+
+    /// Whether a computer recorded `id` as a worker and that reached this one by sync (or was recorded here).
+    /// ADVISORY: only worker recognition on take-over may read this ([`classify_worker`]); see the migration.
+    pub fn worker_provenance_synced(&self, id: &str) -> Result<bool> {
+        Ok(self.conn().query_row("SELECT 1 FROM worker_provenance_synced WHERE session_id=?1", [id], |_| Ok(())).optional()?.is_some())
     }
 
     pub fn worker_provenance_claimed(&self, id: &str) -> Result<Option<bool>> {
@@ -2500,6 +2522,28 @@ mod tests {
         assert_eq!(second.with_conn(|c| c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))).unwrap(), version);
         assert_eq!(second.with_conn(|c| c.query_row("SELECT sql FROM sqlite_master WHERE name='worker_spawn_provenance'", [], |r| r.get::<_, String>(0))).unwrap(), schema);
         drop(second);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// The migration backfills the synced advisory table from existing local worker rows, and the backfilled
+    /// row reaches peers (it shows up in `ops_since`).
+    #[test]
+    fn worker_provenance_backfill_migrates_existing_workers_and_syncs() {
+        let path = std::env::temp_dir().join(format!("pb-provenance-backfill-{}.sqlite", new_id()));
+        {
+            let conn = Connection::open(&path).unwrap();
+            for sql in &MIGRATIONS[..MIGRATIONS.len() - 1] { conn.execute_batch(sql).unwrap(); }
+            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 1) as i64).unwrap();
+            conn.execute("INSERT INTO code_sessions (id, cwd, title, created_at, updated_at) VALUES ('w1', '/tmp', 't', 1, 1), ('p1', '/tmp', 't', 1, 1)", []).unwrap();
+            conn.execute("INSERT INTO worker_spawn_provenance (session_id, claimed) VALUES ('w1', 1)", []).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert!(db.worker_provenance_synced("w1").unwrap(), "an existing worker is backfilled");
+        assert!(!db.worker_provenance_synced("p1").unwrap(), "an ordinary session is not");
+        let ops = db.with_conn(|c| crate::mesh::sync::ops_since(c, &Default::default(), 10_000)).unwrap().ops;
+        assert!(ops.iter().any(|o| o.t == crate::mesh::sync::WORKER_PROVENANCE_TABLE && o.k == "w1" && o.c == "recorded_at"), "the backfilled row syncs");
+        assert!(!ops.iter().any(|o| o.t == crate::mesh::sync::WORKER_PROVENANCE_TABLE && o.k == "p1"));
+        drop(db);
         let _ = std::fs::remove_file(path);
     }
 

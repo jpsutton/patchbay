@@ -273,7 +273,10 @@ fn classify_worker(
 ) -> Result<WorkerClass> {
     let known = known_before_stop || super::allow::daemon_knows_worker_session(&session.id)
         || manager.process_launched_as_worker(&session.id)
-        || db.worker_provenance_claimed(&session.id)?.is_some();
+        || db.worker_provenance_claimed(&session.id)?.is_some()
+        // A worker another computer recorded and synced (pb-20261124-09): recognition only. Its local claim
+        // is absent, so a taken-over worker never gets a fresh-start claim here (see `claim_fresh_worker_start`).
+        || db.worker_provenance_synced(&session.id)?;
     if known { return Ok(WorkerClass::Worker); }
     let lookup = || -> Result<bool> {
         if !data_dir.join("teams.db").is_file() { bail!("team history unavailable"); }
