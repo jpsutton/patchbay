@@ -312,20 +312,8 @@ pub fn normalize_base_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_owned()
 }
 
-/// A configured URL as error text shows it: no user name, password, query or fragment, any of which
-/// can carry a secret (pb-20261202-12).
-pub fn url_for_errors(url: &str) -> String {
-    match reqwest::Url::parse(url) {
-        Ok(mut u) => {
-            let _ = u.set_username("");
-            let _ = u.set_password(None);
-            u.set_query(None);
-            u.set_fragment(None);
-            u.to_string()
-        }
-        Err(_) => "the configured URL".to_owned(),
-    }
-}
+// Shared with configuration Debug: keep one URL redactor for all diagnostics.
+pub use patchbay_llm::url_for_errors;
 
 pub fn wire_format(kind: &ProviderKind) -> WireFormat {
     match kind {

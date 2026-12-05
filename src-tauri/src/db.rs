@@ -412,7 +412,7 @@ impl ExtraNames {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Provider {
     pub id: String,
@@ -433,6 +433,45 @@ pub struct Provider {
     /// For `AntigravityLogin`: the Gemini home whose login to use (`None`: `$GEMINI_HOME`, else `~/.gemini`).
     #[serde(default)]
     pub gemini_home: Option<String>,
+}
+
+impl std::fmt::Debug for Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Provider")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("base_url", &patchbay_llm::url_for_errors(&self.base_url))
+            .field("has_key", &self.has_key)
+            .field("auth_mode", &self.auth_mode)
+            .field("claude_config_dir", &self.claude_config_dir)
+            .field("grok_home", &self.grok_home)
+            .field("gemini_home", &self.gemini_home)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod provider_debug_tests {
+    use super::*;
+
+    #[test]
+    fn provider_debug_redacts_url_but_preserves_storage() {
+        let base = "https://USERSECRET:PASSSECRET@example.test/v1?key=QUERYSECRET#FRAGMENTSECRET";
+        let provider = Provider {
+            id: "provider".into(), name: "Provider".into(), kind: ProviderKind::OpenaiChat,
+            base_url: base.into(), has_key: true, auth_mode: AuthMode::ApiKey,
+            claude_config_dir: None, grok_home: None, gemini_home: None,
+        };
+        for shown in [format!("{provider:?}"), format!("{provider:#?}")] {
+            for secret in ["USERSECRET", "PASSSECRET", "QUERYSECRET", "FRAGMENTSECRET"] {
+                assert!(!shown.contains(secret), "URL credential leaked into Provider Debug");
+            }
+            assert!(shown.contains("https://example.test/v1"));
+        }
+        assert_eq!(provider.base_url, base);
+        assert_eq!(serde_json::to_value(&provider).unwrap()["baseUrl"], base, "storage is unchanged");
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

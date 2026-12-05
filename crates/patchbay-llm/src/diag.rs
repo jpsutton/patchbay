@@ -13,6 +13,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+/// A configured URL as error text shows it: no user name, password, query or fragment, any of which
+/// can carry a secret (pb-20261202-12).
+pub fn url_for_errors(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(mut u) => {
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            u.set_query(None);
+            u.set_fragment(None);
+            u.to_string()
+        }
+        Err(_) => "the configured URL".to_owned(),
+    }
+}
+
+
 /// The environment variable that turns the capture on.
 pub const ENV: &str = "PATCHBAY_LLM_DEBUG";
 
