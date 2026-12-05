@@ -48,17 +48,12 @@ an organization needs an authorized representative.
 [SIWC Terms, sections 1–3.1](https://openai.com/policies/sign-in-with-chatgpt-terms/)
 (version effective 2026-11-04 as shown on the page on 2026-12-04).
 
-**David's open decision:** Does Patchbay's actual distribution fit the
-open-source/local onboarding, including **a desktop app we ship as an allowed
-client under those terms**, or require the separate paid/hosted onboarding?
-Recommendation: confirm distribution, free access to this capability, runtime
-ownership and terms acceptance before choosing the direct local route. Otherwise
-seek separate onboarding. **Patchbay-specific eligibility is UNVERIFIED**; an
-OAuth success would not establish it.
+**H1 — David's distribution decision, 2026-12-05:** Patchbay as shipped is free
+and runs only on users' own machines. Use OpenAI's self-serve open-source/local
+route for the shipped desktop app.
 
-**David's second open decision:** Who is authorized to accept the SIWC Terms on
-Patchbay's behalf? The distribution decision and this acceptance decision remain
-open human gates; this design does not accept terms for Patchbay or its users.
+**H2 — David's terms decision, 2026-12-05:** David accepts the SIWC Terms for
+Patchbay.
 
 No spike starts without accepted primary-source evidence for (a) the local
 token-sharing program and its terms and (b) ChatGPT-plan entitlement on public
@@ -241,8 +236,8 @@ keychain scraping. Switching provider/account is explicit, never an error fallba
 1. Docs-only design PR, draft against `staging`; advisor CLEAR via desk
    `41f80055-f868-40af-af4e-8620100e704f`. Release freeze applies. This is partial
    delivery of the feature, not feature completion.
-2. Separate throwaway spike after evidence, distribution and terms-acceptance
-   gates, doc CLEAR and David's explicit per-run go for his own account. Never
+2. Separate throwaway spike after evidence gates and doc CLEAR, with distribution
+   and terms acceptance decided in H1/H2, and David's explicit per-run go for his own account. Never
    push or merge it. Prove
    discovery, a completed stream, one native Patchbay tool/result round trip and
    renewal. Output only HTTP status codes and field names; no account-bearing
