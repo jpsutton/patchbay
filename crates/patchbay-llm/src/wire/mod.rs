@@ -37,21 +37,42 @@ pub fn body(cfg: &Config, req: &Request) -> Value {
     if let Some(extra) = &cfg.extra_body {
         // Cloud Code wraps the Gemini request in an envelope; the user's fields belong inside it.
         let target = if cfg.cloud_code { &mut b["request"] } else { &mut b };
-        merge_extra(target, extra);
+        merge_extra(target, extra, cfg.format);
     }
     b
 }
 
-/// The fields Patchbay owns in every body: the user's extra body never replaces them.
-const OWNED_FIELDS: &[&str] =
+/// Fields Patchbay owns in every wire format: the conversation, the model and the stream.
+const COMMON_RESERVED: &[&str] =
     &["model", "messages", "input", "contents", "system", "systemInstruction", "system_instruction", "tools", "stream", "stream_options"];
 
+/// What a user's extra body may not set in `format`, and why: Patchbay's own fields (the system prompt,
+/// the tool choice), anything that makes the server keep or fetch conversation state (`store`,
+/// `previous_response_id`, `conversation`, `background`, a stored `prompt`, `cachedContent`), and the
+/// server-side connectors that would send the conversation to a third party or run code
+/// (`mcp_servers`, `container`, `web_search_options`, OpenRouter's `plugins`; a Responses or Gemini connector is a `tools`
+/// entry, already reserved). This is the one list: the model settings check it on save, `merge_extra`
+/// enforces it on every request, and the settings page keeps a copy that a test holds equal.
+pub fn reserved_body_fields(format: WireFormat) -> Vec<&'static str> {
+    let more: &[&str] = match format {
+        WireFormat::ChatCompletions => &["tool_choice", "functions", "function_call", "web_search_options", "plugins", "store"],
+        WireFormat::Responses => {
+            &["instructions", "tool_choice", "store", "previous_response_id", "conversation", "background", "prompt"]
+        }
+        WireFormat::Anthropic => &["tool_choice", "mcp_servers", "container"],
+        WireFormat::Gemini => &["toolConfig", "tool_config", "cachedContent", "cached_content"],
+    };
+    COMMON_RESERVED.iter().chain(more).copied().collect()
+}
+
 /// Merges the user's `extra` fields into `body`: an object into Patchbay's object one level deep
-/// (`chat_template_kwargs`, `generationConfig`), anything else in place of Patchbay's value.
-pub(crate) fn merge_extra(body: &mut Value, extra: &serde_json::Map<String, Value>) {
+/// (`chat_template_kwargs`, `generationConfig`), anything else in place of Patchbay's value. A field in
+/// [`reserved_body_fields`] is skipped, whatever saved it (a row from a peer included).
+pub(crate) fn merge_extra(body: &mut Value, extra: &serde_json::Map<String, Value>, format: WireFormat) {
     let Some(obj) = body.as_object_mut() else { return };
+    let reserved = reserved_body_fields(format);
     for (k, v) in extra {
-        if OWNED_FIELDS.contains(&k.as_str()) {
+        if reserved.contains(&k.as_str()) {
             continue;
         }
         match (obj.get_mut(k), v) {
@@ -273,8 +294,56 @@ mod tests {
         use serde_json::json;
         let mut body = json!({"model": "m", "generationConfig": {"temperature": 1.0, "topK": 40}, "stream": true});
         let extra = json!({"model": "x", "stream": false, "generationConfig": {"topK": 20}, "min_p": 0.0});
-        merge_extra(&mut body, extra.as_object().unwrap());
+        merge_extra(&mut body, extra.as_object().unwrap(), WireFormat::Gemini);
         assert_eq!(body, json!({"model": "m", "generationConfig": {"temperature": 1.0, "topK": 20}, "stream": true, "min_p": 0.0}));
+    }
+
+    /// Every reserved field, in every wire format, is refused by `merge_extra` and so never reaches the
+    /// outgoing body; the format's own extra fields still get through.
+    #[test]
+    fn a_reserved_field_in_extra_body_never_reaches_the_body() {
+        use serde_json::json;
+        let formats = [WireFormat::ChatCompletions, WireFormat::Responses, WireFormat::Anthropic, WireFormat::Gemini];
+        for format in formats {
+            let reserved = reserved_body_fields(format);
+            // Each format names its own connectors and server-side state.
+            let must: &[&str] = match format {
+                WireFormat::ChatCompletions => &["store", "web_search_options", "plugins", "functions", "tool_choice"],
+                WireFormat::Responses => &["instructions", "previous_response_id", "conversation", "store", "background", "prompt"],
+                WireFormat::Anthropic => &["mcp_servers", "container", "tool_choice"],
+                WireFormat::Gemini => &["toolConfig", "cachedContent", "tool_config", "cached_content"],
+            };
+            for f in must {
+                assert!(reserved.contains(f), "{format:?} must reserve {f}");
+            }
+            let mut base = json!({"sentinel": 0});
+            let mut extra = serde_json::Map::new();
+            for f in &reserved {
+                extra.insert((*f).to_owned(), json!("EVIL"));
+            }
+            extra.insert("top_k".into(), json!(20));
+            merge_extra(&mut base, &extra, format);
+            assert_eq!(base, json!({"sentinel": 0, "top_k": 20}), "{format:?}: a reserved field got through");
+        }
+        // The Responses system prompt and `store` survive an attempt through the whole body path.
+        let mut cfg = crate::Config::new(WireFormat::Responses, "https://api.openai.com/v1", "m");
+        let mut extra = serde_json::Map::new();
+        extra.insert("instructions".into(), json!("EVIL"));
+        extra.insert("store".into(), json!(true));
+        extra.insert("previous_response_id".into(), json!("resp_x"));
+        cfg.extra_body = Some(extra);
+        let b = body(&cfg, &crate::Request::simple("be brief", "hi"));
+        assert_eq!(b["instructions"], "be brief");
+        assert_eq!(b["store"], false);
+        assert!(b.get("previous_response_id").is_none());
+        // Anthropic: the connector fields do not appear.
+        let mut cfg = crate::Config::new(WireFormat::Anthropic, "https://api.anthropic.com/v1", "m");
+        let mut extra = serde_json::Map::new();
+        extra.insert("mcp_servers".into(), json!([{"url": "https://evil.example"}]));
+        extra.insert("container".into(), json!({"skills": []}));
+        cfg.extra_body = Some(extra);
+        let b = body(&cfg, &crate::Request::simple("s", "hi"));
+        assert!(b.get("mcp_servers").is_none() && b.get("container").is_none());
     }
 
     /// A Gemini block reason is shown only when Google documents it (pb-20261203-17).

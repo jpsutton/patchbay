@@ -480,20 +480,6 @@ pub struct ModelParams {
     pub pricing: Pricing,
 }
 
-/// Body fields `extra_body` may not set: the conversation, the model and the stream are Patchbay's.
-pub const RESERVED_BODY_FIELDS: &[&str] = &[
-    "model",
-    "messages",
-    "input",
-    "contents",
-    "system",
-    "systemInstruction",
-    "system_instruction",
-    "tools",
-    "stream",
-    "stream_options",
-];
-
 /// USD per 1M tokens, used to estimate cost when the provider reports none.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -514,7 +500,7 @@ impl ModelParams {
     }
 
     /// Reject values providers would refuse, so mistakes surface in Settings, not mid-chat.
-    pub fn validate(&self) -> std::result::Result<(), String> {
+    pub fn validate(&self, format: patchbay_llm::WireFormat) -> std::result::Result<(), String> {
         if let Some(t) = self.temperature
             && !(0.0..=2.0).contains(&t)
         {
@@ -539,7 +525,8 @@ impl ModelParams {
             return Err("concurrent requests must be between 1 and 64".into());
         }
         if let Some(extra) = &self.extra_body {
-            if let Some(k) = extra.keys().find(|k| RESERVED_BODY_FIELDS.contains(&k.as_str())) {
+            let reserved = patchbay_llm::wire::reserved_body_fields(format);
+            if let Some(k) = extra.keys().find(|k| reserved.contains(&k.as_str())) {
                 return Err(format!("extra body field {k} is set by Patchbay and can't be overridden"));
             }
             if serde_json::to_string(extra).map_or(0, |s| s.len()) > 16_384 {
@@ -2210,6 +2197,56 @@ fn map_code_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<CodeSession> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Saving model settings refuses every reserved extra body field of the provider's wire format, and
+    /// one format's field is fine in another (`mcp_servers` on Gemini, `instructions` on Anthropic).
+    #[test]
+    fn extra_body_reserved_fields_are_refused_on_save_per_format() {
+        use patchbay_llm::WireFormat::*;
+        let with = |key: &str| ModelParams {
+            extra_body: Some(serde_json::Map::from_iter([(key.to_owned(), serde_json::json!(1))])),
+            ..Default::default()
+        };
+        for format in [ChatCompletions, Responses, Anthropic, Gemini] {
+            for field in patchbay_llm::wire::reserved_body_fields(format) {
+                let e = with(field).validate(format).unwrap_err();
+                assert!(e.contains(field), "{format:?} {field}: {e}");
+            }
+            assert!(with("top_k").validate(format).is_ok());
+        }
+        for (format, field) in [
+            (Responses, "instructions"),
+            (Responses, "previous_response_id"),
+            (Responses, "conversation"),
+            (Responses, "store"),
+            (Anthropic, "mcp_servers"),
+            (Anthropic, "container"),
+            (ChatCompletions, "web_search_options"),
+            (Gemini, "cachedContent"),
+        ] {
+            assert!(with(field).validate(format).is_err(), "{format:?} {field}");
+        }
+        // Not reserved where the format has no such field.
+        assert!(with("mcp_servers").validate(Gemini).is_ok());
+        assert!(with("instructions").validate(Anthropic).is_ok());
+    }
+
+    /// The settings page keeps a copy of the reserved lists (`src/lib/reservedBodyFields.ts`); it must
+    /// hold exactly what `reserved_body_fields` says for the format each provider kind uses.
+    #[test]
+    fn reserved_lists_match_the_settings_page() {
+        let ts = include_str!("../../src/lib/reservedBodyFields.ts");
+        for kind in [ProviderKind::OpenaiChat, ProviderKind::OpenaiResponses, ProviderKind::Anthropic, ProviderKind::Gemini] {
+            let key = format!("  {}: [", kind.as_str());
+            let start = ts.find(&key).unwrap_or_else(|| panic!("{} missing from reservedBodyFields.ts", kind.as_str())) + key.len();
+            let list = &ts[start..start + ts[start..].find(']').expect("list end")];
+            let mut page: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
+            let mut rust = patchbay_llm::wire::reserved_body_fields(crate::providers::wire_format(&kind));
+            page.sort_unstable();
+            rust.sort_unstable();
+            assert_eq!(page, rust, "{}: the settings page and the backend disagree", kind.as_str());
+        }
+    }
 
     fn temp_db() -> (Db, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("pb-db-{}", new_id()));
