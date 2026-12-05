@@ -25,7 +25,7 @@ so a second gate waits (bounded; it names the holder, and fails on timeout) inst
 stamped after the lock is taken, so it is newer than anything the previous holder built.
 The first and last stdout lines carry the tested tree: `linux: testing tree <sha> clean|dirty (<n> changed) content <digest>`
 and the verdict line ends with the same label; the digest hashes every copied file, so a tree edited mid-run
-(even an already-dirty file) FAILs. A killed gate removes its container so the released lock never covers a live build.
+(even an already-dirty file) FAILs. A killed gate (SIGTERM, SIGHUP, Ctrl-C) removes its container so the released lock never covers a live build.
 
 Disk: after every run (PASS or FAIL), still under the lock, sweep_target() prunes the shared target the way
 rust-cache prunes CI's, and `fstrim -a` in the colima VM returns the freed blocks to the Mac. Neither changes the
@@ -171,11 +171,12 @@ def stop_child(p):
     try:
         p.wait(10)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        p.wait()
+        pass
+    try:  # whatever still holds the group (the leader may be gone while a member ignores TERM)
+        os.killpg(p.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    p.wait()
 
 
 def kill_children():
@@ -413,8 +414,9 @@ def main():
         subprocess.run(["docker", "rm", "-f", name], env=env, capture_output=True)
         os._exit(143)
 
-    signal.signal(signal.SIGTERM, kill_container)
-    signal.signal(signal.SIGHUP, kill_container)
+    # SIGINT too: the child has its own session now, so Ctrl-C no longer reaches docker by itself.
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, kill_container)
     docker_run = ["docker", "run", "--rm", "-i", "--name", name, "-v", f"{repo}:/src:ro", "-v", f"{VOLUMES[0]}:/cache/cargo",
                   "-v", f"{VOLUMES[1]}:/cache/target", "-e", "CARGO_TARGET_DIR=/cache/target",
                   "-e", f"CARGO_BUILD_JOBS={os.environ.get('CARGO_BUILD_JOBS', '6')}", "-e", "CARGO_TERM_COLOR=never",

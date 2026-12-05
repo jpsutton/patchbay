@@ -323,6 +323,44 @@ class BuildLease(unittest.TestCase):
             os.killpg(started[0].pid, 0)  # nothing of the group is left
         self.assertEqual(linux_gate._CHILDREN, [])
 
+    def test_every_stop_signal_removes_the_container_and_the_lease(self):
+        """SIGTERM, SIGHUP and SIGINT all run kill_container: stop the lease/child group, docker rm -f, exit."""
+        import signal
+        handlers = {}
+        ok = __import__("subprocess").CompletedProcess([], 0, stdout="", stderr="")
+        calls = []
+
+        def capture(sig, fn):
+            handlers[sig] = fn
+
+        def fake_run(argv, *a, **kw):
+            calls.append(list(argv))
+            return ok
+
+        import io, os, tempfile
+        from contextlib import redirect_stdout, redirect_stderr
+        d = Path(tempfile.mkdtemp())
+        (d / "scripts/ci").mkdir(parents=True)
+        (d / "scripts/ci/deps-ubuntu.sh").write_text("packages=(\n  a\n)\n")
+        with mock.patch.object(sys, "argv", ["x", "--repo", str(d), "--cmd", "true"]), \
+                mock.patch.dict(os.environ, {"PATCHBAY_GATE_LOCK_DIR": tempfile.mkdtemp(), "CARGO_SLOT_ROOT": tempfile.mkdtemp(), "PATCHBAY_BUILD_LEASE": "/fake/build-lease.sh"}), \
+                mock.patch.object(linux_gate, "ensure_docker", return_value={}), \
+                mock.patch.object(linux_gate.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(linux_gate, "run_child", return_value=0), \
+                mock.patch.object(linux_gate, "sweep_and_trim"), \
+                mock.patch.object(linux_gate.signal, "signal", side_effect=capture), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            linux_gate.main()
+        self.assertEqual(set(handlers), {signal.SIGTERM, signal.SIGHUP, signal.SIGINT})
+        for sig, fn in handlers.items():
+            calls.clear()
+            with mock.patch.object(linux_gate, "kill_children") as kc, mock.patch.object(linux_gate.os, "_exit") as ex, \
+                    mock.patch.object(linux_gate.subprocess, "run", side_effect=fake_run):
+                fn(sig, None)
+            kc.assert_called_once()
+            ex.assert_called_once_with(143)
+            self.assertTrue(any(c[:3] == ["docker", "rm", "-f"] for c in calls), f"docker rm -f on {sig}")
+
 
 if __name__ == "__main__":
     unittest.main()
