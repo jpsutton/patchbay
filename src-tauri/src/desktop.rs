@@ -580,6 +580,25 @@ trait ClickOps {
     fn copy(&mut self, text: &str) -> anyhow::Result<()>;
     /// Look at the path (it may run) and open it, or reveal it in the file manager.
     fn open(&mut self, p: &std::path::Path) -> anyhow::Result<()>;
+    /// Whether the folder the file manager would draw for `open(p)` holds a file that makes Windows
+    /// connect to another machine (`folder_scan`); the click then copies instead. Nothing is refused
+    /// by default, so only Windows' real click asks.
+    fn folder_refused(&mut self, _p: &std::path::Path) -> bool {
+        false
+    }
+}
+
+/// The folder the file manager draws when `p` is opened or revealed: `p` itself when it is a folder,
+/// the folder holding it when it is revealed instead of opened (`runs_when_opened`), and none when a
+/// plain file goes to its default app and no folder is drawn.
+fn rendered_folder(p: &std::path::Path, meta: &std::fs::Metadata) -> Option<std::path::PathBuf> {
+    if meta.is_dir() {
+        Some(p.to_path_buf())
+    } else if runs_when_opened(p, meta) {
+        p.parent().map(std::path::Path::to_path_buf)
+    } else {
+        None
+    }
 }
 
 /// The click: a network location or device path is copied as written (no filesystem or network
@@ -587,6 +606,11 @@ trait ClickOps {
 fn click(path: &str, cwd: Option<&str>, ops: &mut impl ClickOps) -> anyhow::Result<ClickDone> {
     match plan_open(path, cwd).ok_or_else(|| anyhow!("{path} is relative and has no folder"))? {
         ClickPlan::Open(p) => {
+            // Explorer draws the whole folder, and a planted file in it can name a share: copy instead.
+            if ops.folder_refused(&p) {
+                ops.copy(path)?;
+                return Ok(ClickDone::Copied);
+            }
             ops.open(&p)?;
             Ok(ClickDone::Opened)
         }
@@ -604,6 +628,21 @@ impl ClickOps for RealClick<'_> {
         use tauri_plugin_clipboard_manager::ClipboardExt;
         self.0.clipboard().write_text(text.to_string())?;
         Ok(())
+    }
+
+    fn folder_refused(&mut self, p: &std::path::Path) -> bool {
+        if !cfg!(windows) {
+            return false;
+        }
+        // No metadata: `open` fails the same way next, so nothing is drawn.
+        let Some(dir) = std::fs::metadata(p).ok().and_then(|m| rendered_folder(p, &m)) else { return false };
+        match crate::folder_scan::refuse_reason(&dir) {
+            Some(why) => {
+                tracing::warn!("not revealing: {why}");
+                true
+            }
+            None => false,
+        }
     }
 
     fn open(&mut self, p: &std::path::Path) -> anyhow::Result<()> {
@@ -1317,6 +1356,56 @@ mod file_link_tests {
         if let Some(home) = crate::code::agents::home_dir() {
             assert_eq!(resolve_mentioned("~/notes.md", None), Some(home.join("notes.md")));
         }
+    }
+
+    /// A folder that holds a planted file naming a share is not drawn: the click copies the path as
+    /// written and hands nothing to the opener. The refusal is mocked here (`folder_scan` has its own
+    /// tests); `rendered_folder` says which folder a click would make the file manager draw.
+    #[test]
+    fn a_refused_folder_is_copied_never_opened_and_the_drawn_folder_is_the_right_one() {
+        #[derive(Default)]
+        struct Mock {
+            refuse: bool,
+            asked: Vec<std::path::PathBuf>,
+            copied: Vec<String>,
+            opened: Vec<std::path::PathBuf>,
+        }
+        impl ClickOps for Mock {
+            fn copy(&mut self, text: &str) -> anyhow::Result<()> {
+                self.copied.push(text.to_string());
+                Ok(())
+            }
+            fn open(&mut self, p: &std::path::Path) -> anyhow::Result<()> {
+                self.opened.push(p.to_path_buf());
+                Ok(())
+            }
+            fn folder_refused(&mut self, p: &std::path::Path) -> bool {
+                self.asked.push(p.to_path_buf());
+                self.refuse
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("pb-click-folder-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        let text = file.display().to_string();
+
+        let mut ops = Mock { refuse: true, ..Mock::default() };
+        assert_eq!(click(&text, None, &mut ops).unwrap(), ClickDone::Copied);
+        assert_eq!((ops.copied.as_slice(), ops.opened.len()), (&[text.clone()][..], 0), "copied as written, nothing opened");
+        assert_eq!(ops.asked.len(), 1, "asked once, about the path that would be opened");
+
+        let mut ops = Mock::default();
+        assert_eq!(click(&text, None, &mut ops).unwrap(), ClickDone::Opened);
+        assert!(ops.copied.is_empty() && ops.opened.len() == 1);
+
+        // Which folder is drawn: a folder is, a file revealed instead of opened is (its parent), a plain file is not.
+        let meta = |p: &std::path::Path| std::fs::metadata(p).unwrap();
+        assert_eq!(rendered_folder(&dir, &meta(&dir)), Some(dir.clone()));
+        assert_eq!(rendered_folder(&file, &meta(&file)), None, "a text file opens in its app, no folder is drawn");
+        let exe = dir.join("run.exe");
+        std::fs::write(&exe, "x").unwrap();
+        assert_eq!(rendered_folder(&exe, &meta(&exe)), Some(dir.clone()), "revealed, so its folder is drawn");
     }
 
     /// A network location in an agent's text is not looked at to draw its link, and a click on it
