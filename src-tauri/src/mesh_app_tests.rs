@@ -1868,6 +1868,14 @@ async fn a_phone_whose_approver_was_removed_is_told_to_ask_for_approval_again() 
     // B decides the request, so the record is signed by B.
     b.state.mesh.approve(&pid).await.unwrap();
     until("phone online", 15, || p.client.status()["phase"] == "online").await;
+    // The client says "online" a few ms BEFORE the host registers the session (it reads the member record first);
+    // `drop_remote` before that kills nothing, the phone keeps the session it had and is never told (the gate
+    // flake pb-20261204-45: both failures show no "phone ... disconnected", the phone still online, removal 2 ms
+    // after its first connection). So wait until the host holds the phone's session.
+    until("the host holds the phone's session", 15, || {
+        a.state.mesh.status()["members"].as_array().unwrap().iter().any(|m| m["nodeId"] == pid.as_str() && m["state"] == "direct")
+    })
+    .await;
     assert_eq!(members::get(&a.state.db, &pid).unwrap().unwrap().approver, bn);
 
     // The host has no copy of the phone's record, and its approver is removed there.
