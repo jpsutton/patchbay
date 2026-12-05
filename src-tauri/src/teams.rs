@@ -2111,7 +2111,7 @@ mod tests {
         assert!(escaped.effective_worktree_root().unwrap_err().to_string().contains("inside the team folder"));
     }
 
-    /// Source: pb-20261205-41. Text Patchbay ships to agents (built-in roles, agent prompt assets, the dispatch brief) may
+    /// Source: the rule that text Patchbay ships to agents (built-in roles, agent prompt assets, the dispatch brief) may
     /// reference only Patchbay features and generic tools, never a tool, skill, standard or path from one user's own setup.
     /// The checks describe CLASSES of such references, not names: (1) a home-folder path (`~/.x`, `$HOME/.x`, an absolute
     /// home directory) or a skills directory; (2) a command wrapper named as an example (the word after "not even",
@@ -2175,6 +2175,15 @@ mod tests {
         for role in builtin_roles() {
             assert_portable_shipped_text(&role.id, &role.instructions);
         }
+        // The text the host adds to a worker's git approval prompt, and the team tools' MCP definitions.
+        for (label, text) in [
+            ("git hooks prompt", allow::WORKER_GIT_HOOKS_PROMPT),
+            ("git message-file warning", allow::WORKER_GIT_MSGFILE_IN_ADD_WARN),
+            ("git unsandboxed prompt", allow::WORKER_GIT_UNSANDBOXED_PROMPT),
+        ] {
+            assert_portable_shipped_text(label, text);
+        }
+        assert_portable_shipped_text("team tool definitions", &serde_json::to_string(&items::tool_defs()).unwrap());
         let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/patchbay-agent/prompts");
         let mut count = 0;
         for entry in std::fs::read_dir(assets).unwrap() {
