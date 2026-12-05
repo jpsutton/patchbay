@@ -423,19 +423,116 @@ pub struct Batch {
     /// Highest seq per origin this batch covers, including changes with nothing left to send
     /// (cells of rows that are gone). The peer has everything up to here once it applies `ops`.
     pub upto: VersionVector,
+    /// A member record may be split across this batch and the next: closing it would have made this batch too
+    /// big to send (a peer far behind). Everything still arrives; the caller warns once per link.
+    pub split: bool,
 }
 
-/// Changes this node has that a peer with `vv` lacks, oldest first, up to about `limit` cells.
+/// One cell's change clock: (hlc, origin, seq, tbl, pk, col).
+type Clock = (i64, String, i64, String, String, String);
+
+/// What [`close_member_rows`] did to a batch.
+enum Closure {
+    /// No member row was split: nothing added.
+    Unchanged,
+    Closed,
+    /// It would have gathered too many clocks.
+    Overflow,
+}
+
+/// Make `clocks` hold every pending cell of each `mesh_members` row it holds a cell of, so a peer never has
+/// one part of a member record without the rest: with the admission cells alone, a removed member is live
+/// until the removal arrives, and a narrowed scope shows as the wide one. (pb-20261204-37)
+///
+/// A batch is a prefix of each origin's changes: the peer's version vector jumps to the highest seq it
+/// applied, so a later cell cannot be sent alone. Reaching a row's later cell from an origin therefore takes
+/// every change of that origin up to it, which can bring in cells of other member rows (hence the loop) and
+/// makes the batch bigger than the limit by whatever lies between a row's first and last pending cell
+/// (member records change rarely, so that is rarely more than one change). Gives up (`Overflow`) when `clocks`
+/// would pass `max_clocks`: the caller then cuts the batch back instead.
+/// Only `mesh_members`: other tables' rows are single-writer or tolerate a partial row (note in the PR).
+fn close_member_rows(conn: &Connection, vv: &VersionVector, origins: &[String], clocks: &mut Vec<Clock>, max_clocks: usize) -> Result<Closure> {
+    // The seq each origin's included prefix reaches.
+    let mut hi: HashMap<String, i64> = origins.iter().map(|o| (o.clone(), vv.get(o).copied().unwrap_or(0))).collect();
+    for c in clocks.iter() {
+        let e = hi.entry(c.1.clone()).or_insert(0);
+        *e = (*e).max(c.2);
+    }
+    let mut added = false;
+    let done = |added: bool| if added { Closure::Closed } else { Closure::Unchanged };
+    loop {
+        let rows: HashSet<String> = clocks.iter().filter(|c| c.3 == "mesh_members").map(|c| c.4.clone()).collect();
+        if rows.is_empty() {
+            return Ok(done(added));
+        }
+        let mut grew = false;
+        for o in origins {
+            let reached = hi.get(o).copied().unwrap_or(0);
+            // The latest pending cell of one of those rows from this origin.
+            let mut stmt = conn.prepare("SELECT seq, pk FROM sync_clock WHERE origin = ?1 AND tbl = 'mesh_members' AND seq > ?2 ORDER BY seq")?;
+            let pending = stmt.query_map(params![o, reached], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            let mut need = reached;
+            for p in pending {
+                let (seq, pk) = p?;
+                if rows.contains(&pk) {
+                    need = need.max(seq);
+                }
+            }
+            if need > reached {
+                let mut take = conn.prepare(
+                    "SELECT hlc, origin, seq, tbl, pk, col FROM sync_clock WHERE origin = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq",
+                )?;
+                let extra = take.query_map(params![o, reached, need], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                })?;
+                for row in extra {
+                    clocks.push(row?);
+                    if clocks.len() > max_clocks {
+                        return Ok(Closure::Overflow);
+                    }
+                }
+                hi.insert(o.clone(), need);
+                grew = true;
+                added = true;
+            }
+        }
+        if !grew {
+            return Ok(done(added));
+        }
+    }
+}
+
+/// Changes this node has that a peer with `vv` lacks, oldest first, up to about `limit` cells. A group (one
+/// change) is never split, and neither is a `mesh_members` row: see [`close_member_rows`], which can take a batch
+/// past `limit`.
 pub fn ops_since(conn: &Connection, vv: &VersionVector, limit: usize) -> Result<Batch> {
+    ops_since_with(conn, vv, limit, Some(ClosureLimits::DEFAULT))
+}
+
+/// How far closing a member row may go before the batch is cut back instead: the serialized size (well under the
+/// mesh frame limit) and the number of cell clocks gathered, so a peer far behind (even one with an empty vector)
+/// cannot make this node build an enormous batch just to size it.
+#[derive(Clone, Copy, Debug)]
+pub struct ClosureLimits {
+    pub bytes: usize,
+    pub clocks: usize,
+}
+
+impl ClosureLimits {
+    pub const DEFAULT: Self = Self { bytes: patchbay_mesh::handshake::MAX_MESSAGE / 2, clocks: 100_000 };
+}
+
+/// [`ops_since`] with the closure limits given: `None` never closes member rows (the plain cut, what every
+/// batch was before pb-20261204-37; used to measure and to compare).
+pub fn ops_since_with(conn: &Connection, vv: &VersionVector, limit: usize, limits: Option<ClosureLimits>) -> Result<Batch> {
     let origins: Vec<String> = conn
         .prepare("SELECT DISTINCT origin FROM sync_clock")?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    // (hlc, origin, seq, tbl, pk, col)
-    let mut clocks: Vec<(i64, String, i64, String, String, String)> = Vec::new();
+    let mut clocks: Vec<Clock> = Vec::new();
     let mut more = false;
-    for o in origins {
-        let after = vv.get(&o).copied().unwrap_or(0);
+    for o in &origins {
+        let after = vv.get(o).copied().unwrap_or(0);
         // Stop before the seq group that would pass the limit, so a group is never split.
         let cutoff: Option<i64> = conn
             .query_row(
@@ -480,7 +577,120 @@ pub fn ops_since(conn: &Connection, vv: &VersionVector, limit: usize) -> Result<
         }
         clocks.truncate(end);
     }
+    // A member record is read as a whole by the peer: never send some of its pending cells and leave the rest.
+    if let Some(limits) = limits {
+        let mut closed = clocks.clone();
+        match close_member_rows(conn, vv, &origins, &mut closed, limits.clocks)? {
+            Closure::Unchanged => {}
+            Closure::Closed => {
+                closed.sort();
+                if let Some((ops, upto)) = build_ops(conn, closed.clone(), Some(limits.bytes))? {
+                    // The closure may have taken everything that was left, or moved the cut: look again.
+                    return Ok(Batch { ops, more: more_left(conn, vv, &origins, &closed)?, upto, split: false });
+                }
+                return too_big(conn, vv, &origins, &clocks);
+            }
+            Closure::Overflow => return too_big(conn, vv, &origins, &clocks),
+        }
+    }
+    let (ops, upto) = build_ops(conn, clocks, None)?.expect("no byte limit");
+    Ok(Batch { ops, more, upto, split: false })
+}
 
+/// The closure is over the limits. Never send a member row in pieces: cut the batch back to before the first
+/// row it would split (a clean prefix, the rest follows), and when nothing clean can go first, that row goes
+/// whole however big (a peer that cannot take the frame refuses it and applies nothing). Flagged `split` so the
+/// caller can say the link is far behind.
+fn too_big(conn: &Connection, vv: &VersionVector, origins: &[String], base: &[Clock]) -> Result<Batch> {
+    let kept = cut_before_split_rows(conn, vv, origins, base)?;
+    let (clocks, more) = if kept.is_empty() {
+        let mut whole = base.to_vec();
+        close_member_rows(conn, vv, origins, &mut whole, usize::MAX)?;
+        whole.sort();
+        let more = more_left(conn, vv, origins, &whole)?;
+        (whole, more)
+    } else {
+        let more = more_left(conn, vv, origins, &kept)?;
+        (kept, more)
+    };
+    let (ops, upto) = build_ops(conn, clocks, None)?.expect("no byte limit");
+    Ok(Batch { ops, more, upto, split: true })
+}
+
+/// `base` without the member rows it would split, and everything after them: per origin, the batch ends before
+/// the first kept cell of a row that has pending cells left out. Cutting one origin can split another row, so
+/// this repeats until no row is split. May return nothing (the first pending row is itself the split one).
+fn cut_before_split_rows(conn: &Connection, vv: &VersionVector, origins: &[String], base: &[Clock]) -> Result<Vec<Clock>> {
+    // Every pending member-row cell: (origin, seq, row).
+    let mut pending: Vec<(&str, i64, String)> = Vec::new();
+    for o in origins {
+        let after = vv.get(o).copied().unwrap_or(0);
+        let mut q = conn.prepare("SELECT seq, pk FROM sync_clock WHERE origin = ?1 AND tbl = 'mesh_members' AND seq > ?2")?;
+        for r in q.query_map(params![o, after], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+            let (seq, pk) = r?;
+            pending.push((o.as_str(), seq, pk));
+        }
+    }
+    // The base batch holds each origin's pending changes up to its highest seq (a prefix).
+    let mut base_hi: HashMap<&str, i64> = HashMap::new();
+    for c in base {
+        let e = base_hi.entry(c.1.as_str()).or_insert(0);
+        *e = (*e).max(c.2);
+    }
+    let mut cut: HashMap<&str, i64> = HashMap::new();
+    let kept = |cut: &HashMap<&str, i64>, o: &str, seq: i64| seq <= base_hi.get(o).copied().unwrap_or(0) && seq < cut.get(o).copied().unwrap_or(i64::MAX);
+    loop {
+        let mut first_kept: HashMap<&str, HashMap<&str, i64>> = HashMap::new();
+        let mut has_left_out: HashSet<&str> = HashSet::new();
+        for (o, seq, pk) in &pending {
+            if kept(&cut, o, *seq) {
+                let e = first_kept.entry(pk.as_str()).or_default().entry(o).or_insert(i64::MAX);
+                *e = (*e).min(*seq);
+            } else {
+                has_left_out.insert(pk.as_str());
+            }
+        }
+        let mut changed = false;
+        for (pk, per_origin) in &first_kept {
+            if has_left_out.contains(pk) {
+                for (o, seq) in per_origin {
+                    let e = cut.entry(o).or_insert(i64::MAX);
+                    if *seq < *e {
+                        *e = *seq;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    Ok(base.iter().filter(|c| kept(&cut, c.1.as_str(), c.2)).cloned().collect())
+}
+
+/// Whether any change is left for a peer once it has `clocks` (and `vv`).
+fn more_left(conn: &Connection, vv: &VersionVector, origins: &[String], clocks: &[Clock]) -> Result<bool> {
+    let mut hi: HashMap<&str, i64> = HashMap::new();
+    for c in clocks {
+        let e = hi.entry(c.1.as_str()).or_insert(0);
+        *e = (*e).max(c.2);
+    }
+    for o in origins {
+        let after = hi.get(o.as_str()).copied().unwrap_or_else(|| vv.get(o).copied().unwrap_or(0));
+        let left: Option<i64> =
+            conn.query_row("SELECT 1 FROM sync_clock WHERE origin = ?1 AND seq > ?2 LIMIT 1", params![o, after], |r| r.get(0)).optional()?;
+        if left.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The ops for `clocks` (each cell's current value) and the highest seq per origin they cover. `None` when
+/// `max_bytes` is given and the serialized ops would pass it (checked as they are built, so a huge closure is
+/// abandoned early instead of being built whole).
+fn build_ops(conn: &Connection, clocks: Vec<Clock>, max_bytes: Option<usize>) -> Result<Option<(Vec<Op>, VersionVector)>> {
     let mut upto = VersionVector::new();
     for c in &clocks {
         let e = upto.entry(c.1.clone()).or_insert(0);
@@ -488,10 +698,18 @@ pub fn ops_since(conn: &Connection, vv: &VersionVector, limit: usize) -> Result<
     }
     let mut rows: HashMap<(String, String), Option<HashMap<String, Value>>> = HashMap::new();
     let mut ops = Vec::with_capacity(clocks.len());
+    let mut bytes = 2usize;
     for (h, o, s, tbl, pk, col) in clocks {
         let Some(t) = table(&tbl) else { continue };
         if col == TOMBSTONE {
-            ops.push(Op { t: tbl, k: pk, c: col, v: Value::Null, h, o, s });
+            let op = Op { t: tbl, k: pk, c: col, v: Value::Null, h, o, s };
+            if let Some(max) = max_bytes {
+                bytes += serde_json::to_vec(&op)?.len() + 1;
+                if bytes > max {
+                    return Ok(None);
+                }
+            }
+            ops.push(op);
             continue;
         }
         let key = (tbl.clone(), pk.clone());
@@ -514,9 +732,16 @@ pub fn ops_since(conn: &Connection, vv: &VersionVector, limit: usize) -> Result<
         if tbl == "mcp_servers" && col == "config_json" {
             v = super::secrets::redact_mcp_config(&v);
         }
-        ops.push(Op { t: tbl, k: pk, c: col, v, h, o, s });
+        let op = Op { t: tbl, k: pk, c: col, v, h, o, s };
+        if let Some(max) = max_bytes {
+            bytes += serde_json::to_vec(&op)?.len() + 1;
+            if bytes > max {
+                return Ok(None);
+            }
+        }
+        ops.push(op);
     }
-    Ok(Batch { ops, more, upto })
+    Ok(Some((ops, upto)))
 }
 
 /// After applying a batch: this node now has everything up to `upto`.
@@ -1652,6 +1877,170 @@ mod tests {
         }
         assert!(batches >= 5);
         assert_eq!(b.list_prompts().unwrap().len(), 5);
+    }
+
+    /// pb-20261204-37: a batch never holds part of a member record. Admission cells and the later removal's cells
+    /// have different seqs, so a cut between them gave a behind peer a removed member as LIVE until the next batch
+    /// (an older build reads an observer as a full member). The limit here ends exactly after the admissions, with
+    /// other changes between them and the removal.
+    #[test]
+    fn a_member_record_is_never_split_across_batches() {
+        use super::super::members::{self, Member, ROLE_OBSERVER};
+        use patchbay_mesh::keys::Identity;
+        let (a, b) = (temp_db(), temp_db());
+        let (f, o) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        members::upsert(&a, &Member::admit("f", &f, "mesh", "f", "founder", &f.sign_pub_hex(), "n", None)).unwrap();
+        members::upsert(&a, &Member::admit("f", &f, "mesh", "o", "viewer", &o.sign_pub_hex(), "n", Some(ROLE_OBSERVER))).unwrap();
+        // As many cells as the two admissions hold: the cut falls right after them.
+        let limit: i64 = a.with_conn(|c| c.query_row("SELECT count(*) FROM sync_clock WHERE tbl = 'mesh_members'", [], |r| r.get(0))).unwrap();
+        for i in 0..4 {
+            a.save_prompt(None, &format!("p{i}"), "x").unwrap();
+        }
+        members::remove_member(&a, "o", "f", &f).unwrap().unwrap();
+
+        let mut vv = b.with_conn(|c| version_vector(c)).unwrap();
+        let mut met_o = false;
+        loop {
+            let bt = a.with_conn(|c| ops_since(c, &vv, limit as usize)).unwrap();
+            merge(&mut vv, &bt.upto);
+            // The batch that carries the observer carries its removal with it.
+            if bt.ops.iter().any(|op| op.t == "mesh_members" && op.k == "o") {
+                met_o = true;
+                assert!(
+                    bt.ops.iter().any(|op| op.t == "mesh_members" && op.k == "o" && op.c == "removed_by" && !op.v.is_null()),
+                    "a batch holds the admission of a removed member but not its removal"
+                );
+            }
+            b.with_conn(|c| apply(c, &bt.ops, &())).unwrap();
+            b.with_conn(|c| record_upto(c, &bt.upto)).unwrap();
+            if let Some(m) = members::get(&b, "o").unwrap() {
+                assert!(m.is_removed(), "the receiver holds the member live between batches");
+            }
+            if !bt.more {
+                break;
+            }
+        }
+        assert!(met_o);
+        assert!(members::get(&b, "o").unwrap().unwrap().is_removed());
+        assert_eq!(b.list_prompts().unwrap().len(), 4, "the changes between them still arrive");
+    }
+
+    /// The same record narrowed (re-signed with a smaller scope) after a peer holds the wide one: through small
+    /// batches the peer only ever holds a complete, verifying record (wide, then narrow), never a mixture, and
+    /// ends narrow.
+    #[test]
+    fn a_scope_narrowing_reaches_a_peer_whole() {
+        use super::super::members::{self, Member};
+        use patchbay_mesh::keys::Identity;
+        let (a, b) = (temp_db(), temp_db());
+        let (f, p) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let role = Some(patchbay_mesh::member::ROLE_REMOTE);
+        members::upsert(&a, &Member::admit("f", &f, "mesh", "f", "founder", &f.sign_pub_hex(), "n", None)).unwrap();
+        members::upsert(&a, &Member::admit_scoped("f", &f, "mesh", "p", "p", &p.sign_pub_hex(), "n", role, None)).unwrap();
+        sync(&a, &b);
+        assert_eq!(members::get(&b, "p").unwrap().unwrap().scope, None, "the peer holds the wide record");
+        for i in 0..4 {
+            a.save_prompt(None, &format!("p{i}"), "x").unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        members::upsert(&a, &Member::admit_scoped("f", &f, "mesh", "p", "p", &p.sign_pub_hex(), "n", role, Some("own"))).unwrap();
+
+        let mut vv = b.with_conn(|c| version_vector(c)).unwrap();
+        loop {
+            let bt = a.with_conn(|c| ops_since(c, &vv, 3)).unwrap();
+            merge(&mut vv, &bt.upto);
+            b.with_conn(|c| apply(c, &bt.ops, &())).unwrap();
+            b.with_conn(|c| record_upto(c, &bt.upto)).unwrap();
+            let m = members::get(&b, "p").unwrap().unwrap();
+            assert!(members::verify_record(&b, &m).unwrap(), "the peer holds a record that does not verify");
+            assert!(matches!(m.scope.as_deref(), None | Some("own")));
+            if !bt.more {
+                break;
+            }
+        }
+        assert_eq!(members::get(&b, "p").unwrap().unwrap().scope.as_deref(), Some("own"));
+    }
+
+    /// pb-20261204-37 (advisor, Codex): a closure over the limits (the bytes it may take, or the clocks it may
+    /// gather) never sends a member row in pieces: the batch is cut back to before the row (flagged `split`), the
+    /// row then goes whole, and the link converges. The receiver never holds the removed member live.
+    #[test]
+    fn a_closure_over_the_limits_is_cut_back_never_sent_in_pieces_and_the_link_converges() {
+        use super::super::members::{self, Member, ROLE_OBSERVER};
+        use patchbay_mesh::keys::Identity;
+        let a = temp_db();
+        let (f, o) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        members::upsert(&a, &Member::admit("f", &f, "mesh", "f", "founder", &f.sign_pub_hex(), "n", None)).unwrap();
+        members::upsert(&a, &Member::admit("f", &f, "mesh", "o", "viewer", &o.sign_pub_hex(), "n", Some(ROLE_OBSERVER))).unwrap();
+        let limit: i64 = a.with_conn(|c| c.query_row("SELECT count(*) FROM sync_clock WHERE tbl = 'mesh_members'", [], |r| r.get(0))).unwrap();
+        for i in 0..4 {
+            a.save_prompt(None, &format!("p{i}"), "x").unwrap();
+        }
+        members::remove_member(&a, "o", "f", &f).unwrap().unwrap();
+
+        for limits in [ClosureLimits { bytes: 1, clocks: usize::MAX }, ClosureLimits { bytes: usize::MAX, clocks: 3 }] {
+            let b = temp_db();
+            let mut vv = b.with_conn(|c| version_vector(c)).unwrap();
+            let (mut batches, mut split_batches) = (0, 0);
+            loop {
+                let bt = a.with_conn(|c| ops_since_with(c, &vv, limit as usize, Some(limits))).unwrap();
+                if batches == 0 {
+                    // Cut back to before the row it would split: the founder goes first, the observer waits.
+                    assert!(bt.split, "{limits:?}: the over-limit closure was not flagged");
+                    assert!(!bt.ops.iter().any(|op| op.t == "mesh_members" && op.k == "o"), "{limits:?}: the admission went out without its removal");
+                    assert!(bt.ops.iter().any(|op| op.t == "mesh_members" && op.k == "f"));
+                    assert!(bt.more);
+                }
+                batches += 1;
+                split_batches += usize::from(bt.split);
+                merge(&mut vv, &bt.upto);
+                b.with_conn(|c| apply(c, &bt.ops, &())).unwrap();
+                b.with_conn(|c| record_upto(c, &bt.upto)).unwrap();
+                if let Some(m) = members::get(&b, "o").unwrap() {
+                    assert!(m.is_removed(), "{limits:?}: the receiver holds the member live between batches");
+                }
+                if !bt.more {
+                    break;
+                }
+                assert!(batches < 50, "{limits:?}: the link does not converge");
+            }
+            assert!(split_batches >= 1 && batches >= 2, "{limits:?}");
+            assert!(members::get(&b, "o").unwrap().unwrap().is_removed(), "{limits:?}: the removal still arrives");
+            assert_eq!(b.list_prompts().unwrap().len(), 4);
+        }
+        // Limits nothing reaches close the row as usual, unflagged.
+        let all = ClosureLimits { bytes: usize::MAX, clocks: usize::MAX };
+        let whole = a.with_conn(|c| ops_since_with(c, &VersionVector::new(), limit as usize, Some(all))).unwrap();
+        assert!(!whole.split && whole.ops.iter().any(|op| op.k == "o" && op.c == "removed_by" && !op.v.is_null()));
+    }
+
+    /// pb-20261204-37 (advisor, in place of the scope-through-sync test): a re-sign or narrowing writes every member
+    /// cell it changes with ONE seq, so that change is a single group a cut never splits; what the closure adds is
+    /// rows changed by SEVERAL changes (an admission and a later removal). Fails if a narrowing's cells are
+    /// written by more than one statement.
+    #[test]
+    fn a_resign_writes_all_its_changed_member_cells_at_one_seq() {
+        use super::super::members::{self, Member};
+        use patchbay_mesh::keys::Identity;
+        let a = temp_db();
+        let (f, p) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let role = Some(patchbay_mesh::member::ROLE_REMOTE);
+        members::upsert(&a, &Member::admit("f", &f, "mesh", "f", "founder", &f.sign_pub_hex(), "n", None)).unwrap();
+        members::upsert(&a, &Member::admit_scoped("f", &f, "mesh", "p", "p", &p.sign_pub_hex(), "n", role, None)).unwrap();
+        let before: i64 = a.with_conn(|c| c.query_row("SELECT seq FROM sync_meta", [], |r| r.get(0))).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        members::upsert(&a, &Member::admit_scoped("f", &f, "mesh", "p", "p", &p.sign_pub_hex(), "n", role, Some("own"))).unwrap();
+        let cells: Vec<(i64, String)> = a
+            .with_conn(|c| {
+                let mut q = c.prepare("SELECT seq, col FROM sync_clock WHERE tbl = 'mesh_members' AND pk = 'p' AND seq > ?1")?;
+                let rows = q.query_map([before], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap();
+        let seqs: std::collections::BTreeSet<i64> = cells.iter().map(|c| c.0).collect();
+        assert_eq!(seqs.len(), 1, "the narrowing's cells have several seqs: {cells:?}");
+        let cols: Vec<&str> = cells.iter().map(|c| c.1.as_str()).collect();
+        assert!(cols.contains(&"scope") && cols.contains(&"sig"), "the narrowing changed {cols:?}");
     }
 
     fn synced_row(db: &Db, id: &str) -> bool {
