@@ -6745,6 +6745,89 @@ async fn the_coordinator_fills_a_pool_and_releases_workers() {
     let _ = s2;
 }
 
+/// Lanes: each lane coordinator adds, changes, dispatches and releases only its own lane's items, into its own
+/// lane's pool; the other lane's coordinator is refused on every fenced tool, and reads stay team-wide.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lane_coordinators_are_fenced_to_their_own_lane() {
+    let a = node("alpha-lanes");
+    let p = a.dir.join("proj");
+    repo(&p);
+    let cwd = p.to_string_lossy().into_owned();
+    let mk = |agent: &str| a.state.db.create_code_session(&cwd, None, agent, "default").unwrap();
+    let (ca, cb) = (mk("opencode"), mk("opencode"));
+    // The built-in tiered desk, copied so its worker seats carry the user's acknowledgement.
+    let builtin = teams::list_team_templates(&a.state).await.unwrap().into_iter().find(|t| t.id == "builtin-tiered-desk").unwrap();
+    let mut value = serde_json::to_value(&builtin).unwrap();
+    for s in value["seats"].as_array_mut().unwrap() {
+        if s["seat"].as_str().unwrap().starts_with("workers-") {
+            s["count"] = json!(1);
+            s["agent"] = json!("patchbay");
+            s["model"] = json!(null);
+            s["choices"] = json!([]);
+            s["allowUnasked"] = json!(true);
+        }
+    }
+    value["id"] = json!(null);
+    value["name"] = json!("lanes");
+    let tpl = teams::save_template(&a.state, serde_json::from_value(value).unwrap()).await.unwrap();
+    let team = teams::create_team(
+        &a.state,
+        serde_json::from_value(json!({
+            "templateId": tpl.id, "slug": "l", "idPrefix": "L", "cwd": cwd, "worktreeRoot": p.join("trees").to_string_lossy(),
+            "exportDir": a.dir.join("out").to_string_lossy(),
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    teams::team_attach(&a.state, team.id.clone(), ca.id.clone(), "coordinator-a".into()).await.unwrap();
+    teams::team_attach(&a.state, team.id.clone(), cb.id.clone(), "coordinator-b".into()).await.unwrap();
+    let call = |s: &str, tool: &str, args: Value| {
+        let state = a.state.clone();
+        let (s, tool) = (s.to_owned(), tool.to_owned());
+        async move { teams::call_tool(&state, &s, &tool, &args).await }
+    };
+    let ia = call(&ca.id, "item_add", json!({ "title": "in a" })).await.unwrap();
+    let ib = call(&cb.id, "item_add", json!({ "title": "in b" })).await.unwrap();
+    let (ia, ib) = (ia["id"].as_str().unwrap().to_owned(), ib["id"].as_str().unwrap().to_owned());
+    assert_eq!(call(&ca.id, "item_get", json!({ "itemId": ia })).await.unwrap()["item"]["lane"], "a");
+
+    // B's coordinator can read A's item but not change, note, ask about, dispatch or hand it off.
+    assert!(call(&cb.id, "item_get", json!({ "itemId": ia })).await.is_ok());
+    assert_eq!(call(&cb.id, "item_list", json!({})).await.unwrap().as_array().unwrap().len(), 2);
+    for (tool, args) in [
+        ("item_set", json!({ "itemId": ia, "severity": "high" })),
+        ("item_note", json!({ "itemId": ia, "text": "mine" })),
+        ("decision_open", json!({ "itemId": ia, "question": "q?", "class": "human" })),
+        ("dispatch_item", json!({ "itemId": ia })),
+    ] {
+        let err = call(&cb.id, tool, args).await.unwrap_err().to_string();
+        assert!(err.contains("lane a") && err.contains("lane b"), "{tool}: {err}");
+    }
+    // Nor may it assign its own item to a member of another lane.
+    let err = call(&cb.id, "item_set", json!({ "itemId": ib, "assignee": ca.id })).await.unwrap_err().to_string();
+    assert!(err.contains("not in lane b"), "{err}");
+    // A's coordinator can't borrow B's worker seat, even by naming it.
+    let err = call(&ca.id, "dispatch_item", json!({ "itemId": ia, "seat": "workers-b" })).await.unwrap_err().to_string();
+    assert!(err.contains("not a worker seat for this item's lane"), "{err}");
+
+    // Each lane dispatches into its own pool.
+    let wa = call(&ca.id, "dispatch_item", json!({ "itemId": ia })).await.unwrap()["sessionId"].as_str().unwrap().to_owned();
+    let wb = call(&cb.id, "dispatch_item", json!({ "itemId": ib })).await.unwrap()["sessionId"].as_str().unwrap().to_owned();
+    let seat_of = |s: &str| {
+        let t = rusqlite::Connection::open(a.state.data_dir.join("teams.db")).unwrap();
+        t.query_row("SELECT seat FROM members WHERE session_id = ?1", [s], |r| r.get::<_, String>(0)).unwrap()
+    };
+    assert_eq!((seat_of(&wa).as_str(), seat_of(&wb).as_str()), ("workers-a", "workers-b"));
+
+    // B's coordinator can't release A's worker, even once A's item is finished.
+    call(&ca.id, "item_set", json!({ "itemId": ia, "status": "awaiting-review" })).await.unwrap();
+    let err = call(&cb.id, "member_release", json!({ "sessionId": wa })).await.unwrap_err().to_string();
+    assert!(err.contains("lane a") && err.contains("lane b"), "{err}");
+    call(&ca.id, "member_release", json!({ "sessionId": wa })).await.unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn codex_project_config_gate_runs_on_restart_and_redispatch_routes() {
