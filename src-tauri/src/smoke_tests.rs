@@ -37,7 +37,7 @@ fn mock_resolved(kind: ProviderKind) -> Resolved {
         },
         key: Some("test-key".into()),
         auth: providers::Auth::Key,
-        grok_user: None,
+        server_max_concurrent: None, grok_user: None,
         antigravity: None,
     }
 }

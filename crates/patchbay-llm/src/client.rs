@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -51,7 +51,8 @@ pub struct Config {
     pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
     /// Send the request's `cache_key` as `prompt_cache_key` (Chat Completions, Responses).
     pub send_cache_key: bool,
-    /// At most this many requests at once to `base_url`, across every client in the process.
+    /// Server-wide concurrency hint. Clients on the same normalized server share the lowest
+    /// configured limit, including clients with no limit of their own.
     pub max_concurrent: Option<u32>,
     /// Retries after the first attempt, for failures before any output arrived.
     pub max_retries: u32,
@@ -379,21 +380,141 @@ fn backoff(attempt: u32, status: Option<u16>, hint: Option<u64>) -> Duration {
     Duration::from_millis((floor << (attempt - 1)).min(cap))
 }
 
-/// The request slots of one server (`base_url`) at one limit, shared by every client in the
-/// process: sessions, subagents and the summarizer all take a slot from the same set.
-fn request_slots(base_url: &str, limit: u32) -> std::sync::Arc<tokio::sync::Semaphore> {
-    type Slots = BTreeMap<(String, u32), std::sync::Arc<tokio::sync::Semaphore>>;
-    static SLOTS: OnceLock<Mutex<Slots>> = OnceLock::new();
-    let mut map = SLOTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    map.entry((base_url.to_owned(), limit))
-        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(limit as usize)))
-        .clone()
+/// Capacity identity, not a request URL: scheme, lowercase host, explicit/default port, and
+/// case-sensitive path with trailing slashes removed. Credentials, query and fragment do not
+/// create more capacity. DNS aliases are deliberately not resolved or merged.
+pub fn normalized_server(base_url: &str) -> String {
+    if let Ok(url) = reqwest::Url::parse(base_url.trim())
+        && let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default())
+    {
+        return format!("{}://{}:{}{}", url.scheme(), host.to_ascii_lowercase(), port, url.path().trim_end_matches('/'));
+    }
+    // Invalid URLs are still refused by the HTTP client; normalization grants no destination access.
+    base_url.trim().trim_end_matches('/').to_owned()
 }
 
-#[derive(Clone)]
+/// One counting semaphore per normalized server. Unlimited requests also acquire a guard, so
+/// introducing a limit cannot overlook calls that were already in flight. A stricter limit
+/// never cancels admitted calls; it stops new admissions until those calls drain below the cap.
+#[derive(Default)]
+struct RequestSlots {
+    state: Mutex<SlotState>,
+    changed: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct SlotState {
+    active: usize,
+    next_id: u64,
+    limits: BTreeMap<u64, Option<u32>>,
+}
+
+impl RequestSlots {
+    fn register(self: &Arc<Self>, limit: Option<u32>) -> u64 {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let id = state.next_id;
+        state.next_id += 1;
+        state.limits.insert(id, limit.filter(|n| *n > 0));
+        id
+    }
+
+    async fn acquire(self: &Arc<Self>, cancel: &CancellationToken) -> Result<RequestSlot> {
+        loop {
+            // Register the wakeup before checking capacity, so a release cannot be lost between
+            // the check and the await. notify_waiters wakes all to recheck the current minimum.
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if cancel.is_cancelled() {
+                return Err(Error::cancelled());
+            }
+            {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let limit = state.limits.values().filter_map(|n| *n).min();
+                if limit.is_none_or(|n| state.active < n as usize) {
+                    state.active += 1;
+                    return Ok(RequestSlot(self.clone()));
+                }
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(Error::cancelled()),
+                _ = changed => {}
+            }
+        }
+    }
+}
+
+struct RequestSlot(Arc<RequestSlots>);
+
+impl Drop for RequestSlot {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner()).active -= 1;
+        self.0.changed.notify_waiters();
+    }
+}
+
+fn request_slots(base_url: &str) -> Arc<RequestSlots> {
+    type Slots = BTreeMap<String, Weak<RequestSlots>>;
+    static SLOTS: OnceLock<Mutex<Slots>> = OnceLock::new();
+    let mut map = SLOTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, slots| slots.strong_count() > 0);
+    let key = normalized_server(base_url);
+    if let Some(slots) = map.get(&key).and_then(Weak::upgrade) {
+        return slots;
+    }
+    let slots = Arc::new(RequestSlots::default());
+    map.insert(key, Arc::downgrade(&slots));
+    slots
+}
+
+/// A live client's contribution, removed when that client goes away. This allows a raised or
+/// removed model limit to recover capacity instead of leaving a permanent process-low watermark.
+struct SlotRegistration {
+    key: String,
+    slots: Arc<RequestSlots>,
+    id: u64,
+}
+
+impl SlotRegistration {
+    fn new(base_url: &str, limit: Option<u32>) -> Self {
+        let slots = request_slots(base_url);
+        let id = slots.register(limit);
+        Self { key: normalized_server(base_url), slots, id }
+    }
+
+    fn sync(&mut self, config: &Config) -> Arc<RequestSlots> {
+        if self.key != normalized_server(&config.base_url) {
+            *self = Self::new(&config.base_url, config.max_concurrent);
+        } else {
+            self.slots.state.lock().unwrap_or_else(|e| e.into_inner()).limits
+                .insert(self.id, config.max_concurrent.filter(|n| *n > 0));
+            self.slots.changed.notify_waiters();
+        }
+        self.slots.clone()
+    }
+}
+
+impl Drop for SlotRegistration {
+    fn drop(&mut self) {
+        self.slots.state.lock().unwrap_or_else(|e| e.into_inner()).limits.remove(&self.id);
+        self.slots.changed.notify_waiters();
+    }
+}
+
 pub struct Client {
     http: reqwest::Client,
     pub config: Config,
+    slots: Mutex<SlotRegistration>,
+}
+
+impl Clone for Client {
+    fn clone(&self) -> Self {
+        Self {
+            http: self.http.clone(),
+            config: self.config.clone(),
+            slots: Mutex::new(SlotRegistration::new(&self.config.base_url, self.config.max_concurrent)),
+        }
+    }
 }
 
 impl Client {
@@ -405,7 +526,8 @@ impl Client {
             .user_agent(concat!("patchbay/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("reqwest client");
-        Client { http, config }
+        let slots = Mutex::new(SlotRegistration::new(&config.base_url, config.max_concurrent));
+        Client { http, config, slots }
     }
 
     /// One reply, streamed through `on_event`. Failures before the first output are retried.
@@ -416,6 +538,7 @@ impl Client {
         mut on_event: impl FnMut(Event) + Send,
     ) -> Result<Response> {
         let cfg = &self.config;
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner()).sync(cfg);
         let mut body = wire::body(cfg, req);
         let url = wire::url(cfg);
         let mut attempt = 0u32;
@@ -424,16 +547,7 @@ impl Client {
             let mut emitted = false;
             // The slot is held for one attempt only, so a request waiting out a backoff blocks no one.
             let result = {
-                let _slot = match cfg.max_concurrent.filter(|n| *n > 0) {
-                    Some(n) => {
-                        let slots = request_slots(&cfg.base_url, n);
-                        tokio::select! {
-                            _ = cancel.cancelled() => return Err(Error::cancelled()),
-                            p = slots.acquire_owned() => p.ok(),
-                        }
-                    }
-                    None => None,
-                };
+                let _slot = slots.acquire(cancel).await?;
                 self.attempt(&url, &body, req.cache_key.as_deref(), cancel, &mut emitted, &mut on_event).await
             };
             match result {
@@ -731,16 +845,118 @@ mod tests {
         }
     }
 
+    fn limited_client(base: &str, limit: Option<u32>) -> Client {
+        let mut config = Config::new(WireFormat::ChatCompletions, base, "mock");
+        config.max_concurrent = limit;
+        config.max_retries = 0;
+        Client::new(config)
+    }
+
+    fn slots(client: &Client) -> Arc<RequestSlots> {
+        client.slots.lock().unwrap().sync(&client.config)
+    }
+
     #[tokio::test]
-    async fn request_slots_are_shared_per_server_and_limit() {
-        let a = request_slots("http://slots-test:1/v1", 1);
-        let b = request_slots("http://slots-test:1/v1", 1);
-        assert!(std::sync::Arc::ptr_eq(&a, &b));
-        let held = a.clone().acquire_owned().await.unwrap();
-        assert!(b.clone().try_acquire_owned().is_err(), "one slot, already taken");
+    async fn server_limits_normalize_equivalent_urls_and_keep_other_servers_independent() {
+        let a_client = limited_client("HTTP://SLOTS-NORMALIZED.TEST:80/v1/", Some(1));
+        let b_client = limited_client("http://slots-normalized.test/v1", Some(2));
+        let unlimited_client = limited_client("http://slots-normalized.test:80/v1///", None);
+        let (a, b, unlimited) = (slots(&a_client), slots(&b_client), slots(&unlimited_client));
+        assert!(Arc::ptr_eq(&a, &b) && Arc::ptr_eq(&a, &unlimited), "equivalent server URLs must share capacity");
+        let cancel = CancellationToken::new();
+        let held = a.acquire(&cancel).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(25), unlimited.acquire(&cancel)).await.is_err());
+        for base in ["https://slots-normalized.test/v1", "http://slots-normalized.test:81/v1", "http://other.test/v1", "http://slots-normalized.test/V1"] {
+            let other_client = limited_client(base, Some(1));
+            let other = slots(&other_client);
+            assert!(!Arc::ptr_eq(&a, &other), "{base}");
+            let _independent = tokio::time::timeout(Duration::from_secs(1), other.acquire(&cancel)).await.unwrap().unwrap();
+        }
         drop(held);
-        assert!(b.try_acquire_owned().is_ok());
-        assert!(!std::sync::Arc::ptr_eq(&a, &request_slots("http://slots-test:1/v1", 2)));
+        assert!(tokio::time::timeout(Duration::from_secs(1), b.acquire(&cancel)).await.unwrap().is_ok());
+        assert_eq!(normalized_server("HTTPS://slots-normalized.test:443/v1/?q=one#fragment"), "https://slots-normalized.test:443/v1");
+        assert_eq!(normalized_server("https://user:password@slots-normalized.test/v1?q=two"), "https://slots-normalized.test:443/v1");
+        assert_eq!(normalized_server("http://[::1]/"), "http://[::1]:80");
+    }
+
+    /// Real requests exercise Client::complete, including the unlimited branch that used to
+    /// bypass the limiter. A held server response keeps the first request observably in flight.
+    #[tokio::test]
+    async fn server_limits_one_and_two_and_unlimited_admit_only_one_http_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (arrived, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let arrived = arrived.clone();
+                tokio::spawn(async move {
+                    let mut buffer = Vec::new();
+                    while !buffer.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let mut chunk = [0; 4096];
+                        let n = socket.read(&mut chunk).await.unwrap();
+                        assert!(n > 0, "request closed before headers");
+                        buffer.extend_from_slice(&chunk[..n]);
+                    }
+                    let (release, released) = tokio::sync::oneshot::channel();
+                    arrived.send(release).unwrap();
+                    released.await.unwrap();
+                    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        let unlimited = Arc::new(limited_client(&base, None));
+        let two = Arc::new(limited_client(&base, Some(2)));
+        let one = Arc::new(limited_client(&base, Some(1)));
+        let start = |client: Arc<Client>| tokio::spawn(async move {
+            client.complete_text(&Request::default(), &CancellationToken::new()).await
+        });
+        let first = start(two.clone());
+        let release = tokio::time::timeout(Duration::from_secs(5), arrivals.recv()).await.unwrap().unwrap();
+        let others = [start(two.clone()), start(unlimited.clone()), start(one.clone())];
+        assert!(tokio::time::timeout(Duration::from_millis(50), arrivals.recv()).await.is_err(), "one server must admit only one request despite differing/unlimited model limits");
+        release.send(()).unwrap();
+        for _ in 0..others.len() {
+            let release = tokio::time::timeout(Duration::from_secs(5), arrivals.recv()).await.unwrap().unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(25), arrivals.recv()).await.is_err(), "server cap must stay one until each response completes");
+            release.send(()).unwrap();
+        }
+        assert_eq!(first.await.unwrap().unwrap(), "ok");
+        for task in others { assert_eq!(task.await.unwrap().unwrap(), "ok"); }
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn server_limits_drain_existing_unlimited_calls_and_release_on_cancel_and_drop() {
+        let unlimited = limited_client("http://slots-drain.test/v1", None);
+        let slots = slots(&unlimited);
+        let cancel = CancellationToken::new();
+        let first = slots.acquire(&cancel).await.unwrap();
+        let second = slots.acquire(&cancel).await.unwrap();
+        let limited = limited_client("http://slots-drain.test/v1", Some(1));
+        let limited_clone = limited.clone();
+        let pending = slots.acquire(&cancel);
+        tokio::pin!(pending);
+        assert!(tokio::time::timeout(Duration::from_millis(25), &mut pending).await.is_err());
+        drop(first);
+        assert!(tokio::time::timeout(Duration::from_millis(25), &mut pending).await.is_err(), "one admitted call still occupies the only slot");
+        cancel.cancel();
+        assert!(pending.await.err().expect("cancelled waiter must fail").cancelled);
+        let next_cancel = CancellationToken::new();
+        let pending = slots.acquire(&next_cancel);
+        tokio::pin!(pending);
+        assert!(tokio::time::timeout(Duration::from_millis(25), &mut pending).await.is_err());
+        drop(limited);
+        assert!(tokio::time::timeout(Duration::from_millis(25), &mut pending).await.is_err(), "the clone still contributes its limit");
+        drop(limited_clone);
+        let third = tokio::time::timeout(Duration::from_secs(1), pending).await.unwrap().unwrap();
+        drop(second);
+        drop(third);
+        assert_eq!(slots.state.lock().unwrap().active, 0, "all admitted guards returned capacity");
     }
 
     /// A configured secret never shows in a `{:?}` of the config (a log line, a panic message).
