@@ -128,6 +128,122 @@ from metering into **inference for a third-party harness** is the ToS-sensitive
 step staff called out. This design does not claim plan metering is blessed; it
 notes the distinction for David's risk decision.
 
+## Official SDK and API options (David: “Do we have any SDK options?”)
+
+Docs-only survey. No endpoints were called for this section. Retrieval date for
+every linked docs page: **2026-12-04 (America/New_York)** unless noted. Live
+pages under `cursor.com/docs/…` currently render under a “Grok Build” product
+title while keeping published package/env names such as `@cursor/sdk` and
+`CURSOR_API_KEY` — that branding state is Documented from the pages themselves.
+
+None of the official options below expose a raw chat/completions (or equivalent)
+model API that Patchbay's NATIVE agent loop and tools could drive. Cursor staff
+have stated the same for CLI/SDK/Cloud Agents: they “always run the Cursor agent
+harness” and “don’t give you a raw model,” and there is no public OpenAI-compatible
+`/v1/chat/completions` for a third-party harness
+([forum reply](https://forum.cursor.com/t/does-using-oh-my-pis-cursor-provider-or-an-openai-compatible-proxy-to-the-same-endpoints-violate-cursors-tos/167778),
+2026-08-10 / 2026-08-16).
+
+### 1. TypeScript Agent SDK (`@cursor/sdk`)
+
+Source: [Cursor / docs — TypeScript SDK](https://cursor.com/docs/sdk/typescript)
+(markdown sibling `…/sdk/typescript.md`, retrieved 2026-12-04).
+
+1. **Harness vs raw model:** Runs **Cursor's own agent loop** (local inline in
+   the Node process, or cloud). Docs: “Local means local agent loop, not local
+   model”; “All inference goes through [hosted] models”; you script “the same
+   agent that runs in the … editor and web app.” **Not** raw model inference for
+   Patchbay-native tools.
+2. **Auth / third-party license:** `CURSOR_API_KEY` or `apiKey`, or
+   `Cursor.auth.login()` to mint/store a key via browser login. Accepts **user
+   API keys** (Dashboard → API Keys) and **service account API keys**. This is
+   the documented, supported way for third-party code to call the agent (unlike
+   scraping a desktop access token for private Connect RPCs). Subject to the
+   general [Terms of Service](https://cursor.com/terms-of-service).
+3. **Cost:** “SDK runs follow the same pricing, request pools, and Privacy Mode
+   rules as runs from the IDE and Cloud Agents.” User API keys bill to that
+   user's plan; service-account keys bill to the owning team. Spend appears under
+   an SDK tag on the usage dashboard.
+4. **Patchbay fit:** **Nothing new as a native provider.** Optional future:
+   a separate agent backend / orchestrator that embeds `@cursor/sdk` (overlaps
+   ACP `cursor-agent`, different IPC). Not a Settings → Providers AuthMode.
+
+### 2. Headless / ACP CLI (`agent` / docs “headless”)
+
+Sources: [Headless & scripting](https://cursor.com/docs/cli/headless) (live page
+at that URL documents `grok -p` / `grok agent stdio` and `XAI_API_KEY` as of
+2026-12-04 retrieval); Patchbay [`agents.md`](agents.md) (Observed product:
+`AgentKind::Cursor` → `cursor-agent acp`, sign-in `cursor-agent login`); LT02
+`agent --help` (Observed: `--print`, `--api-key` / `CURSOR_API_KEY`,
+`CURSOR_API_ENDPOINT` default `https://api2.cursor.sh`). Staff forum (above)
+lists “Cursor CLI `cursor-agent`” as an official outside-IDE path.
+
+1. **Harness vs raw model:** CLI/ACP runs **Cursor's agent harness** (tools,
+   permissions, streaming session). Not a raw model for Patchbay-native.
+2. **Auth:** Interactive **login** (`agent login` / ambient desktop login) or
+   **API key** env (`CURSOR_API_KEY` on the Observed CLI; live docs page at
+   `/docs/cli/headless` currently shows `XAI_API_KEY` for its `grok` examples).
+   Official-client use is the staff-supported path; scraping private endpoints is
+   not.
+3. **Cost:** Same subscription / plan usage as IDE agent work when using the
+   Cursor agent (staff + SDK billing language for the related SDK path). Exact
+   headless-vs-interactive meter labels: **UNVERIFIED** beyond “plan usage”
+   class.
+4. **Patchbay fit:** **Already shipped** as ACP `AgentKind::Cursor`. No new
+   native provider. Headless `agent -p` is not a better native AuthMode; it is
+   another Cursor harness entrypoint.
+
+### 3. Cloud Agents API (public REST, public beta)
+
+Sources: [Cloud Agents](https://cursor.com/docs/cloud-agent),
+[Cloud Agents API endpoints](https://cursor.com/docs/cloud-agent/api/endpoints)
+(and overview sibling; retrieved 2026-12-04).
+
+1. **Harness vs raw model:** Launches **Cloud Agents** that work on repos in
+   Cursor-hosted (or self-hosted) environments — still Cursor's agent, not raw
+   completions for Patchbay's loop. API shape is create agent + runs/prompts
+   (`POST /v1/agents`, etc.), not chat-completions.
+2. **Auth:** Documented **Basic or Bearer** with a **user API key** (Dashboard →
+   API Keys) or **service account API key**. Licensed as the public Cloud Agents
+   API (beta); still under the ToS.
+3. **Cost:** “Cloud Agents use your plan's usage like other agent work, at the
+   selected model's rate” (Cloud Agents page). Legacy request-based plans noted
+   separately on that page.
+4. **Patchbay fit:** **Nothing new for native providers.** Could be a future
+   optional “kick off a Cursor Cloud Agent” integration (Teams / automation),
+   not Chat sampling and not Patchbay-native tools.
+
+### 4. Dashboard API keys / service accounts (credential product)
+
+Sources: SDK Authentication section (same TypeScript SDK page); Enterprise
+[Service accounts](https://cursor.com/docs/account/enterprise/service-accounts)
+(retrieved via docs index / SDK links, 2026-12-04).
+
+1. **Harness vs raw model:** Keys authenticate the **SDK, CLI, and Cloud Agents
+   API** — still harness products. **UNVERIFIED / not found on these pages:** a
+   public raw-model HTTP API keyed only by `CURSOR_API_KEY` for third-party
+   harnesses (staff explicitly say that OpenAI-compatible endpoint is not
+   shipped).
+2. **Auth:** User keys and (Enterprise) service-account keys; `Cursor.auth.login()`
+   can mint a stored key for interactive hosts. This is distinct from reading
+   IDE `accessToken` / Keychain for private Connect RPCs.
+3. **Cost:** Bills to the user plan or team pool as above; service accounts can
+   have spend limits (service-accounts page).
+4. **Patchbay fit:** Useful if Patchbay ever embeds the **SDK** or calls Cloud
+   Agents REST with a user-supplied key stored via Patchbay's keyring — still
+   **not** a Claude-login-shaped native provider.
+
+### Recommendation (SDK question)
+
+Official SDK/CLI/Cloud Agents options exist and are the Terms-aligned way to use
+Cursor programmatically, but **every one runs Cursor's agent harness** and bills
+as agent/plan usage (user or team API key). **None** replace Claude-style
+subscription login for Patchbay's NATIVE agent loop. Keep using ACP
+`cursor-agent` for Cursor seats; park `AuthMode::CursorLogin` against private
+`api2.cursor.sh` unless David explicitly accepts that ToS risk. Revisit a native
+provider only if Cursor documents a raw-model or third-party-harness API with
+affirmative Terms.
+
 ## Proposed product decisions (only if David accepts the risk)
 
 These are **Proposed** Patchbay choices for a v1 that still pursued private-client
@@ -210,10 +326,11 @@ values in chat, PRs, or ledger notes.
 
 **Default recommendation to the desk / David:** park native
 `AuthMode::CursorLogin` inference. Treat Cursor subscription for coding work as
-already enabled via official `cursor-agent` ACP (and optionally document SDK /
-Cloud Agents for non-Patchbay-native needs). Revisit only if Cursor ships a
-documented raw-model or third-party-harness program with primary-source Terms that
-affirmatively allow it.
+already enabled via official `cursor-agent` ACP. Official SDK / headless CLI /
+Cloud Agents API options exist but only run Cursor's harness (see **Official SDK
+and API options** above) — they do not unlock a native AuthMode. Revisit only if
+Cursor ships a documented raw-model or third-party-harness program with
+primary-source Terms that affirmatively allow it.
 
 If David instead accepts the §1.5 residual risk, implement only behind D1–D10 and
 the spike gates above — never silently.
