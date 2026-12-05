@@ -59,6 +59,7 @@ import { confirmUserEntry } from "./confirmUserEntry";
 import { planUpdateOf } from "./todoPlan";
 import { applyChange, type LayoutChange, type SidebarEntry } from "./sidebarLayout";
 import { applySpawned, applyState, stampFailed } from "./subagents";
+import { turnWroteToolCallAsText } from "./textToolCall";
 
 export { codeWorking, FOREGROUND_IDLE_MS, hasActiveForegroundTools } from "./codeWorking";
 export { harnessTags } from "./harness";
@@ -83,6 +84,8 @@ export type Entry =
   | { kind: "harness"; text: string }
   /** A replayed marker that the user stopped the turn. */
   | { kind: "cancelled" }
+  /** The turn ended with a tool call the model wrote as text, so it never ran (see `textToolCall`). */
+  | { kind: "textToolCall" }
   /** Something the agent sent that Patchbay can't show, with its raw payload as capped JSON
    *  text (see `rawText`); `count` times this turn. */
   | { kind: "unrecognized"; text: string; raw: string; count?: number };
@@ -1004,7 +1007,11 @@ function stepCodeEvent(id: string, s: CodeState, e: Exclude<CodeEvent, { type: "
       next = {
         ...s,
         busy: false,
-        entries: note ? [...entries, { kind: "info", text: note }] : entries,
+        entries: note
+          ? [...entries, { kind: "info", text: note }]
+          : turnWroteToolCallAsText(entries, e.stopReason)
+            ? [...entries, { kind: "textToolCall" }]
+            : entries,
         // A call the turn ended without finishing (the agent lost its backend mid-call, say).
         toolCalls: endRunning(s.toolCalls, e.stopReason === "end_turn" ? "completed" : "failed"),
       };

@@ -1,4 +1,5 @@
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { TEXT_TOOL_CALL_RETRY_PROMPT } from "../lib/textToolCall";
 import {
   AGENT_LABELS,
   api,
@@ -662,6 +663,8 @@ const EntryView = memo(function EntryView({
   onCancelPending,
   canFork,
   onFork,
+  canRetry,
+  onRetry,
   sessionId,
 }: {
   e: Entry;
@@ -689,6 +692,9 @@ const EntryView = memo(function EntryView({
   /** The agent can fork the session here (`onFork` must be stable). */
   canFork?: boolean;
   onFork?: (i: number) => void;
+  /** The notice for a tool call written as text may offer Retry (it is the last entry, no turn running). */
+  canRetry?: boolean;
+  onRetry?: () => void;
   sessionId: string;
 }) {
   switch (e.kind) {
@@ -733,10 +739,28 @@ const EntryView = memo(function EntryView({
       return <div className="text-center font-mono text-[11px] text-faint">Turn cancelled</div>;
     case "unrecognized":
       return <UnrecognizedEntry text={e.text} raw={e.raw} count={e.count} />;
+    case "textToolCall":
+      return <TextToolCallNotice onRetry={canRetry ? onRetry : undefined} />;
     default:
       return null;
   }
 });
+
+/** Under a reply that ended with a tool call the model wrote as text: it did not run. Retry asks for a real call. */
+function TextToolCallNotice({ onRetry }: { onRetry?: () => void }) {
+  const on = useStore((s) => s.prefs.textToolCallNotice);
+  if (!on) return null;
+  return (
+    <div role="status" className="flex flex-wrap items-center justify-center gap-2 text-[12px] text-faint">
+      <span>The model wrote a tool call as text, so it did not run.</span>
+      {onRetry && (
+        <button type="button" onClick={onRetry} className="rounded border border-line px-2 py-0.5 text-muted hover:text-fg">
+          Retry
+        </button>
+      )}
+    </div>
+  );
+}
 
 /** A dim line for something the agent sent that Patchbay can't show; opens to the raw payload. */
 function UnrecognizedEntry({ text, raw, count }: { text: string; raw: string; count?: number }) {
@@ -1226,6 +1250,12 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
     [activeId],
   );
 
+  // Retry under a tool call the model wrote as text: one short prompt, only on this click.
+  const sendRef = useRef<typeof send | null>(null);
+  const onRetryTextToolCall = useCallback(() => {
+    void sendRef.current?.(TEXT_TOOL_CALL_RETRY_PROMPT, []);
+  }, []);
+
   // A steered message the agent hasn't read: take it back before it acts on it.
   const onCancelPending = useCallback(
     (promptId: string) => {
@@ -1547,6 +1577,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
       pushCodeEntry(activeId, { kind: "error", text: errorText(e) });
     }
   };
+  sendRef.current = send;
 
   /**
    * Before a prompt leaves the composer: when the prompt cache has expired and the context is
@@ -1739,6 +1770,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
             onCancelPending={onCancelPending}
             canFork={canFork && e.kind === "user"}
             onFork={onFork}
+            canRetry={e.kind === "textToolCall" && i === s.entries.length - 1 && !s.busy}
+            onRetry={onRetryTextToolCall}
             sessionId={session.id}
           />
         ), s.toolCalls),

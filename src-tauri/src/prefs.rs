@@ -23,6 +23,7 @@ pub const SYNCED: &[&str] = &[
     "chatWebSearch",
     "defaultAgent",
     "autoArchiveDays",
+    "textToolCallNotice",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -51,6 +52,9 @@ pub struct Preferences {
     pub group_by_project: bool,
     /// Code sidebar: group sessions by team at the top of the sidebar.
     pub group_by_team: bool,
+    /// Code: under a reply that ended with tool-call markup the model wrote as text (so it never
+    /// ran), show a notice with a Retry action. On by default.
+    pub text_tool_call_notice: bool,
 
     // ---- Chat ----
     /// Copied into each new conversation; editable per conversation afterwards.
@@ -245,6 +249,7 @@ impl Default for Preferences {
             title_bar: "system".into(),
             group_by_project: false,
             group_by_team: false,
+            text_tool_call_notice: true,
             default_system_prompt: String::new(),
             expand_reasoning: false,
             generate_titles: true,
