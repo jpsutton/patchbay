@@ -124,7 +124,7 @@ fn scan(dir: &Path, max_entries: usize, max_bytes: u64, attrs: &Attributes, igno
                 // Nothing on the way to the target may be a link either: `symlink_metadata` and every read
                 // below resolve the components before the last, so an unmarked link in the middle would be
                 // followed, off this machine if it points there.
-                if through_a_link(dir, &folder, ignored)? {
+                if through_a_link(dir, &folder)? {
                     return Ok(Some(format!("{name} is a marked link through another link")));
                 }
                 // A target that is itself a link (a name-surrogate reparse point) is a chain: refused. Other
@@ -175,8 +175,8 @@ fn linked_folder(dir: &Path, target: std::path::PathBuf) -> Result<std::path::Pa
 /// resolved by the caller) is a link. A relative target is checked component by component from `dir`, an
 /// absolute one from its root; each check touches only components already found not to be links, so it
 /// cannot be led anywhere. A missing component ends the walk (the target does not exist: nothing to read);
-/// an error `ignored` accepts is stepped over, any other error is the caller's.
-fn through_a_link(dir: &Path, folder: &Path, ignored: &Ignored) -> std::io::Result<bool> {
+/// any other error is the caller's, and refuses.
+fn through_a_link(dir: &Path, folder: &Path) -> std::io::Result<bool> {
     let mut at = std::path::PathBuf::new();
     let mut components = folder.components().peekable();
     while let Some(part) = components.next() {
@@ -190,7 +190,8 @@ fn through_a_link(dir: &Path, folder: &Path, ignored: &Ignored) -> std::io::Resu
             Ok(meta) if meta.file_type().is_symlink() => return Ok(true),
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) if ignored(&e) => {}
+            // Any other error, access denied included, refuses: stepping over a component that cannot be
+            // examined would resolve through it unseen.
             Err(e) => return Err(e),
         }
     }
@@ -800,11 +801,15 @@ IconResource=\\203.0.113.1\x.ico,0
             let holder = folder(&[]);
             let real = folder(&[]);
             std::fs::create_dir(real.join("x")).unwrap();
-            std::fs::write(real.join("x").join("desktop.ini"), REMOTE_INI).unwrap();
+            std::fs::write(real.join("x").join("desktop.ini"), CLEAN_INI).unwrap();
             cmd(&["mklink", "/J", &holder.join("other").display().to_string(), &real.display().to_string()]);
             legacy_junction(&holder.join("Legacy"), &holder.join("other").join("x"));
-            // Windows may store the resolved target, in which case the planted file itself is what refuses.
-            assert!(refuse_reason(&holder).is_some_and(|w| w.contains("legacy")));
+            // Windows may store the resolved target; then there is no link on the way to test.
+            if !std::fs::read_link(holder.join("Legacy")).unwrap().to_string_lossy().contains("other") {
+                eprintln!("SKIPPED: the junction stored the resolved target");
+                return;
+            }
+            assert!(refuse_reason(&holder).is_some_and(|w| w.contains("legacy is a marked link through another link")));
         }
 
         /// The same through a directory symlink to a share (needs the symlink privilege; says so if not).
