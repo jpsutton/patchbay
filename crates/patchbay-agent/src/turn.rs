@@ -457,7 +457,7 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
 
     let mut totals = Totals::default();
     // Times a Stop hook kept this turn going; capped so a hook can't loop forever.
-    let mut stop_rounds = 0;
+    let mut stop_rounds = 0u32;
     // Replies in a row cut off by the output token limit.
     let mut cut_offs = 0;
     // Replies in a row paused by a hosted tool.
@@ -583,7 +583,7 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
         cut_offs = if cut { cut_offs + 1 } else { 0 };
         let paused = is_paused(&response.stop);
         pauses = if paused { pauses + 1 } else { 0 };
-        let calls: Vec<ToolCall> = response.message.tool_calls().cloned().collect();
+        let mut calls: Vec<ToolCall> = response.message.tool_calls().cloned().collect();
         let cut_off = cut_off_call(&calls, &response.stop);
         if !response.message.parts.is_empty() {
             session.store.append(&Entry::Msg { m: response.message.clone() });
@@ -612,66 +612,24 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
                 _ => "end_turn",
             };
             if stop_reason == "end_turn" {
-                // Background subagents and messages steered in: read what has come in, and keep
-                // the prompt open for the rest.
-                loop {
-                    let mut next: Vec<Part> = notes_part(&session.agents.drain_notes(), session.prompts()).into_iter().collect();
-                    next.extend(session.agents.stalled_note(session.prompts()));
-                    next.extend(session.take_steered(false));
-                    if !next.is_empty() {
-                        push_user(&session, next).await;
+                match end_of_turn(&session, &setup, mode, &totals, &mut goal_seen, &mut stop_rounds, &cancel, step).await {
+                    TurnEnd::Again(round) => {
+                        round_start = round.unwrap_or(round_start);
                         continue 'steps;
                     }
-                    if session.agents.pending() > 0 && session.keep_open.load(std::sync::atomic::Ordering::SeqCst) {
-                        tokio::select! {
-                            _ = cancel.cancelled() => {
-                                session.agents.stop_background();
-                                return Ok(TurnResult { stop_reason: "cancelled", usage: totals });
-                            }
-                            _ = session.agents.wait() => {}
-                            _ = session.steered.notified() => {}
-                            // Wake now and then, to look for subagents that have gone quiet.
-                            _ = tokio::time::sleep(AGENT_CHECK_EVERY) => {}
-                        }
-                        continue;
-                    }
-                    // Stop hooks may send the model back to work, a few times at most.
-                    if setup.has_hooks("Stop") && stop_rounds < 3 {
-                        let mut input = session.hook_input(mode);
-                        input["stop_hook_active"] = json!(stop_rounds > 0);
-                        let r = claude::run_hooks(&setup.hooks, "Stop", None, input, &session.cwd).await;
-                        session.hook_notes(&r.notes);
-                        if let Some(reason) = r.block {
-                            stop_rounds += 1;
-                            let note = session.prompts().msg("hook_stop", &[("reason", &reason)]);
-                            push_user(&session, vec![Part::Text(prompt::reminder(&note))]).await;
-                            continue 'steps;
-                        }
-                    }
-                    // A goal is not done because the model stops: an independent check decides.
-                    match goal::round_end(&session, mode, &totals, &mut goal_seen, &cancel).await {
-                        goal::RoundEnd::Done => {}
-                        goal::RoundEnd::Cancelled => return Ok(TurnResult { stop_reason: "cancelled", usage: totals }),
-                        goal::RoundEnd::Continue(directive) => {
-                            push_user(&session, vec![Part::Text(prompt::reminder(&directive))]).await;
-                            round_start = step + 1;
-                            continue 'steps;
-                        }
-                    }
-                    // The last look: from here on a steered message is handed back as a prompt.
-                    let last = session.take_steered(true);
-                    if !last.is_empty() {
-                        push_user(&session, last).await;
-                        continue 'steps;
-                    }
-                    break;
+                    TurnEnd::Cancelled => return Ok(TurnResult { stop_reason: "cancelled", usage: totals }),
+                    TurnEnd::Over => {}
                 }
             }
             return Ok(TurnResult { stop_reason, usage: totals });
         }
 
-        let repeat = repeats.see(&calls);
-        let results = execute(&session, &registry, calls, cut_off, &cancel, "").await;
+        // The call that makes a run of identical calls reach the limit is the last one that runs; the
+        // rest of the batch gets an error result instead (every call needs an answer).
+        let (run, repeat) = repeats.see(&calls, settings.repeat_call_limit);
+        let skipped = calls.split_off(run);
+        let mut results = execute(&session, &registry, calls, cut_off.filter(|k| *k < run), &cancel, "").await;
+        results.extend(skipped.iter().map(|c| ToolResult::text(c, session.prompts().msg("repeat_stopped", &[("name", &c.name)]), true)));
         let mut parts: Vec<Part> = results.into_iter().map(Part::ToolResult).collect();
         if let Some(r) = reminders(&session, &model_name).await {
             parts.push(r);
@@ -697,6 +655,16 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
             return Ok(TurnResult { stop_reason: "cancelled", usage: totals });
         }
         if let Some((name, n)) = looping {
+            // Ending here is still the end of a turn: Stop hooks run and a goal is checked.
+            match end_of_turn(&session, &setup, mode, &totals, &mut goal_seen, &mut stop_rounds, &cancel, step).await {
+                TurnEnd::Again(round) => {
+                    round_start = round.unwrap_or(round_start);
+                    repeats = RepeatWatch::default();
+                    continue 'steps;
+                }
+                TurnEnd::Cancelled => return Ok(TurnResult { stop_reason: "cancelled", usage: totals }),
+                TurnEnd::Over => {}
+            }
             session.text_chunk(
                 "agent_message_chunk",
                 &format!("\n\nStopped: the model made the same {name} call with the same input {n} times in a row."),
@@ -707,6 +675,84 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
     unreachable!("the step loop only ends by returning")
 }
 
+/// What the end of a turn leads to.
+enum TurnEnd {
+    /// Go on: a subagent's report, a Stop hook, a steered message or a goal round sent the model back to
+    /// work. `Some(step)` when a new goal round begins at that step.
+    Again(Option<usize>),
+    /// The user cancelled while it waited or checked.
+    Cancelled,
+    /// Nothing more to do: the turn is over.
+    Over,
+}
+
+/// The turn's last look, once the model has nothing more to say, and again when the repeat limit
+/// ends the turn: read what background subagents and steered messages have sent, run the Stop
+/// hooks (they may send the model back to work, a few times at most), and let a goal's independent
+/// check decide whether the work is done. Every way a turn ends goes through here, so none skips them.
+async fn end_of_turn(
+    session: &Arc<Session>,
+    setup: &crate::claude::Setup,
+    mode: Mode,
+    totals: &Totals,
+    goal_seen: &mut u64,
+    stop_rounds: &mut u32,
+    cancel: &CancellationToken,
+    step: usize,
+) -> TurnEnd {
+    loop {
+        let mut next: Vec<Part> = notes_part(&session.agents.drain_notes(), session.prompts()).into_iter().collect();
+        next.extend(session.agents.stalled_note(session.prompts()));
+        next.extend(session.take_steered(false));
+        if !next.is_empty() {
+            push_user(&session, next).await;
+            return TurnEnd::Again(None);
+        }
+        if session.agents.pending() > 0 && session.keep_open.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    session.agents.stop_background();
+                    return TurnEnd::Cancelled;
+                }
+                _ = session.agents.wait() => {}
+                _ = session.steered.notified() => {}
+                // Wake now and then, to look for subagents that have gone quiet.
+                _ = tokio::time::sleep(AGENT_CHECK_EVERY) => {}
+            }
+            continue;
+        }
+        // Stop hooks may send the model back to work, a few times at most.
+        if setup.has_hooks("Stop") && *stop_rounds < 3 {
+            let mut input = session.hook_input(mode);
+            input["stop_hook_active"] = json!(*stop_rounds > 0);
+            let r = claude::run_hooks(&setup.hooks, "Stop", None, input, &session.cwd).await;
+            session.hook_notes(&r.notes);
+            if let Some(reason) = r.block {
+                *stop_rounds += 1;
+                let note = session.prompts().msg("hook_stop", &[("reason", &reason)]);
+                push_user(&session, vec![Part::Text(prompt::reminder(&note))]).await;
+                return TurnEnd::Again(None);
+            }
+        }
+        // A goal is not done because the model stops: an independent check decides.
+        match goal::round_end(session, mode, totals, goal_seen, cancel).await {
+            goal::RoundEnd::Done => {}
+            goal::RoundEnd::Cancelled => return TurnEnd::Cancelled,
+            goal::RoundEnd::Continue(directive) => {
+                push_user(&session, vec![Part::Text(prompt::reminder(&directive))]).await;
+                return TurnEnd::Again(Some(step + 1));
+            }
+        }
+        // The last look: from here on a steered message is handed back as a prompt.
+        let last = session.take_steered(true);
+        if !last.is_empty() {
+            push_user(&session, last).await;
+            return TurnEnd::Again(None);
+        }
+        return TurnEnd::Over;
+    }
+}
+
 /// Counts the same tool call (same tool, same input) made again and again across a turn's steps.
 #[derive(Default)]
 pub(crate) struct RepeatWatch {
@@ -715,10 +761,11 @@ pub(crate) struct RepeatWatch {
 }
 
 impl RepeatWatch {
-    /// Takes one step's calls, in order. Returns the tool and the length of the run of identical
-    /// calls the step ends on, when that run is longer than one.
-    pub(crate) fn see(&mut self, calls: &[ToolCall]) -> Option<(String, usize)> {
-        for c in calls {
+    /// Takes one step's calls, in order. Returns how many of them to run, and the tool and the length
+    /// of the run of identical calls they end on, when that run is longer than one. With a `limit`, the
+    /// call that makes the run reach it is the last to run: the rest of the batch is not counted or run.
+    pub(crate) fn see(&mut self, calls: &[ToolCall], limit: Option<usize>) -> (usize, Option<(String, usize)>) {
+        for (i, c) in calls.iter().enumerate() {
             let key = format!("{}\u{0}{}", c.name, c.arguments);
             if self.last.as_deref() == Some(key.as_str()) {
                 self.count += 1;
@@ -726,9 +773,13 @@ impl RepeatWatch {
                 self.last = Some(key);
                 self.count = 1;
             }
+            // A limit below 2 would stop on the first call: the host clamps it, and it is ignored here.
+            if limit.is_some_and(|l| l >= 2 && self.count >= l) {
+                return (i + 1, Some((c.name.clone(), self.count)));
+            }
         }
-        let name = calls.last()?.name.clone();
-        (self.count > 1).then_some((name, self.count))
+        let Some(last) = calls.last() else { return (0, None) };
+        (calls.len(), (self.count > 1).then_some((last.name.clone(), self.count)))
     }
 }
 
@@ -1045,14 +1096,33 @@ mod tests {
     fn repeat_watch_counts_identical_calls_across_steps() {
         let call = |name: &str, args: Value| ToolCall { id: "x".into(), name: name.into(), arguments: args, signature: None };
         let mut w = RepeatWatch::default();
-        assert_eq!(w.see(&[call("Read", json!({"file_path": "a"}))]), None);
-        assert_eq!(w.see(&[call("Read", json!({"file_path": "a"}))]), Some(("Read".into(), 2)));
+        let see = |w: &mut RepeatWatch, calls: &[ToolCall]| w.see(calls, None).1;
+        assert_eq!(see(&mut w, &[call("Read", json!({"file_path": "a"}))]), None);
+        assert_eq!(see(&mut w, &[call("Read", json!({"file_path": "a"}))]), Some(("Read".into(), 2)));
         // Two in one step count as two.
-        assert_eq!(w.see(&[call("Read", json!({"file_path": "a"})), call("Read", json!({"file_path": "a"}))]), Some(("Read".into(), 4)));
+        assert_eq!(see(&mut w, &[call("Read", json!({"file_path": "a"})), call("Read", json!({"file_path": "a"}))]), Some(("Read".into(), 4)));
         // Other input breaks the run.
-        assert_eq!(w.see(&[call("Read", json!({"file_path": "b"}))]), None);
-        assert_eq!(w.see(&[call("Grep", json!({"pattern": "b"}))]), None);
-        assert_eq!(w.see(&[]), None);
+        assert_eq!(see(&mut w, &[call("Read", json!({"file_path": "b"}))]), None);
+        assert_eq!(see(&mut w, &[call("Grep", json!({"pattern": "b"}))]), None);
+        assert_eq!(see(&mut w, &[]), None);
+    }
+
+    /// With a limit the call that reaches it is the last to run, and the calls after it are not counted.
+    #[test]
+    fn repeat_watch_stops_a_batch_at_the_call_that_reaches_the_limit() {
+        let call = |args: &str| ToolCall { id: "x".into(), name: "Write".into(), arguments: json!({ "f": args }), signature: None };
+        let mut w = RepeatWatch::default();
+        // The 2nd of 4 identical calls reaches a limit of 2: two run, two do not.
+        let batch = [call("a"), call("a"), call("a"), call("a")];
+        assert_eq!(w.see(&batch, Some(2)), (2, Some(("Write".into(), 2))));
+        // A run that began in an earlier step counts: one more call reaches the limit at once.
+        let mut w = RepeatWatch::default();
+        assert_eq!(w.see(&[call("a")], Some(3)), (1, None));
+        assert_eq!(w.see(&[call("a"), call("a"), call("b")], Some(3)), (2, Some(("Write".into(), 3))));
+        // Below the limit the whole batch runs and the count is reported as before.
+        let mut w = RepeatWatch::default();
+        assert_eq!(w.see(&[call("a"), call("a")], Some(5)), (2, Some(("Write".into(), 2))));
+        assert_eq!(w.see(&[call("b")], Some(5)), (1, None));
     }
 
     #[test]
@@ -1780,6 +1850,173 @@ mod tests {
         assert_eq!(std::fs::read_to_string(cwd.join("output.txt")).unwrap(), "hello");
 
         let _ = server.await;
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// A host for the repeat-limit tests: the mock server, with a limit of two identical calls.
+    struct RepeatHost {
+        base_url: String,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::host::Host for RepeatHost {
+        fn models(&self) -> Vec<crate::host::ModelInfo> {
+            vec![crate::host::ModelInfo { id: "mock-model".into(), name: "Mock".into(), effort: None }]
+        }
+        async fn model_client(&self, _model_id: &str) -> Result<crate::host::ModelClient, String> {
+            let mut cfg = patchbay_llm::Config::new(patchbay_llm::WireFormat::ChatCompletions, &self.base_url, "mock-model");
+            cfg.max_retries = 0;
+            Ok(crate::host::ModelClient {
+                client: patchbay_llm::Client::new(cfg),
+                system_prefix: Vec::new(),
+                context_window: None,
+                auto_compact_percent: None,
+                plan_guarded: false,
+            })
+        }
+        fn data_dir(&self) -> std::path::PathBuf {
+            std::env::temp_dir()
+        }
+        fn settings(&self) -> crate::host::Settings {
+            crate::host::Settings { repeat_call_limit: Some(2), ..Default::default() }
+        }
+    }
+
+    /// One turn in which the model answers with three identical Write calls in a single reply, then
+    /// plain text to anything else (a goal check). Returns the result, the permission requests (one per
+    /// Write that ran), the requests the server saw, the session and its folder.
+    async fn three_identical_writes(
+        name: &str,
+        prepare: impl FnOnce(&Arc<Session>, &std::path::Path),
+    ) -> (TurnResult, usize, usize, Arc<Session>, std::path::PathBuf) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let (headers, _body) = read_http_request(&mut sock).await;
+                if headers.is_empty() {
+                    continue;
+                }
+                if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let call = |i: usize| {
+                        json!({"index": i, "id": format!("write_{i}"), "type": "function",
+                               "function": {"name": "Write", "arguments": "{\"file_path\":\"out.txt\",\"content\":\"hello\"}"}})
+                    };
+                    let event1 = json!({"choices": [{"delta": {"tool_calls": [call(0), call(1), call(2)]}, "finish_reason": null}]});
+                    let event2 = json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]});
+                    let sse_body = format!("data: {event1}\n\ndata: {event2}\n\ndata: [DONE]\n\n");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse_body}",
+                        sse_body.len()
+                    );
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes()).await;
+                } else {
+                    write_sse_response(&mut sock, "not a verdict").await;
+                }
+            }
+        });
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (peer, mut incoming) = crate::rpc::connect(a, b);
+        let permissions = Arc::new(AtomicUsize::new(0));
+        let perm = permissions.clone();
+        tokio::spawn(async move {
+            while let Some(msg) = incoming.recv().await {
+                if let crate::rpc::Incoming::Request { method, reply, .. } = msg {
+                    if method == "session/request_permission" {
+                        perm.fetch_add(1, Ordering::SeqCst);
+                        reply.send(Ok(json!({"outcome": {"outcome": "selected", "optionId": "allow"}})));
+                    } else {
+                        reply.send(Ok(Value::Null));
+                    }
+                }
+            }
+        });
+        let cwd = std::env::temp_dir().join(format!("pb-repeat-{name}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let host = Arc::new(RepeatHost { base_url: format!("http://127.0.0.1:{port}/v1") });
+        let session = Session::new(format!("repeat-{name}"), cwd.clone(), host, peer, "mock-model".into(), Mode::Default);
+        prepare(&session, &cwd);
+        let prompt = json!([{"type": "text", "text": "write the file"}]);
+        let result = run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap();
+        server.abort();
+        (result, permissions.load(Ordering::SeqCst), requests.load(Ordering::SeqCst), session, cwd)
+    }
+
+    /// The limit is checked per call: the second of three identical calls in one reply reaches it, so
+    /// the third never runs, and it still gets an answer.
+    #[tokio::test]
+    async fn a_batch_stops_at_the_call_that_reaches_the_repeat_limit() {
+        let (result, permissions, requests, session, cwd) = three_identical_writes("batch", |_, _| {}).await;
+        assert_eq!(result.stop_reason, "end_turn");
+        assert_eq!(permissions, 2, "the third identical call must not run");
+        assert_eq!(requests, 1, "the turn ended at the limit, no further request");
+        let st = session.state.lock().await;
+        let results: Vec<_> = st
+            .messages
+            .iter()
+            .flat_map(|m| m.parts.iter())
+            .filter_map(|p| if let Part::ToolResult(r) = p { Some(r.clone()) } else { None })
+            .collect();
+        assert_eq!(results.len(), 3, "every call is answered");
+        let said = |i: usize| format!("{:?}", results[i].content);
+        assert!(!said(0).contains("did not run") && !said(1).contains("did not run"), "the first two ran: {} / {}", said(0), said(1));
+        assert_eq!(results[2].call_id, "write_2");
+        assert!(results[2].is_error);
+        let text = format!("{:?}", results[2].content);
+        assert!(text.contains("did not run"), "{text}");
+        drop(st);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// A Stop hook that sends the model back to work after a limit stop keeps the turn going: the model
+    /// is asked again, and the next end of the turn runs the hook once more.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_hook_can_send_the_model_back_after_a_repeat_limit_stop() {
+        let (result, _permissions, requests, _session, cwd) = three_identical_writes("again", |_, cwd| {
+            std::fs::create_dir_all(cwd.join(".claude")).unwrap();
+            let command = "if [ -f blocked-once ]; then echo ran >> stop-marker; else touch blocked-once; echo keep going >&2; exit 2; fi";
+            std::fs::write(
+                cwd.join(".claude/settings.json"),
+                json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": command}]}]}}).to_string(),
+            )
+            .unwrap();
+        })
+        .await;
+        assert_eq!(result.stop_reason, "end_turn");
+        assert_eq!(requests, 2, "the hook sent the model back for one more reply");
+        let marker = std::fs::read_to_string(cwd.join("stop-marker")).unwrap_or_default();
+        assert_eq!(marker.trim(), "ran", "the hook ran again at the next end of the turn");
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// Ending at the repeat limit is still the end of a turn: the Stop hook runs, and a goal gets its
+    /// independent check (it was skipped: the early return bypassed both). Mutation: take the
+    /// `end_of_turn` call out of the limit stop and this fails.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_repeat_limit_stop_runs_stop_hooks_and_the_goal_check() {
+        let (result, _permissions, requests, session, cwd) = three_identical_writes("end", |session, cwd| {
+            // The setup is read from disk at the start of a turn: a project Stop hook, as a user writes one.
+            std::fs::create_dir_all(cwd.join(".claude")).unwrap();
+            std::fs::write(
+                cwd.join(".claude/settings.json"),
+                r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo ran >> stop-marker"}]}]}}"#,
+            )
+            .unwrap();
+            *session.goal.lock().unwrap() = Some(crate::goal::Goal::new("finish the file".into(), None, 5));
+        })
+        .await;
+        assert_eq!(result.stop_reason, "end_turn");
+        let marker = std::fs::read_to_string(cwd.join("stop-marker")).unwrap_or_default();
+        assert_eq!(marker.trim(), "ran", "the Stop hook ran once at the limit stop");
+        let rounds = session.goal.lock().unwrap().as_ref().map_or(0, |g| g.rounds);
+        assert!(rounds >= 1, "the goal's check ran (round_end)");
+        assert!(requests >= 2, "the goal check asked the model: {requests} requests");
         let _ = std::fs::remove_dir_all(&cwd);
     }
 }
