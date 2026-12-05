@@ -586,6 +586,13 @@ trait ClickOps {
     fn folder_refused(&mut self, _p: &std::path::Path) -> bool {
         false
     }
+    /// Whether the folder `dir`, as the file manager would draw it, is refused (the scan
+    /// `folder_refused` asks, for a folder already known).
+    fn dir_refused(&mut self, _dir: &std::path::Path) -> bool {
+        false
+    }
+    /// Show `p` selected in its folder in the file manager.
+    fn reveal(&mut self, p: &std::path::Path) -> anyhow::Result<()>;
 }
 
 /// The folder the file manager draws when `p` is opened or revealed: `p` itself when it is a folder,
@@ -621,6 +628,29 @@ fn click(path: &str, cwd: Option<&str>, ops: &mut impl ClickOps) -> anyhow::Resu
     }
 }
 
+/// Show a path in the file manager (the folder holding it is what gets drawn). Decided exactly as a
+/// click is: the same plan (`plan_open`: a network location, or a file of a copy-only type once its
+/// links are followed, is copied as written), then the same scan, asked about the PARENT folder. A
+/// path with no parent (a drive root, `/`) is copied: there is no folder to scan or to show it in.
+fn reveal(path: &str, cwd: Option<&str>, ops: &mut impl ClickOps) -> anyhow::Result<ClickDone> {
+    match plan_open(path, cwd).ok_or_else(|| anyhow!("{path} is relative and has no folder"))? {
+        ClickPlan::Open(p) => match p.parent().filter(|d| !d.as_os_str().is_empty()) {
+            Some(dir) if !ops.dir_refused(dir) => {
+                ops.reveal(&p)?;
+                Ok(ClickDone::Opened)
+            }
+            _ => {
+                ops.copy(path)?;
+                Ok(ClickDone::Copied)
+            }
+        },
+        ClickPlan::Copy(text) => {
+            ops.copy(&text)?;
+            Ok(ClickDone::Copied)
+        }
+    }
+}
+
 struct RealClick<'a>(&'a tauri::AppHandle);
 
 impl ClickOps for RealClick<'_> {
@@ -636,13 +666,25 @@ impl ClickOps for RealClick<'_> {
         }
         // No metadata: `open` fails the same way next, so nothing is drawn.
         let Some(dir) = std::fs::metadata(p).ok().and_then(|m| rendered_folder(p, &m)) else { return false };
-        match crate::folder_scan::refuse_reason(&dir) {
+        self.dir_refused(&dir)
+    }
+
+    fn dir_refused(&mut self, dir: &std::path::Path) -> bool {
+        if !cfg!(windows) {
+            return false;
+        }
+        match crate::folder_scan::refuse_reason(dir) {
             Some(why) => {
                 tracing::warn!("not revealing: {why}");
                 true
             }
             None => false,
         }
+    }
+
+    fn reveal(&mut self, p: &std::path::Path) -> anyhow::Result<()> {
+        tauri_plugin_opener::reveal_item_in_dir(p)?;
+        Ok(())
     }
 
     fn open(&mut self, p: &std::path::Path) -> anyhow::Result<()> {
@@ -662,6 +704,14 @@ impl ClickOps for RealClick<'_> {
 #[tauri::command]
 async fn open_local_path(app: tauri::AppHandle, path: String, cwd: Option<String>) -> crate::CmdResult<ClickDone> {
     Ok(click(&path, cwd.as_deref(), &mut RealClick(&app))?)
+}
+
+/// Show a mentioned file or folder in the file manager (the folder holding it is drawn). The same rules
+/// as a click: a network location, a copy-only type or a folder the scan refuses is copied to the
+/// clipboard instead (`Copied`), never revealed. The only way the app reveals a path.
+#[tauri::command]
+async fn reveal_local_path(app: tauri::AppHandle, path: String, cwd: Option<String>) -> crate::CmdResult<ClickDone> {
+    Ok(reveal(&path, cwd.as_deref(), &mut RealClick(&app))?)
 }
 
 // ---------------- updates ----------------
@@ -940,6 +990,7 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'stat
             write_text_file,
             local_path_exists,
             open_local_path,
+            reveal_local_path,
             update_check,
             update_install,
             quit_proceed,
@@ -1358,6 +1409,103 @@ mod file_link_tests {
         }
     }
 
+    /// What a reveal does, for the mocked tests: nothing touches the clipboard, the opener or a scan.
+    #[derive(Default)]
+    struct RevealMock {
+        refuse: bool,
+        asked: Vec<std::path::PathBuf>,
+        copied: Vec<String>,
+        revealed: Vec<std::path::PathBuf>,
+    }
+    impl ClickOps for RevealMock {
+        fn copy(&mut self, text: &str) -> anyhow::Result<()> {
+            self.copied.push(text.to_string());
+            Ok(())
+        }
+        fn open(&mut self, _p: &std::path::Path) -> anyhow::Result<()> {
+            panic!("a reveal never opens")
+        }
+        fn dir_refused(&mut self, dir: &std::path::Path) -> bool {
+            self.asked.push(dir.to_path_buf());
+            self.refuse
+        }
+        fn reveal(&mut self, p: &std::path::Path) -> anyhow::Result<()> {
+            self.revealed.push(p.to_path_buf());
+            Ok(())
+        }
+    }
+
+    fn reveal_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("pb-reveal-{tag}-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    /// pb-20261205-16: revealing a path asks the same scan about the folder HOLDING it (the one the file
+    /// manager draws), and a refused folder gets the path copied as written, nothing revealed.
+    #[test]
+    fn a_reveal_asks_about_the_parent_and_a_refused_one_is_copied_never_revealed() {
+        let dir = reveal_dir("parent");
+        let sub = dir.join("session-folder");
+        std::fs::create_dir_all(&sub).unwrap();
+        let text = sub.display().to_string();
+
+        let mut ops = RevealMock { refuse: true, ..RevealMock::default() };
+        assert_eq!(reveal(&text, None, &mut ops).unwrap(), ClickDone::Copied);
+        assert_eq!(ops.asked, vec![dir.clone()], "asked about the PARENT of the path, not the path");
+        assert_eq!((ops.copied.as_slice(), ops.revealed.len()), (&[text.clone()][..], 0), "copied as written, nothing revealed");
+
+        let mut ops = RevealMock::default();
+        assert_eq!(reveal(&text, None, &mut ops).unwrap(), ClickDone::Opened);
+        assert_eq!(ops.revealed, vec![sub.clone()], "a clean parent reveals the path");
+        assert!(ops.copied.is_empty());
+        assert_eq!(ops.asked, vec![dir]);
+    }
+
+    /// pb-20261205-16 (advisor): a file of a copy-only type is copied by a reveal even when its parent is
+    /// clean, whatever the case of its extension: the shell fetches its icon when it draws the folder.
+    #[test]
+    fn a_reveal_of_a_copy_only_file_copies_even_with_a_clean_parent() {
+        let dir = reveal_dir("copyonly");
+        for name in ["a.lnk", "a.url", "a.scf", "a.library-ms", "a.searchconnector-ms", "B.LNK", "c.Url"] {
+            let file = dir.join(name);
+            std::fs::write(&file, "x").unwrap();
+            let text = file.display().to_string();
+            let mut ops = RevealMock::default();
+            assert_eq!(reveal(&text, None, &mut ops).unwrap(), ClickDone::Copied, "{name}");
+            assert_eq!((ops.copied.as_slice(), ops.revealed.len()), (&[text][..], 0), "{name}");
+            assert!(ops.asked.is_empty(), "{name}: decided before any scan");
+        }
+        let plain = dir.join("notes.txt");
+        std::fs::write(&plain, "x").unwrap();
+        let mut ops = RevealMock::default();
+        assert_eq!(reveal(&plain.display().to_string(), None, &mut ops).unwrap(), ClickDone::Opened, "an ordinary file is revealed");
+    }
+
+    /// pb-20261205-16 (advisor): a path with no parent (a drive root, `/`) is copied: no folder to scan or
+    /// to show it in.
+    #[test]
+    fn a_reveal_of_a_path_with_no_parent_is_copied() {
+        let root = if cfg!(windows) { r"C:\" } else { "/" };
+        let mut ops = RevealMock::default();
+        assert_eq!(reveal(root, None, &mut ops).unwrap(), ClickDone::Copied);
+        assert_eq!((ops.copied.as_slice(), ops.revealed.len(), ops.asked.len()), (&[root.to_string()][..], 0, 0));
+    }
+
+    /// pb-20261205-16: a network location is copied by a reveal as by a click, with no scan and nothing
+    /// revealed. WINDOWS ONLY: only Windows reads a UNC path as another machine.
+    #[test]
+    fn a_reveal_of_a_network_location_is_copied() {
+        if !cfg!(windows) {
+            return;
+        }
+        for spelling in [r"\\203.0.113.1\s\x.txt", "//203.0.113.1/s/x.txt", r"\\?\UNC\203.0.113.1\s\x"] {
+            let mut ops = RevealMock::default();
+            assert_eq!(reveal(spelling, None, &mut ops).unwrap(), ClickDone::Copied, "{spelling}");
+            assert_eq!((ops.copied.as_slice(), ops.revealed.len(), ops.asked.len()), (&[spelling.to_string()][..], 0, 0), "{spelling}");
+        }
+    }
+
     /// A folder that holds a planted file naming a share is not drawn: the click copies the path as
     /// written and hands nothing to the opener. The refusal is mocked here (`folder_scan` has its own
     /// tests); `rendered_folder` says which folder a click would make the file manager draw.
@@ -1374,6 +1522,9 @@ mod file_link_tests {
             fn copy(&mut self, text: &str) -> anyhow::Result<()> {
                 self.copied.push(text.to_string());
                 Ok(())
+            }
+            fn reveal(&mut self, _p: &std::path::Path) -> anyhow::Result<()> {
+                panic!("a click never reveals")
             }
             fn open(&mut self, p: &std::path::Path) -> anyhow::Result<()> {
                 self.opened.push(p.to_path_buf());
@@ -1424,6 +1575,9 @@ mod file_link_tests {
             fn copy(&mut self, text: &str) -> anyhow::Result<()> {
                 self.copied.push(text.to_string());
                 Ok(())
+            }
+            fn reveal(&mut self, _p: &std::path::Path) -> anyhow::Result<()> {
+                panic!("a click never reveals")
             }
             fn open(&mut self, p: &std::path::Path) -> anyhow::Result<()> {
                 self.opened.push(p.to_path_buf());
@@ -1568,6 +1722,9 @@ mod file_link_tests {
             fn copy(&mut self, text: &str) -> anyhow::Result<()> {
                 self.copied.push(text.to_string());
                 Ok(())
+            }
+            fn reveal(&mut self, _p: &std::path::Path) -> anyhow::Result<()> {
+                panic!("a click never reveals")
             }
             fn open(&mut self, p: &std::path::Path) -> anyhow::Result<()> {
                 self.opened.push(p.to_path_buf());
