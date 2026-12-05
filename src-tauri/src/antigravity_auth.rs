@@ -78,11 +78,61 @@ struct KeychainFallback {
     next_attempt_at: i64,
 }
 
+/// The last refresh that failed for one refresh token, so calls inside the backoff answer from it
+/// instead of posting to the token endpoint again. A different refresh token (a new sign-in) is not held back.
+#[derive(Default)]
+struct RefreshFailure {
+    /// `token_id` of the refresh token that failed (a hash, never token text).
+    token: String,
+    failures: u32,
+    next_attempt_at: i64,
+    rejected: bool,
+    detail: String,
+}
+
 #[derive(Default)]
 struct CacheState {
     auth: Option<CachedAuth>,
     refreshed: Option<CachedToken>,
     keychain: KeychainFallback,
+    refresh_failure: RefreshFailure,
+}
+
+/// Seconds to wait after the Nth failed refresh in a row before posting to the token endpoint again.
+const REFRESH_BACKOFF_SECS: [i64; 4] = [30, 60, 120, 300];
+
+/// The token endpoint answered with an HTTP error (the refresh token was refused). Carries the status
+/// and Google's short error code (`invalid_grant`), never a token or the response body.
+#[derive(Debug)]
+struct RefreshRejected(String);
+
+impl std::fmt::Display for RefreshRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RefreshRejected {}
+
+/// A failed refresh is never hidden behind the expired token: the caller gets this. Match it with
+/// `downcast_ref::<SignInExpired>()`. `Display` is the user-facing text.
+#[derive(Debug)]
+pub struct SignInExpired(pub String);
+
+impl std::fmt::Display for SignInExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Antigravity sign-in expired: sign in again with agy or the Antigravity IDE ({})", self.0)
+    }
+}
+
+impl std::error::Error for SignInExpired {}
+
+fn refresh_error(rejected: bool, detail: &str) -> anyhow::Error {
+    if rejected {
+        anyhow::Error::new(SignInExpired(detail.to_owned()))
+    } else {
+        anyhow!("Antigravity token refresh failed: {detail}")
+    }
 }
 
 #[derive(Default)]
@@ -150,6 +200,15 @@ pub async fn load_auth(gemini_home: Option<&str>) -> Option<AntigravityAuth> {
 }
 
 async fn load_resolved(home: &Path) -> Result<Option<AntigravityAuth>> {
+    load_resolved_with(home, refresh_access_token).await
+}
+
+/// [`load_resolved`] with the refresh call handed in, so a test can fail it or count it.
+async fn load_resolved_with<F, Fut>(home: &Path, refresh: F) -> Result<Option<AntigravityAuth>>
+where
+    F: Fn(PathBuf, String) -> Fut,
+    Fut: std::future::Future<Output = Result<(String, i64)>>,
+{
     let slot = slot(home);
     let _serial = slot.serial.lock().await;
     let now = now();
@@ -183,23 +242,42 @@ async fn load_resolved(home: &Path) -> Result<Option<AntigravityAuth>> {
     if auth.access_expires_at.is_some_and(|expiry| expiry > now + 60) {
         return Ok(Some(auth));
     }
-    let Some(refresh) = auth.refresh_token.clone() else {
+    let Some(refresh_token) = auth.refresh_token.clone() else {
         return Ok(Some(auth));
     };
-    match refresh_access_token(home.to_path_buf(), refresh).await {
+    // A token whose expiry is known and still ahead is usable even if the refresh fails; an expired
+    // one, or one with no expiry to trust, is never sent after a failed refresh.
+    let usable = auth.access_expires_at.is_some_and(|expiry| expiry > now);
+    let fingerprint = token_id(&refresh_token);
+    {
+        let state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        let held = &state.refresh_failure;
+        if held.failures > 0 && held.token == fingerprint && now < held.next_attempt_at {
+            return if usable { Ok(Some(auth)) } else { Err(refresh_error(held.rejected, &held.detail)) };
+        }
+    }
+    match refresh(home.to_path_buf(), refresh_token).await {
         Ok((access_token, expires_in)) => {
             let expires_at = now + expires_in.max(0);
-            slot.state.lock().unwrap_or_else(|e| e.into_inner()).refreshed = Some(CachedToken {
-                access_token: access_token.clone(),
-                expires_at,
-            });
+            let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.refreshed = Some(CachedToken { access_token: access_token.clone(), expires_at });
+            state.refresh_failure = RefreshFailure::default();
             auth.access_token = access_token;
             auth.access_expires_at = Some(expires_at);
             Ok(Some(auth))
         }
         Err(error) => {
-            tracing::debug!("antigravity auth: token refresh failed: {error:#}");
-            Ok((!auth.access_token.is_empty()).then_some(auth))
+            let rejected = error.downcast_ref::<RefreshRejected>().is_some();
+            let detail = format!("{error:#}");
+            tracing::debug!("antigravity auth: token refresh failed: {detail}");
+            let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            let failures = if state.refresh_failure.token == fingerprint { state.refresh_failure.failures.saturating_add(1) } else { 1 };
+            let wait = REFRESH_BACKOFF_SECS[(failures as usize - 1).min(REFRESH_BACKOFF_SECS.len() - 1)];
+            state.refresh_failure = RefreshFailure { token: fingerprint, failures, next_attempt_at: now + wait, rejected, detail: detail.clone() };
+            // Read the login files again next time: a new sign-in in the meantime is picked up now,
+            // not after the 600 s auth cache.
+            state.auth = None;
+            if usable { Ok(Some(auth)) } else { Err(refresh_error(rejected, &detail)) }
         }
     }
 }
@@ -516,6 +594,7 @@ async fn refresh_at(url: &str, clients: &[OauthClient], refresh_token: &str) -> 
     // No redirects: a 3xx would send the refresh token and client secret wherever the server points.
     let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).build()?;
     let mut last_status = None;
+    let mut last_error = None;
     for client in clients {
         let response = http
             .post(url)
@@ -533,12 +612,18 @@ async fn refresh_at(url: &str, clients: &[OauthClient], refresh_token: &str) -> 
             return Err(anyhow!("Google token refresh answered a redirect (HTTP {status}); Patchbay does not follow redirects with a login token"));
         }
         let body: Value = response.json().await?;
-        if !status.is_success() { last_status = Some(status); continue; }
+        if !status.is_success() {
+            // Google's short error code (`invalid_grant`), only when it looks like one: never the body.
+            last_error = body.get("error").and_then(Value::as_str).filter(|c| c.len() <= 40 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).map(str::to_owned);
+            last_status = Some(status);
+            continue;
+        }
         let access = body.get("access_token").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("token refresh response missing access_token"))?;
         let expires_in = body.get("expires_in").and_then(Value::as_i64).unwrap_or(3600);
         return Ok((access.to_owned(), expires_in));
     }
-    Err(anyhow!("Google token refresh HTTP {}", last_status.map(|s| s.to_string()).unwrap_or_else(|| "failed".into())))
+    let code = last_error.map(|c| format!(" {c}")).unwrap_or_default();
+    Err(anyhow::Error::new(RefreshRejected(format!("Google token refresh HTTP {}{code}", last_status.map(|s| s.as_u16().to_string()).unwrap_or_else(|| "failed".into())))))
 }
 
 #[cfg(test)]
@@ -569,6 +654,140 @@ mod tests {
             assert!(e.contains("redirect") && !e.contains("RTOKEN") && !e.contains("CSECRET"), "{status}: {e}");
             assert_eq!((first.load(Ordering::SeqCst), second.load(Ordering::SeqCst)), (1, 0), "{status}: followed");
         }
+    }
+
+
+    /// pb-20261205-01: a login on disk with an expired access token and a refresh token.
+    fn expired_login(name: &str, access: &str, refresh: &str, expiry_in: i64) -> PathBuf {
+        let home = std::env::temp_dir().join(format!("patchbay-agy-refresh-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        write_login(&home, access, refresh, expiry_in);
+        home
+    }
+
+    fn write_login(home: &Path, access: &str, refresh: &str, expiry_in: i64) {
+        let doc = serde_json::json!({ "access_token": access, "refresh_token": refresh, "expiry_date": (now() + expiry_in) * 1000 });
+        std::fs::write(home.join("oauth_creds.json"), doc.to_string()).unwrap();
+    }
+
+    /// A failed refresh is a typed, actionable error with the status and Google's code, and the
+    /// expired token is never handed on (the 401 of pb-20261205-01). Mutation: put back the old
+    /// `Ok(Some(auth))` in the failure arm and this fails.
+    #[tokio::test]
+    async fn a_failed_refresh_is_a_typed_error_not_the_stale_token() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let home = expired_login("typed", "STALE-ACCESS", "R1-REFRESH", -3600);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let fail = move |_: PathBuf, _: String| {
+            c.fetch_add(1, Ordering::SeqCst);
+            async { Err::<(String, i64), _>(anyhow::Error::new(RefreshRejected("Google token refresh HTTP 400 invalid_grant".into()))) }
+        };
+        let err = load_resolved_with(&home, &fail).await.err().expect("must not return the expired token");
+        let expired = err.downcast_ref::<SignInExpired>().expect("typed");
+        let text = err.to_string();
+        assert!(text.contains("sign in again") && text.contains("HTTP 400 invalid_grant"), "{text}");
+        assert!(!text.contains("STALE") && !text.contains("R1-REFRESH") && !expired.0.contains("REFRESH"), "{text}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Calls inside the backoff do not post to the token endpoint again; a later one does, and the
+    /// wait grows; a NEW sign-in (another refresh token) is retried at once.
+    #[tokio::test]
+    async fn repeated_calls_inside_the_backoff_do_not_hit_the_token_endpoint() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let home = expired_login("backoff", "STALE", "R1", -3600);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let fail = move |_: PathBuf, _: String| {
+            c.fetch_add(1, Ordering::SeqCst);
+            async { Err::<(String, i64), _>(anyhow::Error::new(RefreshRejected("Google token refresh HTTP 400 invalid_grant".into()))) }
+        };
+        for _ in 0..5 {
+            assert!(load_resolved_with(&home, &fail).await.is_err());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "five calls, one POST");
+        let held = |home: &Path| {
+            let state = slot(home).state.lock().unwrap_or_else(|e| e.into_inner()).refresh_failure.next_attempt_at;
+            state
+        };
+        // Past the wait: one more attempt, and the next wait is longer.
+        let first_wait = held(&home) - now();
+        slot(&home).state.lock().unwrap().refresh_failure.next_attempt_at = now() - 1;
+        assert!(load_resolved_with(&home, &fail).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(held(&home) - now() > first_wait, "the wait grows");
+        // A new sign-in changes the refresh token: no wait.
+        write_login(&home, "STALE2", "R2", -3600);
+        slot(&home).state.lock().unwrap().auth = None;
+        assert!(load_resolved_with(&home, &fail).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "a new refresh token is tried at once");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A successful refresh is as before: the new token, cached, failure state cleared.
+    #[tokio::test]
+    async fn a_successful_refresh_is_unchanged() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let home = expired_login("ok", "STALE", "R1", -3600);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let ok = move |_: PathBuf, _: String| {
+            c.fetch_add(1, Ordering::SeqCst);
+            async { Ok(("FRESH".to_string(), 3600)) }
+        };
+        for _ in 0..2 {
+            let auth = load_resolved_with(&home, &ok).await.unwrap().unwrap();
+            assert_eq!(auth.access_token, "FRESH");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the refreshed token is cached");
+        assert_eq!(slot(&home).state.lock().unwrap().refresh_failure.failures, 0);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The rule: a token whose expiry is known and still ahead stays usable when the refresh (started
+    /// in the last minute before expiry) fails; an expired one, or one with no known expiry, is not.
+    #[tokio::test]
+    async fn a_still_valid_token_survives_a_failed_refresh_but_an_expired_one_does_not() {
+        let fail = |_: PathBuf, _: String| async { Err::<(String, i64), _>(anyhow!("boom")) };
+        let valid = expired_login("valid", "STILL-GOOD", "R1", 30);
+        assert_eq!(load_resolved_with(&valid, &fail).await.unwrap().unwrap().access_token, "STILL-GOOD");
+        let expired = expired_login("expired", "OLD", "R1", -1);
+        assert!(load_resolved_with(&expired, &fail).await.is_err());
+        // No expiry known at all: not trusted after a failed refresh either.
+        let unknown = std::env::temp_dir().join(format!("patchbay-agy-refresh-unknown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&unknown);
+        std::fs::create_dir_all(&unknown).unwrap();
+        std::fs::write(unknown.join("oauth_creds.json"), r#"{"access_token":"NOEXPIRY","refresh_token":"R1"}"#).unwrap();
+        assert!(load_resolved_with(&unknown, &fail).await.is_err());
+        for d in [valid, expired, unknown] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// A failure that is not the endpoint refusing the token (a network error) is still an error with
+    /// no stale token, but is not called an expired sign-in.
+    #[tokio::test]
+    async fn a_network_failure_is_an_error_but_not_a_sign_in_expired() {
+        let home = expired_login("net", "STALE", "R1", -3600);
+        let net = |_: PathBuf, _: String| async { Err::<(String, i64), _>(anyhow!("connection refused")) };
+        let err = load_resolved_with(&home, &net).await.err().unwrap();
+        assert!(err.downcast_ref::<SignInExpired>().is_none());
+        assert!(err.to_string().contains("token refresh failed") && err.to_string().contains("connection refused"), "{err}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The endpoint's refusal gives the status and Google's short code, never the body text or a token.
+    #[tokio::test]
+    async fn a_refused_refresh_reports_status_and_code_only() {
+        let base = crate::test_support::error_server(400, r#"{"error":"invalid_grant","error_description":"Token expired RTOKEN CSECRET"}"#).await;
+        let clients = [OauthClient { client_id: "ID".into(), client_secret: "CSECRET".into() }];
+        let e = refresh_at(&base, &clients, "RTOKEN").await.unwrap_err();
+        assert!(e.downcast_ref::<RefreshRejected>().is_some());
+        let text = e.to_string();
+        assert_eq!(text, "Google token refresh HTTP 400 invalid_grant");
     }
 
     #[test]
