@@ -1143,6 +1143,8 @@ export interface Preferences {
   groupByProject: boolean;
   /** Code sidebar: group sessions by team at the top of the sidebar. */
   groupByTeam: boolean;
+  /** Code: show a notice under a reply that ended with a tool call the model wrote as text. */
+  textToolCallNotice: boolean;
   defaultSystemPrompt: string;
   expandReasoning: boolean;
   generateTitles: boolean;
@@ -1207,6 +1209,7 @@ export const defaultPreferences: Preferences = {
   titleBar: "system",
   groupByProject: false,
   groupByTeam: false,
+  textToolCallNotice: true,
   defaultSystemPrompt: "",
   expandReasoning: false,
   generateTitles: true,
