@@ -246,7 +246,7 @@ function TeamsPanel() {
                 <div key={seat.seat} className="rounded-md border border-border p-2">
                   <div className="mb-1 flex items-baseline gap-2">
                     <span className="rounded bg-panel-2 px-1.5 py-0.5 font-medium">{role}</span>
-                    <span className="text-muted">{seat.seat} · {here.length}/{seat.count} · suggested {seat.agent}{seat.model ? ` ${seat.model}` : ""}</span>
+                    <span className="text-muted">{seat.seat}{seat.lane ? ` · lane ${seat.lane}` : ""} · {here.length}/{seat.count} · suggested {seat.agent}{seat.model ? ` ${seat.model}` : ""}</span>
                   </div>
                   {here.map((m) => {
                     const isBusy = m.activity === "running" || m.activity === "waiting" || m.activity === "stalled";

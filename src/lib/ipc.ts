@@ -393,6 +393,8 @@ export interface TeamRole { id: string; name: string; standing: boolean; instruc
 export interface TeamSeat {
   seat: string; roleId: string; agent: string; model: string | null; permissionMode: string; count: number;
   choices?: { agent: string; model: string | null }[];
+  /** A slice of the work: a coordinator seat owns only its lane's items, a worker seat is that lane's pool. Null: team-wide. */
+  lane?: string | null;
   /** The user's acknowledgement that workers may run agents that act without asking; lapses when the seat's agent, model, choices or mode change. */
   allowUnasked?: boolean;
   /** Read-only, from the backend: what each agent in the seat does without asking. */
@@ -432,6 +434,8 @@ export type TeamRoleInput = Omit<TeamRole, "id" | "builtin"> & { id?: string };
 export interface TeamItem {
   teamId: string; id: string; title: string; type: string; severity: string; status: string;
   memberSession: string | null; plan: string; prUrl: string | null; createdAt: number; updatedAt: number;
+  /** The lane that owns the item; null when it is team-wide. */
+  lane: string | null;
 }
 export interface TeamEvent { id: number; itemId: string; at: number; actorSession: string | null; kind: string; text: string }
 export interface TeamDecision {
