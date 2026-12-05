@@ -936,6 +936,24 @@ async fn code_cancel(r: Shared<'_>, id: String) -> CmdResult<()> {
 }
 
 #[tauri::command]
+async fn code_cancel_tool(r: Shared<'_>, id: String, tool_call_id: String) -> CmdResult<()> {
+    r.code("code.cancel_tool", json!({ "id": id, "toolCallId": tool_call_id })).await?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn code_kill_shell(r: Shared<'_>, id: String, shell_id: String) -> CmdResult<()> {
+    r.code("code.kill_shell", json!({ "id": id, "shellId": shell_id })).await?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn code_send_now(r: Shared<'_>, id: String, prompt_id: String) -> CmdResult<()> {
+    r.code("code.send_now", json!({ "id": id, "promptId": prompt_id })).await?;
+    Ok(())
+}
+
+#[tauri::command]
 async fn code_set_model(r: Shared<'_>, id: String, model_id: String) -> CmdResult<()> {
     r.code("code.set_model", json!({ "id": id, "modelId": model_id })).await?;
     Ok(())
@@ -1209,6 +1227,9 @@ pub fn run() {
             code_prompt,
             code_unqueue,
             code_cancel,
+            code_cancel_tool,
+            code_kill_shell,
+            code_send_now,
             code_set_model,
             code_set_mode,
             code_set_permission_mode,
