@@ -444,6 +444,12 @@ fn says_overflow(status: u16, raw: &str) -> bool {
         "context window exceeded",
         "input is too long",
         "exceeds context length",
+        // llama.cpp's server: "the request exceeds the available context size, try increasing it".
+        "exceeds the available context size",
+        "exceed_context_size_error",
+        // Gufo and other local servers answer an oversized prompt with a 413.
+        "prompt too large",
+        "prompt is too large",
     ];
     PHRASES.iter().any(|p| lower.contains(p))
 }
@@ -487,6 +493,10 @@ impl Error {
     /// [`Error::from_response`] with the debug flag given (it is read once per process, so tests pass it).
     pub fn from_response_with(status: u16, server_code: Option<&str>, raw: &str, body: &str, debug: bool) -> Self {
         let mut e = Error::http(status, raw);
+        // llama.cpp names the overflow in the error's `type`, not its message or code.
+        if e.code.is_none() && status == 400 && body.contains("exceed_context_size_error") {
+            e.code = Some(CONTEXT_OVERFLOW_CODE.to_owned());
+        }
         e.hints = hints(Some(status), raw);
         // Overflow read from the provider's words (it named no code) is still said, in our own words.
         let overflow = if e.is_context_overflow() { " (the prompt did not fit the model's context window)" } else { "" };
@@ -577,6 +587,8 @@ mod tests {
             "context window exceeded",
             "Input is too long for this model",
             "message exceeds context length",
+            "the request exceeds the available context size, try increasing it",
+            "Request or prompt too large",
         ] {
             assert!(Error::http(400, phrase).is_context_overflow(), "{phrase}");
             assert!(Error::http(413, phrase).is_context_overflow(), "{phrase} (413)");
@@ -601,6 +613,11 @@ mod tests {
         assert!(!Error::http(404, "context_length_exceeded").is_context_overflow());
         assert!(!Error::http(500, "context window exceeded").is_context_overflow());
         assert!(!Error::new("prompt is too long").is_context_overflow()); // status: None
+
+        // llama.cpp names the overflow only in the error's type.
+        let llama = r#"{"error":{"code":400,"message":"ECHOED","type":"exceed_context_size_error","n_prompt_tokens":300000,"n_ctx":262144}}"#;
+        assert!(Error::from_response_with(400, None, "ECHOED", llama, false).is_context_overflow());
+        assert!(!Error::from_response_with(500, None, "ECHOED", llama, false).is_context_overflow());
     }
 
     #[test]

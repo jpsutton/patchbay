@@ -43,10 +43,23 @@ pub struct Config {
     /// with interleaved thinking (Qwen3.x, DeepSeek, GLM) keep it across tool calls. Other
     /// formats ignore it; they always return reasoning the way their API requires.
     pub send_reasoning: bool,
+    /// Cap on thinking tokens, sent as `reasoning_budget_tokens` by the Chat Completions and
+    /// Responses formats to servers other than OpenAI's (Gufo, llama.cpp). Others ignore it.
+    pub reasoning_budget: Option<u32>,
+    /// Fields merged into the request body after Patchbay builds it (`top_k`, `min_p`,
+    /// `chat_template_kwargs`...). An object merges one level deep into Patchbay's object.
+    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Send the request's `cache_key` as `prompt_cache_key` (Chat Completions, Responses).
+    pub send_cache_key: bool,
+    /// At most this many requests at once to `base_url`, across every client in the process.
+    pub max_concurrent: Option<u32>,
     /// Retries after the first attempt, for failures before any output arrived.
     pub max_retries: u32,
-    /// Give up when the stream is silent this long.
+    /// Give up when the stream is silent this long, once it has started.
     pub idle_timeout: Duration,
+    /// Give up when the server has sent nothing this long after the request: the response headers
+    /// and the first chunk. A local server prefilling a long prompt can be silent for minutes.
+    pub first_byte_timeout: Duration,
     /// How long Anthropic keeps this request's cache entries. Other formats ignore it.
     pub cache_ttl: CacheTtl,
 }
@@ -70,6 +83,8 @@ impl std::fmt::Debug for Config {
             .field("max_output_tokens", &self.max_output_tokens)
             .field("max_retries", &self.max_retries)
             .field("idle_timeout", &self.idle_timeout)
+            .field("first_byte_timeout", &self.first_byte_timeout)
+            .field("max_concurrent", &self.max_concurrent)
             .finish_non_exhaustive()
     }
 }
@@ -99,9 +114,36 @@ impl Config {
             effort: None,
             summary: None,
             send_reasoning: true,
+            reasoning_budget: None,
+            extra_body: None,
+            send_cache_key: true,
+            max_concurrent: None,
             max_retries: 2,
             idle_timeout: Duration::from_secs(180),
+            first_byte_timeout: Duration::from_secs(180),
             cache_ttl: CacheTtl::Default,
+        }
+    }
+
+    /// Whether `base_url` points at this machine or a private network: a local model server,
+    /// which may take minutes to prefill a long prompt before it sends anything.
+    pub fn is_local(&self) -> bool {
+        let Ok(url) = reqwest::Url::parse(&self.base_url) else { return false };
+        let Some(host) = url.host_str() else { return false };
+        // An IPv6 host comes back in brackets.
+        let host = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+        match host.parse::<std::net::IpAddr>() {
+            // 100.64.0.0/10 is carrier-grade NAT, which Tailscale uses for its addresses.
+            Ok(std::net::IpAddr::V4(ip)) => {
+                ip.is_loopback() || ip.is_private() || ip.is_link_local() || (ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64)
+            }
+            // fc00::/7 is the unique local range.
+            Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00,
+            Err(_) => {
+                // A bare name (`http://gufo:8080`) resolves on the local network only.
+                !host.contains('.')
+                    || [".localhost", ".local", ".lan", ".internal", ".home.arpa", ".ts.net"].iter().any(|s| host.ends_with(s))
+            }
         }
     }
 
@@ -337,6 +379,17 @@ fn backoff(attempt: u32, status: Option<u16>, hint: Option<u64>) -> Duration {
     Duration::from_millis((floor << (attempt - 1)).min(cap))
 }
 
+/// The request slots of one server (`base_url`) at one limit, shared by every client in the
+/// process: sessions, subagents and the summarizer all take a slot from the same set.
+fn request_slots(base_url: &str, limit: u32) -> std::sync::Arc<tokio::sync::Semaphore> {
+    type Slots = BTreeMap<(String, u32), std::sync::Arc<tokio::sync::Semaphore>>;
+    static SLOTS: OnceLock<Mutex<Slots>> = OnceLock::new();
+    let mut map = SLOTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    map.entry((base_url.to_owned(), limit))
+        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(limit as usize)))
+        .clone()
+}
+
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
@@ -369,7 +422,21 @@ impl Client {
         let mut project_fallback_attempted = false;
         loop {
             let mut emitted = false;
-            match self.attempt(&url, &body, req.cache_key.as_deref(), cancel, &mut emitted, &mut on_event).await {
+            // The slot is held for one attempt only, so a request waiting out a backoff blocks no one.
+            let result = {
+                let _slot = match cfg.max_concurrent.filter(|n| *n > 0) {
+                    Some(n) => {
+                        let slots = request_slots(&cfg.base_url, n);
+                        tokio::select! {
+                            _ = cancel.cancelled() => return Err(Error::cancelled()),
+                            p = slots.acquire_owned() => p.ok(),
+                        }
+                    }
+                    None => None,
+                };
+                self.attempt(&url, &body, req.cache_key.as_deref(), cancel, &mut emitted, &mut on_event).await
+            };
+            match result {
                 Ok(resp) => return Ok(resp),
                 Err(e) if e.cancelled => return Err(e),
                 Err(e)
@@ -453,13 +520,16 @@ impl Client {
         {
             rb = rb.header(k, v);
         }
+        // Until the first chunk the server may still be reading the prompt: `first_byte_timeout`
+        // covers the headers and that chunk together. After it, each gap gets `idle_timeout`.
+        let started = std::time::Instant::now();
         let resp = tokio::select! {
             _ = cancel.cancelled() => return Err(Error::cancelled()),
             // The connect timeout covers the handshake only; a server that takes the request and
             // never answers would otherwise hold the call open for good.
-            r = tokio::time::timeout(cfg.idle_timeout, rb.send()) => match r {
+            r = tokio::time::timeout(cfg.first_byte_timeout, rb.send()) => match r {
                 Err(_) => return Err(Error {
-                    message: format!("no response for {}s", cfg.idle_timeout.as_secs()),
+                    message: format!("no response for {}s", cfg.first_byte_timeout.as_secs()),
                     status: None,
                     code: None,
                     retryable: true,
@@ -504,12 +574,18 @@ impl Client {
         let mut watch = diag::Stream::new(url, &resp);
         let mut stream = resp.bytes_stream();
         let mut events = Vec::new();
+        let mut got_chunk = false;
         loop {
+            let wait = if got_chunk {
+                cfg.idle_timeout
+            } else {
+                cfg.first_byte_timeout.saturating_sub(started.elapsed()).max(Duration::from_secs(1))
+            };
             let chunk = tokio::select! {
                 _ = cancel.cancelled() => return Err(Error::cancelled()),
-                c = tokio::time::timeout(cfg.idle_timeout, stream.next()) => match c {
+                c = tokio::time::timeout(wait, stream.next()) => match c {
                     Err(_) => return Err(Error {
-                        message: watch.failure(&format!("no data for {}s", cfg.idle_timeout.as_secs()), &sse.pending()),
+                        message: watch.failure(&format!("no data for {}s", wait.as_secs()), &sse.pending()),
                         status: None,
                         code: None,
                         retryable: true,
@@ -521,6 +597,7 @@ impl Client {
             };
             let (sse_events, ended) = match chunk {
                 Some(Ok(bytes)) => {
+                    got_chunk = true;
                     watch.chunk(&bytes);
                     (sse.push(&bytes), false)
                 }
@@ -632,6 +709,39 @@ fn cloud_code_project_cache() -> &'static Mutex<BTreeMap<String, String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_servers_are_told_apart_from_hosted_ones() {
+        let local = |u: &str| Config::new(WireFormat::ChatCompletions, u, "m").is_local();
+        for u in [
+            "http://localhost:8080/v1",
+            "http://127.0.0.1:8080/v1",
+            "http://[::1]:8080/v1",
+            "http://192.168.1.20:8080/v1",
+            "http://10.0.0.5/v1",
+            "http://100.101.102.103:8080/v1",
+            "http://gufo:8080/v1",
+            "http://gufo.local:8080/v1",
+            "http://box.tail1234.ts.net/v1",
+        ] {
+            assert!(local(u), "{u}");
+        }
+        for u in ["https://api.openai.com/v1", "https://openrouter.ai/api/v1", "http://8.8.8.8/v1", "not a url"] {
+            assert!(!local(u), "{u}");
+        }
+    }
+
+    #[tokio::test]
+    async fn request_slots_are_shared_per_server_and_limit() {
+        let a = request_slots("http://slots-test:1/v1", 1);
+        let b = request_slots("http://slots-test:1/v1", 1);
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
+        let held = a.clone().acquire_owned().await.unwrap();
+        assert!(b.clone().try_acquire_owned().is_err(), "one slot, already taken");
+        drop(held);
+        assert!(b.try_acquire_owned().is_ok());
+        assert!(!std::sync::Arc::ptr_eq(&a, &request_slots("http://slots-test:1/v1", 2)));
+    }
 
     /// A configured secret never shows in a `{:?}` of the config (a log line, a panic message).
     #[test]

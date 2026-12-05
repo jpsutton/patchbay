@@ -47,6 +47,14 @@
     "full": "# Plan mode\n\nThe session is in plan mode. Do not change files or run commands that change anything. Explore with Read, Glob and Grep, write the plan, then call ExitPlanMode with it.",
     "min": "# Plan mode\n\nPlan mode. No file changes, no state-changing commands. Explore with Read, Glob, Grep, write plan, call ExitPlanMode with it."
   },
+  "plan_mode_off": {
+    "full": "Plan mode is off. You may change files and run commands again.",
+    "min": "Plan mode off. File changes and commands allowed again."
+  },
+  "repeated_call": {
+    "full": "You made the same {name} call with the same input {count} times in a row. It will not give a different result. Change the input, try another approach, or stop and report what is blocking you. One more identical call ends the turn.",
+    "min": "Same {name} call, same input, {count} times in row. Result won't change. Change input, try other approach, or stop and report blocker. One more identical call ends turn."
+  },
   "user_instructions": {
     "full": "# The user's instructions\n\n{text}",
     "min": "# The user's instructions\n\n{text}"

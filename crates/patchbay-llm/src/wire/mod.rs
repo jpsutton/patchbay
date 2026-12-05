@@ -28,11 +28,42 @@ pub fn url(cfg: &Config) -> String {
 }
 
 pub fn body(cfg: &Config, req: &Request) -> Value {
-    match cfg.format {
+    let mut b = match cfg.format {
         WireFormat::ChatCompletions => chat::body(cfg, req),
         WireFormat::Responses => responses::body(cfg, req),
         WireFormat::Anthropic => anthropic::body(cfg, req),
         WireFormat::Gemini => gemini::body(cfg, req),
+    };
+    if let Some(extra) = &cfg.extra_body {
+        // Cloud Code wraps the Gemini request in an envelope; the user's fields belong inside it.
+        let target = if cfg.cloud_code { &mut b["request"] } else { &mut b };
+        merge_extra(target, extra);
+    }
+    b
+}
+
+/// The fields Patchbay owns in every body: the user's extra body never replaces them.
+const OWNED_FIELDS: &[&str] =
+    &["model", "messages", "input", "contents", "system", "systemInstruction", "system_instruction", "tools", "stream", "stream_options"];
+
+/// Merges the user's `extra` fields into `body`: an object into Patchbay's object one level deep
+/// (`chat_template_kwargs`, `generationConfig`), anything else in place of Patchbay's value.
+pub(crate) fn merge_extra(body: &mut Value, extra: &serde_json::Map<String, Value>) {
+    let Some(obj) = body.as_object_mut() else { return };
+    for (k, v) in extra {
+        if OWNED_FIELDS.contains(&k.as_str()) {
+            continue;
+        }
+        match (obj.get_mut(k), v) {
+            (Some(Value::Object(mine)), Value::Object(theirs)) => {
+                for (k2, v2) in theirs {
+                    mine.insert(k2.clone(), v2.clone());
+                }
+            }
+            _ => {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
     }
 }
 
@@ -138,12 +169,62 @@ pub(crate) fn system_text(req: &Request) -> String {
 }
 
 /// Parses tool-call arguments the model streamed as text; broken JSON stays a string so the
-/// tool can report the problem.
+/// tool can report the problem. The slips small models make are fixed first ([`repair_args`]).
 pub(crate) fn parse_args(raw: &str) -> Value {
     if raw.trim().is_empty() {
         return Value::Object(Default::default());
     }
-    serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned()))
+    match serde_json::from_str(raw) {
+        // Arguments encoded twice: a JSON string that holds the object.
+        Ok(Value::String(inner)) => match serde_json::from_str::<Value>(&inner) {
+            Ok(v @ Value::Object(_)) => v,
+            _ => Value::String(inner),
+        },
+        Ok(v) => v,
+        Err(_) => repair_args(raw).unwrap_or_else(|| Value::String(raw.to_owned())),
+    }
+}
+
+/// Mistakes small models make writing tool arguments, fixed only where the meaning is not in
+/// doubt: a Markdown code fence around the JSON, trailing commas, and text after a complete
+/// object (a stray `}`, a closing remark). A cut-off object is never closed: its last field may
+/// be partial, and a Write with half its content must fail, not run.
+pub(crate) fn repair_args(raw: &str) -> Option<Value> {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("```") {
+        let rest = rest.strip_prefix("json").unwrap_or(rest);
+        s = rest.trim_end().strip_suffix("```")?.trim();
+    }
+    let s = without_trailing_commas(s);
+    let mut values = serde_json::Deserializer::from_str(&s).into_iter::<Value>();
+    match values.next()? {
+        Ok(v @ Value::Object(_)) => Some(v),
+        _ => None,
+    }
+}
+
+/// `s` without the commas that sit right before a `}` or `]` (outside strings).
+fn without_trailing_commas(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let (mut in_string, mut escaped) = (false, false);
+    for (i, &c) in chars.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '"' {
+            in_string = true;
+        } else if c == ',' && chars[i + 1..].iter().find(|n| !n.is_whitespace()).is_some_and(|n| *n == '}' || *n == ']') {
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Splits a user message into its tool results and everything else; each format places them
@@ -171,6 +252,30 @@ pub(crate) fn json_parse(data: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_arguments_small_models_garble_are_repaired_only_when_certain() {
+        use serde_json::json;
+        assert_eq!(parse_args(r#"{"a": 1}"#), json!({"a": 1}));
+        assert_eq!(parse_args("```json\n{\"a\": 1}\n```"), json!({"a": 1}));
+        assert_eq!(parse_args(r#"{"a": [1, 2,], "b": "x, }",}"#), json!({"a": [1, 2], "b": "x, }"}));
+        assert_eq!(parse_args(r#"{"a": 1}}"#), json!({"a": 1}));
+        assert_eq!(parse_args(r#""{\"a\": 1}""#), json!({"a": 1}));
+        assert_eq!(parse_args("   "), json!({}));
+        // Cut off mid-way: never closed, so it can't run with half its content.
+        assert_eq!(parse_args(r#"{"path": "a", "content": "half"#), json!(r#"{"path": "a", "content": "half"#));
+        assert_eq!(parse_args("not json"), json!("not json"));
+        assert_eq!(parse_args("```json\n{\"a\": 1}"), json!("```json\n{\"a\": 1}"));
+    }
+
+    #[test]
+    fn extra_body_merges_one_level_and_spares_owned_fields() {
+        use serde_json::json;
+        let mut body = json!({"model": "m", "generationConfig": {"temperature": 1.0, "topK": 40}, "stream": true});
+        let extra = json!({"model": "x", "stream": false, "generationConfig": {"topK": 20}, "min_p": 0.0});
+        merge_extra(&mut body, extra.as_object().unwrap());
+        assert_eq!(body, json!({"model": "m", "generationConfig": {"temperature": 1.0, "topK": 20}, "stream": true, "min_p": 0.0}));
+    }
 
     /// A Gemini block reason is shown only when Google documents it (pb-20261203-17).
     #[test]
