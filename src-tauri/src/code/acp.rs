@@ -523,16 +523,41 @@ fn is_code_token(s: &str) -> bool {
     !s.is_empty() && s.len() <= 48 && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
+/// The code an error field names: a snake_case token (`usage_limit_exceeded`) as is, or the camelCase / PascalCase
+/// spelling Codex's own wire uses (`usageLimitExceeded`) turned into it, or a one-key object naming it (a variant with
+/// details). Prose, anything with a space, and an all-capitals string are not codes.
+fn code_of(v: &Value) -> Option<String> {
+    let raw = match v {
+        Value::String(s) => s.as_str(),
+        Value::Object(m) if m.len() == 1 => m.keys().next()?.as_str(),
+        _ => return None,
+    };
+    if !raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') || !raw.bytes().any(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len() + 4);
+    for (i, c) in raw.chars().enumerate() {
+        if c.is_ascii_uppercase() {
+            if i > 0 && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    is_code_token(&out).then_some(out)
+}
+
 /// What went wrong with a turn, as a structured code, plus when the agent says it may be retried
-/// (epoch seconds or milliseconds, as sent). Reads `data.errorKind`, `data.codex_error_info` and
+/// (epoch seconds or milliseconds, as sent). Reads `data.errorKind`, `data.codex_error_info` / `data.codexErrorInfo` and
 /// `data.error_kind` when they are code tokens (Claude's and Codex's own names, `usage_limit_exceeded`
 /// among them); otherwise the JSON-RPC code. NEVER the message: it can carry account details.
 fn failure_kind(e: &acp::Error) -> (String, Option<u64>) {
     let data = e.data.as_ref();
-    let kind = ["errorKind", "codex_error_info", "error_kind"]
+    let kind = ["errorKind", "codex_error_info", "codexErrorInfo", "error_kind"]
         .iter()
-        .find_map(|k| data.and_then(|d| d[*k].as_str()).filter(|s| is_code_token(s)))
-        .map(str::to_owned)
+        .find_map(|k| data.and_then(|d| code_of(&d[*k])))
         .unwrap_or_else(|| format!("rpc_{}", i32::from(e.code)));
     let resets_at = ["resetsAt", "resets_at", "reset_at"]
         .iter()
@@ -5831,6 +5856,45 @@ for line in sys.stdin:
         assert_eq!(failure_kind(&e(json!({ "errorKind": "You hit your limit, try 9:52 PM" }))).0, "rpc_-32603");
         assert_eq!(failure_kind(&super::acp::Error::new(-32000, "x")), ("rpc_-32000".to_owned(), None));
         assert!(!is_code_token("Has Spaces") && !is_code_token("") && !is_code_token(&"a".repeat(49)) && is_code_token("usage_limit_exceeded"));
+    }
+
+    /// The exact payload Codex sent for a usage limit (David, 2026-12-05): camelCase key and value, the reset as clock text
+    /// in `data.message`, and a bare "Internal error" as the JSON-RPC message.
+    #[test]
+    fn failure_kind_classes_the_camel_case_codex_usage_limit() {
+        let e = |data: Value| super::acp::Error::new(-32603, "Internal error").data(data);
+        let payload = json!({
+            "codexErrorInfo": "usageLimitExceeded",
+            "message": "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 1:44 PM."
+        });
+        let now = chrono::Utc::now().timestamp() as u64;
+        let (kind, at) = failure_kind(&e(payload.clone()));
+        assert_eq!(kind, "usage_limit_exceeded");
+        // What the sender is told: the usage-limit kind and the reset, not "rpc_-32603" and "no reset time".
+        let notice = crate::turn_failure::notice_json("m", "t", "Seat", &crate::turn_failure::Failure { kind: kind.clone(), resets_at: at }, None);
+        assert_eq!((notice["errorKind"].as_str(), notice["resetsAt"].as_u64()), (Some("usage_limit_exceeded"), at));
+        assert!(!notice["message"].as_str().unwrap().contains("No reset time was given"), "{notice}");
+        assert!(crate::turn_failure::may_rewake(&crate::turn_failure::Failure { kind: kind.clone(), resets_at: at }, 0), "the existing re-wake applies to a usage limit");
+        let at = at.expect("the clock text is the reset time");
+        assert!(at > now && at <= now + 86_400, "next occurrence of 1:44 PM, within a day: {at} vs {now}");
+        // The reset's minute is the one named (local zone: whole minutes either way).
+        assert_eq!(at % 60, 0);
+        // A structured reset field Codex sends wins over the text.
+        let mut with_field = payload.clone();
+        with_field["resetsAt"] = json!(1_794_449_520u64);
+        assert_eq!(failure_kind(&e(with_field)), ("usage_limit_exceeded".to_owned(), Some(1_794_449_520)));
+        // The same limit without a time: still a usage limit, no reset.
+        let (kind, at) = failure_kind(&e(json!({ "codexErrorInfo": "usageLimitExceeded", "message": "You've hit your usage limit." })));
+        assert_eq!((kind.as_str(), at), ("usage_limit_exceeded", None));
+        // A variant with details, and the other spellings.
+        assert_eq!(failure_kind(&e(json!({ "codexErrorInfo": { "usageLimitExceeded": {} } }))).0, "usage_limit_exceeded");
+        assert_eq!(failure_kind(&e(json!({ "codexErrorInfo": "UsageLimitExceeded" }))).0, "usage_limit_exceeded");
+        // Not a code: prose, all capitals; and a plain rpc error is unchanged.
+        assert_eq!(failure_kind(&e(json!({ "codexErrorInfo": "You hit your limit" }))).0, "rpc_-32603");
+        assert_eq!(failure_kind(&e(json!({ "codexErrorInfo": "ABC" }))).0, "rpc_-32603");
+        assert_eq!(failure_kind(&super::acp::Error::new(-32603, "Internal error")), ("rpc_-32603".to_owned(), None));
+        // Other camelCase codes keep their own name.
+        assert_eq!(failure_kind(&e(json!({ "codexErrorInfo": "httpConnectionFailed" }))).0, "http_connection_failed");
     }
 
     /// The real Codex limit carries only clock text; it becomes a future reset, and only for a limit.
