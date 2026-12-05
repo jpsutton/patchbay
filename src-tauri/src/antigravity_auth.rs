@@ -623,7 +623,13 @@ async fn refresh_at(url: &str, clients: &[OauthClient], refresh_token: &str) -> 
         return Ok((access.to_owned(), expires_in));
     }
     let code = last_error.map(|c| format!(" {c}")).unwrap_or_default();
-    Err(anyhow::Error::new(RefreshRejected(format!("Google token refresh HTTP {}{code}", last_status.map(|s| s.as_u16().to_string()).unwrap_or_else(|| "failed".into())))))
+    let text = format!("Google token refresh HTTP {}{code}", last_status.map(|s| s.as_u16().to_string()).unwrap_or_else(|| "failed".into()));
+    // Only a refusal of the token itself reads as an expired sign-in; a 429 or a 5xx is transient.
+    if last_status.is_some_and(|s| matches!(s.as_u16(), 400 | 401 | 403)) {
+        Err(anyhow::Error::new(RefreshRejected(text)))
+    } else {
+        Err(anyhow!(text))
+    }
 }
 
 #[cfg(test)]
@@ -788,6 +794,11 @@ mod tests {
         assert!(e.downcast_ref::<RefreshRejected>().is_some());
         let text = e.to_string();
         assert_eq!(text, "Google token refresh HTTP 400 invalid_grant");
+        // A server error is transient: an error, but not "sign-in expired".
+        let base = crate::test_support::error_server(503, r#"{"error":"backendError"}"#).await;
+        let e = refresh_at(&base, &clients, "RTOKEN").await.unwrap_err();
+        assert!(e.downcast_ref::<RefreshRejected>().is_none(), "{e}");
+        assert_eq!(e.to_string(), "Google token refresh HTTP 503 backendError");
     }
 
     #[test]
