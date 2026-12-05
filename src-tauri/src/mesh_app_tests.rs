@@ -6915,6 +6915,28 @@ async fn worker_move_refused_before_stopping_or_packaging() {
     assert!(!a.events.lock().unwrap()[events_before..].iter().any(|(_, value)| value.to_string().contains("queueDropped")), "refusal must not drop queued prompts");
 }
 
+/// pb-20261124-09: the destination of a take-over recognises a worker the origin recorded, from the synced row
+/// alone (no local provenance, no teams.db): it is a worker, so it never gets a fresh-start claim. A session
+/// the origin did not record as a worker is still ordinary there.
+#[test]
+fn a_taken_over_worker_is_recognised_from_synced_provenance() {
+    use crate::mesh::sync;
+    let a = node("takeover-origin");
+    let b = node("takeover-dest");
+    let worker = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "patchbay", "default").unwrap();
+    let plain = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "patchbay", "default").unwrap();
+    a.state.db.record_worker_provenance(&worker.id).unwrap();
+    let vv = b.state.db.with_conn(|c| sync::version_vector(c)).unwrap();
+    let ops = a.state.db.with_conn(|c| sync::ops_since(c, &vv, 10_000)).unwrap().ops;
+    b.state.db.with_conn(|c| sync::apply(c, &ops, &())).unwrap();
+    let (w, p) = (b.state.db.get_code_session(&worker.id).unwrap().unwrap(), b.state.db.get_code_session(&plain.id).unwrap().unwrap());
+    assert_eq!(b.state.db.worker_provenance_claimed(&worker.id).unwrap(), None, "no local provenance on the destination");
+    assert!(!b.state.data_dir.join("teams.db").exists());
+    let err = teams::claim_fresh_worker_start(&b.state.data_dir, &b.state.db, &b.state.code, &w, false).unwrap_err();
+    assert!(err.to_string().contains("fresh"), "recognised as a worker: {err:#}");
+    assert!(teams::claim_fresh_worker_start(&b.state.data_dir, &b.state.db, &b.state.code, &p, false).is_ok(), "an unrecorded session stays ordinary");
+}
+
 #[test]
 fn worker_provenance_refuses_when_teams_db_is_missing() {
     let (a, session) = start_guard_fixture("worker-provenance-no-teams");
