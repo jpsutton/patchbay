@@ -1312,6 +1312,7 @@ mod tests {
         state
             .db
             .upsert_model(&crate::db::Model {
+                params_error: None,
                 id: "test-model".into(),
                 provider_id: "mock".into(),
                 model_id: "test-model".into(),

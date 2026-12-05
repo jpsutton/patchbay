@@ -293,7 +293,7 @@ pub async fn send(
         token.cancel();
     }
 
-    let client = Client::new(providers::llm_config(&resolved));
+    let client = Client::new(providers::llm_config(&resolved)?);
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut error: Option<String> = None;
@@ -438,7 +438,7 @@ pub(crate) fn clip(s: &str, max: usize) -> String {
 /// One non-streaming-style completion: collects the visible text of a single reply.
 pub(crate) async fn complete_text(resolved: &providers::Resolved, mut request: Request) -> Result<String> {
     providers::prepare_request(resolved, &mut request);
-    let client = Client::new(providers::llm_config(resolved));
+    let client = Client::new(providers::llm_config(resolved)?);
     client
         .complete_text(&request, &CancellationToken::new())
         .await

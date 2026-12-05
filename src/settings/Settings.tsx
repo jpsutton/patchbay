@@ -166,6 +166,7 @@ export function Settings() {
                           title={m.modelId}
                         >
                           <span className="min-w-0 flex-1 truncate">{m.displayName}</span>
+                          {m.paramsError && <span className="text-xs text-danger" title={m.paramsError}>Invalid settings</span>}
                           {m.id === defaultModelRef && (
                             <span className="shrink-0 font-mono text-[10px] text-faint" title="Default model">default</span>
                           )}

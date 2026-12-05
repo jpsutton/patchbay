@@ -236,6 +236,7 @@ mod tests {
         )
         .unwrap();
         db.upsert_model(&Model {
+            params_error: None,
             id: "m".into(),
             provider_id: "p".into(),
             model_id: "gpt-x".into(),
@@ -314,6 +315,7 @@ mod tests {
         )
         .unwrap();
         db.upsert_model(&Model {
+            params_error: None,
             id: "m".into(),
             provider_id: "g".into(),
             model_id: "grok-4.7".into(),

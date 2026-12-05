@@ -778,6 +778,7 @@ mod tests {
             st.db.upsert_provider(&provider, Some("k")).unwrap();
             st.db
                 .upsert_model(&crate::db::Model {
+                    params_error: None,
                     id: "m".into(),
                     provider_id: "hang".into(),
                     model_id: "x".into(),

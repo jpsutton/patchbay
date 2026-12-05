@@ -271,6 +271,12 @@ export function ModelPage({
         </button>
       </div>
 
+      {model.paramsError && (
+        <div className="break-words text-sm text-danger" role="alert">
+          {model.paramsError} Review these settings and save before using this model.
+        </div>
+      )}
+
       <Section title="General">
         <Field label="Display name">{text("displayName", model.modelId, false)}</Field>
         <Field label="Model ID" hint="Sent to the API as `model`">
