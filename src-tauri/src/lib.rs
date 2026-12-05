@@ -4595,6 +4595,11 @@ impl mesh::RpcHandler for MeshRpc {
             "code.fork" => {
                 let ordinal = p["ordinal"].as_u64().map(|o| o as usize);
                 let preview = p["preview"].as_str().unwrap_or_default().to_owned();
+                // A fork keeps the source's agent, so a limited phone may fork only what it could start.
+                if gateway::origin_is_limited(&state.db, &p)? {
+                    let src = state.db.get_code_session(&id()?)?.ok_or_else(|| anyhow::anyhow!("no such session"))?;
+                    gateway::limited_agent_allowed(&state.db, Some(&src.agent))?;
+                }
                 let forked = code_fork_local(state, &id()?, ordinal, preview).await?;
                 // A fork a phone asked for is the phone's (`own` drives only what it owns).
                 if let Some(origin) = p["origin"].as_str() {

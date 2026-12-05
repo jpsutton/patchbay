@@ -1002,13 +1002,19 @@ impl Inner {
     /// another node's abilities ([`Inner::session_enforces_scopes`], [`Inner::peer_enforces_observer`]); the flooded
     /// [`LinkReport`] is unsigned and ordered by its sender's clock, so nothing that decides access reads it.
     fn note_hello_features(&self, node_id: &str, features: &[String]) {
+        let mut st = self.st.lock().unwrap();
+        self.record_hello_features(&mut st, node_id, features);
+    }
+
+    /// [`Self::note_hello_features`] for a caller already holding the state lock.
+    fn record_hello_features(&self, st: &mut State, node_id: &str, features: &[String]) {
         let mut f: Vec<String> = features.to_vec();
         f.sort();
         f.dedup();
         if let Err(e) = self.db.set_setting(&format!("mesh.hello_features.{node_id}"), &f.join(",")) {
             tracing::warn!("mesh: could not record a peer's announced features: {e:#}");
         }
-        self.st.lock().unwrap().hello_features_seen.insert(node_id.to_owned(), f);
+        st.hello_features_seen.insert(node_id.to_owned(), f);
     }
 
     /// What `node`'s last Hello announced; `None` when it never said (unknown reads as unsupported).
@@ -2399,10 +2405,11 @@ impl Inner {
             if let Some(u) = &url {
                 st.auth_failed.remove(u);
             }
+            // The Hello of the session that won arbitration is the one on record, written under the same lock as
+            // the arbitration: a connection that lost it, was discarded, or was replaced a moment later can
+            // never overwrite the record of the one that stayed.
+            self.record_hello_features(&mut st, &node, &features);
         }
-        // The Hello of the session that won arbitration is the one on record: a connection that lost it, or was
-        // discarded, never describes what this node can do.
-        self.note_hello_features(&node, &features);
         self.check_problem();
         tracing::info!("mesh: connected to {name}{}", via.as_ref().map(|v| format!(" via {v}")).unwrap_or_default());
         self.emit_status();

@@ -355,7 +355,7 @@ fn confine_on_host(db: &crate::db::Db, roots: &[String], method: &str, params: &
 
 /// Whether the call names a phone that is limited: its trusted record carries a scope, or the
 /// gateway attested one. (A call with no phone origin is not.)
-fn origin_is_limited(db: &crate::db::Db, params: &Value) -> Result<bool> {
+pub(crate) fn origin_is_limited(db: &crate::db::Db, params: &Value) -> Result<bool> {
     if params["scope"].is_string() {
         return Ok(true);
     }
@@ -759,10 +759,13 @@ pub(crate) fn create_local(state: &AppState, p: &Value) -> Result<crate::db::Cod
     if !p["permissionMode"].is_null() && limited {
         bail!("a limited device can't choose a session's approval mode");
     }
-    if limited {
-        limited_agent_allowed(&state.db, p["agent"].as_str())?;
-    }
-    let agent = p["agent"].as_str().map(str::to_owned);
+    // Resolve the agent once and hand that exact value to session creation, so a default changed in
+    // between can't swap in a disallowed one.
+    let agent = if limited {
+        Some(effective_limited_agent(&state.db, p["agent"].as_str())?)
+    } else {
+        p["agent"].as_str().map(str::to_owned)
+    };
     let s = crate::create_code_session_local(state, cwd, p["modelRef"].as_str(), agent, p["permissionMode"].as_str())?;
     // A phone that asked owns the session (`own` may drive only what it created).
     if let Some(origin) = p["origin"].as_str() {
@@ -775,6 +778,12 @@ pub(crate) fn create_local(state: &AppState, p: &Value) -> Result<crate::db::Cod
 /// David's decision (row pb-20261202-16, 2026-12-04): see [`crate::code::agents::AgentKind::allowed_for_limited`].
 /// The host is where this is decided; the gateway only turns an explicit choice away early.
 pub(crate) fn limited_agent_allowed(db: &crate::db::Db, agent: Option<&str>) -> Result<()> {
+    effective_limited_agent(db, agent).map(|_| ())
+}
+
+/// The agent id a limited phone's session will use (the named one, else this computer's default), or
+/// the refusal. Callers create the session with the returned id, not a second read of the default.
+pub(crate) fn effective_limited_agent(db: &crate::db::Db, agent: Option<&str>) -> Result<String> {
     use crate::code::agents::AgentKind;
     let list = AgentKind::allowed_for_limited_list();
     match agent {
@@ -783,15 +792,16 @@ pub(crate) fn limited_agent_allowed(db: &crate::db::Db, agent: Option<&str>) -> 
             if !kind.allowed_for_limited() {
                 bail!("{} can't be used from a limited phone; choose {list}", kind.label());
             }
+            Ok(id.to_owned())
         }
         None => {
             let default = prefs::load(db).default_agent;
             if !AgentKind::parse(&default).is_some_and(AgentKind::allowed_for_limited) {
                 bail!("this computer's default agent can't be used from a limited phone; choose {list}");
             }
+            Ok(default)
         }
     }
-    Ok(())
 }
 
 /// Conversations, Code sessions with what each is doing now, the Code sidebar's layout of groups

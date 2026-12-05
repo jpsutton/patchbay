@@ -8499,6 +8499,37 @@ async fn a_limited_phone_forks_only_what_it_owns_and_owns_the_fork() {
     assert_eq!(owner_of(by_full["id"].as_str().unwrap()).as_deref(), Some(format!("phone:{fid}").as_str()), "owner is the caller, not the origin it sent");
 }
 
+/// A fork keeps the source session's agent, so a limited phone forks a session only when it could start that agent
+/// (Codex round 2: forking was a way round the agent restriction). Decided on the host, whatever the gateway said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_limited_phone_cannot_fork_its_way_to_an_agent_it_may_not_start() {
+    let (a, b) = (node("alpha-forkagent"), node("bravo-forkagent"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let _fork = crate::fake_fork_in(&b.dir);
+    let (_p, pid) = scoped_phone(&a, "own", "own-forkagent").await;
+    until("B holds the record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let mine = |agent: &str| {
+        let s = b.state.db.create_code_session(&cwd, None, agent, "default").unwrap();
+        b.state.db.set_code_session_owner(&s.id, &format!("phone:{pid}")).unwrap();
+        s.id
+    };
+    let forks = || b.state.db.list_code_sessions().unwrap().iter().filter(|s| s.title.ends_with("(fork)")).count();
+    let fork = |id: String| {
+        let (a, bn, pid) = (a.state.mesh.clone(), bn.clone(), pid.clone());
+        async move { a.rpc(&bn, "code.fork", json!({ "id": id, "origin": pid, "scope": "own" })).await }
+    };
+    let (bad, good) = (mine("claude-code"), mine("grok"));
+    let e = format!("{:#}", fork(bad).await.expect_err("the host must refuse a fork of a disallowed agent"));
+    assert!(e.contains("can't be used from a limited phone"), "{e}");
+    assert_eq!(forks(), 0, "no fork was made");
+    fork(good).await.expect("an allowed agent's session forks");
+    assert_eq!(forks(), 1);
+}
+
 /// Wait for `n` to be connected to `peer` again after a restart.
 async fn reconnected(n: &Node, peer: &str) {
     until("reconnected", 40, || n.state.mesh.connected(peer)).await;
