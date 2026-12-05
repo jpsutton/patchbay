@@ -2050,6 +2050,68 @@ mod tests {
         assert_eq!(b.list_prompts().unwrap().len(), 8, "everything after the row still arrives");
     }
 
+    /// pb-20261204-37 (advisor): the row's own closure FITS the limits but the prefix before it plus the row does
+    /// not. The prefix goes first (flagged `split`), without the row, and the row then arrives whole in one batch:
+    /// at every batch boundary the receiver holds the member not at all or already removed.
+    #[test]
+    fn a_row_that_fits_alone_waits_behind_its_prefix_and_then_arrives_whole() {
+        use super::super::members::{self, Member, ROLE_OBSERVER};
+        use patchbay_mesh::keys::Identity;
+        let a = temp_db();
+        let (f, o) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        members::upsert(&a, &Member::admit("f", &f, "mesh", "f", "founder", &f.sign_pub_hex(), "n", None)).unwrap();
+        members::upsert(&a, &Member::admit("f", &f, "mesh", "o", "viewer", &o.sign_pub_hex(), "n", Some(ROLE_OBSERVER))).unwrap();
+        let limit: i64 = a.with_conn(|c| c.query_row("SELECT count(*) FROM sync_clock WHERE tbl = 'mesh_members'", [], |r| r.get(0))).unwrap();
+        for i in 0..4 {
+            a.save_prompt(None, &format!("p{i}"), "x").unwrap();
+        }
+        members::remove_member(&a, "o", "f", &f).unwrap().unwrap();
+        // One origin: the row's closure runs from its first cell to the end; the prefix is what precedes it.
+        let (row_alone, all): (i64, i64) = a
+            .with_conn(|c| {
+                let row = c.query_row(
+                    "SELECT count(*) FROM sync_clock WHERE seq >= (SELECT min(seq) FROM sync_clock WHERE tbl = 'mesh_members' AND pk = 'o')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let all = c.query_row("SELECT count(*) FROM sync_clock", [], |r| r.get(0))?;
+                Ok::<_, rusqlite::Error>((row, all))
+            })
+            .unwrap();
+        assert!(row_alone < all, "the precondition: a prefix precedes the row");
+        let limits = ClosureLimits { bytes: usize::MAX, clocks: row_alone as usize };
+
+        let b = temp_db();
+        let mut vv = b.with_conn(|c| version_vector(c)).unwrap();
+        let (mut batches, mut split_batches, mut with_row) = (0, 0, 0);
+        loop {
+            let bt = a.with_conn(|c| ops_since_with(c, &vv, limit as usize, Some(limits))).unwrap();
+            if batches == 0 {
+                assert!(bt.split, "the prefix batch is not flagged");
+                assert!(!bt.ops.iter().any(|op| op.t == "mesh_members" && op.k == "o"), "the row went out behind its prefix");
+                assert!(bt.ops.iter().any(|op| op.t == "mesh_members" && op.k == "f"));
+                assert!(bt.more);
+            }
+            batches += 1;
+            split_batches += usize::from(bt.split);
+            with_row += usize::from(bt.ops.iter().any(|op| op.t == "mesh_members" && op.k == "o"));
+            merge(&mut vv, &bt.upto);
+            b.with_conn(|c| apply(c, &bt.ops, &())).unwrap();
+            b.with_conn(|c| record_upto(c, &bt.upto)).unwrap();
+            if let Some(m) = members::get(&b, "o").unwrap() {
+                assert!(m.is_removed(), "the receiver holds the member live at a batch boundary");
+            }
+            if !bt.more {
+                break;
+            }
+            assert!(batches < 50, "the link does not converge");
+        }
+        assert_eq!(split_batches, 1, "only the prefix batch is split");
+        assert_eq!(with_row, 1, "the row arrives in one batch");
+        assert!(members::get(&b, "o").unwrap().unwrap().is_removed());
+        assert_eq!(b.list_prompts().unwrap().len(), 4);
+    }
+
     /// pb-20261204-37 (advisor, in place of the scope-through-sync test): a re-sign or narrowing writes every member
     /// cell it changes with ONE seq, so that change is a single group a cut never splits; what the closure adds is
     /// rows changed by SEVERAL changes (an admission and a later removal). Fails if a narrowing's cells are
