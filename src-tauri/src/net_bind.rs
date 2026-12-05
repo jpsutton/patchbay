@@ -333,7 +333,15 @@ mod tests {
         assert!(b.missed(&first));
         assert_eq!(retry.wait(b.missed(&first)), BIND_RETRY_FIRST, "a partial bind is looked at again soon, not after a rescan");
         drop(holder);
-        let second = b.sync_with(&local, idle).await;
+        // The port is free the moment the holder closes, but a parallel test (or any process) that binds a
+        // port of its own can be handed it first, until it lets go. Look again, as the loop does, until the
+        // address binds or a generous deadline passes: a retry that never completes still fails the test.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut second = b.sync_with(&local, idle).await;
+        while b.bound.len() < 2 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            second = b.sync_with(&local, idle).await;
+        }
         assert!(second.is_ok() && b.bound.len() == 2, "the held address binds once it is free");
         assert!(!b.missed(&second));
         assert_eq!(retry.wait(b.missed(&second)), RESCAN);
