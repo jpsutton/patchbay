@@ -4145,7 +4145,7 @@ async fn code_fork(state: &AppState, id: String, ordinal: Option<usize>, preview
         let new_id = made["id"].as_str().ok_or_else(|| CmdError("the host returned no session".into()))?;
         return wait_for_session_row(state, new_id, &host).await;
     }
-    Ok(code_fork_local(state, &id, ordinal, preview).await?)
+    Ok(code_fork_local(state, &id, ordinal, preview, false).await?)
 }
 
 /// Data dirs whose forks a test answers itself (no agent runs in tests to copy a conversation). Keyed by the state's
@@ -4182,9 +4182,14 @@ async fn fork_agent_session(state: &AppState, id: &str, ordinal: Option<usize>, 
     state.code.fork(id, ordinal, preview).await
 }
 
-async fn code_fork_local(state: &AppState, id: &str, ordinal: Option<usize>, preview: String) -> anyhow::Result<CodeSession> {
+/// `limited`: the fork is for a phone limited to a scope. The agent it may fork is judged on the very row the new
+/// session is created from (one snapshot), so an agent switched meanwhile can't be forked into.
+async fn code_fork_local(state: &AppState, id: &str, ordinal: Option<usize>, preview: String, limited: bool) -> anyhow::Result<CodeSession> {
     ensure_local_host(state, id)?;
     let src = state.db.get_code_session(id)?.ok_or_else(|| anyhow::anyhow!("no session {id}"))?;
+    if limited {
+        gateway::limited_agent_allowed(&state.db, Some(&src.agent))?;
+    }
     let agent_session = fork_agent_session(state, id, ordinal, preview).await?;
     let s = state.db.create_code_session(&src.cwd, src.model_ref.as_deref(), &src.agent, &src.permission_mode)?;
     state.db.update_code_session(&s.id, Some(&agent_session), None, None)?;
@@ -4596,11 +4601,8 @@ impl mesh::RpcHandler for MeshRpc {
                 let ordinal = p["ordinal"].as_u64().map(|o| o as usize);
                 let preview = p["preview"].as_str().unwrap_or_default().to_owned();
                 // A fork keeps the source's agent, so a limited phone may fork only what it could start.
-                if gateway::origin_is_limited(&state.db, &p)? {
-                    let src = state.db.get_code_session(&id()?)?.ok_or_else(|| anyhow::anyhow!("no such session"))?;
-                    gateway::limited_agent_allowed(&state.db, Some(&src.agent))?;
-                }
-                let forked = code_fork_local(state, &id()?, ordinal, preview).await?;
+                let limited = gateway::origin_is_limited(&state.db, &p)?;
+                let forked = code_fork_local(state, &id()?, ordinal, preview, limited).await?;
                 // A fork a phone asked for is the phone's (`own` drives only what it owns).
                 if let Some(origin) = p["origin"].as_str() {
                     state.db.set_code_session_owner(&forked.id, &gateway::owner_key(origin))?;
