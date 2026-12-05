@@ -158,6 +158,48 @@ def lease_argv(tool, repo, flag, cmd):
     return [tool, "run", "--weight", str(LEASE_WEIGHT), "--label", label, "--", sys.executable, "-c", _GRANTED, flag, *cmd]
 
 
+_CHILDREN = []  # the docker/lease child while it runs, so a signal can stop it
+_LEASE_DIRS = []  # temp dirs holding the lease "granted" flag
+
+
+def stop_child(p):
+    """Stop a child started by run_child and everything it started (build-lease.sh may still be queued)."""
+    try:
+        os.killpg(p.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    try:
+        p.wait(10)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        p.wait()
+
+
+def kill_children():
+    for p in list(_CHILDREN):
+        stop_child(p)
+    for d in list(_LEASE_DIRS):
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def run_child(argv, env, input_text):
+    """Run argv with input_text on stdin in its own process group, so a SIGTERM to the gate (or Ctrl-C) can stop a
+    lease that is still waiting as well as a running container. Returns the exit code."""
+    p = subprocess.Popen(argv, env=env, stdin=subprocess.PIPE, text=True, start_new_session=True)
+    _CHILDREN.append(p)
+    try:
+        p.communicate(input_text)
+    except BaseException:
+        stop_child(p)
+        raise
+    finally:
+        _CHILDREN.remove(p)
+    return p.returncode
+
+
 def lease_timed_out(tool, rc, flag):
     return tool is not None and rc == LEASE_TIMEOUT_EXIT and not os.path.exists(flag)
 
@@ -367,6 +409,7 @@ def main():
     name = f"patchbay-linux-gate-{os.getpid()}"
 
     def kill_container(*_):  # a killed gate must not leave its container building under a released lock
+        kill_children()  # first: a lease still queued would otherwise start the container after we are gone
         subprocess.run(["docker", "rm", "-f", name], env=env, capture_output=True)
         os._exit(143)
 
@@ -377,13 +420,19 @@ def main():
                   "-e", f"CARGO_BUILD_JOBS={os.environ.get('CARGO_BUILD_JOBS', '6')}", "-e", "CARGO_TERM_COLOR=never",
                   "-e", "GITHUB_ACTIONS=true", image, "bash", "-c", inner]
     tool = lease_tool()
-    flag = os.path.join(tempfile.mkdtemp(prefix="gate-lease-"), "granted")
+    flag = None
     if tool is None:
         print("linux: build-lease.sh not found; running the docker step unleased", file=sys.stderr, flush=True)
-    r = subprocess.run(lease_argv(tool, repo, flag, docker_run) if tool else docker_run, env=env, input=files, text=True)
-    slot.close()
-    timed_out = lease_timed_out(tool, r.returncode, flag)
-    shutil.rmtree(os.path.dirname(flag), ignore_errors=True)
+    else:
+        lease_dir = tempfile.mkdtemp(prefix="gate-lease-")
+        _LEASE_DIRS.append(lease_dir)
+        flag = os.path.join(lease_dir, "granted")
+    try:
+        rc = run_child(lease_argv(tool, repo, flag, docker_run) if tool else docker_run, env, files)
+        timed_out = lease_timed_out(tool, rc, flag)  # before the flag's directory goes
+    finally:
+        slot.close()
+        kill_children()  # no child is left here; this removes the lease temp dirs on every path
     if timed_out:
         target_lock.close()
         print("linux: build-lease timed out waiting for capacity (exit 75); the gate did not run. "
@@ -394,9 +443,9 @@ def main():
     except Exception as e:
         print(f"linux: sweep skipped: {e}", flush=True)
     target_lock.close()
-    if r.returncode == 0 and tree_state(repo, tree_files(repo)) != state:
+    if rc == 0 and tree_state(repo, tree_files(repo)) != state:
         return verdict("FAIL", t0, "the worktree changed during the run, so the result is not for one tree")
-    return verdict("PASS" if r.returncode == 0 else "FAIL", t0, "--cmd harness run, not the workflow" if args.cmd else "")
+    return verdict("PASS" if rc == 0 else "FAIL", t0, "--cmd harness run, not the workflow" if args.cmd else "")
 
 
 if __name__ == "__main__":
