@@ -375,15 +375,23 @@ queue stay shared.
 - **Shared advisor**: `decision_answer` is not laned. The advisor's prompt names the opening
   coordinator's lane, and the answer returns to whoever opened the decision.
 - **Addressing**: roles are shared across lane coordinators, so `team_send` also takes a lane seat
-  name (`coordinator-b`). A bare role name with several holders still asks for a session id.
+  name (`coordinator-b`) when no role has that name. A bare role name with several holders still
+  asks for a session id. A laned caller may not `team_send` another lane's workers (they answer to
+  their coordinator); coordinators, the advisor and the lead are reachable from every lane.
+- **Fails closed**: if a caller's seat is gone from the template (or the template can't be read), the
+  fenced tools refuse (`Caller::lane_ok`) instead of reading "no lane". To keep that from
+  happening by accident, `save_template` refuses to rename, remove or re-lane a seat with live
+  members (detach them first), and refuses a lane on a seat whose role `decides` (the advisor stays
+  team-wide).
 - Items carry `lane` (`items.lane`, migration 11). The export and board show it; the board filters by lane.
 - Built-in template **Tiered desk (3 lanes)**: shared advisor and ship lead, plus per lane a coordinator
   and a pool of two workers (lanes `a`, `b`, `c`). Copy it to rename lanes or change counts.
 
-Limits, not fixed: the dispatch rate budget (10 per hour, 40 per day) is per team, so lanes share
-it; items added by the user or a team-wide seat have no lane and no lane coordinator can touch them;
-a coordinator's lane is read from its seat in the template at call time, so editing a template's
-lanes while members are attached moves them.
+Limits, not fixed: the dispatch rate budget (10 per hour, 40 per day) is per team, so one lane can
+use up the others' budget (per-lane counts need a `dispatches.lane` column); items added by the
+user or a team-wide seat have no lane and no lane coordinator can touch them; the plain
+`send_agent_message` tool is not lane-fenced (only `team_send` is); an older build ignores `lane`
+and leaves lane coordinators unfenced.
 
 ## Team tools
 

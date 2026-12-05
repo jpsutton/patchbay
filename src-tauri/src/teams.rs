@@ -1079,6 +1079,10 @@ impl TeamsDb {
             }
             if let Some(l) = &s.lane {
                 check_lane(l)?;
+                // The advisor answers every lane's decisions, so a deciding role can't be fenced to one lane.
+                if role.caps.decides {
+                    bail!("seat {}: a role that decides can't take a lane; keep the advisor team-wide", s.seat);
+                }
             }
         }
         // A worker pool needs a coordinator in its lane to dispatch into it.
@@ -1093,7 +1097,21 @@ impl TeamsDb {
                 if id.starts_with("builtin-") {
                     bail!("the built-in template can't be edited; copy it first");
                 }
-                self.template(&id)?;
+                let old = self.template(&id)?;
+                // A seat with live members keeps its name and lane: a renamed or re-laned seat would
+                // silently move its coordinator into another lane (or out of the fence).
+                let mut live = self.0.prepare(
+                    "SELECT DISTINCT m.seat FROM members m JOIN teams t ON t.id = m.team_id \
+                     WHERE t.template_id = ?1 AND t.archived_at IS NULL AND m.left_at IS NULL AND m.status != 'reserved'",
+                )?;
+                for seat in live.query_map([&id], |r| r.get::<_, String>(0))? {
+                    let seat = seat?;
+                    let was = old.seats.iter().find(|s| s.seat == seat).and_then(|s| s.lane.clone());
+                    let now = input.seats.iter().find(|s| s.seat == seat);
+                    if (was.is_some() || now.is_some_and(|s| s.lane.is_some())) && now.map(|s| s.lane.clone()) != Some(was) {
+                        bail!("seat {seat} has live members; detach them before renaming it, removing it or changing its lane");
+                    }
+                }
                 id
             }
             None => new_id(),
@@ -1254,9 +1272,9 @@ fn build_instructions(data_dir: &Path, db: &Db, session_id: &str) -> Result<Opti
         out.push_str("\n\nProject rules:\n");
         out.push_str(team.project_rules.trim());
     }
-    let lane = |seat: &str| tdb.seat_lane(&team, seat);
+    let lane = |seat: &str| tdb.seat_lane(&team, seat).ok().flatten();
     match lane(&me.seat) {
-        Some(l) => out.push_str(&format!("\n\nYou are on team \"{}\" as {} (seat {}, lane {l}). Your lane's items and workers are yours; other lanes' are theirs to change, though you can read them.\nRoster:\n", team.slug, role.name, me.seat)),
+        Some(l) => out.push_str(&format!("\n\nYou are on team \"{}\" as {} (seat {}, lane {l}). Your lane's items and workers are yours; other lanes' are theirs to change, though you can read them.\nRoster:\n", team.slug, role.name, clean(&dispatch::strip_forged_tags(&me.seat)))),
         None => out.push_str(&format!("\n\nYou are on team \"{}\" as {} (seat {}).\nRoster:\n", team.slug, role.name, me.seat)),
     }
     for m in tdb.members(&team.id)? {
@@ -1269,7 +1287,8 @@ fn build_instructions(data_dir: &Path, db: &Db, session_id: &str) -> Result<Opti
         });
         let you = if m.session_id == session_id { " (you)" } else { "" };
         let lane_tag = lane(&m.seat).map(|l| format!(" [lane {l}]")).unwrap_or_default();
-        out.push_str(&format!("- {rname}{lane_tag} (seat {}): \"{title}\" {agent}, session {}{you}\n", m.seat, m.session_id));
+        let seat_name = clean(&dispatch::strip_forged_tags(&m.seat));
+        out.push_str(&format!("- {rname}{lane_tag} (seat {seat_name}): \"{title}\" {agent}, session {}{you}\n", m.session_id));
     }
     if !tpl.routing.is_empty() {
         out.push_str("Decisions go by class:\n");
@@ -1803,7 +1822,20 @@ async fn restart_member_inner(
         )
     };
 
-    let coord_session_id = tdb.members(team_id)?.into_iter().find(|m| m.seat == "coordinator").map(|m| m.session_id);
+    // The worker's own coordinator: the standing dispatcher of its lane, or the seat named "coordinator".
+    let team_row = tdb.team(team_id)?;
+    let worker_lane = tdb.seat_lane(&team_row, &old_member.seat).ok().flatten();
+    let coord_session_id = tdb
+        .members(team_id)?
+        .into_iter()
+        .find(|m| match &worker_lane {
+            Some(l) => {
+                tdb.role(&m.role_id).is_ok_and(|r| r.standing && r.caps.dispatches)
+                    && tdb.seat_lane(&team_row, &m.seat).ok().flatten().as_ref() == Some(l)
+            }
+            None => m.seat == "coordinator",
+        })
+        .map(|m| m.session_id);
     let coord_session = coord_session_id.as_deref().and_then(|id| state.db.get_code_session(id).ok().flatten());
 
     // (3) Worker mode: strictest of seat's mode, coordinator's mode from teams.db, and old worker's own mode.

@@ -141,9 +141,11 @@ fn today() -> String {
 }
 
 impl TeamsDb {
-    /// The lane of the template seat named `seat`; None when the seat or template is gone or the seat has no lane.
-    pub(super) fn seat_lane(&self, team: &Team, seat: &str) -> Option<String> {
-        self.template(&team.template_id).ok()?.seats.into_iter().find(|s| s.seat == seat)?.lane
+    /// The lane of the template seat named `seat` (None: team-wide). An error when the template or
+    /// the seat is gone, so a caller that must fence refuses rather than reading "no lane".
+    pub(super) fn seat_lane(&self, team: &Team, seat: &str) -> Result<Option<String>> {
+        let tpl = self.template(&team.template_id)?;
+        Ok(tpl.seats.into_iter().find(|s| s.seat == seat).ok_or_else(|| anyhow!("seat {seat} is not in the team's template"))?.lane)
     }
 
     /// The next number of `scope` for a team. Inside the caller's transaction.
@@ -462,18 +464,32 @@ pub(super) struct Caller {
     pub(super) role: Role,
     /// The lane of the caller's seat; None for a team-wide seat.
     pub(super) lane: Option<String>,
+    /// The seat's lane could not be read (template or seat gone): fenced tools refuse.
+    pub(super) lane_lost: bool,
 }
 
 impl Caller {
     pub(super) fn of(tdb: &TeamsDb, session: &str) -> Result<Self> {
         let (team, me) = tdb.membership(session)?.ok_or_else(|| anyhow!("this session is not on a live team"))?;
         let role = tdb.role(&me.role_id)?;
-        let lane = tdb.seat_lane(&team, &me.seat);
-        Ok(Self { team, me, role, lane })
+        let (lane, lane_lost) = match tdb.seat_lane(&team, &me.seat) {
+            Ok(l) => (l, false),
+            Err(_) => (None, true),
+        };
+        Ok(Self { team, me, role, lane, lane_lost })
+    }
+
+    /// Refuse when the caller's lane can't be read: reading "no lane" would unfence it.
+    pub(super) fn lane_ok(&self) -> Result<()> {
+        if self.lane_lost {
+            bail!("refused: your seat is no longer in the team's template, so its lane can't be checked");
+        }
+        Ok(())
     }
 
     /// A lane coordinator touches only its own lane's items; a team-wide seat touches any.
     pub(super) fn own_item(&self, item: &Item) -> Result<()> {
+        self.lane_ok()?;
         match &self.lane {
             Some(l) if item.lane.as_deref() != Some(l.as_str()) => bail!(
                 "refused: {} is in {} and you coordinate lane {l}",
@@ -648,6 +664,7 @@ fn run_tool(state: &AppState, session: &str, name: &str, args: &Value) -> Result
         "team_roster" => roster(state, &tdb, &c)?,
         "team_send" => {
             let target = resolve_target(&tdb, &c, need_s("to")?)?;
+            fence_send(&tdb, &c, &target)?;
             return Ok(Outcome { value: Value::Null, tells, send: Some((session.to_owned(), target, need_s("message")?.to_owned())) });
         }
         "item_list" => {
@@ -673,6 +690,7 @@ fn run_tool(state: &AppState, session: &str, name: &str, args: &Value) -> Result
         }
         "item_add" => {
             c.need("writes_items", c.role.caps.writes_items, "create items")?;
+            c.lane_ok()?;
             let item = tdb.add_item(&c.team, Some(session), &today(), need_s("title")?, s("type").unwrap_or("task"), s("severity").unwrap_or("normal"), s("plan").unwrap_or(""), c.lane.as_deref())?;
             changed(state, &tdb, &c.team.id, &format!("{} added by {}: {}", item.id, c.role.name, item.title));
             json!(item)
@@ -686,7 +704,7 @@ fn run_tool(state: &AppState, session: &str, name: &str, args: &Value) -> Result
             // A lane coordinator may hand an item only to a member of its own lane.
             if let (Some(lane), Some(who)) = (&c.lane, s("assignee")) {
                 let seat = tdb.members(&c.team.id)?.into_iter().find(|m| m.session_id == who).map(|m| m.seat);
-                if seat.and_then(|st| tdb.seat_lane(&c.team, &st)).as_ref() != Some(lane) {
+                if seat.and_then(|st| tdb.seat_lane(&c.team, &st).ok().flatten()).as_ref() != Some(lane) {
                     bail!("refused: {who} is not in lane {lane}");
                 }
             }
@@ -821,7 +839,7 @@ fn roster(state: &AppState, tdb: &TeamsDb, c: &Caller) -> Result<Value> {
                 "sessionId": m.session_id,
                 "role": roles.iter().find(|r| r.id == m.role_id).map(|r| super::dispatch::strip_forged_tags(&r.name)),
                 "seat": super::dispatch::strip_forged_tags(&m.seat),
-                "lane": tdb.seat_lane(team, &m.seat),
+                "lane": tdb.seat_lane(team, &m.seat).ok().flatten(),
                 "agent": s.as_ref().map(|s| super::dispatch::strip_forged_tags(&s.agent)),
                 "model": s.as_ref().and_then(|s| s.agent_model.as_deref().or(s.model_ref.as_deref()).map(super::dispatch::strip_forged_tags)),
                 "activity": local.then(|| session_activity(state, &m.session_id).as_str()),
@@ -882,10 +900,10 @@ fn resolve_target(tdb: &TeamsDb, c: &Caller, to: &str) -> Result<String> {
         .filter(|m| m.session_id != c.me.session_id && roles.iter().any(|r| r.id == m.role_id && same(&r.name, to)))
         .collect();
     // A lane's seat name (coordinator-b) addresses its member, since lanes share roles.
-    if hits.len() != 1 {
+    if hits.len() != 1 && !roles.iter().any(|r| same(&r.name, to)) {
         let by_seat: Vec<&Member> = members
             .iter()
-            .filter(|m| m.session_id != c.me.session_id && m.status == "active" && same(&m.seat, to) && tdb.seat_lane(&c.team, &m.seat).is_some())
+            .filter(|m| m.session_id != c.me.session_id && m.status == "active" && same(&m.seat, to) && tdb.seat_lane(&c.team, &m.seat).ok().flatten().is_some())
             .collect();
         if by_seat.len() == 1 {
             hits = by_seat;
@@ -908,6 +926,19 @@ fn resolve_target(tdb: &TeamsDb, c: &Caller, to: &str) -> Result<String> {
         }
         many => bail!("{} members hold the role {to}; use one of their session ids: {}", many.len(), many.iter().map(|m| m.session_id.as_str()).collect::<Vec<_>>().join(", ")),
     }
+}
+
+/// A laned caller steers only its own lane's workers; another lane's workers answer to their coordinator.
+fn fence_send(tdb: &TeamsDb, c: &Caller, target: &str) -> Result<()> {
+    let Some(lane) = &c.lane else { return Ok(()) };
+    let Some(m) = tdb.members(&c.team.id)?.into_iter().find(|m| m.session_id == target) else { return Ok(()) };
+    if tdb.role(&m.role_id)?.standing {
+        return Ok(());
+    }
+    if tdb.seat_lane(&c.team, &m.seat).ok().flatten().as_ref() != Some(lane) {
+        bail!("refused: {target} is a worker in another lane; message its coordinator instead");
+    }
+    Ok(())
 }
 
 // ---------------- commands for the UI ----------------
@@ -1036,6 +1067,66 @@ mod tests {
         t.save_template(input(&tpl)).unwrap();
         tpl.seats[0].lane = Some("bad lane!".into());
         assert!(t.save_template(input(&tpl)).is_err());
+    }
+
+    #[test]
+    fn a_caller_whose_seat_left_the_template_is_refused_not_unfenced() {
+        let (_d, t, team) = tiered();
+        let ca = Caller::of(&t, "ca").unwrap();
+        assert!(ca.lane_ok().is_ok());
+        let mut tpl = t.template(&team.template_id).unwrap();
+        tpl.seats.retain(|s| s.seat != "coordinator-a");
+        t.0.execute("UPDATE templates SET seats_json = ?2 WHERE id = ?1", params![team.template_id, serde_json::to_string(&tpl.seats).unwrap()]).unwrap();
+        let lost = Caller::of(&t, "ca").unwrap();
+        assert!(lost.lane_lost && lost.lane.is_none());
+        let item = t.add_item(&team, None, "20261109", "x", "task", "normal", "", Some("b")).unwrap();
+        assert!(lost.lane_ok().is_err() && lost.own_item(&item).is_err());
+    }
+
+    #[test]
+    fn a_seat_with_live_members_keeps_its_name_and_lane_and_deciders_stay_team_wide() {
+        let (_d, t, _team) = tiered();
+        let mut mine = t.templates().unwrap().into_iter().find(|x| x.id == "builtin-tiered-desk").unwrap();
+        mine.id.clear();
+        mine.name = "mine".into();
+        let input = |tpl: &Template, id: Option<String>| TemplateInput { id, name: tpl.name.clone(), seats: tpl.seats.clone(), routing: tpl.routing.clone(), allow_worker_commit: false };
+        let saved = t.save_template(input(&mine, None)).unwrap();
+        let team = t
+            .create_team(NewTeam { template_id: saved.id.clone(), slug: "mine".into(), cwd: _d.join("proj").to_string_lossy().into_owned(), id_prefix: None, pr_base: None, worktree_root: None, project_rules: None, export_dir: None })
+            .unwrap();
+        t.attach(&team.id, "ca2", "coordinator-a").unwrap();
+        // Renaming, removing or re-laning the occupied seat is refused; an empty seat can change.
+        let mut renamed = saved.clone();
+        renamed.seats.iter_mut().find(|s| s.seat == "coordinator-a").unwrap().seat = "coord-a".into();
+        assert!(t.save_template(input(&renamed, Some(saved.id.clone()))).unwrap_err().to_string().contains("live members"));
+        let mut relaned = saved.clone();
+        relaned.seats.iter_mut().find(|s| s.seat == "coordinator-a").unwrap().lane = Some("b".into());
+        assert!(t.save_template(input(&relaned, Some(saved.id.clone()))).is_err());
+        let mut free = saved.clone();
+        free.seats.iter_mut().find(|s| s.seat == "coordinator-c").unwrap().lane = Some("c2".into());
+        free.seats.iter_mut().find(|s| s.seat == "workers-c").unwrap().lane = Some("c2".into());
+        t.save_template(input(&free, Some(saved.id.clone()))).unwrap();
+        // The shared advisor can't be laned.
+        let mut laned_advisor = saved.clone();
+        laned_advisor.seats.iter_mut().find(|s| s.seat == "advisor").unwrap().lane = Some("a".into());
+        assert!(t.save_template(input(&laned_advisor, Some(saved.id))).unwrap_err().to_string().contains("decides"));
+    }
+
+    #[test]
+    fn a_lane_coordinator_messages_its_own_workers_and_coordinators_but_not_another_lanes_workers() {
+        let (_d, t, team) = tiered();
+        t.attach(&team.id, "wa", "workers-a").unwrap();
+        t.attach(&team.id, "wb", "workers-b").unwrap();
+        let ca = Caller::of(&t, "ca").unwrap();
+        fence_send(&t, &ca, "wa").unwrap();
+        fence_send(&t, &ca, "cb").unwrap();
+        fence_send(&t, &ca, "adv").unwrap();
+        let err = fence_send(&t, &ca, "wb").unwrap_err().to_string();
+        assert!(err.contains("another lane"), "{err}");
+        // A worker is fenced the same way, and a team-wide seat is not.
+        let w = Caller::of(&t, "wa").unwrap();
+        assert!(fence_send(&t, &w, "wb").is_err());
+        fence_send(&t, &Caller::of(&t, "adv").unwrap(), "wb").unwrap();
     }
 
     #[test]
@@ -1481,7 +1572,7 @@ mod tests {
         // Missing template falls through to standard error
         let mut broken_team = team.clone();
         broken_team.template_id = "nonexistent".into();
-        let broken_coord = Caller { team: broken_team, me: coord.me.clone(), role: coord.role.clone(), lane: None };
+        let broken_coord = Caller { team: broken_team, me: coord.me.clone(), role: coord.role.clone(), lane: None, lane_lost: false };
         let err_broken = resolve_target(&t, &broken_coord, "advisor").unwrap_err().to_string();
         assert_eq!(err_broken, "no teammate with role or session id advisor; see team_roster");
     }
