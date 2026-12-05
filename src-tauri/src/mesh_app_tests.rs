@@ -5778,6 +5778,72 @@ async fn a_notice_that_cannot_be_delivered_is_logged_with_its_kind() {
     assert!(!log_text(&log).contains("SECRET-BODY") && !lines[0].contains("crashed"), "no message text in the log");
 }
 
+/// Every prompt the stand-in agent is handed until it has been quiet for a while, each answered as sent.
+async fn collect_prompts(rx: &mut tokio::sync::mpsc::UnboundedReceiver<code::acp::AgentCmd>) -> Vec<String> {
+    let mut texts = Vec::new();
+    while let Ok(Some(cmd)) = tokio::time::timeout(Duration::from_millis(1500), rx.recv()).await {
+        if let code::acp::AgentCmd::Prompt { msg, reply, .. } = cmd {
+            reply.unwrap().send(Ok(code::acp::Delivery::Sent)).unwrap();
+            texts.push(msg.text);
+        }
+    }
+    texts
+}
+
+/// pb-20261205-25 (advisor): a dropped message that was itself a notice, by id or by text (raw or
+/// wrapped), is not answered with a drop notice; an ordinary one after them still is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_notice_is_never_answered_with_a_drop_notice() {
+    let n = node("alpha-drop-of-notice");
+    let nid = n.state.mesh.node_id().to_owned();
+    let (failing, sender, mut rx) = delivery_pair(&n);
+    let origin = format!("agent:{nid}:{}", sender.id);
+    let tag_json = format!("{} {{\"type\":\"{}\"}}", turn_failure::NOTICE_TAG, turn_failure::NOTICE_TAG);
+    n.state.turn_notices.mark_notice("skip-by-id");
+    let queued = |id: &str, preview: String| code::acp::QueuedAgentMessage { message_id: id.into(), preview, origin: origin.clone() };
+    let dropped = vec![
+        queued("skip-by-id", "an ordinary looking preview".into()),
+        queued("skip-by-text", tag_json.clone()),
+        queued("skip-wrapped", agent_messaging::peer_prompt_text("Worker", "sess-1", "LT02", "node-a", &tag_json)),
+        queued("keep-me", "hello".into()),
+    ];
+    let (_, texts) = tokio::join!(crate::tell_senders_of_dropped(&n.state, &failing.id, dropped, "the agent crashed"), collect_prompts(&mut rx));
+    assert_eq!(texts.len(), 1, "only the ordinary message is answered: {texts:?}");
+    assert!(texts[0].contains("keep-me"), "{texts:?}");
+}
+
+/// pb-20261205-25 (advisor): drop notices and turn-failure notices share ONE budget per (failing
+/// session, sender) pair: three notices, then the single suppression line, then nothing, whichever
+/// kind comes next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drop_notices_are_capped_per_pair_and_share_the_turn_failure_budget() {
+    let n = node("alpha-drop-cap");
+    let nid = n.state.mesh.node_id().to_owned();
+    let (failing, sender, mut rx) = delivery_pair(&n);
+    let origin = format!("agent:{nid}:{}", sender.id);
+    let cap = turn_failure::RATE_MAX as usize;
+    let dropped: Vec<_> = (0..cap + 2)
+        .map(|i| code::acp::QueuedAgentMessage { message_id: format!("drop-{i}"), preview: "hello".into(), origin: origin.clone() })
+        .collect();
+    let (_, texts) = tokio::join!(crate::tell_senders_of_dropped(&n.state, &failing.id, dropped, "the agent crashed"), collect_prompts(&mut rx));
+    assert_eq!(texts.len(), cap + 1, "{texts:?}");
+    for (i, t) in texts.iter().take(cap).enumerate() {
+        assert!(t.contains(&format!("drop-{i}")) && !t.contains("suppressed"), "{t}");
+    }
+    assert!(texts[cap].contains("are suppressed for"), "the next is the suppression line: {}", texts[cap]);
+    // The budget is spent: a turn-failure notice to the same pair sends nothing either.
+    let ended = turn_failure::TurnEnded {
+        session_id: failing.id.clone(),
+        turn_id: "t1".into(),
+        outcome: "error",
+        messages: vec![turn_failure::TurnMessage { id: "late".into(), origin: origin.clone(), text: "do it".into() }],
+        tool_calls: 0,
+        failure: Some(turn_failure::Failure { kind: "crash".into(), resets_at: None }),
+    };
+    let (_, texts) = tokio::join!(crate::notify_turn_failure(&n.state, ended), collect_prompts(&mut rx));
+    assert!(texts.is_empty(), "a spent pair stays silent for the other kind too: {texts:?}");
+}
+
 /// pb-20261205-25: a session whose turns keep failing tells one sender a few times, then once that
 /// further notices are suppressed, then nothing, through the real notify path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
