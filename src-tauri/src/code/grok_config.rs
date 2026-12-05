@@ -34,6 +34,19 @@ fn s(v: &str) -> Value {
 }
 
 pub fn render(db: &Db, default_model_ref: Option<&str>) -> Result<Rendered> {
+    let models = db.list_models()?;
+    let catalog = db.list_providers()?;
+    if let Some(selected) = default_model_ref.and_then(|id| models.iter().find(|m| m.id == id)) {
+        if let Some((provider, _)) = catalog.iter().find(|(p, _)| p.id == selected.provider_id) {
+            selected.validate_params(providers::wire_format(&provider.kind))?;
+        }
+    }
+    // ACP agents send requests themselves: listing an invalid model would allow a silent fallback.
+    let models: Vec<_> = models
+        .into_iter()
+        .filter(|m| catalog.iter().any(|(p, _)| p.id == m.provider_id && super::agent_providers::exportable(m, &p.kind)))
+        .collect();
+    let providers_by_id: Vec<_> = catalog.iter().map(|(p, _)| p.id.clone()).collect();
     let mut root = Table::new();
     let mut env = Vec::new();
     let prefs = crate::prefs::load(db);
@@ -94,7 +107,8 @@ pub fn render(db: &Db, default_model_ref: Option<&str>) -> Result<Rendered> {
     );
 
     let mut provider_tables = Table::new();
-    for (i, (p, inline)) in db.list_providers()?.into_iter().enumerate() {
+    for (i, (p, inline)) in catalog.into_iter().enumerate() {
+        if !models.iter().any(|m| m.provider_id == p.id) { continue; }
         let mut t = Table::new();
         let mut base_url = providers::normalize_base_url(&p.base_url);
         if p.kind == ProviderKind::Gemini {
@@ -133,13 +147,7 @@ pub fn render(db: &Db, default_model_ref: Option<&str>) -> Result<Rendered> {
         provider_tables.insert(format!("p{i}"), Value::Table(t));
     }
 
-    let providers_by_id: Vec<String> = db
-        .list_providers()?
-        .into_iter()
-        .map(|(p, _)| p.id)
-        .collect();
     let mut model_tables = Table::new();
-    let models = db.list_models()?;
     for m in &models {
         let Some(idx) = providers_by_id.iter().position(|id| *id == m.provider_id) else {
             continue;
@@ -151,27 +159,24 @@ pub fn render(db: &Db, default_model_ref: Option<&str>) -> Result<Rendered> {
         if let Some(cw) = m.context_window {
             t.insert("context_window".into(), Value::Integer(cw));
         }
-        // Keep catalog identity visible, but never export overrides from an invalid row.
-        if m.params_error.is_none() {
-            let p = &m.params;
-            if let Some(v) = p.max_output_tokens {
-                t.insert("max_completion_tokens".into(), Value::Integer(v.into()));
-            }
-            if let Some(v) = p.temperature {
-                t.insert("temperature".into(), Value::Float(f32_to_f64(v)));
-            }
-            if let Some(v) = p.top_p {
-                t.insert("top_p".into(), Value::Float(f32_to_f64(v)));
-            }
-            if let Some(v) = p.reasoning_effort.as_deref().filter(|_| p.reasoning_effort().is_some()) {
-                t.insert("reasoning_effort".into(), s(v));
-            }
-            if let Some(v) = p.reasoning_summary.as_deref().filter(|_| p.reasoning_summary().is_some()) {
-                t.insert("reasoning_summary".into(), s(v));
-            }
-            if let Some(v) = p.auto_compact_percent {
-                t.insert("auto_compact_threshold_percent".into(), Value::Integer(v.into()));
-            }
+        let p = &m.params;
+        if let Some(v) = p.max_output_tokens {
+            t.insert("max_completion_tokens".into(), Value::Integer(v.into()));
+        }
+        if let Some(v) = p.temperature {
+            t.insert("temperature".into(), Value::Float(f32_to_f64(v)));
+        }
+        if let Some(v) = p.top_p {
+            t.insert("top_p".into(), Value::Float(f32_to_f64(v)));
+        }
+        if let Some(v) = p.reasoning_effort.as_deref().filter(|_| p.reasoning_effort().is_some()) {
+            t.insert("reasoning_effort".into(), s(v));
+        }
+        if let Some(v) = p.reasoning_summary.as_deref().filter(|_| p.reasoning_summary().is_some()) {
+            t.insert("reasoning_summary".into(), s(v));
+        }
+        if let Some(v) = p.auto_compact_percent {
+            t.insert("auto_compact_threshold_percent".into(), Value::Integer(v.into()));
         }
         model_tables.insert(model_key(&m.id), Value::Table(t));
     }
@@ -293,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_stored_params_export_no_grok_overrides() {
+    fn invalid_stored_params_refuse_grok_session_and_are_omitted() {
         let dir = std::env::temp_dir().join(format!("pb-gc-invalid-{}", crate::db::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("db.sqlite");
@@ -319,13 +324,22 @@ mod tests {
         raw["extraBody"] = serde_json::json!({"instructions": "reserved"});
         let writer = rusqlite::Connection::open(&path).unwrap();
         writer.execute("UPDATE models SET params_json = ?1 WHERE id = 'invalid'", [raw.to_string()]).unwrap();
-        assert!(db.get_model("invalid").unwrap().unwrap().params_error.is_some(), "fixture must be refused on read");
+        let invalid = db.get_model("invalid").unwrap().unwrap();
+        let diagnostic = invalid.params_error.as_ref().expect("fixture must be refused on read");
+        let refusal = super::render(&db, Some("invalid")).err().expect("invalid Grok session must refuse");
+        assert_eq!(refusal.to_string(), *diagnostic, "selected model must return native diagnostic");
         let after: toml::Table = toml::from_str(&super::render(&db, Some("valid")).unwrap().toml).unwrap();
         assert_eq!(after["model"]["pb-valid"], before["model"]["pb-valid"], "valid overrides must be unchanged");
-        let invalid = after["model"]["pb-invalid"].as_table().unwrap();
-        assert_eq!(invalid["model"].as_str(), Some("invalid"));
-        assert_eq!(invalid["context_window"].as_integer(), Some(64000));
-        assert_eq!(invalid.keys().map(String::as_str).collect::<Vec<_>>(), vec!["context_window", "model", "model_provider", "name"], "invalid Grok row must export metadata only");
+        assert!(after["model"].get("pb-invalid").is_none(), "invalid non-session Grok model must be omitted");
+        for selection in [None, Some("missing")] {
+            let fallback: toml::Table = toml::from_str(&super::render(&db, selection).unwrap().toml).unwrap();
+            assert_eq!(fallback["models"]["default"].as_str(), Some("pb-valid"), "fallback must skip invalid models");
+        }
+        db.delete_model("valid").unwrap();
+        let empty: toml::Table = toml::from_str(&super::render(&db, None).unwrap().toml).unwrap();
+        assert!(empty["model"].as_table().unwrap().is_empty());
+        assert!(empty["model_providers"].as_table().unwrap().is_empty(), "provider with only invalid models must be omitted");
+        assert!(empty["models"].get("default").is_none());
         drop(writer); drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
     }

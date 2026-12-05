@@ -40,6 +40,13 @@ pub fn opencode_provider_id(provider_id: &str) -> String {
     format!("patchbay-{slug}")
 }
 
+/// Whether an ACP agent may be handed `model`: one that native would run (stored parameters readable and valid for the
+/// provider's wire format). ACP agents call the provider themselves, so a listed model is a runnable one: an invalid one
+/// is left out of the export, and refused outright when it is the session's own.
+pub(crate) fn exportable(model: &crate::db::Model, provider: &ProviderKind) -> bool {
+    model.validate_params(providers::wire_format(provider)).is_ok()
+}
+
 /// The setup for `kind` running on Patchbay model `model_ref`.
 pub fn setup(db: &Db, kind: AgentKind, model_ref: &str) -> Result<Setup> {
     match kind {
@@ -85,16 +92,17 @@ fn claude_code(db: &Db, model_ref: &str) -> Result<Setup> {
 /// Written in the original config schema, which OpenCode 2 still reads and Kilo uses.
 fn opencode(db: &Db, model_ref: &str) -> Result<Setup> {
     let default = db.get_model(model_ref)?.ok_or_else(|| anyhow!("model {model_ref} not found; pick one in Settings → Coding agents"))?;
+    let (default_provider, _) = db.get_provider(&default.provider_id)?
+        .ok_or_else(|| anyhow!("provider for selected model missing"))?;
+    default.validate_params(providers::wire_format(&default_provider.kind))?;
     let models = db.list_models()?;
     let mut provider = Map::new();
     let mut env = Vec::new();
     for (i, (p, inline)) in db.list_providers()?.into_iter().enumerate() {
         let mut entries = Map::new();
-        for m in models.iter().filter(|m| m.provider_id == p.id) {
+        for m in models.iter().filter(|m| m.provider_id == p.id && exportable(m, &p.kind)) {
             let mut e = json!({ "name": m.display_name });
-            if m.params_error.is_none()
-                && let (Some(context), Some(output)) = (m.context_window, m.params.max_output_tokens)
-            {
+            if let (Some(context), Some(output)) = (m.context_window, m.params.max_output_tokens) {
                 e["limit"] = json!({ "context": context, "output": output });
             }
             entries.insert(m.model_id.clone(), e);
@@ -180,8 +188,21 @@ mod tests {
         assert!(!serde_json::to_string(&s.config).unwrap().contains("key-"), "no key in the config");
     }
 
+    /// A model is handed to an ACP agent only if native would run it: `params_error` set on read, or parameters the
+    /// provider's wire format refuses, both leave it out (and refuse it as the session's own).
     #[test]
-    fn invalid_stored_params_export_no_opencode_or_kilo_overrides() {
+    fn only_a_model_native_would_run_is_exportable() {
+        let mut m = Model { params_error: None, id: "m".into(), provider_id: "p".into(), model_id: "x".into(), display_name: "x".into(), vision: false, context_window: None, params: ModelParams::default() };
+        assert!(exportable(&m, &ProviderKind::OpenaiChat));
+        m.params.temperature = Some(5.0);
+        assert!(!exportable(&m, &ProviderKind::OpenaiChat), "parameters the format refuses");
+        m.params.temperature = None;
+        m.params_error = Some("model x has unreadable parameters".into());
+        assert!(!exportable(&m, &ProviderKind::Anthropic), "refused on read");
+    }
+
+    #[test]
+    fn invalid_stored_params_refuse_acp_session_and_are_omitted() {
         let (db, dir) = db();
         let baseline = setup(&db, AgentKind::Opencode, "glm").unwrap();
         for kind in [AgentKind::Opencode, AgentKind::Kilo] {
@@ -196,13 +217,23 @@ mod tests {
         raw["extraBody"] = json!({"messages": []});
         let writer = rusqlite::Connection::open(dir.join("db.sqlite")).unwrap();
         writer.execute("UPDATE models SET params_json = ?1 WHERE id = 'glm'", [raw.to_string()]).unwrap();
-        assert!(db.get_model("glm").unwrap().unwrap().params_error.is_some(), "fixture must be refused on read");
+        let invalid = db.get_model("glm").unwrap().unwrap();
+        let diagnostic = invalid.params_error.as_ref().expect("fixture must be refused on read");
         for kind in [AgentKind::Opencode, AgentKind::Kilo] {
-            let exported = setup(&db, kind, "glm").unwrap();
-            assert_eq!(exported.config["provider"]["patchbay-fw"]["models"]["accounts/fireworks/models/glm-5"],
-                json!({"name": "accounts/fireworks/models/glm-5"}), "invalid ACP row must export metadata only for {kind:?}");
+            let refusal = setup(&db, kind, "glm").unwrap_err();
+            assert_eq!(refusal.to_string(), *diagnostic, "invalid ACP session must return native diagnostic for {kind:?}");
+            let exported = setup(&db, kind, "son").unwrap();
+            assert!(exported.config["provider"].get("patchbay-fw").is_none(), "provider with only invalid models must be omitted for {kind:?}");
             assert_eq!(exported.config["provider"]["patchbay-ant"], baseline.config["provider"]["patchbay-ant"], "valid provider must be unchanged");
-            assert_eq!(exported.config["model"], baseline.config["model"], "model stays listed and selection stays stable");
+            // A provider with both kinds must keep its valid model and omit only the invalid one.
+            let mut valid_peer = db.get_model("son").unwrap().unwrap();
+            valid_peer.id = "peer".into(); valid_peer.provider_id = "fw".into();
+            db.upsert_model(&valid_peer).unwrap();
+            let mixed = setup(&db, kind, "son").unwrap();
+            let models = mixed.config["provider"]["patchbay-fw"]["models"].as_object().unwrap();
+            assert!(models.get("accounts/fireworks/models/glm-5").is_none(), "invalid non-session ACP model must be omitted");
+            assert!(models.contains_key("claude-sonnet-5-5"));
+            db.delete_model("peer").unwrap();
         }
         drop(writer); drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
