@@ -8682,6 +8682,16 @@ async fn a_limited_phone_starts_only_the_agents_it_may() {
     let o = gw(&a, &pid, "remote.new_session_options", json!({ "host": an })).await.unwrap();
     let flag = |id: &str| o["agents"].as_array().unwrap().iter().find(|x| x["id"] == id).map(|x| x["allowedForLimited"].clone());
     assert_eq!((flag("grok"), flag("claude-code")), (Some(json!(true)), Some(json!(false))), "{o}");
+
+    // A phone with full access is unaffected: any agent, and an omitted agent whatever the host's default is
+    // (which is still the disallowed claude-code here).
+    let full = phone();
+    let fid = join_remote(&a, &full, "full-agents").await;
+    a.state.mesh.approve(&fid).await.unwrap();
+    until("the full phone is online", 10, || full.client.status()["phase"] == "online").await;
+    for agent in [Some("claude-code"), Some("codex"), None] {
+        gw(&a, &fid, "remote.create_code_session", mk(agent)).await.unwrap_or_else(|e| panic!("a full phone, agent {agent:?}: {e:#}"));
+    }
 }
 
 /// PR 4 note 4, phone side (defence in depth for an honest phone, not the control): a scoped phone does not stay on a gateway
