@@ -585,3 +585,78 @@ fn no_authorization_reads_the_link_reports_claim_about_scopes_or_observers() {
         }
     }
 }
+
+/// pb-20261204-10 PR 2: a keychain that will not let go of the mesh key is said out loud when a computer leaves.
+#[derive(Default)]
+struct StuckKeys {
+    inner: MemKeyStore,
+    stuck: std::sync::atomic::AtomicBool,
+}
+
+impl KeyStore for StuckKeys {
+    fn get(&self, a: &str) -> Option<String> {
+        self.inner.get(a)
+    }
+    fn set(&self, a: &str, v: &str) -> bool {
+        self.inner.set(a, v)
+    }
+    fn delete(&self, a: &str) {
+        if !self.stuck.load(std::sync::atomic::Ordering::SeqCst) {
+            self.inner.delete(a);
+        }
+    }
+    fn delete_checked(&self, a: &str) -> Result<(), String> {
+        if self.stuck.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("locked".into());
+        }
+        self.inner.delete(a);
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leaving_with_a_keychain_that_will_not_let_go_says_so_and_a_retry_finishes() {
+    let dir = crate::test_support::TestDir::new("pb-mesh", "stuck-leave");
+    let db = Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
+    let keys = Arc::new(StuckKeys::default());
+    let mesh = Mesh::new(db.clone(), dir.to_path_buf(), keys.clone()).unwrap();
+    mesh.set_config(Some("solo"), Some("127.0.0.1:0"), None).unwrap();
+    mesh.create(PASS, "solo").unwrap();
+    assert!(keys.get("mesh:passphrase").is_some() && keys.get("mesh:data_key").is_some());
+    keys.stuck.store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = mesh.leave().await.unwrap_err().to_string();
+    assert!(err.starts_with("You left the mesh, but this computer could not remove its mesh key from the keychain"), "{err}");
+    assert!(err.contains("mesh:passphrase") && err.contains("mesh:data_key"), "both are tried and named: {err}");
+    assert!(!err.contains(PASS), "the passphrase is never in the message");
+    assert!(!mesh.is_member(), "it did leave");
+    assert!(keys.get("mesh:passphrase").is_some(), "and the keychain still holds the key, as the message says");
+    keys.stuck.store(false, std::sync::atomic::Ordering::SeqCst);
+    mesh.leave().await.unwrap();
+    assert_eq!((keys.get("mesh:passphrase"), keys.get("mesh:data_key")), (None, None));
+    mesh.stop();
+    db.release_files();
+}
+
+/// Both mesh keys are tried even when the first is refused, and a refusal is returned (never a key).
+#[test]
+fn forgetting_the_mesh_keys_tries_both_and_names_what_would_not_go() {
+    let keys = StuckKeys::default();
+    keys.set("mesh:passphrase", "pass-value");
+    keys.set("mesh:data_key", "key-value");
+    assert_eq!(super::node::forget_mesh_keys(&keys), None);
+    assert_eq!((keys.get("mesh:passphrase"), keys.get("mesh:data_key")), (None, None));
+    keys.set("mesh:passphrase", "pass-value");
+    keys.set("mesh:data_key", "key-value");
+    keys.stuck.store(true, std::sync::atomic::Ordering::SeqCst);
+    let why = super::node::forget_mesh_keys(&keys).unwrap();
+    assert_eq!(why, "mesh:passphrase: locked; mesh:data_key: locked");
+}
+
+/// A grep guard: nothing drops the outcome of deleting the mesh's keys (a removed computer included).
+#[test]
+fn no_code_deletes_the_mesh_keys_without_checking() {
+    let src = include_str!("node.rs");
+    for needle in [".delete(PASSPHRASE)", ".delete(DATA_KEY)"] {
+        assert!(!src.contains(needle), "node.rs drops the outcome of `{needle}`: use forget_mesh_keys");
+    }
+}
