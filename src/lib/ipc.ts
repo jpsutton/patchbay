@@ -74,6 +74,8 @@ export interface Model {
   vision: boolean;
   contextWindow: number | null;
   params: ModelParams;
+  /** Locally computed validation error; invalid models remain visible but cannot be used. */
+  paramsError?: string | null;
 }
 
 export const emptyParams = (): ModelParams => ({

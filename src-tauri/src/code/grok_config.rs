@@ -236,6 +236,7 @@ mod tests {
         )
         .unwrap();
         db.upsert_model(&Model {
+            params_error: None,
             id: "m".into(),
             provider_id: "p".into(),
             model_id: "gpt-x".into(),
@@ -314,6 +315,7 @@ mod tests {
         )
         .unwrap();
         db.upsert_model(&Model {
+            params_error: None,
             id: "m".into(),
             provider_id: "g".into(),
             model_id: "grok-4.7".into(),
@@ -345,12 +347,12 @@ mod tests {
         let bad = |f: fn(&mut ModelParams)| {
             let mut p = ModelParams::default();
             f(&mut p);
-            p.validate().is_err()
+            p.validate(patchbay_llm::WireFormat::ChatCompletions).is_err()
         };
         assert!(bad(|p| p.temperature = Some(3.0)));
         assert!(bad(|p| p.top_p = Some(1.5)));
         assert!(bad(|p| p.reasoning_effort = Some("extreme".into())));
         assert!(bad(|p| p.pricing.input = Some(-1.0)));
-        assert!(ModelParams::default().validate().is_ok());
+        assert!(ModelParams::default().validate(patchbay_llm::WireFormat::ChatCompletions).is_ok());
     }
 }

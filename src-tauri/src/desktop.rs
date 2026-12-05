@@ -1341,9 +1341,16 @@ mod file_link_tests {
 
     #[test]
     fn resolves_mentioned_paths() {
-        assert_eq!(resolve_mentioned("/etc/hosts", None), Some("/etc/hosts".into()));
-        assert_eq!(resolve_mentioned("re/SPEC.md", Some("/w/proj")), Some("/w/proj/re/SPEC.md".into()));
-        assert_eq!(resolve_mentioned("/abs/x.md", Some("/w/proj")), Some("/abs/x.md".into()));
+        // Absolute means the platform's own form: a drive letter on Windows, a leading slash elsewhere.
+        // Nothing here touches the filesystem, so the paths need not exist.
+        let (hosts, abs, cwd) = if cfg!(windows) {
+            (r"C:\Windows\System32\drivers\etc\hosts", r"C:\abs\x.md", r"C:\w\proj")
+        } else {
+            ("/etc/hosts", "/abs/x.md", "/w/proj")
+        };
+        assert_eq!(resolve_mentioned(hosts, None), Some(hosts.into()));
+        assert_eq!(resolve_mentioned("re/SPEC.md", Some(cwd)), Some(std::path::Path::new(cwd).join("re/SPEC.md")));
+        assert_eq!(resolve_mentioned(abs, Some(cwd)), Some(abs.into()));
         assert_eq!(resolve_mentioned("re/SPEC.md", None), None);
         assert_eq!(resolve_mentioned("re/SPEC.md", Some("")), None);
         if let Some(home) = crate::code::agents::home_dir() {

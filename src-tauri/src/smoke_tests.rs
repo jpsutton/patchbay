@@ -26,6 +26,7 @@ fn mock_resolved(kind: ProviderKind) -> Resolved {
             claude_config_dir: None, grok_home: None, gemini_home: None,
         },
         model: Model {
+            params_error: None,
             id: "m".into(),
             provider_id: "p".into(),
             model_id: "mock-echo".into(),
@@ -36,7 +37,7 @@ fn mock_resolved(kind: ProviderKind) -> Resolved {
         },
         key: Some("test-key".into()),
         auth: providers::Auth::Key,
-        grok_user: None,
+        server_max_concurrent: None, grok_user: None,
         antigravity: None,
     }
 }
@@ -48,7 +49,7 @@ async fn sample(kind: ProviderKind, parts: Vec<Part>) -> String {
         messages: vec![Message::with_parts(Role::User, parts)],
         ..Default::default()
     };
-    Client::new(providers::llm_config(&r))
+    Client::new(providers::llm_config(&r).unwrap())
         .complete_text(&req, &CancellationToken::new())
         .await
         .unwrap_or_else(|e| panic!("sampling failed: {e}"))
@@ -126,6 +127,7 @@ fn smoke_render_grok_config() {
         };
         db.upsert_provider(&p, Some("test-key")).unwrap();
         db.upsert_model(&Model {
+            params_error: None,
             id: format!("{id}-m"),
             provider_id: id.into(),
             model_id: "mock-agent".into(),
@@ -189,6 +191,7 @@ fn smoke_code_agent_edit_with_permission() {
     )
     .unwrap();
     db.upsert_model(&Model {
+        params_error: None,
         id: "m".into(),
         provider_id: "p".into(),
         model_id: "mock-agent".into(),
@@ -399,6 +402,7 @@ fn smoke_code_rewind() {
     )
     .unwrap();
     db.upsert_model(&Model {
+        params_error: None,
         id: "m".into(),
         provider_id: "p".into(),
         model_id: "mock-agent".into(),
@@ -520,6 +524,7 @@ fn smoke_code_fork() {
     )
     .unwrap();
     db.upsert_model(&Model {
+        params_error: None,
         id: "m".into(),
         provider_id: "p".into(),
         model_id: "mock-agent".into(),
@@ -608,6 +613,7 @@ fn smoke_code_rules_and_mcp() {
     )
     .unwrap();
     db.upsert_model(&Model {
+        params_error: None,
         id: "m".into(),
         provider_id: "p".into(),
         model_id: "mock-agent".into(),
@@ -747,6 +753,7 @@ fn smoke_claude_config_toggle() {
         )
         .unwrap();
         db.upsert_model(&Model {
+            params_error: None,
             id: "m".into(),
             provider_id: "p".into(),
             model_id: "mock-agent".into(),
@@ -870,6 +877,7 @@ fn live_claude_login() {
     db.upsert_provider(&Provider { id: "claude2".into(), name: "Claude login 2".into(), ..provider.clone() }, None).unwrap();
     for (id, provider_id, effort) in [("plain", "claude", None), ("effort", "claude2", Some("low"))] {
         db.upsert_model(&Model {
+            params_error: None,
             id: id.into(),
             provider_id: provider_id.into(),
             model_id: pick.id.clone(),
@@ -988,6 +996,7 @@ async fn smoke_chat_web_search_fallback() {
     )
     .unwrap();
     db.upsert_model(&Model {
+        params_error: None,
         id: "m".into(),
         provider_id: "p".into(),
         model_id: "mock-echo".into(),

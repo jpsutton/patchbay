@@ -34,11 +34,20 @@ pub(crate) fn confine_with(roots: &[String], path: &Path, links: &dyn LinkReader
         bail!("{} is on another machine's share or a device path, or behind a link to one", path.display());
     }
     let full = path.canonicalize().with_context(|| format!("{} isn't a folder here", path.display()))?;
+    let mut unresolved = 0;
     for r in usable {
-        let Ok(root) = Path::new(r).canonicalize() else { continue };
+        let Ok(root) = Path::new(r).canonicalize() else {
+            unresolved += 1;
+            continue;
+        };
         if root.is_dir() && full.starts_with(&root) {
             return Ok(full);
         }
+    }
+    // A root that cannot be resolved grants nothing, but says so: "outside" would send a person hunting
+    // for a path that is fine when the folder it was granted is the thing that is gone.
+    if unresolved > 0 {
+        bail!("{} is not inside a folder this device may use, and a folder root can't be resolved here (is it still there?)", path.display());
     }
     bail!("{} is outside this device's folders", path.display())
 }
@@ -122,6 +131,11 @@ mod tests {
         let mixed = vec![t.join("gone").to_string_lossy().into_owned(), t.join("real").to_string_lossy().into_owned()];
         assert!(confine_to_roots(&mixed, &t.join("real/x")).is_ok());
         assert!(confine_to_roots(&mixed, &t).is_err());
+        // A root that cannot be resolved is named as that, not reported as "outside", when nothing else matched.
+        let e = format!("{:#}", confine_to_roots(&mixed, &t).unwrap_err());
+        assert!(e.contains("can't be resolved"), "{e}");
+        let e = format!("{:#}", confine_to_roots(&roots(&t.join("real")), &t).unwrap_err());
+        assert!(e.contains("outside this device's folders") && !e.contains("can't be resolved"), "a plain miss says outside: {e}");
     }
 
     /// What the host must do on Windows, where this module has not been run by the author: a drive-relative

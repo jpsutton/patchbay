@@ -73,7 +73,7 @@ impl Host for AppHost {
         let engine = prefs.agent_engine;
         // The plan's usage limit (Claude or Grok) only guards a turn while "Stop at plan limit" is on.
         let plan_guarded = matches!(resolved.auth, providers::Auth::ClaudeLogin | providers::Auth::GrokLogin) && prefs.usage_limit.enabled;
-        let mut cfg = providers::llm_config(&resolved);
+        let mut cfg = providers::llm_config(&resolved).map_err(|e| e.to_string())?;
         cfg.cache_ttl = providers::agent_cache_ttl(&resolved);
         if let Some(n) = engine.request_retries {
             cfg.max_retries = n.min(10);
@@ -238,8 +238,81 @@ pub fn claude_overview(prefs: &crate::prefs::Preferences, cwd: Option<&Path>) ->
 mod tests {
     use super::*;
 
+    /// Raw SQL models a row received over mesh sync, bypassing save_model's validation.
+    /// The catalog must keep the model visible, while a native turn refuses the same error.
+    #[tokio::test]
+    async fn synced_invalid_model_params_are_listed_and_refused_at_turn_start() {
+        use crate::db::{AuthMode, ModelParams, Provider, ProviderKind};
+        let root = std::env::temp_dir().join(format!("pb-params-read-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("db.sqlite");
+        let db = Arc::new(Db::open(&path).unwrap());
+        let provider = Provider {
+            id: "params-provider".into(), name: "Params test".into(),
+            kind: ProviderKind::OpenaiResponses, base_url: "http://127.0.0.1:1/v1".into(),
+            has_key: false, auth_mode: AuthMode::ApiKey,
+            claude_config_dir: None, grok_home: None, gemini_home: None,
+        };
+        db.upsert_provider(&provider, None).unwrap();
+        let original = model("params-model", &provider.id, "Synced model");
+        db.upsert_model(&original).unwrap();
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        let host = AppHost { db: db.clone(), data_dir: root.clone(), team_worker: false };
+        let oversized = serde_json::json!({"extraBody": {"padding": "x".repeat(16_385)}}).to_string();
+        let cases = [
+            ("{", "malformed"),
+            (r#"{"maxConcurrent":"PARAMS_SECRET"}"#, "invalid types"),
+            (r#"{"extraBody":{"instructions":"PARAMS_SECRET"}}"#, "instructions"),
+            // A credential-like key name is refused with its path; the value is never in the text.
+            (r#"{"extraBody":{"api_key":"PARAMS_SECRET"}}"#, "extra body field api_key looks like a credential"),
+            (r#"{"extraBody":{"chat_template_kwargs":{"Authorization":"PARAMS_SECRET"}}}"#, "chat_template_kwargs.Authorization"),
+            (r#"{"extraBody":{"a":[{"accessToken":"PARAMS_SECRET"}]}}"#, "a[0].accessToken"),
+            (oversized.as_str(), "16 KB"),
+            (r#"{"maxConcurrent":0}"#, "concurrent requests"),
+            (r#"{"maxConcurrent":65}"#, "concurrent requests"),
+            (r#"{"reasoningBudget":2147483648}"#, "reasoning budget"),
+            (r#"{"temperature":3}"#, "temperature"),
+        ];
+        for (raw, reason) in cases {
+            writer.execute("UPDATE models SET params_json = ?1 WHERE id = ?2", rusqlite::params![raw, &original.id]).unwrap();
+            let catalog = db.list_models().unwrap();
+            assert_eq!(catalog.len(), 1, "an invalid model must remain visible");
+            let listed = &catalog[0];
+            let error = listed.params_error.as_ref().expect("invalid params must be visibly diagnosed");
+            assert!(error.contains("Synced model") && error.contains(reason), "{error}");
+            assert!(!error.contains("PARAMS_SECRET"));
+            assert_eq!(serde_json::to_value(listed).unwrap()["paramsError"], error.as_str());
+            let refusal = host.model_client(&model_key(&original.id)).await.err().expect("native turn must refuse invalid params");
+            assert_eq!(&refusal, error, "catalog and turn must report the same diagnostic");
+        }
+        let valid = ModelParams {
+            temperature: Some(0.4), max_concurrent: Some(2), reasoning_budget: Some(123),
+            extra_body: Some(serde_json::from_value(serde_json::json!({"top_k": 20})).unwrap()),
+            ..Default::default()
+        };
+        writer.execute("UPDATE models SET params_json = ?1 WHERE id = ?2", rusqlite::params![serde_json::to_string(&valid).unwrap(), &original.id]).unwrap();
+        let listed = db.get_model(&original.id).unwrap().unwrap();
+        assert_eq!(listed.params, valid);
+        assert!(listed.params_error.is_none());
+        let client = host.model_client(&model_key(&original.id)).await.unwrap();
+        assert_eq!(client.client.config.temperature, valid.temperature);
+        assert_eq!(client.client.config.max_concurrent, valid.max_concurrent);
+        assert_eq!(client.client.config.extra_body, valid.extra_body);
+        // NULL is the legacy representation of genuinely absent optional parameters.
+        writer.execute("UPDATE models SET params_json = NULL WHERE id = ?1", [&original.id]).unwrap();
+        let legacy = db.get_model(&original.id).unwrap().unwrap();
+        assert_eq!(legacy.params, ModelParams::default());
+        assert!(legacy.params_error.is_none());
+        drop(client);
+        drop(writer);
+        drop(host);
+        drop(db);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     fn model(id: &str, provider_id: &str, display_name: &str) -> crate::db::Model {
         crate::db::Model {
+            params_error: None,
             id: id.into(),
             provider_id: provider_id.into(),
             model_id: id.into(),
