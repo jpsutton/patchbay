@@ -121,6 +121,12 @@ fn scan(dir: &Path, max_entries: usize, max_bytes: u64, attrs: &Attributes, igno
                     Ok(folder) => folder,
                     Err(why) => return Ok(Some(format!("{name} is a marked link {why}"))),
                 };
+                // Nothing on the way to the target may be a link either: `symlink_metadata` and every read
+                // below resolve the components before the last, so an unmarked link in the middle would be
+                // followed, off this machine if it points there.
+                if through_a_link(dir, &folder, ignored)? {
+                    return Ok(Some(format!("{name} is a marked link through another link")));
+                }
                 // A target that is itself a link (a name-surrogate reparse point) is a chain: refused. Other
                 // reparse points (OneDrive placeholders) are not links to std and are read as they are.
                 match std::fs::symlink_metadata(&folder) {
@@ -163,6 +169,32 @@ fn linked_folder(dir: &Path, target: std::path::PathBuf) -> Result<std::path::Pa
         }
     }
     Ok(dir.join(target))
+}
+
+/// Whether a proper ancestor of `folder` that is not part of `dir` (the folder being scanned, already
+/// resolved by the caller) is a link. A relative target is checked component by component from `dir`, an
+/// absolute one from its root; each check touches only components already found not to be links, so it
+/// cannot be led anywhere. A missing component ends the walk (the target does not exist: nothing to read);
+/// an error `ignored` accepts is stepped over, any other error is the caller's.
+fn through_a_link(dir: &Path, folder: &Path, ignored: &Ignored) -> std::io::Result<bool> {
+    let mut at = std::path::PathBuf::new();
+    let mut components = folder.components().peekable();
+    while let Some(part) = components.next() {
+        at.push(part);
+        // The last component is the target itself (judged by the caller), a prefix or a root is no folder,
+        // and `dir` and what is above it were resolved by the caller.
+        if components.peek().is_none() || matches!(part, std::path::Component::Prefix(_) | std::path::Component::RootDir) || dir.starts_with(&at) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&at) {
+            Ok(meta) if meta.file_type().is_symlink() => return Ok(true),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) if ignored(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(false)
 }
 
 /// Whether a link target is written as a plain local path: `C:\x`, `\\?\C:\x`, or relative with no
@@ -349,7 +381,13 @@ mod tests {
 
     /// A fresh folder with the given files in it.
     fn folder(files: &[(&str, &[u8])]) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("pb-folder-scan-{}", crate::db::new_id()));
+        // Canonical on Unix (macOS keeps `/var` as a link): a test that checks the way to a link target must
+        // not start from a path that is itself reached through a link.
+        #[cfg(unix)]
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        #[cfg(not(unix))]
+        let base = std::env::temp_dir();
+        let dir = base.join(format!("pb-folder-scan-{}", crate::db::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         for (name, body) in files {
             std::fs::write(dir.join(name), body).unwrap();
@@ -572,7 +610,7 @@ IconResource=\\203.0.113.1\x.ico,0
         let planted = folder(&[("desktop.ini", REMOTE_INI)]);
         assert_eq!(scan_holder(&clean), None, "a link to a clean folder");
         assert_eq!(scan_holder(&folder(&[])), None, "a link to a folder with no desktop.ini");
-        assert_eq!(scan_holder(&std::env::temp_dir().join(format!("pb-gone-{}", crate::db::new_id()))), None, "a dangling link draws nothing");
+        assert_eq!(scan_holder(&folder(&[]).join(format!("pb-gone-{}", crate::db::new_id()))), None, "a dangling link draws nothing");
         assert!(scan_holder(&planted).is_some_and(|w| w.contains("legacy/desktop.ini names another machine")), "a link to a planted folder");
         assert!(scan_holder(&folder(&[("desktop.ini", &vec![b'x'; MAX_FILE_BYTES as usize + 1])])).is_some_and(|w| w.contains("larger than")), "the target's file is judged by the same rules");
         // An unmarked link is not followed at all.
@@ -598,6 +636,33 @@ IconResource=\\203.0.113.1\x.ico,0
         assert!(refuse_reason_attrs(&holder, MAX_ENTRIES, MAX_FILE_BYTES, &marks("legacy")).is_some_and(|w| w.contains("marked link to another link")));
         // The same link, unmarked, is not followed.
         assert_eq!(refuse_reason_attrs(&holder, MAX_ENTRIES, MAX_FILE_BYTES, &|_, _| 0), None);
+    }
+
+    /// Nothing on the way to the target may be a link: an unmarked link in the middle is not looked
+    /// through, wherever it points (a share, on Windows).
+    #[cfg(unix)]
+    #[test]
+    fn a_marked_link_through_another_link_refuses() {
+        let holder = folder(&[]);
+        let beyond = folder(&[]);
+        std::fs::create_dir(beyond.join("x")).unwrap();
+        std::fs::write(beyond.join("x").join("desktop.ini"), REMOTE_INI).unwrap();
+        std::os::unix::fs::symlink(&beyond, holder.join("other")).unwrap();
+        for target in [Path::new("other/x").to_path_buf(), holder.join("other").join("x")] {
+            let _ = std::fs::remove_file(holder.join("legacy"));
+            std::os::unix::fs::symlink(&target, holder.join("legacy")).unwrap();
+            let why = refuse_reason_attrs(&holder, MAX_ENTRIES, MAX_FILE_BYTES, &marks("legacy"));
+            assert!(why.is_some_and(|w| w.contains("marked link through another link")), "{target:?}");
+        }
+        // The same ways, with no link on them, are read as before.
+        let plain = folder(&[]);
+        std::fs::create_dir_all(plain.join("a").join("b")).unwrap();
+        std::fs::write(plain.join("a").join("b").join("desktop.ini"), CLEAN_INI).unwrap();
+        for target in [Path::new("a/b").to_path_buf(), plain.join("a").join("b")] {
+            std::os::unix::fs::symlink(&target, plain.join("legacy")).unwrap();
+            assert_eq!(refuse_reason_attrs(&plain, MAX_ENTRIES, MAX_FILE_BYTES, &marks("legacy")), None, "{target:?}");
+            std::fs::remove_file(plain.join("legacy")).unwrap();
+        }
     }
 
     /// Where a marked link points: relative to its folder, absolute as it is. On Windows another
@@ -727,6 +792,32 @@ IconResource=\\203.0.113.1\x.ico,0
                 assert!(why.is_some_and(|w| w.contains(&format!("{} is a marked link", name.to_ascii_lowercase()))), "{name}");
                 std::fs::remove_dir(&link).unwrap();
             }
+        }
+
+        /// An unmarked junction in the middle of a marked junction's target is not looked through.
+        #[test]
+        fn a_marked_junction_through_another_junction_refuses() {
+            let holder = folder(&[]);
+            let real = folder(&[]);
+            std::fs::create_dir(real.join("x")).unwrap();
+            std::fs::write(real.join("x").join("desktop.ini"), REMOTE_INI).unwrap();
+            cmd(&["mklink", "/J", &holder.join("other").display().to_string(), &real.display().to_string()]);
+            legacy_junction(&holder.join("Legacy"), &holder.join("other").join("x"));
+            // Windows may store the resolved target, in which case the planted file itself is what refuses.
+            assert!(refuse_reason(&holder).is_some_and(|w| w.contains("legacy")));
+        }
+
+        /// The same through a directory symlink to a share (needs the symlink privilege; says so if not).
+        #[test]
+        fn a_marked_symlink_through_a_symlink_to_a_share_refuses() {
+            let holder = folder(&[]);
+            if let Err(e) = std::os::windows::fs::symlink_dir(r"\\203.0.113.1\share", holder.join("other")) {
+                eprintln!("SKIPPED: cannot create a symlink here: {e}");
+                return;
+            }
+            std::os::windows::fs::symlink_dir(r"other\x", holder.join("Legacy")).unwrap();
+            cmd(&["attrib", "+s", "+h", &holder.join("Legacy").display().to_string(), "/L"]);
+            assert!(refuse_reason(&holder).is_some_and(|w| w.contains("legacy is a marked link through another link")));
         }
 
         #[test]
