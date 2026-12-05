@@ -858,6 +858,22 @@ pub(crate) fn delivery_note(delivery: &str) -> &'static str {
     }
 }
 
+/// The prompt text a peer message is delivered as: the sender's header line, the body, and the
+/// reply footer. THE one builder — `send_agent_message` and the loop-guard tests in
+/// `turn_failure.rs` both use it, so the guard cannot drift from the shape it has to recognise.
+pub(crate) fn peer_prompt_text(
+    source_title: &str,
+    source_session_id: &str,
+    source_node: &str,
+    from_node: &str,
+    message: &str,
+) -> String {
+    format!(
+        "Patchbay agent message from Code session '{}' ({}) on {} ({}):\n\n{}\n\nTo reply, use the Patchbay send_agent_message tool and target session {}. Do not resend just because a prior delivery was queued or steered — that means it was accepted. Only message them when you have new information.",
+        source_title, source_session_id, source_node, from_node, message, source_session_id
+    )
+}
+
 /// Escape a filename for use as a markdown link label.
 fn markdown_label(name: &str) -> String {
     let mut out = String::with_capacity(name.len());

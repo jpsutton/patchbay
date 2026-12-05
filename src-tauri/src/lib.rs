@@ -3194,9 +3194,12 @@ async fn deliver_agent_message_local(
         code_start_local(state, target_session_id.to_owned()).await?;
     }
     let source_node = state.mesh.member_name(from_node);
-    let text = format!(
-        "Patchbay agent message from Code session '{}' ({}) on {} ({}):\n\n{}\n\nTo reply, use the Patchbay send_agent_message tool and target session {}. Do not resend just because a prior delivery was queued or steered — that means it was accepted. Only message them when you have new information.",
-        teams::strip_forged_tags(&source.title), source_session_id, source_node, from_node, message, source_session_id
+    let text = agent_messaging::peer_prompt_text(
+        &teams::strip_forged_tags(&source.title),
+        source_session_id,
+        &source_node,
+        from_node,
+        message,
     );
     let prompt_id = new_id();
     let delivery = code_prompt_local(
@@ -3702,6 +3705,7 @@ async fn tell_senders_of_dropped(
         );
         // from_node is THIS node (the queue's host runs the notice); the target may be remote.
         let sent = send_agent_message(state, state.mesh.node_id(), target_id, session, &text).await;
+        mark_notice_sent(&state.turn_notices, &sent);
         note_notice_failure(state, session, target_id, sent);
     }
 }
@@ -3752,7 +3756,14 @@ async fn notify_turn_failure(state: &AppState, ended: turn_failure::TurnEnded) {
     for m in ended.messages {
         let Some(sender) = m.origin.strip_prefix("agent:") else { continue };
         let Some((sender_node, sender_session)) = sender.split_once(':') else { continue };
-        if sender_session.is_empty() || sender_session == target_id || turn_failure::is_notice_text(&m.text) {
+        // A notice that lands in a turn that then fails bounces nothing back: recognised by the
+        // id it was sent under (its text reaches the agent wrapped, so the text alone can miss
+        // it) and by its text for one that arrived unwrapped.
+        if sender_session.is_empty()
+            || sender_session == target_id
+            || state.turn_notices.was_notice(&m.id)
+            || turn_failure::is_notice_text(&m.text)
+        {
             continue;
         }
         if !state.turn_notices.first_notice(&m.id) {
@@ -3769,7 +3780,20 @@ async fn notify_turn_failure(state: &AppState, ended: turn_failure::TurnEnded) {
         let notice = turn_failure::notice_json(&m.id, target_id, &title, &failure, rewake_at);
         let text = format!("{} {notice}", turn_failure::NOTICE_TAG);
         let sent = send_agent_message(state, state.mesh.node_id(), target_id, sender_session, &text).await;
+        mark_notice_sent(&state.turn_notices, &sent);
         note_notice_failure(state, sender_session, target_id, sent);
+    }
+}
+
+/// Remember the prompt id a notice went out under, so the loop guard recognises the message it
+/// later starts. A duplicate collapsed onto an earlier delivery reports THAT id, which is not a
+/// notice of ours and must stay bouncable.
+fn mark_notice_sent(book: &turn_failure::NoticeBook, sent: &anyhow::Result<serde_json::Value>) {
+    if let Ok(v) = sent
+        && v["delivery"] != "duplicate"
+        && let Some(id) = v["messageId"].as_str()
+    {
+        book.mark_notice(id);
     }
 }
 

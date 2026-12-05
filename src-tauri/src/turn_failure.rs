@@ -19,10 +19,32 @@ use crate::code::acp::{CodeEvent, Delivery, is_agent_message_origin};
 /// nothing back (loop guard): this is the one place that knows what a notice looks like.
 pub const NOTICE_TAG: &str = "turn_failure_notice";
 const DROPPED_NOTICE_PREFIX: &str = "Patchbay dropped your queued message";
+/// `send_agent_message` wraps every peer message it delivers: a sender header line, a blank
+/// line, the body, and a reply footer. The tag therefore never sits at the start of the text
+/// the agent receives — see [`peer_body`], which mirrors `agentMessageBody` in
+/// `src/lib/agentMessage.ts`.
+const PEER_HEADER: &str = "Patchbay agent message from ";
+const REPLY_FOOTER: &str = "\n\nTo reply, use the Patchbay send_agent_message tool";
 
-/// Whether `text` is one of Patchbay's own notices to a sender.
+/// A delivered peer message's body: the wrapper stripped when it is recognized, the text
+/// itself otherwise, so nothing is lost when the shape is not ours.
+fn peer_body(text: &str) -> &str {
+    if !text.starts_with(PEER_HEADER) {
+        return text;
+    }
+    let Some(first_blank) = text.find("\n\n") else { return text };
+    let rest = &text[first_blank + 2..];
+    match rest.find(REPLY_FOOTER) {
+        Some(footer) => &rest[..footer],
+        None => rest,
+    }
+}
+
+/// Whether `text` is one of Patchbay's own notices to a sender, raw or as the wrapper delivers
+/// it to the agent. Only the id recorded when the notice is sent (`NoticeBook::mark_notice`)
+/// is authoritative; this is the second line of defence for text that arrives unwrapped.
 pub fn is_notice_text(text: &str) -> bool {
-    let t = text.trim_start();
+    let t = peer_body(text.trim_start()).trim_start();
     t.starts_with(NOTICE_TAG) || t.starts_with(DROPPED_NOTICE_PREFIX)
 }
 
@@ -182,12 +204,29 @@ fn ended(session: &str, t: OpenTurn, outcome: &'static str, failure: Option<Fail
 pub struct NoticeBook {
     noticed: Mutex<HashSet<String>>,
     rewoken: Mutex<HashSet<String>>,
+    /// Prompt ids this node sent AS a notice. The text a failing turn carries is the wrapped
+    /// peer message, so the id is the only reliable way to know the message that started the
+    /// turn was itself one of our notices (pb-20261205: without it two sessions whose turns
+    /// keep failing ping-pong notices at each other until one of them answers the keychain).
+    sent_notices: Mutex<HashSet<String>>,
 }
 
 impl NoticeBook {
     /// True the first time `message_id` is asked about: exactly one notice per origin message.
     pub fn first_notice(&self, message_id: &str) -> bool {
         self.noticed.lock().unwrap().insert(message_id.to_owned())
+    }
+
+    /// Record a notice just sent under `message_id`, so a turn it later starts is never
+    /// answered with another notice. `message_id` is the delivered prompt's own id.
+    pub fn mark_notice(&self, message_id: &str) {
+        self.sent_notices.lock().unwrap().insert(message_id.to_owned());
+    }
+
+    /// Whether this node sent the message under `message_id` as a notice: its failure must not
+    /// bounce one back (the loop guard's id half).
+    pub fn was_notice(&self, message_id: &str) -> bool {
+        self.sent_notices.lock().unwrap().contains(message_id)
     }
 
     /// True the first time for this message AND this text to this session: one re-wake at most. The
@@ -354,6 +393,30 @@ mod tests {
         assert!(is_notice_text("turn_failure_notice {\"type\":\"turn_failure_notice\"}"));
         assert!(is_notice_text("Patchbay dropped your queued message m1 to session 'x'"));
         assert!(!is_notice_text("please run the tests"));
+    }
+
+    /// What a failing turn really carries is the WRAPPED peer message (`send_agent_message`
+    /// adds the sender header and the reply footer), so the guard has to see through both: a
+    /// raw-only check never matched, and two sessions whose turns kept failing bounced notices
+    /// at each other for hours (255 each way, 2026-12-05, until the Keychain dialog was answered).
+    #[test]
+    fn a_notice_is_recognised_through_the_peer_message_wrapper() {
+        let wrap = |body: &str| crate::agent_messaging::peer_prompt_text("Desk", "src-id", "LT02", "node-a", body);
+        let notice = format!("{NOTICE_TAG} {{\"type\":\"{NOTICE_TAG}\"}}");
+        assert!(is_notice_text(&wrap(&notice)), "a notice as the agent receives it");
+        assert!(is_notice_text(&wrap("Patchbay dropped your queued message m1 to session 'x'")), "a drop notice too");
+        assert!(!is_notice_text(&wrap("please run the tests")), "an ordinary peer message is not a notice");
+        assert!(!is_notice_text(&wrap("see turn_failure_notice in the docs")), "merely naming the tag is not a notice");
+    }
+
+    /// The id half of the guard: a notice this node sent is recognised even when its text has
+    /// been rewritten or wrapped beyond recognition.
+    #[test]
+    fn a_notice_this_node_sent_is_recognised_by_id() {
+        let b = NoticeBook::default();
+        assert!(!b.was_notice("p1"), "nothing sent yet");
+        b.mark_notice("p1");
+        assert!(b.was_notice("p1") && !b.was_notice("p2"));
     }
 
     #[test]
