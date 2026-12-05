@@ -15,7 +15,7 @@ const PASS: &str = "correct horse battery";
 struct Node {
     mesh: Mesh,
     db: Arc<Db>,
-    keys: Arc<MemKeyStore>,
+    keys: Arc<dyn KeyStore>,
     events: Arc<Mutex<Vec<(String, Value)>>>,
     /// LAST, so it drops after the database and mesh above have let go of their files.
     _dir: crate::test_support::TestDir,
@@ -40,9 +40,12 @@ impl RpcHandler for Echo {
 }
 
 fn node(name: &str) -> Node {
+    node_with_keys(name, Arc::new(MemKeyStore::default()))
+}
+
+fn node_with_keys(name: &str, keys: Arc<dyn KeyStore>) -> Node {
     let dir = crate::test_support::TestDir::new("pb-mesh", name);
     let db = Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
-    let keys = Arc::new(MemKeyStore::default());
     let mesh = Mesh::new(db.clone(), dir.to_path_buf(), keys.clone()).unwrap();
     mesh.set_config(Some(name), Some("127.0.0.1:0"), None).unwrap();
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -625,7 +628,7 @@ async fn leaving_with_a_keychain_that_will_not_let_go_says_so_and_a_retry_finish
     assert!(keys.get("mesh:passphrase").is_some() && keys.get("mesh:data_key").is_some());
     keys.stuck.store(true, std::sync::atomic::Ordering::SeqCst);
     let err = mesh.leave().await.unwrap_err().to_string();
-    assert!(err.starts_with("You left the mesh, but this computer could not remove its mesh key from the keychain"), "{err}");
+    assert!(err.starts_with("You left the mesh, but this computer could not remove its mesh key from your system's password store (Keychain, Credential Manager or keyring)"), "{err}");
     assert!(err.contains("mesh:passphrase") && err.contains("mesh:data_key"), "both are tried and named: {err}");
     assert!(!err.contains(PASS), "the passphrase is never in the message");
     assert!(!mesh.is_member(), "it did leave");
@@ -659,4 +662,55 @@ fn no_code_deletes_the_mesh_keys_without_checking() {
     for needle in [".delete(PASSPHRASE)", ".delete(DATA_KEY)"] {
         assert!(!src.contains(needle), "node.rs drops the outcome of `{needle}`: use forget_mesh_keys");
     }
+}
+
+/// pb-20261204-10 PR 2: a provider deleted on one computer leaves no key and no extra headers in the other's
+/// keychain, through the real sync and `after_apply`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_deleted_on_another_computer_leaves_no_key_or_extras_here() {
+    let extras = crate::providers::extras_account("p1");
+    let (a, b) = (node("alpha-dp"), node("bravo-dp"));
+    a.mesh.create(PASS, "alpha-dp").unwrap();
+    admit(&a, &b).await;
+    provider_row(&a.db, "p1");
+    until("the provider reaches bravo", 10, || b.db.get_provider("p1").unwrap().is_some()).await;
+    b.keys.set("p1", "sk-bravo");
+    b.keys.set(&extras, "{\"headers\":[],\"query\":[]}");
+    a.db.delete_provider("p1").unwrap();
+    until("the deletion reaches bravo", 10, || b.db.get_provider("p1").unwrap().is_none()).await;
+    until("bravo's key and extras are removed", 10, || b.keys.get("p1").is_none() && b.keys.get(&extras).is_none()).await;
+    assert!(
+        !b.events.lock().unwrap().iter().any(|(n, p)| n == "mesh://error" && p["kind"] == "key"),
+        "a clean removal raises no error"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keychain_that_will_not_remove_a_deleted_providers_key_raises_a_key_error_on_that_computer() {
+    let extras = crate::providers::extras_account("p1");
+    let stuck = Arc::new(StuckKeys::default());
+    let (a, b) = (node("alpha-dq"), node_with_keys("bravo-dq", stuck.clone()));
+    a.mesh.create(PASS, "alpha-dq").unwrap();
+    admit(&a, &b).await;
+    provider_row(&a.db, "p1");
+    until("the provider reaches bravo", 10, || b.db.get_provider("p1").unwrap().is_some()).await;
+    stuck.set("p1", "sk-bravo-secret");
+    stuck.set(&extras, "{\"headers\":[],\"query\":[]}");
+    stuck.stuck.store(true, std::sync::atomic::Ordering::SeqCst);
+    a.db.delete_provider("p1").unwrap();
+    until("the key error on bravo", 10, || {
+        b.events.lock().unwrap().iter().any(|(n, p)| n == "mesh://error" && p["kind"] == "key" && p["title"] == "Couldn't remove a deleted provider's key")
+    })
+    .await;
+    let msg = b
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(n, p)| n == "mesh://error" && p["title"] == "Couldn't remove a deleted provider's key")
+        .map(|(_, p)| p["message"].as_str().unwrap().to_owned())
+        .unwrap();
+    assert!(msg.contains("p1: locked") && msg.contains("your system's password store (Keychain, Credential Manager or keyring)"), "{msg}");
+    assert!(!msg.contains("sk-bravo-secret"), "no secret in the message");
+    assert_eq!(stuck.get("p1").as_deref(), Some("sk-bravo-secret"), "still there, as the message says");
 }

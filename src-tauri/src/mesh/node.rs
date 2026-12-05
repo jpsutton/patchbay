@@ -579,7 +579,7 @@ impl Mesh {
         db.set_setting("mesh.addrs", "{}")?;
         self.0.emit_status();
         if let Some(why) = stuck {
-            bail!("You left the mesh, but this computer could not remove its mesh key from the keychain ({why}). Remove it in your keychain app, or leave again.");
+            bail!("You left the mesh, but this computer could not remove its mesh key from {} ({why}). Remove it there, or leave again.", crate::secret_vault::PASSWORD_STORE);
         }
         Ok(())
     }
@@ -2706,7 +2706,7 @@ impl Inner {
                             json!({
                                 "kind": "key",
                                 "title": "Couldn't remove this computer's mesh key",
-                                "message": format!("It was removed from the mesh, but its mesh key is still in the keychain ({why}). Remove it in your keychain app."),
+                                "message": format!("It was removed from the mesh, but its mesh key is still in {} ({why}). Remove it there.", crate::secret_vault::PASSWORD_STORE),
                             }),
                         );
                     }
@@ -2725,7 +2725,7 @@ impl Inner {
                     json!({
                         "kind": "key",
                         "title": "Couldn't remove a deleted provider's key",
-                        "message": format!("The provider was deleted on another computer, but its key is still in this keychain ({account}: {why}). Remove it in your keychain app."),
+                        "message": format!("The provider was deleted on another computer, but its key is still in {} ({account}: {why}). Remove it there.", crate::secret_vault::PASSWORD_STORE),
                     }),
                 );
             }
