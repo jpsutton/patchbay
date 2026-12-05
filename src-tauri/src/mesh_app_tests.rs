@@ -256,6 +256,10 @@ async fn desktop_starts_a_session_in_a_remote_folder() {
     let proj = a.dir.join("proj");
     repo(&proj);
     let cwd = proj.to_string_lossy().into_owned();
+    // `link` returns when B is a member, which is when the admission reaches it; B's own session with A (the one a
+    // call to A is sent over) is opened a moment after, and a call made before it exists is refused as "offline"
+    // (which is right). Wait for the session, as the other tests that call the host do.
+    until("B's session with A", 30, || b.state.mesh.connected(&an)).await;
 
     // Started from B with A as host, it runs on A, and B has its row when the call returns.
     let s = create_code_session(&b.state, cwd.clone(), None, Some("grok".into()), Some(an.clone()), None).await.unwrap();
