@@ -76,7 +76,7 @@ impl std::fmt::Debug for Config {
         }
         f.debug_struct("Config")
             .field("format", &self.format)
-            .field("base_url", &self.base_url)
+            .field("base_url", &diag::url_for_errors(&self.base_url))
             .field("model", &self.model)
             .field("key", &self.key.as_ref().map(|_| "<redacted>"))
             .field("auth", &self.auth)
@@ -1043,6 +1043,24 @@ mod tests {
         drop(second);
         drop(third);
         assert_eq!(slots.state.lock().unwrap().active, 0, "all admitted guards returned capacity");
+    }
+
+    #[test]
+    fn config_debug_redacts_base_url_credentials() {
+        for base in [
+            "https://USERSECRET:PASSSECRET@example.test:8443/v1?key=QUERYSECRET#FRAGMENTSECRET",
+            "http://us%40er:PASSSECRET@[::1]:8080/v1?key=QUERYSECRET#FRAGMENTSECRET",
+            "not a URL QUERYSECRET",
+        ] {
+            let cfg = Config::new(WireFormat::ChatCompletions, base, "model");
+            for shown in [format!("{cfg:?}"), format!("{cfg:#?}")] {
+                for secret in ["USERSECRET", "PASSSECRET", "QUERYSECRET", "FRAGMENTSECRET", "us%40er"] {
+                    assert!(!shown.contains(secret), "URL credential leaked into Config Debug");
+                }
+                assert!(shown.contains(&diag::url_for_errors(base)), "safe URL remains useful");
+            }
+            assert_eq!(cfg.base_url, base, "diagnostics must not rewrite request URL");
+        }
     }
 
     /// A configured secret never shows in a `{:?}` of the config (a log line, a panic message).
