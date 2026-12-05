@@ -15,6 +15,8 @@ mod deep_link;
 mod daemon_link;
 #[cfg(feature = "desktop")]
 mod desktop;
+#[cfg(feature = "desktop")]
+mod folder_scan;
 pub mod fd_limit;
 mod file_transfer;
 mod files;

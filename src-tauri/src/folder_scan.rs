@@ -1,0 +1,323 @@
+//! Reveal and folder-open guard (pb-20261204-46).
+//!
+//! Explorer draws every file of a folder it shows, and for some file types drawing means fetching an
+//! icon from the location the file names. A planted `.scf` / `.lnk` / `.url` / `.library-ms` /
+//! `.searchConnector-ms`, or a `desktop.ini`, that names another machine therefore makes Windows
+//! connect to it and send the user's credentials, on a reveal or folder-open alone (the forced
+//! authentication set, `ntlm_theft`). Before one of those, the folder is scanned here, and a hit means
+//! the click copies the path instead (`desktop::click`).
+//!
+//! The scan is one folder, not recursive, local only (a folder that is itself a network location is
+//! refused unread), reads at most [`MAX_FILE_BYTES`] of each file of those types, and looks at no more
+//! than [`MAX_ENTRIES`] directory entries. It FAILS CLOSED: anything it cannot judge (a folder it cannot
+//! list, a file that is a link, too big or unreadable, too many entries) is a refusal.
+
+use std::io::Read;
+use std::path::Path;
+
+/// File types the shell fetches an icon for when it draws them.
+const ICON_FILES: &[&str] = &["lnk", "url", "scf", "library-ms", "searchconnector-ms"];
+
+/// Read at most this much of a candidate file; a bigger one cannot be judged and is refused.
+pub const MAX_FILE_BYTES: u64 = 64 * 1024;
+
+/// Look at no more directory entries than this; a bigger folder is refused rather than half-read.
+pub const MAX_ENTRIES: usize = 4096;
+
+/// Why revealing or opening `dir` must not go ahead, or `None` when the scan found nothing.
+pub fn refuse_reason(dir: &Path) -> Option<String> {
+    refuse_reason_with(dir, MAX_ENTRIES, MAX_FILE_BYTES)
+}
+
+fn refuse_reason_with(dir: &Path, max_entries: usize, max_bytes: u64) -> Option<String> {
+    match scan(dir, max_entries, max_bytes) {
+        Ok(found) => found,
+        Err(e) => Some(format!("could not scan the folder: {e}")),
+    }
+}
+
+fn scan(dir: &Path, max_entries: usize, max_bytes: u64) -> std::io::Result<Option<String>> {
+    // Never list a network folder: reading it is what connects. Lexical, calls nothing.
+    if patchbay_agent::foreign_location(Path::new(""), dir) {
+        return Ok(Some("the folder is on another machine".into()));
+    }
+    let mut seen = 0usize;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        seen += 1;
+        if seen > max_entries {
+            return Ok(Some(format!("the folder has more than {max_entries} entries")));
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        // Win32 drops trailing dots and spaces from a name, so `a.scf.` is `a.scf` to the shell.
+        let name = name.trim_end_matches(['.', ' ']);
+        // Not `Path::extension`, which reads `.scf` (no stem) as having none.
+        let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
+        if name != "desktop.ini" && !ICON_FILES.contains(&ext) {
+            continue;
+        }
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            // Reading it would follow it, possibly off this machine.
+            return Ok(Some(format!("{name} is a link")));
+        }
+        if !kind.is_file() {
+            continue;
+        }
+        if entry.metadata()?.len() > max_bytes {
+            return Ok(Some(format!("{name} is larger than {max_bytes} bytes")));
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(entry.path())?.take(max_bytes + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > max_bytes {
+            return Ok(Some(format!("{name} is larger than {max_bytes} bytes")));
+        }
+        if names_remote_location(&bytes) {
+            return Ok(Some(format!("{name} names another machine")));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the file's bytes name a remote location. The text is read three ways, as 8-bit text and as
+/// UTF-16LE at either byte alignment, because a `.lnk` keeps its strings in either form at any offset.
+fn names_remote_location(bytes: &[u8]) -> bool {
+    let latin1: String = bytes.iter().map(|&b| char::from(b)).collect();
+    let utf16 = |b: &[u8]| -> String {
+        let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&units)
+    };
+    [latin1, utf16(bytes), utf16(bytes.get(1..).unwrap_or(&[]))].iter().any(|t| text_names_remote(t))
+}
+
+/// Remote spellings: a UNC path (`\\host`, `//host`, any mix of the two separators, `\\?\UNC\`,
+/// `\??\UNC\`), `file://host` (but not `file:///C:/...`), `smb://`, and `http(s)://`.
+fn text_names_remote(text: &str) -> bool {
+    let lower = strip_xmlns(&text.to_ascii_lowercase());
+    if ["http://", "https://", "smb://"].iter().any(|s| lower.contains(s)) {
+        return true;
+    }
+    // `file://` then no slash is a host; one slash is a local path; more is a UNC path. Either separator.
+    let slashed = lower.replace('\\', "/");
+    for (at, _) in slashed.match_indices("file://") {
+        let rest = &slashed[at + "file://".len()..];
+        let slashes = rest.chars().take_while(|c| matches!(c, '/' | '\\')).count();
+        if slashes != 1 && rest.chars().nth(slashes).is_some_and(host_char) {
+            return true;
+        }
+    }
+    let n = slashed.replace("file:///", "file:").replace('/', "\\");
+    if n.contains(r"\??\unc\") {
+        return true;
+    }
+    // Every run of two or more separators: the character after it decides, except behind a colon
+    // (`scheme://`, or a doubled separator after a drive).
+    let chars: Vec<char> = n.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '\\' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && chars[i] == '\\' {
+            i += 1;
+        }
+        if i - start < 2 || (start > 0 && chars[start - 1] == ':') {
+            continue;
+        }
+        match chars.get(i) {
+            Some('?') => {
+                let rest: String = chars[i..].iter().take(r"?\unc\".len()).collect();
+                if rest == r"?\unc\" {
+                    return true;
+                }
+            }
+            Some(&c) if host_char(c) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn host_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '[' | '%')
+}
+
+/// Drop the value of every well-formed `xmlns="..."` attribute: `.library-ms` and `.searchConnector-ms`
+/// files declare `http://schemas.microsoft.com/...` namespaces, which nothing fetches. A value that is
+/// not closed, or that runs into markup, is left in place and judged like the rest.
+fn strip_xmlns(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find("xmlns") {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let value = tail.find(['"', '\'']).and_then(|q| {
+            let quote = tail.as_bytes()[q] as char;
+            let end = tail[q + 1..].find(quote)?;
+            let body = &tail[q + 1..q + 1 + end];
+            (!body.contains(['<', '>'])).then_some(q + 1 + end + 1)
+        });
+        match value {
+            Some(len) => rest = &tail[len..],
+            None => {
+                out.push_str("xmlns");
+                rest = &tail["xmlns".len()..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh folder with the given files in it.
+    fn folder(files: &[(&str, &[u8])]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("pb-folder-scan-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, body) in files {
+            std::fs::write(dir.join(name), body).unwrap();
+        }
+        dir
+    }
+
+    fn utf16le(s: &str) -> Vec<u8> {
+        s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    const NAMESPACE: &str = r#"xmlns="http://schemas.microsoft.com/windows/2009/library""#;
+
+    #[test]
+    fn a_planted_file_of_each_type_naming_another_machine_refuses() {
+        let lnk = [b"L\0\0\0\x01\x14\x02\0\0\0\0\0\xc0\0\0\0\0\0\0F".as_slice(), &utf16le(r"\\203.0.113.1\share\a.ico")].concat();
+        let lnk_odd = [b"\x01\x14\x02".as_slice(), &utf16le(r"\\203.0.113.1\share\a.ico")].concat();
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("a.scf", b"[Shell]\r\nCommand=2\r\nIconFile=\\\\203.0.113.1\\share\\x.ico\r\n".to_vec()),
+            ("a.url", b"[InternetShortcut]\r\nURL=file:///C:/x\r\nIconFile=\\\\203.0.113.1\\share\\x.ico\r\nIconIndex=1\r\n".to_vec()),
+            ("a.lnk", lnk),
+            ("odd.lnk", lnk_odd),
+            ("a.library-ms", format!(r"<libraryDescription {NAMESPACE}><searchConnectorDescription><url>\\203.0.113.1\share</url></searchConnectorDescription></libraryDescription>").into_bytes()),
+            ("a.searchConnector-ms", format!(r#"<searchConnectorDescription {NAMESPACE}><simpleLocation><url>\\203.0.113.1\share</url></simpleLocation></searchConnectorDescription>"#).into_bytes()),
+            ("desktop.ini", b"[.ShellClassInfo]\r\nIconResource=\\\\203.0.113.1\\share\\x.ico,0\r\n".to_vec()),
+            ("DESKTOP.INI", utf16le("[.ShellClassInfo]\r\nIconResource=\\\\203.0.113.1\\x.ico,0\r\n")),
+            ("UPPER.SCF", b"IconFile=//203.0.113.1/x.ico".to_vec()),
+            ("web.url", b"[InternetShortcut]\r\nIconFile=https://203.0.113.1/x.ico\r\n".to_vec()),
+            ("host.url", b"IconFile=file://203.0.113.1/x.ico".to_vec()),
+            ("verbatim.scf", br"IconFile=\\?\UNC\203.0.113.1\x.ico".to_vec()),
+            ("nt.scf", br"IconFile=\??\UNC\203.0.113.1\x.ico".to_vec()),
+            ("mixed.scf", br"IconFile=\/203.0.113.1/x.ico".to_vec()),
+            ("trailing.scf.", b"IconFile=\\\\203.0.113.1\\x.ico".to_vec()),
+        ];
+        for (name, body) in &cases {
+            let dir = folder(&[("notes.txt", b"hello"), (name, body)]);
+            let why = refuse_reason(&dir);
+            assert!(why.is_some_and(|w| w.contains("names another machine")), "{name} was not refused");
+        }
+    }
+
+    #[test]
+    fn local_only_files_and_other_file_types_are_allowed() {
+        let lnk = [b"L\0\0\0".as_slice(), &utf16le(r"C:\Users\x\Documents\a.txt")].concat();
+        let dir = folder(&[
+            ("a.scf", b"[Shell]\r\nIconFile=C:\\Windows\\x.ico\r\n"),
+            ("a.url", b"[InternetShortcut]\r\nURL=file:///C:/x\r\nIconFile=%SystemRoot%\\x.ico\r\n"),
+            ("a.lnk", &lnk),
+            ("a.library-ms", format!(r"<libraryDescription {NAMESPACE}><url>C:\Users\x</url></libraryDescription>").as_bytes()),
+            ("a.searchConnector-ms", br#"<s xmlns:a='http://schemas.microsoft.com/windows/2009/searchConnector'><url>D:\data</url></s>"#),
+            ("desktop.ini", b"[.ShellClassInfo]\r\nIconResource=C:\\x.ico,0\r\nLocalizedResourceName=@%SystemRoot%\\system32\\shell32.dll,-21770\r\n"),
+            ("verbatim.scf", br"IconFile=\\?\C:\x.ico"),
+            ("device.scf", br"IconFile=\\.\C:\x.ico"),
+            ("drive.scf", br"IconFile=C:\\x.ico"),
+            // Not a type the shell fetches an icon for, so not read at all.
+            ("notes.txt", br"\\203.0.113.1\share and http://example.test/"),
+            ("page.html", b"<a href='https://example.test/'>x</a>"),
+        ]);
+        assert_eq!(refuse_reason(&dir), None);
+        // The empty folder, and a folder holding only a subfolder named like a shortcut, are clean.
+        assert_eq!(refuse_reason(&folder(&[])), None);
+        let sub = folder(&[]);
+        std::fs::create_dir(sub.join("a.scf")).unwrap();
+        assert_eq!(refuse_reason(&sub), None);
+    }
+
+    /// One folder, not recursive: a planted file one level down is not looked at.
+    #[test]
+    fn a_subfolder_is_not_scanned() {
+        let dir = folder(&[]);
+        std::fs::create_dir(dir.join("deeper")).unwrap();
+        std::fs::write(dir.join("deeper").join("a.scf"), br"IconFile=\\203.0.113.1\x.ico").unwrap();
+        assert_eq!(refuse_reason(&dir), None);
+    }
+
+    #[test]
+    fn a_file_too_big_to_judge_refuses() {
+        let at_limit = folder(&[("a.scf", &vec![b'x'; MAX_FILE_BYTES as usize])]);
+        assert_eq!(refuse_reason(&at_limit), None, "exactly the limit is read in full");
+        let over = folder(&[("a.scf", &vec![b'x'; MAX_FILE_BYTES as usize + 1])]);
+        assert!(refuse_reason(&over).is_some_and(|w| w.contains("larger than")));
+        // The remote name sits past the limit: the file is refused, never read to the end.
+        let mut hidden = vec![b' '; MAX_FILE_BYTES as usize];
+        hidden.extend_from_slice(br"IconFile=\\203.0.113.1\x.ico");
+        assert!(refuse_reason(&folder(&[("a.scf", &hidden)])).is_some());
+    }
+
+    #[test]
+    fn too_many_entries_refuses() {
+        let names: Vec<String> = (0..5).map(|i| format!("f{i}.txt")).collect();
+        let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), b"x".as_slice())).collect();
+        let dir = folder(&files);
+        assert_eq!(refuse_reason_with(&dir, 5, MAX_FILE_BYTES), None, "exactly the cap is scanned");
+        assert!(refuse_reason_with(&dir, 4, MAX_FILE_BYTES).is_some_and(|w| w.contains("more than 4 entries")));
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_listed_refuses() {
+        let missing = std::env::temp_dir().join(format!("pb-folder-scan-missing-{}", crate::db::new_id()));
+        assert!(refuse_reason(&missing).is_some_and(|w| w.contains("could not scan")));
+        // A file where the folder should be.
+        let dir = folder(&[("plain.txt", b"x")]);
+        assert!(refuse_reason(&dir.join("plain.txt")).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_or_an_unreadable_candidate_refuses() {
+        use std::os::unix::fs::PermissionsExt;
+        let linked = folder(&[("target.txt", b"x")]);
+        std::os::unix::fs::symlink(linked.join("target.txt"), linked.join("a.scf")).unwrap();
+        assert!(refuse_reason(&linked).is_some_and(|w| w.contains("is a link")));
+
+        let locked = folder(&[("a.scf", b"IconFile=C:\\x.ico")]);
+        std::fs::set_permissions(locked.join("a.scf"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        // A process allowed to read it anyway (root) cannot show the refusal.
+        if std::fs::read(locked.join("a.scf")).is_err() {
+            assert!(refuse_reason(&locked).is_some_and(|w| w.contains("could not scan")));
+        }
+    }
+
+    #[test]
+    fn the_text_rules() {
+        for remote in [
+            r"\\host\share", "//host/share", r"\/host/share", r"x \\host", "=\\\\host", r"\\%computername%\x",
+            r"\\[::1]\x", r"\\?\UNC\host\x", r"\\?\unc\host\x", r"\??\UNC\host\x", "http://h/x", "HTTPS://h/x", "smb://h/x",
+            "file://host/x", "file:////host/x", r"file:\\host\x",
+        ] {
+            assert!(text_names_remote(remote), "not caught: {remote}");
+        }
+        for local in [
+            r"C:\x\y", r"C:\\x", r"\\?\C:\x", r"\\.\C:\x", r"\\ ", "\\\\", "file:///C:/x", "file:///", "ftp:x", "res://shell32.dll/1",
+            "[Shell]\r\nCommand=2\r\n", "",
+        ] {
+            assert!(!text_names_remote(local), "wrongly caught: {local}");
+        }
+        // A namespace is not a location; a location inside one, or an unclosed one, still is.
+        assert!(!text_names_remote(r#"<a xmlns="http://schemas.microsoft.com/x" xmlns:b='http://example.test/y'>"#));
+        assert!(text_names_remote(r#"<a xmlns="http://schemas.microsoft.com/x"><url>\\host\x</url></a>"#));
+        assert!(text_names_remote(r#"<a xmlns="http://example.test/x"#));
+        assert!(text_names_remote(r#"<a xmlns="x><url>\\host\x</url></a>"#));
+    }
+}
