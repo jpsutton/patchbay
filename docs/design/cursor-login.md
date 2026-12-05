@@ -233,16 +233,90 @@ Sources: SDK Authentication section (same TypeScript SDK page); Enterprise
    Agents REST with a user-supplied key stored via Patchbay's keyring — still
    **not** a Claude-login-shaped native provider.
 
+### Advisor grading answers (1)–(5)
+
+**(1) Raw model for Patchbay's native loop?** **No.** Plainly: every official
+SDK / CLI / Cloud Agents surface surveyed above runs **Cursor's own agent loop**
+(Cursor's tools, permissions, and session machinery). The TypeScript SDK docs
+state it is “an agent SDK, not a standalone model-inference or chat-completions
+API” and that Cursor “does not currently document a raw Router endpoint for
+arbitrary model calls”
+([sdk/typescript.md](https://cursor.com/docs/sdk/typescript.md), retrieved
+2026-12-04). Staff forum replies say CLI/SDK/Cloud Agents “always run the Cursor
+agent harness” and “don’t give you a raw model”
+([thread](https://forum.cursor.com/t/does-using-oh-my-pis-cursor-provider-or-an-openai-compatible-proxy-to-the-same-endpoints-violate-cursors-tos/167778)).
+Therefore **none of them can be a native provider** (`AuthMode` feeding
+Patchbay's tools, permissions, and history). A native provider requires raw
+inference Patchbay drives; the SDK does not provide that.
+
+**(2) If harness-only, new AgentKind vs AuthMode — and over ACP Cursor?** Fit,
+if any, is an **agent kind** (Cursor's loop + Cursor's tools), **not** an
+`AuthMode`. Patchbay already has that as ACP `AgentKind::Cursor`
+(`cursor-agent acp` in [`agents.md`](agents.md)). Embedding `@cursor/sdk` would
+be a second harness transport (Node SDK IPC vs ACP stdio), not a Claude-login
+provider. **Material add over today's ACP Cursor:** none required for the
+original ask. Possible non-goals: Cloud runtime via the same SDK, or SDK hooks /
+`sandboxOptions` (see (5)) — those are incremental harness features, not a reason
+to invent `AuthMode::CursorLogin`. If nothing else is wanted, **ship nothing new**.
+
+**(3) Auth — permitted credential.** For official SDK/Cloud Agents use, the
+documented credential is a **user- or service-account API key** minted through
+Cursor's documented flow (`CURSOR_API_KEY` / `apiKey`, or `Cursor.auth.login()`
+which “mints and stores one through a browser login” — same SDK page). **Never**
+the scraped desktop/CLI `accessToken` / Keychain item used against private
+Connect RPCs (that class is the §1.5 issue in the Terms gate above). CLI ambient
+`agent login` remains valid only inside the official CLI/ACP client, not as a
+token Patchbay re-presents on private APIs.
+
+**(4) Billing and licence for embedding in Apache-2.0 Patchbay.**
+
+- **Billing (Documented):** “SDK runs follow the **same pricing, request pools,
+  and Privacy Mode rules** as runs from the IDE and Cloud Agents.” User API keys
+  “bill to that user's plan”; service-account keys “bill to the team that owns
+  the service account” (SDK Usage and billing). Cloud Agents: “use your plan's
+  usage like other agent work” ([cloud-agent](https://cursor.com/docs/cloud-agent)).
+  So SDK draw is **subscription / plan usage**, not a separate public
+  token-meter API product — tagged under SDK on the usage dashboard.
+- **Software licence (Documented, not Apache-2.0):** npm `@cursor/sdk@1.5.5`
+  ships `LICENSE.md` (retrieved 2026-12-04 from the published package): “©
+  Anysphere Inc. All rights reserved. Use is subject to Cursor's Terms of
+  Service.” Package metadata is `license: SEE LICENSE IN LICENSE.md`. **It is
+  not an Apache-2.0 (or other OSI) grant.** Whether redistributing or statically
+  embedding that proprietary SDK inside Patchbay's Apache-2.0 tree is allowed is
+  **governed by Cursor's ToS + that all-rights-reserved notice**, not by an
+  Apache-2.0 SDK licence. **UNVERIFIED:** a counsel-ready green light to vendor
+  `@cursor/sdk` into the Patchbay binary/distribution; treat embedding as a
+  **legal/product decision for David**, separate from technical feasibility.
+  Calling the Cloud Agents **HTTP API** with a user key (no SDK ship) avoids
+  redistributing the SDK package but still does not yield a native provider.
+
+**(5) Approvals — can Patchbay's prompts gate SDK file/shell actions?** **Not
+the way ACP permission prompts gate other agents.** SDK docs (same page,
+“Quickstart approves tool calls automatically”): “The default local agent runs
+tool calls (shell, edit, write, etc.) **without asking for approval**; there's
+no human-in-the-loop prompt in headless mode.” Gating is via SDK **hooks**
+(`beforeShellExecution`, `preToolUse`, etc.) or `local.sandboxOptions.enabled:
+true` — Cursor's mechanisms, not Patchbay's ApprovalSetup UI answering ACP
+requests. That matches today's ACP Cursor gaps in
+`src-tauri/src/code/agents.rs` (Cursor `ApprovalSetup`, ~304–313): “Cursor edits
+files in this project without asking, in every mode” and “Shell commands on
+Cursor's own allowlist (`~/.cursor/cli-config.json`) run without asking”
+(also [`approval-modes.md`](approval-modes.md)). So an SDK agent kind would
+**inherit the same class of ungated Cursor-harness behavior** unless Patchbay
+invested in wiring SDK hooks into its own prompt cards — still Cursor's tools
+executing, not Patchbay-native tools.
+
 ### Recommendation (SDK question)
 
-Official SDK/CLI/Cloud Agents options exist and are the Terms-aligned way to use
-Cursor programmatically, but **every one runs Cursor's agent harness** and bills
-as agent/plan usage (user or team API key). **None** replace Claude-style
-subscription login for Patchbay's NATIVE agent loop. Keep using ACP
-`cursor-agent` for Cursor seats; park `AuthMode::CursorLogin` against private
-`api2.cursor.sh` unless David explicitly accepts that ToS risk. Revisit a native
-provider only if Cursor documents a raw-model or third-party-harness API with
-affirmative Terms.
+Official SDK/CLI/Cloud Agents options exist and are the Terms-aligned programmatic
+paths, but they are **harness-only**, bill as **plan/SDK usage**, use **API keys
+(not scraped desktop tokens)**, ship under an **all-rights-reserved / ToS**
+package licence (not Apache-2.0), and **do not** give Patchbay ApprovalSetup the
+same gate it has on agents that ask over ACP. **None** replace Claude-style
+subscription login for Patchbay's NATIVE agent. Keep ACP `cursor-agent`; park
+`AuthMode::CursorLogin` against private `api2.cursor.sh` unless David accepts that
+ToS risk; do not add a second Cursor agent kind unless a concrete gap vs ACP is
+named.
 
 ## Proposed product decisions (only if David accepts the risk)
 
