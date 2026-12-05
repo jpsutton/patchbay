@@ -437,7 +437,7 @@ fn builtin_roles() -> Vec<Role> {
              `-c core.hooksPath=… -c core.fsmonitor=false -c core.sshCommand= -c protocol.ext.allow=never` prefix; \
              `--` before pathspecs; write the message to `.pb-commit-msg` (do not stage it); \
              `commit --no-verify -F .pb-commit-msg` only — never `-m`; then delete `.pb-commit-msg`) — no heredoc, \
-             no $(...), no multi-line message, no wrapper or prefix before the git binary (not even `rtk`), no \
+             no $(...), no multi-line message, no wrapper or prefix before the git binary, no \
              chaining, no extra -c flags. Clean-string only ([A-Za-z0-9._/:,@+=-], single ASCII spaces, no quotes). \
              The add pathspec lists only work paths — never `.pb-commit-msg`. If a forced-prefix add/commit fails \
              with sandbox EPERM on the git dir, re-run that SAME command with \
@@ -2111,6 +2111,77 @@ mod tests {
         assert!(escaped.effective_worktree_root().unwrap_err().to_string().contains("inside the team folder"));
     }
 
+    /// Source: pb-20261205-41. Text Patchbay ships to agents (built-in roles, agent prompt assets, the dispatch brief) may
+    /// reference only Patchbay features and generic tools, never a tool, skill, standard or path from one user's own setup.
+    /// The checks describe CLASSES of such references, not names: (1) a home-folder path (`~/.x`, `$HOME/.x`, an absolute
+    /// home directory) or a skills directory; (2) a command wrapper named as an example (the word after "not even",
+    /// "such as", "e.g." or "for example" must be a generic tool) or written in front of git (`<word> git ...`); (3) a
+    /// skill file or a numbered shared-standard reference. A new class is added here, with its fixture below.
+    pub(super) fn assert_portable_shipped_text(label: &str, text: &str) {
+        const GENERIC_TOOLS: [&str; 10] = ["git", "cargo", "npm", "pnpm", "yarn", "make", "node", "python3", "bash", "sh"];
+        let lower = text.to_ascii_lowercase().replace('\\', "/");
+        // (1) home-folder paths and skills directories.
+        for pattern in ["~/.", "$home/.", "${home}/.", "/users/", "/home/", "/skills/"] {
+            assert!(!lower.contains(pattern), "{label}: home-folder or skills path pattern {pattern:?}");
+        }
+        // (2a) a wrapper named as an example: the backticked word after an example introducer.
+        for intro in ["not even `", "such as `", "e.g. `", "for example `", "like `"] {
+            for (at, _) in lower.match_indices(intro) {
+                let rest = &lower[at + intro.len()..];
+                let word: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+                let whole = rest.find('`').map(|e| &rest[..e]).unwrap_or(rest);
+                if word.is_empty() || word.len() != whole.len() {
+                    continue; // a path, flag or phrase, not a bare command word
+                }
+                assert!(GENERIC_TOOLS.contains(&word.as_str()), "{label}: wrapper named as an example ({intro}{word}`)");
+            }
+        }
+        // (2b) a command written in front of git: `<word> git ...`.
+        for span in lower.split('`').skip(1).step_by(2) {
+            let mut tokens = span.split(' ');
+            if let (Some(first), Some("git")) = (tokens.next(), tokens.next()) {
+                assert!(first.starts_with('-') || first.starts_with('<'), "{label}: wrapper in front of git ({span:?})");
+            }
+        }
+        // (3) skill files and numbered shared standards.
+        for pattern in ["skill.md", "skill://"] {
+            assert!(!lower.contains(pattern), "{label}: skill reference {pattern:?}");
+        }
+        assert!(!lower.match_indices("adr-").any(|(i, _)| lower.as_bytes().get(i + 4).is_some_and(u8::is_ascii_digit)),
+                "{label}: numbered shared-standard reference");
+    }
+
+    /// The scan flags each class it describes and passes plain Patchbay-suite text.
+    #[test]
+    fn the_portability_scan_flags_each_class_and_passes_generic_text() {
+        let flags = |text: &str| std::panic::catch_unwind(|| assert_portable_shipped_text("fixture", text)).is_err();
+        assert!(flags("run it from ~/.registry/tool"));
+        assert!(flags("see $HOME/.agents/skills/x"));
+        assert!(flags("no wrapper or prefix before the git binary (not even `somewrap`)"));
+        assert!(flags("use a wrapper such as `somewrap` here"));
+        assert!(flags("call `somewrap git status`"));
+        assert!(flags("read SKILL.md first"));
+        assert!(flags("per ADR-007"));
+        assert!(!flags("no wrapper or prefix before the git binary (not even `git`); use `cargo test` and `-c core.x=y git`; edit `.pb-commit-msg` in /workspace; e.g. `Cargo.toml`"));
+    }
+
+    #[test]
+    fn shipped_roles_and_agent_prompts_are_portable() {
+        for role in builtin_roles() {
+            assert_portable_shipped_text(&role.id, &role.instructions);
+        }
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/patchbay-agent/prompts");
+        let mut count = 0;
+        for entry in std::fs::read_dir(assets).unwrap() {
+            let path = entry.unwrap().path();
+            assert!(path.is_file(), "new prompt subdirectory needs explicit scan coverage");
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_portable_shipped_text(path.file_name().unwrap().to_str().unwrap(), &text);
+            count += 1;
+        }
+        assert!(count > 0, "shipped prompt scan must not pass on an empty corpus");
+    }
+
     #[test]
     fn built_ins_are_seeded_once_and_follow_the_code() {
         let d = dir();
@@ -2119,12 +2190,17 @@ mod tests {
         assert_eq!(t.role("builtin-desk").unwrap().name, "Coordinator");
         // Built-ins can't be edited through save_role; a stray change is put back on the next open.
         t.0.execute("UPDATE roles SET instructions = 'mine' WHERE id = 'builtin-desk'", []).unwrap();
-        // User roles are never touched.
+        t.0.execute("UPDATE roles SET instructions = 'old worker wording' WHERE id = 'builtin-worker'", []).unwrap();
+        // User roles are never touched, even when they keep older copied instructions.
         t.0.execute("INSERT INTO roles(id, name, standing, instructions, caps_json, builtin, updated_at) VALUES ('u1', 'Desk', 1, 'x', ?1, 0, 0)", [serde_json::to_string(&Caps::default()).unwrap()]).unwrap();
         let t = TeamsDb::open(&d).unwrap();
         assert_eq!(t.roles().unwrap().len(), 6);
         assert!(t.role("builtin-desk").unwrap().instructions.starts_with("You are the coordinator"));
         assert_eq!(t.role("u1").unwrap().name, "Desk");
+        assert_eq!(t.role("u1").unwrap().instructions, "x");
+        let worker = t.role("builtin-worker").unwrap();
+        assert_eq!(worker.instructions, builtin_roles().into_iter().find(|r| r.id == worker.id).unwrap().instructions);
+        assert_portable_shipped_text("refreshed Worker", &worker.instructions);
         let tpl = t.template("builtin-triage-desk").unwrap();
         assert_eq!(tpl.seats.len(), 4);
         assert_eq!(tpl.routing.len(), 3);

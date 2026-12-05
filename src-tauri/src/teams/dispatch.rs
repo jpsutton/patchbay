@@ -1023,7 +1023,7 @@ fn brief(p: &Plan, path: &Path, branch: &str, hooks_path: &Path) -> String {
     );
     format!(
         "You are the {role} on team \"{slug}\", started by the coordinator for item {id}.\n\
-         Work only in {path} (git branch {branch}, from {base}). Your shell already starts inside your assigned worktree folder ({path}). For changes, use exactly these plain command templates (no heredoc, no $(...), no multi-line message, no wrapper or prefix before the git binary (not even `rtk`), no chaining, no extra -c flags). The first token is the absolute path of the git binary Patchbay resolved — never bare `git` (a login shell may alias it). Commands must be a clean string: tokens from [A-Za-z0-9._/:,@+=-], single ASCII spaces, no quotes, no leading/trailing space, no token starting with '='. If a project path or filename contains a space or other forbidden byte, that item's commit cannot use this template and will prompt as a non-template command.\n\
+         Work only in {path} (git branch {branch}, from {base}). Your shell already starts inside your assigned worktree folder ({path}). For changes, use exactly these plain command templates (no heredoc, no $(...), no multi-line message, no wrapper or prefix before the git binary, no chaining, no extra -c flags). The first token is the absolute path of the git binary Patchbay resolved — never bare `git` (a login shell may alias it). Commands must be a clean string: tokens from [A-Za-z0-9._/:,@+=-], single ASCII spaces, no quotes, no leading/trailing space, no token starting with '='. If a project path or filename contains a space or other forbidden byte, that item's commit cannot use this template and will prompt as a non-template command.\n\
          `{git_pfx} add -- <work-paths-only>`\n\
          Write the commit message to the fixed relative file `.pb-commit-msg` inside the worktree first (normal in-sandbox write; do not stage it — never include `.pb-commit-msg` in the add pathspec), then commit with -F only (never -m):\n\
          `{git_pfx} commit --no-verify -F .pb-commit-msg`\n\
@@ -1255,6 +1255,23 @@ mod tests {
             })
             .unwrap();
         (d, t, team)
+    }
+
+    #[test]
+    fn shipped_dispatch_brief_is_portable() {
+        let (dir, db, team) = setup();
+        let item = db.add_item(&team, None, "20261205", "fixture work", "chore", "normal", "", None).unwrap();
+        let plan = Plan {
+            team, item, agent: "codex".into(), model: None, mode: "default".into(), place: "reserved".into(),
+            dispatch_id: 0, desk: "coordinator".into(), role_name: "Worker".into(), base_commit: String::new(),
+            previous_worktrees: vec![],
+        };
+        let text = brief(&plan, Path::new("/workspace"), "work", Path::new("/workspace/hooks"));
+        // The resolved git executable is runtime input, not shipped prompt wording.
+        let git = super::super::allow::resolved_worker_git_token().unwrap_or_else(|| "git".into());
+        super::super::tests::assert_portable_shipped_text("dispatch brief", &text.replace(&git, "<git>"));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn config_repo() -> (std::path::PathBuf, String) {
