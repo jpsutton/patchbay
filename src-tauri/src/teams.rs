@@ -2118,7 +2118,9 @@ mod tests {
     /// "such as", "e.g." or "for example" must be a generic tool) or written in front of git (`<word> git ...`); (3) a
     /// skill file or a numbered shared-standard reference. A new class is added here, with its fixture below.
     pub(super) fn assert_portable_shipped_text(label: &str, text: &str) {
-        const GENERIC_TOOLS: [&str; 10] = ["git", "cargo", "npm", "pnpm", "yarn", "make", "node", "python3", "bash", "sh"];
+        const GENERIC_TOOLS: &[&str] = &[
+            "git", "cargo", "npm", "pnpm", "yarn", "make", "node", "python3", "bash", "sh", "pgrep", "pkill", "grep", "find", "ls", "cat", "sed", "awk",
+        ];
         let lower = text.to_ascii_lowercase().replace('\\', "/");
         // (1) home-folder paths and skills directories.
         for pattern in ["~/.", "$home/.", "${home}/.", "/users/", "/home/", "/skills/"] {
@@ -2130,8 +2132,10 @@ mod tests {
                 let rest = &lower[at + intro.len()..];
                 let word: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
                 let whole = rest.find('`').map(|e| &rest[..e]).unwrap_or(rest);
-                if word.is_empty() || word.len() != whole.len() {
-                    continue; // a path, flag or phrase, not a bare command word
+                // The command word is the first word of the span (`wrapper git status` names `wrapper`); a span
+                // whose first token is more than a bare word is a path, flag or phrase, not a command.
+                if word.is_empty() || word.len() != whole.split(' ').next().unwrap_or("").len() {
+                    continue;
                 }
                 assert!(GENERIC_TOOLS.contains(&word.as_str()), "{label}: wrapper named as an example ({intro}{word}`)");
             }
@@ -2160,6 +2164,7 @@ mod tests {
         assert!(flags("no wrapper or prefix before the git binary (not even `somewrap`)"));
         assert!(flags("use a wrapper such as `somewrap` here"));
         assert!(flags("call `somewrap git status`"));
+        assert!(flags("no wrapper before the git binary (not even `somewrap git`)"), "a wrapper in a multi-word span");
         assert!(flags("read SKILL.md first"));
         assert!(flags("per ADR-007"));
         assert!(!flags("no wrapper or prefix before the git binary (not even `git`); use `cargo test` and `-c core.x=y git`; edit `.pb-commit-msg` in /workspace; e.g. `Cargo.toml`"));

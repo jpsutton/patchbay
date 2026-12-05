@@ -1268,8 +1268,13 @@ mod tests {
         };
         let text = brief(&plan, Path::new("/workspace"), "work", Path::new("/workspace/hooks"));
         // The resolved git executable is runtime input, not shipped prompt wording.
-        let git = super::super::allow::resolved_worker_git_token().unwrap_or_else(|| "git".into());
-        super::super::tests::assert_portable_shipped_text("dispatch brief", &text.replace(&git, "<git>"));
+        // Only when git resolves to its own path: with no such path there is nothing to mask, and masking the
+        // word `git` itself would hide a wrapper written in front of it.
+        let masked = match super::super::allow::resolved_worker_git_token() {
+            Some(git) => text.replace(&git, "<git>"),
+            None => text,
+        };
+        super::super::tests::assert_portable_shipped_text("dispatch brief", &masked);
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
