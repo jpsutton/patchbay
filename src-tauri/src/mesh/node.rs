@@ -2410,6 +2410,10 @@ impl Inner {
             // never overwrite the record of the one that stayed.
             self.record_hello_features(&mut st, &node, &features);
         }
+        // The Hello was checked before arbitration: a scoped phone admitted in between would otherwise find this
+        // session already in place. Judged again now that it is inserted; admission drops unsupporting sessions
+        // after storing its record, so one of the two always sees the other.
+        self.drop_unsupporting_sessions();
         self.check_problem();
         tracing::info!("mesh: connected to {name}{}", via.as_ref().map(|v| format!(" via {v}")).unwrap_or_default());
         self.emit_status();
