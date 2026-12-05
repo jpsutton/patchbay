@@ -305,6 +305,11 @@ impl CodeManager {
         message_bridge: Option<crate::agent_messaging::AgentMessagingBridge>,
         limited: bool,
     ) -> Result<()> {
+        // Refused before the preflight stops anything: the row is read again below, on the one the launch uses.
+        if limited {
+            let row = db.get_code_session(code_session_id)?.ok_or_else(|| anyhow!("no such session"))?;
+            crate::gateway::limited_may_steer_row(&row)?;
+        }
         let (session, current) = self.preflight_start_with_generation(sink.clone(), &db, data_dir, code_session_id)?;
         if limited {
             crate::gateway::limited_may_steer_row(&session)?;

@@ -2553,7 +2553,7 @@ async fn code_start_local(state: &AppState, id: String) -> anyhow::Result<()> {
 /// `limited`: a limited phone's start; the agent is re-judged on the row the session is launched from.
 async fn code_start_as(state: &AppState, id: String, limited: bool) -> anyhow::Result<()> {
     #[cfg(test)]
-    start_hold(state).await;
+    hold_point(state, "start").await;
     ensure_local_host(state, &id)?;
     if state.db.get_code_session(&id)?.is_some_and(|s| s.archived_at.is_some()) {
         anyhow::bail!("this session is archived; restore it first");
@@ -2975,6 +2975,13 @@ async fn code_prompt_as(
         origin,
         attachments: serde_json::to_value(&atts)?,
     };
+    // The agent may have been switched since the host's check (a prompt prepared over several awaits): a limited phone's
+    // prompt is judged once more on the stored agent right before delivery, with no await between this and the send.
+    #[cfg(test)]
+    hold_point(state, "prompt").await;
+    if limited {
+        gateway::limited_may_steer(&state.db, &id)?;
+    }
     let delivery = state.code.prompt(&id, msg, force).await?;
     if note.is_some() {
         state.db.with_conn(|c| c.execute("DELETE FROM settings WHERE key = ?1", [&note_key]))?;
@@ -4202,26 +4209,28 @@ impl Drop for FakeFork {
     }
 }
 
-/// Data dirs whose next `code.start` waits for a test between the host's check and the start (tests): `(data dir, reached, release)`.
+/// Data dirs whose next `code.start` (or prompt delivery) waits for a test between the host's check and the act (tests):
+/// `(point, data dir, reached, release)`.
 #[cfg(test)]
-static START_HOLDS: std::sync::Mutex<Vec<(std::path::PathBuf, std::sync::Arc<tokio::sync::Notify>, std::sync::Arc<tokio::sync::Notify>)>> =
-    std::sync::Mutex::new(Vec::new());
+type Hold = (&'static str, std::path::PathBuf, std::sync::Arc<tokio::sync::Notify>, std::sync::Arc<tokio::sync::Notify>);
+#[cfg(test)]
+static HOLDS: std::sync::Mutex<Vec<Hold>> = std::sync::Mutex::new(Vec::new());
 
-/// Hold the next start in `data_dir`'s state; returns `(reached, release)`.
+/// Hold the next start (`"start"`) or prompt delivery (`"prompt"`) in `data_dir`'s state; returns `(reached, release)`.
 #[cfg(test)]
-pub(crate) fn hold_next_start_in(data_dir: &std::path::Path) -> (std::sync::Arc<tokio::sync::Notify>, std::sync::Arc<tokio::sync::Notify>) {
+pub(crate) fn hold_next_in(point: &'static str, data_dir: &std::path::Path) -> (std::sync::Arc<tokio::sync::Notify>, std::sync::Arc<tokio::sync::Notify>) {
     let pair = (std::sync::Arc::new(tokio::sync::Notify::new()), std::sync::Arc::new(tokio::sync::Notify::new()));
-    START_HOLDS.lock().unwrap_or_else(|e| e.into_inner()).push((data_dir.to_path_buf(), pair.0.clone(), pair.1.clone()));
+    HOLDS.lock().unwrap_or_else(|e| e.into_inner()).push((point, data_dir.to_path_buf(), pair.0.clone(), pair.1.clone()));
     pair
 }
 
 #[cfg(test)]
-async fn start_hold(state: &AppState) {
+async fn hold_point(state: &AppState, point: &'static str) {
     let hold = {
-        let mut holds = START_HOLDS.lock().unwrap_or_else(|e| e.into_inner());
-        holds.iter().position(|h| h.0 == state.data_dir).map(|i| holds.remove(i))
+        let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        holds.iter().position(|h| h.0 == point && h.1 == state.data_dir).map(|i| holds.remove(i))
     };
-    if let Some((_, reached, release)) = hold {
+    if let Some((_, _, reached, release)) = hold {
         reached.notify_one();
         release.notified().await;
     }

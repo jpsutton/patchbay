@@ -8632,7 +8632,7 @@ async fn an_agent_switched_between_the_check_and_the_start_is_not_launched_for_a
         let s = b.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
         b.state.db.set_code_session_owner(&s.id, &format!("phone:{pid}")).unwrap();
         b.state.db.set_code_session_host(&s.id, &bn, &s.cwd, None).unwrap();
-        let (reached, release) = crate::hold_next_start_in(&b.dir);
+        let (reached, release) = crate::hold_next_in("start", &b.dir);
         let mut p = extra.clone();
         p["id"] = json!(s.id);
         p["origin"] = json!(pid);
@@ -8648,6 +8648,34 @@ async fn an_agent_switched_between_the_check_and_the_start_is_not_launched_for_a
         let e = format!("{:#}", call.await.unwrap().expect_err(method));
         assert!(e.contains("nothing else"), "{method}: a disallowed agent was started for a limited phone: {e}");
     }
+}
+
+/// Codex final round: a prompt for a session that is already running is judged by the host before it is prepared; the agent
+/// may be switched (and started) before it is delivered. A limited phone's prompt is judged again right before delivery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_switched_while_a_limited_phones_prompt_is_prepared_gets_no_prompt() {
+    let (a, b) = (node("alpha-promptrace"), node("bravo-promptrace"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let (_p, pid) = scoped_phone(&a, "own", "own-promptrace").await;
+    until("B holds the record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let s = b.state.db.create_code_session(&proj.to_string_lossy(), None, "grok", "default").unwrap();
+    b.state.db.set_code_session_owner(&s.id, &format!("phone:{pid}")).unwrap();
+    b.state.db.set_code_session_host(&s.id, &bn, &s.cwd, None).unwrap();
+    let mut agent = b.state.code.attach_test_agent(&s.id);
+    let (reached, release) = crate::hold_next_in("prompt", &b.dir);
+    let call = tokio::spawn({
+        let (mesh, bn, id, pid) = (a.state.mesh.clone(), bn.clone(), s.id.clone(), pid.clone());
+        async move { mesh.rpc(&bn, "code.prompt", json!({ "id": id, "text": "hi", "origin": pid, "scope": "own" })).await }
+    });
+    tokio::time::timeout(Duration::from_secs(20), reached.notified()).await.expect("the prompt was held");
+    b.state.db.set_code_session_agent(&s.id, "claude-code").unwrap();
+    release.notify_one();
+    let e = format!("{:#}", call.await.unwrap().expect_err("the prompt must be refused"));
+    assert!(e.contains("nothing else"), "{e}");
+    assert!(agent.try_recv().is_err(), "the disallowed agent was handed the prompt");
 }
 
 /// Wait for `n` to be connected to `peer` again after a restart.
