@@ -934,12 +934,36 @@ pub(crate) async fn start_agent(state: &AppState, id: &str) -> Result<()> {
 #[cfg(test)]
 pub(crate) static FAKE_PROMPTS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
 
+/// Data dirs whose agent starts a test has asked to fail. Keyed by the state's own data dir (unique
+/// per test node), never process-wide: tests run in parallel threads in one process, and a global
+/// switch made another test's `start_agent` fail with "simulated start_agent failure".
 #[cfg(test)]
-pub(crate) static FAIL_START_AGENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FAIL_START_AGENT_DIRS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// While held, `start_agent` fails for the state whose data dir is `data_dir`, and for no other.
+#[cfg(test)]
+#[must_use = "the simulated failure ends when this is dropped"]
+pub(crate) struct FailStartAgent(std::path::PathBuf);
+
+#[cfg(test)]
+pub(crate) fn fail_start_agent_in(data_dir: &Path) -> FailStartAgent {
+    FAIL_START_AGENT_DIRS.lock().unwrap_or_else(|e| e.into_inner()).push(data_dir.to_path_buf());
+    FailStartAgent(data_dir.to_path_buf())
+}
+
+#[cfg(test)]
+impl Drop for FailStartAgent {
+    fn drop(&mut self) {
+        let mut dirs = FAIL_START_AGENT_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = dirs.iter().position(|d| *d == self.0) {
+            dirs.remove(i);
+        }
+    }
+}
 
 #[cfg(test)]
 pub(crate) async fn start_agent(state: &AppState, id: &str) -> Result<()> {
-    if FAIL_START_AGENT.load(std::sync::atomic::Ordering::SeqCst) {
+    if FAIL_START_AGENT_DIRS.lock().unwrap_or_else(|e| e.into_inner()).contains(&state.data_dir) {
         bail!("simulated start_agent failure");
     }
     if let Ok(tdb) = TeamsDb::open(&state.data_dir)

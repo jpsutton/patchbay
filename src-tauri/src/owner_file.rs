@@ -8,12 +8,52 @@
 
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Write `bytes` to `path`, replacing it. The bytes go to a new file made next to it (created
 /// exclusively, so a symlink or old file at that name is never opened, and 0600 from creation),
 /// which is then renamed over `path`: readers see the old file or the new one, never half of one,
 /// and a symlink at `path` is replaced, not written through.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_with(path, bytes, &sync_file)
+}
+
+/// Whether a failed `sync_all` only says the volume cannot do it (macOS `F_FULLFSYNC` on SMB, FUSE or some external
+/// volumes answers ENOTSUP or EINVAL), as opposed to the data not reaching the disk (EIO, ENOSPC, EDQUOT, ...).
+fn sync_unsupported(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(e.raw_os_error(), Some(c) if c == libc::ENOTSUP || c == libc::EOPNOTSUPP || c == libc::EINVAL)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+static SYNC_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// `f.sync_all()`, where "this volume cannot sync" is not an error: a daemon with `--data-dir` on such a volume must
+/// still be able to write its token and share files (the rename still makes the replace atomic; only the durability
+/// across a power loss is unavailable there). Said once per process. Any other error stays fatal.
+fn sync_file(f: &std::fs::File) -> io::Result<()> {
+    tolerate_unsupported_sync(f.sync_all(), &SYNC_WARNED)
+}
+
+fn tolerate_unsupported_sync(r: io::Result<()>, warned: &AtomicBool) -> io::Result<()> {
+    match r {
+        Err(e) if sync_unsupported(&e) => {
+            if !warned.swap(true, Ordering::Relaxed) {
+                tracing::warn!("this volume cannot sync files to disk ({e}); files are replaced atomically but may not survive a power loss");
+            }
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+fn write_atomic_with(path: &Path, bytes: &[u8], sync: &dyn Fn(&std::fs::File) -> io::Result<()>) -> io::Result<()> {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = dir.join(format!(".{name}.{}.{}.tmp", std::process::id(), hex::encode(rand::random::<[u8; 4]>())));
@@ -21,7 +61,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     opts.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let written = opts.open(&tmp).and_then(|mut f| f.write_all(bytes)).and_then(|()| std::fs::rename(&tmp, path));
+    // Synced before the rename: after a power loss the name must not point at an empty or half-written file (a rotated
+    // refresh token, a share registry). The folder is not synced: the rename may then be lost, which leaves the old file.
+    let written = opts
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(bytes).and_then(|()| sync(&f)))
+        .and_then(|()| std::fs::rename(&tmp, path));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -107,6 +152,43 @@ pub fn remove_stale_tmp(dir: &Path, name: &str) {
 mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    /// pb-20261204-30: a volume that cannot sync (ENOTSUP/EINVAL) still gets its file; a real I/O error does not.
+    #[test]
+    fn a_volume_that_cannot_sync_still_gets_the_file_but_a_real_error_does_not() {
+        let d = crate::test_support::short_dir("fsync");
+        std::fs::create_dir_all(&d).unwrap();
+        let target = d.join("token");
+        std::fs::write(&target, "old").unwrap();
+        for code in [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EINVAL] {
+            // The tolerant wrapper is what write_atomic really uses around sync_all.
+            let sync = move |_: &std::fs::File| tolerate_unsupported_sync(Err(io::Error::from_raw_os_error(code)), &AtomicBool::new(false));
+            write_atomic_with(&target, b"new", &sync).unwrap();
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "new", "errno {code}: written and renamed");
+            assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+            std::fs::write(&target, "old").unwrap();
+        }
+        for code in [libc::EIO, libc::ENOSPC, libc::EDQUOT, libc::EPERM] {
+            let sync = move |_: &std::fs::File| Err(io::Error::from_raw_os_error(code));
+            // The tolerant wrapper is what write_atomic really uses: an error it does not excuse is fatal.
+            let tolerant = |f: &std::fs::File| tolerate_unsupported_sync(sync(f), &AtomicBool::new(false));
+            assert!(write_atomic_with(&target, b"new", &tolerant).is_err(), "errno {code} must fail the write");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "old", "errno {code}: the old file is untouched");
+            let leftovers = std::fs::read_dir(&d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).count();
+            assert_eq!(leftovers, 0, "errno {code}: no temp file left");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_unsupported_sync_is_logged_once_per_process() {
+        let warned = AtomicBool::new(false);
+        let unsupported = || tolerate_unsupported_sync(Err(io::Error::from_raw_os_error(libc::ENOTSUP)), &warned);
+        assert!(unsupported().is_ok() && warned.load(Ordering::Relaxed), "first time: excused, flagged");
+        assert!(unsupported().is_ok(), "later times: excused, still flagged");
+        assert!(tolerate_unsupported_sync(Ok(()), &AtomicBool::new(false)).is_ok());
+        assert!(tolerate_unsupported_sync(Err(io::Error::from_raw_os_error(libc::EIO)), &warned).is_err());
+    }
 
     fn dir(tag: &str) -> std::path::PathBuf {
         let d = crate::test_support::short_dir(tag);

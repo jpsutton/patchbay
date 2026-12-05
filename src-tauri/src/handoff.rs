@@ -7,9 +7,7 @@
 //! untouched on the source. This only happens when the user moves a session and the source is
 //! online: the working folder is never replicated to other computers on its own.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -74,7 +72,8 @@ fn git_env(dir: &Path, env: &[(&str, &std::ffi::OsStr)], args: &[&str]) -> Resul
         cmd.env(k, v);
     }
     patchbay_agent::proc::NoWindow::no_window(&mut cmd);
-    let out = cmd.output().context("running git")?;
+    // Not `output()`: see `output_after_exit` (a stray holder of the pipe would park this thread).
+    let out = patchbay_agent::proc::output_after_exit(&mut cmd, b"").context("running git")?;
     if !out.status.success() {
         bail!("git {}: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -155,26 +154,13 @@ fn shipped_objects(top: &Path, commit: &str, known: &[String]) -> Result<Vec<(St
         return Ok(Vec::new());
     }
     let mut cmd = patchbay_agent::proc::git_command();
-    cmd.arg("-C")
-        .arg(top)
-        .args(["cat-file", "--batch-check=%(objectname) %(objectsize)"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.arg("-C").arg(top).args(["cat-file", "--batch-check=%(objectname) %(objectsize)"]).env("GIT_TERMINAL_PROMPT", "0");
     patchbay_agent::proc::NoWindow::no_window(&mut cmd);
-    let mut child = cmd.spawn().context("running git cat-file --batch-check")?;
-    // Fed from its own thread: git answers while it reads, so writing every name before reading
-    // deadlocks once both pipes fill (a few thousand objects on Windows' small pipe buffer).
-    let mut stdin = child.stdin.take().context("git cat-file --batch-check stdin")?;
+    // Names go in from a file and the answers come back through files: no pipe for a concurrently forked
+    // child to hold open, and no feeder thread to deadlock against full pipes (the old reason for one).
     let mut names = shas.join("\n");
     names.push('\n');
-    let feeder = std::thread::spawn(move || stdin.write_all(names.as_bytes()));
-    let out = child.wait_with_output().context("running git cat-file --batch-check")?;
-    feeder
-        .join()
-        .map_err(|_| anyhow::anyhow!("git cat-file --batch-check feeder panicked"))?
-        .context("writing object names to git cat-file")?;
+    let out = patchbay_agent::proc::output_after_exit(&mut cmd, names.as_bytes()).context("running git cat-file --batch-check")?;
     if !out.status.success() {
         bail!("git cat-file --batch-check: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -580,6 +566,20 @@ mod tests {
 
     fn sh(dir: &Path, args: &[&str]) {
         git(dir, args).unwrap();
+    }
+
+    /// pb-20261204-14: a process that outlives git and keeps its pipe (what a concurrently forked fixture does
+    /// by accident on macOS) must not park a handoff git read. The alias leaves `sleep` holding stdout.
+    #[cfg(unix)]
+    #[test]
+    fn a_background_process_holding_the_pipe_does_not_park_a_git_read() {
+        let dir = std::env::temp_dir().join(format!("pb-handoff-pipe-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = std::time::Instant::now();
+        let out = git(&dir, &["-c", "alias.bg=!echo hi; sleep 8 &", "bg"]).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out, "hi");
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "git read took {:?}", t.elapsed());
     }
 
     fn session(cwd: &Path) -> CodeSession {

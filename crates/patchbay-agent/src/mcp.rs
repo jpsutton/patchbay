@@ -63,6 +63,18 @@ pub type McpObserver = Arc<dyn Fn(McpChildEvent) + Send + Sync>;
 
 static OBSERVER: OnceLock<McpObserver> = OnceLock::new();
 
+/// Decides whether a stdio MCP server may be started: `Err(reason)` refuses it. For a test binary,
+/// so a test that reaches a configured server cannot launch it for real (pb-20261204-05).
+pub type SpawnGate = Box<dyn Fn(&str, &[String]) -> Result<(), String> + Send + Sync>;
+
+static SPAWN_GATE: OnceLock<SpawnGate> = OnceLock::new();
+
+/// Register the process-wide gate checked before every stdio MCP server starts. First one wins;
+/// `false` if one was already set.
+pub fn set_spawn_gate(gate: SpawnGate) -> bool {
+    SPAWN_GATE.set(gate).is_ok()
+}
+
 /// Register the process-wide observer used by [`McpSet::connect`]. First one wins; `false` if one
 /// was already set.
 pub fn set_observer(observer: McpObserver) -> bool {
@@ -244,6 +256,10 @@ async fn connect_one(cfg: &Value, observer: Option<McpObserver>) -> Result<McpSe
         "sse" => return Err("the legacy SSE transport is not supported; use streamable HTTP".into()),
         _ => {
             let program = cfg["command"].as_str().ok_or("no command")?;
+            if let Some(gate) = SPAWN_GATE.get() {
+                let args: Vec<String> = cfg["args"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+                gate(program, &args).map_err(|e| format!("cannot start {program}: {e}"))?;
+            }
             use crate::proc::NoWindow;
             let mut cmd = tokio::process::Command::new(program);
             cmd.args(cfg["args"].as_array().into_iter().flatten().filter_map(Value::as_str))

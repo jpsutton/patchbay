@@ -1012,7 +1012,9 @@ pub fn run() {
         .manage(QuitFlow::default())
         .setup(|app| {
             let handle = app.handle().clone();
-            let (title_bar, quick_entry_shortcut) = match start_backend(&handle, app.path().app_data_dir()?) {
+            let data_dir = app.path().app_data_dir()?;
+            crate::panic_log::set_dir(&data_dir);
+            let (title_bar, quick_entry_shortcut) = match start_backend(&handle, data_dir) {
                 Ok(p) => p,
                 Err(message) => {
                     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};

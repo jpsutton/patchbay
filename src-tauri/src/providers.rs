@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{AuthMode, Db, Model, Provider, ProviderKind};
 
-use crate::secret_vault::{Os, Store, VAULT};
+use crate::secret_vault::{Deleted, Os, Store, VAULT};
 
 /// macOS keeps all of Patchbay's secrets in one keychain item (one prompt per update, see
 /// `secret_vault`); other systems keep one item per account. Tests run the combined path against
@@ -223,11 +223,17 @@ pub fn store_key(db: &Db, provider: &Provider, key: &str) -> Result<()> {
         tracing::warn!(provider = %provider.id, "keyring unavailable; storing key in database");
         db.upsert_provider(provider, Some(key))?;
     }
+    // Only once the key is really stored: a key typed here after a mesh removal may replace the removal
+    // marker (see mesh::secrets::write_marker); a failed write must leave the marker's guard in place.
+    crate::mesh::secrets::note_local_write(db, &provider.id).map_err(|e| {
+        anyhow!("The key was saved, but could not be marked as newer than a removal made on another computer ({e:#}); it may be removed again. Save it again to retry.")
+    })?;
     Ok(())
 }
 
-pub fn delete_key(provider_id: &str) {
-    keyring_delete(provider_id);
+/// Remove a provider's API key from the keychain; check the outcome before telling the user it is gone.
+pub fn delete_key(provider_id: &str) -> Deleted {
+    keyring_delete(provider_id)
 }
 
 pub fn load_key(provider_id: &str, inline: Option<&str>) -> Option<String> {
@@ -246,8 +252,13 @@ pub fn keyring_get(account: &str) -> Option<String> {
     store().get(&scoped(account))
 }
 
-pub fn keyring_delete(account: &str) {
-    store().delete(&scoped(account));
+/// Like `keyring_get`, but a read the keychain refused is an error, not a missing secret.
+pub fn keyring_try_get(account: &str) -> Result<Option<String>, String> {
+    store().try_get(&scoped(account))
+}
+
+pub fn keyring_delete(account: &str) -> Deleted {
+    store().delete(&scoped(account))
 }
 
 const WEB_SEARCH_ACCOUNT: &str = "web-search.brave";
@@ -281,7 +292,7 @@ pub fn set_web_search_key(db: &Db, key: &str) -> Result<()> {
 }
 
 pub fn clear_web_search_key(db: &Db) -> Result<()> {
-    keyring_delete(WEB_SEARCH_ACCOUNT);
+    keyring_delete(WEB_SEARCH_ACCOUNT).into_result()?;
     db.set_setting(WEB_SEARCH_INLINE, "")?;
     Ok(())
 }
@@ -460,7 +471,11 @@ impl crate::mesh::keys::KeyStore for Keyring {
         keyring_set(account, value)
     }
     fn delete(&self, account: &str) {
-        keyring_delete(account)
+        // Callers that must know use `delete_checked`; this one is for the mesh's cleanup.
+        let _ = keyring_delete(account);
+    }
+    fn delete_checked(&self, account: &str) -> Result<(), String> {
+        keyring_delete(account).into_result().map_err(|e| e.to_string())
     }
 }
 
@@ -503,7 +518,8 @@ pub fn set_extras(
         query: merge(&provider.kind, query, &old.query, "query parameter", false)?,
     };
     if next == Extras::default() {
-        keys.delete(&extras_account(provider_id));
+        // The names are only cleared once the secrets are really gone, or the UI says they are while they come back.
+        keys.delete_checked(&extras_account(provider_id)).map_err(|e| anyhow!(e))?;
     } else if !keys.set(&extras_account(provider_id), &serde_json::to_string(&next)?) {
         bail!("no keyring is available, and header values are never stored in the database");
     }
@@ -511,15 +527,16 @@ pub fn set_extras(
 }
 
 /// Remove a provider's extras (with the provider).
-pub fn delete_extras(keys: &dyn crate::mesh::keys::KeyStore, provider_id: &str) {
-    keys.delete(&extras_account(provider_id));
+pub fn delete_extras(keys: &dyn crate::mesh::keys::KeyStore, provider_id: &str) -> Result<()> {
+    keys.delete_checked(&extras_account(provider_id)).map_err(|e| anyhow!(e))
 }
 
 /// Delete a provider: its extras leave the keyring first, then the row (and its names) go.
 /// A node that learns of the deletion by sync does not run this, so its keyring entry stays (known
 /// limit, no cross-node cleanup in v1).
 pub fn delete_provider_with(db: &crate::db::Db, keys: &dyn crate::mesh::keys::KeyStore, provider_id: &str) -> Result<()> {
-    delete_extras(keys, provider_id);
+    // A keychain that will not let go of the extras keeps the provider listed: retry, rather than orphan them.
+    delete_extras(keys, provider_id)?;
     db.delete_provider(provider_id)
 }
 
@@ -724,8 +741,20 @@ pub fn llm_config(r: &Resolved) -> patchbay_llm::Config {
     cfg.effort = p.reasoning_effort();
     cfg.summary = p.reasoning_summary();
     cfg.send_reasoning = p.send_reasoning.unwrap_or(true);
+    cfg.reasoning_budget = p.reasoning_budget;
+    cfg.extra_body = p.extra_body.clone().filter(|m| !m.is_empty());
+    cfg.send_cache_key = p.send_cache_key.unwrap_or(true);
+    cfg.max_concurrent = p.max_concurrent;
+    // A model server on this machine or the local network may read a long prompt for minutes
+    // before it sends anything.
+    if cfg.is_local() {
+        cfg.first_byte_timeout = LOCAL_FIRST_BYTE_TIMEOUT;
+    }
     cfg
 }
+
+/// How long a local model server may stay silent before its first byte, unless Settings say otherwise.
+pub const LOCAL_FIRST_BYTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -861,6 +890,8 @@ pub async fn discover_models_for(
     if !extras.query.is_empty() {
         req = req.query(&extras.query);
     }
+    // A copy of the request (auth, extra headers, query) for the llama.cpp `/props` probe below.
+    let props_template = req.try_clone().and_then(|r| r.build().ok());
     // `without_url`: reqwest prints the full URL, and an extra query value is a secret.
     let shown = url_for_errors(&url);
     let resp = req.send().await.map_err(reqwest::Error::without_url).with_context(|| format!("GET {shown}"))?;
@@ -879,6 +910,17 @@ pub async fn discover_models_for(
         return Ok(out);
     }
     let list: ModelList = resp.json().await.context("parse model list")?;
+    // llama.cpp lists only the trained context (`meta.n_ctx_train`); the window the server was started
+    // with (`-c`) is on `/props`. Asked only for a llama.cpp list with a model still missing a window.
+    let llama = list.data.iter().any(|m| m.rest.get("meta").is_some_and(serde_json::Value::is_object));
+    let served_ctx = if llama && list.data.iter().any(|m| context_window_of(&m.rest).is_none()) {
+        match props_template {
+            Some(r) => llama_served_context(&client, r).await,
+            None => None,
+        }
+    } else {
+        None
+    };
     let mut out: Vec<DiscoveredModel> = list
         .data
         .into_iter()
@@ -888,12 +930,33 @@ pub async fn discover_models_for(
                 // Grok's list names its models (`name: "Grok 4.7"`).
                 .or_else(|| (auth == Auth::GrokLogin).then(|| m.rest.get("name").and_then(|n| n.as_str()).map(str::to_owned)).flatten())
                 .unwrap_or_else(|| m.id.clone()),
-            context_window: context_window_of(&m.rest),
+            context_window: context_window_of(&m.rest).or(served_ctx),
             id: m.id,
         })
         .collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(out)
+}
+
+/// The `/props` path next to a llama.cpp server's `/v1/models` (`/v1/models` and `/models` both
+/// answer there; `/props` sits at the server root).
+fn llama_props_path(models_path: &str) -> String {
+    let base = models_path.trim_end_matches('/').trim_end_matches("/models");
+    let root = base.strip_suffix("/v1").unwrap_or(base);
+    format!("{root}/props")
+}
+
+/// The per-request context of a llama.cpp server, from `/props`
+/// (`default_generation_settings.n_ctx`: one slot's share when it runs several). `None` on any failure.
+async fn llama_served_context(client: &reqwest::Client, mut req: reqwest::Request) -> Option<u64> {
+    let path = llama_props_path(req.url().path());
+    req.url_mut().set_path(&path);
+    let resp = client.execute(req).await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    body.get("default_generation_settings")?.get("n_ctx")?.as_u64().filter(|n| *n > 0)
 }
 
 pub async fn discover_antigravity_models(base_url: &str, gemini_home: Option<&str>, extras: &Extras) -> Result<Vec<DiscoveredModel>> {
@@ -939,8 +1002,15 @@ async fn fetch_antigravity_models(base_url: &str, auth: &crate::antigravity_auth
 
 #[cfg(test)]
 mod tests {
-    use super::{context_window_of, parse_grok_version, scoped_with};
+    use super::{context_window_of, llama_props_path, parse_grok_version, scoped_with};
     use super::{Extras, Resolved};
+
+    #[test]
+    fn llama_props_sits_at_the_server_root() {
+        assert_eq!(llama_props_path("/v1/models"), "/props");
+        assert_eq!(llama_props_path("/models"), "/props");
+        assert_eq!(llama_props_path("/llama/v1/models"), "/llama/props");
+    }
 
     #[test]
     fn reads_grok_s_version_from_its_banner() {
@@ -1070,6 +1140,47 @@ mod tests {
             let e = fetch_antigravity_models(&base, &auth, &Extras::default()).await.unwrap_err().to_string();
             assert!(e.contains("redirect") && !e.contains("TOKEN"), "{status}: {e}");
             assert_eq!((first.load(Ordering::SeqCst), second.load(Ordering::SeqCst)), (1, 0), "{status}: followed");
+        }
+    }
+
+    /// A chat error reaches `messages.error` (a synced column) as `e.to_string()` (chat.rs). With the
+    /// server echoing a key in its body, the text the row stores, and the one the request log keeps, has
+    /// neither the body nor the key unless the debug flag is on; overflow is still detected from it
+    /// (pb-20261203-17). Rows stored before this change are not rewritten.
+    #[tokio::test]
+    async fn a_chat_error_hides_the_body_in_the_synced_row_unless_the_debug_flag_is_on() {
+        use super::*;
+        let base = crate::test_support::error_server(
+            400,
+            r#"{"error":{"type":"invalid_request_error","message":"bad key KSECRET-ECHOED; prompt is too long"}}"#,
+        )
+        .await;
+        let mut cfg = llm_config(&azure_resolved(&format!("{base}/openai/deployments/d"), Extras::default()));
+        cfg.max_retries = 0;
+        let req = patchbay_llm::Request { messages: vec![patchbay_llm::Message::user("hi")], ..Default::default() };
+        let err = patchbay_llm::Client::new(cfg)
+            .complete(&req, &tokio_util::sync::CancellationToken::new(), |_| {})
+            .await
+            .unwrap_err();
+        assert!(err.is_context_overflow(), "{err}");
+
+        // What chat.rs stores: `error = Some(e.to_string())`, through `finish_message`, read back as a row.
+        let dir = std::env::temp_dir().join(format!("pb-chat-err-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
+        let conv = db.create_conversation(None).unwrap();
+        let id = db.insert_message(&conv.id, None, "assistant", "", None, &[]).unwrap();
+        db.finish_message(&id, "", None, Some(&err.to_string()), None).unwrap();
+        let stored = db.list_messages(&conv.id).unwrap().remove(0).error.expect("the error is stored");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(stored.contains("HTTP 400"), "{stored}");
+        if crate::test_support::error_bodies_debug_on() {
+            assert!(stored.contains("KSECRET-ECHOED"), "flag on: {stored}");
+        } else {
+            assert!(!stored.contains("ECHOED") && !err.message.contains("ECHOED") && !format!("{err:?}").contains("ECHOED"), "{stored}");
+            assert!(stored.contains("type invalid_request_error"), "{stored}");
+            crate::test_support::with_error_bodies_debug("providers::tests::a_chat_error_hides_the_body_in_the_synced_row_unless_the_debug_flag_is_on");
         }
     }
 
@@ -1467,6 +1578,29 @@ mod tests {
         assert!(llm_config(&none).extra_headers.is_empty() && llm_config(&none).extra_query.is_empty());
     }
 
+    /// pb-20261203-25: extras are keychain secrets too; a delete that fails is an error and keeps the provider.
+    #[test]
+    fn extras_that_will_not_leave_the_keychain_fail_clearing_and_deleting_the_provider() {
+        // The names carry the process's keychain scope; pin it before the first keychain call (see the mcp test).
+        set_keyring_scope(Some("pb-test".into())).unwrap();
+        use super::*;
+        use crate::secret_vault::{fail_vault_writes_on_this_thread as fail, Os, Raw};
+        let (db, dir) = provider_in_temp_db();
+        assert!(Keyring.set(&extras_account("azure"), "{\"headers\":[],\"query\":[]}"));
+        Os.set(&scoped(&extras_account("azure")), "old-extras").unwrap();
+        fail(true);
+        let clear = set_extras(&db, &Keyring, "azure", &[], &[]).unwrap_err().to_string();
+        let del = delete_provider_with(&db, &Keyring, "azure").unwrap_err().to_string();
+        fail(false);
+        assert!(clear.starts_with("could not remove from the keychain"), "{clear}");
+        assert!(del.starts_with("could not remove from the keychain"), "{del}");
+        assert!(db.get_provider("azure").unwrap().is_some(), "the provider stays listed");
+        assert_eq!(Os.get(&scoped(&extras_account("azure"))), Ok(Some("old-extras".into())), "the old item stays");
+        delete_provider_with(&db, &Keyring, "azure").unwrap();
+        assert!(db.get_provider("azure").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn deleting_a_provider_removes_its_extras_from_the_keyring() {
         use super::*;
@@ -1847,14 +1981,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// pb-20261203-25: a keychain that refuses the combined item's write must not look like a removal.
+    #[test]
+    fn removing_a_key_reports_a_keychain_that_will_not_commit_and_keeps_the_old_item() {
+        // The names carry the process's keychain scope; pin it before the first keychain call (see the mcp test).
+        super::set_keyring_scope(Some("pb-test".into())).unwrap();
+        use crate::secret_vault::{fail_vault_writes_on_this_thread as fail, Os, Raw};
+        let (db, dir) = db_with_provider("prov-nodel");
+        assert!(super::keyring_set("prov-nodel", "sk-keep"));
+        super::set_web_search_key(&db, "brave-keep").unwrap();
+        // An old per-account item for each, as an install before the combined item has.
+        Os.set(&super::scoped("prov-nodel"), "sk-old").unwrap();
+        Os.set(&super::scoped(super::WEB_SEARCH_ACCOUNT), "brave-old").unwrap();
+        fail(true);
+        let err = super::delete_key("prov-nodel").into_result().unwrap_err().to_string();
+        let web = super::clear_web_search_key(&db).unwrap_err().to_string();
+        fail(false);
+        assert!(err.starts_with("could not remove from the keychain"), "{err}");
+        assert!(web.starts_with("could not remove from the keychain"), "{web}");
+        assert!(!err.contains("sk-") && !web.contains("brave-"), "no secret in the message");
+        assert_eq!(Os.get(&super::scoped("prov-nodel")), Ok(Some("sk-old".into())), "the old item stays");
+        assert_eq!(Os.get(&super::scoped(super::WEB_SEARCH_ACCOUNT)), Ok(Some("brave-old".into())));
+        assert_eq!(super::load_key("prov-nodel", None).as_deref(), Some("sk-keep"), "still stored");
+        // With the keychain back, the same removal succeeds and the key is gone.
+        super::clear_web_search_key(&db).unwrap();
+        assert_eq!(super::delete_key("prov-nodel"), super::Deleted::Removed);
+        assert_eq!(super::load_key("prov-nodel", None), None);
+        assert_eq!(super::web_search_key(&db).map(|k| k.1).filter(|s| *s == "keychain"), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn provider_keys_go_through_the_combined_item() {
+        super::set_keyring_scope(Some("pb-test".into())).unwrap(); // the names carry the process scope; pin it first
         let (db, dir) = db_with_provider("prov-vault");
         let p = db.list_providers().unwrap().remove(0).0;
         super::store_key(&db, &p, "sk-vault").unwrap();
         assert_eq!(super::load_key("prov-vault", None).as_deref(), Some("sk-vault"));
         assert!(db.list_providers().unwrap()[0].1.is_none(), "not stored inline when the keychain took it");
-        super::delete_key("prov-vault");
+        assert_eq!(super::delete_key("prov-vault"), super::Deleted::Removed);
         assert_eq!(super::load_key("prov-vault", None), None);
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -43,10 +43,23 @@ pub struct Config {
     /// with interleaved thinking (Qwen3.x, DeepSeek, GLM) keep it across tool calls. Other
     /// formats ignore it; they always return reasoning the way their API requires.
     pub send_reasoning: bool,
+    /// Cap on thinking tokens, sent as `reasoning_budget_tokens` by the Chat Completions and
+    /// Responses formats to servers other than OpenAI's (Gufo, llama.cpp). Others ignore it.
+    pub reasoning_budget: Option<u32>,
+    /// Fields merged into the request body after Patchbay builds it (`top_k`, `min_p`,
+    /// `chat_template_kwargs`...). An object merges one level deep into Patchbay's object.
+    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Send the request's `cache_key` as `prompt_cache_key` (Chat Completions, Responses).
+    pub send_cache_key: bool,
+    /// At most this many requests at once to `base_url`, across every client in the process.
+    pub max_concurrent: Option<u32>,
     /// Retries after the first attempt, for failures before any output arrived.
     pub max_retries: u32,
-    /// Give up when the stream is silent this long.
+    /// Give up when the stream is silent this long, once it has started.
     pub idle_timeout: Duration,
+    /// Give up when the server has sent nothing this long after the request: the response headers
+    /// and the first chunk. A local server prefilling a long prompt can be silent for minutes.
+    pub first_byte_timeout: Duration,
     /// How long Anthropic keeps this request's cache entries. Other formats ignore it.
     pub cache_ttl: CacheTtl,
 }
@@ -70,6 +83,8 @@ impl std::fmt::Debug for Config {
             .field("max_output_tokens", &self.max_output_tokens)
             .field("max_retries", &self.max_retries)
             .field("idle_timeout", &self.idle_timeout)
+            .field("first_byte_timeout", &self.first_byte_timeout)
+            .field("max_concurrent", &self.max_concurrent)
             .finish_non_exhaustive()
     }
 }
@@ -99,9 +114,36 @@ impl Config {
             effort: None,
             summary: None,
             send_reasoning: true,
+            reasoning_budget: None,
+            extra_body: None,
+            send_cache_key: true,
+            max_concurrent: None,
             max_retries: 2,
             idle_timeout: Duration::from_secs(180),
+            first_byte_timeout: Duration::from_secs(180),
             cache_ttl: CacheTtl::Default,
+        }
+    }
+
+    /// Whether `base_url` points at this machine or a private network: a local model server,
+    /// which may take minutes to prefill a long prompt before it sends anything.
+    pub fn is_local(&self) -> bool {
+        let Ok(url) = reqwest::Url::parse(&self.base_url) else { return false };
+        let Some(host) = url.host_str() else { return false };
+        // An IPv6 host comes back in brackets.
+        let host = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+        match host.parse::<std::net::IpAddr>() {
+            // 100.64.0.0/10 is carrier-grade NAT, which Tailscale uses for its addresses.
+            Ok(std::net::IpAddr::V4(ip)) => {
+                ip.is_loopback() || ip.is_private() || ip.is_link_local() || (ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64)
+            }
+            // fc00::/7 is the unique local range.
+            Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00,
+            Err(_) => {
+                // A bare name (`http://gufo:8080`) resolves on the local network only.
+                !host.contains('.')
+                    || [".localhost", ".local", ".lan", ".internal", ".home.arpa", ".ts.net"].iter().any(|s| host.ends_with(s))
+            }
         }
     }
 
@@ -337,6 +379,17 @@ fn backoff(attempt: u32, status: Option<u16>, hint: Option<u64>) -> Duration {
     Duration::from_millis((floor << (attempt - 1)).min(cap))
 }
 
+/// The request slots of one server (`base_url`) at one limit, shared by every client in the
+/// process: sessions, subagents and the summarizer all take a slot from the same set.
+fn request_slots(base_url: &str, limit: u32) -> std::sync::Arc<tokio::sync::Semaphore> {
+    type Slots = BTreeMap<(String, u32), std::sync::Arc<tokio::sync::Semaphore>>;
+    static SLOTS: OnceLock<Mutex<Slots>> = OnceLock::new();
+    let mut map = SLOTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    map.entry((base_url.to_owned(), limit))
+        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(limit as usize)))
+        .clone()
+}
+
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
@@ -369,14 +422,28 @@ impl Client {
         let mut project_fallback_attempted = false;
         loop {
             let mut emitted = false;
-            match self.attempt(&url, &body, req.cache_key.as_deref(), cancel, &mut emitted, &mut on_event).await {
+            // The slot is held for one attempt only, so a request waiting out a backoff blocks no one.
+            let result = {
+                let _slot = match cfg.max_concurrent.filter(|n| *n > 0) {
+                    Some(n) => {
+                        let slots = request_slots(&cfg.base_url, n);
+                        tokio::select! {
+                            _ = cancel.cancelled() => return Err(Error::cancelled()),
+                            p = slots.acquire_owned() => p.ok(),
+                        }
+                    }
+                    None => None,
+                };
+                self.attempt(&url, &body, req.cache_key.as_deref(), cancel, &mut emitted, &mut on_event).await
+            };
+            match result {
                 Ok(resp) => return Ok(resp),
                 Err(e) if e.cancelled => return Err(e),
                 Err(e)
                     if cfg.cloud_code
                         && cfg.cloud_code_project.as_deref().is_none_or(str::is_empty)
                         && !project_fallback_attempted
-                        && project_required(&e) =>
+                        && e.hints.project_required =>
                 {
                     project_fallback_attempted = true;
                     let Some(project) = self.load_code_assist_project().await? else {
@@ -388,7 +455,8 @@ impl Client {
                 // Some Anthropic models refuse adaptive thinking; ask again with a token budget.
                 Err(e)
                     if cfg.format == WireFormat::Anthropic
-                        && wire::anthropic::refuses_adaptive(&e.message)
+                        && e.hints.adaptive_refused
+                        && !emitted
                         && wire::anthropic::downgrade_thinking(&mut body) =>
                 {
                     continue;
@@ -452,18 +520,21 @@ impl Client {
         {
             rb = rb.header(k, v);
         }
+        // Until the first chunk the server may still be reading the prompt: `first_byte_timeout`
+        // covers the headers and that chunk together. After it, each gap gets `idle_timeout`.
+        let started = std::time::Instant::now();
         let resp = tokio::select! {
             _ = cancel.cancelled() => return Err(Error::cancelled()),
             // The connect timeout covers the handshake only; a server that takes the request and
             // never answers would otherwise hold the call open for good.
-            r = tokio::time::timeout(cfg.idle_timeout, rb.send()) => match r {
+            r = tokio::time::timeout(cfg.first_byte_timeout, rb.send()) => match r {
                 Err(_) => return Err(Error {
-                    message: format!("no response for {}s", cfg.idle_timeout.as_secs()),
+                    message: format!("no response for {}s", cfg.first_byte_timeout.as_secs()),
                     status: None,
                     code: None,
                     retryable: true,
                     cancelled: false,
-                    retry_after: None,
+                    retry_after: None, hints: Hints::default(),
                 }),
                 // `without_url`: reqwest prints the full URL, and the query may hold a secret. The
                 // host and path (no query) are put back, so the message still says where it failed.
@@ -476,7 +547,7 @@ impl Client {
                         code: None,
                         retryable,
                         cancelled: false,
-                        retry_after: None,
+                        retry_after: None, hints: Hints::default(),
                     }
                 })?,
             },
@@ -488,13 +559,12 @@ impl Client {
         if !status.is_success() {
             let headers = resp.headers().clone();
             let text = resp.text().await.unwrap_or_default();
-            let (code, msg) = wire::error_details(&text);
-            let mut e = Error::http(status.as_u16(), msg);
-            e.code = code;
+            // `raw` is the server's own text: read for classification and the retry hint, never kept.
+            let (code, raw) = wire::error_details(&text);
+            let mut e = Error::from_response(status.as_u16(), code.as_deref(), &raw, &text);
             // Carried on the error instead of slept here: only `complete` knows whether the call is
             // retried at all, and it can be cancelled while it waits.
-            e.retry_after = retry_hint(&headers, &text, &e.message).filter(|_| e.retryable);
-            e.message = e.message.trim().to_owned();
+            e.retry_after = retry_hint(&headers, &text, &raw).filter(|_| e.retryable);
             return Err(e);
         }
 
@@ -504,23 +574,30 @@ impl Client {
         let mut watch = diag::Stream::new(url, &resp);
         let mut stream = resp.bytes_stream();
         let mut events = Vec::new();
+        let mut got_chunk = false;
         loop {
+            let wait = if got_chunk {
+                cfg.idle_timeout
+            } else {
+                cfg.first_byte_timeout.saturating_sub(started.elapsed()).max(Duration::from_secs(1))
+            };
             let chunk = tokio::select! {
                 _ = cancel.cancelled() => return Err(Error::cancelled()),
-                c = tokio::time::timeout(cfg.idle_timeout, stream.next()) => match c {
+                c = tokio::time::timeout(wait, stream.next()) => match c {
                     Err(_) => return Err(Error {
-                        message: watch.failure(&format!("no data for {}s", cfg.idle_timeout.as_secs()), &sse.pending()),
+                        message: watch.failure(&format!("no data for {}s", wait.as_secs()), &sse.pending()),
                         status: None,
                         code: None,
                         retryable: true,
                         cancelled: false,
-                        retry_after: None,
+                        retry_after: None, hints: Hints::default(),
                     }),
                     Ok(c) => c,
                 },
             };
             let (sse_events, ended) = match chunk {
                 Some(Ok(bytes)) => {
+                    got_chunk = true;
                     watch.chunk(&bytes);
                     (sse.push(&bytes), false)
                 }
@@ -531,7 +608,7 @@ impl Client {
                         code: None,
                         retryable: true,
                         cancelled: false,
-                        retry_after: None,
+                        retry_after: None, hints: Hints::default(),
                     });
                 }
                 None => (sse.flush().into_iter().collect::<Vec<_>>(), true),
@@ -629,17 +706,42 @@ fn cloud_code_project_cache() -> &'static Mutex<BTreeMap<String, String>> {
     PROJECTS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn project_required(error: &Error) -> bool {
-    if !matches!(error.status, Some(400 | 403)) {
-        return false;
-    }
-    let message = error.message.to_ascii_lowercase();
-    message.contains("project") && (message.contains("required") || message.contains("missing") || message.contains("provide"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_servers_are_told_apart_from_hosted_ones() {
+        let local = |u: &str| Config::new(WireFormat::ChatCompletions, u, "m").is_local();
+        for u in [
+            "http://localhost:8080/v1",
+            "http://127.0.0.1:8080/v1",
+            "http://[::1]:8080/v1",
+            "http://192.168.1.20:8080/v1",
+            "http://10.0.0.5/v1",
+            "http://100.101.102.103:8080/v1",
+            "http://gufo:8080/v1",
+            "http://gufo.local:8080/v1",
+            "http://box.tail1234.ts.net/v1",
+        ] {
+            assert!(local(u), "{u}");
+        }
+        for u in ["https://api.openai.com/v1", "https://openrouter.ai/api/v1", "http://8.8.8.8/v1", "not a url"] {
+            assert!(!local(u), "{u}");
+        }
+    }
+
+    #[tokio::test]
+    async fn request_slots_are_shared_per_server_and_limit() {
+        let a = request_slots("http://slots-test:1/v1", 1);
+        let b = request_slots("http://slots-test:1/v1", 1);
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
+        let held = a.clone().acquire_owned().await.unwrap();
+        assert!(b.clone().try_acquire_owned().is_err(), "one slot, already taken");
+        drop(held);
+        assert!(b.try_acquire_owned().is_ok());
+        assert!(!std::sync::Arc::ptr_eq(&a, &request_slots("http://slots-test:1/v1", 2)));
+    }
 
     /// A configured secret never shows in a `{:?}` of the config (a log line, a panic message).
     #[test]
@@ -723,6 +825,182 @@ mod tests {
     }
 
     /// The same for a body that breaks after the headers: the stream error must not carry the URL.
+    /// pb-20261203-17: a chat error's text never carries the server's body; overflow and `Retry-After`
+    /// style hints are still read from it first.
+    #[tokio::test]
+    async fn an_error_body_never_reaches_the_error_text_but_overflow_and_retry_hints_still_work() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn answer(status: u16, body: &'static str) -> Error {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 16384];
+                let _ = sock.read(&mut buf).await;
+                let reply = format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(reply.as_bytes()).await;
+            });
+            let mut cfg = Config::new(WireFormat::ChatCompletions, format!("http://127.0.0.1:{port}/v1"), "m");
+            cfg.max_retries = 0;
+            let req = Request { messages: vec![Message::user("hi")], ..Default::default() };
+            Client::new(cfg).complete(&req, &CancellationToken::new(), |_| {}).await.unwrap_err()
+        }
+        let shown = |e: &Error| format!("{e} {e:?}");
+
+        let overflow = answer(400, r#"{"error":{"message":"bad key KSECRET-ECHOED: prompt is too long","code":"context_length_exceeded"}}"#).await;
+        assert!(overflow.is_context_overflow(), "{overflow}");
+        assert!(!shown(&overflow).contains("ECHOED"), "{}", shown(&overflow));
+
+        let by_phrase = answer(400, r#"{"error":{"message":"KSECRET-ECHOED: maximum context length is 8192 tokens"}}"#).await;
+        assert!(by_phrase.is_context_overflow() && !shown(&by_phrase).contains("ECHOED"), "{}", shown(&by_phrase));
+
+        let limited = answer(429, r#"{"error":{"message":"KSECRET-ECHOED. Rate limited, try again in 12.5s","code":"rate_limit_exceeded"}}"#).await;
+        assert!(limited.retryable && limited.retry_after.is_some(), "{limited:?}");
+        assert!(!shown(&limited).contains("ECHOED") && limited.to_string().contains("rate_limit_exceeded"), "{}", shown(&limited));
+
+        let plain = answer(401, "bad key KSECRET-ECHOED").await;
+        assert_eq!(plain.status, Some(401));
+        assert!(!shown(&plain).contains("ECHOED") && !plain.is_context_overflow(), "{}", shown(&plain));
+    }
+
+    /// The same refusal arriving as a stream error event (a proxy can report it there): still retried
+    /// with a budget, and its text kept out of the error.
+    #[tokio::test]
+    async fn a_streamed_adaptive_thinking_refusal_is_still_retried_with_a_budget() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = sent.clone();
+        tokio::spawn(async move {
+            for n in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let len = sock.read(&mut buf).await.unwrap_or(0);
+                seen.lock().unwrap().push(String::from_utf8_lossy(&buf[..len]).into_owned());
+                let body = if n == 0 {
+                    "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"adaptive thinking is not supported on this model; KSECRET-ECHOED\"}}\n\n"
+                } else {
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"m\",\"usage\":{\"input_tokens\":3}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+                };
+                let reply = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        let mut cfg = Config::new(WireFormat::Anthropic, format!("http://127.0.0.1:{port}/v1"), "claude-future-x");
+        cfg.effort = Some(Effort::High);
+        cfg.max_output_tokens = Some(8000);
+        cfg.max_retries = 0;
+        let req = Request { messages: vec![Message::user("hi")], ..Default::default() };
+        let res = Client::new(cfg).complete(&req, &CancellationToken::new(), |_| {}).await;
+        assert!(res.is_ok(), "{res:?}");
+        let sent = sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "asked again once");
+        assert!(sent[0].contains("\"adaptive\"") && sent[1].contains("budget_tokens"), "{sent:?}");
+        // And the error itself, had it been shown, kept no text of the server's.
+        let e = wire::stream_error(&serde_json::json!({"error": {"message": "adaptive thinking is not supported KSECRET-ECHOED"}})).unwrap();
+        assert!(!e.message.contains("ECHOED") && e.hints.adaptive_refused, "{e:?}");
+    }
+
+    /// A refusal that arrives after text already reached the caller is not retried: the second attempt
+    /// would append a fresh reply to the partial one.
+    #[tokio::test]
+    async fn an_adaptive_refusal_after_output_is_not_retried() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 65536];
+                let _ = sock.read(&mut buf).await;
+                n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"m\",\"usage\":{\"input_tokens\":3}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"adaptive thinking is not supported on this model\"}}\n\n";
+                let reply = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        let mut cfg = Config::new(WireFormat::Anthropic, format!("http://127.0.0.1:{port}/v1"), "claude-future-x");
+        cfg.effort = Some(Effort::High);
+        cfg.max_output_tokens = Some(8000);
+        cfg.max_retries = 0;
+        let req = Request { messages: vec![Message::user("hi")], ..Default::default() };
+        let texts = std::sync::Mutex::new(Vec::<String>::new());
+        let err = Client::new(cfg)
+            .complete(&req, &CancellationToken::new(), |ev| {
+                if let Event::Text(t) = ev {
+                    texts.lock().unwrap().push(t);
+                }
+            })
+            .await
+            .unwrap_err();
+        assert!(err.hints.adaptive_refused, "{err:?}");
+        assert_eq!(texts.lock().unwrap().join(""), "partial");
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1, "not asked again after output");
+    }
+
+    /// A stream that stalls or breaks in the middle of an event the server wrote with an echoed secret in
+    /// it: the error names how far the stream got, never the event's text (pb-20261203-17).
+    #[tokio::test]
+    async fn a_broken_stream_error_does_not_quote_the_unfinished_event() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16384];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream; x=KSECRET-HEADER\r\ntransfer-encoding: chunked\r\n\r\n29\r\ndata: {\"error\": \"KSECRET-ECHOED\r\n")
+                .await;
+            // then the connection drops
+        });
+        let mut cfg = Config::new(WireFormat::ChatCompletions, format!("http://127.0.0.1:{port}/v1"), "m");
+        cfg.max_retries = 0;
+        let req = Request { messages: vec![Message::user("hi")], ..Default::default() };
+        let err = Client::new(cfg).complete(&req, &CancellationToken::new(), |_| {}).await.unwrap_err();
+        assert!(!err.message.contains("ECHOED") && !err.message.contains("KSECRET"), "{}", err.message);
+        assert!(err.message.contains("stream error") || err.message.contains("bytes"), "{}", err.message);
+    }
+
+    /// Adaptive thinking refused: the text that says so is read before it is dropped, so the request is
+    /// still asked again with a token budget (and the error text, had it been shown, kept no body).
+    #[tokio::test]
+    async fn an_adaptive_thinking_refusal_is_still_retried_with_a_budget() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = bodies.clone();
+        tokio::spawn(async move {
+            for n in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let len = sock.read(&mut buf).await.unwrap_or(0);
+                seen.lock().unwrap().push(String::from_utf8_lossy(&buf[..len]).into_owned());
+                let reply = if n == 0 {
+                    let body = r#"{"error":{"type":"invalid_request_error","message":"adaptive thinking is not supported on this model; KSECRET-ECHOED"}}"#;
+                    format!("HTTP/1.1 400 X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+                } else {
+                    let body = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"m\",\"usage\":{\"input_tokens\":3}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+                    format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+                };
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        let mut cfg = Config::new(WireFormat::Anthropic, format!("http://127.0.0.1:{port}/v1"), "claude-future-x");
+        cfg.effort = Some(Effort::High);
+        cfg.max_output_tokens = Some(8000);
+        cfg.max_retries = 0;
+        let req = Request { messages: vec![Message::user("hi")], ..Default::default() };
+        let res = Client::new(cfg).complete(&req, &CancellationToken::new(), |_| {}).await;
+        assert!(res.is_ok(), "{res:?}");
+        let sent = bodies.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "asked again once");
+        assert!(sent[0].contains("\"adaptive\"") && sent[1].contains("budget_tokens") && !sent[1].contains("\"adaptive\""), "{sent:?}");
+    }
+
     #[tokio::test]
     async fn a_broken_stream_does_not_leak_query_values_into_error_text() {
         use tokio::io::AsyncWriteExt;

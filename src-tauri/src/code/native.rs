@@ -24,6 +24,9 @@ pub struct AppHost {
 pub fn launcher(db: Arc<Db>, data_dir: &Path, team_worker: bool) -> NativeAgent {
     let host = Arc::new(AppHost { db, data_dir: data_dir.to_path_buf(), team_worker });
     Arc::new(move |reader, writer| {
+        // A native session started on any path gets the scratch Claude home and the MCP gate first.
+        #[cfg(test)]
+        crate::test_support::isolate_agent_world();
         let host = host.clone();
         Box::pin(patchbay_agent::serve(host, reader, writer))
     })
@@ -78,6 +81,11 @@ impl Host for AppHost {
         if let Some(s) = engine.idle_timeout_secs.filter(|s| *s > 0) {
             cfg.idle_timeout = std::time::Duration::from_secs(s.into());
         }
+        // Unset: never shorter than the idle timeout (it used to cover the first byte too).
+        cfg.first_byte_timeout = match engine.first_byte_timeout_secs.filter(|s| *s > 0) {
+            Some(s) => std::time::Duration::from_secs(s.min(7200).into()),
+            None => cfg.first_byte_timeout.max(cfg.idle_timeout),
+        };
         Ok(ModelClient {
             client: patchbay_llm::Client::new(cfg),
             system_prefix: providers::system_prefix(&resolved),
@@ -116,6 +124,9 @@ impl Host for AppHost {
                 goal_max_rounds: d.goal_max_rounds,
             },
             claude: agent_claude_config(c, self.team_worker),
+            stable_prefix: e.stable_prefix,
+            // Below 2 every repeat would be stopped before the warning could help.
+            repeat_call_limit: e.repeat_call_limit.filter(|n| *n > 0).map(|n| n.clamp(2, 1000) as usize),
         }
     }
 
@@ -158,6 +169,8 @@ pub fn agent_prompt_preview(
     provider_prefix: Vec<String>,
     minify: Option<bool>,
 ) -> serde_json::Value {
+    #[cfg(test)]
+    crate::test_support::isolate_agent_world();
     let home = patchbay_agent::claude::home();
     let cwd = cwd
         .filter(|p| p.is_dir())
@@ -181,6 +194,8 @@ pub fn agent_prompt_preview(
 pub fn claude_overview(prefs: &crate::prefs::Preferences, cwd: Option<&Path>) -> serde_json::Value {
     use patchbay_agent::claude;
     use serde_json::json;
+    #[cfg(test)]
+    crate::test_support::isolate_agent_world();
     let home = claude::home();
     let home = home.as_deref().filter(|h| h.is_dir());
     let c = &prefs.claude_config;

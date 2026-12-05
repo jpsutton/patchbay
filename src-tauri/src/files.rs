@@ -162,7 +162,7 @@ mod tests {
 
     #[test]
     fn lists_files_and_respects_gitignore() {
-        let dir = std::env::temp_dir().join(format!("pb-files-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb-files", "list");
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::create_dir_all(dir.join("target")).unwrap();
         std::fs::write(dir.join(".gitignore"), "target/\n").unwrap();
@@ -171,7 +171,6 @@ mod tests {
         std::fs::write(dir.join("README.md"), "").unwrap();
         let files = super::list(&dir).unwrap();
         assert_eq!(files, vec!["README.md".to_string(), "src/main.rs".to_string()]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn png(dir: &std::path::Path, name: &str) {
@@ -181,7 +180,7 @@ mod tests {
 
     #[test]
     fn session_image_reads_a_file_inside_the_folder() {
-        let dir = std::env::temp_dir().join(format!("pb-img-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb-img", "inside");
         std::fs::create_dir_all(dir.join("docs")).unwrap();
         png(&dir, "docs/shot.png");
         std::fs::write(dir.join("notes.txt"), "nope").unwrap();
@@ -195,7 +194,6 @@ mod tests {
         assert!(super::session_image(&dir, "notes.txt").is_err());
         assert!(super::session_image(&dir, "https://example.com/a.png").is_err());
         assert!(super::session_image(&dir, "../shot.png").is_err());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A picture source that names another machine's share (or a device path), in any spelling, is
@@ -259,10 +257,10 @@ mod tests {
 
     #[test]
     fn confined_session_image_stays_inside_the_folder() {
-        let dir = std::env::temp_dir().join(format!("pb-img-c-{}", crate::db::new_id()));
-        let outside = std::env::temp_dir().join(format!("pb-img-c-out-{}", crate::db::new_id()));
+        // TestDir removes both folders when it drops, a failed assert included.
+        let dir = crate::test_support::TestDir::new("pb-img", "confined");
+        let outside = crate::test_support::TestDir::new("pb-img", "confined-out");
         std::fs::create_dir_all(dir.join("docs")).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
         png(&dir, "docs/in.png");
         png(&outside, "secret.png");
         let secret = outside.join("secret.png").to_string_lossy().into_owned();
@@ -276,25 +274,21 @@ mod tests {
         assert!(super::session_image(&dir, &secret).is_ok());
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(&outside, dir.join("out")).unwrap();
+            std::os::unix::fs::symlink(&*outside, dir.join("out")).unwrap();
             assert!(super::session_image_confined(&dir, "out/secret.png").is_err());
             std::os::unix::fs::symlink(dir.join("docs"), dir.join("docs-link")).unwrap();
             assert!(super::session_image_confined(&dir, "docs-link/in.png").is_ok());
             // The folder itself reached through a link.
-            std::os::unix::fs::symlink(&dir, outside.join("proj-link")).unwrap();
+            std::os::unix::fs::symlink(&*dir, outside.join("proj-link")).unwrap();
             let via = outside.join("proj-link").to_string_lossy().into_owned();
             assert!(super::session_image_confined(Path::new(&via), "docs/in.png").is_ok());
         }
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]
     fn session_image_decodes_a_space_and_refuses_a_symlink_out() {
-        let dir = std::env::temp_dir().join(format!("pb-img-{}", crate::db::new_id()));
-        let outside = std::env::temp_dir().join(format!("pb-img-out-{}", crate::db::new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
+        let dir = crate::test_support::TestDir::new("pb-img", "spaced");
+        let outside = crate::test_support::TestDir::new("pb-img", "spaced-out");
         png(&dir, "my shot.png");
         png(&outside, "secret.png");
         let spaced = super::session_image(&dir, "my%20shot.png").unwrap();
@@ -306,7 +300,5 @@ mod tests {
             std::os::unix::fs::symlink(outside.join("secret.png"), dir.join("link.png")).unwrap();
             assert_eq!(super::session_image(&dir, "link.png").unwrap(), elsewhere);
         }
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&outside);
     }
 }

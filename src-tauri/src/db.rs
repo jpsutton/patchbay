@@ -304,6 +304,13 @@ END;
     // Who uploaded an attachment: what lets a scoped phone use a file it uploaded before the message
     // that carries it exists.
     "ALTER TABLE attachments ADD COLUMN owner_member TEXT;",
+    // Why an agent created a session: NULL = an ordinary child, `successor` = a desk's replacement for
+    // itself (does not count toward the creator's live cap; at most one unarchived per creator).
+    // Not mesh-synced, like `created_by`.
+    "ALTER TABLE code_sessions ADD COLUMN created_purpose TEXT;",
+    // The root desk of a successor chain (the first desk's id), set on a successor when it is created and
+    // kept if `created_by` is later cleared. Local, not mesh-synced. At most 2 unarchived desks per lineage.
+    "ALTER TABLE code_sessions ADD COLUMN lineage TEXT;",
 ];
 
 pub fn now_ms() -> i64 {
@@ -444,8 +451,35 @@ pub struct ModelParams {
     /// Chat Completions only: send earlier reasoning back as `reasoning_content`. `None` = on;
     /// turn it off for a server that rejects the field.
     pub send_reasoning: Option<bool>,
+    /// Cap on thinking tokens per reply, sent as `reasoning_budget_tokens` on Chat Completions and
+    /// Responses to servers other than OpenAI's (Gufo, llama.cpp). Other formats ignore it.
+    pub reasoning_budget: Option<u32>,
+    /// Fields merged into the top level of every request body, for parameters Patchbay has no
+    /// setting for (`top_k`, `min_p`, `presence_penalty`, `chat_template_kwargs`...). Objects merge
+    /// one level deep; other values replace Patchbay's.
+    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+    /// At most this many requests at once to this model's server (its base URL), across all
+    /// sessions and subagents. `None` = no limit. A local server on one GPU wants 1 or 2.
+    pub max_concurrent: Option<u32>,
+    /// Send the session id as `prompt_cache_key` (Chat Completions and Responses). `None` = on;
+    /// turn it off for a server that rejects unknown fields.
+    pub send_cache_key: Option<bool>,
     pub pricing: Pricing,
 }
+
+/// Body fields `extra_body` may not set: the conversation, the model and the stream are Patchbay's.
+pub const RESERVED_BODY_FIELDS: &[&str] = &[
+    "model",
+    "messages",
+    "input",
+    "contents",
+    "system",
+    "systemInstruction",
+    "system_instruction",
+    "tools",
+    "stream",
+    "stream_options",
+];
 
 /// USD per 1M tokens, used to estimate cost when the provider reports none.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -480,6 +514,24 @@ impl ModelParams {
         }
         if self.max_output_tokens == Some(0) {
             return Err("max output tokens must be positive".into());
+        }
+        if let Some(b) = self.reasoning_budget
+            && b > i32::MAX as u32
+        {
+            return Err("reasoning budget is too large".into());
+        }
+        if let Some(n) = self.max_concurrent
+            && !(1..=64).contains(&n)
+        {
+            return Err("concurrent requests must be between 1 and 64".into());
+        }
+        if let Some(extra) = &self.extra_body {
+            if let Some(k) = extra.keys().find(|k| RESERVED_BODY_FIELDS.contains(&k.as_str())) {
+                return Err(format!("extra body field {k} is set by Patchbay and can't be overridden"));
+            }
+            if serde_json::to_string(extra).map_or(0, |s| s.len()) > 16_384 {
+                return Err("extra body must be under 16 KB".into());
+            }
         }
         if let Some(p) = self.auto_compact_percent
             && !(10..=99).contains(&p)
@@ -693,6 +745,9 @@ pub struct CodeSession {
     #[serde(default)]
     pub created_by: Option<String>,
 }
+
+/// `code_sessions.created_purpose` of a desk's own successor (see `create_agent_session`).
+pub const PURPOSE_SUCCESSOR: &str = "successor";
 
 /// Values `code_sessions.activity` may hold.
 pub const CODE_ACTIVITIES: &[&str] = &["chat", "edit", "commit", "branch", "pr"];
@@ -1425,11 +1480,68 @@ impl Db {
         Ok(s)
     }
 
-    /// Forgets who created `id`, so a session that couldn't be removed stops counting toward its
-    /// creator's cap.
+    /// Detaches `id` from its creator, so a session that couldn't be removed stops counting toward its
+    /// creator's cap and its lineage's. `created_by` is pointed at a row that never exists (`cleared:<id>`),
+    /// NOT set to NULL: NULL reads as "started by a person", depth 0, which would let a retained depth-2
+    /// worker create as a root. The create-depth walk fails closed on a missing creator.
     pub fn clear_code_session_created_by(&self, id: &str) -> Result<()> {
-        self.conn().execute("UPDATE code_sessions SET created_by = NULL WHERE id = ?1", [id])?;
+        self.conn().execute(
+            "UPDATE code_sessions SET created_by = 'cleared:' || ?1, created_purpose = NULL, lineage = NULL WHERE id = ?1",
+            [id],
+        )?;
         Ok(())
+    }
+
+    /// A replacement session (a team restart) takes over `old`'s place in the creation tree: its creator, its
+    /// successor purpose and its lineage. A root hands its own id on as the lineage (even before it has a
+    /// successor), so the replacement and the archived original stay one lineage and the 2-desk cap holds
+    /// across a restore.
+    pub fn inherit_code_session_provenance(&self, old: &str, new: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE code_sessions SET
+                 created_by = (SELECT created_by FROM code_sessions WHERE id = ?1),
+                 created_purpose = (SELECT created_purpose FROM code_sessions WHERE id = ?1),
+                 lineage = COALESCE((SELECT lineage FROM code_sessions WHERE id = ?1), ?1)
+             WHERE id = ?2",
+            params![old, new],
+        )?;
+        Ok(())
+    }
+
+    /// Records that `id` was created as a successor in the lineage rooted at `root` ([`PURPOSE_SUCCESSOR`]).
+    pub fn set_code_session_successor(&self, id: &str, root: &str) -> Result<()> {
+        self.conn().execute("UPDATE code_sessions SET created_purpose = ?2, lineage = ?3 WHERE id = ?1", params![id, PURPOSE_SUCCESSOR, root])?;
+        Ok(())
+    }
+
+    /// The ids of `creator`'s successors that are not archived (running state does not matter).
+    pub fn unarchived_successors_created_by(&self, creator: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut q = conn.prepare("SELECT id FROM code_sessions WHERE created_by = ?1 AND created_purpose = ?2 AND archived_at IS NULL")?;
+        Ok(q.query_map(params![creator, PURPOSE_SUCCESSOR], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The lineage root recorded on `id` (a successor), `None` for a session that never was one.
+    pub fn lineage_of(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.conn().query_row("SELECT lineage FROM code_sessions WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten())
+    }
+
+    /// The unarchived members of the lineage rooted at `root`, the root included. A deleted row is absent,
+    /// so it counts as archived.
+    pub fn unarchived_in_lineage(&self, root: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut q = conn.prepare("SELECT id FROM code_sessions WHERE (id = ?1 OR lineage = ?1) AND archived_at IS NULL ORDER BY created_at, id")?;
+        Ok(q.query_map([root], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Whether `id` was created as a successor.
+    pub fn is_successor(&self, id: &str) -> Result<bool> {
+        let n: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM code_sessions WHERE id = ?1 AND created_purpose = ?2",
+            params![id, PURPOSE_SUCCESSOR],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
     }
 
     /// How many sessions `creator` has created, archived ones included.

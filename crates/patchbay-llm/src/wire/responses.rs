@@ -43,7 +43,11 @@ pub fn body(cfg: &Config, req: &Request) -> Value {
     if !reasoning.is_empty() {
         b["reasoning"] = Value::Object(reasoning);
     }
-    if let Some(k) = &req.cache_key {
+    // OpenAI has no thinking budget and rejects the field; Gufo and llama.cpp read it.
+    if let Some(n) = cfg.reasoning_budget.filter(|_| !cfg.base_url.contains("api.openai.com")) {
+        b["reasoning_budget_tokens"] = json!(n);
+    }
+    if let Some(k) = req.cache_key.as_ref().filter(|_| cfg.send_cache_key) {
         b["prompt_cache_key"] = json!(k);
     }
     let mut tools: Vec<Value> = req
@@ -193,12 +197,11 @@ impl Parser for ResponsesParser {
                 }
             }
             "response.failed" => {
-                let msg = v
-                    .pointer("/response/error/message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("the response failed");
-                let code = v.pointer("/response/error/code").and_then(Value::as_str).map(ToOwned::to_owned);
-                return Err(Error { message: msg.to_owned(), status: None, code, retryable: false, cancelled: false, retry_after: None });
+                let (message, code) = match v.pointer("/response/error") {
+                    Some(e) => super::safe_error("the response failed", e),
+                    None => ("the response failed".to_owned(), None),
+                };
+                return Err(Error { message, status: None, code, retryable: false, cancelled: false, retry_after: None, hints: Hints::default() });
             }
             "error" => {
                 return Err(stream_error(&json!({"error": v.clone()}))
@@ -217,7 +220,7 @@ impl Parser for ResponsesParser {
                 code: None,
                 retryable: true,
                 cancelled: false,
-                retry_after: None,
+                retry_after: None, hints: Hints::default(),
             });
         }
         let has_calls = self.parts.iter().any(|p| matches!(p, Part::ToolCall(_)));

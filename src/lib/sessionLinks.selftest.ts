@@ -1,7 +1,7 @@
 /**
  * Run: node --experimental-strip-types src/lib/sessionLinks.selftest.ts
  */
-import { remarkSessionLinks, resolveSessionRef, sessionOfHref, splitSessionRefs } from "./sessionLinks.ts";
+import { remarkSessionLinks, resolveSessionRef, sessionLabel, sessionOfHref, splitSessionRefs } from "./sessionLinks.ts";
 
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(`sessionLinks selftest failed: ${msg}`);
@@ -59,4 +59,10 @@ assert(p1.children[3].children[0].type === "inlineCode", "an inline-code link ke
 assert(fence.type === "code" && fence.value === A, "a code block is untouched");
 assert(linked.children[0].children[0].type === "text", "no link inside a link");
 assert(unknown.children[0].type === "inlineCode", "unknown inline code is untouched");
+// What "Copy title and id" copies is the tooltip's first line: the title, or "Session" when there is none, then the full id.
+assert(sessionLabel("Fix the build", A) === `Fix the build (${A})`, "title and full id");
+assert(sessionLabel(undefined, A) === `Session (${A})`, "no title");
+assert(sessionLabel("", A) === `Session (${A})`, "an empty title");
+assert(!sessionLabel("x", A).includes("\n"), "one line, so the tooltip's hint line is not copied");
+
 console.log("sessionLinks selftest ok");

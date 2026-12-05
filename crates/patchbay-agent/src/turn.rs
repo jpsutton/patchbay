@@ -220,6 +220,36 @@ pub(crate) fn use_native_search(host: &dyn crate::host::Host, model_id: &str, re
     }
 }
 
+/// The mode the system prompt and the tool list are built for. A stable prefix keeps both as they
+/// are outside plan mode: the conversation says plan mode is on ([`plan_note`]), and `execute`
+/// refuses the tools plan mode does not allow, as it always does.
+pub(crate) fn prompt_mode(settings: &crate::host::Settings, mode: Mode) -> Mode {
+    if settings.stable_prefix { Mode::Default } else { mode }
+}
+
+/// The date the system prompt shows: the session's first under a stable prefix, else today's.
+pub(crate) fn stable_date(settings: &crate::host::Settings, session: &Session) -> Option<String> {
+    settings.stable_prefix.then(|| session.started_on.clone())
+}
+
+/// Under a stable prefix, the note that tells the model plan mode is on, or that it is off again
+/// after the conversation was told it was on. `None` when nothing changed.
+pub(crate) fn plan_note(settings: &crate::host::Settings, session: &Session, mode: Mode) -> Option<Part> {
+    use std::sync::atomic::Ordering;
+    if !settings.stable_prefix {
+        return None;
+    }
+    let p = session.prompts();
+    if mode == Mode::Plan {
+        session.plan_noted.store(true, Ordering::Relaxed);
+        Some(Part::Text(prompt::reminder(&p.msg("plan_mode", &[]))))
+    } else if session.plan_noted.swap(false, Ordering::Relaxed) {
+        Some(Part::Text(prompt::reminder(&p.msg("plan_mode_off", &[]))))
+    } else {
+        None
+    }
+}
+
 /// The tools and the request for the next model call over `messages`. The prompt cache keys on
 /// this exactly, so everything that builds a request for the session's history goes through here:
 /// a refresh of the cache is only a refresh when it matches the real request.
@@ -235,12 +265,13 @@ pub(crate) async fn build_request(
     let registry = registry_for(session).await;
     let mut system = mc.system_prefix.clone();
     let model_name = session.host.models().into_iter().find(|m| m.id == model_id).map(|m| m.name).unwrap_or(model_id.to_owned());
-    let extras = prompt::Extras { claude: settings.claude.clone(), skills: &setup.skills };
-    system.extend(prompt::system_blocks(&session.cwd, &model_name, &settings.instructions, mode, session.prompts(), &extras));
+    let extras = prompt::Extras { claude: settings.claude.clone(), skills: &setup.skills, date: stable_date(&settings, session) };
+    let prompt_mode = prompt_mode(&settings, mode);
+    system.extend(prompt::system_blocks(&session.cwd, &model_name, &settings.instructions, prompt_mode, session.prompts(), &extras));
     let mut request = Request {
         system,
         messages,
-        tools: registry.specs(mode == Mode::Plan, session.prompts()),
+        tools: registry.specs(prompt_mode == Mode::Plan, session.prompts()),
         cache_key: Some(session.id.clone()),
         ..Default::default()
     };
@@ -393,6 +424,7 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
     if let Some(note) = &goal_note {
         parts.push(Part::Text(prompt::reminder(note)));
     }
+    parts.extend(plan_note(&session.host.settings(), &session, mode_now));
     let model_name = {
         let id = session.state.lock().await.model_id.clone();
         session.host.models().into_iter().find(|m| m.id == id).map(|m| m.name).unwrap_or(id)
@@ -436,6 +468,8 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
     let mut goal_seen = 0u64;
     // Context overflow compact-and-retry at most once per turn; a second overflow fails loud.
     let mut overflow_compacted = false;
+    // The same tool call made over and over, for `Settings::repeat_call_limit`.
+    let mut repeats = RepeatWatch::default();
     'steps: for step in 0usize.. {
         if cancel.is_cancelled() {
             return Ok(TurnResult { stop_reason: "cancelled", usage: totals });
@@ -636,10 +670,20 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
             return Ok(TurnResult { stop_reason, usage: totals });
         }
 
+        let repeat = repeats.see(&calls);
         let results = execute(&session, &registry, calls, cut_off, &cancel, "").await;
         let mut parts: Vec<Part> = results.into_iter().map(Part::ToolResult).collect();
         if let Some(r) = reminders(&session, &model_name).await {
             parts.push(r);
+        }
+        let mut looping = None;
+        if let (Some(limit), Some((name, n))) = (settings.repeat_call_limit, repeat) {
+            if n >= limit {
+                looping = Some((name, n));
+            } else if n + 1 == limit {
+                let note = session.prompts().msg("repeated_call", &[("name", &name), ("count", &n.to_string())]);
+                parts.push(Part::Text(prompt::reminder(&note)));
+            }
         }
         let context = session.state.lock().await.context_tokens;
         if let Some(n) = context_note(context, mc.context_window, percent, session.prompts()) {
@@ -652,8 +696,40 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
         if cancel.is_cancelled() {
             return Ok(TurnResult { stop_reason: "cancelled", usage: totals });
         }
+        if let Some((name, n)) = looping {
+            session.text_chunk(
+                "agent_message_chunk",
+                &format!("\n\nStopped: the model made the same {name} call with the same input {n} times in a row."),
+            );
+            return Ok(TurnResult { stop_reason: "end_turn", usage: totals });
+        }
     }
     unreachable!("the step loop only ends by returning")
+}
+
+/// Counts the same tool call (same tool, same input) made again and again across a turn's steps.
+#[derive(Default)]
+pub(crate) struct RepeatWatch {
+    last: Option<String>,
+    count: usize,
+}
+
+impl RepeatWatch {
+    /// Takes one step's calls, in order. Returns the tool and the length of the run of identical
+    /// calls the step ends on, when that run is longer than one.
+    pub(crate) fn see(&mut self, calls: &[ToolCall]) -> Option<(String, usize)> {
+        for c in calls {
+            let key = format!("{}\u{0}{}", c.name, c.arguments);
+            if self.last.as_deref() == Some(key.as_str()) {
+                self.count += 1;
+            } else {
+                self.last = Some(key);
+                self.count = 1;
+            }
+        }
+        let name = calls.last()?.name.clone();
+        (self.count > 1).then_some((name, self.count))
+    }
 }
 
 /// Claude subscription usage in the shape claude-agent-acp reports it (`_claude/rateLimit`), so
@@ -678,7 +754,7 @@ async fn push_user(session: &Session, parts: Vec<Part>) {
 fn card(tool: Option<&Arc<dyn Tool>>, call: &ToolCall, session: &Session) -> Value {
     let (title, kind, locations) = match tool {
         Some(t) => (
-            t.title(&call.arguments),
+            t.title_in(&call.arguments, session),
             t.kind(),
             t.locations(&call.arguments, session),
         ),
@@ -964,6 +1040,29 @@ fn is_protected_component(component: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeat_watch_counts_identical_calls_across_steps() {
+        let call = |name: &str, args: Value| ToolCall { id: "x".into(), name: name.into(), arguments: args, signature: None };
+        let mut w = RepeatWatch::default();
+        assert_eq!(w.see(&[call("Read", json!({"file_path": "a"}))]), None);
+        assert_eq!(w.see(&[call("Read", json!({"file_path": "a"}))]), Some(("Read".into(), 2)));
+        // Two in one step count as two.
+        assert_eq!(w.see(&[call("Read", json!({"file_path": "a"})), call("Read", json!({"file_path": "a"}))]), Some(("Read".into(), 4)));
+        // Other input breaks the run.
+        assert_eq!(w.see(&[call("Read", json!({"file_path": "b"}))]), None);
+        assert_eq!(w.see(&[call("Grep", json!({"pattern": "b"}))]), None);
+        assert_eq!(w.see(&[]), None);
+    }
+
+    #[test]
+    fn a_stable_prefix_builds_plan_mode_like_default_mode() {
+        let mut s = crate::host::Settings::default();
+        assert_eq!(prompt_mode(&s, Mode::Plan), Mode::Plan);
+        s.stable_prefix = true;
+        assert_eq!(prompt_mode(&s, Mode::Plan), Mode::Default);
+        assert_eq!(prompt_mode(&s, Mode::Default), Mode::Default);
+    }
 
     #[test]
     fn native_worker_protected_names_match_case_insensitively() {
@@ -1533,7 +1632,8 @@ mod tests {
         let prompt = json!([{"type": "text", "text": "task prompt"}]);
         let err = run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap_err();
 
-        assert!(err.contains("maximum context length"), "expected overflow error, got: {err}");
+        // The server's words are not kept (pb-20261203-17); the documented code and the status say it.
+        assert!(err.contains("context_length_exceeded") && err.contains("HTTP 400") && !err.contains("maximum context length"), "expected overflow error, got: {err}");
         assert_eq!(request_count.load(Ordering::SeqCst), 3, "must make exactly 3 requests (no loop)");
 
         let _ = server.await;

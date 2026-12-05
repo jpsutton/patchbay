@@ -316,7 +316,7 @@ async fn host_info(state: &AppState, host: Option<String>) -> CmdResult<Value> {
 async fn list_dirs(state: &AppState, path: Option<String>, host: Option<String>) -> CmdResult<Value> {
     match host.filter(|h| h != state.mesh.node_id()) {
         Some(h) => Ok(gateway::on_host(state, &serde_json::json!({ "host": h, "path": path }), "fs.dirs").await?),
-        None => Ok(gateway::list_dirs_local(path.as_deref())?),
+        None => Ok(gateway::list_dirs_local(path.as_deref(), &[])?),
     }
 }
 
@@ -325,7 +325,7 @@ async fn list_dirs(state: &AppState, path: Option<String>, host: Option<String>)
 async fn new_session_options(state: &AppState, host: Option<String>) -> CmdResult<Value> {
     match host.filter(|h| h != state.mesh.node_id()) {
         Some(h) => Ok(gateway::on_host(state, &serde_json::json!({ "host": h }), "code.new_options").await?),
-        None => Ok(gateway::new_session_options_local(state).await?),
+        None => Ok(gateway::new_session_options_local(state, &[]).await?),
     }
 }
 
