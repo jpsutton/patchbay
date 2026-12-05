@@ -55,6 +55,14 @@ export interface ModelParams {
   autoCompactPercent: number | null;
   /** Chat Completions only: send earlier reasoning back as `reasoning_content`. null = on. */
   sendReasoning: boolean | null;
+  /** Cap on thinking tokens, sent as `reasoning_budget_tokens` (Chat Completions, Responses; not OpenAI). */
+  reasoningBudget?: number | null;
+  /** Fields merged into every request body (`top_k`, `min_p`, `chat_template_kwargs`...). */
+  extraBody?: Record<string, unknown> | null;
+  /** At most this many requests at once to this model's server. null = no limit. */
+  maxConcurrent?: number | null;
+  /** Send the session id as `prompt_cache_key`. null = on. */
+  sendCacheKey?: boolean | null;
   pricing: Pricing;
 }
 
@@ -76,6 +84,10 @@ export const emptyParams = (): ModelParams => ({
   reasoningSummary: null,
   autoCompactPercent: null,
   sendReasoning: null,
+  reasoningBudget: null,
+  extraBody: null,
+  maxConcurrent: null,
+  sendCacheKey: null,
   pricing: { input: null, cachedInput: null, cacheWrite: null, output: null },
 });
 
@@ -1096,8 +1108,14 @@ export interface AgentEngine {
   requestRetries: number | null;
   /** Seconds a reply stream may stay silent (default 180). */
   idleTimeoutSecs: number | null;
+  /** Seconds a server may take to send anything (default: the idle timeout, 900 on the local network). */
+  firstByteTimeoutSecs?: number | null;
   /** Default shell command timeout in seconds (default 120). */
   shellTimeoutSecs: number | null;
+  /** Stop a turn after this many identical tool calls in a row. null = off. */
+  repeatCallLimit?: number | null;
+  /** Keep every request's prefix the same all session, for local prompt caches. */
+  stablePrefix?: boolean;
 }
 
 /**
@@ -1213,7 +1231,16 @@ export const defaultPreferences: Preferences = {
     disabledInstructions: [],
     disabledSkills: [],
   },
-  agentEngine: { maxSteps: null, subagentMaxSteps: null, requestRetries: null, idleTimeoutSecs: null, shellTimeoutSecs: null },
+  agentEngine: {
+    maxSteps: null,
+    subagentMaxSteps: null,
+    requestRetries: null,
+    idleTimeoutSecs: null,
+    firstByteTimeoutSecs: null,
+    shellTimeoutSecs: null,
+    repeatCallLimit: null,
+    stablePrefix: false,
+  },
   terminalShell: "",
   terminalFontSize: 13,
   terminalLocalEcho: "auto",

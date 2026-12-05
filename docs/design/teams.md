@@ -41,9 +41,10 @@ its state in `~/.hub/desks/<slug>/` markdown files and its sessions wired togeth
 |---|---|
 | Role | Named instructions plus capabilities, e.g. Advisor. Reusable across teams. |
 | Template | A list of seats, each naming a role and an agent/model. Reusable. |
-| Seat | One slot in a template: role, agent, model, permission mode, count. |
+| Seat | One slot in a template: role, agent, model, permission mode, count, optional lane. |
 | Team | A template bound to a project folder, with its own project rules. |
 | Member | A Code session filling a seat in a team. |
+| Lane | A slice of the ledger with its own coordinator seat and worker pool; seats without a lane are team-wide. |
 | Item | One unit of work on the team's board (a ledger row today). |
 | Decision | A question routed to the advisor and/or the user, with options and a recommendation. |
 
@@ -354,6 +355,43 @@ Known limit: `decision_open` lets a `writes_items` role choose the class. Class 
 no gate, so a role that can write items can pre-resolve its own question. That is acceptable while
 nothing acts on a decision; dispatch must not wait on a decision without a host-side check of who
 opened it and what class it took.
+
+## Lanes (tiered desk)
+
+A template may split the project's ledger into lanes. A seat has an optional `lane` (1-32 letters,
+digits, `-`, `_`). Lanes live inside one team, so the advisor, ship lead, board, export and decision
+queue stay shared.
+
+- **Coordinator seat with a lane** owns that lane. `item_add` stamps the item with the lane;
+  `item_set`, `item_note` (as a writer), `decision_open` (with an item), `dispatch_item` and
+  `member_release` refuse items of another lane or no lane, and `item_set` refuses an `assignee`
+  outside the lane. The check is on the host (`Caller::own_item`), not in role text.
+- **Worker seat with a lane** is that lane's pool. Dispatch fills only a worker seat whose lane
+  equals the item's lane (both none counts). A template cannot save a laned worker seat unless a
+  standing seat that `dispatches` shares the lane.
+- **No lane** (advisor, lead, or a single-desk team's coordinator) is team-wide and unfenced.
+- **Reads stay team-wide**: `item_list`, `item_get` and `team_roster` show every lane, so a
+  coordinator can see a dependency in another lane; it just can't change it.
+- **Shared advisor**: `decision_answer` is not laned. The advisor's prompt names the opening
+  coordinator's lane, and the answer returns to whoever opened the decision.
+- **Addressing**: roles are shared across lane coordinators, so `team_send` also takes a lane seat
+  name (`coordinator-b`) when no role has that name. A bare role name with several holders still
+  asks for a session id. A laned caller may not `team_send` another lane's workers (they answer to
+  their coordinator); coordinators, the advisor and the lead are reachable from every lane.
+- **Fails closed**: if a caller's seat is gone from the template (or the template can't be read), the
+  fenced tools refuse (`Caller::lane_ok`) instead of reading "no lane". To keep that from
+  happening by accident, `save_template` refuses to rename, remove or re-lane a seat with live
+  members (detach them first), and refuses a lane on a seat whose role `decides` (the advisor stays
+  team-wide).
+- Items carry `lane` (`items.lane`, migration 11). The export and board show it; the board filters by lane.
+- Built-in template **Tiered desk (3 lanes)**: shared advisor and ship lead, plus per lane a coordinator
+  and a pool of two workers (lanes `a`, `b`, `c`). Copy it to rename lanes or change counts.
+
+Limits, not fixed: the dispatch rate budget (10 per hour, 40 per day) is per team, so one lane can
+use up the others' budget (per-lane counts need a `dispatches.lane` column); items added by the
+user or a team-wide seat have no lane and no lane coordinator can touch them; the plain
+`send_agent_message` tool is not lane-fenced (only `team_send` is); an older build ignores `lane`
+and leaves lane coordinators unfenced.
 
 ## Team tools
 

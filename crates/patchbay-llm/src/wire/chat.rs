@@ -43,7 +43,11 @@ pub fn body(cfg: &Config, req: &Request) -> Value {
         // OpenAI's effort stops at `xhigh`; other servers take `max` as is.
         b["reasoning_effort"] = json!(if e == Effort::Max && is_openai(cfg) { "xhigh" } else { e.as_str() });
     }
-    if let Some(k) = &req.cache_key {
+    // OpenAI has no thinking budget and rejects the field; Gufo and llama.cpp read it.
+    if let Some(n) = cfg.reasoning_budget.filter(|_| !is_openai(cfg)) {
+        b["reasoning_budget_tokens"] = json!(n);
+    }
+    if let Some(k) = req.cache_key.as_ref().filter(|_| cfg.send_cache_key) {
         b["prompt_cache_key"] = json!(k);
     }
     if !req.tools.is_empty() {
@@ -315,6 +319,35 @@ mod tests {
             p.event(None, e, &mut out).unwrap();
         }
         (out, p.finish().unwrap())
+    }
+
+    #[test]
+    fn local_server_settings_reach_the_body() {
+        let mut req = Request::simple("be brief", "hi");
+        req.cache_key = Some("s1".into());
+        let mut c = cfg();
+        c.reasoning_budget = Some(8192);
+        let mut extra = serde_json::Map::new();
+        extra.insert("top_k".into(), json!(20));
+        extra.insert("chat_template_kwargs".into(), json!({"enable_thinking": true}));
+        extra.insert("stream_options".into(), json!({"include_usage": false}));
+        extra.insert("messages".into(), json!([]));
+        c.extra_body = Some(extra);
+        let b = crate::wire::body(&c, &req);
+        assert_eq!(b["reasoning_budget_tokens"], 8192);
+        assert_eq!(b["prompt_cache_key"], "s1");
+        assert_eq!(b["top_k"], 20);
+        assert_eq!(b["chat_template_kwargs"]["enable_thinking"], true);
+        // Patchbay's own fields are never replaced.
+        assert_eq!(b["stream_options"]["include_usage"], true);
+        assert_eq!(b["messages"].as_array().map(Vec::len), Some(2));
+
+        c.send_cache_key = false;
+        assert!(crate::wire::body(&c, &req).get("prompt_cache_key").is_none());
+        // OpenAI has no budget field and would refuse it.
+        let mut openai = Config::new(WireFormat::ChatCompletions, "https://api.openai.com/v1", "m");
+        openai.reasoning_budget = Some(8192);
+        assert!(body(&openai, &req).get("reasoning_budget_tokens").is_none());
     }
 
     #[test]

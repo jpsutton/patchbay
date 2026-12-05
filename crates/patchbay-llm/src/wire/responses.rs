@@ -43,7 +43,11 @@ pub fn body(cfg: &Config, req: &Request) -> Value {
     if !reasoning.is_empty() {
         b["reasoning"] = Value::Object(reasoning);
     }
-    if let Some(k) = &req.cache_key {
+    // OpenAI has no thinking budget and rejects the field; Gufo and llama.cpp read it.
+    if let Some(n) = cfg.reasoning_budget.filter(|_| !cfg.base_url.contains("api.openai.com")) {
+        b["reasoning_budget_tokens"] = json!(n);
+    }
+    if let Some(k) = req.cache_key.as_ref().filter(|_| cfg.send_cache_key) {
         b["prompt_cache_key"] = json!(k);
     }
     let mut tools: Vec<Value> = req

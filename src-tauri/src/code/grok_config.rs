@@ -251,6 +251,7 @@ mod tests {
                 auto_compact_percent: Some(70),
                 send_reasoning: None,
                 pricing: Pricing::default(),
+                ..Default::default()
             },
         })
         .unwrap();

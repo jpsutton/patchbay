@@ -273,7 +273,10 @@ fn classify_worker(
 ) -> Result<WorkerClass> {
     let known = known_before_stop || super::allow::daemon_knows_worker_session(&session.id)
         || manager.process_launched_as_worker(&session.id)
-        || db.worker_provenance_claimed(&session.id)?.is_some();
+        || db.worker_provenance_claimed(&session.id)?.is_some()
+        // A worker another computer recorded and synced (pb-20261124-09): recognition only. Its local claim
+        // is absent, so a taken-over worker never gets a fresh-start claim here (see `claim_fresh_worker_start`).
+        || db.worker_provenance_synced(&session.id)?;
     if known { return Ok(WorkerClass::Worker); }
     let lookup = || -> Result<bool> {
         if !data_dir.join("teams.db").is_file() { bail!("team history unavailable"); }
@@ -599,12 +602,14 @@ fn plan(state: &AppState, desk: &str, args: &Value) -> Result<Plan> {
         bail!("dispatch works only from a session running on this computer");
     }
     let item = tdb.item(&c.team.id, s("itemId").ok_or_else(|| anyhow!("itemId is required"))?)?;
+    c.own_item(&item)?;
     if !matches!(item.status.as_str(), "noticed" | "triaged" | "blocked") {
         bail!("{} is {}; only noticed, triaged or blocked items can be dispatched", item.id, item.status);
     }
     let tpl = tdb.template(&c.team.template_id)?;
     let roles = tdb.roles()?;
-    let is_pool = |seat: &Seat| roles.iter().any(|r| r.id == seat.role_id && !r.standing);
+    // A worker seat serves the item's lane: same lane, or no lane on both.
+    let is_pool = |seat: &Seat| roles.iter().any(|r| r.id == seat.role_id && !r.standing) && seat.lane == item.lane;
     let seat = match s("seat") {
         Some(name) => tpl.seats.iter().find(|x| x.seat == name).ok_or_else(|| anyhow!("the template has no seat {name}"))?,
         None => {
@@ -617,7 +622,7 @@ fn plan(state: &AppState, desk: &str, args: &Value) -> Result<Plan> {
         }
     };
     if !is_pool(seat) {
-        bail!("seat {} is a standing seat; dispatch fills worker seats only", seat.seat);
+        bail!("seat {} is not a worker seat for this item's lane ({}); dispatch fills worker seats of that lane only", seat.seat, item.lane.as_deref().unwrap_or("none"));
     }
     // Only the seat's own agent or one of its listed choices, never what the item text suggests.
     let (agent, model) = check_seat_agent(&c.team.template_id, seat, s("agent"), s("model"))?;
@@ -1153,6 +1158,7 @@ pub async fn member_release(state: &AppState, desk: &str, args: &Value) -> Resul
         }
         let item_id = tdb.dispatch_item_of(&worker)?.ok_or_else(|| anyhow!("no item recorded for {worker}"))?;
         let item = tdb.item(&c.team.id, &item_id)?;
+        c.own_item(&item)?;
         if !matches!(item.status.as_str(), "done" | "dropped" | "awaiting-review") {
             bail!("{} is {}; a worker is released once its item is done, dropped or awaiting-review", item.id, item.status);
         }

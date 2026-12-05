@@ -107,7 +107,7 @@ pub fn build(req: &PreviewRequest) -> Preview {
 pub fn build_in(home: Option<&Path>, req: &PreviewRequest) -> Preview {
     let p = Prompts::new(req.minify);
     let setup = Setup::load_from(home, req.config, req.cwd);
-    let extras = Extras { claude: req.config.clone(), skills: &setup.skills };
+    let extras = Extras { claude: req.config.clone(), skills: &setup.skills, date: None };
     let actual = prompt::sections(home, req.cwd, req.model_name, req.instructions, Mode::Default, p, &extras);
     let find = |id: &str| actual.iter().find(|s| s.id == id);
 
