@@ -535,8 +535,6 @@ mod tests {
         assert_eq!(reset_seconds(1_794_449_520_000), 1_794_449_520);
     }
 
-    /// `try again at H:MM AM/PM` is the NEXT occurrence of that local time: later today, or
-    /// tomorrow when it already passed (across midnight), in the zone given.
     /// The exact message Codex sent for a usage limit: the clock text is read past the links in front of it, as the next
     /// occurrence of 1:44 PM local (a later time is today, an earlier or equal one tomorrow).
     #[test]
@@ -551,6 +549,8 @@ mod tests {
         assert_eq!(parse_local_reset("You've hit your usage limit.", local(10, 0), tz), None, "no time given");
     }
 
+    /// `try again at H:MM AM/PM` is the NEXT occurrence of that local time: later today, or
+    /// tomorrow when it already passed (across midnight), in the zone given.
     #[test]
     fn the_reset_clock_text_is_the_next_occurrence_across_midnight() {
         let day = 1_794_441_600; // a UTC midnight

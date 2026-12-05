@@ -5893,6 +5893,10 @@ for line in sys.stdin:
         assert_eq!(failure_kind(&e(json!({ "codexErrorInfo": "You hit your limit" }))).0, "rpc_-32603");
         assert_eq!(failure_kind(&e(json!({ "codexErrorInfo": "ABC" }))).0, "rpc_-32603");
         assert_eq!(failure_kind(&super::acp::Error::new(-32603, "Internal error")), ("rpc_-32603".to_owned(), None));
+        // A camelCase rate limit is a limit too (the re-wake keys on the snake_case name).
+        let (kind, _) = failure_kind(&e(json!({ "codexErrorInfo": "rateLimitExceeded" })));
+        assert_eq!(kind, "rate_limit_exceeded");
+        assert!(crate::turn_failure::is_limit_kind(&kind));
         // Other camelCase codes keep their own name.
         assert_eq!(failure_kind(&e(json!({ "codexErrorInfo": "httpConnectionFailed" }))).0, "http_connection_failed");
     }
