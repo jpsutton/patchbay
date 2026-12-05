@@ -5778,6 +5778,45 @@ async fn a_notice_that_cannot_be_delivered_is_logged_with_its_kind() {
     assert!(!log_text(&log).contains("SECRET-BODY") && !lines[0].contains("crashed"), "no message text in the log");
 }
 
+/// pb-20261205-25: a session whose turns keep failing tells one sender a few times, then once that
+/// further notices are suppressed, then nothing, through the real notify path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_failure_notices_to_one_sender_are_capped_then_one_suppression_line_then_silence() {
+    let n = node("alpha-notice-cap");
+    let nid = n.state.mesh.node_id().to_owned();
+    let (failing, sender, mut rx) = delivery_pair(&n);
+    let ended = |i: usize| turn_failure::TurnEnded {
+        session_id: failing.id.clone(),
+        turn_id: format!("t{i}"),
+        outcome: "error",
+        messages: vec![turn_failure::TurnMessage { id: format!("m{i}"), origin: format!("agent:{nid}:{}", sender.id), text: "do it".into() }],
+        tool_calls: 0,
+        failure: Some(turn_failure::Failure { kind: "crash".into(), resets_at: None }),
+    };
+    let mut got: Vec<Option<String>> = Vec::new();
+    for i in 0..turn_failure::RATE_MAX as usize + 3 {
+        let wait = Duration::from_secs(if i <= turn_failure::RATE_MAX as usize { 10 } else { 1 });
+        let (_, text) = tokio::join!(crate::notify_turn_failure(&n.state, ended(i)), async {
+            match tokio::time::timeout(wait, rx.recv()).await {
+                Ok(Some(code::acp::AgentCmd::Prompt { msg, reply, .. })) => {
+                    reply.unwrap().send(Ok(code::acp::Delivery::Sent)).unwrap();
+                    Some(msg.text)
+                }
+                _ => None,
+            }
+        });
+        got.push(text);
+    }
+    let cap = turn_failure::RATE_MAX as usize;
+    for (i, t) in got.iter().take(cap).enumerate() {
+        let t = t.as_deref().unwrap_or_else(|| panic!("notice {i} was not sent"));
+        assert!(t.contains(turn_failure::NOTICE_TAG) && !t.contains("suppressed"), "{t}");
+    }
+    let line = got[cap].as_deref().expect("the first notice over the cap is the suppression line");
+    assert!(line.contains(turn_failure::NOTICE_TAG) && line.contains("are suppressed for"), "{line}");
+    assert!(got[cap + 1..].iter().all(Option::is_none), "nothing is sent after the suppression line: {got:?}");
+}
+
 /// pb-20261107-30 (advisor condition 2, NO LOOP): once the quit guard is set, deliveries to
 /// a session being stopped are refused and the SENDER is told — a woken sender replying into
 /// the shutdown must not start work that extends it.

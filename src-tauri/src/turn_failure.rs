@@ -229,6 +229,69 @@ impl SentNotices {
     }
 }
 
+/// Notices one failing session may send one sender in a window (pb-20261205-25). A backstop that
+/// does not read the notice text or its id, so it holds whatever shape a wrapper takes and across
+/// computers, where each node has its own id book.
+pub const RATE_MAX: u32 = 3;
+/// The window, in seconds, counted from the pair's first notice.
+pub const RATE_WINDOW_SECS: u64 = 600;
+
+/// What to do with the next notice for a pair.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Admit {
+    /// Under the cap: send it.
+    Send,
+    /// The first one over the cap: send ONE line saying notices are suppressed for this long.
+    Suppress { remaining_secs: u64 },
+    /// Over the cap and already told: send nothing until the window ends.
+    Silent,
+}
+
+struct Pair {
+    start: u64,
+    sent: u32,
+    told: bool,
+}
+
+/// Per (failing session, sender session) notice counts, bounded: oldest pair out, like the id ring.
+/// A pair that falls out starts a fresh window, which only ever allows a few more notices.
+#[derive(Default)]
+struct PairRates {
+    order: VecDeque<(String, String)>,
+    map: HashMap<(String, String), Pair>,
+}
+
+impl PairRates {
+    /// Pairs kept. One entry per pair that has recently had a failing turn: far above any live
+    /// mesh, flat over a node's lifetime.
+    const CAP: usize = 1024;
+
+    fn admit(&mut self, failing: &str, sender: &str, now: u64) -> Admit {
+        let key = (failing.to_owned(), sender.to_owned());
+        if !self.map.contains_key(&key) {
+            self.order.push_back(key.clone());
+            while self.order.len() > Self::CAP {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.map.remove(&oldest);
+                }
+            }
+        }
+        let pair = self.map.entry(key).or_insert(Pair { start: now, sent: 0, told: false });
+        if now >= pair.start.saturating_add(RATE_WINDOW_SECS) {
+            *pair = Pair { start: now, sent: 0, told: false };
+        }
+        if pair.sent < RATE_MAX {
+            pair.sent += 1;
+            Admit::Send
+        } else if !pair.told {
+            pair.told = true;
+            Admit::Suppress { remaining_secs: pair.start + RATE_WINDOW_SECS - now }
+        } else {
+            Admit::Silent
+        }
+    }
+}
+
 /// What the router has already done, so a message gets one notice and one re-wake at most.
 #[derive(Default)]
 pub struct NoticeBook {
@@ -240,6 +303,8 @@ pub struct NoticeBook {
     /// keep failing ping-pong notices at each other until one of them answers the keychain).
     /// Bounded, and per node: across computers only the text guard stands.
     sent_notices: Mutex<SentNotices>,
+    /// How many notices each (failing session, sender session) pair has had this window.
+    rates: Mutex<PairRates>,
 }
 
 impl NoticeBook {
@@ -258,6 +323,12 @@ impl NoticeBook {
     /// bounce one back (the loop guard's id half).
     pub fn was_notice(&self, message_id: &str) -> bool {
         self.sent_notices.lock().unwrap().contains(message_id)
+    }
+
+    /// Whether a notice from failing session `failing` to `sender` may go out at `now` (epoch
+    /// seconds): at most [`RATE_MAX`] per window, then one suppression line, then nothing.
+    pub fn admit_notice(&self, failing: &str, sender: &str, now: u64) -> Admit {
+        self.rates.lock().unwrap().admit(failing, sender, now)
     }
 
     /// True the first time for this message AND this text to this session: one re-wake at most. The
@@ -304,6 +375,19 @@ pub fn notice_json(message_id: &str, target_id: &str, title: &str, failure: &Fai
             "Your message {message_id} to session '{title}' ({target_id}) was delivered but its turn failed ({}) and did not complete. {tail}",
             failure.kind
         ),
+    })
+}
+
+/// The one line a sender gets when a failing session's notices to it pass the cap. It carries the
+/// notice tag, so the loop guard treats it as a notice.
+pub fn suppressed_json(target_id: &str, title: &str, remaining_secs: u64) -> serde_json::Value {
+    let left = if remaining_secs >= 60 { format!("{} min", remaining_secs.div_ceil(60)) } else { format!("{remaining_secs} s") };
+    serde_json::json!({
+        "type": NOTICE_TAG,
+        "suppressed": true,
+        "targetSessionId": target_id,
+        "targetTitle": title,
+        "message": format!("further turn-failure notices from '{title}' ({target_id}) are suppressed for {left}"),
     })
 }
 
@@ -487,6 +571,65 @@ mod tests {
         );
         assert!(wrap("Desk\n\nline2", "body").contains("'Desk  line2'"), "control characters become spaces");
         assert!(wrap("Desk\r\ntab\tout", "body").contains("'Desk  tab out'"), "and so do CR and tab");
+    }
+
+    /// pb-20261205-25: the backstop. Three notices pass, the next is the one suppression line, the
+    /// rest send nothing, and the window ending allows notices again.
+    #[test]
+    fn a_pair_gets_a_few_notices_then_one_suppression_line_then_silence_until_the_window_ends() {
+        let b = NoticeBook::default();
+        let t0 = 1_000;
+        for i in 0..RATE_MAX {
+            assert_eq!(b.admit_notice("failing", "sender", t0 + u64::from(i)), Admit::Send, "notice {i}");
+        }
+        assert_eq!(b.admit_notice("failing", "sender", t0 + 100), Admit::Suppress { remaining_secs: RATE_WINDOW_SECS - 100 });
+        for dt in [101, 200, 599] {
+            assert_eq!(b.admit_notice("failing", "sender", t0 + dt), Admit::Silent, "silent at +{dt}");
+        }
+        assert_eq!(b.admit_notice("failing", "sender", t0 + RATE_WINDOW_SECS), Admit::Send, "the window ended");
+        assert_eq!(b.admit_notice("failing", "sender", t0 + RATE_WINDOW_SECS + 1), Admit::Send);
+    }
+
+    /// Each (failing session, sender session) pair has its own count, in either direction.
+    #[test]
+    fn rate_counts_are_per_pair() {
+        let b = NoticeBook::default();
+        for _ in 0..RATE_MAX {
+            assert_eq!(b.admit_notice("a", "b", 10), Admit::Send);
+        }
+        assert!(matches!(b.admit_notice("a", "b", 10), Admit::Suppress { .. }));
+        assert_eq!(b.admit_notice("a", "c", 10), Admit::Send, "another sender");
+        assert_eq!(b.admit_notice("d", "b", 10), Admit::Send, "another failing session");
+        assert_eq!(b.admit_notice("b", "a", 10), Admit::Send, "the reverse pair");
+    }
+
+    /// The pair map is bounded: the oldest pair goes first, and an evicted pair simply starts over.
+    #[test]
+    fn the_pair_map_is_bounded() {
+        let mut r = PairRates::default();
+        for _ in 0..RATE_MAX {
+            assert_eq!(r.admit("first", "s", 10), Admit::Send);
+        }
+        assert!(matches!(r.admit("first", "s", 10), Admit::Suppress { .. }));
+        for i in 0..PairRates::CAP + 10 {
+            r.admit(&format!("f{i}"), "s", 10);
+        }
+        assert_eq!((r.map.len(), r.order.len()), (PairRates::CAP, PairRates::CAP), "one ring's worth of pairs");
+        assert_eq!(r.admit("first", "s", 10), Admit::Send, "the oldest pair was dropped and starts a fresh window");
+    }
+
+    /// The suppression line carries the tag, so the loop guard takes it for a notice whatever wraps it,
+    /// and it says how long.
+    #[test]
+    fn the_suppression_line_is_a_notice_and_says_for_how_long() {
+        let j = suppressed_json("sess-1", "Worker", 500);
+        let text = format!("{NOTICE_TAG} {j}");
+        assert!(is_notice_text(&text));
+        assert!(is_notice_text(&crate::agent_messaging::peer_prompt_text("Worker", "sess-1", "LT02", "node-a", &text)));
+        assert_eq!(j["suppressed"], true);
+        let m = j["message"].as_str().unwrap();
+        assert!(m.starts_with("further turn-failure notices from 'Worker'") && m.ends_with("are suppressed for 9 min"), "{m}");
+        assert!(suppressed_json("s", "t", 42)["message"].as_str().unwrap().ends_with("suppressed for 42 s"));
     }
 
     #[test]

@@ -3799,6 +3799,19 @@ async fn notify_turn_failure(state: &AppState, ended: turn_failure::TurnEnded) {
         if !state.turn_notices.first_notice(&m.id) {
             continue;
         }
+        // The backstop that needs neither the text nor the id: a few notices per pair per window.
+        match state.turn_notices.admit_notice(target_id, sender_session, now_secs()) {
+            turn_failure::Admit::Send => {}
+            turn_failure::Admit::Silent => continue,
+            turn_failure::Admit::Suppress { remaining_secs } => {
+                let notice = turn_failure::suppressed_json(target_id, &title, remaining_secs);
+                let text = format!("{} {notice}", turn_failure::NOTICE_TAG);
+                let sent = send_agent_message(state, state.mesh.node_id(), target_id, sender_session, &text).await;
+                mark_notice_sent(&state.turn_notices, &sent);
+                note_notice_failure(state, sender_session, target_id, sent);
+                continue;
+            }
+        }
         let rewake_at = match failure.resets_at.map(turn_failure::reset_seconds) {
             Some(at) if may_rewake && !m.text.is_empty() && state.turn_notices.first_rewake(&m.id, target_id, &m.text) => {
                 let at = at.max(now_secs()) + u64::from(rand::random::<u8>() % 61);
