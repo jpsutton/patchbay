@@ -13,7 +13,9 @@ build-lease (weight 6, label `patchbay:<worktree>:gate`) around the docker run o
 counts gates (pb-20261205-24). The order is: gate lock, then lease, then docker (gates serialize on the lock anyway, so
 a gate queued for the lease blocks nothing that could have run). The lease wait is bounded by
 PATCHBAY_GATE_LEASE_TIMEOUT (default 1800 s). A lease wait that times out (build-lease exit 75) FAILs loudly; a missing
-build-lease.sh (CI, other machines) is said on stderr and the gate runs unleased. Docker is addressed
+build-lease.sh (CI, other machines) is said on stderr and the gate runs unleased: the build-lease is optional machine
+tooling, not a project requirement. PATCHBAY_BUILD_LEASE naming a path that is missing or not executable, or a
+PATCHBAY_GATE_LEASE_TIMEOUT that is not a number of seconds >= 0, FAILs before anything starts. Docker is addressed
 through DOCKER_CONTEXT (default colima-<profile>). The colima profile is started when stopped and
 never stopped.
 
@@ -44,6 +46,7 @@ import os
 import re
 import shlex
 import shutil
+import math
 import signal
 import subprocess
 import sys
@@ -159,6 +162,23 @@ def lease_timeout():
     return int(float(os.environ.get("PATCHBAY_GATE_LEASE_TIMEOUT") or 1800))
 
 
+def lease_config_error():
+    """Why the lease settings cannot be used, as a verdict reason, or None. Checked once, before anything starts, so a
+    bad value is a FAIL line and never a traceback halfway through a run."""
+    raw = os.environ.get("PATCHBAY_GATE_LEASE_TIMEOUT")
+    if raw:
+        try:
+            seconds = float(raw)
+        except ValueError:
+            seconds = None
+        if seconds is None or not math.isfinite(seconds) or seconds < 0:
+            return "PATCHBAY_GATE_LEASE_TIMEOUT is not a number of seconds >= 0; nothing ran"
+    given = os.environ.get("PATCHBAY_BUILD_LEASE")
+    if given and not (os.path.isfile(given) and os.access(given, os.X_OK)):  # empty = off; unset falls back to the default
+        return "build-lease not runnable; nothing ran"
+    return None
+
+
 def lease_argv(tool, repo, flag, cmd):
     """`cmd` under one build-lease. `flag` is created once the lease is granted and the command starts."""
     label = f"patchbay:{Path(repo).name}:gate"
@@ -166,6 +186,7 @@ def lease_argv(tool, repo, flag, cmd):
             sys.executable, "-c", _GRANTED, flag, *cmd]
 
 
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 _CHILDREN = []  # the docker/lease child while it runs, so a signal can stop it
 _LEASE_DIRS = []  # temp dirs holding the lease "granted" flag
 
@@ -211,8 +232,14 @@ def kill_children(in_handler=False):
 def run_child(argv, env, input_text):
     """Run argv with input_text on stdin in its own process group, so a SIGTERM to the gate (or Ctrl-C) can stop a
     lease that is still waiting as well as a running container. Returns the exit code."""
-    p = subprocess.Popen(argv, env=env, stdin=subprocess.PIPE, text=True, start_new_session=True)
-    _CHILDREN.append(p)
+    # The stop signals wait until the child is in _CHILDREN: delivered between Popen and the append, the handler would
+    # find nothing to stop and a queued lease would outlive the gate. A blocked signal is delivered on unmask.
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+    try:
+        p = subprocess.Popen(argv, env=env, stdin=subprocess.PIPE, text=True, start_new_session=True)
+        _CHILDREN.append(p)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
     try:
         p.communicate(input_text)
     except BaseException:
@@ -388,6 +415,9 @@ def main():
     ap.add_argument("--colima-profile", default="patchbay-ci")
     args = ap.parse_args()
     repo = Path(args.repo).resolve()
+    bad = lease_config_error()
+    if bad:
+        return verdict("FAIL", t0, bad)
     global TREE
     try:
         files = tree_files(repo)
@@ -437,7 +467,7 @@ def main():
         os._exit(143)
 
     # SIGINT too: the child has its own session now, so Ctrl-C no longer reaches docker by itself.
-    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+    for sig in STOP_SIGNALS:
         signal.signal(sig, kill_container)
     docker_run = ["docker", "run", "--rm", "-i", "--name", name, "-v", f"{repo}:/src:ro", "-v", f"{VOLUMES[0]}:/cache/cargo",
                   "-v", f"{VOLUMES[1]}:/cache/target", "-e", "CARGO_TARGET_DIR=/cache/target",
@@ -453,12 +483,21 @@ def main():
         flag = os.path.join(lease_dir, "granted")
         print(f"linux: taking a build-lease (weight {LEASE_WEIGHT}, waits up to {lease_timeout()}s; the target lock stays held "
               "meanwhile, build-lease prints the holders if it must wait)", flush=True)
+    not_runnable = False
     try:
         rc = run_child(lease_argv(tool, repo, flag, docker_run) if tool else docker_run, env, files)
         timed_out = lease_timed_out(tool, rc, flag)  # before the flag's directory goes
+    except OSError:
+        if tool is None:
+            raise
+        not_runnable = True  # the lease tool passed the early check but could not start (a bad interpreter line)
     finally:
         slot.close()
         kill_children()  # no child is left here; this removes the lease temp dirs on every path
+    if not_runnable:
+        target_lock.close()
+        print(f"linux: {tool} could not be started; the gate did not run.", file=sys.stderr, flush=True)
+        return verdict("FAIL", t0, "build-lease not runnable; nothing ran")
     if timed_out:
         target_lock.close()
         print("linux: build-lease timed out waiting for capacity (exit 75); the gate did not run. "
