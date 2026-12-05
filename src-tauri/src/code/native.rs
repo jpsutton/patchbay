@@ -263,6 +263,10 @@ mod tests {
             ("{", "malformed"),
             (r#"{"maxConcurrent":"PARAMS_SECRET"}"#, "invalid types"),
             (r#"{"extraBody":{"instructions":"PARAMS_SECRET"}}"#, "instructions"),
+            // A credential-like key name is refused with its path; the value is never in the text.
+            (r#"{"extraBody":{"api_key":"PARAMS_SECRET"}}"#, "extra body field api_key looks like a credential"),
+            (r#"{"extraBody":{"chat_template_kwargs":{"Authorization":"PARAMS_SECRET"}}}"#, "chat_template_kwargs.Authorization"),
+            (r#"{"extraBody":{"a":[{"accessToken":"PARAMS_SECRET"}]}}"#, "a[0].accessToken"),
             (oversized.as_str(), "16 KB"),
             (r#"{"maxConcurrent":0}"#, "concurrent requests"),
             (r#"{"maxConcurrent":65}"#, "concurrent requests"),
