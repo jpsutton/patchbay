@@ -8530,6 +8530,71 @@ async fn a_limited_phone_cannot_fork_its_way_to_an_agent_it_may_not_start() {
     assert_eq!(forks(), 1);
 }
 
+/// David, row pb-20261202-16, 'DAVID DECIDED 2026-12-05 view only': a limited phone may view, stop and cancel an
+/// EXISTING session whose stored agent is not on the allowed list, and nothing else (prompt, steer, queue, answer
+/// prompts, switch model). Judged on the computer running the session, also for a call relayed through a gateway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_limited_phone_may_only_view_stop_and_cancel_a_session_on_an_agent_it_may_not_use() {
+    let (a, b) = (node("alpha-viewonly"), node("bravo-viewonly"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let (_p, pid) = scoped_phone(&a, "own", "own-viewonly").await;
+    until("B holds the record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let mine = |agent: &str| {
+        let s = b.state.db.create_code_session(&cwd, None, agent, "default").unwrap();
+        b.state.db.set_code_session_owner(&s.id, &format!("phone:{pid}")).unwrap();
+        b.state.db.set_code_session_host(&s.id, &bn, &s.cwd, None).unwrap();
+        s.id
+    };
+    let (bad, good) = (mine("claude-code"), mine("grok"));
+    until("A holds both", 10, || host_of(&a, &bad).is_some() && host_of(&a, &good).is_some()).await;
+    let steering = [
+        ("code.start", json!({})),
+        ("code.prompt", json!({ "text": "hi" })),
+        ("code.unqueue", json!({ "promptId": "x" })),
+        ("code.send_now", json!({ "promptId": "x" })),
+        ("code.set_model", json!({ "modelId": "m" })),
+        ("code.rewind", json!({ "ordinal": 0 })),
+        ("code.permission", json!({ "requestId": "r" })),
+        ("code.question", json!({ "requestId": "r", "answers": [] })),
+    ];
+    let host_call = |id: &str, method: &str, extra: &Value| {
+        let mut p = extra.clone();
+        p["id"] = json!(id);
+        p["origin"] = json!(pid);
+        p["scope"] = json!("own");
+        let (a, bn, method) = (a.state.mesh.clone(), bn.clone(), method.to_owned());
+        async move { a.rpc(&bn, &method, p).await }
+    };
+    for (method, extra) in &steering {
+        // Straight to the host (past the gateway), and through the gateway's relay.
+        let e = format!("{:#}", host_call(&bad, method, extra).await.expect_err(method));
+        assert!(e.contains("you can view it, stop it or cancel its work, nothing else"), "{method}: {e}");
+        let mut inner = extra.clone();
+        inner["id"] = json!(bad);
+        let e = gw(&a, &pid, "remote.code", json!({ "method": method, "params": inner })).await.expect_err(method);
+        assert!(format!("{e:#}").contains("nothing else"), "{method} via the gateway: {e:#}");
+        // The same call on a session whose agent is allowed is not turned away for its agent.
+        if let Err(e) = host_call(&good, method, extra).await {
+            assert!(!format!("{e:#}").contains("nothing else"), "{method} on an allowed agent: {e:#}");
+        }
+    }
+    // Viewing, stopping and cancelling stay open.
+    for method in ["code.stop", "code.cancel", "code.is_running", "code.attach", "code.commands"] {
+        if let Err(e) = host_call(&bad, method, &json!({})).await {
+            assert!(!format!("{e:#}").contains("nothing else"), "{method} is refused as view-only: {e:#}");
+        }
+    }
+    // One refusal type for creating, forking and driving.
+    let created = crate::gateway::limited_agent_allowed(&a.state.db, Some("claude-code")).unwrap_err();
+    assert!(created.downcast_ref::<crate::gateway::LimitedAgentRefused>().is_some(), "{created:#}");
+    let driven = crate::gateway::limited_may_steer(&b.state.db, &bad).unwrap_err();
+    assert!(driven.downcast_ref::<crate::gateway::LimitedAgentRefused>().is_some(), "{driven:#}");
+}
+
 /// Wait for `n` to be connected to `peer` again after a restart.
 async fn reconnected(n: &Node, peer: &str) {
     until("reconnected", 40, || n.state.mesh.connected(peer)).await;
@@ -8597,6 +8662,38 @@ async fn a_computer_without_scope_hops_is_refused_and_dropped_while_a_scoped_pho
     b.state.mesh.stop();
     b.state.mesh.start();
     reconnected(&a, &bn).await;
+}
+
+/// Codex round 4: a computer's Hello is checked before its session is inserted. A scoped record stored in between
+/// finds no session to drop, and the late session must not stay (the post-insert `drop_unsupporting_sessions`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_whose_hello_passed_before_a_scoped_record_is_dropped_when_it_is_inserted() {
+    let (a, b) = (node("alpha-race"), node("bravo-race"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    b.state.mesh.stop();
+    until("B drops", 15, || !a.state.mesh.connected(&bn)).await;
+    let p = phone();
+    let pid = join_remote(&a, &p, "limited-race").await;
+    a.state.mesh.approve(&pid).await.unwrap();
+    until("phone is a member", 10, || p.client.is_member()).await;
+    // B comes back without scope-hops: no scoped record yet, so its Hello passes; A holds its session before insertion.
+    let (reached, release) = a.state.mesh.hold_next_session_for_test();
+    let (inserted, finish) = a.state.mesh.hold_next_session_after_insert_for_test();
+    b.state.mesh.pretend_pre_hops(true);
+    b.state.mesh.start();
+    tokio::time::timeout(Duration::from_secs(20), reached.notified()).await.expect("B's session reached A and was held");
+    // The scoped record arrives while it is held: there is no session of B's to drop yet.
+    a.state.mesh.sync_in_scoped_record_for_test(&pid, "own");
+    assert!(!a.state.mesh.connected(&bn));
+    release.notify_one();
+    // Inserted and judged again BEFORE its loop (and so any sync, which would end it on its own) has started:
+    // told to end right there, not by something later.
+    tokio::time::timeout(Duration::from_secs(20), inserted.notified()).await.expect("the session was inserted");
+    assert_eq!(a.state.mesh.session_cancelled_for_test(&bn), Some(true), "the late session was left standing beside a scoped phone");
+    finish.notify_one();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(!a.state.mesh.connected(&bn), "a computer without the bit stayed connected beside a scoped phone");
 }
 
 /// PR 4 note 4: a computer that announces member-scopes without scope-hops is refused at the door of a mesh that has a

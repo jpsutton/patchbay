@@ -71,6 +71,8 @@ impl AgentKind {
     /// decision (row pb-20261202-16, 2026-12-04): Grok, OpenCode, Kilo (they act on nothing without asking) and Patchbay's
     /// own agent (it reads and searches inside the project unprompted, and says so). Every other agent acts on
     /// something without asking whatever the approval mode (`ApprovalSetup::gaps`), outside what a limited phone can see.
+    /// David, row pb-20261202-16, 'DAVID DECIDED 2026-12-05 view only': the same list also says which EXISTING sessions
+    /// a limited phone may drive; on any other agent's session it may view, stop and cancel, nothing else.
     /// Exhaustive on purpose: a new agent does not compile until someone decides.
     pub(crate) fn allowed_for_limited(self) -> bool {
         match self {
@@ -3023,8 +3025,8 @@ time.sleep(60)
         }
     }
 
-    /// David's decision (row pb-20261202-16, 2026-12-04): a phone limited to a scope may start Grok, OpenCode, Kilo and
-    /// Patchbay's own agent. Pinned against `ApprovalSetup::for_agent`: an agent whose gap list changes, or a new agent,
+    /// David's decision (row pb-20261202-16, 2026-12-04; 'DAVID DECIDED 2026-12-05 view only' for existing sessions): a
+    /// phone limited to a scope may start, and drive, Grok, OpenCode, Kilo and Patchbay's own agent. Pinned against `ApprovalSetup::for_agent`: an agent whose gap list changes, or a new agent,
     /// fails here until the list is decided again.
     #[test]
     fn a_limited_phone_may_start_only_the_agents_david_allowed() {

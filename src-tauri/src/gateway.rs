@@ -166,6 +166,11 @@ pub(crate) fn scope_allows(db: &crate::db::Db, from: &str, scope: &Scope, method
             limited_agent_allowed(db, Some(id))?;
         }
     }
+    // An existing session on an agent a limited phone may not use is view-only (stop and cancel stay open).
+    let code_method = if method == "remote.code" { params["method"].as_str() } else { Some(method) };
+    if code_method.is_some_and(|m| STEERING_METHODS.contains(&m)) {
+        limited_may_steer(db, session_target(method, params).ok_or_else(deny)?)?;
+    }
     // A message it names (a parent to branch from, one to regenerate) must be in the conversation it
     // owns: the history is built by following parents, which would otherwise reach another chat.
     if class == patchbay_mesh::scope::Class::Chat && method != "remote.streams" {
@@ -781,27 +786,73 @@ pub(crate) fn limited_agent_allowed(db: &crate::db::Db, agent: Option<&str>) -> 
     effective_limited_agent(db, agent).map(|_| ())
 }
 
+/// What a limited phone was refused for an agent it may not use: one error type for creating, forking and driving.
+#[derive(Debug)]
+pub(crate) struct LimitedAgentRefused(String);
+
+impl std::fmt::Display for LimitedAgentRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LimitedAgentRefused {}
+
+impl LimitedAgentRefused {
+    fn start(kind: crate::code::agents::AgentKind) -> anyhow::Error {
+        let list = crate::code::agents::AgentKind::allowed_for_limited_list();
+        anyhow::Error::new(Self(format!("{} can't be used from a limited phone; choose {list}", kind.label())))
+    }
+
+    fn default_agent() -> anyhow::Error {
+        let list = crate::code::agents::AgentKind::allowed_for_limited_list();
+        anyhow::Error::new(Self(format!("this computer's default agent can't be used from a limited phone; choose {list}")))
+    }
+
+    fn view_only(kind: crate::code::agents::AgentKind) -> anyhow::Error {
+        anyhow::Error::new(Self(format!(
+            "this session runs {}, which can't be used from a limited phone: you can view it, stop it or cancel its work, nothing else",
+            kind.label()
+        )))
+    }
+}
+
 /// The agent id a limited phone's session will use (the named one, else this computer's default), or
 /// the refusal. Callers create the session with the returned id, not a second read of the default.
 pub(crate) fn effective_limited_agent(db: &crate::db::Db, agent: Option<&str>) -> Result<String> {
     use crate::code::agents::AgentKind;
-    let list = AgentKind::allowed_for_limited_list();
     match agent {
         Some(id) => {
             let kind = AgentKind::parse(id).ok_or_else(|| anyhow!("unknown coding agent {id}"))?;
             if !kind.allowed_for_limited() {
-                bail!("{} can't be used from a limited phone; choose {list}", kind.label());
+                return Err(LimitedAgentRefused::start(kind));
             }
             Ok(id.to_owned())
         }
         None => {
             let default = prefs::load(db).default_agent;
             if !AgentKind::parse(&default).is_some_and(AgentKind::allowed_for_limited) {
-                bail!("this computer's default agent can't be used from a limited phone; choose {list}");
+                return Err(LimitedAgentRefused::default_agent());
             }
             Ok(default)
         }
     }
+}
+
+/// Code commands that steer an existing session (David, row pb-20261202-16, 'DAVID DECIDED 2026-12-05 view only'):
+/// refused to a limited phone when the session's stored agent is not on the allowed list. Viewing, stopping and
+/// cancelling stay open; forking is judged by [`limited_agent_allowed`] in the host's `code.fork`.
+const STEERING_METHODS: &[&str] =
+    &["code.start", "code.prompt", "code.unqueue", "code.send_now", "code.set_model", "code.rewind", "code.permission", "code.question"];
+
+/// A limited phone may steer session `id` only if its STORED agent kind is on the allowed list. Judged on the row of the
+/// computer running the check (the host's own, for a call a gateway passed on). A session this computer has no row for
+/// is refused: nothing says which agent it runs.
+pub(crate) fn limited_may_steer(db: &crate::db::Db, id: &str) -> Result<()> {
+    use crate::code::agents::AgentKind;
+    let s = db.get_code_session(id)?.ok_or_else(|| anyhow!("that session isn't one this device can reach"))?;
+    let kind = AgentKind::parse(&s.agent).ok_or_else(|| anyhow!("unknown coding agent {}", s.agent))?;
+    if kind.allowed_for_limited() { Ok(()) } else { Err(LimitedAgentRefused::view_only(kind)) }
 }
 
 /// Conversations, Code sessions with what each is doing now, the Code sidebar's layout of groups

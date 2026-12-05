@@ -129,6 +129,14 @@ struct State {
     /// How many phone sessions this node has started (tests): proof that a phone dialed, not merely that nothing happened.
     #[cfg(test)]
     phone_sessions: u32,
+    /// Holds the NEXT [`Inner::session`] before it is arbitrated and inserted (tests): `(reached, release)`. Stands for a
+    /// connection that passed its Hello check and is slow to be inserted.
+    #[cfg(test)]
+    session_hold: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    /// Holds the next session right after insertion and the unsupporting-session drop, before its loop (and so any sync)
+    /// starts (tests): `(reached, release)`.
+    #[cfg(test)]
+    session_hold_after: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     /// Whether each computer's LAST Hello announced [`FEATURE_SECRET_REMOVAL`], kept in memory too, so a failed
     /// settings write can never leave an earlier "supported" standing after a downgrade.
     secret_removal_seen: HashMap<String, bool>,
@@ -714,6 +722,29 @@ impl Mesh {
     #[cfg(test)]
     pub fn pretend_pre_hops(&self, yes: bool) {
         self.0.st.lock().unwrap().pre_hops = yes;
+    }
+
+    /// Hold the next session between its Hello check and its insertion (tests). Returns `(reached, release)`: wait on
+    /// `reached` for the session to be held, call `release.notify_one()` to let it go on.
+    #[cfg(test)]
+    pub(crate) fn hold_next_session_for_test(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let pair = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        self.0.st.lock().unwrap().session_hold = Some(pair.clone());
+        pair
+    }
+
+    /// Like [`Self::hold_next_session_for_test`], but held after the session is inserted and judged again, before its loop.
+    #[cfg(test)]
+    pub(crate) fn hold_next_session_after_insert_for_test(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let pair = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        self.0.st.lock().unwrap().session_hold_after = Some(pair.clone());
+        pair
+    }
+
+    /// Whether the session with `node` has been told to end (tests); `None` when there is none.
+    #[cfg(test)]
+    pub(crate) fn session_cancelled_for_test(&self, node: &str) -> Option<bool> {
+        self.0.st.lock().unwrap().sessions.get(node).map(|s| s.kill.is_cancelled())
     }
 
     /// Record `features` as the last Hello of `node` without a session behind it (tests): stands for a Hello of a
@@ -2369,6 +2400,14 @@ impl Inner {
         url: Option<String>,
         token: CancellationToken,
     ) -> Result<()> {
+        #[cfg(test)]
+        {
+            let hold = self.st.lock().unwrap().session_hold.take();
+            if let Some((reached, release)) = hold {
+                reached.notify_one();
+                release.notified().await;
+            }
+        }
         let observer_ok = features.iter().any(|f| f == FEATURE_OBSERVER);
         let scopes_ok = enforces_scopes(&features);
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -2414,6 +2453,14 @@ impl Inner {
         // session already in place. Judged again now that it is inserted; admission drops unsupporting sessions
         // after storing its record, so one of the two always sees the other.
         self.drop_unsupporting_sessions();
+        #[cfg(test)]
+        {
+            let hold = self.st.lock().unwrap().session_hold_after.take();
+            if let Some((reached, release)) = hold {
+                reached.notify_one();
+                release.notified().await;
+            }
+        }
         self.check_problem();
         tracing::info!("mesh: connected to {name}{}", via.as_ref().map(|v| format!(" via {v}")).unwrap_or_default());
         self.emit_status();
