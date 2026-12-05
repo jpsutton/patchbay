@@ -51,8 +51,11 @@ pub struct Config {
     pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
     /// Send the request's `cache_key` as `prompt_cache_key` (Chat Completions, Responses).
     pub send_cache_key: bool,
-    /// Server-wide concurrency hint. Clients on the same normalized server share the lowest
-    /// configured limit, including clients with no limit of their own.
+    /// Nonsecret provider identity for cloud concurrency. Local servers ignore this scope.
+    /// Callers using cloud accounts must set this; None is a shared unscoped library bucket.
+    pub concurrency_scope: Option<String>,
+    /// Concurrency hint within the local server or cloud provider scope. The lowest limit wins,
+    /// including clients with no limit of their own.
     pub max_concurrent: Option<u32>,
     /// Retries after the first attempt, for failures before any output arrived.
     pub max_retries: u32,
@@ -118,6 +121,7 @@ impl Config {
             reasoning_budget: None,
             extra_body: None,
             send_cache_key: true,
+            concurrency_scope: None,
             max_concurrent: None,
             max_retries: 2,
             idle_timeout: Duration::from_secs(180),
@@ -453,38 +457,53 @@ impl Drop for RequestSlot {
     }
 }
 
-fn request_slots(base_url: &str) -> Arc<RequestSlots> {
-    type Slots = BTreeMap<String, Weak<RequestSlots>>;
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct SlotKey {
+    server: String,
+    provider: Option<String>,
+}
+
+impl SlotKey {
+    fn new(config: &Config) -> Self {
+        Self {
+            server: normalized_server(&config.base_url),
+            provider: if config.is_local() { None } else { config.concurrency_scope.clone() },
+        }
+    }
+}
+
+fn request_slots(key: &SlotKey) -> Arc<RequestSlots> {
+    type Slots = BTreeMap<SlotKey, Weak<RequestSlots>>;
     static SLOTS: OnceLock<Mutex<Slots>> = OnceLock::new();
     let mut map = SLOTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     map.retain(|_, slots| slots.strong_count() > 0);
-    let key = normalized_server(base_url);
-    if let Some(slots) = map.get(&key).and_then(Weak::upgrade) {
+    if let Some(slots) = map.get(key).and_then(Weak::upgrade) {
         return slots;
     }
     let slots = Arc::new(RequestSlots::default());
-    map.insert(key, Arc::downgrade(&slots));
+    map.insert(key.clone(), Arc::downgrade(&slots));
     slots
 }
 
 /// A live client's contribution, removed when that client goes away. This allows a raised or
 /// removed model limit to recover capacity instead of leaving a permanent process-low watermark.
 struct SlotRegistration {
-    key: String,
+    key: SlotKey,
     slots: Arc<RequestSlots>,
     id: u64,
 }
 
 impl SlotRegistration {
-    fn new(base_url: &str, limit: Option<u32>) -> Self {
-        let slots = request_slots(base_url);
-        let id = slots.register(limit);
-        Self { key: normalized_server(base_url), slots, id }
+    fn new(config: &Config) -> Self {
+        let key = SlotKey::new(config);
+        let slots = request_slots(&key);
+        let id = slots.register(config.max_concurrent);
+        Self { key, slots, id }
     }
 
     fn sync(&mut self, config: &Config) -> Arc<RequestSlots> {
-        if self.key != normalized_server(&config.base_url) {
-            *self = Self::new(&config.base_url, config.max_concurrent);
+        if self.key != SlotKey::new(config) {
+            *self = Self::new(config);
         } else {
             self.slots.state.lock().unwrap_or_else(|e| e.into_inner()).limits
                 .insert(self.id, config.max_concurrent.filter(|n| *n > 0));
@@ -512,7 +531,7 @@ impl Clone for Client {
         Self {
             http: self.http.clone(),
             config: self.config.clone(),
-            slots: Mutex::new(SlotRegistration::new(&self.config.base_url, self.config.max_concurrent)),
+            slots: Mutex::new(SlotRegistration::new(&self.config)),
         }
     }
 }
@@ -526,7 +545,7 @@ impl Client {
             .user_agent(concat!("patchbay/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("reqwest client");
-        let slots = Mutex::new(SlotRegistration::new(&config.base_url, config.max_concurrent));
+        let slots = Mutex::new(SlotRegistration::new(&config));
         Client { http, config, slots }
     }
 
@@ -908,9 +927,14 @@ mod tests {
                 });
             }
         });
-        let unlimited = Arc::new(limited_client(&base, None));
-        let two = Arc::new(limited_client(&base, Some(2)));
-        let one = Arc::new(limited_client(&base, Some(1)));
+        let local = |provider: &str, limit| {
+            let mut client = limited_client(&base, limit);
+            client.config.concurrency_scope = Some(provider.into());
+            Arc::new(client)
+        };
+        let unlimited = local("local-unlimited", None);
+        let two = local("local-two", Some(2));
+        let one = local("local-one", Some(1));
         let start = |client: Arc<Client>| tokio::spawn(async move {
             client.complete_text(&Request::default(), &CancellationToken::new()).await
         });
@@ -926,6 +950,68 @@ mod tests {
         }
         assert_eq!(first.await.unwrap().unwrap(), "ok");
         for task in others { assert_eq!(task.await.unwrap().unwrap(), "ok"); }
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn cloud_server_limits_isolate_providers_but_share_models_over_http() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://cloud-limits.test:{}/v1", addr.port());
+        let (arrived, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let arrived = arrived.clone();
+                tokio::spawn(async move {
+                    let mut buffer = Vec::new();
+                    while !buffer.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let mut chunk = [0; 4096];
+                        let n = socket.read(&mut chunk).await.unwrap();
+                        assert!(n > 0, "request closed before headers");
+                        buffer.extend_from_slice(&chunk[..n]);
+                    }
+                    let (release, released) = tokio::sync::oneshot::channel();
+                    arrived.send(release).unwrap();
+                    released.await.unwrap();
+                    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        let scoped = |provider: &str, limit| {
+            let mut client = limited_client(&base, limit);
+            client.config.concurrency_scope = Some(provider.into());
+            // A public hostname exercises cloud classification without external network I/O.
+            client.http = reqwest::Client::builder().no_proxy()
+                .resolve("cloud-limits.test", addr)
+                .redirect(reqwest::redirect::Policy::none()).build().unwrap();
+            Arc::new(client)
+        };
+        let one = scoped("provider-a", Some(1));
+        let unlimited = scoped("provider-a", None);
+        let two = scoped("provider-b", Some(2));
+        let start = |client: Arc<Client>| tokio::spawn(async move {
+            client.complete_text(&Request::default(), &CancellationToken::new()).await
+        });
+        let first = start(one.clone());
+        let release_a = tokio::time::timeout(Duration::from_secs(5), arrivals.recv()).await.unwrap().unwrap();
+        let same_provider = start(unlimited.clone());
+        assert!(tokio::time::timeout(Duration::from_millis(50), arrivals.recv()).await.is_err(), "same-provider unlimited model must share the minimum");
+        let independent = start(two.clone());
+        let release_b = tokio::time::timeout(Duration::from_secs(2), arrivals.recv()).await
+            .expect("different cloud providers must admit independently").unwrap();
+        release_b.send(()).unwrap();
+        assert_eq!(independent.await.unwrap().unwrap(), "ok");
+        assert!(tokio::time::timeout(Duration::from_millis(50), arrivals.recv()).await.is_err(), "another provider completing must not release provider-a capacity");
+        release_a.send(()).unwrap();
+        let release_next = tokio::time::timeout(Duration::from_secs(5), arrivals.recv()).await.unwrap().unwrap();
+        release_next.send(()).unwrap();
+        assert_eq!(first.await.unwrap().unwrap(), "ok");
+        assert_eq!(same_provider.await.unwrap().unwrap(), "ok");
         server.abort();
         let _ = server.await;
     }

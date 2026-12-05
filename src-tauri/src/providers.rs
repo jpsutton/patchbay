@@ -544,7 +544,7 @@ pub fn delete_provider_with(db: &crate::db::Db, keys: &dyn crate::mesh::keys::Ke
 pub struct Resolved {
     pub provider: Provider,
     pub model: Model,
-    /// Minimum across usable configured models on this normalized server, even unused models.
+    /// Minimum across usable configured models in this server/scope, even unused models.
     pub server_max_concurrent: Option<u32>,
     pub key: Option<String>,
     /// The provider's extra headers and query parameters (values from the keyring).
@@ -566,10 +566,11 @@ pub fn resolve(db: &Db, model_ref: &str) -> Result<Resolved> {
     // Refuse invalid mesh/imported parameters before resolving any credential.
     model.validate_params(wire_format(&provider.kind))?;
     let server = patchbay_llm::normalized_server(&provider.base_url);
+    let local = patchbay_llm::Config::new(wire_format(&provider.kind), &provider.base_url, "").is_local();
     let providers = db.list_providers()?;
     let server_max_concurrent = db.list_models()?.iter()
         .filter(|m| m.params_error.is_none())
-        .filter(|m| providers.iter().any(|(p, _)| p.id == m.provider_id && patchbay_llm::normalized_server(&p.base_url) == server))
+        .filter(|m| providers.iter().any(|(p, _)| p.id == m.provider_id && (local || p.id == provider.id) && patchbay_llm::normalized_server(&p.base_url) == server))
         .filter_map(|m| m.params.max_concurrent)
         .min();
     let auth = match provider.auth_mode {
@@ -714,6 +715,7 @@ pub fn llm_config(r: &Resolved) -> Result<patchbay_llm::Config> {
         normalize_base_url(&r.provider.base_url),
         r.model.model_id.clone(),
     );
+    cfg.concurrency_scope = Some(r.provider.id.clone());
     cfg.key = r.key.clone();
     if r.provider.kind == ProviderKind::Anthropic {
         match r.auth {
@@ -1834,10 +1836,10 @@ mod tests {
         use super::*;
         let db = Db::open(std::path::Path::new(":memory:")).unwrap();
         for (id, base) in [
-            ("one", "HTTP://CATALOG-LIMIT.TEST:80/v1/"),
-            ("two", "http://catalog-limit.test/v1"),
-            ("unlimited", "http://catalog-limit.test:80/v1///"),
-            ("other", "http://other-catalog-limit.test/v1"),
+            ("one", "HTTP://CATALOG-LIMIT.LOCAL:80/v1/"),
+            ("two", "http://catalog-limit.local/v1"),
+            ("unlimited", "http://catalog-limit.local:80/v1///"),
+            ("other", "http://other-catalog-limit.local/v1"),
         ] {
             let provider = Provider {
                 id: id.into(), name: id.into(), kind: ProviderKind::OpenaiChat,
@@ -1869,6 +1871,37 @@ mod tests {
         db.delete_model("one").unwrap();
         assert_eq!(llm_config(&resolve(&db, "unlimited").unwrap()).unwrap().max_concurrent, None, "another server must not constrain this one");
         assert_eq!(llm_config(&resolve(&db, "other").unwrap()).unwrap().max_concurrent, Some(1));
+    }
+
+    #[test]
+    fn cloud_server_limits_minimum_is_within_provider_only() {
+        use super::*;
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        for id in ["cloud-a", "cloud-b"] {
+            db.upsert_provider(&Provider {
+                id: id.into(), name: id.into(), kind: ProviderKind::OpenaiChat,
+                base_url: "https://cloud-catalog.test/v1".into(), has_key: false,
+                auth_mode: AuthMode::ApiKey, claude_config_dir: None, grok_home: None, gemini_home: None,
+            }, None).unwrap();
+        }
+        for (id, provider, limit) in [("strict", "cloud-a", Some(1)), ("unlimited", "cloud-a", None), ("other", "cloud-b", Some(2))] {
+            db.upsert_model(&Model {
+                id: id.into(), provider_id: provider.into(), model_id: id.into(), display_name: id.into(),
+                vision: false, context_window: None, params_error: None,
+                params: crate::db::ModelParams { max_concurrent: limit, ..Default::default() },
+            }).unwrap();
+        }
+        let a = llm_config(&resolve(&db, "unlimited").unwrap()).unwrap();
+        let b = llm_config(&resolve(&db, "other").unwrap()).unwrap();
+        assert_eq!(a.max_concurrent, Some(1), "unused model contributes within its cloud provider");
+        assert_eq!(b.max_concurrent, Some(2), "other cloud provider must not inherit the stricter limit");
+        assert_eq!(a.concurrency_scope.as_deref(), Some("cloud-a"));
+        assert_eq!(b.concurrency_scope.as_deref(), Some("cloud-b"));
+        let mut strict = db.get_model("strict").unwrap().unwrap();
+        strict.params.max_concurrent = Some(3);
+        db.upsert_model(&strict).unwrap();
+        assert_eq!(llm_config(&resolve(&db, "unlimited").unwrap()).unwrap().max_concurrent, Some(3));
+        assert_eq!(llm_config(&resolve(&db, "other").unwrap()).unwrap().max_concurrent, Some(2));
     }
 
     /// The error text of a failed call goes to `messages.error` (a synced column: chat.rs stores
