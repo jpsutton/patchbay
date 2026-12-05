@@ -271,6 +271,12 @@ export function ModelPage({
         </button>
       </div>
 
+      {model.paramsError && (
+        <div className="break-words text-sm text-danger" role="alert">
+          {model.paramsError} Review these settings and save before using this model.
+        </div>
+      )}
+
       <Section title="General">
         <Field label="Display name">{text("displayName", model.modelId, false)}</Field>
         <Field label="Model ID" hint="Sent to the API as `model`">
@@ -388,6 +394,12 @@ export function ModelPage({
           <span className="text-[12px] text-muted/80">
             Merged into every request, for parameters without a setting here. An object merges into Patchbay's own
             (<code>chat_template_kwargs</code>, <code>generationConfig</code>); anything else replaces it.
+          </span>
+          <span className="text-[12px] text-warn" data-testid="extra-body-warning">
+            This is saved with the model and synced to your other computers: don't put API keys or tokens here. Use the
+            provider's API key and header fields, which are kept in the keychain. Names that look like keys (
+            <code>api_key</code>, <code>authorization</code>, <code>token</code>, <code>secret</code>, <code>password</code>) are
+            refused.
           </span>
         </label>
       </Section>

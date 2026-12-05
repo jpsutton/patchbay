@@ -2094,6 +2094,7 @@ mod tests {
         )
         .unwrap();
         let model = |id: &str| Model {
+            params_error: None,
             id: id.into(), provider_id: "p".into(), model_id: format!("gpt-{id}"), display_name: "X".into(),
             vision: false, context_window: None, params: Default::default(),
         };
@@ -2771,6 +2772,7 @@ time.sleep(60)
         };
         db.upsert_provider(&p, Some("secret")).unwrap();
         let m = crate::db::Model {
+            params_error: None,
             id: "echo".into(),
             provider_id: "fw".into(),
             model_id: "mock-echo".into(),

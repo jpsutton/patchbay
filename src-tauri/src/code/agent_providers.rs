@@ -147,6 +147,7 @@ mod tests {
             ("son", "ant", "claude-sonnet-5-5", None, None),
         ] {
             db.upsert_model(&Model {
+                params_error: None,
                 id: id.into(),
                 provider_id: provider.into(),
                 model_id: model.into(),

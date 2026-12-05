@@ -442,16 +442,21 @@ async fn save_model(state: &AppState, input: ModelInput) -> CmdResult<Model> {
                 .find(|m| m.provider_id == input.provider_id && m.model_id == model_id)
         })
         .cloned();
+    let (provider, _) = state.db.get_provider(&input.provider_id)?.ok_or_else(|| CmdError("unknown provider".into()))?;
+    let format = providers::wire_format(&provider.kind);
     let params = match input.params {
-        Some(p) => {
-            // The reserved request fields depend on the provider's wire format.
-            let (provider, _) = state.db.get_provider(&input.provider_id)?.ok_or_else(|| CmdError("unknown provider".into()))?;
-            p.validate(providers::wire_format(&provider.kind)).map_err(CmdError)?;
-            p
+        Some(p) => p,
+        None => {
+            // Omitting params must not silently replace a malformed stored row with defaults.
+            if let Some(model) = &existing {
+                model.validate_params(format).map_err(CmdError::from)?;
+            }
+            existing.as_ref().map(|e| e.params.clone()).unwrap_or_default()
         }
-        None => existing.as_ref().map(|e| e.params.clone()).unwrap_or_default(),
     };
+    params.validate(format).map_err(CmdError)?;
     let m = Model {
+        params_error: None,
         params,
         id: input
             .id
