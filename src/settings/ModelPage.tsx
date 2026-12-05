@@ -395,6 +395,12 @@ export function ModelPage({
             Merged into every request, for parameters without a setting here. An object merges into Patchbay's own
             (<code>chat_template_kwargs</code>, <code>generationConfig</code>); anything else replaces it.
           </span>
+          <span className="text-[12px] text-warn" data-testid="extra-body-warning">
+            This is saved with the model and synced to your other computers: don't put API keys or tokens here. Use the
+            provider's API key and header fields, which are kept in the keychain. Names that look like keys (
+            <code>api_key</code>, <code>authorization</code>, <code>token</code>, <code>secret</code>, <code>password</code>) are
+            refused.
+          </span>
         </label>
       </Section>
 
