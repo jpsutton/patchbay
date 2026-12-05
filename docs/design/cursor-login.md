@@ -268,43 +268,74 @@ Connect RPCs (that class is the §1.5 issue in the Terms gate above). CLI ambien
 `agent login` remains valid only inside the official CLI/ACP client, not as a
 token Patchbay re-presents on private APIs.
 
-**(4) Billing and licence for embedding in Apache-2.0 Patchbay.**
+**(4) Billing (Documented).** “SDK runs follow the **same pricing, request pools,
+and Privacy Mode rules** as runs from the IDE and Cloud Agents.” User API keys
+“bill to that user's plan”; service-account keys “bill to the team that owns the
+service account” ([sdk/typescript.md](https://cursor.com/docs/sdk/typescript.md)
+Usage and billing, retrieved 2026-12-04). Cloud Agents: “use your plan's usage
+like other agent work”
+([cloud-agent](https://cursor.com/docs/cloud-agent), retrieved 2026-12-04). SDK
+draw is **subscription / plan usage**, tagged under SDK on the usage dashboard —
+not a separate public token-meter API product.
 
-- **Billing (Documented):** “SDK runs follow the **same pricing, request pools,
-  and Privacy Mode rules** as runs from the IDE and Cloud Agents.” User API keys
-  “bill to that user's plan”; service-account keys “bill to the team that owns
-  the service account” (SDK Usage and billing). Cloud Agents: “use your plan's
-  usage like other agent work” ([cloud-agent](https://cursor.com/docs/cloud-agent)).
-  So SDK draw is **subscription / plan usage**, not a separate public
-  token-meter API product — tagged under SDK on the usage dashboard.
-- **Software licence (Documented, not Apache-2.0):** npm `@cursor/sdk@1.5.5`
-  ships `LICENSE.md` (retrieved 2026-12-04 from the published package): “©
-  Anysphere Inc. All rights reserved. Use is subject to Cursor's Terms of
-  Service.” Package metadata is `license: SEE LICENSE IN LICENSE.md`. **It is
-  not an Apache-2.0 (or other OSI) grant.** Whether redistributing or statically
-  embedding that proprietary SDK inside Patchbay's Apache-2.0 tree is allowed is
-  **governed by Cursor's ToS + that all-rights-reserved notice**, not by an
-  Apache-2.0 SDK licence. **UNVERIFIED:** a counsel-ready green light to vendor
-  `@cursor/sdk` into the Patchbay binary/distribution; treat embedding as a
-  **legal/product decision for David**, separate from technical feasibility.
-  Calling the Cloud Agents **HTTP API** with a user key (no SDK ship) avoids
-  redistributing the SDK package but still does not yield a native provider.
+**(4b) Does `@cursor/sdk` licence / terms allow embedding in a third-party
+Apache-2.0 app?** **Not under an Apache-2.0 (or other OSI) grant — cite package
+licence + Terms.**
 
-**(5) Approvals — can Patchbay's prompts gate SDK file/shell actions?** **Not
-the way ACP permission prompts gate other agents.** SDK docs (same page,
-“Quickstart approves tool calls automatically”): “The default local agent runs
-tool calls (shell, edit, write, etc.) **without asking for approval**; there's
-no human-in-the-loop prompt in headless mode.” Gating is via SDK **hooks**
-(`beforeShellExecution`, `preToolUse`, etc.) or `local.sandboxOptions.enabled:
-true` — Cursor's mechanisms, not Patchbay's ApprovalSetup UI answering ACP
-requests. That matches today's ACP Cursor gaps in
-`src-tauri/src/code/agents.rs` (Cursor `ApprovalSetup`, ~304–313): “Cursor edits
-files in this project without asking, in every mode” and “Shell commands on
-Cursor's own allowlist (`~/.cursor/cli-config.json`) run without asking”
-(also [`approval-modes.md`](approval-modes.md)). So an SDK agent kind would
-**inherit the same class of ungated Cursor-harness behavior** unless Patchbay
-invested in wiring SDK hooks into its own prompt cards — still Cursor's tools
-executing, not Patchbay-native tools.
+- **Package licence (Documented):** npm `@cursor/sdk@1.5.5` publishes
+  `LICENSE.md` (retrieved 2026-12-04 from
+  `https://unpkg.com/@cursor/sdk@1.5.5/LICENSE.md`): “# Cursor SDK License /
+  © Anysphere Inc. All rights reserved. Use is subject to Cursor's
+  [Terms of Service](https://cursor.com/terms-of-service).”
+  `package.json` `license` field is `SEE LICENSE IN LICENSE.md`.
+- **Terms (Documented):** those Terms (last updated September 3, 2026; retrieved
+  2026-12-04) govern access to Anysphere's “software, platform, APIs,
+  Documentation, and related tools” ([cursor.com/terms-of-service](https://cursor.com/terms-of-service)),
+  including Use Restrictions §1.5. They do **not** re-license the SDK as
+  Apache-2.0 or otherwise grant Patchbay a right to redistribute Anysphere code
+  under Patchbay's licence.
+- **Plain answer:** Embedding or vendoring `@cursor/sdk` inside Patchbay's
+  Apache-2.0 tree is **not** cleared by an open-source SDK licence, because there
+  isn't one. Any embed is a **David legal/product decision** under Cursor's
+  all-rights-reserved notice + ToS (**UNVERIFIED** as counsel-ready permission).
+  Calling the Cloud Agents **HTTP API** with a user-minted key avoids shipping
+  the SDK package but still is not a native provider and still sits under the
+  ToS.
+
+**(5) Can Patchbay's permission prompts gate SDK / Cloud Agent file and shell
+actions?** **No — Cursor's harness acts unprompted by default; Patchbay
+ApprovalSetup does not get ACP-style gates.**
+
+- **SDK (Documented):** [sdk/typescript.md](https://cursor.com/docs/sdk/typescript.md)
+  note “Quickstart approves tool calls automatically” (retrieved 2026-12-04):
+  “The default local agent runs tool calls (shell, edit, write, etc.) **without
+  asking for approval**; there's no human-in-the-loop prompt in headless mode.”
+  Optional gates are **Cursor** hooks (`beforeShellExecution`, `preToolUse`) or
+  `local.sandboxOptions.enabled: true` — not Patchbay's permission cards.
+- **Cloud Agents:** still Cursor's agent in a VM; file/shell execution is inside
+  that harness/environment, not Patchbay-native tools answering ACP
+  `request_permission`. No Documented bridge that maps Cloud Agent tool calls
+  into Patchbay ApprovalSetup (**UNVERIFIED** any such bridge).
+- **Compare today's ACP Cursor (Observed in-repo):** `ApprovalSetup::for_agent`
+  for `AgentKind::Cursor` in `src-tauri/src/code/agents.rs` lines 303–312:
+
+```303:312:src-tauri/src/code/agents.rs
+            // Cursor has no per-session approval control over ACP.
+            AgentKind::Cursor => Self {
+                select_mode: None,
+                hide_modes: &[],
+                gaps: &[
+                    "Cursor edits files in this project without asking, in every mode.",
+                    "Shell commands on Cursor's own allowlist (~/.cursor/cli-config.json) run without asking.",
+                ],
+                ..Self::default()
+            },
+```
+
+  Same gap class is recorded in [`approval-modes.md`](approval-modes.md). An SDK
+  agent kind would **inherit ungated Cursor-harness edits/allowlisted shell**
+  unless Patchbay separately wired SDK hooks into its UI — still Cursor tools,
+  not Patchbay-native tools.
 
 ### Recommendation (SDK question)
 
