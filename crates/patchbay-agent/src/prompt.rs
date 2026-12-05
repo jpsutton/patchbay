@@ -23,6 +23,8 @@ pub fn is_reminder(text: &str) -> bool {
 pub struct Extras<'a> {
     pub claude: ClaudeConfig,
     pub skills: &'a [Skill],
+    /// The date the environment shows; `None` = today. A stable prefix pins the session's first.
+    pub date: Option<String>,
 }
 
 /// One piece of the system prompt, in the order it is sent.
@@ -54,7 +56,7 @@ pub fn sections(home: Option<&Path>, cwd: &Path, model_name: &str, instructions:
     if let Some(terse) = p.terse() {
         out.push(section("terse", 0, terse.trim().to_owned()));
     }
-    out.push(section("environment", 1, environment(cwd, model_name, p)));
+    out.push(section("environment", 1, environment(cwd, model_name, p, extras.date.as_deref())));
     if mode == Mode::Plan {
         out.push(section("plan_mode", 1, p.msg("plan_mode", &[])));
     }
@@ -82,7 +84,7 @@ pub fn system_blocks(cwd: &Path, model_name: &str, instructions: &str, mode: Mod
     vec![SystemBlock::cached(joined(0)), SystemBlock::new(joined(1))]
 }
 
-fn environment(cwd: &Path, model_name: &str, p: Prompts) -> String {
+fn environment(cwd: &Path, model_name: &str, p: Prompts, date: Option<&str>) -> String {
     let git = cwd.ancestors().any(|d| d.join(".git").exists());
     let shell = if cfg!(windows) {
         "cmd".to_owned()
@@ -95,7 +97,7 @@ fn environment(cwd: &Path, model_name: &str, p: Prompts) -> String {
         .replace("{git}", if git { "yes" } else { "no" })
         .replace("{platform}", &format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH))
         .replace("{shell}", &shell)
-        .replace("{date}", &today())
+        .replace("{date}", &date.map_or_else(today, str::to_owned))
         .replace("{model}", model_name)
 }
 
@@ -164,7 +166,7 @@ mod tests {
         for minify in [false, true] {
             let p = Prompts::new(minify);
             // Instruction files off, so the real ~/.claude does not leak into the test.
-            let extras = Extras { claude: ClaudeConfig { instructions: false, ..Default::default() }, skills: &[] };
+            let extras = Extras { claude: ClaudeConfig { instructions: false, ..Default::default() }, skills: &[], date: None };
             let secs = sections(None, Path::new("/tmp"), "m", "be terse", Mode::Plan, p, &extras);
             let ids: Vec<&str> = secs.iter().map(|s| s.id.as_str()).collect();
             let want: &[&str] = if minify {

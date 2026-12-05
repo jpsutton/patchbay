@@ -234,7 +234,9 @@ do with one Grep or Read."
             registry
         };
         let steps = settings.limits.subagent_max_steps.max(1).to_string();
-        let extras = prompt::Extras { claude: settings.claude.clone(), skills: &setup.skills };
+        let extras = prompt::Extras { claude: settings.claude.clone(), skills: &setup.skills, date: crate::turn::stable_date(&settings, parent) };
+        // Built the way the main agent's is, so a fork matches its cache.
+        let prompt_mode = crate::turn::prompt_mode(&settings, mode);
 
         let model_id = parent.state.lock().await.model_id.clone();
         let model_name = parent.host.models().into_iter().find(|m| m.id == model_id).map(|m| m.name).unwrap_or(model_id);
@@ -244,7 +246,7 @@ do with one Grep or Read."
                 let mut h = parent.state.lock().await.messages.clone();
                 // The last message is the one holding this very call, which has no result yet.
                 h.pop();
-                (prompt::system_blocks(&cwd, &model_name, &settings.instructions, mode, p, &extras), h)
+                (prompt::system_blocks(&cwd, &model_name, &settings.instructions, prompt_mode, p, &extras), h)
             }
             _ => {
                 let mut persona = custom.as_ref().map_or_else(|| p.subagent().trim().to_owned(), |c| c.prompt.clone());
@@ -255,7 +257,7 @@ do with one Grep or Read."
                     persona.push_str(terse.trim());
                 }
                 let mut s = vec![SystemBlock::cached(persona)];
-                s.extend(prompt::system_blocks(&cwd, &model_name, "", mode, p, &extras).pop());
+                s.extend(prompt::system_blocks(&cwd, &model_name, "", prompt_mode, p, &extras).pop());
                 (s, Vec::new())
             }
         };

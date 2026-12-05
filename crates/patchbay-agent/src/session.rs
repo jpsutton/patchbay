@@ -138,6 +138,11 @@ pub struct Session {
     pub cache: Mutex<crate::cache::CacheState>,
     /// The standing `/goal`, if one is set (see `goal.rs`).
     pub goal: Mutex<Option<crate::goal::Goal>>,
+    /// The date the session started (`YYYY-MM-DD`, UTC). With `Settings::stable_prefix` the
+    /// system prompt shows this one instead of today's, so it does not change at midnight.
+    pub started_on: String,
+    /// With `Settings::stable_prefix`: the conversation was last told plan mode is on.
+    pub plan_noted: AtomicBool,
 }
 
 /// Messages steered into a running turn, waiting for the next step.
@@ -201,6 +206,8 @@ impl Session {
             start_context: Mutex::default(),
             cache: Mutex::default(),
             goal: Mutex::new(None),
+            started_on: crate::prompt::today(),
+            plan_noted: AtomicBool::new(false),
         })
     }
 
@@ -354,6 +361,9 @@ impl Session {
             start_context: Mutex::default(),
             cache: Mutex::default(),
             goal: Mutex::new(None),
+            // A fork shares its parent's prompt cache, so it shows the same date.
+            started_on: self.started_on.clone(),
+            plan_noted: AtomicBool::new(false),
         })
     }
 

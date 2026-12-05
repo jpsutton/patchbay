@@ -741,8 +741,20 @@ pub fn llm_config(r: &Resolved) -> patchbay_llm::Config {
     cfg.effort = p.reasoning_effort();
     cfg.summary = p.reasoning_summary();
     cfg.send_reasoning = p.send_reasoning.unwrap_or(true);
+    cfg.reasoning_budget = p.reasoning_budget;
+    cfg.extra_body = p.extra_body.clone().filter(|m| !m.is_empty());
+    cfg.send_cache_key = p.send_cache_key.unwrap_or(true);
+    cfg.max_concurrent = p.max_concurrent;
+    // A model server on this machine or the local network may read a long prompt for minutes
+    // before it sends anything.
+    if cfg.is_local() {
+        cfg.first_byte_timeout = LOCAL_FIRST_BYTE_TIMEOUT;
+    }
     cfg
 }
+
+/// How long a local model server may stay silent before its first byte, unless Settings say otherwise.
+pub const LOCAL_FIRST_BYTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -878,6 +890,8 @@ pub async fn discover_models_for(
     if !extras.query.is_empty() {
         req = req.query(&extras.query);
     }
+    // A copy of the request (auth, extra headers, query) for the llama.cpp `/props` probe below.
+    let props_template = req.try_clone().and_then(|r| r.build().ok());
     // `without_url`: reqwest prints the full URL, and an extra query value is a secret.
     let shown = url_for_errors(&url);
     let resp = req.send().await.map_err(reqwest::Error::without_url).with_context(|| format!("GET {shown}"))?;
@@ -896,6 +910,17 @@ pub async fn discover_models_for(
         return Ok(out);
     }
     let list: ModelList = resp.json().await.context("parse model list")?;
+    // llama.cpp lists only the trained context (`meta.n_ctx_train`); the window the server was started
+    // with (`-c`) is on `/props`. Asked only for a llama.cpp list with a model still missing a window.
+    let llama = list.data.iter().any(|m| m.rest.get("meta").is_some_and(serde_json::Value::is_object));
+    let served_ctx = if llama && list.data.iter().any(|m| context_window_of(&m.rest).is_none()) {
+        match props_template {
+            Some(r) => llama_served_context(&client, r).await,
+            None => None,
+        }
+    } else {
+        None
+    };
     let mut out: Vec<DiscoveredModel> = list
         .data
         .into_iter()
@@ -905,12 +930,33 @@ pub async fn discover_models_for(
                 // Grok's list names its models (`name: "Grok 4.7"`).
                 .or_else(|| (auth == Auth::GrokLogin).then(|| m.rest.get("name").and_then(|n| n.as_str()).map(str::to_owned)).flatten())
                 .unwrap_or_else(|| m.id.clone()),
-            context_window: context_window_of(&m.rest),
+            context_window: context_window_of(&m.rest).or(served_ctx),
             id: m.id,
         })
         .collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(out)
+}
+
+/// The `/props` path next to a llama.cpp server's `/v1/models` (`/v1/models` and `/models` both
+/// answer there; `/props` sits at the server root).
+fn llama_props_path(models_path: &str) -> String {
+    let base = models_path.trim_end_matches('/').trim_end_matches("/models");
+    let root = base.strip_suffix("/v1").unwrap_or(base);
+    format!("{root}/props")
+}
+
+/// The per-request context of a llama.cpp server, from `/props`
+/// (`default_generation_settings.n_ctx`: one slot's share when it runs several). `None` on any failure.
+async fn llama_served_context(client: &reqwest::Client, mut req: reqwest::Request) -> Option<u64> {
+    let path = llama_props_path(req.url().path());
+    req.url_mut().set_path(&path);
+    let resp = client.execute(req).await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    body.get("default_generation_settings")?.get("n_ctx")?.as_u64().filter(|n| *n > 0)
 }
 
 pub async fn discover_antigravity_models(base_url: &str, gemini_home: Option<&str>, extras: &Extras) -> Result<Vec<DiscoveredModel>> {
@@ -956,8 +1002,15 @@ async fn fetch_antigravity_models(base_url: &str, auth: &crate::antigravity_auth
 
 #[cfg(test)]
 mod tests {
-    use super::{context_window_of, parse_grok_version, scoped_with};
+    use super::{context_window_of, llama_props_path, parse_grok_version, scoped_with};
     use super::{Extras, Resolved};
+
+    #[test]
+    fn llama_props_sits_at_the_server_root() {
+        assert_eq!(llama_props_path("/v1/models"), "/props");
+        assert_eq!(llama_props_path("/models"), "/props");
+        assert_eq!(llama_props_path("/llama/v1/models"), "/llama/props");
+    }
 
     #[test]
     fn reads_grok_s_version_from_its_banner() {

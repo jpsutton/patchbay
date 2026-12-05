@@ -41,6 +41,14 @@ pub struct Settings {
     pub limits: Limits,
     /// What to load from the user's Claude Code setup.
     pub claude: ClaudeConfig,
+    /// Keep the start of every request the same for the whole session, for a server whose prompt
+    /// cache needs an exact prefix (llama.cpp, Gufo): the date stays the session's first, and plan
+    /// mode keeps every tool listed (refusing the ones that change things, as always) and is
+    /// announced in the conversation instead of the system prompt.
+    pub stable_prefix: bool,
+    /// End a turn whose model makes the same tool call (same tool, same input) this many times in
+    /// a row, after a warning one call earlier. `None` = never.
+    pub repeat_call_limit: Option<usize>,
 }
 
 impl Default for Settings {
@@ -52,6 +60,8 @@ impl Default for Settings {
             minify_prompts: false,
             limits: Limits::default(),
             claude: ClaudeConfig::default(),
+            stable_prefix: false,
+            repeat_call_limit: None,
         }
     }
 }

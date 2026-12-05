@@ -451,8 +451,35 @@ pub struct ModelParams {
     /// Chat Completions only: send earlier reasoning back as `reasoning_content`. `None` = on;
     /// turn it off for a server that rejects the field.
     pub send_reasoning: Option<bool>,
+    /// Cap on thinking tokens per reply, sent as `reasoning_budget_tokens` on Chat Completions and
+    /// Responses to servers other than OpenAI's (Gufo, llama.cpp). Other formats ignore it.
+    pub reasoning_budget: Option<u32>,
+    /// Fields merged into the top level of every request body, for parameters Patchbay has no
+    /// setting for (`top_k`, `min_p`, `presence_penalty`, `chat_template_kwargs`...). Objects merge
+    /// one level deep; other values replace Patchbay's.
+    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+    /// At most this many requests at once to this model's server (its base URL), across all
+    /// sessions and subagents. `None` = no limit. A local server on one GPU wants 1 or 2.
+    pub max_concurrent: Option<u32>,
+    /// Send the session id as `prompt_cache_key` (Chat Completions and Responses). `None` = on;
+    /// turn it off for a server that rejects unknown fields.
+    pub send_cache_key: Option<bool>,
     pub pricing: Pricing,
 }
+
+/// Body fields `extra_body` may not set: the conversation, the model and the stream are Patchbay's.
+pub const RESERVED_BODY_FIELDS: &[&str] = &[
+    "model",
+    "messages",
+    "input",
+    "contents",
+    "system",
+    "systemInstruction",
+    "system_instruction",
+    "tools",
+    "stream",
+    "stream_options",
+];
 
 /// USD per 1M tokens, used to estimate cost when the provider reports none.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -487,6 +514,24 @@ impl ModelParams {
         }
         if self.max_output_tokens == Some(0) {
             return Err("max output tokens must be positive".into());
+        }
+        if let Some(b) = self.reasoning_budget
+            && b > i32::MAX as u32
+        {
+            return Err("reasoning budget is too large".into());
+        }
+        if let Some(n) = self.max_concurrent
+            && !(1..=64).contains(&n)
+        {
+            return Err("concurrent requests must be between 1 and 64".into());
+        }
+        if let Some(extra) = &self.extra_body {
+            if let Some(k) = extra.keys().find(|k| RESERVED_BODY_FIELDS.contains(&k.as_str())) {
+                return Err(format!("extra body field {k} is set by Patchbay and can't be overridden"));
+            }
+            if serde_json::to_string(extra).map_or(0, |s| s.len()) > 16_384 {
+                return Err("extra body must be under 16 KB".into());
+            }
         }
         if let Some(p) = self.auto_compact_percent
             && !(10..=99).contains(&p)

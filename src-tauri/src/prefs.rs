@@ -176,8 +176,19 @@ pub struct AgentEngine {
     pub request_retries: Option<u32>,
     /// Give up on a reply stream silent this long, in seconds (default 180).
     pub idle_timeout_secs: Option<u32>,
+    /// Give up on a request whose server has sent nothing this long, in seconds: the time it takes
+    /// to read the prompt. Default: the idle timeout, or 900 for a server on the local network.
+    pub first_byte_timeout_secs: Option<u32>,
     /// Shell commands time out after this many seconds unless the agent asks for longer (default 120).
     pub shell_timeout_secs: Option<u32>,
+    /// Stop a turn whose model repeats the same tool call (same tool, same input) this many times
+    /// in a row; it gets a warning one call earlier. `None` = off.
+    pub repeat_call_limit: Option<u32>,
+    /// Keep the start of every request the same for the whole session, so a local server's prompt
+    /// cache keeps matching: the date stays the session's first, and plan mode keeps every tool
+    /// listed (refusing the ones that change things) and says so in the conversation instead of
+    /// the system prompt.
+    pub stable_prefix: bool,
 }
 
 /// Stop agent turns once a plan usage window reaches `percent`. Claude's default is on; Cursor's
