@@ -109,7 +109,7 @@ fn text_names_remote(text: &str) -> bool {
         }
     }
     let n = slashed.replace("file:///", "file:").replace('/', "\\");
-    if DEVICE_REMOTE.iter().any(|d| n.contains(&format!(r"\??{d}"))) {
+    if DEVICE_REMOTE.iter().any(|d| n.contains(&format!(r"\??{d}"))) || NT_REMOTE.iter().any(|d| n.contains(d)) {
         return true;
     }
     // Every run of two or more separators: the character after it decides, except behind a colon
@@ -144,8 +144,12 @@ fn text_names_remote(text: &str) -> bool {
 }
 
 /// What follows `\\?\`, `\\.\` or `\??\` when it reaches a share: `UNC`, or the object-manager path to the
-/// redirector (`GLOBALROOT\Device\Mup`, `\Device\LanmanRedirector`). All of `GLOBALROOT` is refused.
-const DEVICE_REMOTE: &[&str] = &[r"\unc\", r"\globalroot\", r"\mup\", r"\lanmanredirector\"];
+/// redirector (`GLOBALROOT\Device\Mup`, `\Device\LanmanRedirector`), or the `Global` / `GLOBAL??` aliases
+/// of the DOS devices namespace that lead to either. All of `GLOBALROOT` and `Global` is refused.
+const DEVICE_REMOTE: &[&str] = &[r"\unc\", r"\globalroot\", r"\global\", r"\global??\", r"\mup\", r"\lanmanredirector\"];
+
+/// Object-manager paths to the network redirectors, bare: no Win32 loader takes them, refused anyway.
+const NT_REMOTE: &[&str] = &[r"\device\mup\", r"\device\lanmanredirector\"];
 
 fn host_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '-' | '[' | '%')
@@ -345,6 +349,8 @@ mod tests {
             r"\\[::1]\x", r"\\?\UNC\host\x", r"\\?\unc\host\x", r"\??\UNC\host\x", "http://h/x", "HTTPS://h/x", "smb://h/x",
             "file://host/x", "file:////host/x", r"file:\\host\x", r"\\.\UNC\host\x", r"\\?\GLOBALROOT\Device\Mup\host\x",
             r"\\.\GLOBALROOT\Device\LanmanRedirector\;x\host\x", r"http:\\host\x", r"\??\GLOBALROOT\Device\Mup\host",
+            r"\\.\Global\UNC\host\x", r"\\?\GLOBAL??\UNC\host\x", r"\\.\Global\GLOBALROOT\Device\Mup\host\x", r"\??\Global\UNC\host\x",
+            r"\Device\Mup\host\x", r"\device\LanmanRedirector\host",
         ] {
             assert!(text_names_remote(remote), "not caught: {remote}");
         }
