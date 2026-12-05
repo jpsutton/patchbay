@@ -294,6 +294,8 @@ struct Bucket {
 pub struct Gate {
     // Zero under test so suites that change a host between calls see it at once.
     ttl: Mutex<Duration>,
+    #[cfg(test)]
+    serve_delay: Mutex<Duration>,
     cache: tokio::sync::Mutex<Option<(std::time::Instant, Value)>>,
     buckets: Mutex<HashMap<String, Bucket>>,
     activity: Mutex<HashMap<String, SessionActivity>>,
@@ -308,6 +310,8 @@ impl Default for Gate {
         let (changes, _) = watch::channel(0);
         Gate {
             ttl: Mutex::new(if cfg!(test) { Duration::ZERO } else { CACHE_TTL }),
+            #[cfg(test)]
+            serve_delay: Mutex::new(Duration::ZERO),
             cache: tokio::sync::Mutex::new(None),
             buckets: Mutex::new(HashMap::new()),
             activity: Mutex::new(HashMap::new()),
@@ -334,6 +338,11 @@ impl Gate {
         // The window counts from the start of the fan-out: a slow host must not make rows read
         // before it look newer than they are.
         let started = std::time::Instant::now();
+        #[cfg(test)]
+        {
+            let d = *self.serve_delay.lock().unwrap();
+            tokio::time::sleep(d).await; // a loaded machine taking a while before the fan-out (tests)
+        }
         let v = mesh_envelope(state).await?;
         *cache = Some((started, v.clone()));
         Ok(v)
@@ -359,6 +368,12 @@ impl Gate {
         }
         b.tokens -= 1.0;
         Ok(())
+    }
+
+    /// Wait this long before each fan-out (tests).
+    #[cfg(test)]
+    pub(crate) fn set_serve_delay(&self, d: Duration) {
+        *self.serve_delay.lock().unwrap() = d;
     }
 
     #[cfg(test)]
@@ -436,7 +451,7 @@ impl Gate {
 }
 
 /// Longest a gateway waits for one host's records before reporting its sessions `unknown`.
-const HOST_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const HOST_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// `remote.session_status`: the envelope for a remote member, covering every computer. Each
 /// session's record comes from its host; a host that does not answer (offline, slow, or too old

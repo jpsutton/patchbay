@@ -133,6 +133,10 @@ struct State {
     /// connection that passed its Hello check and is slow to be inserted.
     #[cfg(test)]
     session_hold: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    /// Holds the next joining Hello's request for this long before it is listed as pending (tests): a loaded machine
+    /// taking a while to set a join up.
+    #[cfg(test)]
+    join_delay: Option<Duration>,
     /// Holds the next session right after insertion and the unsupporting-session drop, before its loop (and so any sync)
     /// starts (tests): `(reached, release)`.
     #[cfg(test)]
@@ -722,6 +726,12 @@ impl Mesh {
     #[cfg(test)]
     pub fn pretend_pre_hops(&self, yes: bool) {
         self.0.st.lock().unwrap().pre_hops = yes;
+    }
+
+    /// List the next joining phone's request only after `d` (tests).
+    #[cfg(test)]
+    pub(crate) fn delay_next_join_for_test(&self, d: Duration) {
+        self.0.st.lock().unwrap().join_delay = Some(d);
     }
 
     /// Hold the next session between its Hello check and its insertion (tests). Returns `(reached, release)`: wait on
@@ -3128,6 +3138,13 @@ impl Inner {
         // it left: it waits for Admitted and would ignore the session we'd otherwise serve.
         if !trusted || theirs.joining {
             if theirs.joining {
+                #[cfg(test)]
+                {
+                    let d = self.st.lock().unwrap().join_delay.take();
+                    if let Some(d) = d {
+                        tokio::time::sleep(d).await;
+                    }
+                }
                 return self.pending_join(sec, link, theirs, noise_pub, token).await;
             }
             if let Some(m) = &known {
