@@ -14,9 +14,16 @@
 //! "Local" is judged by the folder's text; the click hands this the resolved path, where a mapped
 //! network drive or a junction to a share already reads as a `\\?\UNC\` path.
 //!
-//! One level down is read in one case only: Explorer draws a subfolder's icon from that subfolder's own
-//! `desktop.ini` when the subfolder is marked read-only or system, so such a subfolder's `desktop.ini`
-//! is judged like the folder's own files. Nothing deeper, and nothing from an unmarked subfolder.
+//! One level down is read in one case only. Microsoft's "How to Customize Folders with Desktop.ini"
+//! (learn.microsoft.com/en-us/windows/win32/shell/how-to-customize-folders-with-desktop-ini) has a
+//! folder made a system folder, which sets the read-only bit, "to indicate that the special behavior
+//! reserved for Desktop.ini should be enabled": Explorer draws a subfolder from its own `desktop.ini`
+//! only when the subfolder is read-only or system. Such a subfolder's `desktop.ini` is judged like the
+//! folder's own files. A marked link (Windows keeps System junctions such as `Application Data` in the
+//! profile folder) is judged where it points, one hop and no further, and a target that is not a plain
+//! local path (a share, `\\?\Volume{GUID}\`, anything that cannot be classified) refuses. Nothing
+//! deeper, and nothing from an unmarked subfolder. Reading a OneDrive placeholder's `desktop.ini` may
+//! download it: a cloud reparse tag is not a link and is not refused.
 
 use std::io::Read;
 use std::path::Path;
@@ -64,13 +71,28 @@ fn refuse_reason_with(dir: &Path, max_entries: usize, max_bytes: u64) -> Option<
 /// [`refuse_reason`] with the limits and the attribute reader handed in, so a test can plant a
 /// "read-only subfolder" on a file system that has no such attribute.
 fn refuse_reason_attrs(dir: &Path, max_entries: usize, max_bytes: u64, attrs: &Attributes) -> Option<String> {
-    match scan(dir, max_entries, max_bytes, attrs) {
+    refuse_reason_env(dir, max_entries, max_bytes, attrs, &is_access_denied)
+}
+
+/// An error the scan may ignore on a marked folder's `desktop.ini`.
+type Ignored = dyn Fn(&std::io::Error) -> bool;
+
+/// Windows error 5, `ERROR_ACCESS_DENIED`, and nothing else: not `ErrorKind::PermissionDenied`, which is
+/// broader (a sharing violation, 32, must still refuse), and not the same number elsewhere (errno 5 is
+/// an I/O error on Unix). Explorer reads the file with the same rights as this process, so a file that
+/// is denied here draws nothing there either (`System Volume Information` on a drive root).
+fn is_access_denied(e: &std::io::Error) -> bool {
+    cfg!(windows) && e.raw_os_error() == Some(5)
+}
+
+fn refuse_reason_env(dir: &Path, max_entries: usize, max_bytes: u64, attrs: &Attributes, ignored: &Ignored) -> Option<String> {
+    match scan(dir, max_entries, max_bytes, attrs, ignored) {
         Ok(found) => found,
         Err(e) => Some(format!("could not scan the folder: {e}")),
     }
 }
 
-fn scan(dir: &Path, max_entries: usize, max_bytes: u64, attrs: &Attributes) -> std::io::Result<Option<String>> {
+fn scan(dir: &Path, max_entries: usize, max_bytes: u64, attrs: &Attributes, ignored: &Ignored) -> std::io::Result<Option<String>> {
     // Never list a network folder: reading it is what connects. Lexical, calls nothing.
     if patchbay_agent::foreign_location(Path::new(""), dir) {
         return Ok(Some("the folder is on another machine".into()));
@@ -82,22 +104,37 @@ fn scan(dir: &Path, max_entries: usize, max_bytes: u64, attrs: &Attributes) -> s
         if seen > max_entries {
             return Ok(Some(format!("the folder has more than {max_entries} entries")));
         }
-        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let raw = entry.file_name().to_string_lossy().to_ascii_lowercase();
         // Win32 drops trailing dots and spaces from a name, so `a.scf.` is `a.scf` to the shell.
-        let name = name.trim_end_matches(['.', ' ']);
+        let name = raw.trim_end_matches(['.', ' ']);
         // A subfolder (or a link standing for one) marked read-only or system gets its icon from its own
-        // `desktop.ini`. A link cannot be read through safely, so a marked one refuses.
+        // `desktop.ini`.
         let kind = entry.file_type()?;
         if (kind.is_dir() || kind.is_symlink()) && attrs(&entry, &entry.metadata()?) & (ATTR_READONLY | ATTR_SYSTEM) != 0 {
-            if kind.is_symlink() {
-                return Ok(Some(format!("{name} is a link marked read-only or system")));
+            if raw.len() != name.len() {
+                // Win32 reads `evil.\desktop.ini` as `evil\desktop.ini`: not the folder that was listed.
+                return Ok(Some(format!("{name} is a marked folder with a name Windows rewrites")));
             }
-            let label = format!("{name}/desktop.ini");
-            match judge_file(&entry.path().join("desktop.ini"), &label, max_bytes) {
-                Ok(Some(why)) => return Ok(Some(why)),
-                Ok(None) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+            let folder = if kind.is_symlink() {
+                // One hop: where the link points, judged as a plain local path (relative to this folder).
+                let folder = match linked_folder(dir, std::fs::read_link(entry.path())?) {
+                    Ok(folder) => folder,
+                    Err(why) => return Ok(Some(format!("{name} is a marked link {why}"))),
+                };
+                // A target that is itself a link (a name-surrogate reparse point) is a chain: refused. Other
+                // reparse points (OneDrive placeholders) are not links to std and are read as they are.
+                match std::fs::symlink_metadata(&folder) {
+                    Ok(meta) if meta.file_type().is_symlink() => return Ok(Some(format!("{name} is a marked link to another link"))),
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound || ignored(&e) => {}
+                    Err(e) => return Err(e),
+                }
+                folder
+            } else {
+                entry.path()
+            };
+            if let Some(why) = judge_marked_folder(&folder, name, max_bytes, ignored)? {
+                return Ok(Some(why));
             }
         }
         // Not `Path::extension`, which reads `.scf` (no stem) as having none.
@@ -110,6 +147,50 @@ fn scan(dir: &Path, max_entries: usize, max_bytes: u64, attrs: &Attributes) -> s
         }
     }
     Ok(None)
+}
+
+/// Where a marked link in `dir` points, or why that cannot be followed. A relative target is relative to
+/// `dir` (the link's parent), an absolute one replaces it. On Windows the target must be a plain local
+/// path: a drive path, verbatim or not, or a relative one; a share (`foreign_location`, which knows UNC,
+/// `\\?\UNC\` and `\??\`), `\\?\Volume{GUID}\` and anything else that cannot be classified refuse.
+fn linked_folder(dir: &Path, target: std::path::PathBuf) -> Result<std::path::PathBuf, &'static str> {
+    if cfg!(windows) {
+        if patchbay_agent::foreign_location(Path::new(""), &target) {
+            return Err("to another machine");
+        }
+        if !windows_local_form(&target.to_string_lossy()) {
+            return Err("to a path that cannot be classified");
+        }
+    }
+    Ok(dir.join(target))
+}
+
+/// Whether a link target is written as a plain local path: `C:\x`, `\\?\C:\x`, or relative with no
+/// drive and no colon at all (a colon after the first two characters names an alternate stream).
+/// Rooted without a drive (`\x`), drive-relative (`C:x`), UNC, `\\?\UNC\`, `\\?\Volume{...}\`,
+/// `\??\` and `\\.\` are not.
+fn windows_local_form(target: &str) -> bool {
+    let t = target.replace('/', "\\");
+    let drive = |s: &str| {
+        let b = s.as_bytes();
+        b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || b[2] == b'\\') && !s[2..].contains(':')
+    };
+    if let Some(rest) = t.strip_prefix(r"\\?\") {
+        return drive(rest);
+    }
+    if t.starts_with('\\') {
+        return false;
+    }
+    drive(&t) || !t.contains(':')
+}
+
+/// Judge the `desktop.ini` of a marked folder. Not found is nothing to read, and so is what `ignored`
+/// says (access denied on Windows). Any other error refuses.
+fn judge_marked_folder(folder: &Path, name: &str, max_bytes: u64, ignored: &Ignored) -> std::io::Result<Option<String>> {
+    match judge_file(&folder.join("desktop.ini"), &format!("{name}/desktop.ini"), max_bytes) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || ignored(&e) => Ok(None),
+        found => found,
+    }
 }
 
 /// Judge one file: a link, a file too big to read, or one that names another machine refuses. Not
@@ -431,31 +512,262 @@ IconResource=\\203.0.113.1\x.ico,0
         assert!(why.is_some_and(|w| w.contains("planted/desktop.ini names another machine")), "marked: judged");
     }
 
+    /// A marker for the folder (or link) with this name only.
+    #[cfg(unix)]
+    fn marks(name: &'static str) -> impl Fn(&std::fs::DirEntry, &std::fs::Metadata) -> u32 {
+        move |e, _| if e.file_name() == name { ATTR_READONLY | ATTR_SYSTEM } else { 0 }
+    }
+
+    const CLEAN_INI: &[u8] = b"[.ShellClassInfo]\r\nIconResource=C:\\x.ico,0\r\n";
+
+    /// Only Windows error 5 is ignored; the real predicate is `false` for everything else, `ErrorKind`
+    /// alone included (a sharing violation, 32, must still refuse).
+    #[test]
+    fn only_access_denied_is_ignored() {
+        use std::io::{Error, ErrorKind};
+        assert!(!is_access_denied(&Error::new(ErrorKind::PermissionDenied, "no raw code")), "PermissionDenied by kind is not enough");
+        assert!(!is_access_denied(&Error::from(ErrorKind::NotFound)));
+        assert!(!is_access_denied(&Error::from_raw_os_error(32)), "sharing violation");
+        assert!(!is_access_denied(&Error::from_raw_os_error(1314)), "privilege not held");
+        // Error 5 is access denied on Windows only; on Unix it is an I/O error.
+        assert_eq!(is_access_denied(&Error::from_raw_os_error(5)), cfg!(windows));
+    }
+
     #[cfg(unix)]
     #[test]
-    fn a_marked_subfolder_that_cannot_be_read_or_is_a_link_refuses() {
+    fn a_marked_subfolder_with_a_link_for_its_desktop_ini_refuses_and_an_ignored_error_draws_nothing() {
         use std::os::unix::fs::PermissionsExt;
-        let both = |_: &std::fs::DirEntry, _: &std::fs::Metadata| ATTR_READONLY;
         // desktop.ini is a link.
         let linked = folder(&[("target.txt", b"x")]);
         std::fs::create_dir(linked.join("sub")).unwrap();
         std::os::unix::fs::symlink(linked.join("target.txt"), linked.join("sub").join("desktop.ini")).unwrap();
-        assert!(refuse_reason_attrs(&linked, MAX_ENTRIES, MAX_FILE_BYTES, &both).is_some_and(|w| w.contains("sub/desktop.ini is a link")));
-        // desktop.ini cannot be read.
+        assert!(refuse_reason_attrs(&linked, MAX_ENTRIES, MAX_FILE_BYTES, &marks("sub")).is_some_and(|w| w.contains("sub/desktop.ini is a link")));
+        // desktop.ini cannot be read by this user. The error is ignored only when the predicate says so
+        // (Windows error 5 on the real one); any other error refuses. A process allowed to read it anyway
+        // (root) cannot show this.
         let locked = folder(&[]);
         std::fs::create_dir(locked.join("sub")).unwrap();
-        std::fs::write(locked.join("sub").join("desktop.ini"), b"[.ShellClassInfo]").unwrap();
+        std::fs::write(locked.join("sub").join("desktop.ini"), REMOTE_INI).unwrap();
         std::fs::set_permissions(locked.join("sub").join("desktop.ini"), std::fs::Permissions::from_mode(0o000)).unwrap();
         if std::fs::read(locked.join("sub").join("desktop.ini")).is_err() {
-            assert!(refuse_reason_attrs(&locked, MAX_ENTRIES, MAX_FILE_BYTES, &both).is_some_and(|w| w.contains("could not scan")));
+            let scan = |ignored: &Ignored| refuse_reason_env(&locked, MAX_ENTRIES, MAX_FILE_BYTES, &marks("sub"), ignored);
+            assert_eq!(scan(&|e| e.kind() == std::io::ErrorKind::PermissionDenied), None, "an ignored error draws nothing");
+            assert!(scan(&|_| false).is_some_and(|w| w.contains("could not scan")), "any other error refuses");
+            assert!(refuse_reason_attrs(&locked, MAX_ENTRIES, MAX_FILE_BYTES, &marks("sub")).is_some_and(|w| w.contains("could not scan")), "the real predicate is Windows-only");
         }
-        // The subfolder itself is a link marked read-only or system.
-        let target = folder(&[]);
+        // The folder's OWN candidate files that cannot be read still refuse (`a_link_or_an_unreadable_candidate_refuses`).
+    }
+
+    /// Windows keeps System junctions in ordinary folders (`Application Data`, `Documents and Settings`):
+    /// a marked link is judged where it points, not refused for being a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_marked_link_is_judged_where_it_points() {
+        let scan_holder = |target: &Path| {
+            let holder = folder(&[]);
+            std::os::unix::fs::symlink(target, holder.join("legacy")).unwrap();
+            refuse_reason_attrs(&holder, MAX_ENTRIES, MAX_FILE_BYTES, &marks("legacy"))
+        };
+        let clean = folder(&[("desktop.ini", CLEAN_INI)]);
+        let planted = folder(&[("desktop.ini", REMOTE_INI)]);
+        assert_eq!(scan_holder(&clean), None, "a link to a clean folder");
+        assert_eq!(scan_holder(&folder(&[])), None, "a link to a folder with no desktop.ini");
+        assert_eq!(scan_holder(&std::env::temp_dir().join(format!("pb-gone-{}", crate::db::new_id()))), None, "a dangling link draws nothing");
+        assert!(scan_holder(&planted).is_some_and(|w| w.contains("legacy/desktop.ini names another machine")), "a link to a planted folder");
+        assert!(scan_holder(&folder(&[("desktop.ini", &vec![b'x'; MAX_FILE_BYTES as usize + 1])])).is_some_and(|w| w.contains("larger than")), "the target's file is judged by the same rules");
+        // An unmarked link is not followed at all.
         let holder = folder(&[]);
-        std::os::unix::fs::symlink(&target, holder.join("sub")).unwrap();
-        assert!(refuse_reason_attrs(&holder, MAX_ENTRIES, MAX_FILE_BYTES, &both).is_some_and(|w| w.contains("is a link marked")));
-        // An unmarked link to a folder is not read through and does not refuse.
+        std::os::unix::fs::symlink(&planted, holder.join("legacy")).unwrap();
         assert_eq!(refuse_reason_attrs(&holder, MAX_ENTRIES, MAX_FILE_BYTES, &|_, _| 0), None);
+        // A relative target is relative to the link's parent.
+        let rel = folder(&[]);
+        std::fs::create_dir(rel.join("real")).unwrap();
+        std::fs::write(rel.join("real").join("desktop.ini"), REMOTE_INI).unwrap();
+        std::os::unix::fs::symlink("real", rel.join("legacy")).unwrap();
+        assert!(refuse_reason_attrs(&rel, MAX_ENTRIES, MAX_FILE_BYTES, &marks("legacy")).is_some_and(|w| w.contains("legacy/desktop.ini names another machine")), "relative target");
+    }
+
+    /// One hop only: a marked link whose target is itself a link refuses, wherever that second link goes.
+    #[cfg(unix)]
+    #[test]
+    fn a_marked_link_to_another_link_refuses() {
+        let holder = folder(&[]);
+        let clean = folder(&[("desktop.ini", CLEAN_INI)]);
+        std::os::unix::fs::symlink(&clean, holder.join("second")).unwrap();
+        std::os::unix::fs::symlink(holder.join("second"), holder.join("legacy")).unwrap();
+        assert!(refuse_reason_attrs(&holder, MAX_ENTRIES, MAX_FILE_BYTES, &marks("legacy")).is_some_and(|w| w.contains("marked link to another link")));
+        // The same link, unmarked, is not followed.
+        assert_eq!(refuse_reason_attrs(&holder, MAX_ENTRIES, MAX_FILE_BYTES, &|_, _| 0), None);
+    }
+
+    /// Where a marked link points: relative to its folder, absolute as it is. On Windows another
+    /// machine's share, and any form that cannot be classified, are never followed.
+    #[test]
+    fn linked_folder_resolves_the_target() {
+        let here = Path::new("/a/b");
+        assert_eq!(linked_folder(here, "sub".into()), Ok(here.join("sub")));
+        assert_eq!(linked_folder(here, "../c".into()), Ok(here.join("../c")));
+        #[cfg(unix)]
+        assert_eq!(linked_folder(here, "/x/y".into()), Ok("/x/y".into()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_a_link_to_a_share_or_an_unclassifiable_form_is_refused() {
+        let here = Path::new(r"C:\Users\x");
+        for refused in [
+            r"\\?\UNC\203.0.113.1\s", r"\\203.0.113.1\s\x", r"\??\UNC\203.0.113.1\s", r"\\.\UNC\203.0.113.1\s",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\x", r"\\?\GLOBALROOT\Device\Mup\203.0.113.1\s", r"\x", r"C:x", r"C:\x:stream",
+        ] {
+            assert!(linked_folder(here, refused.into()).is_err(), "{refused}");
+        }
+        for allowed in [r"C:\Users\y", r"\\?\C:\Users\y", r"D:\", "y", r"..\y"] {
+            assert!(linked_folder(here, allowed.into()).is_ok(), "{allowed}");
+        }
+    }
+
+    /// The classifier alone, on every platform.
+    #[test]
+    fn local_forms_of_a_link_target() {
+        for local in [r"C:\x", r"c:\x\y", "C:/x", r"\\?\C:\x", r"\\?\c:\x", r"C:\", "C:", r"x", r"x\y", r"..\x", "./x"] {
+            assert!(windows_local_form(local), "{local}");
+        }
+        for other in [
+            r"\\h\s", "//h/s", r"\x", "/x", r"C:x", r"\\?\UNC\h\s", r"\\?\unc\h\s", r"\\?\Volume{0}\x", r"\??\C:\x", r"\\.\C:\x",
+            r"\\.\UNC\h\s", r"\\?\GLOBALROOT\Device\Mup\h", r"C:\x:stream", r"x:stream", r"\\?\C:x", r"\\?\C:\x:s", "",
+        ] {
+            if other.is_empty() {
+                assert!(windows_local_form(other), "an empty target is relative and local: it resolves to the folder itself");
+            } else {
+                assert!(!windows_local_form(other), "{other}");
+            }
+        }
+    }
+
+    /// Win32 rewrites `evil.\desktop.ini` to `evil\desktop.ini`; a marked folder with such a name refuses.
+    #[test]
+    fn a_marked_subfolder_with_a_name_windows_rewrites_refuses() {
+        for name in ["evil.", "evil ", "evil. ."] {
+            let dir = folder(&[]);
+            // Win32 itself drops the trailing dot or space on create; the verbatim form keeps it.
+            let made = if cfg!(windows) { std::fs::create_dir(format!(r"\\?\{}\{name}", dir.display())) } else { std::fs::create_dir(dir.join(name)) };
+            if made.is_err() {
+                assert!(!cfg!(windows), "the verbatim form must be able to hold {name:?}");
+                continue; // a file system that cannot hold the name cannot hold the plant either
+            }
+            let both = |_: &std::fs::DirEntry, _: &std::fs::Metadata| ATTR_READONLY;
+            assert!(refuse_reason_attrs(&dir, MAX_ENTRIES, MAX_FILE_BYTES, &both).is_some_and(|w| w.contains("name Windows rewrites")), "{name:?}");
+            assert_eq!(refuse_reason_attrs(&dir, MAX_ENTRIES, MAX_FILE_BYTES, &|_, _| 0), None, "unmarked: not read");
+        }
+    }
+
+    /// Real junctions, real System+Hidden attributes, real access rights: the Windows leg's own tests.
+    #[cfg(windows)]
+    mod real_windows {
+        use super::*;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        fn cmd(args: &[&str]) {
+            let out = std::process::Command::new("cmd").arg("/C").args(args).output().unwrap();
+            assert!(out.status.success(), "cmd {args:?}: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        }
+
+        /// `mklink /J link target`, then System+Hidden on the link itself, as Windows keeps `Application Data`.
+        fn legacy_junction(link: &Path, target: &Path) {
+            cmd(&["mklink", "/J", &link.display().to_string(), &target.display().to_string()]);
+            cmd(&["attrib", "+s", "+h", &link.display().to_string(), "/L"]);
+        }
+
+        fn local_folder(name: &str, ini: Option<&[u8]>) -> std::path::PathBuf {
+            let dir = folder(&[]);
+            let sub = dir.join(name);
+            std::fs::create_dir(&sub).unwrap();
+            if let Some(ini) = ini {
+                std::fs::write(sub.join("desktop.ini"), ini).unwrap();
+            }
+            sub
+        }
+
+        #[test]
+        fn a_legacy_system_hidden_junction_does_not_refuse_a_reveal() {
+            // Home, `C:\`, Documents: System+Hidden junctions to clean local folders.
+            let holder = folder(&[("notes.txt", b"x")]);
+            legacy_junction(&holder.join("Application Data"), &local_folder("real", Some(CLEAN_INI)));
+            legacy_junction(&holder.join("Documents and Settings"), &local_folder("none", None));
+            let gone = local_folder("gone", None);
+            legacy_junction(&holder.join("Dangling"), &gone);
+            std::fs::remove_dir(&gone).unwrap();
+            assert_eq!(refuse_reason(&holder), None);
+        }
+
+        #[test]
+        fn a_marked_junction_to_a_target_with_a_remote_desktop_ini_refuses() {
+            let holder = folder(&[]);
+            legacy_junction(&holder.join("Planted"), &local_folder("real", Some(REMOTE_INI)));
+            assert!(refuse_reason(&holder).is_some_and(|w| w.contains("planted/desktop.ini names another machine")));
+            // An unmarked junction is not followed.
+            let plain = folder(&[]);
+            cmd(&["mklink", "/J", &plain.join("Plain").display().to_string(), &local_folder("real", Some(REMOTE_INI)).display().to_string()]);
+            assert_eq!(refuse_reason(&plain), None);
+        }
+
+        #[test]
+        fn a_marked_link_to_a_share_refuses() {
+            // A directory symlink needs the symlink privilege (Developer Mode or elevation); creating it
+            // touches no network. Without the privilege this cannot run, and says so.
+            let holder = folder(&[]);
+            for (name, target) in [("Unc", r"\\203.0.113.1\share"), ("Verbatim", r"\\?\UNC\203.0.113.1\share")] {
+                let link = holder.join(name);
+                if let Err(e) = std::os::windows::fs::symlink_dir(target, &link) {
+                    eprintln!("SKIPPED {name}: cannot create a symlink here: {e}");
+                    continue;
+                }
+                cmd(&["attrib", "+s", "+h", &link.display().to_string(), "/L"]);
+                let why = refuse_reason(&holder);
+                assert!(why.is_some_and(|w| w.contains(&format!("{} is a marked link", name.to_ascii_lowercase()))), "{name}");
+                std::fs::remove_dir(&link).unwrap();
+            }
+        }
+
+        #[test]
+        fn a_marked_junction_to_another_junction_refuses() {
+            let holder = folder(&[]);
+            let second = folder(&[]).join("second");
+            cmd(&["mklink", "/J", &second.display().to_string(), &local_folder("real", Some(CLEAN_INI)).display().to_string()]);
+            legacy_junction(&holder.join("Chain"), &second);
+            assert!(refuse_reason(&holder).is_some_and(|w| w.contains("marked link to another link")));
+        }
+
+        /// Error 5 on a marked subfolder's `desktop.ini` draws nothing; another error (a sharing violation)
+        /// refuses.
+        #[test]
+        fn access_denied_is_ignored_and_a_sharing_violation_refuses() {
+            let user = std::env::var("USERNAME").unwrap();
+            let holder = folder(&[]);
+            let sub = holder.join("System Volume Information");
+            std::fs::create_dir(&sub).unwrap();
+            let ini = sub.join("desktop.ini");
+            std::fs::write(&ini, REMOTE_INI).unwrap();
+            cmd(&["attrib", "+s", &sub.display().to_string()]);
+
+            // Denied read: error 5.
+            cmd(&["icacls", &ini.display().to_string(), "/deny", &format!("{user}:(RD)")]);
+            let denied = std::fs::File::open(&ini).unwrap_err();
+            assert_eq!(denied.raw_os_error(), Some(5), "the plant must produce error 5: {denied}");
+            let ignored = refuse_reason(&holder);
+            cmd(&["icacls", &ini.display().to_string(), "/remove:d", &user]);
+            assert_eq!(ignored, None, "access denied draws nothing");
+
+            // Held open with no sharing: error 32, which is not ignored.
+            let hold = std::fs::OpenOptions::new().read(true).share_mode(0).open(&ini).unwrap();
+            let held = std::fs::File::open(&ini).unwrap_err();
+            assert_eq!(held.raw_os_error(), Some(32), "the plant must produce error 32: {held}");
+            let why = refuse_reason(&holder);
+            drop(hold);
+            assert!(why.is_some_and(|w| w.contains("could not scan")), "a sharing violation refuses");
+            // Readable again: judged, and it names a share.
+            assert!(refuse_reason(&holder).is_some_and(|w| w.contains("names another machine")));
+        }
     }
 
     #[test]
