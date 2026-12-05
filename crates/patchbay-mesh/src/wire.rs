@@ -44,6 +44,20 @@ pub const FEATURE_OBSERVER: &str = "observer-role";
 /// is refused while any member has not announced this.
 pub const FEATURE_SECRET_REMOVAL: &str = "secret-removal";
 
+/// In `Hello::features`: this node runs the host-side checks that make a member scope hold on every hop a
+/// gateway passes on (the stamped `code.stop`, `mesh.file` and `share.get`, the canonical folder of a made
+/// session, join requests and the member list withheld from a limited phone). A computer without it is
+/// refused while a scoped phone exists, and no scope is minted or widened while one is a member. Only builds
+/// that contain those checks announce it; [`FEATURE_SCOPES`] alone does not say so.
+pub const FEATURE_SCOPE_HOPS: &str = "scope-hops";
+
+/// Whether a Hello's `features` say its node can enforce member scopes end to end: [`FEATURE_SCOPES`] AND
+/// [`FEATURE_SCOPE_HOPS`]. Every gate that asks "can this node hold a scoped phone" asks this, never
+/// [`FEATURE_SCOPES`] alone (a build with only that predates the host-side hop checks).
+pub fn enforces_scopes(features: &[String]) -> bool {
+    features.iter().any(|f| f == FEATURE_SCOPES) && features.iter().any(|f| f == FEATURE_SCOPE_HOPS)
+}
+
 /// In `Hello::features`: this node serves remote members (see docs/design/mobile.md).
 pub const FEATURE_GATEWAY: &str = "remote-gateway";
 
@@ -134,12 +148,12 @@ pub struct LinkReport {
     /// App versions of the phones in `remotes`. Older nodes omit it.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub remote_versions: std::collections::BTreeMap<String, String>,
-    /// The origin enforces the observer role. Older nodes omit it, so a gateway won't admit an
-    /// observer while one is a member (its sync would treat the record as a full member).
+    /// The origin says it enforces the observer role. INFORMATIONAL ONLY: a report is unsigned and flooded, so
+    /// nothing that decides access reads this; what a node enforces is read from its last Hello
+    /// (`enforces_scopes`, `FEATURE_OBSERVER`). Kept so older nodes still parse the report.
     #[serde(default)]
     pub observer_role: bool,
-    /// The origin enforces member scopes. Older nodes omit it, so a gateway won't admit a
-    /// scoped phone while one is a member.
+    /// The origin says it enforces member scopes. INFORMATIONAL ONLY, for the same reason.
     #[serde(default)]
     pub scopes: bool,
     /// The origin's OS (`std::env::consts::OS`: "macos", "windows", "linux"), so a move can

@@ -160,6 +160,11 @@ pub(crate) fn scope_allows(db: &crate::db::Db, from: &str, scope: &Scope, method
         if !params["permissionMode"].is_null() {
             bail!("a limited device can't choose a session's approval mode");
         }
+        // An agent a limited phone may not start is turned away here when it is named; the host decides the rest
+        // (an omitted agent means the host's own default, which only the host knows).
+        if let Some(id) = params["agent"].as_str() {
+            limited_agent_allowed(db, Some(id))?;
+        }
     }
     // A message it names (a parent to branch from, one to regenerate) must be in the conversation it
     // owns: the history is built by following parents, which would otherwise reach another chat.
@@ -651,6 +656,12 @@ pub(crate) async fn new_session_options_local(state: &AppState, roots: &[Vec<Str
         recent.retain(|f| within(std::path::Path::new(f)));
         home = roots.iter().flatten().find(|r| within(std::path::Path::new(r))).cloned();
     }
+    // Which agents a limited phone may pick (the phone's picker shows only those; the host decides at create).
+    let mut agents = serde_json::to_value(agents)?;
+    for a in agents.as_array_mut().into_iter().flatten() {
+        let ok = a["id"].as_str().and_then(crate::code::agents::AgentKind::parse).is_some_and(crate::code::agents::AgentKind::allowed_for_limited);
+        a["allowedForLimited"] = json!(ok);
+    }
     Ok(json!({
         "agents": agents,
         "defaultAgent": prefs.default_agent,
@@ -744,8 +755,12 @@ pub(crate) fn list_dirs_local(path: Option<&str>, roots: &[Vec<String>]) -> Resu
 /// A new Code session hosted on this computer, for a phone.
 pub(crate) fn create_local(state: &AppState, p: &Value) -> Result<crate::db::CodeSession> {
     let cwd = p["cwd"].as_str().ok_or_else(|| anyhow!("missing cwd"))?;
-    if !p["permissionMode"].is_null() && origin_is_limited(&state.db, p)? {
+    let limited = origin_is_limited(&state.db, p)?;
+    if !p["permissionMode"].is_null() && limited {
         bail!("a limited device can't choose a session's approval mode");
+    }
+    if limited {
+        limited_agent_allowed(&state.db, p["agent"].as_str())?;
     }
     let agent = p["agent"].as_str().map(str::to_owned);
     let s = crate::create_code_session_local(state, cwd, p["modelRef"].as_str(), agent, p["permissionMode"].as_str())?;
@@ -754,6 +769,29 @@ pub(crate) fn create_local(state: &AppState, p: &Value) -> Result<crate::db::Cod
         state.db.set_code_session_owner(&s.id, &owner_key(origin))?;
     }
     Ok(s)
+}
+
+/// Whether a phone limited to a scope may start a session with `agent` (`None`: this computer's default agent).
+/// David's decision (row pb-20261202-16, 2026-12-04): see [`crate::code::agents::AgentKind::allowed_for_limited`].
+/// The host is where this is decided; the gateway only turns an explicit choice away early.
+pub(crate) fn limited_agent_allowed(db: &crate::db::Db, agent: Option<&str>) -> Result<()> {
+    use crate::code::agents::AgentKind;
+    let list = AgentKind::allowed_for_limited_list();
+    match agent {
+        Some(id) => {
+            let kind = AgentKind::parse(id).ok_or_else(|| anyhow!("unknown coding agent {id}"))?;
+            if !kind.allowed_for_limited() {
+                bail!("{} can't be used from a limited phone; choose {list}", kind.label());
+            }
+        }
+        None => {
+            let default = prefs::load(db).default_agent;
+            if !AgentKind::parse(&default).is_some_and(AgentKind::allowed_for_limited) {
+                bail!("this computer's default agent can't be used from a limited phone; choose {list}");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Conversations, Code sessions with what each is doing now, the Code sidebar's layout of groups
