@@ -291,7 +291,24 @@ impl CodeManager {
         code_session_id: &str,
         message_bridge: Option<crate::agent_messaging::AgentMessagingBridge>,
     ) -> Result<()> {
+        self.start_as(sink, db, data_dir, code_session_id, message_bridge, false)
+    }
+
+    /// [`Self::start`]; `limited`: the start is a limited phone's, so the agent is judged on the very row the session is
+    /// launched from (an agent switched since the check that let the call through can't be launched for it).
+    pub fn start_as(
+        &self,
+        sink: Sink,
+        db: Arc<Db>,
+        data_dir: &Path,
+        code_session_id: &str,
+        message_bridge: Option<crate::agent_messaging::AgentMessagingBridge>,
+        limited: bool,
+    ) -> Result<()> {
         let (session, current) = self.preflight_start_with_generation(sink.clone(), &db, data_dir, code_session_id)?;
+        if limited {
+            crate::gateway::limited_may_steer_row(&session)?;
+        }
         self.require_current_generation(&current)?;
         #[cfg(test)]
         {

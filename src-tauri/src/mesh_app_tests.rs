@@ -8564,15 +8564,19 @@ async fn a_limited_phone_may_only_view_stop_and_cancel_a_session_on_an_agent_it_
     };
     let (bad, good) = (mine("claude-code"), mine("grok"));
     until("A holds both", 10, || host_of(&a, &bad).is_some() && host_of(&a, &good).is_some()).await;
+    // (method, params, also tried on the allowed-agent session). `auto_title` and `image` are refused too, and are not
+    // tried on the allowed one (a title call would reach for a model).
     let steering = [
-        ("code.start", json!({})),
-        ("code.prompt", json!({ "text": "hi" })),
-        ("code.unqueue", json!({ "promptId": "x" })),
-        ("code.send_now", json!({ "promptId": "x" })),
-        ("code.set_model", json!({ "modelId": "m" })),
-        ("code.rewind", json!({ "ordinal": 0 })),
-        ("code.permission", json!({ "requestId": "r" })),
-        ("code.question", json!({ "requestId": "r", "answers": [] })),
+        ("code.start", json!({}), true),
+        ("code.prompt", json!({ "text": "hi" }), true),
+        ("code.unqueue", json!({ "promptId": "x" }), true),
+        ("code.send_now", json!({ "promptId": "x" }), true),
+        ("code.set_model", json!({ "modelId": "m" }), true),
+        ("code.rewind", json!({ "ordinal": 0 }), true),
+        ("code.permission", json!({ "requestId": "r" }), true),
+        ("code.question", json!({ "requestId": "r", "answers": [] }), true),
+        ("code.auto_title", json!({}), false),
+        ("code.image", json!({ "path": "x.png" }), false),
     ];
     let host_call = |id: &str, method: &str, extra: &Value| {
         let mut p = extra.clone();
@@ -8582,7 +8586,8 @@ async fn a_limited_phone_may_only_view_stop_and_cancel_a_session_on_an_agent_it_
         let (a, bn, method) = (a.state.mesh.clone(), bn.clone(), method.to_owned());
         async move { a.rpc(&bn, &method, p).await }
     };
-    for (method, extra) in &steering {
+    let title_before = b.state.db.get_code_session(&bad).unwrap().unwrap().title;
+    for (method, extra, try_good) in &steering {
         // Straight to the host (past the gateway), and through the gateway's relay.
         let e = format!("{:#}", host_call(&bad, method, extra).await.expect_err(method));
         assert!(e.contains("you can view it, stop it or cancel its work, nothing else"), "{method}: {e}");
@@ -8591,10 +8596,13 @@ async fn a_limited_phone_may_only_view_stop_and_cancel_a_session_on_an_agent_it_
         let e = gw(&a, &pid, "remote.code", json!({ "method": method, "params": inner })).await.expect_err(method);
         assert!(format!("{e:#}").contains("nothing else"), "{method} via the gateway: {e:#}");
         // The same call on a session whose agent is allowed is not turned away for its agent.
-        if let Err(e) = host_call(&good, method, extra).await {
-            assert!(!format!("{e:#}").contains("nothing else"), "{method} on an allowed agent: {e:#}");
+        if *try_good {
+            if let Err(e) = host_call(&good, method, extra).await {
+                assert!(!format!("{e:#}").contains("nothing else"), "{method} on an allowed agent: {e:#}");
+            }
         }
     }
+    assert_eq!(b.state.db.get_code_session(&bad).unwrap().unwrap().title, title_before, "a refused auto_title changed the title");
     // Viewing, stopping and cancelling stay open.
     for method in ["code.stop", "code.cancel", "code.is_running", "code.attach", "code.commands"] {
         if let Err(e) = host_call(&bad, method, &json!({})).await {
@@ -8606,6 +8614,40 @@ async fn a_limited_phone_may_only_view_stop_and_cancel_a_session_on_an_agent_it_
     assert!(created.downcast_ref::<crate::gateway::LimitedAgentRefused>().is_some(), "{created:#}");
     let driven = crate::gateway::limited_may_steer(&b.state.db, &bad).unwrap_err();
     assert!(driven.downcast_ref::<crate::gateway::LimitedAgentRefused>().is_some(), "{driven:#}");
+}
+
+/// Codex round 5: the host's check and the start it lets through are two reads of the stored agent. A desktop switching the
+/// agent in between must not get a disallowed agent launched for a limited phone: the start re-judges the row it launches from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_switched_between_the_check_and_the_start_is_not_launched_for_a_limited_phone() {
+    let (a, b) = (node("alpha-startrace"), node("bravo-startrace"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let (_p, pid) = scoped_phone(&a, "own", "own-startrace").await;
+    until("B holds the record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    for (method, extra) in [("code.start", json!({})), ("code.prompt", json!({ "text": "hi" }))] {
+        let s = b.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+        b.state.db.set_code_session_owner(&s.id, &format!("phone:{pid}")).unwrap();
+        b.state.db.set_code_session_host(&s.id, &bn, &s.cwd, None).unwrap();
+        let (reached, release) = crate::hold_next_start_in(&b.dir);
+        let mut p = extra.clone();
+        p["id"] = json!(s.id);
+        p["origin"] = json!(pid);
+        p["scope"] = json!("own");
+        let call = tokio::spawn({
+            let (mesh, bn) = (a.state.mesh.clone(), bn.clone());
+            async move { mesh.rpc(&bn, method, p).await }
+        });
+        // The check passed (grok is allowed); the start is held. Another window switches the agent.
+        tokio::time::timeout(Duration::from_secs(20), reached.notified()).await.expect("the start was held");
+        b.state.db.set_code_session_agent(&s.id, "claude-code").unwrap();
+        release.notify_one();
+        let e = format!("{:#}", call.await.unwrap().expect_err(method));
+        assert!(e.contains("nothing else"), "{method}: a disallowed agent was started for a limited phone: {e}");
+    }
 }
 
 /// Wait for `n` to be connected to `peer` again after a restart.

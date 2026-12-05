@@ -2365,6 +2365,9 @@ impl Inner {
         if rec.is_scoped() {
             self.revoke_scoped_remote(&rec.node_id);
         }
+        // Ordering with `session()`: the record above is committed (same database) before this scan runs, and a session
+        // is inserted before ITS scan runs; so for any computer either this scan sees its session, or its scan sees
+        // this record. Neither can miss the other.
         self.drop_unsupporting_sessions();
         self.changed.send_modify(|v| *v += 1);
         // A sync can still store a gated record between the transaction and this send: the list it gets

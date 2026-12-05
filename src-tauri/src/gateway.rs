@@ -168,7 +168,7 @@ pub(crate) fn scope_allows(db: &crate::db::Db, from: &str, scope: &Scope, method
     }
     // An existing session on an agent a limited phone may not use is view-only (stop and cancel stay open).
     let code_method = if method == "remote.code" { params["method"].as_str() } else { Some(method) };
-    if code_method.is_some_and(|m| STEERING_METHODS.contains(&m)) {
+    if code_method.is_some_and(|m| view_only_applies(method, m, params)) {
         limited_may_steer(db, session_target(method, params).ok_or_else(deny)?)?;
     }
     // A message it names (a parent to branch from, one to regenerate) must be in the conversation it
@@ -839,18 +839,41 @@ pub(crate) fn effective_limited_agent(db: &crate::db::Db, agent: Option<&str>) -
     }
 }
 
-/// Code commands that steer an existing session (David, row pb-20261202-16, 'DAVID DECIDED 2026-12-05 view only'):
-/// refused to a limited phone when the session's stored agent is not on the allowed list. Viewing, stopping and
-/// cancelling stay open; forking is judged by [`limited_agent_allowed`] in the host's `code.fork`.
-const STEERING_METHODS: &[&str] =
-    &["code.start", "code.prompt", "code.unqueue", "code.send_now", "code.set_model", "code.rewind", "code.permission", "code.question"];
+/// What a limited phone may still do in an EXISTING session whose stored agent is not on the allowed list (David, row
+/// pb-20261202-16, 'DAVID DECIDED 2026-12-05 view only'): view it, stop it, cancel its work. An ALLOW list on purpose:
+/// every other Code command (a future one included) is refused for such a session until someone lists it here. `code.fork`
+/// is not here and not refused here either: the host's `code.fork` judges it on the row it forks from.
+pub(crate) const VIEW_ONLY_CODE_METHODS: &[&str] = &[
+    "code.is_running",
+    "code.attach",
+    "code.stop",
+    "code.cancel",
+    "code.cancel_tool",
+    "code.kill_shell",
+    "code.files",
+    "code.commands",
+];
+
+/// Whether `code_method` (a session command) is judged by the view-only rule here.
+fn view_only_applies(method: &str, code_method: &str, params: &Value) -> bool {
+    use patchbay_mesh::scope::Class;
+    code_method.starts_with("code.")
+        && code_method != "code.fork"
+        && !VIEW_ONLY_CODE_METHODS.contains(&code_method)
+        && matches!(class_of_call(method, params), Some(Class::ReadSession | Class::DriveSession | Class::Privileged))
+}
 
 /// A limited phone may steer session `id` only if its STORED agent kind is on the allowed list. Judged on the row of the
 /// computer running the check (the host's own, for a call a gateway passed on). A session this computer has no row for
 /// is refused: nothing says which agent it runs.
 pub(crate) fn limited_may_steer(db: &crate::db::Db, id: &str) -> Result<()> {
-    use crate::code::agents::AgentKind;
     let s = db.get_code_session(id)?.ok_or_else(|| anyhow!("that session isn't one this device can reach"))?;
+    limited_may_steer_row(&s)
+}
+
+/// [`limited_may_steer`] on a row already loaded: what a start judges, on the row it launches from.
+pub(crate) fn limited_may_steer_row(s: &crate::db::CodeSession) -> Result<()> {
+    use crate::code::agents::AgentKind;
     let kind = AgentKind::parse(&s.agent).ok_or_else(|| anyhow!("unknown coding agent {}", s.agent))?;
     if kind.allowed_for_limited() { Ok(()) } else { Err(LimitedAgentRefused::view_only(kind)) }
 }
@@ -1143,6 +1166,85 @@ mod observer_tests {
         assert!(scope_allows(&db, "p", &Scope::Own, "remote.future_method", &Value::Null).is_err());
         assert!(scope_allows(&db, "p", &Scope::Read, "remote.code", &json!({ "method": "code.future" })).is_err());
         assert!(scope_allows(&db, "p", &Scope::All, "remote.future_method", &Value::Null).is_ok());
+    }
+
+    /// David, row pb-20261202-16, 'DAVID DECIDED 2026-12-05 view only': EVERY Code command a phone can send is classified for
+    /// an existing session on a disallowed agent: viewing, stopping and cancelling are open, the fork is judged by the
+    /// host's `code.fork`, everything else is refused. A new command fails here until someone decides (the same shape as
+    /// `OBSERVER_METHODS`).
+    #[test]
+    fn every_code_command_is_classified_for_a_view_only_session() {
+        #[derive(PartialEq, Debug)]
+        enum Is {
+            View,
+            Fork,
+            Refused,
+        }
+        use Is::*;
+        let table = [
+            ("code.start", Refused),
+            ("code.is_running", View),
+            ("code.attach", View),
+            ("code.stop", View),
+            ("code.prompt", Refused),
+            ("code.cancel", View),
+            ("code.cancel_tool", View),
+            ("code.kill_shell", View),
+            ("code.unqueue", Refused),
+            ("code.send_now", Refused),
+            ("code.set_model", Refused),
+            ("code.set_config_option", Refused),
+            ("code.authenticate", Refused),
+            ("code.set_mode", Refused),
+            ("code.set_permission_mode", Refused),
+            ("code.set_agent", Refused),
+            ("code.rewind", Refused),
+            ("code.fork", Fork),
+            ("code.permission", Refused),
+            ("code.question", Refused),
+            ("code.files", View),
+            ("code.commands", View),
+            ("code.image", Refused),
+            ("code.auto_title", Refused),
+        ];
+        // The table names exactly the commands a phone may send, and exactly the allow list as View.
+        let mut named: Vec<&str> = table.iter().map(|(m, _)| *m).collect();
+        let mut sent: Vec<&str> = CODE_METHODS.to_vec();
+        named.sort_unstable();
+        sent.sort_unstable();
+        assert_eq!(named, sent, "a Code command was added or removed: classify it for a view-only session");
+        let mut view: Vec<&str> = table.iter().filter(|(_, c)| *c == View).map(|(m, _)| *m).collect();
+        let mut allow: Vec<&str> = VIEW_ONLY_CODE_METHODS.to_vec();
+        view.sort_unstable();
+        allow.sort_unstable();
+        assert_eq!(view, allow);
+
+        let dir = std::env::temp_dir().join(format!("pb-gw-view-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
+        let sid = db.create_code_session("/tmp", None, "claude-code", "default").unwrap().id;
+        db.set_code_session_owner(&sid, &owner_key("p")).unwrap();
+        for (m, class) in &table {
+            for (method, params) in [
+                ("remote.code", json!({ "method": m, "params": { "id": sid } })),
+                (*m, json!({ "id": sid, "origin": "p" })),
+            ] {
+                let got = scope_allows(&db, "p", &Scope::Own, method, &params);
+                match class {
+                    View | Fork => assert!(got.is_ok(), "{m} via {method}: {got:?}"),
+                    Refused => assert!(got.is_err(), "{m} via {method} is open on a view-only session"),
+                }
+            }
+        }
+        // The same commands on a session whose agent is allowed are not refused for their agent.
+        let ok = db.create_code_session("/tmp", None, "grok", "default").unwrap().id;
+        db.set_code_session_owner(&ok, &owner_key("p")).unwrap();
+        for (m, class) in &table {
+            if *class == Refused && matches!(class_of_call(m, &Value::Null), Some(patchbay_mesh::scope::Class::DriveSession)) {
+                scope_allows(&db, "p", &Scope::Own, "remote.code", &json!({ "method": m, "params": { "id": ok } }))
+                    .unwrap_or_else(|e| panic!("{m} on an allowed agent: {e:#}"));
+            }
+        }
     }
 
     /// The gateway's own early check, by text alone (the host's canonical check is separate): a folder
