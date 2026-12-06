@@ -520,8 +520,8 @@ pub fn delete_extras(keys: &dyn crate::mesh::keys::KeyStore, provider_id: &str) 
 }
 
 /// Delete a provider: its extras leave the keyring first, then the row (and its names) go.
-/// A node that learns of the deletion by sync does not run this, so its keyring entry stays (known
-/// limit, no cross-node cleanup in v1).
+/// A node that learns of the deletion by sync does not run this: it removes the key and the extras from its own
+/// keychain when the deletion arrives (`mesh::secrets::drop_removed_providers`).
 pub fn delete_provider_with(db: &crate::db::Db, keys: &dyn crate::mesh::keys::KeyStore, provider_id: &str) -> Result<()> {
     // A keychain that will not let go of the extras keeps the provider listed: retry, rather than orphan them.
     delete_extras(keys, provider_id)?;

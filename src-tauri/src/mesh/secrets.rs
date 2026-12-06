@@ -310,7 +310,9 @@ pub fn install(db: &Db, keys: &dyn KeyStore, dk: &DataKey, account: &str) -> Res
         .optional()
     })?;
     let Some((nonce, ct, digest)) = row else {
-        keys.delete(account);
+        // The mesh dropped this secret (its owner is gone): a keychain that will not let go is an error, never a
+        // silent success that leaves a removed key at rest.
+        keys.delete_checked(account).map_err(|e| anyhow!("could not remove a key the mesh removed ({account}): {e}"))?;
         return Ok(true);
     };
     if nonce.is_empty() && ct.is_empty() && digest == REMOVED {
@@ -341,6 +343,24 @@ pub fn install(db: &Db, keys: &dyn KeyStore, dk: &DataKey, account: &str) -> Res
         }
     }
     Ok(true)
+}
+
+/// Providers a sync deleted: their keychain entries (the API key and the extra headers) must not stay behind
+/// at rest on this computer. A provider that is still there, or whose state cannot be read, loses nothing.
+/// Returns each account whose delete failed, with the keychain's reason (never a secret).
+pub fn drop_removed_providers(db: &Db, keys: &dyn KeyStore, rows: &[(String, String)]) -> Vec<(String, String)> {
+    let mut failed = Vec::new();
+    for (_, id) in rows.iter().filter(|(table, _)| table == "providers") {
+        if !matches!(db.get_provider(id), Ok(None)) {
+            continue;
+        }
+        for account in [id.clone(), crate::providers::extras_account(id)] {
+            if let Err(e) = keys.delete_checked(&account) {
+                failed.push((account, e));
+            }
+        }
+    }
+    failed
 }
 
 /// Install every synced secret (after joining, or after receiving a newer data key).
@@ -736,5 +756,71 @@ mod tests {
         assert_eq!(marker_token(&b, "prov1"), None);
         retry_markers(&b, &kb).unwrap();
         assert_eq!(kb.get("prov1").as_deref(), Some("sk-typed"), "no clock, no guess, no delete");
+    }
+    /// pb-20261204-10 PR 2: a provider deleted on another computer leaves no key or extra headers in this keychain.
+    #[test]
+    fn a_provider_the_mesh_deleted_leaves_no_key_or_extras_in_this_keychain() {
+        let db = temp_db("dp1");
+        let keys = MemKeyStore::default();
+        for id in ["gone", "kept"] {
+            provider(&db, id);
+            keys.set(id, "sk-value");
+            keys.set(&crate::providers::extras_account(id), "{\"headers\":[],\"query\":[]}");
+        }
+        db.delete_provider("gone").unwrap();
+        let rows: Vec<(String, String)> = vec![
+            ("providers".into(), "gone".into()),
+            ("providers".into(), "kept".into()),
+            ("mesh_secrets".into(), "gone".into()),
+        ];
+        assert!(drop_removed_providers(&db, &keys, &rows).is_empty());
+        assert_eq!(keys.get("gone"), None, "the key is gone");
+        assert_eq!(keys.get(&crate::providers::extras_account("gone")), None, "so are its extras");
+        assert_eq!(keys.get("kept").as_deref(), Some("sk-value"), "a provider that is still there loses nothing");
+        assert!(keys.get(&crate::providers::extras_account("kept")).is_some());
+    }
+
+    #[test]
+    fn a_keychain_that_will_not_let_go_of_a_deleted_providers_key_is_reported_not_hidden() {
+        let db = temp_db("dp2");
+        let keys = Stuck::default();
+        provider(&db, "gone");
+        keys.set("gone", "sk-secret-value");
+        db.delete_provider("gone").unwrap();
+        keys.stuck.store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = drop_removed_providers(&db, &keys, &[("providers".into(), "gone".into())]);
+        let accounts: Vec<&str> = failed.iter().map(|(a, _)| a.as_str()).collect();
+        assert_eq!(accounts, vec!["gone", crate::providers::extras_account("gone").as_str()]);
+        assert!(failed.iter().all(|(_, why)| why == "locked" && !why.contains("sk-secret-value")));
+        assert_eq!(keys.get("gone").as_deref(), Some("sk-secret-value"), "still there, and said so");
+    }
+
+    #[test]
+    fn a_provider_whose_state_cannot_be_read_loses_nothing() {
+        let db = temp_db("dp3");
+        let keys = MemKeyStore::default();
+        provider(&db, "p");
+        keys.set("p", "sk");
+        db.with_conn(|c| c.execute("ALTER TABLE providers RENAME TO providers_gone", [])).unwrap();
+        assert!(db.get_provider("p").is_err());
+        assert!(drop_removed_providers(&db, &keys, &[("providers".into(), "p".into())]).is_empty());
+        assert_eq!(keys.get("p").as_deref(), Some("sk"), "never delete on a read error");
+    }
+
+    /// The mesh dropped a synced secret: a keychain that will not let go is an error, never a silent success.
+    #[test]
+    fn installing_a_dropped_secret_fails_when_the_keychain_will_not_remove_the_key() {
+        let db = temp_db("ins");
+        let keys = Stuck::default();
+        let dk = DataKey { generation: 1, key: random32() };
+        keys.set("ghost", "sk-secret-value");
+        keys.stuck.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = install(&db, &keys, &dk, "ghost").unwrap_err().to_string();
+        assert!(err.contains("could not remove a key the mesh removed (ghost)"), "{err}");
+        assert!(!err.contains("sk-secret-value"));
+        assert_eq!(keys.get("ghost").as_deref(), Some("sk-secret-value"));
+        keys.stuck.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(install(&db, &keys, &dk, "ghost").unwrap());
+        assert_eq!(keys.get("ghost"), None);
     }
 }
