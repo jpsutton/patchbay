@@ -1133,7 +1133,10 @@ mod tests {
         let app = Router::new().route("/ws", get(ws)).with_state(ctx);
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
-        tokio::spawn(serve_listener_for(l, app, Slots::counting_loopback(), idle, REQUEST_TIMEOUT));
+        tokio::spawn(async move {
+            let _dir = dir; // the data folder lives as long as the server
+            serve_listener_for(l, app, Slots::counting_loopback(), idle, REQUEST_TIMEOUT).await
+        });
         addr
     }
 

@@ -1284,7 +1284,7 @@ mod observer_tests {
             "apply_session_role",
             "restart_session_with_role",
         ];
-        let dir = std::env::temp_dir().join(format!("pb-gw-roles-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "gw-roles");
         std::fs::create_dir_all(&dir).unwrap();
         let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
         for n in names {

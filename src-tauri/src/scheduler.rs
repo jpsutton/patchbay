@@ -695,10 +695,9 @@ mod tests {
         }
     }
 
-    fn db() -> Arc<Db> {
-        let path = std::env::temp_dir().join(format!("pb-sched-{}", new_id())).join("db.sqlite");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        Arc::new(Db::open(&path).unwrap())
+    fn db() -> (Arc<Db>, crate::test_support::TestDir) {
+        let dir = crate::test_support::TestDir::new("pb", "sched");
+        (Arc::new(Db::open(&dir.join("db.sqlite")).unwrap()), dir)
     }
 
     fn make(db: &Db, d: &TaskDraft, now: i64) -> String {
@@ -832,7 +831,7 @@ mod tests {
 
     #[test]
     fn save_and_edit_refuse_content_that_was_not_confirmed() {
-        let db = db();
+        let (db, _dir) = db();
         let d = draft(Cadence::Daily { hour: 9, minute: 0 });
         let digest = d.digest();
         let mut tampered = d.clone();
@@ -850,7 +849,7 @@ mod tests {
 
     #[test]
     fn a_due_task_starts_one_run_and_advances() {
-        let db = db();
+        let (db, _dir) = db();
         let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
         let fake = Fake::new(&db);
         let mut t = Ticker::default();
@@ -866,7 +865,7 @@ mod tests {
 
     #[test]
     fn nothing_starts_before_it_is_due() {
-        let db = db();
+        let (db, _dir) = db();
         make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
         let fake = Fake::new(&db);
         let r = Ticker::default().tick(&db, &fake, at("2026-12-02 08:59"), &UTC).unwrap();
@@ -875,7 +874,7 @@ mod tests {
 
     #[test]
     fn the_row_and_next_run_are_stored_before_anything_starts() {
-        let db = db();
+        let (db, _dir) = db();
         make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
         let fake = Fake::new(&db);
         Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
@@ -884,8 +883,8 @@ mod tests {
 
     #[test]
     fn a_restart_between_the_row_and_the_start_does_not_fire_again() {
-        let path = std::env::temp_dir().join(format!("pb-sched-{}", new_id())).join("db.sqlite");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let _dir = crate::test_support::TestDir::new("pb", "sched");
+        let path = _dir.join("db.sqlite");
         let id;
         {
             let db = Db::open(&path).unwrap();
@@ -905,7 +904,7 @@ mod tests {
 
     #[test]
     fn two_claimers_of_one_slot_start_one_run() {
-        let db = db();
+        let (db, _dir) = db();
         let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
         let stale = get_task(&db, &id).unwrap().unwrap();
         let now = at("2026-12-02 09:00");
@@ -916,7 +915,7 @@ mod tests {
 
     #[test]
     fn missed_periods_are_one_row_and_never_run_late() {
-        let db = db();
+        let (db, _dir) = db();
         let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-01 08:00"));
         let fake = Fake::new(&db);
         // Closed for three days: 12-01, 12-02 and 12-03 at 09:00 all passed.
@@ -934,7 +933,7 @@ mod tests {
     fn the_missed_grace_is_two_ticks_on_both_sides() {
         let due = at("2026-12-02 09:00");
         for (late, fires) in [(MISSED_AFTER_MS, true), (MISSED_AFTER_MS + 1, false)] {
-            let db = db();
+            let (db, _dir) = db();
             let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
             let fake = Fake::new(&db);
             Ticker::default().tick(&db, &fake, due + late, &UTC).unwrap();
@@ -944,7 +943,7 @@ mod tests {
 
     #[test]
     fn a_task_still_running_skips_its_next_slot() {
-        let db = db();
+        let (db, _dir) = db();
         let id = make(&db, &draft(Cadence::EveryMinutes { minutes: 15 }), at("2026-12-02 08:00"));
         let fake = Fake::new(&db);
         let mut t = Ticker::default();
@@ -958,7 +957,7 @@ mod tests {
 
     #[test]
     fn a_third_concurrent_run_is_skipped() {
-        let db = db();
+        let (db, _dir) = db();
         let ids: Vec<String> = (0..3)
             .map(|i| {
                 let mut d = draft(Cadence::Daily { hour: 9, minute: 0 });
@@ -975,7 +974,7 @@ mod tests {
 
     #[test]
     fn a_row_changed_after_confirmation_does_not_run() {
-        let db = db();
+        let (db, _dir) = db();
         let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
         db.with_conn(|c| c.execute("UPDATE scheduled_tasks SET prompt = 'something else' WHERE id = ?1", [&id])).unwrap();
         let fake = Fake::new(&db);
@@ -986,7 +985,7 @@ mod tests {
 
     #[test]
     fn a_clock_set_back_replans_and_fires_nothing() {
-        let db = db();
+        let (db, _dir) = db();
         let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
         let fake = Fake::new(&db);
         let mut t = Ticker::default();
@@ -999,7 +998,7 @@ mod tests {
 
     #[test]
     fn a_failed_start_is_recorded_and_frees_the_slot() {
-        let db = db();
+        let (db, _dir) = db();
         let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
         let mut fake = Fake::new(&db);
         fake.fail = true;
@@ -1013,7 +1012,7 @@ mod tests {
 
     #[test]
     fn a_run_past_the_time_limit_is_stopped_and_recorded() {
-        let db = db();
+        let (db, _dir) = db();
         let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
         let fake = Fake::new(&db);
         let mut t = Ticker::default();
@@ -1027,7 +1026,7 @@ mod tests {
 
     #[test]
     fn a_permission_request_stops_the_run_with_the_tool_and_arguments() {
-        let db = db();
+        let (db, _dir) = db();
         let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
         let fake = Fake::new(&db);
         Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
@@ -1044,7 +1043,7 @@ mod tests {
 
     #[test]
     fn a_finished_turn_ends_the_run_and_stops_the_agent() {
-        let db = db();
+        let (db, _dir) = db();
         let id = make(&db, &draft(Cadence::EveryMinutes { minutes: 15 }), at("2026-12-02 08:00"));
         let fake = Fake::new(&db);
         Ticker::default().tick(&db, &fake, at("2026-12-02 08:15"), &UTC).unwrap();
@@ -1059,7 +1058,7 @@ mod tests {
 
     #[test]
     fn a_refused_message_is_noted_and_the_run_goes_on() {
-        let db = db();
+        let (db, _dir) = db();
         let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
         let fake = Fake::new(&db);
         Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
@@ -1070,7 +1069,7 @@ mod tests {
 
     #[test]
     fn startup_ends_open_runs_as_interrupted_and_reports_their_sessions() {
-        let db = db();
+        let (db, _dir) = db();
         let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
         let fake = Fake::new(&db);
         Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
@@ -1083,7 +1082,7 @@ mod tests {
 
     #[test]
     fn disabling_stops_future_runs_at_once_and_enabling_does_not_catch_up() {
-        let db = db();
+        let (db, _dir) = db();
         let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
         let fake = Fake::new(&db);
         set_enabled(&db, &id, false, at("2026-12-02 08:30"), &UTC).unwrap();
@@ -1098,7 +1097,7 @@ mod tests {
 
     #[test]
     fn disabling_leaves_a_running_run_alone_and_delete_refuses_one() {
-        let db = db();
+        let (db, _dir) = db();
         let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
         let fake = Fake::new(&db);
         Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
@@ -1115,8 +1114,8 @@ mod tests {
 
     #[test]
     fn reopening_the_database_keeps_tasks_and_runs() {
-        let path = std::env::temp_dir().join(format!("pb-sched-{}", new_id())).join("db.sqlite");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let _dir = crate::test_support::TestDir::new("pb", "sched");
+        let path = _dir.join("db.sqlite");
         let id = make(&Db::open(&path).unwrap(), &draft(Cadence::Daily { hour: 9, minute: 0 }), 0);
         assert!(get_task(&Db::open(&path).unwrap(), &id).unwrap().is_some());
     }

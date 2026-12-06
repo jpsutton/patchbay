@@ -434,10 +434,9 @@ mod tests {
 
     // ---- pb-20261204-10: removal markers ----
 
-    fn temp_db(n: &str) -> Db {
+    fn temp_db(n: &str) -> crate::test_support::InDir<Db> {
         let d = crate::test_support::TestDir::new("pb", &format!("sec-{n}"));
-        std::fs::create_dir_all(&d).unwrap();
-        Db::open(&d.join("db.sqlite")).unwrap()
+        crate::test_support::InDir(Db::open(&d.join("db.sqlite")).unwrap(), d)
     }
 
     fn provider(db: &Db, id: &str) {

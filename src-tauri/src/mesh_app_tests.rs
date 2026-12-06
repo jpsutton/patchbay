@@ -756,6 +756,8 @@ async fn remote_session_commands_and_terminal() {
 struct Phone {
     client: patchbay_mesh::client::RemoteClient,
     events: Arc<Mutex<Vec<(String, Value)>>>,
+    /// Last: the client drops first, then its folder goes.
+    _dir: crate::test_support::TestDir,
 }
 
 impl Phone {
@@ -782,7 +784,7 @@ fn phone() -> Phone {
     let sink: patchbay_mesh::client::Sink = Arc::new(move |n: &str, p: Value| ev.lock().unwrap().push((n.to_owned(), p)));
     let client = patchbay_mesh::client::RemoteClient::new(dir.to_path_buf(), Arc::new(MemKeyStore::default()), sink).unwrap();
     client.start();
-    Phone { client, events }
+    Phone { client, events, _dir: dir }
 }
 
 /// A join that takes longer than the old 10 s wait (a loaded machine) is waited for: the gateway lists the phone's

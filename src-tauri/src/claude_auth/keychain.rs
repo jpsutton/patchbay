@@ -565,7 +565,7 @@ mod tests {
     const FAKE_ITEM: &str = "Claude Code-credentials-0a1b2c3d";
 
     struct FakeSecurity {
-        dir: std::path::PathBuf,
+        dir: crate::test_support::TestDir,
         bin: std::path::PathBuf,
     }
 
@@ -574,7 +574,7 @@ mod tests {
         /// `stderr`: what it says when it fails.
         fn new(store: Option<&str>, write_exit: i32, applies: bool, stderr: &str) -> Self {
             use std::os::unix::fs::PermissionsExt;
-            let dir = std::env::temp_dir().join(format!("pb-fake-security-{}", crate::db::new_id()));
+            let dir = crate::test_support::TestDir::new("pb", "fake-security");
             std::fs::create_dir_all(&dir).unwrap();
             if let Some(store) = store {
                 std::fs::write(dir.join("store"), store).unwrap();
@@ -601,12 +601,6 @@ mod tests {
 
         fn file(&self, name: &str) -> Option<String> {
             std::fs::read_to_string(self.dir.join(name)).ok()
-        }
-    }
-
-    impl Drop for FakeSecurity {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 

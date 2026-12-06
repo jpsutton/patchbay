@@ -159,6 +159,17 @@ impl std::ops::Deref for TestDir {
     }
 }
 
+/// A value that lives in a `TestDir` (a database, a store): the value drops first, then the folder
+/// goes, so a helper can return one thing and the folder still outlives it.
+pub struct InDir<T>(pub T, pub TestDir);
+
+impl<T> std::ops::Deref for InDir<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 /// Whether a dropped folder is kept: only when `PB_KEEP_TEST_DIRS` is `1` AND the test failed.
 pub fn keep_test_dirs(env: Option<&str>, failed: bool) -> bool {
     failed && env == Some("1")

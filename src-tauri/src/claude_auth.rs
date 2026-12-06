@@ -1586,7 +1586,7 @@ mod tests {
     async fn a_login_another_process_just_rotated_is_used_not_rotated_again() {
         let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_cache();
-        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".credentials.json");
         write_creds(&path, "stale", "old-refresh", now_ms() - 1000);
@@ -1608,7 +1608,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_second_refresh_of_one_login_waits_for_the_first() {
-        let dir = std::env::temp_dir().join(format!("pb-claude-flock-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-flock");
         std::fs::create_dir_all(dir.join("other")).unwrap();
         let first = refresh_flock(&dir).await;
         assert!(first.0.is_some(), "the lock was taken");
@@ -1633,7 +1633,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
-        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&dir).unwrap();
         let service = keychain_service(dir.to_str());
         let big = |expires_at: i64| {
