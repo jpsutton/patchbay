@@ -391,7 +391,7 @@ export interface PermissionRule {
 }
 
 export interface TeamCaps { writesItems: boolean; dispatches: boolean; decides: boolean; merges: boolean }
-export interface TeamRole { id: string; name: string; standing: boolean; instructions: string; caps: TeamCaps; reportsTo: string | null; builtin: boolean }
+export interface TeamRole { id: string; name: string; standing: boolean; instructions: string; caps: TeamCaps; reportsTo: string | null; builtin: boolean; libraryRoleId?: string | null }
 export interface TeamSeat {
   seat: string; roleId: string; agent: string; model: string | null; permissionMode: string; count: number;
   choices?: { agent: string; model: string | null }[];

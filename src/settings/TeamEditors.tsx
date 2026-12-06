@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AGENT_LABELS, api, errorText, usesPatchbayModels, type TeamCaps, type TeamRole, type TeamSeat, type TeamTemplate } from "../lib/ipc";
+import { AGENT_LABELS, api, errorText, usesPatchbayModels, type LibraryRole, type TeamCaps, type TeamRole, type TeamSeat, type TeamTemplate } from "../lib/ipc";
 import { useStore } from "../lib/store";
 import { Field, input } from "./ProviderPage";
 import { teamToolPromptWarn } from "./teamToolPromptWarn";
@@ -132,7 +132,7 @@ const btn = "rounded-md border border-border px-2 py-1 text-xs hover:border-acce
 const primary = "rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-accent-fg disabled:opacity-40";
 
 type RoleDraft = Omit<TeamRole, "id" | "builtin"> & { id?: string };
-const blankRole: RoleDraft = { name: "", standing: false, instructions: "", caps: { writesItems: false, dispatches: false, decides: false, merges: false }, reportsTo: null };
+const blankRole: RoleDraft = { name: "", standing: false, instructions: "", caps: { writesItems: false, dispatches: false, decides: false, merges: false }, reportsTo: null, libraryRoleId: null };
 
 /** Roles: built-ins are read-only and copied; your own can be edited and deleted. */
 export function RolesEditor() {
@@ -140,15 +140,17 @@ export function RolesEditor() {
   const [roles, setRoles] = useState<TeamRole[]>([]);
   const [sel, setSel] = useState<string | "new" | null>(null);
   const [draft, setDraft] = useState<RoleDraft>(blankRole);
+  const [library, setLibrary] = useState<LibraryRole[]>([]);
   const fail = (e: unknown) => setToast(errorText(e));
   const reload = () => api.listRoles().then(setRoles, fail);
   useEffect(() => {
+    api.listLibraryRoles().then(setLibrary, fail);
     reload();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const current = roles.find((r) => r.id === sel);
   useEffect(() => {
-    if (current) setDraft({ id: current.id, name: current.name, standing: current.standing, instructions: current.instructions, caps: current.caps, reportsTo: current.reportsTo });
+    if (current) setDraft({ id: current.id, name: current.name, standing: current.standing, instructions: current.instructions, caps: current.caps, reportsTo: current.reportsTo, libraryRoleId: current.libraryRoleId ?? null });
     else if (sel === "new") setDraft((d) => (d.id ? blankRole : d));
   }, [current, sel]);
   const ro = !!current?.builtin;
@@ -158,6 +160,7 @@ export function RolesEditor() {
         draft.instructions !== current.instructions ||
         draft.standing !== current.standing ||
         draft.reportsTo !== current.reportsTo ||
+        (draft.libraryRoleId ?? null) !== (current.libraryRoleId ?? null) ||
         draft.caps.writesItems !== current.caps.writesItems ||
         draft.caps.dispatches !== current.caps.dispatches ||
         draft.caps.decides !== current.caps.decides ||
@@ -167,6 +170,7 @@ export function RolesEditor() {
         draft.instructions !== "" ||
         draft.standing ||
         draft.reportsTo !== null ||
+        draft.libraryRoleId !== null ||
         Object.values(draft.caps).some(Boolean)
       )
   );
@@ -197,8 +201,36 @@ export function RolesEditor() {
             <Field label="Role name">
               <input className={input} placeholder="e.g. Careful worker" value={draft.name} readOnly={ro} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
             </Field>
+            {!ro && (
+              <Field label="Use library role">
+                <select
+                  className={input}
+                  value={draft.libraryRoleId ?? ""}
+                  onChange={(e) => {
+                    const lib = library.find((l) => l.id === e.target.value);
+                    setDraft({ ...draft, libraryRoleId: lib?.id ?? null, instructions: lib ? lib.prompt : draft.instructions });
+                  }}
+                >
+                  <option value="">None (write instructions here)</option>
+                  {draft.libraryRoleId && !library.some((l) => l.id === draft.libraryRoleId) && <option value={draft.libraryRoleId}>(deleted library role)</option>}
+                  {library.map((l) => (
+                    <option key={l.id} value={l.id}>{l.name}</option>
+                  ))}
+                </select>
+              </Field>
+            )}
+            {draft.libraryRoleId && (() => {
+              const lib = library.find((l) => l.id === draft.libraryRoleId);
+              return (
+                <div className="text-muted">
+                  {lib
+                    ? `Instructions come from library role '${lib.name}' (synced across your computers). A running seat keeps the text it started with; a restart reads the current library text. The saved text below is the fallback. Capabilities, standing and reports-to stay on this team role.`
+                    : "Library role deleted; using saved text."}
+                </div>
+              );
+            })()}
             <Field label="Instructions">
-              <textarea className={`${input} h-48 resize-y font-mono text-xs`} placeholder="What this role does and may not do" value={draft.instructions} readOnly={ro} onChange={(e) => setDraft({ ...draft, instructions: e.target.value })} />
+              <textarea className={`${input} h-48 resize-y font-mono text-xs`} placeholder="What this role does and may not do" value={draft.instructions} readOnly={ro || !!draft.libraryRoleId} onChange={(e) => setDraft({ ...draft, instructions: e.target.value })} />
             </Field>
             <label className="flex items-center gap-2">
               <input type="checkbox" checked={draft.standing} disabled={ro} onChange={(e) => setDraft({ ...draft, standing: e.target.checked })} />
