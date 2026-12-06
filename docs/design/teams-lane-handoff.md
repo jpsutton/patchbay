@@ -44,7 +44,7 @@ under the sandbox data dir when needed).
 - Never touch the live desktop app ports or non-sandbox data folders.
 - Stop on usage refusal; never burn credits/API keys against a capped personal login.
 - Verify: both locked feature legs (`ipc-test` and `web`), plus tsc/selftests when UI changes. Prefer a throwaway detached worktree; `CARGO_TARGET_DIR=<main-checkout>/src-tauri/target` is fine for speed but correctness must not depend on CTD (hook runs without it).
-- Shell: prefix with `rtk`. Never print bridge tokens.
+- Never print bridge tokens.
 
 ## Findings retained for design
 

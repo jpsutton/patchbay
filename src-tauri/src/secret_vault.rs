@@ -18,6 +18,9 @@ use std::sync::Mutex;
 
 use serde::Deserialize;
 
+/// How a message names the place secrets are kept, whichever system this is.
+pub(crate) const PASSWORD_STORE: &str = "your system's password store (Keychain, Credential Manager or keyring)";
+
 /// The keychain service every Patchbay item lives under.
 pub(crate) const SERVICE: &str = "dev.patchbay.app";
 /// The account of the combined item (scoped by the caller for a non-default data folder).
@@ -66,12 +69,23 @@ thread_local! {
     static FAIL_VAULT_WRITES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// This many more writes work on this thread, then ONE fails and writes work again.
     static FAIL_VAULT_WRITE_AFTER: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// This many more writes work on this thread, then EVERY write fails until `fail_vault_writes_on_this_thread(false)`.
+    static FAIL_VAULT_WRITES_FROM: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// Make this thread's writes to the combined item fail (true) or work again (false).
 #[cfg(test)]
 pub(crate) fn fail_vault_writes_on_this_thread(on: bool) {
     FAIL_VAULT_WRITES.with(|f| f.set(on));
+    if !on {
+        FAIL_VAULT_WRITES_FROM.with(|f| f.set(None));
+    }
+}
+
+/// Let `n` writes to the combined item work on this thread, then fail every one after (a keychain that locks mid-way).
+#[cfg(test)]
+pub(crate) fn fail_vault_writes_after(n: u32) {
+    FAIL_VAULT_WRITES_FROM.with(|f| f.set(Some(n)));
 }
 
 /// Let `n` writes to the combined item work on this thread, fail the next one, then work again.
@@ -90,6 +104,12 @@ impl Raw for Os {
         if account.starts_with(VAULT) {
             if FAIL_VAULT_WRITES.with(|f| f.get()) {
                 return Err("write refused".into());
+            }
+            if let Some(n) = FAIL_VAULT_WRITES_FROM.with(|f| f.get()) {
+                if n == 0 {
+                    return Err("write refused".into());
+                }
+                FAIL_VAULT_WRITES_FROM.with(|f| f.set(Some(n - 1)));
             }
             if let Some(n) = FAIL_VAULT_WRITE_AFTER.with(|f| f.get()) {
                 if n == 0 {

@@ -73,6 +73,7 @@ pub fn save(db: &Db, id: Option<String>, name: &str, enabled: bool, mut cfg: Mcp
     if name.trim().is_empty() {
         return Err(anyhow!("name is required"));
     }
+    let _one_at_a_time = KEYCHAIN_EDITS.lock().unwrap_or_else(|e| e.into_inner());
     let id = id.unwrap_or_else(crate::db::new_id);
     let previous: Option<McpConfig> = db
         .list_mcp_servers()?
@@ -102,50 +103,97 @@ pub fn save(db: &Db, id: Option<String>, name: &str, enabled: bool, mut cfg: Mcp
             }
         }
     }
+    // Secrets this edit dropped (removed, renamed, or no longer marked secret) leave the keychain too, or they
+    // stay at rest under an account nothing lists any more. Before the write: a keychain that will not let go
+    // fails the save with the old config intact, so the user can retry; what was already taken out is put back.
+    let dropped: Vec<String> = previous
+        .as_ref()
+        .map(|p| secret_accounts(&id, p))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| !secret_accounts(&id, &cfg).contains(a))
+        .collect();
+    let (taken, outcome) = take_out_of_keychain(&dropped);
+    if let Err(e) = outcome {
+        return Err(put_back(taken, e));
+    }
     let server = McpServer {
         id,
         name: name.trim().to_owned(),
         enabled,
         config: serde_json::to_value(&cfg)?,
     };
-    db.upsert_mcp_server(&server)?;
+    if let Err(e) = db.upsert_mcp_server(&server) {
+        return Err(put_back(taken, e)); // the old config is still what is saved: it still needs these
+    }
     Ok(redact(server))
 }
 
-pub fn delete(db: &Db, id: &str) -> Result<()> {
-    // One delete at a time: a second one must not run between this one's removals and its restores.
-    static DELETING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one_at_a_time = DELETING.lock().unwrap_or_else(|e| e.into_inner());
-    // The secrets of this server as they are now, to put back if one of them will not leave the keychain.
+/// One save or delete at a time: a failed save's put-back must not run between another one's removals and its
+/// own, or it would bring back a secret that one just took out.
+static KEYCHAIN_EDITS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The keychain accounts of a config's secrets.
+fn secret_accounts(server_id: &str, cfg: &McpConfig) -> Vec<String> {
+    [("env", &cfg.env), ("header", &cfg.headers)]
+        .into_iter()
+        .flat_map(|(section, list)| list.iter().filter(|kv| kv.secret).map(move |kv| secret_account(server_id, section, &kv.name)))
+        .collect()
+}
+
+/// Remove `accounts` from the keychain, keeping each value read first. Returns what was removed (to put back if
+/// the caller then cannot go through with it) and the outcome. A secret that cannot be read stops everything:
+/// it could not be put back.
+fn take_out_of_keychain(accounts: &[String]) -> (Vec<(String, String)>, Result<()>) {
     let mut removed: Vec<(String, String)> = Vec::new();
     let mut failed = Ok(());
-    if let Some(s) = db.list_mcp_servers()?.into_iter().find(|s| s.id == id)
-        && let Ok(cfg) = serde_json::from_value::<McpConfig>(s.config)
-    {
-        'sections: for (section, list) in [("env", &cfg.env), ("header", &cfg.headers)] {
-            for kv in list.iter().filter(|kv| kv.secret) {
-                let account = secret_account(id, section, &kv.name);
-                // A secret that cannot be read cannot be put back: stop before removing anything more.
-                let value = match providers::keyring_try_get(&account) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        failed = Err(anyhow!("could not remove from the keychain: could not read it first: {e}"));
-                        break 'sections;
-                    }
-                };
-                match providers::keyring_delete(&account).into_result() {
-                    Ok(()) => removed.extend(value.map(|v| (account, v))),
-                    Err(e) => failed = Err(e),
-                }
+    for account in accounts {
+        let value = match providers::keyring_try_get(account) {
+            Ok(v) => v,
+            Err(e) => {
+                failed = Err(anyhow!("could not remove from {}: could not read it first: {e}", crate::secret_vault::PASSWORD_STORE));
+                break;
             }
+        };
+        match providers::keyring_delete(account) {
+            crate::secret_vault::Deleted::Failed(why) => {
+                failed = Err(anyhow!("could not remove from {}: {why}", crate::secret_vault::PASSWORD_STORE));
+            }
+            _ => removed.extend(value.map(|v| (account.clone(), v))),
         }
     }
-    if failed.is_err() {
+    (removed, failed)
+}
+
+/// Put back what was taken out. A restore the keychain refuses is part of the error the caller returns (account
+/// names only): the user must know a secret is gone and has to be entered again.
+fn put_back(removed: Vec<(String, String)>, err: anyhow::Error) -> anyhow::Error {
+    let lost: Vec<String> = removed
+        .into_iter()
+        .filter(|(account, value)| !providers::keyring_set(account, value))
+        .map(|(account, _)| account)
+        .collect();
+    if lost.is_empty() {
+        return err;
+    }
+    let notes: Vec<String> = lost.iter().map(|a| format!("could not put back {a}: re-enter it")).collect();
+    anyhow!("{err:#}; {}", notes.join("; "))
+}
+
+pub fn delete(db: &Db, id: &str) -> Result<()> {
+    let _one_at_a_time = KEYCHAIN_EDITS.lock().unwrap_or_else(|e| e.into_inner());
+    // The secrets of this server as they are now, to put back if one of them will not leave the keychain.
+    let accounts: Vec<String> = db
+        .list_mcp_servers()?
+        .into_iter()
+        .find(|s| s.id == id)
+        .and_then(|s| serde_json::from_value::<McpConfig>(s.config).ok())
+        .map(|cfg| secret_accounts(id, &cfg))
+        .unwrap_or_default();
+    let (removed, failed) = take_out_of_keychain(&accounts);
+    if let Err(e) = failed {
         // The server stays listed, so it must keep working: restore what was already removed.
-        for (account, value) in removed {
-            let _ = providers::keyring_set(&account, &value);
-        }
-        return failed;
+        return Err(put_back(removed, e));
     }
     db.delete_mcp_server(id)
 }
@@ -299,7 +347,7 @@ mod tests {
         crate::secret_vault::fail_vault_writes_on_this_thread(true);
         let err = delete(&db, &s.id).unwrap_err().to_string();
         crate::secret_vault::fail_vault_writes_on_this_thread(false);
-        assert!(err.starts_with("could not remove from the keychain"), "{err}");
+        assert!(err.starts_with("could not remove from your system's password store"), "{err}");
         assert!(!err.contains("mcp-secret-value"));
         assert!(db.list_mcp_servers().unwrap().iter().any(|m| m.id == s.id), "the server stays listed");
         assert_eq!(providers::keyring_get(&account).as_deref(), Some("mcp-secret-value"), "and so does its secret");
@@ -323,12 +371,121 @@ mod tests {
         // The first secret leaves the keychain, the second is refused: the first must come back.
         crate::secret_vault::fail_one_vault_write_after(1);
         let err = delete(&db, &s.id).unwrap_err().to_string();
-        assert!(err.starts_with("could not remove from the keychain"), "{err}");
+        assert!(err.starts_with("could not remove from your system's password store"), "{err}");
         assert_eq!(providers::keyring_get(&a).as_deref(), Some("value-a"), "restored");
         assert_eq!(providers::keyring_get(&b).as_deref(), Some("value-b"), "never removed");
         assert!(db.list_mcp_servers().unwrap().iter().any(|m| m.id == s.id), "the server stays listed");
         delete(&db, &s.id).unwrap();
         assert_eq!((providers::keyring_get(&a), providers::keyring_get(&b)), (None, None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn mcp_fixture() -> (Db, std::path::PathBuf) {
+        providers::set_keyring_scope(Some("pb-test".into())).unwrap();
+        let dir = std::env::temp_dir().join(format!("pb-mcp-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        (Db::open(&dir.join("db.sqlite")).unwrap(), dir)
+    }
+
+    fn secret_kv(name: &str, value: &str) -> KeyValue {
+        KeyValue { name: name.into(), value: value.into(), secret: true, ..Default::default() }
+    }
+
+    fn stdio(env: Vec<KeyValue>) -> McpConfig {
+        McpConfig { transport: "stdio".into(), command: "x".into(), env, ..Default::default() }
+    }
+
+    /// pb-20261204-10 PR 2: an edit that removes a secret takes its keychain account with it.
+    #[test]
+    fn saving_a_server_without_a_secret_it_had_removes_the_secret_from_the_keychain() {
+        let (db, dir) = mcp_fixture();
+        let s = save(&db, None, "srv", true, stdio(vec![secret_kv("A", "value-a"), secret_kv("B", "value-b")])).unwrap();
+        let (a, b) = (secret_account(&s.id, "env", "A"), secret_account(&s.id, "env", "B"));
+        assert!(providers::keyring_get(&a).is_some() && providers::keyring_get(&b).is_some());
+        // The user deletes B, and unmarks nothing else. A keeps its value (blank means keep).
+        save(&db, Some(s.id.clone()), "srv", true, stdio(vec![secret_kv("A", "")])).unwrap();
+        assert_eq!(providers::keyring_get(&b), None, "B left the keychain");
+        assert_eq!(providers::keyring_get(&a).as_deref(), Some("value-a"), "A is untouched");
+        // Renaming a secret moves it; unmarking one as secret removes it too.
+        save(&db, Some(s.id.clone()), "srv", true, stdio(vec![secret_kv("A2", "value-a2")])).unwrap();
+        assert_eq!(providers::keyring_get(&a), None, "the old name left the keychain");
+        let plain = KeyValue { name: "A2".into(), value: "now-plain".into(), secret: false, ..Default::default() };
+        save(&db, Some(s.id.clone()), "srv", true, stdio(vec![plain])).unwrap();
+        assert_eq!(providers::keyring_get(&secret_account(&s.id, "env", "A2")), None, "no longer a secret");
+        delete(&db, &s.id).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A keychain that will not let go fails the save, leaves the old config saved, and loses nothing.
+    #[test]
+    fn a_save_whose_removed_secret_will_not_leave_the_keychain_fails_and_keeps_the_old_config() {
+        let (db, dir) = mcp_fixture();
+        let s = save(&db, None, "srv", true, stdio(vec![secret_kv("A", "value-a"), secret_kv("B", "value-b")])).unwrap();
+        let (a, b) = (secret_account(&s.id, "env", "A"), secret_account(&s.id, "env", "B"));
+        crate::secret_vault::fail_vault_writes_on_this_thread(true);
+        let err = save(&db, Some(s.id.clone()), "srv", true, stdio(vec![])).unwrap_err().to_string();
+        crate::secret_vault::fail_vault_writes_on_this_thread(false);
+        assert!(err.starts_with("could not remove from your system's password store"), "{err}");
+        assert!(!err.contains("value-a") && !err.contains("value-b"));
+        assert_eq!(providers::keyring_get(&a).as_deref(), Some("value-a"));
+        assert_eq!(providers::keyring_get(&b).as_deref(), Some("value-b"));
+        let listed: McpConfig = serde_json::from_value(db.list_mcp_servers().unwrap().remove(0).config).unwrap();
+        assert_eq!(listed.env.len(), 2, "the old config is still what is saved, so the user can retry");
+        save(&db, Some(s.id.clone()), "srv", true, stdio(vec![])).unwrap();
+        assert_eq!((providers::keyring_get(&a), providers::keyring_get(&b)), (None, None), "a retry removes both");
+        delete(&db, &s.id).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A restore the keychain refuses is named in the error: the secret is gone and has to be entered again.
+    #[test]
+    fn a_restore_the_keychain_refuses_is_named_in_the_error_for_save_and_delete() {
+        let (db, dir) = mcp_fixture();
+        let s = save(&db, None, "srv", true, stdio(vec![secret_kv("A", "value-a"), secret_kv("B", "value-b")])).unwrap();
+        let (a, b) = (secret_account(&s.id, "env", "A"), secret_account(&s.id, "env", "B"));
+        // The first removal works, then the keychain locks: B will not leave, and A cannot be put back.
+        crate::secret_vault::fail_vault_writes_after(1);
+        let err = save(&db, Some(s.id.clone()), "srv", true, stdio(vec![])).unwrap_err().to_string();
+        crate::secret_vault::fail_vault_writes_on_this_thread(false);
+        assert!(err.starts_with("could not remove from your system's password store"), "{err}");
+        assert!(err.contains(&format!("could not put back {a}: re-enter it")), "{err}");
+        assert!(!err.contains("value-a") && !err.contains("value-b"), "account names only: {err}");
+        assert_eq!(providers::keyring_get(&a), None, "gone, as the message says");
+        assert_eq!(providers::keyring_get(&b).as_deref(), Some("value-b"));
+        // The same for a delete.
+        let s2 = save(&db, None, "srv2", true, stdio(vec![secret_kv("A", "value-a2"), secret_kv("B", "value-b2")])).unwrap();
+        let a2 = secret_account(&s2.id, "env", "A");
+        crate::secret_vault::fail_vault_writes_after(1);
+        let err = delete(&db, &s2.id).unwrap_err().to_string();
+        crate::secret_vault::fail_vault_writes_on_this_thread(false);
+        assert!(err.contains(&format!("could not put back {a2}: re-enter it")), "{err}");
+        assert!(db.list_mcp_servers().unwrap().iter().any(|m| m.id == s2.id), "the server stays listed");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Save and delete take one lock: a failed save's put-back must not run between a delete's removals and its own.
+    #[test]
+    fn save_and_delete_wait_for_the_same_lock() {
+        let (db, dir) = mcp_fixture();
+        let s = save(&db, None, "srv", true, stdio(vec![secret_kv("A", "value-a")])).unwrap();
+        let guard = KEYCHAIN_EDITS.lock().unwrap();
+        let (done_save, done_delete) = (std::sync::atomic::AtomicBool::new(false), std::sync::atomic::AtomicBool::new(false));
+        std::thread::scope(|sc| {
+            let (db, id, ds, dd) = (&db, s.id.clone(), &done_save, &done_delete);
+            sc.spawn(move || {
+                let _ = save(db, Some(id), "srv", true, stdio(vec![secret_kv("A", "")]));
+                ds.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            sc.spawn(move || {
+                let _ = delete(db, "no-such-server");
+                dd.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            assert!(!done_save.load(std::sync::atomic::Ordering::SeqCst), "save waits for the lock");
+            assert!(!done_delete.load(std::sync::atomic::Ordering::SeqCst), "delete waits for the same lock");
+            drop(guard);
+        });
+        assert!(done_save.load(std::sync::atomic::Ordering::SeqCst) && done_delete.load(std::sync::atomic::Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(dir);
     }
 

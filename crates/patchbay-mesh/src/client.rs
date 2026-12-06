@@ -507,9 +507,19 @@ impl Inner {
         }
         self.save();
         self.tickets.lock().unwrap().clear();
-        self.keys.delete(TICKETS);
-        self.keys.delete(PASSPHRASE);
+        // Both are tried even if the first is refused; a keystore that will not let go is shown, never hidden.
+        let stuck: Vec<String> = [TICKETS, PASSPHRASE]
+            .into_iter()
+            .filter_map(|account| self.keys.delete_checked(account).err().map(|e| format!("{account}: {e}")))
+            .collect();
         self.st.lock().unwrap().joining = None;
+        if !stuck.is_empty() {
+            tracing::warn!("remote: could not remove this device's mesh key from the keystore: {}", stuck.join("; "));
+            self.st.lock().unwrap().error = Some(format!(
+                "This device left the mesh, but could not remove its mesh key from the keystore ({}).",
+                stuck.join("; ")
+            ));
+        }
         self.emit_status();
         self.emit(EV_MEMBERS, Value::Null);
     }
@@ -1216,6 +1226,56 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A keystore that will not let go of the mesh key: leaving says so in the status (pb-20261204-10).
+    #[derive(Default)]
+    struct StuckKeys {
+        inner: crate::keys::MemKeyStore,
+        stuck: std::sync::atomic::AtomicBool,
+    }
+
+    impl KeyStore for StuckKeys {
+        fn get(&self, a: &str) -> Option<String> {
+            self.inner.get(a)
+        }
+        fn set(&self, a: &str, v: &str) -> bool {
+            self.inner.set(a, v)
+        }
+        fn delete(&self, a: &str) {
+            if !self.stuck.load(std::sync::atomic::Ordering::SeqCst) {
+                self.inner.delete(a);
+            }
+        }
+        fn delete_checked(&self, a: &str) -> std::result::Result<(), String> {
+            if self.stuck.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("locked".into());
+            }
+            self.inner.delete(a);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn leaving_with_a_keystore_that_will_not_let_go_shows_it_in_the_status() {
+        let dir = std::env::temp_dir().join(format!("pb-client-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let keys = Arc::new(StuckKeys::default());
+        keys.set(PASSPHRASE, "pass-value");
+        keys.set(TICKETS, "ticket-value");
+        let client = RemoteClient::new(dir.clone(), keys.clone(), Arc::new(|_, _| {})).unwrap();
+        keys.stuck.store(true, std::sync::atomic::Ordering::SeqCst);
+        client.leave();
+        let status = client.status();
+        let error = status["error"].as_str().unwrap_or_default().to_owned();
+        assert!(error.starts_with("This device left the mesh, but could not remove its mesh key"), "{error}");
+        assert!(error.contains(PASSPHRASE) && error.contains(TICKETS), "both are tried and named: {error}");
+        assert!(!error.contains("pass-value") && !error.contains("ticket-value"));
+        assert!(keys.get(PASSPHRASE).is_some(), "still there, as the message says");
+        keys.stuck.store(false, std::sync::atomic::Ordering::SeqCst);
+        client.leave();
+        assert_eq!((keys.get(PASSPHRASE), keys.get(TICKETS)), (None, None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn coming_back_after_a_while_probes_briefly() {

@@ -99,6 +99,23 @@ async fn until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
     }
 }
 
+/// How long a test waits for a phone's join request to be listed. The product itself allows the phone 8 s to dial
+/// and 10 s for the gateway's Hello (`DIAL_TIMEOUT`, `HELLO_TIMEOUT`), and a machine running a whole suite in
+/// parallel can take most of that, so a wait of 10 s ends before a healthy join does.
+const JOIN_WAIT: Duration = Duration::from_secs(45);
+
+/// Like `until`, for a phone's join: waits `JOIN_WAIT`, and a join the phone reports as FAILED ends the wait at once
+/// with the phone's own error (it never retries a failed join by itself), instead of a bare timeout.
+async fn until_join(what: &str, p: &Phone, mut f: impl FnMut() -> bool) {
+    let t0 = std::time::Instant::now();
+    while !f() {
+        let st = p.client.status();
+        assert!(st["joining"]["status"] != "failed", "the join failed while waiting for {what}: {}", st["joining"]["error"]);
+        assert!(t0.elapsed() < JOIN_WAIT, "timed out waiting for {what} (the phone says: {})", st["joining"]);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// pb-20261204-34: a node whose configured port is held for a moment (a restart's old accept task drops its
 /// socket a moment after `stop`) must listen again within seconds, not after a whole 10 s rescan.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -766,6 +783,46 @@ fn phone() -> Phone {
     Phone { client, events }
 }
 
+/// A join that takes longer than the old 10 s wait (a loaded machine) is waited for: the gateway lists the phone's
+/// request 11 s after it asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_join_request_is_waited_for() {
+    let a = node("alpha-slow-join");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    a.state.mesh.delay_next_join_for_test(Duration::from_secs(11));
+    let p = phone();
+    let pid = p.client.node_id();
+    let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
+    let t0 = std::time::Instant::now();
+    p.client.join(&url, PASS, "pocket").unwrap();
+    until_join("phone's join request", &p, || {
+        a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid)
+    })
+    .await;
+    assert!(t0.elapsed() >= Duration::from_secs(11), "the injected delay was in the wait: {:?}", t0.elapsed());
+}
+
+/// A join the phone reports as failed ends the wait at once with the phone's own error, not a timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_join_ends_the_wait_with_the_phones_error() {
+    let a = node("alpha-failed-join");
+    a.state.mesh.create(PASS, "a").unwrap();
+    // Nothing listens here: the dial is refused at once.
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let p = phone();
+    p.client.join(&format!("127.0.0.1:{dead}"), PASS, "pocket").unwrap();
+    let t0 = std::time::Instant::now();
+    let waited = tokio::spawn(async move {
+        until_join("phone's join request", &p, || false).await;
+    });
+    let err = waited.await.unwrap_err();
+    assert!(err.is_panic());
+    let msg = *err.into_panic().downcast::<String>().unwrap();
+    assert!(msg.starts_with("the join failed while waiting for phone's join request:"), "{msg}");
+    assert!(t0.elapsed() < Duration::from_secs(20), "it did not wait out the join budget: {:?}", t0.elapsed());
+}
+
 /// A phone that leaves tells its gateway, so the computers drop it from their lists. It keeps
 /// its keys: joining again must raise a request to approve, not resume its old session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -778,7 +835,7 @@ async fn phone_rejoins_after_leaving() {
     let pid = p.client.node_id();
     let requested = || a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid);
     p.client.join(&url, PASS, "pocket").unwrap();
-    until("phone's join request", 10, requested).await;
+    until_join("phone's join request", &p, requested).await;
     a.state.mesh.approve(&pid).await.unwrap();
     until("phone online", 10, || p.client.status()["phase"] == "online").await;
 
@@ -786,7 +843,7 @@ async fn phone_rejoins_after_leaving() {
     until("A learns the phone left", 10, || members::get(&a.state.db, &pid).unwrap().unwrap().has_left()).await;
     assert!(!a.state.mesh.status()["members"].as_array().unwrap().iter().any(|m| m["nodeId"] == pid));
     p.client.join(&url, PASS, "pocket").unwrap();
-    until("phone's second join request", 10, requested).await;
+    until_join("phone's second join request", &p, requested).await;
     a.state.mesh.approve(&pid).await.unwrap();
     until("phone admitted again", 10, || p.client.is_member()).await;
     until("phone online again", 10, || p.client.status()["phase"] == "online").await;
@@ -798,7 +855,7 @@ async fn join_observer(a: &Node, p: &Phone, name: &str) -> String {
     let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
     p.client.join(&url, PASS, name).unwrap();
     let pid = p.client.node_id();
-    until("observer's join request", 10, || {
+    until_join("observer's join request", &p, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid && r["role"] == "observer")
     })
     .await;
@@ -866,7 +923,7 @@ async fn an_observer_may_only_read_its_allowlist() {
     let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
     r.client.join(&url, PASS, "driver").unwrap();
     let rid = r.client.node_id();
-    until("remote's join request", 10, || {
+    until_join("remote's join request", &r, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|q| q["nodeId"] == rid && q["role"] == "remote")
     })
     .await;
@@ -1052,7 +1109,7 @@ async fn join_remote(a: &Node, p: &Phone, name: &str) -> String {
     let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
     p.client.join(&url, PASS, name).unwrap();
     let pid = p.client.node_id();
-    until("phone's join request", 10, || {
+    until_join("phone's join request", &p, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid && r["role"] == "remote")
     })
     .await;
@@ -2064,7 +2121,7 @@ async fn phone_joins_follows_resumes_and_switches_gateway() {
     let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
     p.client.join(&url, PASS, "pocket").unwrap();
     let pid = p.client.node_id();
-    until("phone's join request", 10, || {
+    until_join("phone's join request", &p, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid && r["role"] == "remote")
     })
     .await;
@@ -2186,7 +2243,7 @@ async fn snapshot_leaves_out_a_turn_cut_off_from_its_host() {
     let url = format!("127.0.0.1:{}", b.state.mesh.bound_port().unwrap());
     p.client.join(&url, PASS, "pocket").unwrap();
     let pid = p.client.node_id();
-    until("phone's join request", 10, || {
+    until_join("phone's join request", &p, || {
         b.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid)
     })
     .await;
@@ -2236,7 +2293,7 @@ async fn snapshot_takes_the_hosts_record_when_the_gateway_missed_the_turn() {
     let url = format!("127.0.0.1:{}", b.state.mesh.bound_port().unwrap());
     p.client.join(&url, PASS, "pocket").unwrap();
     let pid = p.client.node_id();
-    until("phone's join request", 10, || {
+    until_join("phone's join request", &p, || {
         b.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid)
     })
     .await;
@@ -2267,7 +2324,7 @@ async fn phone_starts_a_session_on_another_computer() {
     let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
     p.client.join(&url, PASS, "pocket").unwrap();
     let pid = p.client.node_id();
-    until("phone's join request", 10, || {
+    until_join("phone's join request", &p, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid)
     })
     .await;
@@ -2388,7 +2445,7 @@ async fn online_remote(a: &Node, name: &str) -> Phone {
     let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
     p.client.join(&url, PASS, name).unwrap();
     let pid = p.client.node_id();
-    until("phone's join request", 10, || {
+    until_join("phone's join request", &p, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid)
     })
     .await;
@@ -2496,6 +2553,24 @@ async fn a_hung_or_dropped_fan_out_releases_the_lock() {
     assert_eq!(state_of_session(&env, &r.sid), "running", "the next window must not serve the hung answer");
 }
 
+/// A computer that is asked and never answers until released: it records when it was asked, so a test can measure
+/// the wait from there and not from the phone's own start (connection, dispatch and a loaded scheduler are not
+/// the silent host's doing).
+struct Silent {
+    asked: Arc<Mutex<Option<std::time::Instant>>>,
+    release: Arc<tokio::sync::Notify>,
+    answer: Value,
+}
+
+#[async_trait::async_trait]
+impl mesh::node::RpcHandler for Silent {
+    async fn call(&self, _from: String, _method: String, _params: Value) -> anyhow::Result<Value> {
+        self.asked.lock().unwrap().get_or_insert_with(std::time::Instant::now);
+        self.release.notified().await;
+        Ok(self.answer.clone())
+    }
+}
+
 /// A computer that answers every request with the same value, after a wait.
 struct Liar(Value, Duration);
 
@@ -2538,7 +2613,7 @@ async fn phone_reads_session_status_through_its_gateway() {
     let stranger = phone();
     stranger.client.join(&url, PASS, "stranger").unwrap();
     let sid = stranger.client.node_id();
-    until("stranger's join request", 10, || {
+    until_join("stranger's join request", &stranger, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == sid)
     })
     .await;
@@ -2549,7 +2624,7 @@ async fn phone_reads_session_status_through_its_gateway() {
     let p = phone();
     p.client.join(&url, PASS, "pocket").unwrap();
     let pid = p.client.node_id();
-    until("phone's join request", 10, || {
+    until_join("phone's join request", &p, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid)
     })
     .await;
@@ -2604,11 +2679,30 @@ async fn phone_reads_session_status_through_its_gateway() {
     assert_eq!(rb["state"], "needs_you");
     assert_eq!(rb["title"], local["sessions"].as_array().unwrap().iter().find(|r| r["id"] == sb.id).unwrap()["title"]);
     assert_eq!(rb["capabilities"]["can_answer"], false);
-    lie(json!({ "sessions": [{ "id": sb.id, "state": "done" }] }), 30);
+    // One that never answers: the phone still gets its reply without the host's (lying) "done". The wait that is
+    // bounded is the gateway's wait for the host (`HOST_WAIT`), so it is measured from when the host was asked:
+    // the phone's connection, the request's dispatch and a loaded scheduler come before it. A 6 s stall before the
+    // fan-out stands for a loaded machine and must not count against the host.
+    let asked = Arc::new(Mutex::new(None));
+    let release = Arc::new(tokio::sync::Notify::new());
+    b.state.mesh.set_handler(Arc::new(Silent {
+        asked: asked.clone(),
+        release: release.clone(),
+        answer: json!({ "sessions": [{ "id": sb.id, "state": "done" }] }),
+    }));
+    a.state.session_status.set_serve_delay(Duration::from_secs(6));
     let t0 = std::time::Instant::now();
     let env = p.client.rpc("remote.session_status", Value::Null).await.unwrap();
-    assert!(t0.elapsed() < Duration::from_secs(20), "waited {:?} for a silent computer", t0.elapsed());
-    assert_eq!(rec(&env, &sb.id)["state"], "unknown");
+    let (total, window) = (t0.elapsed(), asked.lock().unwrap().expect("the silent host was asked").elapsed());
+    a.state.session_status.set_serve_delay(Duration::ZERO);
+    assert!(total >= Duration::from_secs(6), "the stall is inside the measured call: {total:?}");
+    assert!(
+        window < crate::session_status::HOST_WAIT + Duration::from_secs(15),
+        "waited {window:?} for a silent computer (total {total:?}), the bound is {:?}",
+        crate::session_status::HOST_WAIT
+    );
+    assert_eq!(rec(&env, &sb.id)["state"], "unknown", "its answer was not waited for");
+    release.notify_waiters();
 
     // B is gone: nothing A holds says what B's session does now.
     b.state.mesh.stop();
@@ -2653,7 +2747,7 @@ async fn phone_chat_runs_on_the_picked_computer() {
     let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
     p.client.join(&url, PASS, "pocket").unwrap();
     let pid = p.client.node_id();
-    until("phone's join request", 10, || {
+    until_join("phone's join request", &p, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid)
     })
     .await;
@@ -4425,7 +4519,7 @@ async fn phone_rejects_but_cannot_approve_join_requests() {
     let pid = p.client.node_id();
     let url_a = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
     p.client.join(&url_a, PASS, "pocket").unwrap();
-    until("phone's join request", 10, || {
+    until_join("phone's join request", &p, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid)
     })
     .await;

@@ -35,6 +35,16 @@ const REMOTE_TIMEOUT: Duration = Duration::from_secs(200);
 /// Event rings for topics nothing touched for this long are dropped.
 const RING_IDLE: Duration = Duration::from_secs(2 * 3600);
 const DATA_KEY: &str = "mesh:data_key";
+
+/// Remove the mesh passphrase and data key from the keychain. Both are tried; the reason (never a key) when
+/// either would not go.
+pub(super) fn forget_mesh_keys(keys: &dyn KeyStore) -> Option<String> {
+    let why: Vec<String> = [PASSPHRASE, DATA_KEY]
+        .into_iter()
+        .filter_map(|account| keys.delete_checked(account).err().map(|e| format!("{account}: {e}")))
+        .collect();
+    (!why.is_empty()).then(|| why.join("; "))
+}
 const SYNC_BATCH: usize = 2000;
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a chat stream may go quiet after its streamer disconnects before it is saved as
@@ -133,6 +143,10 @@ struct State {
     /// connection that passed its Hello check and is slow to be inserted.
     #[cfg(test)]
     session_hold: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    /// Holds the next joining Hello's request for this long before it is listed as pending (tests): a loaded machine
+    /// taking a while to set a join up.
+    #[cfg(test)]
+    join_delay: Option<Duration>,
     /// Holds the next session right after insertion and the unsupporting-session drop, before its loop (and so any sync)
     /// starts (tests): `(reached, release)`.
     #[cfg(test)]
@@ -562,12 +576,15 @@ impl Mesh {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         self.stop();
-        self.0.keys.delete(PASSPHRASE);
-        self.0.keys.delete(DATA_KEY);
+        // Both are tried even if the first is refused; a keychain that will not let go is reported, never hidden.
+        let stuck = forget_mesh_keys(self.0.keys.as_ref());
         self.0.st.lock().unwrap().joining = None;
         let db = &self.0.db;
         db.set_setting("mesh.addrs", "{}")?;
         self.0.emit_status();
+        if let Some(why) = stuck {
+            bail!("You left the mesh, but this computer could not remove its mesh key from {} ({why}). Remove it there, or leave again.", crate::secret_vault::PASSWORD_STORE);
+        }
         Ok(())
     }
 
@@ -722,6 +739,12 @@ impl Mesh {
     #[cfg(test)]
     pub fn pretend_pre_hops(&self, yes: bool) {
         self.0.st.lock().unwrap().pre_hops = yes;
+    }
+
+    /// List the next joining phone's request only after `d` (tests).
+    #[cfg(test)]
+    pub(crate) fn delay_next_join_for_test(&self, d: Duration) {
+        self.0.st.lock().unwrap().join_delay = Some(d);
     }
 
     /// Hold the next session between its Hello check and its insertion (tests). Returns `(reached, release)`: wait on
@@ -2686,13 +2709,36 @@ impl Inner {
                     if let Some(t) = self.run.lock().unwrap().take() {
                         t.cancel();
                     }
-                    self.keys.delete(PASSPHRASE);
-                    self.keys.delete(DATA_KEY);
+                    if let Some(why) = forget_mesh_keys(self.keys.as_ref()) {
+                        tracing::warn!("mesh: could not remove this computer's mesh key after it was removed: {why}");
+                        self.ui(
+                            "mesh://error",
+                            json!({
+                                "kind": "key",
+                                "title": "Couldn't remove this computer's mesh key",
+                                "message": format!("It was removed from the mesh, but its mesh key is still in {} ({why}). Remove it there.", crate::secret_vault::PASSWORD_STORE),
+                            }),
+                        );
+                    }
                 } else {
                     self.drop_session_soon(&n);
                 }
             }
             self.emit_status();
+        }
+        if applied.tables.contains("providers") {
+            // A provider deleted on another computer leaves no key or extra headers behind in this keychain.
+            for (account, why) in secrets::drop_removed_providers(&self.db, self.keys.as_ref(), &applied.rows) {
+                tracing::warn!(account, "mesh: could not remove a deleted provider's key: {why}");
+                self.ui(
+                    "mesh://error",
+                    json!({
+                        "kind": "key",
+                        "title": "Couldn't remove a deleted provider's key",
+                        "message": format!("The provider was deleted on another computer, but its key is still in {} ({account}: {why}). Remove it there.", crate::secret_vault::PASSWORD_STORE),
+                    }),
+                );
+            }
         }
         if applied.tables.contains("mesh_secrets") {
             // A marker whose key could not be deleted is tried again on every apply.
@@ -3128,6 +3174,13 @@ impl Inner {
         // it left: it waits for Admitted and would ignore the session we'd otherwise serve.
         if !trusted || theirs.joining {
             if theirs.joining {
+                #[cfg(test)]
+                {
+                    let d = self.st.lock().unwrap().join_delay.take();
+                    if let Some(d) = d {
+                        tokio::time::sleep(d).await;
+                    }
+                }
                 return self.pending_join(sec, link, theirs, noise_pub, token).await;
             }
             if let Some(m) = &known {
