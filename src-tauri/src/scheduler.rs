@@ -389,8 +389,22 @@ pub fn open_run_sessions(db: &Db) -> Result<Vec<String>> {
     })
 }
 
-/// Whether `session_id` belongs to a run that is open, so nobody is there to answer it.
+/// Sessions whose run has ended or been cut off but whose agent has not been confirmed stopped. They stay
+/// unattended until it is: a request that arrives while the process is still going must not wait for a person.
+/// A stop that fails leaves the session here (fail closed) and says so on the run.
+static STOPPING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+fn stopping() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    STOPPING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether `session_id` belongs to a run that is open, or whose agent is still being stopped, so nobody is
+/// there to answer it. A database read error answers "attended" on purpose: the request then waits for a
+/// person, nothing is approved, and the 30-minute run cap ends the run. It is logged.
 pub fn is_unattended(db: &Db, session_id: &str) -> bool {
+    if stopping().contains(session_id) {
+        return true;
+    }
     db.with_conn(|c| {
         c.query_row(
             &format!("SELECT 1 FROM scheduled_runs WHERE session_id = ?1 AND {OPEN}"),
@@ -398,9 +412,21 @@ pub fn is_unattended(db: &Db, session_id: &str) -> bool {
             |_| Ok(()),
         )
         .optional()
-        .ok()
-        .flatten()
-        .is_some()
+        .map(|r| r.is_some())
+        .unwrap_or_else(|e| {
+            tracing::error!("scheduled runs: could not tell whether a session is unattended: {e}");
+            false
+        })
+    })
+}
+
+/// Whether the session has a run that is still open in the database.
+fn run_open(db: &Db, session_id: &str) -> bool {
+    db.with_conn(|c| {
+        c.query_row(&format!("SELECT 1 FROM scheduled_runs WHERE session_id = ?1 AND {OPEN}"), [session_id], |_| Ok(()))
+            .optional()
+            .map(|r| r.is_some())
+            .unwrap_or(false)
     })
 }
 
@@ -437,8 +463,11 @@ pub fn on_prompt_done(db: &Db, runner: &dyn Runner, session_id: &str, stop_reaso
     } else {
         ("failed", Some(format!("the turn ended with {stop_reason}")))
     };
-    if close_open(db, session_id, state, reason.as_deref(), None, now_ms)? {
+    // The agent is told to stop (and the session kept unattended) before the run is closed, so there is
+    // no moment when the run is over but the process is still going and its requests would be shown.
+    if run_open(db, session_id) {
         runner.stop(session_id);
+        close_open(db, session_id, state, reason.as_deref(), None, now_ms)?;
     }
     Ok(())
 }
@@ -447,8 +476,9 @@ pub fn on_prompt_done(db: &Db, runner: &dyn Runner, session_id: &str, stop_reaso
 /// arguments and stopped. Never parked.
 pub fn on_blocked(db: &Db, runner: &dyn Runner, session_id: &str, tool: &str, args_json: &str, now_ms: i64) -> Result<()> {
     let args_json: String = args_json.chars().take(ARGS_KEPT).collect();
-    if close_open(db, session_id, "blocked", Some("blocked on a permission request or question"), Some((tool, &args_json)), now_ms)? {
+    if run_open(db, session_id) {
         runner.stop(session_id);
+        close_open(db, session_id, "blocked", Some("blocked on a permission request or question"), Some((tool, &args_json)), now_ms)?;
     }
     Ok(())
 }
@@ -475,8 +505,9 @@ pub fn attach_session(db: &Db, run_id: &str, session_id: &str) -> Result<()> {
 
 /// A run that could not get going after its session existed.
 pub fn on_start_failed(db: &Db, runner: &dyn Runner, session_id: &str, why: &str, now_ms: i64) -> Result<()> {
-    if close_open(db, session_id, "failed", Some(why), None, now_ms)? {
+    if run_open(db, session_id) {
         runner.stop(session_id);
+        close_open(db, session_id, "failed", Some(why), None, now_ms)?;
     }
     Ok(())
 }
@@ -606,6 +637,9 @@ fn expire(db: &Db, runner: &dyn Runner, now_ms: i64) -> Result<usize> {
     })?;
     let mut n = 0;
     for (id, session) in stale {
+        if let Some(s) = &session {
+            runner.stop(s);
+        }
         let changed = db.with_conn(|c| {
             c.execute(
                 &format!("UPDATE scheduled_runs SET state = 'timed_out', ended_at = ?2, reason = 'ran past the time limit' WHERE id = ?1 AND {OPEN}"),
@@ -614,9 +648,6 @@ fn expire(db: &Db, runner: &dyn Runner, now_ms: i64) -> Result<usize> {
         })?;
         if changed > 0 {
             n += 1;
-            if let Some(s) = session {
-                runner.stop(&s);
-            }
         }
     }
     Ok(n)
@@ -757,8 +788,12 @@ impl Runner for AppRunner {
         // A thread of its own: this is called from the agent's own event thread, which a wait for the
         // agent to finish would deadlock on.
         let (state, id) = (self.0.clone(), session_id.to_owned());
+        // Held before the thread starts, so there is no gap; released only once the stop is confirmed.
+        stopping().insert(id.clone());
         std::thread::spawn(move || {
-            if !state.code.stop_and_wait(&id, std::time::Duration::from_secs(10)) {
+            if state.code.stop_and_wait(&id, std::time::Duration::from_secs(10)) {
+                stopping().remove(&id);
+            } else {
                 tracing::error!("scheduled run {id}: the agent did not stop");
                 let _ = note_stop_failed(&state.db, &id);
             }

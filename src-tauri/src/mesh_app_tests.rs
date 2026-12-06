@@ -9348,7 +9348,13 @@ async fn a_blocked_scheduled_run_is_recorded_and_its_agent_stopped() {
     assert_eq!(crate::scheduler::test_run_state(&a.state.db, &s1.id), "blocked");
     assert_eq!(crate::scheduler::test_run_call(&a.state.db, &s1.id), (Some("Bash".into()), Some(r#"{"command":"rm -rf build"}"#.into())));
     shutdown(&mut rx1);
-    assert!(!crate::scheduler::is_unattended(&a.state.db, &s1.id));
+    // Unattended until the stop is confirmed, ordinary after: a request while the process is still going
+    // must not be shown to a person.
+    for _ in 0..100 {
+        if !crate::scheduler::is_unattended(&a.state.db, &s1.id) { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(!crate::scheduler::is_unattended(&a.state.db, &s1.id), "an ordinary session again once the agent is confirmed stopped");
 
     // A stop that cannot be confirmed is said on the run.
     let s2 = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
@@ -9363,6 +9369,7 @@ async fn a_blocked_scheduled_run_is_recorded_and_its_agent_stopped() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert!(said.is_some(), "a stop that could not be confirmed must show on the run");
+    assert!(crate::scheduler::is_unattended(&a.state.db, &s2.id), "an agent that may still be running stays closed to requests");
 
     // A finished turn ends a run and stops its agent; a cancelled one fails it.
     let s3 = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
@@ -9452,6 +9459,54 @@ async fn a_scheduled_run_starts_in_default_mode_with_banner_and_origin() {
         assert!(scheduler::is_unattended(&a.state.db, &sid3), "unattended before anything was sent");
         assert!(scheduler::unattended_now(a.state.db.clone(), sid3.clone())(), "the closure an agent connection reads agrees");
         assert!(!scheduler::unattended_now(a.state.db.clone(), "other".into())());
+        assert!(!teams::is_active_team_member(&a.state.data_dir, &sid3), "a run's session is never a team member (team tools stay out of reach)");
         assert!(scheduler::cut_off_by_quit(&a.state).contains(&sid3), "a run still starting is cut off by a quit");
     }
+}
+
+/// A peer's move of an open run is refused on the host, which is the only computer that knows about the run
+/// (scheduled runs are never synced). Nothing is stopped, packaged or marked moving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_cannot_move_an_open_scheduled_run() {
+    let a = node("alpha-sched-peer-move");
+    let b = node("bravo-sched-peer-move");
+    link(&a, &b).await;
+    let session = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "grok", "default").unwrap();
+    let mut rx = a.state.code.attach_test_agent(&session.id);
+    crate::scheduler::test_open_run(&a.state.db, &session.id);
+    let err = tokio::time::timeout(
+        Duration::from_secs(3),
+        b.state.mesh.rpc_long(a.state.mesh.node_id(), "code.package", json!({"id": session.id, "kind": "handoff", "have": []})),
+    )
+    .await
+    .expect("the refusal must not wait on a queue drain")
+    .unwrap_err();
+    assert!(err.to_string().contains("scheduled task"), "{err:#}");
+    assert!(a.state.code.is_running(&session.id), "refused before the agent was stopped");
+    assert!(!a.state.code.is_moving(&session.id));
+    assert!(rx.try_recv().is_err(), "no shutdown was requested");
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &session.id), "running", "the run is untouched");
+    // Once the run is over the same request goes on to the ordinary checks.
+    crate::scheduler::on_prompt_done(&a.state.db, &crate::scheduler::AppRunner(a.state.clone()), &session.id, "end_turn", 1).unwrap();
+}
+
+/// What an unattended run may do without asking is judged in the strictest mode whatever its row says now, and
+/// its mode can't be changed while it runs: a mode widened after the start must not approve anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unattended_run_is_judged_in_default_mode_whatever_its_row_says() {
+    let a = node("alpha-sched-mode");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let call = json!({"toolCallId": "t", "title": "Bash", "kind": "execute", "rawInput": {"command": "ls"}});
+    let options = json!([{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}]);
+    let decide = |id: &str| crate::code::decide_session_auto_approve(&a.state.data_dir, &a.state.db, id, &cwd, &call, &options, false);
+
+    let ordinary = a.state.db.create_code_session(&cwd, None, "grok", "always-approve").unwrap();
+    assert!(decide(&ordinary.id).is_some(), "an ordinary always-approve session approves a shell command");
+
+    let run = a.state.db.create_code_session(&cwd, None, "grok", "always-approve").unwrap();
+    crate::scheduler::test_open_run(&a.state.db, &run.id);
+    assert!(decide(&run.id).is_none(), "the same request from an unattended run is not approved by its row's mode");
+    let err = set_permission_mode_local(&a.state, &run.id, "auto").await.unwrap_err().to_string();
+    assert!(err.contains("scheduled task"), "{err}");
+    assert_eq!(a.state.db.get_code_session(&run.id).unwrap().unwrap().permission_mode, "always-approve", "unchanged");
 }

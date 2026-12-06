@@ -4173,6 +4173,9 @@ async fn code_set_permission_mode(state: &AppState, id: String, mode: String) ->
 /// previous mode is put back. A failed switch to Ask therefore never leaves Codex writing under
 /// an Ask session.
 async fn set_permission_mode_local(state: &AppState, id: &str, mode: &str) -> anyhow::Result<()> {
+    if scheduler::is_unattended(&state.db, id) {
+        anyhow::bail!("this session is running a scheduled task; change its mode after the run ends");
+    }
     // G1: always-approve is refused for every worker-seat member (running or not). A session
     // that is already always-approve when it would become a worker is refused at attach/dispatch
     // (membership refused — not downgraded).
@@ -4416,6 +4419,11 @@ fn local_commits(cwd: &str) -> Vec<String> {
 /// Host side: package a session for another node (`kind` = handoff).
 async fn package_local(state: &AppState, id: &str, kind: &str, have: Vec<String>) -> anyhow::Result<serde_json::Value> {
     ensure_local_host(state, id)?;
+    // The host is the only computer that knows about the run (scheduled runs are never synced), so a peer's
+    // move of an open run is refused here, before anything is stopped or copied.
+    if scheduler::is_unattended(&state.db, id) {
+        anyhow::bail!("this session is running a scheduled task; move it after the run ends");
+    }
     teams::refuse_worker_handoff(state, id)?;
     // Older computers asked for `checkpoint` packages after every turn; the workspace is only copied on a move.
     if kind != "handoff" {

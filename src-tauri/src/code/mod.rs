@@ -928,12 +928,17 @@ pub fn decide_session_auto_approve(
         return None;
     }
     let rules = db.list_permission_rules().ok()?;
-    let mode = db
-        .get_code_session(code_session_id)
-        .ok()
-        .flatten()
-        .map(|s| s.permission_mode)
-        .unwrap_or_else(|| "default".into());
+    // An unattended scheduled run is judged in the strictest mode whatever the session row now says
+    // (a mode changed after it started, here or through sync, must not widen what it may do).
+    let mode = if crate::scheduler::is_unattended(db, code_session_id) {
+        "default".into()
+    } else {
+        db.get_code_session(code_session_id)
+            .ok()
+            .flatten()
+            .map(|s| s.permission_mode)
+            .unwrap_or_else(|| "default".into())
+    };
     permissions::decide(&mode, &rules, session_cwd, tool_call, options)
 }
 

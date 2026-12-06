@@ -4373,7 +4373,12 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": "p1", "method": "session/request_permission", "params": {"sessionId": "s1",
                   "toolCall": {"toolCallId": "t1"}, "options": [{"optionId": "a", "name": "Allow", "kind": "allow_for_session"}]}})
             send({"jsonrpc": "2.0", "id": "p2", "method": "session/request_permission", "params": {"sessionId": "s1", "options": []}})
-        if t in ("hold", "brief"):
+        if t == "ask":
+            send({"jsonrpc": "2.0", "id": "pa", "method": "session/request_permission", "params": {"sessionId": "s1",
+                  "toolCall": {"toolCallId": "t9", "title": "Bash", "kind": "execute", "rawInput": {"command": "ls"}},
+                  "options": [{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                              {"optionId": "reject_once", "name": "Reject once", "kind": "reject_once"}]}})
+        if t in ("hold", "brief", "ask"):
             held = i
             if t == "brief":
                 threading.Timer(0.5, finish).start()
@@ -4430,6 +4435,18 @@ for line in sys.stdin:
         ext: crate::code::agents::Extensions,
         approvals: crate::code::agents::ApprovalSetup,
     ) -> Option<Fake> {
+        spawn_fake_agent_run(dir, flags, login_hint, ext, approvals, Arc::new(|| false), Arc::new(std::sync::atomic::AtomicU32::new(0)))
+    }
+
+    fn spawn_fake_agent_run(
+        dir: &std::path::Path,
+        flags: &[&str],
+        login_hint: &'static str,
+        ext: crate::code::agents::Extensions,
+        approvals: crate::code::agents::ApprovalSetup,
+        unattended: crate::code::acp::UnattendedNow,
+        process_group: Arc<std::sync::atomic::AtomicU32>,
+    ) -> Option<Fake> {
         let python = ["python3", "python"].into_iter().find(|p| {
             std::process::Command::new(p).arg("--version").output().is_ok_and(|o| o.status.success())
         })?;
@@ -4466,9 +4483,9 @@ for line in sys.stdin:
             on_session: Box::new(|_| {}),
             auto_approve: Arc::new(|_, _| None),
             permission_mode: Arc::new(|| None),
-            unattended: Arc::new(|| false),
+            unattended,
             mcp: Box::new(|_| (Vec::new(), Vec::new())),
-            process_group: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            process_group,
             group_stop_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stop_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
@@ -4507,6 +4524,71 @@ for line in sys.stdin:
             tokio::time::Instant::now() + Duration::from_secs(2),
             || agent_group_has_live_members(pgid),
         )).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The scheduler's way of stopping a run's agent, here by telling the live ACP loop to shut down.
+    struct ShutdownRunner(tokio::sync::mpsc::UnboundedSender<AgentCmd>);
+    impl crate::scheduler::Runner for ShutdownRunner {
+        fn start(&self, _: &crate::scheduler::Task, _: &str, _: i64) -> Result<String, String> {
+            unreachable!("this test never starts a run")
+        }
+        fn stop(&self, _: &str) {
+            let _ = self.0.send(AgentCmd::Shutdown);
+        }
+    }
+
+    /// A real (fake) ACP agent process under a session with an open run: its first permission request is
+    /// answered cancelled with nothing shown or kept, the run is recorded `blocked` with the tool and its
+    /// arguments, and the agent's whole process group is gone afterwards.
+    #[cfg(unix)]
+    #[test]
+    fn a_live_agent_under_an_open_run_is_stopped_by_its_first_permission_request() {
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("pb-acp-unattended-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(crate::db::Db::open(&dir.join("app.db")).unwrap());
+        let session = db.create_code_session(&dir.to_string_lossy(), None, "fake", "default").unwrap();
+        crate::scheduler::test_open_run(&db, &session.id);
+        let pgid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let unattended = crate::scheduler::unattended_now(db.clone(), session.id.clone());
+        let Some((events, tx, thread)) =
+            spawn_fake_agent_run(&dir, &["--no-methods"], "", Default::default(), Default::default(), unattended, pgid.clone())
+        else {
+            panic!("Python is required for the fake ACP child test");
+        };
+        tx.send(AgentCmd::prompt("ask")).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        let blocked = loop {
+            let found = events.lock().unwrap().iter().find_map(|e| match e {
+                CodeEvent::Blocked { tool, args } => Some((tool.clone(), args.clone())),
+                _ => None,
+            });
+            if let Some(b) = found {
+                break b;
+            }
+            assert!(Instant::now() < until, "the agent's permission request never ended the run: {:?}", events.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(blocked.0, "Bash");
+        assert!(
+            !events.lock().unwrap().iter().any(|e| matches!(e, CodeEvent::Permission { .. } | CodeEvent::Question { .. })),
+            "nothing may have been shown to a person"
+        );
+        // What the app does with the event: record the run and stop the agent.
+        crate::scheduler::on_blocked(&db, &ShutdownRunner(tx.clone()), &session.id, &blocked.0, &blocked.1.to_string(), 1).unwrap();
+        assert_eq!(crate::scheduler::test_run_state(&db, &session.id), "blocked");
+        assert_eq!(
+            crate::scheduler::test_run_call(&db, &session.id),
+            (Some("Bash".into()), Some(r#"{"command":"ls"}"#.into()))
+        );
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done_tx.send(thread.join()).unwrap());
+        assert!(matches!(done_rx.recv_timeout(Duration::from_secs(10)), Ok(Ok(()))), "the agent loop did not end");
+        let group = pgid.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(group > 1, "the agent's process group was never recorded");
+        test_block_on(wait_for_group_exit_with(tokio::time::Instant::now() + Duration::from_secs(3), || agent_group_has_live_members(group)))
+            .expect("the agent's process group is still alive");
         let _ = std::fs::remove_dir_all(dir);
     }
 
