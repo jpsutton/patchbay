@@ -109,7 +109,7 @@ mod tests {
 
     #[test]
     fn default_folder_keeps_the_unscoped_names() {
-        let base = std::env::temp_dir().join(format!("pb-keys-{}", crate::db::new_id()));
+        let base = crate::test_support::TestDir::new("pb", "keys");
         let default_dir = base.join("dev.patchbay.app");
         std::fs::create_dir_all(&default_dir).unwrap();
         // A path through `..` still names the same folder.
@@ -122,7 +122,7 @@ mod tests {
 
     #[test]
     fn other_folders_get_their_own_mesh_names() {
-        let base = std::env::temp_dir().join(format!("pb-keys-{}", crate::db::new_id()));
+        let base = crate::test_support::TestDir::new("pb", "keys");
         let default_dir = base.join("dev.patchbay.app");
         let a = store(&base.join("daemon-a"), &default_dir);
         let b = store(&base.join("daemon-b"), &default_dir);
@@ -140,7 +140,7 @@ mod tests {
     fn the_os_store_reports_a_failed_delete_and_keeps_the_key() {
         use crate::secret_vault::fail_vault_writes_on_this_thread as fail;
         crate::providers::set_keyring_scope(Some("pb-test".into())).unwrap();
-        let base = std::env::temp_dir().join(format!("pb-keys-{}", crate::db::new_id()));
+        let base = crate::test_support::TestDir::new("pb", "keys");
         let s = store(&base.join("daemon"), &base.join("dev.patchbay.app"));
         let account = format!("prov-{}", crate::db::new_id());
         assert!(s.set(&account, "sk-held"));

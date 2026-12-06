@@ -201,9 +201,8 @@ mod tests {
     }
 
     /// A Claude directory with a CLAUDE.md and a skill, and a project with an AGENTS.md.
-    fn fixture(name: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
-        let base = std::env::temp_dir().join(format!("pb-preview-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+    fn fixture(name: &str) -> (crate::test_dir::TestDir, std::path::PathBuf, std::path::PathBuf) {
+        let base = crate::test_dir::TestDir::new(&format!("preview-{name}"));
         let (home, cwd) = (base.join("home/.claude"), base.join("proj"));
         put(&home.join("CLAUDE.md"), "user rules");
         put(&home.join("skills/pdf/SKILL.md"), "---\nname: pdf\ndescription: Work with PDFs\n---\nbody that stays out of the prompt");

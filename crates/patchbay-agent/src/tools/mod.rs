@@ -700,7 +700,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_symlink_cannot_smuggle_dotdot_out_of_root() {
-        let base = std::env::temp_dir().join(format!("pb-inside-{}", uuid::Uuid::new_v4()));
+        let base = crate::test_dir::TestDir::new("inside");
         let root = base.join("root");
         std::fs::create_dir_all(root.join("nested")).unwrap();
         std::fs::create_dir_all(base.join("outside")).unwrap();
@@ -743,8 +743,8 @@ mod tests {
     // the escape directions on their own, on every platform, and add the Windows-only ones
     // (a junction, a directory symlink, an 8.3 short-name alias, mixed separators).
 
-    fn scratch(tag: &str) -> PathBuf {
-        let base = std::env::temp_dir().join(format!("pb-{tag}-{}", uuid::Uuid::new_v4()));
+    fn scratch(tag: &str) -> crate::test_dir::TestDir {
+        let base = crate::test_dir::TestDir::new(&format!("{tag}"));
         std::fs::create_dir_all(&base).unwrap();
         base
     }

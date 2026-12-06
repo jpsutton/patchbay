@@ -863,12 +863,8 @@ async fn run_one<'a>(hook: &'a Hook, stdin: &str, cwd: &Path) -> (&'a Hook, Resu
 mod tests {
     use super::*;
 
-    fn tmp() -> PathBuf {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static N: AtomicU32 = AtomicU32::new(0);
-        let d = std::env::temp_dir().join(format!("pb-claude-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-        std::fs::create_dir_all(&d).unwrap();
-        d.canonicalize().unwrap()
+    fn tmp() -> crate::test_dir::TestDir {
+        crate::test_dir::TestDir::new("claude")
     }
 
     fn put(path: &Path, text: &str) {
@@ -877,7 +873,7 @@ mod tests {
     }
 
     /// A home with a user setup and a plugin, and a repository with a project setup.
-    fn fixture() -> (PathBuf, PathBuf, PathBuf) {
+    fn fixture() -> (crate::test_dir::TestDir, PathBuf, PathBuf) {
         let base = tmp();
         let home = base.join("home/.claude");
         let repo = base.join("repo");
@@ -1112,7 +1108,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn the_plugin_root_reaches_a_cmd_hook() {
-        let dir = std::env::temp_dir().join(format!("pb-plugin-root-{}", uuid::Uuid::new_v4()));
+        let dir = crate::test_dir::TestDir::new("plugin-root");
         std::fs::create_dir_all(&dir).unwrap();
         let root = dir.join("plugin");
         std::fs::create_dir_all(&root).unwrap();

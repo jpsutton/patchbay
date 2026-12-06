@@ -2455,7 +2455,7 @@ mod tests {
     }
 
     fn temp_db() -> (Db, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("pb-db-{}", new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "db");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("db.sqlite");
         (Db::open(&path).unwrap(), path)
@@ -2467,7 +2467,7 @@ mod tests {
     /// plant (mine before #434's) turns this red while the rest of the suite stays green.
     #[test]
     fn upgrade_from_extra_names_adds_active_turn_since_last() {
-        let dir = std::env::temp_dir().join(format!("pb-migrate-upgrade-{}", new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "migrate-upgrade");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("db.sqlite");
         let idx = MIGRATIONS.iter().position(|m| m.contains("extra_names")).expect("#434 migration present");
@@ -2684,7 +2684,7 @@ mod tests {
     /// connection that is writing is not held up by the open, and every connection has a busy timeout.
     #[test]
     fn opening_current_triggers_is_not_a_write_and_the_connection_waits_a_known_time() {
-        let dir = std::env::temp_dir().join(format!("pb-open-{}", new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "open");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("db.sqlite");
         let first = Db::open(&path).unwrap();
@@ -2714,7 +2714,7 @@ mod tests {
     /// rewritten at the next start, and the change capture works after it.
     #[test]
     fn a_missing_or_changed_sync_trigger_is_put_right_at_open() {
-        let dir = std::env::temp_dir().join(format!("pb-open-fix-{}", new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "open-fix");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("db.sqlite");
         let db = Db::open(&path).unwrap();
@@ -2745,7 +2745,8 @@ mod tests {
 
     #[test]
     fn worker_provenance_migration_is_idempotent() {
-        let path = std::env::temp_dir().join(format!("pb-provenance-{}.sqlite", new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "provenance");
+        let path = dir.join("db.sqlite");
         {
             let conn = Connection::open(&path).unwrap();
             for sql in &MIGRATIONS[..MIGRATIONS.len() - 1] { conn.execute_batch(sql).unwrap(); }
@@ -2772,7 +2773,8 @@ mod tests {
     /// row reaches peers (it shows up in `ops_since`).
     #[test]
     fn worker_provenance_backfill_migrates_existing_workers_and_syncs() {
-        let path = std::env::temp_dir().join(format!("pb-provenance-backfill-{}.sqlite", new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "provenance-backfill");
+        let path = dir.join("db.sqlite");
         {
             let conn = Connection::open(&path).unwrap();
             for sql in &MIGRATIONS[..MIGRATIONS.len() - 1] { conn.execute_batch(sql).unwrap(); }
@@ -2792,7 +2794,7 @@ mod tests {
 
     #[test]
     fn migration_links_existing_messages_into_a_chain() {
-        let dir = std::env::temp_dir().join(format!("pb-db-{}", new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "db");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("db.sqlite");
         {

@@ -131,7 +131,7 @@ mod tests {
 
     #[test]
     fn round_trip_rewrites_paths() {
-        let base = std::env::temp_dir().join(format!("pb-agent-{}", crate::db::new_id()));
+        let base = crate::test_support::TestDir::new("pb", "agent");
         let (a, b) = (base.join("a"), base.join("b"));
         let dir = session_dir(&a, "/home/x/proj", "s1").unwrap();
         std::fs::create_dir_all(&dir).unwrap();
@@ -147,7 +147,7 @@ mod tests {
 
     #[test]
     fn native_sessions_move_with_rewritten_paths() {
-        let base = std::env::temp_dir().join(format!("pb-agent-{}", crate::db::new_id()));
+        let base = crate::test_support::TestDir::new("pb", "agent");
         let (a, b) = (base.join("a"), base.join("b"));
         let path = native_path(&a, "s1");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

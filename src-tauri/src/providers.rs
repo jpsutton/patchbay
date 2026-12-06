@@ -1169,7 +1169,7 @@ mod tests {
         assert!(err.is_context_overflow(), "{err}");
 
         // What chat.rs stores: `error = Some(e.to_string())`, through `finish_message`, read back as a row.
-        let dir = std::env::temp_dir().join(format!("pb-chat-err-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "chat-err");
         std::fs::create_dir_all(&dir).unwrap();
         let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
         let conv = db.create_conversation(None).unwrap();
@@ -1399,7 +1399,7 @@ mod tests {
     const HEADER_SECRET: &str = "HDR-SECRET-9f3a";
     const QUERY_SECRET: &str = "QRY-SECRET-77c1";
 
-    fn provider_in_temp_db() -> (crate::db::Db, std::path::PathBuf) {
+    fn provider_in_temp_db() -> (crate::db::Db, crate::test_support::TestDir) {
         use super::*;
         let dir = crate::test_support::short_dir("extras");
         std::fs::create_dir_all(&dir).unwrap();
@@ -2037,8 +2037,8 @@ mod tests {
         }
     }
 
-    fn db_with_provider(id: &str) -> (crate::db::Db, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("pb-copy-{}", crate::db::new_id()));
+    fn db_with_provider(id: &str) -> (crate::db::Db, crate::test_support::TestDir) {
+        let dir = crate::test_support::TestDir::new("pb", "copy");
         std::fs::create_dir_all(&dir).unwrap();
         let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
         let p = crate::db::Provider {

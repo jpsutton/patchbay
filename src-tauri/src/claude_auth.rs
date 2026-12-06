@@ -853,7 +853,7 @@ mod tests {
 
     #[test]
     fn preserves_sibling_keys_on_write() {
-        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("credentials.json");
         write_creds(&path, "old-access", "old-refresh", 1);
@@ -1044,14 +1044,14 @@ mod tests {
     async fn account_for_reads_the_tier_from_the_item_the_setting_names() {
         let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _env = ENV_LOCK.lock().await;
-        let base = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let base = crate::test_support::TestDir::new("pb", "claude-auth");
         let dir = base.join(".claudetvg");
         std::fs::create_dir_all(&dir).unwrap();
         let profile = serde_json::json!({ "oauthAccount": {
             "accountUuid": "u1", "organizationUuid": "o1", "userRateLimitTier": "tier-right"
         }});
         std::fs::write(dir.join(".claude.json"), profile.to_string()).unwrap();
-        set_test_env(Some(base.clone()), Some(String::new()));
+        set_test_env(Some(base.to_path_buf()), Some(String::new()));
         let setting = format!("{}/", dir.to_string_lossy());
         let creds = |tier: &str| format!(r#"{{"claudeAiOauth":{{"accessToken":"t","refreshToken":"r","expiresAt":1,"rateLimitTier":"{tier}"}}}}"#);
         *FAKE_KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner()) = BTreeMap::from([
@@ -1095,7 +1095,7 @@ mod tests {
     async fn default_plan_account_reads_the_item_the_ambient_variable_names() {
         let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _env = ENV_LOCK.lock().await;
-        let base = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let base = crate::test_support::TestDir::new("pb", "claude-auth");
         let dir = base.join(".claude");
         std::fs::create_dir_all(&dir).unwrap();
         // The default directory's profile sits beside it, in HOME.
@@ -1104,7 +1104,7 @@ mod tests {
         }});
         std::fs::write(base.join(".claude.json"), profile.to_string()).unwrap();
         let ambient = format!("{}/", dir.to_string_lossy());
-        set_test_env(Some(base.clone()), Some(ambient.clone()));
+        set_test_env(Some(base.to_path_buf()), Some(ambient.clone()));
         let creds = |tier: &str| format!(r#"{{"claudeAiOauth":{{"accessToken":"t","refreshToken":"r","expiresAt":1,"rateLimitTier":"{tier}"}}}}"#);
         *FAKE_KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner()) = BTreeMap::from([
             // What Claude Code reads for CLAUDE_CONFIG_DIR=<dir>/ : the profile's tier.
@@ -1138,7 +1138,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn canonical_dir_terminates_on_symlink_cycles() {
-        let base = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let base = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&base).unwrap();
         let (a, b, me) = (base.join("a"), base.join("b"), base.join("me"));
         std::os::unix::fs::symlink(&b, &a).unwrap();
@@ -1159,7 +1159,7 @@ mod tests {
     #[test]
     fn a_real_claude_account_key_passes_the_sender_gate() {
         let _env = ENV_LOCK.blocking_lock();
-        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&dir).unwrap();
         let profile = serde_json::json!({ "oauthAccount": {
             "accountUuid": "d6f72690-3451-4e35-afa6-d653c2ce62ad",
@@ -1187,7 +1187,7 @@ mod tests {
     #[test]
     fn account_comes_from_claude_json() {
         let _env = ENV_LOCK.blocking_lock();
-        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(account(&dir), (dir.to_string_lossy().into_owned(), None), "no record: the path");
         let v = serde_json::json!({ "oauthAccount": { "accountUuid": "u1", "organizationUuid": "o1", "organizationName": "Team" } });
@@ -1217,7 +1217,7 @@ mod tests {
     #[test]
     fn a_login_the_profile_does_not_describe_stays_unidentified() {
         let _env = ENV_LOCK.blocking_lock();
-        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&dir).unwrap();
         let profile = serde_json::json!({ "oauthAccount": {
             "accountUuid": "u1", "organizationUuid": "o1", "organizationName": "Team",
@@ -1263,7 +1263,7 @@ mod tests {
     #[test]
     fn stale_profile_overwrite_keeps_verified_account() {
         let _env = ENV_LOCK.blocking_lock();
-        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&dir).unwrap();
         let pro_profile = serde_json::json!({ "oauthAccount": {
             "accountUuid": "u1", "organizationUuid": "o-pro", "organizationName": "Personal",
@@ -1300,7 +1300,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_only_credentials_file_is_not_a_claude_login() {
         let _env = ENV_LOCK.lock().await;
-        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join(".credentials.json");
         assert!(!has_file_login(&file));
@@ -1320,7 +1320,7 @@ mod tests {
     #[test]
     fn without_a_readable_login_the_profile_key_stands() {
         let _env = ENV_LOCK.blocking_lock();
-        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&dir).unwrap();
         let profile = serde_json::json!({ "oauthAccount": {
             "accountUuid": "u1", "organizationUuid": "o1", "userRateLimitTier": "default_claude_max_5x"
@@ -1329,7 +1329,7 @@ mod tests {
         assert_eq!(account(&dir).0, "u1:o1");
         // A profile that names no tiers cannot be contradicted.
         let bare = serde_json::json!({ "oauthAccount": { "accountUuid": "u2", "organizationUuid": "o2" } });
-        let dir2 = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let dir2 = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&dir2).unwrap();
         std::fs::write(dir2.join(".claude.json"), bare.to_string()).unwrap();
         std::fs::write(
@@ -1356,7 +1356,7 @@ mod tests {
     async fn caches_each_account_separately() {
         let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_cache();
-        let base = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let base = crate::test_support::TestDir::new("pb", "claude-auth");
         let (a, b) = (base.join("a"), base.join("b"));
         for (d, t) in [(&a, "token-a"), (&b, "token-b")] {
             std::fs::create_dir_all(d).unwrap();
@@ -1371,7 +1371,7 @@ mod tests {
 
     #[test]
     fn read_oauth_requires_login() {
-        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("credentials.json");
         std::fs::write(&path, r#"{"foo":1}"#).unwrap();
@@ -1384,7 +1384,7 @@ mod tests {
     async fn returns_fresh_token_without_http() {
         let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_cache();
-        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".credentials.json");
         write_creds(&path, "fresh-token", "r", now_ms() + 60 * 60 * 1000);
@@ -1466,7 +1466,7 @@ mod tests {
             stream.write_all(resp.as_bytes()).unwrap();
         });
 
-        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".credentials.json");
         write_creds(&path, "stale", "old-refresh", now_ms() - 1000);
@@ -1545,7 +1545,7 @@ mod tests {
                 stream.write_all(resp.as_bytes()).unwrap();
             }
         });
-        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".credentials.json");
         write_creds(&path, "stale", "old-refresh", now_ms() - 1000);

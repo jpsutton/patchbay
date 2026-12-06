@@ -2006,8 +2006,8 @@ mod tests {
     }
 
     /// Tiny teams.db + one attached member on `seat` (session id `sid`).
-    fn member_fixture(seat: &str, sid: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("pb-allow-mem-{}", crate::db::new_id()));
+    fn member_fixture(seat: &str, sid: &str) -> crate::test_support::TestDir {
+        let d = crate::test_support::TestDir::new("pb", "allow-mem");
         std::fs::create_dir_all(d.join("proj")).unwrap();
         let t = TeamsDb::open(&d).unwrap();
         let team = t
@@ -2087,7 +2087,7 @@ mod tests {
 
     #[test]
     fn only_live_team_members_get_it_and_only_once() {
-        let d = std::env::temp_dir().join(format!("pb-allow-{}", crate::db::new_id()));
+        let d = crate::test_support::TestDir::new("pb", "allow");
         std::fs::create_dir_all(d.join("proj")).unwrap();
         // Unique id: the injected-name map is process-wide (pb-20261117-18).
         let s1 = &format!("s1-{}", crate::db::new_id());
@@ -3041,7 +3041,7 @@ mod tests {
         assert!(allow_team_tool(&d, "w1", GIT_AGENT, &git_exec(&wt, &commit_f(&hooked)), &options(), &wt).is_none());
 
         // data_dir under temp root → location refuse (separate fixture).
-        let temp_d = std::env::temp_dir().join(format!("pb-allow-temp-{}", crate::db::new_id()));
+        let temp_d = crate::test_support::TestDir::new("pb", "allow-temp");
         std::fs::create_dir_all(temp_d.join("proj/trees")).unwrap();
         let t = TeamsDb::open(&temp_d).unwrap();
         let builtin = t.template("builtin-triage-desk").unwrap();
@@ -4112,7 +4112,7 @@ mod tests {
 
     #[test]
     fn native_worker_outer_classifier_preserves_prompts_even_with_auto_rules() {
-        let d = std::env::temp_dir().join(format!("pb-native-outer-{}", crate::db::new_id()));
+        let d = crate::test_support::TestDir::new("pb", "native-outer");
         let project = d.join("proj");
         std::fs::create_dir_all(project.join(".claude")).unwrap();
         std::fs::create_dir_all(project.join(".git/hooks")).unwrap();

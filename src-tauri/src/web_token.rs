@@ -117,7 +117,7 @@ mod tests {
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
         let handles: Vec<_> = (0..2)
             .map(|_| {
-                let d = dir.clone();
+                let d = dir.to_path_buf();
                 let b = barrier.clone();
                 std::thread::spawn(move || {
                     b.wait();

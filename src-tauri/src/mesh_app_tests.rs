@@ -419,7 +419,8 @@ async fn peer_and_agent_named_paths_on_a_share_are_refused_before_they_are_touch
     .unwrap();
     // An absolute local path stands for "anywhere on the disk" (a scratch folder, so that a regression
     // leaves nothing in a real place).
-    let escape = std::env::temp_dir().join(format!("pb-token-escape-{}", db::new_id())).to_string_lossy().into_owned();
+    let scratch = crate::test_support::TestDir::new("pb", "token-escape");
+    let escape = scratch.join("x").to_string_lossy().into_owned();
     for bad in [r"\\192.0.2.1\s\x".to_owned(), escape.clone(), "C:x".to_owned(), "../x".to_owned(), "a/b".to_owned(), ".hidden".to_owned(), String::new()] {
         let e = fetch_package(&n.state, "peer", &bad, &meta).await.unwrap_err().to_string();
         assert!(e.contains("has a bad name"), "token {bad:?}: {e}");
@@ -481,7 +482,8 @@ async fn a_hostile_host_cannot_make_the_importer_create_anything_outside_its_inb
     let (a, b) = (node("alpha-pkg"), node("bravo-pkg"));
     link(&a, &b).await;
     let host = a.state.mesh.node_id().to_owned();
-    let scratch = std::env::temp_dir().join(format!("pb-pkg-escape-{}", db::new_id()));
+    let scratch_root = crate::test_support::TestDir::new("pb", "pkg-escape");
+    let scratch = scratch_root.join("pkg");
     let inbox = handoff::inbox(&b.dir);
     let beside = inbox.parent().unwrap().join("escaped");
     let meta: handoff::Meta = serde_json::from_value(json!({
@@ -774,11 +776,11 @@ impl Phone {
 
 fn phone() -> Phone {
     crate::test_support::raise_fd_limit();
-    let dir = std::env::temp_dir().join(format!("pb-phone-{}", db::new_id()));
+    let dir = crate::test_support::TestDir::new("pb", "phone");
     let events = Arc::new(Mutex::new(Vec::new()));
     let ev = events.clone();
     let sink: patchbay_mesh::client::Sink = Arc::new(move |n: &str, p: Value| ev.lock().unwrap().push((n.to_owned(), p)));
-    let client = patchbay_mesh::client::RemoteClient::new(dir, Arc::new(MemKeyStore::default()), sink).unwrap();
+    let client = patchbay_mesh::client::RemoteClient::new(dir.to_path_buf(), Arc::new(MemKeyStore::default()), sink).unwrap();
     client.start();
     Phone { client, events }
 }
@@ -3055,7 +3057,7 @@ fn unidentified_default_logs_for(node_id: &str) -> Vec<String> {
 
 struct TempClaudeEnv {
     _guard: tokio::sync::MutexGuard<'static, ()>,
-    dir: PathBuf,
+    dir: crate::test_support::TestDir,
     /// The pin this one replaced, put back on drop.
     prev: Option<(Option<PathBuf>, Option<String>)>,
 }
@@ -3069,7 +3071,7 @@ impl TempClaudeEnv {
         config_dir: Option<String>,
     ) -> Self {
         ensure_test_tracing();
-        let dir = std::env::temp_dir().join(format!("pb-claude-home-{}", db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-home");
         std::fs::create_dir_all(dir.join(".claude")).unwrap();
         if let Some((u, o, name)) = portable_default {
             let profile = serde_json::json!({ "oauthAccount": {
@@ -3078,7 +3080,7 @@ impl TempClaudeEnv {
             std::fs::write(dir.join(".claude.json"), profile.to_string()).unwrap();
         }
         let prev = claude_auth::test_pin();
-        claude_auth::set_test_env(Some(dir.clone()), Some(config_dir.unwrap_or_default()));
+        claude_auth::set_test_env(Some(dir.to_path_buf()), Some(config_dir.unwrap_or_default()));
         Self { _guard: guard, dir, prev: Some(prev) }
     }
 
@@ -3101,7 +3103,6 @@ impl TempClaudeEnv {
 impl Drop for TempClaudeEnv {
     fn drop(&mut self) {
         self.restore();
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -3143,7 +3144,7 @@ async fn pinned_default_account_is_the_temp_dirs() {
 /// profile) and they still pass. The child's output must show both tests actually ran.
 #[test]
 fn pinned_tests_ignore_an_exported_account_directory() {
-    let decoy = std::env::temp_dir().join(format!("pb-decoy-claude-{}", db::new_id()));
+    let decoy = crate::test_support::TestDir::new("pb", "decoy-claude");
     std::fs::create_dir_all(&decoy).unwrap();
     let profile = serde_json::json!({ "oauthAccount": {
         "accountUuid": "u-decoy", "organizationUuid": "o-decoy", "organizationName": "Decoy"
@@ -3156,7 +3157,7 @@ fn pinned_tests_ignore_an_exported_account_directory() {
             "mesh_app_tests::usage_limit_stops_claude_turns",
             "--test-threads=1",
         ])
-        .env("CLAUDE_CONFIG_DIR", &decoy)
+        .env("CLAUDE_CONFIG_DIR", decoy.as_os_str())
         .output()
         .unwrap();
     let _ = std::fs::remove_dir_all(&decoy);
@@ -4289,7 +4290,7 @@ async fn default_dir_via_symlink_trailing_slash_or_env_is_not_misread_as_seconda
     let link_trailing = format!("{}/", link_default.to_string_lossy());
 
     // Explicitly set CLAUDE_CONFIG_DIR to the default location with a trailing slash.
-    claude_auth::set_test_env(Some(env.dir.clone()), Some(trailing.clone()));
+    claude_auth::set_test_env(Some(env.dir.to_path_buf()), Some(trailing.clone()));
     assert!(crate::is_default_claude_dir_path(&real_default.to_string_lossy()));
     assert!(crate::is_default_claude_dir_path(&trailing));
     assert!(crate::is_default_claude_dir_path("~/.claude/"));
@@ -5344,7 +5345,7 @@ fn sigkill_on_a_test_instance_leaves_mid_turn_flags_for_the_relaunch() {
         eprintln!("skipped: no python3");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("pb-resume-sigkill-{}", crate::db::new_id()));
+    let dir = crate::test_support::TestDir::new("pb", "resume-sigkill");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("db.sqlite");
     let mid = {
@@ -7655,7 +7656,7 @@ async fn restart_member_failure_rollback_leaves_one_live_session() {
 async fn dispatch_item_temp_project_keeps_codex_worker_read_only_with_hint_note() {
     let id = db::new_id();
     // System temp (unix often `/tmp` → `/private/tmp` on macOS; Windows `%TEMP%`).
-    let proj = std::env::temp_dir().join(format!("pb-f2-dispatch-{id}"));
+    let proj = crate::test_support::TestDir::new("pb", &format!("f2-dispatch-{id}"));
     let _ = std::fs::remove_dir_all(&proj);
     repo(&proj);
     let canon = proj.canonicalize().unwrap();

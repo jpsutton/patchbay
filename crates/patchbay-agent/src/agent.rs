@@ -555,8 +555,8 @@ mod tests {
     /// could have minted (a canonical UUID) is allowed to reach the store.
     #[tokio::test]
     async fn session_load_refuses_ids_that_could_name_another_file() {
-        let data = std::env::temp_dir().join(format!("pb-load-{}", uuid::Uuid::new_v4()));
-        let (agent, keep) = test_agent(data);
+        let data = crate::test_dir::TestDir::new("load");
+        let (agent, keep) = test_agent(data.to_path_buf());
         for bad in ["", "..", "../secrets", "../../etc/passwd", "a/b", "a\\b"] {
             let err = agent.load_session(&json!({"sessionId": bad})).await.unwrap_err();
             assert_eq!(err.code, -32602, "{bad:?}");
