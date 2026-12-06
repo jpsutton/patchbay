@@ -312,20 +312,8 @@ pub fn normalize_base_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_owned()
 }
 
-/// A configured URL as error text shows it: no user name, password, query or fragment, any of which
-/// can carry a secret (pb-20261202-12).
-pub fn url_for_errors(url: &str) -> String {
-    match reqwest::Url::parse(url) {
-        Ok(mut u) => {
-            let _ = u.set_username("");
-            let _ = u.set_password(None);
-            u.set_query(None);
-            u.set_fragment(None);
-            u.to_string()
-        }
-        Err(_) => "the configured URL".to_owned(),
-    }
-}
+// Shared with configuration Debug: keep one URL redactor for all diagnostics.
+pub use patchbay_llm::url_for_errors;
 
 pub fn wire_format(kind: &ProviderKind) -> WireFormat {
     match kind {
@@ -544,6 +532,8 @@ pub fn delete_provider_with(db: &crate::db::Db, keys: &dyn crate::mesh::keys::Ke
 pub struct Resolved {
     pub provider: Provider,
     pub model: Model,
+    /// Minimum across usable configured models in this server/scope, even unused models.
+    pub server_max_concurrent: Option<u32>,
     pub key: Option<String>,
     /// The provider's extra headers and query parameters (values from the keyring).
     pub extras: Extras,
@@ -561,6 +551,16 @@ pub fn resolve(db: &Db, model_ref: &str) -> Result<Resolved> {
     let (provider, inline) = db
         .get_provider(&model.provider_id)?
         .ok_or_else(|| anyhow!("provider for model {} missing", model.display_name))?;
+    // Refuse invalid mesh/imported parameters before resolving any credential.
+    model.validate_params(wire_format(&provider.kind))?;
+    let server = patchbay_llm::normalized_server(&provider.base_url);
+    let local = patchbay_llm::Config::new(wire_format(&provider.kind), &provider.base_url, "").is_local();
+    let providers = db.list_providers()?;
+    let server_max_concurrent = db.list_models()?.iter()
+        .filter(|m| m.params_error.is_none())
+        .filter(|m| providers.iter().any(|(p, _)| p.id == m.provider_id && (local || p.id == provider.id) && patchbay_llm::normalized_server(&p.base_url) == server))
+        .filter_map(|m| m.params.max_concurrent)
+        .min();
     let auth = match provider.auth_mode {
         AuthMode::ClaudeLogin => Auth::ClaudeLogin,
         AuthMode::GrokLogin => Auth::GrokLogin,
@@ -576,6 +576,7 @@ pub fn resolve(db: &Db, model_ref: &str) -> Result<Resolved> {
     Ok(Resolved {
         provider,
         model,
+        server_max_concurrent,
         key,
         extras,
         auth,
@@ -694,12 +695,15 @@ pub fn agent_cache_ttl(r: &Resolved) -> patchbay_llm::CacheTtl {
     }
 }
 
-pub fn llm_config(r: &Resolved) -> patchbay_llm::Config {
+pub fn llm_config(r: &Resolved) -> Result<patchbay_llm::Config> {
+    // Recheck at the last boundary: callers can also construct/modify Resolved directly.
+    r.model.validate_params(wire_format(&r.provider.kind))?;
     let mut cfg = patchbay_llm::Config::new(
         wire_format(&r.provider.kind),
         normalize_base_url(&r.provider.base_url),
         r.model.model_id.clone(),
     );
+    cfg.concurrency_scope = Some(r.provider.id.clone());
     cfg.key = r.key.clone();
     if r.provider.kind == ProviderKind::Anthropic {
         match r.auth {
@@ -744,13 +748,13 @@ pub fn llm_config(r: &Resolved) -> patchbay_llm::Config {
     cfg.reasoning_budget = p.reasoning_budget;
     cfg.extra_body = p.extra_body.clone().filter(|m| !m.is_empty());
     cfg.send_cache_key = p.send_cache_key.unwrap_or(true);
-    cfg.max_concurrent = p.max_concurrent;
+    cfg.max_concurrent = p.max_concurrent.into_iter().chain(r.server_max_concurrent).min();
     // A model server on this machine or the local network may read a long prompt for minutes
     // before it sends anything.
     if cfg.is_local() {
         cfg.first_byte_timeout = LOCAL_FIRST_BYTE_TIMEOUT;
     }
-    cfg
+    Ok(cfg)
 }
 
 /// How long a local model server may stay silent before its first byte, unless Settings say otherwise.
@@ -1030,15 +1034,15 @@ mod tests {
                 base_url: "https://daily-cloudcode-pa.googleapis.com".into(), has_key: false,
                 auth_mode: AuthMode::AntigravityLogin, claude_config_dir: None, grok_home: None, gemini_home: None,
             },
-            model: Model { id: "m".into(), provider_id: "p".into(), model_id: "models/gemini-3".into(), display_name: "Gemini 3".into(), vision: false, context_window: None, params: Default::default() },
+            model: Model { params_error: None, id: "m".into(), provider_id: "p".into(), model_id: "models/gemini-3".into(), display_name: "Gemini 3".into(), vision: false, context_window: None, params: Default::default() },
             key: Some("fixture-access-token".into()), extras: Extras::default(), auth: Auth::AntigravityLogin,
-            grok_user: None,
+            server_max_concurrent: None, grok_user: None,
             antigravity: Some(crate::antigravity_auth::AntigravityAuth {
                 access_token: "fixture-access-token".into(), refresh_token: None, access_expires_at: None,
                 account_id: "account@example.test".into(), email: None, client_version: "9.8.7".into(),
             }),
         };
-        let cfg = llm_config(&r);
+        let cfg = llm_config(&r).unwrap();
         let get = |name: &str| cfg.extra_headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
         assert!(cfg.cloud_code);
         assert!(matches!(cfg.auth, AuthScheme::Bearer));
@@ -1059,8 +1063,8 @@ mod tests {
                     id: "p".into(), name: "Antigravity".into(), kind: ProviderKind::Gemini, base_url: base.into(), has_key: false,
                     auth_mode: AuthMode::AntigravityLogin, claude_config_dir: None, grok_home: None, gemini_home: None,
                 },
-                model: Model { id: "m".into(), provider_id: "p".into(), model_id: "models/gemini-3".into(), display_name: "Gemini 3".into(), vision: false, context_window: None, params: Default::default() },
-                key: None, extras: Extras::default(), auth: Auth::AntigravityLogin, grok_user: None, antigravity: None,
+                model: Model { params_error: None, id: "m".into(), provider_id: "p".into(), model_id: "models/gemini-3".into(), display_name: "Gemini 3".into(), vision: false, context_window: None, params: Default::default() },
+                key: None, extras: Extras::default(), auth: Auth::AntigravityLogin, server_max_concurrent: None, grok_user: None, antigravity: None,
             };
             let e = ensure_token(&mut r).await.unwrap_err().to_string();
             assert!(e.contains("Antigravity login refused") && r.key.is_none(), "{base}: {e}");
@@ -1155,7 +1159,7 @@ mod tests {
             r#"{"error":{"type":"invalid_request_error","message":"bad key KSECRET-ECHOED; prompt is too long"}}"#,
         )
         .await;
-        let mut cfg = llm_config(&azure_resolved(&format!("{base}/openai/deployments/d"), Extras::default()));
+        let mut cfg = llm_config(&azure_resolved(&format!("{base}/openai/deployments/d"), Extras::default())).unwrap();
         cfg.max_retries = 0;
         let req = patchbay_llm::Request { messages: vec![patchbay_llm::Message::user("hi")], ..Default::default() };
         let err = patchbay_llm::Client::new(cfg)
@@ -1250,6 +1254,7 @@ mod tests {
                 grok_home: None, gemini_home: None,
             },
             model: Model {
+                params_error: None,
                 id: "m".into(),
                 provider_id: "p".into(),
                 model_id: "grok-4.7".into(),
@@ -1261,10 +1266,10 @@ mod tests {
             key: Some("tok".into()),
             extras: Extras::default(),
             auth: Auth::GrokLogin,
-            grok_user: Some("user-1".into()),
+            server_max_concurrent: None, grok_user: Some("user-1".into()),
             antigravity: None,
         };
-        let cfg = llm_config(&r);
+        let cfg = llm_config(&r).unwrap();
         let get = |k: &str| cfg.extra_headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str());
         assert_eq!(cfg.format, patchbay_llm::WireFormat::Responses);
         assert!(matches!(cfg.auth, AuthScheme::Bearer));
@@ -1281,7 +1286,7 @@ mod tests {
         // Nothing of Grok's goes to an API-key provider.
         let mut plain = r;
         plain.auth = Auth::Key;
-        let cfg = llm_config(&plain);
+        let cfg = llm_config(&plain).unwrap();
         assert!(cfg.extra_headers.is_empty() && cfg.session_headers.is_empty() && cfg.request_id_header.is_none());
     }
 
@@ -1324,6 +1329,7 @@ mod tests {
                 claude_config_dir: None, grok_home: None, gemini_home: None,
             },
             model: Model {
+                params_error: None,
                 id: "m".into(),
                 provider_id: "p".into(),
                 model_id: "claude-opus-4-8".into(),
@@ -1334,7 +1340,7 @@ mod tests {
             },
             key: None,
             auth,
-            grok_user: None,
+            server_max_concurrent: None, grok_user: None,
             antigravity: None,
         };
         let request = || patchbay_llm::Request {
@@ -1363,6 +1369,7 @@ mod tests {
             extras: Extras::default(),
             provider: Provider { id: "p".into(), name: "n".into(), kind, base_url: url.into(), has_key: false, auth_mode: Default::default(), claude_config_dir: None, grok_home: None, gemini_home: None },
             model: Model {
+                params_error: None,
                 id: "m".into(),
                 provider_id: "p".into(),
                 model_id: "x".into(),
@@ -1373,7 +1380,7 @@ mod tests {
             },
             key: None,
             auth,
-            grok_user: None,
+            server_max_concurrent: None, grok_user: None,
             antigravity: None,
         };
         assert!(native_web_search(&on(ProviderKind::Anthropic, "https://api.anthropic.com/v1", Auth::Key)));
@@ -1555,6 +1562,7 @@ mod tests {
                 grok_home: None, gemini_home: None,
             },
             model: Model {
+                params_error: None,
                 id: "m".into(),
                 provider_id: "azure".into(),
                 model_id: "gpt-x".into(),
@@ -1566,16 +1574,16 @@ mod tests {
             key: Some("the-key".into()),
             extras: Extras { headers: vec![("api-key".into(), HEADER_SECRET.into())], query: vec![("api-version".into(), "2024-10-21".into())] },
             auth: Auth::Key,
-            grok_user: None,
+            server_max_concurrent: None, grok_user: None,
             antigravity: None,
         };
-        let cfg = llm_config(&r);
+        let cfg = llm_config(&r).unwrap();
         assert_eq!(cfg.extra_headers, vec![("api-key".to_owned(), HEADER_SECRET.to_owned())]);
         assert_eq!(cfg.extra_query, vec![("api-version".to_owned(), "2024-10-21".to_owned())]);
         let shown = format!("{cfg:?}");
         assert!(!shown.contains(HEADER_SECRET) && !shown.contains("2024-10-21") && !shown.contains("the-key"), "{shown}");
         let none = Resolved { extras: Extras::default(), ..r };
-        assert!(llm_config(&none).extra_headers.is_empty() && llm_config(&none).extra_query.is_empty());
+        assert!(llm_config(&none).unwrap().extra_headers.is_empty() && llm_config(&none).unwrap().extra_query.is_empty());
     }
 
     /// pb-20261203-25: extras are keychain secrets too; a delete that fails is an error and keeps the provider.
@@ -1778,6 +1786,7 @@ mod tests {
                 grok_home: None, gemini_home: None,
             },
             model: Model {
+                params_error: None,
                 id: "m".into(),
                 provider_id: "azure".into(),
                 model_id: "gpt-x".into(),
@@ -1789,9 +1798,98 @@ mod tests {
             key: Some("the-key".into()),
             extras,
             auth: Auth::Key,
-            grok_user: None,
+            server_max_concurrent: None, grok_user: None,
             antigravity: None,
         }
+    }
+
+    #[test]
+    fn request_config_revalidates_model_params_even_without_a_catalog_read() {
+        use super::*;
+        let mut resolved = azure_resolved("http://127.0.0.1:1/v1", Extras::default());
+        resolved.model.params.max_concurrent = Some(0);
+        let error = llm_config(&resolved).err().expect("invalid params must never become Config");
+        assert!(error.to_string().contains("GPT") && error.to_string().contains("concurrent requests"));
+        resolved.model.params.max_concurrent = Some(2);
+        resolved.model.params.extra_body = Some(serde_json::from_value(serde_json::json!({"instructions": "user choice"})).unwrap());
+        // Wire-specific validation must be based on the provider used for this request.
+        resolved.provider.kind = ProviderKind::OpenaiResponses;
+        assert!(llm_config(&resolved).err().expect("Responses owns instructions").to_string().contains("instructions"));
+        resolved.model.params.extra_body = None;
+        assert_eq!(llm_config(&resolved).unwrap().max_concurrent, Some(2));
+    }
+
+    #[test]
+    fn server_limits_include_unused_configured_models_and_follow_catalog_edits() {
+        use super::*;
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        for (id, base) in [
+            ("one", "HTTP://CATALOG-LIMIT.LOCAL:80/v1/"),
+            ("two", "http://catalog-limit.local/v1"),
+            ("unlimited", "http://catalog-limit.local:80/v1///"),
+            ("other", "http://other-catalog-limit.local/v1"),
+        ] {
+            let provider = Provider {
+                id: id.into(), name: id.into(), kind: ProviderKind::OpenaiChat,
+                base_url: base.into(), has_key: false, auth_mode: AuthMode::ApiKey,
+                claude_config_dir: None, grok_home: None, gemini_home: None,
+            };
+            db.upsert_provider(&provider, None).unwrap();
+            db.upsert_model(&Model {
+                id: id.into(), provider_id: id.into(), model_id: id.into(), display_name: id.into(),
+                vision: false, context_window: None, params_error: None,
+                params: crate::db::ModelParams {
+                    max_concurrent: match id { "one" | "other" => Some(1), "two" => Some(2), _ => None },
+                    ..Default::default()
+                },
+            }).unwrap();
+        }
+        // The strict model is never resolved or made into a Client. It still limits both peers.
+        for id in ["two", "unlimited"] {
+            let resolved = resolve(&db, id).unwrap();
+            assert_eq!(llm_config(&resolved).unwrap().max_concurrent, Some(1), "unused configured model must set server minimum");
+            assert_eq!(resolved.model.params.max_concurrent, if id == "two" { Some(2) } else { None }, "the model's own setting stays unchanged");
+        }
+        let mut strict = db.get_model("one").unwrap().unwrap();
+        strict.params.max_concurrent = Some(3);
+        db.upsert_model(&strict).unwrap();
+        assert_eq!(llm_config(&resolve(&db, "unlimited").unwrap()).unwrap().max_concurrent, Some(2), "raising a cap must re-read the catalog");
+        db.delete_model("two").unwrap();
+        assert_eq!(llm_config(&resolve(&db, "unlimited").unwrap()).unwrap().max_concurrent, Some(3));
+        db.delete_model("one").unwrap();
+        assert_eq!(llm_config(&resolve(&db, "unlimited").unwrap()).unwrap().max_concurrent, None, "another server must not constrain this one");
+        assert_eq!(llm_config(&resolve(&db, "other").unwrap()).unwrap().max_concurrent, Some(1));
+    }
+
+    #[test]
+    fn cloud_server_limits_minimum_is_within_provider_only() {
+        use super::*;
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        for id in ["cloud-a", "cloud-b"] {
+            db.upsert_provider(&Provider {
+                id: id.into(), name: id.into(), kind: ProviderKind::OpenaiChat,
+                base_url: "https://cloud-catalog.test/v1".into(), has_key: false,
+                auth_mode: AuthMode::ApiKey, claude_config_dir: None, grok_home: None, gemini_home: None,
+            }, None).unwrap();
+        }
+        for (id, provider, limit) in [("strict", "cloud-a", Some(1)), ("unlimited", "cloud-a", None), ("other", "cloud-b", Some(2))] {
+            db.upsert_model(&Model {
+                id: id.into(), provider_id: provider.into(), model_id: id.into(), display_name: id.into(),
+                vision: false, context_window: None, params_error: None,
+                params: crate::db::ModelParams { max_concurrent: limit, ..Default::default() },
+            }).unwrap();
+        }
+        let a = llm_config(&resolve(&db, "unlimited").unwrap()).unwrap();
+        let b = llm_config(&resolve(&db, "other").unwrap()).unwrap();
+        assert_eq!(a.max_concurrent, Some(1), "unused model contributes within its cloud provider");
+        assert_eq!(b.max_concurrent, Some(2), "other cloud provider must not inherit the stricter limit");
+        assert_eq!(a.concurrency_scope.as_deref(), Some("cloud-a"));
+        assert_eq!(b.concurrency_scope.as_deref(), Some("cloud-b"));
+        let mut strict = db.get_model("strict").unwrap().unwrap();
+        strict.params.max_concurrent = Some(3);
+        db.upsert_model(&strict).unwrap();
+        assert_eq!(llm_config(&resolve(&db, "unlimited").unwrap()).unwrap().max_concurrent, Some(3));
+        assert_eq!(llm_config(&resolve(&db, "other").unwrap()).unwrap().max_concurrent, Some(2));
     }
 
     /// The error text of a failed call goes to `messages.error` (a synced column: chat.rs stores
@@ -1826,7 +1924,7 @@ mod tests {
                 headers: vec![("api-key".into(), HEADER_SECRET.into())],
                 query: vec![("code".into(), QUERY_SECRET.into())],
             };
-            let mut cfg = llm_config(&azure_resolved(&format!("http://127.0.0.1:{port}/openai/deployments/d"), extras));
+            let mut cfg = llm_config(&azure_resolved(&format!("http://127.0.0.1:{port}/openai/deployments/d"), extras)).unwrap();
             cfg.max_retries = if status.is_none() { 1 } else { 0 };
             let debug_of_config = format!("{cfg:?}");
             let req = patchbay_llm::Request { messages: vec![patchbay_llm::Message::user("hi")], ..Default::default() };

@@ -22,7 +22,7 @@ use super::remote::{self as rmt, Live, Numbering, Ring};
 use super::secrets::{self, DataKey};
 use super::sync::{self, Applied, LocalDefaults, Op, VersionVector};
 use patchbay_mesh::scope::Scope;
-use super::wire::{EV_JOIN_REQUEST, EV_JOIN_RESOLVED, FEATURE_GATEWAY, FEATURE_OBSERVER, FEATURE_SCOPES, FEATURE_SECRET_REMOVAL, Hello, JoinRequest, LinkReport, Msg, PROTOCOL_VERSION};
+use super::wire::{EV_JOIN_REQUEST, EV_JOIN_RESOLVED, FEATURE_GATEWAY, FEATURE_OBSERVER, FEATURE_SCOPE_HOPS, FEATURE_SCOPES, FEATURE_SECRET_REMOVAL, Hello, JoinRequest, LinkReport, Msg, PROTOCOL_VERSION, enforces_scopes};
 use crate::db::{Db, now_ms};
 use crate::net_bind::{BindRetry, Binder};
 
@@ -122,9 +122,28 @@ struct State {
     /// dialed and was turned away, not merely that nothing happened.
     #[cfg(test)]
     legacy_refusals: u32,
+    /// This node announces everything a v0.29.0 build did but not `scope-hops` (tests): a computer that can hold a
+    /// scoped phone as that release did, yet predates the host-side hop checks.
+    #[cfg(test)]
+    pre_hops: bool,
+    /// How many phone sessions this node has started (tests): proof that a phone dialed, not merely that nothing happened.
+    #[cfg(test)]
+    phone_sessions: u32,
+    /// Holds the NEXT [`Inner::session`] before it is arbitrated and inserted (tests): `(reached, release)`. Stands for a
+    /// connection that passed its Hello check and is slow to be inserted.
+    #[cfg(test)]
+    session_hold: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    /// Holds the next session right after insertion and the unsupporting-session drop, before its loop (and so any sync)
+    /// starts (tests): `(reached, release)`.
+    #[cfg(test)]
+    session_hold_after: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     /// Whether each computer's LAST Hello announced [`FEATURE_SECRET_REMOVAL`], kept in memory too, so a failed
     /// settings write can never leave an earlier "supported" standing after a downgrade.
     secret_removal_seen: HashMap<String, bool>,
+    /// The features each node's LAST Hello announced (computers and phones), kept in memory too, so a failed
+    /// settings write can never leave an earlier answer standing after a downgrade. This is what authorization
+    /// reads about another node's abilities: never the flooded, unsigned [`LinkReport`] (pb-20261202-16 PR 4 note 1).
+    hello_features_seen: HashMap<String, Vec<String>>,
     /// Known URLs per node.
     addrs: HashMap<String, BTreeSet<String>>,
     streams: HashMap<String, Stream>,
@@ -169,6 +188,9 @@ struct RemoteSess {
     /// The folders a `folders` device is limited to; its index subscription is sent the live state of
     /// the sessions inside them only. `None`: every session's, as for everyone else.
     live_roots: Option<Vec<String>>,
+    /// A device limited to a scope (`own`, `folders`; also one whose record can't be read): it is not
+    /// shown who is waiting to join, nor the member list. Only `all` sees the mesh.
+    limited: bool,
 }
 
 struct Ticket {
@@ -201,10 +223,12 @@ struct Pending {
     role: Option<String>,
     /// Its Hello announced [`FEATURE_OBSERVER`]; checked again when it is approved.
     observer_ok: bool,
-    /// Its Hello announced [`FEATURE_SCOPES`]; checked again when it is approved.
+    /// Its Hello announced [`FEATURE_SCOPES`] and [`FEATURE_SCOPE_HOPS`] ([`enforces_scopes`]); checked again when it is approved.
     scopes_ok: bool,
     /// Its Hello announced [`FEATURE_SECRET_REMOVAL`]; recorded when it is approved (it does not say Hello again).
     secret_removal_ok: bool,
+    /// Everything its Hello announced; recorded as its last Hello when it is approved.
+    features: Vec<String>,
     tx: mpsc::UnboundedSender<Msg>,
 }
 
@@ -639,6 +663,19 @@ impl Mesh {
 
     /// Member records, known addresses of full members, and who this node reaches: what a phone
     /// needs to find another gateway later.
+    /// [`Mesh::remote_members`] for phone `from`: a device limited to a scope is shown the computers (it needs
+    /// their addresses to move to another when its gateway goes away) and itself, but not the other phones: their
+    /// names, roles and scopes say who else holds a key to this mesh. A device whose record can't be read is limited.
+    pub fn remote_members_for(&self, from: &str) -> Value {
+        let inner = &self.0;
+        let all = matches!(members::trusted_get(&inner.db, from, &inner.me), Ok(Some(m)) if matches!(Scope::from_record(m.scope.as_deref()), Ok(Scope::All)));
+        let mut v = self.remote_members();
+        if !all && let Some(a) = v["members"].as_array_mut() {
+            a.retain(|m| m["role"].is_null() || m["nodeId"].as_str() == Some(from));
+        }
+        v
+    }
+
     pub fn remote_members(&self) -> Value {
         let inner = &self.0;
         let mesh = inner.mesh_id();
@@ -681,10 +718,60 @@ impl Mesh {
         self.0.st.lock().unwrap().no_direct.insert(node.to_owned());
     }
 
+    /// Make this node announce everything but `scope-hops` from its next Hello on (tests).
+    #[cfg(test)]
+    pub fn pretend_pre_hops(&self, yes: bool) {
+        self.0.st.lock().unwrap().pre_hops = yes;
+    }
+
+    /// Hold the next session between its Hello check and its insertion (tests). Returns `(reached, release)`: wait on
+    /// `reached` for the session to be held, call `release.notify_one()` to let it go on.
+    #[cfg(test)]
+    pub(crate) fn hold_next_session_for_test(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let pair = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        self.0.st.lock().unwrap().session_hold = Some(pair.clone());
+        pair
+    }
+
+    /// Like [`Self::hold_next_session_for_test`], but held after the session is inserted and judged again, before its loop.
+    #[cfg(test)]
+    pub(crate) fn hold_next_session_after_insert_for_test(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let pair = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        self.0.st.lock().unwrap().session_hold_after = Some(pair.clone());
+        pair
+    }
+
+    /// Whether the session with `node` has been told to end (tests); `None` when there is none.
+    #[cfg(test)]
+    pub(crate) fn session_cancelled_for_test(&self, node: &str) -> Option<bool> {
+        self.0.st.lock().unwrap().sessions.get(node).map(|s| s.kill.is_cancelled())
+    }
+
+    /// Record `features` as the last Hello of `node` without a session behind it (tests): stands for a Hello of a
+    /// connection that was discarded or lost arbitration.
+    #[cfg(test)]
+    pub(crate) fn record_hello_for_test(&self, node: &str, features: &[&str]) {
+        let f: Vec<String> = features.iter().map(|x| (*x).to_owned()).collect();
+        self.0.note_hello_features(node, &f);
+    }
+
+    /// Hand this node a message as if `from` had sent it over a session (tests).
+    #[cfg(test)]
+    pub(crate) fn deliver_for_test(&self, from: &str, m: Msg) {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        self.0.clone().handle(from, m, &tx);
+    }
+
     /// Treat `node` as a computer that predates the observer role (tests).
     #[cfg(test)]
     pub fn pretend_legacy(&self, node: &str) {
         self.0.st.lock().unwrap().legacy_peers.insert(node.to_owned());
+    }
+
+    /// How many phone sessions this node has started (tests).
+    #[cfg(test)]
+    pub fn phone_sessions_for_test(&self) -> u32 {
+        self.0.st.lock().unwrap().phone_sessions
     }
 
     /// How many peers this node, pretending to be legacy, has refused for their protocol version (tests).
@@ -741,12 +828,7 @@ impl Mesh {
     /// Whether `node` is connected now and has reported that it enforces member scopes. A call that
     /// carries a phone's scope is never sent to a host that has not.
     pub fn scopes_supported(&self, node: &str) -> bool {
-        let st = self.0.st.lock().unwrap();
-        #[cfg(test)]
-        if st.legacy_peers.contains(node) {
-            return false;
-        }
-        st.sessions.contains_key(node) && st.links.get(node).is_some_and(|r| r.scopes)
+        self.0.scopes_supported(node)
     }
 
     /// The events of Code session `id` this node recorded after `point`, merged (see
@@ -876,7 +958,16 @@ impl Mesh {
 
     /// Make sure an attachment's bytes are on this node, fetching them from a peer if needed.
     pub async fn ensure_file(&self, sha: &str, name: &str) -> Result<PathBuf> {
-        self.0.clone().ensure_file(sha, name).await
+        self.0.clone().ensure_file(sha, name, None).await
+    }
+
+    /// [`Mesh::ensure_file`] for a phone: each peer asked for the bytes is told whose request it is and the
+    /// scope the gateway attested (`for_phone`: its id and scope record, `None` for `all`), so the peer
+    /// re-checks that the phone may see this file. A peer that has not reported scope support is not
+    /// asked on behalf of a scoped phone.
+    pub async fn ensure_file_for(&self, sha: &str, name: &str, for_phone: (&str, Option<&str>)) -> Result<PathBuf> {
+        let (origin, scope) = (for_phone.0.to_owned(), for_phone.1.map(str::to_owned));
+        self.0.clone().ensure_file(sha, name, Some((origin, scope))).await
     }
 
 }
@@ -936,6 +1027,57 @@ impl Inner {
         if let Err(e) = self.db.set_setting(&format!("mesh.secret_removal_support.{node_id}"), if yes { "1" } else { "" }) {
             tracing::warn!("mesh: could not record a peer's secret-removal support: {e:#}");
         }
+    }
+
+    /// Record the features `node`'s LAST Hello announced (local, not synced). Authorization asks this about
+    /// another node's abilities ([`Inner::session_enforces_scopes`], [`Inner::peer_enforces_observer`]); the flooded
+    /// [`LinkReport`] is unsigned and ordered by its sender's clock, so nothing that decides access reads it.
+    fn note_hello_features(&self, node_id: &str, features: &[String]) {
+        let mut st = self.st.lock().unwrap();
+        self.record_hello_features(&mut st, node_id, features);
+    }
+
+    /// [`Self::note_hello_features`] for a caller already holding the state lock.
+    fn record_hello_features(&self, st: &mut State, node_id: &str, features: &[String]) {
+        let mut f: Vec<String> = features.to_vec();
+        f.sort();
+        f.dedup();
+        if let Err(e) = self.db.set_setting(&format!("mesh.hello_features.{node_id}"), &f.join(",")) {
+            tracing::warn!("mesh: could not record a peer's announced features: {e:#}");
+        }
+        st.hello_features_seen.insert(node_id.to_owned(), f);
+    }
+
+    /// What `node`'s last Hello announced; `None` when it never said (unknown reads as unsupported).
+    fn last_hello_features(&self, node_id: &str) -> Option<Vec<String>> {
+        if let Some(f) = self.st.lock().unwrap().hello_features_seen.get(node_id) {
+            return Some(f.clone());
+        }
+        let raw = self.db.get_setting(&format!("mesh.hello_features.{node_id}")).ok().flatten()?;
+        Some(raw.split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect())
+    }
+
+    /// Whether the LIVE session with `node_id` can hold a scoped phone ([`enforces_scopes`] of the Hello that session
+    /// was opened with). Bound to the session in use, not to a node-level record: a connection that lost arbitration
+    /// or was discarded must not vouch for the one that stayed. Not connected reads as unsupported.
+    fn session_enforces_scopes(&self, node_id: &str) -> bool {
+        let st = self.st.lock().unwrap();
+        #[cfg(test)]
+        if st.legacy_peers.contains(node_id) {
+            return false;
+        }
+        st.sessions.get(node_id).is_some_and(|s| s.scopes_ok)
+    }
+
+    /// Whether `node`'s Hello said it enforces the observer role: the live session's when connected, else the last
+    /// one recorded (an offline computer is judged by what it last said; unknown reads as unsupported).
+    fn peer_enforces_observer(&self, node_id: &str) -> bool {
+        #[cfg(test)]
+        if self.st.lock().unwrap().legacy_peers.contains(node_id) {
+            return false;
+        }
+        let live = self.st.lock().unwrap().sessions.get(node_id).map(|s| s.observer_ok);
+        live.unwrap_or_else(|| self.last_hello_features(node_id).is_some_and(|f| f.iter().any(|x| x == FEATURE_OBSERVER)))
     }
 
     /// The computers that have not announced support for removal markers (never seen, or downgraded).
@@ -1587,7 +1729,7 @@ impl Inner {
         if let Some(mesh_id) = my_mesh.clone() {
             // A computer that can't enforce scopes would serve a limited phone as a full one, so
             // while a scoped record exists none may connect or join without announcing support.
-            if self.has_scoped_member(&mesh_id)? && !theirs.features.iter().any(|f| f == FEATURE_SCOPES) {
+            if self.has_scoped_member(&mesh_id)? && !enforces_scopes(&theirs.features) {
                 bail!("{} must be updated before it can connect to a mesh that has scoped phones", theirs.name);
             }
             // Likewise an observer: a computer that predates the role would read the observer's synced
@@ -1786,7 +1928,14 @@ impl Inner {
         if self.st.lock().unwrap().legacy_peers.contains(&self.me) {
             return vec![FEATURE_GATEWAY.into()]; // as a node that predates the observer role
         }
-        vec![FEATURE_GATEWAY.into(), FEATURE_OBSERVER.into(), FEATURE_SCOPES.into(), FEATURE_SECRET_REMOVAL.into()]
+        #[allow(unused_mut)]
+        let mut f: Vec<String> =
+            [FEATURE_GATEWAY, FEATURE_OBSERVER, FEATURE_SCOPES, FEATURE_SCOPE_HOPS, FEATURE_SECRET_REMOVAL].map(str::to_owned).into();
+        #[cfg(test)]
+        if self.st.lock().unwrap().pre_hops {
+            f.retain(|x| x.as_str() != FEATURE_SCOPE_HOPS);
+        }
+        f
     }
 
     fn hello(&self) -> Hello {
@@ -1839,8 +1988,9 @@ impl Inner {
                 noise_pub,
                 role: role.clone(),
                 observer_ok: theirs.features.iter().any(|f| f == FEATURE_OBSERVER),
-                scopes_ok: theirs.features.iter().any(|f| f == FEATURE_SCOPES),
+                scopes_ok: enforces_scopes(&theirs.features),
                 secret_removal_ok: theirs.features.iter().any(|f| f == FEATURE_SECRET_REMOVAL),
+                features: theirs.features.clone(),
                 tx,
             },
         );
@@ -1965,7 +2115,7 @@ impl Inner {
     }
 
     fn to_phones(&self, m: Msg) {
-        for r in self.st.lock().unwrap().remotes.values().filter(|r| !r.observer) {
+        for r in self.st.lock().unwrap().remotes.values().filter(|r| !r.observer && !r.limited) {
             let _ = r.tx.send(m.clone());
         }
     }
@@ -2094,13 +2244,8 @@ impl Inner {
     /// as a full member. So admit one only when every computer has reported it enforces the role.
     fn require_observer_support(&self, mesh_id: &str) -> Result<()> {
         let mems = members::list(&self.db)?;
-        let st = self.st.lock().unwrap();
         for m in mems.iter().filter(|m| m.mesh_id == mesh_id && m.node_id != self.me && !m.is_removed() && !m.is_phone()) {
-            #[cfg(test)]
-            let legacy = st.legacy_peers.contains(&m.node_id);
-            #[cfg(not(test))]
-            let legacy = false;
-            if legacy || !st.links.get(&m.node_id).is_some_and(|r| r.observer_role) {
+            if !self.peer_enforces_observer(&m.node_id) {
                 bail!("Update {} to this Patchbay version (or newer) before adding an observer; it hasn't reported support for one", m.name);
             }
         }
@@ -2108,17 +2253,12 @@ impl Inner {
     }
 
     /// A scoped record syncs to every computer, and one that predates scopes would serve the
-    /// phone as a full member. So admit one only when every computer has reported it enforces them.
+    /// phone as a full member. So admit one only when every computer has reported it enforces them: its last
+    /// Hello announced [`enforces_scopes`], and it is connected now (the live session's).
     fn require_scope_support(&self, mesh_id: &str) -> Result<()> {
         let mems = members::list(&self.db)?;
-        let st = self.st.lock().unwrap();
         for m in mems.iter().filter(|m| m.mesh_id == mesh_id && m.node_id != self.me && !m.is_removed() && !m.is_phone()) {
-            #[cfg(test)]
-            let legacy = st.legacy_peers.contains(&m.node_id);
-            #[cfg(not(test))]
-            let legacy = false;
-            // A report only counts from a computer that is connected now.
-            if legacy || !st.sessions.contains_key(&m.node_id) || !st.links.get(&m.node_id).is_some_and(|r| r.scopes) {
+            if !self.session_enforces_scopes(&m.node_id) {
                 bail!("Update {} to this Patchbay version (or newer) before limiting a phone; it hasn't reported support for scopes", m.name);
             }
         }
@@ -2164,11 +2304,11 @@ impl Inner {
     fn admit_record(&self, rec: Member) -> Result<()> {
         let _one_at_a_time = self.admit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mesh_id = self.mesh_id().ok_or_else(|| anyhow!("not in a mesh"))?;
-        let (matches, role, tx, observer_ok, scopes_ok, secret_removal_ok) = {
+        let (matches, role, tx, observer_ok, scopes_ok, secret_removal_ok, hello_features) = {
             let st = self.st.lock().unwrap();
             let p = st.pending.get(&rec.node_id).ok_or_else(|| anyhow!("that request is gone"))?;
             let matches = rec.name == p.name && rec.sign_pub == p.sign_pub && rec.noise_pub == p.noise_pub && rec.role == p.role;
-            (matches, p.role.clone(), p.tx.clone(), p.observer_ok, p.scopes_ok, p.secret_removal_ok)
+            (matches, p.role.clone(), p.tx.clone(), p.observer_ok, p.scopes_ok, p.secret_removal_ok, p.features.clone())
         };
         if !matches || rec.mesh_id != mesh_id || rec.is_removed() || rec.approver == rec.node_id {
             bail!("the admission doesn't match the request");
@@ -2220,10 +2360,14 @@ impl Inner {
         };
         if role.is_none() {
             self.note_secret_removal_support(&rec.node_id, secret_removal_ok);
+            self.note_hello_features(&rec.node_id, &hello_features);
         }
         if rec.is_scoped() {
             self.revoke_scoped_remote(&rec.node_id);
         }
+        // Ordering with `session()`: the record above is committed (same database) before this scan runs, and a session
+        // is inserted before ITS scan runs; so for any computer either this scan sees its session, or its scan sees
+        // this record. Neither can miss the other.
         self.drop_unsupporting_sessions();
         self.changed.send_modify(|v| *v += 1);
         // A sync can still store a gated record between the transaction and this send: the list it gets
@@ -2259,8 +2403,16 @@ impl Inner {
         url: Option<String>,
         token: CancellationToken,
     ) -> Result<()> {
+        #[cfg(test)]
+        {
+            let hold = self.st.lock().unwrap().session_hold.take();
+            if let Some((reached, release)) = hold {
+                reached.notify_one();
+                release.notified().await;
+            }
+        }
         let observer_ok = features.iter().any(|f| f == FEATURE_OBSERVER);
-        let scopes_ok = features.iter().any(|f| f == FEATURE_SCOPES);
+        let scopes_ok = enforces_scopes(&features);
         let (tx, mut rx) = mpsc::unbounded_channel();
         let kill = token.child_token();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -2295,6 +2447,22 @@ impl Inner {
             if let Some(u) = &url {
                 st.auth_failed.remove(u);
             }
+            // The Hello of the session that won arbitration is the one on record, written under the same lock as
+            // the arbitration: a connection that lost it, was discarded, or was replaced a moment later can
+            // never overwrite the record of the one that stayed.
+            self.record_hello_features(&mut st, &node, &features);
+        }
+        // The Hello was checked before arbitration: a scoped phone admitted in between would otherwise find this
+        // session already in place. Judged again now that it is inserted; admission drops unsupporting sessions
+        // after storing its record, so one of the two always sees the other.
+        self.drop_unsupporting_sessions();
+        #[cfg(test)]
+        {
+            let hold = self.st.lock().unwrap().session_hold_after.take();
+            if let Some((reached, release)) = hold {
+                reached.notify_one();
+                release.notified().await;
+            }
         }
         self.check_problem();
         tracing::info!("mesh: connected to {name}{}", via.as_ref().map(|v| format!(" via {v}")).unwrap_or_default());
@@ -2327,6 +2495,7 @@ impl Inner {
                 send(&mut sec, &link, &Msg::Event { name, payload })?;
             }
             let mut peer_vv: Option<VersionVector> = None;
+            let mut split_warned = false;
             let mut changed = self.changed.subscribe();
             let mut ping = tokio::time::interval(Duration::from_secs(5));
             let mut last_seen = Instant::now();
@@ -2339,7 +2508,7 @@ impl Inner {
                         match m {
                             Msg::SyncVv { vv } => {
                                 peer_vv = Some(vv);
-                                self.push_ops(&mut sec, &link, peer_vv.as_mut().unwrap(), observer_ok, scopes_ok).await?;
+                                self.push_ops(&mut sec, &link, peer_vv.as_mut().unwrap(), observer_ok, scopes_ok, &mut split_warned).await?;
                             }
                             Msg::SyncOps { ops, upto } => {
                                 if let Some(pv) = peer_vv.as_mut() {
@@ -2364,7 +2533,7 @@ impl Inner {
                     r = changed.changed() => {
                         if r.is_err() { return Ok(()) }
                         if let Some(pv) = peer_vv.as_mut() {
-                            self.push_ops(&mut sec, &link, pv, observer_ok, scopes_ok).await?;
+                            self.push_ops(&mut sec, &link, pv, observer_ok, scopes_ok, &mut split_warned).await?;
                         }
                     }
                     _ = ping.tick() => {
@@ -2417,7 +2586,7 @@ impl Inner {
     }
 
     /// Send a peer every change it lacks, in batches.
-    async fn push_ops(&self, sec: &mut Secure, link: &Link, peer_vv: &mut VersionVector, observer_ok: bool, scopes_ok: bool) -> Result<()> {
+    async fn push_ops(&self, sec: &mut Secure, link: &Link, peer_vv: &mut VersionVector, observer_ok: bool, scopes_ok: bool, split_warned: &mut bool) -> Result<()> {
         loop {
             // Before the read too: a refusal here costs nothing. The check that decides is the one made on the
             // batch's own snapshot below.
@@ -2438,6 +2607,10 @@ impl Inner {
             if lacks {
                 tracing::warn!("mesh: not syncing to a computer that can't enforce this mesh's observers or scopes");
                 bail!("this computer must be updated before it can sync with a mesh that has observers or scoped devices");
+            }
+            if batch.split && !*split_warned {
+                *split_warned = true;
+                tracing::warn!("mesh: member record split across batches: link too far behind");
             }
             if batch.ops.is_empty() && !batch.more {
                 // The peer lacks nothing that still matters (gaps are superseded changes):
@@ -2686,6 +2859,9 @@ impl Inner {
     async fn serve_rpc(self: Arc<Self>, from: String, method: String, params: Value) -> Result<Value> {
         match method.as_str() {
             "mesh.file" => {
+                // On a phone's behalf (stamped by the gateway): this computer judges whether that phone may see the
+                // file, from its own records, as it does any other forwarded call. No origin: another computer's own fetch.
+                crate::gateway::host_gate(&self.db, "mesh.file", &params)?;
                 let sha = params["sha"].as_str().unwrap_or_default();
                 let name = params["name"].as_str().unwrap_or_default();
                 if !is_sha256(sha) {
@@ -2714,7 +2890,11 @@ impl Inner {
         }
     }
 
-    async fn ensure_file(self: Arc<Self>, sha: &str, name: &str) -> Result<PathBuf> {
+    fn scopes_supported(&self, node: &str) -> bool {
+        self.session_enforces_scopes(node)
+    }
+
+    async fn ensure_file(self: Arc<Self>, sha: &str, name: &str, for_phone: Option<(String, Option<String>)>) -> Result<PathBuf> {
         if !is_sha256(sha) {
             bail!("bad file id");
         }
@@ -2724,7 +2904,7 @@ impl Inner {
         }
         let peers: Vec<String> = self.st.lock().unwrap().sessions.keys().cloned().collect();
         for p in peers {
-            match self.fetch_file(&p, sha, name, &path).await {
+            match self.fetch_file(&p, sha, name, &path, for_phone.as_ref()).await {
                 Ok(()) => return Ok(path),
                 Err(e) => tracing::debug!("mesh: fetching {name} from {p}: {e:#}"),
             }
@@ -2732,11 +2912,21 @@ impl Inner {
         bail!("{name} isn't on this computer and no connected node has it")
     }
 
-    async fn fetch_file(&self, node: &str, sha: &str, name: &str, dest: &std::path::Path) -> Result<()> {
+    async fn fetch_file(&self, node: &str, sha: &str, name: &str, dest: &std::path::Path, for_phone: Option<&(String, Option<String>)>) -> Result<()> {
         use sha2::{Digest, Sha256};
         let mut data = Vec::new();
         loop {
-            let r = self.rpc(node, "mesh.file", json!({ "sha": sha, "name": name, "offset": data.len() }), RPC_TIMEOUT).await?;
+            let mut params = json!({ "sha": sha, "name": name, "offset": data.len() });
+            if let Some((origin, scope)) = for_phone {
+                params["origin"] = json!(origin);
+                if let Some(t) = scope {
+                    if !self.scopes_supported(node) {
+                        bail!("{} must be updated before a limited phone can fetch a file from it", self.member_name(node));
+                    }
+                    params["scope"] = json!(t);
+                }
+            }
+            let r = self.rpc(node, "mesh.file", params, RPC_TIMEOUT).await?;
             let chunk = B64.decode(r["data"].as_str().unwrap_or_default())?;
             data.extend_from_slice(&chunk);
             if r["eof"].as_bool().unwrap_or(true) || chunk.is_empty() {
@@ -3002,18 +3192,20 @@ impl Inner {
         // Read before the state lock is taken: it asks the database.
         // A record that can't be read, or a scope this build can't parse, ends the connection: `None` means
         // "limited to nothing in particular", never "couldn't tell".
-        let live_roots = match members::trusted_get(&self.db, &node, &self.me) {
+        let (live_roots, limited) = match members::trusted_get(&self.db, &node, &self.me) {
             Ok(Some(m)) => match Scope::from_record(m.scope.as_deref()) {
-                Ok(Scope::Folders(roots)) => Some(roots),
-                Ok(_) => None,
+                Ok(Scope::Folders(roots)) => (Some(roots), true),
+                Ok(Scope::All) => (None, false),
+                Ok(_) => (None, true),
                 Err(e) => bail!("{name} has a scope this build can't read ({e})"),
             },
-            Ok(None) => None,
+            // No verified record here: it is refused every request, and is shown nothing it need not see.
+            Ok(None) => (None, true),
             Err(e) => bail!("can't read {name}'s record: {e:#}"),
         };
         let old = self.st.lock().unwrap().remotes.insert(
             node.clone(),
-            RemoteSess { id, tx: tx.clone(), kill: kill.clone(), subs: HashSet::new(), observer, live_roots },
+            RemoteSess { id, tx: tx.clone(), kill: kill.clone(), subs: HashSet::new(), observer, live_roots, limited },
         );
         if let Some(old) = old {
             old.kill.cancel();
@@ -3023,13 +3215,17 @@ impl Inner {
             self.st.lock().unwrap().remotes.retain(|_, r| r.id != id);
             bail!("{name} has a scope this build can't enforce yet");
         }
+        #[cfg(test)]
+        {
+            self.st.lock().unwrap().phone_sessions += 1;
+        }
         tracing::info!("mesh: phone {name} connected");
         self.emit_status();
         self.send_links();
         let ticket = self.issue_ticket(&node, sec.remote_static);
         send(&mut sec, &link, &ticket)?;
         // Nodes waiting to join, for the phone to decide.
-        for req in self.all_requests().into_iter().filter(|_| !observer) {
+        for req in self.all_requests().into_iter().filter(|_| !observer && !limited) {
             send(&mut sec, &link, &Msg::Event { name: EV_JOIN_REQUEST.into(), payload: json!(req) })?;
         }
         let mut changed = self.changed.subscribe();
@@ -3161,7 +3357,7 @@ impl Inner {
                     }
                     Ok(Value::Null)
                 }
-                "remote.members" => Ok(Mesh(self.clone()).remote_members()),
+                "remote.members" => Ok(Mesh(self.clone()).remote_members_for(&from)),
                 "remote.leave" => self.remote_left(&from, &params).map(|_| Value::Null),
                 "remote.admit" => self.phone_admits(&from, &params).await.map(|_| Value::Null),
                 "remote.reject" => self.phone_rejects(&params).await.map(|_| Value::Null),

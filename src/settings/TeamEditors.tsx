@@ -378,6 +378,17 @@ export function TemplatesEditor() {
                   />
                   {!ro && countErr && <span className="text-[10px] text-danger">{countErr}</span>}
                 </Field>
+                <Field label="Lane">
+                  <input
+                    className={input}
+                    placeholder="(team-wide)"
+                    value={s.lane ?? ""}
+                    readOnly={ro}
+                    maxLength={32}
+                    aria-label="Lane"
+                    onChange={(e) => setSeat(i, { lane: e.target.value.trim() || null })}
+                  />
+                </Field>
                 <Field label="Permission mode">
                   <select className={input} value={s.permissionMode} disabled={ro} onChange={(e) => setSeat(i, { permissionMode: e.target.value })}>
                     {MODES.map((m) => (
@@ -463,6 +474,7 @@ export function TemplatesEditor() {
             })}
             {!ro && <button className={`${btn} self-start`} onClick={() => setDraft({ ...draft, seats: [...draft.seats, blankSeat(roles[0]?.id ?? "")] })}>+ Add seat</button>}
             <div className="text-muted">Seat count: members of a standing seat, or the most workers alive at once.</div>
+            <div className="text-muted">Lane: a coordinator seat with a lane owns only that lane&apos;s items and workers; a worker seat with a lane is that lane&apos;s pool and needs a coordinator seat in the same lane. Leave empty for team-wide seats (advisor, lead).</div>
             <label className="flex items-start gap-1.5 rounded border border-border p-1.5">
               <input
                 type="checkbox"

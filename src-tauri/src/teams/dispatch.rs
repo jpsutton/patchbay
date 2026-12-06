@@ -273,7 +273,10 @@ fn classify_worker(
 ) -> Result<WorkerClass> {
     let known = known_before_stop || super::allow::daemon_knows_worker_session(&session.id)
         || manager.process_launched_as_worker(&session.id)
-        || db.worker_provenance_claimed(&session.id)?.is_some();
+        || db.worker_provenance_claimed(&session.id)?.is_some()
+        // A worker another computer recorded and synced (pb-20261124-09): recognition only. Its local claim
+        // is absent, so a taken-over worker never gets a fresh-start claim here (see `claim_fresh_worker_start`).
+        || db.worker_provenance_synced(&session.id)?;
     if known { return Ok(WorkerClass::Worker); }
     let lookup = || -> Result<bool> {
         if !data_dir.join("teams.db").is_file() { bail!("team history unavailable"); }
@@ -599,12 +602,14 @@ fn plan(state: &AppState, desk: &str, args: &Value) -> Result<Plan> {
         bail!("dispatch works only from a session running on this computer");
     }
     let item = tdb.item(&c.team.id, s("itemId").ok_or_else(|| anyhow!("itemId is required"))?)?;
+    c.own_item(&item)?;
     if !matches!(item.status.as_str(), "noticed" | "triaged" | "blocked") {
         bail!("{} is {}; only noticed, triaged or blocked items can be dispatched", item.id, item.status);
     }
     let tpl = tdb.template(&c.team.template_id)?;
     let roles = tdb.roles()?;
-    let is_pool = |seat: &Seat| roles.iter().any(|r| r.id == seat.role_id && !r.standing);
+    // A worker seat serves the item's lane: same lane, or no lane on both.
+    let is_pool = |seat: &Seat| roles.iter().any(|r| r.id == seat.role_id && !r.standing) && seat.lane == item.lane;
     let seat = match s("seat") {
         Some(name) => tpl.seats.iter().find(|x| x.seat == name).ok_or_else(|| anyhow!("the template has no seat {name}"))?,
         None => {
@@ -617,7 +622,7 @@ fn plan(state: &AppState, desk: &str, args: &Value) -> Result<Plan> {
         }
     };
     if !is_pool(seat) {
-        bail!("seat {} is a standing seat; dispatch fills worker seats only", seat.seat);
+        bail!("seat {} is not a worker seat for this item's lane ({}); dispatch fills worker seats of that lane only", seat.seat, item.lane.as_deref().unwrap_or("none"));
     }
     // Only the seat's own agent or one of its listed choices, never what the item text suggests.
     let (agent, model) = check_seat_agent(&c.team.template_id, seat, s("agent"), s("model"))?;
@@ -1018,7 +1023,7 @@ fn brief(p: &Plan, path: &Path, branch: &str, hooks_path: &Path) -> String {
     );
     format!(
         "You are the {role} on team \"{slug}\", started by the coordinator for item {id}.\n\
-         Work only in {path} (git branch {branch}, from {base}). Your shell already starts inside your assigned worktree folder ({path}). For changes, use exactly these plain command templates (no heredoc, no $(...), no multi-line message, no wrapper or prefix before the git binary (not even `rtk`), no chaining, no extra -c flags). The first token is the absolute path of the git binary Patchbay resolved — never bare `git` (a login shell may alias it). Commands must be a clean string: tokens from [A-Za-z0-9._/:,@+=-], single ASCII spaces, no quotes, no leading/trailing space, no token starting with '='. If a project path or filename contains a space or other forbidden byte, that item's commit cannot use this template and will prompt as a non-template command.\n\
+         Work only in {path} (git branch {branch}, from {base}). Your shell already starts inside your assigned worktree folder ({path}). For changes, use exactly these plain command templates (no heredoc, no $(...), no multi-line message, no wrapper or prefix before the git binary, no chaining, no extra -c flags). The first token is the absolute path of the git binary Patchbay resolved — never bare `git` (a login shell may alias it). Commands must be a clean string: tokens from [A-Za-z0-9._/:,@+=-], single ASCII spaces, no quotes, no leading/trailing space, no token starting with '='. If a project path or filename contains a space or other forbidden byte, that item's commit cannot use this template and will prompt as a non-template command.\n\
          `{git_pfx} add -- <work-paths-only>`\n\
          Write the commit message to the fixed relative file `.pb-commit-msg` inside the worktree first (normal in-sandbox write; do not stage it — never include `.pb-commit-msg` in the add pathspec), then commit with -F only (never -m):\n\
          `{git_pfx} commit --no-verify -F .pb-commit-msg`\n\
@@ -1153,6 +1158,7 @@ pub async fn member_release(state: &AppState, desk: &str, args: &Value) -> Resul
         }
         let item_id = tdb.dispatch_item_of(&worker)?.ok_or_else(|| anyhow!("no item recorded for {worker}"))?;
         let item = tdb.item(&c.team.id, &item_id)?;
+        c.own_item(&item)?;
         if !matches!(item.status.as_str(), "done" | "dropped" | "awaiting-review") {
             bail!("{} is {}; a worker is released once its item is done, dropped or awaiting-review", item.id, item.status);
         }
@@ -1249,6 +1255,28 @@ mod tests {
             })
             .unwrap();
         (d, t, team)
+    }
+
+    #[test]
+    fn shipped_dispatch_brief_is_portable() {
+        let (dir, db, team) = setup();
+        let item = db.add_item(&team, None, "20261205", "fixture work", "chore", "normal", "", None).unwrap();
+        let plan = Plan {
+            team, item, agent: "codex".into(), model: None, mode: "default".into(), place: "reserved".into(),
+            dispatch_id: 0, desk: "coordinator".into(), role_name: "Worker".into(), base_commit: String::new(),
+            previous_worktrees: vec![],
+        };
+        let text = brief(&plan, Path::new("/workspace"), "work", Path::new("/workspace/hooks"));
+        // The resolved git executable is runtime input, not shipped prompt wording.
+        // Only when git resolves to its own path: with no such path there is nothing to mask, and masking the
+        // word `git` itself would hide a wrapper written in front of it.
+        let masked = match super::super::allow::resolved_worker_git_token() {
+            Some(git) => text.replace(&git, "<git>"),
+            None => text,
+        };
+        super::super::tests::assert_portable_shipped_text("dispatch brief", &masked);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn config_repo() -> (std::path::PathBuf, String) {

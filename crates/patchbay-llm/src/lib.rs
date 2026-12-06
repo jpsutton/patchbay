@@ -11,5 +11,6 @@ mod sse;
 mod types;
 pub mod wire;
 
-pub use client::{Client, Config, require_google_https};
+pub use client::{Client, Config, normalized_server, require_google_https};
+pub use diag::url_for_errors;
 pub use types::*;

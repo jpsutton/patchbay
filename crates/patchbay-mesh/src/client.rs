@@ -21,7 +21,7 @@ use crate::handshake::{self, HandshakeError, Link, Secure, TICKET_ID_LEN};
 use crate::keys::{Identity, KeyStore, hex32, write_private};
 use crate::member::{self, Member, ROLE_OBSERVER, ROLE_REMOTE};
 use crate::remote::{self, Point};
-use crate::wire::{EV_JOIN_REQUEST, EV_JOIN_RESOLVED, FEATURE_GATEWAY, FEATURE_SCOPES, Hello, JoinRequest, Msg};
+use crate::wire::{EV_JOIN_REQUEST, EV_JOIN_RESOLVED, FEATURE_GATEWAY, FEATURE_SCOPE_HOPS, FEATURE_SCOPES, Hello, JoinRequest, Msg};
 use crate::ws::{self, normalize_url, recv, send};
 
 /// Delivers an event to the app: (event name, payload).
@@ -696,7 +696,7 @@ impl Inner {
             addrs: Vec::new(),
             listen_port: None,
             role: Some(if observer { ROLE_OBSERVER } else { ROLE_REMOTE }.into()),
-            features: vec![FEATURE_SCOPES.into()],
+            features: vec![FEATURE_SCOPES.into(), FEATURE_SCOPE_HOPS.into()],
             app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         }
     }

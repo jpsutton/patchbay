@@ -564,3 +564,24 @@ async fn a_stale_approval_does_not_overwrite_the_hosts_newer_record() {
     let now = crate::mesh::members::get(&a.db, &cid).unwrap().unwrap();
     assert!(!now.is_removed() && now.admitted_at == held.admitted_at + 1);
 }
+
+/// PR 4 note 1: what another node can enforce is read from its last Hello (`peer_enforces_*`), never from the flooded,
+/// unsigned `LinkReport`. A grep guard: no code reads the report's `scopes` or `observer_role` fields (they are informational
+/// only), so no authorization can come to depend on them again.
+#[test]
+fn no_authorization_reads_the_link_reports_claim_about_scopes_or_observers() {
+    // Any field read of `.scopes` or `.observer_role` (whatever the binding is called, whatever follows it), not
+    // just a few spellings: the LinkReport is built with `scopes:` / `observer_role:` and never read here.
+    let src = include_str!("node.rs");
+    for needle in [".scopes", ".observer_role"] {
+        for (at, _) in src.match_indices(needle) {
+            let next = src[at + needle.len()..].chars().next();
+            let is_field_read = next.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            assert!(
+                !is_field_read,
+                "node.rs reads a LinkReport's ability claim near `{}`: read the node's last Hello instead",
+                &src[at.saturating_sub(30)..(at + needle.len() + 10).min(src.len())]
+            );
+        }
+    }
+}

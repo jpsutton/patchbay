@@ -44,6 +44,25 @@ pub const FEATURE_OBSERVER: &str = "observer-role";
 /// is refused while any member has not announced this.
 pub const FEATURE_SECRET_REMOVAL: &str = "secret-removal";
 
+/// In `Hello::features`: this node runs the host-side checks that make a member scope hold on every hop a
+/// gateway passes on (the stamped `code.stop`, `mesh.file` and `share.get`, the canonical folder of a made
+/// session, join requests and the member list withheld from a limited phone). Only builds that contain those checks
+/// announce it. In 0.30.0 no gate requires it (see [`enforces_scopes`]), so a v0.29.0 computer is still accepted; the
+/// next release requires it again.
+pub const FEATURE_SCOPE_HOPS: &str = "scope-hops";
+
+/// Whether a Hello's `features` say its node can hold a scoped phone. Every gate that asks "can this node hold a scoped
+/// phone" asks this.
+///
+/// For 0.30.0 this is [`FEATURE_SCOPES`] ALONE: a v0.29.0 computer is still accepted beside a scoped phone, so a mesh of
+/// mixed versions does not split. It serves such a phone at its own v0.29.0 enforcement, and the limits this release
+/// adds (the host-side hop checks, the allowed agents) hold only on 0.30.0 computers. [`FEATURE_SCOPE_HOPS`] is still
+/// announced; the next release makes the gate strict again by also requiring it:
+/// `features.iter().any(|f| f == FEATURE_SCOPES) && features.iter().any(|f| f == FEATURE_SCOPE_HOPS)`.
+pub fn enforces_scopes(features: &[String]) -> bool {
+    features.iter().any(|f| f == FEATURE_SCOPES)
+}
+
 /// In `Hello::features`: this node serves remote members (see docs/design/mobile.md).
 pub const FEATURE_GATEWAY: &str = "remote-gateway";
 
@@ -134,12 +153,12 @@ pub struct LinkReport {
     /// App versions of the phones in `remotes`. Older nodes omit it.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub remote_versions: std::collections::BTreeMap<String, String>,
-    /// The origin enforces the observer role. Older nodes omit it, so a gateway won't admit an
-    /// observer while one is a member (its sync would treat the record as a full member).
+    /// The origin says it enforces the observer role. INFORMATIONAL ONLY: a report is unsigned and flooded, so
+    /// nothing that decides access reads this; what a node enforces is read from its last Hello
+    /// (`enforces_scopes`, `FEATURE_OBSERVER`). Kept so older nodes still parse the report.
     #[serde(default)]
     pub observer_role: bool,
-    /// The origin enforces member scopes. Older nodes omit it, so a gateway won't admit a
-    /// scoped phone while one is a member.
+    /// The origin says it enforces member scopes. INFORMATIONAL ONLY, for the same reason.
     #[serde(default)]
     pub scopes: bool,
     /// The origin's OS (`std::env::consts::OS`: "macos", "windows", "linux"), so a move can
@@ -196,6 +215,17 @@ pub enum Msg {
 
 #[cfg(test)]
 mod tests {
+    /// 0.30.0 holds a scoped phone on `member-scopes` alone (a v0.29.0 computer is accepted); the strict gate is a one-line
+    /// flip in the next release, and this pins today's.
+    #[test]
+    fn scopes_are_enforced_on_member_scopes_alone_in_this_release() {
+        let f = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        assert!(enforces_scopes(&f(&[FEATURE_SCOPES])), "a v0.29.0 computer announces only this");
+        assert!(enforces_scopes(&f(&[FEATURE_SCOPES, FEATURE_SCOPE_HOPS])));
+        assert!(!enforces_scopes(&f(&[FEATURE_SCOPE_HOPS])), "the hop bit alone says nothing about scopes");
+        assert!(!enforces_scopes(&f(&[])), "a build that predates scopes");
+    }
+
     #[test]
     fn only_an_observer_speaks_the_higher_version() {
         use crate::member::{ROLE_OBSERVER, ROLE_REMOTE};

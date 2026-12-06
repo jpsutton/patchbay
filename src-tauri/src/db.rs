@@ -311,6 +311,19 @@ END;
     // The root desk of a successor chain (the first desk's id), set on a successor when it is created and
     // kept if `created_by` is later cleared. Local, not mesh-synced. At most 2 unarchived desks per lineage.
     "ALTER TABLE code_sessions ADD COLUMN lineage TEXT;",
+    // Mesh-synced, ADVISORY worker provenance (pb-20261124-09): "this session was created as a worker", so a
+    // computer that takes the session over can recognise it. Presence only; `recorded_at` exists because a
+    // synced row needs one synced cell, and nothing reads it. Read ONLY by `classify_worker` (teams/dispatch.rs)
+    // and nothing that grants authority (cap, depth, mode ceiling, successor checks, messaging): a source-scan
+    // test enforces it. Not the local `worker_spawn_provenance` (its `claimed` bit stays local).
+    r#"
+CREATE TABLE IF NOT EXISTS worker_provenance_synced (
+    session_id TEXT PRIMARY KEY REFERENCES code_sessions(id) ON DELETE CASCADE,
+    recorded_at INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO worker_provenance_synced(session_id, recorded_at)
+    SELECT p.session_id, CAST(strftime('%s','now') AS INTEGER) * 1000 FROM worker_spawn_provenance p;
+"#,
 ];
 
 pub fn now_ms() -> i64 {
@@ -399,7 +412,7 @@ impl ExtraNames {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Provider {
     pub id: String,
@@ -422,6 +435,45 @@ pub struct Provider {
     pub gemini_home: Option<String>,
 }
 
+impl std::fmt::Debug for Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Provider")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("base_url", &patchbay_llm::url_for_errors(&self.base_url))
+            .field("has_key", &self.has_key)
+            .field("auth_mode", &self.auth_mode)
+            .field("claude_config_dir", &self.claude_config_dir)
+            .field("grok_home", &self.grok_home)
+            .field("gemini_home", &self.gemini_home)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod provider_debug_tests {
+    use super::*;
+
+    #[test]
+    fn provider_debug_redacts_url_but_preserves_storage() {
+        let base = "https://USERSECRET:PASSSECRET@example.test/v1?key=QUERYSECRET#FRAGMENTSECRET";
+        let provider = Provider {
+            id: "provider".into(), name: "Provider".into(), kind: ProviderKind::OpenaiChat,
+            base_url: base.into(), has_key: true, auth_mode: AuthMode::ApiKey,
+            claude_config_dir: None, grok_home: None, gemini_home: None,
+        };
+        for shown in [format!("{provider:?}"), format!("{provider:#?}")] {
+            for secret in ["USERSECRET", "PASSSECRET", "QUERYSECRET", "FRAGMENTSECRET"] {
+                assert!(!shown.contains(secret), "URL credential leaked into Provider Debug");
+            }
+            assert!(shown.contains("https://example.test/v1"));
+        }
+        assert_eq!(provider.base_url, base);
+        assert_eq!(serde_json::to_value(&provider).unwrap()["baseUrl"], base, "storage is unchanged");
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Model {
@@ -433,6 +485,23 @@ pub struct Model {
     pub context_window: Option<i64>,
     #[serde(default)]
     pub params: ModelParams,
+    /// Read-time diagnostic, computed locally; never trusted from a synced model row.
+    #[serde(default, skip_deserializing)]
+    pub params_error: Option<String>,
+}
+
+impl Model {
+    fn params_error_message(&self, reason: &str) -> String {
+        format!("Model \"{}\" has invalid parameters: {reason}", self.display_name)
+    }
+
+    /// Shared by catalog reads and request construction, including newly added parameters.
+    pub fn validate_params(&self, format: patchbay_llm::WireFormat) -> Result<()> {
+        if let Some(error) = &self.params_error {
+            anyhow::bail!("{error}");
+        }
+        self.params.validate(format).map_err(|reason| anyhow::anyhow!(self.params_error_message(&reason)))
+    }
 }
 
 /// Optional per-model request parameters and user-entered pricing. `None` = provider default.
@@ -467,19 +536,73 @@ pub struct ModelParams {
     pub pricing: Pricing,
 }
 
-/// Body fields `extra_body` may not set: the conversation, the model and the stream are Patchbay's.
-pub const RESERVED_BODY_FIELDS: &[&str] = &[
-    "model",
-    "messages",
-    "input",
-    "contents",
-    "system",
-    "systemInstruction",
-    "system_instruction",
-    "tools",
-    "stream",
-    "stream_options",
-];
+/// The path of the first key in an extra body, at any depth (arrays of objects included), whose name
+/// reads as a credential: `api_key`, `Authorization`, `chat_template_kwargs.access_token`, `a[0].secret`.
+/// The extra body is saved with the model and synced to every computer, so it must not hold keys.
+///
+/// Matched by WORD, not by substring: a name is split at `_`, `-`, `.`, spaces, digit-to-capital and
+/// lower-to-upper case changes (`apiKey` is `api` `key`, `APIKey` is `API` `Key`, `v2Token` is `v2`
+/// `token`), lowercased, trailing digits dropped (`token2` is `token`), and refused when a word is
+/// `token`, `secret(s)`, `password(s)`, `passwd`, `bearer`, `authorization`, `credential(s)` or `apikey`,
+/// or two words in a row are `api`/`private`/`access` and `key(s)` (a word that merely ends in `api`
+/// counts, for `XAPIKey`). So `max_tokens`, `budget_tokens`, `reasoning_budget_tokens` and `top_k` pass
+/// (`tokens` is not `token`), and so do `tokenizer` and `author`. Only names are read: a key hidden in a
+/// string value is not seen, and names such as `passphrase`, `pwd`, `jwt`, `cookie`, `session_key` and
+/// `auth` are not on the list.
+fn secret_key_path(extra: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    secret_path_in_map(extra, "")
+}
+
+fn secret_path_in_map(map: &serde_json::Map<String, serde_json::Value>, path: &str) -> Option<String> {
+    map.iter().find_map(|(k, v)| {
+        let here = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
+        if is_secret_name(k) { Some(here) } else { secret_path_in(v, &here) }
+    })
+}
+
+fn secret_path_in(v: &serde_json::Value, path: &str) -> Option<String> {
+    match v {
+        serde_json::Value::Object(m) => secret_path_in_map(m, path),
+        serde_json::Value::Array(a) => a.iter().enumerate().find_map(|(i, v)| secret_path_in(v, &format!("{path}[{i}]"))),
+        _ => None,
+    }
+}
+
+fn is_secret_name(name: &str) -> bool {
+    const WORDS: &[&str] =
+        &["token", "secret", "secrets", "password", "passwords", "passwd", "bearer", "authorization", "credential", "credentials", "apikey"];
+    let words: Vec<String> = name_words(name).into_iter().map(|w| w.trim_end_matches(|c: char| c.is_ascii_digit()).to_owned()).collect();
+    words.iter().any(|w| WORDS.contains(&w.as_str()))
+        || words.windows(2).any(|p| {
+            (p[0].ends_with("api") || p[0] == "private" || p[0] == "access") && (p[1] == "key" || p[1] == "keys")
+        })
+}
+
+/// A name's words, lowercased: split at anything not a letter or digit and where a capital starts a
+/// word (after a lowercase letter or a digit, or before the lowercase tail of `APIKey`).
+fn name_words(name: &str) -> Vec<String> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if !c.is_alphanumeric() {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        let after_lower = i > 0 && (chars[i - 1].is_lowercase() || chars[i - 1].is_ascii_digit());
+        let acronym_tail = i > 0 && chars[i - 1].is_uppercase() && chars.get(i + 1).is_some_and(|n| n.is_lowercase());
+        if c.is_uppercase() && (after_lower || acronym_tail) && !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+        cur.extend(c.to_lowercase());
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
 
 /// USD per 1M tokens, used to estimate cost when the provider reports none.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -501,7 +624,7 @@ impl ModelParams {
     }
 
     /// Reject values providers would refuse, so mistakes surface in Settings, not mid-chat.
-    pub fn validate(&self) -> std::result::Result<(), String> {
+    pub fn validate(&self, format: patchbay_llm::WireFormat) -> std::result::Result<(), String> {
         if let Some(t) = self.temperature
             && !(0.0..=2.0).contains(&t)
         {
@@ -526,8 +649,16 @@ impl ModelParams {
             return Err("concurrent requests must be between 1 and 64".into());
         }
         if let Some(extra) = &self.extra_body {
-            if let Some(k) = extra.keys().find(|k| RESERVED_BODY_FIELDS.contains(&k.as_str())) {
+            let reserved = patchbay_llm::wire::reserved_body_fields(format);
+            if let Some(k) = extra.keys().find(|k| reserved.contains(&k.as_str())) {
                 return Err(format!("extra body field {k} is set by Patchbay and can't be overridden"));
+            }
+            if let Some(path) = secret_key_path(extra) {
+                // The path is the user's own text (a key typed as a name would be echoed): bound it.
+                let path = if path.chars().count() > 80 { format!("{}…", path.chars().take(80).collect::<String>()) } else { path };
+                return Err(format!(
+                    "extra body field {path} looks like a credential. The extra body is synced to your other computers, so keys don't belong here: use the provider's API key or header fields, which are kept in the keychain"
+                ));
             }
             if serde_json::to_string(extra).map_or(0, |s| s.len()) > 16_384 {
                 return Err("extra body must be under 16 KB".into());
@@ -892,23 +1023,36 @@ impl Db {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT m.id, m.provider_id, m.model_id, m.display_name, m.vision, m.context_window,
-                    m.params_json
+                    m.params_json, p.kind
              FROM models m JOIN providers p ON p.id = m.provider_id
              ORDER BY p.created_at, m.display_name",
         )?;
         let rows = stmt.query_map([], |r| {
-            Ok(Model {
+            let raw = r.get::<_, Option<String>>(6)?;
+            let (params, parse_error) = match raw {
+                None => (ModelParams::default(), None),
+                Some(json) => match serde_json::from_str(&json) {
+                    Ok(params) => (params, None),
+                    // Do not echo the JSON or serde's offending value in a user-visible error.
+                    Err(_) => (ModelParams::default(), Some("parameters JSON is malformed or has invalid types")),
+                },
+            };
+            let mut model = Model {
                 id: r.get(0)?,
                 provider_id: r.get(1)?,
                 model_id: r.get(2)?,
                 display_name: r.get(3)?,
                 vision: r.get::<_, i64>(4)? != 0,
                 context_window: r.get(5)?,
-                params: r
-                    .get::<_, Option<String>>(6)?
-                    .and_then(|j| serde_json::from_str(&j).ok())
-                    .unwrap_or_default(),
-            })
+                params,
+                params_error: None,
+            };
+            model.params_error = match parse_error {
+                Some(reason) => Some(model.params_error_message(reason)),
+                None => model.validate_params(crate::providers::wire_format(&ProviderKind::parse(&r.get::<_, String>(7)?)))
+                    .err().map(|error| error.to_string()),
+            };
+            Ok(model)
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1721,8 +1865,17 @@ impl Db {
 
     /// Record a newly created worker before any launch. Never reset an existing claim.
     pub fn record_worker_provenance(&self, id: &str) -> Result<()> {
-        self.conn().execute("INSERT INTO worker_spawn_provenance(session_id, claimed) VALUES (?1, 0)", [id])?;
+        let conn = self.conn();
+        conn.execute("INSERT INTO worker_spawn_provenance(session_id, claimed) VALUES (?1, 0)", [id])?;
+        // The advisory copy other computers sync (see the migration). Never reset, never read for authority.
+        conn.execute("INSERT OR IGNORE INTO worker_provenance_synced(session_id, recorded_at) VALUES (?1, ?2)", params![id, now_ms()])?;
         Ok(())
+    }
+
+    /// Whether a computer recorded `id` as a worker and that reached this one by sync (or was recorded here).
+    /// ADVISORY: only worker recognition on take-over may read this ([`classify_worker`]); see the migration.
+    pub fn worker_provenance_synced(&self, id: &str) -> Result<bool> {
+        Ok(self.conn().query_row("SELECT 1 FROM worker_provenance_synced WHERE session_id=?1", [id], |_| Ok(())).optional()?.is_some())
     }
 
     pub fn worker_provenance_claimed(&self, id: &str) -> Result<Option<bool>> {
@@ -2189,6 +2342,118 @@ fn map_code_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<CodeSession> {
 mod tests {
     use super::*;
 
+    /// Saving model settings refuses every reserved extra body field of the provider's wire format, and
+    /// one format's field is fine in another (`mcp_servers` on Gemini, `instructions` on Anthropic).
+    #[test]
+    fn extra_body_reserved_fields_are_refused_on_save_per_format() {
+        use patchbay_llm::WireFormat::*;
+        let with = |key: &str| ModelParams {
+            extra_body: Some(serde_json::Map::from_iter([(key.to_owned(), serde_json::json!(1))])),
+            ..Default::default()
+        };
+        for format in [ChatCompletions, Responses, Anthropic, Gemini] {
+            for field in patchbay_llm::wire::reserved_body_fields(format) {
+                let e = with(field).validate(format).unwrap_err();
+                assert!(e.contains(field), "{format:?} {field}: {e}");
+            }
+            assert!(with("top_k").validate(format).is_ok());
+        }
+        for (format, field) in [
+            (Responses, "instructions"),
+            (Responses, "previous_response_id"),
+            (Responses, "conversation"),
+            (Responses, "store"),
+            (Anthropic, "mcp_servers"),
+            (Anthropic, "container"),
+            (ChatCompletions, "web_search_options"),
+            (Gemini, "cachedContent"),
+        ] {
+            assert!(with(field).validate(format).is_err(), "{format:?} {field}");
+        }
+        // Not reserved where the format has no such field.
+        assert!(with("mcp_servers").validate(Gemini).is_ok());
+        assert!(with("instructions").validate(Anthropic).is_ok());
+    }
+
+    /// The extra body is synced to every computer, so a key in it is refused at save: any depth, any
+    /// case, by word (`max_tokens` stays allowed). The error names the path and points at the key fields.
+    #[test]
+    fn extra_body_refuses_credential_like_keys_at_any_depth() {
+        use patchbay_llm::WireFormat::*;
+        let with = |v: serde_json::Value| ModelParams { extra_body: v.as_object().cloned(), ..Default::default() };
+        for key in [
+            "api_key", "apikey", "API_KEY", "apiKey", "APIKey", "api-key", "x-api-key", "api_keys", "Authorization", "authorization",
+            "token", "Token", "access_token", "accessToken", "auth_token", "secret", "client_secret", "secrets", "password", "passwd",
+            "bearer", "Bearer", "credentials", "credential", "private_key", "privateKey", "access_key", "accessKey", "secret_access_key",
+            "v2Token", "2Token", "token2", "secret2", "apikey2", "XAPIKey", "OPENAIAPIKey", "X-Auth-Token",
+        ] {
+            let e = with(serde_json::json!({ key: "x" })).validate(ChatCompletions).unwrap_err();
+            assert!(e.contains(&format!("extra body field {key} ")) && e.contains("keychain") && e.contains("header fields"), "{key}: {e}");
+            let nested = with(serde_json::json!({"chat_template_kwargs": {"deep": [{ key: "x" }]}}));
+            let e = nested.validate(Gemini).unwrap_err();
+            assert!(e.contains(&format!("chat_template_kwargs.deep[0].{key} ")), "{key} nested: {e}");
+            // The same key one level down in an object (no array).
+            let e = with(serde_json::json!({"headers": { key: "x" }})).validate(Anthropic).unwrap_err();
+            assert!(e.contains(&format!("headers.{key} ")), "{key} in an object: {e}");
+        }
+        for key in [
+            "max_tokens", "max_completion_tokens", "budget_tokens", "reasoning_budget_tokens", "maxTokens", "top_k", "min_p",
+            "presence_penalty", "chat_template_kwargs", "enable_thinking", "tokenizer", "author", "keyboard", "secretary", "seed",
+            "thinking_budget",
+        ] {
+            for format in [ChatCompletions, Responses, Anthropic, Gemini] {
+                assert!(with(serde_json::json!({ key: 1 })).validate(format).is_ok(), "{key} must be allowed ({format:?})");
+                assert!(with(serde_json::json!({"outer": [{ key: 1 }]})).validate(format).is_ok(), "{key} nested must be allowed ({format:?})");
+            }
+        }
+        // A very long key name (a pasted key) is cut short in the error.
+        let long = format!("sk-{}", "a".repeat(200));
+        let e = with(serde_json::json!({ long.as_str(): {"token": 1} })).validate(Gemini).unwrap_err();
+        assert!(!e.contains(&"a".repeat(100)) && e.contains('…'), "{e}");
+        // The refusal names the key path and the rule, never the value it was given.
+        for planted in [
+            serde_json::json!({"api_key": "PARAMS_SECRET"}),
+            serde_json::json!({"headers": {"Authorization": "Bearer PARAMS_SECRET"}}),
+            serde_json::json!({"a": [{"client_secret": "PARAMS_SECRET"}]}),
+        ] {
+            let e = with(planted).validate(Responses).unwrap_err();
+            assert!(!e.contains("PARAMS_SECRET") && !e.contains("Bearer"), "the value leaked into the error: {e}");
+        }
+        // A key only in a value is not read (documented limit).
+        assert!(with(serde_json::json!({"note": "api_key"})).validate(ChatCompletions).is_ok());
+        // A reserved field is still reported as reserved, not as a credential.
+        assert!(with(serde_json::json!({"model": "x"})).validate(ChatCompletions).unwrap_err().contains("set by Patchbay"));
+    }
+
+    #[test]
+    fn name_words_split_like_a_reader_would() {
+        assert_eq!(name_words("apiKey"), ["api", "key"]);
+        assert_eq!(name_words("APIKey"), ["api", "key"]);
+        assert_eq!(name_words("x-api_key"), ["x", "api", "key"]);
+        assert_eq!(name_words("max_tokens"), ["max", "tokens"]);
+        assert_eq!(name_words("accessToken2"), ["access", "token2"]);
+        assert_eq!(name_words("v2Token"), ["v2", "token"]);
+        assert_eq!(name_words("XAPIKey"), ["xapi", "key"]);
+        assert_eq!(name_words("top_k"), ["top", "k"]);
+    }
+
+    /// The settings page keeps a copy of the reserved lists (`src/lib/reservedBodyFields.ts`); it must
+    /// hold exactly what `reserved_body_fields` says for the format each provider kind uses.
+    #[test]
+    fn reserved_lists_match_the_settings_page() {
+        let ts = include_str!("../../src/lib/reservedBodyFields.ts");
+        for kind in [ProviderKind::OpenaiChat, ProviderKind::OpenaiResponses, ProviderKind::Anthropic, ProviderKind::Gemini] {
+            let key = format!("  {}: [", kind.as_str());
+            let start = ts.find(&key).unwrap_or_else(|| panic!("{} missing from reservedBodyFields.ts", kind.as_str())) + key.len();
+            let list = &ts[start..start + ts[start..].find(']').expect("list end")];
+            let mut page: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
+            let mut rust = patchbay_llm::wire::reserved_body_fields(crate::providers::wire_format(&kind));
+            page.sort_unstable();
+            rust.sort_unstable();
+            assert_eq!(page, rust, "{}: the settings page and the backend disagree", kind.as_str());
+        }
+    }
+
     fn temp_db() -> (Db, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("pb-db-{}", new_id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2500,6 +2765,28 @@ mod tests {
         assert_eq!(second.with_conn(|c| c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))).unwrap(), version);
         assert_eq!(second.with_conn(|c| c.query_row("SELECT sql FROM sqlite_master WHERE name='worker_spawn_provenance'", [], |r| r.get::<_, String>(0))).unwrap(), schema);
         drop(second);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// The migration backfills the synced advisory table from existing local worker rows, and the backfilled
+    /// row reaches peers (it shows up in `ops_since`).
+    #[test]
+    fn worker_provenance_backfill_migrates_existing_workers_and_syncs() {
+        let path = std::env::temp_dir().join(format!("pb-provenance-backfill-{}.sqlite", new_id()));
+        {
+            let conn = Connection::open(&path).unwrap();
+            for sql in &MIGRATIONS[..MIGRATIONS.len() - 1] { conn.execute_batch(sql).unwrap(); }
+            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 1) as i64).unwrap();
+            conn.execute("INSERT INTO code_sessions (id, cwd, title, created_at, updated_at) VALUES ('w1', '/tmp', 't', 1, 1), ('p1', '/tmp', 't', 1, 1)", []).unwrap();
+            conn.execute("INSERT INTO worker_spawn_provenance (session_id, claimed) VALUES ('w1', 1)", []).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert!(db.worker_provenance_synced("w1").unwrap(), "an existing worker is backfilled");
+        assert!(!db.worker_provenance_synced("p1").unwrap(), "an ordinary session is not");
+        let ops = db.with_conn(|c| crate::mesh::sync::ops_since(c, &Default::default(), 10_000)).unwrap().ops;
+        assert!(ops.iter().any(|o| o.t == crate::mesh::sync::WORKER_PROVENANCE_TABLE && o.k == "w1" && o.c == "recorded_at"), "the backfilled row syncs");
+        assert!(!ops.iter().any(|o| o.t == crate::mesh::sync::WORKER_PROVENANCE_TABLE && o.k == "p1"));
+        drop(db);
         let _ = std::fs::remove_file(path);
     }
 

@@ -74,6 +74,8 @@ export interface Model {
   vision: boolean;
   contextWindow: number | null;
   params: ModelParams;
+  /** Locally computed validation error; invalid models remain visible but cannot be used. */
+  paramsError?: string | null;
 }
 
 export const emptyParams = (): ModelParams => ({
@@ -393,6 +395,8 @@ export interface TeamRole { id: string; name: string; standing: boolean; instruc
 export interface TeamSeat {
   seat: string; roleId: string; agent: string; model: string | null; permissionMode: string; count: number;
   choices?: { agent: string; model: string | null }[];
+  /** A slice of the work: a coordinator seat owns only its lane's items, a worker seat is that lane's pool. Null: team-wide. */
+  lane?: string | null;
   /** The user's acknowledgement that workers may run agents that act without asking; lapses when the seat's agent, model, choices or mode change. */
   allowUnasked?: boolean;
   /** Read-only, from the backend: what each agent in the seat does without asking. */
@@ -432,6 +436,8 @@ export type TeamRoleInput = Omit<TeamRole, "id" | "builtin"> & { id?: string };
 export interface TeamItem {
   teamId: string; id: string; title: string; type: string; severity: string; status: string;
   memberSession: string | null; plan: string; prUrl: string | null; createdAt: number; updatedAt: number;
+  /** The lane that owns the item; null when it is team-wide. */
+  lane: string | null;
 }
 export interface TeamEvent { id: number; itemId: string; at: number; actorSession: string | null; kind: string; text: string }
 export interface TeamDecision {
@@ -1137,6 +1143,8 @@ export interface Preferences {
   groupByProject: boolean;
   /** Code sidebar: group sessions by team at the top of the sidebar. */
   groupByTeam: boolean;
+  /** Code: show a notice under a reply that ended with a tool call the model wrote as text. */
+  textToolCallNotice: boolean;
   defaultSystemPrompt: string;
   expandReasoning: boolean;
   generateTitles: boolean;
@@ -1201,6 +1209,7 @@ export const defaultPreferences: Preferences = {
   titleBar: "system",
   groupByProject: false,
   groupByTeam: false,
+  textToolCallNotice: true,
   defaultSystemPrompt: "",
   expandReasoning: false,
   generateTitles: true,
@@ -1681,6 +1690,8 @@ export const api = {
   localPathExists: (path: string, cwd: string | null) => invoke<boolean>("local_path_exists", { path, cwd }),
   /** Native app only: open that path in the OS's default app, or reveal it if it would run. */
   openLocalPath: (path: string, cwd: string | null) => invoke<"opened" | "copied">("open_local_path", { path, cwd }),
+  /** Native app only: show that path in the file manager, or copy it when the folder is not safe to show. */
+  revealLocalPath: (path: string, cwd: string | null = null) => invoke<"opened" | "copied">("reveal_local_path", { path, cwd }),
   /** Native app only: a newer release it can install itself, or null. */
   updateCheck: () => invoke<UpdateInfo | null>("update_check"),
   /** Native app only: install what `updateCheck` found and restart. */

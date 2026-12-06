@@ -1564,6 +1564,10 @@ export function install() {
           const missing = ((window as unknown as Record<string, unknown>).__fakeMissing as string[] | undefined) ?? [];
           return !missing.includes(p) && (p.startsWith("/home/demo") || p.startsWith("~/") || (!p.startsWith("/") && !!a.cwd));
         }
+        case "reveal_local_path":
+          console.info("fake backend: reveal path", a.path);
+          (window as unknown as Record<string, unknown>).__lastRevealedPath = { path: a.path, cwd: a.cwd };
+          return "opened";
         case "open_local_path":
           console.info("fake backend: open path", a.path, "in", a.cwd);
           (window as unknown as Record<string, unknown>).__lastOpenedPath = { path: a.path, cwd: a.cwd };

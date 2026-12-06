@@ -220,6 +220,12 @@ export function PreferencesPage({ section }: { section: PrefSection }) {
         <Row label="Group Code sessions by team">
           <Toggle label="Group Code sessions by team" checked={prefs.groupByTeam} onChange={(v) => set("groupByTeam", v)} />
         </Row>
+        <Row
+          label="Notice for tool calls written as text"
+          hint="When a Code reply ends with a tool call the model wrote as plain text, so it never ran, say so under the message and offer Retry."
+        >
+          <Toggle label="Notice for tool calls written as text" checked={prefs.textToolCallNotice} onChange={(v) => set("textToolCallNotice", v)} />
+        </Row>
         <Row label="Open on launch">
           <Choice
             value={prefs.launchTab}

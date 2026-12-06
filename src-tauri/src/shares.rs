@@ -588,8 +588,21 @@ where
 /// Shared by the gateway's HTTP proxy route (`web.rs`) and the phone's `remote.share_get` RPC, so
 /// both surfaces enforce validity on the owning node and preserve the same headers.
 pub async fn gateway_fetch(state: &crate::AppState, node: &str, token: &str) -> Fetch {
+    gateway_fetch_for(state, node, token, None).await
+}
+
+/// [`gateway_fetch`] for a phone (`from`): the relay names the phone and the scope the gateway attested, so the
+/// owning computer re-checks that this phone may be given a share (R1). A browser asking through the proxy has
+/// no phone to name.
+pub async fn gateway_fetch_for(state: &crate::AppState, node: &str, token: &str, from: Option<&str>) -> Fetch {
     let r = route(node, state.mesh.node_id(), state.mesh.connected(node));
-    relay(r, token, &state.shares, |n, m, p| async move { state.mesh.rpc(&n, &m, p).await }).await
+    relay(r, token, &state.shares, |n, m, mut p| async move {
+        if let Some(from) = from {
+            crate::gateway::stamp(state, from, &n, &mut p)?;
+        }
+        state.mesh.rpc(&n, &m, p).await
+    })
+    .await
 }
 
 /// Gateway HTTP proxy: turn a relayed `Fetch` into the response, preserving the owning node's

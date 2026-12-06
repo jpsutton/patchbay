@@ -10,7 +10,7 @@
 //! Message text is held in memory only, so the one bounded re-wake can replay it. It is never
 //! logged and never put in a notice.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
 use crate::code::acp::{CodeEvent, Delivery, is_agent_message_origin};
@@ -19,10 +19,32 @@ use crate::code::acp::{CodeEvent, Delivery, is_agent_message_origin};
 /// nothing back (loop guard): this is the one place that knows what a notice looks like.
 pub const NOTICE_TAG: &str = "turn_failure_notice";
 const DROPPED_NOTICE_PREFIX: &str = "Patchbay dropped your queued message";
+/// `send_agent_message` wraps every peer message it delivers: a sender header line, a blank
+/// line, the body, and a reply footer. The tag therefore never sits at the start of the text
+/// the agent receives — see [`peer_body`], which mirrors `agentMessageBody` in
+/// `src/lib/agentMessage.ts`.
+const PEER_HEADER: &str = "Patchbay agent message from ";
+const REPLY_FOOTER: &str = "\n\nTo reply, use the Patchbay send_agent_message tool";
 
-/// Whether `text` is one of Patchbay's own notices to a sender.
+/// A delivered peer message's body: the wrapper stripped when it is recognized, the text
+/// itself otherwise, so nothing is lost when the shape is not ours.
+fn peer_body(text: &str) -> &str {
+    if !text.starts_with(PEER_HEADER) {
+        return text;
+    }
+    let Some(first_blank) = text.find("\n\n") else { return text };
+    let rest = &text[first_blank + 2..];
+    match rest.find(REPLY_FOOTER) {
+        Some(footer) => &rest[..footer],
+        None => rest,
+    }
+}
+
+/// Whether `text` is one of Patchbay's own notices to a sender, raw or as the wrapper delivers
+/// it to the agent. Only the id recorded when the notice is sent (`NoticeBook::mark_notice`)
+/// is authoritative; this is the second line of defence for text that arrives unwrapped.
 pub fn is_notice_text(text: &str) -> bool {
-    let t = text.trim_start();
+    let t = peer_body(text.trim_start()).trim_start();
     t.starts_with(NOTICE_TAG) || t.starts_with(DROPPED_NOTICE_PREFIX)
 }
 
@@ -177,17 +199,136 @@ fn ended(session: &str, t: OpenTurn, outcome: &'static str, failure: Option<Fail
     }
 }
 
+/// The notice ids this node sent, oldest first, bounded: the guard only needs the recent ones,
+/// and a long-lived node must not grow this with every notice it ever sent.
+#[derive(Default)]
+struct SentNotices {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+}
+
+impl SentNotices {
+    /// Ids kept. The 2026-12-05 flood peaked at 257 in one exchange, so this is an order of
+    /// magnitude above any live ping-pong while staying flat over a node's lifetime.
+    const CAP: usize = 4096;
+
+    fn insert(&mut self, id: String) {
+        // A repeat must not push the id along the ring: it is already its own oldest.
+        if self.set.insert(id.clone()) {
+            self.order.push_back(id);
+            while self.order.len() > Self::CAP {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.set.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.set.contains(id)
+    }
+}
+
+/// Notices one failing session may send one sender in a window (pb-20261205-25). A backstop that
+/// does not read the notice text or its id, so it holds whatever shape a wrapper takes and across
+/// computers, where each node has its own id book.
+pub const RATE_MAX: u32 = 3;
+/// The window, in seconds, counted from the pair's first notice.
+pub const RATE_WINDOW_SECS: u64 = 600;
+
+/// What to do with the next notice for a pair.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Admit {
+    /// Under the cap: send it.
+    Send,
+    /// The first one over the cap: send ONE line saying notices are suppressed for this long.
+    Suppress { remaining_secs: u64 },
+    /// Over the cap and already told: send nothing until the window ends.
+    Silent,
+}
+
+struct Pair {
+    start: u64,
+    sent: u32,
+    told: bool,
+}
+
+/// Per (failing session, sender session) notice counts, bounded: oldest pair out, like the id ring.
+/// A pair that falls out starts a fresh window, which only ever allows a few more notices.
+#[derive(Default)]
+struct PairRates {
+    order: VecDeque<(String, String)>,
+    map: HashMap<(String, String), Pair>,
+}
+
+impl PairRates {
+    /// Pairs kept. One entry per pair that has recently had a failing turn: far above any live
+    /// mesh, flat over a node's lifetime.
+    const CAP: usize = 1024;
+
+    fn admit(&mut self, failing: &str, sender: &str, now: u64) -> Admit {
+        let key = (failing.to_owned(), sender.to_owned());
+        if !self.map.contains_key(&key) {
+            self.order.push_back(key.clone());
+            while self.order.len() > Self::CAP {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.map.remove(&oldest);
+                }
+            }
+        }
+        let pair = self.map.entry(key).or_insert(Pair { start: now, sent: 0, told: false });
+        if now >= pair.start.saturating_add(RATE_WINDOW_SECS) {
+            *pair = Pair { start: now, sent: 0, told: false };
+        }
+        if pair.sent < RATE_MAX {
+            pair.sent += 1;
+            Admit::Send
+        } else if !pair.told {
+            pair.told = true;
+            Admit::Suppress { remaining_secs: pair.start + RATE_WINDOW_SECS - now }
+        } else {
+            Admit::Silent
+        }
+    }
+}
+
 /// What the router has already done, so a message gets one notice and one re-wake at most.
 #[derive(Default)]
 pub struct NoticeBook {
     noticed: Mutex<HashSet<String>>,
     rewoken: Mutex<HashSet<String>>,
+    /// Prompt ids this node sent AS a notice. The text a failing turn carries is the wrapped
+    /// peer message, so the id is the only reliable way to know the message that started the
+    /// turn was itself one of our notices (pb-20261205: without it two sessions whose turns
+    /// keep failing ping-pong notices at each other until one of them answers the keychain).
+    /// Bounded, and per node: across computers only the text guard stands.
+    sent_notices: Mutex<SentNotices>,
+    /// How many notices each (failing session, sender session) pair has had this window.
+    rates: Mutex<PairRates>,
 }
 
 impl NoticeBook {
     /// True the first time `message_id` is asked about: exactly one notice per origin message.
     pub fn first_notice(&self, message_id: &str) -> bool {
         self.noticed.lock().unwrap().insert(message_id.to_owned())
+    }
+
+    /// Record a notice just sent under `message_id`, so a turn it later starts is never
+    /// answered with another notice. `message_id` is the delivered prompt's own id.
+    pub fn mark_notice(&self, message_id: &str) {
+        self.sent_notices.lock().unwrap().insert(message_id.to_owned());
+    }
+
+    /// Whether this node sent the message under `message_id` as a notice: its failure must not
+    /// bounce one back (the loop guard's id half).
+    pub fn was_notice(&self, message_id: &str) -> bool {
+        self.sent_notices.lock().unwrap().contains(message_id)
+    }
+
+    /// Whether a notice from failing session `failing` to `sender` may go out at `now` (epoch
+    /// seconds): at most [`RATE_MAX`] per window, then one suppression line, then nothing.
+    pub fn admit_notice(&self, failing: &str, sender: &str, now: u64) -> Admit {
+        self.rates.lock().unwrap().admit(failing, sender, now)
     }
 
     /// True the first time for this message AND this text to this session: one re-wake at most. The
@@ -234,6 +375,19 @@ pub fn notice_json(message_id: &str, target_id: &str, title: &str, failure: &Fai
             "Your message {message_id} to session '{title}' ({target_id}) was delivered but its turn failed ({}) and did not complete. {tail}",
             failure.kind
         ),
+    })
+}
+
+/// The one line a sender gets when a failing session's notices to it pass the cap. It carries the
+/// notice tag, so the loop guard treats it as a notice.
+pub fn suppressed_json(target_id: &str, title: &str, remaining_secs: u64) -> serde_json::Value {
+    let left = if remaining_secs >= 60 { format!("{} min", remaining_secs.div_ceil(60)) } else { format!("{remaining_secs} s") };
+    serde_json::json!({
+        "type": NOTICE_TAG,
+        "suppressed": true,
+        "targetSessionId": target_id,
+        "targetTitle": title,
+        "message": format!("further turn-failure notices from '{title}' ({target_id}) are suppressed for {left}"),
     })
 }
 
@@ -356,6 +510,128 @@ mod tests {
         assert!(!is_notice_text("please run the tests"));
     }
 
+    /// What a failing turn really carries is the WRAPPED peer message (`send_agent_message`
+    /// adds the sender header and the reply footer), so the guard has to see through both: a
+    /// raw-only check never matched, and two sessions whose turns kept failing bounced notices
+    /// at each other for hours (255 each way, 2026-12-05, until the Keychain dialog was answered).
+    #[test]
+    fn a_notice_is_recognised_through_the_peer_message_wrapper() {
+        let wrap = |body: &str| crate::agent_messaging::peer_prompt_text("Desk", "src-id", "LT02", "node-a", body);
+        let notice = format!("{NOTICE_TAG} {{\"type\":\"{NOTICE_TAG}\"}}");
+        assert!(is_notice_text(&wrap(&notice)), "a notice as the agent receives it");
+        assert!(is_notice_text(&wrap("Patchbay dropped your queued message m1 to session 'x'")), "a drop notice too");
+        assert!(!is_notice_text(&wrap("please run the tests")), "an ordinary peer message is not a notice");
+        assert!(!is_notice_text(&wrap("see turn_failure_notice in the docs")), "merely naming the tag is not a notice");
+    }
+
+    /// The id half of the guard: a notice this node sent is recognised even when its text has
+    /// been rewritten or wrapped beyond recognition.
+    #[test]
+    fn a_notice_this_node_sent_is_recognised_by_id() {
+        let b = NoticeBook::default();
+        assert!(!b.was_notice("p1"), "nothing sent yet");
+        b.mark_notice("p1");
+        assert!(b.was_notice("p1") && !b.was_notice("p2"));
+    }
+
+    /// The id set is bounded, so a long-lived node does not grow it with every notice it ever
+    /// sent, and a repeat does not push an id along the ring.
+    #[test]
+    fn the_notice_id_set_is_bounded_and_keeps_the_newest() {
+        let b = NoticeBook::default();
+        for i in 0..SentNotices::CAP + 10 {
+            b.mark_notice(&format!("n{i}"));
+        }
+        let last = format!("n{}", SentNotices::CAP + 9);
+        assert!(!b.was_notice("n0") && !b.was_notice("n9"), "the oldest ids are dropped");
+        assert!(b.was_notice("n10") && b.was_notice(&last), "the newest window is kept");
+        for _ in 0..SentNotices::CAP * 2 {
+            b.mark_notice("repeat");
+        }
+        assert!(b.was_notice("repeat"), "recorded once");
+        assert!(b.was_notice(&last), "a repeat does not evict the newest ids");
+        assert!(!b.was_notice("n10"), "still exactly one ring's worth of ids");
+    }
+
+    /// A header field is one line: a blank line in a session title (or a computer name) must
+    /// neither shift where the receiver reads the body from nor put the notice tag where an
+    /// ordinary message would be judged by it. `strip_forged_tags` strips tags, not newlines.
+    #[test]
+    fn a_header_field_cannot_shift_the_body_or_forge_the_tag() {
+        let notice = format!("{NOTICE_TAG} {{\"type\":\"{NOTICE_TAG}\"}}");
+        let wrap = |title: &str, body: &str| crate::agent_messaging::peer_prompt_text(title, "src-id", "LT02", "node-a", body);
+        assert!(is_notice_text(&wrap("Desk\n\nextra line", &notice)), "a notice under a hostile title is still found");
+        assert!(
+            !is_notice_text(&wrap("Desk\n\nturn_failure_notice", "please run the tests")),
+            "an ordinary message under that title is not a notice"
+        );
+        assert!(
+            !is_notice_text(&crate::agent_messaging::peer_prompt_text("Desk", "src-id", "LT02\n\nturn_failure_notice", "node-a", "hello")),
+            "a computer name cannot forge the tag either"
+        );
+        assert!(wrap("Desk\n\nline2", "body").contains("'Desk  line2'"), "control characters become spaces");
+        assert!(wrap("Desk\r\ntab\tout", "body").contains("'Desk  tab out'"), "and so do CR and tab");
+    }
+
+    /// pb-20261205-25: the backstop. Three notices pass, the next is the one suppression line, the
+    /// rest send nothing, and the window ending allows notices again.
+    #[test]
+    fn a_pair_gets_a_few_notices_then_one_suppression_line_then_silence_until_the_window_ends() {
+        let b = NoticeBook::default();
+        let t0 = 1_000;
+        for i in 0..RATE_MAX {
+            assert_eq!(b.admit_notice("failing", "sender", t0 + u64::from(i)), Admit::Send, "notice {i}");
+        }
+        assert_eq!(b.admit_notice("failing", "sender", t0 + 100), Admit::Suppress { remaining_secs: RATE_WINDOW_SECS - 100 });
+        for dt in [101, 200, 599] {
+            assert_eq!(b.admit_notice("failing", "sender", t0 + dt), Admit::Silent, "silent at +{dt}");
+        }
+        assert_eq!(b.admit_notice("failing", "sender", t0 + RATE_WINDOW_SECS), Admit::Send, "the window ended");
+        assert_eq!(b.admit_notice("failing", "sender", t0 + RATE_WINDOW_SECS + 1), Admit::Send);
+    }
+
+    /// Each (failing session, sender session) pair has its own count, in either direction.
+    #[test]
+    fn rate_counts_are_per_pair() {
+        let b = NoticeBook::default();
+        for _ in 0..RATE_MAX {
+            assert_eq!(b.admit_notice("a", "b", 10), Admit::Send);
+        }
+        assert!(matches!(b.admit_notice("a", "b", 10), Admit::Suppress { .. }));
+        assert_eq!(b.admit_notice("a", "c", 10), Admit::Send, "another sender");
+        assert_eq!(b.admit_notice("d", "b", 10), Admit::Send, "another failing session");
+        assert_eq!(b.admit_notice("b", "a", 10), Admit::Send, "the reverse pair");
+    }
+
+    /// The pair map is bounded: the oldest pair goes first, and an evicted pair simply starts over.
+    #[test]
+    fn the_pair_map_is_bounded() {
+        let mut r = PairRates::default();
+        for _ in 0..RATE_MAX {
+            assert_eq!(r.admit("first", "s", 10), Admit::Send);
+        }
+        assert!(matches!(r.admit("first", "s", 10), Admit::Suppress { .. }));
+        for i in 0..PairRates::CAP + 10 {
+            r.admit(&format!("f{i}"), "s", 10);
+        }
+        assert_eq!((r.map.len(), r.order.len()), (PairRates::CAP, PairRates::CAP), "one ring's worth of pairs");
+        assert_eq!(r.admit("first", "s", 10), Admit::Send, "the oldest pair was dropped and starts a fresh window");
+    }
+
+    /// The suppression line carries the tag, so the loop guard takes it for a notice whatever wraps it,
+    /// and it says how long.
+    #[test]
+    fn the_suppression_line_is_a_notice_and_says_for_how_long() {
+        let j = suppressed_json("sess-1", "Worker", 500);
+        let text = format!("{NOTICE_TAG} {j}");
+        assert!(is_notice_text(&text));
+        assert!(is_notice_text(&crate::agent_messaging::peer_prompt_text("Worker", "sess-1", "LT02", "node-a", &text)));
+        assert_eq!(j["suppressed"], true);
+        let m = j["message"].as_str().unwrap();
+        assert!(m.starts_with("further turn-failure notices from 'Worker'") && m.ends_with("are suppressed for 9 min"), "{m}");
+        assert!(suppressed_json("s", "t", 42)["message"].as_str().unwrap().ends_with("suppressed for 42 s"));
+    }
+
     #[test]
     fn one_notice_and_one_rewake_per_message() {
         let b = NoticeBook::default();
@@ -400,6 +676,20 @@ mod tests {
         assert!(!is_limit_kind("auth_required") && !is_limit_kind("adapter_crash") && !is_limit_kind("rpc_-32603"));
         assert_eq!(reset_seconds(1_794_449_520), 1_794_449_520);
         assert_eq!(reset_seconds(1_794_449_520_000), 1_794_449_520);
+    }
+
+    /// The exact message Codex sent for a usage limit: the clock text is read past the links in front of it, as the next
+    /// occurrence of 1:44 PM local (a later time is today, an earlier or equal one tomorrow).
+    #[test]
+    fn the_codex_usage_limit_message_gives_its_reset_time() {
+        const TEXT: &str = "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 1:44 PM.";
+        let day = 1_794_441_600; // a UTC midnight
+        let tz = -5 * 3600;
+        let local = |h: i64, m: i64| day + h * 3600 + m * 60 - i64::from(tz);
+        assert_eq!(parse_local_reset(TEXT, local(10, 0), tz), Some(local(13, 44) as u64), "later today");
+        assert_eq!(parse_local_reset(TEXT, local(15, 0), tz), Some(local(13, 44) as u64 + 86_400), "already passed: tomorrow");
+        assert_eq!(parse_local_reset(TEXT, local(13, 44), tz), Some(local(13, 44) as u64 + 86_400), "exactly now: tomorrow");
+        assert_eq!(parse_local_reset("You've hit your usage limit.", local(10, 0), tz), None, "no time given");
     }
 
     /// `try again at H:MM AM/PM` is the NEXT occurrence of that local time: later today, or

@@ -15,6 +15,8 @@ mod deep_link;
 mod daemon_link;
 #[cfg(feature = "desktop")]
 mod desktop;
+#[cfg(feature = "desktop")]
+mod folder_scan;
 pub mod fd_limit;
 mod file_transfer;
 mod files;
@@ -442,14 +444,21 @@ async fn save_model(state: &AppState, input: ModelInput) -> CmdResult<Model> {
                 .find(|m| m.provider_id == input.provider_id && m.model_id == model_id)
         })
         .cloned();
+    let (provider, _) = state.db.get_provider(&input.provider_id)?.ok_or_else(|| CmdError("unknown provider".into()))?;
+    let format = providers::wire_format(&provider.kind);
     let params = match input.params {
-        Some(p) => {
-            p.validate().map_err(CmdError)?;
-            p
+        Some(p) => p,
+        None => {
+            // Omitting params must not silently replace a malformed stored row with defaults.
+            if let Some(model) = &existing {
+                model.validate_params(format).map_err(CmdError::from)?;
+            }
+            existing.as_ref().map(|e| e.params.clone()).unwrap_or_default()
         }
-        None => existing.as_ref().map(|e| e.params.clone()).unwrap_or_default(),
     };
+    params.validate(format).map_err(CmdError)?;
     let m = Model {
+        params_error: None,
         params,
         id: input
             .id
@@ -1046,10 +1055,20 @@ async fn delete_code_session(state: &AppState, id: String) -> CmdResult<()> {
 /// Archive or restore a Code session. Archiving ends its agent first, wherever it runs; a host
 /// that's offline has nothing reachable to stop, and the archive still syncs to it.
 pub(crate) async fn archive_code_session(state: &AppState, id: &str, archived: bool) -> anyhow::Result<()> {
+    archive_code_session_for(state, id, archived, None).await
+}
+
+/// [`archive_code_session`] for a phone (`caller`): the stop passed on to the session's host names the
+/// phone and the scope the gateway attested, so the host re-checks it like any other forwarded call (R1).
+pub(crate) async fn archive_code_session_for(state: &AppState, id: &str, archived: bool, caller: Option<&str>) -> anyhow::Result<()> {
     if archived {
         match remote_host(state, id).map_err(|e| anyhow::anyhow!(e.0))? {
             Some(host) if state.mesh.connected(&host) => {
-                state.mesh.rpc(&host, "code.stop", serde_json::json!({ "id": id })).await?;
+                let mut params = serde_json::json!({ "id": id });
+                if let Some(from) = caller {
+                    gateway::stamp(state, from, &host, &mut params)?;
+                }
+                state.mesh.rpc(&host, "code.stop", params).await?;
             }
             Some(_) => {}
             None => stop_with_notices(state, id, "the session was archived").await,
@@ -2530,6 +2549,13 @@ async fn code_auto_title(state: &AppState, id: String) -> CmdResult<String> {
 }
 
 async fn code_start_local(state: &AppState, id: String) -> anyhow::Result<()> {
+    code_start_as(state, id, false).await
+}
+
+/// `limited`: a limited phone's start; the agent is re-judged on the row the session is launched from.
+async fn code_start_as(state: &AppState, id: String, limited: bool) -> anyhow::Result<()> {
+    #[cfg(test)]
+    hold_point(state, "start").await;
     ensure_local_host(state, &id)?;
     if state.db.get_code_session(&id)?.is_some_and(|s| s.archived_at.is_some()) {
         anyhow::bail!("this session is archived; restore it first");
@@ -2555,7 +2581,7 @@ async fn code_start_local(state: &AppState, id: String) -> anyhow::Result<()> {
     // of adding a second copy below it.
     sink(code::acp::Envelope { code_session_id: id.clone(), event: code::acp::CodeEvent::Restarting {} });
     // `start` may block briefly while a previous agent for this session shuts down.
-    tokio::task::spawn_blocking(move || code.start(sink, db, &dir, &id, message_bridge)).await??;
+    tokio::task::spawn_blocking(move || code.start_as(sink, db, &dir, &id, message_bridge, limited)).await??;
     Ok(())
 }
 
@@ -2839,6 +2865,22 @@ async fn code_prompt_local(
     prompt_id: Option<String>,
     force: bool,
 ) -> anyhow::Result<code::acp::Delivery> {
+    code_prompt_as(state, id, text, attachment_ids, mentions, origin, prompt_id, force, false).await
+}
+
+/// `limited`: a limited phone's prompt; a start it causes re-judges the agent on the row it launches from.
+#[allow(clippy::too_many_arguments)]
+async fn code_prompt_as(
+    state: &AppState,
+    id: String,
+    text: String,
+    attachment_ids: Vec<String>,
+    mentions: Vec<String>,
+    origin: String,
+    prompt_id: Option<String>,
+    force: bool,
+    limited: bool,
+) -> anyhow::Result<code::acp::Delivery> {
     ensure_local_host(state, &id)?;
     let prefs = prefs::load(&state.db);
     // The session's own account, and no other: a report recorded under a different account's
@@ -2865,7 +2907,7 @@ async fn code_prompt_local(
     }
     // An idle session may have no live agent process; start it so the message can run.
     if !state.code.is_running(&id) {
-        code_start_local(state, id.clone()).await?;
+        code_start_as(state, id.clone(), limited).await?;
     }
     // Stage 6d: one prompt boundary for team seats (dispatch brief, team_send → send_agent_message,
     // create brief, seat swap handoff, mesh agent message, human prompts). Agent-origin text is
@@ -2935,6 +2977,13 @@ async fn code_prompt_local(
         origin,
         attachments: serde_json::to_value(&atts)?,
     };
+    // The agent may have been switched since the host's check (a prompt prepared over several awaits): a limited phone's
+    // prompt is judged once more on the stored agent right before delivery, with no await between this and the send.
+    #[cfg(test)]
+    hold_point(state, "prompt").await;
+    if limited {
+        gateway::limited_may_steer(&state.db, &id)?;
+    }
     let delivery = state.code.prompt(&id, msg, force).await?;
     if note.is_some() {
         state.db.with_conn(|c| c.execute("DELETE FROM settings WHERE key = ?1", [&note_key]))?;
@@ -3177,9 +3226,12 @@ async fn deliver_agent_message_local(
         code_start_local(state, target_session_id.to_owned()).await?;
     }
     let source_node = state.mesh.member_name(from_node);
-    let text = format!(
-        "Patchbay agent message from Code session '{}' ({}) on {} ({}):\n\n{}\n\nTo reply, use the Patchbay send_agent_message tool and target session {}. Do not resend just because a prior delivery was queued or steered — that means it was accepted. Only message them when you have new information.",
-        teams::strip_forged_tags(&source.title), source_session_id, source_node, from_node, message, source_session_id
+    let text = agent_messaging::peer_prompt_text(
+        &teams::strip_forged_tags(&source.title),
+        source_session_id,
+        &source_node,
+        from_node,
+        message,
     );
     let prompt_id = new_id();
     let delivery = code_prompt_local(
@@ -3676,8 +3728,24 @@ async fn tell_senders_of_dropped(
     for m in dropped {
         let Some(sender) = m.origin.strip_prefix("agent:") else { continue };
         let Some((_, session)) = sender.split_once(':') else { continue };
-        if session.is_empty() || session == target_id {
+        // A dropped message that was itself a notice is not answered with another: by the id it was
+        // sent under, and by its text for one whose id this node never saw (the preview is the
+        // start of the wrapped prompt).
+        if session.is_empty()
+            || session == target_id
+            || state.turn_notices.was_notice(&m.message_id)
+            || turn_failure::is_notice_text(&m.preview)
+        {
             continue;
+        }
+        // The same budget per (session, sender) pair as the turn-failure notices.
+        match state.turn_notices.admit_notice(target_id, session, now_secs()) {
+            turn_failure::Admit::Send => {}
+            turn_failure::Admit::Silent => continue,
+            turn_failure::Admit::Suppress { remaining_secs } => {
+                send_suppression_line(state, target_id, &target_title, session, remaining_secs).await;
+                continue;
+            }
         }
         let text = format!(
             "Patchbay dropped your queued message {} to session '{}' ({}): {}. It was never delivered.",
@@ -3685,6 +3753,7 @@ async fn tell_senders_of_dropped(
         );
         // from_node is THIS node (the queue's host runs the notice); the target may be remote.
         let sent = send_agent_message(state, state.mesh.node_id(), target_id, session, &text).await;
+        mark_notice_sent(&state.turn_notices, &sent);
         note_notice_failure(state, session, target_id, sent);
     }
 }
@@ -3735,11 +3804,27 @@ async fn notify_turn_failure(state: &AppState, ended: turn_failure::TurnEnded) {
     for m in ended.messages {
         let Some(sender) = m.origin.strip_prefix("agent:") else { continue };
         let Some((sender_node, sender_session)) = sender.split_once(':') else { continue };
-        if sender_session.is_empty() || sender_session == target_id || turn_failure::is_notice_text(&m.text) {
+        // A notice that lands in a turn that then fails bounces nothing back: recognised by the
+        // id it was sent under (its text reaches the agent wrapped, so the text alone can miss
+        // it) and by its text for one that arrived unwrapped.
+        if sender_session.is_empty()
+            || sender_session == target_id
+            || state.turn_notices.was_notice(&m.id)
+            || turn_failure::is_notice_text(&m.text)
+        {
             continue;
         }
         if !state.turn_notices.first_notice(&m.id) {
             continue;
+        }
+        // The backstop that needs neither the text nor the id: a few notices per pair per window.
+        match state.turn_notices.admit_notice(target_id, sender_session, now_secs()) {
+            turn_failure::Admit::Send => {}
+            turn_failure::Admit::Silent => continue,
+            turn_failure::Admit::Suppress { remaining_secs } => {
+                send_suppression_line(state, target_id, &title, sender_session, remaining_secs).await;
+                continue;
+            }
         }
         let rewake_at = match failure.resets_at.map(turn_failure::reset_seconds) {
             Some(at) if may_rewake && !m.text.is_empty() && state.turn_notices.first_rewake(&m.id, target_id, &m.text) => {
@@ -3752,7 +3837,32 @@ async fn notify_turn_failure(state: &AppState, ended: turn_failure::TurnEnded) {
         let notice = turn_failure::notice_json(&m.id, target_id, &title, &failure, rewake_at);
         let text = format!("{} {notice}", turn_failure::NOTICE_TAG);
         let sent = send_agent_message(state, state.mesh.node_id(), target_id, sender_session, &text).await;
+        // Marked only once send returns: a local turn that fails before then has no id to guard
+        // on, and the text guard is what covers that window.
+        mark_notice_sent(&state.turn_notices, &sent);
         note_notice_failure(state, sender_session, target_id, sent);
+    }
+}
+
+/// The one line a sender gets when notices from `target_id` to it pass the cap (turn-failure and
+/// drop notices share one budget per pair).
+async fn send_suppression_line(state: &AppState, target_id: &str, title: &str, sender_session: &str, remaining_secs: u64) {
+    let notice = turn_failure::suppressed_json(target_id, title, remaining_secs);
+    let text = format!("{} {notice}", turn_failure::NOTICE_TAG);
+    let sent = send_agent_message(state, state.mesh.node_id(), target_id, sender_session, &text).await;
+    mark_notice_sent(&state.turn_notices, &sent);
+    note_notice_failure(state, sender_session, target_id, sent);
+}
+
+/// Remember the prompt id a notice went out under, so the loop guard recognises the message it
+/// later starts. A duplicate collapsed onto an earlier delivery reports THAT id, which is not a
+/// notice of ours and must stay bouncable.
+fn mark_notice_sent(book: &turn_failure::NoticeBook, sent: &anyhow::Result<serde_json::Value>) {
+    if let Ok(v) = sent
+        && v["delivery"] != "duplicate"
+        && let Some(id) = v["messageId"].as_str()
+    {
+        book.mark_notice(id);
     }
 }
 
@@ -4133,13 +4243,79 @@ async fn code_fork(state: &AppState, id: String, ordinal: Option<usize>, preview
         let new_id = made["id"].as_str().ok_or_else(|| CmdError("the host returned no session".into()))?;
         return wait_for_session_row(state, new_id, &host).await;
     }
-    Ok(code_fork_local(state, &id, ordinal, preview).await?)
+    Ok(code_fork_local(state, &id, ordinal, preview, false).await?)
 }
 
-async fn code_fork_local(state: &AppState, id: &str, ordinal: Option<usize>, preview: String) -> anyhow::Result<CodeSession> {
+/// Data dirs whose forks a test answers itself (no agent runs in tests to copy a conversation). Keyed by the state's
+/// own data dir, never process-wide: tests run in parallel threads in one process.
+#[cfg(test)]
+static FAKE_FORK_DIRS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// While held, a fork in the state whose data dir is `data_dir` succeeds with a stand-in agent session id.
+#[cfg(test)]
+#[must_use = "the stand-in ends when this is dropped"]
+pub(crate) struct FakeFork(std::path::PathBuf);
+
+#[cfg(test)]
+pub(crate) fn fake_fork_in(data_dir: &std::path::Path) -> FakeFork {
+    FAKE_FORK_DIRS.lock().unwrap_or_else(|e| e.into_inner()).push(data_dir.to_path_buf());
+    FakeFork(data_dir.to_path_buf())
+}
+
+#[cfg(test)]
+impl Drop for FakeFork {
+    fn drop(&mut self) {
+        let mut dirs = FAKE_FORK_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = dirs.iter().position(|d| *d == self.0) {
+            dirs.remove(i);
+        }
+    }
+}
+
+/// Data dirs whose next `code.start` (or prompt delivery) waits for a test between the host's check and the act (tests):
+/// `(point, data dir, reached, release)`.
+#[cfg(test)]
+type Hold = (&'static str, std::path::PathBuf, std::sync::Arc<tokio::sync::Notify>, std::sync::Arc<tokio::sync::Notify>);
+#[cfg(test)]
+static HOLDS: std::sync::Mutex<Vec<Hold>> = std::sync::Mutex::new(Vec::new());
+
+/// Hold the next start (`"start"`) or prompt delivery (`"prompt"`) in `data_dir`'s state; returns `(reached, release)`.
+#[cfg(test)]
+pub(crate) fn hold_next_in(point: &'static str, data_dir: &std::path::Path) -> (std::sync::Arc<tokio::sync::Notify>, std::sync::Arc<tokio::sync::Notify>) {
+    let pair = (std::sync::Arc::new(tokio::sync::Notify::new()), std::sync::Arc::new(tokio::sync::Notify::new()));
+    HOLDS.lock().unwrap_or_else(|e| e.into_inner()).push((point, data_dir.to_path_buf(), pair.0.clone(), pair.1.clone()));
+    pair
+}
+
+#[cfg(test)]
+async fn hold_point(state: &AppState, point: &'static str) {
+    let hold = {
+        let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        holds.iter().position(|h| h.0 == point && h.1 == state.data_dir).map(|i| holds.remove(i))
+    };
+    if let Some((_, _, reached, release)) = hold {
+        reached.notify_one();
+        release.notified().await;
+    }
+}
+
+async fn fork_agent_session(state: &AppState, id: &str, ordinal: Option<usize>, preview: String) -> anyhow::Result<String> {
+    #[cfg(test)]
+    if FAKE_FORK_DIRS.lock().unwrap_or_else(|e| e.into_inner()).contains(&state.data_dir) {
+        return Ok("fake-forked-agent-session".to_owned());
+    }
+    state.code.fork(id, ordinal, preview).await
+}
+
+/// `limited`: the fork is for a phone limited to a scope. The agent it may fork is judged on the very row the new
+/// session is created from (one snapshot), so an agent switched meanwhile can't be forked into.
+async fn code_fork_local(state: &AppState, id: &str, ordinal: Option<usize>, preview: String, limited: bool) -> anyhow::Result<CodeSession> {
     ensure_local_host(state, id)?;
     let src = state.db.get_code_session(id)?.ok_or_else(|| anyhow::anyhow!("no session {id}"))?;
-    let agent_session = state.code.fork(id, ordinal, preview).await?;
+    if limited {
+        gateway::limited_agent_allowed(&state.db, Some(&src.agent))?;
+    }
+    let agent_session = fork_agent_session(state, id, ordinal, preview).await?;
     let s = state.db.create_code_session(&src.cwd, src.model_ref.as_deref(), &src.agent, &src.permission_mode)?;
     state.db.update_code_session(&s.id, Some(&agent_session), None, None)?;
     if let Some(m) = &src.agent_model {
@@ -4412,17 +4588,21 @@ fn param<'a>(p: &'a serde_json::Value, k: &str) -> anyhow::Result<&'a str> {
 
 #[async_trait::async_trait]
 impl mesh::RpcHandler for MeshRpc {
-    async fn call(&self, from: String, method: String, p: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    async fn call(&self, from: String, method: String, mut p: serde_json::Value) -> anyhow::Result<serde_json::Value> {
         use serde_json::{Value, json};
         let state = &self.state;
-        let id = || param(&p, "id").map(str::to_owned);
         // A call a gateway passed on for a scoped phone is re-checked here, against both the scope the
-        // gateway attested and the phone's own trusted record (R1). Calls with no phone origin pass.
+        // gateway attested and the phone's own trusted record (R1). Calls with no phone origin pass. A
+        // folder-making call goes on with the real folder the check resolved, not the text it named.
         if method.starts_with("code.") || matches!(method.as_str(), "host.info" | "fs.dirs") {
-            gateway::host_gate(&state.db, &method, &p)?;
+            gateway::host_gate_canonical(&state.db, &method, &mut p)?;
         }
+        let id = || param(&p, "id").map(str::to_owned);
         match method.as_str() {
-            "code.start" => code_start_local(state, id()?).await.map(|_| Value::Null),
+            "code.start" => {
+                let limited = gateway::origin_is_limited(&state.db, &p)?;
+                code_start_as(state, id()?, limited).await.map(|_| Value::Null)
+            }
             "code.is_running" => Ok(json!(state.code.is_running(&id()?))),
             "code.attach" if p["catchUp"] == true => Ok(code_attach_catch_up(state, &id()?, p["history"] == true)),
             "code.history" => {
@@ -4461,7 +4641,8 @@ impl mesh::RpcHandler for MeshRpc {
                 let origin = p["origin"].as_str().map(str::to_owned).unwrap_or(from);
                 let prompt_id = p["promptId"].as_str().map(str::to_owned);
                 let force = p["force"].as_bool().unwrap_or(false);
-                code_prompt_local(state, id()?, text, atts, mentions, origin, prompt_id, force)
+                let limited = gateway::origin_is_limited(&state.db, &p)?;
+                code_prompt_as(state, id()?, text, atts, mentions, origin, prompt_id, force, limited)
                     .await
                     .map(|_| Value::Null)
             }
@@ -4548,7 +4729,9 @@ impl mesh::RpcHandler for MeshRpc {
             "code.fork" => {
                 let ordinal = p["ordinal"].as_u64().map(|o| o as usize);
                 let preview = p["preview"].as_str().unwrap_or_default().to_owned();
-                let forked = code_fork_local(state, &id()?, ordinal, preview).await?;
+                // A fork keeps the source's agent, so a limited phone may fork only what it could start.
+                let limited = gateway::origin_is_limited(&state.db, &p)?;
+                let forked = code_fork_local(state, &id()?, ordinal, preview, limited).await?;
                 // A fork a phone asked for is the phone's (`own` drives only what it owns).
                 if let Some(origin) = p["origin"].as_str() {
                     state.db.set_code_session_owner(&forked.id, &gateway::owner_key(origin))?;
@@ -4676,7 +4859,11 @@ impl mesh::RpcHandler for MeshRpc {
             "fs.dirs" => gateway::list_dirs_local(p["path"].as_str(), &gateway::host_root_sets(&state.db, &p)?),
             // Phase 2: a gateway relays a share fetch HERE (the owning node). Only the opaque
             // token is accepted; expiry/revocation are enforced on this node, never the gateway.
-            "share.get" => Ok(json!(shares::fetch_local(&state.shares, param(&p, "token")?).await)),
+            "share.get" => {
+                // Relayed for a phone: this computer judges whether that phone may be given a share (the gateway named it).
+                gateway::host_gate(&state.db, "remote.share_get", &p)?;
+                Ok(json!(shares::fetch_local(&state.shares, param(&p, "token")?).await))
+            }
             m if m.starts_with("remote.") => gateway::call(state, &from, m, &p).await,
             other => anyhow::bail!("unknown request {other}"),
         }
