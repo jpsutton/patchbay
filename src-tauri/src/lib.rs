@@ -3213,6 +3213,12 @@ async fn deliver_agent_message_local(
     if state.code.is_moving(target_session_id) {
         anyhow::bail!("target session is being moved to another computer");
     }
+    // An unattended scheduled run takes no inbound message, whoever sends it and however it would be delivered
+    // (new turn, steered, queued): it would be a prompt nobody confirmed. Before the duplicate check, so a
+    // repeat is refused too.
+    if let Some(why) = scheduler::refuse_inbound(&state.db, target_session_id, "an inbound message") {
+        anyhow::bail!(why);
+    }
     // Identical retries from overnight ping-pong: accept without waking the agent again.
     if let Some(prior_id) =
         agent_messaging::take_duplicate(source_session_id, target_session_id, message)
@@ -3425,6 +3431,7 @@ pub(crate) async fn create_agent_session_for(
         ),
     };
     // A scheduled run has no one watching; a child it made would wait for a person at its first prompt.
+    // Defense in depth: the bridge's allow list already refuses `create` from a run before it gets here.
     if let Some(why) = scheduler::refuse_unattended(&state.db, creator_id, "creating a session") {
         anyhow::bail!(why);
     }

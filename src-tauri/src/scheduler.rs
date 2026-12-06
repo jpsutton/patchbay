@@ -514,7 +514,10 @@ pub fn on_blocked(db: &Db, runner: &dyn Runner, session_id: &str, tool: &str, ar
 pub fn on_refused(db: &Db, session_id: &str, what: &str) -> Result<()> {
     db.with_conn(|c| {
         c.execute(
-            &format!("UPDATE scheduled_runs SET reason = ?2 WHERE session_id = ?1 AND {OPEN}"),
+            &format!(
+                "UPDATE scheduled_runs SET reason = CASE WHEN reason IS NULL THEN ?2 WHEN instr(reason, ?2) > 0 THEN reason
+                     ELSE reason || '; ' || ?2 END WHERE session_id = ?1 AND {OPEN}"
+            ),
             params![session_id, format!("blocked: {what} from an unattended run")],
         )?;
         Ok(())
@@ -530,12 +533,14 @@ pub fn on_start_failed(db: &Db, runner: &dyn Runner, session_id: &str, why: &str
     Ok(())
 }
 
-/// The agent of a run did not stop: say so on the session's latest run, whatever state it is in (a run that
-/// ended `done` still shows it), and whether the stop gave up before or after the run was closed.
+/// The agent of a run did not stop: say so on the session's latest run, whatever state it is in, and whether the
+/// stop gave up before or after the run was closed. A run that ended `done` becomes `failed`: its work may be
+/// done, but a process that would not stop is not a success.
 pub fn note_stop_failed(db: &Db, session_id: &str) -> Result<()> {
     db.with_conn(|c| {
         c.execute(
-            "UPDATE scheduled_runs SET reason = COALESCE(reason || '; ', '') || 'the agent did not stop; stop it from its session'
+            "UPDATE scheduled_runs SET reason = COALESCE(reason || '; ', '') || 'the agent did not stop; stop it from its session',
+                 state = CASE WHEN state = 'done' THEN 'failed' ELSE state END
              WHERE id = (SELECT id FROM scheduled_runs WHERE session_id = ?1 ORDER BY rowid DESC LIMIT 1)",
             [session_id],
         )?;
@@ -568,6 +573,24 @@ pub fn refuse_unattended(db: &Db, session_id: &str, what: &str) -> Option<String
     }
     let _ = on_refused(db, session_id, what);
     Some(format!("Not sent. This session is an unattended scheduled run, so {what} is not allowed from it."))
+}
+
+/// Why an inbound message or file to `session_id` is refused: it is an open scheduled run, and anything that
+/// reaches it is a prompt nobody confirmed. Said to the sender, and noted on the run. This is the one place
+/// every inbound path (a local send, a peer's send, a file's note, a queued or steered message) passes.
+pub fn refuse_inbound(db: &Db, session_id: &str, what: &str) -> Option<String> {
+    if !is_unattended(db, session_id) {
+        return None;
+    }
+    let _ = db.with_conn(|c| {
+        c.execute(
+            "UPDATE scheduled_runs SET reason = CASE WHEN reason IS NULL THEN ?2 WHEN instr(reason, ?2) > 0 THEN reason
+                 ELSE reason || '; ' || ?2 END
+             WHERE id = (SELECT id FROM scheduled_runs WHERE session_id = ?1 ORDER BY rowid DESC LIMIT 1)",
+            params![session_id, format!("refused: {what} while the run was open")],
+        )
+    });
+    Some("Not delivered. That session is running a scheduled task; try after it ends.".into())
 }
 
 /// The most tool arguments kept on a blocked run.
@@ -663,7 +686,9 @@ fn expire(db: &Db, runner: &dyn Runner, now_ms: i64) -> Result<usize> {
         }
         let changed = db.with_conn(|c| {
             c.execute(
-                &format!("UPDATE scheduled_runs SET state = 'timed_out', ended_at = ?2, reason = 'ran past the time limit' WHERE id = ?1 AND {OPEN}"),
+                &format!("UPDATE scheduled_runs SET state = 'timed_out', ended_at = ?2,
+                     reason = CASE WHEN reason IS NULL THEN 'ran past the time limit' ELSE reason || '; ran past the time limit' END
+                     WHERE id = ?1 AND {OPEN}"),
                 params![id, now_ms],
             )
         })?;
@@ -895,6 +920,12 @@ pub(crate) fn test_open_run(db: &Db, session_id: &str) {
         )
         .unwrap();
     });
+}
+
+/// Tests: end the run of `session_id` the way a finished turn would, without stopping any agent.
+#[cfg(test)]
+pub(crate) fn test_close_run(db: &Db, session_id: &str) {
+    db.with_conn(|c| c.execute("UPDATE scheduled_runs SET state = 'done', ended_at = 1 WHERE session_id = ?1", [session_id]).unwrap());
 }
 
 #[cfg(test)]
@@ -1325,6 +1356,26 @@ mod tests {
     }
 
     #[test]
+    fn a_timeout_or_a_refusal_keeps_an_earlier_stop_failure_note_and_repeats_do_not_pile_up() {
+        let db = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        let mut t = Ticker::default();
+        let start = at("2026-12-02 09:00");
+        t.tick(&db, &fake, start, &UTC).unwrap();
+        note_stop_failed(&db, "session-0").unwrap();
+        for _ in 0..5 {
+            on_refused(&db, "session-0", "messaging").unwrap();
+        }
+        assert_eq!(t.tick(&db, &fake, start + RUN_CAP_MS, &UTC).unwrap().timed_out, 1);
+        let r = &list_runs(&db, &id).unwrap()[0];
+        let reason = r.reason.as_deref().unwrap();
+        assert_eq!(r.state, "timed_out");
+        assert!(reason.contains("did not stop") && reason.contains("ran past the time limit"), "{reason}");
+        assert_eq!(reason.matches("blocked: messaging from an unattended run").count(), 1, "{reason}");
+    }
+
+    #[test]
     fn startup_ends_open_runs_as_interrupted_and_reports_their_sessions() {
         let db = db();
         let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
@@ -1416,7 +1467,7 @@ mod tests {
         on_prompt_done(&db, &fake, "session-0", "end_turn", at("2026-12-02 08:16")).unwrap();
         note_stop_failed(&db, "session-0").unwrap();
         let r = list_runs(&db, &id).unwrap();
-        assert_eq!(r[0].state, "done");
+        assert_eq!(r[0].state, "failed", "a run whose agent would not stop is not a success");
         assert!(r[0].reason.as_deref().unwrap().contains("did not stop"), "{:?}", r[0].reason);
         // Before the run was closed (the stop thread gave up first): closing the run must not erase the note.
         t.tick(&db, &fake, at("2026-12-02 08:30"), &UTC).unwrap();

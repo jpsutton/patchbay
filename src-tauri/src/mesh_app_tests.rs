@@ -9554,3 +9554,57 @@ async fn a_scheduled_run_gets_no_team_tools_and_a_stale_stop_marker_does_not_out
     let _ = a.state.code.preflight_start(std::sync::Arc::new(|_| {}), &a.state.db, &a.state.data_dir, &ordinary.id);
     assert!(!crate::scheduler::is_unattended(&a.state.db, &ordinary.id), "a new agent must not inherit the old agent's marker");
 }
+
+/// Nothing reaches an open scheduled run from another session: a local send, a peer's send over the mesh and a
+/// file offer are each refused at the receiving side, nothing is queued or put in the transcript, and the refusals
+/// are noted on the run. Once the run is over the same send is delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_reaches_an_open_scheduled_run_from_another_session() {
+    let (a, b) = (node("alpha-sched-in"), node("bravo-sched-in"));
+    link(&a, &b).await;
+    let (an, bn) = (a.state.mesh.node_id().to_owned(), b.state.mesh.node_id().to_owned());
+    let (pa, pb) = (a.dir.join("proj"), b.dir.join("proj"));
+    repo(&pa);
+    repo(&pb);
+    let run = a.state.db.create_code_session(&pa.to_string_lossy(), None, "grok", "default").unwrap();
+    let local_sender = a.state.db.create_code_session(&pa.to_string_lossy(), None, "grok", "default").unwrap();
+    let peer_sender = b.state.db.create_code_session(&pb.to_string_lossy(), None, "grok", "default").unwrap();
+    until("sessions replicate", 10, || {
+        a.state.db.get_code_session(&peer_sender.id).unwrap().is_some() && b.state.db.get_code_session(&run.id).unwrap().is_some()
+    })
+    .await;
+    let mut rx_run = a.state.code.attach_test_agent(&run.id);
+    crate::scheduler::test_open_run(&a.state.db, &run.id);
+    let transcript_before = a.events.lock().unwrap().len();
+
+    // A local send.
+    let err = send_agent_message(&a.state, &an, &local_sender.id, &run.id, "hello").await.unwrap_err().to_string();
+    assert!(err.contains("running a scheduled task"), "{err}");
+    // A peer's send over the mesh, refused at the receiving side and told to the sender.
+    let err = send_agent_message(&b.state, &bn, &peer_sender.id, &run.id, "hello from afar").await.unwrap_err().to_string();
+    assert!(err.contains("running a scheduled task"), "{err}");
+    // A file offer.
+    let offer = json!({
+        "sourceSessionId": local_sender.id, "targetSessionId": run.id, "token": "t", "name": "a.txt",
+        "sha256": "0".repeat(64), "size": 3,
+    });
+    let err = crate::file_transfer::accept_offer(&a.state, &an, &offer).await.unwrap_err().to_string();
+    assert!(err.contains("running a scheduled task"), "{err}");
+
+    assert!(rx_run.try_recv().is_err(), "nothing was delivered, steered or queued");
+    assert!(
+        !a.events.lock().unwrap()[transcript_before..].iter().any(|(_, v)| v.to_string().contains("userPrompt") || v.to_string().contains("hello")),
+        "nothing reached the transcript"
+    );
+    let reason = crate::scheduler::test_run_reason(&a.state.db, &run.id).unwrap();
+    assert_eq!(reason.matches("refused: an inbound message").count(), 1, "two refusals, one note: repeats do not pile up: {reason}");
+    assert!(reason.contains("refused: an inbound file"), "{reason}");
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &run.id), "running", "the run goes on");
+
+    // After the run the same send goes through.
+    crate::scheduler::test_close_run(&a.state.db, &run.id);
+    assert!(!crate::scheduler::is_unattended(&a.state.db, &run.id));
+    let (r, got) = tokio::join!(send_agent_message(&a.state, &an, &local_sender.id, &run.id, "now it is an ordinary session"), take_agent_message(&mut rx_run));
+    assert_eq!(r.unwrap()["accepted"], true);
+    assert!(got.text.contains("now it is an ordinary session"));
+}
