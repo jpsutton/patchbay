@@ -104,6 +104,13 @@ pub enum CodeEvent {
         tool_call_id: String,
         description: String,
     },
+    /// Patchbay's own: an unattended run (a scheduled task) asked for a person. Nothing was shown or
+    /// kept pending and the request was answered cancelled; the scheduler records the tool and its
+    /// arguments, stops the run and tells the user.
+    Blocked {
+        tool: String,
+        args: Value,
+    },
     /// Something worth showing in the transcript that isn't an error.
     Notice {
         message: String,
@@ -769,6 +776,10 @@ pub type AutoApprove = Arc<dyn Fn(&Value, &Value) -> Option<(String, String)> + 
 /// The session's approval mode as saved now (read fresh); `None` when it can't be read.
 pub type PermissionModeNow = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
+/// Whether nobody is there to answer this session right now (a scheduled run is open). Read at the
+/// moment a request arrives, never cached.
+pub type UnattendedNow = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Builds the ACP `mcpServers` list once the agent's capabilities are known; also returns
 /// names of servers left out because the agent doesn't support their transport.
 pub type McpProvider = Box<dyn FnOnce(&Value) -> (Vec<Value>, Vec<String>) + Send>;
@@ -817,6 +828,7 @@ pub struct SpawnSpec {
     pub on_session: Box<dyn Fn(String) + Send>,
     pub auto_approve: AutoApprove,
     pub permission_mode: PermissionModeNow,
+    pub unattended: UnattendedNow,
     pub mcp: McpProvider,
     pub process_group: std::sync::Arc<std::sync::atomic::AtomicU32>,
     pub group_stop_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -831,6 +843,7 @@ struct UiClient {
     questions: PendingQuestions,
     auto_approve: AutoApprove,
     permission_mode: PermissionModeNow,
+    unattended: UnattendedNow,
     /// Latest known fields per tool call; permission requests may carry only a partial update.
     tool_calls: RefCell<HashMap<String, Value>>,
     /// Which config options stand for model and mode, shared with the command loop.
@@ -1182,6 +1195,7 @@ mod tool_call_tests {
             on_session: Box::new(|_| {}),
             auto_approve: Arc::new(|_, _| None),
             permission_mode: Arc::new(|| None),
+            unattended: Arc::new(|| false),
             mcp: Box::new(|_| (Vec::new(), Vec::new())),
             process_group: pgid.clone(),
             group_stop_failed,
@@ -1259,6 +1273,7 @@ mod tool_call_tests {
             on_session: Box::new(|_| {}),
             auto_approve: Arc::new(|_, _| None),
             permission_mode: Arc::new(|| None),
+            unattended: Arc::new(|| false),
             mcp: Box::new(|_| (Vec::new(), Vec::new())),
             process_group: pgid.clone(),
             group_stop_failed: Arc::new(AtomicBool::new(false)),
@@ -1341,6 +1356,7 @@ mod tool_call_tests {
             questions: Arc::default(),
             auto_approve: Arc::new(|_, _| None),
             permission_mode: Arc::new(move || mode.lock().unwrap().clone()),
+            unattended: Arc::new(|| false),
             tool_calls: RefCell::default(),
             config_ids: Rc::default(),
             config: Rc::default(),
@@ -1494,6 +1510,7 @@ mod tool_call_tests {
             questions: Arc::default(),
             auto_approve: Arc::new(|_, _| None),
             permission_mode: Arc::new(|| None),
+            unattended: Arc::new(|| false),
             tool_calls: RefCell::default(),
             config_ids: Rc::default(),
             config: Rc::default(),
@@ -1537,6 +1554,7 @@ mod tool_call_tests {
             questions: Arc::default(),
             auto_approve,
             permission_mode: Arc::new(|| Some("auto".into())),
+            unattended: Arc::new(|| false),
             tool_calls: RefCell::default(),
             config_ids: Rc::default(),
             config: Rc::default(),
@@ -1578,6 +1596,161 @@ mod tool_call_tests {
         assert!(!cwd.join("Config.toml").exists());
         assert!(!events.lock().unwrap().iter().any(|event| matches!(event, CodeEvent::AutoApproved { .. })));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A client for a session that is an unattended run, and what it left behind.
+    struct Unattended {
+        client: UiClient,
+        events: Arc<Mutex<Vec<CodeEvent>>>,
+        pending: PendingPermissions,
+        questions: PendingQuestions,
+        _tx: mpsc::UnboundedSender<AgentCmd>,
+    }
+
+    fn unattended_client(auto_approve: AutoApprove) -> Unattended {
+        let events: Arc<Mutex<Vec<CodeEvent>>> = Arc::default();
+        let (pending, questions): (PendingPermissions, PendingQuestions) = (Arc::default(), Arc::default());
+        let sink_events = events.clone();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let client = UiClient {
+            sink: Arc::new(move |env| sink_events.lock().unwrap().push(env.event)),
+            code_session_id: "run".into(),
+            data_dir: std::env::temp_dir().join("pb-acp-test-no-teams"),
+            pending: pending.clone(),
+            questions: questions.clone(),
+            auto_approve,
+            permission_mode: Arc::new(|| Some("default".into())),
+            unattended: Arc::new(|| true),
+            tool_calls: RefCell::default(),
+            config_ids: Rc::default(),
+            config: Rc::default(),
+            approvals: ApprovalSetup::default(),
+            cmds: tx.downgrade(),
+            acp_session: Rc::default(),
+        };
+        Unattended { client, events, pending, questions, _tx: tx }
+    }
+
+    /// The only thing an unattended request may leave: one Blocked event naming what was asked for.
+    fn assert_blocked_only(u: &Unattended, tool: &str) -> Value {
+        assert!(u.pending.lock().unwrap().is_empty(), "nothing may be left waiting for a permission");
+        assert!(u.questions.lock().unwrap().is_empty(), "nothing may be left waiting for a question");
+        let events = u.events.lock().unwrap();
+        assert!(
+            !events.iter().any(|e| matches!(e, CodeEvent::Permission { .. } | CodeEvent::Question { .. })),
+            "nothing may be shown to a person: {events:?}"
+        );
+        let blocked: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                CodeEvent::Blocked { tool: t, args } => Some((t.clone(), args.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(blocked.len(), 1, "exactly one Blocked: {events:?}");
+        assert_eq!(blocked[0].0, tool);
+        blocked[0].1.clone()
+    }
+
+    /// Answers within a second or the test fails: a request that waits for a person never answers.
+    fn answer<F: std::future::Future>(f: F) -> F::Output {
+        block_on(async { tokio::time::timeout(std::time::Duration::from_secs(1), f).await.expect("the request waited for a person") })
+    }
+
+    fn shell_options() -> Value {
+        json!([
+            {"optionId":"allow_once","name":"Allow once","kind":"allow_once"},
+            {"optionId":"reject_once","name":"Reject once","kind":"reject_once"}
+        ])
+    }
+
+    #[test]
+    fn unattended_permission_request_is_blocked_with_tool_and_args_and_never_pending() {
+        let u = unattended_client(Arc::new(|_, _| None));
+        let resp = answer(u.client.permission(json!({
+            "toolCall": {"toolCallId": "t1", "title": "Bash", "kind": "execute", "rawInput": {"command": "rm -rf build"}},
+            "options": shell_options()
+        })));
+        assert_eq!(resp["outcome"]["outcome"], "cancelled");
+        assert_eq!(assert_blocked_only(&u, "Bash"), json!({"command": "rm -rf build"}));
+    }
+
+    #[test]
+    fn unattended_choice_menu_is_blocked_and_never_asked() {
+        let u = unattended_client(Arc::new(|_, _| None));
+        let resp = answer(u.client.permission(json!({
+            "toolCall": {"toolCallId": "t2", "title": "Which database?"},
+            "options": [
+                { "optionId": "pg", "name": "Postgres", "kind": "allow_once" },
+                { "optionId": "sqlite", "name": "SQLite", "kind": "allow_once" },
+                { "optionId": "__ask_question_skip__", "name": "Skip", "kind": "allow_once" }
+            ]
+        })));
+        assert_eq!(resp["outcome"]["outcome"], "cancelled");
+        assert_blocked_only(&u, "Which database?");
+    }
+
+    #[test]
+    fn unattended_elicitation_form_is_blocked_and_cancelled() {
+        let u = unattended_client(Arc::new(|_, _| None));
+        let params = json!({
+            "mode": "form",
+            "message": "Opus declined this request. Retry with Sonnet?",
+            "requestedSchema": { "type": "object", "properties": { "choice": { "type": "string", "oneOf": [
+                { "const": "retry_fallback", "title": "Retry with Sonnet" },
+                { "const": "cancelled", "title": "Keep the refusal" } ] } } }
+        });
+        let raw = serde_json::value::to_raw_value(&params).unwrap();
+        let resp = answer(u.client.ext_method(acp::ExtRequest::new("elicitation/create", raw.into()))).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(resp.0.get()).unwrap()["action"], "cancel");
+        assert_blocked_only(&u, "question");
+    }
+
+    #[test]
+    fn unattended_form_that_cannot_be_drawn_is_blocked_and_cancelled() {
+        let u = unattended_client(Arc::new(|_, _| None));
+        let raw = serde_json::value::to_raw_value(&json!({ "mode": "url", "url": "https://example.com", "message": "Sign in" })).unwrap();
+        let resp = answer(u.client.ext_method(acp::ExtRequest::new("elicitation/create", raw.into()))).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(resp.0.get()).unwrap()["action"], "cancel");
+        assert_blocked_only(&u, "elicitation");
+    }
+
+    #[test]
+    fn unattended_permission_the_acp_types_cannot_decode_is_blocked_and_declined() {
+        let u = unattended_client(Arc::new(|_, _| None));
+        let raw = serde_json::value::to_raw_value(&json!({
+            "toolCall": {"toolCallId": "t3", "title": "Odd", "rawInput": {"x": 1}},
+            "options": []
+        })).unwrap();
+        let resp = answer(u.client.ext_method(acp::ExtRequest::new(crate::code::wire::RAW_PERMISSION, raw.into()))).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(resp.0.get()).unwrap()["outcome"]["outcome"], "cancelled");
+        assert_eq!(assert_blocked_only(&u, "Odd"), json!({"x": 1}));
+    }
+
+    #[test]
+    fn unattended_run_still_gets_what_a_saved_rule_allows() {
+        let u = unattended_client(Arc::new(|_, _| Some(("allow_once".into(), "a saved rule".into()))));
+        let resp = answer(u.client.permission(json!({
+            "toolCall": {"toolCallId": "t4", "title": "Read", "kind": "read", "rawInput": {"path": "a"}},
+            "options": shell_options()
+        })));
+        assert_eq!(resp["outcome"]["optionId"], "allow_once");
+        assert!(!u.events.lock().unwrap().iter().any(|e| matches!(e, CodeEvent::Blocked { .. })));
+    }
+
+    #[test]
+    fn an_attended_session_still_waits_for_a_person() {
+        let mut u = unattended_client(Arc::new(|_, _| None));
+        u.client.unattended = Arc::new(|| false);
+        let mut request = Box::pin(u.client.permission(json!({
+            "toolCall": {"toolCallId": "t5", "title": "Bash", "kind": "execute", "rawInput": {"command": "ls"}},
+            "options": shell_options()
+        })));
+        block_on(async {
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(50), &mut request).await.is_err());
+        });
+        assert_eq!(u.pending.lock().unwrap().len(), 1);
+        assert!(!u.events.lock().unwrap().iter().any(|e| matches!(e, CodeEvent::Blocked { .. })));
     }
 
     fn block_on<F: std::future::Future>(f: F) -> F::Output {
@@ -1753,9 +1926,26 @@ fn ext_json(body: &Value) -> acp::Result<acp::ExtResponse> {
     Ok(acp::ExtResponse::new(raw.into()))
 }
 
+/// How a request is named and described when an unattended run is stopped for it.
+fn blocked_call(tool_call: &Value) -> (String, Value) {
+    let tool = ["title", "kind"].iter().find_map(|k| tool_call[*k].as_str().filter(|t| !t.is_empty())).unwrap_or("a tool");
+    (tool.to_owned(), tool_call.get("rawInput").cloned().unwrap_or(Value::Null))
+}
+
 impl UiClient {
-    /// Show the card and wait until the user submits it. `None` when the agent process is gone.
+    /// An unattended run (a scheduled task) has nobody to answer. Say what it asked for; the caller
+    /// answers cancelled and registers nothing, so nothing is ever left waiting.
+    fn block(&self, tool: &str, args: Value) {
+        emit(&self.sink, &self.code_session_id, CodeEvent::Blocked { tool: tool.to_owned(), args });
+    }
+
+    /// Show the card and wait until the user submits it. `None` when the agent process is gone, and
+    /// at once, with nothing shown or kept, when the session is an unattended run.
     async fn ask(&self, form: QuestionForm) -> Option<QuestionReply> {
+        if (self.unattended)() {
+            self.block("question", serde_json::to_value(&form).unwrap_or(Value::Null));
+            return None;
+        }
         let request_id = crate::db::new_id();
         let (tx, rx) = oneshot::channel();
         self.questions
@@ -1803,7 +1993,13 @@ impl UiClient {
             emit(&self.sink, &self.code_session_id, CodeEvent::Update { update });
         }
         raw["toolCall"] = tool_call.clone();
+        let unattended = (self.unattended)();
         if let Some(form) = questions::from_permission(&tool_call, &raw["options"]) {
+            if unattended {
+                let (tool, args) = blocked_call(&tool_call);
+                self.block(&tool, args);
+                return json!({ "outcome": { "outcome": "cancelled" } });
+            }
             let reply = self.ask(form.clone()).await;
             let option_id = reply.as_ref().and_then(|r| questions::permission_option(&form, &r.answers));
             return match option_id {
@@ -1821,6 +2017,13 @@ impl UiClient {
                 },
             );
             return json!({ "outcome": { "outcome": "selected", "optionId": option_id } });
+        }
+        // Nobody is there to answer: what the saved rules and the agent's own allow rules did not
+        // settle ends the run. Nothing is registered, so nothing can wait.
+        if unattended {
+            let (tool, args) = blocked_call(&tool_call);
+            self.block(&tool, args);
+            return json!({ "outcome": { "outcome": "cancelled" } });
         }
         // Worker git that was not auto-approved: host command + hooks warn; strip persistent/unknown options.
         crate::teams::enrich_worker_git_permission(&self.data_dir, &self.code_session_id, &mut raw);
@@ -2010,6 +2213,9 @@ impl acp::Client for UiClient {
             }
             // A form we can't draw (a URL prompt, an empty schema) must not sit forever.
             if method.contains("elicitation") {
+                if (self.unattended)() {
+                    self.block("elicitation", json!({ "method": method }));
+                }
                 return ext_json(&json!({ "action": "cancel" }));
             }
             return Err(acp::Error::method_not_found());
@@ -2025,6 +2231,10 @@ impl acp::Client for UiClient {
         let resp = if usable {
             self.permission(raw).await
         } else {
+            if (self.unattended)() {
+                let (tool, args) = blocked_call(&raw["toolCall"]);
+                self.block(&tool, args);
+            }
             emit(
                 &self.sink,
                 &self.code_session_id,
@@ -2134,6 +2344,7 @@ async fn run(
         on_session,
         auto_approve,
         permission_mode,
+        unattended,
         mcp,
         process_group,
         group_stop_failed,
@@ -2246,6 +2457,7 @@ async fn run(
         questions: questions.clone(),
         auto_approve,
         permission_mode: permission_mode.clone(),
+        unattended,
         tool_calls: RefCell::default(),
         config_ids: config_ids.clone(),
         config: config.clone(),
@@ -4254,6 +4466,7 @@ for line in sys.stdin:
             on_session: Box::new(|_| {}),
             auto_approve: Arc::new(|_, _| None),
             permission_mode: Arc::new(|| None),
+            unattended: Arc::new(|| false),
             mcp: Box::new(|_| (Vec::new(), Vec::new())),
             process_group: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             group_stop_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),

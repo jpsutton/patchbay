@@ -446,7 +446,8 @@ pub fn on_prompt_done(db: &Db, runner: &dyn Runner, session_id: &str, stop_reaso
 /// The run asked for a person (a permission or a question). It is recorded with the tool and its
 /// arguments and stopped. Never parked.
 pub fn on_blocked(db: &Db, runner: &dyn Runner, session_id: &str, tool: &str, args_json: &str, now_ms: i64) -> Result<()> {
-    if close_open(db, session_id, "blocked", Some("blocked on a permission request or question"), Some((tool, args_json)), now_ms)? {
+    let args_json: String = args_json.chars().take(ARGS_KEPT).collect();
+    if close_open(db, session_id, "blocked", Some("blocked on a permission request or question"), Some((tool, &args_json)), now_ms)? {
         runner.stop(session_id);
     }
     Ok(())
@@ -462,6 +463,65 @@ pub fn on_refused(db: &Db, session_id: &str, what: &str) -> Result<()> {
         Ok(())
     })
 }
+
+/// Record the session of a run the moment it exists, before anything is sent to it: from here on its
+/// permission requests and questions are refused (`is_unattended`), so none can slip in unmarked.
+pub fn attach_session(db: &Db, run_id: &str, session_id: &str) -> Result<()> {
+    db.with_conn(|c| {
+        c.execute("UPDATE scheduled_runs SET session_id = ?2 WHERE id = ?1 AND state IN ('starting', 'running')", params![run_id, session_id])?;
+        Ok(())
+    })
+}
+
+/// A run that could not get going after its session existed.
+pub fn on_start_failed(db: &Db, runner: &dyn Runner, session_id: &str, why: &str, now_ms: i64) -> Result<()> {
+    if close_open(db, session_id, "failed", Some(why), None, now_ms)? {
+        runner.stop(session_id);
+    }
+    Ok(())
+}
+
+/// The agent of a finished run did not stop: say so on the run, since a process may still be going.
+pub fn note_stop_failed(db: &Db, session_id: &str) -> Result<()> {
+    db.with_conn(|c| {
+        c.execute(
+            "UPDATE scheduled_runs SET reason = COALESCE(reason || '; ', '') || 'the agent did not stop; stop it from its session'
+             WHERE session_id = ?1 AND ended_at IS NOT NULL AND state != 'done'",
+            [session_id],
+        )?;
+        Ok(())
+    })
+}
+
+/// The closure an agent connection reads at each request: is this session an open scheduled run?
+pub fn unattended_now(db: std::sync::Arc<Db>, session_id: String) -> crate::code::acp::UnattendedNow {
+    std::sync::Arc::new(move || is_unattended(&db, &session_id))
+}
+
+/// Sessions a quit would cut off: those mid-turn and those of open scheduled runs (a run still
+/// starting has no turn yet).
+pub fn cut_off_by_quit(state: &crate::AppState) -> Vec<String> {
+    let mut ids = state.code.busy_sessions();
+    for id in open_run_sessions(&state.db).unwrap_or_default() {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// Why a message or a new session from `session_id` is refused: it is an open scheduled run, which no
+/// one watches and which must not reach other sessions. The run goes on and carries the note.
+pub fn refuse_unattended(db: &Db, session_id: &str, what: &str) -> Option<String> {
+    if !is_unattended(db, session_id) {
+        return None;
+    }
+    let _ = on_refused(db, session_id, what);
+    Some(format!("Not sent. This session is an unattended scheduled run, so {what} is not allowed from it."))
+}
+
+/// The most tool arguments kept on a blocked run.
+const ARGS_KEPT: usize = 4000;
 
 fn close_open(db: &Db, session_id: &str, state: &str, reason: Option<&str>, call: Option<(&str, &str)>, now_ms: i64) -> Result<bool> {
     db.with_conn(|c| {
@@ -492,9 +552,9 @@ pub struct Ticker {
     last: Option<i64>,
 }
 
-struct Claimed {
-    task: Task,
-    run_id: String,
+pub(crate) struct Claimed {
+    pub(crate) task: Task,
+    pub(crate) run_id: String,
 }
 
 impl Ticker {
@@ -564,7 +624,7 @@ fn expire(db: &Db, runner: &dyn Runner, now_ms: i64) -> Result<usize> {
 
 /// Move every due task's `next_run_at` forward and write its run row, in one transaction per task.
 /// The update names the value it read, so a second claimer of the same slot changes nothing.
-fn claim_due(db: &Db, now_ms: i64, tz: &dyn LocalTime, report: &mut TickReport) -> Result<Vec<Claimed>> {
+pub(crate) fn claim_due(db: &Db, now_ms: i64, tz: &dyn LocalTime, report: &mut TickReport) -> Result<Vec<Claimed>> {
     let due: Vec<Task> = db.with_conn(|c| {
         let mut stmt = c.prepare(&format!(
             "SELECT {TASK_COLS} FROM scheduled_tasks WHERE enabled = 1 AND next_run_at <= ?1 ORDER BY next_run_at, id"
@@ -650,10 +710,150 @@ fn claim(db: &Db, task: &Task, now_ms: i64, tz: &dyn LocalTime) -> Result<Claim>
     })
 }
 
+/// Starts a run's session in the strictest prompting mode and stops it by killing its process group.
+pub struct AppRunner(pub crate::AppState);
+
+impl Runner for AppRunner {
+    fn start(&self, task: &Task, run_id: &str, now_ms: i64) -> Result<String, String> {
+        let state = &self.0;
+        let d = &task.draft;
+        let kind = crate::code::agents::AgentKind::parse(&d.agent).ok_or_else(|| format!("unknown coding agent {}", d.agent))?;
+        // An agent that can act without asking would make "asks before acting" untrue.
+        if !crate::code::agents::ApprovalSetup::for_agent(kind).gaps.is_empty() {
+            return Err(format!("{} can act without asking whatever the mode, so it can't run unattended", d.agent));
+        }
+        // The mode is named here, never read from preferences, and is the strictest that prompts.
+        let session = crate::create_code_session_local(state, &d.cwd, d.model_ref.as_deref(), Some(d.agent.clone()), Some("default"))
+            .map_err(|e| format!("{e:#}"))?;
+        let sid = session.id.clone();
+        let started = (|| -> Result<()> {
+            attach_session(&state.db, run_id, &sid)?;
+            state.db.set_code_session_title(&sid, &format!("{} · {}", crate::roles::one_line(&d.name), when_label(now_ms)), true)?;
+            Ok(())
+        })();
+        if let Err(e) = started {
+            discard(state, &sid);
+            return Err(format!("{e:#}"));
+        }
+        let text = format!("{}\n\n{}", banner(&crate::roles::one_line(&d.name), &when_label(now_ms)), d.prompt);
+        let origin = format!("scheduled:{}:{run_id}", task.id);
+        let st = state.clone();
+        crate::api::spawn(async move {
+            let sent = async {
+                crate::code_start_local(&st, sid.clone()).await?;
+                crate::code_prompt_local(&st, sid.clone(), text, Vec::new(), Vec::new(), origin, None, false).await?;
+                anyhow::Ok(())
+            }
+            .await;
+            if let Err(e) = sent {
+                let _ = on_start_failed(&st.db, &AppRunner(st.clone()), &sid, &format!("{e:#}"), crate::db::now_ms());
+                discard(&st, &sid);
+            }
+        });
+        Ok(session.id)
+    }
+
+    fn stop(&self, session_id: &str) {
+        // A thread of its own: this is called from the agent's own event thread, which a wait for the
+        // agent to finish would deadlock on.
+        let (state, id) = (self.0.clone(), session_id.to_owned());
+        std::thread::spawn(move || {
+            if !state.code.stop_and_wait(&id, std::time::Duration::from_secs(10)) {
+                tracing::error!("scheduled run {id}: the agent did not stop");
+                let _ = note_stop_failed(&state.db, &id);
+            }
+            state.session_status.notify_changed();
+        });
+    }
+}
+
+fn when_label(now_ms: i64) -> String {
+    banner_time(now_ms, &SystemLocal)
+}
+
+/// Remove a session a run created and could not use.
+fn discard(state: &crate::AppState, session_id: &str) {
+    let (st, id) = (state.clone(), session_id.to_owned());
+    crate::api::spawn(async move {
+        let _ = crate::delete_code_session(&st, id).await;
+    });
+}
+
+/// What an agent's event means to the open run of its session. Called for every event.
+pub fn on_event(state: &crate::AppState, session_id: &str, event: &crate::code::acp::CodeEvent) {
+    use crate::code::acp::CodeEvent;
+    let now = crate::db::now_ms();
+    let runner = AppRunner(state.clone());
+    let res = match event {
+        CodeEvent::Blocked { tool, args } => on_blocked(&state.db, &runner, session_id, tool, &args.to_string(), now),
+        CodeEvent::PromptDone { stop_reason } => {
+            on_prompt_done(&state.db, &runner, session_id, stop_reason.as_str().unwrap_or("end_turn"), now)
+        }
+        _ => return,
+    };
+    if let Err(e) = res {
+        tracing::error!("scheduled run {session_id}: {e:#}");
+    }
+}
+
+/// Runs the clock for the life of the desktop app. Not started by `patchbayd`: a headless node
+/// runs nothing, and nothing can be created there.
+pub fn spawn_loop(state: crate::AppState) {
+    let _ = startup(&state.db, crate::db::now_ms()).map(|sessions| {
+        // An unattended run is never offered for "continue" at the next launch.
+        for id in sessions {
+            let _ = state.db.set_code_session_active_turn(&id, None);
+        }
+    });
+    crate::api::spawn(async move {
+        let mut ticker = Ticker::default();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(TICK_MS as u64)).await;
+            if let Err(e) = ticker.tick(&state.db, &AppRunner(state.clone()), crate::db::now_ms(), &SystemLocal) {
+                tracing::error!("scheduler tick: {e:#}");
+            }
+        }
+    });
+}
+
 /// The local time of day to show in the banner.
 pub fn banner_time(now_ms: i64, tz: &dyn LocalTime) -> String {
     let t = tz.naive(now_ms);
     format!("{} {:02}:{:02}", t.date(), t.hour(), t.minute())
+}
+
+/// Tests: an open run on `session_id`, as a started run leaves it.
+#[cfg(test)]
+pub(crate) fn test_open_run(db: &Db, session_id: &str) {
+    db.with_conn(|c| {
+        c.execute(
+            "INSERT OR IGNORE INTO scheduled_tasks (id, name, prompt, agent, cwd, cadence_json, next_run_at, confirmed_digest, created_at, updated_at)
+             VALUES ('t', 'n', 'p', 'claude', '/tmp', '{\"kind\":\"hourly\",\"minute\":0}', 0, 'd', 0, 0)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO scheduled_runs (id, task_id, scheduled_for, started_at, state, session_id)
+             VALUES (?1, 't', 0, 0, 'running', ?1)",
+            [session_id],
+        )
+        .unwrap();
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn test_run_reason(db: &Db, session_id: &str) -> Option<String> {
+    db.with_conn(|c| c.query_row("SELECT reason FROM scheduled_runs WHERE session_id = ?1", [session_id], |r| r.get(0)).unwrap())
+}
+
+#[cfg(test)]
+pub(crate) fn test_run_call(db: &Db, session_id: &str) -> (Option<String>, Option<String>) {
+    db.with_conn(|c| c.query_row("SELECT tool, args_json FROM scheduled_runs WHERE session_id = ?1", [session_id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap())
+}
+
+#[cfg(test)]
+pub(crate) fn test_run_state(db: &Db, session_id: &str) -> String {
+    db.with_conn(|c| c.query_row("SELECT state FROM scheduled_runs WHERE session_id = ?1", [session_id], |r| r.get(0)).unwrap())
 }
 
 #[cfg(test)]
@@ -1109,6 +1309,61 @@ mod tests {
         on_prompt_done(&db, &fake, "session-0", "end_turn", at("2026-12-02 09:10")).unwrap();
         delete_task(&db, &id).unwrap();
         assert!(get_task(&db, &id).unwrap().is_none());
+    }
+
+    // ---- the run's session ----
+
+    #[test]
+    fn a_session_is_unattended_from_the_moment_it_is_attached_to_a_run() {
+        let db = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let claimed = claim_due(&db, at("2026-12-02 09:00"), &UTC, &mut TickReport::default()).unwrap();
+        let run_id = &claimed[0].run_id;
+        assert!(!is_unattended(&db, "s1"), "nothing is attached yet");
+        attach_session(&db, run_id, "s1").unwrap();
+        assert!(is_unattended(&db, "s1"), "still `starting`, and already refusing what needs a person");
+        assert_eq!(open_run_sessions(&db).unwrap(), ["s1"]);
+        // A closed run's session can't be attached again (a late call must not mark an ordinary session).
+        on_prompt_done(&db, &Fake::new(&db), "s1", "end_turn", at("2026-12-02 09:05")).unwrap();
+        attach_session(&db, run_id, "s2").unwrap();
+        assert!(!is_unattended(&db, "s2"));
+        assert_eq!(states(&db, &id), ["done"]);
+    }
+
+    #[test]
+    fn a_run_that_cannot_get_going_is_failed_with_the_reason_and_its_agent_stopped() {
+        let db = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
+        on_start_failed(&db, &fake, "session-0", "the agent would not start", at("2026-12-02 09:01")).unwrap();
+        let r = &list_runs(&db, &id).unwrap()[0];
+        assert_eq!((r.state.as_str(), r.reason.as_deref()), ("failed", Some("the agent would not start")));
+        assert_eq!(*fake.stopped.borrow(), ["session-0"]);
+        note_stop_failed(&db, "session-0").unwrap();
+        assert!(list_runs(&db, &id).unwrap()[0].reason.as_deref().unwrap().ends_with("the agent did not stop; stop it from its session"));
+    }
+
+    #[test]
+    fn only_an_open_run_refuses_and_the_blocked_args_are_capped() {
+        let db = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        assert!(refuse_unattended(&db, "session-0", "messaging").is_none());
+        Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
+        assert!(refuse_unattended(&db, "session-0", "messaging").is_some());
+        on_blocked(&db, &fake, "session-0", "Bash", &"x".repeat(ARGS_KEPT * 3), at("2026-12-02 09:01")).unwrap();
+        assert_eq!(list_runs(&db, &id).unwrap()[0].args_json.as_deref().unwrap().len(), ARGS_KEPT);
+        assert!(refuse_unattended(&db, "session-0", "messaging").is_none(), "after the run it is an ordinary session");
+    }
+
+    #[test]
+    fn only_the_desktop_app_starts_the_loop() {
+        let started_by = |src: &str| src.contains("scheduler::spawn_loop");
+        assert!(started_by(include_str!("desktop.rs")));
+        for (name, src) in [("lib.rs", include_str!("lib.rs")), ("web.rs", include_str!("web.rs")), ("bin/patchbayd.rs", include_str!("bin/patchbayd.rs"))] {
+            assert!(!started_by(src), "{name} must not start the scheduler");
+        }
     }
 
     // ---- storage and doors ----

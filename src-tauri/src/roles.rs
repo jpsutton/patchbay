@@ -69,7 +69,7 @@ const BLOCK_NAME_CAP: usize = 120;
 /// A synced, so possibly foreign, name made safe to quote inside the block: every control character (newline, tab,
 /// escape, the Unicode line and paragraph separators) becomes a space, `"` becomes `'` so it cannot end the quoted
 /// span, and the result is cut to [`BLOCK_NAME_CAP`] characters.
-fn one_line(s: &str) -> String {
+pub(crate) fn one_line(s: &str) -> String {
     s.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else if c == '"' { '\'' } else { c }).take(BLOCK_NAME_CAP).collect()
 }
 

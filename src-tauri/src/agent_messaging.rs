@@ -564,6 +564,13 @@ struct BridgeRequest {
     arguments: Option<Value>,
 }
 
+/// The bridge actions that reach another session, refused for an unattended scheduled run.
+fn unattended_refusal(db: &crate::db::Db, action: &str, source_session_id: &str) -> Option<String> {
+    matches!(action, "send" | "send_file")
+        .then(|| crate::scheduler::refuse_unattended(db, source_session_id, "messaging"))
+        .flatten()
+}
+
 async fn handle_bridge(
     stream: TcpStream,
     tokens: &std::sync::Mutex<std::collections::HashMap<String, String>>,
@@ -596,6 +603,10 @@ async fn handle_bridge(
             || !state.code.is_running(&request.source_session_id)
         {
             anyhow::bail!("the sending agent session is no longer running here");
+        }
+        // An unattended scheduled run may not reach other sessions (it goes on; the refusal is noted on it).
+        if let Some(why) = unattended_refusal(&state.db, &request.action, &request.source_session_id) {
+            anyhow::bail!(why);
         }
         match request.action.as_str() {
             "list" => crate::list_agent_sessions(&state, &request.source_session_id),
@@ -1897,6 +1908,26 @@ time.sleep(3600)
         let listed = member["tools"].as_array().unwrap().iter().filter(|tool| is_team_tool(tool)).count();
         assert_eq!(listed, crate::teams::tool_defs().len());
         bridge.await.unwrap();
+    }
+
+    #[test]
+    fn an_unattended_run_cannot_message_but_goes_on() {
+        let dir = std::env::temp_dir().join(format!("pb-am-run-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
+        let s = db.create_code_session("/tmp", None, "claude", "default").unwrap();
+        let other = db.create_code_session("/tmp", None, "claude", "default").unwrap();
+        crate::scheduler::test_open_run(&db, &s.id);
+        for action in ["send", "send_file"] {
+            let why = unattended_refusal(&db, action, &s.id).unwrap_or_else(|| panic!("{action} was allowed"));
+            assert!(why.contains("unattended scheduled run"), "{why}");
+        }
+        for action in ["list", "list_models", "share", "accept_queued"] {
+            assert!(unattended_refusal(&db, action, &s.id).is_none(), "{action}");
+        }
+        assert!(unattended_refusal(&db, "send", &other.id).is_none(), "an ordinary session is not affected");
+        assert_eq!(crate::scheduler::test_run_reason(&db, &s.id).as_deref(), Some("blocked: messaging from an unattended run"));
+        assert_eq!(crate::scheduler::test_run_state(&db, &s.id), "running");
     }
 
     #[test]

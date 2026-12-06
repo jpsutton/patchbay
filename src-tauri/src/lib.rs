@@ -1259,6 +1259,8 @@ fn outbound_provider_report<L: serde::Serialize>(account_id: &str, limits: &L) -
 
 fn on_code_event(state: &AppState, env: code::acp::Envelope) {
     use code::acp::CodeEvent;
+    // An open scheduled run: a request for a person stops it, a finished turn ends it.
+    scheduler::on_event(state, &env.code_session_id, &env.event);
     // A queue that died with its loop (pb-20261111-74): tell every peer sender its message
     // was dropped, never delivered — here, where the mesh lives. Not a window event (the
     // window hears `Unqueued` from the loop), so it never reaches the delivery log either.
@@ -3406,6 +3408,10 @@ pub(crate) async fn create_agent_session_for(
             db::PURPOSE_SUCCESSOR
         ),
     };
+    // A scheduled run has no one watching; a child it made would wait for a person at its first prompt.
+    if let Some(why) = scheduler::refuse_unattended(&state.db, creator_id, "creating a session") {
+        anyhow::bail!(why);
+    }
     let prompt = prompt.trim();
     if prompt.is_empty() {
         anyhow::bail!("prompt cannot be empty");
@@ -4547,6 +4553,9 @@ fn finish_takeover(state: &AppState, s: &CodeSession, cwd: &str, agent_restored:
 
 /// Move a session to `target` (any node, this one included), into folder `cwd` there.
 async fn code_move(state: &AppState, id: String, target: String, cwd: String) -> CmdResult<Option<String>> {
+    if scheduler::is_unattended(&state.db, &id) {
+        return Err(CmdError("this session is running a scheduled task; move it after the run ends".into()));
+    }
     let cwd = cwd.trim().to_owned();
     if cwd.is_empty() {
         return Err(CmdError("choose a folder on the target computer".into()));

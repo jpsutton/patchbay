@@ -150,6 +150,12 @@ impl CodeManager {
         rx
     }
 
+    /// Tests: the agent's process group could not be confirmed stopped.
+    #[cfg(test)]
+    pub(crate) fn fail_group_stop(&self, id: &str) {
+        self.agents.lock().unwrap().get(id).unwrap().group_stop_failed.store(true, Ordering::SeqCst);
+    }
+
     #[cfg(test)]
     pub(crate) fn attach_test_worker(&self, id: &str) -> mpsc::UnboundedReceiver<AgentCmd> {
         let rx = self.attach_test_agent(id);
@@ -413,6 +419,8 @@ impl CodeManager {
                 let csid = code_session_id.to_owned();
                 Arc::new(move || db.get_code_session(&csid).ok().flatten().map(|s| s.permission_mode))
             },
+            // Read at each request: a scheduled run is open for this session (nobody can answer it).
+            unattended: crate::scheduler::unattended_now(db.clone(), csid.clone()),
             auto_approve: {
                 let db = db.clone();
                 let cwd = session.cwd.clone();

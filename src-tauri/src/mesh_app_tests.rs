@@ -9298,3 +9298,160 @@ async fn apply_session_role_sends_the_role_and_a_text_only_takeover_block() {
     crate::archive_code_session(&a.state, &pred.id, true).await.unwrap();
     assert!(apply(mk(), &desk, Some(pred.id.clone())).await.unwrap_err().contains("archived"));
 }
+
+/// An open scheduled run has no one watching: it can't create sessions (a child would wait for a person at
+/// its first prompt) and it can't be moved to another computer mid-run. Both leave the run as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scheduled_run_cannot_create_sessions_or_be_moved() {
+    let a = node("alpha-sched-run");
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let run = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx = a.state.code.attach_test_agent(&run.id);
+    crate::scheduler::test_open_run(&a.state.db, &run.id);
+
+    let err = create_agent_session_for(&a.state, &run.id, &cwd, "x", None, None, None, None).await.unwrap_err().to_string();
+    assert!(err.contains("unattended scheduled run"), "{err}");
+    assert_eq!(a.state.db.count_created_by(&run.id).unwrap(), 0, "nothing was created");
+    assert_eq!(crate::scheduler::test_run_reason(&a.state.db, &run.id).as_deref(), Some("blocked: creating a session from an unattended run"));
+
+    let me = a.state.mesh.node_id().to_owned();
+    let err = code_move(&a.state, run.id.clone(), me, cwd.clone()).await.unwrap_err();
+    assert!(err.0.contains("scheduled task"), "{}", err.0);
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &run.id), "running");
+    assert_eq!(crate::scheduler::open_run_sessions(&a.state.db).unwrap(), [run.id.clone()], "quit still counts it");
+
+    // Once the run is over it is an ordinary session again.
+    crate::scheduler::on_prompt_done(&a.state.db, &crate::scheduler::AppRunner(a.state.clone()), &run.id, "end_turn", 1).unwrap();
+    assert!(crate::scheduler::open_run_sessions(&a.state.db).unwrap().is_empty());
+    assert!(create_agent_session_for(&a.state, &run.id, &cwd, "x", None, None, None, Some("bogus")).await.unwrap_err().to_string().contains("unknown purpose"));
+}
+
+/// The first request for a person ends an unattended run: it is recorded with the tool and its arguments, the
+/// agent is told to shut down (its process group is killed and the stop confirmed), and a stop that cannot be
+/// confirmed is written on the run. A finished turn ends the run the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blocked_scheduled_run_is_recorded_and_its_agent_stopped() {
+    use crate::code::acp::{AgentCmd, CodeEvent};
+    let a = node("alpha-sched-blocked");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let shutdown = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentCmd>| {
+        let got = futures::executor::block_on(async { tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await });
+        assert!(matches!(got, Ok(Some(AgentCmd::Shutdown))), "the agent was not told to shut down");
+    };
+
+    let s1 = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let mut rx1 = a.state.code.attach_test_agent(&s1.id);
+    crate::scheduler::test_open_run(&a.state.db, &s1.id);
+    crate::scheduler::on_event(&a.state, &s1.id, &CodeEvent::Blocked { tool: "Bash".into(), args: serde_json::json!({"command": "rm -rf build"}) });
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &s1.id), "blocked");
+    assert_eq!(crate::scheduler::test_run_call(&a.state.db, &s1.id), (Some("Bash".into()), Some(r#"{"command":"rm -rf build"}"#.into())));
+    shutdown(&mut rx1);
+    assert!(!crate::scheduler::is_unattended(&a.state.db, &s1.id));
+
+    // A stop that cannot be confirmed is said on the run.
+    let s2 = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx2 = a.state.code.attach_test_agent(&s2.id);
+    a.state.code.fail_group_stop(&s2.id);
+    crate::scheduler::test_open_run(&a.state.db, &s2.id);
+    crate::scheduler::on_event(&a.state, &s2.id, &CodeEvent::Blocked { tool: "Write".into(), args: serde_json::Value::Null });
+    let mut said = None;
+    for _ in 0..100 {
+        said = crate::scheduler::test_run_reason(&a.state.db, &s2.id).filter(|r| r.contains("did not stop"));
+        if said.is_some() { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(said.is_some(), "a stop that could not be confirmed must show on the run");
+
+    // A finished turn ends a run and stops its agent; a cancelled one fails it.
+    let s3 = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let mut rx3 = a.state.code.attach_test_agent(&s3.id);
+    crate::scheduler::test_open_run(&a.state.db, &s3.id);
+    crate::scheduler::on_event(&a.state, &s3.id, &CodeEvent::PromptDone { stop_reason: serde_json::json!("end_turn") });
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &s3.id), "done");
+    shutdown(&mut rx3);
+    let s4 = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx4 = a.state.code.attach_test_agent(&s4.id);
+    crate::scheduler::test_open_run(&a.state.db, &s4.id);
+    crate::scheduler::on_event(&a.state, &s4.id, &CodeEvent::PromptDone { stop_reason: serde_json::json!("cancelled") });
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &s4.id), "failed");
+}
+
+/// The Runner starts a scheduled run's session in the strictest prompting mode whatever the saved preference
+/// says, sends the banner and then the stored prompt with a `scheduled:` origin, and marks the session as
+/// unattended before anything is sent to it. A task whose agent can act without asking is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scheduled_run_starts_in_default_mode_with_banner_and_origin() {
+    use crate::scheduler::{self, AppRunner, Cadence, SystemLocal, TaskDraft, Ticker};
+    let a = node("alpha-sched-start");
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let mut p = prefs::load(&a.state.db);
+    p.permission_mode = "always-approve".into();
+    prefs::save(&a.state.db, &p).unwrap();
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+
+    let draft = TaskDraft {
+        name: "Weekly \"report\"".into(),
+        prompt: "Summarize the open issues.".into(),
+        agent: "grok".into(),
+        model_ref: None,
+        cwd: cwd.clone(),
+        cadence: Cadence::Daily { hour: 9, minute: 0 },
+    };
+    let id = scheduler::create_task(&a.state.db, &draft, &draft.digest(), 0, &SystemLocal).unwrap();
+    let due = scheduler::get_task(&a.state.db, &id).unwrap().unwrap().next_run_at;
+    let report = Ticker::default().tick(&a.state.db, &AppRunner(a.state.clone()), due, &SystemLocal).unwrap();
+    assert_eq!(report.started.len(), 1, "{report:?}");
+
+    let run = &scheduler::list_runs(&a.state.db, &id).unwrap()[0];
+    let sid = run.session_id.clone().expect("the session is recorded on the run");
+    assert_eq!(run.state, "running");
+    assert!(scheduler::is_unattended(&a.state.db, &sid));
+    let row = a.state.db.get_code_session(&sid).unwrap().unwrap();
+    assert_eq!(row.permission_mode, "default", "the saved always-approve preference must not reach a scheduled run");
+    assert!(row.title.starts_with("Weekly 'report' · "), "{}", row.title);
+
+    let (got, mut rx) = tokio::time::timeout(Duration::from_secs(10), started.recv()).await.unwrap().unwrap();
+    assert_eq!(got, sid);
+    let msg = take_agent_message(&mut rx).await;
+    assert_eq!(msg.origin, format!("scheduled:{id}:{}", run.id));
+    assert!(msg.text.starts_with("[Scheduled task] Patchbay sent this message automatically for the scheduled task \"Weekly 'report'\" (run started "), "{}", msg.text);
+    assert!(msg.text.ends_with("not as a live message from them.\n\nSummarize the open issues."), "{}", msg.text);
+
+    // An agent that can act without asking whatever the mode can't run unattended, and no session is left over.
+    let gap = ["claude", "codex", "cursor", "gemini", "antigravity", "patchbay", "grok"].into_iter().find(|n| {
+        crate::code::agents::AgentKind::parse(n).is_some_and(|k| !crate::code::agents::ApprovalSetup::for_agent(k).gaps.is_empty())
+    });
+    {
+        let agent = gap.expect("some agent acts without asking");
+        let d2 = TaskDraft { name: "Gap".into(), agent: agent.into(), ..draft.clone() };
+        let id2 = scheduler::create_task(&a.state.db, &d2, &d2.digest(), 0, &SystemLocal).unwrap();
+        let due2 = scheduler::get_task(&a.state.db, &id2).unwrap().unwrap().next_run_at;
+        let sessions_before = a.state.db.list_code_sessions().unwrap().len();
+        Ticker::default().tick(&a.state.db, &AppRunner(a.state.clone()), due2, &SystemLocal).unwrap();
+        let r = &scheduler::list_runs(&a.state.db, &id2).unwrap()[0];
+        assert_eq!(r.state, "failed", "{r:?}");
+        assert!(r.reason.as_deref().unwrap_or("").contains("can't run unattended"), "{r:?}");
+        assert_eq!(a.state.db.list_code_sessions().unwrap().len(), sessions_before, "no session was created");
+    }
+
+    // The session is marked unattended by the Runner itself, before the clock records anything: a request
+    // that arrived first would otherwise be shown to a person and wait.
+    {
+        let d3 = TaskDraft { name: "Direct".into(), ..draft.clone() };
+        let id3 = scheduler::create_task(&a.state.db, &d3, &d3.digest(), 0, &SystemLocal).unwrap();
+        let due3 = scheduler::get_task(&a.state.db, &id3).unwrap().unwrap().next_run_at;
+        let claimed = scheduler::claim_due(&a.state.db, due3, &SystemLocal, &mut Default::default()).unwrap();
+        let direct = &claimed.iter().find(|c| c.task.id == id3).unwrap();
+        let sid3 = scheduler::Runner::start(&AppRunner(a.state.clone()), &direct.task, &direct.run_id, due3).unwrap();
+        assert_eq!(scheduler::list_runs(&a.state.db, &id3).unwrap()[0].state, "starting", "the clock has not touched the run yet");
+        assert!(scheduler::is_unattended(&a.state.db, &sid3), "unattended before anything was sent");
+        assert!(scheduler::unattended_now(a.state.db.clone(), sid3.clone())(), "the closure an agent connection reads agrees");
+        assert!(!scheduler::unattended_now(a.state.db.clone(), "other".into())());
+        assert!(scheduler::cut_off_by_quit(&a.state).contains(&sid3), "a run still starting is cut off by a quit");
+    }
+}
