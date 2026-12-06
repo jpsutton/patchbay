@@ -778,7 +778,7 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(distinct_dirs([a.to_path_buf(), empty.to_path_buf(), alias, a.clone()]), [a]);
         #[cfg(not(unix))]
-        assert_eq!(distinct_dirs([a.clone(), empty, a.clone()]), [a]);
+        assert_eq!(distinct_dirs([a.clone(), empty.to_path_buf(), a.clone()]), [a]);
     }
 
     /// A Code session for the fixture session `s1` of a config dir (its folder is `-work-proj`).
