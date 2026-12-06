@@ -57,6 +57,7 @@ A role has:
 - `name`, and a `standing` flag. Standing seats (coordinator, advisor, lead) stay until the user retires
   them. Task seats (workers) are released when their item closes.
 - `instructions`: markdown. The role's job, what it may and may not do, how it reports.
+- `library_role_id` (optional, your own roles only): points at a standalone library role (Settings > Roles). Linking copies the library prompt into `instructions` as the fallback. A member resolves the library's current prompt once, at its first instructions (start or restart), and keeps it until restarted, so a synced library edit never changes a running seat. A deleted library role falls back to the saved text. Only the prompt is used: caps, standing and reports_to stay on the team role, and the library's takeover flag does nothing for a seat.
 - Capabilities, checked by the team tools (not by trusting the instructions):
   - `writes_items`: may create and change items. Default: coordinator only.
   - `dispatches`: may start worker sessions and assign items. Default: coordinator only.
