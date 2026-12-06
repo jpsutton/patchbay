@@ -1278,7 +1278,7 @@ mod tests {
         crate::test_support::raise_fd_limit();
         let dir = crate::test_support::short_dir(tag);
         let events: server::Events = tokio::sync::broadcast::channel(64).0;
-        let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
+        let state = crate::open_state(dir.to_path_buf(), server::ui_sink(events.clone())).unwrap();
         server::start(state.clone(), events.clone(), &dir).unwrap();
         let on_event: client::EventSink = std::sync::Arc::new(|_, _| {});
         // As DaemonLink opens it: a daemon owner is accepted without `accept_app`.
@@ -1417,7 +1417,7 @@ mod tests {
         const ERROR_PIPE_BUSY: i32 = 231;
         let dir = crate::test_support::short_dir("ipc-pipe-acl");
         let events: server::Events = tokio::sync::broadcast::channel(64).0;
-        let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
+        let state = crate::open_state(dir.to_path_buf(), server::ui_sink(events.clone())).unwrap();
         server::start(state.clone(), events.clone(), &dir).unwrap();
         let name = pipe_name(&dir);
         // A client opens whichever instance is free; the server makes the next one behind it, so a
@@ -1476,7 +1476,7 @@ mod tests {
 
         let dir = crate::test_support::short_dir("ipc-pipe-ok");
         let events: server::Events = tokio::sync::broadcast::channel(64).0;
-        let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
+        let state = crate::open_state(dir.to_path_buf(), server::ui_sink(events.clone())).unwrap();
         server::start(state.clone(), events.clone(), &dir).unwrap();
         let conn = client::Conn::open(&dir, true, Arc::new(|_, _| {}), || {}).await.unwrap();
         let no_chans: crate::api::ChanFactory = Arc::new(|_| None);
@@ -1496,7 +1496,7 @@ mod tests {
 
         let dir = crate::test_support::short_dir("ipc-pipe-squat");
         let events: server::Events = tokio::sync::broadcast::channel(64).0;
-        let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
+        let state = crate::open_state(dir.to_path_buf(), server::ui_sink(events.clone())).unwrap();
         let squatter = ServerOptions::new().first_pipe_instance(true).create(pipe_name(&dir)).unwrap();
         std::fs::write(dir.join(TOKEN_FILE), "stale").unwrap();
         assert!(server::start(state.clone(), events.clone(), &dir).is_err());
@@ -1602,7 +1602,7 @@ mod tests {
         crate::test_support::raise_fd_limit();
         let dir = crate::test_support::short_dir("ipc-daemon-all");
         let events: server::Events = tokio::sync::broadcast::channel(64).0;
-        let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
+        let state = crate::open_state(dir.to_path_buf(), server::ui_sink(events.clone())).unwrap();
         server::start(state.clone(), events.clone(), &dir).unwrap();
         let conn = client::Conn::open(&dir, true, Arc::new(|_, _| {}), || {}).await.unwrap();
         let no_chans: crate::api::ChanFactory = Arc::new(|_| None);
@@ -1628,7 +1628,7 @@ mod tests {
         crate::test_support::raise_fd_limit();
         let dir = crate::test_support::short_dir("ipc");
         let events: server::Events = tokio::sync::broadcast::channel(64).0;
-        let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
+        let state = crate::open_state(dir.to_path_buf(), server::ui_sink(events.clone())).unwrap();
         server::start(state.clone(), events.clone(), &dir).unwrap();
 
         let got = Arc::new(Mutex::new(Vec::new()));
