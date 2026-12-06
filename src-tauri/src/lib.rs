@@ -31,10 +31,12 @@ pub mod panic_log;
 mod portal_shortcuts;
 mod prefs;
 mod providers;
+mod scheduler;
 mod secret_vault;
 pub mod shares;
 mod session_status;
 mod speech;
+mod roles;
 mod teams;
 mod transcript_search;
 mod terminal;
@@ -68,6 +70,7 @@ use crate::db::{
     PermissionRule, Prompt, Provider, SearchHit, SidebarEntry, new_id,
 };
 use crate::mesh::Mesh;
+use crate::roles::{apply_session_role, delete_library_role, list_library_roles, restart_session_with_role, save_library_role, set_session_role};
 use crate::teams::{team_board, team_decision_answer, team_restart_member, delete_role, delete_template, save_role, save_template, team_session_roles, create_team, list_roles, list_team_templates, list_teams, team_archive, team_attach, team_detach, team_detail};
 use crate::terminal::{TermEvent, TerminalManager};
 
@@ -4005,12 +4008,20 @@ async fn code_kill_shell(state: &AppState, id: String, shell_id: String) -> CmdR
 
 async fn code_set_model_local(state: &AppState, id: &str, model_id: String) -> anyhow::Result<()> {
     ensure_local_host(state, id)?;
-    state.code.set_model(id, model_id.clone()).await?;
     let session = state.db.get_code_session(id)?;
     let patchbay_models = session
         .as_ref()
         .and_then(|s| code::agents::AgentKind::parse(&s.agent))
         .is_some_and(|k| k.uses_patchbay_models());
+    // A session whose model is gone (its provider was removed) never launches, so there is no agent to ask:
+    // the catalog model is saved and the next launch uses it.
+    if patchbay_models && !state.code.is_running(id) {
+        let r = code::grok_config::model_ref_from_key(&model_id).filter(|r| state.db.get_model(r).ok().flatten().is_some());
+        let r = r.ok_or_else(|| anyhow::anyhow!("unknown model {model_id}"))?;
+        state.db.update_code_session(id, None, None, Some(r))?;
+        return Ok(());
+    }
+    state.code.set_model(id, model_id.clone()).await?;
     if patchbay_models {
         if let Some(r) = code::grok_config::model_ref_from_key(&model_id) {
             state.db.update_code_session(id, None, None, Some(r))?;

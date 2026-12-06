@@ -1900,6 +1900,15 @@ time.sleep(3600)
     }
 
     #[test]
+    fn no_tool_reaches_scheduled_tasks() {
+        for can_steer in [true, false] {
+            let list = tools_list_for(can_steer);
+            let names: Vec<_> = list["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
+            assert!(names.iter().all(|n| !n.contains("schedul")), "{names:?}");
+        }
+    }
+
+    #[test]
     fn tools_list_offers_create_agent_session_in_both_modes() {
         for can_steer in [true, false] {
             let list = tools_list_for(can_steer);

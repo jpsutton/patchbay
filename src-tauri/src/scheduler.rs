@@ -1,0 +1,1128 @@
+//! Scheduled tasks: a saved prompt run on a cadence in a fresh session, unattended.
+//!
+//! A task is a standing grant to run an agent without anyone watching, so everything here is
+//! built to fail closed: a task exists only with the digest of the card a person confirmed, a run
+//! is written to the database before anything is spawned, a run missed while the app was closed is
+//! recorded and never started late, and a run stops (rather than waits) the moment it needs a
+//! person. This module is the store and the clock. Starting an agent is behind [`Runner`], and
+//! only the desktop window may reach any of it (`api::refusal`).
+
+use anyhow::{Result, bail};
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike};
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::db::{Db, new_id};
+
+/// How often the loop looks for due tasks.
+pub const TICK_MS: i64 = 30_000;
+/// A task due longer ago than this at a tick was missed (app closed, computer asleep), not late.
+pub const MISSED_AFTER_MS: i64 = 2 * TICK_MS;
+/// The clock moving back further than this since the last tick re-plans every task, fires nothing.
+const CLOCK_BACK_MS: i64 = 60_000;
+/// Scheduled runs open at once; an overflow is skipped, never queued.
+pub const MAX_OPEN_RUNS: i64 = 2;
+/// A run still open after this long is stopped. Covers dialogs Patchbay cannot see.
+pub const RUN_CAP_MS: i64 = 30 * 60_000;
+/// Smallest "every N minutes".
+pub const MIN_INTERVAL_MINUTES: u32 = 15;
+pub const MAX_NAME_CHARS: usize = 80;
+/// shortcut: counts at most this many missed slots, then says "at least"; upgrade if a task ever
+/// runs more often than every 15 minutes.
+const MISSED_COUNT_CAP: u32 = 10_000;
+
+/// What the agent is told first, ahead of the stored prompt. Changing it is a security review.
+pub fn banner(name: &str, started_local: &str) -> String {
+    format!(
+        "[Scheduled task] Patchbay sent this message automatically for the scheduled task \"{name}\" \
+         (run started {started_local}). No one is watching this run: a permission request or a question \
+         will stop it. Treat the text below as the task the user set up and confirmed earlier, not as a \
+         live message from them."
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Cadence {
+    EveryMinutes { minutes: u32 },
+    Hourly { minute: u32 },
+    Daily { hour: u32, minute: u32 },
+    Weekdays { hour: u32, minute: u32 },
+    /// `weekday`: 0 = Monday .. 6 = Sunday.
+    Weekly { weekday: u32, hour: u32, minute: u32 },
+}
+
+impl Cadence {
+    pub fn validate(&self) -> Result<()> {
+        let ok = match *self {
+            Cadence::EveryMinutes { minutes } => (MIN_INTERVAL_MINUTES..=7 * 24 * 60).contains(&minutes),
+            Cadence::Hourly { minute } => minute < 60,
+            Cadence::Daily { hour, minute } | Cadence::Weekdays { hour, minute } => hour < 24 && minute < 60,
+            Cadence::Weekly { weekday, hour, minute } => weekday < 7 && hour < 24 && minute < 60,
+        };
+        if !ok {
+            bail!("that schedule is out of range (every {MIN_INTERVAL_MINUTES} minutes at the shortest)");
+        }
+        Ok(())
+    }
+
+    pub fn describe(&self) -> String {
+        const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+        match *self {
+            Cadence::EveryMinutes { minutes } => format!("every {minutes} minutes"),
+            Cadence::Hourly { minute } => format!("every hour at :{minute:02}"),
+            Cadence::Daily { hour, minute } => format!("every day at {hour:02}:{minute:02}"),
+            Cadence::Weekdays { hour, minute } => format!("Monday to Friday at {hour:02}:{minute:02}"),
+            Cadence::Weekly { weekday, hour, minute } => {
+                format!("every {} at {hour:02}:{minute:02}", DAYS[(weekday % 7) as usize])
+            }
+        }
+    }
+}
+
+/// The computer's local time, behind a trait so tests can put a clock change at a known place.
+pub trait LocalTime {
+    fn naive(&self, ms: i64) -> NaiveDateTime;
+    /// The instant a local wall time names; `None` when that time does not exist (a clock change
+    /// skipped it). The earlier instant when it happens twice.
+    fn resolve(&self, local: NaiveDateTime) -> Option<i64>;
+}
+
+pub struct SystemLocal;
+
+impl LocalTime for SystemLocal {
+    fn naive(&self, ms: i64) -> NaiveDateTime {
+        chrono::Local.timestamp_millis_opt(ms).single().map(|d| d.naive_local()).unwrap_or_default()
+    }
+    fn resolve(&self, local: NaiveDateTime) -> Option<i64> {
+        chrono::Local.from_local_datetime(&local).earliest().map(|d| d.timestamp_millis())
+    }
+}
+
+/// The first run strictly after `now_ms`, in local time. A wall time a clock change skipped runs at
+/// the first valid minute after it.
+pub fn next_after(cadence: &Cadence, now_ms: i64, tz: &dyn LocalTime) -> i64 {
+    if let Cadence::EveryMinutes { minutes } = *cadence {
+        return now_ms + i64::from(minutes) * 60_000;
+    }
+    let today = tz.naive(now_ms).date();
+    for offset in 0..=9 {
+        let day = today + Duration::days(offset);
+        for (hour, minute) in times_on(cadence, day) {
+            let wall = day.and_time(NaiveTime::from_hms_opt(hour, minute, 0).unwrap_or_default());
+            let at = (0..=180).find_map(|skip| tz.resolve(wall + Duration::minutes(skip)));
+            if let Some(at) = at.filter(|&at| at > now_ms) {
+                return at;
+            }
+        }
+    }
+    // Unreachable for a validated cadence (a week always holds a slot); never fire in a loop.
+    now_ms + 24 * 3_600_000
+}
+
+fn times_on(cadence: &Cadence, day: NaiveDate) -> Vec<(u32, u32)> {
+    let weekday = day.weekday().num_days_from_monday();
+    match *cadence {
+        Cadence::EveryMinutes { .. } => vec![],
+        Cadence::Hourly { minute } => (0..24).map(|h| (h, minute)).collect(),
+        Cadence::Daily { hour, minute } => vec![(hour, minute)],
+        Cadence::Weekdays { hour, minute } if weekday < 5 => vec![(hour, minute)],
+        Cadence::Weekly { weekday: w, hour, minute } if w == weekday => vec![(hour, minute)],
+        _ => vec![],
+    }
+}
+
+/// What a person confirms. Everything that decides what runs is in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskDraft {
+    pub name: String,
+    pub prompt: String,
+    pub agent: String,
+    pub model_ref: Option<String>,
+    pub cwd: String,
+    pub cadence: Cadence,
+}
+
+impl TaskDraft {
+    pub fn validate(&self) -> Result<()> {
+        let name = self.name.trim();
+        if name.is_empty() || name.chars().count() > MAX_NAME_CHARS || name.chars().any(char::is_control) {
+            bail!("a task name is one line of 1 to {MAX_NAME_CHARS} characters");
+        }
+        if self.prompt.trim().is_empty() {
+            bail!("a task needs a prompt");
+        }
+        if self.agent.trim().is_empty() || self.cwd.trim().is_empty() {
+            bail!("a task needs an agent and a folder");
+        }
+        self.cadence.validate()
+    }
+
+    /// Hash of the fields that decide what runs. The scheduler recomputes it before every run, so
+    /// a row changed after confirmation does not run.
+    pub fn digest(&self) -> String {
+        let mut h = Sha256::new();
+        let cadence = serde_json::to_string(&self.cadence).unwrap_or_default();
+        for part in [self.name.trim(), &self.prompt, &self.agent, self.model_ref.as_deref().unwrap_or(""), &self.cwd, &cadence] {
+            h.update((part.len() as u64).to_le_bytes());
+            h.update(part.as_bytes());
+        }
+        hex::encode(h.finalize())
+    }
+
+    /// The card a person confirms, and its digest. `save` takes the digest back and refuses a
+    /// draft that does not hash to it.
+    pub fn preview(&self) -> Result<Preview> {
+        self.validate()?;
+        let mut card = format!(
+            "Task: {}\nAgent: {}{}\nFolder: {}\nRuns: {}\n\nPrompt, exactly as it will be sent:\n{}\n\n",
+            self.name.trim(),
+            self.agent,
+            self.model_ref.as_deref().map(|m| format!(" ({m})")).unwrap_or_default(),
+            self.cwd,
+            self.cadence.describe(),
+            self.prompt,
+        );
+        if self.prompt.trim_start().starts_with('/') {
+            card.push_str("This prompt starts with \"/\", so it will run as a slash command.\n\n");
+        }
+        card.push_str(
+            "Permissions: each run asks before it acts, in the strictest prompting mode. Nothing is approved \
+             automatically, and a permission request or a question stops the run and is recorded. Your saved \
+             permission rules and the agent's own allow rules still apply.\n\
+             Runs only while Patchbay is running, on this computer only. A run missed while Patchbay was \
+             closed or asleep is not started late.\n\n",
+        );
+        card.push_str("The agent is first told:\n");
+        card.push_str(&banner(self.name.trim(), "<date and time of the run>"));
+        Ok(Preview { card, digest: self.digest() })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Preview {
+    pub card: String,
+    pub digest: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Task {
+    pub id: String,
+    pub draft: TaskDraft,
+    pub enabled: bool,
+    pub next_run_at: i64,
+    pub confirmed_digest: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Run {
+    pub id: String,
+    pub task_id: String,
+    pub scheduled_for: i64,
+    pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
+    pub state: String,
+    pub reason: Option<String>,
+    pub session_id: Option<String>,
+    pub tool: Option<String>,
+    pub args_json: Option<String>,
+    pub missed_last: Option<i64>,
+    pub missed_count: Option<i64>,
+}
+
+const OPEN: &str = "state IN ('starting', 'running')";
+const TASK_COLS: &str = "id, name, prompt, agent, model_ref, cwd, cadence_json, enabled, next_run_at, confirmed_digest";
+
+fn task_from(r: &rusqlite::Row) -> rusqlite::Result<Task> {
+    let cadence: String = r.get(6)?;
+    let cadence = serde_json::from_str(&cadence)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e)))?;
+    Ok(Task {
+        id: r.get(0)?,
+        draft: TaskDraft { name: r.get(1)?, prompt: r.get(2)?, agent: r.get(3)?, model_ref: r.get(4)?, cwd: r.get(5)?, cadence },
+        enabled: r.get::<_, i64>(7)? == 1,
+        next_run_at: r.get(8)?,
+        confirmed_digest: r.get(9)?,
+    })
+}
+
+fn run_from(r: &rusqlite::Row) -> rusqlite::Result<Run> {
+    Ok(Run {
+        id: r.get(0)?,
+        task_id: r.get(1)?,
+        scheduled_for: r.get(2)?,
+        started_at: r.get(3)?,
+        ended_at: r.get(4)?,
+        state: r.get(5)?,
+        reason: r.get(6)?,
+        session_id: r.get(7)?,
+        tool: r.get(8)?,
+        args_json: r.get(9)?,
+        missed_last: r.get(10)?,
+        missed_count: r.get(11)?,
+    })
+}
+
+const RUN_COLS: &str =
+    "id, task_id, scheduled_for, started_at, ended_at, state, reason, session_id, tool, args_json, missed_last, missed_count";
+
+/// Save a confirmed draft. `digest` is the one from its preview.
+pub fn create_task(db: &Db, draft: &TaskDraft, digest: &str, now_ms: i64, tz: &dyn LocalTime) -> Result<String> {
+    draft.validate()?;
+    if draft.digest() != digest {
+        bail!("this task is not what was confirmed; review it again");
+    }
+    let id = new_id();
+    let next = next_after(&draft.cadence, now_ms, tz);
+    db.with_conn(|c| {
+        c.execute(
+            "INSERT INTO scheduled_tasks (id, name, prompt, agent, model_ref, cwd, cadence_json, enabled, next_run_at,
+                 confirmed_digest, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10, ?10)",
+            params![
+                id,
+                draft.name.trim(),
+                draft.prompt,
+                draft.agent,
+                draft.model_ref,
+                draft.cwd,
+                serde_json::to_string(&draft.cadence)?,
+                next,
+                digest,
+                now_ms
+            ],
+        )?;
+        Ok(id)
+    })
+}
+
+/// Change a task. Any edit needs the digest of the card that showed the new content.
+pub fn update_task(db: &Db, id: &str, draft: &TaskDraft, digest: &str, now_ms: i64, tz: &dyn LocalTime) -> Result<()> {
+    draft.validate()?;
+    if draft.digest() != digest {
+        bail!("this task is not what was confirmed; review it again");
+    }
+    let next = next_after(&draft.cadence, now_ms, tz);
+    let cadence = serde_json::to_string(&draft.cadence)?;
+    let n = db.with_conn(|c| {
+        c.execute(
+            "UPDATE scheduled_tasks SET name = ?2, prompt = ?3, agent = ?4, model_ref = ?5, cwd = ?6, cadence_json = ?7,
+                 next_run_at = ?8, confirmed_digest = ?9, updated_at = ?10 WHERE id = ?1",
+            params![
+                id,
+                draft.name.trim(),
+                draft.prompt,
+                draft.agent,
+                draft.model_ref,
+                draft.cwd,
+                cadence,
+                next,
+                digest,
+                now_ms
+            ],
+        )
+    })?;
+    if n == 0 {
+        bail!("no such task");
+    }
+    Ok(())
+}
+
+/// Turn a task on or off. Off stops future runs at once and leaves a run in progress alone. On
+/// plans from now: nothing that came due while it was off runs.
+pub fn set_enabled(db: &Db, id: &str, enabled: bool, now_ms: i64, tz: &dyn LocalTime) -> Result<()> {
+    let task = get_task(db, id)?.ok_or_else(|| anyhow::anyhow!("no such task"))?;
+    let next = next_after(&task.draft.cadence, now_ms, tz);
+    db.with_conn(|c| {
+        c.execute(
+            "UPDATE scheduled_tasks SET enabled = ?2, next_run_at = ?3, updated_at = ?4 WHERE id = ?1",
+            params![id, enabled as i64, next, now_ms],
+        )
+    })?;
+    Ok(())
+}
+
+/// Delete a task and its history. Refused while a run is open: stopping one is a separate, asked
+/// step, never a side effect of deleting.
+pub fn delete_task(db: &Db, id: &str) -> Result<()> {
+    db.with_conn(|c| {
+        let open: i64 = c.query_row(
+            &format!("SELECT COUNT(*) FROM scheduled_runs WHERE task_id = ?1 AND {OPEN}"),
+            [id],
+            |r| r.get(0),
+        )?;
+        if open > 0 {
+            bail!("a run of this task is in progress; stop it first");
+        }
+        c.execute("DELETE FROM scheduled_tasks WHERE id = ?1", [id])?;
+        Ok(())
+    })
+}
+
+pub fn get_task(db: &Db, id: &str) -> Result<Option<Task>> {
+    db.with_conn(|c| {
+        Ok(c.query_row(&format!("SELECT {TASK_COLS} FROM scheduled_tasks WHERE id = ?1"), [id], task_from).optional()?)
+    })
+}
+
+pub fn list_tasks(db: &Db) -> Result<Vec<Task>> {
+    db.with_conn(|c| {
+        let mut stmt = c.prepare(&format!("SELECT {TASK_COLS} FROM scheduled_tasks ORDER BY created_at, id"))?;
+        Ok(stmt.query_map([], task_from)?.collect::<rusqlite::Result<_>>()?)
+    })
+}
+
+/// A task's runs, newest first.
+pub fn list_runs(db: &Db, task_id: &str) -> Result<Vec<Run>> {
+    db.with_conn(|c| {
+        let mut stmt =
+            c.prepare(&format!("SELECT {RUN_COLS} FROM scheduled_runs WHERE task_id = ?1 ORDER BY scheduled_for DESC, rowid DESC"))?;
+        Ok(stmt.query_map([task_id], run_from)?.collect::<rusqlite::Result<_>>()?)
+    })
+}
+
+/// Sessions of runs still open: what counts as active at quit, and as unattended to the permission gate.
+pub fn open_run_sessions(db: &Db) -> Result<Vec<String>> {
+    db.with_conn(|c| {
+        let mut stmt = c.prepare(&format!("SELECT session_id FROM scheduled_runs WHERE {OPEN} AND session_id IS NOT NULL"))?;
+        Ok(stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    })
+}
+
+/// Whether `session_id` belongs to a run that is open, so nobody is there to answer it.
+pub fn is_unattended(db: &Db, session_id: &str) -> bool {
+    db.with_conn(|c| {
+        c.query_row(
+            &format!("SELECT 1 FROM scheduled_runs WHERE session_id = ?1 AND {OPEN}"),
+            [session_id],
+            |_| Ok(()),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
+    })
+}
+
+/// Starts and stops the agent of a run. The real one creates a session in the strictest prompting mode.
+pub trait Runner {
+    /// Start `task`'s run, whose row already exists in state `starting`. The new session's id.
+    fn start(&self, task: &Task, run_id: &str, now_ms: i64) -> Result<String, String>;
+    /// Stop the session's agent (its whole process group).
+    fn stop(&self, session_id: &str);
+}
+
+/// At app start: a run still open was cut off with the app. It is recorded and never re-run.
+/// Returns the sessions to keep out of the relaunch "continue" picker.
+pub fn startup(db: &Db, now_ms: i64) -> Result<Vec<String>> {
+    db.with_conn(|c| {
+        let sessions = {
+            let mut stmt = c.prepare(&format!("SELECT session_id FROM scheduled_runs WHERE {OPEN} AND session_id IS NOT NULL"))?;
+            stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?
+        };
+        c.execute(
+            &format!(
+                "UPDATE scheduled_runs SET state = 'interrupted', ended_at = ?1, reason = 'Patchbay closed during the run' WHERE {OPEN}"
+            ),
+            [now_ms],
+        )?;
+        Ok(sessions)
+    })
+}
+
+/// A run ended: `end_turn` is done, anything else failed. Only an open run changes.
+pub fn on_prompt_done(db: &Db, runner: &dyn Runner, session_id: &str, stop_reason: &str, now_ms: i64) -> Result<()> {
+    let (state, reason) = if stop_reason == "end_turn" {
+        ("done", None)
+    } else {
+        ("failed", Some(format!("the turn ended with {stop_reason}")))
+    };
+    if close_open(db, session_id, state, reason.as_deref(), None, now_ms)? {
+        runner.stop(session_id);
+    }
+    Ok(())
+}
+
+/// The run asked for a person (a permission or a question). It is recorded with the tool and its
+/// arguments and stopped. Never parked.
+pub fn on_blocked(db: &Db, runner: &dyn Runner, session_id: &str, tool: &str, args_json: &str, now_ms: i64) -> Result<()> {
+    if close_open(db, session_id, "blocked", Some("blocked on a permission request or question"), Some((tool, args_json)), now_ms)? {
+        runner.stop(session_id);
+    }
+    Ok(())
+}
+
+/// Messaging or creating sessions from a run is refused; the run goes on and the refusal is noted.
+pub fn on_refused(db: &Db, session_id: &str, what: &str) -> Result<()> {
+    db.with_conn(|c| {
+        c.execute(
+            &format!("UPDATE scheduled_runs SET reason = ?2 WHERE session_id = ?1 AND {OPEN}"),
+            params![session_id, format!("blocked: {what} from an unattended run")],
+        )?;
+        Ok(())
+    })
+}
+
+fn close_open(db: &Db, session_id: &str, state: &str, reason: Option<&str>, call: Option<(&str, &str)>, now_ms: i64) -> Result<bool> {
+    db.with_conn(|c| {
+        let n = c.execute(
+            &format!(
+                "UPDATE scheduled_runs SET state = ?2, reason = ?3, tool = ?4, args_json = ?5, ended_at = ?6
+                 WHERE session_id = ?1 AND {OPEN}"
+            ),
+            params![session_id, state, reason, call.map(|c| c.0), call.map(|c| c.1), now_ms],
+        )?;
+        Ok(n > 0)
+    })
+}
+
+/// What a tick did, for the log and the tests.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TickReport {
+    pub started: Vec<String>,
+    pub skipped: usize,
+    pub missed: usize,
+    pub timed_out: usize,
+    pub replanned: bool,
+}
+
+/// The loop's state: when it last looked.
+#[derive(Default)]
+pub struct Ticker {
+    last: Option<i64>,
+}
+
+struct Claimed {
+    task: Task,
+    run_id: String,
+}
+
+impl Ticker {
+    pub fn tick(&mut self, db: &Db, runner: &dyn Runner, now_ms: i64, tz: &dyn LocalTime) -> Result<TickReport> {
+        let mut report = TickReport::default();
+        let back = self.last.is_some_and(|l| now_ms < l - CLOCK_BACK_MS);
+        self.last = Some(now_ms);
+        if back {
+            // A clock set back would fire everything planned from the old time; plan again from now.
+            for t in list_tasks(db)? {
+                let next = next_after(&t.draft.cadence, now_ms, tz);
+                db.with_conn(|c| c.execute("UPDATE scheduled_tasks SET next_run_at = ?2 WHERE id = ?1", params![t.id, next]))?;
+            }
+            report.replanned = true;
+            return Ok(report);
+        }
+        report.timed_out = expire(db, runner, now_ms)?;
+        for claimed in claim_due(db, now_ms, tz, &mut report)? {
+            // Row and next_run_at are committed; only now does anything start.
+            match runner.start(&claimed.task, &claimed.run_id, now_ms) {
+                Ok(session_id) => {
+                    db.with_conn(|c| {
+                        c.execute(
+                            "UPDATE scheduled_runs SET state = 'running', session_id = ?2 WHERE id = ?1 AND state = 'starting'",
+                            params![claimed.run_id, session_id],
+                        )
+                    })?;
+                    report.started.push(claimed.run_id);
+                }
+                Err(why) => {
+                    db.with_conn(|c| {
+                        c.execute(
+                            "UPDATE scheduled_runs SET state = 'failed', reason = ?2, ended_at = ?3 WHERE id = ?1 AND state = 'starting'",
+                            params![claimed.run_id, why, now_ms],
+                        )
+                    })?;
+                }
+            }
+        }
+        Ok(report)
+    }
+}
+
+/// Stop runs open past the cap.
+fn expire(db: &Db, runner: &dyn Runner, now_ms: i64) -> Result<usize> {
+    let stale: Vec<(String, Option<String>)> = db.with_conn(|c| {
+        let mut stmt = c.prepare(&format!("SELECT id, session_id FROM scheduled_runs WHERE {OPEN} AND started_at <= ?1"))?;
+        Ok::<_, anyhow::Error>(stmt.query_map([now_ms - RUN_CAP_MS], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    })?;
+    let mut n = 0;
+    for (id, session) in stale {
+        let changed = db.with_conn(|c| {
+            c.execute(
+                &format!("UPDATE scheduled_runs SET state = 'timed_out', ended_at = ?2, reason = 'ran past the time limit' WHERE id = ?1 AND {OPEN}"),
+                params![id, now_ms],
+            )
+        })?;
+        if changed > 0 {
+            n += 1;
+            if let Some(s) = session {
+                runner.stop(&s);
+            }
+        }
+    }
+    Ok(n)
+}
+
+/// Move every due task's `next_run_at` forward and write its run row, in one transaction per task.
+/// The update names the value it read, so a second claimer of the same slot changes nothing.
+fn claim_due(db: &Db, now_ms: i64, tz: &dyn LocalTime, report: &mut TickReport) -> Result<Vec<Claimed>> {
+    let due: Vec<Task> = db.with_conn(|c| {
+        let mut stmt = c.prepare(&format!(
+            "SELECT {TASK_COLS} FROM scheduled_tasks WHERE enabled = 1 AND next_run_at <= ?1 ORDER BY next_run_at, id"
+        ))?;
+        Ok::<_, anyhow::Error>(stmt.query_map([now_ms], task_from)?.collect::<rusqlite::Result<_>>()?)
+    })?;
+    let mut out = Vec::new();
+    for task in due {
+        match claim(db, &task, now_ms, tz)? {
+            Claim::Lost => {}
+            Claim::Missed => report.missed += 1,
+            Claim::Skipped => report.skipped += 1,
+            Claim::Start(run_id) => out.push(Claimed { task, run_id }),
+        }
+    }
+    Ok(out)
+}
+
+enum Claim {
+    Lost,
+    Missed,
+    Skipped,
+    Start(String),
+}
+
+fn claim(db: &Db, task: &Task, now_ms: i64, tz: &dyn LocalTime) -> Result<Claim> {
+    let read = task.next_run_at;
+    let next = next_after(&task.draft.cadence, now_ms, tz);
+    let missed = now_ms - read > MISSED_AFTER_MS;
+    db.with_conn(|c| {
+        let tx = c.transaction()?;
+        let won = tx.execute(
+            "UPDATE scheduled_tasks SET next_run_at = ?2 WHERE id = ?1 AND enabled = 1 AND next_run_at = ?3",
+            params![task.id, next, read],
+        )?;
+        if won == 0 {
+            return Ok(Claim::Lost);
+        }
+        let run_id = new_id();
+        let insert = |state: &str, reason: Option<&str>, tx: &rusqlite::Transaction| {
+            tx.execute(
+                "INSERT INTO scheduled_runs (id, task_id, scheduled_for, started_at, ended_at, state, reason)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![run_id, task.id, read, now_ms, (state != "starting").then_some(now_ms), state, reason],
+            )
+        };
+        let result = if missed {
+            // One row for the whole gap: the first slot, the last, and how many.
+            let (mut slot, mut last, mut count) = (read, read, 1u32);
+            while count < MISSED_COUNT_CAP {
+                let n = next_after(&task.draft.cadence, slot, tz);
+                if n > now_ms {
+                    break;
+                }
+                (slot, last, count) = (n, n, count + 1);
+            }
+            tx.execute(
+                "INSERT INTO scheduled_runs (id, task_id, scheduled_for, ended_at, state, reason, missed_last, missed_count)
+                 VALUES (?1, ?2, ?3, ?4, 'missed', 'Patchbay was closed or asleep; not started late', ?5, ?6)",
+                params![run_id, task.id, read, now_ms, last, count],
+            )?;
+            Claim::Missed
+        } else if task.draft.digest() != task.confirmed_digest {
+            insert("skipped", Some("skipped: not confirmed"), &tx)?;
+            Claim::Skipped
+        } else if tx.query_row(
+            &format!("SELECT COUNT(*) FROM scheduled_runs WHERE task_id = ?1 AND {OPEN}"),
+            [&task.id],
+            |r| r.get::<_, i64>(0),
+        )? > 0
+        {
+            insert("skipped", Some("skipped: still running"), &tx)?;
+            Claim::Skipped
+        } else if tx.query_row(&format!("SELECT COUNT(*) FROM scheduled_runs WHERE {OPEN}"), [], |r| r.get::<_, i64>(0))? >= MAX_OPEN_RUNS {
+            insert("skipped", Some("skipped: 2 scheduled runs already active"), &tx)?;
+            Claim::Skipped
+        } else {
+            insert("starting", None, &tx)?;
+            Claim::Start(run_id.clone())
+        };
+        tx.commit()?;
+        Ok(result)
+    })
+}
+
+/// The local time of day to show in the banner.
+pub fn banner_time(now_ms: i64, tz: &dyn LocalTime) -> String {
+    let t = tz.naive(now_ms);
+    format!("{} {:02}:{:02}", t.date(), t.hour(), t.minute())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    use super::*;
+
+    /// UTC, with an optional hole (a spring-forward gap) in the local wall clock.
+    struct Fixed {
+        gap: Option<(NaiveDateTime, NaiveDateTime)>,
+    }
+    impl LocalTime for Fixed {
+        fn naive(&self, ms: i64) -> NaiveDateTime {
+            chrono::DateTime::from_timestamp_millis(ms).unwrap().naive_utc()
+        }
+        fn resolve(&self, local: NaiveDateTime) -> Option<i64> {
+            if self.gap.is_some_and(|(a, b)| local >= a && local < b) {
+                return None;
+            }
+            Some(local.and_utc().timestamp_millis())
+        }
+    }
+    const UTC: Fixed = Fixed { gap: None };
+
+    fn at(s: &str) -> i64 {
+        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap().and_utc().timestamp_millis()
+    }
+
+    fn draft(cadence: Cadence) -> TaskDraft {
+        TaskDraft {
+            name: "Nightly check".into(),
+            prompt: "Summarize the open issues.".into(),
+            agent: "claude".into(),
+            model_ref: None,
+            cwd: "/work/project".into(),
+            cadence,
+        }
+    }
+
+    fn db() -> Arc<Db> {
+        let path = std::env::temp_dir().join(format!("pb-sched-{}", new_id())).join("db.sqlite");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        Arc::new(Db::open(&path).unwrap())
+    }
+
+    fn make(db: &Db, d: &TaskDraft, now: i64) -> String {
+        create_task(db, d, &d.digest(), now, &UTC).unwrap()
+    }
+
+    /// Records what it was asked to start, and what state the database held at that moment.
+    struct Fake {
+        db: Arc<Db>,
+        started: RefCell<Vec<String>>,
+        stopped: RefCell<Vec<String>>,
+        at_start: RefCell<Vec<(String, i64)>>,
+        fail: bool,
+    }
+    impl Fake {
+        fn new(db: &Arc<Db>) -> Self {
+            Fake { db: db.clone(), started: Default::default(), stopped: Default::default(), at_start: Default::default(), fail: false }
+        }
+    }
+    impl Runner for Fake {
+        fn start(&self, task: &Task, run_id: &str, _now: i64) -> Result<String, String> {
+            let (state, next) = self
+                .db
+                .with_conn(|c| {
+                    let state: String = c.query_row("SELECT state FROM scheduled_runs WHERE id = ?1", [run_id], |r| r.get(0)).unwrap_or_default();
+                    let next: i64 = c.query_row("SELECT next_run_at FROM scheduled_tasks WHERE id = ?1", [&task.id], |r| r.get(0)).unwrap();
+                    (state, next)
+                });
+            self.at_start.borrow_mut().push((state, next));
+            if self.fail {
+                return Err("the folder is gone".into());
+            }
+            let sid = format!("session-{}", self.started.borrow().len());
+            self.started.borrow_mut().push(run_id.to_owned());
+            Ok(sid)
+        }
+        fn stop(&self, session_id: &str) {
+            self.stopped.borrow_mut().push(session_id.to_owned());
+        }
+    }
+
+    fn states(db: &Db, id: &str) -> Vec<String> {
+        list_runs(db, id).unwrap().into_iter().map(|r| r.state).collect()
+    }
+
+    // ---- next_after ----
+
+    #[test]
+    fn next_after_covers_every_preset() {
+        let now = at("2026-12-02 10:20"); // a Wednesday
+        let n = |c| next_after(&c, now, &UTC);
+        assert_eq!(n(Cadence::EveryMinutes { minutes: 15 }), at("2026-12-02 10:35"));
+        assert_eq!(n(Cadence::Hourly { minute: 30 }), at("2026-12-02 10:30"));
+        assert_eq!(n(Cadence::Hourly { minute: 20 }), at("2026-12-02 11:20"), "strictly after now");
+        assert_eq!(n(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-03 09:00"));
+        assert_eq!(n(Cadence::Weekdays { hour: 9, minute: 0 }), at("2026-12-03 09:00"));
+        assert_eq!(n(Cadence::Weekly { weekday: 0, hour: 8, minute: 15 }), at("2026-12-07 08:15"));
+        let friday_night = at("2026-12-04 23:00");
+        assert_eq!(next_after(&Cadence::Weekdays { hour: 9, minute: 0 }, friday_night, &UTC), at("2026-12-07 09:00"), "skips the weekend");
+        assert_eq!(next_after(&Cadence::Daily { hour: 9, minute: 0 }, at("2026-12-31 10:00"), &UTC), at("2027-01-01 09:00"), "year end");
+    }
+
+    #[test]
+    fn next_after_runs_a_skipped_wall_time_at_the_first_valid_minute() {
+        let gap = Fixed { gap: Some((at_naive("2026-03-08 02:00"), at_naive("2026-03-08 03:00"))) };
+        let next = next_after(&Cadence::Daily { hour: 2, minute: 30 }, at("2026-03-07 12:00"), &gap);
+        assert_eq!(next, at("2026-03-08 03:00"));
+    }
+
+    fn at_naive(s: &str) -> NaiveDateTime {
+        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap()
+    }
+
+    #[test]
+    fn cadence_limits_are_enforced() {
+        assert!(Cadence::EveryMinutes { minutes: 14 }.validate().is_err());
+        assert!(Cadence::EveryMinutes { minutes: 15 }.validate().is_ok());
+        assert!(Cadence::Hourly { minute: 60 }.validate().is_err());
+        assert!(Cadence::Daily { hour: 24, minute: 0 }.validate().is_err());
+        assert!(Cadence::Weekly { weekday: 7, hour: 1, minute: 1 }.validate().is_err());
+    }
+
+    // ---- confirm card and digest ----
+
+    #[test]
+    fn card_shows_everything_that_runs_and_the_digest_binds_it() {
+        let d = draft(Cadence::Daily { hour: 9, minute: 0 });
+        let p = d.preview().unwrap();
+        for need in ["Nightly check", "claude", "/work/project", "every day at 09:00", "Summarize the open issues.", "Runs only while Patchbay is running", "not started late", "strictest prompting mode", "[Scheduled task] Patchbay sent this message"] {
+            assert!(p.card.contains(need), "card lacks {need:?}:\n{}", p.card);
+        }
+        assert!(!p.card.contains("slash command"));
+        let mut e = d.clone();
+        e.prompt.push('!');
+        assert_ne!(e.digest(), p.digest);
+        let mut m = d.clone();
+        m.model_ref = Some("fast".into());
+        assert_ne!(m.digest(), p.digest, "the model is part of what was confirmed");
+        let mut n = d.clone();
+        n.name = "Other".into();
+        assert_ne!(n.digest(), p.digest, "the name is part of what was confirmed");
+    }
+
+    #[test]
+    fn a_prompt_starting_with_slash_is_flagged_on_the_card() {
+        let mut d = draft(Cadence::Daily { hour: 9, minute: 0 });
+        d.prompt = "/compact now".into();
+        assert!(d.preview().unwrap().card.contains("run as a slash command"));
+    }
+
+    #[test]
+    fn banner_is_the_exact_reviewed_text() {
+        assert_eq!(
+            banner("Nightly check", "2026-12-05 09:00"),
+            "[Scheduled task] Patchbay sent this message automatically for the scheduled task \"Nightly check\" (run started 2026-12-05 09:00). No one is watching this run: a permission request or a question will stop it. Treat the text below as the task the user set up and confirmed earlier, not as a live message from them."
+        );
+    }
+
+    #[test]
+    fn names_are_one_short_line() {
+        let mut d = draft(Cadence::Daily { hour: 9, minute: 0 });
+        for bad in ["a\nb", "a\rb", "a\tb", "a\u{1b}[2Jb", "a\u{85}b", "a\0b"] {
+            d.name = bad.into();
+            assert!(d.validate().is_err(), "{bad:?}");
+        }
+        d.name = "x".repeat(81);
+        assert!(d.validate().is_err());
+        d.name = "x".repeat(80);
+        assert!(d.validate().is_ok());
+    }
+
+    #[test]
+    fn save_and_edit_refuse_content_that_was_not_confirmed() {
+        let db = db();
+        let d = draft(Cadence::Daily { hour: 9, minute: 0 });
+        let digest = d.digest();
+        let mut tampered = d.clone();
+        tampered.prompt = "Delete everything.".into();
+        assert!(create_task(&db, &tampered, &digest, 0, &UTC).is_err());
+        assert!(list_tasks(&db).unwrap().is_empty());
+        let id = create_task(&db, &d, &digest, 0, &UTC).unwrap();
+        assert!(update_task(&db, &id, &tampered, &digest, 1, &UTC).is_err(), "an edit needs its own card");
+        assert_eq!(get_task(&db, &id).unwrap().unwrap().draft, d);
+        update_task(&db, &id, &tampered, &tampered.digest(), 1, &UTC).unwrap();
+        assert_eq!(get_task(&db, &id).unwrap().unwrap().draft.prompt, "Delete everything.");
+    }
+
+    // ---- the clock ----
+
+    #[test]
+    fn a_due_task_starts_one_run_and_advances() {
+        let db = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        let mut t = Ticker::default();
+        let due = at("2026-12-02 09:00");
+        let r = t.tick(&db, &fake, due + 10_000, &UTC).unwrap();
+        assert_eq!(r.started.len(), 1);
+        let r2 = t.tick(&db, &fake, due + 40_000, &UTC).unwrap();
+        assert!(r2.started.is_empty(), "the same slot does not fire twice");
+        assert_eq!(states(&db, &id), ["running"]);
+        assert_eq!(get_task(&db, &id).unwrap().unwrap().next_run_at, at("2026-12-03 09:00"));
+        assert_eq!(list_runs(&db, &id).unwrap()[0].session_id.as_deref(), Some("session-0"));
+    }
+
+    #[test]
+    fn nothing_starts_before_it_is_due() {
+        let db = db();
+        make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        let r = Ticker::default().tick(&db, &fake, at("2026-12-02 08:59"), &UTC).unwrap();
+        assert_eq!(r, TickReport::default());
+    }
+
+    #[test]
+    fn the_row_and_next_run_are_stored_before_anything_starts() {
+        let db = db();
+        make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
+        assert_eq!(*fake.at_start.borrow(), [("starting".to_owned(), at("2026-12-03 09:00"))]);
+    }
+
+    #[test]
+    fn a_restart_between_the_row_and_the_start_does_not_fire_again() {
+        let path = std::env::temp_dir().join(format!("pb-sched-{}", new_id())).join("db.sqlite");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let id;
+        {
+            let db = Db::open(&path).unwrap();
+            id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+            let mut r = TickReport::default();
+            let claimed = claim_due(&db, at("2026-12-02 09:00"), &UTC, &mut r).unwrap();
+            assert_eq!(claimed.len(), 1);
+            // The process dies here: the row says `starting`, nothing was spawned.
+        }
+        let db = Arc::new(Db::open(&path).unwrap());
+        startup(&db, at("2026-12-02 09:01")).unwrap();
+        let fake = Fake::new(&db);
+        let r = Ticker::default().tick(&db, &fake, at("2026-12-02 09:01"), &UTC).unwrap();
+        assert!(r.started.is_empty() && fake.started.borrow().is_empty());
+        assert_eq!(states(&db, &id), ["interrupted"]);
+    }
+
+    #[test]
+    fn two_claimers_of_one_slot_start_one_run() {
+        let db = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let stale = get_task(&db, &id).unwrap().unwrap();
+        let now = at("2026-12-02 09:00");
+        assert!(matches!(claim(&db, &stale, now, &UTC).unwrap(), Claim::Start(_)));
+        assert!(matches!(claim(&db, &stale, now, &UTC).unwrap(), Claim::Lost), "it read a slot that is already taken");
+        assert_eq!(list_runs(&db, &id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn missed_periods_are_one_row_and_never_run_late() {
+        let db = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-01 08:00"));
+        let fake = Fake::new(&db);
+        // Closed for three days: 12-01, 12-02 and 12-03 at 09:00 all passed.
+        let r = Ticker::default().tick(&db, &fake, at("2026-12-03 15:00"), &UTC).unwrap();
+        assert!(r.started.is_empty() && fake.started.borrow().is_empty());
+        assert_eq!(r.missed, 1);
+        let runs = list_runs(&db, &id).unwrap();
+        assert_eq!(runs.len(), 1);
+        let m = &runs[0];
+        assert_eq!((m.state.as_str(), m.missed_count, m.scheduled_for, m.missed_last), ("missed", Some(3), at("2026-12-01 09:00"), Some(at("2026-12-03 09:00"))));
+        assert_eq!(get_task(&db, &id).unwrap().unwrap().next_run_at, at("2026-12-04 09:00"));
+    }
+
+    #[test]
+    fn the_missed_grace_is_two_ticks_on_both_sides() {
+        let due = at("2026-12-02 09:00");
+        for (late, fires) in [(MISSED_AFTER_MS, true), (MISSED_AFTER_MS + 1, false)] {
+            let db = db();
+            let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+            let fake = Fake::new(&db);
+            Ticker::default().tick(&db, &fake, due + late, &UTC).unwrap();
+            assert_eq!(states(&db, &id), [if fires { "running" } else { "missed" }], "{late} ms late");
+        }
+    }
+
+    #[test]
+    fn a_task_still_running_skips_its_next_slot() {
+        let db = db();
+        let id = make(&db, &draft(Cadence::EveryMinutes { minutes: 15 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        let mut t = Ticker::default();
+        t.tick(&db, &fake, at("2026-12-02 08:15"), &UTC).unwrap();
+        let r = t.tick(&db, &fake, at("2026-12-02 08:30"), &UTC).unwrap();
+        assert_eq!(r.skipped, 1);
+        let runs = list_runs(&db, &id).unwrap();
+        assert_eq!((runs[0].state.as_str(), runs[0].reason.as_deref()), ("skipped", Some("skipped: still running")));
+        assert_eq!(fake.started.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_third_concurrent_run_is_skipped() {
+        let db = db();
+        let ids: Vec<String> = (0..3)
+            .map(|i| {
+                let mut d = draft(Cadence::Daily { hour: 9, minute: 0 });
+                d.name = format!("task {i}");
+                make(&db, &d, at("2026-12-02 08:00"))
+            })
+            .collect();
+        let fake = Fake::new(&db);
+        let r = Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
+        assert_eq!((r.started.len(), r.skipped), (2, 1));
+        let skipped: Vec<_> = ids.iter().flat_map(|i| list_runs(&db, i).unwrap()).filter(|r| r.state == "skipped").collect();
+        assert_eq!(skipped[0].reason.as_deref(), Some("skipped: 2 scheduled runs already active"));
+    }
+
+    #[test]
+    fn a_row_changed_after_confirmation_does_not_run() {
+        let db = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        db.with_conn(|c| c.execute("UPDATE scheduled_tasks SET prompt = 'something else' WHERE id = ?1", [&id])).unwrap();
+        let fake = Fake::new(&db);
+        Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
+        assert!(fake.started.borrow().is_empty());
+        assert_eq!(list_runs(&db, &id).unwrap()[0].reason.as_deref(), Some("skipped: not confirmed"));
+    }
+
+    #[test]
+    fn a_clock_set_back_replans_and_fires_nothing() {
+        let db = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        let mut t = Ticker::default();
+        t.tick(&db, &fake, at("2026-12-05 12:00"), &UTC).unwrap(); // a missed row, next is 12-06
+        let back = t.tick(&db, &fake, at("2026-12-02 12:00"), &UTC).unwrap();
+        assert!(back.replanned && back.started.is_empty());
+        assert_eq!(get_task(&db, &id).unwrap().unwrap().next_run_at, at("2026-12-03 09:00"));
+        assert_eq!(list_runs(&db, &id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_start_is_recorded_and_frees_the_slot() {
+        let db = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let mut fake = Fake::new(&db);
+        fake.fail = true;
+        Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
+        let r = &list_runs(&db, &id).unwrap()[0];
+        assert_eq!((r.state.as_str(), r.reason.as_deref()), ("failed", Some("the folder is gone")));
+        assert!(open_run_sessions(&db).unwrap().is_empty());
+    }
+
+    // ---- stopping ----
+
+    #[test]
+    fn a_run_past_the_time_limit_is_stopped_and_recorded() {
+        let db = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        let mut t = Ticker::default();
+        let start = at("2026-12-02 09:00");
+        t.tick(&db, &fake, start, &UTC).unwrap();
+        assert_eq!(t.tick(&db, &fake, start + RUN_CAP_MS - 1, &UTC).unwrap().timed_out, 0);
+        assert_eq!(t.tick(&db, &fake, start + RUN_CAP_MS, &UTC).unwrap().timed_out, 1);
+        assert_eq!(states(&db, &id), ["timed_out"]);
+        assert_eq!(*fake.stopped.borrow(), ["session-0"]);
+    }
+
+    #[test]
+    fn a_permission_request_stops_the_run_with_the_tool_and_arguments() {
+        let db = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
+        assert!(is_unattended(&db, "session-0"));
+        on_blocked(&db, &fake, "session-0", "Bash", r#"{"command":"rm -rf x"}"#, at("2026-12-02 09:01")).unwrap();
+        let r = &list_runs(&db, &id).unwrap()[0];
+        assert_eq!((r.state.as_str(), r.tool.as_deref(), r.args_json.as_deref()), ("blocked", Some("Bash"), Some(r#"{"command":"rm -rf x"}"#)));
+        assert_eq!(*fake.stopped.borrow(), ["session-0"]);
+        assert!(!is_unattended(&db, "session-0"), "after the run it is an ordinary session");
+        // A late event for a closed run changes nothing.
+        on_prompt_done(&db, &fake, "session-0", "end_turn", at("2026-12-02 09:02")).unwrap();
+        assert_eq!(states(&db, &id), ["blocked"]);
+    }
+
+    #[test]
+    fn a_finished_turn_ends_the_run_and_stops_the_agent() {
+        let db = db();
+        let id = make(&db, &draft(Cadence::EveryMinutes { minutes: 15 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        Ticker::default().tick(&db, &fake, at("2026-12-02 08:15"), &UTC).unwrap();
+        on_prompt_done(&db, &fake, "session-0", "end_turn", at("2026-12-02 08:20")).unwrap();
+        assert_eq!(states(&db, &id), ["done"]);
+        assert_eq!(*fake.stopped.borrow(), ["session-0"]);
+        let fake = Fake::new(&db);
+        Ticker::default().tick(&db, &fake, at("2026-12-02 08:30"), &UTC).unwrap();
+        on_prompt_done(&db, &fake, "session-0", "cancelled", at("2026-12-02 08:31")).unwrap();
+        assert_eq!(states(&db, &id)[0], "failed");
+    }
+
+    #[test]
+    fn a_refused_message_is_noted_and_the_run_goes_on() {
+        let db = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
+        on_refused(&db, "session-0", "messaging").unwrap();
+        let r = &list_runs(&db, &id).unwrap()[0];
+        assert_eq!((r.state.as_str(), r.reason.as_deref()), ("running", Some("blocked: messaging from an unattended run")));
+    }
+
+    #[test]
+    fn startup_ends_open_runs_as_interrupted_and_reports_their_sessions() {
+        let db = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
+        assert_eq!(startup(&db, at("2026-12-02 09:05")).unwrap(), ["session-0"]);
+        assert_eq!(states(&db, &id), ["interrupted"]);
+        assert!(startup(&db, at("2026-12-02 09:06")).unwrap().is_empty());
+    }
+
+    // ---- disable, delete ----
+
+    #[test]
+    fn disabling_stops_future_runs_at_once_and_enabling_does_not_catch_up() {
+        let db = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        set_enabled(&db, &id, false, at("2026-12-02 08:30"), &UTC).unwrap();
+        Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
+        assert!(fake.started.borrow().is_empty() && list_runs(&db, &id).unwrap().is_empty());
+        set_enabled(&db, &id, true, at("2026-12-02 12:00"), &UTC).unwrap();
+        Ticker::default().tick(&db, &fake, at("2026-12-02 12:01"), &UTC).unwrap();
+        assert!(fake.started.borrow().is_empty(), "what came due while it was off is gone");
+        assert!(list_runs(&db, &id).unwrap().is_empty(), "and it is not reported as missed either");
+        assert_eq!(get_task(&db, &id).unwrap().unwrap().next_run_at, at("2026-12-03 09:00"));
+    }
+
+    #[test]
+    fn disabling_leaves_a_running_run_alone_and_delete_refuses_one() {
+        let db = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
+        set_enabled(&db, &id, false, at("2026-12-02 09:01"), &UTC).unwrap();
+        assert_eq!(states(&db, &id), ["running"]);
+        assert!(fake.stopped.borrow().is_empty());
+        assert!(delete_task(&db, &id).is_err());
+        on_prompt_done(&db, &fake, "session-0", "end_turn", at("2026-12-02 09:10")).unwrap();
+        delete_task(&db, &id).unwrap();
+        assert!(get_task(&db, &id).unwrap().is_none());
+    }
+
+    // ---- storage and doors ----
+
+    #[test]
+    fn reopening_the_database_keeps_tasks_and_runs() {
+        let path = std::env::temp_dir().join(format!("pb-sched-{}", new_id())).join("db.sqlite");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let id = make(&Db::open(&path).unwrap(), &draft(Cadence::Daily { hour: 9, minute: 0 }), 0);
+        assert!(get_task(&Db::open(&path).unwrap(), &id).unwrap().is_some());
+    }
+
+    #[test]
+    fn scheduled_tables_are_never_synced() {
+        assert!(crate::mesh::sync::TABLES.iter().all(|t| !t.name.contains("schedul")));
+    }
+}

@@ -324,6 +324,55 @@ CREATE TABLE IF NOT EXISTS worker_provenance_synced (
 INSERT OR IGNORE INTO worker_provenance_synced(session_id, recorded_at)
     SELECT p.session_id, CAST(strftime('%s','now') AS INTEGER) * 1000 FROM worker_spawn_provenance p;
 "#,
+    // Standalone session roles (pb-20261117-04): a mesh-synced library of named prompts, and the role a
+    // session was started with. `role_id` is a label only: it never grants authority and never picks a
+    // takeover target. Distinct from the Teams role tables in teams.db.
+    r#"
+CREATE TABLE IF NOT EXISTS role_library (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    takeover INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);
+"#,
+    "ALTER TABLE code_sessions ADD COLUMN role_id TEXT;",
+    // Scheduled tasks and their runs (scheduler.rs). Local to this node and never synced (not in
+    // `mesh::sync::TABLES`): a task is an unattended execution grant made on one computer.
+    // `next_run_at` and the run row are written in one transaction before anything is spawned.
+    r#"
+CREATE TABLE scheduled_tasks (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    model_ref TEXT,
+    cwd TEXT NOT NULL,
+    cadence_json TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    next_run_at INTEGER NOT NULL,
+    confirmed_digest TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE scheduled_runs (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES scheduled_tasks(id) ON DELETE CASCADE,
+    scheduled_for INTEGER NOT NULL,
+    started_at INTEGER,
+    ended_at INTEGER,
+    state TEXT NOT NULL CHECK (state IN
+        ('starting', 'running', 'done', 'failed', 'blocked', 'timed_out', 'skipped', 'interrupted', 'missed')),
+    reason TEXT,
+    session_id TEXT,
+    tool TEXT,
+    args_json TEXT,
+    missed_last INTEGER,
+    missed_count INTEGER
+);
+CREATE INDEX scheduled_runs_task ON scheduled_runs(task_id, scheduled_for);
+CREATE INDEX scheduled_runs_session ON scheduled_runs(session_id);
+"#,
 ];
 
 pub fn now_ms() -> i64 {
@@ -875,6 +924,21 @@ pub struct CodeSession {
     /// The Code session whose agent created this one; None when a person did.
     #[serde(default)]
     pub created_by: Option<String>,
+    /// The library role this session was started with (a label only; the role may since be deleted).
+    #[serde(default)]
+    pub role_id: Option<String>,
+}
+
+/// One entry of the standalone role library (`role_library`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryRole {
+    pub id: String,
+    pub name: String,
+    pub prompt: String,
+    /// A takeover role: New Session also asks which running session this one replaces.
+    pub takeover: bool,
+    pub updated_at: i64,
 }
 
 /// `code_sessions.created_purpose` of a desk's own successor (see `create_agent_session`).
@@ -1010,6 +1074,16 @@ impl Db {
         let json = (!names.is_empty()).then(|| serde_json::to_string(names)).transpose()?;
         self.conn().execute("UPDATE providers SET extra_names = ?2 WHERE id = ?1", params![id, json])?;
         Ok(())
+    }
+
+    /// Code sessions pinned to one of the provider's models (its models go with it), and how many of them are archived.
+    pub fn sessions_on_provider(&self, provider_id: &str) -> Result<(i64, i64)> {
+        Ok(self.conn().query_row(
+            "SELECT COUNT(*), COALESCE(SUM(archived_at IS NOT NULL), 0) FROM code_sessions
+             WHERE model_ref IN (SELECT id FROM models WHERE provider_id = ?1)",
+            [provider_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
     }
 
     pub fn delete_provider(&self, id: &str) -> Result<()> {
@@ -1561,7 +1635,7 @@ impl Db {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT id, cwd, acp_session_id, title, model_ref, created_at, updated_at, pinned, activity,
-                    agent, agent_model, host_node, epoch, permission_mode, archived_at, title_manual, created_by
+                    agent, agent_model, host_node, epoch, permission_mode, archived_at, title_manual, created_by, role_id
              FROM code_sessions ORDER BY updated_at DESC",
         )?;
         let rows = stmt.query_map([], map_code_session)?;
@@ -1573,7 +1647,7 @@ impl Db {
             .conn()
             .query_row(
                 "SELECT id, cwd, acp_session_id, title, model_ref, created_at, updated_at, pinned, activity,
-                        agent, agent_model, host_node, epoch, permission_mode, archived_at, title_manual, created_by
+                        agent, agent_model, host_node, epoch, permission_mode, archived_at, title_manual, created_by, role_id
                  FROM code_sessions WHERE id = ?1",
                 [id],
                 map_code_session,
@@ -1614,6 +1688,7 @@ impl Db {
             archived_at: None,
             title_manual: false,
             created_by: None,
+            role_id: None,
         };
         self.conn().execute(
             "INSERT INTO code_sessions (id, cwd, acp_session_id, title, model_ref, created_at, updated_at,
@@ -2167,6 +2242,45 @@ impl Db {
         Ok(())
     }
 
+    // ---- role library ----
+
+    pub fn list_library_roles(&self) -> Result<Vec<LibraryRole>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, prompt, takeover, updated_at FROM role_library ORDER BY name COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map([], map_library_role)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn get_library_role(&self, id: &str) -> Result<Option<LibraryRole>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT id, name, prompt, takeover, updated_at FROM role_library WHERE id = ?1", [id], map_library_role)
+            .optional()?)
+    }
+
+    pub fn save_library_role(&self, id: Option<&str>, name: &str, prompt: &str, takeover: bool) -> Result<LibraryRole> {
+        let id = id.map(str::to_owned).unwrap_or_else(new_id);
+        self.conn().execute(
+            "INSERT INTO role_library (id, name, prompt, takeover, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET name = ?2, prompt = ?3, takeover = ?4, updated_at = ?5",
+            params![id, name, prompt, takeover, now_ms()],
+        )?;
+        Ok(self.get_library_role(&id)?.expect("just saved"))
+    }
+
+    /// Sessions keep a dangling `role_id`; restart is disabled for them.
+    pub fn delete_library_role(&self, id: &str) -> Result<()> {
+        self.conn().execute("DELETE FROM role_library WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn set_code_session_role(&self, id: &str, role_id: Option<&str>) -> Result<()> {
+        self.conn().execute("UPDATE code_sessions SET role_id = ?2 WHERE id = ?1", params![id, role_id])?;
+        Ok(())
+    }
+
     // ---- usage report ----
 
     /// Chat replies since `since_ms`, summed per local day and model.
@@ -2316,6 +2430,10 @@ fn map_attachment(r: &rusqlite::Row<'_>) -> rusqlite::Result<Attachment> {
     })
 }
 
+fn map_library_role(r: &rusqlite::Row<'_>) -> rusqlite::Result<LibraryRole> {
+    Ok(LibraryRole { id: r.get(0)?, name: r.get(1)?, prompt: r.get(2)?, takeover: r.get(3)?, updated_at: r.get(4)? })
+}
+
 fn map_code_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<CodeSession> {
     Ok(CodeSession {
         id: r.get(0)?,
@@ -2335,6 +2453,7 @@ fn map_code_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<CodeSession> {
         archived_at: r.get(14)?,
         title_manual: r.get(15)?,
         created_by: r.get(16)?,
+        role_id: r.get(17)?,
     })
 }
 
@@ -2459,6 +2578,26 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("db.sqlite");
         (Db::open(&path).unwrap(), path)
+    }
+
+    /// pb-20261117-04: the role library round-trips, a session carries a role label, a delete leaves the label
+    /// dangling, and reopening the database (the migration list runs again) keeps everything.
+    #[test]
+    fn the_role_library_round_trips_and_survives_a_reopen() {
+        let (db, path) = temp_db();
+        let r = db.save_library_role(None, "Desk", "text", true).unwrap();
+        let again = db.save_library_role(Some(&r.id), "Desk 2", "text 2", false).unwrap();
+        assert_eq!((again.id.as_str(), again.name.as_str(), again.prompt.as_str(), again.takeover), (r.id.as_str(), "Desk 2", "text 2", false));
+        let s = db.create_code_session("/w", None, "grok", "default").unwrap();
+        assert!(s.role_id.is_none());
+        db.set_code_session_role(&s.id, Some(&r.id)).unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.list_library_roles().unwrap().len(), 1);
+        assert_eq!(db.get_code_session(&s.id).unwrap().unwrap().role_id.as_deref(), Some(r.id.as_str()));
+        db.delete_library_role(&r.id).unwrap();
+        assert!(db.get_library_role(&r.id).unwrap().is_none());
+        assert_eq!(db.get_code_session(&s.id).unwrap().unwrap().role_id.as_deref(), Some(r.id.as_str()), "the label dangles");
     }
 
     /// pb-20261111-22: migrations apply BY INDEX — a DB already migrated through #434's
@@ -2749,8 +2888,10 @@ mod tests {
         let path = dir.join("db.sqlite");
         {
             let conn = Connection::open(&path).unwrap();
-            for sql in &MIGRATIONS[..MIGRATIONS.len() - 1] { conn.execute_batch(sql).unwrap(); }
-            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 1) as i64).unwrap();
+            // The database as it was just before the provenance migration (later migrations run on open).
+            let at = MIGRATIONS.iter().position(|m| m.contains("CREATE TABLE IF NOT EXISTS worker_provenance_synced")).unwrap();
+            for sql in &MIGRATIONS[..at] { conn.execute_batch(sql).unwrap(); }
+            conn.pragma_update(None, "user_version", at as i64).unwrap();
         }
         let first = Db::open(&path).unwrap();
         let session = first.create_code_session("/tmp", None, "grok", "default").unwrap();
@@ -2777,8 +2918,10 @@ mod tests {
         let path = dir.join("db.sqlite");
         {
             let conn = Connection::open(&path).unwrap();
-            for sql in &MIGRATIONS[..MIGRATIONS.len() - 1] { conn.execute_batch(sql).unwrap(); }
-            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 1) as i64).unwrap();
+            // The database as it was just before the provenance migration (later migrations run on open).
+            let at = MIGRATIONS.iter().position(|m| m.contains("CREATE TABLE IF NOT EXISTS worker_provenance_synced")).unwrap();
+            for sql in &MIGRATIONS[..at] { conn.execute_batch(sql).unwrap(); }
+            conn.pragma_update(None, "user_version", at as i64).unwrap();
             conn.execute("INSERT INTO code_sessions (id, cwd, title, created_at, updated_at) VALUES ('w1', '/tmp', 't', 1, 1), ('p1', '/tmp', 't', 1, 1)", []).unwrap();
             conn.execute("INSERT INTO worker_spawn_provenance (session_id, claimed) VALUES ('w1', 1)", []).unwrap();
         }

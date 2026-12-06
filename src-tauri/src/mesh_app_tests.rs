@@ -8130,6 +8130,53 @@ async fn a_mesh_question_answer_is_bound_to_its_session() {
     assert!(!a.state.code.questions.lock().unwrap().contains_key("card"));
 }
 
+/// pb-20261206-01: a provider that sessions run on is not deleted, and a session whose model is gone can be re-pointed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_in_use_stays_and_a_session_with_a_missing_model_can_pick_another() {
+    let a = node("alpha-orphan");
+    let model = |id: &str, provider: &str| db::Model {
+        id: id.into(),
+        provider_id: provider.into(),
+        model_id: id.into(),
+        display_name: id.into(),
+        vision: false,
+        context_window: None,
+        params: Default::default(),
+        params_error: None,
+    };
+    for p in ["prov-a", "prov-b"] {
+        let input = ProviderInput {
+            id: Some(p.into()),
+            name: p.into(),
+            kind: db::ProviderKind::Anthropic,
+            base_url: "https://example.invalid".into(),
+            api_key: None,
+            auth_mode: Default::default(),
+            claude_config_dir: None,
+            grok_home: None,
+            gemini_home: None,
+        };
+        save_provider(&a.state, input).await.unwrap();
+    }
+    a.state.db.upsert_model(&model("m-a", "prov-a")).unwrap();
+    a.state.db.upsert_model(&model("m-b", "prov-b")).unwrap();
+    let live = a.state.db.create_code_session("/tmp/orphan", Some("m-a"), "patchbay", "default").unwrap();
+    let err = delete_provider(&a.state, "prov-a".into()).await.unwrap_err().0;
+    assert!(err.contains("1 session (0 archived)"), "{err}");
+    assert!(a.state.db.get_model("m-a").unwrap().is_some(), "the model stays");
+    // A session already orphaned (model missing, agent not running) can still pick any catalog model.
+    let orphan = a.state.db.create_code_session("/tmp/orphan", Some("gone"), "patchbay", "default").unwrap();
+    code_set_model(&a.state, orphan.id.clone(), "pb-m-b".into()).await.unwrap();
+    assert_eq!(a.state.db.get_code_session(&orphan.id).unwrap().unwrap().model_ref.as_deref(), Some("m-b"));
+    let bad = code_set_model(&a.state, orphan.id.clone(), "pb-nope".into()).await.unwrap_err().0;
+    assert!(bad.contains("unknown model"), "{bad}");
+    // Same for a session that never had a model.
+    let empty = a.state.db.create_code_session("/tmp/orphan", None, "patchbay", "default").unwrap();
+    code_set_model(&a.state, empty.id.clone(), "pb-m-a".into()).await.unwrap();
+    assert_eq!(a.state.db.get_code_session(&empty.id).unwrap().unwrap().model_ref.as_deref(), Some("m-a"));
+    assert_eq!(a.state.db.get_code_session(&live.id).unwrap().unwrap().model_ref.as_deref(), Some("m-a"));
+}
+
 /// pb-20261203-25: a provider command that cannot remove a key from the keychain fails and changes nothing else.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn provider_commands_fail_cleanly_when_the_keychain_will_not_let_go_of_a_key() {
@@ -9110,4 +9157,145 @@ async fn a_scoped_phone_stays_on_a_gateway_without_scope_hops() {
     a.state.mesh.drop_remote(&pid);
     until("the phone dials the gateway again", 60, || a.state.mesh.phone_sessions_for_test() > before).await;
     until("it stays online on a gateway without scope-hops", 60, || p.client.status()["phase"] == "online").await;
+}
+
+fn role_prompt_for(id: &str) -> Option<String> {
+    crate::roles::ROLE_PROMPTS.lock().unwrap().iter().rev().find(|(s, _)| s == id).map(|(_, p)| p.clone())
+}
+
+/// pb-20261117-04: restart starts a new session from the role's CURRENT text, copies folder, agent, mode and title,
+/// archives the old one, and sends the text as an ordinary first message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_with_role_uses_the_current_role_text() {
+    let a = node("alpha-role-restart");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let role = a.state.db.save_library_role(None, "Reviewer", "first wording", false).unwrap();
+    let old = a.state.db.create_code_session(&cwd, None, "grok", "auto").unwrap();
+    a.state.db.set_code_session_role(&old.id, Some(&role.id)).unwrap();
+    a.state.db.set_code_session_title(&old.id, "my reviewer", true).unwrap();
+
+    a.state.db.save_library_role(Some(&role.id), "Reviewer", "second wording", false).unwrap();
+    let new = roles_restart(&a, &old.id).await.unwrap();
+    assert_ne!(new.id, old.id);
+    assert_eq!(role_prompt_for(&new.id).as_deref(), Some("second wording"), "the CURRENT library text, not the text at creation");
+    assert_eq!((new.cwd.as_str(), new.agent.as_str(), new.permission_mode.as_str(), new.title.as_str()), (cwd.as_str(), "grok", "auto", "my reviewer"));
+    assert_eq!(new.role_id.as_deref(), Some(role.id.as_str()));
+    assert!(a.state.db.get_code_session(&old.id).unwrap().unwrap().archived_at.is_some());
+    assert!(new.created_by.is_none(), "no authority is written");
+
+    // And again, after another edit.
+    a.state.db.save_library_role(Some(&role.id), "Reviewer", "third wording", false).unwrap();
+    let again = roles_restart(&a, &new.id).await.unwrap();
+    assert_eq!(role_prompt_for(&again.id).as_deref(), Some("third wording"));
+}
+
+async fn roles_restart(a: &Node, id: &str) -> Result<CodeSession, String> {
+    crate::roles::restart_session_with_role(&a.state, id.to_owned()).await.map_err(|e| e.0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_with_role_refuses_what_it_must_and_rolls_back() {
+    let a = node("alpha-role-refuse");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let role = a.state.db.save_library_role(None, "R", "text", false).unwrap();
+    let mk = |role: Option<&str>| {
+        let s = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+        a.state.db.set_code_session_role(&s.id, role).unwrap();
+        s.id
+    };
+    let live_count = || a.state.db.list_code_sessions().unwrap().iter().filter(|s| s.archived_at.is_none()).count();
+
+    // No role, deleted role, archived, mid-turn, another computer.
+    let none = mk(None);
+    assert!(roles_restart(&a, &none).await.unwrap_err().contains("no role"));
+    let gone = mk(Some("deleted-role"));
+    assert!(roles_restart(&a, &gone).await.unwrap_err().contains("role was deleted"));
+    let archived = mk(Some(&role.id));
+    crate::archive_code_session(&a.state, &archived, true).await.unwrap();
+    assert!(roles_restart(&a, &archived).await.unwrap_err().contains("archived"));
+    let busy = mk(Some(&role.id));
+    let _agent = a.state.code.attach_test_agent(&busy);
+    a.state.code.set_busy(&busy, true);
+    assert!(roles_restart(&a, &busy).await.unwrap_err().contains("mid-turn"));
+    a.state.code.set_busy(&busy, false);
+    let far = mk(Some(&role.id));
+    a.state.db.with_conn(|c| c.execute("UPDATE code_sessions SET host_node = 'someone-else' WHERE id = ?1", [&far])).unwrap();
+    assert!(roles_restart(&a, &far).await.unwrap_err().contains("another computer"));
+
+    // A start that fails leaves the old session live and no orphan.
+    let ok = mk(Some(&role.id));
+    let before = (live_count(), a.state.db.list_code_sessions().unwrap().len());
+    let failing = crate::teams::fail_start_agent_in(&a.state.data_dir);
+    let err = roles_restart(&a, &ok).await.unwrap_err();
+    drop(failing);
+    assert!(err.contains("simulated start_agent failure"), "{err}");
+    assert!(a.state.db.get_code_session(&ok).unwrap().unwrap().archived_at.is_none());
+    assert_eq!((live_count(), a.state.db.list_code_sessions().unwrap().len()), before);
+}
+
+/// A team seat keeps the team restart path: the role restart refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_with_role_routes_a_team_member_to_the_team_path() {
+    let a = node("alpha-role-team");
+    let p = a.dir.join("proj");
+    repo(&p);
+    let cwd = p.to_string_lossy().into_owned();
+    let coord = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let role = a.state.db.save_library_role(None, "R", "text", false).unwrap();
+    a.state.db.set_code_session_role(&coord.id, Some(&role.id)).unwrap();
+    let team = teams::create_team(
+        &a.state,
+        serde_json::from_value(json!({
+            "templateId": "builtin-triage-desk", "slug": "rt", "idPrefix": "RT", "cwd": cwd, "worktreeRoot": p.join("trees").to_string_lossy(),
+            "exportDir": a.dir.join("out").to_string_lossy(),
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    teams::team_attach(&a.state, team.id.clone(), coord.id.clone(), "coordinator".into()).await.unwrap();
+    let err = roles_restart(&a, &coord.id).await.unwrap_err();
+    assert!(err.contains("team seat"), "{err}");
+    assert!(a.state.db.get_code_session(&coord.id).unwrap().unwrap().archived_at.is_none());
+}
+
+/// New Session: the role text is the first message; a takeover role adds a Patchbay-only block naming the
+/// predecessor, writes no link or authority, and is refused for anything but a live session of the user's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn apply_session_role_sends_the_role_and_a_text_only_takeover_block() {
+    let a = node("alpha-role-apply");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let plain = a.state.db.save_library_role(None, "Plain", "plain text", false).unwrap();
+    let desk = a.state.db.save_library_role(None, "Desk", "desk text", true).unwrap();
+    let pred = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    a.state.db.set_code_session_title(&pred.id, "old desk\nwith a newline", true).unwrap();
+    let mk = || a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap().id;
+    let apply = |id: String, role: &crate::db::LibraryRole, over: Option<String>| {
+        let (state, rid) = (a.state.clone(), role.id.clone());
+        async move {
+            crate::teams::start_agent(&state, &id).await.unwrap();
+            crate::roles::apply_session_role(&state, id, rid, over).await.map_err(|e| e.0)
+        }
+    };
+
+    let s1 = mk();
+    apply(s1.clone(), &plain, None).await.unwrap();
+    assert_eq!(role_prompt_for(&s1).as_deref(), Some("plain text"), "the role text alone");
+    assert_eq!(a.state.db.get_code_session(&s1).unwrap().unwrap().role_id.as_deref(), Some(plain.id.as_str()));
+
+    let s2 = mk();
+    apply(s2.clone(), &desk, Some(pred.id.clone())).await.unwrap();
+    let text = role_prompt_for(&s2).unwrap();
+    assert!(text.starts_with("desk text\n"), "{text}");
+    assert!(text.contains(&pred.id) && text.contains("old desk with a newline") && text.contains("send_agent_message"), "{text}");
+    let row = a.state.db.get_code_session(&s2).unwrap().unwrap();
+    assert!(row.created_by.is_none() && a.state.db.lineage_of(&s2).unwrap().is_none(), "text only: no creator, no lineage");
+    assert!(a.state.db.get_code_session(&pred.id).unwrap().unwrap().role_id.is_none(), "the predecessor is not touched");
+
+    assert!(apply(mk(), &plain, Some(pred.id.clone())).await.unwrap_err().contains("does not take over"));
+    assert!(apply(mk(), &desk, Some("no-such".into())).await.unwrap_err().contains("not found"));
+    let s3 = mk();
+    assert!(apply(s3.clone(), &desk, Some(s3.clone())).await.unwrap_err().contains("itself"));
+    crate::archive_code_session(&a.state, &pred.id, true).await.unwrap();
+    assert!(apply(mk(), &desk, Some(pred.id.clone())).await.unwrap_err().contains("archived"));
 }
