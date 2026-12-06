@@ -66,7 +66,7 @@ import { GoalChip } from "./GoalChip";
 import { PaneContext, useViewAction, ViewActive } from "../lib/shortcuts";
 import { usePaneSession } from "../lib/pane";
 import { useRememberedOpen } from "../lib/rowMemory";
-import { restartTeamMember, useTeamRoles } from "../lib/teamRoles";
+import { restartRoleSession, restartTeamMember, useTeamRoles } from "../lib/teamRoles";
 import { enqueueSpeech, speakingNow, stopSpeech } from "../lib/speech";
 import { liveCursorNow, takeLiveProse, takeLiveQuestions, type LiveCursor, type LiveQuestionCursor } from "../lib/spokenText";
 import { HeaderButton } from "../components/HeaderButton";
@@ -2003,6 +2003,17 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
             label: "Restart with fresh context",
             onSelect: () => {
               restartTeamMember(session.id, teamRole.role, teamRole.teamId).catch((e) => setToast(errorText(e)));
+            },
+          },
+        ]
+      : []),
+    // A standalone role (a team seat keeps the team path above, untouched).
+    ...(!teamRole && session?.roleId && session.archivedAt == null && !remoteHost(session, mesh)
+      ? [
+          {
+            label: "Restart with fresh context",
+            onSelect: () => {
+              restartRoleSession(session.id, session.roleId!).catch((e) => setToast(errorText(e)));
             },
           },
         ]

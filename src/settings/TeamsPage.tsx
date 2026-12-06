@@ -21,7 +21,7 @@ export function TeamsPage() {
       <div className="mb-3 flex gap-1 text-xs">
         {(["teams", "roles", "templates"] as const).map((t) => (
           <button key={t} className={`rounded-md px-2.5 py-1 capitalize ${tab === t ? "bg-panel-2 font-medium" : "text-muted hover:bg-panel-2/60"}`} onClick={() => setTab(t)}>
-            {t}
+            {t === "roles" ? "team roles" : t}
           </button>
         ))}
       </div>
