@@ -399,8 +399,9 @@ fn stopping() -> std::sync::MutexGuard<'static, std::collections::HashSet<String
 }
 
 /// Whether `session_id` belongs to a run that is open, or whose agent is still being stopped, so nobody is
-/// there to answer it. A database read error answers "attended" on purpose: the request then waits for a
-/// person, nothing is approved, and the 30-minute run cap ends the run. It is logged.
+/// there to answer it. A database read error answers "unattended" on purpose (and is logged): this answer also
+/// picks the mode a request is judged in and guards mode changes and moves, so failing open would widen what a
+/// run may do. Failing closed only cancels ordinary requests while an unreadable database has the app broken.
 pub fn is_unattended(db: &Db, session_id: &str) -> bool {
     if stopping().contains(session_id) {
         return true;
@@ -415,18 +416,19 @@ pub fn is_unattended(db: &Db, session_id: &str) -> bool {
         .map(|r| r.is_some())
         .unwrap_or_else(|e| {
             tracing::error!("scheduled runs: could not tell whether a session is unattended: {e}");
-            false
+            true
         })
     })
 }
 
-/// Whether the session has a run that is still open in the database.
+/// Whether the session has a run that is still open in the database. An error counts as open, like
+/// `is_unattended`: the agent is stopped and the failed write after it is reported.
 fn run_open(db: &Db, session_id: &str) -> bool {
     db.with_conn(|c| {
         c.query_row(&format!("SELECT 1 FROM scheduled_runs WHERE session_id = ?1 AND {OPEN}"), [session_id], |_| Ok(()))
             .optional()
             .map(|r| r.is_some())
-            .unwrap_or(false)
+            .unwrap_or(true)
     })
 }
 
@@ -1390,6 +1392,59 @@ mod tests {
         on_blocked(&db, &fake, "session-0", "Bash", &"x".repeat(ARGS_KEPT * 3), at("2026-12-02 09:01")).unwrap();
         assert_eq!(list_runs(&db, &id).unwrap()[0].args_json.as_deref().unwrap().len(), ARGS_KEPT);
         assert!(refuse_unattended(&db, "session-0", "messaging").is_none(), "after the run it is an ordinary session");
+    }
+
+    #[test]
+    fn a_database_error_counts_as_unattended_and_judges_in_default_mode() {
+        let db = db();
+        let dir = std::env::temp_dir().join(format!("pb-sched-err-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let s = db.create_code_session(&cwd, None, "grok", "always-approve").unwrap();
+        let call = serde_json::json!({"toolCallId": "t", "title": "Bash", "kind": "execute", "rawInput": {"command": "ls"}});
+        let options = serde_json::json!([
+            {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+            {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}
+        ]);
+        let decide = || crate::code::decide_session_auto_approve(&dir, &db, &s.id, &cwd, &call, &options, false);
+        assert!(!is_unattended(&db, &s.id));
+        assert!(decide().is_some(), "an ordinary always-approve session approves a shell command");
+        db.with_conn(|c| c.execute_batch("DROP TABLE scheduled_runs")).unwrap();
+        assert!(is_unattended(&db, &s.id), "a database error must not read as attended");
+        assert!(decide().is_none(), "and the mode it is judged in must not widen");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The agent is told to stop while the run is still open: there is no moment when the run is over but its
+    /// process may still be going and its requests would be shown to a person.
+    #[test]
+    fn the_agent_is_stopped_before_the_run_is_closed() {
+        struct Probe<'a>(&'a Db, std::cell::RefCell<Vec<bool>>);
+        impl Runner for Probe<'_> {
+            fn start(&self, _: &Task, _: &str, _: i64) -> Result<String, String> { unreachable!() }
+            fn stop(&self, sid: &str) {
+                self.1.borrow_mut().push(is_unattended(self.0, sid));
+            }
+        }
+        let db = db();
+        make(&db, &draft(Cadence::EveryMinutes { minutes: 15 }), at("2026-12-02 08:00"));
+        let probe = Probe(&db, Default::default());
+        let fake = Fake::new(&db);
+        let mut t = Ticker::default();
+        // blocked, finished, failed to start and timed out: each stops the agent while the run is still open.
+        for (i, end) in ["blocked", "done", "start", "timeout"].into_iter().enumerate() {
+            let now = at("2026-12-02 08:15") + (i as i64) * 15 * 60_000;
+            let r = t.tick(&db, &fake, now, &UTC).unwrap();
+            assert_eq!(r.started.len(), 1, "{end}");
+            let sid = format!("session-{i}");
+            match end {
+                "blocked" => on_blocked(&db, &probe, &sid, "Bash", "{}", now + 1).unwrap(),
+                "done" => on_prompt_done(&db, &probe, &sid, "end_turn", now + 1).unwrap(),
+                "start" => on_start_failed(&db, &probe, &sid, "no", now + 1).unwrap(),
+                _ => assert_eq!(expire(&db, &probe, now + RUN_CAP_MS).unwrap(), 1),
+            }
+        }
+        assert_eq!(*probe.1.borrow(), [true, true, true, true], "the run was already closed when the agent was told to stop");
     }
 
     #[test]
