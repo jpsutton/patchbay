@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { api, errorText, usesPatchbayModels, type AgentId, type DirListing, type NewSessionOptions } from "../lib/ipc";
+import { api, errorText, usesPatchbayModels, type AgentId, type DirListing, type LibraryRole, type NewSessionOptions } from "../lib/ipc";
+import { takeoverCandidates } from "../lib/roles";
 import { memberOnline, remoteHost, useStore } from "../lib/store";
 import { isWeb } from "../lib/platform";
 import { ChevronLeftIcon, ChevronRightIcon, FolderPlusIcon, MonitorIcon, XIcon } from "../components/icons";
@@ -52,7 +53,16 @@ function Dialog() {
   const [browse, setBrowse] = useState<DirListing | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  // Optional role: its text is sent as the new session's first message. A takeover role also names the session it replaces.
+  const [roles, setRoles] = useState<LibraryRole[]>([]);
+  const [roleId, setRoleId] = useState("");
+  const [takesOver, setTakesOver] = useState("");
+  const codeSessions = useStore((s) => s.codeSessions);
+  const role = roles.find((r) => r.id === roleId);
   const close = () => setOpen(false);
+  useEffect(() => {
+    api.listLibraryRoles().then(setRoles, () => {});
+  }, []);
 
   useEffect(() => {
     let live = true;
@@ -102,6 +112,12 @@ function Dialog() {
       // A new session is an explicit start: opening a stopped session starts nothing (pb-20261117-08),
       // and without a running agent the composer's model and option chips stay empty until a restart.
       await api.codeStart(s.id).catch((e) => st.setToast(`The session was made but its agent did not start: ${errorText(e)}`));
+      // The session exists either way; a failed first message leaves it with its role.
+      if (role) {
+        await api
+          .applySessionRole(s.id, role.id, role.takeover && takesOver ? takesOver : null)
+          .catch((e) => st.setToast(`The session was made but its role's first message was not sent: ${errorText(e)}`));
+      }
       await st.refreshCodeSessions();
       st.setMode("code");
       st.selectCodeSession(s.id);
@@ -235,6 +251,50 @@ function Dialog() {
                         onChange={(e) => setModelRef(e.target.value)}
                       >
                         <ModelOptions value={modelRef} />
+                      </select>
+                    </div>
+                  </>
+                )}
+
+                {roles.length > 0 && (
+                  <>
+                    <div className={labelCls}>Role</div>
+                    <div className="px-5">
+                      <select
+                        className="h-9 w-full rounded-lg border border-border bg-panel px-2.5 text-sm text-fg outline-none focus:border-accent/60"
+                        value={roleId}
+                        aria-label="Role"
+                        onChange={(e) => {
+                          setRoleId(e.target.value);
+                          setTakesOver("");
+                        }}
+                      >
+                        <option value="">No role</option>
+                        {roles.map((r) => (
+                          <option key={r.id} value={r.id}>
+                            {r.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </>
+                )}
+                {role?.takeover && (
+                  <>
+                    <div className={labelCls}>Takes over from</div>
+                    <div className="px-5">
+                      <select
+                        className="h-9 w-full rounded-lg border border-border bg-panel px-2.5 text-sm text-fg outline-none focus:border-accent/60"
+                        value={takesOver}
+                        aria-label="Takes over from"
+                        onChange={(e) => setTakesOver(e.target.value)}
+                      >
+                        <option value="">Nobody</option>
+                        {takeoverCandidates(codeSessions).map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.title}
+                          </option>
+                        ))}
                       </select>
                     </div>
                   </>

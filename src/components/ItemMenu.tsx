@@ -13,6 +13,8 @@ export interface ItemAction {
   label: string;
   onSelect: () => void;
   danger?: boolean;
+  /** Why it cannot run now: the item shows greyed with this reason beside it, and does nothing. */
+  disabled?: string;
 }
 
 /** A desktop context menu at the pointer, kept inside the window. */
@@ -51,7 +53,7 @@ export function ContextMenu({
       else if (e.key === "ArrowDown") setFocus((f) => (f + 1) % actions.length);
       else if (e.key === "ArrowUp") setFocus((f) => (f - 1 + actions.length) % actions.length);
       else if (e.key === "Enter") {
-        actions[focus]?.onSelect();
+        if (!actions[focus]?.disabled) actions[focus]?.onSelect();
         onClose();
       } else return;
       e.preventDefault();
@@ -91,14 +93,18 @@ export function ContextMenu({
           role="menuitem"
           className={`flex h-8 w-full items-center rounded-lg px-2.5 text-left ${a.danger ? "text-danger" : "text-fg"} ${
             i === focus ? "bg-panel-2" : ""
-          }`}
+          } ${a.disabled ? "opacity-50" : ""}`}
+          aria-disabled={!!a.disabled}
+          title={a.disabled}
           onPointerEnter={() => setFocus(i)}
           onClick={() => {
+            if (a.disabled) return;
             a.onSelect();
             onClose();
           }}
         >
           {a.label}
+          {a.disabled && <span className="ml-2 truncate text-xs text-muted">{a.disabled}</span>}
         </button>
       ))}
     </div>,
@@ -121,13 +127,16 @@ export function ActionSheet({ title, actions, onClose }: { title: string; action
           <button
             key={a.label}
             role="menuitem"
-            className={`flex h-12 w-full items-center rounded-xl px-3 text-left text-[16px] active:bg-panel-2 ${a.danger ? "text-danger" : "text-fg"}`}
+            className={`flex h-12 w-full items-center rounded-xl px-3 text-left text-[16px] active:bg-panel-2 ${a.danger ? "text-danger" : "text-fg"} ${a.disabled ? "opacity-50" : ""}`}
+            aria-disabled={!!a.disabled}
             onClick={() => {
+              if (a.disabled) return;
               onClose();
               a.onSelect();
             }}
           >
             {a.label}
+            {a.disabled && <span className="ml-2 truncate text-xs text-muted">{a.disabled}</span>}
           </button>
         ))}
         <button className="mt-1 flex h-12 w-full items-center justify-center rounded-xl text-[16px] text-muted active:bg-panel-2" onClick={onClose}>

@@ -271,6 +271,12 @@ commands! {
     team_detail(team_id);
     team_board(team_id);
     team_decision_answer(team_id, decision_id, answer);
+    list_library_roles();
+    save_library_role(id, name, prompt, takeover);
+    delete_library_role(id);
+    set_session_role(id, role_id);
+    apply_session_role(id, role_id, takes_over);
+    restart_session_with_role(session_id);
     list_prompts();
     save_prompt(id, name, content);
     delete_prompt(id);

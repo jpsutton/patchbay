@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type SessionRole } from "./ipc";
+import { restartBlocked, restartBody } from "./roles";
 import { useStore } from "./store";
 
 let cachedRoles: Record<string, SessionRole> = {};
@@ -79,5 +80,29 @@ export async function restartTeamMember(
   }
   window.dispatchEvent(new Event("teams-changed"));
   void useStore.getState().refreshCodeSessions().catch(() => {});
+  return true;
+}
+
+/**
+ * "Restart with fresh context" for a standalone role session: a new session from the role's CURRENT text,
+ * this one archived. Returns true if restarted, false if cancelled or blocked (the reason is toasted).
+ */
+export async function restartRoleSession(sessionId: string, roleId: string): Promise<boolean> {
+  const st = useStore.getState();
+  const role = (await api.listLibraryRoles()).find((r) => r.id === roleId);
+  const blocked = restartBlocked({ roleId }, role ? [role] : []);
+  if (blocked || !role) {
+    st.setToast(blocked ?? "Its role was deleted.");
+    return false;
+  }
+  const { ok } = await st.askConfirm({
+    title: "Restart with fresh context?",
+    body: restartBody(role),
+    confirmLabel: "Restart",
+  });
+  if (!ok) return false;
+  const next = await api.restartSessionWithRole(sessionId);
+  st.swapPaneSession(sessionId, next.id);
+  void st.refreshCodeSessions().catch(() => {});
   return true;
 }

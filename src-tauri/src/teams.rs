@@ -35,7 +35,8 @@ pub(crate) fn gate_session_start(db: &crate::db::Db, data_dir: &Path, manager: &
     dispatch::gate_session_root(data_dir, db, manager, &session.id, None)
 }
 #[cfg(test)]
-pub(crate) use dispatch::{FailStartAgent, fail_start_agent_in, start_agent};
+pub(crate) use dispatch::{FailStartAgent, fail_start_agent_in};
+pub(crate) use dispatch::start_agent;
 /// The prompt each refreshed session was sent, so a test can see what the new worker is told.
 #[cfg(test)]
 pub(crate) static REFRESH_PROMPTS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
@@ -2168,6 +2169,28 @@ mod tests {
         assert!(flags("read SKILL.md first"));
         assert!(flags("per ADR-007"));
         assert!(!flags("no wrapper or prefix before the git binary (not even `git`); use `cargo test` and `-c core.x=y git`; edit `.pb-commit-msg` in /workspace; e.g. `Cargo.toml`"));
+    }
+
+    /// pb-20261117-04: the standalone role feature's shipped text (example roles, the takeover block, the UI strings
+    /// and confirm text) is held to the same rule as the built-in team roles: Patchbay features and generic tools only.
+    /// Scoped to the files this feature added, so an older file with its own history is not swept in.
+    #[test]
+    fn shipped_session_role_text_is_portable() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut count = 0;
+        for rel in ["src/lib/roleTemplates.ts", "src/lib/roles.ts", "src/settings/RolesPage.tsx", "src-tauri/src/roles.rs"] {
+            let text = std::fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+            assert_portable_shipped_text(rel, &text);
+            count += 1;
+        }
+        // The text the backend builds around a role: the takeover block, for a live and for an archived predecessor.
+        let role = crate::db::LibraryRole { id: "r".into(), name: "n".into(), prompt: "p".into(), takeover: true, updated_at: 0 };
+        for archived in [false, true] {
+            let pred = crate::roles::Predecessor { id: "s1".into(), title: "t".into(), computer: "c".into(), archived };
+            assert_portable_shipped_text("takeover block", &crate::roles::first_prompt(&role, Some(&pred)));
+            count += 1;
+        }
+        assert_eq!(count, 6, "the scan must cover every file and block it names");
     }
 
     #[test]
