@@ -13,6 +13,7 @@ import type {
   PermissionRule,
   PromptDelivery,
   Prompt,
+  LibraryRole,
   SearchHit,
   CodeSearchHit,
   Attachment,
@@ -141,6 +142,7 @@ const db = {
   rules: [] as PermissionRule[],
   sidebarLayout: [] as SidebarEntry[],
   prompts: [] as Prompt[],
+  libraryRoles: [] as LibraryRole[],
   transcripts: {} as Record<string, string>,
 };
 
@@ -1970,6 +1972,29 @@ export function install() {
               return { member: m, role: roles.find((r) => r.id === m.roleId)?.name ?? null, title: s?.title ?? null, agent: s?.agent ?? null, model: null, activity: "idle" };
             }),
           };
+        }
+        case "list_library_roles": return [...db.libraryRoles].sort((x, y) => x.name.localeCompare(y.name));
+        case "save_library_role": {
+          const r: LibraryRole = { id: (a.id as string | null) ?? id(), name: (a.name as string).trim(), prompt: a.prompt as string, takeover: !!a.takeover, updatedAt: now() };
+          if (!r.name) throw new Error("name is required");
+          db.libraryRoles = [...db.libraryRoles.filter((x) => x.id !== r.id), r];
+          return r;
+        }
+        case "delete_library_role": db.libraryRoles = db.libraryRoles.filter((r) => r.id !== a.id); return null;
+        case "set_session_role": db.code.find((c) => c.id === a.id)!.roleId = (a.roleId as string | null) ?? null; return null;
+        case "apply_session_role": {
+          const r = db.libraryRoles.find((x) => x.id === a.roleId);
+          if (!r) throw new Error("that role no longer exists");
+          db.code.find((c) => c.id === a.id)!.roleId = r.id;
+          return null;
+        }
+        case "restart_session_with_role": {
+          const old = db.code.find((c) => c.id === a.sessionId)!;
+          if (!db.libraryRoles.some((r) => r.id === old.roleId)) throw new Error("its role was deleted, so there is nothing to restart from");
+          const fresh: CodeSession = { ...old, id: id(), acpSessionId: null, createdAt: now(), updatedAt: now(), archivedAt: null };
+          old.archivedAt = now();
+          db.code.push(fresh);
+          return fresh;
         }
         case "list_prompts": return [...db.prompts].sort((x, y) => x.name.localeCompare(y.name));
         case "save_prompt": {
