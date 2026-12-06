@@ -820,6 +820,10 @@ fn apply_batch(conn: &mut Connection, ops: &[Op], defaults: &dyn LocalDefaults) 
     for op in ops {
         // Role text becomes a first prompt on a full agent: a row from a node whose record has a role (a phone,
         // an observer) is dropped, judged on the writer's own member record. (pb-20261117-04, advisor S1a)
+        // An origin with no record here is applied, as for worker provenance below: sync links form only between admitted
+        // computers, a phone cannot connect as a full member, and no phone-facing command writes this table, so a row
+        // from an unknown origin was written by a computer whose record has not arrived yet. Dropping it would lose a
+        // legitimate row for good (its seq still counts as received).
         if op.t == ROLE_LIBRARY_TABLE
             && super::members::get_in(&tx, &op.o)?.is_some_and(|m| m.role.is_some())
         {
