@@ -1,0 +1,239 @@
+{
+  "repo": {
+    "timestamp": 1796521141000,
+    "version": 20002,
+    "name": "Patchbay",
+    "icon": "icon.png",
+    "address": "https://jpsutton.github.io/patchbay/fdroid/repo",
+    "description": "Patchbay Remote, the phone app for a Patchbay mesh. Built and signed by the release workflow of https://github.com/jpsutton/patchbay."
+  },
+  "requests": {
+    "install": [],
+    "uninstall": []
+  },
+  "apps": [
+    {
+      "categories": [
+        "Development",
+        "Internet"
+      ],
+      "changelog": "https://github.com/jpsutton/patchbay/releases",
+      "suggestedVersionCode": "30000",
+      "description": "Patchbay Remote joins your Patchbay mesh as a phone. It shows the chats and Code\nsessions of your computers, live, and lets you send messages, answer an agent's\npermission requests and stop a turn.\n\nThe phone does no work of its own and keeps no copy of your data or API keys. It\nconnects to whichever of your computers it can reach: on your home network, or\nthrough ZeroTier, Tailscale or a VPN. No cloud service sits in between.\n\nYou need Patchbay on at least one computer, and the mesh passphrase. A computer\napproves the phone before it can connect.",
+      "issueTracker": "https://github.com/jpsutton/patchbay/issues",
+      "license": "Apache-2.0",
+      "name": "Patchbay Remote",
+      "sourceCode": "https://github.com/jpsutton/patchbay",
+      "summary": "Drive your Patchbay computers' chats and coding agents from your phone",
+      "webSite": "https://github.com/jpsutton/patchbay",
+      "added": 1796316358000,
+      "packageName": "dev.patchbay.remote",
+      "lastUpdated": 1796521138000
+    }
+  ],
+  "packages": {
+    "dev.patchbay.remote": [
+      {
+        "added": 1796521138000,
+        "apkName": "patchbay-remote-0.30.0-arm64.apk",
+        "hash": "233a3eb28b248ebc0135f580cb53ac13ab79c7d2c06b79d4176a6eb8cef59146",
+        "hashType": "sha256",
+        "minSdkVersion": 26,
+        "nativecode": [
+          "arm64-v8a"
+        ],
+        "packageName": "dev.patchbay.remote",
+        "sig": "6fd723f2b98a40fc6a088304ca850fe1",
+        "signer": "94c52e273f2d3612fcdaef74523fc6046ca08ac034346cd931eb286791e687f5",
+        "size": 24972436,
+        "targetSdkVersion": 37,
+        "uses-permission": [
+          [
+            "android.permission.INTERNET",
+            null
+          ],
+          [
+            "android.permission.RECEIVE_BOOT_COMPLETED",
+            null
+          ],
+          [
+            "android.permission.WAKE_LOCK",
+            null
+          ],
+          [
+            "android.permission.POST_NOTIFICATIONS",
+            null
+          ],
+          [
+            "android.permission.FOREGROUND_SERVICE",
+            null
+          ],
+          [
+            "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+            null
+          ],
+          [
+            "android.permission.RECORD_AUDIO",
+            null
+          ],
+          [
+            "android.permission.MODIFY_AUDIO_SETTINGS",
+            null
+          ],
+          [
+            "android.permission.ACCESS_LOCAL_NETWORK",
+            null
+          ],
+          [
+            "android.permission.USE_BIOMETRIC",
+            null
+          ],
+          [
+            "android.permission.USE_FINGERPRINT",
+            null
+          ],
+          [
+            "dev.patchbay.remote.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+            null
+          ]
+        ],
+        "versionCode": 30000,
+        "versionName": "0.30.0"
+      },
+      {
+        "added": 1796435085000,
+        "apkName": "patchbay-remote-0.29.0-arm64.apk",
+        "hash": "566b630f618868612c8a54f5787c436b630edbb57fffb5fae32eb74ad7b3c91e",
+        "hashType": "sha256",
+        "minSdkVersion": 26,
+        "nativecode": [
+          "arm64-v8a"
+        ],
+        "packageName": "dev.patchbay.remote",
+        "sig": "6fd723f2b98a40fc6a088304ca850fe1",
+        "signer": "94c52e273f2d3612fcdaef74523fc6046ca08ac034346cd931eb286791e687f5",
+        "size": 24976532,
+        "targetSdkVersion": 37,
+        "uses-permission": [
+          [
+            "android.permission.INTERNET",
+            null
+          ],
+          [
+            "android.permission.RECEIVE_BOOT_COMPLETED",
+            null
+          ],
+          [
+            "android.permission.WAKE_LOCK",
+            null
+          ],
+          [
+            "android.permission.POST_NOTIFICATIONS",
+            null
+          ],
+          [
+            "android.permission.FOREGROUND_SERVICE",
+            null
+          ],
+          [
+            "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+            null
+          ],
+          [
+            "android.permission.RECORD_AUDIO",
+            null
+          ],
+          [
+            "android.permission.MODIFY_AUDIO_SETTINGS",
+            null
+          ],
+          [
+            "android.permission.ACCESS_LOCAL_NETWORK",
+            null
+          ],
+          [
+            "android.permission.USE_BIOMETRIC",
+            null
+          ],
+          [
+            "android.permission.USE_FINGERPRINT",
+            null
+          ],
+          [
+            "dev.patchbay.remote.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+            null
+          ]
+        ],
+        "versionCode": 29000,
+        "versionName": "0.29.0"
+      },
+      {
+        "added": 1796385949000,
+        "apkName": "patchbay-remote-0.28.6-arm64.apk",
+        "hash": "7b9a055ad04a76ac3ed14218365bdca25d0776f5f6a60cac7a06e29133c55b93",
+        "hashType": "sha256",
+        "minSdkVersion": 26,
+        "nativecode": [
+          "arm64-v8a"
+        ],
+        "packageName": "dev.patchbay.remote",
+        "sig": "6fd723f2b98a40fc6a088304ca850fe1",
+        "signer": "94c52e273f2d3612fcdaef74523fc6046ca08ac034346cd931eb286791e687f5",
+        "size": 24988820,
+        "targetSdkVersion": 37,
+        "uses-permission": [
+          [
+            "android.permission.INTERNET",
+            null
+          ],
+          [
+            "android.permission.RECEIVE_BOOT_COMPLETED",
+            null
+          ],
+          [
+            "android.permission.WAKE_LOCK",
+            null
+          ],
+          [
+            "android.permission.POST_NOTIFICATIONS",
+            null
+          ],
+          [
+            "android.permission.FOREGROUND_SERVICE",
+            null
+          ],
+          [
+            "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+            null
+          ],
+          [
+            "android.permission.RECORD_AUDIO",
+            null
+          ],
+          [
+            "android.permission.MODIFY_AUDIO_SETTINGS",
+            null
+          ],
+          [
+            "android.permission.ACCESS_LOCAL_NETWORK",
+            null
+          ],
+          [
+            "android.permission.USE_BIOMETRIC",
+            null
+          ],
+          [
+            "android.permission.USE_FINGERPRINT",
+            null
+          ],
+          [
+            "dev.patchbay.remote.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+            null
+          ]
+        ],
+        "versionCode": 28006,
+        "versionName": "0.28.6"
+      }
+    ]
+  }
+}
