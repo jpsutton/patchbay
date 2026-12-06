@@ -28,8 +28,13 @@ pub enum Caller {
 /// desktop window's alone: a paired browser must not mint devices, read the pairing secret or
 /// rebind the listener.
 pub fn refusal(caller: Caller, cmd: &str) -> Option<String> {
-    (cmd.starts_with("browser_") && caller != Caller::Desktop)
-        .then(|| "Browser access is managed only in the Patchbay app".to_owned())
+    if cmd.starts_with("browser_") && caller != Caller::Desktop {
+        return Some("Browser access is managed only in the Patchbay app".to_owned());
+    }
+    // A scheduled task is a standing unattended grant: only a person at this computer's window may
+    // make, change, run or even read one. No agent, mesh peer, phone, browser or CLI path exists.
+    (cmd.starts_with("scheduled_") && caller != Caller::Desktop)
+        .then(|| "Scheduled tasks are managed only in the Patchbay app".to_owned())
 }
 
 /// Delivers one message to a frontend channel; false once the other end is gone.
@@ -360,6 +365,17 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduled_commands_are_the_desktop_windows_alone() {
+        for cmd in ["scheduled_task_save", "scheduled_task_preview", "scheduled_run_now", "scheduled_tasks"] {
+            assert!(refusal(Caller::Desktop, cmd).is_none(), "{cmd}");
+            for caller in [Caller::Socket, Caller::Web] {
+                assert!(refusal(caller, cmd).is_some(), "{cmd} for {caller:?}");
+            }
+        }
+        assert!(refusal(Caller::Web, "list_providers").is_none());
+    }
 
     #[test]
     fn camel_case_keys() {

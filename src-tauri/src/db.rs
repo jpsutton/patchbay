@@ -337,6 +337,42 @@ CREATE TABLE IF NOT EXISTS role_library (
 );
 "#,
     "ALTER TABLE code_sessions ADD COLUMN role_id TEXT;",
+    // Scheduled tasks and their runs (scheduler.rs). Local to this node and never synced (not in
+    // `mesh::sync::TABLES`): a task is an unattended execution grant made on one computer.
+    // `next_run_at` and the run row are written in one transaction before anything is spawned.
+    r#"
+CREATE TABLE scheduled_tasks (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    model_ref TEXT,
+    cwd TEXT NOT NULL,
+    cadence_json TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    next_run_at INTEGER NOT NULL,
+    confirmed_digest TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE scheduled_runs (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES scheduled_tasks(id) ON DELETE CASCADE,
+    scheduled_for INTEGER NOT NULL,
+    started_at INTEGER,
+    ended_at INTEGER,
+    state TEXT NOT NULL CHECK (state IN
+        ('starting', 'running', 'done', 'failed', 'blocked', 'timed_out', 'skipped', 'interrupted', 'missed')),
+    reason TEXT,
+    session_id TEXT,
+    tool TEXT,
+    args_json TEXT,
+    missed_last INTEGER,
+    missed_count INTEGER
+);
+CREATE INDEX scheduled_runs_task ON scheduled_runs(task_id, scheduled_for);
+CREATE INDEX scheduled_runs_session ON scheduled_runs(session_id);
+"#,
 ];
 
 pub fn now_ms() -> i64 {
