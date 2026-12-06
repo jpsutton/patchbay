@@ -524,9 +524,13 @@ pub fn delete_extras(keys: &dyn crate::mesh::keys::KeyStore, provider_id: &str) 
 /// keychain when the deletion arrives (`mesh::secrets::drop_removed_providers`).
 /// Refused while code sessions run on its models: the models go with the provider, which would orphan them.
 pub fn delete_provider_with(db: &crate::db::Db, keys: &dyn crate::mesh::keys::KeyStore, provider_id: &str) -> Result<()> {
-    let n = db.sessions_on_provider(provider_id)?;
+    // Archived sessions count too (the user cannot see them in the list), and the message says so.
+    let (n, archived) = db.sessions_on_provider(provider_id)?;
     if n > 0 {
-        bail!("{n} session{} still use this provider's models; move or delete them first", if n == 1 { "" } else { "s" });
+        bail!(
+            "{n} session{} ({archived} archived) still use this provider's models; move or delete them first",
+            if n == 1 { "" } else { "s" }
+        );
     }
     // A keychain that will not let go of the extras keeps the provider listed: retry, rather than orphan them.
     delete_extras(keys, provider_id)?;
@@ -1609,8 +1613,14 @@ mod tests {
         .unwrap();
         let s = db.create_code_session("/tmp/x", Some("m1"), "patchbay", "default").unwrap();
         let err = delete_provider_with(&db, &NoKeyring, "azure").unwrap_err().to_string();
-        assert!(err.contains("1 session"), "{err}");
+        assert!(err.contains("1 session (0 archived)"), "{err}");
         assert!(db.get_provider("azure").unwrap().is_some() && db.get_model("m1").unwrap().is_some());
+        // An archived session still blocks, and the count says it is archived.
+        let s2 = db.create_code_session("/tmp/y", Some("m1"), "patchbay", "default").unwrap();
+        db.set_code_session_archived(&s2.id, true).unwrap();
+        let err = delete_provider_with(&db, &NoKeyring, "azure").unwrap_err().to_string();
+        assert!(err.contains("2 sessions (1 archived)"), "{err}");
+        db.update_code_session(&s2.id, None, None, Some("other")).unwrap();
         db.update_code_session(&s.id, None, None, Some("other")).unwrap();
         delete_provider_with(&db, &NoKeyring, "azure").unwrap();
         assert!(db.get_provider("azure").unwrap().is_none());

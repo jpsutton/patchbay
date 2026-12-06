@@ -8161,7 +8161,7 @@ async fn a_provider_in_use_stays_and_a_session_with_a_missing_model_can_pick_ano
     a.state.db.upsert_model(&model("m-b", "prov-b")).unwrap();
     let live = a.state.db.create_code_session("/tmp/orphan", Some("m-a"), "patchbay", "default").unwrap();
     let err = delete_provider(&a.state, "prov-a".into()).await.unwrap_err().0;
-    assert!(err.contains("1 session"), "{err}");
+    assert!(err.contains("1 session (0 archived)"), "{err}");
     assert!(a.state.db.get_model("m-a").unwrap().is_some(), "the model stays");
     // A session already orphaned (model missing, agent not running) can still pick any catalog model.
     let orphan = a.state.db.create_code_session("/tmp/orphan", Some("gone"), "patchbay", "default").unwrap();
