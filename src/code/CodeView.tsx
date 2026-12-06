@@ -12,6 +12,7 @@ import {
   type AgentInfo,
   type Attachment,
   type CodeSession,
+  type LibraryRole,
 } from "../lib/ipc";
 import {
   codeWorking,
@@ -66,7 +67,8 @@ import { GoalChip } from "./GoalChip";
 import { PaneContext, useViewAction, ViewActive } from "../lib/shortcuts";
 import { usePaneSession } from "../lib/pane";
 import { useRememberedOpen } from "../lib/rowMemory";
-import { restartTeamMember, useTeamRoles } from "../lib/teamRoles";
+import { restartBlocked } from "../lib/roles";
+import { restartRoleSession, restartTeamMember, useTeamRoles } from "../lib/teamRoles";
 import { enqueueSpeech, speakingNow, stopSpeech } from "../lib/speech";
 import { liveCursorNow, takeLiveProse, takeLiveQuestions, type LiveCursor, type LiveQuestionCursor } from "../lib/spokenText";
 import { HeaderButton } from "../components/HeaderButton";
@@ -1101,6 +1103,17 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
   const session = sessions.find((s) => s.id === activeId) ?? null;
   const teamRoles = useTeamRoles();
   const teamRole = session ? teamRoles[session.id] : undefined;
+  // A deleted role disables the standalone restart, with the reason beside the item.
+  const [libraryRoles, setLibraryRoles] = useState<LibraryRole[] | null>(null);
+  useEffect(() => {
+    if (!session?.roleId) return;
+    let live = true;
+    api.listLibraryRoles().then((r) => live && setLibraryRoles(r), () => {});
+    return () => {
+      live = false;
+    };
+  }, [session?.id, session?.roleId]);
+  const roleRestartBlocked = session?.roleId && libraryRoles ? restartBlocked(session, libraryRoles) : null;
 
   const [showTerm, setShowTerm] = useState(false);
   const [blade, setBlade] = useState<"activity" | "changes" | "files" | null>(null);
@@ -2012,6 +2025,18 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
             label: "Restart with fresh context",
             onSelect: () => {
               restartTeamMember(session.id, teamRole.role, teamRole.teamId).catch((e) => setToast(errorText(e)));
+            },
+          },
+        ]
+      : []),
+    // A standalone role (a team seat keeps the team path above, untouched).
+    ...(!teamRole && session?.roleId && session.archivedAt == null && !remoteHost(session, mesh)
+      ? [
+          {
+            label: "Restart with fresh context",
+            disabled: roleRestartBlocked ?? undefined,
+            onSelect: () => {
+              restartRoleSession(session.id, session.roleId!).catch((e) => setToast(errorText(e)));
             },
           },
         ]

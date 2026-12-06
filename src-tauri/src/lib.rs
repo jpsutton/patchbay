@@ -35,6 +35,7 @@ mod secret_vault;
 pub mod shares;
 mod session_status;
 mod speech;
+mod roles;
 mod teams;
 mod transcript_search;
 mod terminal;
@@ -68,6 +69,7 @@ use crate::db::{
     PermissionRule, Prompt, Provider, SearchHit, SidebarEntry, new_id,
 };
 use crate::mesh::Mesh;
+use crate::roles::{apply_session_role, delete_library_role, list_library_roles, restart_session_with_role, save_library_role, set_session_role};
 use crate::teams::{team_board, team_decision_answer, team_restart_member, delete_role, delete_template, save_role, save_template, team_session_roles, create_team, list_roles, list_team_templates, list_teams, team_archive, team_attach, team_detach, team_detail};
 use crate::terminal::{TermEvent, TerminalManager};
 

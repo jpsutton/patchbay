@@ -465,6 +465,16 @@ export interface Prompt {
   updatedAt: number;
 }
 
+/** A standalone session role: a named first prompt (not a Teams role). */
+export interface LibraryRole {
+  id: string;
+  name: string;
+  prompt: string;
+  /** New Session also asks which running session this one takes over from. */
+  takeover: boolean;
+  updatedAt: number;
+}
+
 export interface UsageReport {
   chat: { day: string; modelRef: string | null; replies: number; usage: Tokens }[];
   code: { id: string; title: string; cwd: string; modelRef: string | null; agent: AgentId; agentModel: string | null; updatedAt: number; usage: Tokens }[];
@@ -504,6 +514,8 @@ export interface CodeSession {
   titleManual?: boolean;
   /** The Code session whose agent created this one; absent when a person did. */
   createdBy?: string | null;
+  /** The library role it was started with: a label only (the role may since be deleted). */
+  roleId?: string | null;
 }
 
 // ---- mesh ----
@@ -1568,6 +1580,16 @@ export const api = {
   teamRestartMember: (teamId: string, sessionId: string) => invoke<TeamMember>("team_restart_member", { teamId, sessionId }),
   teamArchive: (teamId: string) => invoke<void>("team_archive", { teamId }),
 
+  listLibraryRoles: () => invoke<LibraryRole[]>("list_library_roles"),
+  saveLibraryRole: (input: { id?: string; name: string; prompt: string; takeover: boolean }) =>
+    invoke<LibraryRole>("save_library_role", { ...input, id: input.id ?? null }),
+  deleteLibraryRole: (id: string) => invoke<void>("delete_library_role", { id }),
+  setSessionRole: (id: string, roleId: string | null) => invoke<void>("set_session_role", { id, roleId }),
+  /** Label a new session with `roleId` and send the role's text as its first message. */
+  applySessionRole: (id: string, roleId: string, takesOver?: string | null) =>
+    invoke<void>("apply_session_role", { id, roleId, takesOver: takesOver ?? null }),
+  /** A new session from the role's CURRENT text; archives this one. Returns the new session. */
+  restartSessionWithRole: (sessionId: string) => invoke<CodeSession>("restart_session_with_role", { sessionId }),
   listPrompts: () => invoke<Prompt[]>("list_prompts"),
   savePrompt: (input: { id?: string; name: string; content: string }) => invoke<Prompt>("save_prompt", input),
   deletePrompt: (id: string) => invoke<void>("delete_prompt", { id }),
