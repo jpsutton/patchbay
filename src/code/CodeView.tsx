@@ -1528,7 +1528,16 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
           ? "Resuming session…"
           : "Starting agent…"
         : null;
-  const acpModels = s?.models;
+  // A catalog agent that never started (its model was removed with its provider) offers no models of its own:
+  // list the catalog, so the session can be pointed at any Patchbay model.
+  const agentOffersModels = !!s?.models?.availableModels.length;
+  const acpModels =
+    agentOffersModels || !usesPatchbayModels(session.agent) || models.length === 0
+      ? s?.models
+      : {
+          currentModelId: session.modelRef && models.some((m) => m.id === session.modelRef) ? `pb-${session.modelRef}` : "",
+          availableModels: models.map((m) => ({ modelId: `pb-${m.id}`, name: m.displayName })),
+        };
   // Models by provider, so the model chip can list providers first. Null: keep one flat list.
   const modelGroups = acpModels
     ? modelsByProvider(usesPatchbayModels(session.agent), acpModels.availableModels, models, providers)
@@ -2374,7 +2383,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
                     twoLevel
                     className="max-w-60"
                     value={acpModels.currentModelId}
-                    disabled={!ready || working}
+                    disabled={(!ready && agentOffersModels) || working}
                     aria-label="Agent model"
                     label="Model"
                     onChange={async (e) => {

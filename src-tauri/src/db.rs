@@ -1012,6 +1012,16 @@ impl Db {
         Ok(())
     }
 
+    /// Code sessions pinned to one of the provider's models (its models go with it), and how many of them are archived.
+    pub fn sessions_on_provider(&self, provider_id: &str) -> Result<(i64, i64)> {
+        Ok(self.conn().query_row(
+            "SELECT COUNT(*), COALESCE(SUM(archived_at IS NOT NULL), 0) FROM code_sessions
+             WHERE model_ref IN (SELECT id FROM models WHERE provider_id = ?1)",
+            [provider_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
     pub fn delete_provider(&self, id: &str) -> Result<()> {
         self.conn().execute("DELETE FROM providers WHERE id = ?1", [id])?;
         Ok(())
