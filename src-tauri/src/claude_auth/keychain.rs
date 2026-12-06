@@ -124,17 +124,32 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
     (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok()).collect()
 }
 
-/// The first line of what `security` said on stderr: it names the failure and never the secret.
+/// The first line of what `security` said on stderr: it names the failure. A tool that echoed the command it
+/// refused would carry the secret (as hex) with it, so every run of 32 or more hex digits is replaced.
 fn first_line(stderr: &[u8]) -> String {
-    String::from_utf8_lossy(stderr).lines().next().unwrap_or("").trim().chars().take(200).collect()
+    let line: String = String::from_utf8_lossy(stderr).lines().next().unwrap_or("").trim().chars().take(200).collect();
+    let (mut out, mut run) = (String::new(), String::new());
+    for c in line.chars().chain(std::iter::once(' ')) {
+        if c.is_ascii_hexdigit() {
+            run.push(c);
+            continue;
+        }
+        out.push_str(if run.len() >= 32 { "<hex>" } else { &run });
+        run.clear();
+        out.push(c);
+    }
+    out.pop();
+    out
 }
 
-/// How long a read that may ask the user waits for `security` (the dialog is its own): a little under the
-/// worker's own 30 minute limit, so a `security` left waiting on a dialog is stopped by the worker, not left behind.
+/// How long ONE worker request may wait on `security` in total (the dialog is its own), over every call it makes:
+/// a little under the worker's own 30 minute limit, so a `security` left waiting on a dialog is stopped here, not
+/// left behind when the worker is.
 const SECURITY_DIALOG_WAIT: Duration = Duration::from_secs(29 * 60);
 /// A background read must not show a dialog that outlives it: `security` cannot be told not to ask, so
 /// it is stopped after this long, which also closes any dialog it opened.
-const SECURITY_QUIET_WAIT: Duration = Duration::from_secs(3);
+/// Two of these (a primary and a fallback read) fit inside the worker's 4 s `IO_TIMEOUT` with room to spawn.
+const SECURITY_QUIET_WAIT: Duration = Duration::from_millis(1500);
 
 /// Run `bin args` (stdin: `input`, or nothing) and collect its output, stopping it after `wait`.
 fn run_security(bin: &Path, args: &[&str], input: Option<&[u8]>, wait: Duration) -> Result<std::process::Output> {
@@ -186,7 +201,7 @@ fn security_read(bin: &Path, service: &str, account: &str, wait: Duration) -> Re
 /// Update the item through `security -i`, exactly the command Claude Code runs: the secret, as hex,
 /// goes to the tool on STDIN, never on its command line. A non-zero exit is an error; there is no
 /// fallback to another way of writing.
-fn security_write(bin: &Path, service: &str, account: &str, secret: &str) -> Result<()> {
+fn security_write(bin: &Path, service: &str, account: &str, secret: &str, wait: Duration) -> Result<()> {
     let line = format!(
         "add-generic-password -U -a \"{}\" -s \"{}\" -X \"{}\"\n",
         quotable("account", account)?,
@@ -198,7 +213,7 @@ fn security_write(bin: &Path, service: &str, account: &str, secret: &str) -> Res
         "the Claude login is too large to hand to the security tool on stdin ({} bytes); not putting it on a command line",
         line.len()
     );
-    let out = run_security(bin, &["-i"], Some(line.as_bytes()), SECURITY_DIALOG_WAIT)?;
+    let out = run_security(bin, &["-i"], Some(line.as_bytes()), wait)?;
     ensure!(
         out.status.success(),
         "security exited with {}: {}",
@@ -220,13 +235,16 @@ fn security_update(
     refresh_token: &str,
     expires_at: i64,
 ) -> Result<()> {
-    let current = security_read(bin, service, account, SECURITY_DIALOG_WAIT)?.with_context(|| format!("Keychain item {service} not found"))?;
+    // One budget over the read, the write and the read-back, so the three together stay inside the worker's limit.
+    let end = Instant::now() + SECURITY_DIALOG_WAIT;
+    let left = || end.saturating_duration_since(Instant::now()).max(Duration::from_secs(1));
+    let current = security_read(bin, service, account, left())?.with_context(|| format!("Keychain item {service} not found"))?;
     let updated = rotate_login(&current, service, spent_refresh, access_token, refresh_token, expires_at)?;
     if updated == current {
         return Ok(()); // nothing changed: the item is not touched, so its access list cannot be either
     }
-    security_write(bin, service, account, &updated)?;
-    let stored = security_read(bin, service, account, SECURITY_DIALOG_WAIT)?.with_context(|| format!("Keychain item {service} not found after the write"))?;
+    security_write(bin, service, account, &updated, left())?;
+    let stored = security_read(bin, service, account, left())?.with_context(|| format!("Keychain item {service} not found after the write"))?;
     ensure!(stored == updated, "Keychain item {service} does not hold the saved login after the write");
     Ok(())
 }
@@ -249,10 +267,16 @@ fn handle(request: Request) -> Result<Option<KeychainLogin>> {
     match request {
         Request::Read { candidates, .. } => {
             let primary_found = std::cell::Cell::new(false);
+            let end = Instant::now() + SECURITY_DIALOG_WAIT;
             read_candidates(&candidates, |service| {
-                // Only the primary read of a login request may ask. A background lookup, and the fallback read
-                // after the primary was found (only to log a conflict), are stopped quickly instead.
-                let wait = if interactive && !primary_found.get() { SECURITY_DIALOG_WAIT } else { SECURITY_QUIET_WAIT };
+                // Only the primary read of a login request may ask (and the fallback when the primary is absent,
+                // with what is left of the one budget). A background lookup, and the fallback read after the
+                // primary was found (only to log a conflict), are stopped quickly instead.
+                let wait = if interactive && !primary_found.get() {
+                    end.saturating_duration_since(Instant::now()).max(Duration::from_secs(1))
+                } else {
+                    SECURITY_QUIET_WAIT
+                };
                 let found = security_read(Path::new(SECURITY), service, &account, wait)?;
                 if service == candidates.primary {
                     primary_found.set(found.is_some());
@@ -592,7 +616,7 @@ mod tests {
     fn a_login_too_big_for_stdin_is_refused_not_put_on_the_command_line() {
         let fake = FakeSecurity::new(Some(&login("OLD-REFRESH")), 0, true, "");
         let big = "x".repeat(SECURITY_LINE_LIMIT);
-        let e = security_write(&fake.bin, FAKE_ITEM, "alice", &big).unwrap_err();
+        let e = security_write(&fake.bin, FAKE_ITEM, "alice", &big, Duration::from_secs(5)).unwrap_err();
         assert!(e.to_string().contains("too large"), "{e:#}");
         assert!(fake.argv().is_empty() && fake.file("writes").is_none(), "security was not started");
     }
@@ -602,8 +626,8 @@ mod tests {
     fn an_account_or_service_that_could_add_a_command_is_refused() {
         let fake = FakeSecurity::new(Some(&login("OLD-REFRESH")), 0, true, "");
         for bad in ["a\"b", "a\nb", "a\\b", "", "a\u{7f}b"] {
-            assert!(security_write(&fake.bin, FAKE_ITEM, bad, "{}").is_err(), "account {bad:?}");
-            assert!(security_write(&fake.bin, bad, "alice", "{}").is_err(), "service {bad:?}");
+            assert!(security_write(&fake.bin, FAKE_ITEM, bad, "{}", Duration::from_secs(5)).is_err(), "account {bad:?}");
+            assert!(security_write(&fake.bin, bad, "alice", "{}", Duration::from_secs(5)).is_err(), "service {bad:?}");
         }
         assert!(fake.file("writes").is_none(), "security was not started");
         assert_eq!(unhex("0a1B"), Some(vec![0x0a, 0x1b]));
@@ -634,6 +658,17 @@ mod tests {
             !alive || { std::thread::sleep(Duration::from_millis(50)); false }
         });
         assert!(gone, "the stopped security is not left running behind its dialog");
+    }
+
+    /// A `security` that echoes the command it refused must not put the secret (hex) in the error.
+    #[test]
+    fn an_echoed_command_is_redacted_from_the_error() {
+        let secret_hex = hex(b"{\"claudeAiOauth\":{\"accessToken\":\"ECHOED-SECRET\"}}");
+        let fake = FakeSecurity::new(Some(&login("OLD-REFRESH")), 1, false, &format!("bad line: add-generic-password -U -X \"{secret_hex}\""));
+        let e = security_update(&fake.bin, FAKE_ITEM, "alice", "OLD-REFRESH", "NEW-ACCESS", "NEW-REFRESH", 99).unwrap_err();
+        let text = format!("{e:#}");
+        assert!(text.contains("<hex>") && !text.contains(&secret_hex[..40]), "{text}");
+        assert_eq!(first_line(b"short deadbeef stays\nsecond"), "short deadbeef stays");
     }
 
     /// An update that changes nothing is not written: the item, and so its access list, stays as it is.

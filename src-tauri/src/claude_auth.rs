@@ -763,6 +763,7 @@ static UNSAVED: std::sync::Mutex<BTreeMap<PathBuf, Unsaved>> = std::sync::Mutex:
 /// and the one that waited looks at the store again before rotating anything.
 struct RefreshFlock(#[allow(dead_code)] Option<std::fs::File>);
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 async fn refresh_flock(dir: &Path) -> RefreshFlock {
     #[cfg(unix)]
     {
@@ -814,7 +815,7 @@ async fn token_from(dir: &Path, setting: Option<&str>) -> Result<String> {
     let _one_at_a_time = refresh_flock(dir).await;
     // Another process may have rotated the login while this one waited: its login stands, nothing is rotated again.
     let (store, root, stored, refresh) = match Store::load(dir, setting).await {
-        Ok((s, r, now)) if now.refresh_token != stored.refresh_token => {
+        Ok((s, r, now)) if now.refresh_token != stored.refresh_token || now.access_token != stored.access_token => {
             if now.expires_at - now_ms() > REFRESH_SKEW_MS {
                 cache_set(dir, now.access_token.clone(), now.expires_at);
                 return Ok(now.access_token);
@@ -1586,6 +1587,7 @@ mod tests {
     }
 
     /// Two refreshes of one login in two processes (two descriptors here) run one at a time.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_second_refresh_of_one_login_waits_for_the_first() {
         let dir = std::env::temp_dir().join(format!("pb-claude-flock-{}", crate::db::new_id()));
