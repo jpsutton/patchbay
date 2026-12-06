@@ -210,6 +210,16 @@ pub enum Msg {
 
 #[cfg(test)]
 mod tests {
+    /// A scoped phone needs `member-scopes` AND `scope-hops`: a v0.29.0 computer (member-scopes alone) is refused.
+    #[test]
+    fn scopes_are_enforced_only_with_member_scopes_and_scope_hops() {
+        let f = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        assert!(enforces_scopes(&f(&[FEATURE_SCOPES, FEATURE_SCOPE_HOPS])));
+        assert!(!enforces_scopes(&f(&[FEATURE_SCOPES])), "a v0.29.0 computer announces only this");
+        assert!(!enforces_scopes(&f(&[FEATURE_SCOPE_HOPS])));
+        assert!(!enforces_scopes(&f(&[])));
+    }
+
     #[test]
     fn only_an_observer_speaks_the_higher_version() {
         use crate::member::{ROLE_OBSERVER, ROLE_REMOTE};
