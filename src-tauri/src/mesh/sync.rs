@@ -2276,6 +2276,27 @@ mod tests {
     }
 
     /// The synced table is read ONLY by `classify_worker`: nothing that grants authority may read it.
+    /// `text` with the function that starts at `signature` cut out (up to its closing brace at column 0). Source files
+    /// are read from disk, and a Windows checkout has CRLF line endings, so the line endings are normalised first.
+    fn without_fn(text: &str, signature: &str) -> String {
+        let text = text.replace("\r\n", "\n");
+        let start = text.find(signature).unwrap_or_else(|| panic!("{signature}"));
+        let end = start + text[start..].find("\n}\n").expect("the function's closing brace");
+        format!("{}{}", &text[..start], &text[end..])
+    }
+
+    /// The guard above reads source files, which are CRLF on a Windows checkout (it failed there with a `None` unwrap).
+    #[test]
+    fn the_source_scan_cuts_a_function_out_of_crlf_text_too() {
+        let lf = "use x;\nfn classify_worker() {\n    body();\n}\nfn other() {\n    worker_provenance_synced();\n}\n";
+        let crlf = lf.replace('\n', "\r\n");
+        for text in [lf.to_owned(), crlf] {
+            let outside = without_fn(&text, "fn classify_worker");
+            assert!(!outside.contains("body()"), "the function was cut out");
+            assert!(outside.contains("worker_provenance_synced"), "the rest stays");
+        }
+    }
+
     #[test]
     fn only_classify_worker_reads_the_synced_worker_provenance() {
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -2307,9 +2328,7 @@ mod tests {
         assert!(!readers.is_empty(), "the guard found no reader: it scans the wrong place");
         for (name, _, text) in &readers {
             assert_eq!(name, "dispatch.rs", "only teams/dispatch.rs may read the synced worker provenance");
-            let start = text.find("fn classify_worker").expect("classify_worker");
-            let end = start + text[start..].find("\n}\n").unwrap();
-            let outside = format!("{}{}", &text[..start], &text[end..]);
+            let outside = without_fn(text, "fn classify_worker");
             assert!(!outside.contains("worker_provenance_synced"), "read outside classify_worker");
         }
         // In db.rs the only SQL touching it is its own insert, the one read accessor and the migration.
