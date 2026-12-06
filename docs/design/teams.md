@@ -7,8 +7,8 @@ that takes notices and dispatches work, an advisor it consults, a lead that revi
 and a pool of workers. The roster, the work items and the decisions live in Patchbay and show in
 its UI. The user picks the agents, models, counts and role wording.
 
-This generalises a pattern that ran by hand for several days: the `issue-triage-desk` skill, with
-its state in `~/.hub/desks/<slug>/` markdown files and its sessions wired together with
+This generalises a pattern that ran by hand for several days: a coordinator session keeping its
+state in markdown files (a ledger, a roster, desk rules) and wiring its sessions together with
 `send_agent_message` and `create_agent_session`. That setup is the reference for the built-in
 "Triage desk" template (below).
 
@@ -31,7 +31,7 @@ its state in `~/.hub/desks/<slug>/` markdown files and its sessions wired togeth
 - Mesh sync of team state. Teams are local to the computer that hosts them until this goes
   upstream; seats on other computers are added by hand and messaged over the mesh as today.
 - The phone app. Desktop and browser (patchbayd web UI) only.
-- Importing an existing Hub desk. A new team starts empty; the old ledger is archived as is.
+- Importing an existing hand-run desk. A new team starts empty; the old ledger is archived as is.
 - Reading the markdown export back in. Export is one-way.
 - Scheduling or running work itself. Agents do the work; Patchbay holds state and starts sessions.
 
@@ -65,7 +65,7 @@ A role has:
 - `reports_to`: the role its members reply to by default.
 
 Built-in roles, copyable but not editable in place: Coordinator, Advisor, Ship Lead, Worker, Verifier.
-Their default instructions come from the reference desk's protocol and DESK.md rules, without the
+Their default instructions come from the hand-run desk's protocol and rules, without the
 patchbay-specific parts (those are project rules). A role cannot be deleted while a template uses
 it, another role reports to it, or any member (even a released one) has held it; a template
 cannot be deleted while a team, even an archived one, uses it.

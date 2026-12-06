@@ -2,7 +2,7 @@
 
 One procedure for cutting release `X.Y.Z`. [DEVELOPMENT.md](DEVELOPMENT.md#branches-and-releases) explains the branches and what each workflow builds; this page is the order to do things in.
 
-Releases are cut on a maintainer's go, not on an agent's own judgement. For work run from the Patchbay triage desk, who may say go and what evidence a release candidate needs are in the desk's own notes, outside this repository: `~/.hub/desks/patchbay/DESK.md` ("Release authority", "ISOLATED LINUX EVIDENCE"), with past candidates under `~/.hub/desks/patchbay/evidence/release-candidate-*/SUMMARY.md`. Those rules are kept there, not here.
+Releases are cut on a maintainer's go, not on an agent's own judgement. Who may say go, and what evidence a release candidate needs, are the maintainers' decision and are not set by this page.
 
 The commands assume a clone of `jpsutton/patchbay` with `gh` signed in, and `X.Y.Z` replaced by the new version.
 
