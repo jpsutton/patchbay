@@ -1344,7 +1344,7 @@ mod ipc_tests {
             .build(mock_context(noop_assets()))
             .unwrap();
         let emit: crate::mesh::node::UiSink = std::sync::Arc::new(|_: &str, _: Value| {});
-        app.manage(crate::open_state(dir.clone(), emit).unwrap());
+        app.manage(crate::open_state(dir.to_path_buf(), emit).unwrap());
         let w = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
 
         let p = invoke(&w, "save_prompt", json!({ "name": "Greet", "content": "Say hi" })).unwrap();
