@@ -1274,7 +1274,7 @@ mod tests {
     /// its socket server up, and the app's client attached to it — the same split
     /// `start_backend` makes (lock -> standalone AppState, else DaemonLink::attach).
     #[cfg(feature = "daemon")]
-    async fn attached_setup(tag: &str) -> (crate::AppState, server::Events, std::sync::Arc<client::Conn>) {
+    async fn attached_setup(tag: &str) -> (crate::test_support::TestDir, crate::AppState, server::Events, std::sync::Arc<client::Conn>) {
         crate::test_support::raise_fd_limit();
         let dir = crate::test_support::short_dir(tag);
         let events: server::Events = tokio::sync::broadcast::channel(64).0;
@@ -1283,7 +1283,7 @@ mod tests {
         let on_event: client::EventSink = std::sync::Arc::new(|_, _| {});
         // As DaemonLink opens it: a daemon owner is accepted without `accept_app`.
         let conn = client::Conn::open(&dir, false, on_event, || {}).await.unwrap();
-        (state, events, conn)
+        (dir, state, events, conn)
     }
 
     /// pb-20261111-22(a): an attached window's quit leaves the daemon's turns running —
@@ -1291,7 +1291,7 @@ mod tests {
     #[cfg(feature = "daemon")]
     #[tokio::test]
     async fn attached_quit_leaves_the_daemons_turns_running() {
-        let (state, _events, conn) = attached_setup("attach-quit").await;
+        let (_dir, state, _events, conn) = attached_setup("attach-quit").await;
         let id = state
             .db
             .create_code_session("/w/quit", None, "patchbay", "default")
@@ -1339,7 +1339,7 @@ mod tests {
     #[cfg(feature = "daemon")]
     #[tokio::test]
     async fn attached_window_never_reads_or_clears_the_daemons_flags() {
-        let (state, _events, conn) = attached_setup("attach-picker").await;
+        let (_dir, state, _events, conn) = attached_setup("attach-picker").await;
         let id = state
             .db
             .create_code_session("/w/pick", None, "grok", "default")

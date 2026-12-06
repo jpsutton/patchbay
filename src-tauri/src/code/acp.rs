@@ -1336,7 +1336,7 @@ mod tool_call_tests {
         let client = UiClient {
             sink: Arc::new(|_| {}),
             code_session_id: "c".into(),
-            data_dir: crate::test_support::TestDir::new("pb", "acp-no-teams").to_path_buf(),
+            data_dir: std::env::temp_dir().join("acp-test-no-teams"),
             pending: Arc::default(),
             questions: Arc::default(),
             auto_approve: Arc::new(|_, _| None),
@@ -1489,7 +1489,7 @@ mod tool_call_tests {
         let client = UiClient {
             sink,
             code_session_id: "c".into(),
-            data_dir: crate::test_support::TestDir::new("pb", "acp-no-teams").to_path_buf(),
+            data_dir: std::env::temp_dir().join("acp-test-no-teams"),
             pending,
             questions: Arc::default(),
             auto_approve: Arc::new(|_, _| None),

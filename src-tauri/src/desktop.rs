@@ -2019,25 +2019,25 @@ mod owned_socket_tests {
         crate::ipc::server::cleanup(&dir);
         assert!(!dir.join("patchbayd.sock").exists() && !dir.join("ipc-token").exists());
         state.shutdown();
-        let _ = std::fs::remove_dir_all(dir);
+        drop(dir);
     }
 
     /// An app-owned socket with a signed-in local tool, and the state behind it.
-    async fn app_socket(tag: &str) -> (crate::AppState, Arc<Conn>, std::path::PathBuf) {
+    async fn app_socket(tag: &str) -> (crate::AppState, Arc<Conn>, crate::test_support::TestDir) {
         crate::test_support::raise_fd_limit();
         let dir = crate::test_support::short_dir(tag);
         assert!(crate::lock_data_dir(&dir).unwrap());
         let ui: crate::mesh::node::UiSink = Arc::new(|_: &str, _: Value| {});
         let (state, _) = super::open_owned(dir.to_path_buf(), ui, Arc::new(NoHooks)).unwrap();
         let conn = Conn::open(&dir, true, Arc::new(|_, _| {}), || {}).await.unwrap();
-        (state, conn, dir.to_path_buf())
+        (state, conn, dir)
     }
 
-    async fn close(state: crate::AppState, conn: Arc<Conn>, dir: std::path::PathBuf) {
+    async fn close(state: crate::AppState, conn: Arc<Conn>, dir: crate::test_support::TestDir) {
         drop(conn);
         crate::ipc::server::cleanup(&dir);
         state.shutdown();
-        let _ = std::fs::remove_dir_all(dir);
+        drop(dir);
     }
 
     /// The commands the app's socket accepts, exactly. Adding one is a reviewed change.
@@ -2165,7 +2165,7 @@ mod owned_socket_tests {
         assert!(seen.lock().unwrap().is_empty(), "the socket client got app events: {:?}", seen.lock().unwrap());
         // And it is still signed in and answered.
         conn.call("mesh_status", json!({}), &no_chans).await.unwrap();
-        close(state, conn, dir.to_path_buf()).await;
+        close(state, conn, dir).await;
     }
 
     /// An app-owned socket on a scratch folder for the real CLIs to talk to (`PB_E2E_DIR`, a new
