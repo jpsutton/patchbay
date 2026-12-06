@@ -2841,8 +2841,10 @@ mod tests {
         let path = std::env::temp_dir().join(format!("pb-provenance-{}.sqlite", new_id()));
         {
             let conn = Connection::open(&path).unwrap();
-            for sql in &MIGRATIONS[..MIGRATIONS.len() - 1] { conn.execute_batch(sql).unwrap(); }
-            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 1) as i64).unwrap();
+            // The database as it was just before the provenance migration (later migrations run on open).
+            let at = MIGRATIONS.iter().position(|m| m.contains("CREATE TABLE IF NOT EXISTS worker_provenance_synced")).unwrap();
+            for sql in &MIGRATIONS[..at] { conn.execute_batch(sql).unwrap(); }
+            conn.pragma_update(None, "user_version", at as i64).unwrap();
         }
         let first = Db::open(&path).unwrap();
         let session = first.create_code_session("/tmp", None, "grok", "default").unwrap();
@@ -2868,8 +2870,10 @@ mod tests {
         let path = std::env::temp_dir().join(format!("pb-provenance-backfill-{}.sqlite", new_id()));
         {
             let conn = Connection::open(&path).unwrap();
-            for sql in &MIGRATIONS[..MIGRATIONS.len() - 1] { conn.execute_batch(sql).unwrap(); }
-            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 1) as i64).unwrap();
+            // The database as it was just before the provenance migration (later migrations run on open).
+            let at = MIGRATIONS.iter().position(|m| m.contains("CREATE TABLE IF NOT EXISTS worker_provenance_synced")).unwrap();
+            for sql in &MIGRATIONS[..at] { conn.execute_batch(sql).unwrap(); }
+            conn.pragma_update(None, "user_version", at as i64).unwrap();
             conn.execute("INSERT INTO code_sessions (id, cwd, title, created_at, updated_at) VALUES ('w1', '/tmp', 't', 1, 1), ('p1', '/tmp', 't', 1, 1)", []).unwrap();
             conn.execute("INSERT INTO worker_spawn_provenance (session_id, claimed) VALUES ('w1', 1)", []).unwrap();
         }
