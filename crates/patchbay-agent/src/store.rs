@@ -313,7 +313,7 @@ mod tests {
     #[test]
     fn the_last_goal_entry_wins_and_survives_a_reload() {
         use crate::goal::{Goal, GoalStatus};
-        let dir = std::env::temp_dir().join(format!("pb-store-{}", uuid::Uuid::new_v4()));
+        let dir = crate::test_dir::TestDir::new("store");
         let s = Store::new(&dir, "goal");
         let mut g = Goal::new("make the tests pass".into(), Some(500_000), 20);
         s.append(&Entry::Goal { goal: Some(g.clone()) });
@@ -340,7 +340,7 @@ mod tests {
 
     #[test]
     fn appends_and_reloads() {
-        let dir = std::env::temp_dir().join(format!("pb-store-{}", uuid::Uuid::new_v4()));
+        let dir = crate::test_dir::TestDir::new("store");
         let s = Store::new(&dir, "abc");
         assert!(!s.exists());
         s.append(&Entry::Meta { cwd: "/p".into(), model: "m".into(), mode: "default".into(), minify: None, effort: None });

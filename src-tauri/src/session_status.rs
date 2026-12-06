@@ -1577,9 +1577,9 @@ mod tests {
         let dir = crate::test_support::short_dir("sessions-api");
         std::fs::create_dir_all(&dir).unwrap();
         let db = Arc::new(crate::db::Db::open(&dir.join("db.sqlite")).unwrap());
-        let mesh = crate::mesh::Mesh::new(db.clone(), dir.clone(), Arc::new(crate::mesh::keys::MemKeyStore::default())).unwrap();
+        let mesh = crate::mesh::Mesh::new(db.clone(), dir.to_path_buf(), Arc::new(crate::mesh::keys::MemKeyStore::default())).unwrap();
         let emit: crate::mesh::node::UiSink = Arc::new(|_: &str, _: Value| {});
-        (AppState::new(db, dir.clone(), mesh, emit), dir)
+        (AppState::new(db, dir.to_path_buf(), mesh, emit), dir.to_path_buf())
     }
 
     fn get(token: Option<&str>, uri: &str) -> Request<Body> {

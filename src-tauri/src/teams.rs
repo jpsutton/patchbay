@@ -2002,8 +2002,8 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
-    fn dir() -> PathBuf {
-        let d = std::env::temp_dir().join(format!("pb-teams-{}", new_id()));
+    fn dir() -> crate::test_support::TestDir {
+        let d = crate::test_support::TestDir::new("pb", "teams");
         std::fs::create_dir_all(&d).unwrap();
         d
     }

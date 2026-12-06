@@ -348,7 +348,7 @@ mod tests {
 
     #[test]
     fn native_worker_floor_keeps_shell_outside_reads_and_protected_writes_asking() {
-        let root = std::env::temp_dir().join(format!("pb-native-floor-{}", crate::db::new_id()));
+        let root = crate::test_support::TestDir::new("pb", "native-floor");
         std::fs::create_dir_all(root.join(".claude")).unwrap();
         let ask_options = json!([{"kind":"allow_once"},{"kind":"reject_once"}]);
         assert!(native_worker_must_ask(&exec("echo hi"), &ask_options, &root.to_string_lossy()));
@@ -367,8 +367,8 @@ mod tests {
     #[test]
     fn native_worker_floor_resolves_write_symlink_before_deciding() {
         use std::os::unix::fs::symlink;
-        let root = std::env::temp_dir().join(format!("pb-native-link-{}", crate::db::new_id()));
-        let outside = std::env::temp_dir().join(format!("pb-native-out-{}", crate::db::new_id()));
+        let root = crate::test_support::TestDir::new("pb", "native-link");
+        let outside = crate::test_support::TestDir::new("pb", "native-out");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         symlink(&outside, root.join("escape")).unwrap();
@@ -413,28 +413,14 @@ mod tests {
         assert_eq!(allow_option(&json!([{ "optionId": "n", "kind": "reject_once" }])), None);
     }
 
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     /// A project with a file, a subfolder, protected paths and a symlink leading out of it.
-    fn project() -> (TempDir, String, PathBuf) {
-        let dir = TempDir(std::env::temp_dir().join(format!("pb-perm-{}", crate::db::new_id())));
-        let root = dir.path().join("proj");
+    fn project() -> (crate::test_support::TestDir, String, PathBuf) {
+        let dir = crate::test_support::TestDir::new("pb", "perm");
+        let root = dir.join("proj");
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::write(root.join("src/main.rs"), "").unwrap();
-        let outside = dir.path().join("elsewhere");
+        let outside = dir.join("elsewhere");
         std::fs::create_dir_all(&outside).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, root.join("out")).unwrap();
@@ -447,7 +433,7 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn a_network_url_is_outside_the_project() {
-        let dir = std::env::temp_dir().join(format!("pb-url-outside-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "url-outside");
         std::fs::create_dir_all(&dir).unwrap();
         let cwd = dir.to_string_lossy().into_owned();
         for url in ["smb://203.0.113.1/share/a", "file://example.test/share/a", "file:////203.0.113.1/share/a"] {

@@ -1200,7 +1200,7 @@ mod tests {
                 }
             }
         });
-        let cwd = std::env::temp_dir().join(format!("pb-worker-policy-{}", uuid::Uuid::new_v4()));
+        let cwd = crate::test_dir::TestDir::new("worker-policy");
         let home = cwd.with_extension("home");
         let outside = cwd.with_extension("outside");
         std::fs::create_dir_all(cwd.join(".git/hooks")).unwrap();
@@ -1209,7 +1209,7 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(home.join(".ssh/id_ed25519"), "secret").unwrap();
         std::fs::write(outside.join("x"), "target").unwrap();
-        let session = Session::new("native-worker-policy-test".into(), cwd.clone(), Arc::new(NativeWorkerHost), peer, "pb-worker-test".into(), Mode::Default);
+        let session = Session::new("native-worker-policy-test".into(), cwd.to_path_buf(), Arc::new(NativeWorkerHost), peer, "pb-worker-test".into(), Mode::Default);
         let registry = Registry::builtin(false, false);
         let mut calls = vec![
             ("Bash", json!({"command":"echo stage10"})),
@@ -1373,13 +1373,13 @@ mod tests {
                 }
             }
         });
-        let cwd = std::env::temp_dir().join(format!("pb-foreign-{}", uuid::Uuid::new_v4()));
-        let outside = std::env::temp_dir().join(format!("pb-foreign-outside-{}", uuid::Uuid::new_v4()));
+        let cwd = crate::test_dir::TestDir::new("foreign");
+        let outside = crate::test_dir::TestDir::new("foreign-outside");
         std::fs::create_dir_all(&cwd).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(cwd.join("in.txt"), "inside").unwrap();
         std::fs::write(outside.join("out.txt"), "outside").unwrap();
-        let session = Session::new("0b91d1a5-9d5e-4a2b-8c3f-1e2d3c4b5a6b".into(), cwd.clone(), Arc::new(NativeSearchHost), peer, "pb-mock".into(), Mode::Default);
+        let session = Session::new("0b91d1a5-9d5e-4a2b-8c3f-1e2d3c4b5a6b".into(), cwd.to_path_buf(), Arc::new(NativeSearchHost), peer, "pb-mock".into(), Mode::Default);
         let registry = Registry::builtin(false, false);
         let read = |id: &str, path: String| ToolCall { id: id.into(), name: "Read".into(), arguments: json!({"file_path": path}), signature: None };
 
@@ -1418,9 +1418,9 @@ mod tests {
         }
         let (a, b) = tokio::io::duplex(1 << 16);
         let (peer, _incoming) = crate::rpc::connect(a, b);
-        let cwd = std::env::temp_dir().join(format!("pb-foreign-run-{}", uuid::Uuid::new_v4()));
+        let cwd = crate::test_dir::TestDir::new("foreign-run");
         std::fs::create_dir_all(&cwd).unwrap();
-        let session = Session::new("0b91d1a5-9d5e-4a2b-8c3f-1e2d3c4b5a6c".into(), cwd.clone(), Arc::new(NativeSearchHost), peer, "pb-mock".into(), Mode::Default);
+        let session = Session::new("0b91d1a5-9d5e-4a2b-8c3f-1e2d3c4b5a6c".into(), cwd.to_path_buf(), Arc::new(NativeSearchHost), peer, "pb-mock".into(), Mode::Default);
         let registry = Registry::builtin(false, false);
         let ctx = ToolCtx { session: session.clone(), call_id: "c".into(), cancel: CancellationToken::new() };
         let started = std::time::Instant::now();
@@ -1443,7 +1443,7 @@ mod tests {
         }
         assert!(started.elapsed() < std::time::Duration::from_secs(1), "refusing took {:?}: a network attempt", started.elapsed());
         // Unchanged: a plain path elsewhere is not refused by this check (it keeps the normal ask).
-        let elsewhere = std::env::temp_dir().join(format!("pb-foreign-else-{}", uuid::Uuid::new_v4()));
+        let elsewhere = crate::test_dir::TestDir::new("foreign-else");
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::fs::write(elsewhere.join("f.txt"), "plain").unwrap();
         let out = registry.get("Read").unwrap().run(json!({"file_path": elsewhere.join("f.txt").display().to_string()}), &ctx).await;
@@ -1626,7 +1626,7 @@ mod tests {
 
         let (a, b) = tokio::io::duplex(1 << 16);
         let (peer, _incoming) = crate::rpc::connect(a, b);
-        let cwd = std::env::temp_dir().join(format!("pb-overflow-test-{}", uuid::Uuid::new_v4()));
+        let cwd = crate::test_dir::TestDir::new("overflow-test");
         std::fs::create_dir_all(&cwd).unwrap();
 
         let host = Arc::new(MockOverflowHost {
@@ -1634,7 +1634,7 @@ mod tests {
             window: None, // UNSET context window
         });
 
-        let session = Session::new("overflow-session-1".into(), cwd.clone(), host, peer, "mock-model".into(), Mode::Default);
+        let session = Session::new("overflow-session-1".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
         // Seed some history
         {
             let mut st = session.state.lock().await;
@@ -1690,7 +1690,7 @@ mod tests {
 
         let (a, b) = tokio::io::duplex(1 << 16);
         let (peer, _incoming) = crate::rpc::connect(a, b);
-        let cwd = std::env::temp_dir().join(format!("pb-overflow-test-2-{}", uuid::Uuid::new_v4()));
+        let cwd = crate::test_dir::TestDir::new("overflow-test-2");
         std::fs::create_dir_all(&cwd).unwrap();
 
         let host = Arc::new(MockOverflowHost {
@@ -1698,7 +1698,7 @@ mod tests {
             window: None,
         });
 
-        let session = Session::new("overflow-session-2".into(), cwd.clone(), host, peer, "mock-model".into(), Mode::Default);
+        let session = Session::new("overflow-session-2".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
         let prompt = json!([{"type": "text", "text": "task prompt"}]);
         let err = run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap_err();
 
@@ -1742,7 +1742,7 @@ mod tests {
 
         let (a, b) = tokio::io::duplex(1 << 16);
         let (peer, _incoming) = crate::rpc::connect(a, b);
-        let cwd = std::env::temp_dir().join(format!("pb-overflow-test-3-{}", uuid::Uuid::new_v4()));
+        let cwd = crate::test_dir::TestDir::new("overflow-test-3");
         std::fs::create_dir_all(&cwd).unwrap();
 
         let host = Arc::new(MockOverflowHost {
@@ -1750,7 +1750,7 @@ mod tests {
             window: None,
         });
 
-        let session = Session::new("overflow-session-3".into(), cwd.clone(), host, peer, "mock-model".into(), Mode::Default);
+        let session = Session::new("overflow-session-3".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
         let prompt = json!([{"type": "text", "text": "task prompt"}]);
         let err = run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap_err();
 
@@ -1831,7 +1831,7 @@ mod tests {
             }
         });
 
-        let cwd = std::env::temp_dir().join(format!("pb-overflow-test-4-{}", uuid::Uuid::new_v4()));
+        let cwd = crate::test_dir::TestDir::new("overflow-test-4");
         std::fs::create_dir_all(&cwd).unwrap();
 
         let host = Arc::new(MockOverflowHost {
@@ -1839,7 +1839,7 @@ mod tests {
             window: None,
         });
 
-        let session = Session::new("overflow-session-4".into(), cwd.clone(), host, peer, "mock-model".into(), Mode::Default);
+        let session = Session::new("overflow-session-4".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
         let prompt = json!([{"type": "text", "text": "write the output file"}]);
         let result = run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap();
 
@@ -1888,7 +1888,7 @@ mod tests {
     async fn three_identical_writes(
         name: &str,
         prepare: impl FnOnce(&Arc<Session>, &std::path::Path),
-    ) -> (TurnResult, usize, usize, Arc<Session>, std::path::PathBuf) {
+    ) -> (TurnResult, usize, usize, Arc<Session>, crate::test_dir::TestDir) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1935,10 +1935,10 @@ mod tests {
                 }
             }
         });
-        let cwd = std::env::temp_dir().join(format!("pb-repeat-{name}-{}", uuid::Uuid::new_v4()));
+        let cwd = crate::test_dir::TestDir::new(&format!("repeat-{name}"));
         std::fs::create_dir_all(&cwd).unwrap();
         let host = Arc::new(RepeatHost { base_url: format!("http://127.0.0.1:{port}/v1") });
-        let session = Session::new(format!("repeat-{name}"), cwd.clone(), host, peer, "mock-model".into(), Mode::Default);
+        let session = Session::new(format!("repeat-{name}"), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
         prepare(&session, &cwd);
         let prompt = json!([{"type": "text", "text": "write the file"}]);
         let result = run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap();

@@ -488,7 +488,7 @@ pub mod server {
         #[tokio::test]
         async fn revoking_stops_the_turns_the_browser_started() {
             let dir = crate::test_support::short_dir("ipc-turnlog");
-            let state = crate::open_state(dir.clone(), ui_sink(tokio::sync::broadcast::channel(4).0)).unwrap();
+            let state = crate::open_state(dir.to_path_buf(), ui_sink(tokio::sync::broadcast::channel(4).0)).unwrap();
             let new = |_: &str| state.db.create_code_session(&dir.to_string_lossy(), None, "patchbay", "default").unwrap().id;
             let (mine_id, other_id, late_id) = (new("mine"), new("other"), new("late"));
             let mut mine = state.code.attach_test_agent(&mine_id);
@@ -1517,7 +1517,7 @@ mod tests {
     async fn a_socket_that_cant_bind_gets_no_token() {
         let dir = crate::test_support::short_dir("ipc-bind-fail");
         let events: server::Events = tokio::sync::broadcast::channel(64).0;
-        let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
+        let state = crate::open_state(dir.to_path_buf(), server::ui_sink(events.clone())).unwrap();
         // A non-empty directory where the socket goes: start can't remove it, so bind fails.
         std::fs::create_dir_all(socket_path(&dir).join("x")).unwrap();
         std::fs::write(dir.join(TOKEN_FILE), "stale").unwrap();
@@ -1539,7 +1539,7 @@ mod tests {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let dir = crate::test_support::short_dir("ipc-token-symlink");
         let events: server::Events = tokio::sync::broadcast::channel(64).0;
-        let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
+        let state = crate::open_state(dir.to_path_buf(), server::ui_sink(events.clone())).unwrap();
         let victim = dir.join("victim");
         std::fs::write(&victim, "keep me").unwrap();
         std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -1562,7 +1562,7 @@ mod tests {
     async fn a_socket_without_its_token_is_not_ready_yet() {
         let dir = crate::test_support::short_dir("ipc-no-token");
         let events: server::Events = tokio::sync::broadcast::channel(64).0;
-        let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
+        let state = crate::open_state(dir.to_path_buf(), server::ui_sink(events.clone())).unwrap();
         server::start(state, events, &dir).unwrap();
         std::fs::remove_file(dir.join(TOKEN_FILE)).unwrap();
         let r = client::Conn::open(&dir, true, std::sync::Arc::new(|_, _| {}), || {}).await;

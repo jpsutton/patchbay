@@ -381,15 +381,14 @@ mod tests {
     use super::*;
 
     /// A fresh folder with the given files in it.
-    fn folder(files: &[(&str, &[u8])]) -> std::path::PathBuf {
+    fn folder(files: &[(&str, &[u8])]) -> crate::test_support::TestDir {
         // Canonical on Unix (macOS keeps `/var` as a link): a test that checks the way to a link target must
         // not start from a path that is itself reached through a link.
         #[cfg(unix)]
         let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
         #[cfg(not(unix))]
         let base = std::env::temp_dir();
-        let dir = base.join(format!("pb-folder-scan-{}", crate::db::new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_support::TestDir::under(&base, "pb", "folder-scan");
         for (name, body) in files {
             std::fs::write(dir.join(name), body).unwrap();
         }
@@ -889,7 +888,8 @@ IconResource=\\203.0.113.1\x.ico,0
 
     #[test]
     fn a_folder_that_cannot_be_listed_refuses() {
-        let missing = std::env::temp_dir().join(format!("pb-folder-scan-missing-{}", crate::db::new_id()));
+        let base = crate::test_support::TestDir::new("pb", "folder-scan-missing");
+        let missing = base.join("gone");
         assert!(refuse_reason(&missing).is_some_and(|w| w.contains("could not scan")));
         // A file where the folder should be.
         let dir = folder(&[("plain.txt", b"x")]);

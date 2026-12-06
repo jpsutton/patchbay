@@ -408,8 +408,8 @@ braces and parentheses). Respects .gitignore. `output_mode` is `files_with_match
 mod tests {
     use super::*;
 
-    fn tree() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("pb-search-{}", uuid::Uuid::new_v4()));
+    fn tree() -> crate::test_dir::TestDir {
+        let dir = crate::test_dir::TestDir::new("search");
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("src/a.rs"), "fn alpha() {}\nfn beta() {}\n// TODO one\n").unwrap();
         std::fs::write(dir.join("src/b.py"), "def gamma():\n    pass\n# TODO two\n").unwrap();

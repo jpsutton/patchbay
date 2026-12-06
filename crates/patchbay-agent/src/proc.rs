@@ -336,7 +336,7 @@ mod script_arg_tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn a_quoted_path_runs_through_cmd() {
-        let dir = std::env::temp_dir().join(format!("pb-cmd-quote-{}", uuid::Uuid::new_v4()));
+        let dir = crate::test_dir::TestDir::new("cmd-quote");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("marker.txt"), "").unwrap();
         let script = format!("dir /b \"{}\"", dir.display());
@@ -355,8 +355,8 @@ mod git_env_tests {
     use std::path::PathBuf;
     use std::process::Command;
 
-    fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("pb-git-env-{name}-{}", uuid::Uuid::new_v4()));
+    fn tmp(name: &str) -> crate::test_dir::TestDir {
+        let d = crate::test_dir::TestDir::new(&format!("git-env-{name}"));
         std::fs::create_dir_all(&d).unwrap();
         d
     }
@@ -548,7 +548,7 @@ mod output_after_exit_tests {
     /// Its own scratch directory, so a sibling test running at the same moment cannot add files to the count.
     #[test]
     fn the_scratch_files_are_removed() {
-        let dir = std::env::temp_dir().join(format!("pb-proc-scratch-test-{}", uuid::Uuid::new_v4()));
+        let dir = crate::test_dir::TestDir::new("proc-scratch-test");
         std::fs::create_dir_all(&dir).unwrap();
         let names = || std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
         // Control: while the child runs the three files exist (so the check below can fail).

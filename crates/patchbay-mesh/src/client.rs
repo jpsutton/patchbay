@@ -1257,12 +1257,12 @@ mod tests {
 
     #[test]
     fn leaving_with_a_keystore_that_will_not_let_go_shows_it_in_the_status() {
-        let dir = std::env::temp_dir().join(format!("pb-client-{}", rand::random::<u64>()));
+        let dir = crate::test_dir::TestDir::new("client");
         std::fs::create_dir_all(&dir).unwrap();
         let keys = Arc::new(StuckKeys::default());
         keys.set(PASSPHRASE, "pass-value");
         keys.set(TICKETS, "ticket-value");
-        let client = RemoteClient::new(dir.clone(), keys.clone(), Arc::new(|_, _| {})).unwrap();
+        let client = RemoteClient::new(dir.to_path_buf(), keys.clone(), Arc::new(|_, _| {})).unwrap();
         keys.stuck.store(true, std::sync::atomic::Ordering::SeqCst);
         client.leave();
         let status = client.status();

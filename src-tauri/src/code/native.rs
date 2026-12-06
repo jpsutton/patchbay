@@ -243,7 +243,7 @@ mod tests {
     #[tokio::test]
     async fn synced_invalid_model_params_are_listed_and_refused_at_turn_start() {
         use crate::db::{AuthMode, ModelParams, Provider, ProviderKind};
-        let root = std::env::temp_dir().join(format!("pb-params-read-{}", crate::db::new_id()));
+        let root = crate::test_support::TestDir::new("pb", "params-read");
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("db.sqlite");
         let db = Arc::new(Db::open(&path).unwrap());
@@ -257,7 +257,7 @@ mod tests {
         let original = model("params-model", &provider.id, "Synced model");
         db.upsert_model(&original).unwrap();
         let writer = rusqlite::Connection::open(&path).unwrap();
-        let host = AppHost { db: db.clone(), data_dir: root.clone(), team_worker: false };
+        let host = AppHost { db: db.clone(), data_dir: root.to_path_buf(), team_worker: false };
         let oversized = serde_json::json!({"extraBody": {"padding": "x".repeat(16_385)}}).to_string();
         let cases = [
             ("{", "malformed"),
