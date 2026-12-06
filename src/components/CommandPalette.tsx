@@ -4,7 +4,8 @@ import { openDeepLinkSession } from "../lib/deepLink";
 import { useStore } from "../lib/store";
 import { fmtTime, matchesQuery } from "../lib/format";
 import { focusSidebarSearch, keyLabel } from "../lib/shortcuts";
-import { isRemoteApp } from "../lib/platform";
+import { isRemoteApp, isWeb } from "../lib/platform";
+import { checkForUpdatesNow } from "../lib/update";
 import { SearchIcon } from "./icons";
 
 type Item = { key: string; section: string; label: string; detail?: string; snippet?: string; run: () => void };
@@ -107,6 +108,7 @@ export function CommandPalette() {
       { key: "a-usage", section: "Actions", label: "Usage and spend", run: () => st.openSettingsAt("usage") },
       { key: "a-mcp", section: "Actions", label: "MCP servers", run: () => st.openSettingsAt("mcp") },
       { key: "a-prompts", section: "Actions", label: "Saved prompts", run: () => st.openSettingsAt("prompts") },
+      ...(!isWeb() && !isRemoteApp() ? [{ key: "a-update", section: "Actions", label: "Check for updates", run: () => { checkForUpdatesNow(); } }] : []),
       { key: "a-keys", section: "Actions", label: "Keyboard shortcuts", detail: keyLabel("Mod+/"), run: () => st.setShortcutsOpen(true) },
       {
         key: "a-info",

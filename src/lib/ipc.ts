@@ -1715,6 +1715,8 @@ export const api = {
   /** Native app only: show that path in the file manager, or copy it when the folder is not safe to show. */
   revealLocalPath: (path: string, cwd: string | null = null) => invoke<"opened" | "copied">("reveal_local_path", { path, cwd }),
   /** Native app only: a newer release it can install itself, or null. */
+  /** Native app only: false when this install updates through a package manager. */
+  updateSupported: () => invoke<boolean>("update_supported"),
   updateCheck: () => invoke<UpdateInfo | null>("update_check"),
   /** Native app only: install what `updateCheck` found and restart. */
   updateInstall: () => invoke<void>("update_install"),
