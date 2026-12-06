@@ -522,7 +522,12 @@ pub fn delete_extras(keys: &dyn crate::mesh::keys::KeyStore, provider_id: &str) 
 /// Delete a provider: its extras leave the keyring first, then the row (and its names) go.
 /// A node that learns of the deletion by sync does not run this: it removes the key and the extras from its own
 /// keychain when the deletion arrives (`mesh::secrets::drop_removed_providers`).
+/// Refused while code sessions run on its models: the models go with the provider, which would orphan them.
 pub fn delete_provider_with(db: &crate::db::Db, keys: &dyn crate::mesh::keys::KeyStore, provider_id: &str) -> Result<()> {
+    let n = db.sessions_on_provider(provider_id)?;
+    if n > 0 {
+        bail!("{n} session{} still use this provider's models; move or delete them first", if n == 1 { "" } else { "s" });
+    }
     // A keychain that will not let go of the extras keeps the provider listed: retry, rather than orphan them.
     delete_extras(keys, provider_id)?;
     db.delete_provider(provider_id)
@@ -1584,6 +1589,32 @@ mod tests {
         assert!(!shown.contains(HEADER_SECRET) && !shown.contains("2024-10-21") && !shown.contains("the-key"), "{shown}");
         let none = Resolved { extras: Extras::default(), ..r };
         assert!(llm_config(&none).unwrap().extra_headers.is_empty() && llm_config(&none).unwrap().extra_query.is_empty());
+    }
+
+    /// pb-20261206-01: the models cascade with their provider, so a provider that sessions run on is not deleted.
+    #[test]
+    fn a_provider_that_sessions_use_is_not_deleted_until_they_leave() {
+        use super::*;
+        let (db, dir) = provider_in_temp_db();
+        db.upsert_model(&Model {
+            id: "m1".into(),
+            provider_id: "azure".into(),
+            model_id: "gpt".into(),
+            display_name: "GPT".into(),
+            vision: false,
+            context_window: None,
+            params: Default::default(),
+            params_error: None,
+        })
+        .unwrap();
+        let s = db.create_code_session("/tmp/x", Some("m1"), "patchbay", "default").unwrap();
+        let err = delete_provider_with(&db, &NoKeyring, "azure").unwrap_err().to_string();
+        assert!(err.contains("1 session"), "{err}");
+        assert!(db.get_provider("azure").unwrap().is_some() && db.get_model("m1").unwrap().is_some());
+        db.update_code_session(&s.id, None, None, Some("other")).unwrap();
+        delete_provider_with(&db, &NoKeyring, "azure").unwrap();
+        assert!(db.get_provider("azure").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// pb-20261203-25: extras are keychain secrets too; a delete that fails is an error and keeps the provider.
