@@ -222,6 +222,8 @@ class BuildLease(unittest.TestCase):
         """main() with docker mocked: returns (exit code, stdout, stderr, argv of the docker step)."""
         import io, os, subprocess, tempfile
         from contextlib import redirect_stdout, redirect_stderr
+        if tool_env == "/fake/build-lease.sh":  # a lease path is checked before the run: it must exist and run
+            tool_env = self.fake_tool()[0]
         d = Path(tempfile.mkdtemp())
         (d / "scripts/ci").mkdir(parents=True)
         (d / "scripts/ci/deps-ubuntu.sh").write_text("packages=(\n  a\n)\n")
@@ -233,7 +235,7 @@ class BuildLease(unittest.TestCase):
             if grant and "-c" in argv:  # the lease wrapper: record that the command started
                 open(argv[argv.index("-c") + 2], "w").close()
             if raises:
-                raise RuntimeError("launch failed")
+                raise raises if isinstance(raises, BaseException) else RuntimeError("launch failed")
             return docker_rc
 
         out, err = io.StringIO(), io.StringIO()
@@ -251,7 +253,8 @@ class BuildLease(unittest.TestCase):
     def test_gate_takes_the_lease_around_the_docker_run(self):
         code, out, err, argv = self.run_main("/fake/build-lease.sh", 0, grant=True)
         self.assertEqual(code, 0)
-        self.assertEqual(argv[:6], ["/fake/build-lease.sh", "run", "--weight", "6", "--label", argv[5]])
+        self.assertTrue(argv[0].endswith("build-lease.sh"), argv[0])
+        self.assertEqual(argv[1:6], ["run", "--weight", "6", "--label", argv[5]])
         self.assertTrue(argv[5].startswith("patchbay:") and argv[5].endswith(":gate"))
         self.assertIn("docker", argv)
         self.assertTrue(out.splitlines()[-1].startswith("linux: PASS"), out)
@@ -299,6 +302,124 @@ class BuildLease(unittest.TestCase):
         with mock.patch.object(tempfile, "tempdir", tmp):
             self.run_main("", 0, grant=False)
         self.assertEqual([p for p in Path(tmp).iterdir() if p.name.startswith("gate-lease-")], [])
+
+    def main_with_env(self, **overrides):
+        """main() with docker and the child mocked, for settings that must stop the run before anything starts:
+        returns (exit code, stdout, stderr, the mocks that must not have been used)."""
+        import io, os, subprocess, tempfile
+        from contextlib import redirect_stdout, redirect_stderr
+        d = Path(tempfile.mkdtemp())
+        (d / "scripts/ci").mkdir(parents=True)
+        (d / "scripts/ci/deps-ubuntu.sh").write_text("packages=(\n  a\n)\n")
+        out, err = io.StringIO(), io.StringIO()
+        env = {"PATCHBAY_GATE_LOCK_DIR": tempfile.mkdtemp(), "CARGO_SLOT_ROOT": tempfile.mkdtemp(), "PATCHBAY_BUILD_LEASE": ""}
+        env.update(overrides)
+        unset = [k for k, v in env.items() if v is None]
+        with mock.patch.object(sys, "argv", ["x", "--repo", str(d), "--cmd", "true"]), \
+                mock.patch.dict(os.environ, {k: v for k, v in env.items() if v is not None}), \
+                mock.patch.object(linux_gate, "ensure_docker", return_value={}) as docker, \
+                mock.patch.object(linux_gate.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="", stderr="")), \
+                mock.patch.object(linux_gate, "run_child", return_value=0) as child, \
+                mock.patch.object(linux_gate, "tree_files", wraps=linux_gate.tree_files) as tree, \
+                mock.patch.object(linux_gate, "sweep_and_trim"), \
+                redirect_stdout(out), redirect_stderr(err):
+            for k in unset:
+                os.environ.pop(k, None)
+            code = linux_gate.main()
+        return code, out.getvalue(), err.getvalue(), (docker, child, tree)
+
+    def test_a_lease_path_that_is_missing_or_not_executable_fails_with_a_verdict_and_starts_nothing(self):
+        import tempfile
+        d = Path(tempfile.mkdtemp())
+        not_exec = d / "build-lease.sh"
+        not_exec.write_text("#!/bin/sh\n")
+        not_exec.chmod(0o644)
+        for path in (str(d / "absent.sh"), str(not_exec), str(d)):
+            code, out, err, (docker, child, tree) = self.main_with_env(PATCHBAY_BUILD_LEASE=path)
+            self.assertEqual(code, 1, path)
+            self.assertTrue(out.splitlines()[-1].startswith("linux: FAIL (build-lease not runnable; nothing ran)"), (path, out))
+            for m in (docker, child, tree):
+                m.assert_not_called()
+
+    def test_an_unset_lease_variable_with_no_default_tool_stays_fail_open(self):
+        import tempfile
+        home = Path(tempfile.mkdtemp())
+        with mock.patch.object(Path, "home", return_value=home):
+            code, out, err, (docker, child, tree) = self.main_with_env(PATCHBAY_BUILD_LEASE=None)
+        self.assertEqual(code, 0, out)
+        self.assertIn("build-lease.sh not found", err)
+        child.assert_called_once()
+
+    def test_a_bad_lease_timeout_fails_with_a_verdict_and_starts_nothing(self):
+        for bad in ("abc", "-5", "nan", "inf", "1e999", "5 minutes"):
+            code, out, err, (docker, child, tree) = self.main_with_env(PATCHBAY_GATE_LEASE_TIMEOUT=bad)
+            self.assertEqual(code, 1, bad)
+            last = out.splitlines()[-1]
+            self.assertTrue(last.startswith("linux: FAIL (PATCHBAY_GATE_LEASE_TIMEOUT is not a number of seconds >= 0; nothing ran)"), (bad, last))
+            for m in (docker, child, tree):
+                m.assert_not_called()
+        for fine in ("", "0", "90", "1.5"):
+            code, out, err, _ = self.main_with_env(PATCHBAY_GATE_LEASE_TIMEOUT=fine)
+            self.assertNotIn("PATCHBAY_GATE_LEASE_TIMEOUT", out, fine)
+
+    def test_a_lease_tool_that_cannot_start_is_a_verdict_not_a_traceback(self):
+        """The path passed the early check but Popen fails (a bad interpreter line): FAIL line, exit 1, no leftovers."""
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        with mock.patch.object(tempfile, "tempdir", tmp):
+            code, out, err, _ = self.run_main("/fake/build-lease.sh", 0, grant=False, raises=FileNotFoundError("gone"))
+        self.assertEqual(code, 1)
+        self.assertTrue(out.splitlines()[-1].startswith("linux: FAIL (build-lease not runnable; nothing ran)"), out)
+        self.assertEqual([p for p in Path(tmp).iterdir() if p.name.startswith("gate-lease-")], [])
+
+    def test_the_stop_signals_are_blocked_until_the_child_is_tracked(self):
+        """Between Popen and the _CHILDREN append a stop signal would find nothing to stop and leave a queued lease
+        running: the three signals are blocked across both, and unblocked after."""
+        import signal, subprocess
+        seen = {}
+
+        def blocked():
+            return set(signal.pthread_sigmask(signal.SIG_BLOCK, []))
+
+        class Tracking(list):
+            def append(self, p):
+                seen["at append"] = blocked()
+                super().append(p)
+
+        real_popen = subprocess.Popen
+
+        def spy(*a, **kw):
+            seen["at popen"] = blocked()
+            return real_popen(*a, **kw)
+
+        before = blocked()
+        with mock.patch.object(linux_gate.subprocess, "Popen", side_effect=spy), mock.patch.object(linux_gate, "_CHILDREN", Tracking()):
+            self.assertEqual(linux_gate.run_child(["true"], None, ""), 0)
+        stops = set(linux_gate.STOP_SIGNALS)
+        self.assertEqual(stops, {signal.SIGTERM, signal.SIGHUP, signal.SIGINT})
+        self.assertTrue(stops <= seen["at popen"], "blocked while the child starts")
+        self.assertTrue(stops <= seen["at append"], "still blocked when the child is recorded")
+        self.assertEqual(blocked(), before, "the mask is put back")
+
+    def test_a_stop_signal_sent_while_blocked_is_handled_after_the_child_is_tracked(self):
+        """A SIGTERM that arrives inside the blocked window is delivered at the unmask, when the child is in _CHILDREN."""
+        import os, signal, subprocess
+        tracked_at_signal = []
+        old = signal.signal(signal.SIGTERM, lambda *_: tracked_at_signal.append(len(linux_gate._CHILDREN)))
+        real_popen = subprocess.Popen
+
+        def popen_then_signal(*a, **kw):
+            p = real_popen(*a, **kw)
+            os.kill(os.getpid(), signal.SIGTERM)  # arrives while blocked: pending until the unmask
+            self.assertEqual(tracked_at_signal, [], "not delivered inside the window")
+            return p
+
+        try:
+            with mock.patch.object(linux_gate.subprocess, "Popen", side_effect=popen_then_signal):
+                linux_gate.run_child(["true"], None, "")
+        finally:
+            signal.signal(signal.SIGTERM, old)
+        self.assertEqual(tracked_at_signal, [1], "handled once the child was recorded")
 
     def test_stopping_the_gate_stops_a_lease_that_is_still_waiting(self):
         """SIGTERM while build-lease.sh is queued (before it runs the command) must not leave it to start later."""
@@ -350,7 +471,7 @@ class BuildLease(unittest.TestCase):
         (d / "scripts/ci").mkdir(parents=True)
         (d / "scripts/ci/deps-ubuntu.sh").write_text("packages=(\n  a\n)\n")
         with mock.patch.object(sys, "argv", ["x", "--repo", str(d), "--cmd", "true"]), \
-                mock.patch.dict(os.environ, {"PATCHBAY_GATE_LOCK_DIR": tempfile.mkdtemp(), "CARGO_SLOT_ROOT": tempfile.mkdtemp(), "PATCHBAY_BUILD_LEASE": "/fake/build-lease.sh"}), \
+                mock.patch.dict(os.environ, {"PATCHBAY_GATE_LOCK_DIR": tempfile.mkdtemp(), "CARGO_SLOT_ROOT": tempfile.mkdtemp(), "PATCHBAY_BUILD_LEASE": self.fake_tool()[0]}), \
                 mock.patch.object(linux_gate, "ensure_docker", return_value={}), \
                 mock.patch.object(linux_gate.subprocess, "run", side_effect=fake_run), \
                 mock.patch.object(linux_gate, "run_child", return_value=0), \
