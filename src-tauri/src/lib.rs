@@ -31,6 +31,7 @@ pub mod panic_log;
 mod portal_shortcuts;
 mod prefs;
 mod providers;
+mod scheduler;
 mod secret_vault;
 pub mod shares;
 mod session_status;

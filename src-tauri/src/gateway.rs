@@ -1078,6 +1078,11 @@ async fn upload(state: &AppState, from: &str, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn no_phone_method_reaches_scheduled_tasks() {
+        assert!(super::CODE_METHODS.iter().all(|m| !m.contains("schedul")));
+    }
+
     use super::*;
 
     #[test]
