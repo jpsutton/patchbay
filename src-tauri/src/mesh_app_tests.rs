@@ -9510,3 +9510,47 @@ async fn an_unattended_run_is_judged_in_default_mode_whatever_its_row_says() {
     assert!(err.contains("scheduled task"), "{err}");
     assert_eq!(a.state.db.get_code_session(&run.id).unwrap().unwrap().permission_mode, "always-approve", "unchanged");
 }
+
+/// A run's session reaches no other session through the team tools either (`team_send`, notifications, worker
+/// dispatch), and a stop marker left by a failed stop does not follow the session into its next, ordinary start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scheduled_run_gets_no_team_tools_and_a_stale_stop_marker_does_not_outlive_the_old_agent() {
+    let a = node("alpha-sched-team");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let run = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    crate::scheduler::test_open_run(&a.state.db, &run.id);
+    for tool in ["team_send", "team_roster", "item_add", "decision_open", "dispatch_item", "member_release"] {
+        let err = teams::call_tool(&a.state, &run.id, tool, &json!({})).await.unwrap_err().to_string();
+        assert!(err.contains("unattended scheduled run"), "{tool}: {err}");
+    }
+    assert_eq!(crate::scheduler::test_run_reason(&a.state.db, &run.id).as_deref(), Some("blocked: that action from an unattended run"));
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &run.id), "running", "the run goes on");
+
+    // Nor can it be put on a team while the run is open.
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let team_cwd = proj.to_string_lossy().into_owned();
+    let desk_run = a.state.db.create_code_session(&team_cwd, None, "opencode", "default").unwrap();
+    let team = teams::create_team(
+        &a.state,
+        serde_json::from_value(json!({
+            "templateId": "builtin-triage-desk", "slug": "sched", "cwd": team_cwd, "exportDir": a.dir.join("out").to_string_lossy(),
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    crate::scheduler::test_open_run(&a.state.db, &desk_run.id);
+    let err = teams::team_attach(&a.state, team.id.clone(), desk_run.id.clone(), "coordinator".into()).await.unwrap_err().0;
+    assert!(err.contains("scheduled task"), "{err}");
+    assert!(!teams::is_member(&a.state, &desk_run.id));
+
+    // A failed stop leaves the session marked; the next ordinary start confirms the old agent gone first and so
+    // starts attended, with no marker inherited.
+    let ordinary = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx = a.state.code.attach_test_agent(&ordinary.id);
+    crate::scheduler::hold_for_stop(&ordinary.id);
+    assert!(crate::scheduler::is_unattended(&a.state.db, &ordinary.id));
+    let _ = a.state.code.preflight_start(std::sync::Arc::new(|_| {}), &a.state.db, &a.state.data_dir, &ordinary.id);
+    assert!(!crate::scheduler::is_unattended(&a.state.db, &ordinary.id), "a new agent must not inherit the old agent's marker");
+}

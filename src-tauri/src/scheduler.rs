@@ -389,13 +389,38 @@ pub fn open_run_sessions(db: &Db) -> Result<Vec<String>> {
     })
 }
 
-/// Sessions whose run has ended or been cut off but whose agent has not been confirmed stopped. They stay
-/// unattended until it is: a request that arrives while the process is still going must not wait for a person.
-/// A stop that fails leaves the session here (fail closed) and says so on the run.
-static STOPPING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+/// Sessions whose run has ended or been cut off but whose agent has not been confirmed stopped, each with the
+/// token of the stop that is waiting on it. They stay unattended until that agent is confirmed gone: a request
+/// that arrives while the process is still going must not wait for a person. A stop that fails leaves the
+/// session here (fail closed) and says so on the run. The marker belongs to ONE stop: only that stop's
+/// confirmation clears it by token, and an ordinary start that has itself confirmed the old agent gone clears it
+/// (`stop_confirmed`), so a new agent never inherits a stale marker.
+static STOPPING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> = std::sync::LazyLock::new(Default::default);
+static STOP_TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn stopping() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+fn stopping() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, u64>> {
     STOPPING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Keep `session_id` unattended until the stop this returns a token for is confirmed.
+pub(crate) fn hold_for_stop(session_id: &str) -> u64 {
+    let token = STOP_TOKENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    stopping().insert(session_id.to_owned(), token);
+    token
+}
+
+/// The stop with `token` confirmed its agent gone. A newer stop's marker is left alone.
+pub(crate) fn release_stop(session_id: &str, token: u64) {
+    let mut m = stopping();
+    if m.get(session_id) == Some(&token) {
+        m.remove(session_id);
+    }
+}
+
+/// Something other than the scheduler confirmed the session's old agent gone (an ordinary start stops and
+/// waits for it first), so no marker for an older agent may carry over to the one that starts next.
+pub(crate) fn stop_confirmed(session_id: &str) {
+    stopping().remove(session_id);
 }
 
 /// Whether `session_id` belongs to a run that is open, or whose agent is still being stopped, so nobody is
@@ -403,7 +428,7 @@ fn stopping() -> std::sync::MutexGuard<'static, std::collections::HashSet<String
 /// picks the mode a request is judged in and guards mode changes and moves, so failing open would widen what a
 /// run may do. Failing closed only cancels ordinary requests while an unreadable database has the app broken.
 pub fn is_unattended(db: &Db, session_id: &str) -> bool {
-    if stopping().contains(session_id) {
+    if stopping().contains_key(session_id) {
         return true;
     }
     db.with_conn(|c| {
@@ -496,15 +521,6 @@ pub fn on_refused(db: &Db, session_id: &str, what: &str) -> Result<()> {
     })
 }
 
-/// Record the session of a run the moment it exists, before anything is sent to it: from here on its
-/// permission requests and questions are refused (`is_unattended`), so none can slip in unmarked.
-pub fn attach_session(db: &Db, run_id: &str, session_id: &str) -> Result<()> {
-    db.with_conn(|c| {
-        c.execute("UPDATE scheduled_runs SET session_id = ?2 WHERE id = ?1 AND state IN ('starting', 'running')", params![run_id, session_id])?;
-        Ok(())
-    })
-}
-
 /// A run that could not get going after its session existed.
 pub fn on_start_failed(db: &Db, runner: &dyn Runner, session_id: &str, why: &str, now_ms: i64) -> Result<()> {
     if run_open(db, session_id) {
@@ -514,12 +530,13 @@ pub fn on_start_failed(db: &Db, runner: &dyn Runner, session_id: &str, why: &str
     Ok(())
 }
 
-/// The agent of a finished run did not stop: say so on the run, since a process may still be going.
+/// The agent of a run did not stop: say so on the session's latest run, whatever state it is in (a run that
+/// ended `done` still shows it), and whether the stop gave up before or after the run was closed.
 pub fn note_stop_failed(db: &Db, session_id: &str) -> Result<()> {
     db.with_conn(|c| {
         c.execute(
             "UPDATE scheduled_runs SET reason = COALESCE(reason || '; ', '') || 'the agent did not stop; stop it from its session'
-             WHERE session_id = ?1 AND ended_at IS NOT NULL AND state != 'done'",
+             WHERE id = (SELECT id FROM scheduled_runs WHERE session_id = ?1 ORDER BY rowid DESC LIMIT 1)",
             [session_id],
         )?;
         Ok(())
@@ -560,7 +577,9 @@ fn close_open(db: &Db, session_id: &str, state: &str, reason: Option<&str>, call
     db.with_conn(|c| {
         let n = c.execute(
             &format!(
-                "UPDATE scheduled_runs SET state = ?2, reason = ?3, tool = ?4, args_json = ?5, ended_at = ?6
+                "UPDATE scheduled_runs SET state = ?2,
+                     reason = CASE WHEN reason IS NULL THEN ?3 WHEN ?3 IS NULL THEN reason ELSE reason || '; ' || ?3 END,
+                     tool = ?4, args_json = ?5, ended_at = ?6
                  WHERE session_id = ?1 AND {OPEN}"
             ),
             params![session_id, state, reason, call.map(|c| c.0), call.map(|c| c.1), now_ms],
@@ -756,11 +775,11 @@ impl Runner for AppRunner {
             return Err(format!("{} can act without asking whatever the mode, so it can't run unattended", d.agent));
         }
         // The mode is named here, never read from preferences, and is the strictest that prompts.
-        let session = crate::create_code_session_local(state, &d.cwd, d.model_ref.as_deref(), Some(d.agent.clone()), Some("default"))
+        // The session is the run's from its first moment (one transaction, before anything is announced).
+        let session = crate::create_code_session_inner(state, &d.cwd, d.model_ref.as_deref(), Some(d.agent.clone()), Some("default"), Some(run_id))
             .map_err(|e| format!("{e:#}"))?;
         let sid = session.id.clone();
         let started = (|| -> Result<()> {
-            attach_session(&state.db, run_id, &sid)?;
             state.db.set_code_session_title(&sid, &format!("{} · {}", crate::roles::one_line(&d.name), when_label(now_ms)), true)?;
             Ok(())
         })();
@@ -791,10 +810,10 @@ impl Runner for AppRunner {
         // agent to finish would deadlock on.
         let (state, id) = (self.0.clone(), session_id.to_owned());
         // Held before the thread starts, so there is no gap; released only once the stop is confirmed.
-        stopping().insert(id.clone());
+        let token = hold_for_stop(&id);
         std::thread::spawn(move || {
             if state.code.stop_and_wait(&id, std::time::Duration::from_secs(10)) {
-                stopping().remove(&id);
+                release_stop(&id, token);
             } else {
                 tracing::error!("scheduled run {id}: the agent did not stop");
                 let _ = note_stop_failed(&state.db, &id);
@@ -1351,20 +1370,62 @@ mod tests {
     // ---- the run's session ----
 
     #[test]
-    fn a_session_is_unattended_from_the_moment_it_is_attached_to_a_run() {
+    fn a_runs_session_is_the_runs_from_the_moment_it_exists_and_a_closed_run_gets_none() {
         let db = db();
         let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
         let claimed = claim_due(&db, at("2026-12-02 09:00"), &UTC, &mut TickReport::default()).unwrap();
         let run_id = &claimed[0].run_id;
-        assert!(!is_unattended(&db, "s1"), "nothing is attached yet");
-        attach_session(&db, run_id, "s1").unwrap();
-        assert!(is_unattended(&db, "s1"), "still `starting`, and already refusing what needs a person");
-        assert_eq!(open_run_sessions(&db).unwrap(), ["s1"]);
-        // A closed run's session can't be attached again (a late call must not mark an ordinary session).
-        on_prompt_done(&db, &Fake::new(&db), "s1", "end_turn", at("2026-12-02 09:05")).unwrap();
-        attach_session(&db, run_id, "s2").unwrap();
-        assert!(!is_unattended(&db, "s2"));
+        let s = db.create_code_session_for_run(run_id, "/tmp", None, "claude", "default").unwrap();
+        assert!(db.list_code_sessions().unwrap().iter().any(|x| x.id == s.id), "it can be listed");
+        assert!(is_unattended(&db, &s.id), "and the first moment it can be listed it is already the run's, still `starting`");
+        assert_eq!(open_run_sessions(&db).unwrap(), [s.id.clone()]);
+        // Once the run is closed no session may be made for it, and nothing is left behind.
+        on_prompt_done(&db, &Fake::new(&db), &s.id, "end_turn", at("2026-12-02 09:05")).unwrap();
+        let before = db.list_code_sessions().unwrap().len();
+        assert!(db.create_code_session_for_run(run_id, "/tmp", None, "claude", "default").is_err());
+        assert_eq!(db.list_code_sessions().unwrap().len(), before, "a failed attach leaves no session row");
         assert_eq!(states(&db, &id), ["done"]);
+    }
+
+    #[test]
+    fn a_stop_marker_belongs_to_one_stop_and_a_confirmed_old_agent_clears_it() {
+        let db = db();
+        let sid = format!("stopping-{}", new_id());
+        let (first, second) = (hold_for_stop(&sid), hold_for_stop(&sid));
+        assert!(is_unattended(&db, &sid), "no run, but its agent is being stopped");
+        release_stop(&sid, first);
+        assert!(is_unattended(&db, &sid), "an older stop's confirmation must not clear a newer stop's marker");
+        release_stop(&sid, second);
+        assert!(!is_unattended(&db, &sid));
+        // A stop that failed leaves the marker; the next ordinary start, having itself confirmed the old agent
+        // gone, clears it so the new agent starts attended.
+        hold_for_stop(&sid);
+        assert!(is_unattended(&db, &sid));
+        stop_confirmed(&sid);
+        assert!(!is_unattended(&db, &sid));
+    }
+
+    #[test]
+    fn a_stop_that_failed_is_written_on_the_run_whatever_its_state_and_whichever_came_first() {
+        let db = db();
+        let id = make(&db, &draft(Cadence::EveryMinutes { minutes: 15 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        let mut t = Ticker::default();
+        // After the run ended `done`: the note is on the done run.
+        t.tick(&db, &fake, at("2026-12-02 08:15"), &UTC).unwrap();
+        on_prompt_done(&db, &fake, "session-0", "end_turn", at("2026-12-02 08:16")).unwrap();
+        note_stop_failed(&db, "session-0").unwrap();
+        let r = list_runs(&db, &id).unwrap();
+        assert_eq!(r[0].state, "done");
+        assert!(r[0].reason.as_deref().unwrap().contains("did not stop"), "{:?}", r[0].reason);
+        // Before the run was closed (the stop thread gave up first): closing the run must not erase the note.
+        t.tick(&db, &fake, at("2026-12-02 08:30"), &UTC).unwrap();
+        note_stop_failed(&db, "session-1").unwrap();
+        on_blocked(&db, &fake, "session-1", "Bash", "{}", at("2026-12-02 08:31")).unwrap();
+        let r = list_runs(&db, &id).unwrap();
+        assert_eq!(r[0].state, "blocked");
+        let reason = r[0].reason.as_deref().unwrap();
+        assert!(reason.contains("did not stop") && reason.contains("blocked on a permission request"), "{reason}");
     }
 
     #[test]

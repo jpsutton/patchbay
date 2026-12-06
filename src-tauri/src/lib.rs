@@ -964,6 +964,19 @@ pub(crate) fn create_code_session_local(
     agent: Option<String>,
     permission_mode: Option<&str>,
 ) -> anyhow::Result<CodeSession> {
+    create_code_session_inner(state, cwd, model_ref, agent, permission_mode, None)
+}
+
+/// With `run_id`, the session is the scheduled run's from its first moment: the row and its place on the run
+/// are written in one transaction, before anything is announced.
+pub(crate) fn create_code_session_inner(
+    state: &AppState,
+    cwd: &str,
+    model_ref: Option<&str>,
+    agent: Option<String>,
+    permission_mode: Option<&str>,
+    run_id: Option<&str>,
+) -> anyhow::Result<CodeSession> {
     // Native folder pickers can return a trailing slash (the KDE portal does); `/a/b` and `/a/b/`
     // are one folder, and the same permission rules and recent-folder entry must serve both.
     let cwd = gateway::folder_key(cwd);
@@ -982,7 +995,10 @@ pub(crate) fn create_code_session_local(
         Some(m) => anyhow::bail!("unknown permission mode {m:?}"),
         None => prefs.permission_mode.as_str(),
     };
-    let s = state.db.create_code_session(cwd, model_ref, &agent, mode)?;
+    let s = match run_id {
+        Some(run) => state.db.create_code_session_for_run(run, cwd, model_ref, &agent, mode)?,
+        None => state.db.create_code_session(cwd, model_ref, &agent, mode)?,
+    };
     state.session_status.notify_changed();
     Ok(s)
 }

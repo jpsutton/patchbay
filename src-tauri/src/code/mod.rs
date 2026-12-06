@@ -517,6 +517,10 @@ impl CodeManager {
             code_session_id,
             std::time::Duration::from_millis(acp::AGENT_MANAGER_STOP_MS),
         );
+        if stopped {
+            // The old agent is confirmed gone: a scheduled run's stop marker for it must not carry over to the next.
+            crate::scheduler::stop_confirmed(code_session_id);
+        }
         if !stopped {
             let pid = worker_pgid.map(|pid| pid.to_string()).unwrap_or_else(|| "unknown".into());
             if known_worker {
@@ -915,7 +919,11 @@ pub fn decide_session_auto_approve(
     ) {
         return None;
     }
-    if !agent.is_empty()
+    // An unattended scheduled run gets no standing team approval: the default-mode rules decide, and the
+    // first thing they do not settle ends the run.
+    let unattended = crate::scheduler::is_unattended(db, code_session_id);
+    if !unattended
+        && !agent.is_empty()
         && let Some(hit) =
             crate::teams::allow_team_tool(data_dir, code_session_id, &agent, tool_call, options, session_cwd)
     {
@@ -930,7 +938,7 @@ pub fn decide_session_auto_approve(
     let rules = db.list_permission_rules().ok()?;
     // An unattended scheduled run is judged in the strictest mode whatever the session row now says
     // (a mode changed after it started, here or through sync, must not widen what it may do).
-    let mode = if crate::scheduler::is_unattended(db, code_session_id) {
+    let mode = if unattended {
         "default".into()
     } else {
         db.get_code_session(code_session_id)

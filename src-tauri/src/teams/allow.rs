@@ -3830,6 +3830,35 @@ mod tests {
         assert_eq!(team_hit.0, "once");
     }
 
+    /// A scheduled run gets no standing team approval: the same request a team member's saved approval settles is
+    /// left to the default-mode rules once the session is an unattended run.
+    #[test]
+    fn an_unattended_run_gets_no_standing_team_approval() {
+        if skip_without_clean_git() {
+            return;
+        }
+        let (d, wt, _proj, _item, _safe) = worker_commit_fixture(true);
+        inject("w1");
+        let db = crate::db::Db::open(&d.join("unattended-app.db")).unwrap();
+        db.with_conn(|c| {
+            c.execute(
+                "INSERT INTO code_sessions (id, cwd, title, created_at, updated_at, agent, host_node, epoch, permission_mode)
+                 VALUES ('w1', ?1, 't', 1, 1, 'claude-code', NULL, 0, 'default')",
+                [wt.as_str()],
+            )
+            .unwrap();
+        });
+        let with_once = json!([
+            { "kind": "allow_always", "optionId": "always", "name": "Always" },
+            { "kind": "allow_once", "optionId": "once", "name": "Once" },
+        ]);
+        let team_tc = claude_mcp("team_roster", json!({}));
+        let decide = || crate::code::decide_session_auto_approve(&d, &db, "w1", &wt, &team_tc, &with_once, false);
+        assert_eq!(decide().expect("a team member's tool call is settled by its standing approval").0, "once");
+        crate::scheduler::test_open_run(&db, "w1");
+        assert!(decide().is_none(), "an unattended run is judged by the default-mode rules, which do not settle it");
+    }
+
     #[test]
     fn zsh_lc_wrapped_git_is_never_auto_approved() {
         if skip_without_clean_git() {

@@ -1045,6 +1045,9 @@ fn brief(p: &Plan, path: &Path, branch: &str, hooks_path: &Path) -> String {
 
 /// Run `dispatch_item` for the desk session `desk`.
 pub async fn dispatch_item(state: &AppState, desk: &str, args: &Value) -> Result<Value> {
+    if let Some(why) = crate::scheduler::refuse_unattended(&state.db, desk, "dispatching workers") {
+        bail!(why);
+    }
     let p = {
         let state = state.clone();
         let (desk, args) = (desk.to_owned(), args.clone());

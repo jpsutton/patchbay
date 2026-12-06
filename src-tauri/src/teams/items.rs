@@ -637,6 +637,10 @@ struct Outcome {
 
 /// Run a team tool for `session`. The role check happens here, on the host.
 pub async fn call_tool(state: &AppState, session: &str, name: &str, args: &Value) -> Result<Value> {
+    // No one watches an unattended scheduled run, and team tools message, notify and start other sessions.
+    if let Some(why) = crate::scheduler::refuse_unattended(&state.db, session, "that action") {
+        bail!(why);
+    }
     match name {
         "dispatch_item" => return super::dispatch::dispatch_item(state, session, args).await,
         "member_release" => return super::dispatch::member_release(state, session, args).await,
