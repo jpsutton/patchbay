@@ -488,7 +488,7 @@ pub mod server {
         #[tokio::test]
         async fn revoking_stops_the_turns_the_browser_started() {
             let dir = crate::test_support::short_dir("ipc-turnlog");
-            let state = crate::open_state(dir.clone(), ui_sink(tokio::sync::broadcast::channel(4).0)).unwrap();
+            let state = crate::open_state(dir.to_path_buf(), ui_sink(tokio::sync::broadcast::channel(4).0)).unwrap();
             let new = |_: &str| state.db.create_code_session(&dir.to_string_lossy(), None, "patchbay", "default").unwrap().id;
             let (mine_id, other_id, late_id) = (new("mine"), new("other"), new("late"));
             let mut mine = state.code.attach_test_agent(&mine_id);
@@ -1274,16 +1274,16 @@ mod tests {
     /// its socket server up, and the app's client attached to it — the same split
     /// `start_backend` makes (lock -> standalone AppState, else DaemonLink::attach).
     #[cfg(feature = "daemon")]
-    async fn attached_setup(tag: &str) -> (crate::AppState, server::Events, std::sync::Arc<client::Conn>) {
+    async fn attached_setup(tag: &str) -> (crate::test_support::TestDir, crate::AppState, server::Events, std::sync::Arc<client::Conn>) {
         crate::test_support::raise_fd_limit();
         let dir = crate::test_support::short_dir(tag);
         let events: server::Events = tokio::sync::broadcast::channel(64).0;
-        let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
+        let state = crate::open_state(dir.to_path_buf(), server::ui_sink(events.clone())).unwrap();
         server::start(state.clone(), events.clone(), &dir).unwrap();
         let on_event: client::EventSink = std::sync::Arc::new(|_, _| {});
         // As DaemonLink opens it: a daemon owner is accepted without `accept_app`.
         let conn = client::Conn::open(&dir, false, on_event, || {}).await.unwrap();
-        (state, events, conn)
+        (dir, state, events, conn)
     }
 
     /// pb-20261111-22(a): an attached window's quit leaves the daemon's turns running —
@@ -1291,7 +1291,7 @@ mod tests {
     #[cfg(feature = "daemon")]
     #[tokio::test]
     async fn attached_quit_leaves_the_daemons_turns_running() {
-        let (state, _events, conn) = attached_setup("attach-quit").await;
+        let (_dir, state, _events, conn) = attached_setup("attach-quit").await;
         let id = state
             .db
             .create_code_session("/w/quit", None, "patchbay", "default")
@@ -1339,7 +1339,7 @@ mod tests {
     #[cfg(feature = "daemon")]
     #[tokio::test]
     async fn attached_window_never_reads_or_clears_the_daemons_flags() {
-        let (state, _events, conn) = attached_setup("attach-picker").await;
+        let (_dir, state, _events, conn) = attached_setup("attach-picker").await;
         let id = state
             .db
             .create_code_session("/w/pick", None, "grok", "default")
@@ -1417,7 +1417,7 @@ mod tests {
         const ERROR_PIPE_BUSY: i32 = 231;
         let dir = crate::test_support::short_dir("ipc-pipe-acl");
         let events: server::Events = tokio::sync::broadcast::channel(64).0;
-        let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
+        let state = crate::open_state(dir.to_path_buf(), server::ui_sink(events.clone())).unwrap();
         server::start(state.clone(), events.clone(), &dir).unwrap();
         let name = pipe_name(&dir);
         // A client opens whichever instance is free; the server makes the next one behind it, so a
@@ -1476,7 +1476,7 @@ mod tests {
 
         let dir = crate::test_support::short_dir("ipc-pipe-ok");
         let events: server::Events = tokio::sync::broadcast::channel(64).0;
-        let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
+        let state = crate::open_state(dir.to_path_buf(), server::ui_sink(events.clone())).unwrap();
         server::start(state.clone(), events.clone(), &dir).unwrap();
         let conn = client::Conn::open(&dir, true, Arc::new(|_, _| {}), || {}).await.unwrap();
         let no_chans: crate::api::ChanFactory = Arc::new(|_| None);
@@ -1496,7 +1496,7 @@ mod tests {
 
         let dir = crate::test_support::short_dir("ipc-pipe-squat");
         let events: server::Events = tokio::sync::broadcast::channel(64).0;
-        let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
+        let state = crate::open_state(dir.to_path_buf(), server::ui_sink(events.clone())).unwrap();
         let squatter = ServerOptions::new().first_pipe_instance(true).create(pipe_name(&dir)).unwrap();
         std::fs::write(dir.join(TOKEN_FILE), "stale").unwrap();
         assert!(server::start(state.clone(), events.clone(), &dir).is_err());
@@ -1517,7 +1517,7 @@ mod tests {
     async fn a_socket_that_cant_bind_gets_no_token() {
         let dir = crate::test_support::short_dir("ipc-bind-fail");
         let events: server::Events = tokio::sync::broadcast::channel(64).0;
-        let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
+        let state = crate::open_state(dir.to_path_buf(), server::ui_sink(events.clone())).unwrap();
         // A non-empty directory where the socket goes: start can't remove it, so bind fails.
         std::fs::create_dir_all(socket_path(&dir).join("x")).unwrap();
         std::fs::write(dir.join(TOKEN_FILE), "stale").unwrap();
@@ -1539,7 +1539,7 @@ mod tests {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let dir = crate::test_support::short_dir("ipc-token-symlink");
         let events: server::Events = tokio::sync::broadcast::channel(64).0;
-        let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
+        let state = crate::open_state(dir.to_path_buf(), server::ui_sink(events.clone())).unwrap();
         let victim = dir.join("victim");
         std::fs::write(&victim, "keep me").unwrap();
         std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -1562,7 +1562,7 @@ mod tests {
     async fn a_socket_without_its_token_is_not_ready_yet() {
         let dir = crate::test_support::short_dir("ipc-no-token");
         let events: server::Events = tokio::sync::broadcast::channel(64).0;
-        let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
+        let state = crate::open_state(dir.to_path_buf(), server::ui_sink(events.clone())).unwrap();
         server::start(state, events, &dir).unwrap();
         std::fs::remove_file(dir.join(TOKEN_FILE)).unwrap();
         let r = client::Conn::open(&dir, true, std::sync::Arc::new(|_, _| {}), || {}).await;
@@ -1602,7 +1602,7 @@ mod tests {
         crate::test_support::raise_fd_limit();
         let dir = crate::test_support::short_dir("ipc-daemon-all");
         let events: server::Events = tokio::sync::broadcast::channel(64).0;
-        let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
+        let state = crate::open_state(dir.to_path_buf(), server::ui_sink(events.clone())).unwrap();
         server::start(state.clone(), events.clone(), &dir).unwrap();
         let conn = client::Conn::open(&dir, true, Arc::new(|_, _| {}), || {}).await.unwrap();
         let no_chans: crate::api::ChanFactory = Arc::new(|_| None);
@@ -1628,7 +1628,7 @@ mod tests {
         crate::test_support::raise_fd_limit();
         let dir = crate::test_support::short_dir("ipc");
         let events: server::Events = tokio::sync::broadcast::channel(64).0;
-        let state = crate::open_state(dir.clone(), server::ui_sink(events.clone())).unwrap();
+        let state = crate::open_state(dir.to_path_buf(), server::ui_sink(events.clone())).unwrap();
         server::start(state.clone(), events.clone(), &dir).unwrap();
 
         let got = Arc::new(Mutex::new(Vec::new()));

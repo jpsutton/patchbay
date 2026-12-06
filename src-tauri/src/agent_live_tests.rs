@@ -128,7 +128,7 @@ fn live(kind: AgentKind) {
         eprintln!("skip {}: {e:#}", kind.id());
         return;
     }
-    let root = std::env::temp_dir().join(format!("pb-live-{}-{}", kind.id(), std::process::id()));
+    let root = crate::test_support::TestDir::new("pb", &format!("live-{}", kind.id()));
     let run = Run::new(kind, &root);
     let rt = tokio::runtime::Runtime::new().unwrap();
 
@@ -255,7 +255,7 @@ fn agents_live_cursor_background_subagent() {
         eprintln!("skip {}: {e:#}", kind.id());
         return;
     }
-    let root = std::env::temp_dir().join(format!("pb-live-subagent-{}", std::process::id()));
+    let root = crate::test_support::TestDir::new("pb", "live-subagent");
     let run = Run::new(kind, &root);
     run.start();
     run.ready();

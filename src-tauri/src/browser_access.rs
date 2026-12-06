@@ -673,9 +673,8 @@ pub mod cmd {
 mod tests {
     use super::*;
 
-    fn devices() -> (Devices, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("pb-browser-{}", hex::encode(rand::random::<[u8; 6]>())));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn devices() -> (Devices, crate::test_support::TestDir) {
+        let dir = crate::test_support::TestDir::new("pb", "browser");
         let d = Devices::load(&dir);
         d.open();
         (d, dir)
@@ -695,7 +694,7 @@ mod tests {
 
     #[test]
     fn a_paired_credential_authenticates_and_is_delivered_once() {
-        let (d, _) = devices();
+        let (d, _dir) = devices();
         let p = d.start_pairing();
         let claim = d.claim(&p.secret, "ua").unwrap();
         assert_eq!(d.pairing().unwrap().claimed_ua.as_deref(), Some("ua"));
@@ -709,7 +708,7 @@ mod tests {
 
     #[test]
     fn a_pairing_is_single_use_and_the_code_works_like_the_secret() {
-        let (d, _) = devices();
+        let (d, _dir) = devices();
         let p = d.start_pairing();
         let typed = format!("{}-{}", &p.code[..4].to_lowercase(), &p.code[4..]);
         assert!(d.claim(&typed, "a").is_ok());
@@ -718,7 +717,7 @@ mod tests {
 
     #[test]
     fn wrong_codes_burn_the_pairing() {
-        let (d, _) = devices();
+        let (d, _dir) = devices();
         let p = d.start_pairing();
         for _ in 0..MAX_CODE_TRIES {
             assert_eq!(d.claim("WRONGCOD", "a"), Err(ClaimError::Wrong));
@@ -728,7 +727,7 @@ mod tests {
 
     #[test]
     fn an_expired_pairing_cannot_be_claimed() {
-        let (d, _) = devices();
+        let (d, _dir) = devices();
         let p = d.start_pairing();
         lock(&d.inner).pairing.as_mut().unwrap().expires = SystemTime::now() - Duration::from_secs(1);
         assert_eq!(d.claim(&p.secret, "a"), Err(ClaimError::Closed));
@@ -776,19 +775,19 @@ mod tests {
     }
 
     /// An app state whose hub the desktop has attached (no window, no listener yet).
-    fn attached_state(tag: &str) -> AppState {
+    fn attached_state(tag: &str) -> (crate::test_support::TestDir, AppState) {
         let dir = crate::test_support::short_dir(tag);
         std::fs::create_dir_all(&dir).unwrap();
         let db = Arc::new(crate::db::Db::open(&dir.join("db.sqlite")).unwrap());
-        let mesh = crate::mesh::Mesh::new(db.clone(), dir.clone(), Arc::new(crate::mesh::keys::MemKeyStore::default())).unwrap();
-        let state = AppState::new(db, dir, mesh, Arc::new(|_: &str, _: Value| {}));
+        let mesh = crate::mesh::Mesh::new(db.clone(), dir.to_path_buf(), Arc::new(crate::mesh::keys::MemKeyStore::default())).unwrap();
+        let state = AppState::new(db, dir.to_path_buf(), mesh, Arc::new(|_: &str, _: Value| {}));
         state.browser.attach(broadcast::channel(4).0, Arc::new(|_| None));
-        state
+        (dir, state)
     }
 
     #[tokio::test]
     async fn a_public_address_is_refused_when_saved_and_when_started() {
-        let state = attached_state("browser-public");
+        let (_dir, state) = attached_state("browser-public");
         let e = cmd::set(&state, None, Some("8.8.8.8:4420".into())).unwrap_err();
         assert!(e.0.contains("public"), "{}", e.0);
         assert!(cmd::set(&state, None, Some("192.168.1.5:4420".into())).is_ok());
@@ -814,7 +813,7 @@ mod tests {
     /// it is aborted) is bound again within seconds, not after a whole 10 s rescan.
     #[tokio::test]
     async fn a_port_held_for_a_moment_is_bound_again_within_seconds() {
-        let state = attached_state("browser-retry");
+        let (_dir, state) = attached_state("browser-retry");
         let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = holder.local_addr().unwrap().port();
         let epoch = state.browser.devices.open();
@@ -833,7 +832,7 @@ mod tests {
     /// A listener whose start was overtaken by a switch-off (or a restart) never binds.
     #[tokio::test]
     async fn a_listener_overtaken_by_a_switch_off_does_not_start() {
-        let state = attached_state("browser-overtaken");
+        let (_dir, state) = attached_state("browser-overtaken");
         let stale = state.browser.devices.open();
         state.browser.devices.close();
         let ended = tokio::time::timeout(Duration::from_secs(3), run(state.clone(), "127.0.0.1:0".into(), stale)).await;
@@ -886,7 +885,7 @@ mod tests {
 
     #[test]
     fn finish_needs_a_waiting_browser_and_a_name() {
-        let (d, _) = devices();
+        let (d, _dir) = devices();
         assert!(d.finish("x").is_err());
         let p = d.start_pairing();
         d.claim(&p.secret, "a").unwrap();

@@ -190,7 +190,7 @@ mod tests {
         assert!(tolerate_unsupported_sync(Err(io::Error::from_raw_os_error(libc::EIO)), &warned).is_err());
     }
 
-    fn dir(tag: &str) -> std::path::PathBuf {
+    fn dir(tag: &str) -> crate::test_support::TestDir {
         let d = crate::test_support::short_dir(tag);
         std::fs::create_dir_all(&d).unwrap();
         d

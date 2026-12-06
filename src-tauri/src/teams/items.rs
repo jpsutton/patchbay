@@ -973,8 +973,8 @@ pub(crate) async fn team_decision_answer(state: &AppState, team_id: String, deci
 mod tests {
     use super::*;
 
-    fn setup() -> (PathBuf, TeamsDb, Team) {
-        let d = std::env::temp_dir().join(format!("pb-items-{}", new_id()));
+    fn setup() -> (crate::test_support::TestDir, TeamsDb, Team) {
+        let d = crate::test_support::TestDir::new("pb", "items");
         std::fs::create_dir_all(d.join("proj")).unwrap();
         let t = TeamsDb::open(&d).unwrap();
         let team = t
@@ -992,7 +992,7 @@ mod tests {
         (d, t, team)
     }
 
-    fn tiered() -> (PathBuf, TeamsDb, Team) {
+    fn tiered() -> (crate::test_support::TestDir, TeamsDb, Team) {
         let (d, t, _) = setup();
         let team = t
             .create_team(NewTeam {
@@ -1214,8 +1214,8 @@ mod tests {
         assert!(t.answer_user(&team.id, &d2.id, "B").is_err());
     }
 
-    fn setup_with_git_worktree() -> (PathBuf, TeamsDb, Team) {
-        let d = std::env::temp_dir().join(format!("pb-items-git-{}", new_id()));
+    fn setup_with_git_worktree() -> (crate::test_support::TestDir, TeamsDb, Team) {
+        let d = crate::test_support::TestDir::new("pb", "items-git");
         let proj = d.join("proj");
         std::fs::create_dir_all(&proj).unwrap();
         let t = TeamsDb::open(&d).unwrap();
@@ -1344,7 +1344,7 @@ mod tests {
     }
 
     /// A worktree with one committed file mapped to filter driver `driver`; returns (dir, db, team, item id, worktree).
-    fn filtered_done_fixture(driver: &str) -> (std::path::PathBuf, TeamsDb, Team, String, std::path::PathBuf) {
+    fn filtered_done_fixture(driver: &str) -> (crate::test_support::TestDir, TeamsDb, Team, String, std::path::PathBuf) {
         let (d, t, team) = setup_with_git_worktree();
         let i = t.add_item(&team, Some("desk1"), "20261109", "Filtered", "task", "normal", "", None).unwrap();
         seed_dispatch(&t, &team, &i.id);

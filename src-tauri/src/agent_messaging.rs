@@ -1517,8 +1517,8 @@ import time
 time.sleep(3600)
 "#;
 
-    fn temp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("pb-supervisor-{tag}-{}", crate::db::new_id()));
+    fn temp(tag: &str) -> crate::test_support::TestDir {
+        let d = crate::test_support::TestDir::new("pb", &format!("supervisor-{tag}"));
         fs::create_dir_all(&d).unwrap();
         d
     }
@@ -1610,8 +1610,8 @@ time.sleep(3600)
         let log = dir.join("logs").join("agent-messaging-mcp.log");
         let (bridge, _listener) = AgentMessagingBridge::bind(Some(log.clone())).unwrap();
         let db = Arc::new(crate::db::Db::open(&dir.join("db.sqlite")).unwrap());
-        let mesh = crate::mesh::Mesh::new(db.clone(), dir.clone(), Arc::new(crate::mesh::keys::MemKeyStore::default())).unwrap();
-        let state = AppState::new(db, dir.clone(), mesh, Arc::new(|_: &str, _: Value| {}));
+        let mesh = crate::mesh::Mesh::new(db.clone(), dir.to_path_buf(), Arc::new(crate::mesh::keys::MemKeyStore::default())).unwrap();
+        let state = AppState::new(db, dir.to_path_buf(), mesh, Arc::new(|_: &str, _: Value| {}));
         let _ = state.agent_message_bridge.set(bridge.clone());
         bridge.log_app_start();
         let (set, pid) = host_stub(&dir, &bridge, "sess-quit").await;
@@ -2099,7 +2099,8 @@ time.sleep(3600)
 
     #[test]
     fn server_definition_includes_log_path_when_configured() {
-        let log = std::env::temp_dir().join(format!("pb-mcp-log-{}.log", std::process::id()));
+        let dir = crate::test_support::TestDir::new("pb", "mcp-log");
+        let log = dir.join("server.log");
         let (bridge, listener) = AgentMessagingBridge::bind(Some(log.clone())).unwrap();
         let sid = format!("nonce-log-{}", crate::db::new_id());
         let def = bridge.server_definition(&sid, "claude", true, false).unwrap();
@@ -2119,7 +2120,7 @@ time.sleep(3600)
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let rodir = std::env::temp_dir().join(format!("pb-mcp-rof-{}-{}", std::process::id(), now_ms()));
+            let rodir = crate::test_support::TestDir::new("pb", "mcp-rof");
             let _ = std::fs::remove_dir_all(&rodir);
             std::fs::create_dir_all(&rodir).unwrap();
             let ro_file = rodir.join("readonly.log");
@@ -2134,7 +2135,7 @@ time.sleep(3600)
         }
 
         // A path whose parent cannot be created as a normal file write target: best-effort.
-        let dir = std::env::temp_dir().join(format!("pb-mcp-logdir-{}", std::process::id()));
+        let dir = crate::test_support::TestDir::new("pb", "mcp-logdir");
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::create_dir_all(dir.join("blocked"));
         let _ = std::fs::write(dir.join("blocked").join("log.txt"), b"x");
@@ -2143,7 +2144,8 @@ time.sleep(3600)
         mcp_log_event(None, "start", &[("pid", "1".into())]); // absent path: no-op
 
         // Successful write: verify content has diagnostics and no secrets. (h/h2) mode 0600 on unix.
-        let ok_path = std::env::temp_dir().join(format!("pb-mcp-log-ok-{}-{}.log", std::process::id(), now_ms()));
+        let ok_dir = crate::test_support::TestDir::new("pb", "mcp-log-ok");
+        let ok_path = ok_dir.join("ok.log");
         let token = "SUPER_SECRET_TOKEN_VALUE";
         let body = "private message body";
         let fields = vec![
@@ -2176,7 +2178,8 @@ time.sleep(3600)
 
     #[test]
     fn mcp_log_is_size_capped() {
-        let path = std::env::temp_dir().join(format!("pb-mcp-log-cap-{}-{}.log", std::process::id(), now_ms()));
+        let cap_dir = crate::test_support::TestDir::new("pb", "mcp-log-cap");
+        let path = cap_dir.join("cap.log");
         let rotated = PathBuf::from(format!("{}.1", path.display()));
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&rotated);
@@ -2221,7 +2224,7 @@ time.sleep(3600)
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let dir = std::env::temp_dir().join(format!("pb-mcp-ro-{}-{}", std::process::id(), now_ms()));
+            let dir = crate::test_support::TestDir::new("pb", "mcp-ro");
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join("log.txt");
@@ -2269,7 +2272,8 @@ time.sleep(3600)
         // catches drops/dupes/merges/partial records. (b) Barrier for tighter contention.
         // White-box deterministic proof is `mcp_log_write_line_single_write_all` (c).
         use std::sync::{Arc, Barrier};
-        let path = std::env::temp_dir().join(format!("pb-mcp-atomic-{}-{}.log", std::process::id(), now_ms()));
+        let atomic_dir = crate::test_support::TestDir::new("pb", "mcp-atomic");
+        let path = atomic_dir.join("atomic.log");
         let _ = std::fs::remove_file(&path);
         let n_threads = 20usize;
         let n_each = 25usize;
@@ -2346,7 +2350,7 @@ time.sleep(3600)
         let r = mcp_log_write_line(&mut w, "ts=1 event=exit cause=stdin_eof");
         assert!(r.is_err(), "write failure must surface as Err, not panic");
         // mcp_log_append swallows errors (best-effort) — must not panic.
-        let bad = std::env::temp_dir().join(format!("pb-mcp-not-a-parent-file-{}", std::process::id()));
+        let bad = crate::test_support::TestDir::new("pb", "mcp-not-a-parent-file");
         let _ = std::fs::write(&bad, b"x");
         let impossible = bad.join("child").join("log.txt");
         mcp_log_append(&impossible, "ts=1 event=start"); // must not panic

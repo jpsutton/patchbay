@@ -2015,7 +2015,7 @@ mod tests {
                 json!({"action":"shell","resource":"rm -rf /tmp/pb*","effect":"deny"}),
             ]),
             || {
-                let dir = std::env::temp_dir().join(format!("pb-opc-p-{}", crate::db::new_id()));
+                let dir = crate::test_support::TestDir::new("pb", "opc-p");
                 std::fs::create_dir_all(&dir).unwrap();
                 let db = std::sync::Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
                 let mut o = AgentPaths::new();
@@ -2082,7 +2082,7 @@ mod tests {
     #[test]
     fn a_session_whose_model_was_removed_does_not_launch() {
         use crate::db::{Model, Provider, ProviderKind};
-        let dir = std::env::temp_dir().join(format!("pb-gone-model-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "gone-model");
         std::fs::create_dir_all(&dir).unwrap();
         let db = std::sync::Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
         db.upsert_provider(
@@ -2121,7 +2121,7 @@ mod tests {
     #[test]
     fn opencode_prepare_output_no_allows_when_probe_fails() {
         with_probe_override(Err("config unreadable".into()), || {
-            let dir = std::env::temp_dir().join(format!("pb-opc-pf-{}", crate::db::new_id()));
+            let dir = crate::test_support::TestDir::new("pb", "opc-pf");
             std::fs::create_dir_all(&dir).unwrap();
             let db = std::sync::Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
             let mut o = AgentPaths::new();
@@ -2169,7 +2169,7 @@ mod tests {
     fn opencode_prepare_output_default_mode_no_allows() {
         let deny = vec![json!({"action":"shell","resource":"git push*","effect":"deny"})];
         with_probe_override(Ok(deny), || {
-            let dir = std::env::temp_dir().join(format!("pb-opc-def-{}", crate::db::new_id()));
+            let dir = crate::test_support::TestDir::new("pb", "opc-def");
             std::fs::create_dir_all(&dir).unwrap();
             let db = std::sync::Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
             let mut o = AgentPaths::new();
@@ -2219,7 +2219,7 @@ mod tests {
     fn opencode_prepare_output_auto_mode_no_allows() {
         let deny = vec![json!({"action":"shell","resource":"git push*","effect":"deny"})];
         with_probe_override(Ok(deny), || {
-            let dir = std::env::temp_dir().join(format!("pb-opc-auto-{}", crate::db::new_id()));
+            let dir = crate::test_support::TestDir::new("pb", "opc-auto");
             std::fs::create_dir_all(&dir).unwrap();
             let db = std::sync::Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
             let mut o = AgentPaths::new();
@@ -2269,7 +2269,7 @@ mod tests {
     fn opencode_prepare_output_always_approve_mode_allows_and_denies_last() {
         let deny = vec![json!({"action":"shell","resource":"git push*","effect":"deny"})];
         with_probe_override(Ok(deny), || {
-            let dir = std::env::temp_dir().join(format!("pb-opc-aa-{}", crate::db::new_id()));
+            let dir = crate::test_support::TestDir::new("pb", "opc-aa");
             std::fs::create_dir_all(&dir).unwrap();
             let db = std::sync::Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
             let mut o = AgentPaths::new();
@@ -2333,7 +2333,7 @@ mod tests {
     /// pb-20261107-32 item 8: probe not spawned for default/auto (mode gate happens before probe).
     #[test]
     fn opencode_probe_not_spawned_for_default_and_auto_modes() {
-        let dir = std::env::temp_dir().join(format!("pb-opc-nsp-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "opc-nsp");
         std::fs::create_dir_all(&dir).unwrap();
         // Ensure override is clear so a real spawn attempt would count (but should not happen).
         OPCODE_DENY_PROBE_OVERRIDE.with(|c| *c.borrow_mut() = None);
@@ -2480,7 +2480,7 @@ mod tests {
     fn opencode_probe_errors_contain_no_config_body_or_credentials_real_probe() {
         with_test_timeout(30, "opencode_probe_errors_contain_no_config_body_or_credentials_real_probe", || {
         OPCODE_DENY_PROBE_OVERRIDE.with(|c| *c.borrow_mut() = None);
-        let dir = std::env::temp_dir().join(format!("pb-opc-sec-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "opc-sec");
         std::fs::create_dir_all(&dir).unwrap();
         let cwd = dir.join("cwd");
         std::fs::create_dir_all(&cwd).unwrap();
@@ -2529,7 +2529,7 @@ while True:
     fn opencode_probe_drains_large_output_real_probe() {
         with_test_timeout(30, "opencode_probe_drains_large_output_real_probe", || {
         OPCODE_DENY_PROBE_OVERRIDE.with(|c| *c.borrow_mut() = None);
-        let dir = std::env::temp_dir().join(format!("pb-opc-drain-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "opc-drain");
         std::fs::create_dir_all(&dir).unwrap();
         let cwd = dir.join("cwd");
         std::fs::create_dir_all(&cwd).unwrap();
@@ -2567,7 +2567,7 @@ while True:
     fn opencode_probe_argv_fresh_session_serve_no_service_real_probe() {
         with_test_timeout(30, "opencode_probe_argv_fresh_session_serve_no_service_real_probe", || {
         OPCODE_DENY_PROBE_OVERRIDE.with(|c| *c.borrow_mut() = None);
-        let dir = std::env::temp_dir().join(format!("pb-opc-argv-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "opc-argv");
         std::fs::create_dir_all(&dir).unwrap();
         let cwd = dir.join("cwd");
         std::fs::create_dir_all(&cwd).unwrap();
@@ -2612,7 +2612,7 @@ while True:
     fn opencode_probe_kills_process_group_no_grandchild_leak() {
         with_test_timeout(30, "opencode_probe_kills_process_group_no_grandchild_leak", || {
         OPCODE_DENY_PROBE_OVERRIDE.with(|c| *c.borrow_mut() = None);
-        let dir = std::env::temp_dir().join(format!("pb-opc-leak-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "opc-leak");
         std::fs::create_dir_all(&dir).unwrap();
         let cwd = dir.join("cwd");
         std::fs::create_dir_all(&cwd).unwrap();
@@ -2677,7 +2677,7 @@ time.sleep(60)
     #[ignore]
     fn opencode_live_probe_reads_session_cwd_config_and_agent_denies() {
         let opencode = std::env::var("OPENCODE_BIN").unwrap_or_else(|_| "opencode".into());
-        let dir = std::env::temp_dir().join(format!("pb-opc-live-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "opc-live");
         let project = dir.join("project");
         std::fs::create_dir_all(&project).unwrap();
         // Project-level deny + agent-level deny (item 2 real shape)
@@ -2755,7 +2755,7 @@ time.sleep(60)
     /// `PB_PRINT_LAUNCH=1` prints the env, for trying it against a real `opencode acp`.
     #[test]
     fn opencode_launch_carries_patchbay_providers_when_chosen() {
-        let dir = std::env::temp_dir().join(format!("pb-ag-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "ag");
         std::fs::create_dir_all(&dir).unwrap();
         let db = std::sync::Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
         let url =
@@ -2842,7 +2842,7 @@ time.sleep(60)
     /// through `CODEX_CONFIG` (pb-20261110-15 keeps this pin and names it for what it holds).
     #[test]
     fn codex_launch_under_ask_is_read_only_and_carries_instructions() {
-        let dir = std::env::temp_dir().join(format!("pb-ag-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "ag");
         std::fs::create_dir_all(&dir).unwrap();
         let db = std::sync::Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
         let mut o = AgentPaths::new();
@@ -2894,7 +2894,7 @@ time.sleep(60)
     /// select), anything else => read-only; a resume is just another `prepare` (pb-20261110-15).
     #[test]
     fn codex_launch_follows_the_saved_approval_mode_including_on_resume() {
-        let dir = std::env::temp_dir().join(format!("pb-ag-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "ag");
         std::fs::create_dir_all(&dir).unwrap();
         let db = std::sync::Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
         let mut o = AgentPaths::new();
@@ -3091,7 +3091,7 @@ time.sleep(60)
     /// item-done stay read-only too. Workspace-write needs a safe linked worktree (see next test).
     #[test]
     fn codex_dispatched_worker_auto_launches_workspace_write() {
-        let dir = std::env::temp_dir().join(format!("pb-ag-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "ag");
         std::fs::create_dir_all(dir.join("proj")).unwrap();
         let db = std::sync::Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
         let mut o = AgentPaths::new();
@@ -3317,7 +3317,7 @@ time.sleep(60)
         #[cfg(not(windows))]
         assert!(codex_worker_workspace_write_blocked(&wt).is_none());
 
-        let data = std::env::temp_dir().join(format!("pb-ag-home-{id}"));
+        let data = crate::test_support::TestDir::new("pb", &format!("ag-home-{id}"));
         std::fs::create_dir_all(&data).unwrap();
         let db = std::sync::Arc::new(Db::open(&data.join("db.sqlite")).unwrap());
         let mut o = AgentPaths::new();
@@ -3383,7 +3383,7 @@ time.sleep(60)
     /// F2 gate: temp refuse; main-checkout refuse; linked non-temp allow; edge layouts.
     #[test]
     fn codex_worker_workspace_write_blocked_cases() {
-        let temp = std::env::temp_dir().join(format!("pb-f2-temp-{}", crate::db::new_id()));
+        let temp = crate::test_support::TestDir::new("pb", "f2-temp");
         std::fs::create_dir_all(&temp).unwrap();
         f2_git_init_commit(&temp, "f", "x");
         assert_eq!(
@@ -3462,7 +3462,7 @@ time.sleep(60)
     #[test]
     fn codex_worker_workspace_write_blocked_tmp_case_spelling() {
         let id = crate::db::new_id();
-        let under_tmp = std::env::temp_dir().join(format!("pb-f2-case-{id}"));
+        let under_tmp = crate::test_support::TestDir::new("pb", &format!("f2-case-{id}"));
         let _ = std::fs::remove_dir_all(&under_tmp);
         std::fs::create_dir_all(&under_tmp).unwrap();
         f2_git_init_commit(&under_tmp, "f", "x");
@@ -3702,7 +3702,7 @@ time.sleep(60)
     /// no launch for an agent without one (those get a preamble, see `teams::preamble_for`).
     #[test]
     fn team_instructions_ride_the_prompt_hooks() {
-        let dir = std::env::temp_dir().join(format!("pb-ag-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "ag");
         std::fs::create_dir_all(&dir).unwrap();
         let db = std::sync::Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
         let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();

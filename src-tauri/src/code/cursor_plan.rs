@@ -723,7 +723,7 @@ mod tests {
         if !crate::test_support::real_home_requested() {
             return;
         }
-        let dir = std::env::temp_dir().join(format!("pb-cursor-hatch-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "cursor-hatch");
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("cursor-agent");
         std::fs::write(&script, "#!/bin/sh\nprintf '%s' \"$HOME\" > \"$(dirname \"$0\")/home.txt\"\necho '{}'\n").unwrap();
@@ -742,7 +742,7 @@ mod tests {
         if crate::test_support::real_home_requested() {
             return;
         }
-        let dir = std::env::temp_dir().join(format!("pb-cursor-status-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "cursor-status");
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("cursor-agent");
         std::fs::write(&script, "#!/bin/sh\nprintf '%s' \"$HOME\" > \"$(dirname \"$0\")/home.txt\"\necho '{}'\n").unwrap();

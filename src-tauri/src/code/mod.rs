@@ -1219,7 +1219,7 @@ mod tests {
     /// P5(d): refusing a stripped id does not touch Patchbay's Always (permission_rules) store.
     #[test]
     fn refused_stripped_id_does_not_write_permission_rules() {
-        let dir = std::env::temp_dir().join(format!("pb-p5-rules-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "p5-rules");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(&dir.join("t.db")).unwrap();

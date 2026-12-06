@@ -191,8 +191,8 @@ mod tests {
         assert_eq!(search_text("{}"), "");
     }
 
-    fn db() -> (Db, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("pb-tsearch-{}", crate::db::new_id()));
+    fn db() -> (Db, crate::test_support::TestDir) {
+        let dir = crate::test_support::TestDir::new("pb", "tsearch");
         std::fs::create_dir_all(&dir).unwrap();
         (Db::open(&dir.join("db.sqlite")).unwrap(), dir)
     }
