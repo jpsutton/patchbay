@@ -726,6 +726,13 @@ struct UpdateInfo {
     notes: Option<String>,
 }
 
+/// Offer a release only when it is strictly newer than the running build — never an equal or
+/// older one (pb-20261205-09). Same rule as the updater's default; pinned here so a config or
+/// plugin change cannot turn it into a downgrade offer.
+fn is_upgrade<V: PartialOrd>(current: &V, remote: &V) -> bool {
+    remote > current
+}
+
 /// Ask the release feed (`plugins.updater` in tauri.conf.json) for a newer version. Only builds
 /// that can replace themselves look: the macOS app, the Windows installers and the AppImage.
 /// .deb, .rpm and Arch installs update through their package manager.
@@ -738,7 +745,12 @@ async fn update_check(
     if cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_none() {
         return Ok(None);
     }
-    let update = app.updater()?.check().await?;
+    let update = app
+        .updater_builder()
+        .version_comparator(|current, remote| is_upgrade(&current, &remote.version))
+        .build()?
+        .check()
+        .await?;
     let info = update.as_ref().map(|u| UpdateInfo { version: u.version.clone(), notes: u.body.clone() });
     *pending.0.lock().await = update;
     Ok(info)
@@ -1383,6 +1395,21 @@ mod ipc_tests {
 
         // Once ready, subsequent already-running deep links emit directly to the active window.
         assert_eq!(super::queue_or_emit_deep_link(handle, id2).as_deref(), Some("main"));
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::is_upgrade;
+
+    #[test]
+    fn only_a_strictly_newer_release_is_offered() {
+        // (major, minor, patch) orders like the versions the updater compares.
+        assert!(is_upgrade(&(0, 30, 0), &(0, 30, 1)));
+        assert!(is_upgrade(&(0, 29, 9), &(0, 30, 0)));
+        assert!(!is_upgrade(&(0, 30, 0), &(0, 30, 0)), "same version offered");
+        assert!(!is_upgrade(&(0, 30, 1), &(0, 30, 0)), "downgrade offered");
+        assert!(!is_upgrade(&(1, 0, 0), &(0, 99, 99)), "downgrade offered");
     }
 }
 
