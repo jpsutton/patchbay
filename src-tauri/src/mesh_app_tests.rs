@@ -8129,6 +8129,53 @@ async fn a_mesh_question_answer_is_bound_to_its_session() {
     assert!(!a.state.code.questions.lock().unwrap().contains_key("card"));
 }
 
+/// pb-20261206-01: a provider that sessions run on is not deleted, and a session whose model is gone can be re-pointed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_in_use_stays_and_a_session_with_a_missing_model_can_pick_another() {
+    let a = node("alpha-orphan");
+    let model = |id: &str, provider: &str| db::Model {
+        id: id.into(),
+        provider_id: provider.into(),
+        model_id: id.into(),
+        display_name: id.into(),
+        vision: false,
+        context_window: None,
+        params: Default::default(),
+        params_error: None,
+    };
+    for p in ["prov-a", "prov-b"] {
+        let input = ProviderInput {
+            id: Some(p.into()),
+            name: p.into(),
+            kind: db::ProviderKind::Anthropic,
+            base_url: "https://example.invalid".into(),
+            api_key: None,
+            auth_mode: Default::default(),
+            claude_config_dir: None,
+            grok_home: None,
+            gemini_home: None,
+        };
+        save_provider(&a.state, input).await.unwrap();
+    }
+    a.state.db.upsert_model(&model("m-a", "prov-a")).unwrap();
+    a.state.db.upsert_model(&model("m-b", "prov-b")).unwrap();
+    let live = a.state.db.create_code_session("/tmp/orphan", Some("m-a"), "patchbay", "default").unwrap();
+    let err = delete_provider(&a.state, "prov-a".into()).await.unwrap_err().0;
+    assert!(err.contains("1 session (0 archived)"), "{err}");
+    assert!(a.state.db.get_model("m-a").unwrap().is_some(), "the model stays");
+    // A session already orphaned (model missing, agent not running) can still pick any catalog model.
+    let orphan = a.state.db.create_code_session("/tmp/orphan", Some("gone"), "patchbay", "default").unwrap();
+    code_set_model(&a.state, orphan.id.clone(), "pb-m-b".into()).await.unwrap();
+    assert_eq!(a.state.db.get_code_session(&orphan.id).unwrap().unwrap().model_ref.as_deref(), Some("m-b"));
+    let bad = code_set_model(&a.state, orphan.id.clone(), "pb-nope".into()).await.unwrap_err().0;
+    assert!(bad.contains("unknown model"), "{bad}");
+    // Same for a session that never had a model.
+    let empty = a.state.db.create_code_session("/tmp/orphan", None, "patchbay", "default").unwrap();
+    code_set_model(&a.state, empty.id.clone(), "pb-m-a".into()).await.unwrap();
+    assert_eq!(a.state.db.get_code_session(&empty.id).unwrap().unwrap().model_ref.as_deref(), Some("m-a"));
+    assert_eq!(a.state.db.get_code_session(&live.id).unwrap().unwrap().model_ref.as_deref(), Some("m-a"));
+}
+
 /// pb-20261203-25: a provider command that cannot remove a key from the keychain fails and changes nothing else.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn provider_commands_fail_cleanly_when_the_keychain_will_not_let_go_of_a_key() {
