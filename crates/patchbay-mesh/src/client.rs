@@ -925,6 +925,17 @@ impl Inner {
             bail!("{url} is now another node");
         }
         send(&mut sec, &link, &Msg::Hello(Box::new(self.hello(false))))?;
+        // Defence in depth for an honest phone: a limited device does not use a computer that has not announced the
+        // checks that make its limit hold. Checked after the Hello so the computer's own refusal (an older one
+        // turns this version away at the handshake) stays what decides. Not the control: a phone that wants to
+        // can skip it; the computers refuse such a computer themselves.
+        let limited = {
+            let s = self.saved.lock().unwrap();
+            s.members.iter().any(|m| m.node_id == s.node_id && !m.is_removed() && m.is_scoped())
+        };
+        if limited && !theirs.features.iter().any(|f| f == FEATURE_SCOPE_HOPS) {
+            bail!("{} must be updated before this device's limit can hold there", theirs.name);
+        }
         Ok(Established { sec, link, gateway: node.to_owned(), name: theirs.name, url: url.to_owned(), resumed })
     }
 

@@ -223,7 +223,7 @@ struct Sess {
     rtt: Option<u32>,
     /// Node that opened the connection (decides which of two simultaneous connections survives).
     opener: String,
-    /// Its Hello announced [`FEATURE_OBSERVER`] / [`FEATURE_SCOPES`]. A session without them must
+    /// Its Hello announced [`FEATURE_OBSERVER`] / [`enforces_scopes`] (`member-scopes` AND `scope-hops`). A session without them must
     /// never be sent an observer or scoped record, nor stay open once one exists (pb-20261204-13).
     observer_ok: bool,
     scopes_ok: bool,
