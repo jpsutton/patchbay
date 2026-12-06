@@ -186,7 +186,7 @@ checks() {
     if [ -x node_modules/.bin/tauri ]; then ok "node_modules (the Tauri CLI)"; else miss "node_modules: run pnpm install"; fi
     if have rustup && have cargo; then
         targets=$(rustup target list --installed 2>/dev/null || true)
-        if printf '%s\n' "$targets" | grep -qx "$rust_target"; then ok "Rust target $rust_target"; else miss "Rust target $rust_target: run setup --only rust"; fi
+        if grep -qx "$rust_target" <<<"$targets"; then ok "Rust target $rust_target"; else miss "Rust target $rust_target: run setup --only rust"; fi
     else
         miss "rustup and cargo (https://rustup.rs)"
     fi
@@ -422,7 +422,7 @@ wait_port() { # port seconds
 stop_pid() { # pid pattern
     local pid=$1 i
     [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 0
-    ps -p "$pid" -o command= | grep -q -- "$2" || { warn "pid $pid is not $2; leaving it alone"; return 0; }
+    grep -q -- "$2" < <(ps -p "$pid" -o command=) || { warn "pid $pid is not $2; leaving it alone"; return 0; }
     kill "$pid" 2>/dev/null || true
     for ((i = 0; i < 20; i++)); do kill -0 "$pid" 2>/dev/null || return 0; sleep 0.5; done
     kill -9 "$pid" 2>/dev/null || true
@@ -441,7 +441,7 @@ detach() { # logfile command [args...]
 stop_group() { # pid pattern
     local pid=$1 pg target i
     [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 0
-    ps -p "$pid" -o command= | grep -q -- "$2" || { warn "pid $pid is not $2; leaving it alone"; return 0; }
+    grep -q -- "$2" < <(ps -p "$pid" -o command=) || { warn "pid $pid is not $2; leaving it alone"; return 0; }
     pg=$(ps -o pgid= -p "$pid" | tr -d ' ')
     target=$pid
     [ "$pg" != "$pid" ] || target=-$pid
@@ -450,7 +450,7 @@ stop_group() { # pid pattern
     kill -9 -- "$target" 2>/dev/null || true
 }
 
-is_mock() { ps -p "$1" -o command= 2>/dev/null | grep -q -- mock-llm.py; } # pid
+is_mock() { grep -q -- mock-llm.py < <(ps -p "$1" -o command= 2>/dev/null); } # pid
 mock_start() {
     local pid
     pid=$(listening_pid "$MOCK_PORT")
@@ -485,7 +485,7 @@ mock_stop() {
 node_running() {
     local pid
     pid=$(cat "$E2E_DIR/node.pid" 2>/dev/null || true)
-    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && ps -p "$pid" -o command= | grep -q patchbayd
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && grep -q patchbayd < <(ps -p "$pid" -o command=)
 }
 
 node_start() {
@@ -605,7 +605,7 @@ emulator_start() { # headless cold
 }
 # Is `pid` still the emulator we started (never a process that merely reuses the pid)?
 emulator_alive() { # pid
-    [ -n "$1" ] && kill -0 "$1" 2>/dev/null && ps -p "$1" -o command= 2>/dev/null | grep -qE 'emulator|qemu'
+    [ -n "$1" ] && kill -0 "$1" 2>/dev/null && grep -qE 'emulator|qemu' < <(ps -p "$1" -o command= 2>/dev/null)
 }
 # pb-20261204-08: adb drops the serial well before qemu has exited (and written its snapshot), and a start right
 # after then raced the dying one under load. So also wait for the process itself, up to PATCHBAY_E2E_EMULATOR_EXIT_WAIT
@@ -758,7 +758,7 @@ cmd_up() {
     node_start
     node_seed
     emulator_start "$headless" "$cold"
-    if [ "$build" = 1 ] || ! adb shell pm list packages "$APP_ID" | grep -q "$APP_ID"; then
+    if [ "$build" = 1 ] || ! grep -q "$APP_ID" < <(adb shell pm list packages "$APP_ID"); then
         if [ "$fresh" = 1 ]; then cmd_install --fresh; else cmd_install; fi
     elif [ "$fresh" = 1 ]; then
         adb shell pm clear "$APP_ID" >/dev/null
