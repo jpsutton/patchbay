@@ -147,7 +147,7 @@ pub struct TaskDraft {
 impl TaskDraft {
     pub fn validate(&self) -> Result<()> {
         let name = self.name.trim();
-        if name.is_empty() || name.chars().count() > MAX_NAME_CHARS || name.contains(['\n', '\r']) {
+        if name.is_empty() || name.chars().count() > MAX_NAME_CHARS || name.chars().any(char::is_control) {
             bail!("a task name is one line of 1 to {MAX_NAME_CHARS} characters");
         }
         if self.prompt.trim().is_empty() {
@@ -381,7 +381,7 @@ pub fn list_runs(db: &Db, task_id: &str) -> Result<Vec<Run>> {
     })
 }
 
-/// Sessions of runs still open: what counts as busy at quit, and as unattended to the permission gate.
+/// Sessions of runs still open: what counts as active at quit, and as unattended to the permission gate.
 pub fn open_run_sessions(db: &Db) -> Result<Vec<String>> {
     db.with_conn(|c| {
         let mut stmt = c.prepare(&format!("SELECT session_id FROM scheduled_runs WHERE {OPEN} AND session_id IS NOT NULL"))?;
@@ -639,7 +639,7 @@ fn claim(db: &Db, task: &Task, now_ms: i64, tz: &dyn LocalTime) -> Result<Claim>
             insert("skipped", Some("skipped: still running"), &tx)?;
             Claim::Skipped
         } else if tx.query_row(&format!("SELECT COUNT(*) FROM scheduled_runs WHERE {OPEN}"), [], |r| r.get::<_, i64>(0))? >= MAX_OPEN_RUNS {
-            insert("skipped", Some("skipped: busy"), &tx)?;
+            insert("skipped", Some("skipped: 2 scheduled runs already active"), &tx)?;
             Claim::Skipped
         } else {
             insert("starting", None, &tx)?;
@@ -820,8 +820,10 @@ mod tests {
     #[test]
     fn names_are_one_short_line() {
         let mut d = draft(Cadence::Daily { hour: 9, minute: 0 });
-        d.name = "a\nb".into();
-        assert!(d.validate().is_err());
+        for bad in ["a\nb", "a\rb", "a\tb", "a\u{1b}[2Jb", "a\u{85}b", "a\0b"] {
+            d.name = bad.into();
+            assert!(d.validate().is_err(), "{bad:?}");
+        }
         d.name = "x".repeat(81);
         assert!(d.validate().is_err());
         d.name = "x".repeat(80);
@@ -955,7 +957,7 @@ mod tests {
     }
 
     #[test]
-    fn a_third_concurrent_run_is_skipped_busy() {
+    fn a_third_concurrent_run_is_skipped() {
         let db = db();
         let ids: Vec<String> = (0..3)
             .map(|i| {
@@ -968,7 +970,7 @@ mod tests {
         let r = Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
         assert_eq!((r.started.len(), r.skipped), (2, 1));
         let skipped: Vec<_> = ids.iter().flat_map(|i| list_runs(&db, i).unwrap()).filter(|r| r.state == "skipped").collect();
-        assert_eq!(skipped[0].reason.as_deref(), Some("skipped: busy"));
+        assert_eq!(skipped[0].reason.as_deref(), Some("skipped: 2 scheduled runs already active"));
     }
 
     #[test]
