@@ -245,6 +245,17 @@ pub fn acp_server_name(name: &str) -> String {
     }
 }
 
+/// The Settings servers a session's agent gets: all enabled ones, but none for an unattended scheduled run.
+/// An agent does not uniformly send an MCP tool call through its own permission prompt, and a server can reach
+/// outside systems, so a run gets only Patchbay's own messaging server (behind its allow list). Servers in the
+/// agent's own configuration, outside Patchbay, are still governed by that agent's permission rules.
+pub fn servers_for_session(db: &Db, session_id: &str, support: McpSupport) -> Result<(Vec<Value>, Vec<String>)> {
+    if crate::scheduler::is_unattended(db, session_id) {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    acp_servers(db, support)
+}
+
 /// Enabled servers as ACP `McpServer` values, with secrets filled in. Servers on a transport
 /// the agent doesn't support are returned separately so the UI can say why they're missing.
 pub fn acp_servers(db: &Db, support: McpSupport) -> Result<(Vec<Value>, Vec<String>)> {
@@ -324,6 +335,29 @@ mod tests {
         let (servers, _) = acp_servers(&db, McpSupport { http: true, sse: false }).unwrap();
         assert_eq!(servers.len(), 2);
         assert_eq!(servers[1]["type"], "http");
+    }
+
+    #[test]
+    fn a_scheduled_run_gets_none_of_the_settings_servers_and_an_ordinary_session_gets_them() {
+        let dir = std::env::temp_dir().join(format!("pb-mcp-run-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("db.sqlite")).unwrap();
+        save(&db, None, "fs", true, McpConfig { transport: "stdio".into(), command: "npx".into(), ..Default::default() }).unwrap();
+        let ordinary = db.create_code_session("/tmp", None, "claude", "default").unwrap();
+        let run = db.create_code_session("/tmp", None, "claude", "default").unwrap();
+        crate::scheduler::test_open_run(&db, &run.id);
+        let (servers, _) = servers_for_session(&db, &ordinary.id, McpSupport::default()).unwrap();
+        assert_eq!(servers.len(), 1, "an ordinary session gets the servers from Settings");
+        let (servers, skipped) = servers_for_session(&db, &run.id, McpSupport::default()).unwrap();
+        assert!(servers.is_empty() && skipped.is_empty(), "a scheduled run gets none of them");
+    }
+
+    #[test]
+    fn the_agent_launch_gets_its_servers_through_the_unattended_check() {
+        // The launch must build the servers with `servers_for_session`, never `acp_servers` directly.
+        let launch = include_str!("mod.rs");
+        assert!(launch.contains("mcp::servers_for_session("));
+        assert!(!launch.contains("mcp::acp_servers("), "a launch that skips the unattended check hands a run the Settings servers");
     }
 
     /// pb-20261203-25: a server whose secret the keychain would not remove stays listed, with the error.

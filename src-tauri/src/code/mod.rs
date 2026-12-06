@@ -447,7 +447,7 @@ impl CodeManager {
                 let worker_native = process_launched_as_worker && host_agent == "patchbay";
                 Box::new(move |init| {
                     let (mut servers, skipped) = if worker_native { (Vec::new(), Vec::new()) } else {
-                        mcp::acp_servers(&db, mcp::McpSupport::from_init(init)).unwrap_or_else(|e| {
+                        mcp::servers_for_session(&db, &session_id, mcp::McpSupport::from_init(init)).unwrap_or_else(|e| {
                             tracing::warn!("MCP servers: {e:#}");
                             (Vec::new(), Vec::new())
                         })
