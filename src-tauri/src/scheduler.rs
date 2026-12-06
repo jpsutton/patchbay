@@ -1412,6 +1412,10 @@ mod tests {
         db.with_conn(|c| c.execute_batch("DROP TABLE scheduled_runs")).unwrap();
         assert!(is_unattended(&db, &s.id), "a database error must not read as attended");
         assert!(decide().is_none(), "and the mode it is judged in must not widen");
+        // A run that can't be looked up is still stopped (the failed write after it is the error returned).
+        let fake = Fake::new(&db);
+        assert!(on_blocked(&db, &fake, &s.id, "Bash", "{}", 1).is_err());
+        assert_eq!(*fake.stopped.borrow(), [s.id.clone()], "the agent was told to stop");
         let _ = std::fs::remove_dir_all(dir);
     }
 
