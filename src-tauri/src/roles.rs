@@ -63,23 +63,39 @@ impl Predecessor {
     }
 }
 
+/// Longest title or computer name the takeover block quotes.
+const BLOCK_NAME_CAP: usize = 120;
+
+/// A synced, so possibly foreign, name made safe to quote inside the block: every control character (newline, tab,
+/// escape, the Unicode line and paragraph separators) becomes a space, `"` becomes `'` so it cannot end the quoted
+/// span, and the result is cut to [`BLOCK_NAME_CAP`] characters.
+fn one_line(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else if c == '"' { '\'' } else { c }).take(BLOCK_NAME_CAP).collect()
+}
+
 /// The first prompt: the role's text, then (takeover roles only) a block built from Patchbay data alone.
 /// Text only: it writes no link, lineage or creator, and gives the predecessor no authority.
 pub(crate) fn first_prompt(role: &LibraryRole, predecessor: Option<&Predecessor>) -> String {
     let Some(p) = predecessor else { return role.prompt.clone() };
-    let title = p.title.replace(['\n', '\r'], " ");
+    let (title, computer) = (one_line(&p.title), one_line(&p.computer));
     let how = if p.archived {
         "It was archived when this session replaced it, so it cannot answer. Work from the files in the workspace and from what the people involved tell you."
     } else {
         "If it is still running, use send_agent_message to ask it for a handoff of its current state and open work, then tell it to stand down. If it does not answer, say so and work from the files in the workspace."
     };
     format!(
-        "{}\n\n---\nYou are taking over from another session.\nPredecessor: \"{title}\" (session id {}, on {}).\n{how}",
-        role.prompt, p.id, p.computer
+        "{}\n\n---\nYou are taking over from another session.\nPredecessor: \"{title}\" (session id {}, on {computer}).\n{how}",
+        role.prompt, p.id
     )
 }
 
-/// The one place a role is applied to a session: label it, then send the first prompt through the normal
+/// The one place a role is applied to a session. A takeover block tells the new session to use `send_agent_message`:
+/// every agent kind a person can start gets Patchbay's messaging server injected (`code/mod.rs`, the `mcp` closure:
+/// `if let Some(bridge) = message_bridge`, with no agent-kind test; the one `worker_native` branch only empties the
+/// user's own MCP servers before it), and the bridge is set once at startup (`lib.rs`, `agent_message_bridge.set`), so
+/// no agent the New Session dialog offers lacks the tool and no gate is needed here. Add one if that stops being true.
+///
+/// The role is applied by: label it, then send the first prompt through the normal
 /// prompt path (which routes to the session's host).
 pub(crate) async fn apply_role(state: &AppState, id: &str, role: &LibraryRole, takes_over: Option<&str>) -> Result<()> {
     let predecessor = match takes_over {
@@ -207,4 +223,29 @@ async fn restart_inner(state: &AppState, old_id: &str) -> Result<CodeSession> {
     }
     (state.emit)("mesh://changed", serde_json::json!({ "tables": ["code_sessions"] }));
     Ok(state.db.get_code_session(&new.id)?.unwrap_or(new))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Advisor C1: a synced title or computer name cannot break out of the block's one quoted line.
+    #[test]
+    fn the_takeover_block_quotes_a_hostile_title_on_one_line() {
+        let role = LibraryRole { id: "r".into(), name: "n".into(), prompt: "role text".into(), takeover: true, updated_at: 0 };
+        let hostile = format!("a\nb\rc\td\u{1b}[31me\u{85}f\u{2028}g\u{2029}h \"quoted\" {}", "x".repeat(500));
+        let pred = Predecessor { id: "s1".into(), title: hostile.clone(), computer: "mac\n\"two\"".into(), archived: false };
+        let text = first_prompt(&role, Some(&pred));
+        let line = text.lines().find(|l| l.starts_with("Predecessor: ")).expect("the predecessor stays on one line");
+        assert!(line.ends_with("(session id s1, on mac 'two')."), "{line}");
+        let quoted = &line["Predecessor: \"".len()..line.find("\" (session id").expect("the quote closes where the block says")];
+        assert!(!quoted.contains('"') && !quoted.chars().any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}'), "{quoted:?}");
+        assert!(quoted.starts_with("a b c d [31me f g h 'quoted' "), "{quoted:?}");
+        assert_eq!(quoted.chars().count(), BLOCK_NAME_CAP, "capped");
+        // Exactly the role text, a rule, and the three block lines: nothing else came from the title.
+        assert_eq!(text.lines().count(), 1 + 1 + 1 + 1 + 1 + 1, "{text}");
+        // A plain title passes through unchanged.
+        let plain = Predecessor { title: "old desk".into(), ..pred };
+        assert!(first_prompt(&role, Some(&plain)).contains("Predecessor: \"old desk\" (session id s1, on mac 'two')."));
+    }
 }
