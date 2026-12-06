@@ -8169,7 +8169,11 @@ async fn a_provider_in_use_stays_and_a_session_with_a_missing_model_can_pick_ano
     assert_eq!(a.state.db.get_code_session(&orphan.id).unwrap().unwrap().model_ref.as_deref(), Some("m-b"));
     let bad = code_set_model(&a.state, orphan.id.clone(), "pb-nope".into()).await.unwrap_err().0;
     assert!(bad.contains("unknown model"), "{bad}");
-    let _ = live;
+    // Same for a session that never had a model.
+    let empty = a.state.db.create_code_session("/tmp/orphan", None, "patchbay", "default").unwrap();
+    code_set_model(&a.state, empty.id.clone(), "pb-m-a".into()).await.unwrap();
+    assert_eq!(a.state.db.get_code_session(&empty.id).unwrap().unwrap().model_ref.as_deref(), Some("m-a"));
+    assert_eq!(a.state.db.get_code_session(&live.id).unwrap().unwrap().model_ref.as_deref(), Some("m-a"));
 }
 
 /// pb-20261203-25: a provider command that cannot remove a key from the keychain fails and changes nothing else.
