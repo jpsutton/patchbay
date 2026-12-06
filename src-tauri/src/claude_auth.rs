@@ -405,6 +405,18 @@ impl Store {
         Ok((Self::File(file), root, oauth))
     }
 
+    /// Whether a rotated login can be saved back: checked BEFORE the refresh, because the refresh spends the
+    /// refresh token. A Keychain item too big for one `security -i` line could not be saved, and Claude Code
+    /// would be left holding a dead refresh token.
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    fn can_save(&self, root: &Value) -> bool {
+        match self {
+            Store::File(_) => true,
+            #[cfg(target_os = "macos")]
+            Store::Keychain(service) => keychain::would_fit(service, serde_json::to_string(root).map_or(usize::MAX / 4, |s| s.len())),
+        }
+    }
+
     /// Save a rotated login. `spent_refresh` is the refresh token the rotation used up: the Keychain
     /// write applies only while the item still holds it, merged into the item as it is then.
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
@@ -767,11 +779,10 @@ struct RefreshFlock(#[allow(dead_code)] Option<std::fs::File>);
 async fn refresh_flock(dir: &Path) -> RefreshFlock {
     #[cfg(unix)]
     {
-        use sha2::{Digest, Sha256};
         use std::os::fd::AsRawFd;
-        use std::os::unix::ffi::OsStrExt;
-        let name = format!("patchbay-claude-refresh-{}.lock", &hex::encode(Sha256::digest(dir.as_os_str().as_bytes()))[..16]);
-        let Ok(file) = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(std::env::temp_dir().join(name)) else {
+        // In the login's own folder (not a shared temp folder, where another user could hold it): only that
+        // folder's owner can stall a refresh. No folder (a login in the Keychain only) means no lock.
+        let Ok(file) = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(dir.join(".patchbay-refresh.lock")) else {
             return RefreshFlock(None);
         };
         for _ in 0..600 {
@@ -825,6 +836,13 @@ async fn token_from(dir: &Path, setting: Option<&str>) -> Result<String> {
         }
         _ => (store, root, stored, refresh),
     };
+    if !store.can_save(&root) {
+        // Not refreshed: the server would spend the refresh token and the login could not be written back.
+        if stored.expires_at > now_ms() + 30_000 {
+            return Ok(stored.access_token);
+        }
+        anyhow::bail!("this Claude login is too large for Patchbay to refresh safely; run `claude` once to refresh it");
+    }
     let tokens = refresh_http(&refresh).await?;
     let expires_at_ms = now_ms() + tokens.expires_in.saturating_mul(1000);
     let rotated = tokens.refresh_token.unwrap_or(refresh);
@@ -1591,6 +1609,7 @@ mod tests {
     #[tokio::test]
     async fn a_second_refresh_of_one_login_waits_for_the_first() {
         let dir = std::env::temp_dir().join(format!("pb-claude-flock-{}", crate::db::new_id()));
+        std::fs::create_dir_all(dir.join("other")).unwrap();
         let first = refresh_flock(&dir).await;
         assert!(first.0.is_some(), "the lock was taken");
         let blocked = tokio::time::timeout(std::time::Duration::from_millis(300), refresh_flock(&dir)).await;
@@ -1600,6 +1619,45 @@ mod tests {
         drop(first);
         let second = tokio::time::timeout(std::time::Duration::from_secs(3), refresh_flock(&dir)).await.expect("the second proceeds once the first is released");
         assert!(second.0.is_some());
+    }
+
+    /// An item too big to be saved in one `security -i` line is NOT refreshed: the server would spend the refresh
+    /// token and the login could not be written back, leaving Claude Code logged out. The token endpoint is never
+    /// reached; a still-valid access token is used, otherwise the error says what to do.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_login_too_big_to_save_is_not_refreshed() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = ENV_LOCK.lock().await;
+        clear_cache();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = keychain_service(dir.to_str());
+        let big = |expires_at: i64| {
+            serde_json::json!({
+                "claudeAiOauth": { "accessToken": "still-here", "refreshToken": "r", "expiresAt": expires_at },
+                "mcpOAuth": { "pad": "x".repeat(4000) }
+            })
+            .to_string()
+        };
+        // SAFETY: serialised by TEST_LOCK/ENV_LOCK; restored below.
+        unsafe { std::env::set_var("PATCHBAY_CLAUDE_TOKEN_URL", format!("http://{addr}/v1/oauth/token")) };
+        // Expiring inside the refresh skew but not expired: the access token is used.
+        FAKE_KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner()).insert(service.clone(), big(now_ms() + 60_000));
+        assert_eq!(access_token(dir.to_str()).await.unwrap(), "still-here");
+        // Expired: nothing to use, and nothing is refreshed.
+        clear_cache();
+        FAKE_KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner()).insert(service.clone(), big(now_ms() - 1000));
+        let e = access_token(dir.to_str()).await.unwrap_err().to_string();
+        unsafe { std::env::remove_var("PATCHBAY_CLAUDE_TOKEN_URL") };
+        assert!(e.contains("too large for Patchbay to refresh safely") && e.contains("`claude`"), "{e}");
+        assert!(matches!(listener.accept(), Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock), "the token endpoint was reached");
+        FAKE_KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner()).remove(&service);
+        clear_cache();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

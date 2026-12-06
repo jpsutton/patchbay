@@ -142,6 +142,9 @@ fn first_line(stderr: &[u8]) -> String {
     out
 }
 
+/// The text of the error a `security` stopped at its wait leaves; the app tells that case apart by it.
+const SECURITY_TIMEOUT_TEXT: &str = "security did not answer";
+
 /// How long ONE worker request may wait on `security` in total (the dialog is its own), over every call it makes:
 /// a little under the worker's own 30 minute limit, so a `security` left waiting on a dialog is stopped here, not
 /// left behind when the worker is.
@@ -171,11 +174,28 @@ fn run_security(bin: &Path, args: &[&str], input: Option<&[u8]>, wait: Duration)
     match finished.recv_timeout(wait) {
         Ok(out) => Ok(out?),
         Err(_) => {
-            // SAFETY: SIGKILL to the child this function started; a pid that is already gone is an error we ignore.
+            // SAFETY: SIGKILL to the child this function started. Its reaper thread may have collected it a moment
+            // ago and the pid could be reused: the window is microseconds, and an unreaped child holds its pid.
             unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
-            Err(anyhow!("security did not answer within {} s and was stopped", wait.as_secs()))
+            Err(anyhow!("{SECURITY_TIMEOUT_TEXT} within {} s and was stopped", wait.as_secs()))
         }
     }
+}
+
+/// The one `security -i` line that updates the item (Claude Code's own command).
+fn command_line(account: &str, service: &str, hex_secret: &str) -> String {
+    format!("add-generic-password -U -a \"{account}\" -s \"{service}\" -X \"{hex_secret}\"\n")
+}
+
+/// Room for the rotation's new tokens when the stored login is sized up before a refresh.
+const GROWTH_MARGIN: usize = 512;
+
+/// Whether a login of `json_len` bytes (plus the margin) can be written back in one `security -i` line. Asked
+/// BEFORE a refresh: the server spends the refresh token the moment it answers, so a login that then cannot be
+/// saved would leave Claude Code holding a dead one.
+pub(super) fn would_fit(service: &str, json_len: usize) -> bool {
+    let account = std::env::var("USER").unwrap_or_default();
+    command_line(&account, service, &"0".repeat(2 * (json_len + GROWTH_MARGIN))).len() <= SECURITY_LINE_LIMIT
 }
 
 /// The item's secret through `security find-generic-password -w`: `None` when there is no such
@@ -202,12 +222,7 @@ fn security_read(bin: &Path, service: &str, account: &str, wait: Duration) -> Re
 /// goes to the tool on STDIN, never on its command line. A non-zero exit is an error; there is no
 /// fallback to another way of writing.
 fn security_write(bin: &Path, service: &str, account: &str, secret: &str, wait: Duration) -> Result<()> {
-    let line = format!(
-        "add-generic-password -U -a \"{}\" -s \"{}\" -X \"{}\"\n",
-        quotable("account", account)?,
-        quotable("service", service)?,
-        hex(secret.as_bytes())
-    );
+    let line = command_line(quotable("account", account)?, quotable("service", service)?, &hex(secret.as_bytes()));
     ensure!(
         line.len() <= SECURITY_LINE_LIMIT,
         "the Claude login is too large to hand to the security tool on stdin ({} bytes); not putting it on a command line",
@@ -386,6 +401,10 @@ async fn request(request: Request) -> Result<Option<KeychainLogin>> {
 #[cfg(test)]
 async fn request(request: Request) -> Result<Option<KeychainLogin>> {
     match request {
+        Request::Read { interactive: false, .. } if QUIET_READ_TIMES_OUT.load(std::sync::atomic::Ordering::SeqCst) => {
+            QUIET_READ_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(anyhow!("{SECURITY_TIMEOUT_TEXT} within 1 s and was stopped"))
+        }
         Request::Read { candidates, .. } => fake_read(&candidates),
         Request::Update { service, spent_refresh, access_token, refresh_token, expires_at } => {
             let mut entries = super::FAKE_KEYCHAIN
@@ -406,9 +425,33 @@ fn fake_read(candidates: &Candidates) -> Result<Option<KeychainLogin>> {
     read_candidates(candidates, |service| Ok(entries.get(service).cloned()))
 }
 
+/// Items a background read could not open without the user (it was stopped at its wait). While an item is here
+/// no background read starts `security` for it: each would flash the same dialog again, once per lookup.
+/// An interactive read that succeeds takes it out.
+static NEEDS_APPROVAL: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+
+#[cfg(test)]
+static QUIET_READ_STARTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Test hook: a background read behaves as one stopped at its wait.
+#[cfg(test)]
+static QUIET_READ_TIMES_OUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 async fn read(candidates: Candidates, interactive: bool) -> Result<(String, Value, ClaudeAiOauth)> {
-    let item = request(Request::Read { candidates, interactive })
-        .await
+    let primary = candidates.primary.clone();
+    if !interactive && NEEDS_APPROVAL.lock().unwrap_or_else(|e| e.into_inner()).contains(&primary) {
+        return Err(anyhow!("{primary} needs approval for the security tool first; a login request asks for it"));
+    }
+    let found = request(Request::Read { candidates, interactive }).await;
+    match &found {
+        Err(e) if !interactive && format!("{e:#}").contains(SECURITY_TIMEOUT_TEXT) => {
+            NEEDS_APPROVAL.lock().unwrap_or_else(|e| e.into_inner()).insert(primary);
+        }
+        Ok(Some(_)) if interactive => {
+            NEEDS_APPROVAL.lock().unwrap_or_else(|e| e.into_inner()).remove(&primary);
+        }
+        _ => {}
+    }
+    let item = found
         .with_context(|| ACCESS_HELP)?
         .context("Claude Code login not found in the Keychain. Run `claude` and sign in.")?;
     note_keychain_choice(&item.service, &item.outcome);
@@ -487,6 +530,35 @@ pub(super) async fn write(service: &str, spent_refresh: &str, access_token: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A background read stopped at its wait marks the item; no background read starts `security` for it again
+    /// (each would flash the same dialog) until a login request reads it successfully.
+    #[tokio::test]
+    async fn a_background_read_that_timed_out_is_not_repeated_until_a_login_read_succeeds() {
+        use std::sync::atomic::Ordering::SeqCst;
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let service = "Claude Code-credentials-deadbeef".to_owned();
+        let candidates = || Candidates { primary: service.clone(), fallback: None };
+        QUIET_READ_STARTS.store(0, SeqCst);
+        QUIET_READ_TIMES_OUT.store(true, SeqCst);
+        assert!(read(candidates(), false).await.is_err());
+        assert_eq!(QUIET_READ_STARTS.load(SeqCst), 1, "the first background read started security");
+        let again = read(candidates(), false).await.unwrap_err();
+        assert!(format!("{again:#}").contains("needs approval"), "{again:#}");
+        assert!(read(candidates(), false).await.is_err());
+        assert_eq!(QUIET_READ_STARTS.load(SeqCst), 1, "two more background reads started security no more");
+        QUIET_READ_TIMES_OUT.store(false, SeqCst);
+        // A login request is allowed to ask; when it succeeds the mark goes.
+        super::super::FAKE_KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner()).insert(service.clone(), login("R"));
+        read(candidates(), true).await.unwrap();
+        QUIET_READ_TIMES_OUT.store(true, SeqCst);
+        assert!(format!("{:#}", read(candidates(), false).await.unwrap_err()).contains(SECURITY_TIMEOUT_TEXT), "asked again after the approval");
+        assert_eq!(QUIET_READ_STARTS.load(SeqCst), 2);
+        QUIET_READ_TIMES_OUT.store(false, SeqCst);
+        super::super::FAKE_KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner()).remove(&service);
+        NEEDS_APPROVAL.lock().unwrap_or_else(|e| e.into_inner()).remove(&service);
+    }
 
     // ---- the `security` tool path: a fake binary stands in for /usr/bin/security; nothing here touches a real item ----
 
