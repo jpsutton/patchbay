@@ -8,9 +8,10 @@ function assert(cond: unknown, msg: string): asserts cond {
 }
 
 const info: UpdateInfo = { version: "0.30.1", notes: null };
+let support = true;
 const mk = (check: () => Promise<UpdateInfo | null>, start: UpdateInfo | null = null) => {
   const st = { available: start };
-  return { st, deps: { check, setAvailable: (u: UpdateInfo | null) => void (st.available = u), errorText: (e: unknown) => String(e) } };
+  return { st, deps: { check, setAvailable: (u: UpdateInfo | null) => void (st.available = u), errorText: (e: unknown) => String(e), supported: async () => support } };
 };
 
 // available / current
@@ -22,6 +23,13 @@ t = mk(async () => null, info);
 r = await runCheck(t.deps);
 assert(r.kind === "current" && t.st.available === null, "no update is 'current'");
 assert(checkMessage(r) === "Patchbay is up to date.", "current message");
+
+// a build that updates through a package manager is never 'up to date'
+support = false;
+t = mk(async () => null);
+r = await runCheck(t.deps);
+assert(r.kind === "unsupported" && !checkMessage(r).includes("up to date"), "package-manager install is 'unsupported', not 'up to date'");
+support = true;
 
 // offline must NEVER read as up to date
 t = mk(async () => { throw "offline"; });

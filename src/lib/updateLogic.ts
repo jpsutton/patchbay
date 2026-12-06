@@ -6,9 +6,10 @@ export interface UpdateInfo {
   notes: string | null;
 }
 
-export type CheckResult = { kind: "available"; version: string } | { kind: "current" } | { kind: "failed"; message: string };
+export type CheckResult = { kind: "available"; version: string } | { kind: "current" } | { kind: "unsupported" } | { kind: "failed"; message: string };
 
 interface CheckDeps {
+  supported: () => Promise<boolean>;
   check: () => Promise<UpdateInfo | null>;
   setAvailable: (u: UpdateInfo | null) => void;
   errorText: (e: unknown) => string;
@@ -19,6 +20,7 @@ interface CheckDeps {
  *  gone (an install attempt took it) and the button would only say "no update to install". */
 export async function runCheck(d: CheckDeps, opts: { clearOnFail?: boolean } = {}): Promise<CheckResult> {
   try {
+    if (!(await d.supported())) return { kind: "unsupported" };
     const available = await d.check();
     d.setAvailable(available);
     return available ? { kind: "available", version: available.version } : { kind: "current" };
@@ -31,6 +33,7 @@ export async function runCheck(d: CheckDeps, opts: { clearOnFail?: boolean } = {
 export function checkMessage(r: CheckResult): string {
   if (r.kind === "available") return `Patchbay ${r.version} is available.`;
   if (r.kind === "current") return "Patchbay is up to date.";
+  if (r.kind === "unsupported") return "Updates for this install come from your package manager.";
   return `Could not check for updates: ${r.message}`;
 }
 

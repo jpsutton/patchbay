@@ -733,6 +733,17 @@ fn is_upgrade<V: PartialOrd>(current: &V, remote: &V) -> bool {
     remote > current
 }
 
+/// False for builds that update through a package manager (.deb, .rpm, Arch): their check finds
+/// nothing, which the UI must not report as "up to date".
+fn can_self_update() -> bool {
+    !(cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_none())
+}
+
+#[tauri::command]
+fn update_supported() -> bool {
+    can_self_update()
+}
+
 /// Ask the release feed (`plugins.updater` in tauri.conf.json) for a newer version. Only builds
 /// that can replace themselves look: the macOS app, the Windows installers and the AppImage.
 /// .deb, .rpm and Arch installs update through their package manager.
@@ -742,7 +753,7 @@ async fn update_check(
     pending: tauri::State<'_, PendingUpdate>,
 ) -> crate::CmdResult<Option<UpdateInfo>> {
     use tauri_plugin_updater::UpdaterExt;
-    if cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_none() {
+    if !can_self_update() {
         return Ok(None);
     }
     let update = app
@@ -1004,6 +1015,7 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'stat
             open_local_path,
             reveal_local_path,
             update_check,
+            update_supported,
             update_install,
             quit_proceed,
             quit_cancel,

@@ -43,6 +43,7 @@ export function useUpdateChecks() {
 }
 
 const checkDeps = {
+  supported: () => api.updateSupported(),
   check: () => api.updateCheck(),
   setAvailable: (available: UpdateInfo | null) => useUpdate.setState({ available }),
   errorText,
@@ -50,7 +51,7 @@ const checkDeps = {
 
 /** "Check for updates": run it now and say what came of it. */
 export async function checkForUpdatesNow() {
-  if (useUpdate.getState().installing) return;
+  if (useUpdate.getState().installing) return useStore.getState().setToast("An update is installing.");
   const r = await runCheck(checkDeps);
   useStore.getState().setToast(checkMessage(r));
 }
