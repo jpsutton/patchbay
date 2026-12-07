@@ -564,6 +564,28 @@ struct BridgeRequest {
     arguments: Option<Value>,
 }
 
+/// The bridge actions an unattended scheduled run may use: they reach no other session and grant nothing. It is
+/// an ALLOW list: every other action (send, send_file, share, queued messages, every team tool, create, and
+/// anything added later) is refused while a run is open, until someone classifies it here on purpose.
+pub(crate) const UNATTENDED_ACTIONS: &[&str] = &["list", "list_models"];
+
+/// What a refused action is called on the run.
+fn unattended_what(action: &str) -> &'static str {
+    match action {
+        "create" => "creating a session",
+        "share" => "sharing files",
+        "send" | "send_file" => "messaging",
+        _ => "that action",
+    }
+}
+
+fn unattended_refusal(db: &crate::db::Db, action: &str, source_session_id: &str) -> Option<String> {
+    if UNATTENDED_ACTIONS.contains(&action) {
+        return None;
+    }
+    crate::scheduler::refuse_unattended(db, source_session_id, unattended_what(action))
+}
+
 async fn handle_bridge(
     stream: TcpStream,
     tokens: &std::sync::Mutex<std::collections::HashMap<String, String>>,
@@ -596,6 +618,10 @@ async fn handle_bridge(
             || !state.code.is_running(&request.source_session_id)
         {
             anyhow::bail!("the sending agent session is no longer running here");
+        }
+        // An unattended scheduled run may not reach other sessions (it goes on; the refusal is noted on it).
+        if let Some(why) = unattended_refusal(&state.db, &request.action, &request.source_session_id) {
+            anyhow::bail!(why);
         }
         match request.action.as_str() {
             "list" => crate::list_agent_sessions(&state, &request.source_session_id),
@@ -1897,6 +1923,76 @@ time.sleep(3600)
         let listed = member["tools"].as_array().unwrap().iter().filter(|tool| is_team_tool(tool)).count();
         assert_eq!(listed, crate::teams::tool_defs().len());
         bridge.await.unwrap();
+    }
+
+    #[test]
+    fn an_unattended_run_cannot_message_but_goes_on() {
+        let dir = crate::test_support::TestDir::new("pb", "am-run");
+        let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
+        let s = db.create_code_session("/tmp", None, "claude", "default").unwrap();
+        let other = db.create_code_session("/tmp", None, "claude", "default").unwrap();
+        crate::scheduler::test_open_run(&db, &s.id);
+        for action in ["send", "send_file"] {
+            let why = unattended_refusal(&db, action, &s.id).unwrap_or_else(|| panic!("{action} was allowed"));
+            assert!(why.contains("unattended scheduled run"), "{why}");
+        }
+        for action in UNATTENDED_ACTIONS {
+            assert!(unattended_refusal(&db, action, &s.id).is_none(), "{action}");
+        }
+        assert!(unattended_refusal(&db, "send", &other.id).is_none(), "an ordinary session is not affected");
+        assert_eq!(crate::scheduler::test_run_reason(&db, &s.id).as_deref(), Some("blocked: messaging from an unattended run"));
+        assert_eq!(crate::scheduler::test_run_state(&db, &s.id), "running");
+    }
+
+    /// Every action the bridge knows, and whether an unattended scheduled run may use it. A new action must be added
+    /// here on purpose: until it is, this test fails, and at run time it is refused (the list is an allow list).
+    const BRIDGE_ACTIONS: &[(&str, bool)] = &[
+        ("list", true),
+        ("list_models", true),
+        ("send", false),
+        ("create", false),
+        ("share", false),
+        ("send_file", false),
+        ("team_member", false),
+        ("list_queued", false),
+        ("accept_queued", false),
+    ];
+
+    #[test]
+    fn every_bridge_action_is_classified_and_only_the_harmless_ones_reach_an_unattended_run() {
+        // The actions handle_bridge matches, read from its source: a new arm fails here until it is classified.
+        let src = include_str!("agent_messaging.rs");
+        let start = src.find("match request.action.as_str() {").expect("the bridge match");
+        let end = start + src[start..].find("other => Err(anyhow!(\"unknown bridge action").expect("the bridge match's last arm");
+        let arms: Vec<&str> = src[start..end]
+            .lines()
+            .filter_map(|l| l.strip_prefix("            \""))
+            .filter_map(|l| l.split('"').next())
+            .collect();
+        assert!(arms.len() >= BRIDGE_ACTIONS.len(), "{arms:?}");
+        for arm in &arms {
+            assert!(BRIDGE_ACTIONS.iter().any(|(a, _)| a == arm), "bridge action {arm:?} is not classified for unattended runs");
+        }
+        for (action, _) in BRIDGE_ACTIONS {
+            assert!(arms.contains(action), "{action:?} is classified but the bridge no longer has it");
+        }
+        let allowed: Vec<&str> = BRIDGE_ACTIONS.iter().filter(|(_, ok)| *ok).map(|(a, _)| *a).collect();
+        assert_eq!(allowed, UNATTENDED_ACTIONS, "the allow list and its classification must agree");
+
+        let dir = crate::test_support::TestDir::new("pb", "am-allow");
+        let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
+        let run = db.create_code_session("/tmp", None, "claude", "default").unwrap();
+        crate::scheduler::test_open_run(&db, &run.id);
+        let ordinary = db.create_code_session("/tmp", None, "claude", "default").unwrap();
+        // Every classified action, every team tool, and an action nobody has heard of.
+        let mut every: Vec<&str> = BRIDGE_ACTIONS.iter().map(|(a, _)| *a).collect();
+        every.extend(crate::teams::TOOLS_FOR_TESTS.iter().copied());
+        every.push("an_action_added_later");
+        for action in every {
+            let allowed = UNATTENDED_ACTIONS.contains(&action);
+            assert_eq!(unattended_refusal(&db, action, &run.id).is_none(), allowed, "{action} from a run");
+            assert!(unattended_refusal(&db, action, &ordinary.id).is_none(), "{action} from an ordinary session");
+        }
     }
 
     #[test]

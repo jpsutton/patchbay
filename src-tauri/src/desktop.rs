@@ -867,7 +867,7 @@ fn quit_status_pending(showing: bool, after: Option<QuitAfter>) -> bool {
 /// (ExitRequested), and the updater's restart (gated before `request_restart`).
 fn begin_quit(app: &AppHandle, after: QuitAfter) {
     let state = app.try_state::<crate::AppState>();
-    let active = state.as_ref().map(|s| s.code.busy_sessions().len()).unwrap_or(0);
+    let active = state.as_ref().map(|s| crate::scheduler::cut_off_by_quit(s).len()).unwrap_or(0);
     let flow = app.state::<QuitFlow>();
     let plan = {
         let g = flow.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -967,8 +967,7 @@ fn quit_wait_status(app: AppHandle) -> serde_json::Value {
     let active: Vec<serde_json::Value> = app
         .try_state::<crate::AppState>()
         .map(|s| {
-            s.code
-                .busy_sessions()
+            crate::scheduler::cut_off_by_quit(&s)
                 .into_iter()
                 .map(|id| {
                     let title = s
@@ -1136,6 +1135,9 @@ fn open_owned(
             Some(rt.inner().enter())
         }
     };
+    // Only the desktop app runs scheduled tasks; `patchbayd` never starts this.
+    #[cfg(not(test))]
+    crate::scheduler::spawn_loop(state.clone());
     if let Err(e) = server::start(state.clone(), events.clone(), &data_dir) {
         tracing::warn!("local command-line tools can't reach this app: {e:#}");
     }

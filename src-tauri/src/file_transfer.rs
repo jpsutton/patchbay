@@ -202,6 +202,10 @@ pub(crate) async fn accept_offer(state: &AppState, from: &str, p: &Value) -> Res
     if state.code.is_moving(&target_id) {
         bail!("target session is being moved to another computer");
     }
+    // A file lands in a run's folder and its note reaches the run as a message nobody confirmed.
+    if let Some(why) = crate::scheduler::refuse_inbound(&state.db, &target_id, "an inbound file") {
+        bail!(why);
+    }
     let dir = inbox_dir(Path::new(&target.cwd))?;
     let (dest, file) = reserve(&dir, &sanitize_name(text("name")?)).await?;
     let saved_name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

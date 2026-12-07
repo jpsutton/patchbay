@@ -46,6 +46,8 @@ pub fn dispatch_prompts() -> Vec<(String, String)> {
 }
 pub(crate) use items::{team_board, team_decision_answer};
 pub use items::{call_tool, is_member, is_tool, refuse_create_if_team_member, tool_defs};
+#[cfg(test)]
+pub(crate) use items::TOOLS as TOOLS_FOR_TESTS;
 
 const MIGRATIONS: &[&str] = &[r#"
 CREATE TABLE IF NOT EXISTS roles (
@@ -1606,6 +1608,10 @@ pub(crate) async fn create_team(state: &AppState, input: NewTeam) -> CmdResult<T
 
 pub(crate) async fn team_attach(state: &AppState, team_id: String, session_id: String, seat: String) -> CmdResult<Member> {
     let session = state.db.get_code_session(&session_id)?.ok_or_else(|| CmdError("unknown Code session".into()))?;
+    // A scheduled run is never a team member: team tools and standing approvals must stay out of its reach.
+    if crate::scheduler::is_unattended(&state.db, &session_id) {
+        return Err(CmdError("this session is running a scheduled task; attach it to a team after the run ends".into()));
+    }
     let tdb = open(state)?;
     let team = tdb.team(&team_id)?;
     let tpl = tdb.template(&team.template_id)?;

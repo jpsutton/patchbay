@@ -964,6 +964,19 @@ pub(crate) fn create_code_session_local(
     agent: Option<String>,
     permission_mode: Option<&str>,
 ) -> anyhow::Result<CodeSession> {
+    create_code_session_inner(state, cwd, model_ref, agent, permission_mode, None)
+}
+
+/// With `run_id`, the session is the scheduled run's from its first moment: the row and its place on the run
+/// are written in one transaction, before anything is announced.
+pub(crate) fn create_code_session_inner(
+    state: &AppState,
+    cwd: &str,
+    model_ref: Option<&str>,
+    agent: Option<String>,
+    permission_mode: Option<&str>,
+    run_id: Option<&str>,
+) -> anyhow::Result<CodeSession> {
     // Native folder pickers can return a trailing slash (the KDE portal does); `/a/b` and `/a/b/`
     // are one folder, and the same permission rules and recent-folder entry must serve both.
     let cwd = gateway::folder_key(cwd);
@@ -982,7 +995,10 @@ pub(crate) fn create_code_session_local(
         Some(m) => anyhow::bail!("unknown permission mode {m:?}"),
         None => prefs.permission_mode.as_str(),
     };
-    let s = state.db.create_code_session(cwd, model_ref, &agent, mode)?;
+    let s = match run_id {
+        Some(run) => state.db.create_code_session_for_run(run, cwd, model_ref, &agent, mode)?,
+        None => state.db.create_code_session(cwd, model_ref, &agent, mode)?,
+    };
     state.session_status.notify_changed();
     Ok(s)
 }
@@ -1153,6 +1169,13 @@ fn on_session_lost(state: &AppState, id: String, message: code::acp::UserMessage
         let id = id.clone();
         move |event| sink(code::acp::Envelope { code_session_id: id.clone(), event })
     };
+    // A session made for a scheduled run is never restarted on its own: the run ends failed, and a restart that
+    // came after it was closed would be an ordinary session sending the run's prompt.
+    if scheduler::is_run_session(&state.db, &id) {
+        let _ = scheduler::on_session_lost(&state.db, &scheduler::AppRunner(state.clone()), &id, db::now_ms());
+        say(code::acp::CodeEvent::Notice { message: "The agent lost this session. A scheduled run is not restarted.".into() });
+        return;
+    }
     if !RESENT.lock().unwrap().insert(message.id.clone()) {
         say(code::acp::CodeEvent::Error {
             message: format!("The agent lost this session again. Press Restart to start it over.\n{error}"),
@@ -1259,6 +1282,8 @@ fn outbound_provider_report<L: serde::Serialize>(account_id: &str, limits: &L) -
 
 fn on_code_event(state: &AppState, env: code::acp::Envelope) {
     use code::acp::CodeEvent;
+    // An open scheduled run: a request for a person stops it, a finished turn ends it.
+    scheduler::on_event(state, &env.code_session_id, &env.event);
     // A queue that died with its loop (pb-20261111-74): tell every peer sender its message
     // was dropped, never delivered — here, where the mesh lives. Not a window event (the
     // window hears `Unqueued` from the loop), so it never reaches the delivery log either.
@@ -2885,6 +2910,11 @@ async fn code_prompt_as(
     limited: bool,
 ) -> anyhow::Result<code::acp::Delivery> {
     ensure_local_host(state, &id)?;
+    // The one check every prompt passes, whoever sends it and however it would be delivered (new turn, steered,
+    // queued): while a scheduled run is open only the scheduler's own prompt for it gets in.
+    if let Some(why) = scheduler::refuse_prompt(&state.db, &id, &origin) {
+        anyhow::bail!(why);
+    }
     let prefs = prefs::load(&state.db);
     // The session's own account, and no other: a report recorded under a different account's
     // key can never stop this prompt (PlanGuard::hit answers only for the key asked for).
@@ -3195,6 +3225,12 @@ async fn deliver_agent_message_local(
     if state.code.is_moving(target_session_id) {
         anyhow::bail!("target session is being moved to another computer");
     }
+    // An unattended scheduled run takes no inbound message, whoever sends it and however it would be delivered
+    // (new turn, steered, queued): it would be a prompt nobody confirmed. Before the duplicate check, so a
+    // repeat is refused too.
+    if let Some(why) = scheduler::refuse_inbound(&state.db, target_session_id, "an inbound message") {
+        anyhow::bail!(why);
+    }
     // Identical retries from overnight ping-pong: accept without waking the agent again.
     if let Some(prior_id) =
         agent_messaging::take_duplicate(source_session_id, target_session_id, message)
@@ -3406,6 +3442,11 @@ pub(crate) async fn create_agent_session_for(
             db::PURPOSE_SUCCESSOR
         ),
     };
+    // A scheduled run has no one watching; a child it made would wait for a person at its first prompt.
+    // Defense in depth: the bridge's allow list already refuses `create` from a run before it gets here.
+    if let Some(why) = scheduler::refuse_unattended(&state.db, creator_id, "creating a session") {
+        anyhow::bail!(why);
+    }
     let prompt = prompt.trim();
     if prompt.is_empty() {
         anyhow::bail!("prompt cannot be empty");
@@ -4167,6 +4208,9 @@ async fn code_set_permission_mode(state: &AppState, id: String, mode: String) ->
 /// previous mode is put back. A failed switch to Ask therefore never leaves Codex writing under
 /// an Ask session.
 async fn set_permission_mode_local(state: &AppState, id: &str, mode: &str) -> anyhow::Result<()> {
+    if scheduler::is_unattended(&state.db, id) {
+        anyhow::bail!("this session is running a scheduled task; change its mode after the run ends");
+    }
     // G1: always-approve is refused for every worker-seat member (running or not). A session
     // that is already always-approve when it would become a worker is refused at attach/dispatch
     // (membership refused — not downgraded).
@@ -4410,6 +4454,11 @@ fn local_commits(cwd: &str) -> Vec<String> {
 /// Host side: package a session for another node (`kind` = handoff).
 async fn package_local(state: &AppState, id: &str, kind: &str, have: Vec<String>) -> anyhow::Result<serde_json::Value> {
     ensure_local_host(state, id)?;
+    // The host is the only computer that knows about the run (scheduled runs are never synced), so a peer's
+    // move of an open run is refused here, before anything is stopped or copied.
+    if scheduler::is_unattended(&state.db, id) {
+        anyhow::bail!("this session is running a scheduled task; move it after the run ends");
+    }
     teams::refuse_worker_handoff(state, id)?;
     // Older computers asked for `checkpoint` packages after every turn; the workspace is only copied on a move.
     if kind != "handoff" {
@@ -4547,6 +4596,9 @@ fn finish_takeover(state: &AppState, s: &CodeSession, cwd: &str, agent_restored:
 
 /// Move a session to `target` (any node, this one included), into folder `cwd` there.
 async fn code_move(state: &AppState, id: String, target: String, cwd: String) -> CmdResult<Option<String>> {
+    if scheduler::is_unattended(&state.db, &id) {
+        return Err(CmdError("this session is running a scheduled task; move it after the run ends".into()));
+    }
     let cwd = cwd.trim().to_owned();
     if cwd.is_empty() {
         return Err(CmdError("choose a folder on the target computer".into()));
@@ -4602,6 +4654,16 @@ impl mesh::RpcHandler for MeshRpc {
     async fn call(&self, from: String, method: String, mut p: serde_json::Value) -> anyhow::Result<serde_json::Value> {
         use serde_json::{Value, json};
         let state = &self.state;
+        // The scheduler's origin (`scheduled:<task>:<run>`) is its own and exists only inside this process. A call from
+        // another computer that carries it, in `origin` or as its own name, is refused here, before anything reads that
+        // origin (the prompt arm would pass it on as the sender's, and a prompt under it with a run's real ids would
+        // pass for the scheduler's while that run is open). Noted on the session's open run.
+        if p["origin"].as_str().is_some_and(|o| o.starts_with("scheduled:")) || from.starts_with("scheduled:") {
+            if let Some(id) = p["id"].as_str() {
+                scheduler::note_forged_origin(&state.db, id);
+            }
+            anyhow::bail!("a scheduled run's origin cannot come from another computer");
+        }
         // A call a gateway passed on for a scoped phone is re-checked here, against both the scope the
         // gateway attested and the phone's own trusted record (R1). Calls with no phone origin pass. A
         // folder-making call goes on with the real folder the check resolved, not the text it named.

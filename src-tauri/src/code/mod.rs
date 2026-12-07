@@ -150,6 +150,12 @@ impl CodeManager {
         rx
     }
 
+    /// Tests: the agent's process group could not be confirmed stopped.
+    #[cfg(test)]
+    pub(crate) fn fail_group_stop(&self, id: &str) {
+        self.agents.lock().unwrap().get(id).unwrap().group_stop_failed.store(true, Ordering::SeqCst);
+    }
+
     #[cfg(test)]
     pub(crate) fn attach_test_worker(&self, id: &str) -> mpsc::UnboundedReceiver<AgentCmd> {
         let rx = self.attach_test_agent(id);
@@ -413,6 +419,8 @@ impl CodeManager {
                 let csid = code_session_id.to_owned();
                 Arc::new(move || db.get_code_session(&csid).ok().flatten().map(|s| s.permission_mode))
             },
+            // Read at each request: a scheduled run is open for this session (nobody can answer it).
+            unattended: crate::scheduler::unattended_now(db.clone(), csid.clone()),
             auto_approve: {
                 let db = db.clone();
                 let cwd = session.cwd.clone();
@@ -439,7 +447,7 @@ impl CodeManager {
                 let worker_native = process_launched_as_worker && host_agent == "patchbay";
                 Box::new(move |init| {
                     let (mut servers, skipped) = if worker_native { (Vec::new(), Vec::new()) } else {
-                        mcp::acp_servers(&db, mcp::McpSupport::from_init(init)).unwrap_or_else(|e| {
+                        mcp::servers_for_session(&db, &session_id, mcp::McpSupport::from_init(init)).unwrap_or_else(|e| {
                             tracing::warn!("MCP servers: {e:#}");
                             (Vec::new(), Vec::new())
                         })
@@ -509,6 +517,10 @@ impl CodeManager {
             code_session_id,
             std::time::Duration::from_millis(acp::AGENT_MANAGER_STOP_MS),
         );
+        if stopped {
+            // The old agent is confirmed gone: a scheduled run's stop marker for it must not carry over to the next.
+            crate::scheduler::stop_confirmed(code_session_id);
+        }
         if !stopped {
             let pid = worker_pgid.map(|pid| pid.to_string()).unwrap_or_else(|| "unknown".into());
             if known_worker {
@@ -907,7 +919,11 @@ pub fn decide_session_auto_approve(
     ) {
         return None;
     }
-    if !agent.is_empty()
+    // An unattended scheduled run gets no standing team approval: the default-mode rules decide, and the
+    // first thing they do not settle ends the run.
+    let unattended = crate::scheduler::is_unattended(db, code_session_id);
+    if !unattended
+        && !agent.is_empty()
         && let Some(hit) =
             crate::teams::allow_team_tool(data_dir, code_session_id, &agent, tool_call, options, session_cwd)
     {
@@ -920,12 +936,17 @@ pub fn decide_session_auto_approve(
         return None;
     }
     let rules = db.list_permission_rules().ok()?;
-    let mode = db
-        .get_code_session(code_session_id)
-        .ok()
-        .flatten()
-        .map(|s| s.permission_mode)
-        .unwrap_or_else(|| "default".into());
+    // An unattended scheduled run is judged in the strictest mode whatever the session row now says
+    // (a mode changed after it started, here or through sync, must not widen what it may do).
+    let mode = if unattended {
+        "default".into()
+    } else {
+        db.get_code_session(code_session_id)
+            .ok()
+            .flatten()
+            .map(|s| s.permission_mode)
+            .unwrap_or_else(|| "default".into())
+    };
     permissions::decide(&mode, &rules, session_cwd, tool_call, options)
 }
 

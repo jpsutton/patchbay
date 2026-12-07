@@ -1667,10 +1667,53 @@ impl Db {
         } else {
             "default"
         };
+        let s = self.new_code_session_row(cwd, model_ref, agent, mode);
+        self.conn().execute(
+            "INSERT INTO code_sessions (id, cwd, acp_session_id, title, model_ref, created_at, updated_at,
+                                        agent, host_node, epoch, permission_mode)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?5, ?6, ?7, 0, ?8)",
+            params![s.id, s.cwd, s.title, s.model_ref, s.created_at, s.agent, s.host_node, s.permission_mode],
+        )?;
+        Ok(s)
+    }
+
+    /// A session for a scheduled run: the row and its place on the run are written in ONE transaction, so there
+    /// is no moment when the session can be seen (listed, synced, prompted) and is not yet the run's. Fails,
+    /// creating nothing, when the run is no longer open.
+    pub fn create_code_session_for_run(
+        &self,
+        run_id: &str,
+        cwd: &str,
+        model_ref: Option<&str>,
+        agent: &str,
+        permission_mode: &str,
+    ) -> Result<CodeSession> {
+        let mode = if PERMISSION_MODES.contains(&permission_mode) { permission_mode } else { "default" };
+        let s = self.new_code_session_row(cwd, model_ref, agent, mode);
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO code_sessions (id, cwd, acp_session_id, title, model_ref, created_at, updated_at,
+                                        agent, host_node, epoch, permission_mode)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?5, ?6, ?7, 0, ?8)",
+            params![s.id, s.cwd, s.title, s.model_ref, s.created_at, s.agent, s.host_node, s.permission_mode],
+        )?;
+        let attached = tx.execute(
+            "UPDATE scheduled_runs SET session_id = ?2 WHERE id = ?1 AND state IN ('starting', 'running')",
+            params![run_id, s.id],
+        )?;
+        if attached != 1 {
+            anyhow::bail!("the scheduled run is no longer open");
+        }
+        tx.commit()?;
+        Ok(s)
+    }
+
+    fn new_code_session_row(&self, cwd: &str, model_ref: Option<&str>, agent: &str, mode: &str) -> CodeSession {
         let now = now_ms();
         // The sidebar groups sessions under their folder; the first prompt retitles it.
         let title = "New session".to_owned();
-        let s = CodeSession {
+        CodeSession {
             id: new_id(),
             cwd: cwd.to_owned(),
             acp_session_id: None,
@@ -1689,14 +1732,7 @@ impl Db {
             title_manual: false,
             created_by: None,
             role_id: None,
-        };
-        self.conn().execute(
-            "INSERT INTO code_sessions (id, cwd, acp_session_id, title, model_ref, created_at, updated_at,
-                                        agent, host_node, epoch, permission_mode)
-             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?5, ?6, ?7, 0, ?8)",
-            params![s.id, s.cwd, s.title, s.model_ref, now, s.agent, s.host_node, s.permission_mode],
-        )?;
-        Ok(s)
+        }
     }
 
     /// Detaches `id` from its creator, so a session that couldn't be removed stops counting toward its

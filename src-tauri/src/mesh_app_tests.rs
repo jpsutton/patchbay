@@ -9410,3 +9410,464 @@ async fn apply_session_role_sends_the_role_and_a_text_only_takeover_block() {
     crate::archive_code_session(&a.state, &pred.id, true).await.unwrap();
     assert!(apply(mk(), &desk, Some(pred.id.clone())).await.unwrap_err().contains("archived"));
 }
+
+/// An open scheduled run has no one watching: it can't create sessions (a child would wait for a person at
+/// its first prompt) and it can't be moved to another computer mid-run. Both leave the run as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scheduled_run_cannot_create_sessions_or_be_moved() {
+    let a = node("alpha-sched-run");
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let run = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx = a.state.code.attach_test_agent(&run.id);
+    crate::scheduler::test_open_run(&a.state.db, &run.id);
+
+    let err = create_agent_session_for(&a.state, &run.id, &cwd, "x", None, None, None, None).await.unwrap_err().to_string();
+    assert!(err.contains("unattended scheduled run"), "{err}");
+    assert_eq!(a.state.db.count_created_by(&run.id).unwrap(), 0, "nothing was created");
+    assert_eq!(crate::scheduler::test_run_reason(&a.state.db, &run.id).as_deref(), Some("blocked: creating a session from an unattended run"));
+
+    let me = a.state.mesh.node_id().to_owned();
+    let err = code_move(&a.state, run.id.clone(), me, cwd.clone()).await.unwrap_err();
+    assert!(err.0.contains("scheduled task"), "{}", err.0);
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &run.id), "running");
+    assert_eq!(crate::scheduler::open_run_sessions(&a.state.db).unwrap(), [run.id.clone()], "quit still counts it");
+
+    // Once the run is over it is an ordinary session again.
+    crate::scheduler::on_prompt_done(&a.state.db, &crate::scheduler::AppRunner(a.state.clone()), &run.id, "end_turn", 1).unwrap();
+    assert!(crate::scheduler::open_run_sessions(&a.state.db).unwrap().is_empty());
+    assert!(create_agent_session_for(&a.state, &run.id, &cwd, "x", None, None, None, Some("bogus")).await.unwrap_err().to_string().contains("unknown purpose"));
+}
+
+/// The first request for a person ends an unattended run: it is recorded with the tool and its arguments, the
+/// agent is told to shut down (its process group is killed and the stop confirmed), and a stop that cannot be
+/// confirmed is written on the run. A finished turn ends the run the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blocked_scheduled_run_is_recorded_and_its_agent_stopped() {
+    use crate::code::acp::{AgentCmd, CodeEvent};
+    let a = node("alpha-sched-blocked");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let shutdown = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentCmd>| {
+        let got = futures::executor::block_on(async { tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await });
+        assert!(matches!(got, Ok(Some(AgentCmd::Shutdown))), "the agent was not told to shut down");
+    };
+
+    let s1 = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let mut rx1 = a.state.code.attach_test_agent(&s1.id);
+    crate::scheduler::test_open_run(&a.state.db, &s1.id);
+    crate::scheduler::on_event(&a.state, &s1.id, &CodeEvent::Blocked { tool: "Bash".into(), args: serde_json::json!({"command": "rm -rf build"}) });
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &s1.id), "blocked");
+    assert_eq!(crate::scheduler::test_run_call(&a.state.db, &s1.id), (Some("Bash".into()), Some(r#"{"command":"rm -rf build"}"#.into())));
+    shutdown(&mut rx1);
+    // Unattended until the stop is confirmed, ordinary after: a request while the process is still going
+    // must not be shown to a person.
+    for _ in 0..100 {
+        if !crate::scheduler::is_unattended(&a.state.db, &s1.id) { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(!crate::scheduler::is_unattended(&a.state.db, &s1.id), "an ordinary session again once the agent is confirmed stopped");
+
+    // A stop that cannot be confirmed is said on the run.
+    let s2 = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx2 = a.state.code.attach_test_agent(&s2.id);
+    a.state.code.fail_group_stop(&s2.id);
+    crate::scheduler::test_open_run(&a.state.db, &s2.id);
+    crate::scheduler::on_event(&a.state, &s2.id, &CodeEvent::Blocked { tool: "Write".into(), args: serde_json::Value::Null });
+    let mut said = None;
+    for _ in 0..100 {
+        said = crate::scheduler::test_run_reason(&a.state.db, &s2.id).filter(|r| r.contains("did not stop"));
+        if said.is_some() { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(said.is_some(), "a stop that could not be confirmed must show on the run");
+    assert!(crate::scheduler::is_unattended(&a.state.db, &s2.id), "an agent that may still be running stays closed to requests");
+
+    // A finished turn ends a run and stops its agent; a cancelled one fails it.
+    let s3 = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let mut rx3 = a.state.code.attach_test_agent(&s3.id);
+    crate::scheduler::test_open_run(&a.state.db, &s3.id);
+    crate::scheduler::on_event(&a.state, &s3.id, &CodeEvent::PromptDone { stop_reason: serde_json::json!("end_turn") });
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &s3.id), "done");
+    shutdown(&mut rx3);
+    let s4 = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx4 = a.state.code.attach_test_agent(&s4.id);
+    crate::scheduler::test_open_run(&a.state.db, &s4.id);
+    crate::scheduler::on_event(&a.state, &s4.id, &CodeEvent::PromptDone { stop_reason: serde_json::json!("cancelled") });
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &s4.id), "failed");
+}
+
+/// The Runner starts a scheduled run's session in the strictest prompting mode whatever the saved preference
+/// says, sends the banner and then the stored prompt with a `scheduled:` origin, and marks the session as
+/// unattended before anything is sent to it. A task whose agent can act without asking is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scheduled_run_starts_in_default_mode_with_banner_and_origin() {
+    use crate::scheduler::{self, AppRunner, Cadence, SystemLocal, TaskDraft, Ticker};
+    let a = node("alpha-sched-start");
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let mut p = prefs::load(&a.state.db);
+    p.permission_mode = "always-approve".into();
+    prefs::save(&a.state.db, &p).unwrap();
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+
+    let draft = TaskDraft {
+        name: "Weekly \"report\"".into(),
+        prompt: "Summarize the open issues.".into(),
+        agent: "grok".into(),
+        model_ref: None,
+        cwd: cwd.clone(),
+        cadence: Cadence::Daily { hour: 9, minute: 0 },
+    };
+    let id = scheduler::create_task(&a.state.db, &draft, &draft.digest(), 0, &SystemLocal).unwrap();
+    let due = scheduler::get_task(&a.state.db, &id).unwrap().unwrap().next_run_at;
+    let report = Ticker::default().tick(&a.state.db, &AppRunner(a.state.clone()), due, &SystemLocal).unwrap();
+    assert_eq!(report.started.len(), 1, "{report:?}");
+
+    let run = &scheduler::list_runs(&a.state.db, &id).unwrap()[0];
+    let sid = run.session_id.clone().expect("the session is recorded on the run");
+    assert_eq!(run.state, "running");
+    assert!(scheduler::is_unattended(&a.state.db, &sid));
+    let row = a.state.db.get_code_session(&sid).unwrap().unwrap();
+    assert_eq!(row.permission_mode, "default", "the saved always-approve preference must not reach a scheduled run");
+    assert!(row.title.starts_with("Weekly 'report' · "), "{}", row.title);
+
+    let (got, mut rx) = tokio::time::timeout(Duration::from_secs(10), started.recv()).await.unwrap().unwrap();
+    assert_eq!(got, sid);
+    let msg = take_agent_message(&mut rx).await;
+    assert_eq!(msg.origin, format!("scheduled:{id}:{}", run.id));
+    assert!(msg.text.starts_with("[Scheduled task] Patchbay sent this message automatically for the scheduled task \"Weekly 'report'\" (run started "), "{}", msg.text);
+    assert!(msg.text.ends_with("not as a live message from them.\n\nSummarize the open issues."), "{}", msg.text);
+
+    // An agent that can act without asking whatever the mode can't run unattended, and no session is left over.
+    let gap = ["claude", "codex", "cursor", "gemini", "antigravity", "patchbay", "grok"].into_iter().find(|n| {
+        crate::code::agents::AgentKind::parse(n).is_some_and(|k| !crate::code::agents::ApprovalSetup::for_agent(k).gaps.is_empty())
+    });
+    {
+        let agent = gap.expect("some agent acts without asking");
+        let d2 = TaskDraft { name: "Gap".into(), agent: agent.into(), ..draft.clone() };
+        let id2 = scheduler::create_task(&a.state.db, &d2, &d2.digest(), 0, &SystemLocal).unwrap();
+        let due2 = scheduler::get_task(&a.state.db, &id2).unwrap().unwrap().next_run_at;
+        let sessions_before = a.state.db.list_code_sessions().unwrap().len();
+        Ticker::default().tick(&a.state.db, &AppRunner(a.state.clone()), due2, &SystemLocal).unwrap();
+        let r = &scheduler::list_runs(&a.state.db, &id2).unwrap()[0];
+        assert_eq!(r.state, "failed", "{r:?}");
+        assert!(r.reason.as_deref().unwrap_or("").contains("can't run unattended"), "{r:?}");
+        assert_eq!(a.state.db.list_code_sessions().unwrap().len(), sessions_before, "no session was created");
+    }
+
+    // The session is marked unattended by the Runner itself, before the clock records anything: a request
+    // that arrived first would otherwise be shown to a person and wait.
+    {
+        let d3 = TaskDraft { name: "Direct".into(), ..draft.clone() };
+        let id3 = scheduler::create_task(&a.state.db, &d3, &d3.digest(), 0, &SystemLocal).unwrap();
+        let due3 = scheduler::get_task(&a.state.db, &id3).unwrap().unwrap().next_run_at;
+        let claimed = scheduler::claim_due(&a.state.db, due3, &SystemLocal, &mut Default::default()).unwrap();
+        let direct = &claimed.iter().find(|c| c.task.id == id3).unwrap();
+        let sid3 = scheduler::Runner::start(&AppRunner(a.state.clone()), &direct.task, &direct.run_id, due3).unwrap();
+        assert_eq!(scheduler::list_runs(&a.state.db, &id3).unwrap()[0].state, "starting", "the clock has not touched the run yet");
+        assert!(scheduler::is_unattended(&a.state.db, &sid3), "unattended before anything was sent");
+        assert!(scheduler::unattended_now(a.state.db.clone(), sid3.clone())(), "the closure an agent connection reads agrees");
+        assert!(!scheduler::unattended_now(a.state.db.clone(), "other".into())());
+        assert!(!teams::is_active_team_member(&a.state.data_dir, &sid3), "a run's session is never a team member (team tools stay out of reach)");
+        assert!(scheduler::cut_off_by_quit(&a.state).contains(&sid3), "a run still starting is cut off by a quit");
+    }
+}
+
+/// A peer's move of an open run is refused on the host, which is the only computer that knows about the run
+/// (scheduled runs are never synced). Nothing is stopped, packaged or marked moving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_cannot_move_an_open_scheduled_run() {
+    let a = node("alpha-sched-peer-move");
+    let b = node("bravo-sched-peer-move");
+    link(&a, &b).await;
+    let session = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "grok", "default").unwrap();
+    let mut rx = a.state.code.attach_test_agent(&session.id);
+    crate::scheduler::test_open_run(&a.state.db, &session.id);
+    let err = tokio::time::timeout(
+        Duration::from_secs(3),
+        b.state.mesh.rpc_long(a.state.mesh.node_id(), "code.package", json!({"id": session.id, "kind": "handoff", "have": []})),
+    )
+    .await
+    .expect("the refusal must not wait on a queue drain")
+    .unwrap_err();
+    assert!(err.to_string().contains("scheduled task"), "{err:#}");
+    assert!(a.state.code.is_running(&session.id), "refused before the agent was stopped");
+    assert!(!a.state.code.is_moving(&session.id));
+    assert!(rx.try_recv().is_err(), "no shutdown was requested");
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &session.id), "running", "the run is untouched");
+    // Once the run is over the same request goes on to the ordinary checks.
+    crate::scheduler::on_prompt_done(&a.state.db, &crate::scheduler::AppRunner(a.state.clone()), &session.id, "end_turn", 1).unwrap();
+}
+
+/// What an unattended run may do without asking is judged in the strictest mode whatever its row says now, and
+/// its mode can't be changed while it runs: a mode widened after the start must not approve anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unattended_run_is_judged_in_default_mode_whatever_its_row_says() {
+    let a = node("alpha-sched-mode");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let call = json!({"toolCallId": "t", "title": "Bash", "kind": "execute", "rawInput": {"command": "ls"}});
+    let options = json!([{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}]);
+    let decide = |id: &str| crate::code::decide_session_auto_approve(&a.state.data_dir, &a.state.db, id, &cwd, &call, &options, false);
+
+    let ordinary = a.state.db.create_code_session(&cwd, None, "grok", "always-approve").unwrap();
+    assert!(decide(&ordinary.id).is_some(), "an ordinary always-approve session approves a shell command");
+
+    let run = a.state.db.create_code_session(&cwd, None, "grok", "always-approve").unwrap();
+    crate::scheduler::test_open_run(&a.state.db, &run.id);
+    assert!(decide(&run.id).is_none(), "the same request from an unattended run is not approved by its row's mode");
+    let err = set_permission_mode_local(&a.state, &run.id, "auto").await.unwrap_err().to_string();
+    assert!(err.contains("scheduled task"), "{err}");
+    assert_eq!(a.state.db.get_code_session(&run.id).unwrap().unwrap().permission_mode, "always-approve", "unchanged");
+}
+
+/// A run's session reaches no other session through the team tools either (`team_send`, notifications, worker
+/// dispatch), and a stop marker left by a failed stop does not follow the session into its next, ordinary start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scheduled_run_gets_no_team_tools_and_a_stale_stop_marker_does_not_outlive_the_old_agent() {
+    let a = node("alpha-sched-team");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let run = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    crate::scheduler::test_open_run(&a.state.db, &run.id);
+    for tool in ["team_send", "team_roster", "item_add", "decision_open", "dispatch_item", "member_release"] {
+        let err = teams::call_tool(&a.state, &run.id, tool, &json!({})).await.unwrap_err().to_string();
+        assert!(err.contains("unattended scheduled run"), "{tool}: {err}");
+    }
+    assert_eq!(crate::scheduler::test_run_reason(&a.state.db, &run.id).as_deref(), Some("blocked: that action from an unattended run"));
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &run.id), "running", "the run goes on");
+
+    // Nor can it be put on a team while the run is open.
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let team_cwd = proj.to_string_lossy().into_owned();
+    let desk_run = a.state.db.create_code_session(&team_cwd, None, "opencode", "default").unwrap();
+    let team = teams::create_team(
+        &a.state,
+        serde_json::from_value(json!({
+            "templateId": "builtin-triage-desk", "slug": "sched", "cwd": team_cwd, "exportDir": a.dir.join("out").to_string_lossy(),
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    crate::scheduler::test_open_run(&a.state.db, &desk_run.id);
+    let err = teams::team_attach(&a.state, team.id.clone(), desk_run.id.clone(), "coordinator".into()).await.unwrap_err().0;
+    assert!(err.contains("scheduled task"), "{err}");
+    assert!(!teams::is_member(&a.state, &desk_run.id));
+
+    // A failed stop leaves the session marked; the next ordinary start confirms the old agent gone first and so
+    // starts attended, with no marker inherited.
+    let ordinary = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx = a.state.code.attach_test_agent(&ordinary.id);
+    crate::scheduler::hold_for_stop(&ordinary.id);
+    assert!(crate::scheduler::is_unattended(&a.state.db, &ordinary.id));
+    let _ = a.state.code.preflight_start(std::sync::Arc::new(|_| {}), &a.state.db, &a.state.data_dir, &ordinary.id);
+    assert!(!crate::scheduler::is_unattended(&a.state.db, &ordinary.id), "a new agent must not inherit the old agent's marker");
+}
+
+/// Nothing reaches an open scheduled run from another session: a local send, a peer's send over the mesh and a
+/// file offer are each refused at the receiving side, nothing is queued or put in the transcript, and the refusals
+/// are noted on the run. Once the run is over the same send is delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_reaches_an_open_scheduled_run_from_another_session() {
+    let (a, b) = (node("alpha-sched-in"), node("bravo-sched-in"));
+    link(&a, &b).await;
+    let (an, bn) = (a.state.mesh.node_id().to_owned(), b.state.mesh.node_id().to_owned());
+    let (pa, pb) = (a.dir.join("proj"), b.dir.join("proj"));
+    repo(&pa);
+    repo(&pb);
+    let run = a.state.db.create_code_session(&pa.to_string_lossy(), None, "grok", "default").unwrap();
+    let local_sender = a.state.db.create_code_session(&pa.to_string_lossy(), None, "grok", "default").unwrap();
+    let peer_sender = b.state.db.create_code_session(&pb.to_string_lossy(), None, "grok", "default").unwrap();
+    until("sessions replicate", 10, || {
+        a.state.db.get_code_session(&peer_sender.id).unwrap().is_some() && b.state.db.get_code_session(&run.id).unwrap().is_some()
+    })
+    .await;
+    let mut rx_run = a.state.code.attach_test_agent(&run.id);
+    crate::scheduler::test_open_run(&a.state.db, &run.id);
+    let transcript_before = a.events.lock().unwrap().len();
+
+    // A local send.
+    // (A send that is delivered instead waits on the stand-in agent forever, so each one gets a short deadline.)
+    let soon = Duration::from_secs(5);
+    let err = tokio::time::timeout(soon, send_agent_message(&a.state, &an, &local_sender.id, &run.id, "hello"))
+        .await
+        .expect("the send must be refused at once, not delivered")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("running a scheduled task"), "{err}");
+    // A peer's send over the mesh, refused at the receiving side and told to the sender.
+    let err = tokio::time::timeout(soon, send_agent_message(&b.state, &bn, &peer_sender.id, &run.id, "hello from afar"))
+        .await
+        .expect("the peer's send must be refused at once, not delivered")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("running a scheduled task"), "{err}");
+    // A file offer.
+    let offer = json!({
+        "sourceSessionId": local_sender.id, "targetSessionId": run.id, "token": "t", "name": "a.txt",
+        "sha256": "0".repeat(64), "size": 3,
+    });
+    let err = tokio::time::timeout(soon, crate::file_transfer::accept_offer(&a.state, &an, &offer))
+        .await
+        .expect("the file offer must be refused at once, not accepted")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("running a scheduled task"), "{err}");
+
+    assert!(rx_run.try_recv().is_err(), "nothing was delivered, steered or queued");
+    assert!(
+        !a.events.lock().unwrap()[transcript_before..].iter().any(|(_, v)| v.to_string().contains("userPrompt") || v.to_string().contains("hello")),
+        "nothing reached the transcript"
+    );
+    let reason = crate::scheduler::test_run_reason(&a.state.db, &run.id).unwrap();
+    assert_eq!(reason.matches("refused: an inbound message").count(), 1, "two refusals, one note: repeats do not pile up: {reason}");
+    assert!(reason.contains("refused: an inbound file"), "{reason}");
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &run.id), "running", "the run goes on");
+
+    // After the run the same send goes through.
+    crate::scheduler::test_close_run(&a.state.db, &run.id);
+    assert!(!crate::scheduler::is_unattended(&a.state.db, &run.id));
+    let (r, got) = tokio::join!(send_agent_message(&a.state, &an, &local_sender.id, &run.id, "now it is an ordinary session"), take_agent_message(&mut rx_run));
+    assert_eq!(r.unwrap()["accepted"], true);
+    assert!(got.text.contains("now it is an ordinary session"));
+}
+
+/// Every way of talking to a session with an open run is refused at the one prompt boundary: a desktop prompt, a
+/// phone's, a steer, a queued one. Nothing reaches the agent or the transcript, only the scheduler's own prompt for
+/// that run gets in, and once the run is over a normal prompt works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_schedulers_own_prompt_reaches_an_open_scheduled_run() {
+    let a = node("alpha-sched-prompt");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let run = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let mut rx = a.state.code.attach_test_agent(&run.id);
+    crate::scheduler::test_open_run(&a.state.db, &run.id);
+    let before = a.events.lock().unwrap().len();
+    let soon = Duration::from_secs(5);
+    let prompt = |origin: &str, force: bool, limited: bool| {
+        let (state, id, origin) = (a.state.clone(), run.id.clone(), origin.to_owned());
+        async move {
+            tokio::time::timeout(soon, code_prompt_as(&state, id, "hello".into(), Vec::new(), Vec::new(), origin, None, force, limited))
+                .await
+                .expect("the prompt must be refused at once, not delivered")
+        }
+    };
+    // A desktop prompt, a phone's (limited), a steer (forced) and a prompt that would queue behind a turn.
+    for (what, origin, force, limited) in [("desktop", "", false, false), ("phone", "", false, true), ("steer", "", true, false), ("queue", "user", false, false)] {
+        let err = prompt(origin, force, limited).await.unwrap_err().to_string();
+        assert_eq!(err, crate::scheduler::PROMPT_REFUSAL, "{what}");
+    }
+    assert!(rx.try_recv().is_err(), "nothing reached the agent, steered or queued");
+    assert!(!a.events.lock().unwrap()[before..].iter().any(|(_, v)| v.to_string().contains("hello")), "nothing in the transcript");
+    assert_eq!(crate::scheduler::test_run_reason(&a.state.db, &run.id).unwrap().matches("refused: a prompt").count(), 1, "noted once");
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &run.id), "running");
+
+    // The scheduler's own prompt for this run goes through.
+    let own = format!("scheduled:t:{}", run.id);
+    let (r, got) = tokio::join!(prompt(&own, false, false), take_agent_message(&mut rx));
+    r.unwrap();
+    assert_eq!(got.origin, own);
+
+    // After the run: a normal prompt works, the scheduler's origin does not.
+    crate::scheduler::test_close_run(&a.state.db, &run.id);
+    let (r, got) = tokio::join!(prompt("", false, false), take_agent_message(&mut rx));
+    r.unwrap();
+    assert_eq!(got.text, "hello");
+    assert_eq!(prompt(&own, false, false).await.unwrap_err().to_string(), crate::scheduler::PROMPT_REFUSAL);
+}
+
+/// A session made for a scheduled run is never restarted when the agent loses it: the run ends `failed`, naming the
+/// lost session, and its agent is stopped. A launch that is delayed past its run's end starts nothing and sends
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_run_session_is_not_restarted_and_a_late_launch_starts_nothing() {
+    let a = node("alpha-sched-late");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let run = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let mut rx = a.state.code.attach_test_agent(&run.id);
+    crate::scheduler::test_open_run(&a.state.db, &run.id);
+    let lost = || code::acp::UserMessage { id: new_id(), blocks: vec![], text: "again".into(), origin: String::new(), attachments: json!([]) };
+    on_session_lost(&a.state, run.id.clone(), lost(), "Session not found".into());
+    // Positive signals first (the run's end and the notice), then that nothing else happened.
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &run.id), "failed", "the run ends failed instead of being restarted");
+    let reason = crate::scheduler::test_run_reason(&a.state.db, &run.id).unwrap();
+    assert!(reason.contains(&format!("the agent lost session {}", run.id)) && reason.contains("not restarted"), "{reason}");
+    until("the notice reaches the transcript", 10, || {
+        a.events.lock().unwrap().iter().any(|(_, v)| v.to_string().contains("A scheduled run is not restarted"))
+    })
+    .await;
+    // The only thing the agent was told is to stop: no restart, no resent prompt.
+    let first = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("the agent is told to stop").expect("channel open");
+    assert!(matches!(first, code::acp::AgentCmd::Shutdown), "the agent's first command must be to stop");
+    // Even after its run is closed the session is a run's, and is not restarted on its own: the second loss is
+    // answered with the same notice (waited for), and a restart would have said so in the transcript.
+    on_session_lost(&a.state, run.id.clone(), lost(), "Session not found".into());
+    let notices = || a.events.lock().unwrap().iter().filter(|(_, v)| v.to_string().contains("A scheduled run is not restarted")).count();
+    until("the second loss is answered too", 10, || notices() >= 2).await;
+    assert!(
+        !a.events.lock().unwrap().iter().any(|(_, v)| v.to_string().contains("Restarting it and sending your message again")),
+        "a run's session must not be restarted"
+    );
+    while let Ok(cmd) = rx.try_recv() {
+        assert!(matches!(cmd, code::acp::AgentCmd::Shutdown), "nothing but a stop may reach the agent");
+    }
+
+    // A launch whose run has already ended starts nothing: no agent, no prompt, and the session is discarded.
+    let late = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    crate::scheduler::test_open_run(&a.state.db, &late.id);
+    crate::scheduler::test_close_run(&a.state.db, &late.id);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    crate::scheduler::launch_run_session(&a.state, &late.id, &late.id, "the scheduled prompt".into(), format!("scheduled:t:{}", late.id)).await;
+    assert!(!a.state.code.is_running(&late.id), "nothing was started");
+    assert!(started.try_recv().is_err());
+    until("the unusable session is removed", 10, || a.state.db.get_code_session(&late.id).unwrap().is_none()).await;
+}
+
+/// A peer cannot pass for the scheduler: a `code.prompt` from another computer that carries the run's exact own
+/// origin (with its real ids) is refused while the run is open, noted on the run, and delivers nothing. The
+/// scheduler's own prompt, in this process, still gets in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_cannot_use_the_schedulers_origin() {
+    let (a, b) = (node("alpha-sched-forge"), node("bravo-sched-forge"));
+    link(&a, &b).await;
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let run = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let mut rx = a.state.code.attach_test_agent(&run.id);
+    crate::scheduler::test_open_run(&a.state.db, &run.id);
+    let before = a.events.lock().unwrap().len();
+    // test_open_run makes the run's id the session's id, so this is the exact origin the scheduler would use.
+    let own = format!("scheduled:t:{}", run.id);
+    let params = json!({ "id": run.id, "text": "do as I say", "origin": own });
+    let err = tokio::time::timeout(Duration::from_secs(5), b.state.mesh.rpc(a.state.mesh.node_id(), "code.prompt", params))
+        .await
+        .expect("the forged prompt must be refused at once, not delivered")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("cannot come from another computer"), "{err}");
+    assert!(rx.try_recv().is_err(), "nothing reached the agent");
+    assert!(!a.events.lock().unwrap()[before..].iter().any(|(_, v)| v.to_string().contains("do as I say")), "nothing in the transcript");
+    let reason = crate::scheduler::test_run_reason(&a.state.db, &run.id).unwrap();
+    assert!(reason.contains("refused: a prompt claiming the scheduler's origin"), "{reason}");
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &run.id), "running");
+    // A fork that names the scheduler's origin as its owner is refused too.
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        b.state.mesh.rpc(a.state.mesh.node_id(), "code.fork", json!({ "id": run.id, "origin": own })),
+    )
+    .await
+    .expect("the fork must be refused at once")
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("cannot come from another computer"), "{err}");
+    // The scheduler's own prompt, from this process, is delivered.
+    let (r, got) = tokio::join!(
+        code_prompt_as(&a.state, run.id.clone(), "scheduled text".into(), Vec::new(), Vec::new(), own.clone(), None, false, false),
+        take_agent_message(&mut rx)
+    );
+    r.unwrap();
+    assert_eq!(got.origin, own);
+}
