@@ -114,10 +114,36 @@ pub(crate) fn body(cfg: &Config, req: &Request) -> Result<Value> {
 struct Strict {
     inner: ResponsesParser,
     completed: bool,
+    bearer: String,
 }
 
-pub(crate) fn parser() -> Box<dyn Parser> {
-    Box::new(Strict { inner: ResponsesParser::default(), completed: false })
+pub(crate) fn parser(bearer: &str) -> Box<dyn Parser> {
+    Box::new(Strict { inner: ResponsesParser::default(), completed: false, bearer: bearer.to_owned() })
+}
+
+fn redact_value(v: &mut Value, bearer: &str) {
+    match v {
+        Value::String(s) if s.contains(bearer) => *s = s.replace(bearer, "[redacted]"),
+        Value::Array(a) => a.iter_mut().for_each(|x| redact_value(x, bearer)),
+        Value::Object(m) => m.values_mut().for_each(|x| redact_value(x, bearer)),
+        _ => {}
+    }
+}
+
+/// `text` without the bearer: in the raw text and, for JSON, in every decoded string (a server may
+/// escape the characters of an echoed token, which the raw replacement would miss).
+fn scrub(text: &str, bearer: &str) -> String {
+    if bearer.is_empty() {
+        return text.to_owned();
+    }
+    let t = text.replace(bearer, "[redacted]");
+    match serde_json::from_str::<Value>(&t) {
+        Ok(mut v) => {
+            redact_value(&mut v, bearer);
+            v.to_string()
+        }
+        Err(_) => t,
+    }
 }
 
 impl Parser for Strict {
@@ -133,6 +159,11 @@ impl Parser for Strict {
             }
             _ => {}
         }
+        // An error event's text can reach the message (and, with the debug flag, a log): scrub it first.
+        let kind = v.get("type").and_then(Value::as_str).or(name).unwrap_or("");
+        if matches!(kind, "error" | "response.failed") {
+            return self.inner.event(name, &scrub(data, &self.bearer), out);
+        }
         self.inner.event(name, data, out)
     }
 
@@ -147,7 +178,7 @@ impl Parser for Strict {
 /// An error from a status and body, with the bearer removed from the body first (it could be echoed,
 /// and `debug` keeps the clipped body in the message).
 pub(crate) fn error_from(status: u16, text: &str, bearer: &str, debug: bool) -> Error {
-    let text = if bearer.is_empty() { text.to_owned() } else { text.replace(bearer, "[redacted]") };
+    let text = scrub(text, bearer);
     let (code, raw) = wire::error_details(&text);
     Error::from_response_with(status, code.as_deref(), &raw, &text, debug)
 }
@@ -524,6 +555,24 @@ mod tests {
         assert!(raw.starts_with("get /v1/models "), "{raw}");
         assert!(raw.contains(&format!("authorization: bearer {}", TOKEN.to_ascii_lowercase())) && !raw.contains("chatgpt-account-id"));
         assert!(parse_models("{}").is_err() && parse_models("x").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_stream_error_or_escaped_echo_never_carries_the_bearer() {
+        // Raw echo in a failed event, and the same token with JSON-escaped characters (`-` as \u002d).
+        let escaped = TOKEN.replace('-', "\\u002d");
+        for echo in [TOKEN.to_owned(), escaped] {
+            let failed = format!(r#"{{"type":"response.failed","response":{{"error":{{"code":"x","message":"bad {echo}"}}}}}}"#);
+            let error = format!(r#"{{"type":"error","error":{{"code":"x","message":"bad {echo}"}}}}"#);
+            for ev in [failed, error] {
+                let mut p = parser(TOKEN);
+                let e = p.event(None, &ev, &mut Vec::new()).unwrap_err();
+                assert!(!format!("{e} {e:?}").contains(TOKEN), "{e:?}");
+            }
+            let body = format!(r#"{{"error":{{"message":"bad {echo}","code":"x"}}}}"#);
+            let e = error_from(401, &body, TOKEN, true);
+            assert!(!format!("{e} {e:?}").contains(TOKEN) && !e.message.contains("u002d"), "{e:?}");
+        }
     }
 
     /// `Bearer::new(` is built in one place per caller. B1: only this file. A later PR adds its single

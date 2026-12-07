@@ -733,10 +733,12 @@ impl Client {
         }
 
         let plan = PlanUsage::from_headers(|name| resp.headers().get(name).and_then(|v| v.to_str().ok()));
-        let mut parser: Box<dyn wire::Parser> = if self.profile.is_some() { crate::chatgpt::parser() } else { wire::parser(cfg) };
+        let mut parser: Box<dyn wire::Parser> = if self.profile.is_some() { crate::chatgpt::parser(key.unwrap_or("")) } else { wire::parser(cfg) };
         let mut sse = Sse::default();
         let mut watch = diag::Stream::new(url, &resp);
         let mut stream = resp.bytes_stream();
+        // The unfinished event of a ChatGPT-plan stream could echo the bearer: never shown.
+        let pending = |s: &Sse| if self.profile.is_some() { String::new() } else { s.pending() };
         let mut events = Vec::new();
         let mut got_chunk = false;
         loop {
@@ -749,7 +751,7 @@ impl Client {
                 _ = cancel.cancelled() => return Err(Error::cancelled()),
                 c = tokio::time::timeout(wait, stream.next()) => match c {
                     Err(_) => return Err(Error {
-                        message: watch.failure(&format!("no data for {}s", wait.as_secs()), &sse.pending()),
+                        message: watch.failure(&format!("no data for {}s", wait.as_secs()), &pending(&sse)),
                         status: None,
                         code: None,
                         retryable: true,
@@ -762,12 +764,15 @@ impl Client {
             let (sse_events, ended) = match chunk {
                 Some(Ok(bytes)) => {
                     got_chunk = true;
-                    watch.chunk(&bytes);
+                    // A ChatGPT-plan stream is never captured to disk: the server could echo the bearer.
+                    if self.profile.is_none() {
+                        watch.chunk(&bytes);
+                    }
                     (sse.push(&bytes), false)
                 }
                 Some(Err(e)) => {
                     return Err(Error {
-                        message: watch.failure(&format!("stream error: {}", diag::chain(&e.without_url())), &sse.pending()),
+                        message: watch.failure(&format!("stream error: {}", diag::chain(&e.without_url())), &pending(&sse)),
                         status: None,
                         code: None,
                         retryable: true,
