@@ -1605,6 +1605,7 @@ mod tool_call_tests {
         pending: PendingPermissions,
         questions: PendingQuestions,
         _tx: mpsc::UnboundedSender<AgentCmd>,
+        _dir: crate::test_support::TestDir,
     }
 
     fn unattended_client(auto_approve: AutoApprove) -> Unattended {
@@ -1612,10 +1613,11 @@ mod tool_call_tests {
         let (pending, questions): (PendingPermissions, PendingQuestions) = (Arc::default(), Arc::default());
         let sink_events = events.clone();
         let (tx, _rx) = mpsc::unbounded_channel();
+        let dir = crate::test_support::TestDir::new("pb", "acp-test-no-teams");
         let client = UiClient {
             sink: Arc::new(move |env| sink_events.lock().unwrap().push(env.event)),
             code_session_id: "run".into(),
-            data_dir: std::env::temp_dir().join("pb-acp-test-no-teams"),
+            data_dir: dir.join("no-teams"),
             pending: pending.clone(),
             questions: questions.clone(),
             auto_approve,
@@ -1628,7 +1630,7 @@ mod tool_call_tests {
             cmds: tx.downgrade(),
             acp_session: Rc::default(),
         };
-        Unattended { client, events, pending, questions, _tx: tx }
+        Unattended { client, events, pending, questions, _tx: tx, _dir: dir }
     }
 
     /// The only thing an unattended request may leave: one Blocked event naming what was asked for.
@@ -4545,8 +4547,7 @@ for line in sys.stdin:
     #[test]
     fn a_live_agent_under_an_open_run_is_stopped_by_its_first_permission_request() {
         use std::time::{Duration, Instant};
-        let dir = std::env::temp_dir().join(format!("pb-acp-unattended-{}", crate::db::new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_support::TestDir::new("pb", "acp-unattended");
         let db = Arc::new(crate::db::Db::open(&dir.join("app.db")).unwrap());
         let session = db.create_code_session(&dir.to_string_lossy(), None, "fake", "default").unwrap();
         crate::scheduler::test_open_run(&db, &session.id);
@@ -4589,7 +4590,6 @@ for line in sys.stdin:
         assert!(group > 1, "the agent's process group was never recorded");
         test_block_on(wait_for_group_exit_with(tokio::time::Instant::now() + Duration::from_secs(3), || agent_group_has_live_members(group)))
             .expect("the agent's process group is still alive");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]

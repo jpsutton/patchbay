@@ -339,8 +339,7 @@ mod tests {
 
     #[test]
     fn a_scheduled_run_gets_none_of_the_settings_servers_and_an_ordinary_session_gets_them() {
-        let dir = std::env::temp_dir().join(format!("pb-mcp-run-{}", crate::db::new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_support::TestDir::new("pb", "mcp-run");
         let db = Db::open(&dir.join("db.sqlite")).unwrap();
         save(&db, None, "fs", true, McpConfig { transport: "stdio".into(), command: "npx".into(), ..Default::default() }).unwrap();
         let ordinary = db.create_code_session("/tmp", None, "claude", "default").unwrap();

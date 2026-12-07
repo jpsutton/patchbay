@@ -1600,8 +1600,7 @@ mod tests {
     #[test]
     fn a_database_error_counts_as_unattended_and_judges_in_default_mode() {
         let (db, _dir) = db();
-        let dir = std::env::temp_dir().join(format!("pb-sched-err-{}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_support::TestDir::new("pb", "sched-err");
         let cwd = dir.to_string_lossy().into_owned();
         let s = db.create_code_session(&cwd, None, "grok", "always-approve").unwrap();
         let call = serde_json::json!({"toolCallId": "t", "title": "Bash", "kind": "execute", "rawInput": {"command": "ls"}});
@@ -1619,7 +1618,6 @@ mod tests {
         let fake = Fake::new(&db);
         assert!(on_blocked(&db, &fake, &s.id, "Bash", "{}", 1).is_err());
         assert_eq!(*fake.stopped.borrow(), [s.id.clone()], "the agent was told to stop");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The agent is told to stop while the run is still open: there is no moment when the run is over but its

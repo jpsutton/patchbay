@@ -1927,8 +1927,7 @@ time.sleep(3600)
 
     #[test]
     fn an_unattended_run_cannot_message_but_goes_on() {
-        let dir = std::env::temp_dir().join(format!("pb-am-run-{}", crate::db::new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_support::TestDir::new("pb", "am-run");
         let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
         let s = db.create_code_session("/tmp", None, "claude", "default").unwrap();
         let other = db.create_code_session("/tmp", None, "claude", "default").unwrap();
@@ -1980,8 +1979,7 @@ time.sleep(3600)
         let allowed: Vec<&str> = BRIDGE_ACTIONS.iter().filter(|(_, ok)| *ok).map(|(a, _)| *a).collect();
         assert_eq!(allowed, UNATTENDED_ACTIONS, "the allow list and its classification must agree");
 
-        let dir = std::env::temp_dir().join(format!("pb-am-allow-{}", crate::db::new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_support::TestDir::new("pb", "am-allow");
         let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
         let run = db.create_code_session("/tmp", None, "claude", "default").unwrap();
         crate::scheduler::test_open_run(&db, &run.id);
