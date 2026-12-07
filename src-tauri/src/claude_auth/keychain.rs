@@ -831,9 +831,14 @@ mod tests {
                 let _ = std::process::Command::new(SECURITY).args(["delete-generic-password", "-a", &self.1, "-s", self.0]).output();
             }
         }
-        let _cleanup = Cleanup(SERVICE, account.clone()); // created below: only now armed
+        // Create WITHOUT -U: it fails if the item appeared since the check, and cleanup is armed only on success.
         let seed = serde_json::json!({ "claudeAiOauth": { "accessToken": "SCRATCH-OLD", "refreshToken": "SCRATCH-SPENT", "expiresAt": 1 } }).to_string();
-        security_write(bin, SERVICE, &account, &seed, wait).unwrap();
+        let created = std::process::Command::new(SECURITY)
+            .args(["add-generic-password", "-a", &account, "-s", SERVICE, "-X", &hex(seed.as_bytes())])
+            .output()
+            .unwrap();
+        assert!(created.status.success(), "could not create the scratch item (it may exist): {}", first_line(&created.stderr));
+        let _cleanup = Cleanup(SERVICE, account.clone());
         let big = serde_json::json!({
             "claudeAiOauth": { "accessToken": "SCRATCH-OLD", "refreshToken": "SCRATCH-SPENT", "expiresAt": 1 },
             "mcpOAuth": { "pad": "x".repeat(4300) }
