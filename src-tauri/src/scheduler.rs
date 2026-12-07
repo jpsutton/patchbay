@@ -1448,7 +1448,7 @@ mod tests {
 
     #[test]
     fn a_timeout_or_a_refusal_keeps_an_earlier_stop_failure_note_and_repeats_do_not_pile_up() {
-        let db = db();
+        let (db, _dir) = db();
         let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
         let fake = Fake::new(&db);
         let mut t = Ticker::default();
@@ -1513,7 +1513,7 @@ mod tests {
 
     #[test]
     fn a_runs_session_is_the_runs_from_the_moment_it_exists_and_a_closed_run_gets_none() {
-        let db = db();
+        let (db, _dir) = db();
         let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
         let claimed = claim_due(&db, at("2026-12-02 09:00"), &UTC, &mut TickReport::default()).unwrap();
         let run_id = &claimed[0].run_id;
@@ -1531,7 +1531,7 @@ mod tests {
 
     #[test]
     fn a_stop_marker_belongs_to_one_stop_and_a_confirmed_old_agent_clears_it() {
-        let db = db();
+        let (db, _dir) = db();
         let sid = format!("stopping-{}", new_id());
         let (first, second) = (hold_for_stop(&sid), hold_for_stop(&sid));
         assert!(is_unattended(&db, &sid), "no run, but its agent is being stopped");
@@ -1549,7 +1549,7 @@ mod tests {
 
     #[test]
     fn a_stop_that_failed_is_written_on_the_run_whatever_its_state_and_whichever_came_first() {
-        let db = db();
+        let (db, _dir) = db();
         let id = make(&db, &draft(Cadence::EveryMinutes { minutes: 15 }), at("2026-12-02 08:00"));
         let fake = Fake::new(&db);
         let mut t = Ticker::default();
@@ -1572,7 +1572,7 @@ mod tests {
 
     #[test]
     fn a_run_that_cannot_get_going_is_failed_with_the_reason_and_its_agent_stopped() {
-        let db = db();
+        let (db, _dir) = db();
         let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
         let fake = Fake::new(&db);
         Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
@@ -1586,7 +1586,7 @@ mod tests {
 
     #[test]
     fn only_an_open_run_refuses_and_the_blocked_args_are_capped() {
-        let db = db();
+        let (db, _dir) = db();
         let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
         let fake = Fake::new(&db);
         assert!(refuse_unattended(&db, "session-0", "messaging").is_none());
@@ -1599,7 +1599,7 @@ mod tests {
 
     #[test]
     fn a_database_error_counts_as_unattended_and_judges_in_default_mode() {
-        let db = db();
+        let (db, _dir) = db();
         let dir = std::env::temp_dir().join(format!("pb-sched-err-{}", new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let cwd = dir.to_string_lossy().into_owned();
@@ -1633,7 +1633,7 @@ mod tests {
                 self.1.borrow_mut().push(is_unattended(self.0, sid));
             }
         }
-        let db = db();
+        let (db, _dir) = db();
         make(&db, &draft(Cadence::EveryMinutes { minutes: 15 }), at("2026-12-02 08:00"));
         let probe = Probe(&db, Default::default());
         let fake = Fake::new(&db);
@@ -1656,7 +1656,7 @@ mod tests {
 
     #[test]
     fn only_the_schedulers_own_prompt_for_its_open_run_gets_in() {
-        let db = db();
+        let (db, _dir) = db();
         let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
         let fake = Fake::new(&db);
         let mut t = Ticker::default();
@@ -1687,7 +1687,7 @@ mod tests {
 
     #[test]
     fn restart_recovery_keeps_earlier_notes_and_a_run_session_is_remembered_in_any_state() {
-        let db = db();
+        let (db, _dir) = db();
         let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
         let fake = Fake::new(&db);
         Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
