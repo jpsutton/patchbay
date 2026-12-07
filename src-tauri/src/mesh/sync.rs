@@ -1592,19 +1592,19 @@ mod tests {
         assert_eq!(b.get_provider("p-cg").unwrap().unwrap().0.auth_mode, crate::db::AuthMode::ChatgptLogin);
         assert_eq!(b.chatgpt_registration("p-cg").unwrap(), None, "not signed in there");
         assert!(!b.chatgpt_provenance(&s.id).unwrap().unwrap().0, "not a local start there");
-        assert_eq!(b.chatgpt_model_ref(&s.id).unwrap(), None, "not chosen there");
+        assert_eq!(b.chatgpt_models(&s.id).unwrap().unwrap().0, None, "not chosen there");
         // A peer's model change comes back: the row's model_ref follows it, the local choice does not.
         b.update_code_session(&s.id, None, None, Some("m-other")).unwrap();
         let back = ops_for(&b, &a);
         a.with_conn(|x| apply(x, &back, &AttDefaults)).unwrap();
         assert_eq!(a.get_code_session(&s.id).unwrap().unwrap().model_ref.as_deref(), Some("m-other"));
-        assert_eq!(a.chatgpt_model_ref(&s.id).unwrap(), None, "a peer's model change voids the local choice");
+        assert_eq!(a.chatgpt_models(&s.id).unwrap().unwrap().0, None, "a peer's model change voids the local choice");
         // ...even when it switches back: only the window sets it again.
         b.update_code_session(&s.id, None, None, Some("m-cg")).unwrap();
         let back = ops_for(&b, &a);
         a.with_conn(|x| apply(x, &back, &AttDefaults)).unwrap();
         assert_eq!(a.get_code_session(&s.id).unwrap().unwrap().model_ref.as_deref(), Some("m-cg"));
-        assert_eq!(a.chatgpt_model_ref(&s.id).unwrap(), None, "a peer never sets it");
+        assert_eq!(a.chatgpt_models(&s.id).unwrap().unwrap().0, None, "a peer never sets it");
     }
 
     #[test]

@@ -1277,13 +1277,13 @@ impl Db {
         Ok(())
     }
 
-    /// The ChatGPT sign-in model this computer's window chose for the session, if any.
-    pub fn chatgpt_model_ref(&self, id: &str) -> Result<Option<String>> {
+    /// The ChatGPT sign-in model this computer's window chose for the session and its stored model, in ONE query (a
+    /// consistent pair: a peer's sync that changes both can't land between them). `None`: no such session.
+    pub fn chatgpt_models(&self, id: &str) -> Result<Option<(Option<String>, Option<String>)>> {
         Ok(self
             .conn()
-            .query_row("SELECT chatgpt_model_ref FROM code_sessions WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0))
-            .optional()?
-            .flatten())
+            .query_row("SELECT chatgpt_model_ref, model_ref FROM code_sessions WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?)
     }
 
     /// Only `chatgpt_fence::record_switch` calls this.

@@ -214,15 +214,9 @@ pub async fn chatgpt_bearer(
     if let Some(why) = refuse(db, data_dir, session_id) {
         return Err(why.to_owned());
     }
-    // The model served must be the ChatGPT model THIS window chose; checked before any token is read or renewed.
-    if db.chatgpt_model_ref(session_id).map_err(|_| FENCED.to_owned())?.as_deref() != Some(model_ref) {
-        return Err(MOVED.to_owned());
-    }
-    // The session's stored model must be the one served: point (a) admitted its prompts under that model.
-    let stored = db.get_code_session(session_id).map_err(|_| FENCED.to_owned())?.and_then(|s| s.model_ref);
-    if stored.as_deref() != Some(model_ref) {
-        return Err(FENCED.to_owned());
-    }
+    // Before any token is read or renewed: the model served is the ChatGPT model THIS window chose and the session's
+    // stored model (point (a) admitted its prompts under it), both from one read.
+    served_as_chosen(db, session_id, model_ref)?;
     let model = db.get_model(model_ref).map_err(|_| FENCED.to_owned())?.ok_or_else(not_signed_in)?;
     let provider_id = model.provider_id.as_str();
     let (provider, _) = db.get_provider(provider_id).map_err(|_| FENCED.to_owned())?.ok_or_else(not_signed_in)?;
@@ -239,6 +233,8 @@ pub async fn chatgpt_bearer(
         .await
         .map_err(|e| e.to_string())?;
     let token = auth.access_token().await.map_err(|e| e.to_string())?;
+    // A peer's change that landed while the token was fetched: the token is dropped unused.
+    served_as_chosen(db, session_id, model_ref)?;
     let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
     {
         let mut issued = registry.issued.lock().unwrap_or_else(|e| e.into_inner());
@@ -249,6 +245,18 @@ pub async fn chatgpt_bearer(
         issued.insert(session_id.to_owned(), digest);
     }
     Bearer::new(&token).map_err(|e| e.message)
+}
+
+/// The window's ChatGPT choice and the stored model, read together (one query), against the model served.
+fn served_as_chosen(db: &Db, session_id: &str, model_ref: &str) -> Result<(), String> {
+    let (chosen, stored) = db.chatgpt_models(session_id).map_err(|_| FENCED.to_owned())?.ok_or_else(|| FENCED.to_owned())?;
+    if chosen.as_deref() != Some(model_ref) {
+        return Err(MOVED.to_owned());
+    }
+    if stored.as_deref() != Some(model_ref) {
+        return Err(FENCED.to_owned());
+    }
+    Ok(())
 }
 
 /// The agent's per-request credential for one session and provider.
@@ -835,6 +843,39 @@ mod tests {
         assert!(!serde_json::Value::Object(ok.config).to_string().contains("p-cg") && !ok.env.iter().any(|(_, v)| v == "sk-stale"), "not listed");
         let g = crate::code::grok_config::render(db, Some(CG_MODEL)).unwrap();
         assert!(!g.env.iter().any(|(_, v)| v == "sk-stale") && !g.toml.contains("pb-m-cg"), "Grok Build: not listed");
+    }
+
+    /// The window's choice and the stored model come back as one pair from one query.
+    #[tokio::test]
+    async fn chatgpt_models_reads_the_pair_in_one_query() {
+        let fx = fixture("cg-pair");
+        let db = &fx.state.db;
+        let s = fx.local().await;
+        assert_eq!(db.chatgpt_models(&s.id).unwrap(), Some((Some(CG_MODEL.into()), Some(CG_MODEL.into()))));
+        db.update_code_session(&s.id, None, None, Some(KEY_MODEL)).unwrap();
+        record_switch(db, &s.id, KEY_MODEL).unwrap();
+        assert_eq!(db.chatgpt_models(&s.id).unwrap(), Some((None, Some(KEY_MODEL.into()))));
+        assert_eq!(db.chatgpt_models("no-such-session").unwrap(), None);
+    }
+
+    /// chatgpt_bearer reads the model pair only through `served_as_chosen` (one query), before AND after the token.
+    /// Timing between two separate reads is not deterministically testable, so this guard is static.
+    #[test]
+    fn bearer_reads_the_model_pair_once_before_and_after_the_token() {
+        let src = include_str!("chatgpt_fence.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
+        let body = |start: &str| {
+            let from = src.find(start).unwrap();
+            let rest = &src[from..];
+            rest[..rest.find("\n}\n").unwrap()].to_owned()
+        };
+        let bearer = body("pub async fn chatgpt_bearer(");
+        assert_eq!(bearer.matches("served_as_chosen(").count(), 2, "once before the token, once after");
+        let token_at = bearer.find("access_token()").unwrap();
+        assert!(bearer[..token_at].contains("served_as_chosen(") && bearer[token_at..].contains("served_as_chosen("));
+        assert!(!bearer.contains("get_code_session(") && !bearer.contains("chatgpt_model_ref"), "no separate read");
+        let check = body("fn served_as_chosen(");
+        assert_eq!(check.matches("db.").count(), 1, "one query");
+        assert!(check.contains("db.chatgpt_models("));
     }
 
     // ---- AC3, AC4, AC6: per-request credential on the real wire ----
