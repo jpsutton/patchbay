@@ -103,11 +103,12 @@ const SECURITY: &str = "/usr/bin/security";
 const SECURITY_LINE_LIMIT: usize = 4032;
 /// Longest argv fallback command (bytes): well under macOS ARG_MAX (1 MiB, shared with the environment).
 const ARGV_LIMIT: usize = 256 * 1024;
-/// Whether an argv fallback command of `len` bytes fits: the inherited environment shares ARG_MAX with argv,
-/// so its size counts against the limit too.
+/// Whether an argv fallback command of `len` bytes fits. The environment shares ARG_MAX with argv, and the
+/// worker (the process that runs `security`) is started with `env_clear()` plus `USER` only (see `request`),
+/// so that one variable is the whole environment counted, not Patchbay's own.
 fn fits_argv(len: usize) -> bool {
-    let env: usize = std::env::vars_os().map(|(k, v)| k.len() + v.len() + 2).sum();
-    len + env <= ARGV_LIMIT
+    let user = std::env::var_os("USER").map_or(0, |v| v.len());
+    len + "USER".len() + user + 2 <= ARGV_LIMIT
 }
 /// `security`'s exit status for "The specified item could not be found in the keychain".
 const SECURITY_NOT_FOUND: i32 = 44;
@@ -750,7 +751,8 @@ mod tests {
         assert_eq!(e.to_string(), "Patchbay couldn't save your renewed Claude sign-in: it is too big to save to the macOS Keychain. Run `claude` in a terminal once to sign in again, or use an Anthropic API key instead.");
         assert!(fake.argv().is_empty() && fake.file("writes").is_none(), "security was not started");
         assert!(would_fit(FAKE_ITEM, 4300) && !would_fit(FAKE_ITEM, ARGV_LIMIT));
-        assert!(fits_argv(1) && !fits_argv(ARGV_LIMIT));
+        let user = std::env::var_os("USER").unwrap().len();
+        assert!(fits_argv(1) && fits_argv(ARGV_LIMIT - 6 - user) && !fits_argv(ARGV_LIMIT - 5 - user), "only the worker's USER is counted");
     }
 
     /// The account and service are put inside quotes of a command line: nothing that could add a command.
