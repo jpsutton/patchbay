@@ -125,7 +125,14 @@ fn redact_value(v: &mut Value, bearer: &str) {
     match v {
         Value::String(s) if s.contains(bearer) => *s = s.replace(bearer, "[redacted]"),
         Value::Array(a) => a.iter_mut().for_each(|x| redact_value(x, bearer)),
-        Value::Object(m) => m.values_mut().for_each(|x| redact_value(x, bearer)),
+        Value::Object(m) => {
+            // Keys too: a server may echo the token as a (JSON-escaped) key.
+            let old = std::mem::take(m);
+            for (k, mut x) in old {
+                redact_value(&mut x, bearer);
+                m.insert(k.replace(bearer, "[redacted]"), x);
+            }
+        }
         _ => {}
     }
 }
@@ -570,6 +577,9 @@ mod tests {
                 assert!(!format!("{e} {e:?}").contains(TOKEN), "{e:?}");
             }
             let body = format!(r#"{{"error":{{"message":"bad {echo}","code":"x"}}}}"#);
+            let keyed = format!(r#"{{"error":{{"{echo}":"v","code":"x"}}}}"#);
+            let e = error_from(401, &keyed, TOKEN, true);
+            assert!(!format!("{e} {e:?}").contains(TOKEN) && !e.message.contains("u002d"), "{e:?}");
             let e = error_from(401, &body, TOKEN, true);
             assert!(!format!("{e} {e:?}").contains(TOKEN) && !e.message.contains("u002d"), "{e:?}");
         }

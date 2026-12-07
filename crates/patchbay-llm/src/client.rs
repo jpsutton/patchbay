@@ -735,7 +735,7 @@ impl Client {
         let plan = PlanUsage::from_headers(|name| resp.headers().get(name).and_then(|v| v.to_str().ok()));
         let mut parser: Box<dyn wire::Parser> = if self.profile.is_some() { crate::chatgpt::parser(key.unwrap_or("")) } else { wire::parser(cfg) };
         let mut sse = Sse::default();
-        let mut watch = diag::Stream::new(url, &resp);
+        let mut watch = if self.profile.is_some() { diag::Stream::inert() } else { diag::Stream::new(url, &resp) };
         let mut stream = resp.bytes_stream();
         // The unfinished event of a ChatGPT-plan stream could echo the bearer: never shown.
         let pending = |s: &Sse| if self.profile.is_some() { String::new() } else { s.pending() };
