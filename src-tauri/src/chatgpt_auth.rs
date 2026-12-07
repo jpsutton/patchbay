@@ -15,6 +15,8 @@
 //! Contract: ONE `Auth` per registration per process (PR B keeps it in app state). The refresh/sign-out lock, the stop
 //! flag and the sign-out generation are per instance, and the data-folder lock gives one process per folder; two
 //! instances for one registration would not exclude each other. Tests build several only to simulate a restart.
+//! PR B requirement: app state holds a single shared `Auth` per registration id (get-or-create map behind one lock,
+//! with a test that two lookups for one id return the same instance).
 //!
 //! shortcut: tokens are not zeroized on drop; upgrade when the threat model includes memory scraping.
 
