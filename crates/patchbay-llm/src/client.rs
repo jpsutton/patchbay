@@ -521,9 +521,11 @@ impl Drop for SlotRegistration {
 }
 
 pub struct Client {
-    http: reqwest::Client,
+    pub(crate) http: reqwest::Client,
     pub config: Config,
     slots: Mutex<SlotRegistration>,
+    /// Set only by `ChatgptClient`: the pinned origin, the ChatGPT-plan body and the strict stream parser.
+    pub(crate) profile: Option<crate::chatgpt::Profile>,
 }
 
 impl Clone for Client {
@@ -532,13 +534,18 @@ impl Clone for Client {
             http: self.http.clone(),
             config: self.config.clone(),
             slots: Mutex::new(SlotRegistration::new(&self.config)),
+            profile: self.profile.clone(),
         }
     }
 }
 
 impl Client {
     pub fn new(config: Config) -> Self {
-        let http = reqwest::Client::builder()
+        let builder = reqwest::Client::builder();
+        // Fixture servers are on 127.0.0.1: no system proxy in tests.
+        #[cfg(test)]
+        let builder = builder.no_proxy();
+        let http = builder
             .connect_timeout(Duration::from_secs(30))
             // A redirect would carry the key (and any Google token) to wherever the server says.
             .redirect(reqwest::redirect::Policy::none())
@@ -546,7 +553,7 @@ impl Client {
             .build()
             .expect("reqwest client");
         let slots = Mutex::new(SlotRegistration::new(&config));
-        Client { http, config, slots }
+        Client { http, config, slots, profile: None }
     }
 
     /// One reply, streamed through `on_event`. Failures before the first output are retried.
@@ -554,12 +561,25 @@ impl Client {
         &self,
         req: &Request,
         cancel: &CancellationToken,
+        on_event: impl FnMut(Event) + Send,
+    ) -> Result<Response> {
+        self.complete_with(None, req, cancel, on_event).await
+    }
+
+    /// [`Client::complete`] with the credential given per call instead of read from `config.key`.
+    pub(crate) async fn complete_with(
+        &self,
+        key: Option<&str>,
+        req: &Request,
+        cancel: &CancellationToken,
         mut on_event: impl FnMut(Event) + Send,
     ) -> Result<Response> {
         let cfg = &self.config;
         let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner()).sync(cfg);
-        let mut body = wire::body(cfg, req);
-        let url = wire::url(cfg);
+        let (mut body, url) = match &self.profile {
+            Some(p) => (crate::chatgpt::body(cfg, req)?, p.url(crate::chatgpt::RESPONSES_PATH)),
+            None => (wire::body(cfg, req), wire::url(cfg)),
+        };
         let mut attempt = 0u32;
         let mut project_fallback_attempted = false;
         loop {
@@ -567,7 +587,7 @@ impl Client {
             // The slot is held for one attempt only, so a request waiting out a backoff blocks no one.
             let result = {
                 let _slot = slots.acquire(cancel).await?;
-                self.attempt(&url, &body, req.cache_key.as_deref(), cancel, &mut emitted, &mut on_event).await
+                self.attempt(key, &url, &body, req.cache_key.as_deref(), cancel, &mut emitted, &mut on_event).await
             };
             match result {
                 Ok(resp) => return Ok(resp),
@@ -617,8 +637,10 @@ impl Client {
         Ok(self.complete(req, cancel, |_| {}).await?.message.text())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn attempt(
         &self,
+        key: Option<&str>,
         url: &str,
         body: &serde_json::Value,
         session: Option<&str>,
@@ -627,8 +649,13 @@ impl Client {
         on_event: &mut (impl FnMut(Event) + Send),
     ) -> Result<Response> {
         let cfg = &self.config;
-        if cfg.cloud_code && cfg.key.as_deref().is_some_and(|k| !k.is_empty()) {
+        let key = key.or(cfg.key.as_deref());
+        if cfg.cloud_code && key.is_some_and(|k| !k.is_empty()) {
             require_google_https(&cfg.base_url)?;
+        }
+        // The parsed URL is checked before the bearer is attached to anything.
+        if let Some(p) = &self.profile {
+            crate::chatgpt::check(url, &p.origin)?;
         }
         let mut rb = self
             .http
@@ -639,7 +666,7 @@ impl Client {
         if !cfg.extra_query.is_empty() {
             rb = rb.query(&cfg.extra_query);
         }
-        if let Some(k) = cfg.key.as_deref().filter(|k| !k.is_empty()) {
+        if let Some(k) = key.filter(|k| !k.is_empty()) {
             rb = match cfg.auth {
                 AuthScheme::Bearer => rb.bearer_auth(k),
                 AuthScheme::XApiKey => rb.header("x-api-key", k),
@@ -694,7 +721,11 @@ impl Client {
             let text = resp.text().await.unwrap_or_default();
             // `raw` is the server's own text: read for classification and the retry hint, never kept.
             let (code, raw) = wire::error_details(&text);
-            let mut e = Error::from_response(status.as_u16(), code.as_deref(), &raw, &text);
+            let mut e = if self.profile.is_some() {
+                crate::chatgpt::error_from(status.as_u16(), &text, key.unwrap_or(""), crate::errbody::debug())
+            } else {
+                Error::from_response(status.as_u16(), code.as_deref(), &raw, &text)
+            };
             // Carried on the error instead of slept here: only `complete` knows whether the call is
             // retried at all, and it can be cancelled while it waits.
             e.retry_after = retry_hint(&headers, &text, &raw).filter(|_| e.retryable);
@@ -702,10 +733,12 @@ impl Client {
         }
 
         let plan = PlanUsage::from_headers(|name| resp.headers().get(name).and_then(|v| v.to_str().ok()));
-        let mut parser = wire::parser(cfg);
+        let mut parser: Box<dyn wire::Parser> = if self.profile.is_some() { crate::chatgpt::parser(key.unwrap_or("")) } else { wire::parser(cfg) };
         let mut sse = Sse::default();
-        let mut watch = diag::Stream::new(url, &resp);
+        let mut watch = if self.profile.is_some() { diag::Stream::inert() } else { diag::Stream::new(url, &resp) };
         let mut stream = resp.bytes_stream();
+        // The unfinished event of a ChatGPT-plan stream could echo the bearer: never shown.
+        let pending = |s: &Sse| if self.profile.is_some() { String::new() } else { s.pending() };
         let mut events = Vec::new();
         let mut got_chunk = false;
         loop {
@@ -718,7 +751,7 @@ impl Client {
                 _ = cancel.cancelled() => return Err(Error::cancelled()),
                 c = tokio::time::timeout(wait, stream.next()) => match c {
                     Err(_) => return Err(Error {
-                        message: watch.failure(&format!("no data for {}s", wait.as_secs()), &sse.pending()),
+                        message: watch.failure(&format!("no data for {}s", wait.as_secs()), &pending(&sse)),
                         status: None,
                         code: None,
                         retryable: true,
@@ -731,12 +764,15 @@ impl Client {
             let (sse_events, ended) = match chunk {
                 Some(Ok(bytes)) => {
                     got_chunk = true;
-                    watch.chunk(&bytes);
+                    // A ChatGPT-plan stream is never captured to disk: the server could echo the bearer.
+                    if self.profile.is_none() {
+                        watch.chunk(&bytes);
+                    }
                     (sse.push(&bytes), false)
                 }
                 Some(Err(e)) => {
                     return Err(Error {
-                        message: watch.failure(&format!("stream error: {}", diag::chain(&e.without_url())), &sse.pending()),
+                        message: watch.failure(&format!("stream error: {}", diag::chain(&e.without_url())), &pending(&sse)),
                         status: None,
                         code: None,
                         retryable: true,
