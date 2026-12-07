@@ -969,18 +969,18 @@ mod tests {
         let (origin, seen) = serve(vec![ok_reply()]).await;
         let f = fake(vec![Ok("tok-1".into())]);
         let (host, s) = host_at(&fx, &origin, f.clone()).await;
-        // What the window chose: an API-key model. Then a peer's sync writes the ChatGPT model onto the row.
-        crate::chatgpt_fence::record_switch(&fx.state.db, &s.id, KEY_MODEL).unwrap();
-        let op = |c: &str, v: serde_json::Value| patchbay_mesh::wire::Op {
+        // The window chose the ChatGPT model; a peer switches the row away and back.
+        let op = |c: &str, v: serde_json::Value, h: i64| patchbay_mesh::wire::Op {
             t: "code_sessions".into(),
             k: s.id.clone(),
             c: c.into(),
             v,
-            h: i64::MAX / 2,
+            h,
             o: "peer".into(),
             s: 1,
         };
-        fx.state.db.with_conn(|c| crate::mesh::sync::apply(c, &[op("model_ref", json!(CG_MODEL))], &())).unwrap();
+        fx.state.db.with_conn(|c| crate::mesh::sync::apply(c, &[op("model_ref", json!(KEY_MODEL), i64::MAX / 4)], &())).unwrap();
+        fx.state.db.with_conn(|c| crate::mesh::sync::apply(c, &[op("model_ref", json!(CG_MODEL), i64::MAX / 2)], &())).unwrap();
         assert_eq!(fx.state.db.get_code_session(&s.id).unwrap().unwrap().model_ref.as_deref(), Some(CG_MODEL));
         let e = step(&host).await.unwrap_err();
         assert_eq!(e.message, MOVED);

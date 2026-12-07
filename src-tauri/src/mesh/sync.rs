@@ -1212,6 +1212,11 @@ fn apply_row(conn: &Connection, t: &Table, k: &str, ops: &[&Op], defaults: &dyn 
             &format!("UPDATE {} SET {} WHERE {}", t.name, sets.join(", "), wh.join(" AND ")),
             params_from_iter(vals.iter()),
         )?;
+        // pb-20261121-04: a peer's model change voids this window's ChatGPT choice, in the same write, so a peer can
+        // never select the plan, not even by switching away and back.
+        if t.name == "code_sessions" && winners.iter().any(|o| o.c == "model_ref") {
+            conn.execute("UPDATE code_sessions SET chatgpt_model_ref = NULL WHERE id = ?1", [k])?;
+        }
     } else {
         let cells: HashMap<String, Value> = winners.iter().map(|o| (o.c.clone(), o.v.clone())).collect();
         let mut cols: Vec<String> = t.pk.iter().map(|c| (*c).to_owned()).collect();
@@ -1593,7 +1598,13 @@ mod tests {
         let back = ops_for(&b, &a);
         a.with_conn(|x| apply(x, &back, &AttDefaults)).unwrap();
         assert_eq!(a.get_code_session(&s.id).unwrap().unwrap().model_ref.as_deref(), Some("m-other"));
-        assert_eq!(a.chatgpt_model_ref(&s.id).unwrap().as_deref(), Some("m-cg"), "a peer never sets or changes it");
+        assert_eq!(a.chatgpt_model_ref(&s.id).unwrap(), None, "a peer's model change voids the local choice");
+        // ...even when it switches back: only the window sets it again.
+        b.update_code_session(&s.id, None, None, Some("m-cg")).unwrap();
+        let back = ops_for(&b, &a);
+        a.with_conn(|x| apply(x, &back, &AttDefaults)).unwrap();
+        assert_eq!(a.get_code_session(&s.id).unwrap().unwrap().model_ref.as_deref(), Some("m-cg"));
+        assert_eq!(a.chatgpt_model_ref(&s.id).unwrap(), None, "a peer never sets it");
     }
 
     #[test]
