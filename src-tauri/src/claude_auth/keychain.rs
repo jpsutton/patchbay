@@ -96,10 +96,12 @@ fn is_claude_item(service: &str) -> bool {
 /// login for itself and writes the rotated one back with the same tool and the same command.
 const SECURITY: &str = "/usr/bin/security";
 /// `security -i` reads one command per line and cuts a longer one; this is the longest line Claude
-/// Code itself hands it. Claude Code falls back to putting the secret on the command line for a
-/// bigger payload; Patchbay never does, because the argument list of a running process is readable
-/// by every process of the same user: a login that big is an error, not a silent other path.
+/// Code itself hands it. For a bigger payload Claude Code (and so Patchbay, only then) falls back to
+/// the same command with the hex secret as an ARGUMENT: briefly readable by other processes of the
+/// same user, which is why stdin is always preferred.
 const SECURITY_LINE_LIMIT: usize = 4032;
+/// Longest argv fallback command (bytes): well under macOS ARG_MAX (1 MiB, shared with the environment).
+const ARGV_LIMIT: usize = 256 * 1024;
 /// `security`'s exit status for "The specified item could not be found in the keychain".
 const SECURITY_NOT_FOUND: i32 = 44;
 
@@ -190,12 +192,12 @@ fn command_line(account: &str, service: &str, hex_secret: &str) -> String {
 /// Room for the rotation's new tokens when the stored login is sized up before a refresh.
 const GROWTH_MARGIN: usize = 512;
 
-/// Whether a login of `json_len` bytes (plus the margin) can be written back in one `security -i` line. Asked
+/// Whether a login of `json_len` bytes (plus the margin) can be written back, on stdin or by the argv fallback. Asked
 /// BEFORE a refresh: the server spends the refresh token the moment it answers, so a login that then cannot be
 /// saved would leave Claude Code holding a dead one.
 pub(super) fn would_fit(service: &str, json_len: usize) -> bool {
     let account = std::env::var("USER").unwrap_or_default();
-    command_line(&account, service, &"0".repeat(2 * (json_len + GROWTH_MARGIN))).len() <= SECURITY_LINE_LIMIT
+    command_line(&account, service, &"0".repeat(2 * (json_len + GROWTH_MARGIN))).len() <= ARGV_LIMIT
 }
 
 /// The item's secret through `security find-generic-password -w`: `None` when there is no such
@@ -219,16 +221,22 @@ fn security_read(bin: &Path, service: &str, account: &str, wait: Duration) -> Re
 }
 
 /// Update the item through `security -i`, exactly the command Claude Code runs: the secret, as hex,
-/// goes to the tool on STDIN, never on its command line. A non-zero exit is an error; there is no
-/// fallback to another way of writing.
+/// goes to the tool on STDIN. Only a line over `SECURITY_LINE_LIMIT` (which `-i` would cut) uses the
+/// same command as argv, as Claude Code does; over `ARGV_LIMIT` it is an error. The argv is never
+/// logged or put in an error: `first_line` redacts any hex `security` echoes.
 fn security_write(bin: &Path, service: &str, account: &str, secret: &str, wait: Duration) -> Result<()> {
-    let line = command_line(quotable("account", account)?, quotable("service", service)?, &hex(secret.as_bytes()));
+    let hex_secret = hex(secret.as_bytes());
+    let line = command_line(quotable("account", account)?, quotable("service", service)?, &hex_secret);
     ensure!(
-        line.len() <= SECURITY_LINE_LIMIT,
-        "the Claude login is too large to hand to the security tool on stdin ({} bytes); not putting it on a command line",
+        line.len() <= ARGV_LIMIT,
+        "the Claude login is too large to hand to the security tool even as arguments ({} bytes)",
         line.len()
     );
-    let out = run_security(bin, &["-i"], Some(line.as_bytes()), wait)?;
+    let out = if line.len() <= SECURITY_LINE_LIMIT {
+        run_security(bin, &["-i"], Some(line.as_bytes()), wait)?
+    } else {
+        run_security(bin, &["add-generic-password", "-U", "-a", account, "-s", service, "-X", &hex_secret], None, wait)?
+    };
     ensure!(
         out.status.success(),
         "security exited with {}: {}",
@@ -586,8 +594,9 @@ mod tests {
             };
             let script = format!(
                 "#!/bin/sh\nD='{d}'\necho \"$@\" >> \"$D/argv\"\ncase \"$1\" in\n  -i) cat > \"$D/in\"; cat \"$D/in\" >> \"$D/stdin\"; echo x >> \"$D/writes\"; {apply}; \
-                 if [ {write_exit} -ne 0 ]; then echo '{stderr}' >&2; fi; exit {write_exit} ;;\n  find-generic-password)\n    if [ -f \"$D/read_exit\" ]; then echo 'security: denied' >&2; exit \"$(cat \"$D/read_exit\")\"; fi\n    [ -f \"$D/store\" ] || exit 44; cat \"$D/store\"; exit 0 ;;\nesac\nexit 99\n",
-                d = dir.display()
+                 if [ {write_exit} -ne 0 ]; then echo '{stderr}' >&2; fi; exit {write_exit} ;;\n  add-generic-password) echo x >> \"$D/writes\"; echo argvwrite >> \"$D/argvwrites\"; for a in \"$@\"; do last=$a; done; if [ {apply_argv} ]; then printf %s \"$last\" | xxd -r -p > \"$D/store\"; fi; if [ {write_exit} -ne 0 ]; then echo \"{stderr} $last\" >&2; fi; exit {write_exit} ;;\n  find-generic-password)\n    if [ -f \"$D/read_exit\" ]; then echo 'security: denied' >&2; exit \"$(cat \"$D/read_exit\")\"; fi\n    [ -f \"$D/store\" ] || exit 44; cat \"$D/store\"; exit 0 ;;\nesac\nexit 99\n",
+                d = dir.display(),
+                apply_argv = if applies { "1 -eq 1" } else { "1 -eq 0" }
             );
             let bin = dir.join("security");
             std::fs::write(&bin, script).unwrap();
@@ -677,14 +686,62 @@ mod tests {
         assert_eq!(security_read(&plain.bin, FAKE_ITEM, "alice", Duration::from_secs(5)).unwrap().as_deref(), Some(json.as_str()), "a trailing newline is dropped");
     }
 
-    /// A login too big for one `security -i` line is refused. It is never put on the command line.
+    fn big_login(refresh: &str) -> String {
+        serde_json::json!({
+            "claudeAiOauth": { "accessToken": "OLD-ACCESS", "refreshToken": refresh, "expiresAt": 1 },
+            "mcpOAuth": { "pad": "x".repeat(3000) }
+        })
+        .to_string()
+    }
+
+    /// Over the stdin limit: the same command as argv, read back and verified.
     #[test]
-    fn a_login_too_big_for_stdin_is_refused_not_put_on_the_command_line() {
+    fn an_oversized_login_is_saved_as_arguments_and_read_back() {
+        let fake = FakeSecurity::new(Some(&big_login("OLD-REFRESH")), 0, true, "");
+        security_update(&fake.bin, FAKE_ITEM, "alice", "OLD-REFRESH", "NEW-ACCESS-SECRET", "NEW-REFRESH-SECRET", 99).unwrap();
+        assert!(fake.file("stdin").is_none(), "nothing went through -i");
+        assert_eq!(fake.file("argvwrites").unwrap().lines().count(), 1);
+        let argv = fake.argv();
+        assert!(argv[1].starts_with(&format!("add-generic-password -U -a alice -s {FAKE_ITEM} -X ")), "{}", &argv[1][..60]);
+        assert!(fake.file("store").unwrap().contains("NEW-REFRESH-SECRET"));
+        assert_eq!(argv.len(), 3, "read, write, read-back");
+    }
+
+    /// The fallback is only for lines over the limit: a login that fits never goes to argv.
+    #[test]
+    fn a_login_that_fits_on_stdin_never_uses_the_argument_form() {
         let fake = FakeSecurity::new(Some(&login("OLD-REFRESH")), 0, true, "");
-        let big = "x".repeat(SECURITY_LINE_LIMIT);
+        security_update(&fake.bin, FAKE_ITEM, "alice", "OLD-REFRESH", "A", "N", 99).unwrap();
+        assert!(fake.file("argvwrites").is_none() && fake.file("stdin").is_some());
+    }
+
+    /// A write that did not apply is caught on the argv path too.
+    #[test]
+    fn an_oversized_write_that_did_not_apply_is_caught_by_the_read_back() {
+        let fake = FakeSecurity::new(Some(&big_login("OLD-REFRESH")), 0, false, "");
+        let e = security_update(&fake.bin, FAKE_ITEM, "alice", "OLD-REFRESH", "NEW-ACCESS", "NEW-REFRESH", 99).unwrap_err();
+        assert!(e.to_string().contains("does not hold the saved login"), "{e:#}");
+    }
+
+    /// A failed argv write echoing its argument leaks no hex into the error.
+    #[test]
+    fn a_failed_argument_write_does_not_put_the_hex_in_the_error() {
+        let fake = FakeSecurity::new(Some(&big_login("OLD-REFRESH")), 1, false, "boom");
+        let e = security_update(&fake.bin, FAKE_ITEM, "alice", "OLD-REFRESH", "NEW-ACCESS", "NEW-REFRESH", 99).unwrap_err();
+        let text = format!("{e:#}");
+        assert!(text.contains("<hex>") && !text.contains(&hex(b"NEW-ACCESS")[..20]), "{text}");
+        assert!(text.len() < 300, "{text}");
+    }
+
+    /// Over the argument limit: refused before security is started; the guard agrees.
+    #[test]
+    fn a_login_over_the_argument_limit_is_refused_and_not_fitted() {
+        let fake = FakeSecurity::new(Some(&login("OLD-REFRESH")), 0, true, "");
+        let big = "x".repeat(ARGV_LIMIT);
         let e = security_write(&fake.bin, FAKE_ITEM, "alice", &big, Duration::from_secs(5)).unwrap_err();
         assert!(e.to_string().contains("too large"), "{e:#}");
         assert!(fake.argv().is_empty() && fake.file("writes").is_none(), "security was not started");
+        assert!(would_fit(FAKE_ITEM, 4300) && !would_fit(FAKE_ITEM, ARGV_LIMIT));
     }
 
     /// The account and service are put inside quotes of a command line: nothing that could add a command.

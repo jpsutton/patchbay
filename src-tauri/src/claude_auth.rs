@@ -406,7 +406,7 @@ impl Store {
     }
 
     /// Whether a rotated login can be saved back: checked BEFORE the refresh, because the refresh spends the
-    /// refresh token. A Keychain item too big for one `security -i` line could not be saved, and Claude Code
+    /// refresh token. A Keychain item too big even for the argv fallback could not be saved, and Claude Code
     /// would be left holding a dead refresh token.
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     fn can_save(&self, root: &Value) -> bool {
@@ -841,7 +841,7 @@ async fn token_from(dir: &Path, setting: Option<&str>) -> Result<String> {
         if stored.expires_at > now_ms() + 30_000 {
             return Ok(stored.access_token);
         }
-        anyhow::bail!("this Claude login is too large for Patchbay to refresh safely; run `claude` once to refresh it");
+        anyhow::bail!("this Claude login is too large for Patchbay to refresh safely (even as command arguments); run `claude` once to refresh it");
     }
     let tokens = refresh_http(&refresh).await?;
     let expires_at_ms = now_ms() + tokens.expires_in.saturating_mul(1000);
@@ -1639,7 +1639,7 @@ mod tests {
         let big = |expires_at: i64| {
             serde_json::json!({
                 "claudeAiOauth": { "accessToken": "still-here", "refreshToken": "r", "expiresAt": expires_at },
-                "mcpOAuth": { "pad": "x".repeat(4000) }
+                "mcpOAuth": { "pad": "x".repeat(300_000) }
             })
             .to_string()
         };
