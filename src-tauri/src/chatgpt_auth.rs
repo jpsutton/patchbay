@@ -81,6 +81,8 @@ pub enum AuthError {
     Declined,
     Timeout,
     Protocol(String),
+    /// A sign-in was refused and the revoke of the token it minted was not confirmed: the token may stay live.
+    Unrevoked { cause: Box<AuthError>, why: String },
     /// Too many replaced tokens are still unrevoked; refusing BEFORE spending the refresh token.
     TooManyUnrevoked,
 }
@@ -108,6 +110,11 @@ impl fmt::Display for AuthError {
             AuthError::AccountMismatch => write!(f, "This is a different ChatGPT account than the one Patchbay is registered with here. Sign out first to switch accounts."),
             AuthError::Declined => write!(f, "The ChatGPT sign-in was cancelled or declined. Try again when you are ready."),
             AuthError::Timeout => write!(f, "The ChatGPT sign-in was not finished in the browser in time. Start it again."),
+            AuthError::Unrevoked { cause, why } => write!(
+                f,
+                "{cause} Patchbay also could not confirm that OpenAI revoked the sign-in token this attempt created ({why}), so it may stay valid at OpenAI. To be sure, remove the connection yourself: {}.",
+                text::DISCONNECT_PATH
+            ),
             AuthError::TooManyUnrevoked => write!(
                 f,
                 "Patchbay can't renew your ChatGPT sign-in: OpenAI has not confirmed that several older sign-in tokens were revoked, and renewing now would leave more of them valid. Sign out in Patchbay, or remove the connection in ChatGPT ({}), then sign in again.",
@@ -867,10 +874,13 @@ impl<V: Vault> Auth<V> {
         Ok(claims.email)
     }
 
-    /// Best-effort revoke of a refresh token that will not be kept; hands the original error back.
+    /// Revoke a refresh token that will not be kept; hands the original error back, extended when the revoke fails.
+    /// A failed revoke is told to the user in the returned error, never swallowed.
     async fn revoked(&self, refresh: &str, client_id: &str, e: AuthError) -> AuthError {
-        let _ = self.revoke(refresh, client_id).await;
-        e
+        match self.revoke(refresh, client_id).await {
+            Ok(()) => e,
+            Err(why) => AuthError::Unrevoked { cause: Box::new(e), why },
+        }
     }
 
     async fn fetch_jwks(&self) -> Result<Value, AuthError> {
@@ -1816,6 +1826,24 @@ mod tests {
             assert!(rv[0].contains("token=MINTED"), "{name}: {rv:?}");
             assert!(v.get(&record_account(REG)).is_none(), "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_revoke_after_a_refused_sign_in_is_told_to_the_user() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        let m = mock(|_, _| (500, String::new())).await;
+        let a = auth_for(&v, &m.base, &c);
+        let si = a.begin_sign_in("urn:uuid:x").await.unwrap();
+        let body = serde_json::json!({"access_token": "A1", "refresh_token": "MINTED", "expires_in": 3600, "earliest_refresh_at": 2000, "scope": SCOPES}).to_string();
+        let m = mock(move |p, _| if p == "/token" { (200, body.clone()) } else { (500, String::new()) }).await;
+        let a = auth_for(&v, &m.base, &c);
+        let cb = Callback { code: "C".into(), client_id: Some(CLIENT.into()) };
+        let e = a.complete_sign_in(&si, cb).await.unwrap_err();
+        assert!(matches!(&e, AuthError::Unrevoked { cause, .. } if matches!(**cause, AuthError::Protocol(_))), "{e:?}");
+        let t = e.to_string();
+        assert!(t.contains("could not confirm that OpenAI revoked") && t.contains(text::DISCONNECT_PATH) && t.contains("OpenAI answered 500"), "{t}");
+        assert!(!t.contains("MINTED"));
+        assert_eq!(m.count("/revoke"), 3, "tried with backoff");
     }
 
     #[tokio::test]
