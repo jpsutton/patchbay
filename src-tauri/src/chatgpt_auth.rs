@@ -40,6 +40,8 @@ const SCOPES: &str = "openid profile email offline_access resource.invoke chatgp
 const PLAN_SCOPE: &str = "chatgpt.tokens.use.direct";
 const DYNAMIC_CLIENT: &str = "dynamic_agent_client";
 const AGENT_NAME: &str = "Patchbay";
+/// Written over a record that could not be deleted when the signed-out marker could not be written either.
+const TOMBSTONE: &str = "signed-out";
 const HOST_FILE: &str = "chatgpt-host.json";
 /// Non-secret list of registration ids whose sign-out has not finished deleting locally (see `Auth::sign_out`).
 const SIGNED_OUT_FILE: &str = "chatgpt-signed-out.json";
@@ -418,6 +420,15 @@ struct Inner {
     unpersisted: Option<Unpersisted>,
     terminal: bool,
     notices: Vec<String>,
+    /// Refresh tokens neither revoked nor saved anywhere (R1): kept in memory only.
+    orphans: Vec<String>,
+}
+
+fn unconfirmed_notice(why: &str) -> String {
+    format!(
+        "Patchbay renewed your ChatGPT sign-in but could not confirm that OpenAI revoked the replaced sign-in token ({why}). That token may stay valid at OpenAI. Patchbay keeps it until you sign out and tries again then. To be sure, remove the connection yourself: {}.",
+        text::DISCONNECT_PATH
+    )
 }
 
 /// The bare reason inside a storage error, for a sentence that already says what failed.
@@ -442,7 +453,9 @@ pub struct SignOut {
 impl SignOut {
     pub fn message(&self) -> String {
         let mut m = String::new();
-        if self.unconfirmed == 0 {
+        if self.unconfirmed == 0 && self.accepted == 0 {
+            m.push_str("Signed out of ChatGPT on this computer. Patchbay held no sign-in token to revoke, so nothing was sent to OpenAI.");
+        } else if self.unconfirmed == 0 {
             m.push_str("Signed out of ChatGPT on this computer. OpenAI accepted the sign-out.");
         } else {
             m.push_str(&format!(
@@ -530,6 +543,10 @@ impl<V: Vault> Auth<V> {
     }
 
     fn load(&self) -> Result<Option<Record>, AuthError> {
+        // A sign-out tombstone (see `sign_out`) is "no sign-in".
+        if matches!(self.vault.try_get(&record_account(&self.reg)), Ok(Some(ref v)) if v == TOMBSTONE) {
+            return Ok(None);
+        }
         self.read(&record_account(&self.reg))
     }
     fn pending(&self) -> Result<Vec<String>, AuthError> {
@@ -604,7 +621,12 @@ impl<V: Vault> Auth<V> {
         if now < rec.earliest_refresh_at {
             return if now < rec.expires_at { Ok(rec.access) } else { Err(AuthError::TooEarly) };
         }
-        self.refresh_locked(&mut g, rec).await
+        let out = self.refresh_locked(&mut g, rec).await;
+        // R4: a sign-out that started while this refreshed has the last word; the new token is not handed out.
+        if out.is_ok() && self.stopped.load(Ordering::SeqCst) {
+            return Err(AuthError::NotSignedIn);
+        }
+        out
     }
 
     /// Save the replacement kept in memory. The spent refresh token is never sent again.
@@ -620,14 +642,16 @@ impl<V: Vault> Auth<V> {
 
     /// At the cap of unrevoked replaced tokens, try to revoke them first; still capped means refuse BEFORE the refresh
     /// token is spent (a rotation that cannot be recorded would strand the chain).
-    async fn make_room(&self, rec: &Record) -> Result<(), AuthError> {
+    async fn make_room(&self, g: &mut Inner, rec: &Record) -> Result<(), AuthError> {
         let mut p = self.pending()?;
         if p.len() < MAX_PENDING {
             return Ok(());
         }
         let mut left = Vec::new();
         for t in p.drain(..) {
-            if self.revoke(&t, &rec.client_id).await.is_err() {
+            if let Err(why) = self.revoke(&t, &rec.client_id).await {
+                // R5: a failed revoke is told to the user even when the refresh then goes ahead.
+                g.notices.push(unconfirmed_notice(&why));
                 left.push(t);
             }
         }
@@ -636,7 +660,8 @@ impl<V: Vault> Auth<V> {
     }
 
     async fn refresh_locked(&self, g: &mut Inner, rec: Record) -> Result<String, AuthError> {
-        self.make_room(&rec).await?;
+        self.settle_orphans(g, &rec.client_id).await?;
+        self.make_room(g, &rec).await?;
         let form = [("grant_type", "refresh_token"), ("refresh_token", rec.refresh.as_str()), ("client_id", rec.client_id.as_str()), ("resource", RESOURCE)];
         let r = send(self.http.post(&self.ep.token).form(&form)).await?;
         match r.status {
@@ -655,7 +680,7 @@ impl<V: Vault> Auth<V> {
                 let minted = serde_json::from_str::<Value>(&r.body).ok().and_then(|v| v.get("refresh_token").and_then(Value::as_str).map(str::to_owned));
                 let e = AuthError::Protocol("the renewed sign-in was not understood".into());
                 return Err(match minted.filter(|m| *m != rec.refresh) {
-                    Some(m) => self.revoked(&m, &rec.client_id, e).await,
+                    Some(m) => self.revoked(g, &m, &rec.client_id, e).await,
                     None => e,
                 });
             }
@@ -665,7 +690,7 @@ impl<V: Vault> Auth<V> {
             g.terminal = true;
             let e = AuthError::PlanRemoved;
             return Err(match t.refresh_token.filter(|m| *m != rec.refresh) {
-                Some(m) => self.revoked(&m, &rec.client_id, e).await,
+                Some(m) => self.revoked(g, &m, &rec.client_id, e).await,
                 None => e,
             });
         }
@@ -701,10 +726,7 @@ impl<V: Vault> Auth<V> {
                     let _ = self.save_pending(&left);
                 }
             }
-            Err(why) => g.notices.push(format!(
-                "Patchbay renewed your ChatGPT sign-in but could not confirm that OpenAI revoked the replaced sign-in token ({why}). That token may stay valid at OpenAI. Patchbay keeps it until you sign out and tries again then. To be sure, remove the connection yourself: {}.",
-                text::DISCONNECT_PATH
-            )),
+            Err(why) => g.notices.push(unconfirmed_notice(&why)),
         }
     }
 
@@ -741,7 +763,10 @@ impl<V: Vault> Auth<V> {
         let mut client_id: Option<String> = None;
         let mut local_failure: Option<String> = None;
         // Mark first: if anything below fails to delete, a restart must not bring the sign-in back.
+        let mut marker_failed = false;
+        let mut tombstoned = false;
         if let Err(e) = set_mark(&self.dir, &self.reg, true) {
+            marker_failed = true;
             local_failure = Some(why(&e));
         }
         let add = |t: &str, tokens: &mut Vec<String>| {
@@ -760,6 +785,9 @@ impl<V: Vault> Auth<V> {
                 unreadable += 1;
                 local_failure = Some(why(&e));
             }
+        }
+        for o in std::mem::take(&mut g.orphans) {
+            add(&o, &mut tokens);
         }
         if let Some(u) = g.unpersisted.take() {
             add(&u.rec.refresh, &mut tokens);
@@ -793,7 +821,13 @@ impl<V: Vault> Auth<V> {
         }
         if let Deleted::Failed(w) = self.vault.delete(&record_account(&self.reg)) {
             local_failure.get_or_insert(w);
+            // R3: the delete failed; if the signed-out marker could not be written either, overwrite the record with a
+            // tombstone so a restart still finds no sign-in. If even that fails, the failure text says it may come back.
+            if marker_failed && self.vault.set(&record_account(&self.reg), TOMBSTONE) {
+                tombstoned = true;
+            }
         }
+        let _ = tombstoned; // still reported as a failure: the stored bytes remain, but a restart finds no sign-in
         if local_failure.is_none() {
             // Everything local is deleted: the mark has done its job.
             if let Err(e) = set_mark(&self.dir, &self.reg, false) {
@@ -845,6 +879,9 @@ impl<V: Vault> Auth<V> {
         if g.unpersisted.is_some() {
             self.retry_persist(&mut g).await?;
         }
+        if let Some(k) = &si.known_client {
+            self.settle_orphans(&mut g, k).await?;
+        }
         let client_id = match (&si.known_client, cb.client_id) {
             (Some(k), _) => k.clone(),
             (None, Some(c)) if !c.is_empty() => c,
@@ -873,7 +910,7 @@ impl<V: Vault> Auth<V> {
                 let minted = serde_json::from_str::<Value>(&r.body).ok().and_then(|v| v.get("refresh_token").and_then(Value::as_str).map(str::to_owned));
                 let e = AuthError::Protocol("the sign-in answer was not understood".into());
                 return Err(match minted {
-                    Some(m) => self.revoked(&m, &client_id, e).await,
+                    Some(m) => self.revoked(&mut g, &m, &client_id, e).await,
                     None => e,
                 });
             }
@@ -881,32 +918,36 @@ impl<V: Vault> Auth<V> {
         let (Some(id_token), Some(refresh)) = (t.id_token.clone(), t.refresh_token.clone()) else {
             let e = AuthError::Protocol("the sign-in answer lacked a token".into());
             return Err(match t.refresh_token {
-                Some(m) => self.revoked(&m, &client_id, e).await,
+                Some(m) => self.revoked(&mut g, &m, &client_id, e).await,
                 None => e,
             });
         };
         let claims = match self.vet(&id_token, &client_id, &si.nonce, t.scope.as_deref().unwrap_or_default()).await {
             Ok(c) => c,
-            Err(e) => return Err(self.revoked(&refresh, &client_id, e).await),
+            Err(e) => return Err(self.revoked(&mut g, &refresh, &client_id, e).await),
         };
         let reg = match self.registration() {
             Ok(r) => r.unwrap_or(Registration { client_id: client_id.clone(), subject: None, issuer: None, sid: None, label: None }),
-            Err(e) => return Err(self.revoked(&refresh, &client_id, e).await),
+            Err(e) => return Err(self.revoked(&mut g, &refresh, &client_id, e).await),
         };
         match &reg.subject {
-            Some(s) if *s != claims.sub => return Err(self.revoked(&refresh, &client_id, AuthError::AccountMismatch).await),
+            Some(s) if *s != claims.sub => return Err(self.revoked(&mut g, &refresh, &client_id, AuthError::AccountMismatch).await),
             Some(_) => {}
             None => {
                 let named = Registration { client_id: client_id.clone(), subject: Some(claims.sub.clone()), issuer: Some(ISSUER.into()), sid: claims.sid.clone(), label: claims.email.clone() };
                 if let Err(e) = self.write(&reg_account(&self.reg), &named) {
-                    return Err(self.revoked(&refresh, &client_id, e).await);
+                    return Err(self.revoked(&mut g, &refresh, &client_id, e).await);
                 }
             }
         }
         if self.signout_gen.load(Ordering::SeqCst) != si.began {
-            return Err(self.revoked(&refresh, &client_id, AuthError::SignedOutDuring).await);
+            return Err(self.revoked(&mut g, &refresh, &client_id, AuthError::SignedOutDuring).await);
         }
-        let old = self.load().ok().flatten().map(|r| r.refresh).filter(|o| *o != refresh);
+        // R2: an unreadable existing record is an error, not "no record" (its token would be overwritten unrevoked).
+        let old = match self.load() {
+            Ok(r) => r.map(|r| r.refresh).filter(|o| *o != refresh),
+            Err(e) => return Err(self.revoked(&mut g, &refresh, &client_id, e).await),
+        };
         let rec = Record {
             client_id: client_id.clone(),
             access: t.access_token,
@@ -917,12 +958,12 @@ impl<V: Vault> Auth<V> {
         };
         if let Err(e) = self.persist(&rec, old.as_deref()) {
             // H1: the signed-out mark stays until the new record is saved, so an old record cannot come back.
-            return Err(self.revoked(&rec.refresh, &client_id, e).await);
+            return Err(self.revoked(&mut g, &rec.refresh, &client_id, e).await);
         }
         // Only a completed sign-in clears the signed-out mark, and only after the record is saved and read back.
         if let Err(e) = set_mark(&self.dir, &self.reg, false) {
             let _ = self.vault.delete(&record_account(&self.reg));
-            return Err(self.revoked(&rec.refresh, &client_id, e).await);
+            return Err(self.revoked(&mut g, &rec.refresh, &client_id, e).await);
         }
         g.terminal = false;
         g.unpersisted = None;
@@ -934,20 +975,45 @@ impl<V: Vault> Auth<V> {
     }
 
     /// Revoke a refresh token that will not be kept; hands the original error back, extended when the revoke fails.
-    /// A failed revoke is told to the user in the returned error, never swallowed.
-    async fn revoked(&self, refresh: &str, client_id: &str, e: AuthError) -> AuthError {
+    /// A failed revoke is told to the user in the returned error, never swallowed. A token that can be neither revoked
+    /// nor saved to the pending list is held in memory (`Inner::orphans`) for sign-out and the next attempt (R1).
+    async fn revoked(&self, g: &mut Inner, refresh: &str, client_id: &str, e: AuthError) -> AuthError {
         match self.revoke(refresh, client_id).await {
             Ok(()) => e,
             Err(why) => {
-                // Kept for the next sign-out to retry (best effort: the error text already says it may stay valid).
-                if let Ok(mut p) = self.pending() {
-                    if !p.iter().any(|t| t == refresh) {
-                        p.push(refresh.to_owned());
-                        let _ = self.save_pending(&p);
-                    }
+                if !self.queue_pending(refresh) {
+                    g.orphans.push(refresh.to_owned());
                 }
                 AuthError::Unrevoked { cause: Box::new(e), why }
             }
+        }
+    }
+
+    /// Add `token` to the pending-revocation list (true when it is durably listed).
+    fn queue_pending(&self, token: &str) -> bool {
+        match self.pending() {
+            Ok(mut p) => {
+                if p.iter().any(|t| t == token) {
+                    return true;
+                }
+                p.push(token.to_owned());
+                self.save_pending(&p).is_ok()
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Orphaned tokens get another try (revoke, else list); while one cannot be handled, nothing new is started.
+    async fn settle_orphans(&self, g: &mut Inner, client_id: &str) -> Result<(), AuthError> {
+        for t in std::mem::take(&mut g.orphans) {
+            if self.revoke(&t, client_id).await.is_err() && !self.queue_pending(&t) {
+                g.orphans.push(t);
+            }
+        }
+        if g.orphans.is_empty() {
+            Ok(())
+        } else {
+            Err(AuthError::Storage("a sign-in token that could not be revoked cannot be saved either".into()))
         }
     }
 
@@ -2076,6 +2142,118 @@ mod tests {
         let m = token_and_revoke(body, 200, || {}).await;
         assert_eq!(auth_for(&v, &m.base, &c).access_token().await.unwrap(), "A2");
         assert!(v.get(&record_account(REG)).unwrap().contains(PLAN_SCOPE));
+    }
+
+    // ---- Codex review round 2 (R1-R6) ----
+
+    #[tokio::test]
+    async fn r1_a_token_that_can_be_neither_revoked_nor_listed_is_held_and_revoked_at_sign_out() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 1030, 900);
+        *v.fail_set.lock().unwrap() = Some(pending_account(REG)); // the pending list cannot be written
+        let body = serde_json::json!({"access_token": "A2", "refresh_token": "NEWTOK"}).to_string(); // malformed 200
+        let m = token_and_revoke(body, 500, || {}).await;
+        let a = auth_for(&v, &m.base, &c);
+        let e = a.access_token().await.unwrap_err();
+        assert!(matches!(e, AuthError::Unrevoked { .. }), "{e:?}");
+        assert!(pending_of(&v).is_empty(), "it is in no stored list");
+        // Nothing new starts while it is unsettled.
+        assert!(matches!(a.access_token().await, Err(AuthError::Storage(_))));
+        // Sign-out still revokes it.
+        let m2 = mock(|_, _| (200, String::new())).await;
+        let a2 = auth_for(&v, &m2.base, &c);
+        a2.inner.lock().await.orphans.push("NEWTOK".into());
+        let o = a2.sign_out().await;
+        assert!(m2.bodies("/revoke").join(" ").contains("token=NEWTOK") && o.unconfirmed == 0, "{o:?}");
+    }
+
+    #[tokio::test]
+    async fn r2_a_sign_in_that_cannot_read_the_existing_record_does_not_overwrite_it() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "OLD", 5000, 3000);
+        let m = mock(|_, _| (500, String::new())).await;
+        let a = auth_for(&v, &m.base, &c);
+        let si = a.begin_sign_in("urn:uuid:x").await.unwrap();
+        let mut cl = claims(1000);
+        cl["nonce"] = si.nonce.clone().into();
+        let m = mock(signin_mock(jwt(hdr(), cl), SCOPES, Arc::new(Default::default()))).await;
+        let a = auth_for(&v, &m.base, &c);
+        *v.fail_get.lock().unwrap() = Some(record_account(REG)); // a transient read refusal
+        let (cb, _) = tokio::join!(si.wait(), browse(&si, format!("code=C&state={}&client_id={CLIENT}", si.state)));
+        let e = a.complete_sign_in(&si, cb.unwrap()).await;
+        assert!(e.is_err(), "{e:?}");
+        assert!(m.bodies("/revoke")[0].contains("token=R1"), "the token this attempt minted is revoked");
+        *v.fail_get.lock().unwrap() = None;
+        assert!(v.get(&record_account(REG)).unwrap().contains("\"OLD\""), "the old record is not overwritten");
+    }
+
+    #[tokio::test]
+    async fn r3_if_neither_the_marker_nor_the_delete_works_a_tombstone_keeps_a_restart_signed_out() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 5000, 3000);
+        let m = mock(|_, _| (200, String::new())).await;
+        let bad_dir = PathBuf::from("/nonexistent-patchbay-dir/x"); // the marker cannot be written
+        v.fail_delete.store(true, SeqCst);
+        let o = auth_in(&v, &m.base, &c, bad_dir.clone()).sign_out().await;
+        assert!(o.local_failure.is_some());
+        // "Restart": a new Auth over the same keyring and folder.
+        let again = auth_in(&v, &m.base, &c, bad_dir);
+        assert!(!again.is_signed_in());
+        assert_eq!(again.access_token().await, Err(AuthError::NotSignedIn));
+        assert_eq!(m.count("/token"), 0);
+    }
+
+    #[tokio::test]
+    async fn r4_a_refresh_that_finishes_after_sign_out_started_does_not_hand_out_its_token() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 1030, 900);
+        let m = mock(ok_refresh()).await;
+        let a = Arc::new(auth_for(&v, &m.base, &c));
+        let h1 = tokio::spawn({
+            let a = a.clone();
+            async move { a.access_token().await }
+        });
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        let h2 = tokio::spawn({
+            let a = a.clone();
+            async move { a.sign_out().await }
+        });
+        assert_eq!(h1.await.unwrap(), Err(AuthError::NotSignedIn));
+        let _ = h2.await.unwrap();
+        assert!(m.bodies("/revoke").join(" ").contains("token=R2"), "the renewed token is revoked by the sign-out");
+        assert!(v.get(&record_account(REG)).is_none());
+    }
+
+    #[tokio::test]
+    async fn r5_a_failed_revoke_at_the_cap_is_told_even_when_the_refresh_goes_ahead() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 1030, 900);
+        v.put(&pending_account(REG), r#"["P1","P2","P3","P4"]"#);
+        // Only P1's revoke fails; the others free slots and the refresh proceeds.
+        let m = mock(|p, b| match p {
+            "/token" => (200, tok("A2", "R2", 3600, 4000)),
+            "/revoke" if b.contains("token=P1") => (500, String::new()),
+            _ => (200, String::new()),
+        })
+        .await;
+        let a = auth_for(&v, &m.base, &c);
+        assert_eq!(a.access_token().await.unwrap(), "A2");
+        let n = a.take_notices().await;
+        assert!(n.iter().any(|x| x.contains("could not confirm") && x.contains(text::DISCONNECT_PATH)), "{n:?}");
+        assert!(pending_of(&v).contains(&"P1".to_string()));
+    }
+
+    #[tokio::test]
+    async fn r6_a_sign_out_with_no_token_does_not_claim_openai_accepted_anything() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        let m = mock(|_, _| (200, String::new())).await;
+        let o = auth_for(&v, &m.base, &c).sign_out().await;
+        assert_eq!((o.accepted, o.unconfirmed), (0, 0));
+        let msg = o.message();
+        assert!(!msg.contains("OpenAI accepted the sign-out") && msg.contains("nothing was sent to OpenAI") && msg.contains(text::DISCONNECT_PATH), "{msg}");
+        assert_eq!(m.count("/revoke"), 0);
     }
 
     #[tokio::test]
