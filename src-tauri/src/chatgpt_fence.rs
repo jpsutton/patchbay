@@ -25,6 +25,9 @@ pub const FENCED: &str = "Not sent: a ChatGPT plan sign-in only runs sessions yo
 /// Anything that is not a fenced session's own turn: titles, read-aloud rewrites, model lists, other agents.
 pub const BACKGROUND: &str = "A ChatGPT plan sign-in is used only for your own turns in a Code session, not for background work such as titles, read-aloud rewrites or model lists. Pick another model for this in Settings.";
 
+/// A switch to a ChatGPT sign-in model while the session works (approved text).
+pub const BUSY: &str = "Not switched: this session is working, and a ChatGPT plan sign-in must not take over a turn or queued messages that started on another model. Wait for it to finish or stop it, then switch.";
+
 /// Chat (not a Code session) in v1.
 pub const CHAT: &str = "A ChatGPT plan sign-in works only in Code sessions for now. Pick another model for Chat.";
 
@@ -92,6 +95,26 @@ impl Registry {
     }
 }
 
+/// The per-session admission lock. A prompt holds it from its first check until the session's agent has taken it
+/// (turn started, steered or queued); a switch to a ChatGPT model holds it across its busy check and the switch. So
+/// no prompt admitted under another model can be running or waiting when a session moves onto a ChatGPT sign-in.
+/// shortcut: one small entry per session id ever prompted, never removed; prune on session delete if it ever matters.
+/// Held only until the agent has taken the prompt (its `Delivery` reply), never across a turn or a permission wait.
+pub async fn admission(session_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    admission_lock(session_id).lock_owned().await
+}
+
+/// For a switch: the lock if no prompt is being admitted right now, else `Err(BUSY)`. Never waits, so a switch
+/// can neither hang behind a prompt nor deadlock with one.
+pub fn try_admission(session_id: &str) -> Result<tokio::sync::OwnedMutexGuard<()>, &'static str> {
+    admission_lock(session_id).try_lock_owned().map_err(|_| BUSY)
+}
+
+fn admission_lock(session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
+    LOCKS.lock().unwrap_or_else(|e| e.into_inner()).entry(session_id.to_owned()).or_default().clone()
+}
+
 /// Why a ChatGPT plan sign-in may not serve `session_id` (always [`FENCED`]), or `None`. Re-read every time.
 pub fn refuse(db: &Db, data_dir: &Path, session_id: &str) -> Option<&'static str> {
     // A read error or a missing row refuses.
@@ -114,7 +137,9 @@ pub fn refuse(db: &Db, data_dir: &Path, session_id: &str) -> Option<&'static str
     if crate::scheduler::is_run_session(db, session_id) || crate::scheduler::is_unattended(db, session_id) {
         return Some(FENCED);
     }
-    if crate::teams::is_active_team_member(data_dir, session_id) {
+    // Any team membership, and any error reading the teams database, refuses.
+    let member = crate::teams::TeamsDb::open(data_dir).and_then(|t| t.membership(session_id));
+    if !matches!(member, Ok(None)) {
         return Some(FENCED);
     }
     None
@@ -151,15 +176,19 @@ pub fn refuse_prompt(db: &Db, data_dir: &Path, session_id: &str, origin: &str, o
     refuse(db, data_dir, session_id)
 }
 
-/// Point (a) for a provider or model switch TO a ChatGPT sign-in model: same rule as a prompt.
-pub fn refuse_switch(db: &Db, data_dir: &Path, session_id: &str, model_ref: &str) -> Option<&'static str> {
+/// Point (a) for a provider or model switch TO a ChatGPT sign-in model: same rule as a prompt, and never while the
+/// session works (`busy`, read under [`admission`]).
+pub fn refuse_switch(db: &Db, data_dir: &Path, session_id: &str, model_ref: &str, busy: bool) -> Option<&'static str> {
     if !model_is_chatgpt(db, model_ref) {
         return None;
     }
     if crate::api::caller() != Some(crate::api::Caller::Desktop) {
         return Some(FENCED);
     }
-    refuse(db, data_dir, session_id)
+    if let Some(why) = refuse(db, data_dir, session_id) {
+        return Some(why);
+    }
+    busy.then_some(BUSY)
 }
 
 /// The credential choke point: the fence, THEN `Auth::access_token()`, THEN the one `Bearer::new` in the app.
@@ -170,12 +199,19 @@ pub async fn chatgpt_bearer(
     db: &Db,
     data_dir: &Path,
     session_id: &str,
-    provider_id: &str,
+    model_ref: &str,
     after_401: bool,
 ) -> Result<Bearer, String> {
     if let Some(why) = refuse(db, data_dir, session_id) {
         return Err(why.to_owned());
     }
+    // The session's stored model must be the one served: point (a) admitted its prompts under that model.
+    let stored = db.get_code_session(session_id).map_err(|_| FENCED.to_owned())?.and_then(|s| s.model_ref);
+    if stored.as_deref() != Some(model_ref) {
+        return Err(FENCED.to_owned());
+    }
+    let model = db.get_model(model_ref).map_err(|_| FENCED.to_owned())?.ok_or_else(not_signed_in)?;
+    let provider_id = model.provider_id.as_str();
     let (provider, _) = db.get_provider(provider_id).map_err(|_| FENCED.to_owned())?.ok_or_else(not_signed_in)?;
     if provider.auth_mode != AuthMode::ChatgptLogin {
         return Err(not_signed_in());
@@ -208,13 +244,13 @@ pub struct FenceSource {
     pub db: Arc<Db>,
     pub data_dir: PathBuf,
     pub session_id: String,
-    pub provider_id: String,
+    pub model_ref: String,
 }
 
 #[async_trait]
 impl patchbay_agent::BearerSource for FenceSource {
     async fn bearer(&self, after_401: bool) -> Result<Bearer, String> {
-        chatgpt_bearer(&self.registry, &self.db, &self.data_dir, &self.session_id, &self.provider_id, after_401).await
+        chatgpt_bearer(&self.registry, &self.db, &self.data_dir, &self.session_id, &self.model_ref, after_401).await
     }
 }
 
@@ -347,7 +383,7 @@ mod tests {
 
     async fn bearer(fx: &Fx, session: &str, after_401: bool) -> Result<(), String> {
         let reg = registry(&fx.state.data_dir);
-        chatgpt_bearer(&reg, &fx.state.db, &fx.state.data_dir, session, "p-cg", after_401).await.map(drop)
+        chatgpt_bearer(&reg, &fx.state.db, &fx.state.data_dir, session, CG_MODEL, after_401).await.map(drop)
     }
 
     // ---- AC2: one Auth per registration ----
@@ -486,6 +522,98 @@ mod tests {
         assert_eq!(fx.refuse(&s.id), Some(FENCED), "a team seat, even one the window started");
     }
 
+    /// A browser's prompt caught mid-admission (on the API-key model) holds the switch off: no TOCTOU between the busy
+    /// check and the switch.
+    #[tokio::test]
+    async fn a_prompt_being_admitted_holds_off_the_switch() {
+        let fx = fixture("cg-switch-race");
+        let chans: api::ChanFactory = Arc::new(|_| None);
+        let own = fx.create(Caller::Desktop, KEY_MODEL).await.unwrap();
+        let mut rx = fx.state.code.attach_test_agent(&own.id);
+        let (reached, release) = crate::hold_next_in("prompt", &fx.state.data_dir);
+        let (state, id, c) = (fx.state.clone(), own.id.clone(), chans.clone());
+        let web = tokio::spawn(async move {
+            let args = json!({ "id": id, "text": "from a browser", "attachmentIds": [], "promptId": "w1" });
+            api::call(&state, Caller::Web, "code_prompt", args, &c).await
+        });
+        reached.notified().await;
+        let switch = api::call(&fx.state, Caller::Desktop, "update_code_session", json!({ "id": own.id, "modelRef": CG_MODEL }), &chans);
+        let r = tokio::time::timeout(std::time::Duration::from_secs(5), switch).await.expect("refused, not hung");
+        assert_eq!(r.unwrap_err().0, BUSY);
+        release.notify_one();
+        drop(rx.recv().await);
+        let _ = web.await;
+        assert_eq!(fx.state.db.get_code_session(&own.id).unwrap().unwrap().model_ref.as_deref(), Some(KEY_MODEL));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_teams_database_refuses() {
+        let fx = fixture("cg-team-broken");
+        let s = fx.local().await;
+        let broken = fx.dir.join("broken");
+        std::fs::create_dir_all(broken.join("teams.db")).unwrap();
+        assert_eq!(refuse(&fx.state.db, &broken, &s.id), Some(FENCED));
+    }
+
+    /// The switch to a ChatGPT model: never while the session works, never behind (or deadlocked with) a prompt being
+    /// admitted, and the agent's own loop re-checks (`exclusive`). Afterwards other senders are refused.
+    #[tokio::test]
+    async fn a_switch_to_chatgpt_waits_for_an_idle_session() {
+        let fx = fixture("cg-switch-busy");
+        let chans: api::ChanFactory = Arc::new(|_| None);
+        let own = fx.create(Caller::Desktop, KEY_MODEL).await.unwrap();
+        let mut rx = fx.state.code.attach_test_agent(&own.id);
+        let switch = || api::call(&fx.state, Caller::Desktop, "update_code_session", json!({ "id": own.id, "modelRef": CG_MODEL }), &chans);
+        let soon = std::time::Duration::from_secs(5);
+
+        fx.state.code.set_busy(&own.id, true);
+        assert_eq!(switch().await.unwrap_err().0, BUSY, "a running turn");
+        fx.state.code.set_busy(&own.id, false);
+
+        let (tx, _keep) = tokio::sync::oneshot::channel();
+        let pending = crate::code::acp::PendingPermission { session_id: own.id.clone(), target_session_id: None, local_human_only: false, offered: vec![], tx };
+        fx.state.code.pending.lock().unwrap().insert("perm-1".into(), pending);
+        assert_eq!(switch().await.unwrap_err().0, BUSY, "a pending permission");
+        fx.state.code.pending.lock().unwrap().clear();
+
+        let admitting = admission(&own.id).await;
+        let r = tokio::time::timeout(soon, switch()).await.expect("refused, not hung");
+        assert_eq!(r.unwrap_err().0, BUSY, "a prompt being admitted");
+        // A stop is never held up by a prompt being admitted.
+        tokio::time::timeout(soon, api::call(&fx.state, Caller::Desktop, "code_cancel", json!({ "id": own.id }), &chans))
+            .await
+            .expect("not blocked")
+            .unwrap();
+        drop(admitting);
+
+        // The running agent is told to switch only if idle, by its own loop.
+        let key = crate::code::grok_config::model_key(CG_MODEL);
+        let call = api::call(&fx.state, Caller::Desktop, "code_set_model", json!({ "id": own.id, "modelId": key }), &chans);
+        let agent = async {
+            loop {
+                match rx.recv().await.unwrap() {
+                    crate::code::acp::AgentCmd::SetModel { exclusive, reply, .. } => {
+                        assert!(exclusive, "a switch to ChatGPT is exclusive");
+                        let _ = reply.send(Ok(()));
+                        break;
+                    }
+                    _ => continue,
+                }
+            }
+        };
+        let (r, ()) = tokio::join!(call, agent);
+        r.unwrap();
+        assert_eq!(fx.state.db.get_code_session(&own.id).unwrap().unwrap().model_ref.as_deref(), Some(CG_MODEL));
+
+        // Now on ChatGPT: a browser's or the CLI's prompt, steered or queued, is refused at acceptance.
+        for caller in [Caller::Web, Caller::Socket] {
+            for force in [false, true] {
+                let args = json!({ "id": own.id, "text": "hi", "attachmentIds": [], "promptId": "p2", "force": force });
+                assert_eq!(api::call(&fx.state, caller, "code_prompt", args, &chans).await.unwrap_err().0, FENCED, "{caller:?}");
+            }
+        }
+    }
+
     // ---- point (a): prompts and switches ----
 
     #[tokio::test]
@@ -573,6 +701,11 @@ mod tests {
         // Background callers have no session: nothing can be asked without one.
         assert_eq!(bearer(&fx, "", false).await.unwrap_err(), FENCED);
 
+        // The stored model must be the one served (the agent kept an older model after the row changed).
+        fx.state.db.update_code_session(&s.id, None, None, Some(KEY_MODEL)).unwrap();
+        assert_eq!(bearer(&fx, &s.id, false).await.unwrap_err(), FENCED);
+        fx.state.db.update_code_session(&s.id, None, None, Some(CG_MODEL)).unwrap();
+
         // A row synced from another computer has no local registration: not signed in here.
         fx.state.db.set_chatgpt_registration("p-cg", None).unwrap();
         assert_eq!(bearer(&fx, &s.id, false).await.unwrap_err(), AuthError::NotSignedIn.to_string());
@@ -590,7 +723,7 @@ mod tests {
             let reg = Registry::default();
             let f = fake(vec![Err(e)]);
             reg.auth(REG, || async { Ok(f.clone() as Arc<dyn AccessToken>) }).await.unwrap();
-            let got = chatgpt_bearer(&reg, &fx.state.db, &fx.state.data_dir, &s.id, "p-cg", false).await.unwrap_err();
+            let got = chatgpt_bearer(&reg, &fx.state.db, &fx.state.data_dir, &s.id, CG_MODEL, false).await.unwrap_err();
             assert_eq!(got, text);
         }
         // And the generic path never yields a key for it.
@@ -607,7 +740,7 @@ mod tests {
         let reg = Registry::default();
         let f = fake(vec![Ok("tok-1".into()), Ok("tok-1".into()), Ok("tok-2".into())]);
         reg.auth(REG, || async { Ok(f.clone() as Arc<dyn AccessToken>) }).await.unwrap();
-        let b = |after| chatgpt_bearer(&reg, &fx.state.db, &fx.state.data_dir, &s.id, "p-cg", after);
+        let b = |after| chatgpt_bearer(&reg, &fx.state.db, &fx.state.data_dir, &s.id, CG_MODEL, after);
         b(false).await.unwrap();
         assert_eq!(b(true).await.unwrap_err(), AuthError::SignInAgain.to_string(), "same token after a 401");
         b(true).await.unwrap();

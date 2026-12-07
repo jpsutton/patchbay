@@ -370,7 +370,7 @@ pub enum AgentCmd {
     CancelTool { tool_call_id: String },
     /// Stop one background shell. Patchbay's own agent only.
     KillShell { shell_id: String },
-    SetModel { model_id: String, reply: oneshot::Sender<Result<()>> },
+    SetModel { model_id: String, exclusive: bool, reply: oneshot::Sender<Result<()>> },
     SetMode { mode_id: String, reply: oneshot::Sender<Result<()>> },
     SetConfigOption { config_id: String, value: String, reply: oneshot::Sender<Result<()>> },
     /// Drop the `ordinal`-th user prompt (0-based, as shown in the transcript) and everything
@@ -3074,7 +3074,12 @@ async fn run(
                             stop_job(&conn, "patchbay/kill_shell", json!({ "sessionId": session_id, "shellId": shell_id }));
                         }
                     }
-                    AgentCmd::SetModel { model_id, reply } => {
+                    // Checked here, in the loop that owns the turn, the queue and the steers, so no prompt can slip
+                    // in between the check and the switch.
+                    AgentCmd::SetModel { reply, exclusive: true, .. } if running || !queue.is_empty() || !steered_in.is_empty() => {
+                        let _ = reply.send(Err(anyhow!(crate::chatgpt_fence::BUSY)));
+                    }
+                    AgentCmd::SetModel { model_id, reply, .. } => {
                         let ids = config_ids.borrow().clone();
                         let r = set_model(&conn, &session_id, &ids, &model_id).await;
                         let _ = reply.send(r.map(|updated| match updated {
@@ -4763,7 +4768,7 @@ for line in sys.stdin:
 
         // While it waits, other commands are refused.
         let (reply, rx) = tokio::sync::oneshot::channel();
-        tx.send(AgentCmd::SetModel { model_id: "m".into(), reply }).unwrap();
+        tx.send(AgentCmd::SetModel { model_id: "m".into(), exclusive: false, reply }).unwrap();
         let err = rx.blocking_recv().unwrap().unwrap_err();
         assert!(err.to_string().contains("isn't signed in"), "{err}");
 
@@ -4840,7 +4845,7 @@ for line in sys.stdin:
         assert_eq!(configs(&events.lock().unwrap()), 0);
 
         let (reply, rx) = tokio::sync::oneshot::channel();
-        tx.send(AgentCmd::SetModel { model_id: "m2".into(), reply }).unwrap();
+        tx.send(AgentCmd::SetModel { model_id: "m2".into(), exclusive: false, reply }).unwrap();
         rx.blocking_recv().unwrap().unwrap();
         wait_for(&events, "config", |evs| configs(evs) == 1);
 
@@ -5205,6 +5210,51 @@ for line in sys.stdin:
             ]
         );
         no_errors(&events);
+        tx.send(AgentCmd::Shutdown).unwrap();
+        thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// pb-20261121-04: a switch to a ChatGPT sign-in (`exclusive`) is refused by the loop itself while a turn runs or a
+    /// prompt waits, so nothing admitted under the earlier model goes on under the new one.
+    #[test]
+    fn an_exclusive_model_switch_waits_for_an_idle_session() {
+        let dir = crate::test_support::TestDir::new("pb", "exclusive");
+        let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--legacy-config"], "") else {
+            eprintln!("skipped: no python");
+            return;
+        };
+        ready(&events);
+        let set = |exclusive: bool| {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            tx.send(AgentCmd::SetModel { model_id: "m2".into(), exclusive, reply }).unwrap();
+            rx.blocking_recv().unwrap()
+        };
+        set(true).expect("idle: allowed");
+        assert_eq!(prompt(&tx, "hold"), Delivery::Sent);
+        assert_eq!(set(true).unwrap_err().to_string(), crate::chatgpt_fence::BUSY, "a running turn");
+        assert_eq!(prompt(&tx, "next"), Delivery::Queued);
+        assert_eq!(set(true).unwrap_err().to_string(), crate::chatgpt_fence::BUSY, "a queued prompt");
+        set(false).expect("an ordinary switch is not held up");
+        tx.send(AgentCmd::Shutdown).unwrap();
+        thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The same with a steer waiting for the running turn to take it.
+    #[test]
+    fn an_exclusive_model_switch_is_refused_while_a_steer_waits() {
+        let dir = crate::test_support::TestDir::new("pb", "exclusive-steer");
+        let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--steering", "--legacy-config"], "") else {
+            eprintln!("skipped: no python");
+            return;
+        };
+        ready(&events);
+        assert_eq!(prompt(&tx, "hold"), Delivery::Sent);
+        assert_eq!(prompt(&tx, "also this"), Delivery::Steered);
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        tx.send(AgentCmd::SetModel { model_id: "m2".into(), exclusive: true, reply }).unwrap();
+        assert_eq!(rx.blocking_recv().unwrap().unwrap_err().to_string(), crate::chatgpt_fence::BUSY);
         tx.send(AgentCmd::Shutdown).unwrap();
         thread.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);

@@ -116,7 +116,7 @@ impl Host for AppHost {
                 db: self.db.clone(),
                 data_dir: self.data_dir.clone(),
                 session_id: self.session_id.clone(),
-                provider_id: provider.clone(),
+                model_ref: model_ref.to_owned(),
             });
             let base = cfg.clone();
             let with_effort = Arc::new(move |e| {

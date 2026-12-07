@@ -1068,7 +1068,12 @@ async fn update_code_session(
         state.db.set_code_session_title(&id, t, true)?;
     }
     if let Some(m) = &model_ref {
-        if let Some(why) = chatgpt_fence::refuse_switch(&state.db, &state.data_dir, &id, m) {
+        let _admitted = if chatgpt_fence::model_is_chatgpt(&state.db, m) {
+            Some(chatgpt_fence::try_admission(&id).map_err(|e| CmdError(e.into()))?)
+        } else {
+            None
+        };
+        if let Some(why) = chatgpt_fence::refuse_switch(&state.db, &state.data_dir, &id, m, state.code.is_busy(&id)) {
             return Err(CmdError(why.into()));
         }
         state.db.update_code_session(&id, None, None, Some(m))?;
@@ -2930,6 +2935,8 @@ async fn code_prompt_as(
     limited: bool,
 ) -> anyhow::Result<code::acp::Delivery> {
     ensure_local_host(state, &id)?;
+    // Held until the agent has taken this prompt: a switch to a ChatGPT sign-in waits for it (chatgpt_fence::admission).
+    let _admitted = chatgpt_fence::admission(&id).await;
     // The one check every prompt passes, whoever sends it and however it would be delivered (new turn, steered,
     // queued): while a scheduled run is open only the scheduler's own prompt for it gets in.
     if let Some(why) = scheduler::refuse_prompt(&state.db, &id, &origin) {
@@ -4073,8 +4080,11 @@ async fn code_kill_shell(state: &AppState, id: String, shell_id: String) -> CmdR
 
 async fn code_set_model_local(state: &AppState, id: &str, model_id: String) -> anyhow::Result<()> {
     ensure_local_host(state, id)?;
+    let to_chatgpt = code::grok_config::model_ref_from_key(&model_id).is_some_and(|r| chatgpt_fence::model_is_chatgpt(&state.db, r));
+    // Under the prompt admission lock: no prompt is half-admitted while the busy check and the switch run.
+    let _admitted = if to_chatgpt { Some(chatgpt_fence::try_admission(id).map_err(|e| anyhow::anyhow!(e))?) } else { None };
     if let Some(why) = code::grok_config::model_ref_from_key(&model_id)
-        .and_then(|r| chatgpt_fence::refuse_switch(&state.db, &state.data_dir, id, r))
+        .and_then(|r| chatgpt_fence::refuse_switch(&state.db, &state.data_dir, id, r, state.code.is_busy(id)))
     {
         anyhow::bail!(why);
     }
@@ -4091,7 +4101,8 @@ async fn code_set_model_local(state: &AppState, id: &str, model_id: String) -> a
         state.db.update_code_session(id, None, None, Some(r))?;
         return Ok(());
     }
-    state.code.set_model(id, model_id.clone()).await?;
+    // `exclusive`: the agent's own loop refuses it while a turn runs or anything is queued or steered.
+    state.code.set_model(id, model_id.clone(), to_chatgpt).await?;
     if patchbay_models {
         if let Some(r) = code::grok_config::model_ref_from_key(&model_id) {
             state.db.update_code_session(id, None, None, Some(r))?;
@@ -4148,7 +4159,12 @@ async fn code_set_agent_local(state: &AppState, id: &str, agent: &str, model_ref
     let kind = code::agents::AgentKind::parse(agent).ok_or_else(|| anyhow::anyhow!("unknown coding agent {agent}"))?;
     let session = state.db.get_code_session(id)?.ok_or_else(|| anyhow::anyhow!("code session not found"))?;
     teams::validate_worker_agent_change(&state.data_dir, id, agent, model_ref)?;
-    if let Some(why) = model_ref.and_then(|r| chatgpt_fence::refuse_switch(&state.db, &state.data_dir, id, r)) {
+    let _admitted = if model_ref.is_some_and(|r| chatgpt_fence::model_is_chatgpt(&state.db, r)) {
+        Some(chatgpt_fence::try_admission(id).map_err(|e| anyhow::anyhow!(e))?)
+    } else {
+        None
+    };
+    if let Some(why) = model_ref.and_then(|r| chatgpt_fence::refuse_switch(&state.db, &state.data_dir, id, r, state.code.is_busy(id))) {
         anyhow::bail!(why);
     }
     if session.agent == agent {
