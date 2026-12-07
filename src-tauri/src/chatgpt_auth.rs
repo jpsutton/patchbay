@@ -2217,6 +2217,7 @@ mod tests {
         let e = a.access_token().await.unwrap_err();
         assert!(matches!(e, AuthError::Unrevoked { .. }), "{e:?}");
         assert!(pending_of(&v).is_empty(), "it is in no stored list");
+        assert!(a.inner.lock().await.orphans.contains(&"NEWTOK".to_string()), "held in memory instead");
         // The unusable rotation also ends the sign-in (S5/T1); and an unsettled orphan blocks anything new:
         assert_eq!(a.access_token().await, Err(AuthError::NotSignedIn));
         let m4 = mock(|p, _| if p == "/token" { (200, tok("A2", "R2", 3600, 4000)) } else { (500, String::new()) }).await;
