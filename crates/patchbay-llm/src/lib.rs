@@ -4,6 +4,7 @@
 //! [`Config`], and get streamed [`Event`]s plus a final [`Response`] whose assistant message can
 //! be appended to the history as it is (reasoning signatures and encrypted reasoning included).
 
+mod chatgpt;
 mod client;
 mod diag;
 pub mod errbody;
@@ -11,6 +12,7 @@ mod sse;
 mod types;
 pub mod wire;
 
+pub use chatgpt::{ChatgptClient, ChatgptModel};
 pub use client::{Client, Config, normalized_server, require_google_https};
 pub use diag::url_for_errors;
 pub use types::*;
