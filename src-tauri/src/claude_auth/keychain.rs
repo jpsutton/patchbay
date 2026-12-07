@@ -742,6 +742,21 @@ mod tests {
         assert!(text.len() < 300, "{text}");
     }
 
+    /// The threshold itself: a line of exactly SECURITY_LINE_LIMIT bytes still goes on stdin, one byte more goes as argv.
+    #[test]
+    fn the_line_limit_itself_is_the_stdin_argv_boundary() {
+        let overhead = command_line("alic", FAKE_ITEM, "").len();
+        assert_eq!((SECURITY_LINE_LIMIT - overhead) % 2, 0, "pick an account that makes the limit reachable");
+        let n = (SECURITY_LINE_LIMIT - overhead) / 2;
+        let at = FakeSecurity::new(None, 0, true, "");
+        security_write(&at.bin, FAKE_ITEM, "alic", &"y".repeat(n), Duration::from_secs(5)).unwrap();
+        assert!(at.file("stdin").is_some() && at.file("argvwrites").is_none(), "exactly at the limit: stdin");
+        assert_eq!(at.file("stdin").unwrap().len(), SECURITY_LINE_LIMIT);
+        let over = FakeSecurity::new(None, 0, true, "");
+        security_write(&over.bin, FAKE_ITEM, "alic", &"y".repeat(n + 1), Duration::from_secs(5)).unwrap();
+        assert!(over.file("stdin").is_none() && over.file("argvwrites").is_some(), "one byte over: argv");
+    }
+
     /// Over the argument limit: refused before security is started; the guard agrees.
     #[test]
     fn a_login_over_the_argument_limit_is_refused_and_not_fitted() {
