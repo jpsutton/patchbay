@@ -559,17 +559,26 @@ cmd_node() {
 
 # ---- the emulator ----
 
-emulator_serials() { adb devices | awk '/^emulator-[0-9]+[[:space:]]+device/{print $1}'; }
+# adb has no timeout of its own: against a serial whose emulator died, a command can block forever
+# (pb-20261207-07: a pre-push run sat for 27 min at ~0 CPU holding the e2e lock). Bound every adb
+# call made while waiting; the alarm kills adb, not this script.
+adb_bounded() { # seconds args...
+    local secs=$1
+    shift
+    perl -e 'alarm shift; exec @ARGV' "$secs" adb "$@"
+}
+
+emulator_serials() { adb_bounded 30 devices | awk '/^emulator-[0-9]+[[:space:]]+device/{print $1}'; }
 emulator_serial() {
     local s
     for s in $(emulator_serials); do
-        if [ "$(adb -s "$s" emu avd name 2>/dev/null | head -n1 | tr -d '\r')" = "$AVD" ]; then printf '%s\n' "$s"; return 0; fi
+        if [ "$(adb_bounded 30 -s "$s" emu avd name 2>/dev/null | head -n1 | tr -d '\r')" = "$AVD" ]; then printf '%s\n' "$s"; return 0; fi
     done
     return 1
 }
 
 emulator_start() { # headless cold
-    local serial i args
+    local serial args pid deadline booted=0
     if serial=$(emulator_serial); then
         say "the emulator $AVD is already running as $serial"
     else
@@ -583,25 +592,32 @@ emulator_start() { # headless cold
         if [ "$2" = 1 ]; then args+=(-no-snapshot-load); fi
         if [ -n "$EMULATOR_CORES" ]; then say "starting the emulator $AVD (cores=$EMULATOR_CORES)"; else say "starting the emulator $AVD"; fi
         detach "$E2E_DIR/logs/emulator.log" "$sdk/emulator/emulator" "${args[@]}"
-        echo $! >"$E2E_DIR/emulator.pid"
-        for ((i = 0; i < 150; i++)); do
+        pid=$!
+        echo "$pid" >"$E2E_DIR/emulator.pid"
+        # A deadline, not an iteration count: a dead emulator is named at once instead of being
+        # waited on until the boot time runs out.
+        deadline=$((SECONDS + 300))
+        while [ "$SECONDS" -lt "$deadline" ]; do
+            emulator_alive "$pid" || { tail -n 20 "$E2E_DIR/logs/emulator.log" >&2; die "the emulator exited before it appeared in adb"; }
             if serial=$(emulator_serial); then break; fi
             sleep 2
         done
-        [ -n "${serial:-}" ] || { tail -n 20 "$E2E_DIR/logs/emulator.log" >&2; die "the emulator did not appear in adb"; }
-        for ((i = 0; i < 120; i++)); do
-            [ "$(adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] && break
+        [ -n "${serial:-}" ] || { tail -n 20 "$E2E_DIR/logs/emulator.log" >&2; die "the emulator did not appear in adb within 300s"; }
+        deadline=$((SECONDS + 240))
+        while [ "$SECONDS" -lt "$deadline" ]; do
+            if [ "$(adb_bounded 30 -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then booted=1; break; fi
+            emulator_alive "$pid" || { tail -n 20 "$E2E_DIR/logs/emulator.log" >&2; die "the emulator exited before Android finished booting"; }
             sleep 2
         done
-        [ "$(adb -s "$serial" shell getprop sys.boot_completed | tr -d '\r')" = 1 ] || die "Android did not finish booting"
+        [ "$booted" = 1 ] || die "Android did not finish booting within 240s"
     fi
     export ANDROID_SERIAL=$serial
     # The emulator's touch screen reports a stylus, which turns Gboard into a handwriting toolbar and
     # keeps a typing field from taking the Mac's keys. Animations off make the app steadier to drive.
-    adb shell settings put secure stylus_handwriting_enabled 0
-    adb shell settings put global window_animation_scale 0
-    adb shell settings put global transition_animation_scale 0
-    adb shell settings put global animator_duration_scale 0
+    adb_bounded 30 shell settings put secure stylus_handwriting_enabled 0
+    adb_bounded 30 shell settings put global window_animation_scale 0
+    adb_bounded 30 shell settings put global transition_animation_scale 0
+    adb_bounded 30 shell settings put global animator_duration_scale 0
 }
 # Is `pid` still the emulator we started (never a process that merely reuses the pid)?
 emulator_alive() { # pid
@@ -854,11 +870,6 @@ cmd_down() {
 
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
 
-# Sourced (scripts/android-e2e-teardown.selftest.sh), not run: stop at the function definitions.
-if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
-cmd=${1:-help}
-[ $# -gt 0 ] && shift
-
 # One run at a time: every command that touches $E2E_DIR state or the emulator takes this lock, because two
 # runs wipe each other's seed.json (pb-20261107-24) and the e2e is load-sensitive anyway. mkdir is atomic and
 # portable (macOS has no flock). Interactive runs fail fast; from the pre-push gate (a git hook) or with
@@ -894,6 +905,12 @@ take_lock() {
     printf '%s\n' "$cmd $* (from $top)" >"$lock/cmd"
     trap 'rm -rf "$E2E_LOCK"' EXIT
 }
+
+# Sourced (scripts/android-e2e-teardown.selftest.sh), not run: stop after the function definitions.
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
+cmd=${1:-help}
+[ $# -gt 0 ] && shift
+
 case "$cmd" in doctor | status | logs | help | -h | --help) ;; *) take_lock "$@" ;; esac
 case "$cmd" in
     doctor) cmd_doctor ;;
