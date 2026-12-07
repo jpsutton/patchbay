@@ -4169,6 +4169,7 @@ dependencies = [
  "qrcode",
  "rand 0.8.5",
  "reqwest 0.12.24",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

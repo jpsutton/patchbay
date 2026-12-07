@@ -200,7 +200,7 @@ pub fn migrate_to_vault(db: &Db) {
 
 /// The keyring account for `account` under this process's scope. `mesh:` accounts arrive already
 /// scoped by `OsKeyStore`, so they pass through (scoping twice would orphan existing daemons' keys).
-fn scoped(account: &str) -> String {
+pub(crate) fn scoped(account: &str) -> String {
     scoped_with(KEYRING_SCOPE.get().and_then(|s| s.as_deref()), account)
 }
 
