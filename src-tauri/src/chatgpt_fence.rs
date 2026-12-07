@@ -633,7 +633,9 @@ mod tests {
                 }
             }
         };
-        let (r, ()) = tokio::join!(call, agent);
+        // Bounded: a switch that never reaches the agent's loop fails instead of hanging.
+        let (r, asked) = tokio::join!(call, tokio::time::timeout(soon, agent));
+        assert!(asked.is_ok(), "the switch must reach the agent's own loop");
         r.unwrap();
         assert_eq!(fx.state.db.get_code_session(&own.id).unwrap().unwrap().model_ref.as_deref(), Some(CG_MODEL));
 
@@ -650,7 +652,9 @@ mod tests {
                 }
             }
         };
-        let (r, ()) = tokio::join!(call, agent);
+        // Bounded: a switch that never reaches the agent's loop fails instead of hanging.
+        let (r, asked) = tokio::join!(call, tokio::time::timeout(soon, agent));
+        assert!(asked.is_ok(), "the switch must reach the agent's own loop");
         assert_eq!(r.unwrap_err().0, BUSY, "the session-update path asks the agent's loop");
         assert_eq!(fx.state.db.get_code_session(&own.id).unwrap().unwrap().model_ref.as_deref(), Some(KEY_MODEL));
         fx.state.db.update_code_session(&own.id, None, None, Some(CG_MODEL)).unwrap();
