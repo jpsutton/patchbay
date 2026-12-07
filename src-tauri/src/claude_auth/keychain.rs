@@ -103,6 +103,12 @@ const SECURITY: &str = "/usr/bin/security";
 const SECURITY_LINE_LIMIT: usize = 4032;
 /// Longest argv fallback command (bytes): well under macOS ARG_MAX (1 MiB, shared with the environment).
 const ARGV_LIMIT: usize = 256 * 1024;
+/// Whether an argv fallback command of `len` bytes fits: the inherited environment shares ARG_MAX with argv,
+/// so its size counts against the limit too.
+fn fits_argv(len: usize) -> bool {
+    let env: usize = std::env::vars_os().map(|(k, v)| k.len() + v.len() + 2).sum();
+    len + env <= ARGV_LIMIT
+}
 /// `security`'s exit status for "The specified item could not be found in the keychain".
 const SECURITY_NOT_FOUND: i32 = 44;
 
@@ -198,7 +204,7 @@ const GROWTH_MARGIN: usize = 512;
 /// saved would leave Claude Code holding a dead one.
 pub(super) fn would_fit(service: &str, json_len: usize) -> bool {
     let account = std::env::var("USER").unwrap_or_default();
-    command_line(&account, service, &"0".repeat(2 * (json_len + GROWTH_MARGIN))).len() <= ARGV_LIMIT
+    fits_argv(command_line(&account, service, &"0".repeat(2 * (json_len + GROWTH_MARGIN))).len())
 }
 
 /// The item's secret through `security find-generic-password -w`: `None` when there is no such
@@ -229,7 +235,7 @@ fn security_write(bin: &Path, service: &str, account: &str, secret: &str, wait: 
     let hex_secret = hex(secret.as_bytes());
     let line = command_line(quotable("account", account)?, quotable("service", service)?, &hex_secret);
     ensure!(
-        line.len() <= ARGV_LIMIT,
+        fits_argv(line.len()),
         "Patchbay couldn't save your renewed Claude sign-in: it is too big to save to the macOS Keychain. {SIGNIN_HELP}"
     );
     let out = if line.len() <= SECURITY_LINE_LIMIT {
@@ -744,6 +750,7 @@ mod tests {
         assert_eq!(e.to_string(), "Patchbay couldn't save your renewed Claude sign-in: it is too big to save to the macOS Keychain. Run `claude` in a terminal once to sign in again, or use an Anthropic API key instead.");
         assert!(fake.argv().is_empty() && fake.file("writes").is_none(), "security was not started");
         assert!(would_fit(FAKE_ITEM, 4300) && !would_fit(FAKE_ITEM, ARGV_LIMIT));
+        assert!(fits_argv(1) && !fits_argv(ARGV_LIMIT));
     }
 
     /// The account and service are put inside quotes of a command line: nothing that could add a command.
@@ -804,37 +811,37 @@ mod tests {
         assert_eq!(out, format!("{} <hex>", "p".repeat(190)));
     }
 
-    /// Real `/usr/bin/security`, a scratch item only: `cargo test -p patchbay oversized_login_real_security -- --ignored`.
-    /// Never runs in CI or from an agent; David runs it himself. Refuses any item not under the scratch prefix.
+    /// Real `/usr/bin/security`, ONE fixed scratch item: `cargo test -p patchbay oversized_login_real_security -- --ignored`.
+    /// Never runs in CI or from an agent; David runs it himself. Refuses to start if that item already exists, and
+    /// deletes it afterwards only because it created it.
     #[test]
     #[ignore]
     fn oversized_login_real_security_roundtrip() {
-        const PREFIX: &str = "Claude Code-credentials-";
-        let service = std::env::var("PATCHBAY_SCRATCH_ITEM").unwrap_or_default();
-        assert!(
-            service.starts_with(PREFIX) && is_claude_item(&service) && service != "Claude Code-credentials",
-            "set PATCHBAY_SCRATCH_ITEM to a scratch item name like {PREFIX}deadbeef"
-        );
+        const SERVICE: &str = "Claude Code-credentials-5c4a7c00";
         let account = std::env::var("USER").unwrap();
         let bin = Path::new(SECURITY);
         let wait = Duration::from_secs(60);
-        struct Cleanup(String, String);
+        assert!(
+            security_read(bin, SERVICE, &account, wait).unwrap().is_none(),
+            "scratch item {SERVICE} already exists; delete it yourself first, this test will not touch it"
+        );
+        struct Cleanup(&'static str, String);
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                let _ = std::process::Command::new(SECURITY).args(["delete-generic-password", "-a", &self.1, "-s", &self.0]).output();
+                let _ = std::process::Command::new(SECURITY).args(["delete-generic-password", "-a", &self.1, "-s", self.0]).output();
             }
         }
-        let _cleanup = Cleanup(service.clone(), account.clone());
+        let _cleanup = Cleanup(SERVICE, account.clone()); // created below: only now armed
         let seed = serde_json::json!({ "claudeAiOauth": { "accessToken": "SCRATCH-OLD", "refreshToken": "SCRATCH-SPENT", "expiresAt": 1 } }).to_string();
-        security_write(bin, &service, &account, &seed, wait).unwrap();
+        security_write(bin, SERVICE, &account, &seed, wait).unwrap();
         let big = serde_json::json!({
             "claudeAiOauth": { "accessToken": "SCRATCH-OLD", "refreshToken": "SCRATCH-SPENT", "expiresAt": 1 },
             "mcpOAuth": { "pad": "x".repeat(4300) }
         })
         .to_string();
-        security_write(bin, &service, &account, &big, wait).unwrap();
-        security_update(bin, &service, &account, "SCRATCH-SPENT", "SCRATCH-NEW-ACCESS", "SCRATCH-NEW-REFRESH", 2).unwrap();
-        let stored = security_read(bin, &service, &account, wait).unwrap().unwrap();
+        security_write(bin, SERVICE, &account, &big, wait).unwrap();
+        security_update(bin, SERVICE, &account, "SCRATCH-SPENT", "SCRATCH-NEW-ACCESS", "SCRATCH-NEW-REFRESH", 2).unwrap();
+        let stored = security_read(bin, SERVICE, &account, wait).unwrap().unwrap();
         assert!(stored.len() > 4200 && stored.contains("SCRATCH-NEW-REFRESH"), "{} bytes", stored.len());
     }
 
