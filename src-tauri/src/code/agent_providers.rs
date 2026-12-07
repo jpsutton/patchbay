@@ -141,8 +141,8 @@ mod tests {
     use super::*;
     use crate::db::{Model, ModelParams, Provider};
 
-    fn db() -> (Db, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("pb-ap-{}", crate::db::new_id()));
+    fn db() -> (Db, crate::test_support::TestDir) {
+        let dir = crate::test_support::TestDir::new("pb", "ap");
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(&dir.join("db.sqlite")).unwrap();
         for (id, kind, url) in [

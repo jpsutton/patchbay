@@ -308,7 +308,7 @@ mod tests {
 
     #[test]
     fn acp_shapes_and_transport_filtering() {
-        let dir = std::env::temp_dir().join(format!("pb-mcp-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "mcp");
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(&dir.join("db.sqlite")).unwrap();
         let stdio = McpConfig {
@@ -366,7 +366,7 @@ mod tests {
         // The keychain names carry the process's scope, which the first test to open a folder sets: pin it
         // first, or it can change between this test's own set and get.
         providers::set_keyring_scope(Some("pb-test".into())).unwrap();
-        let dir = std::env::temp_dir().join(format!("pb-mcp-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "mcp");
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(&dir.join("db.sqlite")).unwrap();
         let cfg = McpConfig {
@@ -395,7 +395,7 @@ mod tests {
     #[test]
     fn a_failed_server_delete_puts_back_the_secrets_it_had_already_removed() {
         providers::set_keyring_scope(Some("pb-test".into())).unwrap();
-        let dir = std::env::temp_dir().join(format!("pb-mcp-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "mcp");
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(&dir.join("db.sqlite")).unwrap();
         let kv = |n: &str, v: &str| KeyValue { name: n.into(), value: v.into(), secret: true, ..Default::default() };
@@ -414,9 +414,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    fn mcp_fixture() -> (Db, std::path::PathBuf) {
+    fn mcp_fixture() -> (Db, crate::test_support::TestDir) {
         providers::set_keyring_scope(Some("pb-test".into())).unwrap();
-        let dir = std::env::temp_dir().join(format!("pb-mcp-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "mcp");
         std::fs::create_dir_all(&dir).unwrap();
         (Db::open(&dir.join("db.sqlite")).unwrap(), dir)
     }

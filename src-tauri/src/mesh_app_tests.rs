@@ -419,7 +419,8 @@ async fn peer_and_agent_named_paths_on_a_share_are_refused_before_they_are_touch
     .unwrap();
     // An absolute local path stands for "anywhere on the disk" (a scratch folder, so that a regression
     // leaves nothing in a real place).
-    let escape = std::env::temp_dir().join(format!("pb-token-escape-{}", db::new_id())).to_string_lossy().into_owned();
+    let scratch = crate::test_support::TestDir::new("pb", "token-escape");
+    let escape = scratch.join("x").to_string_lossy().into_owned();
     for bad in [r"\\192.0.2.1\s\x".to_owned(), escape.clone(), "C:x".to_owned(), "../x".to_owned(), "a/b".to_owned(), ".hidden".to_owned(), String::new()] {
         let e = fetch_package(&n.state, "peer", &bad, &meta).await.unwrap_err().to_string();
         assert!(e.contains("has a bad name"), "token {bad:?}: {e}");
@@ -481,7 +482,8 @@ async fn a_hostile_host_cannot_make_the_importer_create_anything_outside_its_inb
     let (a, b) = (node("alpha-pkg"), node("bravo-pkg"));
     link(&a, &b).await;
     let host = a.state.mesh.node_id().to_owned();
-    let scratch = std::env::temp_dir().join(format!("pb-pkg-escape-{}", db::new_id()));
+    let scratch_root = crate::test_support::TestDir::new("pb", "pkg-escape");
+    let scratch = scratch_root.join("pkg");
     let inbox = handoff::inbox(&b.dir);
     let beside = inbox.parent().unwrap().join("escaped");
     let meta: handoff::Meta = serde_json::from_value(json!({
@@ -754,6 +756,8 @@ async fn remote_session_commands_and_terminal() {
 struct Phone {
     client: patchbay_mesh::client::RemoteClient,
     events: Arc<Mutex<Vec<(String, Value)>>>,
+    /// Last: the client drops first, then its folder goes.
+    _dir: crate::test_support::TestDir,
 }
 
 impl Phone {
@@ -774,13 +778,13 @@ impl Phone {
 
 fn phone() -> Phone {
     crate::test_support::raise_fd_limit();
-    let dir = std::env::temp_dir().join(format!("pb-phone-{}", db::new_id()));
+    let dir = crate::test_support::TestDir::new("pb", "phone");
     let events = Arc::new(Mutex::new(Vec::new()));
     let ev = events.clone();
     let sink: patchbay_mesh::client::Sink = Arc::new(move |n: &str, p: Value| ev.lock().unwrap().push((n.to_owned(), p)));
-    let client = patchbay_mesh::client::RemoteClient::new(dir, Arc::new(MemKeyStore::default()), sink).unwrap();
+    let client = patchbay_mesh::client::RemoteClient::new(dir.to_path_buf(), Arc::new(MemKeyStore::default()), sink).unwrap();
     client.start();
-    Phone { client, events }
+    Phone { client, events, _dir: dir }
 }
 
 /// A join that takes longer than the old 10 s wait (a loaded machine) is waited for: the gateway lists the phone's
@@ -3055,7 +3059,7 @@ fn unidentified_default_logs_for(node_id: &str) -> Vec<String> {
 
 struct TempClaudeEnv {
     _guard: tokio::sync::MutexGuard<'static, ()>,
-    dir: PathBuf,
+    dir: crate::test_support::TestDir,
     /// The pin this one replaced, put back on drop.
     prev: Option<(Option<PathBuf>, Option<String>)>,
 }
@@ -3069,7 +3073,7 @@ impl TempClaudeEnv {
         config_dir: Option<String>,
     ) -> Self {
         ensure_test_tracing();
-        let dir = std::env::temp_dir().join(format!("pb-claude-home-{}", db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-home");
         std::fs::create_dir_all(dir.join(".claude")).unwrap();
         if let Some((u, o, name)) = portable_default {
             let profile = serde_json::json!({ "oauthAccount": {
@@ -3078,7 +3082,7 @@ impl TempClaudeEnv {
             std::fs::write(dir.join(".claude.json"), profile.to_string()).unwrap();
         }
         let prev = claude_auth::test_pin();
-        claude_auth::set_test_env(Some(dir.clone()), Some(config_dir.unwrap_or_default()));
+        claude_auth::set_test_env(Some(dir.to_path_buf()), Some(config_dir.unwrap_or_default()));
         Self { _guard: guard, dir, prev: Some(prev) }
     }
 
@@ -3101,7 +3105,6 @@ impl TempClaudeEnv {
 impl Drop for TempClaudeEnv {
     fn drop(&mut self) {
         self.restore();
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -3143,7 +3146,7 @@ async fn pinned_default_account_is_the_temp_dirs() {
 /// profile) and they still pass. The child's output must show both tests actually ran.
 #[test]
 fn pinned_tests_ignore_an_exported_account_directory() {
-    let decoy = std::env::temp_dir().join(format!("pb-decoy-claude-{}", db::new_id()));
+    let decoy = crate::test_support::TestDir::new("pb", "decoy-claude");
     std::fs::create_dir_all(&decoy).unwrap();
     let profile = serde_json::json!({ "oauthAccount": {
         "accountUuid": "u-decoy", "organizationUuid": "o-decoy", "organizationName": "Decoy"
@@ -3156,7 +3159,7 @@ fn pinned_tests_ignore_an_exported_account_directory() {
             "mesh_app_tests::usage_limit_stops_claude_turns",
             "--test-threads=1",
         ])
-        .env("CLAUDE_CONFIG_DIR", &decoy)
+        .env("CLAUDE_CONFIG_DIR", decoy.as_os_str())
         .output()
         .unwrap();
     let _ = std::fs::remove_dir_all(&decoy);
@@ -4289,7 +4292,7 @@ async fn default_dir_via_symlink_trailing_slash_or_env_is_not_misread_as_seconda
     let link_trailing = format!("{}/", link_default.to_string_lossy());
 
     // Explicitly set CLAUDE_CONFIG_DIR to the default location with a trailing slash.
-    claude_auth::set_test_env(Some(env.dir.clone()), Some(trailing.clone()));
+    claude_auth::set_test_env(Some(env.dir.to_path_buf()), Some(trailing.clone()));
     assert!(crate::is_default_claude_dir_path(&real_default.to_string_lossy()));
     assert!(crate::is_default_claude_dir_path(&trailing));
     assert!(crate::is_default_claude_dir_path("~/.claude/"));
@@ -5344,7 +5347,7 @@ fn sigkill_on_a_test_instance_leaves_mid_turn_flags_for_the_relaunch() {
         eprintln!("skipped: no python3");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("pb-resume-sigkill-{}", crate::db::new_id()));
+    let dir = crate::test_support::TestDir::new("pb", "resume-sigkill");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("db.sqlite");
     let mid = {
@@ -7655,7 +7658,7 @@ async fn restart_member_failure_rollback_leaves_one_live_session() {
 async fn dispatch_item_temp_project_keeps_codex_worker_read_only_with_hint_note() {
     let id = db::new_id();
     // System temp (unix often `/tmp` → `/private/tmp` on macOS; Windows `%TEMP%`).
-    let proj = std::env::temp_dir().join(format!("pb-f2-dispatch-{id}"));
+    let proj = crate::test_support::TestDir::new("pb", &format!("f2-dispatch-{id}"));
     let _ = std::fs::remove_dir_all(&proj);
     repo(&proj);
     let canon = proj.canonicalize().unwrap();
@@ -8933,62 +8936,101 @@ async fn reconnected(n: &Node, peer: &str) {
     until("reconnected", 40, || n.state.mesh.connected(peer)).await;
 }
 
-/// 0.30.0 holds a scoped phone on `member-scopes` alone (`wire::enforces_scopes`): a v0.29.0 computer (member-scopes, no
-/// scope-hops) is still accepted, so a mesh of mixed versions does not split. A scope is minted with it connected, and
-/// scoped calls are sent to it. The next release makes the gate strict again (a one-line flip in `enforces_scopes`).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_computer_with_member_scopes_but_no_scope_hops_still_holds_a_scoped_phone() {
+/// How a test node pretends to be an older build: v0.29.0 (no scope-hops, no scope-strict) or 0.30.0 (scope-hops, no scope-strict).
+fn shape_v029(n: &Node, yes: bool) {
+    n.state.mesh.pretend_pre_hops(yes);
+}
+fn shape_v030(n: &Node, yes: bool) {
+    n.state.mesh.pretend_v030(yes);
+}
+
+/// PR 4 note 4: `member-scopes` alone (a v0.29.0 build) does not say a computer can hold a scoped phone; the scope-hops bit
+/// does. While a computer's LAST Hello lacks it, no scope is minted and no scoped call is sent to it; once it
+/// announces the bit again, both work.
+async fn a_scope_is_not_minted_while_a_computers_last_hello_lacks_scope_hops_body(shape: fn(&Node, bool)) {
     let (a, b) = (node("alpha-hops"), node("bravo-hops"));
     link(&a, &b).await;
     let bn = b.state.mesh.node_id().to_owned();
     let p = phone();
     let pid = join_remote(&a, &p, "to-be-limited").await;
-    // B comes back as a v0.29.0-style build: member-scopes, without scope-hops.
+    // B comes back as a build with member-scopes but without scope-hops.
     b.state.mesh.stop();
     until("B drops", 15, || !a.state.mesh.connected(&bn)).await;
-    b.state.mesh.pretend_pre_hops(true);
+    shape(&b, true);
     b.state.mesh.start();
     reconnected(&a, &bn).await;
-    assert!(a.state.mesh.scopes_supported(&bn), "a scoped call may be sent to a v0.29.0 computer");
-    // A record of a Hello that no live session carries (a discarded connection's) does not decide for the session in use.
-    a.state.mesh.record_hello_for_test(&bn, &["remote-gateway", "observer-role"]);
-    assert!(a.state.mesh.scopes_supported(&bn), "the live session decides, not a node-level record");
+    assert!(!a.state.mesh.scopes_supported(&bn), "no scoped call is sent to a computer without the bit");
+    // A record of a Hello that no live session carries (a discarded connection's) does not vouch for the session in use.
+    a.state.mesh.record_hello_for_test(&bn, &["remote-gateway", "observer-role", "member-scopes", "scope-hops", "scope-strict"]);
+    assert!(!a.state.mesh.scopes_supported(&bn), "the live session decides, not a node-level record");
     let rec = a.state.mesh.scoped_admission_for_test(&pid, "own");
-    a.state.mesh.admit_record_for_test(rec).expect("a scope is minted with a v0.29.0 computer connected");
-    assert!(members::get(&a.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped()), "the scoped record was stored");
+    let e = a.state.mesh.admit_record_for_test(rec).expect_err("no scope while B's last Hello lacks the bit");
+    assert!(format!("{e:#}").contains("hasn't reported support for scopes"), "{e:#}");
+    assert!(members::get(&a.state.db, &pid).unwrap().is_none_or(|m| !m.is_scoped()), "nothing scoped was stored");
+    // B upgrades: its next Hello announces the bit, and the same admission now goes through.
+    b.state.mesh.stop();
+    until("B drops again", 15, || !a.state.mesh.connected(&bn)).await;
+    shape(&b, false);
+    b.state.mesh.start();
+    reconnected(&a, &bn).await;
+    assert!(a.state.mesh.scopes_supported(&bn));
+    let rec = a.state.mesh.scoped_admission_for_test(&pid, "own");
+    a.state.mesh.admit_record_for_test(rec).expect("every computer announced the bit");
 }
 
-/// A v0.29.0-style computer (member-scopes, no scope-hops) already connected when a scoped record is stored is kept, and it
-/// can reconnect while the scoped phone lives: the gate for 0.30.0 is `member-scopes` alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_computer_without_scope_hops_is_kept_beside_a_scoped_phone() {
+async fn a_scope_is_not_minted_while_a_computers_last_hello_lacks_scope_hops() {
+    a_scope_is_not_minted_while_a_computers_last_hello_lacks_scope_hops_body(shape_v029).await;
+}
+
+/// Same, for a 0.30.0-shaped peer (member-scopes and scope-hops, no scope-strict): `scope-hops` alone must not pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scope_is_not_minted_while_a_computers_last_hello_lacks_scope_hops_v030() {
+    a_scope_is_not_minted_while_a_computers_last_hello_lacks_scope_hops_body(shape_v030).await;
+}
+
+/// PR 4 notes 2 and 4: a computer whose Hello lacks scope-hops cannot reconnect while a scoped record lives, and one that is
+/// already connected when the record is stored is dropped (and stays out).
+async fn a_computer_without_scope_hops_is_refused_and_dropped_while_a_scoped_phone_lives_body(shape: fn(&Node, bool)) {
     let (a, b) = (node("alpha-hopd"), node("bravo-hopd"));
     link(&a, &b).await;
     let bn = b.state.mesh.node_id().to_owned();
+    // B is connected, pre-hops, before any scoped record exists: A accepts it.
     b.state.mesh.stop();
     until("B drops", 15, || !a.state.mesh.connected(&bn)).await;
-    b.state.mesh.pretend_pre_hops(true);
+    shape(&b, true);
     b.state.mesh.start();
     reconnected(&a, &bn).await;
-    // A scoped record then reaches A (as sync delivers one): B's session stays.
+    // A scoped record then reaches A (as sync delivers one): B's session is dropped, and it cannot come back.
     let p = phone();
     let pid = join_remote(&a, &p, "limited-later").await;
     a.state.mesh.approve(&pid).await.unwrap();
     until("phone is a member", 10, || p.client.is_member()).await;
     a.state.mesh.sync_in_scoped_record_for_test(&pid, "own");
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    assert!(a.state.mesh.connected(&bn), "a v0.29.0 computer was dropped beside a scoped phone");
-    // And it can come back while a scoped record lives.
+    until("B is dropped when the scoped record is stored", 15, || !a.state.mesh.connected(&bn)).await;
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(!a.state.mesh.connected(&bn), "a computer without the bit must not reconnect while a scoped record lives");
+    // Once it announces the bit it is welcome again.
+    shape(&b, false);
     b.state.mesh.stop();
-    until("B drops again", 15, || !a.state.mesh.connected(&bn)).await;
     b.state.mesh.start();
     reconnected(&a, &bn).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_without_scope_hops_is_refused_and_dropped_while_a_scoped_phone_lives() {
+    a_computer_without_scope_hops_is_refused_and_dropped_while_a_scoped_phone_lives_body(shape_v029).await;
+}
+
+/// Same, for a 0.30.0-shaped peer (member-scopes and scope-hops, no scope-strict): `scope-hops` alone must not pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_without_scope_hops_is_refused_and_dropped_while_a_scoped_phone_lives_v030() {
+    a_computer_without_scope_hops_is_refused_and_dropped_while_a_scoped_phone_lives_body(shape_v030).await;
+}
+
 /// Codex round 4: a computer's Hello is checked before its session is inserted. A scoped record stored in between
 /// finds no session to drop, and the late session must not stay (the post-insert `drop_unsupporting_sessions`).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_computer_whose_hello_passed_before_a_scoped_record_is_dropped_when_it_is_inserted() {
+async fn a_computer_whose_hello_passed_before_a_scoped_record_is_dropped_when_it_is_inserted_body(shape: fn(&Node, bool)) {
     let (a, b) = (node("alpha-race"), node("bravo-race"));
     link(&a, &b).await;
     let bn = b.state.mesh.node_id().to_owned();
@@ -8998,11 +9040,10 @@ async fn a_computer_whose_hello_passed_before_a_scoped_record_is_dropped_when_it
     let pid = join_remote(&a, &p, "limited-race").await;
     a.state.mesh.approve(&pid).await.unwrap();
     until("phone is a member", 10, || p.client.is_member()).await;
-    // B comes back as a build that announces no scopes at all (the gate is `member-scopes`): no scoped record yet, so its
-    // Hello passes; A holds its session before insertion.
+    // B comes back without scope-hops: no scoped record yet, so its Hello passes; A holds its session before insertion.
     let (reached, release) = a.state.mesh.hold_next_session_for_test();
     let (inserted, finish) = a.state.mesh.hold_next_session_after_insert_for_test();
-    b.state.mesh.pretend_legacy(&bn);
+    shape(&b, true);
     b.state.mesh.start();
     tokio::time::timeout(Duration::from_secs(20), reached.notified()).await.expect("B's session reached A and was held");
     // The scoped record arrives while it is held: there is no session of B's to drop yet.
@@ -9015,13 +9056,23 @@ async fn a_computer_whose_hello_passed_before_a_scoped_record_is_dropped_when_it
     assert_eq!(a.state.mesh.session_cancelled_for_test(&bn), Some(true), "the late session was left standing beside a scoped phone");
     finish.notify_one();
     tokio::time::sleep(Duration::from_secs(4)).await;
-    assert!(!a.state.mesh.connected(&bn), "a computer without scopes stayed connected beside a scoped phone");
+    assert!(!a.state.mesh.connected(&bn), "a computer without the bit stayed connected beside a scoped phone");
 }
 
-/// A v0.29.0-style computer (member-scopes, no scope-hops) can still ask to join a mesh that has a scoped phone: the door
-/// asks for `member-scopes` alone in this release.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_computer_without_scope_hops_can_still_join_a_mesh_with_a_scoped_phone() {
+async fn a_computer_whose_hello_passed_before_a_scoped_record_is_dropped_when_it_is_inserted() {
+    a_computer_whose_hello_passed_before_a_scoped_record_is_dropped_when_it_is_inserted_body(shape_v029).await;
+}
+
+/// Same, for a 0.30.0-shaped peer (member-scopes and scope-hops, no scope-strict): `scope-hops` alone must not pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_whose_hello_passed_before_a_scoped_record_is_dropped_when_it_is_inserted_v030() {
+    a_computer_whose_hello_passed_before_a_scoped_record_is_dropped_when_it_is_inserted_body(shape_v030).await;
+}
+
+/// PR 4 note 4: a computer that announces member-scopes without scope-hops is refused at the door of a mesh that has a
+/// scoped phone (it does not even raise a join request).
+async fn a_computer_without_scope_hops_cannot_join_a_mesh_with_a_scoped_phone_body(shape: fn(&Node, bool)) {
     let (a, old) = (node("alpha-hopj"), node("bravo-hopj"));
     a.state.mesh.create(PASS, "a").unwrap();
     until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
@@ -9031,15 +9082,37 @@ async fn a_computer_without_scope_hops_can_still_join_a_mesh_with_a_scoped_phone
     a.state.mesh.admit_record_for_test(rec).unwrap();
     until("scoped phone admitted", 10, || p.client.is_member()).await;
     let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
-    old.state.mesh.pretend_pre_hops(true);
+    shape(&old, true);
     old.state.mesh.start();
     until("old listener", 5, || old.state.mesh.bound_port().is_some()).await;
     old.state.mesh.join(&url, PASS, "old").unwrap();
-    let oid = old.state.mesh.node_id().to_owned();
-    until("the v0.29.0 computer's join request", 15, || {
-        a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == oid.as_str())
+    // Positive control: a current computer joining the same door afterwards does raise a request, so the door was
+    // reachable and the old computer had its chance first; only the missing bit can explain its absence.
+    let cur = node("charlie-hopj");
+    cur.state.mesh.start();
+    until("current listener", 5, || cur.state.mesh.bound_port().is_some()).await;
+    cur.state.mesh.join(&url, PASS, "current").unwrap();
+    let (oid, cid) = (old.state.mesh.node_id().to_owned(), cur.state.mesh.node_id().to_owned());
+    until("the current computer's join request", 15, || {
+        a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == cid.as_str())
     })
     .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        !a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == oid.as_str()),
+        "a computer without scope-hops must not even raise a request"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_without_scope_hops_cannot_join_a_mesh_with_a_scoped_phone() {
+    a_computer_without_scope_hops_cannot_join_a_mesh_with_a_scoped_phone_body(shape_v029).await;
+}
+
+/// Same, for a 0.30.0-shaped peer (member-scopes and scope-hops, no scope-strict): `scope-hops` alone must not pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_without_scope_hops_cannot_join_a_mesh_with_a_scoped_phone_v030() {
+    a_computer_without_scope_hops_cannot_join_a_mesh_with_a_scoped_phone_body(shape_v030).await;
 }
 
 /// PR 4 note 1: what a node can enforce is read from its last Hello, never from the flooded LinkReport. A report that
@@ -9072,6 +9145,32 @@ async fn a_forged_link_report_does_not_say_a_computer_can_enforce_a_limit() {
     let oid = join_observer(&a, &o, "forge-observer").await;
     let e = a.state.mesh.approve(&oid).await.expect_err("nor an observer");
     assert!(format!("{e:#}").contains("before adding an observer"), "{e:#}");
+}
+
+/// A flooded report that claims the new bit does not make a 0.30.0-shaped computer (scopes + scope-hops, no scope-strict)
+/// strict: its own Hello decides, for the scoped call and for minting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forged_link_report_does_not_say_a_v030_computer_is_strict() {
+    let (a, b) = (node("alpha-forge30"), node("bravo-forge30"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    b.state.mesh.stop();
+    until("B drops", 15, || !a.state.mesh.connected(&bn)).await;
+    b.state.mesh.pretend_v030(true);
+    b.state.mesh.start();
+    reconnected(&a, &bn).await;
+    let forged: patchbay_mesh::wire::LinkReport = serde_json::from_value(json!({
+        "origin": bn, "ver": 9_999_999_999_999i64, "links": [], "addrs": [], "scopes": true, "observerRole": true,
+        "scopeHops": true, "scopeStrict": true, "features": ["member-scopes", "scope-hops", "scope-strict"]
+    }))
+    .unwrap();
+    a.state.mesh.deliver_for_test(&bn, patchbay_mesh::wire::Msg::Links(forged));
+    assert!(!a.state.mesh.scopes_supported(&bn), "a flooded report cannot announce scope-strict for B");
+    let p = phone();
+    let pid = join_remote(&a, &p, "forge30-phone").await;
+    let rec = a.state.mesh.scoped_admission_for_test(&pid, "own");
+    let e = a.state.mesh.admit_record_for_test(rec).expect_err("the forged report must not lift the refusal");
+    assert!(format!("{e:#}").contains("hasn't reported support for scopes"), "{e:#}");
 }
 
 /// PR 4 note 3 (David's decision): a limited phone starts Grok, OpenCode, Kilo or Patchbay's own agent. Another agent,
@@ -9143,19 +9242,32 @@ async fn a_limited_phone_starts_only_the_agents_it_may() {
     }
 }
 
-/// A scoped phone no longer refuses a gateway whose Hello lacks scope-hops (the phone-side check is gone for this release):
-/// it stays online on a v0.29.0-style gateway.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_scoped_phone_stays_on_a_gateway_without_scope_hops() {
+/// PR 4 note 4, phone side (defence in depth for an honest phone, not the control): a scoped phone does not stay on a gateway
+/// whose Hello lacks scope-hops, and comes back once it announces the bit.
+async fn a_scoped_phone_does_not_stay_on_a_gateway_without_scope_hops_body(shape: fn(&Node, bool)) {
     let a = node("alpha-phonehop");
     a.state.mesh.create(PASS, "a").unwrap();
     until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
     let (p, pid) = scoped_phone(&a, "own", "own-phonehop").await;
-    a.state.mesh.pretend_pre_hops(true);
+    shape(&a, true);
     let before = a.state.mesh.phone_sessions_for_test();
     a.state.mesh.drop_remote(&pid);
     until("the phone dials the gateway again", 60, || a.state.mesh.phone_sessions_for_test() > before).await;
-    until("it stays online on a gateway without scope-hops", 60, || p.client.status()["phase"] == "online").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_ne!(p.client.status()["phase"], "online", "a scoped phone stayed on a gateway without scope-hops");
+    shape(&a, false);
+    until("it returns once the gateway announces the bit", 60, || p.client.status()["phase"] == "online").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scoped_phone_does_not_stay_on_a_gateway_without_scope_hops() {
+    a_scoped_phone_does_not_stay_on_a_gateway_without_scope_hops_body(shape_v029).await;
+}
+
+/// Same, for a 0.30.0-shaped peer (member-scopes and scope-hops, no scope-strict): `scope-hops` alone must not pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scoped_phone_does_not_stay_on_a_gateway_without_scope_hops_v030() {
+    a_scoped_phone_does_not_stay_on_a_gateway_without_scope_hops_body(shape_v030).await;
 }
 
 fn role_prompt_for(id: &str) -> Option<String> {

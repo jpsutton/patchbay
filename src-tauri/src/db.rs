@@ -2609,18 +2609,18 @@ mod tests {
         }
     }
 
-    fn temp_db() -> (Db, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("pb-db-{}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("db.sqlite");
-        (Db::open(&path).unwrap(), path)
+    /// The folder is the second value: keep it for the whole test, it is removed when dropped.
+    fn temp_db() -> (Db, crate::test_support::TestDir) {
+        let dir = crate::test_support::TestDir::new("pb", "db");
+        (Db::open(&dir.join("db.sqlite")).unwrap(), dir)
     }
 
     /// pb-20261117-04: the role library round-trips, a session carries a role label, a delete leaves the label
     /// dangling, and reopening the database (the migration list runs again) keeps everything.
     #[test]
     fn the_role_library_round_trips_and_survives_a_reopen() {
-        let (db, path) = temp_db();
+        let (db, dir) = temp_db();
+        let path = dir.join("db.sqlite");
         let r = db.save_library_role(None, "Desk", "text", true).unwrap();
         let again = db.save_library_role(Some(&r.id), "Desk 2", "text 2", false).unwrap();
         assert_eq!((again.id.as_str(), again.name.as_str(), again.prompt.as_str(), again.takeover), (r.id.as_str(), "Desk 2", "text 2", false));
@@ -2642,7 +2642,7 @@ mod tests {
     /// plant (mine before #434's) turns this red while the rest of the suite stays green.
     #[test]
     fn upgrade_from_extra_names_adds_active_turn_since_last() {
-        let dir = std::env::temp_dir().join(format!("pb-migrate-upgrade-{}", new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "migrate-upgrade");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("db.sqlite");
         let idx = MIGRATIONS.iter().position(|m| m.contains("extra_names")).expect("#434 migration present");
@@ -2708,7 +2708,7 @@ mod tests {
 
     #[test]
     fn code_session_activity_is_stored_without_bumping_updated_at() {
-        let (db, _) = temp_db();
+        let (db, _dir) = temp_db();
         let s = db.create_code_session("/tmp", None, "grok", "default").unwrap();
         assert_eq!(db.get_code_session(&s.id).unwrap().unwrap().activity, None);
         db.set_code_session_activity(&s.id, "branch").unwrap();
@@ -2720,7 +2720,7 @@ mod tests {
 
     #[test]
     fn code_usage_rows_carry_the_agent() {
-        let (db, _) = temp_db();
+        let (db, _dir) = temp_db();
         let s = db.create_code_session("/tmp", Some("m1"), "claude-code", "default").unwrap();
         db.set_code_usage(&s.id, &Default::default()).unwrap();
         let rows = db.code_usage_rows().unwrap();
@@ -2731,7 +2731,7 @@ mod tests {
 
     #[test]
     fn lowering_a_creators_mode_lowers_the_sessions_it_created() {
-        let (db, _) = temp_db();
+        let (db, _dir) = temp_db();
         let creator = db.create_code_session("/p", None, "grok", "always-approve").unwrap();
         let child = db.create_code_session("/p", None, "grok", "always-approve").unwrap();
         let grand = db.create_code_session("/p", None, "grok", "auto").unwrap();
@@ -2749,7 +2749,7 @@ mod tests {
 
     #[test]
     fn code_session_permission_mode_is_stored() {
-        let (db, _) = temp_db();
+        let (db, _dir) = temp_db();
         let s = db.create_code_session("/tmp", None, "grok", "auto").unwrap();
         assert_eq!(s.permission_mode, "auto");
         db.set_code_session_permission_mode(&s.id, "always-approve").unwrap();
@@ -2761,7 +2761,7 @@ mod tests {
 
     #[test]
     fn archiving_keeps_the_row_and_its_place() {
-        let (db, _) = temp_db();
+        let (db, _dir) = temp_db();
         let c = db.create_conversation(None).unwrap();
         let s = db.create_code_session("/tmp", None, "grok", "default").unwrap();
         db.set_conversation_archived(&c.id, true).unwrap();
@@ -2780,7 +2780,7 @@ mod tests {
 
     #[test]
     fn stale_sessions_skip_pinned_archived_fresh_and_foreign_ones() {
-        let (db, _) = temp_db();
+        let (db, _dir) = temp_db();
         let mk = || db.create_code_session("/tmp", None, "grok", "default").unwrap().id;
         let (old, pinned, archived, fresh, foreign) = (mk(), mk(), mk(), mk(), mk());
         db.set_code_session_pinned(&pinned, true).unwrap();
@@ -2796,7 +2796,7 @@ mod tests {
 
     #[test]
     fn branches_and_switching() {
-        let (db, _) = temp_db();
+        let (db, _dir) = temp_db();
         let c = db.create_conversation(None).unwrap();
         let u1 = db.insert_message(&c.id, None, "user", "hello", None, &[]).unwrap();
         let a1 = db.insert_message(&c.id, Some(&u1), "assistant", "hi", None, &[]).unwrap();
@@ -2822,7 +2822,7 @@ mod tests {
 
     #[test]
     fn full_text_search_tracks_inserts_updates_and_deletes() {
-        let (db, _) = temp_db();
+        let (db, _dir) = temp_db();
         let c = db.create_conversation(None).unwrap();
         db.update_conversation(&c.id, Some("Borrow checker"), None, None).unwrap();
         let u = db.insert_message(&c.id, None, "user", "explain lifetimes please", None, &[]).unwrap();
@@ -2859,7 +2859,7 @@ mod tests {
     /// connection that is writing is not held up by the open, and every connection has a busy timeout.
     #[test]
     fn opening_current_triggers_is_not_a_write_and_the_connection_waits_a_known_time() {
-        let dir = std::env::temp_dir().join(format!("pb-open-{}", new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "open");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("db.sqlite");
         let first = Db::open(&path).unwrap();
@@ -2889,7 +2889,7 @@ mod tests {
     /// rewritten at the next start, and the change capture works after it.
     #[test]
     fn a_missing_or_changed_sync_trigger_is_put_right_at_open() {
-        let dir = std::env::temp_dir().join(format!("pb-open-fix-{}", new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "open-fix");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("db.sqlite");
         let db = Db::open(&path).unwrap();
@@ -2920,7 +2920,8 @@ mod tests {
 
     #[test]
     fn worker_provenance_migration_is_idempotent() {
-        let path = std::env::temp_dir().join(format!("pb-provenance-{}.sqlite", new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "provenance");
+        let path = dir.join("db.sqlite");
         {
             let conn = Connection::open(&path).unwrap();
             // The database as it was just before the provenance migration (later migrations run on open).
@@ -2949,7 +2950,8 @@ mod tests {
     /// row reaches peers (it shows up in `ops_since`).
     #[test]
     fn worker_provenance_backfill_migrates_existing_workers_and_syncs() {
-        let path = std::env::temp_dir().join(format!("pb-provenance-backfill-{}.sqlite", new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "provenance-backfill");
+        let path = dir.join("db.sqlite");
         {
             let conn = Connection::open(&path).unwrap();
             // The database as it was just before the provenance migration (later migrations run on open).
@@ -2971,7 +2973,7 @@ mod tests {
 
     #[test]
     fn migration_links_existing_messages_into_a_chain() {
-        let dir = std::env::temp_dir().join(format!("pb-db-{}", new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "db");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("db.sqlite");
         {

@@ -1263,10 +1263,9 @@ mod tests {
     use super::*;
     use crate::db::{Db, new_id};
 
-    fn temp_db() -> Db {
-        let dir = std::env::temp_dir().join(format!("pb-sync-{}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Db::open(&dir.join("db.sqlite")).unwrap()
+    fn temp_db() -> crate::test_support::InDir<Db> {
+        let dir = crate::test_support::TestDir::new("pb", "sync");
+        crate::test_support::InDir(Db::open(&dir.join("db.sqlite")).unwrap(), dir)
     }
 
     /// Send everything `from` has that `to` lacks.

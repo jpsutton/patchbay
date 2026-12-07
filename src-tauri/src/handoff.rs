@@ -440,7 +440,7 @@ fn restore_agent(dir: &Path, meta: &Meta, agent_home: &Path, target_cwd: &Path) 
 /// over), so nothing is silently lost. Returns the ref name.
 pub fn keep_orphaned_work(cwd: &Path, session_id: &str) -> Result<Option<String>> {
     let reference = format!("refs/patchbay/orphaned/{session_id}-{}", crate::db::now_ms());
-    let scratch = std::env::temp_dir().join(format!("pb-orphan-{}", crate::db::new_id()));
+    let scratch = std::env::temp_dir().join(format!("pb-orphan-{}", crate::db::new_id())); // pb-tmp-ok: product code, removed below
     std::fs::create_dir_all(&scratch)?;
     let r = snapshot(cwd, &reference, &scratch);
     let _ = std::fs::remove_dir_all(&scratch);
@@ -573,7 +573,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_background_process_holding_the_pipe_does_not_park_a_git_read() {
-        let dir = std::env::temp_dir().join(format!("pb-handoff-pipe-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "handoff-pipe");
         std::fs::create_dir_all(&dir).unwrap();
         let t = std::time::Instant::now();
         let out = git(&dir, &["-c", "alias.bg=!echo hi; sleep 8 &", "bg"]).unwrap();
@@ -607,7 +607,7 @@ mod tests {
 
     #[test]
     fn moves_uncommitted_work_to_another_checkout() {
-        let base = std::env::temp_dir().join(format!("pb-handoff-{}", crate::db::new_id()));
+        let base = crate::test_support::TestDir::new("pb", "handoff");
         let (src, dst, data) = (base.join("src"), base.join("dst"), base.join("data"));
         std::fs::create_dir_all(&src).unwrap();
         sh(&src, &["init", "-q", "-b", "main"]);
@@ -640,7 +640,7 @@ mod tests {
 
     #[test]
     fn refuses_a_dirty_target() {
-        let base = std::env::temp_dir().join(format!("pb-handoff-{}", crate::db::new_id()));
+        let base = crate::test_support::TestDir::new("pb", "handoff");
         let (src, dst, data) = (base.join("src"), base.join("dst"), base.join("data"));
         for d in [&src, &dst] {
             std::fs::create_dir_all(d).unwrap();
@@ -706,7 +706,7 @@ mod tests {
     /// normal staged file still packages at the same limit. pb-20261108-35.
     #[test]
     fn an_oversized_untracked_file_is_never_packaged() {
-        let base = std::env::temp_dir().join(format!("pb-handoff-oversize-{}", crate::db::new_id()));
+        let base = crate::test_support::TestDir::new("pb", "handoff-oversize");
         let (src, dst, data) = (base.join("src"), base.join("dst"), base.join("data"));
         std::fs::create_dir_all(&src).unwrap();
         sh(&src, &["init", "-q", "-b", "main"]);
@@ -768,7 +768,7 @@ mod tests {
     /// carries only what changed, and still packages. pb-20261108-35.
     #[test]
     fn repeat_transfers_stay_incremental_under_a_low_cap() {
-        let base = std::env::temp_dir().join(format!("pb-handoff-incremental-{}", crate::db::new_id()));
+        let base = crate::test_support::TestDir::new("pb", "handoff-incremental");
         let (src, dst, data) = (base.join("src"), base.join("dst"), base.join("data"));
         std::fs::create_dir_all(&src).unwrap();
         sh(&src, &["init", "-q", "-b", "main"]);
@@ -807,7 +807,7 @@ mod tests {
     #[test]
     fn sizes_many_objects_without_pipe_deadlock() {
         // More object names than both pipes hold: writing them all before reading hung a move.
-        let src = std::env::temp_dir().join(format!("pb-handoff-many-{}", crate::db::new_id()));
+        let src = crate::test_support::TestDir::new("pb", "handoff-many");
         std::fs::create_dir_all(&src).unwrap();
         sh(&src, &["init", "-q", "-b", "main"]);
         const N: usize = 12_000;
@@ -818,7 +818,7 @@ mod tests {
         sh(&src, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "many"]);
         let head = git(&src, &["rev-parse", "HEAD"]).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let dir = src.clone();
+        let dir = src.to_path_buf();
         std::thread::spawn(move || tx.send(shipped_objects(&dir, &head, &[]).map(|v| v.len())));
         let n = rx
             .recv_timeout(std::time::Duration::from_secs(60))

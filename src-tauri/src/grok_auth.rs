@@ -573,8 +573,8 @@ mod tests {
         std::fs::write(dir.join("auth.json"), serde_json::to_vec_pretty(&root).unwrap()).unwrap();
     }
 
-    fn temp_home() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("pb-grok-auth-{}", crate::db::new_id()));
+    fn temp_home() -> crate::test_support::TestDir {
+        let dir = crate::test_support::TestDir::new("pb", "grok-auth");
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -893,7 +893,7 @@ mod tests {
         let dir = temp_home();
         write_login(&dir, "stale", "spent-refresh", -1000);
         let lock = lock_blocking(&dir.join(LOCK_FILE_NAME), Duration::from_secs(1)).unwrap();
-        let writer_dir = dir.clone();
+        let writer_dir = dir.to_path_buf();
         let writer = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
             write_login(&writer_dir, "grok-rotated", "grok-refresh", 3_600_000);

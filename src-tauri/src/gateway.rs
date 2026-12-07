@@ -1165,7 +1165,7 @@ mod observer_tests {
             assert!(class_of_call(m, &Value::Null).is_none(), "{m} must stay unclassed");
         }
         // A scoped phone is refused an unclassed method, and `all` is not.
-        let dir = std::env::temp_dir().join(format!("pb-gw-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "gw");
         std::fs::create_dir_all(&dir).unwrap();
         let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
         assert!(scope_allows(&db, "p", &Scope::Own, "remote.future_method", &Value::Null).is_err());
@@ -1224,7 +1224,7 @@ mod observer_tests {
         allow.sort_unstable();
         assert_eq!(view, allow);
 
-        let dir = std::env::temp_dir().join(format!("pb-gw-view-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "gw-view");
         std::fs::create_dir_all(&dir).unwrap();
         let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
         let sid = db.create_code_session("/tmp", None, "claude-code", "default").unwrap().id;
@@ -1256,7 +1256,7 @@ mod observer_tests {
     /// outside the roots, or reached through `..`, is turned away before anything is forwarded.
     #[test]
     fn the_gateway_turns_a_folder_outside_the_roots_away_by_its_text() {
-        let dir = std::env::temp_dir().join(format!("pb-gw-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "gw");
         std::fs::create_dir_all(&dir).unwrap();
         let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
         let scope = Scope::Folders(vec!["/srv/proj".into()]);
@@ -1284,7 +1284,7 @@ mod observer_tests {
             "apply_session_role",
             "restart_session_with_role",
         ];
-        let dir = std::env::temp_dir().join(format!("pb-gw-roles-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "gw-roles");
         std::fs::create_dir_all(&dir).unwrap();
         let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
         for n in names {

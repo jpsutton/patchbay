@@ -22,7 +22,7 @@ use super::remote::{self as rmt, Live, Numbering, Ring};
 use super::secrets::{self, DataKey};
 use super::sync::{self, Applied, LocalDefaults, Op, VersionVector};
 use patchbay_mesh::scope::Scope;
-use super::wire::{EV_JOIN_REQUEST, EV_JOIN_RESOLVED, FEATURE_GATEWAY, FEATURE_OBSERVER, FEATURE_SCOPE_HOPS, FEATURE_SCOPES, FEATURE_SECRET_REMOVAL, Hello, JoinRequest, LinkReport, Msg, PROTOCOL_VERSION, enforces_scopes};
+use super::wire::{EV_JOIN_REQUEST, EV_JOIN_RESOLVED, FEATURE_GATEWAY, FEATURE_OBSERVER, FEATURE_SCOPE_HOPS, FEATURE_SCOPE_STRICT, FEATURE_SCOPES, FEATURE_SECRET_REMOVAL, Hello, JoinRequest, LinkReport, Msg, PROTOCOL_VERSION, enforces_scopes};
 use crate::db::{Db, now_ms};
 use crate::net_bind::{BindRetry, Binder};
 
@@ -132,10 +132,13 @@ struct State {
     /// dialed and was turned away, not merely that nothing happened.
     #[cfg(test)]
     legacy_refusals: u32,
-    /// This node announces everything a v0.29.0 build did but not `scope-hops` (tests): a computer that can hold a
+    /// This node announces what a v0.29.0 build did: no `scope-hops`, no `scope-strict` (tests): a computer that can hold a
     /// scoped phone as that release did, yet predates the host-side hop checks.
     #[cfg(test)]
     pre_hops: bool,
+    /// This node announces what 0.30.0 did: `scope-hops` but not `scope-strict` (tests).
+    #[cfg(test)]
+    v030: bool,
     /// How many phone sessions this node has started (tests): proof that a phone dialed, not merely that nothing happened.
     #[cfg(test)]
     phone_sessions: u32,
@@ -223,7 +226,7 @@ struct Sess {
     rtt: Option<u32>,
     /// Node that opened the connection (decides which of two simultaneous connections survives).
     opener: String,
-    /// Its Hello announced [`FEATURE_OBSERVER`] / [`FEATURE_SCOPES`]. A session without them must
+    /// Its Hello announced [`FEATURE_OBSERVER`] / [`enforces_scopes`] (`member-scopes` AND `scope-strict`). A session without them must
     /// never be sent an observer or scoped record, nor stay open once one exists (pb-20261204-13).
     observer_ok: bool,
     scopes_ok: bool,
@@ -237,7 +240,7 @@ struct Pending {
     role: Option<String>,
     /// Its Hello announced [`FEATURE_OBSERVER`]; checked again when it is approved.
     observer_ok: bool,
-    /// Its Hello announced [`FEATURE_SCOPES`] and [`FEATURE_SCOPE_HOPS`] ([`enforces_scopes`]); checked again when it is approved.
+    /// Its Hello announced [`FEATURE_SCOPES`] and [`FEATURE_SCOPE_STRICT`] ([`enforces_scopes`]); checked again when it is approved.
     scopes_ok: bool,
     /// Its Hello announced [`FEATURE_SECRET_REMOVAL`]; recorded when it is approved (it does not say Hello again).
     secret_removal_ok: bool,
@@ -735,7 +738,13 @@ impl Mesh {
         self.0.st.lock().unwrap().no_direct.insert(node.to_owned());
     }
 
-    /// Make this node announce everything but `scope-hops` from its next Hello on (tests).
+    /// Make this node announce what 0.30.0 did (scopes and scope-hops, not scope-strict) from its next Hello on (tests).
+    #[cfg(test)]
+    pub fn pretend_v030(&self, yes: bool) {
+        self.0.st.lock().unwrap().v030 = yes;
+    }
+
+    /// Make this node announce what v0.29.0 did (neither `scope-hops` nor `scope-strict`) from its next Hello on (tests).
     #[cfg(test)]
     pub fn pretend_pre_hops(&self, yes: bool) {
         self.0.st.lock().unwrap().pre_hops = yes;
@@ -1953,10 +1962,15 @@ impl Inner {
         }
         #[allow(unused_mut)]
         let mut f: Vec<String> =
-            [FEATURE_GATEWAY, FEATURE_OBSERVER, FEATURE_SCOPES, FEATURE_SCOPE_HOPS, FEATURE_SECRET_REMOVAL].map(str::to_owned).into();
+            [FEATURE_GATEWAY, FEATURE_OBSERVER, FEATURE_SCOPES, FEATURE_SCOPE_HOPS, FEATURE_SCOPE_STRICT, FEATURE_SECRET_REMOVAL].map(str::to_owned).into();
         #[cfg(test)]
-        if self.st.lock().unwrap().pre_hops {
-            f.retain(|x| x.as_str() != FEATURE_SCOPE_HOPS);
+        {
+            let st = self.st.lock().unwrap();
+            if st.pre_hops {
+                f.retain(|x| x.as_str() != FEATURE_SCOPE_HOPS && x.as_str() != FEATURE_SCOPE_STRICT);
+            } else if st.v030 {
+                f.retain(|x| x.as_str() != FEATURE_SCOPE_STRICT);
+            }
         }
         f
     }

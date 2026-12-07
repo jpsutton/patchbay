@@ -366,10 +366,9 @@ mod tests {
     use super::*;
     use patchbay_mesh::keys::Identity;
 
-    fn temp_db() -> Db {
-        let dir = std::env::temp_dir().join(format!("pb-members-{}", crate::db::new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Db::open(&dir.join("db.sqlite")).unwrap()
+    fn temp_db() -> crate::test_support::InDir<Db> {
+        let dir = crate::test_support::TestDir::new("pb", "members");
+        crate::test_support::InDir(Db::open(&dir.join("db.sqlite")).unwrap(), dir)
     }
 
     fn chain() -> Vec<Member> {

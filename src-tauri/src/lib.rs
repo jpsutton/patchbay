@@ -944,9 +944,9 @@ async fn import_claude_sessions(state: &AppState, ids: Vec<String>, agent: Optio
 #[cfg(test)]
 #[test]
 fn create_code_session_local_applies_explicit_permission_mode() {
-    let dir = std::env::temp_dir().join(format!("pb-seat-mode-{}", db::new_id()));
+    let dir = crate::test_support::TestDir::new("pb", "seat-mode");
     std::fs::create_dir_all(&dir).unwrap();
-    let state = open_state(dir.clone(), std::sync::Arc::new(|_: &str, _: serde_json::Value| {})).unwrap();
+    let state = open_state(dir.to_path_buf(), std::sync::Arc::new(|_: &str, _: serde_json::Value| {})).unwrap();
     let cwd = dir.to_string_lossy();
     let auto = create_code_session_local(&state, &cwd, None, Some("opencode".into()), Some("auto")).unwrap();
     assert_eq!(auto.permission_mode, "auto");
@@ -5262,8 +5262,8 @@ fn only_the_overlay_identifier_is_scoped_away_from_the_live_folder() {
 #[cfg(test)]
 #[test]
 fn opening_a_state_on_a_non_default_folder_sets_the_keychain_scope() {
-    let dir = std::env::temp_dir().join(format!("pb-scope-open-{}", db::new_id()));
-    let state = open_state(dir.clone(), std::sync::Arc::new(|_: &str, _: serde_json::Value| {})).unwrap();
+    let dir = crate::test_support::TestDir::new("pb", "scope-open");
+    let state = open_state(dir.to_path_buf(), std::sync::Arc::new(|_: &str, _: serde_json::Value| {})).unwrap();
     assert!(matches!(providers::keyring_scope_for_tests(), Some(Some(_))), "{:?}", providers::keyring_scope_for_tests());
     drop(state);
     let _ = std::fs::remove_dir_all(dir);

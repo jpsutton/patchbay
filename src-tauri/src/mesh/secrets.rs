@@ -405,12 +405,8 @@ mod tests {
 
     #[test]
     fn provider_key_moves_between_nodes() {
-        let dir = |n: &str| {
-            let d = std::env::temp_dir().join(format!("pb-sec-{n}-{}", crate::db::new_id()));
-            std::fs::create_dir_all(&d).unwrap();
-            d.join("db.sqlite")
-        };
-        let (a, b) = (Db::open(&dir("a")).unwrap(), Db::open(&dir("b")).unwrap());
+        let (dir_a, dir_b) = (crate::test_support::TestDir::new("pb", "sec-a"), crate::test_support::TestDir::new("pb", "sec-b"));
+        let (a, b) = (Db::open(&dir_a.join("db.sqlite")).unwrap(), Db::open(&dir_b.join("db.sqlite")).unwrap());
         let (ka, kb) = (MemKeyStore::default(), MemKeyStore::default());
         let dk = DataKey { generation: 1, key: random32() };
         let p = crate::db::Provider {
@@ -438,10 +434,9 @@ mod tests {
 
     // ---- pb-20261204-10: removal markers ----
 
-    fn temp_db(n: &str) -> Db {
-        let d = std::env::temp_dir().join(format!("pb-sec-{n}-{}", crate::db::new_id()));
-        std::fs::create_dir_all(&d).unwrap();
-        Db::open(&d.join("db.sqlite")).unwrap()
+    fn temp_db(n: &str) -> crate::test_support::InDir<Db> {
+        let d = crate::test_support::TestDir::new("pb", &format!("sec-{n}"));
+        crate::test_support::InDir(Db::open(&d.join("db.sqlite")).unwrap(), d)
     }
 
     fn provider(db: &Db, id: &str) {

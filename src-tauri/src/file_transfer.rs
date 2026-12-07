@@ -382,7 +382,7 @@ mod tests {
 
     #[tokio::test]
     async fn reserve_never_overwrites() {
-        let dir = std::env::temp_dir().join(format!("pb-ft-{}", uuid::Uuid::new_v4().simple()));
+        let dir = crate::test_support::TestDir::new("pb", "ft");
         std::fs::create_dir_all(&dir).unwrap();
         let (a, _) = reserve(&dir, "a.txt").await.unwrap();
         let (b, _) = reserve(&dir, "a.txt").await.unwrap();
@@ -402,7 +402,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_chunk_goes_only_to_the_node_it_was_offered_to() {
-        let path = std::env::temp_dir().join(format!("pb-ft-{}.bin", uuid::Uuid::new_v4().simple()));
+        let dir = crate::test_support::TestDir::new("pb", "ft");
+        let path = dir.join("offer.bin");
         std::fs::write(&path, b"hello").unwrap();
         let token = register_offer(path.clone(), "node-b");
         let p = json!({ "token": token, "offset": 0 });

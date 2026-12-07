@@ -621,7 +621,7 @@ mod tests {
     /// still needs permission.
     #[tokio::test]
     async fn may_read_keeps_the_session_readable_and_the_symlink_escape_out() {
-        let base = std::env::temp_dir().join(format!("pb-mayread-{}", uuid::Uuid::new_v4()));
+        let base = crate::test_dir::TestDir::new("mayread");
         let cwd = base.join("work");
         let data = base.join("data");
         let id = "0b91d1a5-9d5e-4a2b-8c3f-1e2d3c4b5a69";
@@ -670,8 +670,8 @@ mod tests {
                 std::fs::remove_dir_all(&self.0).ok();
             }
         }
-        let base = std::env::temp_dir().join(format!("pb-protect-{}", uuid::Uuid::new_v4()));
-        let _cleanup = Cleanup(base.clone());
+        let base = crate::test_dir::TestDir::new("protect");
+        let _cleanup = Cleanup(base.to_path_buf());
         let (cwd, data) = (base.join("work"), base.join("data"));
         let wt = data.join("agent").join("worktrees").join("a-1");
         std::fs::create_dir_all(&cwd).unwrap();
@@ -780,7 +780,7 @@ mod tests {
     /// directory asks first, however the path is spelled.
     #[tokio::test]
     async fn may_read_refuses_what_lies_outside_the_working_directory() {
-        let base = std::env::temp_dir().join(format!("pb-mayread-out-{}", uuid::Uuid::new_v4()));
+        let base = crate::test_dir::TestDir::new("mayread-out");
         let cwd = base.join("work");
         let data = base.join("data");
         let id = "0b91d1a5-9d5e-4a2b-8c3f-1e2d3c4b5a6a";

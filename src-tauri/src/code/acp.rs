@@ -1165,7 +1165,7 @@ mod tool_call_tests {
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         use std::time::{Duration, Instant};
 
-        let dir = std::env::temp_dir().join(format!("pb-acp-starting-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "acp-starting");
         std::fs::create_dir_all(&dir).unwrap();
         let pgid = Arc::new(AtomicU32::new(0));
         let group_stop_failed = Arc::new(AtomicBool::new(false));
@@ -1187,8 +1187,8 @@ mod tool_call_tests {
                 scrub_git_env: false,
                 launched_as_worker: false,
             },
-            cwd: dir.clone(),
-            data_dir: dir.clone(),
+            cwd: dir.to_path_buf(),
+            data_dir: dir.to_path_buf(),
             resume: None,
             pending: Arc::default(),
             questions: Arc::default(),
@@ -1237,7 +1237,7 @@ mod tool_call_tests {
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         let program = "/nonexistent-pb-decoy/codex-acp";
         crate::test_support::expect_refusal(program);
-        let dir = std::env::temp_dir().join(format!("pb-acp-refused-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "acp-refused");
         std::fs::create_dir_all(&dir).unwrap();
         let pgid = Arc::new(AtomicU32::new(0));
         let errors: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
@@ -1265,8 +1265,8 @@ mod tool_call_tests {
                 scrub_git_env: false,
                 launched_as_worker: false,
             },
-            cwd: dir.clone(),
-            data_dir: dir.clone(),
+            cwd: dir.to_path_buf(),
+            data_dir: dir.to_path_buf(),
             resume: None,
             pending: Arc::default(),
             questions: Arc::default(),
@@ -1290,7 +1290,7 @@ mod tool_call_tests {
     #[test]
     fn stop_kills_agent_group_before_restart_gate_can_run() {
         use std::os::unix::process::CommandExt;
-        let dir = std::env::temp_dir().join(format!("pb-acp-group-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "acp-group");
         std::fs::create_dir_all(&dir).unwrap();
         let marker = dir.join("late-marker");
         let mut command = std::process::Command::new("/bin/sh");
@@ -1351,7 +1351,7 @@ mod tool_call_tests {
         let client = UiClient {
             sink: Arc::new(|_| {}),
             code_session_id: "c".into(),
-            data_dir: std::env::temp_dir().join("pb-acp-test-no-teams"),
+            data_dir: std::env::temp_dir().join("acp-test-no-teams"),
             pending: Arc::default(),
             questions: Arc::default(),
             auto_approve: Arc::new(|_, _| None),
@@ -1505,7 +1505,7 @@ mod tool_call_tests {
         let client = UiClient {
             sink,
             code_session_id: "c".into(),
-            data_dir: std::env::temp_dir().join("pb-acp-test-no-teams"),
+            data_dir: std::env::temp_dir().join("acp-test-no-teams"),
             pending,
             questions: Arc::default(),
             auto_approve: Arc::new(|_, _| None),
@@ -1523,7 +1523,7 @@ mod tool_call_tests {
 
     #[test]
     fn native_worker_auto_mode_floor_keeps_protected_edits_and_shell_pending() {
-        let dir = std::env::temp_dir().join(format!("pb-native-auto-floor-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "native-auto-floor");
         std::fs::create_dir_all(&dir).unwrap();
         let cwd = dir.join("worktree");
         std::fs::create_dir_all(cwd.join(".claude")).unwrap();
@@ -1536,7 +1536,7 @@ mod tool_call_tests {
         let pending: PendingPermissions = Arc::default();
         let sink_events = events.clone();
         let sink: Sink = Arc::new(move |env| sink_events.lock().unwrap().push(env.event));
-        let data_dir = dir.clone();
+        let data_dir = dir.to_path_buf();
         let session_id = session.id.clone();
         let session_cwd = cwd.to_string_lossy().into_owned();
         let auto_db = db.clone();
@@ -1549,7 +1549,7 @@ mod tool_call_tests {
         let client = UiClient {
             sink,
             code_session_id: session.id.clone(),
-            data_dir: dir.clone(),
+            data_dir: dir.to_path_buf(),
             pending: pending.clone(),
             questions: Arc::default(),
             auto_approve,
@@ -4495,7 +4495,7 @@ for line in sys.stdin:
     #[cfg(unix)]
     fn stop_fake_during_startup(flags: &[&str], approvals: ApprovalSetup) {
         use std::time::{Duration, Instant};
-        let dir = std::env::temp_dir().join(format!("pb-acp-startup-rpc-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "acp-startup-rpc");
         let mut fake_flags = flags.to_vec();
         fake_flags.push("--no-methods");
         let Some((_events, tx, thread)) = spawn_fake_agent_full(&dir, &fake_flags, "", Default::default(), approvals) else {
@@ -4666,7 +4666,7 @@ for line in sys.stdin:
     #[test]
     fn prompt_then_shutdown_during_initialize_never_reaches_agent() {
         use std::time::Instant;
-        let dir = std::env::temp_dir().join(format!("pb-acp-startup-shutdown-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "acp-startup-shutdown");
         let Some((_events, tx, thread)) = spawn_fake_agent_full(&dir, &["--no-methods", "--startup-init-hang"], "", Default::default(), Default::default()) else {
             panic!("Python is required for the fake ACP child test");
         };
@@ -4745,7 +4745,7 @@ for line in sys.stdin:
 
     #[test]
     fn sign_in_then_start_the_session() {
-        let dir = std::env::temp_dir().join(format!("pb-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "auth");
         let Some((events, tx, thread)) = spawn_fake_agent(&dir) else {
             eprintln!("skipped: no python");
             return;
@@ -4784,7 +4784,7 @@ for line in sys.stdin:
 
     #[test]
     fn sign_in_again_when_a_prompt_is_refused() {
-        let dir = std::env::temp_dir().join(format!("pb-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "auth");
         let Some((events, tx, thread)) = spawn_fake_agent(&dir) else {
             eprintln!("skipped: no python");
             return;
@@ -4830,7 +4830,7 @@ for line in sys.stdin:
     /// announces the change itself: a window attaching later replays the last config.
     #[test]
     fn a_legacy_model_or_mode_change_is_announced() {
-        let dir = std::env::temp_dir().join(format!("pb-legacy-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "legacy");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--legacy-config"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -4869,7 +4869,7 @@ for line in sys.stdin:
     #[test]
     fn a_config_option_cannot_pick_a_hidden_mode() {
         use crate::code::agents::{AgentKind, ApprovalSetup};
-        let dir = std::env::temp_dir().join(format!("pb-cfgmode-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "cfgmode");
         let approvals = ApprovalSetup::for_agent(AgentKind::ClaudeCode);
         assert!(approvals.hide_modes.contains(&"bypassPermissions"));
         let Some((events, tx, thread)) =
@@ -4896,7 +4896,7 @@ for line in sys.stdin:
 
     #[test]
     fn refused_prompt_without_methods_shows_the_login_hint() {
-        let dir = std::env::temp_dir().join(format!("pb-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "auth");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "Run `fake login`.") else {
             eprintln!("skipped: no python");
             return;
@@ -4924,7 +4924,7 @@ for line in sys.stdin:
     /// succeeds without an error entry once the agent answers.
     #[test]
     fn a_retriable_transport_drop_is_retried() {
-        let dir = std::env::temp_dir().join(format!("pb-retry-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "retry");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -4955,7 +4955,7 @@ for line in sys.stdin:
     /// Exhausted transport retries surface a clear error; the session stays up for a later prompt.
     #[test]
     fn exhausted_transport_retries_keep_the_session() {
-        let dir = std::env::temp_dir().join(format!("pb-retry-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "retry");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5014,7 +5014,7 @@ for line in sys.stdin:
     /// asks for a sign-in, with the reason minus "Internal error:"; other internal errors don't.
     #[test]
     fn internal_error_with_an_auth_error_kind_asks_for_a_sign_in() {
-        let dir = std::env::temp_dir().join(format!("pb-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "auth");
         let Some((events, tx, thread)) = spawn_fake_agent(&dir) else {
             eprintln!("skipped: no python");
             return;
@@ -5051,7 +5051,7 @@ for line in sys.stdin:
     /// restarted agent starts its session without asking.
     #[test]
     fn terminal_sign_in_then_restart() {
-        let dir = std::env::temp_dir().join(format!("pb-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "auth");
         let Some((events, tx, thread)) = spawn_fake_agent(&dir) else {
             eprintln!("skipped: no python");
             return;
@@ -5084,7 +5084,7 @@ for line in sys.stdin:
 
     #[test]
     fn stopping_while_waiting_for_sign_in_exits_cleanly() {
-        let dir = std::env::temp_dir().join(format!("pb-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "auth");
         let Some((events, tx, thread)) = spawn_fake_agent(&dir) else {
             eprintln!("skipped: no python");
             return;
@@ -5178,7 +5178,7 @@ for line in sys.stdin:
 
     #[test]
     fn steering_joins_the_running_turn() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--steering"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5212,7 +5212,7 @@ for line in sys.stdin:
 
     #[test]
     fn a_refused_steer_waits_for_the_next_turn() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--steering"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5239,7 +5239,7 @@ for line in sys.stdin:
 
     #[test]
     fn prompts_mid_turn_wait_without_steering() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5275,7 +5275,7 @@ for line in sys.stdin:
     /// A non-steering agent can pull a queued peer message mid-turn so it never becomes the next turn.
     #[test]
     fn accept_queued_agent_message_mid_turn() {
-        let dir = std::env::temp_dir().join(format!("pb-accept-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "accept");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5334,7 +5334,7 @@ for line in sys.stdin:
     /// the composer. Restoring the old drain-on-Cancel turns this red (the List assertion).
     #[test]
     fn stopping_keeps_peer_messages_and_the_next_turns_deliver_them() {
-        let dir = std::env::temp_dir().join(format!("pb-keep-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "keep");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5403,7 +5403,7 @@ for line in sys.stdin:
     /// peers over for pre-stop notices while leaving user prompts alone.
     #[test]
     fn unqueue_and_drain_report_peers_for_notices() {
-        let dir = std::env::temp_dir().join(format!("pb-drain-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "drain");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5451,7 +5451,7 @@ for line in sys.stdin:
 
 #[test]
     fn stopping_hands_back_the_queue() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5523,7 +5523,7 @@ for line in sys.stdin:
     /// to `on_code_event`, which tells its sender.
     #[test]
     fn shutdown_tells_the_queue_before_the_loop_ends() {
-        let dir = std::env::temp_dir().join(format!("pb-shutdown-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "shutdown");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5549,7 +5549,7 @@ for line in sys.stdin:
     /// tells the window and the sender before the loop goes.
     #[test]
     fn a_crash_tells_the_queue_before_the_loop_goes() {
-        let dir = std::env::temp_dir().join(format!("pb-crash-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "crash");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5577,7 +5577,7 @@ for line in sys.stdin:
     /// queue is silent.
     #[test]
     fn a_closed_command_channel_tells_the_queue_too() {
-        let dir = std::env::temp_dir().join(format!("pb-channel-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "channel");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5605,7 +5605,7 @@ for line in sys.stdin:
 
     #[test]
     fn force_send_cancels_the_turn_instead_of_steering() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--steering"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5639,7 +5639,7 @@ for line in sys.stdin:
     /// where `session/cancel` kills it: a forced send steers there and the turn is not cancelled.
     #[test]
     fn force_send_steers_where_that_backgrounds_tools() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let ext = crate::code::agents::Extensions { force_steers: true, ..Default::default() };
         let Some((events, tx, thread)) = spawn_fake_agent_ext(&dir, &["--no-methods", "--steering"], "", ext) else {
             eprintln!("skipped: no python");
@@ -5661,7 +5661,7 @@ for line in sys.stdin:
 
     #[test]
     fn send_now_jumps_the_queue() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5689,7 +5689,7 @@ for line in sys.stdin:
     /// comes back: the steered message went down with the turn, so it goes again.
     #[test]
     fn a_steer_cut_off_by_a_forced_send_goes_again() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--steering"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5733,7 +5733,7 @@ for line in sys.stdin:
     /// message goes next, as a prompt of its own.
     #[test]
     fn send_now_takes_a_steered_message_out_of_the_turn() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--steering"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5767,7 +5767,7 @@ for line in sys.stdin:
     /// turn's tracking and the transcript drops it, without touching the turn.
     #[test]
     fn unqueue_retracts_a_steered_message() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--steering"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5802,7 +5802,7 @@ for line in sys.stdin:
     /// putting the message back in the queue to send again.
     #[test]
     fn a_retracted_message_stays_gone_when_the_agents_late_answer_arrives() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--steering"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5844,7 +5844,7 @@ for line in sys.stdin:
     /// turn ended): the button says so instead of doing nothing.
     #[test]
     fn send_now_says_so_when_the_message_is_no_longer_waiting() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5865,7 +5865,7 @@ for line in sys.stdin:
     /// while a message the agent refused to steer (so it queued) still goes in on Send now.
     #[test]
     fn send_now_says_so_on_a_force_steers_host_that_cannot_take_the_message_out() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let ext = crate::code::agents::Extensions { force_steers: true, ..Default::default() };
         let Some((events, tx, thread)) = spawn_fake_agent_ext(&dir, &["--no-methods", "--steering"], "", ext) else {
             eprintln!("skipped: no python");
@@ -5903,7 +5903,7 @@ for line in sys.stdin:
     /// a plain prompt waits behind the forced one instead of steering into it.
     #[test]
     fn a_prompt_during_a_forced_cancel_waits() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let flags = ["--no-methods", "--steering", "--slow-cancel"];
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &flags, "") else {
             eprintln!("skipped: no python");
@@ -5927,7 +5927,7 @@ for line in sys.stdin:
     /// the turn gets one cancel however many pile up behind it.
     #[test]
     fn forced_sends_keep_their_order() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--slow-cancel"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5956,7 +5956,7 @@ for line in sys.stdin:
     /// once the turn ends.
     #[test]
     fn a_slow_cancel_gets_a_notice_and_the_forced_send_still_goes() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--late-cancel"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5987,7 +5987,7 @@ for line in sys.stdin:
 
     #[test]
     fn grok_interjects_text_and_queues_files() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let ext = crate::code::agents::Extensions { interject: true, ..Default::default() };
         let Some((events, tx, thread)) = spawn_fake_agent_ext(&dir, &["--no-methods", "--interject"], "", ext) else {
             eprintln!("skipped: no python");
@@ -6013,7 +6013,7 @@ for line in sys.stdin:
 
     #[test]
     fn subagents_advertised_and_kept_out_of_the_transcript() {
-        let dir = std::env::temp_dir().join(format!("pb-subagent-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "subagent");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -6030,7 +6030,7 @@ for line in sys.stdin:
 
     #[test]
     fn undecodable_frames_reach_the_ui() {
-        let dir = std::env::temp_dir().join(format!("pb-odd-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "odd");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -6102,7 +6102,7 @@ for line in sys.stdin:
     /// stays in the transcript's error and nowhere else.
     #[test]
     fn a_usage_limit_error_becomes_a_structured_turn_failed_event() {
-        let dir = std::env::temp_dir().join(format!("pb-limit-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "limit");
         let Some((events, tx, thread)) = spawn_fake_agent(&dir) else {
             eprintln!("skipped: no python");
             return;

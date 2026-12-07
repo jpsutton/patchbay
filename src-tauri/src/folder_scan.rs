@@ -381,15 +381,14 @@ mod tests {
     use super::*;
 
     /// A fresh folder with the given files in it.
-    fn folder(files: &[(&str, &[u8])]) -> std::path::PathBuf {
+    fn folder(files: &[(&str, &[u8])]) -> crate::test_support::TestDir {
         // Canonical on Unix (macOS keeps `/var` as a link): a test that checks the way to a link target must
         // not start from a path that is itself reached through a link.
         #[cfg(unix)]
         let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
         #[cfg(not(unix))]
         let base = std::env::temp_dir();
-        let dir = base.join(format!("pb-folder-scan-{}", crate::db::new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_support::TestDir::under(&base, "pb", "folder-scan");
         for (name, body) in files {
             std::fs::write(dir.join(name), body).unwrap();
         }
@@ -744,9 +743,9 @@ IconResource=\\203.0.113.1\x.ico,0
             cmd(&["attrib", "+s", "+h", &link.display().to_string(), "/L"]);
         }
 
-        fn local_folder(name: &str, ini: Option<&[u8]>) -> std::path::PathBuf {
-            let dir = folder(&[]);
-            let sub = dir.join(name);
+        /// A folder `name` under `store`, which the test keeps alive (the folder goes with it) and does not scan.
+        fn local_folder(store: &Path, name: &str, ini: Option<&[u8]>) -> std::path::PathBuf {
+            let sub = store.join(name);
             std::fs::create_dir(&sub).unwrap();
             if let Some(ini) = ini {
                 std::fs::write(sub.join("desktop.ini"), ini).unwrap();
@@ -758,9 +757,10 @@ IconResource=\\203.0.113.1\x.ico,0
         fn a_legacy_system_hidden_junction_does_not_refuse_a_reveal() {
             // Home, `C:\`, Documents: System+Hidden junctions to clean local folders.
             let holder = folder(&[("notes.txt", b"x")]);
-            legacy_junction(&holder.join("Application Data"), &local_folder("real", Some(CLEAN_INI)));
-            legacy_junction(&holder.join("Documents and Settings"), &local_folder("none", None));
-            let gone = local_folder("gone", None);
+            let store = folder(&[]);
+            legacy_junction(&holder.join("Application Data"), &local_folder(&store, "real", Some(CLEAN_INI)));
+            legacy_junction(&holder.join("Documents and Settings"), &local_folder(&store, "none", None));
+            let gone = local_folder(&store, "gone", None);
             legacy_junction(&holder.join("Dangling"), &gone);
             std::fs::remove_dir(&gone).unwrap();
             assert_eq!(refuse_reason(&holder), None);
@@ -769,11 +769,12 @@ IconResource=\\203.0.113.1\x.ico,0
         #[test]
         fn a_marked_junction_to_a_target_with_a_remote_desktop_ini_refuses() {
             let holder = folder(&[]);
-            legacy_junction(&holder.join("Planted"), &local_folder("real", Some(REMOTE_INI)));
+            let store = folder(&[]);
+            legacy_junction(&holder.join("Planted"), &local_folder(&store, "real", Some(REMOTE_INI)));
             assert!(refuse_reason(&holder).is_some_and(|w| w.contains("planted/desktop.ini names another machine")));
             // An unmarked junction is not followed.
             let plain = folder(&[]);
-            cmd(&["mklink", "/J", &plain.join("Plain").display().to_string(), &local_folder("real", Some(REMOTE_INI)).display().to_string()]);
+            cmd(&["mklink", "/J", &plain.join("Plain").display().to_string(), &local_folder(&store, "real2", Some(REMOTE_INI)).display().to_string()]);
             assert_eq!(refuse_reason(&plain), None);
         }
 
@@ -828,8 +829,9 @@ IconResource=\\203.0.113.1\x.ico,0
         #[test]
         fn a_marked_junction_to_another_junction_refuses() {
             let holder = folder(&[]);
-            let second = folder(&[]).join("second");
-            cmd(&["mklink", "/J", &second.display().to_string(), &local_folder("real", Some(CLEAN_INI)).display().to_string()]);
+            let store = folder(&[]);
+            let second = store.join("second");
+            cmd(&["mklink", "/J", &second.display().to_string(), &local_folder(&store, "real", Some(CLEAN_INI)).display().to_string()]);
             legacy_junction(&holder.join("Chain"), &second);
             assert!(refuse_reason(&holder).is_some_and(|w| w.contains("marked link to another link")));
         }
@@ -889,7 +891,8 @@ IconResource=\\203.0.113.1\x.ico,0
 
     #[test]
     fn a_folder_that_cannot_be_listed_refuses() {
-        let missing = std::env::temp_dir().join(format!("pb-folder-scan-missing-{}", crate::db::new_id()));
+        let base = crate::test_support::TestDir::new("pb", "folder-scan-missing");
+        let missing = base.join("gone");
         assert!(refuse_reason(&missing).is_some_and(|w| w.contains("could not scan")));
         // A file where the folder should be.
         let dir = folder(&[("plain.txt", b"x")]);

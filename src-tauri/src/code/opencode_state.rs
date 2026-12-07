@@ -648,7 +648,7 @@ mod tests {
 
     #[test]
     fn the_database_is_opened_read_only() {
-        let dir = std::env::temp_dir().join(format!("pb-oc-ro-{}", std::process::id()));
+        let dir = crate::test_support::TestDir::new("pb", "oc-ro");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("opencode.db");
         let _ = std::fs::remove_file(&path);

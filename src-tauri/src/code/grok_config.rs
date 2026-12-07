@@ -227,7 +227,7 @@ mod tests {
 
     #[test]
     fn renders_model_params() {
-        let dir = std::env::temp_dir().join(format!("pb-gc-{}", std::process::id()));
+        let dir = crate::test_support::TestDir::new("pb", "gc");
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(&dir.join("db.sqlite")).unwrap();
         db.upsert_provider(
@@ -299,7 +299,7 @@ mod tests {
 
     #[test]
     fn invalid_stored_params_refuse_grok_session_and_are_omitted() {
-        let dir = std::env::temp_dir().join(format!("pb-gc-invalid-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "gc-invalid");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("db.sqlite");
         let db = Db::open(&path).unwrap();
@@ -346,7 +346,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_grok_login_provider_gets_its_token_in_the_environment() {
-        let dir = std::env::temp_dir().join(format!("pb-gc-grok-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "gc-grok");
         let home = dir.join("grok-home");
         std::fs::create_dir_all(&home).unwrap();
         let login = serde_json::json!({ "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828": {
