@@ -12,7 +12,7 @@ mod sse;
 mod types;
 pub mod wire;
 
-pub use chatgpt::{ChatgptClient, ChatgptModel};
+pub use chatgpt::{Bearer, ChatgptClient, ChatgptModel};
 pub use client::{Client, Config, normalized_server, require_google_https};
 pub use diag::url_for_errors;
 pub use types::*;
