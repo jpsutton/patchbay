@@ -841,7 +841,7 @@ async fn token_from(dir: &Path, setting: Option<&str>) -> Result<String> {
         if stored.expires_at > now_ms() + 30_000 {
             return Ok(stored.access_token);
         }
-        anyhow::bail!("this Claude login is too large for Patchbay to refresh safely (even as command arguments); run `claude` once to refresh it");
+        anyhow::bail!("Patchbay couldn't renew your Claude sign-in: it is too big to save back to the macOS Keychain. {SIGNIN_HELP}");
     }
     let tokens = refresh_http(&refresh).await?;
     let expires_at_ms = now_ms() + tokens.expires_in.saturating_mul(1000);
@@ -853,6 +853,9 @@ async fn token_from(dir: &Path, setting: Option<&str>) -> Result<String> {
 
 /// Write a rotated login back. On failure keep it, so the next refresh uses its refresh token
 /// instead of the spent one in the store, and the next token read retries the save.
+/// What to do when Patchbay cannot renew or save the Claude sign-in; ends every such message.
+pub(crate) const SIGNIN_HELP: &str = "Run `claude` in a terminal once to sign in again, or use an Anthropic API key instead.";
+
 async fn save(dir: &Path, store: &Store, root: Value, spent: &str, access: &str, refresh: &str, expires_at: i64) {
     if let Err(e) = store.write(root, spent, access, refresh, expires_at).await {
         tracing::warn!("Claude login refreshed but not saved, kept in memory for a retry: {e:#}");
@@ -1653,7 +1656,7 @@ mod tests {
         FAKE_KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner()).insert(service.clone(), big(now_ms() - 1000));
         let e = access_token(dir.to_str()).await.unwrap_err().to_string();
         unsafe { std::env::remove_var("PATCHBAY_CLAUDE_TOKEN_URL") };
-        assert!(e.contains("too large for Patchbay to refresh safely") && e.contains("`claude`"), "{e}");
+        assert_eq!(e, "Patchbay couldn't renew your Claude sign-in: it is too big to save back to the macOS Keychain. Run `claude` in a terminal once to sign in again, or use an Anthropic API key instead.");
         assert!(matches!(listener.accept(), Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock), "the token endpoint was reached");
         FAKE_KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner()).remove(&service);
         clear_cache();

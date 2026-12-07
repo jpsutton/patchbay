@@ -14,6 +14,7 @@ use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 
 use super::{
+    SIGNIN_HELP,
     Candidates, ClaudeAiOauth, KeychainLogin, note_keychain_choice, parse_oauth, read_candidates, rotate_login,
 };
 
@@ -229,8 +230,7 @@ fn security_write(bin: &Path, service: &str, account: &str, secret: &str, wait: 
     let line = command_line(quotable("account", account)?, quotable("service", service)?, &hex_secret);
     ensure!(
         line.len() <= ARGV_LIMIT,
-        "the Claude login is too large to hand to the security tool even as arguments ({} bytes)",
-        line.len()
+        "Patchbay couldn't save your renewed Claude sign-in: it is too big to save to the macOS Keychain. {SIGNIN_HELP}"
     );
     let out = if line.len() <= SECURITY_LINE_LIMIT {
         run_security(bin, &["-i"], Some(line.as_bytes()), wait)?
@@ -239,7 +239,7 @@ fn security_write(bin: &Path, service: &str, account: &str, secret: &str, wait: 
     };
     ensure!(
         out.status.success(),
-        "security exited with {}: {}",
+        "Patchbay couldn't save your renewed Claude sign-in: the macOS `security` tool refused it (security exited with {}: {}). {SIGNIN_HELP}",
         out.status.code().map_or("a signal".into(), |c| c.to_string()),
         first_line(&out.stderr)
     );
@@ -267,8 +267,8 @@ fn security_update(
         return Ok(()); // nothing changed: the item is not touched, so its access list cannot be either
     }
     security_write(bin, service, account, &updated, left())?;
-    let stored = security_read(bin, service, account, left())?.with_context(|| format!("Keychain item {service} not found after the write"))?;
-    ensure!(stored == updated, "Keychain item {service} does not hold the saved login after the write");
+    let stored = security_read(bin, service, account, left())?.unwrap_or_default();
+    ensure!(stored == updated, "Patchbay saved your renewed Claude sign-in, but the macOS Keychain does not show it afterwards. {SIGNIN_HELP}");
     Ok(())
 }
 
@@ -645,7 +645,7 @@ mod tests {
         let fake = FakeSecurity::new(Some(&login("OLD-REFRESH")), 1, false, "security: boom");
         let e = security_update(&fake.bin, FAKE_ITEM, "alice", "OLD-REFRESH", "NEW-ACCESS-SECRET", "NEW-REFRESH-SECRET", 99).unwrap_err();
         let text = format!("{e:#}");
-        assert!(text.contains("exited with 1") && text.contains("boom"), "{text}");
+        assert_eq!(text, "Patchbay couldn't save your renewed Claude sign-in: the macOS `security` tool refused it (security exited with 1: security: boom). Run `claude` in a terminal once to sign in again, or use an Anthropic API key instead.");
         assert!(!text.contains("NEW-") && !text.contains("OLD-"), "no secret in the error: {text}");
     }
 
@@ -654,7 +654,7 @@ mod tests {
     fn a_write_security_accepted_but_did_not_apply_is_caught_by_the_read_back() {
         let fake = FakeSecurity::new(Some(&login("OLD-REFRESH")), 0, false, "");
         let e = security_update(&fake.bin, FAKE_ITEM, "alice", "OLD-REFRESH", "NEW-ACCESS-SECRET", "NEW-REFRESH-SECRET", 99).unwrap_err();
-        assert!(e.to_string().contains("does not hold the saved login"), "{e:#}");
+        assert_eq!(e.to_string(), READBACK_MSG);
     }
 
     /// The spent-token merge guard is unchanged: an item that no longer holds the spent refresh token is not written.
@@ -685,6 +685,8 @@ mod tests {
         let plain = FakeSecurity::new(Some(&format!("{json}\n")), 0, true, "");
         assert_eq!(security_read(&plain.bin, FAKE_ITEM, "alice", Duration::from_secs(5)).unwrap().as_deref(), Some(json.as_str()), "a trailing newline is dropped");
     }
+
+    const READBACK_MSG: &str = "Patchbay saved your renewed Claude sign-in, but the macOS Keychain does not show it afterwards. Run `claude` in a terminal once to sign in again, or use an Anthropic API key instead.";
 
     fn big_login(refresh: &str) -> String {
         serde_json::json!({
@@ -720,7 +722,7 @@ mod tests {
     fn an_oversized_write_that_did_not_apply_is_caught_by_the_read_back() {
         let fake = FakeSecurity::new(Some(&big_login("OLD-REFRESH")), 0, false, "");
         let e = security_update(&fake.bin, FAKE_ITEM, "alice", "OLD-REFRESH", "NEW-ACCESS", "NEW-REFRESH", 99).unwrap_err();
-        assert!(e.to_string().contains("does not hold the saved login"), "{e:#}");
+        assert_eq!(e.to_string(), READBACK_MSG);
     }
 
     /// A failed argv write echoing its argument leaks no hex into the error.
@@ -739,7 +741,7 @@ mod tests {
         let fake = FakeSecurity::new(Some(&login("OLD-REFRESH")), 0, true, "");
         let big = "x".repeat(ARGV_LIMIT);
         let e = security_write(&fake.bin, FAKE_ITEM, "alice", &big, Duration::from_secs(5)).unwrap_err();
-        assert!(e.to_string().contains("too large"), "{e:#}");
+        assert_eq!(e.to_string(), "Patchbay couldn't save your renewed Claude sign-in: it is too big to save to the macOS Keychain. Run `claude` in a terminal once to sign in again, or use an Anthropic API key instead.");
         assert!(fake.argv().is_empty() && fake.file("writes").is_none(), "security was not started");
         assert!(would_fit(FAKE_ITEM, 4300) && !would_fit(FAKE_ITEM, ARGV_LIMIT));
     }
