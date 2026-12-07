@@ -464,6 +464,28 @@ mod tests {
         assert_eq!(fx.refuse("no-such-session"), Some(FENCED), "missing row");
     }
 
+    #[tokio::test]
+    async fn fence_refuses_a_team_seat() {
+        let fx = fixture("cg-team");
+        let s = fx.local().await;
+        assert_eq!(fx.refuse(&s.id), None);
+        let t = crate::teams::TeamsDb::open(&fx.state.data_dir).unwrap();
+        let team = t
+            .create_team(crate::teams::NewTeam {
+                template_id: "builtin-tiered-desk".into(),
+                slug: "cg".into(),
+                cwd: fx.cwd(),
+                id_prefix: Some("CG".into()),
+                pr_base: None,
+                worktree_root: None,
+                project_rules: None,
+                export_dir: None,
+            })
+            .unwrap();
+        t.attach(&team.id, &s.id, "advisor").unwrap();
+        assert_eq!(fx.refuse(&s.id), Some(FENCED), "a team seat, even one the window started");
+    }
+
     // ---- point (a): prompts and switches ----
 
     #[tokio::test]
@@ -602,7 +624,9 @@ mod tests {
         assert_eq!(e.to_string(), BACKGROUND, "titles");
         let e = crate::speech::rewrite_for_speech(db, CG_MODEL, "some text").await.unwrap_err();
         assert_eq!(e.to_string(), BACKGROUND, "read-aloud rewrite");
-        let r = crate::providers::resolve(db, CG_MODEL).unwrap();
+        let mut r = crate::providers::resolve(db, CG_MODEL).unwrap();
+        assert_eq!(crate::providers::ensure_token(&mut r).await.unwrap_err().to_string(), BACKGROUND, "no token for generic callers");
+        assert_eq!(r.key, None);
         assert_eq!(crate::providers::llm_config(&r).unwrap_err().to_string(), BACKGROUND, "no generic client");
         let chans: api::ChanFactory = Arc::new(|_| None);
         let e = api::call(&fx.state, Caller::Desktop, "discover_models", json!({ "providerId": "p-cg" }), &chans).await.unwrap_err();
