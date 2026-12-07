@@ -99,18 +99,20 @@ async fn until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
     }
 }
 
-/// How long a test waits for a phone's join request to be listed. The product itself allows the phone 8 s to dial
-/// and 10 s for the gateway's Hello (`DIAL_TIMEOUT`, `HELLO_TIMEOUT`), and a machine running a whole suite in
-/// parallel can take most of that, so a wait of 10 s ends before a healthy join does.
-const JOIN_WAIT: Duration = Duration::from_secs(45);
+/// The safety bound for a phone's join, not the condition: one attempt may spend 8 s dialing, a 15 s handshake
+/// step and 10 s for the gateway's Hello (`DIAL_TIMEOUT`, `STEP_TIMEOUT`, `HELLO_TIMEOUT`), and a machine running
+/// a whole suite in parallel can stretch every one of them. The real signal is the phone's own state (see
+/// `until_join`), so this only ends a wait nothing else will.
+const JOIN_WAIT: Duration = Duration::from_secs(120);
 
-/// Like `until`, for a phone's join: waits `JOIN_WAIT`, and a join the phone reports as FAILED ends the wait at once
-/// with the phone's own error (it never retries a failed join by itself), instead of a bare timeout.
+/// Like `until`, for a phone's join: waits `JOIN_WAIT`, and a join the phone reports as FAILED or REJECTED ends the
+/// wait at once with the phone's own error (it never retries one by itself), instead of a bare timeout.
 async fn until_join(what: &str, p: &Phone, mut f: impl FnMut() -> bool) {
     let t0 = std::time::Instant::now();
     while !f() {
         let st = p.client.status();
-        assert!(st["joining"]["status"] != "failed", "the join failed while waiting for {what}: {}", st["joining"]["error"]);
+        let status = st["joining"]["status"].as_str().unwrap_or("");
+        assert!(status != "failed" && status != "rejected", "the join ended while waiting for {what}: {}", st["joining"]);
         assert!(t0.elapsed() < JOIN_WAIT, "timed out waiting for {what} (the phone says: {})", st["joining"]);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -1183,6 +1185,17 @@ async fn a_scoped_record_ends_the_phones_existing_full_session() {
 
     // A scoped record for this device arrives by sync (signed by this computer for the test).
     a.state.mesh.sync_in_scoped_record_for_test(&pid, "read");
+    // The revocation is handed to the session task, so the first request can still be served: wait for
+    // the session to end, then check it stays refused and cannot get another.
+    let t0 = std::time::Instant::now();
+    loop {
+        let r = tokio::time::timeout(Duration::from_secs(5), p.client.rpc("remote.index", Value::Null)).await;
+        if !matches!(r, Ok(Ok(_))) {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(30), "the full session outlived the scoped record");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     for _ in 0..12 {
         let r = tokio::time::timeout(Duration::from_secs(5), p.client.rpc("remote.index", Value::Null)).await;
         assert!(!matches!(r, Ok(Ok(_))), "the full session outlived the scoped record");
@@ -8410,9 +8423,11 @@ async fn legacy_gateway_refuses_a_phone_that_the_current_build_takes(a: &Node, b
         forget_member_for_test(b, pid);
     }
     a.state.mesh.stop();
-    // B serves the phone while its own member list shows it attached directly.
+    // B serves the phone while its own member list shows it attached directly. The bound follows the phone's retry
+    // schedule, not a sleep: each failed round backs off up to 30 s and one attempt may spend ~33 s (8 s dial, 15 s
+    // handshake step, 10 s Hello), so a loaded machine can need two rounds. `until` ends as soon as it is served.
     let b_serves = || b.state.mesh.status()["members"].as_array().is_some_and(|ms| ms.iter().any(|m| m["nodeId"] == pid && m["state"] == "direct"));
-    until(&format!("the current build holds the {what} phone's record and serves it"), 40, || {
+    until(&format!("the current build holds the {what} phone's record and serves it"), 120, || {
         members::get(&b.state.db, pid).unwrap().is_some() && b_serves()
     })
     .await;
@@ -8427,8 +8442,8 @@ async fn legacy_gateway_refuses_a_phone_that_the_current_build_takes(a: &Node, b
     }
     b.state.mesh.drop_remote(pid);
     // The phone dials B again (after a back-off) and is turned away: wait for that, so "nothing happened" cannot
-    // be a phone that never came.
-    until(&format!("the legacy computer turns the {what} phone away"), 60, || b.state.mesh.legacy_refusals_for_test() > 0).await;
+    // be a phone that never came. Same retry schedule as above, so the same bound.
+    until(&format!("the legacy computer turns the {what} phone away"), 120, || b.state.mesh.legacy_refusals_for_test() > 0).await;
     // Judged on B alone: the phone itself may still be served by A while A winds down under load.
     // The old session's teardown may lag; what must never happen is a NEW one on the legacy computer.
     until(&format!("the {what} phone's old session on B is gone"), 30, || !b_serves()).await;
@@ -8455,7 +8470,7 @@ async fn a_legacy_computer_refuses_a_v3_scoped_phone_before_storing_its_record()
     let (a, b) = (node("alpha-ls"), node("bravo-ls"));
     link(&a, &b).await;
     let (p, pid) = scoped_phone(&a, "own", "own-phone").await;
-    until("B knows the scoped record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    until("B knows the scoped record", 30, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
     legacy_gateway_refuses_a_phone_that_the_current_build_takes(&a, &b, &p, &pid, "scoped", false).await;
 }
 
