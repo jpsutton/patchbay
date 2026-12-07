@@ -805,34 +805,46 @@ impl<V: Vault> Auth<V> {
         if r.status != 200 {
             return Err(protocol(&r));
         }
-        let t: TokenResp = serde_json::from_str(&r.body).map_err(|_| AuthError::Protocol("the sign-in answer was not understood".into()))?;
+        // From here on, any refusal revokes the refresh token this exchange just minted: it is never kept unused.
+        let t: TokenResp = match serde_json::from_str(&r.body) {
+            Ok(t) => t,
+            Err(_) => {
+                let minted = serde_json::from_str::<Value>(&r.body).ok().and_then(|v| v.get("refresh_token").and_then(Value::as_str).map(str::to_owned));
+                let e = AuthError::Protocol("the sign-in answer was not understood".into());
+                return Err(match minted {
+                    Some(m) => self.revoked(&m, &client_id, e).await,
+                    None => e,
+                });
+            }
+        };
         let (Some(id_token), Some(refresh)) = (t.id_token.clone(), t.refresh_token.clone()) else {
-            return Err(AuthError::Protocol("the sign-in answer lacked a token".into()));
+            let e = AuthError::Protocol("the sign-in answer lacked a token".into());
+            return Err(match t.refresh_token {
+                Some(m) => self.revoked(&m, &client_id, e).await,
+                None => e,
+            });
         };
-        let verdict = self.vet(&id_token, &client_id, &si.nonce, t.scope.as_deref().unwrap_or_default()).await;
-        let claims = match verdict {
+        let claims = match self.vet(&id_token, &client_id, &si.nonce, t.scope.as_deref().unwrap_or_default()).await {
             Ok(c) => c,
-            Err(e) => {
-                let _ = self.revoke(&refresh, &client_id).await;
-                return Err(e);
-            }
+            Err(e) => return Err(self.revoked(&refresh, &client_id, e).await),
         };
-        let reg = self.registration()?.unwrap_or(Registration { client_id: client_id.clone(), subject: None, issuer: None, sid: None, label: None });
+        let reg = match self.registration() {
+            Ok(r) => r.unwrap_or(Registration { client_id: client_id.clone(), subject: None, issuer: None, sid: None, label: None }),
+            Err(e) => return Err(self.revoked(&refresh, &client_id, e).await),
+        };
         match &reg.subject {
-            Some(s) if *s != claims.sub => {
-                let _ = self.revoke(&refresh, &client_id).await;
-                return Err(AuthError::AccountMismatch);
-            }
+            Some(s) if *s != claims.sub => return Err(self.revoked(&refresh, &client_id, AuthError::AccountMismatch).await),
             Some(_) => {}
-            None => self.write(
-                &reg_account(&self.reg),
-                &Registration { client_id: client_id.clone(), subject: Some(claims.sub.clone()), issuer: Some(ISSUER.into()), sid: claims.sid.clone(), label: claims.email.clone() },
-            )?,
+            None => {
+                let named = Registration { client_id: client_id.clone(), subject: Some(claims.sub.clone()), issuer: Some(ISSUER.into()), sid: claims.sid.clone(), label: claims.email.clone() };
+                if let Err(e) = self.write(&reg_account(&self.reg), &named) {
+                    return Err(self.revoked(&refresh, &client_id, e).await);
+                }
+            }
         }
         // Only a completed sign-in clears the signed-out mark.
         if let Err(e) = set_mark(&self.dir, &self.reg, false) {
-            let _ = self.revoke(&refresh, &client_id).await;
-            return Err(e);
+            return Err(self.revoked(&refresh, &client_id, e).await);
         }
         let old = self.load().ok().flatten().map(|r| r.refresh).filter(|o| *o != refresh);
         let rec = Record {
@@ -844,8 +856,7 @@ impl<V: Vault> Auth<V> {
             earliest_refresh_at: t.earliest_refresh_at,
         };
         if let Err(e) = self.persist(&rec, old.as_deref()) {
-            let _ = self.revoke(&rec.refresh, &client_id).await;
-            return Err(e);
+            return Err(self.revoked(&rec.refresh, &client_id, e).await);
         }
         g.terminal = false;
         g.unpersisted = None;
@@ -854,6 +865,12 @@ impl<V: Vault> Auth<V> {
             self.revoke_superseded(&mut g, &o, &client_id).await;
         }
         Ok(claims.email)
+    }
+
+    /// Best-effort revoke of a refresh token that will not be kept; hands the original error back.
+    async fn revoked(&self, refresh: &str, client_id: &str, e: AuthError) -> AuthError {
+        let _ = self.revoke(refresh, client_id).await;
+        e
     }
 
     async fn fetch_jwks(&self) -> Result<Value, AuthError> {
@@ -945,6 +962,10 @@ pub fn verify_id_token(jwt: &str, jwks: &Value, issuer: &str, client_id: &str, n
     };
     if !aud_ok {
         return Err(bad("is for another client"));
+    }
+    // OIDC Core 3.1.3.7: with several audiences, `azp` must name this client.
+    if c.get("aud").and_then(Value::as_array).is_some_and(|a| a.len() > 1) && c.get("azp").and_then(Value::as_str) != Some(client_id) {
+        return Err(bad("has several audiences and no matching authorized party"));
     }
     if c.get("exp").and_then(Value::as_i64).is_none_or(|e| e + EXP_LEEWAY_SECS <= now) {
         return Err(bad("has expired"));
@@ -1513,7 +1534,9 @@ mod tests {
     #[test]
     fn a_record_over_the_gate_is_refused_and_nothing_is_written() {
         let v = Arc::new(MemVault::default());
-        let mut a = Auth::new(v.clone(), REG.into(), Endpoints::for_test("http://127.0.0.1:1"), std::env::temp_dir());
+        let d = crate::test_support::TestDir::new("chatgpt-gate", "a");
+        let dir: PathBuf = { let p: &Path = d.as_ref(); p.to_path_buf() };
+        let mut a = Auth::new(v.clone(), REG.into(), Endpoints::for_test("http://127.0.0.1:1"), dir);
         a.limit = Some(WINDOWS_BLOB_LIMIT);
         let rec = |n: usize| Record { client_id: CLIENT.into(), access: "a".repeat(n), refresh: "r".repeat(120), scope: SCOPES.into(), expires_at: 1, earliest_refresh_at: 2 };
         assert!(a.write(&record_account(REG), &rec(1500)).is_ok(), "a worst-case JWT-sized access token fits");
@@ -1528,7 +1551,9 @@ mod tests {
     fn a_failed_or_unverified_write_is_an_error() {
         let v = Arc::new(MemVault::default());
         *v.fail_set.lock().unwrap() = Some("x".into());
-        let a = Auth::new(v.clone(), REG.into(), Endpoints::for_test("http://127.0.0.1:1"), std::env::temp_dir());
+        let d = crate::test_support::TestDir::new("chatgpt-write", "a");
+        let dir: PathBuf = { let p: &Path = d.as_ref(); p.to_path_buf() };
+        let a = Auth::new(v.clone(), REG.into(), Endpoints::for_test("http://127.0.0.1:1"), dir);
         assert!(matches!(a.write("x", &"v"), Err(AuthError::Storage(_))));
     }
 
@@ -1647,6 +1672,20 @@ mod tests {
         let mut wrong = claims(1000);
         wrong["aud"] = serde_json::json!(["x", "y"]);
         assert!(refused(&jwt(hdr(), wrong)), "aud list without the client");
+        let multi = |azp: Option<&str>| {
+            let mut c = claims(1000);
+            c["aud"] = serde_json::json!([CLIENT, "other"]);
+            if let Some(a) = azp {
+                c["azp"] = a.into();
+            }
+            jwt(hdr(), c)
+        };
+        assert!(refused(&multi(None)), "several audiences need azp");
+        assert!(refused(&multi(Some("other"))), "azp must be this client");
+        assert!(check(&multi(Some(CLIENT)), &k, 1000).is_ok());
+        let mut one = claims(1000);
+        one["aud"] = serde_json::json!([CLIENT]);
+        assert!(check(&jwt(hdr(), one), &k, 1000).is_ok(), "a single audience needs no azp");
         let mut wrong = claims(1000);
         wrong["nonce"] = "other".into();
         assert!(refused(&jwt(hdr(), wrong)), "wrong nonce");
@@ -1756,6 +1795,27 @@ mod tests {
         assert!(v.get(&record_account(REG)).is_none());
         assert!(m.bodies("/revoke")[0].contains("token=R1"));
         assert!(AuthError::PlanNotEnabled.to_string().contains("an OAuth success would not establish eligibility"));
+    }
+
+    #[tokio::test]
+    async fn an_exchange_that_minted_a_refresh_token_but_no_id_token_revokes_it() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        let m = mock(|_, _| (500, String::new())).await;
+        let a = auth_for(&v, &m.base, &c);
+        let si = a.begin_sign_in("urn:uuid:x").await.unwrap();
+        for (body, name) in [
+            (serde_json::json!({"access_token": "A1", "refresh_token": "MINTED1", "expires_in": 3600, "earliest_refresh_at": 2000, "scope": SCOPES}).to_string(), "no id_token"),
+            (serde_json::json!({"access_token": "A1", "refresh_token": "MINTED2", "id_token": "x.y.z"}).to_string(), "answer not understood"),
+        ] {
+            let m = mock(move |p, _| if p == "/token" { (200, body.clone()) } else { (200, String::new()) }).await;
+            let a = auth_for(&v, &m.base, &c);
+            let cb = Callback { code: "C".into(), client_id: Some(CLIENT.into()) };
+            assert!(matches!(a.complete_sign_in(&si, cb).await, Err(AuthError::Protocol(_))), "{name}");
+            let rv = m.bodies("/revoke");
+            assert_eq!(rv.len(), 1, "{name}: the minted token must be revoked");
+            assert!(rv[0].contains("token=MINTED"), "{name}: {rv:?}");
+            assert!(v.get(&record_account(REG)).is_none(), "{name}");
+        }
     }
 
     #[tokio::test]
