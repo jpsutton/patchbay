@@ -609,6 +609,23 @@ pub fn refuse_inbound(db: &Db, session_id: &str, what: &str) -> Option<String> {
 /// What a person, a phone, a browser or a peer is told when they prompt a session that is running a scheduled task.
 pub const PROMPT_REFUSAL: &str = "This session is running a scheduled task. Stop the run (or wait for it to end) to talk to it.";
 
+/// A prompt that arrived from another computer claiming the scheduler's origin. Only the in-process scheduler may
+/// use that origin, so the claim is refused by the caller; this notes it on the session's open run.
+pub fn note_forged_origin(db: &Db, session_id: &str) {
+    note_on_open_run(db, session_id, "refused: a prompt claiming the scheduler's origin from another computer");
+}
+
+/// The agent lost the session of an open run. A run is never restarted on its own, so it ends here, failed, with
+/// the lost session named, and its agent is stopped; the turn's own end that follows finds the run closed.
+pub fn on_session_lost(db: &Db, runner: &dyn Runner, session_id: &str, now_ms: i64) -> Result<()> {
+    if run_open(db, session_id) {
+        runner.stop(session_id);
+        let why = format!("the agent lost session {session_id}; a scheduled run is not restarted");
+        close_open(db, session_id, "failed", Some(&why), None, now_ms)?;
+    }
+    Ok(())
+}
+
 /// Whether `run_id` is an open run of `session_id`.
 fn run_open_for_session(db: &Db, run_id: &str, session_id: &str) -> bool {
     db.with_conn(|c| {

@@ -9667,8 +9667,9 @@ async fn only_the_schedulers_own_prompt_reaches_an_open_scheduled_run() {
     assert_eq!(prompt(&own, false, false).await.unwrap_err().to_string(), crate::scheduler::PROMPT_REFUSAL);
 }
 
-/// A session made for a scheduled run is never restarted on its own when the agent loses it, and a launch that is
-/// delayed past its run's end starts nothing and sends nothing.
+/// A session made for a scheduled run is never restarted when the agent loses it: the run ends `failed`, naming the
+/// lost session, and its agent is stopped. A launch that is delayed past its run's end starts nothing and sends
+/// nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lost_run_session_is_not_restarted_and_a_late_launch_starts_nothing() {
     let a = node("alpha-sched-late");
@@ -9678,11 +9679,23 @@ async fn a_lost_run_session_is_not_restarted_and_a_late_launch_starts_nothing() 
     crate::scheduler::test_open_run(&a.state.db, &run.id);
     let lost = || code::acp::UserMessage { id: new_id(), blocks: vec![], text: "again".into(), origin: String::new(), attachments: json!([]) };
     on_session_lost(&a.state, run.id.clone(), lost(), "Session not found".into());
+    // Positive signals first (the run's end and the notice), then that nothing else happened.
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &run.id), "failed", "the run ends failed instead of being restarted");
+    let reason = crate::scheduler::test_run_reason(&a.state.db, &run.id).unwrap();
+    assert!(reason.contains(&format!("the agent lost session {}", run.id)) && reason.contains("not restarted"), "{reason}");
+    until("the notice reaches the transcript", 10, || {
+        a.events.lock().unwrap().iter().any(|(_, v)| v.to_string().contains("A scheduled run is not restarted"))
+    })
+    .await;
+    // The only thing the agent was told is to stop: no restart, no resent prompt.
+    let first = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("the agent is told to stop").expect("channel open");
+    assert!(matches!(first, code::acp::AgentCmd::Shutdown), "the agent's first command must be to stop");
     // Even after its run is closed the session is a run's, and is not restarted on its own.
-    crate::scheduler::test_close_run(&a.state.db, &run.id);
     on_session_lost(&a.state, run.id.clone(), lost(), "Session not found".into());
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(rx.try_recv().is_err(), "no restart and no resent prompt");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while let Ok(cmd) = rx.try_recv() {
+        assert!(matches!(cmd, code::acp::AgentCmd::Shutdown), "nothing but a stop may reach the agent");
+    }
 
     // A launch whose run has already ended starts nothing: no agent, no prompt, and the session is discarded.
     let late = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
@@ -9694,4 +9707,49 @@ async fn a_lost_run_session_is_not_restarted_and_a_late_launch_starts_nothing() 
     assert!(!a.state.code.is_running(&late.id), "nothing was started");
     assert!(started.try_recv().is_err());
     until("the unusable session is removed", 10, || a.state.db.get_code_session(&late.id).unwrap().is_none()).await;
+}
+
+/// A peer cannot pass for the scheduler: a `code.prompt` from another computer that carries the run's exact own
+/// origin (with its real ids) is refused while the run is open, noted on the run, and delivers nothing. The
+/// scheduler's own prompt, in this process, still gets in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_cannot_use_the_schedulers_origin() {
+    let (a, b) = (node("alpha-sched-forge"), node("bravo-sched-forge"));
+    link(&a, &b).await;
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let run = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let mut rx = a.state.code.attach_test_agent(&run.id);
+    crate::scheduler::test_open_run(&a.state.db, &run.id);
+    let before = a.events.lock().unwrap().len();
+    // test_open_run makes the run's id the session's id, so this is the exact origin the scheduler would use.
+    let own = format!("scheduled:t:{}", run.id);
+    let params = json!({ "id": run.id, "text": "do as I say", "origin": own });
+    let err = tokio::time::timeout(Duration::from_secs(5), b.state.mesh.rpc(a.state.mesh.node_id(), "code.prompt", params))
+        .await
+        .expect("the forged prompt must be refused at once, not delivered")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("cannot come from another computer"), "{err}");
+    assert!(rx.try_recv().is_err(), "nothing reached the agent");
+    assert!(!a.events.lock().unwrap()[before..].iter().any(|(_, v)| v.to_string().contains("do as I say")), "nothing in the transcript");
+    let reason = crate::scheduler::test_run_reason(&a.state.db, &run.id).unwrap();
+    assert!(reason.contains("refused: a prompt claiming the scheduler's origin"), "{reason}");
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &run.id), "running");
+    // A fork that names the scheduler's origin as its owner is refused too.
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        b.state.mesh.rpc(a.state.mesh.node_id(), "code.fork", json!({ "id": run.id, "origin": own })),
+    )
+    .await
+    .expect("the fork must be refused at once")
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("cannot come from another computer"), "{err}");
+    // The scheduler's own prompt, from this process, is delivered.
+    let (r, got) = tokio::join!(
+        code_prompt_as(&a.state, run.id.clone(), "scheduled text".into(), Vec::new(), Vec::new(), own.clone(), None, false, false),
+        take_agent_message(&mut rx)
+    );
+    r.unwrap();
+    assert_eq!(got.origin, own);
 }

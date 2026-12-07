@@ -1172,6 +1172,7 @@ fn on_session_lost(state: &AppState, id: String, message: code::acp::UserMessage
     // A session made for a scheduled run is never restarted on its own: the run ends failed, and a restart that
     // came after it was closed would be an ordinary session sending the run's prompt.
     if scheduler::is_run_session(&state.db, &id) {
+        let _ = scheduler::on_session_lost(&state.db, &scheduler::AppRunner(state.clone()), &id, db::now_ms());
         say(code::acp::CodeEvent::Notice { message: "The agent lost this session. A scheduled run is not restarted.".into() });
         return;
     }
@@ -4653,6 +4654,16 @@ impl mesh::RpcHandler for MeshRpc {
     async fn call(&self, from: String, method: String, mut p: serde_json::Value) -> anyhow::Result<serde_json::Value> {
         use serde_json::{Value, json};
         let state = &self.state;
+        // The scheduler's origin (`scheduled:<task>:<run>`) is its own and exists only inside this process. A call from
+        // another computer that carries it, in `origin` or as its own name, is refused here, before anything reads that
+        // origin (the prompt arm would pass it on as the sender's, and a prompt under it with a run's real ids would
+        // pass for the scheduler's while that run is open). Noted on the session's open run.
+        if p["origin"].as_str().is_some_and(|o| o.starts_with("scheduled:")) || from.starts_with("scheduled:") {
+            if let Some(id) = p["id"].as_str() {
+                scheduler::note_forged_origin(&state.db, id);
+            }
+            anyhow::bail!("a scheduled run's origin cannot come from another computer");
+        }
         // A call a gateway passed on for a scoped phone is re-checked here, against both the scope the
         // gateway attested and the phone's own trusted record (R1). Calls with no phone origin pass. A
         // folder-making call goes on with the real folder the check resolved, not the text it named.
