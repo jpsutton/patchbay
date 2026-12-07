@@ -406,7 +406,7 @@ impl Store {
     }
 
     /// Whether a rotated login can be saved back: checked BEFORE the refresh, because the refresh spends the
-    /// refresh token. A Keychain item too big for one `security -i` line could not be saved, and Claude Code
+    /// refresh token. A Keychain item too big even for the argv fallback could not be saved, and Claude Code
     /// would be left holding a dead refresh token.
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     fn can_save(&self, root: &Value) -> bool {
@@ -841,7 +841,7 @@ async fn token_from(dir: &Path, setting: Option<&str>) -> Result<String> {
         if stored.expires_at > now_ms() + 30_000 {
             return Ok(stored.access_token);
         }
-        anyhow::bail!("this Claude login is too large for Patchbay to refresh safely; run `claude` once to refresh it");
+        anyhow::bail!("Patchbay couldn't renew your Claude sign-in: it is too big to save back to the macOS Keychain. {SIGNIN_HELP}");
     }
     let tokens = refresh_http(&refresh).await?;
     let expires_at_ms = now_ms() + tokens.expires_in.saturating_mul(1000);
@@ -850,6 +850,9 @@ async fn token_from(dir: &Path, setting: Option<&str>) -> Result<String> {
     cache_set(dir, tokens.access_token.clone(), expires_at_ms);
     Ok(tokens.access_token)
 }
+
+/// What to do when Patchbay cannot renew or save the Claude sign-in; ends every such message.
+pub(crate) const SIGNIN_HELP: &str = "Run `claude` in a terminal once to sign in again, or use an Anthropic API key instead.";
 
 /// Write a rotated login back. On failure keep it, so the next refresh uses its refresh token
 /// instead of the spent one in the store, and the next token read retries the save.
@@ -1639,7 +1642,7 @@ mod tests {
         let big = |expires_at: i64| {
             serde_json::json!({
                 "claudeAiOauth": { "accessToken": "still-here", "refreshToken": "r", "expiresAt": expires_at },
-                "mcpOAuth": { "pad": "x".repeat(4000) }
+                "mcpOAuth": { "pad": "x".repeat(300_000) }
             })
             .to_string()
         };
@@ -1653,7 +1656,7 @@ mod tests {
         FAKE_KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner()).insert(service.clone(), big(now_ms() - 1000));
         let e = access_token(dir.to_str()).await.unwrap_err().to_string();
         unsafe { std::env::remove_var("PATCHBAY_CLAUDE_TOKEN_URL") };
-        assert!(e.contains("too large for Patchbay to refresh safely") && e.contains("`claude`"), "{e}");
+        assert_eq!(e, "Patchbay couldn't renew your Claude sign-in: it is too big to save back to the macOS Keychain. Run `claude` in a terminal once to sign in again, or use an Anthropic API key instead.");
         assert!(matches!(listener.accept(), Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock), "the token endpoint was reached");
         FAKE_KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner()).remove(&service);
         clear_cache();
