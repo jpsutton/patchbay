@@ -9049,8 +9049,18 @@ async fn a_computer_without_scope_hops_cannot_join_a_mesh_with_a_scoped_phone() 
     old.state.mesh.start();
     until("old listener", 5, || old.state.mesh.bound_port().is_some()).await;
     old.state.mesh.join(&url, PASS, "old").unwrap();
+    // Positive control: a current computer joining the same door afterwards does raise a request, so the door was
+    // reachable and the old computer had its chance first; only the missing bit can explain its absence.
+    let cur = node("charlie-hopj");
+    cur.state.mesh.start();
+    until("current listener", 5, || cur.state.mesh.bound_port().is_some()).await;
+    cur.state.mesh.join(&url, PASS, "current").unwrap();
+    let (oid, cid) = (old.state.mesh.node_id().to_owned(), cur.state.mesh.node_id().to_owned());
+    until("the current computer's join request", 15, || {
+        a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == cid.as_str())
+    })
+    .await;
     tokio::time::sleep(Duration::from_secs(3)).await;
-    let oid = old.state.mesh.node_id().to_owned();
     assert!(
         !a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == oid.as_str()),
         "a computer without scope-hops must not even raise a request"
