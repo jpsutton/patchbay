@@ -18,7 +18,7 @@
 #![allow(dead_code)]
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -41,6 +41,8 @@ const PLAN_SCOPE: &str = "chatgpt.tokens.use.direct";
 const DYNAMIC_CLIENT: &str = "dynamic_agent_client";
 const AGENT_NAME: &str = "Patchbay";
 const HOST_FILE: &str = "chatgpt-host.json";
+/// Non-secret list of registration ids whose sign-out has not finished deleting locally (see `Auth::sign_out`).
+const SIGNED_OUT_FILE: &str = "chatgpt-signed-out.json";
 /// Windows Credential Manager's blob limit, in bytes of the raw secret (keyring 3 windows.rs `set_secret`).
 const WINDOWS_BLOB_LIMIT: usize = 2560;
 /// Renew this long before expiry.
@@ -79,6 +81,8 @@ pub enum AuthError {
     Declined,
     Timeout,
     Protocol(String),
+    /// Too many replaced tokens are still unrevoked; refusing BEFORE spending the refresh token.
+    TooManyUnrevoked,
 }
 
 impl fmt::Display for AuthError {
@@ -104,6 +108,11 @@ impl fmt::Display for AuthError {
             AuthError::AccountMismatch => write!(f, "This is a different ChatGPT account than the one Patchbay is registered with here. Sign out first to switch accounts."),
             AuthError::Declined => write!(f, "The ChatGPT sign-in was cancelled or declined. Try again when you are ready."),
             AuthError::Timeout => write!(f, "The ChatGPT sign-in was not finished in the browser in time. Start it again."),
+            AuthError::TooManyUnrevoked => write!(
+                f,
+                "Patchbay can't renew your ChatGPT sign-in: OpenAI has not confirmed that several older sign-in tokens were revoked, and renewing now would leave more of them valid. Sign out in Patchbay, or remove the connection in ChatGPT ({}), then sign in again.",
+                text::DISCONNECT_PATH
+            ),
             AuthError::Protocol(why) => write!(f, "OpenAI's sign-in answered in a way Patchbay does not accept ({why}). Nothing was changed; try again later."),
         }
     }
@@ -264,6 +273,34 @@ pub fn host_id(dir: &Path) -> Result<String, AuthError> {
     }
 }
 
+// ---- signed-out marker -------------------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Default)]
+struct SignedOut {
+    v: u32,
+    ids: Vec<String>,
+}
+
+fn read_marks(dir: &Path) -> Result<SignedOut, AuthError> {
+    match crate::owner_file::read_private(&dir.join(SIGNED_OUT_FILE)) {
+        Ok(s) => serde_json::from_str(&s).map_err(|_| AuthError::Storage(format!("{SIGNED_OUT_FILE} is damaged"))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SignedOut::default()),
+        Err(e) => Err(AuthError::Storage(format!("could not read {SIGNED_OUT_FILE}: {}", e.kind()))),
+    }
+}
+
+/// Add (`on`) or remove this registration's mark; owner-only atomic file, ids only, no secret.
+fn set_mark(dir: &Path, reg: &str, on: bool) -> Result<(), AuthError> {
+    let mut m = read_marks(dir)?;
+    m.v = 1;
+    m.ids.retain(|i| i != reg);
+    if on {
+        m.ids.push(reg.to_owned());
+    }
+    let bytes = serde_json::to_vec(&m).map_err(|e| AuthError::Storage(e.to_string()))?;
+    crate::owner_file::write_atomic(&dir.join(SIGNED_OUT_FILE), &bytes).map_err(|e| AuthError::Storage(format!("could not write {SIGNED_OUT_FILE}: {}", e.kind())))
+}
+
 // ---- endpoints --------------------------------------------------------------------------------------------
 
 /// The OAuth endpoints, every one on `https://auth.openai.com:443` and nothing else.
@@ -414,6 +451,10 @@ impl SignOut {
 pub struct Auth<V: Vault> {
     vault: V,
     reg: String,
+    /// The locked Patchbay data folder: holds the signed-out marker.
+    dir: PathBuf,
+    #[cfg(test)]
+    keep: Option<Box<dyn std::any::Any + Send + Sync>>,
     ep: Endpoints,
     http: reqwest::Client,
     now: Box<dyn Fn() -> i64 + Send + Sync>,
@@ -429,10 +470,13 @@ fn epoch_now() -> i64 {
 }
 
 impl<V: Vault> Auth<V> {
-    pub fn new(vault: V, registration_id: String, endpoints: Endpoints) -> Self {
+    pub fn new(vault: V, registration_id: String, endpoints: Endpoints, data_dir: PathBuf) -> Self {
         Auth {
             vault,
             reg: registration_id,
+            dir: data_dir,
+            #[cfg(test)]
+            keep: None,
             ep: endpoints,
             http: client(),
             now: Box::new(epoch_now),
@@ -500,8 +544,14 @@ impl<V: Vault> Auth<V> {
         self.write(&record_account(&self.reg), rec)
     }
 
+    /// A sign-out whose local deletion did not finish leaves a marker: the sign-in must not come back after a
+    /// restart. A damaged marker refuses too.
+    fn marked(&self) -> bool {
+        read_marks(&self.dir).map_or(true, |m| m.ids.iter().any(|i| *i == self.reg))
+    }
+
     pub fn is_signed_in(&self) -> bool {
-        !self.stopped.load(Ordering::SeqCst) && matches!(self.load(), Ok(Some(_)))
+        !self.stopped.load(Ordering::SeqCst) && !self.marked() && matches!(self.load(), Ok(Some(_)))
     }
 
     /// Notices the user must see (an unconfirmed revocation of a replaced token), each once.
@@ -513,12 +563,12 @@ impl<V: Vault> Auth<V> {
 
     /// A usable access token, renewed first when needed. Never refreshes before `earliest_refresh_at`.
     pub async fn access_token(&self) -> Result<String, AuthError> {
-        if self.stopped.load(Ordering::SeqCst) {
+        if self.stopped.load(Ordering::SeqCst) || self.marked() {
             return Err(AuthError::NotSignedIn);
         }
         let mut g = self.inner.lock().await;
         // Sign-out may have run while this waited.
-        if self.stopped.load(Ordering::SeqCst) {
+        if self.stopped.load(Ordering::SeqCst) || self.marked() {
             return Err(AuthError::NotSignedIn);
         }
         if g.unpersisted.is_some() {
@@ -549,7 +599,25 @@ impl<V: Vault> Auth<V> {
         Ok(())
     }
 
+    /// At the cap of unrevoked replaced tokens, try to revoke them first; still capped means refuse BEFORE the refresh
+    /// token is spent (a rotation that cannot be recorded would strand the chain).
+    async fn make_room(&self, rec: &Record) -> Result<(), AuthError> {
+        let mut p = self.pending()?;
+        if p.len() < MAX_PENDING {
+            return Ok(());
+        }
+        let mut left = Vec::new();
+        for t in p.drain(..) {
+            if self.revoke(&t, &rec.client_id).await.is_err() {
+                left.push(t);
+            }
+        }
+        self.save_pending(&left)?;
+        if left.len() >= MAX_PENDING { Err(AuthError::TooManyUnrevoked) } else { Ok(()) }
+    }
+
     async fn refresh_locked(&self, g: &mut Inner, rec: Record) -> Result<String, AuthError> {
+        self.make_room(&rec).await?;
         let form = [("grant_type", "refresh_token"), ("refresh_token", rec.refresh.as_str()), ("client_id", rec.client_id.as_str()), ("resource", RESOURCE)];
         let r = send(self.http.post(&self.ep.token).form(&form)).await?;
         match r.status {
@@ -625,6 +693,10 @@ impl<V: Vault> Auth<V> {
         let mut tokens: Vec<String> = Vec::new();
         let mut client_id: Option<String> = None;
         let mut local_failure: Option<String> = None;
+        // Mark first: if anything below fails to delete, a restart must not bring the sign-in back.
+        if let Err(e) = set_mark(&self.dir, &self.reg, true) {
+            local_failure = Some(why(&e));
+        }
         let add = |t: &str, tokens: &mut Vec<String>| {
             if !t.is_empty() && !tokens.iter().any(|x| x == t) {
                 tokens.push(t.to_owned());
@@ -667,6 +739,12 @@ impl<V: Vault> Auth<V> {
         }
         if let Deleted::Failed(w) = self.vault.delete(&record_account(&self.reg)) {
             local_failure.get_or_insert(w);
+        }
+        if local_failure.is_none() {
+            // Everything local is deleted: the mark has done its job.
+            if let Err(e) = set_mark(&self.dir, &self.reg, false) {
+                local_failure = Some(why(&e));
+            }
         }
         g.terminal = false;
         g.notices.clear();
@@ -750,6 +828,11 @@ impl<V: Vault> Auth<V> {
                 &reg_account(&self.reg),
                 &Registration { client_id: client_id.clone(), subject: Some(claims.sub.clone()), issuer: Some(ISSUER.into()), sid: claims.sid.clone(), label: claims.email.clone() },
             )?,
+        }
+        // Only a completed sign-in clears the signed-out mark.
+        if let Err(e) = set_mark(&self.dir, &self.reg, false) {
+            let _ = self.revoke(&refresh, &client_id).await;
+            return Err(e);
         }
         let old = self.load().ok().flatten().map(|r| r.refresh).filter(|o| *o != refresh);
         let rec = Record {
@@ -955,6 +1038,7 @@ mod tests {
     use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
     use std::sync::{Arc, Mutex as StdMutex};
 
+    /// TEST-ONLY RSA key, generated for this file. It signs nothing real; no OpenAI or user key is involved.
     const KEY_B64: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCfK8HWozn77c1d9750axWh3KS+9rMAZATHXewUWfma0LNG4tBocXIHgtwGfW+EGvVGqe/TBO0o/m6/rLQnitbtdUffoei/tcNQJo1FGP7ER5lSfmAFPTmgnj+mKjlqw2i6UCCZMaeW97BjL8pzRasFPBCV4zwTvVTLNpJI5Mfk2Cg6r9xrofsTRouSA2/+8odi8A2XzMY9iUcwZL01r3H8U84UfRQSaOC2gy5QPRNFbNLPeKUwC1tCPHvJTKGSEzxumElXSWD+CYkSpcJNdrSNtarfTMQT9MrH0KjiVUMPsFhVW+OlbJERRRbPvl2F87K1xHbluSQNXavsKQYDcxWnAgMBAAECggEAdlFEiZRT6d1fJ1adkFR5hBRLslgXv1aZ5sj+UDKBxH8WhL7dRIXvyX2QqJJdbsnLQXfY+fdTg4F+OaTbVflywpjHkIj+RmOKh+3gXVizKJxAcH3YSoy0ZZy8m3wPqjkPhE9DrBypAyOjTlecGgvTkNSRT5nWcqXufhBWtTC7FnQbeHBKbS27e0zn2ooVSz2nMTMSEHlCPBKbu6edy5FdkJkh8HSk3gr6WbJl9HXWg3TciqKVhUHCESTjgaCLI+lJ0FhFcl/iS82WykcW0C0lDwhbbaS/MwfIIloeZPT5PALSTqejC/vqe7dwz4XwrVkB+A8k/kZJ30GFZ1ns6Vx9QQKBgQDKAKO4rwiD+WoND0uBxM5Ulyte+gDuzl1Z2/pXCUAe4NjjGtSXNxgbZ3VcsdErN7kSs3NM76pT9NvpSg0B77aD7dM9b0uFgxXWLuXbeFQI5tc/Uq6ZZdxpuVQ6zubPrQHrBRrtRUWpIPlPm2vNeqh9y7U62luNVNT0Uz7Tv4TOCQKBgQDJuBVUygfAqjPAc95K5Xqum8oLx0r525Dy/kJJJkfNLhGIR2r0som2FkEsB+vBE3cA1P/mWJj8m+RB/8NkgM/2kNwjSY75dMXR6mHKVWX9i0MtEWYfn/RK4/jiXLsTzaaYcDbysvmzU/uVurAD/jXq0F4TAZ29iUjly1LlABeyLwKBgDTazfv48IV3sWQRaHRgBozjsRl82NmjbZGhmXNEnF53/sgNsSqP4+LnwzGp5U0lm2tlQPoUi8DEBPaZxaWID32dsPQWNvCMSB5uzv4KEhLyM8gB3mWM3YtcTsnEcWhNoH7aKx2CTqPeWN2XkTGGsqeXsafgkqv8UmxLi9jj99/hAoGAA5E811YHUxHvflzONpbeV44rwY+RtN98Lb/vXinOJUPGTZmtu4wYwV6dYnD1a2GzvhEGQYWZlwYOwFgMlY9tnhervPgFDkZRZUf22MQv3I8E7hwbqT2D7XsgoKgxKsV9R77cSeh+X/yBO4GksT1iqLdsontp1btCzcWNvr0ErkMCgYEAqgk254w2frwjdX8DpH/0w5G+0OL81ouaKn/c9j3DDvqttvchipb1ez1/PsidriuxMR/K+9S3DCDwvcvZQFcSRGV2ysXPnnPXo8JR7khDhuR0FqGWJFfPeih5g9rxjfoTQkb+Wvl9C43YiD83qp4Uk3Px6dYUSeSSuGvZBX+oV7o=";
     const REG: &str = "reg1";
     const CLIENT: &str = "oaiapp_test";
@@ -1057,7 +1141,15 @@ mod tests {
     }
 
     fn auth_for(vault: &Arc<MemVault>, base: &str, clock: &Arc<AtomicI64>) -> Auth<Arc<MemVault>> {
-        let mut a = Auth::new(vault.clone(), REG.into(), Endpoints::for_test(base));
+        let d = crate::test_support::TestDir::new("chatgpt-auth", "a");
+        let path: PathBuf = { let p: &Path = d.as_ref(); p.to_path_buf() };
+        let mut a = auth_in(vault, base, clock, path);
+        a.keep = Some(Box::new(d));
+        a
+    }
+
+    fn auth_in(vault: &Arc<MemVault>, base: &str, clock: &Arc<AtomicI64>, dir: PathBuf) -> Auth<Arc<MemVault>> {
+        let mut a = Auth::new(vault.clone(), REG.into(), Endpoints::for_test(base), dir);
         a.backoff = vec![Duration::ZERO; 2];
         a.limit = None;
         let c = clock.clone();
@@ -1260,6 +1352,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_sign_in_that_could_not_be_deleted_does_not_come_back_after_a_restart() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 1030, 900);
+        let d = crate::test_support::TestDir::new("chatgpt-restart", "a");
+        let dir: PathBuf = { let p: &Path = d.as_ref(); p.to_path_buf() };
+        let m = mock(ok_refresh()).await;
+        v.fail_delete.store(true, SeqCst);
+        let o = auth_in(&v, &m.base, &c, dir.clone()).sign_out().await;
+        assert!(o.local_failure.is_some());
+        assert!(v.get(&record_account(REG)).is_some(), "the delete failed: the token is still stored");
+        // "Restart": a new Auth over the same keyring and data folder.
+        v.fail_delete.store(false, SeqCst);
+        let again = auth_in(&v, &m.base, &c, dir.clone());
+        assert!(!again.is_signed_in());
+        assert_eq!(again.access_token().await, Err(AuthError::NotSignedIn));
+        assert_eq!(m.count("/token"), 0, "a signed-out sign-in is never refreshed");
+        // A retried sign-out finishes the deletion and lifts the mark.
+        let o2 = again.sign_out().await;
+        assert_eq!(o2.local_failure, None);
+        assert!(v.get(&record_account(REG)).is_none());
+        assert!(!read_marks(&dir).unwrap().ids.contains(&REG.to_string()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(dir.join(SIGNED_OUT_FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_marker_that_cannot_be_written_is_part_of_the_failure_text() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 5000, 3000);
+        let m = mock(|_, _| (200, String::new())).await;
+        let a = auth_in(&v, &m.base, &c, PathBuf::from("/nonexistent-patchbay-dir/x"));
+        let o = a.sign_out().await;
+        assert!(o.local_failure.as_deref().is_some_and(|w| w.contains(SIGNED_OUT_FILE)), "{o:?}");
+        assert!(o.message().contains("could not remove the sign-in"));
+    }
+
+    #[tokio::test]
+    async fn a_new_sign_in_clears_the_mark() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        let m = mock(|_, _| (500, String::new())).await;
+        let d = crate::test_support::TestDir::new("chatgpt-mark", "a");
+        let dir: PathBuf = { let p: &Path = d.as_ref(); p.to_path_buf() };
+        set_mark(&dir, REG, true).unwrap();
+        let a = auth_in(&v, &m.base, &c, dir.clone());
+        let si = a.begin_sign_in("urn:uuid:x").await.unwrap();
+        let mut cl = claims(1000);
+        cl["nonce"] = si.nonce.clone().into();
+        let m = mock(signin_mock(jwt(hdr(), cl), SCOPES, Arc::new(Default::default()))).await;
+        let a = auth_in(&v, &m.base, &c, dir.clone());
+        assert!(!a.is_signed_in());
+        let (cb, _) = tokio::join!(si.wait(), browse(&si, format!("code=C&state={}&client_id={CLIENT}", si.state)));
+        a.complete_sign_in(&si, cb.unwrap()).await.unwrap();
+        assert!(a.is_signed_in());
+        assert_eq!(a.access_token().await.unwrap(), "A1");
+    }
+
+    #[tokio::test]
+    async fn at_the_pending_cap_a_refresh_is_refused_before_the_token_is_spent() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 1030, 900);
+        v.put(&pending_account(REG), r#"["P1","P2","P3","P4"]"#);
+        let m = mock(|p, _| if p == "/token" { (200, tok("A2", "R2", 3600, 4000)) } else { (503, String::new()) }).await;
+        let a = auth_for(&v, &m.base, &c);
+        assert_eq!(a.access_token().await, Err(AuthError::TooManyUnrevoked));
+        assert_eq!(m.count("/token"), 0, "the refresh token must not be spent");
+        assert_eq!(m.count("/revoke"), 12, "each pending token retried with backoff");
+        assert_eq!(pending_of(&v).len(), 4);
+        assert!(v.get(&record_account(REG)).unwrap().contains("\"R1\""));
+        let t = AuthError::TooManyUnrevoked.to_string();
+        assert!(t.contains("Sign out in Patchbay") && t.contains(text::DISCONNECT_PATH), "{t}");
+    }
+
+    #[tokio::test]
+    async fn at_the_pending_cap_a_successful_retry_lets_the_refresh_go_ahead() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 1030, 900);
+        v.put(&pending_account(REG), r#"["P1","P2","P3","P4"]"#);
+        let m = mock(ok_refresh()).await;
+        let a = auth_for(&v, &m.base, &c);
+        assert_eq!(a.access_token().await.unwrap(), "A2");
+        assert_eq!(m.count("/token"), 1);
+        assert_eq!(m.count("/revoke"), 5, "four pending plus the replaced token");
+        assert!(pending_of(&v).is_empty());
+    }
+
+    #[tokio::test]
     async fn sign_out_reports_a_failed_local_deletion() {
         let (v, c) = (Arc::new(MemVault::default()), clock(1000));
         seed(&v, "R1", 5000, 3000);
@@ -1332,7 +1513,7 @@ mod tests {
     #[test]
     fn a_record_over_the_gate_is_refused_and_nothing_is_written() {
         let v = Arc::new(MemVault::default());
-        let mut a = Auth::new(v.clone(), REG.into(), Endpoints::for_test("http://127.0.0.1:1"));
+        let mut a = Auth::new(v.clone(), REG.into(), Endpoints::for_test("http://127.0.0.1:1"), std::env::temp_dir());
         a.limit = Some(WINDOWS_BLOB_LIMIT);
         let rec = |n: usize| Record { client_id: CLIENT.into(), access: "a".repeat(n), refresh: "r".repeat(120), scope: SCOPES.into(), expires_at: 1, earliest_refresh_at: 2 };
         assert!(a.write(&record_account(REG), &rec(1500)).is_ok(), "a worst-case JWT-sized access token fits");
@@ -1347,7 +1528,7 @@ mod tests {
     fn a_failed_or_unverified_write_is_an_error() {
         let v = Arc::new(MemVault::default());
         *v.fail_set.lock().unwrap() = Some("x".into());
-        let a = Auth::new(v.clone(), REG.into(), Endpoints::for_test("http://127.0.0.1:1"));
+        let a = Auth::new(v.clone(), REG.into(), Endpoints::for_test("http://127.0.0.1:1"), std::env::temp_dir());
         assert!(matches!(a.write("x", &"v"), Err(AuthError::Storage(_))));
     }
 

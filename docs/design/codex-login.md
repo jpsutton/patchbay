@@ -161,15 +161,26 @@ non-token registration mapping and host ID for later sign-in.
 - ID token: RS256 only, key chosen by `kid` (its `kty`/`alg`/`use` must agree), at most one
   signing-key refetch on an unknown `kid`; issuer, audience, `exp` (30 s leeway) and nonce.
 
-**Account security notification (OIDC Back-Channel Logout): not required for PR A.** The
-page describes OpenAI sending a signed Logout Token to *your backend*, matched against
-sessions stored by issuer, client ID, subject and `sid`. Patchbay's login is per computer, runs no
-public endpoint, and its loopback listener lives only during sign-in. The local-app guide
-(Accounts and sessions) instead tells local apps to revoke on sign-out and to point the user
-to Disconnect in ChatGPT Settings, which this design does. The stored `sub` and `sid` keep the
-door open. The help-center article
-(`help.openai.com/en/articles/20001542`) could not be read by the PR A worker; the desk
-should confirm it adds no local-app duty. Out of scope for PR A.
+**Account security notification (OIDC Back-Channel Logout): not required.** The
+[page](https://developers.openai.com/siwc/account-security-notification) (retrieved
+2026-12-07) describes OpenAI sending a signed Logout Token to *your backend*, matched
+against sessions stored by issuer, client ID, subject and `sid`. Patchbay's login is per
+computer, runs no public endpoint, and its loopback listener lives only during sign-in.
+The local-app guide (Accounts and sessions) instead tells local apps to revoke on
+sign-out and to point the user to Disconnect in ChatGPT Settings, which this design does.
+The stored `sub` and `sid` keep the door open. The help-center article
+(`help.openai.com/en/articles/20001542`) is user-facing only (advisor 4fc55534). Out of
+scope.
+
+**Sign-out that cannot finish deleting must not resurrect the sign-in.** Sign-out first
+writes a non-secret, owner-only marker (`chatgpt-signed-out.json`, registration ids only,
+atomic) in the data folder; the credential load, `is_signed_in` and `access_token` refuse a
+marked registration (a damaged marker refuses too). The marker is lifted when deletion is
+confirmed, or by a completed sign-in. A failed marker write is part of the failure text.
+
+**Pending-revocation cap.** At most four replaced tokens may await revocation. At the cap, a
+refresh first retries revoking them (same backoff); still at the cap, it refuses *before*
+the refresh token is spent, with a text naming sign-out or Disconnect.
 [Accounts and sessions](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions).
 
 Use returned expiry and `earliest_refresh_at` for renewal scheduling. Persist the
