@@ -97,11 +97,13 @@ one vault item **per data-folder scope**, not a new OS item per token; other
 platforms retain the store's existing per-account behavior.
 
 Logical account `chatgpt-login:<local-registration-id>` stores the token record: access
-and refresh token plus `expires_at` and `earliest_refresh_at` (absolute epoch seconds). **Neither
-the scope nor the client ID is stored in it** (run 3: the Windows blob is tight, access token about 2,106 B and
-refresh token about 196 B against 2,560 B): a record exists only for a sign-in whose plan permission was verified,
-a refresh answer with an explicit scope lacking it is refused (an absent scope is unchanged, RFC 6749 5.1), and the
-client ID lives in the registration account. **The ID token is not stored** (advisor 4fc55534, PR A): it
+and refresh token, the issued client ID, `expires_at` and `earliest_refresh_at` (absolute epoch seconds). **The scope
+is not stored in it** (run 3: the Windows blob is tight, access token about 2,106 B and refresh token about 196 B
+against 2,560 B; with a ~47-character client ID the worst case is about 2,400 B): a record exists only for a sign-in
+whose plan permission was verified, and a refresh answer with an explicit scope lacking it is refused (an absent scope
+is unchanged, RFC 6749 5.1). The record carries its own client ID, so a token is always refreshed and revoked with the
+client it was issued to; a stored record or pending token without a registration blocks a new first sign-in
+(`UnregisteredSignIn`: sign out first), so a new registration is never bound to an old token. **The ID token is not stored** (advisor 4fc55534, PR A): it
 is validated once at sign-in and only verified non-secret claims are kept (issuer, client
 ID, subject, `sid` if present, a minimal account label) in the separate account
 `chatgpt-login-reg:<id>`; re-sign-in sends no `id_token_hint`, so OpenAI's account

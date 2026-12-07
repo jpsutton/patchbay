@@ -100,6 +100,8 @@ pub enum AuthError {
     PlanRemoved,
     /// Sign-out ran while a sign-in was finishing; the sign-in was discarded (M1).
     SignedOutDuring,
+    /// A stored sign-in or pending token exists without its registration (H, round 8).
+    UnregisteredSignIn,
     /// Too many replaced tokens are still unrevoked; refusing BEFORE spending the refresh token.
     TooManyUnrevoked,
 }
@@ -136,6 +138,10 @@ impl fmt::Display for AuthError {
                 f,
                 "{cause} Patchbay also could not confirm that OpenAI revoked the sign-in token this attempt created ({why}), so it may stay valid at OpenAI. To be sure, {}.",
                 text::check_connections()
+            ),
+            AuthError::UnregisteredSignIn => write!(
+                f,
+                "Patchbay found a stored ChatGPT sign-in that has no registration, so it cannot be replaced safely. Sign out of ChatGPT in Patchbay first, then sign in again."
             ),
             AuthError::TooManyUnrevoked => write!(
                 f,
@@ -229,14 +235,13 @@ fn gate(value: &str, limit: Option<usize>) -> Result<(), AuthError> {
     }
 }
 
-/// The credential record. No ID token (validated once at sign-in, advisor 4fc55534), no scope (a record exists only
-/// for a sign-in whose plan permission was verified; a refresh that explicitly drops it is refused) and no client id
-/// (`Registration` holds it; `load` fills `client_id` in), so it stays inside the Windows blob limit. Short keys.
-/// Debug never shows a token.
+/// The credential record. No ID token (validated once at sign-in, advisor 4fc55534) and no scope (a record exists only
+/// for a sign-in whose plan permission was verified; a refresh that explicitly drops it is refused), so it stays
+/// inside the Windows blob limit. It carries its own client id: the token is always revoked and refreshed with the
+/// client it was issued to, whatever the registration account holds. Short keys. Debug never shows a token.
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 struct Record {
-    /// Not stored here: set from the registration by `Auth::load`.
-    #[serde(skip)]
+    #[serde(rename = "c")]
     client_id: String,
     #[serde(rename = "a")]
     access: String,
@@ -579,9 +584,7 @@ impl<V: Vault> Auth<V> {
         if matches!(self.vault.try_get(&record_account(&self.reg)), Ok(Some(ref v)) if v == TOMBSTONE) {
             return Ok(None);
         }
-        let Some(mut rec) = self.read::<Record>(&record_account(&self.reg))? else { return Ok(None) };
-        rec.client_id = self.registration()?.ok_or_else(|| AuthError::Storage("the sign-in's registration is missing".into()))?.client_id;
-        Ok(Some(rec))
+        self.read(&record_account(&self.reg))
     }
     fn pending(&self) -> Result<Vec<String>, AuthError> {
         Ok(self.read(&pending_account(&self.reg))?.unwrap_or_default())
@@ -951,7 +954,13 @@ impl<V: Vault> Auth<V> {
                     return Err(AuthError::Protocol("another sign-in registered this computer first; start the sign-in again".into()));
                 }
                 Some(_) => {}
-                None => self.write(&reg_account(&self.reg), &Registration { client_id: client_id.clone(), subject: None, issuer: None, sid: None, label: None })?,
+                None => {
+                    // H: a record or pending token without a registration must not be re-bound to a new client.
+                    if self.has_unregistered_tokens() {
+                        return Err(AuthError::UnregisteredSignIn);
+                    }
+                    self.write(&reg_account(&self.reg), &Registration { client_id: client_id.clone(), subject: None, issuer: None, sid: None, label: None })?
+                }
             }
         }
         let form = [
@@ -1008,7 +1017,7 @@ impl<V: Vault> Auth<V> {
         }
         // R2: an unreadable existing record is an error, not "no record" (its token would be overwritten unrevoked).
         let old = match self.load() {
-            Ok(r) => r.map(|r| r.refresh).filter(|o| *o != refresh),
+            Ok(r) => r.filter(|r| r.refresh != refresh).map(|r| (r.refresh, r.client_id)),
             Err(e) => return Err(self.revoked(&mut g, &refresh, &client_id, e).await),
         };
         let rec = Record {
@@ -1019,7 +1028,7 @@ impl<V: Vault> Auth<V> {
             earliest_refresh_at: t.earliest_refresh_at,
         };
         // T2: a failure before the record write leaves the stored record (and its refresh token) untouched.
-        if let Err(e) = self.persist_pending(old.as_deref()) {
+        if let Err(e) = self.persist_pending(old.as_ref().map(|o| o.0.as_str())) {
             return Err(self.revoked(&mut g, &rec.refresh, &client_id, e).await);
         }
         if let Err((e, may_have_written)) = self.write_staged(&record_account(&self.reg), &rec) {
@@ -1028,7 +1037,7 @@ impl<V: Vault> Auth<V> {
             // in it are never served. A failure before the store changed (U2) leaves the existing record alone.
             if may_have_written {
                 let _ = self.retire_record();
-            } else if let (Some(o), Ok(p)) = (&old, self.pending()) {
+            } else if let (Some((o, _)), Ok(p)) = (&old, self.pending()) {
                 // The old record stays current, so its token leaves the revocation queue again (a full queue would
                 // revoke the token in use).
                 let _ = self.save_pending(&p.into_iter().filter(|t| t != o).collect::<Vec<_>>());
@@ -1044,10 +1053,21 @@ impl<V: Vault> Auth<V> {
         g.terminal = false;
         g.unpersisted = None;
         self.lift_stop(si.began);
-        if let Some(o) = old {
-            self.revoke_superseded(&mut g, &o, &client_id).await;
+        if let Some((o, old_client)) = old {
+            // The superseded token is revoked with the client it was issued to, not the new sign-in's.
+            self.revoke_superseded(&mut g, &o, &old_client).await;
         }
         Ok(claims.email)
+    }
+
+    /// A stored (non-tombstone) record or a non-empty pending list. Unreadable counts as present: fail closed.
+    fn has_unregistered_tokens(&self) -> bool {
+        let record = match self.vault.try_get(&record_account(&self.reg)) {
+            Ok(None) => false,
+            Ok(Some(v)) => v != TOMBSTONE,
+            Err(_) => true,
+        };
+        record || self.pending().map_or(true, |p| !p.is_empty())
     }
 
     /// Revoke a refresh token that will not be kept; hands the original error back, extended when the revoke fails.
@@ -1821,12 +1841,76 @@ mod tests {
 
     #[test]
     fn c3_a_worst_case_record_keeps_a_margin_under_the_windows_gate() {
-        // Run 3 sizes: access 2,106 B, refresh 196 B. No scope and no client id are stored.
-        let rec = Record { client_id: "oaiapp_aaaaaaaaaaaaaaaaaaaaaaaa".into(), access: "a".repeat(2106), refresh: "r".repeat(196), expires_at: 1_800_000_000, earliest_refresh_at: 1_800_000_000 };
+        // Run 3 sizes: access 2,106 B, refresh 196 B, a 47-character client id. No scope is stored; the client id is.
+        let rec = Record { client_id: format!("oaiapp_{}", "a".repeat(40)), access: "a".repeat(2106), refresh: "r".repeat(196), expires_at: 1_800_000_000, earliest_refresh_at: 1_800_000_000 };
         let json = serde_json::to_string(&rec).unwrap();
-        assert!(json.len() <= 2400, "{} bytes: too little margin under 2,560", json.len());
-        assert!(!json.contains("oaiapp") && !json.contains("\"s\":"), "client id and scope live elsewhere: {}", &json[json.len().saturating_sub(80)..]);
+        assert!(json.len() <= 2420, "{} bytes: too little margin under 2,560", json.len());
+        assert!(json.contains("oaiapp") && !json.contains("\"s\":"), "the client id is stored, the scope is not");
         assert!(gate(&json, Some(WINDOWS_BLOB_LIMIT)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn w1_a_stored_sign_in_without_its_registration_is_never_re_bound_to_a_new_client() {
+        for (record, pending) in [(true, false), (false, true)] {
+            let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+            if record {
+                seed(&v, "OLD", 5000, 3000);
+            }
+            if pending {
+                v.put(&pending_account(REG), r#"["P1"]"#);
+            }
+            v.m.lock().unwrap().remove(&reg_account(REG)); // the registration is gone
+            let m = mock(|_, _| (500, String::new())).await;
+            let a = auth_for(&v, &m.base, &c);
+            let si = a.begin_sign_in("urn:uuid:x").await.unwrap();
+            let m = token_and_revoke(sign_in_answer("MINTED"), 200, || {}).await;
+            let a = auth_for(&v, &m.base, &c);
+            let cb = Callback { code: "C".into(), client_id: Some("oaiapp_new".into()) };
+            assert_eq!(a.complete_sign_in(&si, cb).await, Err(AuthError::UnregisteredSignIn), "record {record} pending {pending}");
+            assert!(v.get(&reg_account(REG)).is_none(), "no registration is written");
+            assert_eq!(m.count("/token"), 0);
+            assert!(AuthError::UnregisteredSignIn.to_string().contains("Sign out of ChatGPT in Patchbay first"));
+            // Sign-out clears it, after which a sign-in may register.
+            let o = a.sign_out().await;
+            assert!(v.get(&record_account(REG)).is_none() && v.get(&pending_account(REG)).is_none(), "{o:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn w2_sign_out_revokes_the_stored_token_even_when_the_registration_is_unreadable() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 1030, 900);
+        *v.fail_set.lock().unwrap() = Some(record_account(REG));
+        let m = mock(ok_refresh()).await;
+        let a = auth_for(&v, &m.base, &c);
+        assert_eq!(a.access_token().await, Err(AuthError::NotPersisted)); // R2 is held in memory only; R1 is stored
+        *v.fail_set.lock().unwrap() = None;
+        *v.fail_get.lock().unwrap() = Some(reg_account(REG)); // the registration cannot be read
+        let o = a.sign_out().await;
+        let rv = m.bodies("/revoke");
+        assert!(rv.iter().any(|b| b.contains("token=R1") && b.contains("client_id=oaiapp_test")), "stored token revoked with its client: {rv:?}");
+        assert!(rv.iter().any(|b| b.contains("token=R2") && b.contains("client_id=oaiapp_test")), "{rv:?}");
+        assert_eq!(o.unconfirmed, 0, "{o:?}");
+    }
+
+    #[tokio::test]
+    async fn w3_the_superseded_token_is_revoked_with_the_client_it_was_issued_to() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        // A record issued to an older client; the registration (and so the new sign-in) uses another.
+        let old = Record { client_id: "oaiapp_old".into(), access: "A0".into(), refresh: "OLDTOK".into(), expires_at: 5000, earliest_refresh_at: 3000 };
+        v.put(&record_account(REG), &serde_json::to_string(&old).unwrap());
+        v.put(&reg_account(REG), &serde_json::to_string(&Registration { client_id: CLIENT.into(), subject: Some("sub1".into()), issuer: Some(ISSUER.into()), sid: None, label: None }).unwrap());
+        let m = mock(|_, _| (500, String::new())).await;
+        let a = auth_for(&v, &m.base, &c);
+        let si = a.begin_sign_in("urn:uuid:x").await.unwrap();
+        let mut cl = claims(1000);
+        cl["nonce"] = si.nonce.clone().into();
+        let m = mock(signin_mock(jwt(hdr(), cl), SCOPES, Arc::new(Default::default()))).await;
+        let a = auth_for(&v, &m.base, &c);
+        let (cb, _) = tokio::join!(si.wait(), browse(&si, format!("code=C&state={}&client_id={CLIENT}", si.state)));
+        a.complete_sign_in(&si, cb.unwrap()).await.unwrap();
+        let rv = m.bodies("/revoke");
+        assert!(rv.len() == 1 && rv[0].contains("token=OLDTOK") && rv[0].contains("client_id=oaiapp_old"), "{rv:?}");
     }
 
     #[tokio::test]
