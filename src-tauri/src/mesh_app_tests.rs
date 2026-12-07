@@ -9578,17 +9578,31 @@ async fn nothing_reaches_an_open_scheduled_run_from_another_session() {
     let transcript_before = a.events.lock().unwrap().len();
 
     // A local send.
-    let err = send_agent_message(&a.state, &an, &local_sender.id, &run.id, "hello").await.unwrap_err().to_string();
+    // (A send that is delivered instead waits on the stand-in agent forever, so each one gets a short deadline.)
+    let soon = Duration::from_secs(5);
+    let err = tokio::time::timeout(soon, send_agent_message(&a.state, &an, &local_sender.id, &run.id, "hello"))
+        .await
+        .expect("the send must be refused at once, not delivered")
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("running a scheduled task"), "{err}");
     // A peer's send over the mesh, refused at the receiving side and told to the sender.
-    let err = send_agent_message(&b.state, &bn, &peer_sender.id, &run.id, "hello from afar").await.unwrap_err().to_string();
+    let err = tokio::time::timeout(soon, send_agent_message(&b.state, &bn, &peer_sender.id, &run.id, "hello from afar"))
+        .await
+        .expect("the peer's send must be refused at once, not delivered")
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("running a scheduled task"), "{err}");
     // A file offer.
     let offer = json!({
         "sourceSessionId": local_sender.id, "targetSessionId": run.id, "token": "t", "name": "a.txt",
         "sha256": "0".repeat(64), "size": 3,
     });
-    let err = crate::file_transfer::accept_offer(&a.state, &an, &offer).await.unwrap_err().to_string();
+    let err = tokio::time::timeout(soon, crate::file_transfer::accept_offer(&a.state, &an, &offer))
+        .await
+        .expect("the file offer must be refused at once, not accepted")
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("running a scheduled task"), "{err}");
 
     assert!(rx_run.try_recv().is_err(), "nothing was delivered, steered or queued");
