@@ -96,9 +96,14 @@ from [#592](https://github.com/jpsutton/patchbay/pull/592) and
 one vault item **per data-folder scope**, not a new OS item per token; other
 platforms retain the store's existing per-account behavior.
 
-Proposed logical account `chatgpt-login:<local-registration-id>` stores a complete
-serialized identity/client/token record, including retained ID token, access and
-refresh tokens, scopes and expiry. Provider rows hold only the auth mode and
+Logical account `chatgpt-login:<local-registration-id>` stores the token record: access
+and refresh token, scope, `expires_at` and `earliest_refresh_at` (absolute epoch seconds)
+and the issued client ID. **The ID token is not stored** (advisor 4fc55534, PR A): it
+is validated once at sign-in and only verified non-secret claims are kept (issuer, client
+ID, subject, `sid` if present, a minimal account label) in the separate account
+`chatgpt-login-reg:<id>`; re-sign-in sends no `id_token_hint`, so OpenAI's account
+selector shows. A third account, `chatgpt-login-revoke:<id>`, lists replaced refresh
+tokens whose revocation is unconfirmed. Provider rows hold only the auth mode and
 opaque reference. Do not use `store_key`'s inline-DB fallback. Keyring refusal or
 unavailability fails visibly. Secret types use redacted Debug output.
 
@@ -110,8 +115,15 @@ These are requirements following the existing store, not new proven behavior.
 See [`providers.rs`](../../src-tauri/src/providers.rs) and
 [`secret_vault.rs`](../../src-tauri/src/secret_vault.rs).
 
-**UNVERIFIED capacity gate:** `secret_vault.rs` documents Windows' 2,560-byte
-credential-blob limit; a full OAuth record may exceed it. Prove representative
+**Capacity gate (PR A):** `secret_vault.rs` documents Windows' 2,560-byte
+credential-blob limit. keyring 3.6.3 `set_password` stores UTF-16 (1,280 characters), but
+`set_secret` stores raw bytes with the 2,560-byte limit, so on Windows only this module's
+accounts use the raw-bytes API, never mixed (a stored value with a NUL byte is refused as
+"another format"). The write is gated on the byte length of the serialized record and
+fails loudly, never split or stored elsewhere. The Windows text when it does not fit is:
+"Patchbay can't store a ChatGPT sign-in on Windows yet: it's too big for Windows
+Credential Manager. Use an API key on this computer." Whether a real record fits stays
+UNVERIFIED until run 3 reports real byte lengths (LT01 raw lines). Prove representative
 storage on every supported platform before shipping auth/storage. This gate
 blocks the auth/storage build PR, not the separately authorized throwaway spike.
 Any capacity extension needs security review of replacement/deletion; no unsafe splitting or
@@ -120,9 +132,44 @@ plaintext fallback to claim support.
 Backend refresh is serialized per registration, re-reading after locking; the
 data-folder lock excludes a competing process. Replace the whole token record
 and verify persistence before durable success. Renewal uses the issued client ID,
-not the dynamic entrypoint. Sign-out stops requests, attempts revocation, checks
-local deletion and discloses unconfirmed remote revocation. Retain non-token
-registration mapping and host ID for later sign-in.
+not the dynamic entrypoint. Sign-out stops requests, revokes every refresh token it
+holds, checks local deletion and discloses unconfirmed remote revocation. Retain
+non-token registration mapping and host ID for later sign-in.
+
+**Run-2 facts (authorized run, 2026-12-05) and the rules they force:**
+
+- OpenAI does **not** reject a replayed superseded refresh token: the replay returned 200
+  and a refresh token. Treat every refresh token as long-lived. After every successful
+  refresh the superseded token is written to the pending-revocation list *before* the new
+  record, then revoked (retry with backoff on a network error, 429 or 5xx) and removed from
+  the list on success; an unconfirmed revocation is told to the user, not swallowed.
+- Never refresh before `earliest_refresh_at` (absolute epoch seconds, a JSON number).
+- The revocation endpoint answers an empty 200 **even for an already-invalid token**, so a
+  200 proves only that OpenAI accepted the request. User text says "OpenAI accepted the
+  sign-out", never "verified".
+- A Disconnect in ChatGPT is not notified to the app. A refresh that then fails terminally
+  (400/401/403) means sign in again: no other account and no API key.
+- Sign-out revokes the current token, any still-superseded one and an unsaved replacement,
+  then deletes the local record and the pending list (OpenAI's guide: finish signing out
+  locally and say revocation was not confirmed). Every sign-out text says that signing out
+  alone does not remove Patchbay's access to the plan, and gives the path:
+  **ChatGPT > Settings > Security and login > Login connections > Sign in with ChatGPT >
+  Disconnect**. An unconfirmed revocation says so.
+- The OAuth success alone is not eligibility: an OAuth success would not establish
+  eligibility. The plan scope `chatgpt.tokens.use.direct` must be granted, else nothing is
+  stored and the new refresh token is revoked.
+- ID token: RS256 only, key chosen by `kid` (its `kty`/`alg`/`use` must agree), at most one
+  signing-key refetch on an unknown `kid`; issuer, audience, `exp` (30 s leeway) and nonce.
+
+**Account security notification (OIDC Back-Channel Logout): not required for PR A.** The
+page describes OpenAI sending a signed Logout Token to *your backend*, matched against
+sessions stored by issuer, client ID, subject and `sid`. Patchbay's login is per computer, runs no
+public endpoint, and its loopback listener lives only during sign-in. The local-app guide
+(Accounts and sessions) instead tells local apps to revoke on sign-out and to point the user
+to Disconnect in ChatGPT Settings, which this design does. The stored `sub` and `sid` keep the
+door open. The help-center article
+(`help.openai.com/en/articles/20001542`) could not be read by the PR A worker; the desk
+should confirm it adds no local-app duty. Out of scope for PR A.
 [Accounts and sessions](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions).
 
 Use returned expiry and `earliest_refresh_at` for renewal scheduling. Persist the

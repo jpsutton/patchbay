@@ -1,0 +1,1618 @@
+//! "Sign in with ChatGPT" backend (pb-20261121-04, PR A; design: docs/design/codex-login.md).
+//!
+//! OAuth + PKCE with a 127.0.0.1 loopback listener, the local host id, the keyring record, serialized
+//! refresh, revocation and sign-out. Nothing here is reachable from the webview: no command, no UI and no
+//! provider wiring (PR B and C). Tokens live only in memory and the OS keyring: never in argv, files, logs,
+//! traces or error text.
+//!
+//! Facts from the authorized run 2 (2026-12-05) that shape this file:
+//! - OpenAI does NOT reject a replayed old refresh token (200 plus a new refresh token), so every refresh
+//!   token is long-lived: each superseded one is revoked after a refresh, and sign-out revokes every one held.
+//! - The revocation endpoint answers an empty 200 even for an already-invalid token, so a 200 proves nothing
+//!   more than "OpenAI accepted the sign-out". No text here says "verified".
+//! - A Disconnect in ChatGPT is not notified to the app: a terminal refresh failure means sign in again.
+//!
+//! shortcut: tokens are not zeroized on drop; upgrade when the threat model includes memory scraping.
+
+// Wired up by PR B (provider) and PR C (commands); until then nothing calls it.
+#![allow(dead_code)]
+
+use std::fmt;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Mutex;
+
+use crate::secret_vault::Deleted;
+
+pub const ISSUER: &str = "https://auth.openai.com";
+const AUTH_HOST: &str = "auth.openai.com";
+const DISCOVERY_URL: &str = "https://auth.openai.com/.well-known/openid-configuration";
+pub const RESOURCE: &str = "https://api.openai.com/v1";
+const SCOPES: &str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
+const PLAN_SCOPE: &str = "chatgpt.tokens.use.direct";
+const DYNAMIC_CLIENT: &str = "dynamic_agent_client";
+const AGENT_NAME: &str = "Patchbay";
+const HOST_FILE: &str = "chatgpt-host.json";
+/// Windows Credential Manager's blob limit, in bytes of the raw secret (keyring 3 windows.rs `set_secret`).
+const WINDOWS_BLOB_LIMIT: usize = 2560;
+/// Renew this long before expiry.
+const SKEW_SECS: i64 = 60;
+/// Replaced refresh tokens whose revocation is unconfirmed; more than this blocks refresh until they are revoked.
+const MAX_PENDING: usize = 4;
+const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// What a user is told. Every string says what happened, why in user terms, and what to do.
+pub mod text {
+    pub const DISCONNECT_PATH: &str = "ChatGPT > Settings > Security and login > Login connections > Sign in with ChatGPT > Disconnect";
+
+    pub fn not_removed() -> String {
+        format!(
+            "Signing out in Patchbay alone does not remove Patchbay's access to your ChatGPT plan. To remove it, open {DISCONNECT_PATH}."
+        )
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum AuthError {
+    NotSignedIn,
+    /// Refresh failed for good (disconnected, expired or revoked). No other account or API key is tried.
+    SignInAgain,
+    /// Network error, 429 or 5xx: the stored sign-in is kept.
+    Temporary(String),
+    /// Access expired and `earliest_refresh_at` is not reached.
+    TooEarly,
+    Storage(String),
+    TooLarge { bytes: usize, limit: usize },
+    /// A refresh worked but the replacement could not be saved; requests stop until it is.
+    NotPersisted,
+    /// Consent without the plan scope. An OAuth success would not establish eligibility.
+    PlanNotEnabled,
+    AccountMismatch,
+    Declined,
+    Timeout,
+    Protocol(String),
+}
+
+impl fmt::Display for AuthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AuthError::NotSignedIn => write!(f, "You are not signed in to ChatGPT in Patchbay. Sign in with ChatGPT to use your plan."),
+            AuthError::SignInAgain => write!(
+                f,
+                "Your ChatGPT sign-in is no longer valid: it expired or was disconnected in ChatGPT. Sign in with ChatGPT again. Patchbay does not switch to another account or an API key."
+            ),
+            AuthError::Temporary(why) => write!(f, "Patchbay could not renew your ChatGPT sign-in right now ({why}). Your sign-in is kept; try again in a moment."),
+            AuthError::TooEarly => write!(f, "Your ChatGPT access has expired and OpenAI does not allow renewing it yet. Try again in a minute; your sign-in is kept."),
+            AuthError::Storage(why) => write!(f, "Patchbay could not use your system password store for the ChatGPT sign-in ({why}). Unlock it or allow access, then try again."),
+            AuthError::TooLarge { .. } => write!(f, "Patchbay can't store a ChatGPT sign-in on Windows yet: it's too big for Windows Credential Manager. Use an API key on this computer."),
+            AuthError::NotPersisted => write!(
+                f,
+                "OpenAI renewed your ChatGPT sign-in but Patchbay could not save it to your system password store. Requests stay stopped until it is saved: unlock the password store and try again. Patchbay never reuses the replaced token."
+            ),
+            AuthError::PlanNotEnabled => write!(
+                f,
+                "Signing in finished, but ChatGPT did not enable your plan for Patchbay (the plan permission was not granted): an OAuth success would not establish eligibility. Sign in again and approve the plan permission."
+            ),
+            AuthError::AccountMismatch => write!(f, "This is a different ChatGPT account than the one Patchbay is registered with here. Sign out first to switch accounts."),
+            AuthError::Declined => write!(f, "The ChatGPT sign-in was cancelled or declined. Try again when you are ready."),
+            AuthError::Timeout => write!(f, "The ChatGPT sign-in was not finished in the browser in time. Start it again."),
+            AuthError::Protocol(why) => write!(f, "OpenAI's sign-in answered in a way Patchbay does not accept ({why}). Nothing was changed; try again later."),
+        }
+    }
+}
+
+impl std::error::Error for AuthError {}
+
+// ---- keyring ----------------------------------------------------------------------------------------------
+
+/// The keyring as this module needs it. Production is [`Keyring`]; tests inject failures.
+pub trait Vault: Send + Sync {
+    fn try_get(&self, account: &str) -> Result<Option<String>, String>;
+    fn set(&self, account: &str, value: &str) -> bool;
+    fn delete(&self, account: &str) -> Deleted;
+}
+
+/// `providers::keyring_*`: one item per data-folder scope on macOS, per account elsewhere. Never the inline-DB fallback.
+/// Windows: THIS module's accounts use the raw-bytes API (`set_secret`), whose limit is 2,560 bytes; `set_password`
+/// stores UTF-16 and would halve it. They are never written or read the other way (a NUL byte in a value read
+/// back means another format and is an error).
+pub struct Keyring;
+
+#[cfg(windows)]
+impl Vault for Keyring {
+    fn try_get(&self, account: &str) -> Result<Option<String>, String> {
+        let e = keyring::Entry::new(crate::secret_vault::SERVICE, &crate::providers::scoped(account)).map_err(|e| e.to_string())?;
+        match e.get_secret() {
+            Ok(b) => from_raw_bytes(b).map(Some),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+    fn set(&self, account: &str, value: &str) -> bool {
+        keyring::Entry::new(crate::secret_vault::SERVICE, &crate::providers::scoped(account)).and_then(|e| e.set_secret(value.as_bytes())).is_ok()
+    }
+    fn delete(&self, account: &str) -> Deleted {
+        match keyring::Entry::new(crate::secret_vault::SERVICE, &crate::providers::scoped(account)).and_then(|e| e.delete_credential()) {
+            Ok(()) => Deleted::Removed,
+            Err(keyring::Error::NoEntry) => Deleted::NotFound,
+            Err(e) => Deleted::Failed(e.to_string()),
+        }
+    }
+}
+
+/// Raw bytes back to the stored text. A UTF-16 password (written by `set_password`) has NUL bytes and is refused.
+fn from_raw_bytes(b: Vec<u8>) -> Result<String, String> {
+    if b.contains(&0) {
+        return Err("the stored value is in another format".into());
+    }
+    String::from_utf8(b).map_err(|_| "the stored value is in another format".to_owned())
+}
+
+#[cfg(not(windows))]
+impl Vault for Keyring {
+    fn try_get(&self, account: &str) -> Result<Option<String>, String> {
+        crate::providers::keyring_try_get(account)
+    }
+    fn set(&self, account: &str, value: &str) -> bool {
+        crate::providers::keyring_set(account, value)
+    }
+    fn delete(&self, account: &str) -> Deleted {
+        crate::providers::keyring_delete(account)
+    }
+}
+
+/// A fresh opaque id for one local registration.
+pub fn new_registration_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+fn record_account(reg: &str) -> String {
+    format!("chatgpt-login:{reg}")
+}
+fn pending_account(reg: &str) -> String {
+    format!("chatgpt-login-revoke:{reg}")
+}
+fn reg_account(reg: &str) -> String {
+    format!("chatgpt-login-reg:{reg}")
+}
+
+fn gate(value: &str, limit: Option<usize>) -> Result<(), AuthError> {
+    match limit {
+        Some(limit) if value.len() > limit => Err(AuthError::TooLarge { bytes: value.len(), limit }),
+        _ => Ok(()),
+    }
+}
+
+/// The credential record. No ID token (validated once at sign-in, advisor 4fc55534); short keys keep it inside the
+/// Windows blob limit. Debug never shows a token.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+struct Record {
+    #[serde(rename = "c")]
+    client_id: String,
+    #[serde(rename = "a")]
+    access: String,
+    #[serde(rename = "r")]
+    refresh: String,
+    #[serde(rename = "s")]
+    scope: String,
+    /// Absolute epoch seconds.
+    #[serde(rename = "x")]
+    expires_at: i64,
+    /// Absolute epoch seconds: never refresh before this.
+    #[serde(rename = "e")]
+    earliest_refresh_at: i64,
+}
+
+impl fmt::Debug for Record {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Record(expires_at {}, tokens redacted)", self.expires_at)
+    }
+}
+
+/// The non-token registration: the issued client id and, once verified, the account's claims.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+struct Registration {
+    #[serde(rename = "c")]
+    client_id: String,
+    #[serde(rename = "u", default)]
+    subject: Option<String>,
+    /// Verified claims kept from the ID token, which is not stored: issuer, session id and a minimal account label.
+    #[serde(rename = "i", default)]
+    issuer: Option<String>,
+    #[serde(rename = "d", default)]
+    sid: Option<String>,
+    #[serde(rename = "l", default)]
+    label: Option<String>,
+}
+
+// ---- host id ----------------------------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+struct HostFile {
+    v: u32,
+    host_id: String,
+}
+
+/// This computer's `ext_agent_host_id` (`urn:uuid:<v4>`): made once, before the first sign-in, in an atomic
+/// owner-only file in the locked data folder. A damaged file is an error, never a silent new identity.
+pub fn host_id(dir: &Path) -> Result<String, AuthError> {
+    let path = dir.join(HOST_FILE);
+    match crate::owner_file::read_private(&path) {
+        Ok(s) => {
+            let f: HostFile = serde_json::from_str(&s).map_err(|_| AuthError::Storage(format!("{HOST_FILE} is damaged")))?;
+            if f.v == 1 && f.host_id.strip_prefix("urn:uuid:").is_some_and(|u| uuid::Uuid::parse_str(u).is_ok()) {
+                Ok(f.host_id)
+            } else {
+                Err(AuthError::Storage(format!("{HOST_FILE} is damaged")))
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let f = HostFile { v: 1, host_id: format!("urn:uuid:{}", uuid::Uuid::new_v4()) };
+            let bytes = serde_json::to_vec(&f).map_err(|e| AuthError::Storage(e.to_string()))?;
+            crate::owner_file::write_atomic(&path, &bytes).map_err(|e| AuthError::Storage(format!("could not write {HOST_FILE}: {}", e.kind())))?;
+            Ok(f.host_id)
+        }
+        Err(e) => Err(AuthError::Storage(format!("could not read {HOST_FILE}: {}", e.kind()))),
+    }
+}
+
+// ---- endpoints --------------------------------------------------------------------------------------------
+
+/// The OAuth endpoints, every one on `https://auth.openai.com:443` and nothing else.
+#[derive(Clone, Debug)]
+pub struct Endpoints {
+    authorize: String,
+    token: String,
+    jwks: String,
+    revoke: String,
+}
+
+fn on_auth_origin(u: &str) -> bool {
+    url::Url::parse(u).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.host_str() == Some(AUTH_HOST)
+            && u.port_or_known_default() == Some(443)
+            && u.port().is_none()
+            && u.username().is_empty()
+            && u.password().is_none()
+    })
+}
+
+impl Endpoints {
+    /// From the OIDC metadata; one endpoint off the auth origin refuses all of it (a refresh token goes nowhere else).
+    pub fn from_discovery(doc: &Value) -> Result<Self, AuthError> {
+        let get = |k: &str| -> Result<String, AuthError> {
+            let v = doc.get(k).and_then(Value::as_str).unwrap_or_default();
+            if on_auth_origin(v) { Ok(v.to_owned()) } else { Err(AuthError::Protocol(format!("sign-in metadata names {k} outside {AUTH_HOST}"))) }
+        };
+        if doc.get("issuer").and_then(Value::as_str) != Some(ISSUER) {
+            return Err(AuthError::Protocol("sign-in metadata names another issuer".into()));
+        }
+        Ok(Endpoints { authorize: get("authorization_endpoint")?, token: get("token_endpoint")?, jwks: get("jwks_uri")?, revoke: get("revocation_endpoint")? })
+    }
+
+    #[cfg(test)]
+    fn for_test(base: &str) -> Self {
+        Endpoints { authorize: format!("{base}/authorize"), token: format!("{base}/token"), jwks: format!("{base}/jwks"), revoke: format!("{base}/revoke") }
+    }
+}
+
+fn client() -> reqwest::Client {
+    // No redirects: a 307/308 would replay a refresh token to wherever it points (pb-20261124-01).
+    reqwest::Client::builder().timeout(Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).build().expect("reqwest client")
+}
+
+/// Fetch and validate the metadata.
+pub async fn discover() -> Result<Endpoints, AuthError> {
+    let r = send(client().get(DISCOVERY_URL)).await?;
+    if r.status != 200 {
+        return Err(protocol(&r));
+    }
+    let doc: Value = serde_json::from_str(&r.body).map_err(|_| AuthError::Protocol("sign-in metadata is not JSON".into()))?;
+    Endpoints::from_discovery(&doc)
+}
+
+struct Resp {
+    status: u16,
+    body: String,
+}
+
+async fn send(rb: reqwest::RequestBuilder) -> Result<Resp, AuthError> {
+    // The error text of a failed request can carry the URL; only a fixed phrase is kept.
+    let r = rb.send().await.map_err(|e| AuthError::Temporary(if e.is_timeout() { "OpenAI did not answer in time".into() } else { "OpenAI could not be reached".into() }))?;
+    let status = r.status().as_u16();
+    let body = r.text().await.unwrap_or_default();
+    Ok(Resp { status, body })
+}
+
+/// Status and a documented code, never the server's words or body (`Error::from_response`, #622).
+fn protocol(r: &Resp) -> AuthError {
+    let code = serde_json::from_str::<Value>(&r.body).ok().and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned));
+    let e = patchbay_llm::Error::from_response(r.status, code.as_deref(), "", &r.body);
+    AuthError::Protocol(format!("HTTP {}: {}", r.status, e.message))
+}
+
+// ---- refresh outcome ----------------------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct TokenResp {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    id_token: Option<String>,
+    expires_in: i64,
+    earliest_refresh_at: i64,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+struct Unpersisted {
+    rec: Record,
+    superseded: Option<String>,
+}
+
+#[derive(Default)]
+struct Inner {
+    unpersisted: Option<Unpersisted>,
+    terminal: bool,
+    notices: Vec<String>,
+}
+
+/// The bare reason inside a storage error, for a sentence that already says what failed.
+fn why(e: &AuthError) -> String {
+    match e {
+        AuthError::Storage(w) => w.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// What sign-out did. [`SignOut::message`] is the text to show.
+#[derive(Debug, PartialEq)]
+pub struct SignOut {
+    /// Refresh tokens OpenAI answered 200 for.
+    pub accepted: usize,
+    /// Refresh tokens whose revocation failed. Patchbay's copies are deleted anyway (OpenAI's guide); the user is told.
+    pub unconfirmed: usize,
+    /// Why local removal failed, if it did.
+    pub local_failure: Option<String>,
+}
+
+impl SignOut {
+    pub fn message(&self) -> String {
+        let mut m = String::new();
+        if self.unconfirmed == 0 {
+            m.push_str("Signed out of ChatGPT on this computer. OpenAI accepted the sign-out.");
+        } else {
+            m.push_str(&format!(
+                "Signed out of ChatGPT on this computer, but Patchbay could not confirm that OpenAI accepted the sign-out for {} sign-in token(s): the request to OpenAI failed. The sign-in may still be valid at OpenAI. Patchbay deleted its own copies, so it cannot try again.",
+                self.unconfirmed
+            ));
+        }
+        if let Some(why) = &self.local_failure {
+            m.push_str(&format!(
+                " Patchbay could not remove the sign-in from your system password store ({why}). It stopped using it for now, but it may come back when Patchbay restarts: remove it in your password store, then sign out again."
+            ));
+        }
+        m.push(' ');
+        m.push_str(&text::not_removed());
+        if self.unconfirmed > 0 || self.local_failure.is_some() {
+            m.push_str(&format!(" To be sure, remove it yourself: {}.", text::DISCONNECT_PATH));
+        }
+        m
+    }
+}
+
+pub struct Auth<V: Vault> {
+    vault: V,
+    reg: String,
+    ep: Endpoints,
+    http: reqwest::Client,
+    now: Box<dyn Fn() -> i64 + Send + Sync>,
+    backoff: Vec<Duration>,
+    limit: Option<usize>,
+    stopped: AtomicBool,
+    /// Held across every refresh, persistence retry and sign-out: they never overlap.
+    inner: Mutex<Inner>,
+}
+
+fn epoch_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+impl<V: Vault> Auth<V> {
+    pub fn new(vault: V, registration_id: String, endpoints: Endpoints) -> Self {
+        Auth {
+            vault,
+            reg: registration_id,
+            ep: endpoints,
+            http: client(),
+            now: Box::new(epoch_now),
+            backoff: vec![Duration::from_secs(1), Duration::from_secs(3)],
+            limit: cfg!(windows).then_some(WINDOWS_BLOB_LIMIT),
+            stopped: AtomicBool::new(false),
+            inner: Mutex::new(Inner::default()),
+        }
+    }
+
+    // -- storage --
+
+    fn read<T: for<'a> Deserialize<'a>>(&self, account: &str) -> Result<Option<T>, AuthError> {
+        match self.vault.try_get(account) {
+            Err(e) => Err(AuthError::Storage(e)),
+            Ok(None) => Ok(None),
+            Ok(Some(s)) => serde_json::from_str(&s).map(Some).map_err(|_| AuthError::Storage("the stored sign-in is unreadable".into())),
+        }
+    }
+
+    /// Write, size-gated, and read back; no splitting, no plaintext fallback.
+    fn write<T: Serialize>(&self, account: &str, v: &T) -> Result<(), AuthError> {
+        let s = serde_json::to_string(v).map_err(|e| AuthError::Storage(e.to_string()))?;
+        gate(&s, self.limit)?;
+        if !self.vault.set(account, &s) {
+            return Err(AuthError::Storage("the write was refused".into()));
+        }
+        match self.vault.try_get(account) {
+            Ok(Some(back)) if back == s => Ok(()),
+            _ => Err(AuthError::Storage("the saved value did not read back".into())),
+        }
+    }
+
+    fn load(&self) -> Result<Option<Record>, AuthError> {
+        self.read(&record_account(&self.reg))
+    }
+    fn pending(&self) -> Result<Vec<String>, AuthError> {
+        Ok(self.read(&pending_account(&self.reg))?.unwrap_or_default())
+    }
+    fn save_pending(&self, list: &[String]) -> Result<(), AuthError> {
+        if list.is_empty() {
+            return match self.vault.delete(&pending_account(&self.reg)) {
+                Deleted::Failed(w) => Err(AuthError::Storage(w)),
+                _ => Ok(()),
+            };
+        }
+        self.write(&pending_account(&self.reg), &list)
+    }
+    fn registration(&self) -> Result<Option<Registration>, AuthError> {
+        self.read(&reg_account(&self.reg))
+    }
+
+    /// The pending-revocation list first (so a spent token is never lost), then the record.
+    fn persist(&self, rec: &Record, superseded: Option<&str>) -> Result<(), AuthError> {
+        if let Some(old) = superseded {
+            let mut p = self.pending()?;
+            if !p.iter().any(|t| t == old) {
+                if p.len() >= MAX_PENDING {
+                    return Err(AuthError::Storage("too many replaced sign-in tokens are still unrevoked".into()));
+                }
+                p.push(old.to_owned());
+            }
+            self.save_pending(&p)?;
+        }
+        self.write(&record_account(&self.reg), rec)
+    }
+
+    pub fn is_signed_in(&self) -> bool {
+        !self.stopped.load(Ordering::SeqCst) && matches!(self.load(), Ok(Some(_)))
+    }
+
+    /// Notices the user must see (an unconfirmed revocation of a replaced token), each once.
+    pub async fn take_notices(&self) -> Vec<String> {
+        std::mem::take(&mut self.inner.lock().await.notices)
+    }
+
+    // -- access token --
+
+    /// A usable access token, renewed first when needed. Never refreshes before `earliest_refresh_at`.
+    pub async fn access_token(&self) -> Result<String, AuthError> {
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(AuthError::NotSignedIn);
+        }
+        let mut g = self.inner.lock().await;
+        // Sign-out may have run while this waited.
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(AuthError::NotSignedIn);
+        }
+        if g.unpersisted.is_some() {
+            self.retry_persist(&mut g).await?;
+        }
+        if g.terminal {
+            return Err(AuthError::SignInAgain);
+        }
+        let rec = self.load()?.ok_or(AuthError::NotSignedIn)?;
+        let now = (self.now)();
+        if now < rec.expires_at - SKEW_SECS {
+            return Ok(rec.access);
+        }
+        if now < rec.earliest_refresh_at {
+            return if now < rec.expires_at { Ok(rec.access) } else { Err(AuthError::TooEarly) };
+        }
+        self.refresh_locked(&mut g, rec).await
+    }
+
+    /// Save the replacement kept in memory. The spent refresh token is never sent again.
+    async fn retry_persist(&self, g: &mut Inner) -> Result<(), AuthError> {
+        let u = g.unpersisted.as_ref().expect("checked");
+        self.persist(&u.rec, u.superseded.as_deref()).map_err(|_| AuthError::NotPersisted)?;
+        let u = g.unpersisted.take().expect("checked");
+        if let Some(old) = u.superseded {
+            self.revoke_superseded(g, &old, &u.rec.client_id).await;
+        }
+        Ok(())
+    }
+
+    async fn refresh_locked(&self, g: &mut Inner, rec: Record) -> Result<String, AuthError> {
+        let form = [("grant_type", "refresh_token"), ("refresh_token", rec.refresh.as_str()), ("client_id", rec.client_id.as_str()), ("resource", RESOURCE)];
+        let r = send(self.http.post(&self.ep.token).form(&form)).await?;
+        match r.status {
+            200 => {}
+            400 | 401 | 403 => {
+                g.terminal = true;
+                return Err(AuthError::SignInAgain);
+            }
+            429 | 500..=599 => return Err(AuthError::Temporary(format!("OpenAI answered {}", r.status))),
+            _ => return Err(protocol(&r)),
+        }
+        let t: TokenResp = serde_json::from_str(&r.body).map_err(|_| AuthError::Protocol("the renewed sign-in was not understood".into()))?;
+        let now = (self.now)();
+        let superseded = t.refresh_token.as_ref().filter(|n| **n != rec.refresh).map(|_| rec.refresh.clone());
+        let new = Record {
+            client_id: rec.client_id.clone(),
+            access: t.access_token,
+            refresh: t.refresh_token.unwrap_or(rec.refresh),
+            scope: t.scope.unwrap_or(rec.scope),
+            expires_at: now + t.expires_in,
+            earliest_refresh_at: t.earliest_refresh_at,
+        };
+        if self.persist(&new, superseded.as_deref()).is_err() {
+            // Keep the replacement in protected memory; block inference until it is saved.
+            g.unpersisted = Some(Unpersisted { rec: new, superseded });
+            return Err(AuthError::NotPersisted);
+        }
+        if let Some(old) = superseded {
+            self.revoke_superseded(g, &old, &new.client_id).await;
+        }
+        Ok(new.access)
+    }
+
+    /// Revoke a replaced token and record the outcome; a failure is told to the user, never swallowed.
+    async fn revoke_superseded(&self, g: &mut Inner, old: &str, client_id: &str) {
+        match self.revoke(old, client_id).await {
+            Ok(()) => {
+                let left: Vec<String> = self.pending().unwrap_or_default().into_iter().filter(|t| t != old).collect();
+                let _ = self.save_pending(&left);
+            }
+            Err(why) => g.notices.push(format!(
+                "Patchbay renewed your ChatGPT sign-in but could not confirm that OpenAI revoked the replaced sign-in token ({why}). That token may stay valid at OpenAI. Patchbay keeps it until you sign out and tries again then. To be sure, remove the connection yourself: {}.",
+                text::DISCONNECT_PATH
+            )),
+        }
+    }
+
+    /// RFC 7009 revocation with backoff on a network error, 429 or 5xx. Ok means only "OpenAI accepted it".
+    async fn revoke(&self, token: &str, client_id: &str) -> Result<(), String> {
+        let form = [("token", token), ("token_type_hint", "refresh_token"), ("client_id", client_id)];
+        let mut last = String::new();
+        for attempt in 0..=self.backoff.len() {
+            if attempt > 0 {
+                tokio::time::sleep(self.backoff[attempt - 1]).await;
+            }
+            match send(self.http.post(&self.ep.revoke).form(&form)).await {
+                Ok(r) if r.status == 200 => return Ok(()),
+                Ok(r) if r.status == 429 || r.status >= 500 => last = format!("OpenAI answered {}", r.status),
+                Ok(r) => return Err(format!("OpenAI answered {}", r.status)),
+                Err(_) => last = "OpenAI could not be reached".into(),
+            }
+        }
+        Err(last)
+    }
+
+    // -- sign-out --
+
+    /// Stop requests, revoke every refresh token held (current, still-superseded, unsaved), check local deletion.
+    /// Serialized with refresh.
+    pub async fn sign_out(&self) -> SignOut {
+        self.stopped.store(true, Ordering::SeqCst);
+        let mut g = self.inner.lock().await;
+        let mut tokens: Vec<String> = Vec::new();
+        let mut client_id: Option<String> = None;
+        let mut local_failure: Option<String> = None;
+        let add = |t: &str, tokens: &mut Vec<String>| {
+            if !t.is_empty() && !tokens.iter().any(|x| x == t) {
+                tokens.push(t.to_owned());
+            }
+        };
+        match self.load() {
+            Ok(Some(r)) => {
+                add(&r.refresh, &mut tokens);
+                client_id = Some(r.client_id);
+            }
+            Ok(None) => {}
+            Err(e) => local_failure = Some(why(&e)),
+        }
+        if let Some(u) = g.unpersisted.take() {
+            add(&u.rec.refresh, &mut tokens);
+            if let Some(s) = &u.superseded {
+                add(s, &mut tokens);
+            }
+            client_id.get_or_insert(u.rec.client_id);
+        }
+        match self.pending() {
+            Ok(p) => p.iter().for_each(|t| add(t, &mut tokens)),
+            Err(e) => local_failure = Some(why(&e)),
+        }
+        if client_id.is_none() {
+            client_id = self.registration().ok().flatten().map(|r| r.client_id);
+        }
+        let (mut accepted, mut keep) = (0usize, Vec::new());
+        for t in &tokens {
+            let ok = match &client_id {
+                Some(c) => self.revoke(t, c).await.is_ok(),
+                None => false,
+            };
+            if ok { accepted += 1 } else { keep.push(t.clone()) }
+        }
+        // OpenAI's guide: finish signing out locally and tell the user revocation was not confirmed. So the pending
+        // list goes too, even for tokens it could not revoke; the user's Disconnect in ChatGPT closes them.
+        if let Err(e) = self.save_pending(&[]) {
+            local_failure.get_or_insert(why(&e));
+        }
+        if let Deleted::Failed(w) = self.vault.delete(&record_account(&self.reg)) {
+            local_failure.get_or_insert(w);
+        }
+        g.terminal = false;
+        g.notices.clear();
+        SignOut { accepted, unconfirmed: keep.len(), local_failure }
+    }
+
+    // -- sign-in --
+
+    /// Start sign-in: bind the loopback listener and build the authorization URL.
+    pub async fn begin_sign_in(&self, host_id: &str) -> Result<SignIn, AuthError> {
+        let reg = self.registration()?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(|_| AuthError::Storage("could not open the local sign-in listener".into()))?;
+        let port = listener.local_addr().map_err(|_| AuthError::Storage("no local port".into()))?.port();
+        let redirect_uri = format!("http://127.0.0.1:{port}/auth/callback");
+        let (verifier, state, nonce) = (random_b64(32), random_b64(24), random_b64(24));
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let mut u = url::Url::parse(&self.ep.authorize).map_err(|_| AuthError::Protocol("bad authorization endpoint".into()))?;
+        {
+            let mut q = u.query_pairs_mut();
+            q.append_pair("response_type", "code")
+                .append_pair("client_id", reg.as_ref().map_or(DYNAMIC_CLIENT, |r| r.client_id.as_str()))
+                .append_pair("redirect_uri", &redirect_uri)
+                .append_pair("scope", SCOPES)
+                .append_pair("state", &state)
+                .append_pair("nonce", &nonce)
+                .append_pair("code_challenge", &challenge)
+                .append_pair("code_challenge_method", "S256")
+                .append_pair("resource", RESOURCE);
+            if reg.is_none() {
+                q.append_pair("agent_name_hint", AGENT_NAME).append_pair("ext_agent_host_id", host_id);
+            }
+        }
+        Ok(SignIn { url: u.to_string(), listener, redirect_uri, verifier, state, nonce, known_client: reg.map(|r| r.client_id) })
+    }
+
+    /// Exchange the callback's code, verify the ID token and the plan scope, then save. A refresh token obtained
+    /// for an unverified or unwanted sign-in is revoked, not kept.
+    pub async fn complete_sign_in(&self, si: &SignIn, cb: Callback) -> Result<Option<String>, AuthError> {
+        let mut g = self.inner.lock().await;
+        let client_id = match (&si.known_client, cb.client_id) {
+            (Some(k), _) => k.clone(),
+            (None, Some(c)) if !c.is_empty() => c,
+            _ => return Err(AuthError::Protocol("the callback carried no client id".into())),
+        };
+        // The issued id is kept before the exchange: a code can fail after registration succeeded.
+        if si.known_client.is_none() {
+            self.write(&reg_account(&self.reg), &Registration { client_id: client_id.clone(), subject: None, issuer: None, sid: None, label: None })?;
+        }
+        let form = [
+            ("grant_type", "authorization_code"),
+            ("client_id", client_id.as_str()),
+            ("code", cb.code.as_str()),
+            ("code_verifier", si.verifier.as_str()),
+            ("redirect_uri", si.redirect_uri.as_str()),
+            ("resource", RESOURCE),
+        ];
+        let r = send(self.http.post(&self.ep.token).form(&form)).await?;
+        if r.status != 200 {
+            return Err(protocol(&r));
+        }
+        let t: TokenResp = serde_json::from_str(&r.body).map_err(|_| AuthError::Protocol("the sign-in answer was not understood".into()))?;
+        let (Some(id_token), Some(refresh)) = (t.id_token.clone(), t.refresh_token.clone()) else {
+            return Err(AuthError::Protocol("the sign-in answer lacked a token".into()));
+        };
+        let verdict = self.vet(&id_token, &client_id, &si.nonce, t.scope.as_deref().unwrap_or_default()).await;
+        let claims = match verdict {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = self.revoke(&refresh, &client_id).await;
+                return Err(e);
+            }
+        };
+        let reg = self.registration()?.unwrap_or(Registration { client_id: client_id.clone(), subject: None, issuer: None, sid: None, label: None });
+        match &reg.subject {
+            Some(s) if *s != claims.sub => {
+                let _ = self.revoke(&refresh, &client_id).await;
+                return Err(AuthError::AccountMismatch);
+            }
+            Some(_) => {}
+            None => self.write(
+                &reg_account(&self.reg),
+                &Registration { client_id: client_id.clone(), subject: Some(claims.sub.clone()), issuer: Some(ISSUER.into()), sid: claims.sid.clone(), label: claims.email.clone() },
+            )?,
+        }
+        let old = self.load().ok().flatten().map(|r| r.refresh).filter(|o| *o != refresh);
+        let rec = Record {
+            client_id: client_id.clone(),
+            access: t.access_token,
+            refresh,
+            scope: t.scope.unwrap_or_default(),
+            expires_at: (self.now)() + t.expires_in,
+            earliest_refresh_at: t.earliest_refresh_at,
+        };
+        if let Err(e) = self.persist(&rec, old.as_deref()) {
+            let _ = self.revoke(&rec.refresh, &client_id).await;
+            return Err(e);
+        }
+        g.terminal = false;
+        g.unpersisted = None;
+        self.stopped.store(false, Ordering::SeqCst);
+        if let Some(o) = old {
+            self.revoke_superseded(&mut g, &o, &client_id).await;
+        }
+        Ok(claims.email)
+    }
+
+    async fn fetch_jwks(&self) -> Result<Value, AuthError> {
+        let r = send(self.http.get(&self.ep.jwks)).await?;
+        if r.status != 200 {
+            return Err(protocol(&r));
+        }
+        serde_json::from_str(&r.body).map_err(|_| AuthError::Protocol("the signing keys were not understood".into()))
+    }
+
+    /// Check the ID token and the plan scope. An unknown key id triggers at most ONE refetch of the signing keys.
+    async fn vet(&self, id_token: &str, client_id: &str, nonce: &str, scope: &str) -> Result<Claims, AuthError> {
+        let check = |jwks: &Value| verify_id_token(id_token, jwks, ISSUER, client_id, nonce, (self.now)());
+        let claims = match check(&self.fetch_jwks().await?) {
+            Err(IdTokenError::UnknownKey) => check(&self.fetch_jwks().await?),
+            other => other,
+        };
+        let claims = claims.map_err(|e| match e {
+            IdTokenError::UnknownKey => AuthError::Protocol("the ID token is signed by an unknown key".into()),
+            IdTokenError::Refused(w) => AuthError::Protocol(w),
+        })?;
+        if !scope.split_whitespace().any(|s| s == PLAN_SCOPE) {
+            return Err(AuthError::PlanNotEnabled);
+        }
+        Ok(claims)
+    }
+}
+
+fn random_b64(n: usize) -> String {
+    use rand::RngCore;
+    let mut b = vec![0u8; n];
+    rand::rngs::OsRng.fill_bytes(&mut b);
+    URL_SAFE_NO_PAD.encode(b)
+}
+
+// ---- ID token ---------------------------------------------------------------------------------------------
+
+pub struct Claims {
+    pub sub: String,
+    pub sid: Option<String>,
+    pub email: Option<String>,
+}
+
+/// Seconds of clock slack on `exp`.
+const EXP_LEEWAY_SECS: i64 = 30;
+
+/// Why an ID token was refused. `UnknownKey` is the one case worth a single JWKS refetch (key rotation).
+#[derive(Debug, PartialEq)]
+pub enum IdTokenError {
+    UnknownKey,
+    Refused(String),
+}
+
+/// Signature (RS256 only, whatever the header says; against the JWKS key named by `kid` whose own `kty`/`alg`/`use`
+/// agree), issuer, audience, expiry and nonce. Anything else fails.
+pub fn verify_id_token(jwt: &str, jwks: &Value, issuer: &str, client_id: &str, nonce: &str, now: i64) -> Result<Claims, IdTokenError> {
+    let bad = |w: &str| IdTokenError::Refused(format!("the ID token {w}"));
+    let parts: Vec<&str> = jwt.split('.').collect();
+    let [h, p, s] = parts[..] else { return Err(bad("is malformed")) };
+    let dec = |x: &str| URL_SAFE_NO_PAD.decode(x).map_err(|_| bad("is malformed"));
+    let header: Value = serde_json::from_slice(&dec(h)?).map_err(|_| bad("is malformed"))?;
+    if header.get("alg").and_then(Value::as_str) != Some("RS256") {
+        return Err(bad("uses an unsupported signature"));
+    }
+    let kid = header.get("kid").and_then(Value::as_str).ok_or_else(|| bad("names no key"))?;
+    let key = jwks
+        .get("keys")
+        .and_then(Value::as_array)
+        .and_then(|ks| ks.iter().find(|k| k.get("kid").and_then(Value::as_str) == Some(kid)))
+        .ok_or(IdTokenError::UnknownKey)?;
+    let field = |k: &str| key.get(k).and_then(Value::as_str);
+    if field("kty") != Some("RSA") || field("alg").is_some_and(|a| a != "RS256") || field("use").is_some_and(|u| u != "sig") {
+        return Err(bad("is signed by a key that does not match its algorithm"));
+    }
+    let part = |k: &str| key.get(k).and_then(Value::as_str).ok_or_else(|| bad("is signed by a malformed key")).and_then(dec);
+    let (n, e) = (part("n")?, part("e")?);
+    let msg = format!("{h}.{p}");
+    ring::rsa::PublicKeyComponents { n: &n, e: &e }
+        .verify(&ring::signature::RSA_PKCS1_2048_8192_SHA256, msg.as_bytes(), &dec(s)?)
+        .map_err(|_| bad("has a bad signature"))?;
+    let c: Value = serde_json::from_slice(&dec(p)?).map_err(|_| bad("is malformed"))?;
+    if c.get("iss").and_then(Value::as_str) != Some(issuer) {
+        return Err(bad("has the wrong issuer"));
+    }
+    let aud_ok = match c.get("aud") {
+        Some(Value::String(a)) => a == client_id,
+        Some(Value::Array(a)) => a.iter().any(|a| a.as_str() == Some(client_id)),
+        _ => false,
+    };
+    if !aud_ok {
+        return Err(bad("is for another client"));
+    }
+    if c.get("exp").and_then(Value::as_i64).is_none_or(|e| e + EXP_LEEWAY_SECS <= now) {
+        return Err(bad("has expired"));
+    }
+    if c.get("nonce").and_then(Value::as_str) != Some(nonce) {
+        return Err(bad("has the wrong nonce"));
+    }
+    let sub = c.get("sub").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| bad("names no account"))?;
+    Ok(Claims { sub: sub.to_owned(), sid: c.get("sid").and_then(Value::as_str).map(str::to_owned), email: c.get("email").and_then(Value::as_str).map(str::to_owned) })
+}
+
+// ---- loopback callback ------------------------------------------------------------------------------------
+
+pub struct SignIn {
+    /// Open this in the system browser.
+    pub url: String,
+    listener: tokio::net::TcpListener,
+    redirect_uri: String,
+    verifier: String,
+    state: String,
+    nonce: String,
+    known_client: Option<String>,
+}
+
+pub struct Callback {
+    code: String,
+    client_id: Option<String>,
+}
+
+impl SignIn {
+    /// Wait for the browser's callback on `/auth/callback`. A request with another path, host or state is
+    /// answered and ignored; the flow ends on a valid code, an `error`, or the timeout.
+    pub async fn wait(&self) -> Result<Callback, AuthError> {
+        tokio::time::timeout(CALLBACK_TIMEOUT, self.accept_loop()).await.map_err(|_| AuthError::Timeout)?
+    }
+
+    async fn accept_loop(&self) -> Result<Callback, AuthError> {
+        let port = self.listener.local_addr().map(|a| a.port()).unwrap_or(0);
+        loop {
+            let Ok((mut sock, _)) = self.listener.accept().await else { continue };
+            let mut buf = vec![0u8; 8192];
+            let mut n = 0;
+            while n < buf.len() {
+                match tokio::time::timeout(Duration::from_secs(5), sock.read(&mut buf[n..])).await {
+                    Ok(Ok(k)) if k > 0 => n += k,
+                    _ => break,
+                }
+                if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let target = req.lines().next().and_then(|l| l.strip_prefix("GET ")).and_then(|l| l.split(' ').next()).unwrap_or_default().to_owned();
+            let host_ok = req.lines().any(|l| l.eq_ignore_ascii_case(&format!("host: 127.0.0.1:{port}")));
+            let parsed = url::Url::parse(&format!("http://127.0.0.1{target}")).ok().filter(|u| u.path() == "/auth/callback" && host_ok);
+            let Some(u) = parsed else {
+                reply(&mut sock, 404, "Not found").await;
+                continue;
+            };
+            let q: std::collections::HashMap<String, String> = u.query_pairs().into_owned().collect();
+            if q.get("state") != Some(&self.state) {
+                reply(&mut sock, 400, "This sign-in link does not belong to the current Patchbay sign-in.").await;
+                continue;
+            }
+            if q.contains_key("error") {
+                reply(&mut sock, 200, "Sign-in was not completed. You can close this tab and return to Patchbay.").await;
+                return Err(AuthError::Declined);
+            }
+            let Some(code) = q.get("code").filter(|c| !c.is_empty()) else {
+                reply(&mut sock, 400, "No sign-in code was received.").await;
+                continue;
+            };
+            reply(&mut sock, 200, "Signed in. You can close this tab and return to Patchbay.").await;
+            return Ok(Callback { code: code.clone(), client_id: q.get("client_id").cloned() });
+        }
+    }
+}
+
+/// A fixed page: nothing from the request is echoed back.
+async fn reply(sock: &mut tokio::net::TcpStream, status: u16, msg: &str) {
+    let body = format!("<!doctype html><meta charset=utf-8><title>Patchbay</title><p>{msg}");
+    let head = format!("HTTP/1.1 {status} X\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\ncache-control: no-store\r\nconnection: close\r\n\r\n", body.len());
+    let _ = sock.write_all(head.as_bytes()).await;
+    let _ = sock.write_all(body.as_bytes()).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    const KEY_B64: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCfK8HWozn77c1d9750axWh3KS+9rMAZATHXewUWfma0LNG4tBocXIHgtwGfW+EGvVGqe/TBO0o/m6/rLQnitbtdUffoei/tcNQJo1FGP7ER5lSfmAFPTmgnj+mKjlqw2i6UCCZMaeW97BjL8pzRasFPBCV4zwTvVTLNpJI5Mfk2Cg6r9xrofsTRouSA2/+8odi8A2XzMY9iUcwZL01r3H8U84UfRQSaOC2gy5QPRNFbNLPeKUwC1tCPHvJTKGSEzxumElXSWD+CYkSpcJNdrSNtarfTMQT9MrH0KjiVUMPsFhVW+OlbJERRRbPvl2F87K1xHbluSQNXavsKQYDcxWnAgMBAAECggEAdlFEiZRT6d1fJ1adkFR5hBRLslgXv1aZ5sj+UDKBxH8WhL7dRIXvyX2QqJJdbsnLQXfY+fdTg4F+OaTbVflywpjHkIj+RmOKh+3gXVizKJxAcH3YSoy0ZZy8m3wPqjkPhE9DrBypAyOjTlecGgvTkNSRT5nWcqXufhBWtTC7FnQbeHBKbS27e0zn2ooVSz2nMTMSEHlCPBKbu6edy5FdkJkh8HSk3gr6WbJl9HXWg3TciqKVhUHCESTjgaCLI+lJ0FhFcl/iS82WykcW0C0lDwhbbaS/MwfIIloeZPT5PALSTqejC/vqe7dwz4XwrVkB+A8k/kZJ30GFZ1ns6Vx9QQKBgQDKAKO4rwiD+WoND0uBxM5Ulyte+gDuzl1Z2/pXCUAe4NjjGtSXNxgbZ3VcsdErN7kSs3NM76pT9NvpSg0B77aD7dM9b0uFgxXWLuXbeFQI5tc/Uq6ZZdxpuVQ6zubPrQHrBRrtRUWpIPlPm2vNeqh9y7U62luNVNT0Uz7Tv4TOCQKBgQDJuBVUygfAqjPAc95K5Xqum8oLx0r525Dy/kJJJkfNLhGIR2r0som2FkEsB+vBE3cA1P/mWJj8m+RB/8NkgM/2kNwjSY75dMXR6mHKVWX9i0MtEWYfn/RK4/jiXLsTzaaYcDbysvmzU/uVurAD/jXq0F4TAZ29iUjly1LlABeyLwKBgDTazfv48IV3sWQRaHRgBozjsRl82NmjbZGhmXNEnF53/sgNsSqP4+LnwzGp5U0lm2tlQPoUi8DEBPaZxaWID32dsPQWNvCMSB5uzv4KEhLyM8gB3mWM3YtcTsnEcWhNoH7aKx2CTqPeWN2XkTGGsqeXsafgkqv8UmxLi9jj99/hAoGAA5E811YHUxHvflzONpbeV44rwY+RtN98Lb/vXinOJUPGTZmtu4wYwV6dYnD1a2GzvhEGQYWZlwYOwFgMlY9tnhervPgFDkZRZUf22MQv3I8E7hwbqT2D7XsgoKgxKsV9R77cSeh+X/yBO4GksT1iqLdsontp1btCzcWNvr0ErkMCgYEAqgk254w2frwjdX8DpH/0w5G+0OL81ouaKn/c9j3DDvqttvchipb1ez1/PsidriuxMR/K+9S3DCDwvcvZQFcSRGV2ysXPnnPXo8JR7khDhuR0FqGWJFfPeih5g9rxjfoTQkb+Wvl9C43YiD83qp4Uk3Px6dYUSeSSuGvZBX+oV7o=";
+    const REG: &str = "reg1";
+    const CLIENT: &str = "oaiapp_test";
+
+    // ---- fakes ----
+
+    #[derive(Default)]
+    struct MemVault {
+        m: StdMutex<HashMap<String, String>>,
+        /// Writes to this exact account fail.
+        fail_set: StdMutex<Option<String>>,
+        fail_delete: AtomicBool,
+    }
+    impl MemVault {
+        fn get(&self, a: &str) -> Option<String> {
+            self.m.lock().unwrap().get(a).cloned()
+        }
+        fn put(&self, a: &str, v: &str) {
+            self.m.lock().unwrap().insert(a.into(), v.into());
+        }
+    }
+    impl Vault for Arc<MemVault> {
+        fn try_get(&self, a: &str) -> Result<Option<String>, String> {
+            Ok(self.get(a))
+        }
+        fn set(&self, a: &str, v: &str) -> bool {
+            if self.fail_set.lock().unwrap().as_deref() == Some(a) {
+                return false;
+            }
+            self.put(a, v);
+            true
+        }
+        fn delete(&self, a: &str) -> Deleted {
+            if self.fail_delete.load(SeqCst) {
+                return Deleted::Failed("locked".into());
+            }
+            if self.m.lock().unwrap().remove(a).is_some() { Deleted::Removed } else { Deleted::NotFound }
+        }
+    }
+
+    type Handler = Arc<dyn Fn(&str, &str) -> (u16, String) + Send + Sync>;
+    struct Mock {
+        base: String,
+        log: Arc<StdMutex<Vec<(String, String)>>>,
+    }
+    impl Mock {
+        fn count(&self, path: &str) -> usize {
+            self.bodies(path).len()
+        }
+        fn bodies(&self, path: &str) -> Vec<String> {
+            self.log.lock().unwrap().iter().filter(|(p, _)| p == path).map(|(_, b)| b.clone()).collect()
+        }
+    }
+    async fn mock(h: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> Mock {
+        let h: Handler = Arc::new(h);
+        let log = Arc::new(StdMutex::new(Vec::new()));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        let lg = log.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let (h, lg) = (h.clone(), lg.clone());
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let (head_end, len) = loop {
+                        let n = s.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..i]).to_lowercase();
+                            let len = head.lines().find_map(|l| l.strip_prefix("content-length: ")).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+                            break (i + 4, len);
+                        }
+                    };
+                    while buf.len() < head_end + len {
+                        let n = s.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                    let path = head.split(' ').nth(1).unwrap_or("").split('?').next().unwrap_or("").to_owned();
+                    let body = String::from_utf8_lossy(&buf[head_end..]).into_owned();
+                    lg.lock().unwrap().push((path.clone(), body.clone()));
+                    let (status, out) = h(&path, &body);
+                    let r = format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{out}", out.len());
+                    let _ = s.write_all(r.as_bytes()).await;
+                });
+            }
+        });
+        Mock { base, log }
+    }
+
+    fn tok(access: &str, refresh: &str, expires_in: i64, earliest: i64) -> String {
+        serde_json::json!({"access_token": access, "refresh_token": refresh, "expires_in": expires_in, "earliest_refresh_at": earliest, "token_type": "Bearer", "scope": SCOPES}).to_string()
+    }
+
+    fn auth_for(vault: &Arc<MemVault>, base: &str, clock: &Arc<AtomicI64>) -> Auth<Arc<MemVault>> {
+        let mut a = Auth::new(vault.clone(), REG.into(), Endpoints::for_test(base));
+        a.backoff = vec![Duration::ZERO; 2];
+        a.limit = None;
+        let c = clock.clone();
+        a.now = Box::new(move || c.load(SeqCst));
+        a
+    }
+
+    fn seed(v: &MemVault, refresh: &str, expires_at: i64, earliest: i64) {
+        let r = Record { client_id: CLIENT.into(), access: "A1".into(), refresh: refresh.into(), scope: SCOPES.into(), expires_at, earliest_refresh_at: earliest };
+        v.put(&record_account(REG), &serde_json::to_string(&r).unwrap());
+        let g = Registration { client_id: CLIENT.into(), subject: Some("sub1".into()), issuer: Some(ISSUER.into()), sid: None, label: None };
+        v.put(&reg_account(REG), &serde_json::to_string(&g).unwrap());
+    }
+
+    fn pending_of(v: &MemVault) -> Vec<String> {
+        v.get(&pending_account(REG)).map(|s| serde_json::from_str(&s).unwrap()).unwrap_or_default()
+    }
+
+    fn clock(t: i64) -> Arc<AtomicI64> {
+        Arc::new(AtomicI64::new(t))
+    }
+
+    fn ok_refresh() -> impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static {
+        |path, _| match path {
+            "/token" => (200, tok("A2", "R2", 3600, 4000)),
+            _ => (200, String::new()),
+        }
+    }
+
+    // ---- refresh / revoke ----
+
+    #[tokio::test]
+    async fn a_refresh_revokes_the_superseded_token() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 1030, 900);
+        let m = mock(ok_refresh()).await;
+        let a = auth_for(&v, &m.base, &c);
+        assert_eq!(a.access_token().await.unwrap(), "A2");
+        let rv = m.bodies("/revoke");
+        assert_eq!(rv.len(), 1, "the replaced token must be revoked");
+        assert!(rv[0].contains("token=R1") && !rv[0].contains("R2"), "{rv:?}");
+        assert!(rv[0].contains("client_id=oaiapp_test"));
+        assert!(v.get(&record_account(REG)).unwrap().contains("\"R2\""));
+        assert!(pending_of(&v).is_empty());
+        assert!(a.take_notices().await.is_empty());
+        let t = m.bodies("/token");
+        assert!(t[0].contains("grant_type=refresh_token") && t[0].contains("resource=") && !t[0].contains("scope="), "{t:?}");
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_revoke_is_retried_recorded_and_told() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 1030, 900);
+        let m = mock(|p, _| if p == "/token" { (200, tok("A2", "R2", 3600, 4000)) } else { (503, String::new()) }).await;
+        let a = auth_for(&v, &m.base, &c);
+        assert_eq!(a.access_token().await.unwrap(), "A2");
+        assert_eq!(m.count("/revoke"), 3, "one try and two retries");
+        assert_eq!(pending_of(&v), vec!["R1".to_string()], "kept for the next sign-out");
+        let n = a.take_notices().await;
+        assert_eq!(n.len(), 1);
+        assert!(n[0].contains("could not confirm") && n[0].contains(text::DISCONNECT_PATH), "{n:?}");
+        assert!(a.take_notices().await.is_empty(), "told once");
+    }
+
+    #[tokio::test]
+    async fn no_refresh_before_earliest_refresh_at() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1100));
+        let m = mock(ok_refresh()).await;
+        let a = auth_for(&v, &m.base, &c);
+        // Expired, earliest not reached: refuse, no request.
+        seed(&v, "R1", 1000, 1200);
+        assert_eq!(a.access_token().await, Err(AuthError::TooEarly));
+        // Near expiry but still valid and earliest not reached: the old token, no request.
+        seed(&v, "R1", 1130, 1200);
+        assert_eq!(a.access_token().await.unwrap(), "A1");
+        assert_eq!(m.count("/token"), 0);
+        // Earliest reached: refresh.
+        c.store(1200, SeqCst);
+        seed(&v, "R1", 1230, 1200);
+        assert_eq!(a.access_token().await.unwrap(), "A2");
+        assert_eq!(m.count("/token"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_fresh_token_needs_no_request() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 5000, 3000);
+        let m = mock(ok_refresh()).await;
+        assert_eq!(auth_for(&v, &m.base, &c).access_token().await.unwrap(), "A1");
+        assert_eq!(m.count("/token"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_terminal_failure_says_sign_in_again_and_stops_asking() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 1030, 900);
+        let m = mock(|_, _| (400, r#"{"error":"invalid_grant"}"#.into())).await;
+        let a = auth_for(&v, &m.base, &c);
+        assert_eq!(a.access_token().await, Err(AuthError::SignInAgain));
+        assert_eq!(a.access_token().await, Err(AuthError::SignInAgain));
+        assert_eq!(m.count("/token"), 1, "no second request for a dead sign-in");
+        let t = AuthError::SignInAgain.to_string();
+        assert!(t.contains("does not switch to another account or an API key"));
+    }
+
+    #[tokio::test]
+    async fn a_temporary_failure_keeps_the_credentials_and_retries_later() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 1030, 900);
+        let before = v.get(&record_account(REG));
+        let m = mock(|_, _| (503, String::new())).await;
+        let a = auth_for(&v, &m.base, &c);
+        assert!(matches!(a.access_token().await, Err(AuthError::Temporary(_))));
+        assert!(matches!(a.access_token().await, Err(AuthError::Temporary(_))));
+        assert_eq!(m.count("/token"), 2);
+        assert_eq!(v.get(&record_account(REG)), before);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_that_cannot_be_saved_blocks_and_never_resends_the_spent_token() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 1030, 900);
+        *v.fail_set.lock().unwrap() = Some(record_account(REG));
+        let m = mock(ok_refresh()).await;
+        let a = auth_for(&v, &m.base, &c);
+        assert_eq!(a.access_token().await, Err(AuthError::NotPersisted));
+        assert_eq!(a.access_token().await, Err(AuthError::NotPersisted));
+        assert_eq!(m.count("/token"), 1, "the spent refresh token is never sent again");
+        assert_eq!(m.count("/revoke"), 0, "not revoked until the replacement is saved");
+        *v.fail_set.lock().unwrap() = None;
+        assert_eq!(a.access_token().await.unwrap(), "A2", "saved from memory");
+        assert_eq!(m.count("/token"), 1);
+        assert_eq!(m.bodies("/revoke").len(), 1);
+        assert!(v.get(&record_account(REG)).unwrap().contains("\"R2\""));
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_refresh_once() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 1030, 900);
+        let m = mock(ok_refresh()).await;
+        let a = Arc::new(auth_for(&v, &m.base, &c));
+        let hs: Vec<_> = (0..4).map(|_| { let a = a.clone(); tokio::spawn(async move { a.access_token().await }) }).collect();
+        for h in hs {
+            assert_eq!(h.await.unwrap().unwrap(), "A2");
+        }
+        assert_eq!(m.count("/token"), 1);
+    }
+
+    // ---- sign-out ----
+
+    #[tokio::test]
+    async fn sign_out_revokes_every_token_held_and_deletes_them() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 5000, 3000);
+        v.put(&pending_account(REG), r#"["R0"]"#);
+        let m = mock(|_, _| (200, String::new())).await;
+        let a = auth_for(&v, &m.base, &c);
+        let o = a.sign_out().await;
+        assert_eq!((o.accepted, o.unconfirmed, o.local_failure.clone()), (2, 0, None));
+        let all = m.bodies("/revoke").join(" ");
+        assert!(all.contains("token=R1") && all.contains("token=R0"), "{all}");
+        assert!(v.get(&record_account(REG)).is_none() && v.get(&pending_account(REG)).is_none(), "no token left");
+        let msg = o.message();
+        assert!(msg.contains("OpenAI accepted the sign-out") && msg.contains(text::DISCONNECT_PATH), "{msg}");
+        assert!(msg.contains("does not remove Patchbay's access to your ChatGPT plan"));
+        assert!(!msg.to_lowercase().contains("verified"), "a revoke 200 proves nothing more: {msg}");
+        assert_eq!(a.access_token().await, Err(AuthError::NotSignedIn), "requests stop");
+    }
+
+    #[tokio::test]
+    async fn sign_out_also_revokes_an_unsaved_replacement_and_its_predecessor() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 1030, 900);
+        *v.fail_set.lock().unwrap() = Some(record_account(REG));
+        let m = mock(ok_refresh()).await;
+        let a = auth_for(&v, &m.base, &c);
+        assert_eq!(a.access_token().await, Err(AuthError::NotPersisted));
+        *v.fail_set.lock().unwrap() = None;
+        let o = a.sign_out().await;
+        let all = m.bodies("/revoke").join(" ");
+        assert!(all.contains("token=R1") && all.contains("token=R2"), "{all}");
+        assert_eq!(o.unconfirmed, 0);
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_sign_out_says_so_and_still_clears_every_local_token() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 5000, 3000);
+        v.put(&pending_account(REG), r#"["R0"]"#);
+        let m = mock(|_, _| (503, String::new())).await;
+        let a = auth_for(&v, &m.base, &c);
+        let o = a.sign_out().await;
+        assert_eq!((o.accepted, o.unconfirmed), (0, 2));
+        let msg = o.message();
+        assert!(msg.contains("could not confirm that OpenAI accepted the sign-out") && msg.contains(text::DISCONNECT_PATH), "{msg}");
+        assert!(!msg.contains("OpenAI accepted the sign-out.") && !msg.to_lowercase().contains("verified"));
+        assert!(v.get(&record_account(REG)).is_none() && v.get(&pending_account(REG)).is_none(), "no token left locally");
+        assert_eq!(m.count("/revoke"), 6, "each token tried with backoff");
+    }
+
+    #[tokio::test]
+    async fn sign_out_reports_a_failed_local_deletion() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 5000, 3000);
+        v.fail_delete.store(true, SeqCst);
+        let m = mock(|_, _| (200, String::new())).await;
+        let o = auth_for(&v, &m.base, &c).sign_out().await;
+        assert_eq!(o.local_failure.as_deref(), Some("locked"));
+        let msg = o.message();
+        assert!(msg.contains("could not remove the sign-in from your system password store") && msg.contains(text::DISCONNECT_PATH), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn every_user_text_with_a_sign_out_names_the_disconnect_path() {
+        assert!(text::not_removed().contains("ChatGPT > Settings > Security and login > Login connections > Sign in with ChatGPT > Disconnect"));
+        for o in [SignOut { accepted: 1, unconfirmed: 0, local_failure: None }, SignOut { accepted: 0, unconfirmed: 1, local_failure: Some("x".into()) }] {
+            assert!(o.message().contains(text::DISCONNECT_PATH));
+        }
+    }
+
+    // ---- network and secrets ----
+
+    #[tokio::test]
+    async fn the_refresh_and_revoke_calls_do_not_follow_a_redirect() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 1030, 900);
+        let (base, first, second) = crate::test_support::redirect_trap(307).await;
+        let a = auth_for(&v, &base, &c);
+        assert!(a.access_token().await.is_err());
+        assert!(first.load(SeqCst) >= 1);
+        let o = a.sign_out().await;
+        assert_eq!(o.unconfirmed, 1);
+        assert_eq!(second.load(SeqCst), 0, "a redirect target must never see a token");
+    }
+
+    #[tokio::test]
+    async fn an_error_body_never_reaches_the_error_text() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 1030, 900);
+        let base = crate::test_support::error_server(418, r#"{"error":{"message":"your token SECRET-R1 is bad","code":"x"}}"#).await;
+        let e = auth_for(&v, &base, &c).access_token().await.unwrap_err();
+        let shown = format!("{e} {e:?}");
+        assert!(!shown.contains("SECRET") && !shown.contains("R1"), "{shown}");
+        assert!(shown.contains("418"));
+    }
+
+    #[test]
+    fn a_record_never_shows_a_token_in_debug() {
+        let r = Record { client_id: "c".into(), access: "ACCESS-SECRET".into(), refresh: "REFRESH-SECRET".into(), scope: "s".into(), expires_at: 1, earliest_refresh_at: 2 };
+        assert!(!format!("{r:?}").contains("SECRET"));
+    }
+
+    #[test]
+    fn discovery_must_name_endpoints_on_the_auth_origin() {
+        let good = |k: &str, v: &str| {
+            let mut d = serde_json::json!({"issuer": ISSUER, "authorization_endpoint": "https://auth.openai.com/api/accounts/authorize", "token_endpoint": "https://auth.openai.com/api/accounts/oauth/token", "jwks_uri": "https://auth.openai.com/.well-known/jwks.json", "revocation_endpoint": "https://auth.openai.com/api/accounts/oauth/revoke"});
+            d[k] = Value::String(v.into());
+            d
+        };
+        assert!(Endpoints::from_discovery(&good("issuer", ISSUER)).is_ok());
+        for bad in ["http://auth.openai.com/x", "https://auth.openai.com:8443/x", "https://user@auth.openai.com/x", "https://auth.openai.com.evil.com/x", "https://evil.com/x", "https://127.0.0.1/x", "not a url"] {
+            for k in ["authorization_endpoint", "token_endpoint", "jwks_uri", "revocation_endpoint"] {
+                assert!(Endpoints::from_discovery(&good(k, bad)).is_err(), "{k} {bad}");
+            }
+        }
+        assert!(Endpoints::from_discovery(&good("issuer", "https://auth.openai.com.evil.com")).is_err());
+    }
+
+    // ---- storage ----
+
+    #[test]
+    fn a_record_over_the_gate_is_refused_and_nothing_is_written() {
+        let v = Arc::new(MemVault::default());
+        let mut a = Auth::new(v.clone(), REG.into(), Endpoints::for_test("http://127.0.0.1:1"));
+        a.limit = Some(WINDOWS_BLOB_LIMIT);
+        let rec = |n: usize| Record { client_id: CLIENT.into(), access: "a".repeat(n), refresh: "r".repeat(120), scope: SCOPES.into(), expires_at: 1, earliest_refresh_at: 2 };
+        assert!(a.write(&record_account(REG), &rec(1500)).is_ok(), "a worst-case JWT-sized access token fits");
+        v.m.lock().unwrap().clear();
+        let e = a.write(&record_account(REG), &rec(3000)).unwrap_err();
+        assert!(matches!(e, AuthError::TooLarge { limit: 2560, .. }));
+        assert!(v.get(&record_account(REG)).is_none(), "no splitting, no fallback");
+        assert!(e.to_string().contains("Use an API key on this computer"));
+    }
+
+    #[test]
+    fn a_failed_or_unverified_write_is_an_error() {
+        let v = Arc::new(MemVault::default());
+        *v.fail_set.lock().unwrap() = Some("x".into());
+        let a = Auth::new(v.clone(), REG.into(), Endpoints::for_test("http://127.0.0.1:1"));
+        assert!(matches!(a.write("x", &"v"), Err(AuthError::Storage(_))));
+    }
+
+    #[test]
+    fn raw_bytes_in_another_format_are_refused() {
+        assert!(from_raw_bytes(b"{\"c\":1}".to_vec()).is_ok());
+        let utf16: Vec<u8> = "{\"c\":1}".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        assert!(from_raw_bytes(utf16).is_err());
+    }
+
+    #[test]
+    fn the_keyring_round_trips_and_removes_under_a_test_scoped_account() {
+        let k = Keyring;
+        let a = format!("chatgpt-login-test:{}", new_registration_id());
+        assert_eq!(k.try_get(&a), Ok(None));
+        assert!(k.set(&a, "v"));
+        assert_eq!(k.try_get(&a), Ok(Some("v".into())));
+        assert_eq!(k.delete(&a), Deleted::Removed);
+        assert_eq!(k.try_get(&a), Ok(None));
+    }
+
+    #[test]
+    fn the_host_id_is_made_once_kept_and_never_silently_replaced() {
+        let d = crate::test_support::TestDir::new("chatgpt-host", "a");
+        let dir: &std::path::Path = d.as_ref();
+        let id = host_id(dir).unwrap();
+        assert!(id.starts_with("urn:uuid:") && uuid::Uuid::parse_str(&id[9..]).is_ok());
+        assert_eq!(host_id(dir).unwrap(), id);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(dir.join(HOST_FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::write(dir.join(HOST_FILE), "{broken").unwrap();
+        assert!(matches!(host_id(dir), Err(AuthError::Storage(_))), "a damaged file is an error, not a new identity");
+    }
+
+    // ---- ID token ----
+
+    fn keypair() -> ring::signature::RsaKeyPair {
+        use base64::engine::general_purpose::STANDARD;
+        ring::signature::RsaKeyPair::from_pkcs8(&STANDARD.decode(KEY_B64).unwrap()).unwrap()
+    }
+
+    /// (n, e) from a DER `RSAPublicKey` (SEQUENCE { INTEGER n, INTEGER e }), leading zeros dropped.
+    fn rsa_parts(der: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        fn int(d: &[u8]) -> (Vec<u8>, &[u8]) {
+            assert_eq!(d[0], 2);
+            let (len, off) = if d[1] & 0x80 != 0 { let n = (d[1] & 0x7f) as usize; (d[2..2 + n].iter().fold(0usize, |a, b| a << 8 | *b as usize), 2 + n) } else { (d[1] as usize, 2) };
+            let v: Vec<u8> = d[off..off + len].iter().copied().skip_while(|b| *b == 0).collect();
+            (v, &d[off + len..])
+        }
+        let off = if der[1] & 0x80 != 0 { 2 + (der[1] & 0x7f) as usize } else { 2 };
+        let (n, rest) = int(&der[off..]);
+        (n, int(rest).0)
+    }
+
+    fn jwks(kid: &str, extra: Value) -> Value {
+        let kp = keypair();
+        let (n, e) = rsa_parts(kp.public().as_ref());
+        let mut k = serde_json::json!({"kty": "RSA", "kid": kid, "n": URL_SAFE_NO_PAD.encode(n), "e": URL_SAFE_NO_PAD.encode(e)});
+        if let (Some(o), Some(e)) = (k.as_object_mut(), extra.as_object()) {
+            o.extend(e.clone());
+        }
+        serde_json::json!({"keys": [k]})
+    }
+
+    fn jwt(header: Value, claims: Value) -> String {
+        let kp = keypair();
+        let msg = format!("{}.{}", URL_SAFE_NO_PAD.encode(header.to_string()), URL_SAFE_NO_PAD.encode(claims.to_string()));
+        let mut sig = vec![0u8; kp.public().modulus_len()];
+        kp.sign(&ring::signature::RSA_PKCS1_SHA256, &ring::rand::SystemRandom::new(), msg.as_bytes(), &mut sig).unwrap();
+        format!("{msg}.{}", URL_SAFE_NO_PAD.encode(sig))
+    }
+
+    fn claims(now: i64) -> Value {
+        serde_json::json!({"iss": ISSUER, "aud": CLIENT, "exp": now + 600, "nonce": "N", "sub": "sub1", "sid": "S1", "email": "me@example.com"})
+    }
+
+    fn hdr() -> Value {
+        serde_json::json!({"alg": "RS256", "kid": "k1"})
+    }
+
+    fn check(t: &str, j: &Value, now: i64) -> Result<Claims, IdTokenError> {
+        verify_id_token(t, j, ISSUER, CLIENT, "N", now)
+    }
+
+    #[test]
+    fn a_good_id_token_is_accepted() {
+        let c = check(&jwt(hdr(), claims(1000)), &jwks("k1", Value::Null), 1000).unwrap();
+        assert_eq!((c.sub.as_str(), c.sid.as_deref(), c.email.as_deref()), ("sub1", Some("S1"), Some("me@example.com")));
+    }
+
+    #[test]
+    fn a_bad_id_token_is_refused() {
+        let k = jwks("k1", Value::Null);
+        let good = jwt(hdr(), claims(1000));
+        let refused = |t: &str| matches!(check(t, &k, 1000), Err(IdTokenError::Refused(_)));
+        // tampered signature, and tampered payload under the old signature
+        let mut parts: Vec<String> = good.split('.').map(str::to_owned).collect();
+        let mut sig = URL_SAFE_NO_PAD.decode(&parts[2]).unwrap();
+        sig[0] ^= 1;
+        assert!(refused(&format!("{}.{}.{}", parts[0], parts[1], URL_SAFE_NO_PAD.encode(sig))), "tampered signature");
+        let mut c2 = claims(1000);
+        c2["sub"] = "someone-else".into();
+        parts[1] = URL_SAFE_NO_PAD.encode(c2.to_string());
+        assert!(refused(&parts.join(".")), "tampered payload");
+        // algorithms other than RS256, whatever the header says
+        for alg in ["none", "HS256", "RS512", "ES256"] {
+            assert!(refused(&jwt(serde_json::json!({"alg": alg, "kid": "k1"}), claims(1000))), "alg {alg}");
+        }
+        assert!(refused(&format!("{}.{}.", URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#), URL_SAFE_NO_PAD.encode(claims(1000).to_string()))));
+        let mut wrong = claims(1000);
+        wrong["aud"] = "other".into();
+        assert!(refused(&jwt(hdr(), wrong)), "wrong aud");
+        let mut wrong = claims(1000);
+        wrong["aud"] = serde_json::json!(["x", "y"]);
+        assert!(refused(&jwt(hdr(), wrong)), "aud list without the client");
+        let mut wrong = claims(1000);
+        wrong["nonce"] = "other".into();
+        assert!(refused(&jwt(hdr(), wrong)), "wrong nonce");
+        let mut wrong = claims(1000);
+        wrong["iss"] = "https://evil.example".into();
+        assert!(refused(&jwt(hdr(), wrong)), "wrong issuer");
+        let mut wrong = claims(1000);
+        wrong["sub"] = "".into();
+        assert!(refused(&jwt(hdr(), wrong)), "no subject");
+        assert!(refused("a.b"), "malformed");
+        // expiry: past the leeway refused, inside it accepted
+        let t = jwt(hdr(), claims(1000));
+        assert!(matches!(check(&t, &k, 1600 + EXP_LEEWAY_SECS), Err(IdTokenError::Refused(_))));
+        assert!(check(&t, &k, 1600 + EXP_LEEWAY_SECS - 1).is_ok());
+        // a key whose own alg/kty/use disagree
+        for extra in [serde_json::json!({"alg": "RS512"}), serde_json::json!({"use": "enc"}), serde_json::json!({"kty": "EC"})] {
+            assert!(matches!(check(&good, &jwks("k1", extra), 1000), Err(IdTokenError::Refused(_))));
+        }
+    }
+
+    #[test]
+    fn an_unknown_key_id_is_its_own_error() {
+        let t = jwt(serde_json::json!({"alg": "RS256", "kid": "rotated"}), claims(1000));
+        assert_eq!(check(&t, &jwks("k1", Value::Null), 1000).err(), Some(IdTokenError::UnknownKey));
+    }
+
+    // ---- sign-in ----
+
+    fn signin_mock(id_token: String, scope: &'static str, key_calls: Arc<std::sync::atomic::AtomicUsize>) -> impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static {
+        move |path, _| match path {
+            "/token" => (200, serde_json::json!({"access_token": "A1", "refresh_token": "R1", "id_token": id_token, "expires_in": 3600, "earliest_refresh_at": 2000, "scope": scope}).to_string()),
+            "/jwks" => {
+                key_calls.fetch_add(1, SeqCst);
+                (200, jwks("k1", Value::Null).to_string())
+            }
+            _ => (200, String::new()),
+        }
+    }
+
+    async fn browse(si: &SignIn, query: String) -> u16 {
+        let port = si.listener.local_addr().unwrap().port();
+        reqwest::get(format!("http://127.0.0.1:{port}/auth/callback?{query}")).await.unwrap().status().as_u16()
+    }
+
+    #[tokio::test]
+    async fn sign_in_registers_exchanges_verifies_and_stores_no_id_token() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let m = mock(|_, _| (500, String::new())).await;
+        let a = auth_for(&v, &m.base, &c);
+        let si = a.begin_sign_in("urn:uuid:11111111-1111-4111-8111-111111111111").await.unwrap();
+        let u = url::Url::parse(&si.url).unwrap();
+        let q: HashMap<_, _> = u.query_pairs().into_owned().collect();
+        assert_eq!(q["client_id"], DYNAMIC_CLIENT);
+        assert_eq!((q["agent_name_hint"].as_str(), q["code_challenge_method"].as_str(), q["resource"].as_str()), (AGENT_NAME, "S256", RESOURCE));
+        assert_eq!(q["ext_agent_host_id"], "urn:uuid:11111111-1111-4111-8111-111111111111");
+        assert_eq!(q["scope"], SCOPES);
+        assert!(q["redirect_uri"].starts_with("http://127.0.0.1:") && q["redirect_uri"].ends_with("/auth/callback"));
+        assert_eq!(q["code_challenge"], URL_SAFE_NO_PAD.encode(Sha256::digest(si.verifier.as_bytes())));
+        assert!(!q.contains_key("id_token_hint"));
+        // A stray or wrong-state request is answered and ignored; the right one ends the wait.
+        let m2 = mock(signin_mock(jwt(hdr(), claims(1000).as_object().map(|_| { let mut x = claims(1000); x["nonce"] = si.nonce.clone().into(); x }).unwrap()), SCOPES, calls.clone())).await;
+        let a = auth_for(&v, &m2.base, &c);
+        let port = si.listener.local_addr().unwrap().port();
+        let drive = async {
+            assert_eq!(reqwest::get(format!("http://127.0.0.1:{port}/other")).await.unwrap().status(), 404);
+            assert_eq!(browse(&si, "code=X&state=wrong".into()).await, 400);
+            browse(&si, format!("code=CODE1&state={}&client_id={CLIENT}", si.state)).await
+        };
+        let (wait, status) = tokio::join!(si.wait(), drive);
+        assert_eq!(status, 200);
+        let cb = wait.unwrap();
+        let label = a.complete_sign_in(&si, cb).await.unwrap();
+        assert_eq!(label.as_deref(), Some("me@example.com"));
+        let t = m2.bodies("/token");
+        assert!(t[0].contains("grant_type=authorization_code") && t[0].contains("client_id=oaiapp_test") && t[0].contains("code=CODE1") && t[0].contains(&format!("code_verifier={}", si.verifier)), "{t:?}");
+        let rec = v.get(&record_account(REG)).unwrap();
+        assert!(rec.contains("\"R1\"") && rec.contains("\"A1\"") && !rec.contains("eyJ"), "no ID token stored: {rec}");
+        let g: Registration = serde_json::from_str(&v.get(&reg_account(REG)).unwrap()).unwrap();
+        assert_eq!((g.client_id.as_str(), g.subject.as_deref(), g.sid.as_deref()), (CLIENT, Some("sub1"), Some("S1")));
+        assert_eq!(a.access_token().await.unwrap(), "A1");
+        // Re-sign-in uses the issued client id and no registration hints.
+        let si2 = a.begin_sign_in("urn:uuid:x").await.unwrap();
+        let q2: HashMap<_, _> = url::Url::parse(&si2.url).unwrap().query_pairs().into_owned().collect();
+        assert_eq!(q2["client_id"], CLIENT);
+        assert!(!q2.contains_key("agent_name_hint") && !q2.contains_key("ext_agent_host_id") && !q2.contains_key("id_token_hint"));
+    }
+
+    async fn run_sign_in(v: &Arc<MemVault>, c: &Arc<AtomicI64>, scope: &'static str, sub: &str) -> (Result<Option<String>, AuthError>, Mock) {
+        let m = mock(|_, _| (500, String::new())).await;
+        let a = auth_for(v, &m.base, c);
+        let si = a.begin_sign_in("urn:uuid:x").await.unwrap();
+        let mut cl = claims(1000);
+        cl["nonce"] = si.nonce.clone().into();
+        cl["sub"] = sub.into();
+        let m = mock(signin_mock(jwt(hdr(), cl), scope, Arc::new(Default::default()))).await;
+        let a = auth_for(v, &m.base, c);
+        let (cb, _) = tokio::join!(si.wait(), browse(&si, format!("code=C&state={}&client_id={CLIENT}", si.state)));
+        (a.complete_sign_in(&si, cb.unwrap()).await, m)
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_without_the_plan_scope_stores_nothing_and_revokes() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        let (r, m) = run_sign_in(&v, &c, "openid profile", "sub1").await;
+        assert_eq!(r, Err(AuthError::PlanNotEnabled));
+        assert!(v.get(&record_account(REG)).is_none());
+        assert!(m.bodies("/revoke")[0].contains("token=R1"));
+        assert!(AuthError::PlanNotEnabled.to_string().contains("an OAuth success would not establish eligibility"));
+    }
+
+    #[tokio::test]
+    async fn a_different_account_is_refused_and_its_token_revoked() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "OLD", 5000, 3000);
+        v.m.lock().unwrap().remove(&record_account(REG));
+        let (r, m) = run_sign_in(&v, &c, SCOPES, "someone-else").await;
+        assert_eq!(r, Err(AuthError::AccountMismatch));
+        assert!(v.get(&record_account(REG)).is_none());
+        assert!(m.bodies("/revoke")[0].contains("token=R1"));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_key_refetches_the_keys_once_then_refuses() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        let m = mock(|_, _| (500, String::new())).await;
+        let a = auth_for(&v, &m.base, &c);
+        let si = a.begin_sign_in("urn:uuid:x").await.unwrap();
+        let mut cl = claims(1000);
+        cl["nonce"] = si.nonce.clone().into();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let t = jwt(serde_json::json!({"alg": "RS256", "kid": "rotated"}), cl);
+        let m = mock(signin_mock(t, SCOPES, calls.clone())).await;
+        let a = auth_for(&v, &m.base, &c);
+        let (cb, _) = tokio::join!(si.wait(), browse(&si, format!("code=C&state={}&client_id={CLIENT}", si.state)));
+        let r = a.complete_sign_in(&si, cb.unwrap()).await;
+        assert!(matches!(r, Err(AuthError::Protocol(_))));
+        assert_eq!(calls.load(SeqCst), 2, "one refetch, no more");
+        assert!(v.get(&record_account(REG)).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_declined_sign_in_is_reported() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        let a = auth_for(&v, "http://127.0.0.1:1", &c);
+        let si = a.begin_sign_in("urn:uuid:x").await.unwrap();
+        let (r, _) = tokio::join!(si.wait(), browse(&si, format!("error=access_denied&state={}", si.state)));
+        assert!(matches!(r, Err(AuthError::Declined)));
+    }
+}

@@ -6,6 +6,7 @@ mod confine;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use claude_auth::run_keychain_worker;
+mod chatgpt_auth;
 mod grok_auth;
 mod antigravity_auth;
 mod code;
