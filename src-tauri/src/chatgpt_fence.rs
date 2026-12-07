@@ -52,11 +52,14 @@ impl<V: chatgpt_auth::Vault + 'static> AccessToken for chatgpt_auth::Auth<V> {
     }
 }
 
+/// (provider id, model id, reasoning effort).
+type ClientKey = (String, String, Option<Effort>);
+
 /// The app's ChatGPT state for one data folder: ONE `Auth` per registration id, and one client per model.
 #[derive(Default)]
 pub struct Registry {
     auths: tokio::sync::Mutex<HashMap<String, Arc<dyn AccessToken>>>,
-    clients: Mutex<std::collections::BTreeMap<(String, String, Option<Effort>), Arc<ChatgptClient>>>,
+    clients: Mutex<std::collections::BTreeMap<ClientKey, Arc<ChatgptClient>>>,
     /// SHA-256 of the last token handed to each session, so a renewal after a 401 can tell a new token from the
     /// one just refused. Never the token itself.
     issued: Mutex<HashMap<String, [u8; 32]>>,
@@ -433,7 +436,7 @@ mod tests {
         let fx = fixture("cg-marker");
         let db = &fx.state.db;
         let desk = fx.create(Caller::Desktop, KEY_MODEL).await.unwrap();
-        assert_eq!(db.chatgpt_provenance(&desk.id).unwrap().unwrap().0, true, "the window's create");
+        assert!(db.chatgpt_provenance(&desk.id).unwrap().unwrap().0, "the window's create");
         for caller in [Caller::Web, Caller::Socket] {
             let s = fx.create(caller, KEY_MODEL).await.unwrap();
             assert!(!db.chatgpt_provenance(&s.id).unwrap().unwrap().0, "{caller:?}");

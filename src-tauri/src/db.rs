@@ -421,6 +421,12 @@ impl ProviderKind {
     }
 }
 
+/// `Db::chatgpt_provenance`: (local start by the window, `created_by`, `owner_member`).
+pub type Provenance = (bool, Option<String>, Option<String>);
+
+/// `Db::chatgpt_models`: (the ChatGPT model this window chose, the stored `model_ref`).
+pub type ChosenAndStored = (Option<String>, Option<String>);
+
 /// How a provider supplies credentials for Chat sampling.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -1272,6 +1278,7 @@ impl Db {
             .flatten())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // PR C's sign-in binds the registration.
     pub fn set_chatgpt_registration(&self, provider_id: &str, registration_id: Option<&str>) -> Result<()> {
         self.conn().execute("UPDATE providers SET chatgpt_registration_id = ?2 WHERE id = ?1", params![provider_id, registration_id])?;
         Ok(())
@@ -1279,7 +1286,7 @@ impl Db {
 
     /// The ChatGPT sign-in model this computer's window chose for the session and its stored model, in ONE query (a
     /// consistent pair: a peer's sync that changes both can't land between them). `None`: no such session.
-    pub fn chatgpt_models(&self, id: &str) -> Result<Option<(Option<String>, Option<String>)>> {
+    pub fn chatgpt_models(&self, id: &str) -> Result<Option<ChosenAndStored>> {
         Ok(self
             .conn()
             .query_row("SELECT chatgpt_model_ref, model_ref FROM code_sessions WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -1294,7 +1301,7 @@ impl Db {
 
     /// What the ChatGPT fence reads, fresh on every call: (`chatgpt_local_start`, `created_by`, `owner_member`).
     /// `None` when the session does not exist.
-    pub fn chatgpt_provenance(&self, id: &str) -> Result<Option<(bool, Option<String>, Option<String>)>> {
+    pub fn chatgpt_provenance(&self, id: &str) -> Result<Option<Provenance>> {
         Ok(self
             .conn()
             .query_row("SELECT chatgpt_local_start, created_by, owner_member FROM code_sessions WHERE id = ?1", [id], |r| {
