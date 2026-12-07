@@ -531,15 +531,33 @@ impl<V: Vault> Auth<V> {
 
     /// Write, size-gated, and read back; no splitting, no plaintext fallback.
     fn write<T: Serialize>(&self, account: &str, v: &T) -> Result<(), AuthError> {
-        let s = serde_json::to_string(v).map_err(|e| AuthError::Storage(e.to_string()))?;
-        gate(&s, self.limit)?;
+        self.write_staged(account, v).map_err(|(e, _)| e)
+    }
+
+    /// `write`, telling whether a failure may have changed the stored value (false: refused or gated before the
+    /// store changed; true: the value was set but did not read back).
+    fn write_staged<T: Serialize>(&self, account: &str, v: &T) -> Result<(), (AuthError, bool)> {
+        let s = serde_json::to_string(v).map_err(|e| (AuthError::Storage(e.to_string()), false))?;
+        gate(&s, self.limit).map_err(|e| (e, false))?;
         if !self.vault.set(account, &s) {
-            return Err(AuthError::Storage("the write was refused".into()));
+            return Err((AuthError::Storage("the write was refused".into()), false));
         }
         match self.vault.try_get(account) {
             Ok(Some(back)) if back == s => Ok(()),
-            _ => Err(AuthError::Storage("the saved value did not read back".into())),
+            _ => Err((AuthError::Storage("the saved value did not read back".into()), true)),
         }
+    }
+
+    /// Make the stored record unusable by the best means left: signed-out marker, else delete, else tombstone (U1).
+    /// True when one of them held.
+    fn retire_record(&self) -> bool {
+        if set_mark(&self.dir, &self.reg, true).is_ok() {
+            return true;
+        }
+        if matches!(self.vault.delete(&record_account(&self.reg)), Deleted::Removed | Deleted::NotFound) {
+            return true;
+        }
+        self.vault.set(&record_account(&self.reg), TOMBSTONE)
     }
 
     fn load(&self) -> Result<Option<Record>, AuthError> {
@@ -591,7 +609,7 @@ impl<V: Vault> Auth<V> {
     /// along with any replacement the answer minted, so no live chain is left behind (T1).
     async fn end_chain(&self, g: &mut Inner, rec: &Record, minted: Option<String>, e: AuthError) -> AuthError {
         g.terminal = true;
-        let _ = set_mark(&self.dir, &self.reg, true);
+        let _ = self.retire_record();
         let mut e = e;
         if let Some(m) = minted.filter(|m| *m != rec.refresh) {
             e = self.revoked(g, &m, &rec.client_id, e).await;
@@ -984,12 +1002,12 @@ impl<V: Vault> Auth<V> {
         if let Err(e) = self.persist_pending(old.as_deref()) {
             return Err(self.revoked(&mut g, &rec.refresh, &client_id, e).await);
         }
-        if let Err(e) = self.write(&record_account(&self.reg), &rec) {
+        if let Err((e, may_have_written)) = self.write_staged(&record_account(&self.reg), &rec) {
             // H1: the signed-out mark stays until the new record is saved, so an old record cannot come back.
-            // A write whose read-back failed may still have replaced the record: remove it, or fail closed with the mark,
-            // so the (now revoked) tokens in it are never served.
-            if !matches!(self.vault.delete(&record_account(&self.reg)), Deleted::Removed | Deleted::NotFound) {
-                let _ = set_mark(&self.dir, &self.reg, true);
+            // A write whose read-back failed may still have replaced the record: retire it so the (now revoked) tokens
+            // in it are never served. A failure before the store changed (U2) leaves the existing record alone.
+            if may_have_written {
+                let _ = self.retire_record();
             }
             return Err(self.revoked(&mut g, &rec.refresh, &client_id, e).await);
         }
@@ -2440,6 +2458,39 @@ mod tests {
             assert_eq!(again.access_token().await, Err(AuthError::NotSignedIn));
             assert_eq!(m.count("/token"), 1, "the spent token is never sent again, even after a restart");
         }
+    }
+
+    #[tokio::test]
+    async fn u1_if_the_marker_cannot_be_written_an_ended_sign_in_is_deleted_or_tombstoned() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 1030, 900);
+        let body = serde_json::json!({"access_token": "A2", "refresh_token": "NEWTOK", "expires_in": 3600, "earliest_refresh_at": 4000, "scope": "openid"}).to_string();
+        let m = token_and_revoke(body, 200, || {}).await;
+        let bad_dir = PathBuf::from("/nonexistent-patchbay-dir/x"); // the marker cannot be written
+        assert!(auth_in(&v, &m.base, &c, bad_dir.clone()).access_token().await.is_err());
+        let again = auth_in(&v, &m.base, &c, bad_dir);
+        assert!(!again.is_signed_in(), "the old record is gone or tombstoned");
+        assert_eq!(again.access_token().await, Err(AuthError::NotSignedIn));
+        assert_eq!(m.count("/token"), 1);
+    }
+
+    #[tokio::test]
+    async fn u2_a_replacement_rejected_by_the_size_gate_keeps_the_existing_record() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "OLD", 5000, 3000);
+        let m = mock(|_, _| (500, String::new())).await;
+        let a = auth_for(&v, &m.base, &c);
+        let si = a.begin_sign_in("urn:uuid:x").await.unwrap();
+        let mut cl = claims(1000);
+        cl["nonce"] = si.nonce.clone().into();
+        let m = mock(signin_mock(jwt(hdr(), cl), SCOPES, Arc::new(Default::default()))).await;
+        let mut a = auth_for(&v, &m.base, &c);
+        a.limit = Some(120); // the new record is over this, the registration and the pending list are not
+        let (cb, _) = tokio::join!(si.wait(), browse(&si, format!("code=C&state={}&client_id={CLIENT}", si.state)));
+        let e = a.complete_sign_in(&si, cb.unwrap()).await;
+        assert!(matches!(&e, Err(AuthError::TooLarge { .. })), "{e:?}");
+        assert!(v.get(&record_account(REG)).unwrap().contains("\"OLD\""), "the existing sign-in is not lost to a size rejection");
+        assert!(a.is_signed_in(), "and it is not marked signed out either");
     }
 
     #[tokio::test]
