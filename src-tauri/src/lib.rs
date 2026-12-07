@@ -1067,7 +1067,11 @@ async fn update_code_session(
     if let Some(t) = &title {
         state.db.set_code_session_title(&id, t, true)?;
     }
-    if let Some(m) = &model_ref {
+    // A running agent's switch to a ChatGPT sign-in goes through the agent's own loop, which refuses it while anything
+    // is queued (a peer message kept after a stopped turn) or steered, not only while a turn runs.
+    if let Some(m) = model_ref.as_ref().filter(|m| chatgpt_fence::model_is_chatgpt(&state.db, m) && state.code.is_running(&id)) {
+        code_set_model_local(state, &id, code::grok_config::model_key(m)).await?;
+    } else if let Some(m) = &model_ref {
         let _admitted = if chatgpt_fence::model_is_chatgpt(&state.db, m) {
             Some(chatgpt_fence::try_admission(&id).map_err(|e| CmdError(e.into()))?)
         } else {

@@ -605,6 +605,24 @@ mod tests {
         r.unwrap();
         assert_eq!(fx.state.db.get_code_session(&own.id).unwrap().unwrap().model_ref.as_deref(), Some(CG_MODEL));
 
+        // Back on the API-key model, the idle agent still holds a queued prompt (a peer message kept after a stopped
+        // turn): its own loop refuses the session-update switch, and the row keeps its model.
+        fx.state.db.update_code_session(&own.id, None, None, Some(KEY_MODEL)).unwrap();
+        let call = switch();
+        let agent = async {
+            loop {
+                if let crate::code::acp::AgentCmd::SetModel { exclusive, reply, .. } = rx.recv().await.unwrap() {
+                    assert!(exclusive);
+                    let _ = reply.send(Err(anyhow::anyhow!(BUSY)));
+                    break;
+                }
+            }
+        };
+        let (r, ()) = tokio::join!(call, agent);
+        assert_eq!(r.unwrap_err().0, BUSY, "the session-update path asks the agent's loop");
+        assert_eq!(fx.state.db.get_code_session(&own.id).unwrap().unwrap().model_ref.as_deref(), Some(KEY_MODEL));
+        fx.state.db.update_code_session(&own.id, None, None, Some(CG_MODEL)).unwrap();
+
         // Now on ChatGPT: a browser's or the CLI's prompt, steered or queued, is refused at acceptance.
         for caller in [Caller::Web, Caller::Socket] {
             for force in [false, true] {
