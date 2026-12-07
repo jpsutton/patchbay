@@ -14,6 +14,7 @@ use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 
 use super::{
+    SIGNIN_HELP,
     Candidates, ClaudeAiOauth, KeychainLogin, note_keychain_choice, parse_oauth, read_candidates, rotate_login,
 };
 
@@ -96,10 +97,19 @@ fn is_claude_item(service: &str) -> bool {
 /// login for itself and writes the rotated one back with the same tool and the same command.
 const SECURITY: &str = "/usr/bin/security";
 /// `security -i` reads one command per line and cuts a longer one; this is the longest line Claude
-/// Code itself hands it. Claude Code falls back to putting the secret on the command line for a
-/// bigger payload; Patchbay never does, because the argument list of a running process is readable
-/// by every process of the same user: a login that big is an error, not a silent other path.
+/// Code itself hands it. For a bigger payload Claude Code (and so Patchbay, only then) falls back to
+/// the same command with the hex secret as an ARGUMENT: briefly readable by other processes of the
+/// same user, which is why stdin is always preferred.
 const SECURITY_LINE_LIMIT: usize = 4032;
+/// Longest argv fallback command (bytes): well under macOS ARG_MAX (1 MiB, shared with the environment).
+const ARGV_LIMIT: usize = 256 * 1024;
+/// Whether an argv fallback command of `len` bytes fits. The environment shares ARG_MAX with argv, and the
+/// worker (the process that runs `security`) is started with `env_clear()` plus `USER` only (see `request`),
+/// so that one variable is the whole environment counted, not Patchbay's own.
+fn fits_argv(len: usize) -> bool {
+    let user = std::env::var_os("USER").map_or(0, |v| v.len());
+    len + "USER".len() + user + 2 <= ARGV_LIMIT
+}
 /// `security`'s exit status for "The specified item could not be found in the keychain".
 const SECURITY_NOT_FOUND: i32 = 44;
 
@@ -125,9 +135,9 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 }
 
 /// The first line of what `security` said on stderr: it names the failure. A tool that echoed the command it
-/// refused would carry the secret (as hex) with it, so every run of 32 or more hex digits is replaced.
+/// refused would carry the secret (as hex) with it, so every run of 32 or more hex digits is replaced, THEN the line is cut.
 fn first_line(stderr: &[u8]) -> String {
-    let line: String = String::from_utf8_lossy(stderr).lines().next().unwrap_or("").trim().chars().take(200).collect();
+    let line: String = String::from_utf8_lossy(stderr).lines().next().unwrap_or("").trim().to_owned();
     let (mut out, mut run) = (String::new(), String::new());
     for c in line.chars().chain(std::iter::once(' ')) {
         if c.is_ascii_hexdigit() {
@@ -139,7 +149,7 @@ fn first_line(stderr: &[u8]) -> String {
         out.push(c);
     }
     out.pop();
-    out
+    out.chars().take(200).collect()
 }
 
 /// The text of the error a `security` stopped at its wait leaves; the app tells that case apart by it.
@@ -190,12 +200,12 @@ fn command_line(account: &str, service: &str, hex_secret: &str) -> String {
 /// Room for the rotation's new tokens when the stored login is sized up before a refresh.
 const GROWTH_MARGIN: usize = 512;
 
-/// Whether a login of `json_len` bytes (plus the margin) can be written back in one `security -i` line. Asked
+/// Whether a login of `json_len` bytes (plus the margin) can be written back, on stdin or by the argv fallback. Asked
 /// BEFORE a refresh: the server spends the refresh token the moment it answers, so a login that then cannot be
 /// saved would leave Claude Code holding a dead one.
 pub(super) fn would_fit(service: &str, json_len: usize) -> bool {
     let account = std::env::var("USER").unwrap_or_default();
-    command_line(&account, service, &"0".repeat(2 * (json_len + GROWTH_MARGIN))).len() <= SECURITY_LINE_LIMIT
+    fits_argv(command_line(&account, service, &"0".repeat(2 * (json_len + GROWTH_MARGIN))).len())
 }
 
 /// The item's secret through `security find-generic-password -w`: `None` when there is no such
@@ -219,19 +229,24 @@ fn security_read(bin: &Path, service: &str, account: &str, wait: Duration) -> Re
 }
 
 /// Update the item through `security -i`, exactly the command Claude Code runs: the secret, as hex,
-/// goes to the tool on STDIN, never on its command line. A non-zero exit is an error; there is no
-/// fallback to another way of writing.
+/// goes to the tool on STDIN. Only a line over `SECURITY_LINE_LIMIT` (which `-i` would cut) uses the
+/// same command as argv, as Claude Code does; over `ARGV_LIMIT` it is an error. The argv is never
+/// logged or put in an error: `first_line` redacts any hex `security` echoes.
 fn security_write(bin: &Path, service: &str, account: &str, secret: &str, wait: Duration) -> Result<()> {
-    let line = command_line(quotable("account", account)?, quotable("service", service)?, &hex(secret.as_bytes()));
+    let hex_secret = hex(secret.as_bytes());
+    let line = command_line(quotable("account", account)?, quotable("service", service)?, &hex_secret);
     ensure!(
-        line.len() <= SECURITY_LINE_LIMIT,
-        "the Claude login is too large to hand to the security tool on stdin ({} bytes); not putting it on a command line",
-        line.len()
+        fits_argv(line.len()),
+        "Patchbay couldn't save your renewed Claude sign-in: it is too big to save to the macOS Keychain. {SIGNIN_HELP}"
     );
-    let out = run_security(bin, &["-i"], Some(line.as_bytes()), wait)?;
+    let out = if line.len() <= SECURITY_LINE_LIMIT {
+        run_security(bin, &["-i"], Some(line.as_bytes()), wait)?
+    } else {
+        run_security(bin, &["add-generic-password", "-U", "-a", account, "-s", service, "-X", &hex_secret], None, wait)?
+    };
     ensure!(
         out.status.success(),
-        "security exited with {}: {}",
+        "Patchbay couldn't save your renewed Claude sign-in: the macOS `security` tool refused it (security exited with {}: {}). {SIGNIN_HELP}",
         out.status.code().map_or("a signal".into(), |c| c.to_string()),
         first_line(&out.stderr)
     );
@@ -259,8 +274,8 @@ fn security_update(
         return Ok(()); // nothing changed: the item is not touched, so its access list cannot be either
     }
     security_write(bin, service, account, &updated, left())?;
-    let stored = security_read(bin, service, account, left())?.with_context(|| format!("Keychain item {service} not found after the write"))?;
-    ensure!(stored == updated, "Keychain item {service} does not hold the saved login after the write");
+    let stored = security_read(bin, service, account, left())?.unwrap_or_default();
+    ensure!(stored == updated, "Patchbay saved your renewed Claude sign-in, but the macOS Keychain does not show it afterwards. {SIGNIN_HELP}");
     Ok(())
 }
 
@@ -586,8 +601,9 @@ mod tests {
             };
             let script = format!(
                 "#!/bin/sh\nD='{d}'\necho \"$@\" >> \"$D/argv\"\ncase \"$1\" in\n  -i) cat > \"$D/in\"; cat \"$D/in\" >> \"$D/stdin\"; echo x >> \"$D/writes\"; {apply}; \
-                 if [ {write_exit} -ne 0 ]; then echo '{stderr}' >&2; fi; exit {write_exit} ;;\n  find-generic-password)\n    if [ -f \"$D/read_exit\" ]; then echo 'security: denied' >&2; exit \"$(cat \"$D/read_exit\")\"; fi\n    [ -f \"$D/store\" ] || exit 44; cat \"$D/store\"; exit 0 ;;\nesac\nexit 99\n",
-                d = dir.display()
+                 if [ {write_exit} -ne 0 ]; then echo '{stderr}' >&2; fi; exit {write_exit} ;;\n  add-generic-password) echo x >> \"$D/writes\"; echo argvwrite >> \"$D/argvwrites\"; for a in \"$@\"; do last=$a; done; if [ {apply_argv} ]; then printf %s \"$last\" | xxd -r -p > \"$D/store\"; fi; if [ {write_exit} -ne 0 ]; then echo \"{stderr} $last\" >&2; fi; exit {write_exit} ;;\n  find-generic-password)\n    if [ -f \"$D/read_exit\" ]; then echo 'security: denied' >&2; exit \"$(cat \"$D/read_exit\")\"; fi\n    [ -f \"$D/store\" ] || exit 44; cat \"$D/store\"; exit 0 ;;\nesac\nexit 99\n",
+                d = dir.display(),
+                apply_argv = if applies { "1 -eq 1" } else { "1 -eq 0" }
             );
             let bin = dir.join("security");
             std::fs::write(&bin, script).unwrap();
@@ -636,7 +652,7 @@ mod tests {
         let fake = FakeSecurity::new(Some(&login("OLD-REFRESH")), 1, false, "security: boom");
         let e = security_update(&fake.bin, FAKE_ITEM, "alice", "OLD-REFRESH", "NEW-ACCESS-SECRET", "NEW-REFRESH-SECRET", 99).unwrap_err();
         let text = format!("{e:#}");
-        assert!(text.contains("exited with 1") && text.contains("boom"), "{text}");
+        assert_eq!(text, "Patchbay couldn't save your renewed Claude sign-in: the macOS `security` tool refused it (security exited with 1: security: boom). Run `claude` in a terminal once to sign in again, or use an Anthropic API key instead.");
         assert!(!text.contains("NEW-") && !text.contains("OLD-"), "no secret in the error: {text}");
     }
 
@@ -645,7 +661,7 @@ mod tests {
     fn a_write_security_accepted_but_did_not_apply_is_caught_by_the_read_back() {
         let fake = FakeSecurity::new(Some(&login("OLD-REFRESH")), 0, false, "");
         let e = security_update(&fake.bin, FAKE_ITEM, "alice", "OLD-REFRESH", "NEW-ACCESS-SECRET", "NEW-REFRESH-SECRET", 99).unwrap_err();
-        assert!(e.to_string().contains("does not hold the saved login"), "{e:#}");
+        assert_eq!(e.to_string(), READBACK_MSG);
     }
 
     /// The spent-token merge guard is unchanged: an item that no longer holds the spent refresh token is not written.
@@ -677,14 +693,81 @@ mod tests {
         assert_eq!(security_read(&plain.bin, FAKE_ITEM, "alice", Duration::from_secs(5)).unwrap().as_deref(), Some(json.as_str()), "a trailing newline is dropped");
     }
 
-    /// A login too big for one `security -i` line is refused. It is never put on the command line.
+    const READBACK_MSG: &str = "Patchbay saved your renewed Claude sign-in, but the macOS Keychain does not show it afterwards. Run `claude` in a terminal once to sign in again, or use an Anthropic API key instead.";
+
+    fn big_login(refresh: &str) -> String {
+        serde_json::json!({
+            "claudeAiOauth": { "accessToken": "OLD-ACCESS", "refreshToken": refresh, "expiresAt": 1 },
+            "mcpOAuth": { "pad": "x".repeat(3000) }
+        })
+        .to_string()
+    }
+
+    /// Over the stdin limit: the same command as argv, read back and verified.
     #[test]
-    fn a_login_too_big_for_stdin_is_refused_not_put_on_the_command_line() {
+    fn an_oversized_login_is_saved_as_arguments_and_read_back() {
+        let fake = FakeSecurity::new(Some(&big_login("OLD-REFRESH")), 0, true, "");
+        security_update(&fake.bin, FAKE_ITEM, "alice", "OLD-REFRESH", "NEW-ACCESS-SECRET", "NEW-REFRESH-SECRET", 99).unwrap();
+        assert!(fake.file("stdin").is_none(), "nothing went through -i");
+        assert_eq!(fake.file("argvwrites").unwrap().lines().count(), 1);
+        let argv = fake.argv();
+        assert!(argv[1].starts_with(&format!("add-generic-password -U -a alice -s {FAKE_ITEM} -X ")), "{}", &argv[1][..60]);
+        assert!(fake.file("store").unwrap().contains("NEW-REFRESH-SECRET"));
+        assert_eq!(argv.len(), 3, "read, write, read-back");
+    }
+
+    /// The fallback is only for lines over the limit: a login that fits never goes to argv.
+    #[test]
+    fn a_login_that_fits_on_stdin_never_uses_the_argument_form() {
         let fake = FakeSecurity::new(Some(&login("OLD-REFRESH")), 0, true, "");
-        let big = "x".repeat(SECURITY_LINE_LIMIT);
+        security_update(&fake.bin, FAKE_ITEM, "alice", "OLD-REFRESH", "A", "N", 99).unwrap();
+        assert!(fake.file("argvwrites").is_none() && fake.file("stdin").is_some());
+    }
+
+    /// A write that did not apply is caught on the argv path too.
+    #[test]
+    fn an_oversized_write_that_did_not_apply_is_caught_by_the_read_back() {
+        let fake = FakeSecurity::new(Some(&big_login("OLD-REFRESH")), 0, false, "");
+        let e = security_update(&fake.bin, FAKE_ITEM, "alice", "OLD-REFRESH", "NEW-ACCESS", "NEW-REFRESH", 99).unwrap_err();
+        assert_eq!(e.to_string(), READBACK_MSG);
+    }
+
+    /// A failed argv write echoing its argument leaks no hex into the error.
+    #[test]
+    fn a_failed_argument_write_does_not_put_the_hex_in_the_error() {
+        let fake = FakeSecurity::new(Some(&big_login("OLD-REFRESH")), 1, false, "boom");
+        let e = security_update(&fake.bin, FAKE_ITEM, "alice", "OLD-REFRESH", "NEW-ACCESS", "NEW-REFRESH", 99).unwrap_err();
+        let text = format!("{e:#}");
+        assert!(text.contains("<hex>") && !text.contains(&hex(b"NEW-ACCESS")[..20]), "{text}");
+        assert!(text.len() < 300, "{text}");
+    }
+
+    /// The threshold itself: a line of exactly SECURITY_LINE_LIMIT bytes still goes on stdin, one byte more goes as argv.
+    #[test]
+    fn the_line_limit_itself_is_the_stdin_argv_boundary() {
+        let overhead = command_line("alic", FAKE_ITEM, "").len();
+        assert_eq!((SECURITY_LINE_LIMIT - overhead) % 2, 0, "pick an account that makes the limit reachable");
+        let n = (SECURITY_LINE_LIMIT - overhead) / 2;
+        let at = FakeSecurity::new(None, 0, true, "");
+        security_write(&at.bin, FAKE_ITEM, "alic", &"y".repeat(n), Duration::from_secs(5)).unwrap();
+        assert!(at.file("stdin").is_some() && at.file("argvwrites").is_none(), "exactly at the limit: stdin");
+        assert_eq!(at.file("stdin").unwrap().len(), SECURITY_LINE_LIMIT);
+        let over = FakeSecurity::new(None, 0, true, "");
+        security_write(&over.bin, FAKE_ITEM, "alic", &"y".repeat(n + 1), Duration::from_secs(5)).unwrap();
+        assert!(over.file("stdin").is_none() && over.file("argvwrites").is_some(), "one byte over: argv");
+    }
+
+    /// Over the argument limit: refused before security is started; the guard agrees.
+    #[test]
+    fn a_login_over_the_argument_limit_is_refused_and_not_fitted() {
+        let fake = FakeSecurity::new(Some(&login("OLD-REFRESH")), 0, true, "");
+        let big = "x".repeat(ARGV_LIMIT);
         let e = security_write(&fake.bin, FAKE_ITEM, "alice", &big, Duration::from_secs(5)).unwrap_err();
-        assert!(e.to_string().contains("too large"), "{e:#}");
+        assert_eq!(e.to_string(), "Patchbay couldn't save your renewed Claude sign-in: it is too big to save to the macOS Keychain. Run `claude` in a terminal once to sign in again, or use an Anthropic API key instead.");
         assert!(fake.argv().is_empty() && fake.file("writes").is_none(), "security was not started");
+        assert!(would_fit(FAKE_ITEM, 4300) && !would_fit(FAKE_ITEM, ARGV_LIMIT));
+        let user = std::env::var_os("USER").unwrap().len();
+        assert!(fits_argv(1) && fits_argv(ARGV_LIMIT - 6 - user) && !fits_argv(ARGV_LIMIT - 5 - user), "only the worker's USER is counted");
     }
 
     /// The account and service are put inside quotes of a command line: nothing that could add a command.
@@ -735,6 +818,53 @@ mod tests {
         let text = format!("{e:#}");
         assert!(text.contains("<hex>") && !text.contains(&secret_hex[..40]), "{text}");
         assert_eq!(first_line(b"short deadbeef stays\nsecond"), "short deadbeef stays");
+    }
+
+    /// Redaction runs before the cut: hex straddling the 200-char boundary is not left half visible.
+    #[test]
+    fn hex_after_a_long_prefix_is_redacted_before_the_line_is_cut() {
+        let line = format!("{} {}", "p".repeat(190), "ab".repeat(40));
+        let out = first_line(line.as_bytes());
+        assert_eq!(out, format!("{} <hex>", "p".repeat(190)));
+    }
+
+    /// Real `/usr/bin/security`, ONE fixed scratch item: `cargo test -p patchbay oversized_login_real_security -- --ignored`.
+    /// Never runs in CI or from an agent; David runs it himself. Refuses to start if that item already exists, and
+    /// deletes it afterwards only because it created it.
+    #[test]
+    #[ignore]
+    fn oversized_login_real_security_roundtrip() {
+        const SERVICE: &str = "Claude Code-credentials-5c4a7c00";
+        let account = std::env::var("USER").unwrap();
+        let bin = Path::new(SECURITY);
+        let wait = Duration::from_secs(60);
+        assert!(
+            security_read(bin, SERVICE, &account, wait).unwrap().is_none(),
+            "scratch item {SERVICE} already exists; delete it yourself first, this test will not touch it"
+        );
+        struct Cleanup(&'static str, String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new(SECURITY).args(["delete-generic-password", "-a", &self.1, "-s", self.0]).output();
+            }
+        }
+        // Create WITHOUT -U: it fails if the item appeared since the check, and cleanup is armed only on success.
+        let seed = serde_json::json!({ "claudeAiOauth": { "accessToken": "SCRATCH-OLD", "refreshToken": "SCRATCH-SPENT", "expiresAt": 1 } }).to_string();
+        let created = std::process::Command::new(SECURITY)
+            .args(["add-generic-password", "-a", &account, "-s", SERVICE, "-X", &hex(seed.as_bytes())])
+            .output()
+            .unwrap();
+        assert!(created.status.success(), "could not create the scratch item (it may exist): {}", first_line(&created.stderr));
+        let _cleanup = Cleanup(SERVICE, account.clone());
+        let big = serde_json::json!({
+            "claudeAiOauth": { "accessToken": "SCRATCH-OLD", "refreshToken": "SCRATCH-SPENT", "expiresAt": 1 },
+            "mcpOAuth": { "pad": "x".repeat(4300) }
+        })
+        .to_string();
+        security_write(bin, SERVICE, &account, &big, wait).unwrap();
+        security_update(bin, SERVICE, &account, "SCRATCH-SPENT", "SCRATCH-NEW-ACCESS", "SCRATCH-NEW-REFRESH", 2).unwrap();
+        let stored = security_read(bin, SERVICE, &account, wait).unwrap().unwrap();
+        assert!(stored.len() > 4200 && stored.contains("SCRATCH-NEW-REFRESH"), "{} bytes", stored.len());
     }
 
     /// An update that changes nothing is not written: the item, and so its access list, stays as it is.
