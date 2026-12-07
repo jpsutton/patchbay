@@ -9690,9 +9690,15 @@ async fn a_lost_run_session_is_not_restarted_and_a_late_launch_starts_nothing() 
     // The only thing the agent was told is to stop: no restart, no resent prompt.
     let first = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("the agent is told to stop").expect("channel open");
     assert!(matches!(first, code::acp::AgentCmd::Shutdown), "the agent's first command must be to stop");
-    // Even after its run is closed the session is a run's, and is not restarted on its own.
+    // Even after its run is closed the session is a run's, and is not restarted on its own: the second loss is
+    // answered with the same notice (waited for), and a restart would have said so in the transcript.
     on_session_lost(&a.state, run.id.clone(), lost(), "Session not found".into());
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let notices = || a.events.lock().unwrap().iter().filter(|(_, v)| v.to_string().contains("A scheduled run is not restarted")).count();
+    until("the second loss is answered too", 10, || notices() >= 2).await;
+    assert!(
+        !a.events.lock().unwrap().iter().any(|(_, v)| v.to_string().contains("Restarting it and sending your message again")),
+        "a run's session must not be restarted"
+    );
     while let Ok(cmd) = rx.try_recv() {
         assert!(matches!(cmd, code::acp::AgentCmd::Shutdown), "nothing but a stop may reach the agent");
     }
