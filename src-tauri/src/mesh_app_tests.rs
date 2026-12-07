@@ -8936,11 +8936,18 @@ async fn reconnected(n: &Node, peer: &str) {
     until("reconnected", 40, || n.state.mesh.connected(peer)).await;
 }
 
+/// How a test node pretends to be an older build: v0.29.0 (no scope-hops, no scope-strict) or 0.30.0 (scope-hops, no scope-strict).
+fn shape_v029(n: &Node, yes: bool) {
+    n.state.mesh.pretend_pre_hops(yes);
+}
+fn shape_v030(n: &Node, yes: bool) {
+    n.state.mesh.pretend_v030(yes);
+}
+
 /// PR 4 note 4: `member-scopes` alone (a v0.29.0 build) does not say a computer can hold a scoped phone; the scope-hops bit
 /// does. While a computer's LAST Hello lacks it, no scope is minted and no scoped call is sent to it; once it
 /// announces the bit again, both work.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_scope_is_not_minted_while_a_computers_last_hello_lacks_scope_hops() {
+async fn a_scope_is_not_minted_while_a_computers_last_hello_lacks_scope_hops_body(shape: fn(&Node, bool)) {
     let (a, b) = (node("alpha-hops"), node("bravo-hops"));
     link(&a, &b).await;
     let bn = b.state.mesh.node_id().to_owned();
@@ -8949,12 +8956,12 @@ async fn a_scope_is_not_minted_while_a_computers_last_hello_lacks_scope_hops() {
     // B comes back as a build with member-scopes but without scope-hops.
     b.state.mesh.stop();
     until("B drops", 15, || !a.state.mesh.connected(&bn)).await;
-    b.state.mesh.pretend_pre_hops(true);
+    shape(&b, true);
     b.state.mesh.start();
     reconnected(&a, &bn).await;
     assert!(!a.state.mesh.scopes_supported(&bn), "no scoped call is sent to a computer without the bit");
     // A record of a Hello that no live session carries (a discarded connection's) does not vouch for the session in use.
-    a.state.mesh.record_hello_for_test(&bn, &["remote-gateway", "observer-role", "member-scopes", "scope-hops"]);
+    a.state.mesh.record_hello_for_test(&bn, &["remote-gateway", "observer-role", "member-scopes", "scope-hops", "scope-strict"]);
     assert!(!a.state.mesh.scopes_supported(&bn), "the live session decides, not a node-level record");
     let rec = a.state.mesh.scoped_admission_for_test(&pid, "own");
     let e = a.state.mesh.admit_record_for_test(rec).expect_err("no scope while B's last Hello lacks the bit");
@@ -8963,7 +8970,7 @@ async fn a_scope_is_not_minted_while_a_computers_last_hello_lacks_scope_hops() {
     // B upgrades: its next Hello announces the bit, and the same admission now goes through.
     b.state.mesh.stop();
     until("B drops again", 15, || !a.state.mesh.connected(&bn)).await;
-    b.state.mesh.pretend_pre_hops(false);
+    shape(&b, false);
     b.state.mesh.start();
     reconnected(&a, &bn).await;
     assert!(a.state.mesh.scopes_supported(&bn));
@@ -8971,17 +8978,27 @@ async fn a_scope_is_not_minted_while_a_computers_last_hello_lacks_scope_hops() {
     a.state.mesh.admit_record_for_test(rec).expect("every computer announced the bit");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scope_is_not_minted_while_a_computers_last_hello_lacks_scope_hops() {
+    a_scope_is_not_minted_while_a_computers_last_hello_lacks_scope_hops_body(shape_v029).await;
+}
+
+/// Same, for a 0.30.0-shaped peer (member-scopes and scope-hops, no scope-strict): `scope-hops` alone must not pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scope_is_not_minted_while_a_computers_last_hello_lacks_scope_hops_v030() {
+    a_scope_is_not_minted_while_a_computers_last_hello_lacks_scope_hops_body(shape_v030).await;
+}
+
 /// PR 4 notes 2 and 4: a computer whose Hello lacks scope-hops cannot reconnect while a scoped record lives, and one that is
 /// already connected when the record is stored is dropped (and stays out).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_computer_without_scope_hops_is_refused_and_dropped_while_a_scoped_phone_lives() {
+async fn a_computer_without_scope_hops_is_refused_and_dropped_while_a_scoped_phone_lives_body(shape: fn(&Node, bool)) {
     let (a, b) = (node("alpha-hopd"), node("bravo-hopd"));
     link(&a, &b).await;
     let bn = b.state.mesh.node_id().to_owned();
     // B is connected, pre-hops, before any scoped record exists: A accepts it.
     b.state.mesh.stop();
     until("B drops", 15, || !a.state.mesh.connected(&bn)).await;
-    b.state.mesh.pretend_pre_hops(true);
+    shape(&b, true);
     b.state.mesh.start();
     reconnected(&a, &bn).await;
     // A scoped record then reaches A (as sync delivers one): B's session is dropped, and it cannot come back.
@@ -8994,16 +9011,26 @@ async fn a_computer_without_scope_hops_is_refused_and_dropped_while_a_scoped_pho
     tokio::time::sleep(Duration::from_secs(8)).await;
     assert!(!a.state.mesh.connected(&bn), "a computer without the bit must not reconnect while a scoped record lives");
     // Once it announces the bit it is welcome again.
-    b.state.mesh.pretend_pre_hops(false);
+    shape(&b, false);
     b.state.mesh.stop();
     b.state.mesh.start();
     reconnected(&a, &bn).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_without_scope_hops_is_refused_and_dropped_while_a_scoped_phone_lives() {
+    a_computer_without_scope_hops_is_refused_and_dropped_while_a_scoped_phone_lives_body(shape_v029).await;
+}
+
+/// Same, for a 0.30.0-shaped peer (member-scopes and scope-hops, no scope-strict): `scope-hops` alone must not pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_without_scope_hops_is_refused_and_dropped_while_a_scoped_phone_lives_v030() {
+    a_computer_without_scope_hops_is_refused_and_dropped_while_a_scoped_phone_lives_body(shape_v030).await;
+}
+
 /// Codex round 4: a computer's Hello is checked before its session is inserted. A scoped record stored in between
 /// finds no session to drop, and the late session must not stay (the post-insert `drop_unsupporting_sessions`).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_computer_whose_hello_passed_before_a_scoped_record_is_dropped_when_it_is_inserted() {
+async fn a_computer_whose_hello_passed_before_a_scoped_record_is_dropped_when_it_is_inserted_body(shape: fn(&Node, bool)) {
     let (a, b) = (node("alpha-race"), node("bravo-race"));
     link(&a, &b).await;
     let bn = b.state.mesh.node_id().to_owned();
@@ -9016,7 +9043,7 @@ async fn a_computer_whose_hello_passed_before_a_scoped_record_is_dropped_when_it
     // B comes back without scope-hops: no scoped record yet, so its Hello passes; A holds its session before insertion.
     let (reached, release) = a.state.mesh.hold_next_session_for_test();
     let (inserted, finish) = a.state.mesh.hold_next_session_after_insert_for_test();
-    b.state.mesh.pretend_pre_hops(true);
+    shape(&b, true);
     b.state.mesh.start();
     tokio::time::timeout(Duration::from_secs(20), reached.notified()).await.expect("B's session reached A and was held");
     // The scoped record arrives while it is held: there is no session of B's to drop yet.
@@ -9032,10 +9059,20 @@ async fn a_computer_whose_hello_passed_before_a_scoped_record_is_dropped_when_it
     assert!(!a.state.mesh.connected(&bn), "a computer without the bit stayed connected beside a scoped phone");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_whose_hello_passed_before_a_scoped_record_is_dropped_when_it_is_inserted() {
+    a_computer_whose_hello_passed_before_a_scoped_record_is_dropped_when_it_is_inserted_body(shape_v029).await;
+}
+
+/// Same, for a 0.30.0-shaped peer (member-scopes and scope-hops, no scope-strict): `scope-hops` alone must not pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_whose_hello_passed_before_a_scoped_record_is_dropped_when_it_is_inserted_v030() {
+    a_computer_whose_hello_passed_before_a_scoped_record_is_dropped_when_it_is_inserted_body(shape_v030).await;
+}
+
 /// PR 4 note 4: a computer that announces member-scopes without scope-hops is refused at the door of a mesh that has a
 /// scoped phone (it does not even raise a join request).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_computer_without_scope_hops_cannot_join_a_mesh_with_a_scoped_phone() {
+async fn a_computer_without_scope_hops_cannot_join_a_mesh_with_a_scoped_phone_body(shape: fn(&Node, bool)) {
     let (a, old) = (node("alpha-hopj"), node("bravo-hopj"));
     a.state.mesh.create(PASS, "a").unwrap();
     until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
@@ -9045,7 +9082,7 @@ async fn a_computer_without_scope_hops_cannot_join_a_mesh_with_a_scoped_phone() 
     a.state.mesh.admit_record_for_test(rec).unwrap();
     until("scoped phone admitted", 10, || p.client.is_member()).await;
     let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
-    old.state.mesh.pretend_pre_hops(true);
+    shape(&old, true);
     old.state.mesh.start();
     until("old listener", 5, || old.state.mesh.bound_port().is_some()).await;
     old.state.mesh.join(&url, PASS, "old").unwrap();
@@ -9065,6 +9102,17 @@ async fn a_computer_without_scope_hops_cannot_join_a_mesh_with_a_scoped_phone() 
         !a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == oid.as_str()),
         "a computer without scope-hops must not even raise a request"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_without_scope_hops_cannot_join_a_mesh_with_a_scoped_phone() {
+    a_computer_without_scope_hops_cannot_join_a_mesh_with_a_scoped_phone_body(shape_v029).await;
+}
+
+/// Same, for a 0.30.0-shaped peer (member-scopes and scope-hops, no scope-strict): `scope-hops` alone must not pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_without_scope_hops_cannot_join_a_mesh_with_a_scoped_phone_v030() {
+    a_computer_without_scope_hops_cannot_join_a_mesh_with_a_scoped_phone_body(shape_v030).await;
 }
 
 /// PR 4 note 1: what a node can enforce is read from its last Hello, never from the flooded LinkReport. A report that
@@ -9097,6 +9145,32 @@ async fn a_forged_link_report_does_not_say_a_computer_can_enforce_a_limit() {
     let oid = join_observer(&a, &o, "forge-observer").await;
     let e = a.state.mesh.approve(&oid).await.expect_err("nor an observer");
     assert!(format!("{e:#}").contains("before adding an observer"), "{e:#}");
+}
+
+/// A flooded report that claims the new bit does not make a 0.30.0-shaped computer (scopes + scope-hops, no scope-strict)
+/// strict: its own Hello decides, for the scoped call and for minting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forged_link_report_does_not_say_a_v030_computer_is_strict() {
+    let (a, b) = (node("alpha-forge30"), node("bravo-forge30"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    b.state.mesh.stop();
+    until("B drops", 15, || !a.state.mesh.connected(&bn)).await;
+    b.state.mesh.pretend_v030(true);
+    b.state.mesh.start();
+    reconnected(&a, &bn).await;
+    let forged: patchbay_mesh::wire::LinkReport = serde_json::from_value(json!({
+        "origin": bn, "ver": 9_999_999_999_999i64, "links": [], "addrs": [], "scopes": true, "observerRole": true,
+        "scopeHops": true, "scopeStrict": true, "features": ["member-scopes", "scope-hops", "scope-strict"]
+    }))
+    .unwrap();
+    a.state.mesh.deliver_for_test(&bn, patchbay_mesh::wire::Msg::Links(forged));
+    assert!(!a.state.mesh.scopes_supported(&bn), "a flooded report cannot announce scope-strict for B");
+    let p = phone();
+    let pid = join_remote(&a, &p, "forge30-phone").await;
+    let rec = a.state.mesh.scoped_admission_for_test(&pid, "own");
+    let e = a.state.mesh.admit_record_for_test(rec).expect_err("the forged report must not lift the refusal");
+    assert!(format!("{e:#}").contains("hasn't reported support for scopes"), "{e:#}");
 }
 
 /// PR 4 note 3 (David's decision): a limited phone starts Grok, OpenCode, Kilo or Patchbay's own agent. Another agent,
@@ -9170,20 +9244,30 @@ async fn a_limited_phone_starts_only_the_agents_it_may() {
 
 /// PR 4 note 4, phone side (defence in depth for an honest phone, not the control): a scoped phone does not stay on a gateway
 /// whose Hello lacks scope-hops, and comes back once it announces the bit.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_scoped_phone_does_not_stay_on_a_gateway_without_scope_hops() {
+async fn a_scoped_phone_does_not_stay_on_a_gateway_without_scope_hops_body(shape: fn(&Node, bool)) {
     let a = node("alpha-phonehop");
     a.state.mesh.create(PASS, "a").unwrap();
     until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
     let (p, pid) = scoped_phone(&a, "own", "own-phonehop").await;
-    a.state.mesh.pretend_pre_hops(true);
+    shape(&a, true);
     let before = a.state.mesh.phone_sessions_for_test();
     a.state.mesh.drop_remote(&pid);
     until("the phone dials the gateway again", 60, || a.state.mesh.phone_sessions_for_test() > before).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_ne!(p.client.status()["phase"], "online", "a scoped phone stayed on a gateway without scope-hops");
-    a.state.mesh.pretend_pre_hops(false);
+    shape(&a, false);
     until("it returns once the gateway announces the bit", 60, || p.client.status()["phase"] == "online").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scoped_phone_does_not_stay_on_a_gateway_without_scope_hops() {
+    a_scoped_phone_does_not_stay_on_a_gateway_without_scope_hops_body(shape_v029).await;
+}
+
+/// Same, for a 0.30.0-shaped peer (member-scopes and scope-hops, no scope-strict): `scope-hops` alone must not pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scoped_phone_does_not_stay_on_a_gateway_without_scope_hops_v030() {
+    a_scoped_phone_does_not_stay_on_a_gateway_without_scope_hops_body(shape_v030).await;
 }
 
 fn role_prompt_for(id: &str) -> Option<String> {

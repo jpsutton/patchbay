@@ -21,7 +21,7 @@ use crate::handshake::{self, HandshakeError, Link, Secure, TICKET_ID_LEN};
 use crate::keys::{Identity, KeyStore, hex32, write_private};
 use crate::member::{self, Member, ROLE_OBSERVER, ROLE_REMOTE};
 use crate::remote::{self, Point};
-use crate::wire::{EV_JOIN_REQUEST, EV_JOIN_RESOLVED, FEATURE_GATEWAY, FEATURE_SCOPE_HOPS, FEATURE_SCOPES, Hello, JoinRequest, Msg};
+use crate::wire::{EV_JOIN_REQUEST, EV_JOIN_RESOLVED, FEATURE_GATEWAY, FEATURE_SCOPE_HOPS, FEATURE_SCOPE_STRICT, FEATURE_SCOPES, Hello, JoinRequest, Msg, enforces_scopes};
 use crate::ws::{self, normalize_url, recv, send};
 
 /// Delivers an event to the app: (event name, payload).
@@ -706,7 +706,7 @@ impl Inner {
             addrs: Vec::new(),
             listen_port: None,
             role: Some(if observer { ROLE_OBSERVER } else { ROLE_REMOTE }.into()),
-            features: vec![FEATURE_SCOPES.into(), FEATURE_SCOPE_HOPS.into()],
+            features: vec![FEATURE_SCOPES.into(), FEATURE_SCOPE_HOPS.into(), FEATURE_SCOPE_STRICT.into()],
             app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         }
     }
@@ -933,7 +933,7 @@ impl Inner {
             let s = self.saved.lock().unwrap();
             s.members.iter().any(|m| m.node_id == s.node_id && !m.is_removed() && m.is_scoped())
         };
-        if limited && !theirs.features.iter().any(|f| f == FEATURE_SCOPE_HOPS) {
+        if limited && !enforces_scopes(&theirs.features) {
             bail!("{} must be updated before this device's limit can hold there", theirs.name);
         }
         Ok(Established { sec, link, gateway: node.to_owned(), name: theirs.name, url: url.to_owned(), resumed })
