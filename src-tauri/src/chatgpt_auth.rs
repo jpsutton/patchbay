@@ -12,6 +12,10 @@
 //!   more than "OpenAI accepted the sign-out". No text here says "verified".
 //! - A Disconnect in ChatGPT is not notified to the app: a terminal refresh failure means sign in again.
 //!
+//! Contract: ONE `Auth` per registration per process (PR B keeps it in app state). The refresh/sign-out lock, the stop
+//! flag and the sign-out generation are per instance, and the data-folder lock gives one process per folder; two
+//! instances for one registration would not exclude each other. Tests build several only to simulate a restart.
+//!
 //! shortcut: tokens are not zeroized on drop; upgrade when the threat model includes memory scraping.
 
 // Wired up by PR B (provider) and PR C (commands); until then nothing calls it.
@@ -391,7 +395,8 @@ async fn send(rb: reqwest::RequestBuilder) -> Result<Resp, AuthError> {
 /// Status and a documented code, never the server's words or body (`Error::from_response`, #622).
 fn protocol(r: &Resp) -> AuthError {
     let code = serde_json::from_str::<Value>(&r.body).ok().and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned));
-    let e = patchbay_llm::Error::from_response(r.status, code.as_deref(), "", &r.body);
+    // `false`: never the debug-body opt-in; auth responses stay credential-safe even under it.
+    let e = patchbay_llm::Error::from_response_with(r.status, code.as_deref(), "", &r.body, false);
     AuthError::Protocol(format!("HTTP {}: {}", r.status, e.message))
 }
 
@@ -534,13 +539,14 @@ impl<V: Vault> Auth<V> {
         self.write_staged(account, v).map_err(|(e, _)| e)
     }
 
-    /// `write`, telling whether a failure may have changed the stored value (false: refused or gated before the
-    /// store changed; true: the value was set but did not read back).
+    /// `write`, telling whether a failure may have changed the stored value (false: gated before the store was
+    /// asked; true: the store refused or the value did not read back, and may have landed all the same).
     fn write_staged<T: Serialize>(&self, account: &str, v: &T) -> Result<(), (AuthError, bool)> {
         let s = serde_json::to_string(v).map_err(|e| (AuthError::Storage(e.to_string()), false))?;
         gate(&s, self.limit).map_err(|e| (e, false))?;
         if !self.vault.set(account, &s) {
-            return Err((AuthError::Storage("the write was refused".into()), false));
+            // The store may still have committed it (secret_vault: "storage is unknown after a failed commit").
+            return Err((AuthError::Storage("the write was refused".into()), true));
         }
         match self.vault.try_get(account) {
             Ok(Some(back)) if back == s => Ok(()),
@@ -690,6 +696,10 @@ impl<V: Vault> Auth<V> {
         }
         let mut left = Vec::new();
         for t in p.drain(..) {
+            if t == rec.refresh {
+                left.push(t); // never revoke the token in use
+                continue;
+            }
             if let Err(why) = self.revoke(&t, &rec.client_id).await {
                 // R5: a failed revoke is told to the user even when the refresh then goes ahead.
                 g.notices.push(unconfirmed_notice(&why));
@@ -709,6 +719,8 @@ impl<V: Vault> Auth<V> {
             200 => {}
             400 | 401 | 403 => {
                 g.terminal = true;
+                // Durable: a restart must not retry the rejected token. The record stays for sign-out to revoke.
+                let _ = set_mark(&self.dir, &self.reg, true);
                 return Err(AuthError::SignInAgain);
             }
             429 | 500..=599 => return Err(AuthError::Temporary(format!("OpenAI answered {}", r.status))),
@@ -1008,12 +1020,17 @@ impl<V: Vault> Auth<V> {
             // in it are never served. A failure before the store changed (U2) leaves the existing record alone.
             if may_have_written {
                 let _ = self.retire_record();
+            } else if let (Some(o), Ok(p)) = (&old, self.pending()) {
+                // The old record stays current, so its token leaves the revocation queue again (a full queue would
+                // revoke the token in use).
+                let _ = self.save_pending(&p.into_iter().filter(|t| t != o).collect::<Vec<_>>());
             }
             return Err(self.revoked(&mut g, &rec.refresh, &client_id, e).await);
         }
         // Only a completed sign-in clears the signed-out mark, and only after the record is saved and read back.
         if let Err(e) = set_mark(&self.dir, &self.reg, false) {
-            let _ = self.vault.delete(&record_account(&self.reg));
+            // The record is saved but the mark could not be lifted; the token is revoked, so retire the record by checked means.
+            let _ = self.retire_record();
             return Err(self.revoked(&mut g, &rec.refresh, &client_id, e).await);
         }
         g.terminal = false;
@@ -1498,7 +1515,8 @@ mod tests {
         let m = mock(|_, _| (400, r#"{"error":"invalid_grant"}"#.into())).await;
         let a = auth_for(&v, &m.base, &c);
         assert_eq!(a.access_token().await, Err(AuthError::SignInAgain));
-        assert_eq!(a.access_token().await, Err(AuthError::SignInAgain));
+        // The sign-in is now ended durably (marker), so later calls, and a restart, say not signed in without asking OpenAI.
+        assert_eq!(a.access_token().await, Err(AuthError::NotSignedIn));
         assert_eq!(m.count("/token"), 1, "no second request for a dead sign-in");
         let t = AuthError::SignInAgain.to_string();
         assert!(t.contains("does not switch to another account or an API key"));
@@ -1733,6 +1751,10 @@ mod tests {
         let shown = format!("{e} {e:?}");
         assert!(!shown.contains("SECRET") && !shown.contains("R1"), "{shown}");
         assert!(shown.contains("418"));
+        if !crate::test_support::error_bodies_debug_on() {
+            // The same must hold with the debug-body opt-in on.
+            crate::test_support::with_error_bodies_debug("chatgpt_auth::tests::an_error_body_never_reaches_the_error_text");
+        }
     }
 
     #[test]
@@ -2472,6 +2494,93 @@ mod tests {
         assert!(!again.is_signed_in(), "the old record is gone or tombstoned");
         assert_eq!(again.access_token().await, Err(AuthError::NotSignedIn));
         assert_eq!(m.count("/token"), 1);
+    }
+
+    #[tokio::test]
+    async fn v1_a_refused_store_write_that_may_have_landed_does_not_leave_a_usable_record() {
+        // `fail_set` on the record account models a refused set; the store may have committed it anyway.
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "OLD", 5000, 3000);
+        let d = crate::test_support::TestDir::new("chatgpt-v1", "a");
+        let dir: PathBuf = { let p: &Path = d.as_ref(); p.to_path_buf() };
+        let m = mock(|_, _| (500, String::new())).await;
+        let a = auth_in(&v, &m.base, &c, dir.clone());
+        let si = a.begin_sign_in("urn:uuid:x").await.unwrap();
+        let mut cl = claims(1000);
+        cl["nonce"] = si.nonce.clone().into();
+        let m = mock(signin_mock(jwt(hdr(), cl), SCOPES, Arc::new(Default::default()))).await;
+        let a = auth_in(&v, &m.base, &c, dir.clone());
+        *v.fail_set.lock().unwrap() = Some(record_account(REG));
+        let (cb, _) = tokio::join!(si.wait(), browse(&si, format!("code=C&state={}&client_id={CLIENT}", si.state)));
+        assert!(a.complete_sign_in(&si, cb.unwrap()).await.is_err());
+        let again = auth_in(&v, &m.base, &c, dir);
+        assert!(!again.is_signed_in(), "a refused write is treated as possibly landed: fail closed");
+    }
+
+    #[tokio::test]
+    async fn v2_if_the_mark_cannot_be_lifted_after_a_save_the_record_is_retired_not_served() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        let m = mock(|_, _| (500, String::new())).await;
+        let bad_dir = PathBuf::from("/nonexistent-patchbay-dir/x"); // the mark cannot be written, lifted or read as set
+        let a = auth_in(&v, &m.base, &c, bad_dir.clone());
+        let si = a.begin_sign_in("urn:uuid:x").await.unwrap();
+        let mut cl = claims(1000);
+        cl["nonce"] = si.nonce.clone().into();
+        let m = mock(signin_mock(jwt(hdr(), cl), SCOPES, Arc::new(Default::default()))).await;
+        let a = auth_in(&v, &m.base, &c, bad_dir.clone());
+        v.fail_delete.store(true, SeqCst); // and the plain delete fails too
+        let (cb, _) = tokio::join!(si.wait(), browse(&si, format!("code=C&state={}&client_id={CLIENT}", si.state)));
+        assert!(a.complete_sign_in(&si, cb.unwrap()).await.is_err());
+        let again = auth_in(&v, &m.base, &c, bad_dir);
+        assert!(again.access_token().await.is_err(), "the saved-then-revoked record is not served");
+    }
+
+    #[tokio::test]
+    async fn v3_a_failed_replacement_sign_in_takes_the_old_token_out_of_the_queue_again() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "OLD", 5000, 3000);
+        let m = mock(|_, _| (500, String::new())).await;
+        let a = auth_for(&v, &m.base, &c);
+        let si = a.begin_sign_in("urn:uuid:x").await.unwrap();
+        let mut cl = claims(1000);
+        cl["nonce"] = si.nonce.clone().into();
+        let m = mock(signin_mock(jwt(hdr(), cl), SCOPES, Arc::new(Default::default()))).await;
+        let mut a = auth_for(&v, &m.base, &c);
+        a.limit = Some(120); // the new record is over the gate: a failure before the store changed
+        let (cb, _) = tokio::join!(si.wait(), browse(&si, format!("code=C&state={}&client_id={CLIENT}", si.state)));
+        assert!(a.complete_sign_in(&si, cb.unwrap()).await.is_err());
+        assert!(pending_of(&v).is_empty(), "OLD is still the current token and must not stay queued for revocation");
+    }
+
+    #[tokio::test]
+    async fn v4_the_cap_cleanup_never_revokes_the_token_in_use() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 1030, 900);
+        v.put(&pending_account(REG), r#"["P1","P2","P3","R1"]"#); // the current token is (wrongly) queued, at the cap
+        let m = mock(|p, b| match p {
+            "/token" => (200, tok("A2", "R2", 3600, 4000)),
+            "/revoke" if b.contains("token=R1") => (200, String::new()),
+            _ => (200, String::new()),
+        })
+        .await;
+        let _ = auth_for(&v, &m.base, &c).access_token().await;
+        let first_revoke_of_r1 = m.log.lock().unwrap().iter().position(|(p, b)| p == "/revoke" && b.contains("token=R1"));
+        let token_call = m.log.lock().unwrap().iter().position(|(p, _)| p == "/token");
+        assert!(token_call.is_some_and(|t| first_revoke_of_r1.is_none_or(|r| r > t)), "R1 is only revoked after it has been used to refresh");
+    }
+
+    #[tokio::test]
+    async fn v5_a_rejected_refresh_ends_the_sign_in_across_a_restart() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 1030, 900);
+        let d = crate::test_support::TestDir::new("chatgpt-v5", "a");
+        let dir: PathBuf = { let p: &Path = d.as_ref(); p.to_path_buf() };
+        let m = mock(|_, _| (400, r#"{"error":"invalid_grant"}"#.into())).await;
+        assert_eq!(auth_in(&v, &m.base, &c, dir.clone()).access_token().await, Err(AuthError::SignInAgain));
+        let again = auth_in(&v, &m.base, &c, dir);
+        assert!(!again.is_signed_in());
+        assert_eq!(again.access_token().await, Err(AuthError::NotSignedIn));
+        assert_eq!(m.count("/token"), 1, "the rejected token is not retried after a restart");
     }
 
     #[tokio::test]
