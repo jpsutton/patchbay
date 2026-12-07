@@ -373,6 +373,12 @@ CREATE TABLE scheduled_runs (
 CREATE INDEX scheduled_runs_task ON scheduled_runs(task_id, scheduled_for);
 CREATE INDEX scheduled_runs_session ON scheduled_runs(session_id);
 "#,
+    // The opaque local ChatGPT registration a chatgpt_login provider signs in with (pb-20261121-04). Local, not
+    // mesh-synced: a row that arrives from another computer has none here, so it is "not signed in here".
+    "ALTER TABLE providers ADD COLUMN chatgpt_registration_id TEXT;",
+    // Set only when this computer's user started the session from the Patchbay window (pb-20261121-04 fence).
+    // Local, not mesh-synced. NULL for every other start (mesh, phone, browser, CLI, agent, scheduler, fork).
+    "ALTER TABLE code_sessions ADD COLUMN chatgpt_local_start INTEGER;",
 ];
 
 pub fn now_ms() -> i64 {
@@ -424,6 +430,9 @@ pub enum AuthMode {
     GrokLogin,
     /// Reuse Antigravity's subscription OAuth token from its Gemini home.
     AntigravityLogin,
+    /// Patchbay's own Sign in with ChatGPT (`chatgpt_auth`), on an OpenAI Responses provider. The row holds only
+    /// this mode; the registration id is a local-only column.
+    ChatgptLogin,
 }
 
 impl AuthMode {
@@ -433,6 +442,7 @@ impl AuthMode {
             Self::ClaudeLogin => "claude_login",
             Self::GrokLogin => "grok_login",
             Self::AntigravityLogin => "antigravity_login",
+            Self::ChatgptLogin => "chatgpt_login",
         }
     }
 
@@ -441,6 +451,7 @@ impl AuthMode {
             "claude_login" => Self::ClaudeLogin,
             "grok_login" => Self::GrokLogin,
             "antigravity_login" => Self::AntigravityLogin,
+            "chatgpt_login" => Self::ChatgptLogin,
             _ => Self::ApiKey,
         }
     }
@@ -1249,6 +1260,31 @@ impl Db {
         Ok(())
     }
 
+    /// The local ChatGPT registration a provider signs in with; `None` for a row synced from elsewhere.
+    pub fn chatgpt_registration(&self, provider_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT chatgpt_registration_id FROM providers WHERE id = ?1", [provider_id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_chatgpt_registration(&self, provider_id: &str, registration_id: Option<&str>) -> Result<()> {
+        self.conn().execute("UPDATE providers SET chatgpt_registration_id = ?2 WHERE id = ?1", params![provider_id, registration_id])?;
+        Ok(())
+    }
+
+    /// What the ChatGPT fence reads, fresh on every call: (`chatgpt_local_start`, `created_by`, `owner_member`).
+    /// `None` when the session does not exist.
+    pub fn chatgpt_provenance(&self, id: &str) -> Result<Option<(bool, Option<String>, Option<String>)>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT chatgpt_local_start, created_by, owner_member FROM code_sessions WHERE id = ?1", [id], |r| {
+                Ok((r.get::<_, Option<i64>>(0)? == Some(1), r.get(1)?, r.get(2)?))
+            })
+            .optional()?)
+    }
+
     pub fn create_conversation(&self, model_ref: Option<&str>) -> Result<Conversation> {
         let now = now_ms();
         let c = Conversation {
@@ -1662,6 +1698,19 @@ impl Db {
         agent: &str,
         permission_mode: &str,
     ) -> Result<CodeSession> {
+        self.create_code_session_marked(cwd, model_ref, agent, permission_mode, false)
+    }
+
+    /// `local_user`: this computer's user started it from the Patchbay window (the ChatGPT fence's marker),
+    /// written by the same INSERT as the row.
+    pub fn create_code_session_marked(
+        &self,
+        cwd: &str,
+        model_ref: Option<&str>,
+        agent: &str,
+        permission_mode: &str,
+        local_user: bool,
+    ) -> Result<CodeSession> {
         let mode = if PERMISSION_MODES.contains(&permission_mode) {
             permission_mode
         } else {
@@ -1670,9 +1719,9 @@ impl Db {
         let s = self.new_code_session_row(cwd, model_ref, agent, mode);
         self.conn().execute(
             "INSERT INTO code_sessions (id, cwd, acp_session_id, title, model_ref, created_at, updated_at,
-                                        agent, host_node, epoch, permission_mode)
-             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?5, ?6, ?7, 0, ?8)",
-            params![s.id, s.cwd, s.title, s.model_ref, s.created_at, s.agent, s.host_node, s.permission_mode],
+                                        agent, host_node, epoch, permission_mode, chatgpt_local_start)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?5, ?6, ?7, 0, ?8, ?9)",
+            params![s.id, s.cwd, s.title, s.model_ref, s.created_at, s.agent, s.host_node, s.permission_mode, local_user.then_some(1)],
         )?;
         Ok(s)
     }

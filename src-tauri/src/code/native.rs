@@ -18,11 +18,13 @@ pub struct AppHost {
     db: Arc<Db>,
     data_dir: PathBuf,
     team_worker: bool,
+    /// The Code session this agent serves, fixed for the host's life: the ChatGPT fence re-reads its row per request.
+    session_id: String,
 }
 
 /// The factory `acp::spawn` calls to start the agent on its pipe.
-pub fn launcher(db: Arc<Db>, data_dir: &Path, team_worker: bool) -> NativeAgent {
-    let host = Arc::new(AppHost { db, data_dir: data_dir.to_path_buf(), team_worker });
+pub fn launcher(db: Arc<Db>, data_dir: &Path, team_worker: bool, session_id: &str) -> NativeAgent {
+    let host = Arc::new(AppHost { db, data_dir: data_dir.to_path_buf(), team_worker, session_id: session_id.to_owned() });
     Arc::new(move |reader, writer| {
         // A native session started on any path gets the scratch Claude home and the MCP gate first.
         #[cfg(test)]
@@ -30,6 +32,13 @@ pub fn launcher(db: Arc<Db>, data_dir: &Path, team_worker: bool) -> NativeAgent 
         let host = host.clone();
         Box::pin(patchbay_agent::serve(host, reader, writer))
     })
+}
+
+#[cfg(test)]
+impl AppHost {
+    pub(crate) fn for_test(db: Arc<Db>, data_dir: &Path, session_id: &str) -> Self {
+        AppHost { db, data_dir: data_dir.to_path_buf(), team_worker: false, session_id: session_id.to_owned() }
+    }
 }
 
 /// Picker labels for `models`. A display name that more than one model shares gets its provider's
@@ -68,12 +77,21 @@ impl Host for AppHost {
     async fn model_client(&self, model_id: &str) -> Result<ModelClient, String> {
         let model_ref = model_ref_from_key(model_id).ok_or_else(|| format!("unknown model {model_id}"))?;
         let mut resolved = providers::resolve(&self.db, model_ref).map_err(|e| format!("{e:#}"))?;
-        providers::ensure_token(&mut resolved).await.map_err(|e| format!("{e:#}"))?;
+        let chatgpt = resolved.auth == providers::Auth::ChatgptLogin;
+        if chatgpt {
+            // Refused here already (point b re-checks on every request in `chatgpt_bearer`).
+            if let Some(why) = crate::chatgpt_fence::refuse(&self.db, &self.data_dir, &self.session_id) {
+                return Err(why.to_owned());
+            }
+        } else {
+            providers::ensure_token(&mut resolved).await.map_err(|e| format!("{e:#}"))?;
+        }
         let prefs = crate::prefs::load(&self.db);
         let engine = prefs.agent_engine;
         // The plan's usage limit (Claude or Grok) only guards a turn while "Stop at plan limit" is on.
         let plan_guarded = matches!(resolved.auth, providers::Auth::ClaudeLogin | providers::Auth::GrokLogin) && prefs.usage_limit.enabled;
-        let mut cfg = providers::llm_config(&resolved).map_err(|e| e.to_string())?;
+        let mut cfg = if chatgpt { providers::chatgpt_config(&resolved) } else { providers::llm_config(&resolved) }
+            .map_err(|e| e.to_string())?;
         cfg.cache_ttl = providers::agent_cache_ttl(&resolved);
         if let Some(n) = engine.request_retries {
             cfg.max_retries = n.min(10);
@@ -86,7 +104,32 @@ impl Host for AppHost {
             Some(s) => std::time::Duration::from_secs(s.min(7200).into()),
             None => cfg.first_byte_timeout.max(cfg.idle_timeout),
         };
+        let chatgpt = if chatgpt {
+            // shortcut: no 5xx retry on the ChatGPT route; add a 5xx-only retry that never retries 429 if users hit
+            // transient failures. (The client's own retry would loop on a plan-limit 429.)
+            cfg.max_retries = 0;
+            let registry = crate::chatgpt_fence::registry(&self.data_dir);
+            let provider = resolved.provider.id.clone();
+            let client = registry.client(&provider, &cfg)?;
+            let source = Arc::new(crate::chatgpt_fence::FenceSource {
+                registry: registry.clone(),
+                db: self.db.clone(),
+                data_dir: self.data_dir.clone(),
+                session_id: self.session_id.clone(),
+                provider_id: provider.clone(),
+            });
+            let base = cfg.clone();
+            let with_effort = Arc::new(move |e| {
+                let mut c = base.clone();
+                c.effort = Some(e);
+                registry.client(&provider, &c)
+            });
+            Some(patchbay_agent::Chatgpt { client, source, with_effort })
+        } else {
+            None
+        };
         Ok(ModelClient {
+            chatgpt,
             client: patchbay_llm::Client::new(cfg),
             system_prefix: providers::system_prefix(&resolved),
             context_window: resolved.model.context_window.and_then(|c| u64::try_from(c).ok()),
@@ -257,7 +300,7 @@ mod tests {
         let original = model("params-model", &provider.id, "Synced model");
         db.upsert_model(&original).unwrap();
         let writer = rusqlite::Connection::open(&path).unwrap();
-        let host = AppHost { db: db.clone(), data_dir: root.to_path_buf(), team_worker: false };
+        let host = AppHost { db: db.clone(), data_dir: root.to_path_buf(), team_worker: false, session_id: String::new() };
         let oversized = serde_json::json!({"extraBody": {"padding": "x".repeat(16_385)}}).to_string();
         let cases = [
             ("{", "malformed"),

@@ -186,7 +186,11 @@ returned and you must call WebFetch again with it."
         for (i, b) in mc.system_prefix.iter().enumerate() {
             req.system.insert(i, b.clone());
         }
-        match mc.client.complete_text(&req, &ctx.cancel).await {
+        let client = match mc.background() {
+            Ok(c) => c,
+            Err(e) => return ToolOutput::error(e),
+        };
+        match client.complete_text(&req, &ctx.cancel).await {
             Ok(answer) => {
                 let mut out = ToolOutput::text(answer);
                 out.raw = raw;

@@ -876,7 +876,7 @@ impl Runner for AppRunner {
         }
         // The mode is named here, never read from preferences, and is the strictest that prompts.
         // The session is the run's from its first moment (one transaction, before anything is announced).
-        let session = crate::create_code_session_inner(state, &d.cwd, d.model_ref.as_deref(), Some(d.agent.clone()), Some("default"), Some(run_id))
+        let session = crate::create_code_session_inner(state, &d.cwd, d.model_ref.as_deref(), Some(d.agent.clone()), Some("default"), Some(run_id), false)
             .map_err(|e| format!("{e:#}"))?;
         let sid = session.id.clone();
         let started = (|| -> Result<()> {

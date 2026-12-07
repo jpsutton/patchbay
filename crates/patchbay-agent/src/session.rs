@@ -221,6 +221,9 @@ impl Session {
         let mut mc = self.host.model_client(model_id).await?;
         if let Some(e) = *self.effort.lock().unwrap() {
             mc.client.config.effort = Some(e);
+            if let Some(c) = &mut mc.chatgpt {
+                c.client = (c.with_effort)(e)?;
+            }
         }
         Ok(mc)
     }

@@ -249,6 +249,17 @@ impl ChatgptClient {
         Self::new_at(ORIGIN, cfg)
     }
 
+    /// Tests of other crates only: a client on a local fixture server, `http://127.0.0.1:<port>` and nothing else.
+    /// Not compiled without the `test-origin` feature, which only a [dev-dependencies] table enables.
+    #[cfg(feature = "test-origin")]
+    pub fn new_at_test_origin(origin: &str, cfg: &Config) -> Result<Self> {
+        let port = origin.strip_prefix("http://127.0.0.1:").unwrap_or_default();
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
+            return Err(Error::new("a test origin must be http://127.0.0.1:<port>"));
+        }
+        Self::new_at(origin, cfg)
+    }
+
     fn new_at(origin: &str, cfg: &Config) -> Result<Self> {
         validate(cfg, &Request::default())?;
         let mut c = Config::new(WireFormat::Responses, format!("{origin}/v1"), cfg.model.clone());
@@ -590,6 +601,8 @@ mod tests {
     #[test]
     fn bearer_new_has_no_second_call_site() {
         const ALLOWED: &[&str] = &["crates/patchbay-llm/src/chatgpt.rs"];
+        // B2: the app's single credential choke point (`chatgpt_bearer`): exactly one call, outside its tests.
+        const CHOKE_POINT: &str = "src-tauri/src/chatgpt_fence.rs";
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let needle = ["Bearer", "::new("].concat();
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -615,7 +628,11 @@ mod tests {
             let rel = f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
             let rel = rel.trim_start_matches("../").to_owned();
             let text = std::fs::read_to_string(&f).unwrap_or_default();
-            if ALLOWED.iter().any(|a| rel.ends_with(a)) {
+            if rel.ends_with(CHOKE_POINT) {
+                let prod = text.split("#[cfg(test)]\nmod tests").next().unwrap();
+                assert_eq!(prod.matches(&needle).count(), 1, "{rel}: exactly one Bearer::new, in chatgpt_bearer");
+                assert_eq!(text.matches(&needle).count(), 1, "{rel}: its tests never build one");
+            } else if ALLOWED.iter().any(|a| rel.ends_with(a)) {
                 // The module's own non-test code never builds one.
                 let prod = text.split("#[cfg(test)]\nmod tests").next().unwrap();
                 assert!(!prod.contains(&needle), "{rel}: non-test Bearer::new call");

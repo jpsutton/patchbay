@@ -397,6 +397,7 @@ pub async fn run(parent: &Arc<Session>, agent: &Arc<SubAgent>, cancel: &Cancella
             (st.model_id.clone(), st.messages.clone())
         };
         let mc = parent.model_client(&model_id).await?;
+        let client = mc.background()?;
         let mut system = mc.system_prefix.clone();
         system.extend(agent.system.clone());
         let mut request = Request {
@@ -409,7 +410,7 @@ pub async fn run(parent: &Arc<Session>, agent: &Arc<SubAgent>, cancel: &Cancella
         turn::use_native_search(parent.host.as_ref(), &model_id, &agent.registry, &mut request);
         live.step();
         live.set("waiting for the model");
-        let response = match mc.client.complete(&request, cancel, |_| live.touch()).await {
+        let response = match client.complete(&request, cancel, |_| live.touch()).await {
             Ok(r) => r,
             Err(e) if e.cancelled => return Err("stopped".into()),
             Err(e) => return Err(format!("the subagent failed: {e}")),

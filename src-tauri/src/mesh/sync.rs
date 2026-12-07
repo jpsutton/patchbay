@@ -1558,6 +1558,37 @@ mod tests {
         }
     }
 
+    /// pb-20261121-04: a ChatGPT sign-in's registration and the window's local-start marker never leave this computer;
+    /// the row that arrives elsewhere is "not signed in here" and not a local start.
+    #[test]
+    fn chatgpt_registration_and_local_start_stay_local() {
+        let (a, b) = (temp_db(), temp_db());
+        let p = crate::db::Provider {
+            id: "p-cg".into(),
+            name: "ChatGPT".into(),
+            kind: crate::db::ProviderKind::OpenaiResponses,
+            base_url: "https://api.openai.com/v1".into(),
+            has_key: false,
+            auth_mode: crate::db::AuthMode::ChatgptLogin,
+            claude_config_dir: None,
+            grok_home: None,
+            gemini_home: None,
+        };
+        a.upsert_provider(&p, None).unwrap();
+        a.set_chatgpt_registration("p-cg", Some("reg-secret-local-id")).unwrap();
+        let s = a.create_code_session_marked("/tmp", None, "patchbay", "default", true).unwrap();
+        let ops = a.with_conn(|x| ops_since(x, &VersionVector::new(), 1000)).unwrap().ops;
+        assert!(ops.iter().any(|o| o.t == "providers") && ops.iter().any(|o| o.t == "code_sessions"), "both rows synced");
+        for o in &ops {
+            assert!(o.c != "chatgpt_registration_id" && o.c != "chatgpt_local_start", "{o:?}");
+            assert!(!o.v.to_string().contains("reg-secret-local-id"), "{o:?}");
+        }
+        b.with_conn(|x| apply(x, &ops, &AttDefaults)).unwrap();
+        assert_eq!(b.get_provider("p-cg").unwrap().unwrap().0.auth_mode, crate::db::AuthMode::ChatgptLogin);
+        assert_eq!(b.chatgpt_registration("p-cg").unwrap(), None, "not signed in there");
+        assert!(!b.chatgpt_provenance(&s.id).unwrap().unwrap().0, "not a local start there");
+    }
+
     #[test]
     fn local_columns_get_local_values() {
         let (a, b) = (temp_db(), temp_db());

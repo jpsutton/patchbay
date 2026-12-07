@@ -504,7 +504,6 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
         let mut streamed = String::new();
         let mut timer = ReqTimer::start();
         let result = mc
-            .client
             .complete(&request, &cancel, |ev| {
                 timer.event(&ev);
                 match ev {
@@ -1506,7 +1505,7 @@ mod tests {
                 system_prefix: Vec::new(),
                 context_window: self.window,
                 auto_compact_percent: None,
-                plan_guarded: false,
+                plan_guarded: false, chatgpt: None,
             })
         }
         fn data_dir(&self) -> std::path::PathBuf {
@@ -1871,7 +1870,7 @@ mod tests {
                 system_prefix: Vec::new(),
                 context_window: None,
                 auto_compact_percent: None,
-                plan_guarded: false,
+                plan_guarded: false, chatgpt: None,
             })
         }
         fn data_dir(&self) -> std::path::PathBuf {
