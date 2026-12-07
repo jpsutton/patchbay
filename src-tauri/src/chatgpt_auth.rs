@@ -83,6 +83,10 @@ pub enum AuthError {
     Protocol(String),
     /// A sign-in was refused and the revoke of the token it minted was not confirmed: the token may stay live.
     Unrevoked { cause: Box<AuthError>, why: String },
+    /// A refresh answered with an explicit scope that lacks the plan permission (M3).
+    PlanRemoved,
+    /// Sign-out ran while a sign-in was finishing; the sign-in was discarded (M1).
+    SignedOutDuring,
     /// Too many replaced tokens are still unrevoked; refusing BEFORE spending the refresh token.
     TooManyUnrevoked,
 }
@@ -110,6 +114,11 @@ impl fmt::Display for AuthError {
             AuthError::AccountMismatch => write!(f, "This is a different ChatGPT account than the one Patchbay is registered with here. Sign out first to switch accounts."),
             AuthError::Declined => write!(f, "The ChatGPT sign-in was cancelled or declined. Try again when you are ready."),
             AuthError::Timeout => write!(f, "The ChatGPT sign-in was not finished in the browser in time. Start it again."),
+            AuthError::PlanRemoved => write!(
+                f,
+                "ChatGPT no longer lets Patchbay use your plan: the plan permission was removed. Sign in with ChatGPT again and approve the plan permission. Patchbay does not switch to another account or an API key."
+            ),
+            AuthError::SignedOutDuring => write!(f, "You signed out while the ChatGPT sign-in was finishing, so Patchbay discarded that sign-in. Sign in again if you want to use ChatGPT."),
             AuthError::Unrevoked { cause, why } => write!(
                 f,
                 "{cause} Patchbay also could not confirm that OpenAI revoked the sign-in token this attempt created ({why}), so it may stay valid at OpenAI. To be sure, remove the connection yourself: {}.",
@@ -468,6 +477,8 @@ pub struct Auth<V: Vault> {
     backoff: Vec<Duration>,
     limit: Option<usize>,
     stopped: AtomicBool,
+    /// Bumped when a sign-out starts; a sign-in begun before it is discarded (M1).
+    signout_gen: std::sync::atomic::AtomicU64,
     /// Held across every refresh, persistence retry and sign-out: they never overlap.
     inner: Mutex<Inner>,
 }
@@ -490,6 +501,7 @@ impl<V: Vault> Auth<V> {
             backoff: vec![Duration::from_secs(1), Duration::from_secs(3)],
             limit: cfg!(windows).then_some(WINDOWS_BLOB_LIMIT),
             stopped: AtomicBool::new(false),
+            signout_gen: std::sync::atomic::AtomicU64::new(0),
             inner: Mutex::new(Inner::default()),
         }
     }
@@ -636,7 +648,27 @@ impl<V: Vault> Auth<V> {
             429 | 500..=599 => return Err(AuthError::Temporary(format!("OpenAI answered {}", r.status))),
             _ => return Err(protocol(&r)),
         }
-        let t: TokenResp = serde_json::from_str(&r.body).map_err(|_| AuthError::Protocol("the renewed sign-in was not understood".into()))?;
+        let t: TokenResp = match serde_json::from_str(&r.body) {
+            Ok(t) => t,
+            Err(_) => {
+                // H2: a malformed 200 may still have minted a replacement; it is revoked (or queued), never dropped.
+                let minted = serde_json::from_str::<Value>(&r.body).ok().and_then(|v| v.get("refresh_token").and_then(Value::as_str).map(str::to_owned));
+                let e = AuthError::Protocol("the renewed sign-in was not understood".into());
+                return Err(match minted.filter(|m| *m != rec.refresh) {
+                    Some(m) => self.revoked(&m, &rec.client_id, e).await,
+                    None => e,
+                });
+            }
+        };
+        // M3: only an EXPLICIT scope without the plan permission is refused (RFC 6749 5.1: an absent scope is unchanged).
+        if t.scope.as_deref().is_some_and(|sc| !sc.split_whitespace().any(|x| x == PLAN_SCOPE)) {
+            g.terminal = true;
+            let e = AuthError::PlanRemoved;
+            return Err(match t.refresh_token.filter(|m| *m != rec.refresh) {
+                Some(m) => self.revoked(&m, &rec.client_id, e).await,
+                None => e,
+            });
+        }
         let now = (self.now)();
         let superseded = t.refresh_token.as_ref().filter(|n| **n != rec.refresh).map(|_| rec.refresh.clone());
         let new = Record {
@@ -662,8 +694,12 @@ impl<V: Vault> Auth<V> {
     async fn revoke_superseded(&self, g: &mut Inner, old: &str, client_id: &str) {
         match self.revoke(old, client_id).await {
             Ok(()) => {
-                let left: Vec<String> = self.pending().unwrap_or_default().into_iter().filter(|t| t != old).collect();
-                let _ = self.save_pending(&left);
+                // H4: fail closed. An unreadable list is left untouched (never read as empty and deleted); a revoked
+                // token left listed is harmless and is retried.
+                if let Ok(p) = self.pending() {
+                    let left: Vec<String> = p.into_iter().filter(|t| t != old).collect();
+                    let _ = self.save_pending(&left);
+                }
             }
             Err(why) => g.notices.push(format!(
                 "Patchbay renewed your ChatGPT sign-in but could not confirm that OpenAI revoked the replaced sign-in token ({why}). That token may stay valid at OpenAI. Patchbay keeps it until you sign out and tries again then. To be sure, remove the connection yourself: {}.",
@@ -695,8 +731,12 @@ impl<V: Vault> Auth<V> {
     /// Stop requests, revoke every refresh token held (current, still-superseded, unsaved), check local deletion.
     /// Serialized with refresh.
     pub async fn sign_out(&self) -> SignOut {
+        self.signout_gen.fetch_add(1, Ordering::SeqCst);
         self.stopped.store(true, Ordering::SeqCst);
         let mut g = self.inner.lock().await;
+        // M1: a sign-in that held the lock may have lifted the stop meanwhile; sign-out has the last word.
+        self.stopped.store(true, Ordering::SeqCst);
+        let mut unreadable = 0usize;
         let mut tokens: Vec<String> = Vec::new();
         let mut client_id: Option<String> = None;
         let mut local_failure: Option<String> = None;
@@ -715,7 +755,11 @@ impl<V: Vault> Auth<V> {
                 client_id = Some(r.client_id);
             }
             Ok(None) => {}
-            Err(e) => local_failure = Some(why(&e)),
+            Err(e) => {
+                // M2: a token that could not be read could not be revoked: not "accepted".
+                unreadable += 1;
+                local_failure = Some(why(&e));
+            }
         }
         if let Some(u) = g.unpersisted.take() {
             add(&u.rec.refresh, &mut tokens);
@@ -726,7 +770,10 @@ impl<V: Vault> Auth<V> {
         }
         match self.pending() {
             Ok(p) => p.iter().for_each(|t| add(t, &mut tokens)),
-            Err(e) => local_failure = Some(why(&e)),
+            Err(e) => {
+                unreadable += 1;
+                local_failure = Some(why(&e));
+            }
         }
         if client_id.is_none() {
             client_id = self.registration().ok().flatten().map(|r| r.client_id);
@@ -755,7 +802,7 @@ impl<V: Vault> Auth<V> {
         }
         g.terminal = false;
         g.notices.clear();
-        SignOut { accepted, unconfirmed: keep.len(), local_failure }
+        SignOut { accepted, unconfirmed: keep.len() + unreadable, local_failure }
     }
 
     // -- sign-in --
@@ -784,13 +831,20 @@ impl<V: Vault> Auth<V> {
                 q.append_pair("agent_name_hint", AGENT_NAME).append_pair("ext_agent_host_id", host_id);
             }
         }
-        Ok(SignIn { url: u.to_string(), listener, redirect_uri, verifier, state, nonce, known_client: reg.map(|r| r.client_id) })
+        Ok(SignIn { url: u.to_string(), listener, redirect_uri, verifier, state, nonce, known_client: reg.map(|r| r.client_id), began: self.signout_gen.load(Ordering::SeqCst) })
     }
 
     /// Exchange the callback's code, verify the ID token and the plan scope, then save. A refresh token obtained
     /// for an unverified or unwanted sign-in is revoked, not kept.
     pub async fn complete_sign_in(&self, si: &SignIn, cb: Callback) -> Result<Option<String>, AuthError> {
         let mut g = self.inner.lock().await;
+        if self.signout_gen.load(Ordering::SeqCst) != si.began {
+            return Err(AuthError::SignedOutDuring);
+        }
+        // H3: an unsaved replacement is the only copy of a live token; save it before anything can clear it.
+        if g.unpersisted.is_some() {
+            self.retry_persist(&mut g).await?;
+        }
         let client_id = match (&si.known_client, cb.client_id) {
             (Some(k), _) => k.clone(),
             (None, Some(c)) if !c.is_empty() => c,
@@ -849,9 +903,8 @@ impl<V: Vault> Auth<V> {
                 }
             }
         }
-        // Only a completed sign-in clears the signed-out mark.
-        if let Err(e) = set_mark(&self.dir, &self.reg, false) {
-            return Err(self.revoked(&refresh, &client_id, e).await);
+        if self.signout_gen.load(Ordering::SeqCst) != si.began {
+            return Err(self.revoked(&refresh, &client_id, AuthError::SignedOutDuring).await);
         }
         let old = self.load().ok().flatten().map(|r| r.refresh).filter(|o| *o != refresh);
         let rec = Record {
@@ -863,6 +916,12 @@ impl<V: Vault> Auth<V> {
             earliest_refresh_at: t.earliest_refresh_at,
         };
         if let Err(e) = self.persist(&rec, old.as_deref()) {
+            // H1: the signed-out mark stays until the new record is saved, so an old record cannot come back.
+            return Err(self.revoked(&rec.refresh, &client_id, e).await);
+        }
+        // Only a completed sign-in clears the signed-out mark, and only after the record is saved and read back.
+        if let Err(e) = set_mark(&self.dir, &self.reg, false) {
+            let _ = self.vault.delete(&record_account(&self.reg));
             return Err(self.revoked(&rec.refresh, &client_id, e).await);
         }
         g.terminal = false;
@@ -879,7 +938,16 @@ impl<V: Vault> Auth<V> {
     async fn revoked(&self, refresh: &str, client_id: &str, e: AuthError) -> AuthError {
         match self.revoke(refresh, client_id).await {
             Ok(()) => e,
-            Err(why) => AuthError::Unrevoked { cause: Box::new(e), why },
+            Err(why) => {
+                // Kept for the next sign-out to retry (best effort: the error text already says it may stay valid).
+                if let Ok(mut p) = self.pending() {
+                    if !p.iter().any(|t| t == refresh) {
+                        p.push(refresh.to_owned());
+                        let _ = self.save_pending(&p);
+                    }
+                }
+                AuthError::Unrevoked { cause: Box::new(e), why }
+            }
         }
     }
 
@@ -998,6 +1066,8 @@ pub struct SignIn {
     state: String,
     nonce: String,
     known_client: Option<String>,
+    /// `Auth::signout_gen` when this sign-in began.
+    began: u64,
 }
 
 pub struct Callback {
@@ -1082,6 +1152,8 @@ mod tests {
         /// Writes to this exact account fail.
         fail_set: StdMutex<Option<String>>,
         fail_delete: AtomicBool,
+        /// Reads of this exact account fail.
+        fail_get: StdMutex<Option<String>>,
     }
     impl MemVault {
         fn get(&self, a: &str) -> Option<String> {
@@ -1093,6 +1165,9 @@ mod tests {
     }
     impl Vault for Arc<MemVault> {
         fn try_get(&self, a: &str) -> Result<Option<String>, String> {
+            if self.fail_get.lock().unwrap().as_deref() == Some(a) {
+                return Err("read refused".into());
+            }
             Ok(self.get(a))
         }
         fn set(&self, a: &str, v: &str) -> bool {
@@ -1826,6 +1901,181 @@ mod tests {
             assert!(rv[0].contains("token=MINTED"), "{name}: {rv:?}");
             assert!(v.get(&record_account(REG)).is_none(), "{name}");
         }
+    }
+
+    // ---- Codex review findings H1-H4, M1-M3 ----
+
+    /// A mock whose /token answers `body` and whose /revoke answers `revoke` (and runs `on_revoke`).
+    async fn token_and_revoke(body: String, revoke: u16, on_revoke: impl Fn() + Send + Sync + 'static) -> Mock {
+        mock(move |p, _| match p {
+            "/token" => (200, body.clone()),
+            "/revoke" => {
+                on_revoke();
+                (revoke, String::new())
+            }
+            _ => (500, String::new()),
+        })
+        .await
+    }
+
+    fn sign_in_answer(refresh: &str) -> String {
+        serde_json::json!({"access_token": "A9", "refresh_token": refresh, "expires_in": 3600, "earliest_refresh_at": 2000, "scope": SCOPES}).to_string()
+    }
+
+    #[tokio::test]
+    async fn h1_a_failed_sign_in_keeps_the_signed_out_mark_so_the_old_record_stays_dead() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "OLD", 5000, 3000);
+        let d = crate::test_support::TestDir::new("chatgpt-h1", "a");
+        let dir: PathBuf = { let p: &Path = d.as_ref(); p.to_path_buf() };
+        set_mark(&dir, REG, true).unwrap(); // a sign-out whose local delete failed
+        let m = mock(|_, _| (500, String::new())).await;
+        let a = auth_in(&v, &m.base, &c, dir.clone());
+        let si = a.begin_sign_in("urn:uuid:x").await.unwrap();
+        let mut cl = claims(1000);
+        cl["nonce"] = si.nonce.clone().into();
+        let m = mock(signin_mock(jwt(hdr(), cl), SCOPES, Arc::new(Default::default()))).await;
+        let a = auth_in(&v, &m.base, &c, dir.clone());
+        *v.fail_set.lock().unwrap() = Some(record_account(REG)); // the new record cannot be saved
+        let (cb, _) = tokio::join!(si.wait(), browse(&si, format!("code=C&state={}&client_id={CLIENT}", si.state)));
+        assert!(a.complete_sign_in(&si, cb.unwrap()).await.is_err());
+        // "Restart": the old record is still stored but must not come back.
+        *v.fail_set.lock().unwrap() = None;
+        let again = auth_in(&v, &m.base, &c, dir.clone());
+        assert!(!again.is_signed_in());
+        assert_eq!(again.access_token().await, Err(AuthError::NotSignedIn));
+        assert!(read_marks(&dir).unwrap().ids.contains(&REG.to_string()), "the mark stays on a failed sign-in");
+    }
+
+    #[tokio::test]
+    async fn h2_a_malformed_refresh_answer_that_minted_a_token_revokes_or_queues_it() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 1030, 900);
+        // 200 with a new refresh token but no earliest_refresh_at / expires_in.
+        let body = serde_json::json!({"access_token": "A2", "refresh_token": "NEWTOK"}).to_string();
+        let m = token_and_revoke(body.clone(), 200, || {}).await;
+        let e = auth_for(&v, &m.base, &c).access_token().await.unwrap_err();
+        assert!(matches!(e, AuthError::Protocol(_)), "{e:?}");
+        assert!(m.bodies("/revoke")[0].contains("token=NEWTOK"));
+        assert!(v.get(&record_account(REG)).unwrap().contains("\"R1\""), "the stored record is untouched");
+        // A revoke that fails is surfaced and the token is queued for sign-out.
+        let m = token_and_revoke(body, 500, || {}).await;
+        let e = auth_for(&v, &m.base, &c).access_token().await.unwrap_err();
+        assert!(matches!(&e, AuthError::Unrevoked { .. }) && e.to_string().contains(text::DISCONNECT_PATH), "{e:?}");
+        assert_eq!(pending_of(&v), vec!["NEWTOK".to_string()]);
+        // Sign-out then revokes it.
+        let m = mock(|_, _| (200, String::new())).await;
+        let o = auth_for(&v, &m.base, &c).sign_out().await;
+        assert!(m.bodies("/revoke").join(" ").contains("token=NEWTOK") && o.unconfirmed == 0);
+    }
+
+    #[tokio::test]
+    async fn h3_a_sign_in_does_not_discard_an_unsaved_refresh_replacement() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 1030, 900);
+        *v.fail_set.lock().unwrap() = Some(record_account(REG));
+        let m = mock(ok_refresh()).await;
+        let a = auth_for(&v, &m.base, &c);
+        assert_eq!(a.access_token().await, Err(AuthError::NotPersisted)); // R2 now lives only in memory
+        let si = a.begin_sign_in("urn:uuid:x").await.unwrap();
+        let cb = Callback { code: "C".into(), client_id: Some(CLIENT.into()) };
+        assert_eq!(a.complete_sign_in(&si, cb).await, Err(AuthError::NotPersisted), "refused while the replacement is unsaved");
+        assert_eq!(m.count("/token"), 1, "the exchange was not even attempted");
+        // The replacement is still accounted for: sign-out revokes it.
+        *v.fail_set.lock().unwrap() = None;
+        let o = a.sign_out().await;
+        assert!(m.bodies("/revoke").join(" ").contains("token=R2") && o.unconfirmed == 0);
+    }
+
+    #[tokio::test]
+    async fn h4_an_unreadable_pending_list_is_left_untouched_not_read_as_empty() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 1030, 900);
+        v.put(&pending_account(REG), r#"["P1"]"#);
+        let vc = v.clone();
+        // The first revoke succeeds; from then on the pending list cannot be read.
+        let m = token_and_revoke(tok("A2", "R2", 3600, 4000), 200, move || *vc.fail_get.lock().unwrap() = Some(pending_account(REG))).await;
+        assert_eq!(auth_for(&v, &m.base, &c).access_token().await.unwrap(), "A2");
+        *v.fail_get.lock().unwrap() = None;
+        let left = pending_of(&v);
+        assert!(left.contains(&"P1".to_string()), "another unrevoked token must survive: {left:?}");
+    }
+
+    #[tokio::test]
+    async fn m1_a_sign_in_begun_before_a_sign_out_is_discarded_and_its_token_revoked() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        let m = token_and_revoke(sign_in_answer("MINTED"), 200, || {}).await;
+        let a = auth_for(&v, &m.base, &c);
+        let si = a.begin_sign_in("urn:uuid:x").await.unwrap();
+        let _ = a.sign_out().await; // the user signs out while the browser flow is open
+        let cb = Callback { code: "C".into(), client_id: Some(CLIENT.into()) };
+        let e = a.complete_sign_in(&si, cb).await;
+        assert_eq!(e, Err(AuthError::SignedOutDuring));
+        assert_eq!(m.count("/token"), 0, "a sign-in begun before the sign-out never exchanges its code");
+        assert!(v.get(&record_account(REG)).is_none());
+    }
+
+    #[tokio::test]
+    async fn m1_sign_out_keeps_requests_stopped_even_if_a_sign_in_finishes_first() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 5000, 3000);
+        let m = mock(|_, _| (200, String::new())).await;
+        let a = Arc::new(auth_for(&v, &m.base, &c));
+        // A sign-in holds the lock; sign-out starts and waits; the sign-in finishes and lifts the stop.
+        let held = a.inner.lock().await;
+        let h = tokio::spawn({
+            let a = a.clone();
+            async move { a.sign_out().await }
+        });
+        while a.signout_gen.load(SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        a.stopped.store(false, SeqCst);
+        drop(held);
+        let _ = h.await.unwrap();
+        assert!(a.stopped.load(SeqCst), "sign-out has the last word");
+        assert_eq!(a.access_token().await, Err(AuthError::NotSignedIn));
+    }
+
+    #[tokio::test]
+    async fn m2_sign_out_does_not_claim_acceptance_for_tokens_it_could_not_read() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 5000, 3000);
+        *v.fail_get.lock().unwrap() = Some(record_account(REG));
+        let m = mock(|_, _| (200, String::new())).await;
+        let o = auth_for(&v, &m.base, &c).sign_out().await;
+        assert!(o.unconfirmed >= 1, "{o:?}");
+        let msg = o.message();
+        assert!(msg.contains("could not confirm") && !msg.contains("OpenAI accepted the sign-out."), "{msg}");
+        assert_eq!(m.count("/revoke"), 0, "nothing could be revoked");
+    }
+
+    #[tokio::test]
+    async fn m3_a_refresh_with_an_explicit_scope_lacking_the_plan_permission_is_refused() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 1030, 900);
+        let body = serde_json::json!({"access_token": "A2", "refresh_token": "R2", "expires_in": 3600, "earliest_refresh_at": 4000, "scope": "openid profile"}).to_string();
+        let m = token_and_revoke(body.clone(), 200, || {}).await;
+        let a = auth_for(&v, &m.base, &c);
+        assert_eq!(a.access_token().await, Err(AuthError::PlanRemoved));
+        assert!(m.bodies("/revoke")[0].contains("token=R2"), "the minted token is revoked");
+        assert!(v.get(&record_account(REG)).unwrap().contains("\"A1\""), "A2 is never stored");
+        assert_eq!(a.access_token().await, Err(AuthError::SignInAgain), "no further attempt, no fallback");
+        assert_eq!(m.count("/token"), 1);
+        // A failed revoke is surfaced with the Disconnect path.
+        let m = token_and_revoke(body, 500, || {}).await;
+        let e = auth_for(&v, &m.base, &c).access_token().await.unwrap_err();
+        assert!(matches!(&e, AuthError::Unrevoked { cause, .. } if **cause == AuthError::PlanRemoved) && e.to_string().contains(text::DISCONNECT_PATH), "{e:?}");
+    }
+
+    #[tokio::test]
+    async fn m3_an_absent_scope_keeps_the_stored_one() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 1030, 900);
+        let body = serde_json::json!({"access_token": "A2", "refresh_token": "R2", "expires_in": 3600, "earliest_refresh_at": 4000}).to_string();
+        let m = token_and_revoke(body, 200, || {}).await;
+        assert_eq!(auth_for(&v, &m.base, &c).access_token().await.unwrap(), "A2");
+        assert!(v.get(&record_account(REG)).unwrap().contains(PLAN_SCOPE));
     }
 
     #[tokio::test]
