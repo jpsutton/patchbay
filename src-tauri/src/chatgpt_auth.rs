@@ -61,12 +61,17 @@ const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// What a user is told. Every string says what happened, why in user terms, and what to do.
 pub mod text {
-    pub const DISCONNECT_PATH: &str = "ChatGPT > Settings > Security and login > Login connections > Sign in with ChatGPT > Disconnect";
+    /// The place to look in ChatGPT. It is NOT a promise of a Disconnect button: ChatGPT's own screens decide what
+    /// is offered there, so every text says "if Patchbay is listed with a remove option".
+    pub const LOGIN_CONNECTIONS: &str = "ChatGPT > Settings > Security and login > Login connections";
+
+    /// "open <place>; if Patchbay is listed with a remove option, remove it" (a clause to build a sentence on).
+    pub fn check_connections() -> String {
+        format!("open {LOGIN_CONNECTIONS}; if Patchbay is listed with a remove option, remove it")
+    }
 
     pub fn not_removed() -> String {
-        format!(
-            "Signing out in Patchbay alone does not remove Patchbay's access to your ChatGPT plan. To remove it, open {DISCONNECT_PATH}."
-        )
+        format!("Signing out in Patchbay alone does not remove Patchbay's access to your ChatGPT plan. To remove it, {}.", check_connections())
     }
 }
 
@@ -129,13 +134,13 @@ impl fmt::Display for AuthError {
             AuthError::SignedOutDuring => write!(f, "You signed out while the ChatGPT sign-in was finishing, so Patchbay discarded that sign-in. Sign in again if you want to use ChatGPT."),
             AuthError::Unrevoked { cause, why } => write!(
                 f,
-                "{cause} Patchbay also could not confirm that OpenAI revoked the sign-in token this attempt created ({why}), so it may stay valid at OpenAI. To be sure, remove the connection yourself: {}.",
-                text::DISCONNECT_PATH
+                "{cause} Patchbay also could not confirm that OpenAI revoked the sign-in token this attempt created ({why}), so it may stay valid at OpenAI. To be sure, {}.",
+                text::check_connections()
             ),
             AuthError::TooManyUnrevoked => write!(
                 f,
-                "Patchbay can't renew your ChatGPT sign-in: OpenAI has not confirmed that several older sign-in tokens were revoked, and renewing now would leave more of them valid. Sign out in Patchbay, or remove the connection in ChatGPT ({}), then sign in again.",
-                text::DISCONNECT_PATH
+                "Patchbay can't renew your ChatGPT sign-in: OpenAI has not confirmed that several older sign-in tokens were revoked, and renewing now would leave more of them valid. Sign out in Patchbay, or {}, then sign in again.",
+                text::check_connections()
             ),
             AuthError::Protocol(why) => write!(f, "OpenAI's sign-in answered in a way Patchbay does not accept ({why}). Nothing was changed; try again later."),
         }
@@ -224,18 +229,19 @@ fn gate(value: &str, limit: Option<usize>) -> Result<(), AuthError> {
     }
 }
 
-/// The credential record. No ID token (validated once at sign-in, advisor 4fc55534); short keys keep it inside the
-/// Windows blob limit. Debug never shows a token.
+/// The credential record. No ID token (validated once at sign-in, advisor 4fc55534), no scope (a record exists only
+/// for a sign-in whose plan permission was verified; a refresh that explicitly drops it is refused) and no client id
+/// (`Registration` holds it; `load` fills `client_id` in), so it stays inside the Windows blob limit. Short keys.
+/// Debug never shows a token.
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 struct Record {
-    #[serde(rename = "c")]
+    /// Not stored here: set from the registration by `Auth::load`.
+    #[serde(skip)]
     client_id: String,
     #[serde(rename = "a")]
     access: String,
     #[serde(rename = "r")]
     refresh: String,
-    #[serde(rename = "s")]
-    scope: String,
     /// Absolute epoch seconds.
     #[serde(rename = "x")]
     expires_at: i64,
@@ -433,8 +439,8 @@ struct Inner {
 
 fn unconfirmed_notice(why: &str) -> String {
     format!(
-        "Patchbay renewed your ChatGPT sign-in but could not confirm that OpenAI revoked the replaced sign-in token ({why}). That token may stay valid at OpenAI. Patchbay keeps it until you sign out and tries again then. To be sure, remove the connection yourself: {}.",
-        text::DISCONNECT_PATH
+        "Patchbay renewed your ChatGPT sign-in but could not confirm that OpenAI revoked the replaced sign-in token ({why}). That token may stay valid at OpenAI. Patchbay keeps it until you sign out and tries again then. To be sure, {}.",
+        text::check_connections()
     )
 }
 
@@ -478,7 +484,7 @@ impl SignOut {
         m.push(' ');
         m.push_str(&text::not_removed());
         if self.unconfirmed > 0 || self.local_failure.is_some() {
-            m.push_str(&format!(" To be sure, remove it yourself: {}.", text::DISCONNECT_PATH));
+            m.push_str(&format!(" To be sure OpenAI no longer accepts this sign-in, {}.", text::check_connections()));
         }
         m
     }
@@ -573,7 +579,9 @@ impl<V: Vault> Auth<V> {
         if matches!(self.vault.try_get(&record_account(&self.reg)), Ok(Some(ref v)) if v == TOMBSTONE) {
             return Ok(None);
         }
-        self.read(&record_account(&self.reg))
+        let Some(mut rec) = self.read::<Record>(&record_account(&self.reg))? else { return Ok(None) };
+        rec.client_id = self.registration()?.ok_or_else(|| AuthError::Storage("the sign-in's registration is missing".into()))?.client_id;
+        Ok(Some(rec))
     }
     fn pending(&self) -> Result<Vec<String>, AuthError> {
         Ok(self.read(&pending_account(&self.reg))?.unwrap_or_default())
@@ -751,7 +759,6 @@ impl<V: Vault> Auth<V> {
             client_id: rec.client_id.clone(),
             access: t.access_token,
             refresh: t.refresh_token.unwrap_or(rec.refresh),
-            scope: t.scope.unwrap_or(rec.scope),
             expires_at: now + t.expires_in,
             earliest_refresh_at: t.earliest_refresh_at,
         };
@@ -1008,7 +1015,6 @@ impl<V: Vault> Auth<V> {
             client_id: client_id.clone(),
             access: t.access_token,
             refresh,
-            scope: t.scope.unwrap_or_default(),
             expires_at: (self.now)() + t.expires_in,
             earliest_refresh_at: t.earliest_refresh_at,
         };
@@ -1426,7 +1432,7 @@ mod tests {
     }
 
     fn seed(v: &MemVault, refresh: &str, expires_at: i64, earliest: i64) {
-        let r = Record { client_id: CLIENT.into(), access: "A1".into(), refresh: refresh.into(), scope: SCOPES.into(), expires_at, earliest_refresh_at: earliest };
+        let r = Record { client_id: CLIENT.into(), access: "A1".into(), refresh: refresh.into(), expires_at, earliest_refresh_at: earliest };
         v.put(&record_account(REG), &serde_json::to_string(&r).unwrap());
         let g = Registration { client_id: CLIENT.into(), subject: Some("sub1".into()), issuer: Some(ISSUER.into()), sid: None, label: None };
         v.put(&reg_account(REG), &serde_json::to_string(&g).unwrap());
@@ -1478,7 +1484,7 @@ mod tests {
         assert_eq!(pending_of(&v), vec!["R1".to_string()], "kept for the next sign-out");
         let n = a.take_notices().await;
         assert_eq!(n.len(), 1);
-        assert!(n[0].contains("could not confirm") && n[0].contains(text::DISCONNECT_PATH), "{n:?}");
+        assert!(n[0].contains("could not confirm") && n[0].contains(text::LOGIN_CONNECTIONS), "{n:?}");
         assert!(a.take_notices().await.is_empty(), "told once");
     }
 
@@ -1583,7 +1589,7 @@ mod tests {
         assert!(all.contains("token=R1") && all.contains("token=R0"), "{all}");
         assert!(v.get(&record_account(REG)).is_none() && v.get(&pending_account(REG)).is_none(), "no token left");
         let msg = o.message();
-        assert!(msg.contains("OpenAI accepted the sign-out") && msg.contains(text::DISCONNECT_PATH), "{msg}");
+        assert!(msg.contains("OpenAI accepted the sign-out") && msg.contains(text::LOGIN_CONNECTIONS), "{msg}");
         assert!(msg.contains("does not remove Patchbay's access to your ChatGPT plan"));
         assert!(!msg.to_lowercase().contains("verified"), "a revoke 200 proves nothing more: {msg}");
         assert_eq!(a.access_token().await, Err(AuthError::NotSignedIn), "requests stop");
@@ -1614,7 +1620,7 @@ mod tests {
         let o = a.sign_out().await;
         assert_eq!((o.accepted, o.unconfirmed), (0, 2));
         let msg = o.message();
-        assert!(msg.contains("could not confirm that OpenAI accepted the sign-out") && msg.contains(text::DISCONNECT_PATH), "{msg}");
+        assert!(msg.contains("could not confirm that OpenAI accepted the sign-out") && msg.contains(text::LOGIN_CONNECTIONS), "{msg}");
         assert!(!msg.contains("OpenAI accepted the sign-out.") && !msg.to_lowercase().contains("verified"));
         assert!(v.get(&record_account(REG)).is_none() && v.get(&pending_account(REG)).is_none(), "no token left locally");
         assert_eq!(m.count("/revoke"), 6, "each token tried with backoff");
@@ -1693,7 +1699,7 @@ mod tests {
         assert_eq!(pending_of(&v).len(), 4);
         assert!(v.get(&record_account(REG)).unwrap().contains("\"R1\""));
         let t = AuthError::TooManyUnrevoked.to_string();
-        assert!(t.contains("Sign out in Patchbay") && t.contains(text::DISCONNECT_PATH), "{t}");
+        assert!(t.contains("Sign out in Patchbay") && t.contains(text::LOGIN_CONNECTIONS), "{t}");
     }
 
     #[tokio::test]
@@ -1718,14 +1724,28 @@ mod tests {
         let o = auth_for(&v, &m.base, &c).sign_out().await;
         assert_eq!(o.local_failure.as_deref(), Some("locked"));
         let msg = o.message();
-        assert!(msg.contains("could not remove the sign-in from your system password store") && msg.contains(text::DISCONNECT_PATH), "{msg}");
+        assert!(msg.contains("could not remove the sign-in from your system password store") && msg.contains(text::LOGIN_CONNECTIONS), "{msg}");
     }
 
     #[tokio::test]
     async fn every_user_text_with_a_sign_out_names_the_disconnect_path() {
-        assert!(text::not_removed().contains("ChatGPT > Settings > Security and login > Login connections > Sign in with ChatGPT > Disconnect"));
+        let n = text::not_removed();
+        assert!(n.contains("ChatGPT > Settings > Security and login > Login connections") && n.contains("if Patchbay is listed with a remove option"), "{n}");
         for o in [SignOut { accepted: 1, unconfirmed: 0, local_failure: None }, SignOut { accepted: 0, unconfirmed: 1, local_failure: Some("x".into()) }] {
-            assert!(o.message().contains(text::DISCONNECT_PATH));
+            assert!(o.message().contains(text::LOGIN_CONNECTIONS));
+        }
+        // C1: no text promises a Disconnect button; ChatGPT's screens may not have one.
+        let texts = [
+            text::not_removed(),
+            SignOut { accepted: 0, unconfirmed: 2, local_failure: Some("x".into()) }.message(),
+            SignOut { accepted: 1, unconfirmed: 0, local_failure: None }.message(),
+            SignOut { accepted: 0, unconfirmed: 0, local_failure: None }.message(),
+            unconfirmed_notice("OpenAI answered 500"),
+            AuthError::TooManyUnrevoked.to_string(),
+            AuthError::Unrevoked { cause: Box::new(AuthError::PlanRemoved), why: "x".into() }.to_string(),
+        ];
+        for t in &texts {
+            assert!(!t.contains("Disconnect") && !t.contains("Sign in with ChatGPT >"), "{t}");
         }
     }
 
@@ -1761,7 +1781,7 @@ mod tests {
 
     #[test]
     fn a_record_never_shows_a_token_in_debug() {
-        let r = Record { client_id: "c".into(), access: "ACCESS-SECRET".into(), refresh: "REFRESH-SECRET".into(), scope: "s".into(), expires_at: 1, earliest_refresh_at: 2 };
+        let r = Record { client_id: "c".into(), access: "ACCESS-SECRET".into(), refresh: "REFRESH-SECRET".into(), expires_at: 1, earliest_refresh_at: 2 };
         assert!(!format!("{r:?}").contains("SECRET"));
     }
 
@@ -1790,13 +1810,38 @@ mod tests {
         let dir: PathBuf = { let p: &Path = d.as_ref(); p.to_path_buf() };
         let mut a = Auth::new(v.clone(), REG.into(), Endpoints::for_test("http://127.0.0.1:1"), dir);
         a.limit = Some(WINDOWS_BLOB_LIMIT);
-        let rec = |n: usize| Record { client_id: CLIENT.into(), access: "a".repeat(n), refresh: "r".repeat(120), scope: SCOPES.into(), expires_at: 1, earliest_refresh_at: 2 };
+        let rec = |n: usize| Record { client_id: CLIENT.into(), access: "a".repeat(n), refresh: "r".repeat(120), expires_at: 1, earliest_refresh_at: 2 };
         assert!(a.write(&record_account(REG), &rec(1500)).is_ok(), "a worst-case JWT-sized access token fits");
         v.m.lock().unwrap().clear();
         let e = a.write(&record_account(REG), &rec(3000)).unwrap_err();
         assert!(matches!(e, AuthError::TooLarge { limit: 2560, .. }));
         assert!(v.get(&record_account(REG)).is_none(), "no splitting, no fallback");
         assert!(e.to_string().contains("Use an API key on this computer"));
+    }
+
+    #[test]
+    fn c3_a_worst_case_record_keeps_a_margin_under_the_windows_gate() {
+        // Run 3 sizes: access 2,106 B, refresh 196 B. No scope and no client id are stored.
+        let rec = Record { client_id: "oaiapp_aaaaaaaaaaaaaaaaaaaaaaaa".into(), access: "a".repeat(2106), refresh: "r".repeat(196), expires_at: 1_800_000_000, earliest_refresh_at: 1_800_000_000 };
+        let json = serde_json::to_string(&rec).unwrap();
+        assert!(json.len() <= 2400, "{} bytes: too little margin under 2,560", json.len());
+        assert!(!json.contains("oaiapp") && !json.contains("\"s\":"), "client id and scope live elsewhere: {}", &json[json.len().saturating_sub(80)..]);
+        assert!(gate(&json, Some(WINDOWS_BLOB_LIMIT)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn c2_the_registration_survives_sign_out_and_the_next_sign_in_reuses_it() {
+        let (v, c) = (Arc::new(MemVault::default()), clock(1000));
+        seed(&v, "R1", 5000, 3000);
+        let m = mock(|_, _| (200, String::new())).await;
+        let a = auth_for(&v, &m.base, &c);
+        let _ = a.sign_out().await;
+        let g: Registration = serde_json::from_str(&v.get(&reg_account(REG)).expect("kept across sign-out")).unwrap();
+        assert_eq!(g.client_id, CLIENT);
+        let si = a.begin_sign_in("urn:uuid:another-host-id").await.unwrap();
+        let q: HashMap<_, _> = url::Url::parse(&si.url).unwrap().query_pairs().into_owned().collect();
+        assert_eq!(q["client_id"], CLIENT, "the issued client id, not a new registration");
+        assert!(!q.contains_key("agent_name_hint") && !q.contains_key("ext_agent_host_id"), "{q:?}");
     }
 
     #[test]
@@ -2128,7 +2173,7 @@ mod tests {
         // A revoke that fails is surfaced and the token is queued for sign-out.
         let m = token_and_revoke(body, 500, || {}).await;
         let e = auth_for(&v, &m.base, &c).access_token().await.unwrap_err();
-        assert!(matches!(&e, AuthError::Unrevoked { .. }) && e.to_string().contains(text::DISCONNECT_PATH), "{e:?}");
+        assert!(matches!(&e, AuthError::Unrevoked { .. }) && e.to_string().contains(text::LOGIN_CONNECTIONS), "{e:?}");
         assert_eq!(pending_of(&v), vec!["NEWTOK".to_string(), "R1".to_string()], "the minted and the spent token are both queued");
         // Sign-out then revokes it.
         let m = mock(|_, _| (200, String::new())).await;
@@ -2233,7 +2278,7 @@ mod tests {
         // A failed revoke is surfaced with the Disconnect path.
         let m = token_and_revoke(body, 500, || {}).await;
         let e = auth_for(&v, &m.base, &c).access_token().await.unwrap_err();
-        assert!(matches!(&e, AuthError::Unrevoked { cause, .. } if **cause == AuthError::PlanRemoved) && e.to_string().contains(text::DISCONNECT_PATH), "{e:?}");
+        assert!(matches!(&e, AuthError::Unrevoked { cause, .. } if **cause == AuthError::PlanRemoved) && e.to_string().contains(text::LOGIN_CONNECTIONS), "{e:?}");
     }
 
     #[tokio::test]
@@ -2243,7 +2288,8 @@ mod tests {
         let body = serde_json::json!({"access_token": "A2", "refresh_token": "R2", "expires_in": 3600, "earliest_refresh_at": 4000}).to_string();
         let m = token_and_revoke(body, 200, || {}).await;
         assert_eq!(auth_for(&v, &m.base, &c).access_token().await.unwrap(), "A2");
-        assert!(v.get(&record_account(REG)).unwrap().contains(PLAN_SCOPE));
+        let stored = v.get(&record_account(REG)).unwrap();
+        assert!(stored.contains("\"R2\"") && !stored.contains("openid"), "refreshed, and no scope is stored: {stored}");
     }
 
     // ---- Codex review round 2 (R1-R6) ----
@@ -2349,7 +2395,7 @@ mod tests {
         let a = auth_for(&v, &m.base, &c);
         assert_eq!(a.access_token().await.unwrap(), "A2");
         let n = a.take_notices().await;
-        assert!(n.iter().any(|x| x.contains("could not confirm") && x.contains(text::DISCONNECT_PATH)), "{n:?}");
+        assert!(n.iter().any(|x| x.contains("could not confirm") && x.contains(text::LOGIN_CONNECTIONS)), "{n:?}");
         assert!(pending_of(&v).contains(&"P1".to_string()));
     }
 
@@ -2360,7 +2406,7 @@ mod tests {
         let o = auth_for(&v, &m.base, &c).sign_out().await;
         assert_eq!((o.accepted, o.unconfirmed), (0, 0));
         let msg = o.message();
-        assert!(!msg.contains("OpenAI accepted the sign-out") && msg.contains("nothing was sent to OpenAI") && msg.contains(text::DISCONNECT_PATH), "{msg}");
+        assert!(!msg.contains("OpenAI accepted the sign-out") && msg.contains("nothing was sent to OpenAI") && msg.contains(text::LOGIN_CONNECTIONS), "{msg}");
         assert_eq!(m.count("/revoke"), 0);
     }
 
@@ -2548,7 +2594,7 @@ mod tests {
         cl["nonce"] = si.nonce.clone().into();
         let m = mock(signin_mock(jwt(hdr(), cl), SCOPES, Arc::new(Default::default()))).await;
         let mut a = auth_for(&v, &m.base, &c);
-        a.limit = Some(120); // the new record is over the gate: a failure before the store changed
+        a.limit = Some(30); // the new record is over the gate: a failure before the store changed
         let (cb, _) = tokio::join!(si.wait(), browse(&si, format!("code=C&state={}&client_id={CLIENT}", si.state)));
         assert!(a.complete_sign_in(&si, cb.unwrap()).await.is_err());
         assert!(pending_of(&v).is_empty(), "OLD is still the current token and must not stay queued for revocation");
@@ -2596,7 +2642,7 @@ mod tests {
         cl["nonce"] = si.nonce.clone().into();
         let m = mock(signin_mock(jwt(hdr(), cl), SCOPES, Arc::new(Default::default()))).await;
         let mut a = auth_for(&v, &m.base, &c);
-        a.limit = Some(120); // the new record is over this, the registration and the pending list are not
+        a.limit = Some(30); // the new record is over this; the pending list ["OLD"] is not
         let (cb, _) = tokio::join!(si.wait(), browse(&si, format!("code=C&state={}&client_id={CLIENT}", si.state)));
         let e = a.complete_sign_in(&si, cb.unwrap()).await;
         assert!(matches!(&e, Err(AuthError::TooLarge { .. })), "{e:?}");
@@ -2636,7 +2682,7 @@ mod tests {
         a.inner.lock().await.orphans.push("O1".into());
         assert!(a.access_token().await.is_ok());
         let n = a.take_notices().await;
-        assert!(n.iter().any(|x| x.contains("could not confirm") && x.contains(text::DISCONNECT_PATH)), "{n:?}");
+        assert!(n.iter().any(|x| x.contains("could not confirm") && x.contains(text::LOGIN_CONNECTIONS)), "{n:?}");
         assert!(pending_of(&v).contains(&"O1".to_string()), "now listed for sign-out");
     }
 
@@ -2653,7 +2699,7 @@ mod tests {
         let e = a.complete_sign_in(&si, cb).await.unwrap_err();
         assert!(matches!(&e, AuthError::Unrevoked { cause, .. } if matches!(**cause, AuthError::Protocol(_))), "{e:?}");
         let t = e.to_string();
-        assert!(t.contains("could not confirm that OpenAI revoked") && t.contains(text::DISCONNECT_PATH) && t.contains("OpenAI answered 500"), "{t}");
+        assert!(t.contains("could not confirm that OpenAI revoked") && t.contains(text::LOGIN_CONNECTIONS) && t.contains("OpenAI answered 500"), "{t}");
         assert!(!t.contains("MINTED"));
         assert_eq!(m.count("/revoke"), 3, "tried with backoff");
     }

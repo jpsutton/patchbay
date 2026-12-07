@@ -97,8 +97,11 @@ one vault item **per data-folder scope**, not a new OS item per token; other
 platforms retain the store's existing per-account behavior.
 
 Logical account `chatgpt-login:<local-registration-id>` stores the token record: access
-and refresh token, scope, `expires_at` and `earliest_refresh_at` (absolute epoch seconds)
-and the issued client ID. **The ID token is not stored** (advisor 4fc55534, PR A): it
+and refresh token plus `expires_at` and `earliest_refresh_at` (absolute epoch seconds). **Neither
+the scope nor the client ID is stored in it** (run 3: the Windows blob is tight, access token about 2,106 B and
+refresh token about 196 B against 2,560 B): a record exists only for a sign-in whose plan permission was verified,
+a refresh answer with an explicit scope lacking it is refused (an absent scope is unchanged, RFC 6749 5.1), and the
+client ID lives in the registration account. **The ID token is not stored** (advisor 4fc55534, PR A): it
 is validated once at sign-in and only verified non-secret claims are kept (issuer, client
 ID, subject, `sid` if present, a minimal account label) in the separate account
 `chatgpt-login-reg:<id>`; re-sign-in sends no `id_token_hint`, so OpenAI's account
@@ -152,9 +155,10 @@ non-token registration mapping and host ID for later sign-in.
 - Sign-out revokes the current token, any still-superseded one and an unsaved replacement,
   then deletes the local record and the pending list (OpenAI's guide: finish signing out
   locally and say revocation was not confirmed). Every sign-out text says that signing out
-  alone does not remove Patchbay's access to the plan, and gives the path:
-  **ChatGPT > Settings > Security and login > Login connections > Sign in with ChatGPT >
-  Disconnect**. An unconfirmed revocation says so.
+  alone does not remove Patchbay's access to the plan, and says where to look:
+  **ChatGPT > Settings > Security and login > Login connections**, "if Patchbay is listed with a remove
+  option, remove it". The path is a place to look, not a promise of a Disconnect button (run 3: the ChatGPT screens
+  show no such control for Patchbay entries today), so no text may promise one. An unconfirmed revocation says so.
 - The OAuth success alone is not eligibility: an OAuth success would not establish
   eligibility. The plan scope `chatgpt.tokens.use.direct` must be granted, else nothing is
   stored and the new refresh token is revoked.
@@ -180,7 +184,7 @@ confirmed, or by a completed sign-in. A failed marker write is part of the failu
 
 **Pending-revocation cap.** At most four replaced tokens may await revocation. At the cap, a
 refresh first retries revoking them (same backoff); still at the cap, it refuses *before*
-the refresh token is spent, with a text naming sign-out or Disconnect.
+the refresh token is spent, with a text naming sign-out or the ChatGPT Login connections page.
 [Accounts and sessions](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions).
 
 Use returned expiry and `earliest_refresh_at` for renewal scheduling. Persist the
@@ -314,3 +318,7 @@ keychain scraping. Switching provider/account is explicit, never an error fallba
 
 Runtime entitlement, native tool compatibility, platform storage capacity and
 availability for David's account remain **UNVERIFIED** pending authorized proof.
+
+**Registration and host ID are reused across sign-ins (run 3).** A fresh host ID per sign-in registers a new client and
+a new entry in ChatGPT's list every time. Sign-out keeps the registration (issued client ID and verified claims) and the
+host ID file; the next sign-in sends the issued client ID and no `agent_name_hint` or `ext_agent_host_id`.
