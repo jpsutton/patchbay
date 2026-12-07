@@ -112,7 +112,8 @@ async fn until_join(what: &str, p: &Phone, mut f: impl FnMut() -> bool) {
     while !f() {
         let st = p.client.status();
         let status = st["joining"]["status"].as_str().unwrap_or("");
-        assert!(status != "failed" && status != "rejected", "the join ended while waiting for {what}: {}", st["joining"]);
+        assert!(status != "failed", "the join failed while waiting for {what}: {}", st["joining"]["error"]);
+        assert!(status != "rejected", "the join was rejected while waiting for {what}: {}", st["joining"]["error"]);
         assert!(t0.elapsed() < JOIN_WAIT, "timed out waiting for {what} (the phone says: {})", st["joining"]);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
