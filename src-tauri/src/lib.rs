@@ -1014,7 +1014,10 @@ pub(crate) fn create_code_session_inner(
     }
     let s = match run_id {
         Some(run) => state.db.create_code_session_for_run(run, cwd, model_ref, &agent, mode)?,
-        None => state.db.create_code_session_marked(cwd, model_ref, &agent, mode, local_user)?,
+        None => {
+            let chatgpt = model_ref.filter(|r| local_user && chatgpt_fence::model_is_chatgpt(&state.db, r));
+            state.db.create_code_session_marked(cwd, model_ref, &agent, mode, local_user, chatgpt)?
+        }
     };
     state.session_status.notify_changed();
     Ok(s)
@@ -1081,6 +1084,7 @@ async fn update_code_session(
             return Err(CmdError(why.into()));
         }
         state.db.update_code_session(&id, None, None, Some(m))?;
+        chatgpt_fence::record_switch(&state.db, &id, m)?;
     }
     state.session_status.notify_changed();
     Ok(())
@@ -4103,6 +4107,7 @@ async fn code_set_model_local(state: &AppState, id: &str, model_id: String) -> a
         let r = code::grok_config::model_ref_from_key(&model_id).filter(|r| state.db.get_model(r).ok().flatten().is_some());
         let r = r.ok_or_else(|| anyhow::anyhow!("unknown model {model_id}"))?;
         state.db.update_code_session(id, None, None, Some(r))?;
+        chatgpt_fence::record_switch(&state.db, id, r)?;
         return Ok(());
     }
     // `exclusive`: the agent's own loop refuses it while a turn runs or anything is queued or steered.
@@ -4110,6 +4115,7 @@ async fn code_set_model_local(state: &AppState, id: &str, model_id: String) -> a
     if patchbay_models {
         if let Some(r) = code::grok_config::model_ref_from_key(&model_id) {
             state.db.update_code_session(id, None, None, Some(r))?;
+            chatgpt_fence::record_switch(&state.db, id, r)?;
         }
     } else {
         // Remembered so the next agent process for this session reselects it.
@@ -4195,6 +4201,7 @@ async fn code_set_agent_local(state: &AppState, id: &str, agent: &str, model_ref
         && let Some(m) = model_ref
     {
         state.db.update_code_session(id, None, None, Some(m))?;
+        chatgpt_fence::record_switch(&state.db, id, m)?;
     }
     Ok(())
 }

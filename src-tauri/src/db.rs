@@ -379,6 +379,9 @@ CREATE INDEX scheduled_runs_session ON scheduled_runs(session_id);
     // Set only when this computer's user started the session from the Patchbay window (pb-20261121-04 fence).
     // Local, not mesh-synced. NULL for every other start (mesh, phone, browser, CLI, agent, scheduler, fork).
     "ALTER TABLE code_sessions ADD COLUMN chatgpt_local_start INTEGER;",
+    // The ChatGPT sign-in model this computer's window chose for the session (its create, or a switch that passed
+    // the fence); NULL after any switch away. Local, not mesh-synced: a model_ref written by a peer never sets it.
+    "ALTER TABLE code_sessions ADD COLUMN chatgpt_model_ref TEXT;",
 ];
 
 pub fn now_ms() -> i64 {
@@ -1274,6 +1277,21 @@ impl Db {
         Ok(())
     }
 
+    /// The ChatGPT sign-in model this computer's window chose for the session, if any.
+    pub fn chatgpt_model_ref(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT chatgpt_model_ref FROM code_sessions WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten())
+    }
+
+    /// Only `chatgpt_fence::record_switch` calls this.
+    pub fn set_chatgpt_model_ref(&self, id: &str, model_ref: Option<&str>) -> Result<()> {
+        self.conn().execute("UPDATE code_sessions SET chatgpt_model_ref = ?2 WHERE id = ?1", params![id, model_ref])?;
+        Ok(())
+    }
+
     /// What the ChatGPT fence reads, fresh on every call: (`chatgpt_local_start`, `created_by`, `owner_member`).
     /// `None` when the session does not exist.
     pub fn chatgpt_provenance(&self, id: &str) -> Result<Option<(bool, Option<String>, Option<String>)>> {
@@ -1698,7 +1716,7 @@ impl Db {
         agent: &str,
         permission_mode: &str,
     ) -> Result<CodeSession> {
-        self.create_code_session_marked(cwd, model_ref, agent, permission_mode, false)
+        self.create_code_session_marked(cwd, model_ref, agent, permission_mode, false, None)
     }
 
     /// `local_user`: this computer's user started it from the Patchbay window (the ChatGPT fence's marker),
@@ -1710,6 +1728,7 @@ impl Db {
         agent: &str,
         permission_mode: &str,
         local_user: bool,
+        chatgpt_model_ref: Option<&str>,
     ) -> Result<CodeSession> {
         let mode = if PERMISSION_MODES.contains(&permission_mode) {
             permission_mode
@@ -1719,9 +1738,20 @@ impl Db {
         let s = self.new_code_session_row(cwd, model_ref, agent, mode);
         self.conn().execute(
             "INSERT INTO code_sessions (id, cwd, acp_session_id, title, model_ref, created_at, updated_at,
-                                        agent, host_node, epoch, permission_mode, chatgpt_local_start)
-             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?5, ?6, ?7, 0, ?8, ?9)",
-            params![s.id, s.cwd, s.title, s.model_ref, s.created_at, s.agent, s.host_node, s.permission_mode, local_user.then_some(1)],
+                                        agent, host_node, epoch, permission_mode, chatgpt_local_start, chatgpt_model_ref)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?5, ?6, ?7, 0, ?8, ?9, ?10)",
+            params![
+                s.id,
+                s.cwd,
+                s.title,
+                s.model_ref,
+                s.created_at,
+                s.agent,
+                s.host_node,
+                s.permission_mode,
+                local_user.then_some(1),
+                chatgpt_model_ref.filter(|_| local_user)
+            ],
         )?;
         Ok(s)
     }

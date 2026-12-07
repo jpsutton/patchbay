@@ -25,6 +25,9 @@ pub const FENCED: &str = "Not sent: a ChatGPT plan sign-in only runs sessions yo
 /// Anything that is not a fenced session's own turn: titles, read-aloud rewrites, model lists, other agents.
 pub const BACKGROUND: &str = "A ChatGPT plan sign-in is used only for your own turns in a Code session, not for background work such as titles, read-aloud rewrites or model lists. Pick another model for this in Settings.";
 
+/// The session's stored model names a ChatGPT sign-in this window did not choose (a peer's synced change).
+pub const MOVED: &str = "This session's model was changed outside this window. Choose the ChatGPT model again here to use your plan.";
+
 /// A switch to a ChatGPT sign-in model while the session works (approved text).
 pub const BUSY: &str = "Not switched: this session is working, and a ChatGPT plan sign-in must not take over a turn or queued messages that started on another model. Wait for it to finish or stop it, then switch.";
 
@@ -191,6 +194,12 @@ pub fn refuse_switch(db: &Db, data_dir: &Path, session_id: &str, model_ref: &str
     busy.then_some(BUSY)
 }
 
+/// After a switch through this window (it passed [`refuse_switch`]) or to any other model: remember the ChatGPT model
+/// chosen here, or forget it. The one writer of `chatgpt_model_ref` besides the window's create.
+pub fn record_switch(db: &Db, session_id: &str, model_ref: &str) -> anyhow::Result<()> {
+    db.set_chatgpt_model_ref(session_id, model_is_chatgpt(db, model_ref).then_some(model_ref))
+}
+
 /// The credential choke point: the fence, THEN `Auth::access_token()`, THEN the one `Bearer::new` in the app.
 /// `provider_id` is re-read too: a provider that is no longer a ChatGPT sign-in, or has no registration on this
 /// computer, gets nothing. `after_401`: the last token was refused; only a different (renewed) one is given.
@@ -204,6 +213,10 @@ pub async fn chatgpt_bearer(
 ) -> Result<Bearer, String> {
     if let Some(why) = refuse(db, data_dir, session_id) {
         return Err(why.to_owned());
+    }
+    // The model served must be the ChatGPT model THIS window chose; checked before any token is read or renewed.
+    if db.chatgpt_model_ref(session_id).map_err(|_| FENCED.to_owned())?.as_deref() != Some(model_ref) {
+        return Err(MOVED.to_owned());
     }
     // The session's stored model must be the one served: point (a) admitted its prompts under that model.
     let stored = db.get_code_session(session_id).map_err(|_| FENCED.to_owned())?.and_then(|s| s.model_ref);
@@ -433,7 +446,8 @@ mod tests {
         assert_eq!(fx.refuse(&desk.id), None, "control: the window's own session");
     }
 
-    /// The marker is written by the create INSERT only: nothing else in the app names the column or the marked insert.
+    /// The marker is written by the create INSERT only, and the window's ChatGPT model choice only by that INSERT and
+    /// `record_switch` after the window's switch paths: nothing else in the app writes either.
     #[test]
     fn nothing_else_sets_the_marker() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -441,7 +455,7 @@ mod tests {
         for e in walk(&root) {
             let text = std::fs::read_to_string(&e).unwrap();
             let rel = e.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
-            for needle in ["chatgpt_local_start", "create_code_session_marked("] {
+            for needle in ["chatgpt_local_start", "create_code_session_marked(", "SET chatgpt_model_ref", "set_chatgpt_model_ref(", "record_switch("] {
                 if rel != "chatgpt_fence.rs" && rel != "mesh/sync.rs" {
                     hits.extend(std::iter::repeat_n(format!("{rel}:{needle}"), text.matches(needle).count()));
                 }
@@ -451,13 +465,20 @@ mod tests {
         assert_eq!(
             hits,
             [
+                "db.rs:SET chatgpt_model_ref",
                 "db.rs:chatgpt_local_start",
                 "db.rs:chatgpt_local_start",
                 "db.rs:chatgpt_local_start",
                 "db.rs:chatgpt_local_start",
                 "db.rs:create_code_session_marked(",
                 "db.rs:create_code_session_marked(",
+                "db.rs:set_chatgpt_model_ref(",
+                // The window's switch paths: update_code_session, code_set_model_local (x2), code_set_agent_local.
                 "lib.rs:create_code_session_marked(",
+                "lib.rs:record_switch(",
+                "lib.rs:record_switch(",
+                "lib.rs:record_switch(",
+                "lib.rs:record_switch(",
             ]
         );
     }
@@ -563,8 +584,12 @@ mod tests {
         let chans: api::ChanFactory = Arc::new(|_| None);
         let own = fx.create(Caller::Desktop, KEY_MODEL).await.unwrap();
         let mut rx = fx.state.code.attach_test_agent(&own.id);
-        let switch = || api::call(&fx.state, Caller::Desktop, "update_code_session", json!({ "id": own.id, "modelRef": CG_MODEL }), &chans);
         let soon = std::time::Duration::from_secs(5);
+        // Bounded: a switch that reached the (silent) test agent instead of being refused fails instead of hanging.
+        let switch = || async {
+            let call = api::call(&fx.state, Caller::Desktop, "update_code_session", json!({ "id": own.id, "modelRef": CG_MODEL }), &chans);
+            tokio::time::timeout(soon, call).await.unwrap_or_else(|_| Err(crate::CmdError("hung: not refused".into())))
+        };
 
         fx.state.code.set_busy(&own.id, true);
         assert_eq!(switch().await.unwrap_err().0, BUSY, "a running turn");
@@ -577,8 +602,7 @@ mod tests {
         fx.state.code.pending.lock().unwrap().clear();
 
         let admitting = admission(&own.id).await;
-        let r = tokio::time::timeout(soon, switch()).await.expect("refused, not hung");
-        assert_eq!(r.unwrap_err().0, BUSY, "a prompt being admitted");
+        assert_eq!(switch().await.unwrap_err().0, BUSY, "a prompt being admitted");
         // A stop is never held up by a prompt being admitted.
         tokio::time::timeout(soon, api::call(&fx.state, Caller::Desktop, "code_cancel", json!({ "id": own.id }), &chans))
             .await
@@ -935,6 +959,36 @@ mod tests {
         let e = step(&host).await.unwrap_err();
         assert_eq!(e.status, Some(401));
         assert_eq!(seen.lock().unwrap().len(), 2, "one retry, then stop");
+    }
+
+    /// A peer's synced model_ref naming the ChatGPT model: at the next launch the agent serves it, and its first request
+    /// is refused before any token is read.
+    #[tokio::test]
+    async fn a_model_chosen_elsewhere_gets_no_token() {
+        let fx = fixture("cg-moved");
+        let (origin, seen) = serve(vec![ok_reply()]).await;
+        let f = fake(vec![Ok("tok-1".into())]);
+        let (host, s) = host_at(&fx, &origin, f.clone()).await;
+        // What the window chose: an API-key model. Then a peer's sync writes the ChatGPT model onto the row.
+        crate::chatgpt_fence::record_switch(&fx.state.db, &s.id, KEY_MODEL).unwrap();
+        let op = |c: &str, v: serde_json::Value| patchbay_mesh::wire::Op {
+            t: "code_sessions".into(),
+            k: s.id.clone(),
+            c: c.into(),
+            v,
+            h: i64::MAX / 2,
+            o: "peer".into(),
+            s: 1,
+        };
+        fx.state.db.with_conn(|c| crate::mesh::sync::apply(c, &[op("model_ref", json!(CG_MODEL))], &())).unwrap();
+        assert_eq!(fx.state.db.get_code_session(&s.id).unwrap().unwrap().model_ref.as_deref(), Some(CG_MODEL));
+        let e = step(&host).await.unwrap_err();
+        assert_eq!(e.message, MOVED);
+        assert_eq!(f.calls.load(Ordering::SeqCst), 0, "no token read, none renewed");
+        assert!(seen.lock().unwrap().is_empty(), "nothing sent");
+        // Choosing it again in the window restores it.
+        crate::chatgpt_fence::record_switch(&fx.state.db, &s.id, CG_MODEL).unwrap();
+        step(&host).await.unwrap();
     }
 
     #[tokio::test]

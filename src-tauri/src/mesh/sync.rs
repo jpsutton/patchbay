@@ -1576,17 +1576,24 @@ mod tests {
         };
         a.upsert_provider(&p, None).unwrap();
         a.set_chatgpt_registration("p-cg", Some("reg-secret-local-id")).unwrap();
-        let s = a.create_code_session_marked("/tmp", None, "patchbay", "default", true).unwrap();
+        let s = a.create_code_session_marked("/tmp", Some("m-cg"), "patchbay", "default", true, Some("m-cg")).unwrap();
         let ops = a.with_conn(|x| ops_since(x, &VersionVector::new(), 1000)).unwrap().ops;
         assert!(ops.iter().any(|o| o.t == "providers") && ops.iter().any(|o| o.t == "code_sessions"), "both rows synced");
         for o in &ops {
-            assert!(o.c != "chatgpt_registration_id" && o.c != "chatgpt_local_start", "{o:?}");
+            assert!(o.c != "chatgpt_registration_id" && o.c != "chatgpt_local_start" && o.c != "chatgpt_model_ref", "{o:?}");
             assert!(!o.v.to_string().contains("reg-secret-local-id"), "{o:?}");
         }
         b.with_conn(|x| apply(x, &ops, &AttDefaults)).unwrap();
         assert_eq!(b.get_provider("p-cg").unwrap().unwrap().0.auth_mode, crate::db::AuthMode::ChatgptLogin);
         assert_eq!(b.chatgpt_registration("p-cg").unwrap(), None, "not signed in there");
         assert!(!b.chatgpt_provenance(&s.id).unwrap().unwrap().0, "not a local start there");
+        assert_eq!(b.chatgpt_model_ref(&s.id).unwrap(), None, "not chosen there");
+        // A peer's model change comes back: the row's model_ref follows it, the local choice does not.
+        b.update_code_session(&s.id, None, None, Some("m-other")).unwrap();
+        let back = ops_for(&b, &a);
+        a.with_conn(|x| apply(x, &back, &AttDefaults)).unwrap();
+        assert_eq!(a.get_code_session(&s.id).unwrap().unwrap().model_ref.as_deref(), Some("m-other"));
+        assert_eq!(a.chatgpt_model_ref(&s.id).unwrap().as_deref(), Some("m-cg"), "a peer never sets or changes it");
     }
 
     #[test]
