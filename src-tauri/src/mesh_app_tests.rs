@@ -9622,3 +9622,76 @@ async fn nothing_reaches_an_open_scheduled_run_from_another_session() {
     assert_eq!(r.unwrap()["accepted"], true);
     assert!(got.text.contains("now it is an ordinary session"));
 }
+
+/// Every way of talking to a session with an open run is refused at the one prompt boundary: a desktop prompt, a
+/// phone's, a steer, a queued one. Nothing reaches the agent or the transcript, only the scheduler's own prompt for
+/// that run gets in, and once the run is over a normal prompt works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_schedulers_own_prompt_reaches_an_open_scheduled_run() {
+    let a = node("alpha-sched-prompt");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let run = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let mut rx = a.state.code.attach_test_agent(&run.id);
+    crate::scheduler::test_open_run(&a.state.db, &run.id);
+    let before = a.events.lock().unwrap().len();
+    let soon = Duration::from_secs(5);
+    let prompt = |origin: &str, force: bool, limited: bool| {
+        let (state, id, origin) = (a.state.clone(), run.id.clone(), origin.to_owned());
+        async move {
+            tokio::time::timeout(soon, code_prompt_as(&state, id, "hello".into(), Vec::new(), Vec::new(), origin, None, force, limited))
+                .await
+                .expect("the prompt must be refused at once, not delivered")
+        }
+    };
+    // A desktop prompt, a phone's (limited), a steer (forced) and a prompt that would queue behind a turn.
+    for (what, origin, force, limited) in [("desktop", "", false, false), ("phone", "", false, true), ("steer", "", true, false), ("queue", "user", false, false)] {
+        let err = prompt(origin, force, limited).await.unwrap_err().to_string();
+        assert_eq!(err, crate::scheduler::PROMPT_REFUSAL, "{what}");
+    }
+    assert!(rx.try_recv().is_err(), "nothing reached the agent, steered or queued");
+    assert!(!a.events.lock().unwrap()[before..].iter().any(|(_, v)| v.to_string().contains("hello")), "nothing in the transcript");
+    assert_eq!(crate::scheduler::test_run_reason(&a.state.db, &run.id).unwrap().matches("refused: a prompt").count(), 1, "noted once");
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &run.id), "running");
+
+    // The scheduler's own prompt for this run goes through.
+    let own = format!("scheduled:t:{}", run.id);
+    let (r, got) = tokio::join!(prompt(&own, false, false), take_agent_message(&mut rx));
+    r.unwrap();
+    assert_eq!(got.origin, own);
+
+    // After the run: a normal prompt works, the scheduler's origin does not.
+    crate::scheduler::test_close_run(&a.state.db, &run.id);
+    let (r, got) = tokio::join!(prompt("", false, false), take_agent_message(&mut rx));
+    r.unwrap();
+    assert_eq!(got.text, "hello");
+    assert_eq!(prompt(&own, false, false).await.unwrap_err().to_string(), crate::scheduler::PROMPT_REFUSAL);
+}
+
+/// A session made for a scheduled run is never restarted on its own when the agent loses it, and a launch that is
+/// delayed past its run's end starts nothing and sends nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_run_session_is_not_restarted_and_a_late_launch_starts_nothing() {
+    let a = node("alpha-sched-late");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let run = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let mut rx = a.state.code.attach_test_agent(&run.id);
+    crate::scheduler::test_open_run(&a.state.db, &run.id);
+    let lost = || code::acp::UserMessage { id: new_id(), blocks: vec![], text: "again".into(), origin: String::new(), attachments: json!([]) };
+    on_session_lost(&a.state, run.id.clone(), lost(), "Session not found".into());
+    // Even after its run is closed the session is a run's, and is not restarted on its own.
+    crate::scheduler::test_close_run(&a.state.db, &run.id);
+    on_session_lost(&a.state, run.id.clone(), lost(), "Session not found".into());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(rx.try_recv().is_err(), "no restart and no resent prompt");
+
+    // A launch whose run has already ended starts nothing: no agent, no prompt, and the session is discarded.
+    let late = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    crate::scheduler::test_open_run(&a.state.db, &late.id);
+    crate::scheduler::test_close_run(&a.state.db, &late.id);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    crate::scheduler::launch_run_session(&a.state, &late.id, &late.id, "the scheduled prompt".into(), format!("scheduled:t:{}", late.id)).await;
+    assert!(!a.state.code.is_running(&late.id), "nothing was started");
+    assert!(started.try_recv().is_err());
+    until("the unusable session is removed", 10, || a.state.db.get_code_session(&late.id).unwrap().is_none()).await;
+}

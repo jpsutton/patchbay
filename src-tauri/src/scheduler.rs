@@ -475,7 +475,10 @@ pub fn startup(db: &Db, now_ms: i64) -> Result<Vec<String>> {
         };
         c.execute(
             &format!(
-                "UPDATE scheduled_runs SET state = 'interrupted', ended_at = ?1, reason = 'Patchbay closed during the run' WHERE {OPEN}"
+                "UPDATE scheduled_runs SET state = 'interrupted', ended_at = ?1,
+                     reason = CASE WHEN reason IS NULL THEN 'Patchbay closed during the run'
+                                   WHEN instr(reason, 'Patchbay closed during the run') > 0 THEN reason
+                                   ELSE reason || '; Patchbay closed during the run' END WHERE {OPEN}"
             ),
             [now_ms],
         )?;
@@ -575,22 +578,77 @@ pub fn refuse_unattended(db: &Db, session_id: &str, what: &str) -> Option<String
     Some(format!("Not sent. This session is an unattended scheduled run, so {what} is not allowed from it."))
 }
 
+/// Write `text` on the session's OPEN run, once: appended to what is there, never overwriting it, and not
+/// repeated. One conditional update that requires the run to still be open, so a refusal that races the run's
+/// end is not written onto a run that has already closed. Returns whether a run took the note.
+fn note_on_open_run(db: &Db, session_id: &str, text: &str) -> bool {
+    db.with_conn(|c| {
+        c.execute(
+            &format!(
+                "UPDATE scheduled_runs SET reason = CASE WHEN reason IS NULL THEN ?2 WHEN instr(reason, ?2) > 0 THEN reason
+                     ELSE reason || '; ' || ?2 END WHERE session_id = ?1 AND {OPEN}"
+            ),
+            params![session_id, text],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    })
+}
+
 /// Why an inbound message or file to `session_id` is refused: it is an open scheduled run, and anything that
 /// reaches it is a prompt nobody confirmed. Said to the sender, and noted on the run. This is the one place
-/// every inbound path (a local send, a peer's send, a file's note, a queued or steered message) passes.
+/// every inbound path (a local send, a peer's send, a file's note) passes.
 pub fn refuse_inbound(db: &Db, session_id: &str, what: &str) -> Option<String> {
     if !is_unattended(db, session_id) {
         return None;
     }
-    let _ = db.with_conn(|c| {
-        c.execute(
-            "UPDATE scheduled_runs SET reason = CASE WHEN reason IS NULL THEN ?2 WHEN instr(reason, ?2) > 0 THEN reason
-                 ELSE reason || '; ' || ?2 END
-             WHERE id = (SELECT id FROM scheduled_runs WHERE session_id = ?1 ORDER BY rowid DESC LIMIT 1)",
-            params![session_id, format!("refused: {what} while the run was open")],
-        )
-    });
+    note_on_open_run(db, session_id, &format!("refused: {what} while the run was open"));
     Some("Not delivered. That session is running a scheduled task; try after it ends.".into())
+}
+
+/// What a person, a phone, a browser or a peer is told when they prompt a session that is running a scheduled task.
+pub const PROMPT_REFUSAL: &str = "This session is running a scheduled task. Stop the run (or wait for it to end) to talk to it.";
+
+/// Whether `run_id` is an open run of `session_id`.
+fn run_open_for_session(db: &Db, run_id: &str, session_id: &str) -> bool {
+    db.with_conn(|c| {
+        c.query_row(
+            &format!("SELECT 1 FROM scheduled_runs WHERE id = ?1 AND session_id = ?2 AND {OPEN}"),
+            params![run_id, session_id],
+            |_| Ok(()),
+        )
+        .optional()
+        .map(|r| r.is_some())
+        .unwrap_or(false)
+    })
+}
+
+/// Whether the session was made for a scheduled run, whatever state that run is in now. Such a session is never
+/// restarted on its own (a lost session would come back as an ordinary one after its run was closed).
+pub fn is_run_session(db: &Db, session_id: &str) -> bool {
+    db.with_conn(|c| {
+        c.query_row("SELECT 1 FROM scheduled_runs WHERE session_id = ?1", [session_id], |_| Ok(()))
+            .optional()
+            .map(|r| r.is_some())
+            .unwrap_or(true)
+    })
+}
+
+/// Why a prompt to `session_id` is refused, or `None` to deliver it. This is the one check every prompt passes
+/// (desktop, phone, browser, peer, steered, queued, resumed): while a run is open (or its agent is still being
+/// stopped) the only prompt it takes is the scheduler's own, `scheduled:<task>:<run>`, for THAT open run. The
+/// scheduler's origin is worth nothing otherwise: for a run that has ended, or any other session, it is refused
+/// too, which also fences a launch that was delayed past its run's end. The refusal is noted on the run.
+pub fn refuse_prompt(db: &Db, session_id: &str, origin: &str) -> Option<String> {
+    if let Some(rest) = origin.strip_prefix("scheduled:") {
+        let own_open_run = rest.split(':').nth(1).is_some_and(|run| run_open_for_session(db, run, session_id));
+        return (!own_open_run).then(|| PROMPT_REFUSAL.to_owned());
+    }
+    if !is_unattended(db, session_id) {
+        return None;
+    }
+    note_on_open_run(db, session_id, "refused: a prompt while the run was open");
+    Some(PROMPT_REFUSAL.to_owned())
 }
 
 /// The most tool arguments kept on a blocked run.
@@ -814,18 +872,9 @@ impl Runner for AppRunner {
         }
         let text = format!("{}\n\n{}", banner(&crate::roles::one_line(&d.name), &when_label(now_ms)), d.prompt);
         let origin = format!("scheduled:{}:{run_id}", task.id);
-        let st = state.clone();
+        let (st, run_id) = (state.clone(), run_id.to_owned());
         crate::api::spawn(async move {
-            let sent = async {
-                crate::code_start_local(&st, sid.clone()).await?;
-                crate::code_prompt_local(&st, sid.clone(), text, Vec::new(), Vec::new(), origin, None, false).await?;
-                anyhow::Ok(())
-            }
-            .await;
-            if let Err(e) = sent {
-                let _ = on_start_failed(&st.db, &AppRunner(st.clone()), &sid, &format!("{e:#}"), crate::db::now_ms());
-                discard(&st, &sid);
-            }
+            launch_run_session(&st, &sid, &run_id, text, origin).await;
         });
         Ok(session.id)
     }
@@ -850,6 +899,32 @@ impl Runner for AppRunner {
 
 fn when_label(now_ms: i64) -> String {
     banner_time(now_ms, &SystemLocal)
+}
+
+/// Start a run's agent and send its first prompt, but only while the run is still open: a launch that was delayed
+/// past the run's end (a timeout, a stop) discards the session and sends nothing. Each step re-checks, and the
+/// prompt itself is refused at the shared prompt boundary once its run is closed (`refuse_prompt`).
+pub(crate) async fn launch_run_session(st: &crate::AppState, sid: &str, run_id: &str, text: String, origin: String) {
+    let runner = AppRunner(st.clone());
+    if !run_open_for_session(&st.db, run_id, sid) {
+        discard(st, sid);
+        return;
+    }
+    let sent = async {
+        crate::code_start_local(st, sid.to_owned()).await?;
+        if !run_open_for_session(&st.db, run_id, sid) {
+            // The run ended while the agent was starting: stop what just started, send nothing.
+            runner.stop(sid);
+            anyhow::bail!("the run ended before it could start");
+        }
+        crate::code_prompt_local(st, sid.to_owned(), text, Vec::new(), Vec::new(), origin, None, false).await?;
+        anyhow::Ok(())
+    }
+    .await;
+    if let Err(e) = sent {
+        let _ = on_start_failed(&st.db, &runner, sid, &format!("{e:#}"), crate::db::now_ms());
+        discard(st, sid);
+    }
 }
 
 /// Remove a session a run created and could not use.
@@ -1561,6 +1636,58 @@ mod tests {
             }
         }
         assert_eq!(*probe.1.borrow(), [true, true, true, true], "the run was already closed when the agent was told to stop");
+    }
+
+    #[test]
+    fn only_the_schedulers_own_prompt_for_its_open_run_gets_in() {
+        let db = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        let mut t = Ticker::default();
+        t.tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
+        let run_id = list_runs(&db, &id).unwrap()[0].id.clone();
+        let own = format!("scheduled:{id}:{run_id}");
+        assert!(refuse_prompt(&db, "session-0", &own).is_none(), "the scheduler's own prompt for its open run");
+        // Everyone else is refused with the one text, whatever they call themselves.
+        for origin in ["", "user", "desktop", "agent:node:other", "scheduled:t:some-other-run", "scheduled:", "scheduled:t"] {
+            assert_eq!(refuse_prompt(&db, "session-0", origin).as_deref(), Some(PROMPT_REFUSAL), "{origin:?}");
+        }
+        assert_eq!(PROMPT_REFUSAL, "This session is running a scheduled task. Stop the run (or wait for it to end) to talk to it.");
+        let reason = list_runs(&db, &id).unwrap()[0].reason.clone().unwrap();
+        assert_eq!(reason.matches("refused: a prompt while the run was open").count(), 1, "noted once: {reason}");
+        // The scheduler's origin does not work for another session.
+        assert!(refuse_prompt(&db, "another-session", &own).is_some());
+        // After the run: an ordinary prompt is fine, and the scheduler's origin is worth nothing.
+        on_prompt_done(&db, &fake, "session-0", "end_turn", at("2026-12-02 09:05")).unwrap();
+        assert!(refuse_prompt(&db, "session-0", "user").is_none());
+        assert!(refuse_prompt(&db, "session-0", &own).is_some(), "a prompt delayed past its run's end is refused");
+        // And a refusal after the run closed is not written onto it.
+        let before = list_runs(&db, &id).unwrap()[0].reason.clone();
+        assert!(refuse_inbound(&db, "session-0", "an inbound message").is_none() || list_runs(&db, &id).unwrap()[0].reason == before);
+        assert_eq!(list_runs(&db, &id).unwrap()[0].reason, before, "a closed run's reason is left alone");
+        assert!(!note_on_open_run(&db, "session-0", "a late note"), "no note lands on a run that has closed");
+        assert_eq!(list_runs(&db, &id).unwrap()[0].reason, before);
+    }
+
+    #[test]
+    fn restart_recovery_keeps_earlier_notes_and_a_run_session_is_remembered_in_any_state() {
+        let db = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
+        assert!(is_run_session(&db, "session-0") && !is_run_session(&db, "some-ordinary-session"));
+        refuse_inbound(&db, "session-0", "an inbound message");
+        note_stop_failed(&db, "session-0").unwrap();
+        startup(&db, at("2026-12-02 09:30")).unwrap();
+        let r = &list_runs(&db, &id).unwrap()[0];
+        let reason = r.reason.as_deref().unwrap();
+        assert_eq!(r.state, "interrupted");
+        for need in ["refused: an inbound message", "did not stop", "Patchbay closed during the run"] {
+            assert!(reason.contains(need), "{need:?} lost: {reason}");
+        }
+        assert!(is_run_session(&db, "session-0"), "still a run's session once the run is over");
+        startup(&db, at("2026-12-02 09:31")).unwrap();
+        assert_eq!(list_runs(&db, &id).unwrap()[0].reason.as_deref().unwrap().matches("Patchbay closed").count(), 1);
     }
 
     #[test]

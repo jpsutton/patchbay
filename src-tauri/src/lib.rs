@@ -1169,6 +1169,12 @@ fn on_session_lost(state: &AppState, id: String, message: code::acp::UserMessage
         let id = id.clone();
         move |event| sink(code::acp::Envelope { code_session_id: id.clone(), event })
     };
+    // A session made for a scheduled run is never restarted on its own: the run ends failed, and a restart that
+    // came after it was closed would be an ordinary session sending the run's prompt.
+    if scheduler::is_run_session(&state.db, &id) {
+        say(code::acp::CodeEvent::Notice { message: "The agent lost this session. A scheduled run is not restarted.".into() });
+        return;
+    }
     if !RESENT.lock().unwrap().insert(message.id.clone()) {
         say(code::acp::CodeEvent::Error {
             message: format!("The agent lost this session again. Press Restart to start it over.\n{error}"),
@@ -2903,6 +2909,11 @@ async fn code_prompt_as(
     limited: bool,
 ) -> anyhow::Result<code::acp::Delivery> {
     ensure_local_host(state, &id)?;
+    // The one check every prompt passes, whoever sends it and however it would be delivered (new turn, steered,
+    // queued): while a scheduled run is open only the scheduler's own prompt for it gets in.
+    if let Some(why) = scheduler::refuse_prompt(&state.db, &id, &origin) {
+        anyhow::bail!(why);
+    }
     let prefs = prefs::load(&state.db);
     // The session's own account, and no other: a report recorded under a different account's
     // key can never stop this prompt (PlanGuard::hit answers only for the key asked for).
