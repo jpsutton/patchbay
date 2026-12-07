@@ -851,11 +851,11 @@ async fn token_from(dir: &Path, setting: Option<&str>) -> Result<String> {
     Ok(tokens.access_token)
 }
 
-/// Write a rotated login back. On failure keep it, so the next refresh uses its refresh token
-/// instead of the spent one in the store, and the next token read retries the save.
 /// What to do when Patchbay cannot renew or save the Claude sign-in; ends every such message.
 pub(crate) const SIGNIN_HELP: &str = "Run `claude` in a terminal once to sign in again, or use an Anthropic API key instead.";
 
+/// Write a rotated login back. On failure keep it, so the next refresh uses its refresh token
+/// instead of the spent one in the store, and the next token read retries the save.
 async fn save(dir: &Path, store: &Store, root: Value, spent: &str, access: &str, refresh: &str, expires_at: i64) {
     if let Err(e) = store.write(root, spent, access, refresh, expires_at).await {
         tracing::warn!("Claude login refreshed but not saved, kept in memory for a retry: {e:#}");

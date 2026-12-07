@@ -128,9 +128,9 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 }
 
 /// The first line of what `security` said on stderr: it names the failure. A tool that echoed the command it
-/// refused would carry the secret (as hex) with it, so every run of 32 or more hex digits is replaced.
+/// refused would carry the secret (as hex) with it, so every run of 32 or more hex digits is replaced, THEN the line is cut.
 fn first_line(stderr: &[u8]) -> String {
-    let line: String = String::from_utf8_lossy(stderr).lines().next().unwrap_or("").trim().chars().take(200).collect();
+    let line: String = String::from_utf8_lossy(stderr).lines().next().unwrap_or("").trim().to_owned();
     let (mut out, mut run) = (String::new(), String::new());
     for c in line.chars().chain(std::iter::once(' ')) {
         if c.is_ascii_hexdigit() {
@@ -142,7 +142,7 @@ fn first_line(stderr: &[u8]) -> String {
         out.push(c);
     }
     out.pop();
-    out
+    out.chars().take(200).collect()
 }
 
 /// The text of the error a `security` stopped at its wait leaves; the app tells that case apart by it.
@@ -794,6 +794,48 @@ mod tests {
         let text = format!("{e:#}");
         assert!(text.contains("<hex>") && !text.contains(&secret_hex[..40]), "{text}");
         assert_eq!(first_line(b"short deadbeef stays\nsecond"), "short deadbeef stays");
+    }
+
+    /// Redaction runs before the cut: hex straddling the 200-char boundary is not left half visible.
+    #[test]
+    fn hex_after_a_long_prefix_is_redacted_before_the_line_is_cut() {
+        let line = format!("{} {}", "p".repeat(190), "ab".repeat(40));
+        let out = first_line(line.as_bytes());
+        assert_eq!(out, format!("{} <hex>", "p".repeat(190)));
+    }
+
+    /// Real `/usr/bin/security`, a scratch item only: `cargo test -p patchbay oversized_login_real_security -- --ignored`.
+    /// Never runs in CI or from an agent; David runs it himself. Refuses any item not under the scratch prefix.
+    #[test]
+    #[ignore]
+    fn oversized_login_real_security_roundtrip() {
+        const PREFIX: &str = "Claude Code-credentials-";
+        let service = std::env::var("PATCHBAY_SCRATCH_ITEM").unwrap_or_default();
+        assert!(
+            service.starts_with(PREFIX) && is_claude_item(&service) && service != "Claude Code-credentials",
+            "set PATCHBAY_SCRATCH_ITEM to a scratch item name like {PREFIX}deadbeef"
+        );
+        let account = std::env::var("USER").unwrap();
+        let bin = Path::new(SECURITY);
+        let wait = Duration::from_secs(60);
+        struct Cleanup(String, String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new(SECURITY).args(["delete-generic-password", "-a", &self.1, "-s", &self.0]).output();
+            }
+        }
+        let _cleanup = Cleanup(service.clone(), account.clone());
+        let seed = serde_json::json!({ "claudeAiOauth": { "accessToken": "SCRATCH-OLD", "refreshToken": "SCRATCH-SPENT", "expiresAt": 1 } }).to_string();
+        security_write(bin, &service, &account, &seed, wait).unwrap();
+        let big = serde_json::json!({
+            "claudeAiOauth": { "accessToken": "SCRATCH-OLD", "refreshToken": "SCRATCH-SPENT", "expiresAt": 1 },
+            "mcpOAuth": { "pad": "x".repeat(4300) }
+        })
+        .to_string();
+        security_write(bin, &service, &account, &big, wait).unwrap();
+        security_update(bin, &service, &account, "SCRATCH-SPENT", "SCRATCH-NEW-ACCESS", "SCRATCH-NEW-REFRESH", 2).unwrap();
+        let stored = security_read(bin, &service, &account, wait).unwrap().unwrap();
+        assert!(stored.len() > 4200 && stored.contains("SCRATCH-NEW-REFRESH"), "{} bytes", stored.len());
     }
 
     /// An update that changes nothing is not written: the item, and so its access list, stays as it is.
