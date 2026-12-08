@@ -3011,4 +3011,19 @@ mod chatgpt_login_tests {
         assert!(text.contains("could not remove the sign-in from your system password store (locked)"), "{text}");
         assert_ne!(text, PROVIDER_REMOVED_DURING_SIGN_IN);
     }
+
+    /// C1 source guard: begin binds its Auth to the registration it captured, never re-reads the row for it.
+    /// The race itself is not forced; the behavioural test above is the regression guard for its effect.
+    #[test]
+    fn begin_binds_the_auth_to_the_registration_it_captured() {
+        let src = include_str!("desktop.rs");
+        let from = src.find("async fn chatgpt_sign_in_begin_for(").unwrap();
+        let rest = &src[from..];
+        let raw = &rest[..rest.find("\n}\n").unwrap()];
+        let body = raw.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        assert!(body.contains("auth_for(&registration"), "{body}");
+        assert!(!body.contains("chatgpt_auth(state"), "{body}");
+        let capture = body.find("auth_for(&registration").unwrap();
+        assert!(!body[capture..].contains("chatgpt_registration("), "no registration read after the capture");
+    }
 }
