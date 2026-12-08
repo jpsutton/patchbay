@@ -1172,8 +1172,10 @@ mod tests {
             let rest = &src[from..];
             rest[..rest.find("\n}\n").unwrap()].to_owned()
         };
-        assert_eq!(src.matches("Bearer::new(").count(), 1, "one Bearer::new site");
-        assert_eq!(body("fn issue(").matches("Bearer::new(").count(), 1, "and it is inside issue");
+        // Built from parts so this test adds no literal call site of its own (patchbay-llm guards the whole file).
+        let bearer = ["Bearer", "::new("].concat();
+        assert_eq!(src.matches(&bearer).count(), 1, "one Bearer::new site");
+        assert_eq!(body("fn issue(").matches(&bearer).count(), 1, "and it is inside issue");
         let callers: Vec<&str> =
             src.lines().filter(|l| l.contains("issue(") && !l.trim_start().starts_with("fn issue")).collect();
         assert_eq!(callers.len(), 2, "{callers:?}");
