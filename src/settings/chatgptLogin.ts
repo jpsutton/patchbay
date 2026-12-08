@@ -14,11 +14,12 @@ export interface ChatGptStatus {
   signedIn: boolean;
 }
 
-/** The signed-in state shown under the badge. */
-export function chatgptStateText(s: ChatGptStatus | null): string {
+/** The signed-in state shown under the badge; `again` after a failed attempt on a known registration. */
+export function chatgptStateText(s: ChatGptStatus | null, again = false): string {
   if (!s) return "";
   if (!s.registration) return "Not signed in on this computer";
-  return s.signedIn ? "Signed in" : "Sign in again";
+  if (s.signedIn) return "Signed in";
+  return again ? "Sign in again" : "Not signed in";
 }
 
 /** The primary sign-in button's label: a first sign-in, or another try on a known registration. */

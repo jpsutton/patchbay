@@ -123,7 +123,7 @@ function ChatGptLoginSection({ provider, onSaved }: { provider: Provider | null;
     <div className="flex flex-col gap-2 rounded-md border border-border p-3">
       <div className="flex items-center gap-2 text-xs">
         <span className="rounded-full border border-border px-2 py-0.5 font-medium">{CHATGPT_BADGE}</span>
-        <span className="text-muted">{chatgptStateText(status)}</span>
+        <span className="text-muted">{chatgptStateText(status, !!note)}</span>
       </div>
       <p className="text-xs text-muted">{CHATGPT_SCOPE}</p>
       {waiting && <p className="text-xs text-muted">Waiting for the browser sign-in. Cancel to stop.</p>}

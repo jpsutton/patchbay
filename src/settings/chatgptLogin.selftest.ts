@@ -11,7 +11,8 @@ assert(CHATGPT_SCOPE.endsWith("start a new session here."), "scope says what to 
 assert(chatgptStateText(null) === "", "nothing until status loads");
 assert(chatgptStateText({ providerId: "p", registration: false, signedIn: false }) === "Not signed in on this computer", "synced row");
 assert(chatgptStateText({ providerId: "p", registration: true, signedIn: true }) === "Signed in", "signed in");
-assert(chatgptStateText({ providerId: "p", registration: true, signedIn: false }) === "Sign in again", "known registration, no usable sign-in");
+assert(chatgptStateText({ providerId: "p", registration: true, signedIn: false }) === "Not signed in", "known registration, no error");
+assert(chatgptStateText({ providerId: "p", registration: true, signedIn: false }, true) === "Sign in again", "after a failed attempt");
 
 assert(chatgptSignInLabel(null) === "Sign in with ChatGPT", "first sign-in");
 assert(chatgptSignInLabel({ providerId: "p", registration: true, signedIn: false }) === "Sign in again", "another try");
