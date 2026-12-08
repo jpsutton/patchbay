@@ -693,7 +693,8 @@ fn close_taken_over(db: &Db, run_id: &str, session_id: Option<&str>, now_ms: i64
 }
 
 /// The closure an agent connection reads at each request: is this session an open scheduled run?
-pub fn unattended_now(db: std::sync::Arc<Db>, session_id: String) -> crate::code::acp::UnattendedNow {    std::sync::Arc::new(move || is_unattended(&db, &session_id))
+pub fn unattended_now(db: std::sync::Arc<Db>, session_id: String) -> crate::code::acp::UnattendedNow {
+    std::sync::Arc::new(move || is_unattended(&db, &session_id))
 }
 
 /// Sessions a quit would cut off: those mid-turn and those of open scheduled runs (a run still
@@ -2040,7 +2041,7 @@ mod tests {
         let sid = unique_session(&db, &id);
         let next = get_task(&db, &id).unwrap().unwrap().next_run_at;
         let token = hold_for_stop(&sid);
-        let host = Host::new(&db, &run_id).idle();
+        let host = Host::new(&db, &run_id).with_turn_ending(|| {});
         let out = take_over_with(&db, &host, &run_id, at("2026-12-02 09:01"), Wait::from_secs(1), Wait::from_millis(1)).await.unwrap();
         assert_eq!(out.as_deref(), Some(sid.as_str()));
         assert_eq!(host.cancels.get(), 1, "the in-flight turn was cancelled");
@@ -2115,9 +2116,18 @@ mod tests {
         let token = hold_for_stop(&sid);
         let host = Host::new(&db, &run_id);
         let err = take_over_with(&db, &host, &run_id, at("2026-12-02 09:01"), Wait::from_millis(20), Wait::from_millis(1)).await.unwrap_err();
-        assert!(err.to_string().contains("didn't stop its current step"), "{err}");
-        assert_eq!(find_run(&db, &run_id).unwrap().unwrap().state, "running", "the run stays open");
-        assert!(is_unattended(&db, &sid), "the marker stays");
+        assert_eq!(
+            err.to_string(),
+            "The run is still working and didn't stop its current step. Try again, or stop the session."
+        );
+        let r = find_run(&db, &run_id).unwrap().unwrap();
+        assert_eq!((r.state.as_str(), r.ended_at, r.reason.as_deref()), ("running", None, None), "the run is unchanged");
+        assert!(stopping().contains_key(&sid), "the marker is untouched");
+        assert!(!taking_over(&sid), "TAKING_OVER is cleared, so a retry is not refused as already in progress");
+        assert!(is_unattended(&db, &sid), "still unattended");
+        // A second Take over proceeds (the run is closed here, which ends the hold).
+        let retry = Host::new(&db, &run_id).idle();
+        assert_eq!(take_over_with(&db, &retry, &run_id, at("2026-12-02 09:02"), Wait::from_secs(1), Wait::from_millis(1)).await.unwrap().as_deref(), Some(sid.as_str()));
         release_stop(&sid, token);
     }
 
