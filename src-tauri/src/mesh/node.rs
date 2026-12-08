@@ -3911,8 +3911,10 @@ mod chatgpt_delete_wiring {
     #[test]
     fn a_synced_provider_delete_captures_first_and_signs_out_after() {
         let src = include_str!("node.rs");
-        let body = &src[src.find("async fn apply_ops(").unwrap()..];
-        let body = &body[..body.find("#[cfg(test)]\nmod chatgpt_delete_wiring").unwrap()];
+        let raw = &src[src.find("async fn apply_ops(").unwrap()..];
+        let raw = &raw[..raw.find("#[cfg(test)]\nmod chatgpt_delete_wiring").unwrap()];
+        // Comments do not count: a commented-out call must fail the guard.
+        let body = raw.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
         let capture = body.find("chatgpt_deletes_to_sign_out(").expect("the registration is captured");
         let apply = body.find("sync::apply(").expect("the ops are applied");
         let sign_out = body.find("sign_out_deleted_registrations(").expect("the deleted row is signed out");

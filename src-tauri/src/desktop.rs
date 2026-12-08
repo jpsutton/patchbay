@@ -1110,7 +1110,9 @@ async fn chatgpt_sign_in_begin_for(
         }
     }
     let host = chatgpt_auth::host_id(&state.data_dir).map_err(|e| e.to_string())?;
-    let auth = chatgpt_auth(state, provider_id).await?;
+    // The Auth of the registration THIS flow captured: a second begin must not make the later registration
+    // win, or the completion would sign out the only valid sign-in.
+    let auth = crate::chatgpt_fence::registry(&state.data_dir).auth_for(&registration, &state.data_dir).await.map_err(|e| e.to_string())?;
     let sign_in = auth.begin_sign_in(&host).await.map_err(|e| e.to_string())?;
     let url = sign_in.url.clone();
     let (ended_tx, ended_rx) = tokio::sync::oneshot::channel();
@@ -1162,7 +1164,10 @@ async fn chatgpt_sign_in_wait_for(db: &crate::db::Db, flow: &ChatGptLogin, provi
     let still_ours = db.get_provider(provider_id).ok().flatten().is_some_and(|p| p.0.auth_mode == crate::db::AuthMode::ChatgptLogin)
         && db.chatgpt_registration(provider_id).ok().flatten().as_deref() == Some(registration.as_str());
     if !still_ours {
-        auth.sign_out().await;
+        let out = auth.sign_out().await;
+        if out.unconfirmed > 0 || out.local_failure.is_some() {
+            return Err(format!("This provider was removed while you were signing in. {}", out.message()));
+        }
         return Err(PROVIDER_REMOVED_DURING_SIGN_IN.to_owned());
     }
     Ok(ChatGptStatus { provider_id: provider_id.to_owned(), registration: true, signed_in: auth.is_signed_in() })
@@ -2963,5 +2968,47 @@ mod chatgpt_login_tests {
         let (r, _) = tokio::join!(chatgpt_sign_in_wait_for(&db, &flow, "p-cg"), callback(port, &state));
         assert_eq!(r.unwrap_err(), PROVIDER_REMOVED_DURING_SIGN_IN);
         assert_eq!(f.sign_outs.load(Ordering::SeqCst), 1, "the finished sign-in is ended");
+    }
+
+    /// C1: begin uses the Auth of the registration it captured, so a later row registration cannot make the
+    /// completion sign out the wrong (possibly only valid) sign-in.
+    #[tokio::test]
+    async fn a_begin_uses_the_registration_it_captured_not_the_rows_later_one() {
+        let fx = fixture("cgc-captured-reg");
+        let f = fake(vec![Ok("tok".into())]);
+        let real = chatgpt_auth::Auth::new(TestVault::default(), REG.to_owned(), endpoints(), fx.state.data_dir.clone());
+        install(&fx.state.data_dir, REG, Arc::new(Hybrid { real, signed_out: f.clone() })).await;
+        let other = fake(vec![Ok("tok-other".into())]);
+        install(&fx.state.data_dir, "reg-other", other.clone()).await;
+        let flow = ChatGptLogin::default();
+        let (_, url) = chatgpt_sign_in_begin_for(&fx.state, &flow, "p-cg").await.unwrap();
+        // The row moves to another registration before the browser finishes.
+        fx.state.db.set_chatgpt_registration("p-cg", Some("reg-other")).unwrap();
+        let db = fx.state.db.clone();
+        let (port, state) = (port(&url), state_of(&url));
+        let (r, _) = tokio::join!(chatgpt_sign_in_wait_for(&db, &flow, "p-cg"), callback(port, &state));
+        assert_eq!(r.unwrap_err(), PROVIDER_REMOVED_DURING_SIGN_IN);
+        assert_eq!(f.sign_outs.load(Ordering::SeqCst), 1, "the flow's own Auth is signed out");
+        assert_eq!(other.sign_outs.load(Ordering::SeqCst), 0, "never the row's later registration");
+    }
+
+    /// C2: an unclean SignOut keeps the first sentence and carries its own message.
+    #[tokio::test]
+    async fn an_unclean_sign_out_after_a_delete_shows_its_message() {
+        let fx = fixture("cgc-deleted-unclean");
+        let f = fake(vec![Ok("tok".into())]);
+        *f.out.lock().unwrap() = Some(chatgpt_auth::SignOut { accepted: 0, unconfirmed: 1, local_failure: Some("locked".into()) });
+        let real = chatgpt_auth::Auth::new(TestVault::default(), REG.to_owned(), endpoints(), fx.state.data_dir.clone());
+        install(&fx.state.data_dir, REG, Arc::new(Hybrid { real, signed_out: f.clone() })).await;
+        let flow = ChatGptLogin::default();
+        let (_, url) = chatgpt_sign_in_begin_for(&fx.state, &flow, "p-cg").await.unwrap();
+        fx.state.db.delete_provider("p-cg").unwrap();
+        let db = fx.state.db.clone();
+        let (port, state) = (port(&url), state_of(&url));
+        let (r, _) = tokio::join!(chatgpt_sign_in_wait_for(&db, &flow, "p-cg"), callback(port, &state));
+        let text = r.unwrap_err();
+        assert!(text.starts_with("This provider was removed while you were signing in. "), "{text}");
+        assert!(text.contains("could not remove the sign-in from your system password store (locked)"), "{text}");
+        assert_ne!(text, PROVIDER_REMOVED_DURING_SIGN_IN);
     }
 }
