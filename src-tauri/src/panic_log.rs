@@ -343,8 +343,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The tao patch is actually applied: the manifest redirects tao to vendor/tao, and the
-    /// vendored `sendEvent:` runs the superclass call inside the exception catch.
+    /// The `sendEvent:` function body, comment lines stripped.
+    fn send_event_body(app: &str) -> String {
+        let start = app.find("fn send_event(").expect("send_event is gone");
+        let rest = &app[start..];
+        let end = rest.find("\n}\n").expect("send_event never ends");
+        rest[..end].lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The tao patch is actually applied: the manifest redirects tao to vendor/tao, and in the
+    /// vendored `sendEvent:` the superclass call is INSIDE the exception catch closure.
     #[test]
     fn the_vendored_tao_patch_is_wired_up() {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -352,6 +360,20 @@ mod tests {
         assert!(manifest.contains("[patch.crates-io]"), "no [patch.crates-io]");
         assert!(manifest.contains("tao = { path = \"../vendor/tao\" }"), "tao is not patched to vendor/tao");
         let app = std::fs::read_to_string(manifest_dir.join("../vendor/tao/src/platform_impl/macos/app.rs")).unwrap();
-        assert!(app.contains("exception::catch"), "vendored sendEvent: does not catch");
+        let body = send_event_body(&app);
+
+        let super_call = "msg_send![super(this, superclass), sendEvent: event]";
+        assert_eq!(body.matches(super_call).count(), 1, "expected exactly one super sendEvent: call");
+        let catch = body.find("exception::catch(").expect("sendEvent: has no exception catch");
+        let call = body.find(super_call).unwrap();
+        assert!(call > catch, "the super sendEvent: call is before the catch");
+        let closure_end = body[catch..].find("});").expect("the catch closure never ends") + catch;
+        assert!(call < closure_end, "the super sendEvent: call is outside the catch closure");
+
+        // The only other sendEvent is the Cmd key-up branch (documented, pb-20261208-11).
+        let sends: Vec<&str> = body.lines().map(str::trim).filter(|l| l.contains("sendEvent")).collect();
+        assert_eq!(sends.len(), 2, "{sends:?}");
+        assert!(sends.iter().any(|l| l.contains("key_window.sendEvent(event)")), "{sends:?}");
+        assert!(sends.iter().any(|l| l.contains(super_call)), "{sends:?}");
     }
 }
