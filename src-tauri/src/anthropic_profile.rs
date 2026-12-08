@@ -8,9 +8,9 @@
 //! profile then needs `ant auth login` again; Patchbay shows that as [`renew_error`] and never retries in a loop.
 //! A profile of its own (e.g. `defense-patchbay`) avoids it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex as StdMutex;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -19,7 +19,10 @@ use tokio::io::AsyncReadExt;
 
 /// An ant token is remembered this long at most, so a sign-out or re-login elsewhere is picked up within a minute.
 const MEMO_TTL: Duration = Duration::from_secs(60);
+/// How long one caller waits for ant before it is told ant is still renewing.
 const ANT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long ant may run before the task that owns it stops it (see [`fetch`]).
+const ANT_CEILING: Duration = Duration::from_secs(5 * 60);
 const MAX_OUT: u64 = 16 * 1024;
 
 /// The only host that may receive the token.
@@ -65,8 +68,12 @@ fn renew_error(profile: &str) -> String {
     )
 }
 
-fn timeout_error(profile: &str) -> String {
-    format!("Not sent: the ant CLI did not answer within 15 seconds. Run `ant auth status --profile {profile}` in a terminal to check it.")
+const STILL_RENEWING: &str = "Not sent: ant is still renewing the sign-in; try again in a moment.";
+
+fn stopped_error(profile: &str) -> String {
+    format!(
+        "Not sent: the ant CLI did not finish renewing the sign-in for profile \"{profile}\" and was stopped after 5 minutes. Run `ant auth status --profile {profile}` in a terminal; if it says you are signed out, run `ant auth login --profile {profile}`."
+    )
 }
 
 /// The token may go only to `https://api.anthropic.com`: no other scheme, host, port or credentials in the URL.
@@ -175,7 +182,7 @@ impl std::fmt::Debug for AntToken {
 static MEMO: StdMutex<BTreeMap<String, (Instant, AntToken)>> = StdMutex::new(BTreeMap::new());
 // shortcut: one lock for every profile, so Patchbay's own spawns never overlap; split per profile if more than one
 // is ever in use at once.
-static SPAWN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static SPAWN: std::sync::LazyLock<Arc<tokio::sync::Mutex<()>>> = std::sync::LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
 
 fn memo_key(dir: Option<&str>, profile: &str) -> String {
     format!("{}\n{profile}", dir.map(str::trim).unwrap_or(""))
@@ -211,29 +218,56 @@ pub async fn access_token(base_url: &str, dir: Option<&str>, profile: Option<&st
     if let Some(t) = memo_get(&key) {
         return Ok(t.expose().to_owned());
     }
-    let _one = SPAWN.lock().await;
-    if let Some(t) = memo_get(&key) {
-        return Ok(t.expose().to_owned());
-    }
     let ant = locate_ant().ok_or_else(|| anyhow!(NO_ANT))?;
-    let token = run_ant(&ant, &name, child_env(std::env::vars(), config_dir(dir)?.as_deref())).await?;
-    MEMO.lock().unwrap_or_else(|e| e.into_inner()).insert(key, (Instant::now(), token.clone()));
-    Ok(token.expose().to_owned())
+    let env = child_env(std::env::vars(), config_dir(dir)?.as_deref());
+    Ok(fetch(ant, name, key, env, ANT_TIMEOUT, ANT_CEILING).await?.expose().to_owned())
 }
 
-/// How long a timed-out `ant` may keep running before it is killed. ant may be renewing the token: killing it after
-/// the server spent the refresh token and before ant saved the new one would sign the profile out.
-const REAP_AFTER: Duration = Duration::from_secs(120);
+/// Keys whose ant was stopped at the ceiling; the next caller is told once, then ant is tried again.
+static STOPPED: StdMutex<BTreeSet<String>> = StdMutex::new(BTreeSet::new());
 
-/// `ant auth print-credentials --profile <name> --access-token`. stdout is the token; stderr is discarded (it can
-/// hold authorize URLs); nothing ant prints enters an error.
-async fn run_ant(ant: &Path, name: &str, env: Vec<(String, String)>) -> Result<AntToken> {
-    run_ant_in(ant, name, env, ANT_TIMEOUT, REAP_AFTER).await
+/// Run ant in a task of its own that holds the spawn lock until ant exits, and wait for it at most `wait`. A caller
+/// that times out or goes away leaves ant running (it may be renewing: killing it after the server spent the refresh
+/// token and before ant saved the new one would sign the profile out), and the next caller waits behind the lock
+/// instead of starting a second renewal. The token ant finishes with is remembered for that next caller. Only the
+/// owning task stops ant, after `ceiling`, and then the next caller is told so ([`stopped_error`]).
+async fn fetch(ant: PathBuf, name: String, key: String, env: Vec<(String, String)>, wait: Duration, ceiling: Duration) -> Result<AntToken> {
+    let lock = SPAWN.clone();
+    let profile = name.clone();
+    let task = tokio::spawn(async move {
+        let _one = lock.lock_owned().await;
+        // A renewal that ran while this one waited has already stored its token, or was stopped.
+        if let Some(t) = memo_get(&key) {
+            return Ok(t);
+        }
+        if STOPPED.lock().unwrap_or_else(|e| e.into_inner()).remove(&key) {
+            bail!(stopped_error(&profile));
+        }
+        match run_ant(&ant, &profile, env, ceiling).await? {
+            Some(token) => {
+                MEMO.lock().unwrap_or_else(|e| e.into_inner()).insert(key, (Instant::now(), token.clone()));
+                Ok(token)
+            }
+            None => {
+                STOPPED.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+                bail!(stopped_error(&profile))
+            }
+        }
+    });
+    match tokio::time::timeout(wait, task).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(_)) => Err(anyhow!(renew_error(&name))),
+        Err(_) => Err(anyhow!(STILL_RENEWING)),
+    }
 }
 
-async fn run_ant_in(ant: &Path, name: &str, env: Vec<(String, String)>, timeout: Duration, reap_after: Duration) -> Result<AntToken> {
+/// `ant auth print-credentials --profile <name> --access-token`, to the end, or `Ok(None)` if `ceiling` ran out and
+/// ant was stopped. stdout is the token; stderr is discarded (it can hold authorize URLs); nothing ant prints
+/// enters an error or the log.
+async fn run_ant(ant: &Path, name: &str, env: Vec<(String, String)>, ceiling: Duration) -> Result<Option<AntToken>> {
     let mut cmd = tokio::process::Command::new(ant);
-    // No kill_on_drop: a caller that goes away (or a timeout) must not interrupt a renewal in progress.
+    // No kill_on_drop, on purpose: the app quitting (or the runtime shutting down) must not interrupt a renewal that
+    // has spent the refresh token and not yet saved the new one. ant finishes on its own; only the ceiling stops it.
     cmd.args(["auth", "print-credentials", "--profile", name, "--access-token"])
         .env_clear()
         .envs(env)
@@ -249,23 +283,19 @@ async fn run_ant_in(ant: &Path, name: &str, env: Vec<(String, String)>, timeout:
         let status = child.wait().await?;
         Ok::<_, std::io::Error>((status, out))
     };
-    let (status, out) = match tokio::time::timeout(timeout, work).await {
-        Ok(r) => r.map_err(|_| anyhow!(renew_error(name)))?,
+    let (status, out) = match tokio::time::timeout(ceiling, work).await {
+        Ok(Ok(done)) => done,
+        Ok(Err(_)) => bail!(renew_error(name)),
         Err(_) => {
-            // Let it finish (it keeps its stdout, so it is not cut off by a closed pipe), then kill a hung one.
-            tokio::spawn(async move {
-                if tokio::time::timeout(reap_after, child.wait()).await.is_err() {
-                    let _ = child.kill().await;
-                }
-                drop(stdout);
-            });
-            bail!(timeout_error(name))
+            let _ = child.kill().await;
+            tracing::warn!("anthropic profile: ant was stopped at the renewal ceiling");
+            return Ok(None);
         }
     };
     // A profile that does not exist or is signed out exits non-zero or prints nothing usable: both mean "sign in".
     let fits = status.success() && out.len() as u64 <= MAX_OUT;
     let out = String::from_utf8(out).ok().filter(|_| fits);
-    out.as_deref().and_then(token_shape).map(|t| AntToken(t.to_owned())).ok_or_else(|| anyhow!(renew_error(name)))
+    out.as_deref().and_then(token_shape).map(|t| Some(AntToken(t.to_owned()))).ok_or_else(|| anyhow!(renew_error(name)))
 }
 
 /// What Settings shows for a profile provider. Never a token.
@@ -445,7 +475,7 @@ mod tests {
         let t = TestDir::new("pb-ant", "ok");
         let dump = t.join("seen");
         let ant = fake_ant(&t, &format!("echo \"$@\" > '{0}'; env >> '{0}'; echo {FAKE}", dump.display()));
-        let got = run_ant(&ant, "defense", env()).await.unwrap();
+        let got = run_ant(&ant, "defense", env(), Duration::from_secs(30)).await.unwrap().unwrap();
         assert_eq!(got.expose(), FAKE);
         assert!(!format!("{got:?}").contains(FAKE), "Debug must redact the token");
         let seen = std::fs::read_to_string(&dump).unwrap();
@@ -470,67 +500,140 @@ mod tests {
             (&format!("echo {FAKE}; exit 3"), "token but non-zero exit"),
         ] {
             let ant = fake_ant(&t, body);
-            let e = run_ant(&ant, "p1", env()).await.unwrap_err().to_string();
+            let e = run_ant(&ant, "p1", env(), Duration::from_secs(30)).await.unwrap_err().to_string();
             assert_eq!(e, renew_error("p1"), "{what}");
             assert!(!e.contains("junk") && !e.contains(FAKE) && !e.contains("oops"), "{what}: {e}");
         }
     }
 
+    fn run_c(ant: &Path, profile: &str, wait: Duration, ceiling: Duration) -> impl std::future::Future<Output = Result<AntToken>> {
+        fetch(ant.to_owned(), profile.to_owned(), memo_key(None, profile), env(), wait, ceiling)
+    }
+
+    fn run(ant: &Path, profile: &str, wait: Duration) -> impl std::future::Future<Output = Result<AntToken>> {
+        run_c(ant, profile, wait, Duration::from_secs(60))
+    }
+
+    fn lines(p: &Path) -> Vec<String> {
+        std::fs::read_to_string(p).unwrap_or_default().lines().map(str::to_owned).collect()
+    }
+
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_hung_ant_times_out() {
+    async fn a_slow_ant_makes_the_caller_wait_text_not_an_error_about_the_sign_in() {
         let t = TestDir::new("pb-ant", "hang");
-        let ant = fake_ant(&t, "sleep 60");
+        let ant = fake_ant(&t, "sleep 2");
         let start = Instant::now();
-        let e = run_ant_in(&ant, "p2", env(), Duration::from_millis(300), Duration::from_millis(300)).await.unwrap_err();
-        assert_eq!(e.to_string(), timeout_error("p2"));
-        assert!(start.elapsed() < Duration::from_secs(5));
+        let e = run(&ant, "p2", Duration::from_millis(300)).await.unwrap_err();
+        assert_eq!(e.to_string(), STILL_RENEWING);
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
+    /// K-4 (a)+(b): while ant runs, a second caller starts no second ant; the token ant finishes with serves the
+    /// second caller and a third one without another start.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_timed_out_ant_is_left_to_finish_its_renewal() {
-        let t = TestDir::new("pb-ant", "slow");
+    async fn a_second_caller_starts_no_second_ant_and_the_late_token_is_kept() {
+        let t = TestDir::new("pb-ant", "once");
+        let log = t.join("starts");
+        let ant = fake_ant(&t, &format!("echo start >> '{}'; sleep 1; echo {FAKE}", log.display()));
+        let first = run(&ant, "p3", Duration::from_millis(200)).await.unwrap_err();
+        assert_eq!(first.to_string(), STILL_RENEWING);
+        let second = run(&ant, "p3", Duration::from_secs(10)).await.unwrap();
+        assert_eq!(second.expose(), FAKE, "the second caller gets the token the first ant finished with");
+        let third = run(&ant, "p3", Duration::from_secs(10)).await.unwrap();
+        assert_eq!(third.expose(), FAKE);
+        assert_eq!(lines(&log), ["start"], "exactly one ant was started");
+    }
+
+    /// A caller that goes away (its own deadline drops the future) leaves ant running too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_abandoned_caller_does_not_stop_ant() {
+        let t = TestDir::new("pb-ant", "abandon");
         let marker = t.join("saved");
-        let ant = fake_ant(&t, &format!("sleep 2; touch '{}'; echo {FAKE}", marker.display()));
-        let e = run_ant_in(&ant, "p3", env(), Duration::from_millis(300), Duration::from_secs(30)).await.unwrap_err();
-        assert_eq!(e.to_string(), timeout_error("p3"));
+        let ant = fake_ant(&t, &format!("sleep 1; touch '{}'; echo {FAKE}", marker.display()));
+        assert!(tokio::time::timeout(Duration::from_millis(100), run(&ant, "p5", Duration::from_secs(30))).await.is_err());
+        for _ in 0..80 {
+            if marker.exists() && memo_get(&memo_key(None, "p5")).is_some() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("ant was stopped when its caller went away, or its token was not kept");
+    }
+
+    /// K-2: the app quitting (the runtime that owns the task shutting down) does not stop a renewal in progress.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quitting_the_app_does_not_stop_ant() {
+        let t = TestDir::new("pb-ant", "quit");
+        let (marker, started) = (t.join("saved"), t.join("started"));
+        let ant = fake_ant(&t, &format!("touch '{}'; sleep 1; touch '{}'; echo {FAKE}", started.display(), marker.display()));
+        let seen = started.clone();
+        let quit = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                // The spawn lock is shared with other tests: wait until ant really runs, then the caller gives up.
+                let call = run(&ant, "p8", Duration::from_secs(60));
+                let _ = tokio::time::timeout(Duration::from_secs(15), async {
+                    tokio::pin!(call);
+                    loop {
+                        tokio::select! {
+                            _ = &mut call => break,
+                            _ = tokio::time::sleep(Duration::from_millis(50)) => if seen.exists() { break },
+                        }
+                    }
+                })
+                .await;
+            });
+            // The runtime (the app) shuts down with ant still running.
+            drop(rt);
+        });
+        quit.join().unwrap();
+        assert!(started.exists(), "ant never started");
         for _ in 0..80 {
             if marker.exists() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        panic!("ant was killed before it finished renewing");
+        panic!("ant was killed when the runtime shut down");
     }
 
+    /// Two renewals never overlap, even when the first one fails.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_caller_that_goes_away_does_not_kill_a_renewal_either() {
-        let t = TestDir::new("pb-ant", "cancel");
-        let marker = t.join("saved");
-        let ant = fake_ant(&t, &format!("sleep 2; touch '{}'; echo {FAKE}", marker.display()));
-        // The caller's own deadline drops the future while ant is still running.
-        let r = tokio::time::timeout(Duration::from_millis(300), run_ant_in(&ant, "p5", env(), Duration::from_secs(30), Duration::from_secs(30))).await;
-        assert!(r.is_err(), "the caller was cancelled");
-        for _ in 0..80 {
-            if marker.exists() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        panic!("ant was killed when its caller went away");
+    async fn renewals_do_not_overlap() {
+        let t = TestDir::new("pb-ant", "serial");
+        let log = t.join("log");
+        let ant = fake_ant(&t, &format!("echo start >> '{0}'; sleep 1; echo end >> '{0}'; exit 1", log.display()));
+        let first = run(&ant, "p6", Duration::from_millis(200)).await.unwrap_err();
+        assert_eq!(first.to_string(), STILL_RENEWING);
+        let second = run(&ant, "p6", Duration::from_secs(10)).await.unwrap_err();
+        assert_eq!(second.to_string(), renew_error("p6"));
+        assert_eq!(lines(&log), ["start", "end", "start", "end"], "renewals must not overlap");
     }
 
+    /// K-4 (c): past the ceiling the owning task stops ant, and the next caller is told so, once.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_hung_ant_is_killed_after_the_reap_time() {
-        let t = TestDir::new("pb-ant", "hung2");
-        let marker = t.join("alive");
-        let ant = fake_ant(&t, &format!("sleep 3; touch '{}'", marker.display()));
-        let _ = run_ant_in(&ant, "p4", env(), Duration::from_millis(200), Duration::from_millis(500)).await.unwrap_err();
-        tokio::time::sleep(Duration::from_secs(4)).await;
-        assert!(!marker.exists(), "a hung ant must be killed after the reap time");
+    async fn past_the_ceiling_ant_is_stopped_and_the_next_caller_is_told() {
+        let t = TestDir::new("pb-ant", "ceiling");
+        let (marker, log) = (t.join("finished"), t.join("starts"));
+        let ant = fake_ant(&t, &format!("echo start >> '{}'; sleep 2; touch '{}'; echo {FAKE}", log.display(), marker.display()));
+        let ceiling = Duration::from_millis(300);
+        let first = run_c(&ant, "p7", Duration::from_millis(100), ceiling).await.unwrap_err();
+        assert_eq!(first.to_string(), STILL_RENEWING);
+        let second = run_c(&ant, "p7", Duration::from_secs(10), ceiling).await.unwrap_err();
+        assert_eq!(second.to_string(), stopped_error("p7"));
+        assert_eq!(lines(&log), ["start"], "telling the caller must not start ant again");
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(!marker.exists(), "ant must have been stopped at the ceiling");
+        // Told once: the next caller tries ant again.
+        let t2 = TestDir::new("pb-ant", "ceiling2");
+        let ant_ok = fake_ant(&t2, &format!("echo {FAKE}"));
+        assert_eq!(run_c(&ant_ok, "p7", Duration::from_secs(10), ceiling).await.unwrap().expose(), FAKE);
     }
 
     #[tokio::test]
