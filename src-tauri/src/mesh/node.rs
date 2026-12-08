@@ -2672,11 +2672,7 @@ impl Inner {
     async fn apply_ops(self: Arc<Self>, ops: Vec<Op>, upto: VersionVector) -> Result<()> {
         // A peer's provider delete must end this computer's ChatGPT sign-in (A4): the local registration is
         // captured before the row is deleted (it is local-only, so the synced ops never carry it).
-        let chatgpt_deletes: Vec<(String, String)> = ops
-            .iter()
-            .filter(|o| o.t == "providers" && o.c == sync::TOMBSTONE)
-            .filter_map(|o| self.db.chatgpt_registration(&o.k).ok().flatten().map(|r| (o.k.clone(), r)))
-            .collect();
+        let chatgpt_deletes = Self::chatgpt_deletes_to_sign_out(&self.db, &ops);
         let db = self.db.clone();
         let defaults = Defaults { data_dir: self.data_dir.clone() };
         let applied = tokio::task::spawn_blocking(move || {
@@ -2700,6 +2696,15 @@ impl Inner {
         // Other peers may lack these too.
         self.changed.send_modify(|v| *v += 1);
         Ok(())
+    }
+
+    /// The local ChatGPT registrations behind provider deletes in `ops`, read BEFORE they are applied: the
+    /// registration is a local-only column, so a synced tombstone never carries it.
+    fn chatgpt_deletes_to_sign_out(db: &Db, ops: &[Op]) -> Vec<(String, String)> {
+        ops.iter()
+            .filter(|o| o.t == "providers" && o.c == sync::TOMBSTONE)
+            .filter_map(|o| db.chatgpt_registration(&o.k).ok().flatten().map(|r| (o.k.clone(), r)))
+            .collect()
     }
 
     fn after_apply(&self, applied: &Applied) {
@@ -3895,5 +3900,27 @@ fn observer_fit(me: &str, m: Msg) -> Msg {
         Msg::Event { .. } => Msg::Event { name: rmt::EV_INDEX.into(), payload: Value::Null },
         // The remaining variants are small by construction (a reason, a ticket, a ping).
         other => other,
+    }
+}
+
+/// A4 wiring: the apply path captures a ChatGPT provider's local registration BEFORE the synced delete and
+/// signs it out afterwards. The helper's own behaviour is tested in desktop's chatgpt_login_tests; this pins
+/// the call in `apply_ops` so commenting it out cannot stay green.
+#[cfg(test)]
+mod chatgpt_delete_wiring {
+    #[test]
+    fn a_synced_provider_delete_captures_first_and_signs_out_after() {
+        let src = include_str!("node.rs");
+        let body = &src[src.find("async fn apply_ops(").unwrap()..];
+        let body = &body[..body.find("#[cfg(test)]\nmod chatgpt_delete_wiring").unwrap()];
+        let capture = body.find("chatgpt_deletes_to_sign_out(").expect("the registration is captured");
+        let apply = body.find("sync::apply(").expect("the ops are applied");
+        let sign_out = body.find("sign_out_deleted_registrations(").expect("the deleted row is signed out");
+        assert!(capture < apply, "captured before the row is deleted");
+        assert!(apply < sign_out, "signed out after the delete is known");
+        assert!(
+            body[sign_out.saturating_sub(200)..sign_out].contains("spawn"),
+            "off the apply path, so a slow sign-out cannot hold the sync"
+        );
     }
 }
