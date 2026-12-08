@@ -5275,11 +5275,17 @@ fn guard_login_term(id: &str) -> CmdResult<()> {
 
 /// The command that signs a provider on this computer in: the fixed login of its auth mode, built here from the
 /// stored provider (the window names only the provider), with the provider's own directory.
-fn provider_login_program(state: &AppState, provider_id: &str) -> anyhow::Result<terminal::Program> {
+fn provider_login_program(
+    state: &AppState,
+    provider_id: &str,
+) -> anyhow::Result<(terminal::Program, Option<anthropic_profile::LoginLease>)> {
     let (p, _) = state.db.get_provider(provider_id)?.ok_or_else(|| anyhow::anyhow!("provider not found"))?;
     match p.auth_mode {
         db::AuthMode::AnthropicProfile => {
-            anthropic_profile::login_program(p.anthropic_config_dir.as_deref(), p.anthropic_profile.as_deref())
+            let (dir, profile) = (p.anthropic_config_dir.as_deref(), p.anthropic_profile.as_deref());
+            // The profile is ours until the terminal ends: no renewal runs meanwhile (and none runs now).
+            let lease = anthropic_profile::begin_login(dir, profile)?;
+            Ok((anthropic_profile::login_program(dir, profile)?, Some(lease)))
         }
         db::AuthMode::ClaudeLogin => {
             let claude = code::agents::which("claude")
@@ -5289,7 +5295,7 @@ fn provider_login_program(state: &AppState, provider_id: &str) -> anyhow::Result
                 let dir = claude_auth::resolve_dir(p.claude_config_dir.as_deref())?;
                 env.push(("CLAUDE_CONFIG_DIR".to_owned(), dir.to_string_lossy().into_owned()));
             }
-            Ok(terminal::Program {
+            Ok((terminal::Program {
                 program: claude.to_string_lossy().into_owned(),
                 args: vec!["auth".into(), "login".into(), "--claudeai".into()],
                 env,
@@ -5300,7 +5306,7 @@ fn provider_login_program(state: &AppState, provider_id: &str) -> anyhow::Result
                     "CLAUDE_CODE_OAUTH_TOKEN".into(),
                     "ANTHROPIC_PROFILE".into(),
                 ],
-            })
+            }, None))
         }
         _ => anyhow::bail!("{} has no sign-in to run", p.name),
     }
@@ -5360,10 +5366,17 @@ async fn term_open(
         if session_id.is_some() || auth_method.is_some() {
             return Err(CmdError("a provider sign-in terminal takes no session".into()));
         }
-        let program = provider_login_program(state, &provider_id)?;
+        let (program, lease) = provider_login_program(state, &provider_id)?;
         // Not tied to a project: it runs in the home folder, whatever the window sent.
         let cwd = code::agents::home_dir().map(|h| h.to_string_lossy().into_owned()).unwrap_or(cwd);
-        let sink: terminal::TermSink = Arc::new(move |ev| on_event.send(ev));
+        // The profile stays claimed until the sign-in process exits (its Exit event), not only until the tab closes.
+        let hold = anthropic_profile::LoginHold::new(lease);
+        let sink: terminal::TermSink = Arc::new(move |ev| {
+            if matches!(ev, terminal::TermEvent::Exit { .. }) {
+                hold.release();
+            }
+            on_event.send(ev)
+        });
         return Ok(state.terminals.open_program(&id, &cwd, &program, cols, rows, sink)?);
     }
     if let Some(sid) = &session_id

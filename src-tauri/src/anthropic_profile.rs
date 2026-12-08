@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -66,6 +67,14 @@ fn renew_error(profile: &str) -> String {
     format!(
         "Not sent: the ant sign-in for profile \"{profile}\" has expired or was signed out. Run `ant auth login --profile {profile}` in a terminal, then try again."
     )
+}
+
+fn login_open_error(profile: &str) -> String {
+    format!("Not sent: a sign-in for profile \"{profile}\" is open in a Patchbay terminal. Finish or close it, then try again.")
+}
+
+fn renewing_error(profile: &str) -> String {
+    format!("ant is renewing the sign-in for profile \"{profile}\"; try again in a moment.")
 }
 
 const STILL_RENEWING: &str = "Not sent: ant is still renewing the sign-in; try again in a moment.";
@@ -180,12 +189,19 @@ impl std::fmt::Debug for AntToken {
 }
 
 static MEMO: StdMutex<BTreeMap<String, (Instant, AntToken)>> = StdMutex::new(BTreeMap::new());
-// shortcut: one lock for every profile, so Patchbay's own spawns never overlap; split per profile if more than one
-// is ever in use at once.
-static SPAWN: std::sync::LazyLock<Arc<tokio::sync::Mutex<()>>> = std::sync::LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
+/// One lock per credential identity (config directory + profile), held for the whole life of an `ant` that renews or
+/// signs in that profile: two renewals, or a renewal and a sign-in, never overlap. Entries are never removed (a
+/// handful of profiles at most).
+static LOCKS: StdMutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>> = StdMutex::new(BTreeMap::new());
 
+fn lock_for(key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    LOCKS.lock().unwrap_or_else(|e| e.into_inner()).entry(key.to_owned()).or_default().clone()
+}
+
+/// A credential's identity: its absolute config directory (`default` when the provider names none) and profile.
 fn memo_key(dir: Option<&str>, profile: &str) -> String {
-    format!("{}\n{profile}", dir.map(str::trim).unwrap_or(""))
+    let d = config_dir(dir).ok().flatten().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "default".to_owned());
+    format!("{d}\n{profile}")
 }
 
 fn memo_get(key: &str) -> Option<AntToken> {
@@ -226,16 +242,35 @@ pub async fn access_token(base_url: &str, dir: Option<&str>, profile: Option<&st
 /// Keys whose ant was stopped at the ceiling; the next caller is told once, then ant is tried again.
 static STOPPED: StdMutex<BTreeSet<String>> = StdMutex::new(BTreeSet::new());
 
-/// Run ant in a task of its own that holds the spawn lock until ant exits, and wait for it at most `wait`. A caller
-/// that times out or goes away leaves ant running (it may be renewing: killing it after the server spent the refresh
-/// token and before ant saved the new one would sign the profile out), and the next caller waits behind the lock
-/// instead of starting a second renewal. The token ant finishes with is remembered for that next caller. Only the
-/// owning task stops ant, after `ceiling`, and then the next caller is told so ([`stopped_error`]).
+/// Set when the caller that wanted a renewal is gone (timed out, or its future was dropped).
+struct Abandon(Arc<AtomicBool>);
+
+impl Drop for Abandon {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Run ant in a task of its own that holds the credential's lock until ant exits, and wait for it at most `wait`. A
+/// caller that times out or goes away leaves a running ant alone (it may be renewing: killing it after the server
+/// spent the refresh token and before ant saved the new one would sign the profile out), and the next caller waits
+/// behind the lock instead of starting a second renewal. A task still queued for the lock when its caller has gone
+/// does nothing when it gets it: no ant, and no claim on the stopped notice. The token ant finishes with is
+/// remembered for the next caller. Only the owning task stops ant, after `ceiling`, and then the next live caller
+/// is told so ([`stopped_error`]).
 async fn fetch(ant: PathBuf, name: String, key: String, env: Vec<(String, String)>, wait: Duration, ceiling: Duration) -> Result<AntToken> {
-    let lock = SPAWN.clone();
+    if LOGINS.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+        bail!(login_open_error(&name));
+    }
+    let lock = lock_for(&key);
     let profile = name.clone();
+    let gone = Arc::new(AtomicBool::new(false));
+    let _abandon = Abandon(gone.clone());
     let task = tokio::spawn(async move {
         let _one = lock.lock_owned().await;
+        if gone.load(Ordering::SeqCst) {
+            bail!(STILL_RENEWING);
+        }
         // A renewal that ran while this one waited has already stored its token, or was stopped.
         if let Some(t) = memo_get(&key) {
             return Ok(t);
@@ -259,6 +294,51 @@ async fn fetch(ant: PathBuf, name: String, key: String, env: Vec<(String, String
         Ok(Err(_)) => Err(anyhow!(renew_error(&name))),
         Err(_) => Err(anyhow!(STILL_RENEWING)),
     }
+}
+
+/// Credentials with a sign-in terminal open: token requests for them fail at once instead of waiting.
+static LOGINS: StdMutex<BTreeSet<String>> = StdMutex::new(BTreeSet::new());
+
+/// A sign-in terminal's claim on its profile: while it lives no renewal runs and none starts, and when it ends the
+/// remembered token (and any stopped notice) is dropped so the new sign-in is used at once.
+pub struct LoginLease {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    key: String,
+}
+
+impl Drop for LoginLease {
+    fn drop(&mut self) {
+        LOGINS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+        MEMO.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+        STOPPED.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+    }
+}
+
+/// A [`LoginLease`] the terminal's output sink holds: released when the sign-in process exits, not only when the
+/// tab is closed.
+pub struct LoginHold(StdMutex<Option<LoginLease>>);
+
+impl LoginHold {
+    pub fn new(lease: Option<LoginLease>) -> Self {
+        LoginHold(StdMutex::new(lease))
+    }
+
+    pub fn release(&self) {
+        drop(self.0.lock().unwrap_or_else(|e| e.into_inner()).take());
+    }
+}
+
+/// Claim the profile for `ant auth login`. Refused while a renewal (or another sign-in) is running.
+pub fn begin_login(dir: Option<&str>, profile: Option<&str>) -> Result<LoginLease> {
+    let name = profile_name(profile)?;
+    config_dir(dir)?;
+    let key = memo_key(dir, &name);
+    if LOGINS.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+        bail!(login_open_error(&name));
+    }
+    let guard = lock_for(&key).try_lock_owned().map_err(|_| anyhow!(renewing_error(&name)))?;
+    LOGINS.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone());
+    Ok(LoginLease { _guard: guard, key })
 }
 
 /// `ant auth print-credentials --profile <name> --access-token`, to the end, or `Ok(None)` if `ceiling` ran out and
@@ -601,6 +681,90 @@ mod tests {
         panic!("ant was killed when the runtime shut down");
     }
 
+    /// Codex round 2: a caller that timed out while queued leaves no task that starts ant later.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_caller_that_gave_up_while_queued_starts_no_ant() {
+        let t = TestDir::new("pb-ant", "queued");
+        let log = t.join("starts");
+        let ant = fake_ant(&t, &format!("echo start >> '{}'; sleep 1; exit 1", log.display()));
+        let w = Duration::from_millis(100);
+        assert_eq!(run(&ant, "p9", w).await.unwrap_err().to_string(), STILL_RENEWING);
+        assert_eq!(run(&ant, "p9", w).await.unwrap_err().to_string(), STILL_RENEWING, "queued, then gives up");
+        let third = run(&ant, "p9", Duration::from_secs(10)).await.unwrap_err();
+        assert_eq!(third.to_string(), renew_error("p9"));
+        assert_eq!(lines(&log), ["start", "start"], "the abandoned caller's task must not start ant");
+    }
+
+    /// One profile's slow ant does not hold up another profile.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn another_profile_is_not_held_up_by_a_slow_ant() {
+        let t = TestDir::new("pb-ant", "perkey");
+        let slow = fake_ant(&t, "sleep 3; echo never-a-token");
+        let t2 = TestDir::new("pb-ant", "perkey2");
+        let quick = fake_ant(&t2, &format!("echo {FAKE}"));
+        assert_eq!(run(&slow, "p10", Duration::from_millis(100)).await.unwrap_err().to_string(), STILL_RENEWING);
+        let start = Instant::now();
+        let got = run(&quick, "p11", Duration::from_secs(10)).await.unwrap();
+        assert_eq!(got.expose(), FAKE);
+        assert!(start.elapsed() < Duration::from_secs(2), "p11 waited for p10's ant");
+    }
+
+    /// Codex round 2: a sign-in and a renewal are serialized for the whole life of both.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sign_in_and_a_renewal_exclude_each_other() {
+        let t = TestDir::new("pb-ant", "login");
+        let log = t.join("starts");
+        let ant = fake_ant(&t, &format!("echo start >> '{}'; echo {FAKE}", log.display()));
+        let key = memo_key(None, "p12");
+        // A renewal that is running refuses a sign-in.
+        let slow_dir = TestDir::new("pb-ant", "login2");
+        let slow = fake_ant(&slow_dir, "sleep 1; echo never-a-token");
+        assert_eq!(run(&slow, "p12", Duration::from_millis(100)).await.unwrap_err().to_string(), STILL_RENEWING);
+        assert_eq!(begin_login(None, Some("p12")).err().unwrap().to_string(), renewing_error("p12"));
+        // Once it ends, the sign-in gets the profile.
+        let lease = loop {
+            match begin_login(None, Some("p12")) {
+                Ok(l) => break l,
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        };
+        assert_eq!(begin_login(None, Some("p12")).err().unwrap().to_string(), login_open_error("p12"), "one sign-in at a time");
+        // A token request fails at once (it does not wait 15 s) and starts no ant.
+        let asked = Instant::now();
+        assert_eq!(run(&ant, "p12", Duration::from_secs(15)).await.unwrap_err().to_string(), login_open_error("p12"));
+        assert!(asked.elapsed() < Duration::from_millis(500), "must fail fast");
+        assert!(lines(&log).is_empty(), "no ant may start during a sign-in");
+        // The sign-in ending drops what was remembered, so the new login is used.
+        MEMO.lock().unwrap().insert(key.clone(), (Instant::now(), AntToken("stale".into())));
+        STOPPED.lock().unwrap().insert(key.clone());
+        drop(lease);
+        assert!(memo_get(&key).is_none(), "a token from before the sign-in must not survive it");
+        assert!(!STOPPED.lock().unwrap().contains(&key), "a stopped notice must not survive it");
+        assert!(begin_login(None, Some("p12")).is_ok(), "released");
+    }
+
+    /// The hold the terminal's sink keeps lets go when the sign-in process exits.
+    #[test]
+    fn the_login_hold_is_released_by_the_exit_not_only_the_tab_closing() {
+        let hold = LoginHold::new(Some(begin_login(None, Some("p13")).unwrap()));
+        assert_eq!(begin_login(None, Some("p13")).err().unwrap().to_string(), login_open_error("p13"));
+        hold.release();
+        assert!(begin_login(None, Some("p13")).is_ok());
+        hold.release(); // twice is harmless
+    }
+
+    #[test]
+    fn a_credential_identity_is_its_absolute_dir_and_profile() {
+        assert_eq!(memo_key(None, "p"), "default\np");
+        assert_eq!(memo_key(Some("  "), "p"), "default\np");
+        let abs = if cfg!(windows) { "C:\\ant" } else { "/ant" };
+        assert_ne!(memo_key(Some(abs), "p"), memo_key(None, "p"));
+        assert_eq!(memo_key(Some(&format!(" {abs} ")), "p"), memo_key(Some(abs), "p"));
+    }
+
     /// Two renewals never overlap, even when the first one fails.
     #[cfg(unix)]
     #[tokio::test]
@@ -625,6 +789,9 @@ mod tests {
         let ceiling = Duration::from_millis(300);
         let first = run_c(&ant, "p7", Duration::from_millis(100), ceiling).await.unwrap_err();
         assert_eq!(first.to_string(), STILL_RENEWING);
+        // A caller that gave up while queued must not use up the notice, nor start ant.
+        let gone = run_c(&ant, "p7", Duration::from_millis(50), ceiling).await.unwrap_err();
+        assert_eq!(gone.to_string(), STILL_RENEWING);
         let second = run_c(&ant, "p7", Duration::from_secs(10), ceiling).await.unwrap_err();
         assert_eq!(second.to_string(), stopped_error("p7"));
         assert_eq!(lines(&log), ["start"], "telling the caller must not start ant again");
