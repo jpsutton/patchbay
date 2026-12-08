@@ -128,17 +128,22 @@ pub fn config_dir(setting: Option<&str>) -> Result<Option<PathBuf>> {
     Ok(Some(p.components().collect()))
 }
 
-/// Where ant keeps its profile files, for reading the workspace's display name only.
-fn credentials_dir(setting: Option<&str>) -> Option<PathBuf> {
+/// The directory ant actually uses for this setting: the provider's own, else `$ANTHROPIC_CONFIG_DIR`, else the
+/// platform default.
+fn base_dir(setting: Option<&str>) -> Option<PathBuf> {
     if let Some(d) = config_dir(setting).ok()? {
-        return Some(d.join("credentials"));
+        return Some(d);
     }
     let env = std::env::var("ANTHROPIC_CONFIG_DIR").ok().map(PathBuf::from).filter(|d| d.is_absolute());
-    let base = env.or_else(|| {
+    env.or_else(|| {
         let home = crate::claude_auth::home().ok()?;
         Some(if cfg!(windows) { home.join("AppData").join("Roaming").join("Anthropic") } else { home.join(".config").join("anthropic") })
-    })?;
-    Some(base.join("credentials"))
+    })
+}
+
+/// Where ant keeps its profile files, for reading the workspace's display name only.
+fn credentials_dir(setting: Option<&str>) -> Option<PathBuf> {
+    Some(base_dir(setting)?.join("credentials"))
 }
 
 /// `ant` on this computer. On Windows only `ant.exe`: a `.cmd`/`.bat` shim runs through `cmd.exe` with its own
@@ -198,9 +203,11 @@ fn lock_for(key: &str) -> Arc<tokio::sync::Mutex<()>> {
     LOCKS.lock().unwrap_or_else(|e| e.into_inner()).entry(key.to_owned()).or_default().clone()
 }
 
-/// A credential's identity: its absolute config directory (`default` when the provider names none) and profile.
+/// A credential's identity: the directory ant really uses (the default and `$ANTHROPIC_CONFIG_DIR` resolved, symlinks
+/// followed when the directory exists) and the profile, so an unset directory, the explicit default and an alias of
+/// it share one lock. shortcut: a case-insensitive filesystem path that differs only in case is not folded.
 fn memo_key(dir: Option<&str>, profile: &str) -> String {
-    let d = config_dir(dir).ok().flatten().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "default".to_owned());
+    let d = base_dir(dir).map(|p| std::fs::canonicalize(&p).unwrap_or(p).to_string_lossy().into_owned()).unwrap_or_else(|| "unknown".to_owned());
     format!("{d}\n{profile}")
 }
 
@@ -231,6 +238,10 @@ pub async fn access_token(base_url: &str, dir: Option<&str>, profile: Option<&st
     check_host(base_url)?;
     let name = profile_name(profile)?;
     let key = memo_key(dir, &name);
+    // Before the memo: during a sign-in the old account's remembered token must not be used either.
+    if LOGINS.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+        bail!(login_open_error(&name));
+    }
     if let Some(t) = memo_get(&key) {
         return Ok(t.expose().to_owned());
     }
@@ -757,12 +768,38 @@ mod tests {
     }
 
     #[test]
-    fn a_credential_identity_is_its_absolute_dir_and_profile() {
-        assert_eq!(memo_key(None, "p"), "default\np");
-        assert_eq!(memo_key(Some("  "), "p"), "default\np");
-        let abs = if cfg!(windows) { "C:\\ant" } else { "/ant" };
-        assert_ne!(memo_key(Some(abs), "p"), memo_key(None, "p"));
-        assert_eq!(memo_key(Some(&format!(" {abs} ")), "p"), memo_key(Some(abs), "p"));
+    fn a_credential_identity_is_the_directory_ant_really_uses_and_the_profile() {
+        let default = base_dir(None).expect("a default directory");
+        let default = default.to_string_lossy().into_owned();
+        assert_eq!(memo_key(None, "p"), memo_key(Some(&default), "p"), "unset and explicit default are one credential");
+        assert_eq!(memo_key(Some("  "), "p"), memo_key(None, "p"));
+        assert_eq!(memo_key(Some(&format!(" {default} ")), "p"), memo_key(None, "p"));
+        let other = if cfg!(windows) { "C:\\ant-other" } else { "/ant-other" };
+        assert_ne!(memo_key(Some(other), "p"), memo_key(None, "p"));
+        assert_ne!(memo_key(None, "p"), memo_key(None, "q"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_a_directory_is_the_same_credential() {
+        let t = TestDir::new("pb-ant", "alias");
+        let real = t.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = t.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(memo_key(Some(real.to_str().unwrap()), "p"), memo_key(Some(link.to_str().unwrap()), "p"));
+    }
+
+    /// Codex round 3: during a sign-in even a remembered token is not handed out.
+    #[tokio::test]
+    async fn a_remembered_token_is_not_used_while_a_sign_in_is_open() {
+        test_seed(None, "p14");
+        assert!(test_remembered(None, "p14"));
+        let lease = begin_login(None, Some("p14")).unwrap();
+        let e = access_token("https://api.anthropic.com/v1", None, Some("p14")).await.unwrap_err().to_string();
+        assert_eq!(e, login_open_error("p14"));
+        drop(lease);
+        assert!(!test_remembered(None, "p14"), "dropped with the sign-in");
     }
 
     /// Two renewals never overlap, even when the first one fails.
