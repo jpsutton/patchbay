@@ -43,12 +43,48 @@ fn not_signed_in() -> String {
 #[async_trait]
 pub trait AccessToken: Send + Sync {
     async fn access_token(&self) -> Result<String, AuthError>;
+    /// Whether this registration has a stored sign-in on this computer.
+    fn is_signed_in(&self) -> bool {
+        false
+    }
+    /// Ends the sign-in on this computer (marker first, then revoke and delete). Fakes script it.
+    async fn sign_out(&self) -> chatgpt_auth::SignOut {
+        chatgpt_auth::SignOut { accepted: 0, unconfirmed: 0, local_failure: None }
+    }
+    /// Start a sign-in: bind the loopback listener and build the browser URL.
+    async fn begin_sign_in(&self, _host_id: &str) -> Result<chatgpt_auth::SignIn, AuthError> {
+        Err(AuthError::Storage("this sign-in source cannot sign in".into()))
+    }
+    /// Exchange the callback and store the sign-in; the verified account label, if any.
+    async fn complete_sign_in(
+        &self,
+        _si: &chatgpt_auth::SignIn,
+        _cb: chatgpt_auth::Callback,
+    ) -> Result<Option<String>, AuthError> {
+        Err(AuthError::Storage("this sign-in source cannot sign in".into()))
+    }
 }
 
 #[async_trait]
 impl<V: chatgpt_auth::Vault + 'static> AccessToken for chatgpt_auth::Auth<V> {
     async fn access_token(&self) -> Result<String, AuthError> {
         chatgpt_auth::Auth::access_token(self).await
+    }
+    fn is_signed_in(&self) -> bool {
+        chatgpt_auth::Auth::is_signed_in(self)
+    }
+    async fn sign_out(&self) -> chatgpt_auth::SignOut {
+        chatgpt_auth::Auth::sign_out(self).await
+    }
+    async fn begin_sign_in(&self, host_id: &str) -> Result<chatgpt_auth::SignIn, AuthError> {
+        chatgpt_auth::Auth::begin_sign_in(self, host_id).await
+    }
+    async fn complete_sign_in(
+        &self,
+        si: &chatgpt_auth::SignIn,
+        cb: chatgpt_auth::Callback,
+    ) -> Result<Option<String>, AuthError> {
+        chatgpt_auth::Auth::complete_sign_in(self, si, cb).await
     }
 }
 
@@ -86,6 +122,18 @@ impl Registry {
         let a = make().await?;
         map.insert(registration.to_owned(), a.clone());
         Ok(a)
+    }
+
+    /// The `Auth` for `registration`, made once with this computer's OAuth endpoints (a test may install a fake).
+    pub async fn auth_for(&self, registration: &str, data_dir: &Path) -> Result<Arc<dyn AccessToken>, AuthError> {
+        let key = registration.to_owned();
+        let (registration, data_dir) = (registration.to_owned(), data_dir.to_path_buf());
+        self.auth(&key, || async move {
+            let endpoints = chatgpt_auth::discover().await?;
+            let auth = chatgpt_auth::Auth::new(chatgpt_auth::Keyring, registration.clone(), endpoints, data_dir);
+            Ok(Arc::new(auth) as Arc<dyn AccessToken>)
+        })
+        .await
     }
 
     /// The long-lived client for `provider`'s `cfg.model` at `cfg.effort`.
@@ -227,14 +275,7 @@ pub async fn chatgpt_bearer(
         return Err(not_signed_in());
     }
     let registration = db.chatgpt_registration(provider_id).map_err(|_| FENCED.to_owned())?.ok_or_else(not_signed_in)?;
-    let auth = registry
-        .auth(&registration, || async {
-            let endpoints = chatgpt_auth::discover().await?;
-            let auth = chatgpt_auth::Auth::new(chatgpt_auth::Keyring, registration.clone(), endpoints, data_dir.to_path_buf());
-            Ok(Arc::new(auth) as Arc<dyn AccessToken>)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+    let auth = registry.auth_for(&registration, data_dir).await.map_err(|e| e.to_string())?;
     let token = auth.access_token().await.map_err(|e| e.to_string())?;
     // A peer's change that landed while the token was fetched: the token is dropped unused.
     served_as_chosen(db, session_id, model_ref)?;
@@ -247,7 +288,26 @@ pub async fn chatgpt_bearer(
         }
         issued.insert(session_id.to_owned(), digest);
     }
-    Bearer::new(&token).map_err(|e| e.message)
+    issue(&token)
+}
+
+/// The one place a token becomes a `Bearer` (a static guard pins this).
+fn issue(token: &str) -> Result<Bearer, String> {
+    Bearer::new(token).map_err(|e| e.message)
+}
+
+/// The credential for a model list of `provider_id`: no session, so no fence and no `issued` digest (it must not
+/// poison a session's 401 retry). Only the desktop window's own list command calls this.
+#[cfg(feature = "desktop")]
+pub async fn chatgpt_bearer_for_discovery(registry: &Registry, db: &Db, data_dir: &Path, provider_id: &str) -> Result<Bearer, String> {
+    let (provider, _) = db.get_provider(provider_id).map_err(|_| FENCED.to_owned())?.ok_or_else(not_signed_in)?;
+    if provider.auth_mode != AuthMode::ChatgptLogin {
+        return Err(not_signed_in());
+    }
+    let registration = db.chatgpt_registration(provider_id).map_err(|_| FENCED.to_owned())?.ok_or_else(not_signed_in)?;
+    let auth = registry.auth_for(&registration, data_dir).await.map_err(|e| e.to_string())?;
+    let token = auth.access_token().await.map_err(|e| e.to_string())?;
+    issue(&token)
 }
 
 /// The window's ChatGPT choice and the stored model, read together (one query), against the model served.
@@ -260,6 +320,47 @@ fn served_as_chosen(db: &Db, session_id: &str, model_ref: &str) -> Result<(), St
         return Err(FENCED.to_owned());
     }
     Ok(())
+}
+
+/// Ends `provider_id`'s ChatGPT sign-in on this computer before its row is deleted (A4). `None` when the row is not
+/// a ChatGPT sign-in or has no registration here. A mesh peer's delete calls the same path for the local row.
+pub async fn sign_out_provider(
+    registry: &Registry,
+    db: &Db,
+    data_dir: &Path,
+    provider_id: &str,
+) -> Result<Option<chatgpt_auth::SignOut>, String> {
+    let (provider, _) = db.get_provider(provider_id).map_err(|e| e.to_string())?.ok_or_else(|| "provider not found".to_owned())?;
+    if provider.auth_mode != AuthMode::ChatgptLogin {
+        return Ok(None);
+    }
+    let Some(registration) = db.chatgpt_registration(provider_id).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let auth = registry.auth_for(&registration, data_dir).await.map_err(|e| e.to_string())?;
+    Ok(Some(auth.sign_out().await))
+}
+
+/// After a synced provider delete: end each captured registration's sign-in whose row is now gone (A4). A row that
+/// still exists (a concurrent local re-create) is left alone. Runs off the apply path; a failure is logged, never silent.
+pub async fn sign_out_deleted_registrations(db: &Db, data_dir: &Path, deleted: Vec<(String, String)>) {
+    let registry = registry(data_dir);
+    for (provider_id, registration) in deleted {
+        if db.get_provider(&provider_id).ok().flatten().is_some() {
+            continue;
+        }
+        let auth = match registry.auth_for(&registration, data_dir).await {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::warn!("ChatGPT sign-out after a synced provider delete could not run: {e}");
+                continue;
+            }
+        };
+        let out = auth.sign_out().await;
+        if out.unconfirmed > 0 || out.local_failure.is_some() {
+            tracing::warn!("ChatGPT sign-out after a synced provider delete: {}", out.message());
+        }
+    }
 }
 
 /// The agent's per-request credential for one session and provider.
@@ -1061,6 +1162,41 @@ mod tests {
 
     // ---- guards ----
 
+    /// `issue` is the only `Bearer::new` site; only the two credential functions call it; and the sessionless
+    /// discovery one is called only from the desktop window's command.
+    #[test]
+    fn one_bearer_site_and_discovery_only_from_the_window() {
+        let src = include_str!("chatgpt_fence.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
+        let body = |start: &str| {
+            let from = src.find(start).unwrap();
+            let rest = &src[from..];
+            rest[..rest.find("\n}\n").unwrap()].to_owned()
+        };
+        assert_eq!(src.matches("Bearer::new(").count(), 1, "one Bearer::new site");
+        assert_eq!(body("fn issue(").matches("Bearer::new(").count(), 1, "and it is inside issue");
+        let callers: Vec<&str> =
+            src.lines().filter(|l| l.contains("issue(") && !l.trim_start().starts_with("fn issue")).collect();
+        assert_eq!(callers.len(), 2, "{callers:?}");
+        assert!(body("pub async fn chatgpt_bearer(").contains("issue("));
+        let discovery = body("pub async fn chatgpt_bearer_for_discovery(");
+        assert!(discovery.contains("issue("));
+        assert!(!discovery.contains("issued"), "never poisons a session's 401 digest");
+        assert!(!discovery.contains("session_id"), "never session-bound");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for f in walk(&root) {
+            let text = std::fs::read_to_string(&f).unwrap();
+            let rel = f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+            if rel == "chatgpt_fence.rs" {
+                assert_eq!(text.split("#[cfg(test)]\nmod tests").next().unwrap().matches("chatgpt_bearer_for_discovery").count(), 1, "{rel}");
+            } else if rel == "desktop.rs" {
+                let main = text.split("#[cfg(test)]\nmod chatgpt_login_tests").next().unwrap();
+                assert_eq!(main.matches("chatgpt_bearer_for_discovery").count(), 1, "{rel}");
+            } else {
+                assert!(!text.contains("chatgpt_bearer_for_discovery"), "{rel}");
+            }
+        }
+    }
+
     /// The `test-origin` feature (a 127.0.0.1 ChatgptClient) is enabled only from a [dev-dependencies] table.
     #[test]
     fn test_origin_feature_only_in_dev_dependencies() {
@@ -1099,7 +1235,9 @@ mod tests {
             let rel = f.to_string_lossy().replace('\\', "/");
             let n = text.matches(&[".complete", "(&bearer"].concat()).count();
             assert_eq!(n, if rel.ends_with("patchbay-agent/src/host.rs") { 2 } else { 0 }, "{rel}");
-            assert!(!text.contains(&[".list_models", "(&"].concat()), "{rel}: list_models is PR C's");
+            // The plan's model list is called only by the desktop window's own command (PR C).
+            let lists = text.matches(&[".list_models", "(&"].concat()).count();
+            assert_eq!(lists, if rel.ends_with("src-tauri/src/desktop.rs") { 1 } else { 0 }, "{rel}");
         }
         // Subagents, web page reading and cache keep-warm take the plain client only through `background()`.
         for f in ["subagent.rs", "tools/web.rs", "cache.rs"] {

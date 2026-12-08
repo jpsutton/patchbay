@@ -2670,6 +2670,13 @@ impl Inner {
     }
 
     async fn apply_ops(self: Arc<Self>, ops: Vec<Op>, upto: VersionVector) -> Result<()> {
+        // A peer's provider delete must end this computer's ChatGPT sign-in (A4): the local registration is
+        // captured before the row is deleted (it is local-only, so the synced ops never carry it).
+        let chatgpt_deletes: Vec<(String, String)> = ops
+            .iter()
+            .filter(|o| o.t == "providers" && o.c == sync::TOMBSTONE)
+            .filter_map(|o| self.db.chatgpt_registration(&o.k).ok().flatten().map(|r| (o.k.clone(), r)))
+            .collect();
         let db = self.db.clone();
         let defaults = Defaults { data_dir: self.data_dir.clone() };
         let applied = tokio::task::spawn_blocking(move || {
@@ -2684,6 +2691,12 @@ impl Inner {
             return Ok(());
         }
         self.after_apply(&applied);
+        if !chatgpt_deletes.is_empty() {
+            let (db, data_dir) = (self.db.clone(), self.data_dir.clone());
+            crate::api::spawn(async move {
+                crate::chatgpt_fence::sign_out_deleted_registrations(&db, &data_dir, chatgpt_deletes).await;
+            });
+        }
         // Other peers may lack these too.
         self.changed.send_modify(|v| *v += 1);
         Ok(())
