@@ -327,6 +327,10 @@ pub fn wire_format(kind: &ProviderKind) -> WireFormat {
 /// Whether the provider's own web search can be offered to this model: only the vendors' own
 /// endpoints have one, not other servers that speak the same wire format.
 pub fn native_web_search(r: &Resolved) -> bool {
+    // No hosted tools on the ChatGPT plan route in v1.
+    if r.auth == Auth::ChatgptLogin {
+        return false;
+    }
     let url = r.provider.base_url.to_ascii_lowercase();
     match r.provider.kind {
         ProviderKind::Anthropic => r.auth == Auth::ClaudeLogin || url.contains("api.anthropic.com"),
@@ -343,6 +347,9 @@ pub enum Auth {
     ClaudeLogin,
     GrokLogin,
     AntigravityLogin,
+    /// Patchbay's own Sign in with ChatGPT. Never yields a key here: only `chatgpt_fence::chatgpt_bearer` reaches
+    /// the token, per request, for a fenced session's own turn.
+    ChatgptLogin,
 }
 
 /// A provider's extra request headers and query parameters, with their values. The values are
@@ -574,10 +581,11 @@ pub fn resolve(db: &Db, model_ref: &str) -> Result<Resolved> {
         AuthMode::ClaudeLogin => Auth::ClaudeLogin,
         AuthMode::GrokLogin => Auth::GrokLogin,
         AuthMode::AntigravityLogin => Auth::AntigravityLogin,
+        AuthMode::ChatgptLogin => Auth::ChatgptLogin,
         AuthMode::ApiKey => Auth::Key,
     };
     let key = match auth {
-        Auth::ClaudeLogin | Auth::GrokLogin | Auth::AntigravityLogin => None,
+        Auth::ClaudeLogin | Auth::GrokLogin | Auth::AntigravityLogin | Auth::ChatgptLogin => None,
         Auth::Key => load_key(&provider.id, inline.as_deref()),
     };
     // Only a provider that has extras touches the keyring for them.
@@ -612,6 +620,9 @@ pub async fn ensure_token(resolved: &mut Resolved) -> Result<()> {
             resolved.key = Some(auth.access_token.clone());
             resolved.antigravity = Some(auth);
         }
+        // No key, ever, and no fallback: background and generic callers (titles, speech, chat, discovery,
+        // other agents) stop here. The native agent's own turn goes through `chatgpt_fence::chatgpt_bearer`.
+        Auth::ChatgptLogin => return Err(anyhow!(crate::chatgpt_fence::BACKGROUND)),
         Auth::Key => {}
     }
     Ok(())
@@ -705,6 +716,23 @@ pub fn agent_cache_ttl(r: &Resolved) -> patchbay_llm::CacheTtl {
 }
 
 pub fn llm_config(r: &Resolved) -> Result<patchbay_llm::Config> {
+    // A ChatGPT login has no generic client: only the agent's ChatGPT path (`chatgpt_config`) is allowed.
+    if r.auth == Auth::ChatgptLogin {
+        return Err(anyhow!(crate::chatgpt_fence::BACKGROUND));
+    }
+    llm_config_any(r)
+}
+
+/// The settings a ChatGPT login's `ChatgptClient` takes (model, effort, retries, timeouts); it ignores the
+/// base URL and key and refuses anything its route rejects.
+pub fn chatgpt_config(r: &Resolved) -> Result<patchbay_llm::Config> {
+    if r.auth != Auth::ChatgptLogin {
+        return Err(anyhow!("not a ChatGPT sign-in provider"));
+    }
+    llm_config_any(r)
+}
+
+fn llm_config_any(r: &Resolved) -> Result<patchbay_llm::Config> {
     // Recheck at the last boundary: callers can also construct/modify Resolved directly.
     r.model.validate_params(wire_format(&r.provider.kind))?;
     let mut cfg = patchbay_llm::Config::new(
@@ -722,8 +750,7 @@ pub fn llm_config(r: &Resolved) -> Result<patchbay_llm::Config> {
             }
             Auth::Key => cfg.auth = AuthScheme::XApiKey,
             // A Claude login on an Anthropic provider only; a Grok login never reaches here.
-            Auth::GrokLogin => {}
-            Auth::AntigravityLogin => {}
+            Auth::GrokLogin | Auth::AntigravityLogin | Auth::ChatgptLogin => {}
         }
     }
     if r.auth == Auth::GrokLogin {

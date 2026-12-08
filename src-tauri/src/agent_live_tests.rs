@@ -162,7 +162,7 @@ fn live(kind: AgentKind) {
     // Switch to another model; it should be persisted and reselected after a restart.
     let other = available.iter().find(|m| **m != current).cloned();
     if let Some(other) = &other {
-        rt.block_on(run.manager.set_model(&run.session_id, other.clone())).unwrap();
+        rt.block_on(run.manager.set_model(&run.session_id, other.clone(), false)).unwrap();
         run.db.set_code_session_agent_model(&run.session_id, other).unwrap();
     }
 

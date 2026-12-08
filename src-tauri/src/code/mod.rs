@@ -673,9 +673,11 @@ impl CodeManager {
         rx.await.map_err(|_| anyhow!("agent stopped"))?
     }
 
-    pub async fn set_model(&self, code_session_id: &str, model_id: String) -> Result<()> {
+    /// `exclusive`: refused by the agent's loop while a turn runs or anything is queued or steered (a switch to a
+    /// ChatGPT sign-in, pb-20261121-04).
+    pub async fn set_model(&self, code_session_id: &str, model_id: String, exclusive: bool) -> Result<()> {
         let (reply, rx) = oneshot::channel();
-        self.send(code_session_id, AgentCmd::SetModel { model_id, reply })?;
+        self.send(code_session_id, AgentCmd::SetModel { model_id, exclusive, reply })?;
         rx.await.map_err(|_| anyhow!("agent stopped"))?
     }
 

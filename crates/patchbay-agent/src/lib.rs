@@ -36,4 +36,4 @@ pub use history::{HistoryWindow, history_window};
 pub use store::sessions_dir;
 pub use tools::{LinkReader, OsLinks, foreign_location, foreign_target, foreign_target_with, resolve_for_open};
 pub use tools::web::{brave_search, web_search_spec};
-pub use host::{ClaudeConfig, DEFAULT_MAX_STEPS, Host, Limits, ModelClient, ModelInfo, Settings};
+pub use host::{BearerSource, CHATGPT_OWN_TURNS_ONLY, CHATGPT_PLAN_LIMIT, Chatgpt, ClaudeConfig, DEFAULT_MAX_STEPS, Host, Limits, ModelClient, ModelInfo, Settings};

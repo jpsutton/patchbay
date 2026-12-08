@@ -95,10 +95,17 @@ fn opencode(db: &Db, model_ref: &str) -> Result<Setup> {
     let (default_provider, _) = db.get_provider(&default.provider_id)?
         .ok_or_else(|| anyhow!("provider for selected model missing"))?;
     default.validate_params(providers::wire_format(&default_provider.kind))?;
+    if default_provider.auth_mode == crate::db::AuthMode::ChatgptLogin {
+        return Err(anyhow!(crate::chatgpt_fence::BACKGROUND));
+    }
     let models = db.list_models()?;
     let mut provider = Map::new();
     let mut env = Vec::new();
     for (i, (p, inline)) in db.list_providers()?.into_iter().enumerate() {
+        // Never exported: a ChatGPT plan sign-in serves only Patchbay's own agent (pb-20261121-04).
+        if p.auth_mode == crate::db::AuthMode::ChatgptLogin {
+            continue;
+        }
         let mut entries = Map::new();
         for m in models.iter().filter(|m| m.provider_id == p.id && exportable(m, &p.kind)) {
             let mut e = json!({ "name": m.display_name });

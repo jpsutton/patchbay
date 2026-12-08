@@ -773,7 +773,7 @@ impl TeamsDb {
     }
 
     /// The live team membership of a session, if any (archived teams don't count).
-    fn membership(&self, session_id: &str) -> Result<Option<(Team, Member)>> {
+    pub(crate) fn membership(&self, session_id: &str) -> Result<Option<(Team, Member)>> {
         let team_id: Option<String> = self
             .0
             .query_row(

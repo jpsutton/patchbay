@@ -1212,6 +1212,11 @@ fn apply_row(conn: &Connection, t: &Table, k: &str, ops: &[&Op], defaults: &dyn 
             &format!("UPDATE {} SET {} WHERE {}", t.name, sets.join(", "), wh.join(" AND ")),
             params_from_iter(vals.iter()),
         )?;
+        // pb-20261121-04: a peer's model change voids this window's ChatGPT choice, in the same write, so a peer can
+        // never select the plan, not even by switching away and back.
+        if t.name == "code_sessions" && winners.iter().any(|o| o.c == "model_ref") {
+            conn.execute("UPDATE code_sessions SET chatgpt_model_ref = NULL WHERE id = ?1", [k])?;
+        }
     } else {
         let cells: HashMap<String, Value> = winners.iter().map(|o| (o.c.clone(), o.v.clone())).collect();
         let mut cols: Vec<String> = t.pk.iter().map(|c| (*c).to_owned()).collect();
@@ -1556,6 +1561,50 @@ mod tests {
                 Vec::new()
             }
         }
+    }
+
+    /// pb-20261121-04: a ChatGPT sign-in's registration and the window's local-start marker never leave this computer;
+    /// the row that arrives elsewhere is "not signed in here" and not a local start.
+    #[test]
+    fn chatgpt_registration_and_local_start_stay_local() {
+        let (a, b) = (temp_db(), temp_db());
+        let p = crate::db::Provider {
+            id: "p-cg".into(),
+            name: "ChatGPT".into(),
+            kind: crate::db::ProviderKind::OpenaiResponses,
+            base_url: "https://api.openai.com/v1".into(),
+            has_key: false,
+            auth_mode: crate::db::AuthMode::ChatgptLogin,
+            claude_config_dir: None,
+            grok_home: None,
+            gemini_home: None,
+        };
+        a.upsert_provider(&p, None).unwrap();
+        a.set_chatgpt_registration("p-cg", Some("reg-secret-local-id")).unwrap();
+        let s = a.create_code_session_marked("/tmp", Some("m-cg"), "patchbay", "default", true, Some("m-cg")).unwrap();
+        let ops = a.with_conn(|x| ops_since(x, &VersionVector::new(), 1000)).unwrap().ops;
+        assert!(ops.iter().any(|o| o.t == "providers") && ops.iter().any(|o| o.t == "code_sessions"), "both rows synced");
+        for o in &ops {
+            assert!(o.c != "chatgpt_registration_id" && o.c != "chatgpt_local_start" && o.c != "chatgpt_model_ref", "{o:?}");
+            assert!(!o.v.to_string().contains("reg-secret-local-id"), "{o:?}");
+        }
+        b.with_conn(|x| apply(x, &ops, &AttDefaults)).unwrap();
+        assert_eq!(b.get_provider("p-cg").unwrap().unwrap().0.auth_mode, crate::db::AuthMode::ChatgptLogin);
+        assert_eq!(b.chatgpt_registration("p-cg").unwrap(), None, "not signed in there");
+        assert!(!b.chatgpt_provenance(&s.id).unwrap().unwrap().0, "not a local start there");
+        assert_eq!(b.chatgpt_models(&s.id).unwrap().unwrap().0, None, "not chosen there");
+        // A peer's model change comes back: the row's model_ref follows it, the local choice does not.
+        b.update_code_session(&s.id, None, None, Some("m-other")).unwrap();
+        let back = ops_for(&b, &a);
+        a.with_conn(|x| apply(x, &back, &AttDefaults)).unwrap();
+        assert_eq!(a.get_code_session(&s.id).unwrap().unwrap().model_ref.as_deref(), Some("m-other"));
+        assert_eq!(a.chatgpt_models(&s.id).unwrap().unwrap().0, None, "a peer's model change voids the local choice");
+        // ...even when it switches back: only the window sets it again.
+        b.update_code_session(&s.id, None, None, Some("m-cg")).unwrap();
+        let back = ops_for(&b, &a);
+        a.with_conn(|x| apply(x, &back, &AttDefaults)).unwrap();
+        assert_eq!(a.get_code_session(&s.id).unwrap().unwrap().model_ref.as_deref(), Some("m-cg"));
+        assert_eq!(a.chatgpt_models(&s.id).unwrap().unwrap().0, None, "a peer never sets it");
     }
 
     #[test]

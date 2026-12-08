@@ -488,7 +488,7 @@ async fn check(session: &Arc<Session>, model_id: &str, goal: &mut Goal, cancel: 
     system.push(SystemBlock::new(p.msg("goal_check_system", &[])));
     let request = Request { system, messages: vec![Message::user(evidence(&goal.objective, &messages, &todos))], ..Default::default() };
     let mut timer = ReqTimer::start();
-    let result = mc.client.complete(&request, cancel, |ev| timer.event(&ev)).await;
+    let result = mc.complete(&request, cancel, |ev| timer.event(&ev)).await;
     session.store.append(&Entry::Req(timer.finish(&mc.client.config, Some("goal"), &result)));
     let response = result.map_err(|e| if e.cancelled { "cancelled".to_owned() } else { e.to_string() })?;
     if let Some(u) = response.usage {

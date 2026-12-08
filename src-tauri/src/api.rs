@@ -24,6 +24,22 @@ pub enum Caller {
     Web,
 }
 
+tokio::task_local! {
+    static CALLER: Caller;
+}
+
+/// Who called the command this task is running, or `None` off a command (mesh RPC, scheduler, teams, any
+/// spawned task). Read by the ChatGPT fence: only `Desktop` is this computer's user at the Patchbay window.
+pub fn caller() -> Option<Caller> {
+    CALLER.try_with(|c| *c).ok()
+}
+
+/// Run `f` as if `caller` had sent the command (tests only).
+#[cfg(test)]
+pub async fn as_caller<T>(caller: Caller, f: impl std::future::Future<Output = T>) -> T {
+    CALLER.scope(caller, f).await
+}
+
 /// Why `caller` may not run `cmd`, or `None`. Browser access (pairing, devices, listener) is the
 /// desktop window's alone: a paired browser must not mint devices, read the pairing secret or
 /// rebind the listener.
@@ -119,13 +135,16 @@ macro_rules! commands {
             }
             // A browser reads a session's pictures only from inside its folder (pb-20261203-06).
             let cmd = if caller == Caller::Web && cmd == "code_session_image" { "code_session_image_web" } else { cmd };
-            match cmd {
-                $(stringify!($name) => {
-                    let r = $name(state, $(arg(&mut args, stringify!($a), chans)?),*).await?;
-                    Ok(serde_json::to_value(r)?)
-                })*
-                other => Err(CmdError(format!("unknown command {other}"))),
-            }
+            CALLER.scope(caller, async move {
+                match cmd {
+                    $(stringify!($name) => {
+                        let r = $name(state, $(arg(&mut args, stringify!($a), chans)?),*).await?;
+                        Ok(serde_json::to_value(r)?)
+                    })*
+                    other => Err(CmdError(format!("unknown command {other}"))),
+                }
+            })
+            .await
         }
     };
 }
