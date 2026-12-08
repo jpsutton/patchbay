@@ -313,7 +313,7 @@ mod tests {
                 auth_mode: mode,
                 claude_config_dir: None,
                 grok_home: None,
-                gemini_home: None,
+                gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
             };
             db.upsert_provider(&p, None).unwrap();
         }

@@ -416,7 +416,7 @@ mod tests {
             base_url: "http://x".into(),
             has_key: false,
             auth_mode: Default::default(),
-            claude_config_dir: None, grok_home: None, gemini_home: None,
+            claude_config_dir: None, grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
         };
         a.upsert_provider(&p, None).unwrap();
         ka.set("prov1", "sk-secret");
@@ -447,7 +447,7 @@ mod tests {
             base_url: "http://x".into(),
             has_key: false,
             auth_mode: Default::default(),
-            claude_config_dir: None, grok_home: None, gemini_home: None,
+            claude_config_dir: None, grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
         };
         db.upsert_provider(&p, None).unwrap();
     }
@@ -655,7 +655,7 @@ mod tests {
             base_url: "http://x".into(),
             has_key: false,
             auth_mode: Default::default(),
-            claude_config_dir: None, grok_home: None, gemini_home: None,
+            claude_config_dir: None, grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
         };
         b.upsert_provider(&p, Some("sk-inline")).unwrap(); // no keyring: the key lives in the database
         write_marker(&b, "prov1", 1).unwrap();

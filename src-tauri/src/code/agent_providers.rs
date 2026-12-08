@@ -71,7 +71,14 @@ fn claude_code(db: &Db, model_ref: &str) -> Result<Setup> {
     let base = base.strip_suffix("/v1").unwrap_or(&base).to_owned();
     let model = r.model.model_id;
     let mut env = vec![("ANTHROPIC_BASE_URL".to_owned(), base)];
-    if let Some(key) = r.key {
+    let mut env_remove = vec!["ANTHROPIC_AUTH_TOKEN".to_owned()];
+    if r.auth == providers::Auth::AnthropicProfile {
+        // Claude Code signs in with the profile itself (and renews it), once the profile is named; any key or
+        // token in the environment would win over it.
+        let p = &r.provider;
+        env.extend(crate::anthropic_profile::claude_code_env(p.anthropic_config_dir.as_deref(), p.anthropic_profile.as_deref())?);
+        env_remove = crate::anthropic_profile::COMPETING_ENV.iter().map(|v| (*v).to_owned()).collect();
+    } else if let Some(key) = r.key {
         env.push(("ANTHROPIC_API_KEY".to_owned(), key));
     }
     for var in [
@@ -85,7 +92,7 @@ fn claude_code(db: &Db, model_ref: &str) -> Result<Setup> {
         env.push((var.to_owned(), model.clone()));
     }
     // A bearer token from the user's environment would win over the key.
-    Ok(Setup { config: Map::new(), env, env_remove: vec!["ANTHROPIC_AUTH_TOKEN".into()] })
+    Ok(Setup { config: Map::new(), env, env_remove })
 }
 
 /// Every Patchbay provider and model as OpenCode providers, with `model_ref` the default.
@@ -98,12 +105,19 @@ fn opencode(db: &Db, model_ref: &str) -> Result<Setup> {
     if default_provider.auth_mode == crate::db::AuthMode::ChatgptLogin {
         return Err(anyhow!(crate::chatgpt_fence::BACKGROUND));
     }
+    if default_provider.auth_mode == crate::db::AuthMode::AnthropicProfile {
+        bail!(
+            "{} signs in with an Anthropic profile, whose short-lived token OpenCode and Kilo cannot renew. Pick another model in Settings → Coding agents.",
+            default_provider.name
+        );
+    }
     let models = db.list_models()?;
     let mut provider = Map::new();
     let mut env = Vec::new();
     for (i, (p, inline)) in db.list_providers()?.into_iter().enumerate() {
         // Never exported: a ChatGPT plan sign-in serves only Patchbay's own agent (pb-20261121-04).
-        if p.auth_mode == crate::db::AuthMode::ChatgptLogin {
+        // Nor an Anthropic profile: its token is short-lived, and these agents could not renew it.
+        if matches!(p.auth_mode, crate::db::AuthMode::ChatgptLogin | crate::db::AuthMode::AnthropicProfile) {
             continue;
         }
         let mut entries = Map::new();
@@ -156,7 +170,7 @@ mod tests {
             ("fw", ProviderKind::OpenaiChat, "https://api.fireworks.ai/inference/v1/"),
             ("ant", ProviderKind::Anthropic, "https://api.anthropic.com/v1"),
         ] {
-            let p = Provider { id: id.into(), name: id.to_uppercase(), kind, base_url: url.into(), has_key: true, auth_mode: Default::default(), claude_config_dir: None, grok_home: None, gemini_home: None, };
+            let p = Provider { id: id.into(), name: id.to_uppercase(), kind, base_url: url.into(), has_key: true, auth_mode: Default::default(), claude_config_dir: None, grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None, };
             db.upsert_provider(&p, Some(&format!("key-{id}"))).unwrap();
         }
         for (id, provider, model, cw, out) in [

@@ -1577,7 +1577,7 @@ mod tests {
             auth_mode: crate::db::AuthMode::ChatgptLogin,
             claude_config_dir: None,
             grok_home: None,
-            gemini_home: None,
+            gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
         };
         a.upsert_provider(&p, None).unwrap();
         a.set_chatgpt_registration("p-cg", Some("reg-secret-local-id")).unwrap();

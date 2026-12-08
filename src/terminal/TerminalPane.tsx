@@ -35,19 +35,22 @@ function cssVar(name: string): string {
 
 /**
  * A terminal for session `id`, on the computer that runs it: the user's shell, or with
- * `authMethod` the agent's sign-in command for that method, which `onExit` hears end.
+ * `authMethod` the agent's sign-in command for that method, which `onExit` hears end. With
+ * `loginProvider` instead, `id` names no session: the terminal runs that provider's sign-in here.
  */
 export function TerminalPane({
   id,
   cwd,
   visible,
   authMethod,
+  loginProvider,
   onExit,
 }: {
   id: string;
   cwd: string;
   visible: boolean;
   authMethod?: string;
+  loginProvider?: string;
   onExit?: (code: number | null) => void;
 }) {
   const host = useRef<HTMLDivElement>(null);
@@ -98,7 +101,8 @@ export function TerminalPane({
     // Local echo, for shells far enough away that typing lags. Sign-in terminals may ask for
     // secrets, so they never guess.
     const echo = useStore.getState().prefs.terminalLocalEcho;
-    const typeAhead = authMethod || echo === "off" ? null : new TypeAheadAddon({ threshold: echo === "on" ? 0 : 30 });
+    const signIn = !!(authMethod || loginProvider);
+    const typeAhead = signIn || echo === "off" ? null : new TypeAheadAddon({ threshold: echo === "on" ? 0 : 30 });
     if (typeAhead) term.loadAddon(typeAhead);
     term.open(el);
     try {
@@ -106,7 +110,7 @@ export function TerminalPane({
     } catch {
       /* hidden */
     }
-    const termId = authMethod ? `auth-${id}` : `term-${id}`;
+    const termId = loginProvider ? `login-${loginProvider}` : authMethod ? `auth-${id}` : `term-${id}`;
     let closed = false;
     // Bumped per spawn, so a replaced shell's late events are ignored.
     let gen = 0;
@@ -132,7 +136,7 @@ export function TerminalPane({
             }
             else {
               const how = e.code != null ? ` with code ${e.code}` : "";
-              if (authMethod) {
+              if (signIn) {
                 term.write(`\r\n\x1b[2m[process exited${how}]\x1b[0m\r\n`);
                 onExitRef.current?.(e.code);
               } else {
@@ -141,8 +145,9 @@ export function TerminalPane({
               }
             }
           },
-          id,
+          loginProvider ? undefined : id,
           authMethod,
+          loginProvider,
         )
         .then(() => {
           if (mine !== gen || shell !== "starting") return;
@@ -153,7 +158,7 @@ export function TerminalPane({
         .catch((err) => {
           if (closed || mine !== gen) return;
           term.write(`\x1b[31m${String(err)}\x1b[0m\r\n`);
-          if (authMethod) onExitRef.current?.(null);
+          if (signIn) onExitRef.current?.(null);
           else shell = "exited";
         });
     };
@@ -187,7 +192,7 @@ export function TerminalPane({
       termRef.current = null;
       fitRef.current = null;
     };
-  }, [id, cwd, authMethod]);
+  }, [id, cwd, authMethod, loginProvider]);
 
   useEffect(() => {
     if (visible)

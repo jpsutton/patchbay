@@ -2746,7 +2746,7 @@ async fn phone_chat_runs_on_the_picked_computer() {
         base_url: "http://127.0.0.1:9/v1".into(),
         has_key: true,
             auth_mode: Default::default(),
-            claude_config_dir: None, grok_home: None, gemini_home: None,
+            claude_config_dir: None, grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
         };
     db.upsert_provider(&prov, Some("k")).unwrap();
     let model = db::Model {
@@ -2821,7 +2821,7 @@ async fn manual_phone_gateway() {
         base_url: std::env::var("PATCHBAY_MOCK_URL").unwrap_or_else(|_| "http://127.0.0.1:8765/v1".into()),
         has_key: true,
             auth_mode: Default::default(),
-            claude_config_dir: None, grok_home: None, gemini_home: None,
+            claude_config_dir: None, grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
         };
     db.upsert_provider(&p, Some("mock-key")).unwrap();
     for (id, model) in [("m-echo", "mock-echo"), ("m-agent", "mock-agent")] {
@@ -3246,7 +3246,7 @@ async fn usage_limit_stops_claude_turns() {
         has_key: false,
         auth_mode: db::AuthMode::ClaudeLogin,
         claude_config_dir: Some("/tmp/pb-other-claude".into()),
-        grok_home: None, gemini_home: None,
+        grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
     };
     a.state.db.upsert_provider(&teams, None).unwrap();
     let model = db::Model {
@@ -3363,7 +3363,7 @@ async fn a_session_is_gated_only_by_its_own_accounts_report() {
                     has_key: false,
                     auth_mode: db::AuthMode::ClaudeLogin,
                     claude_config_dir: Some(dir.to_string_lossy().into_owned()),
-                    grok_home: None, gemini_home: None,
+                    grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
                 },
                 None,
             )
@@ -3452,7 +3452,7 @@ async fn a_grok_seat_gates_its_own_sessions() {
                     auth_mode: mode,
                     claude_config_dir: None,
                     grok_home,
-                    gemini_home: None,
+                    gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
                 },
                 None,
             )
@@ -4925,6 +4925,8 @@ async fn list_agent_models_hides_secrets_and_unknown_model_suggests() {
         claude_config_dir: Some("/SECRET-CLAUDE-DIR".into()),
         grok_home: Some("/SECRET-GROK-HOME".into()),
         gemini_home: Some("/SECRET-GEMINI-HOME".into()),
+        anthropic_config_dir: Some("/SECRET-ANTHROPIC-DIR".into()),
+        anthropic_profile: Some("SECRET-ANTHROPIC-PROFILE".into()),
     };
     a.state.db.upsert_provider(&prov, Some("SECRET-INLINE-KEY")).unwrap();
     for (id, model_id, name) in [("1f6733df-aaaa", "claude-sonnet-5-5", "Claude Sonnet 5.5"), ("zzz", "other", "Other")] {
@@ -4998,7 +5000,7 @@ async fn create_agent_session_model_is_stored_launched_or_refused() {
         has_key: true,
         auth_mode: Default::default(),
         claude_config_dir: None,
-        grok_home: None, gemini_home: None,
+        grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
     };
     a.state.db.upsert_provider(&prov, Some("mock-key")).unwrap();
     for id in ["m-one", "m-two", "m-three", "pb-m-three"] {
@@ -5426,7 +5428,7 @@ async fn resume_apply_unchecked_clears_the_flag_without_any_prompt() {
         has_key: true,
         auth_mode: Default::default(),
         claude_config_dir: None,
-        grok_home: None, gemini_home: None,
+        grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
     };
     a.state.db.upsert_provider(&prov, Some("mock-key")).unwrap();
     a.state
@@ -5486,7 +5488,7 @@ async fn resume_guards_skip_live_sessions_and_send_each_checked_once() {
         has_key: true,
         auth_mode: Default::default(),
         claude_config_dir: None,
-        grok_home: None, gemini_home: None,
+        grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
     };
     a.state.db.upsert_provider(&prov, Some("mock-key")).unwrap();
     a.state
@@ -5586,7 +5588,7 @@ async fn resume_apply_checked_sends_exactly_one_fixed_continue_prompt() {
         has_key: true,
         auth_mode: Default::default(),
         claude_config_dir: None,
-        grok_home: None, gemini_home: None,
+        grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
     };
     a.state.db.upsert_provider(&prov, Some("mock-key")).unwrap();
     a.state
@@ -5648,7 +5650,7 @@ async fn dropped_peer_messages_notify_each_sender_with_id_and_reason() {
         has_key: true,
         auth_mode: Default::default(),
         claude_config_dir: None,
-        grok_home: None, gemini_home: None,
+        grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
     };
     n.state.db.upsert_provider(&prov, Some("mock-key")).unwrap();
     n.state
@@ -5726,7 +5728,7 @@ fn seed_mock_model(n: &Node) {
         has_key: true,
         auth_mode: Default::default(),
         claude_config_dir: None,
-        grok_home: None, gemini_home: None,
+        grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
     };
     n.state.db.upsert_provider(&prov, Some("mock-key")).unwrap();
     n.state
@@ -8170,7 +8172,7 @@ async fn a_provider_in_use_stays_and_a_session_with_a_missing_model_can_pick_ano
             auth_mode: Default::default(),
             claude_config_dir: None,
             grok_home: None,
-            gemini_home: None,
+            gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
         };
         save_provider(&a.state, input).await.unwrap();
     }
@@ -8208,7 +8210,7 @@ async fn provider_commands_fail_cleanly_when_the_keychain_will_not_let_go_of_a_k
         auth_mode: Default::default(),
         claude_config_dir: None,
         grok_home: None,
-        gemini_home: None,
+        gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
     };
     save_provider(&a.state, input("first", Some("sk-kc-key"))).await.unwrap();
     assert_eq!(crate::providers::load_key("prov-kc", None).as_deref(), Some("sk-kc-key"));
