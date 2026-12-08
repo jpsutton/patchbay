@@ -24,12 +24,33 @@ pub enum Caller {
     Web,
 }
 
+tokio::task_local! {
+    static CALLER: Caller;
+}
+
+/// Who called the command this task is running, or `None` off a command (mesh RPC, scheduler, teams, any
+/// spawned task). Read by the ChatGPT fence: only `Desktop` is this computer's user at the Patchbay window.
+pub fn caller() -> Option<Caller> {
+    CALLER.try_with(|c| *c).ok()
+}
+
+/// Run `f` as if `caller` had sent the command (tests only).
+#[cfg(test)]
+pub async fn as_caller<T>(caller: Caller, f: impl std::future::Future<Output = T>) -> T {
+    CALLER.scope(caller, f).await
+}
+
 /// Why `caller` may not run `cmd`, or `None`. Browser access (pairing, devices, listener) is the
 /// desktop window's alone: a paired browser must not mint devices, read the pairing secret or
 /// rebind the listener.
 pub fn refusal(caller: Caller, cmd: &str) -> Option<String> {
-    (cmd.starts_with("browser_") && caller != Caller::Desktop)
-        .then(|| "Browser access is managed only in the Patchbay app".to_owned())
+    if cmd.starts_with("browser_") && caller != Caller::Desktop {
+        return Some("Browser access is managed only in the Patchbay app".to_owned());
+    }
+    // A scheduled task is a standing unattended grant: only a person at this computer's window may
+    // make, change, run or even read one. No agent, mesh peer, phone, browser or CLI path exists.
+    (cmd.starts_with("scheduled_") && caller != Caller::Desktop)
+        .then(|| "Scheduled tasks are managed only in the Patchbay app".to_owned())
 }
 
 /// Delivers one message to a frontend channel; false once the other end is gone.
@@ -114,13 +135,16 @@ macro_rules! commands {
             }
             // A browser reads a session's pictures only from inside its folder (pb-20261203-06).
             let cmd = if caller == Caller::Web && cmd == "code_session_image" { "code_session_image_web" } else { cmd };
-            match cmd {
-                $(stringify!($name) => {
-                    let r = $name(state, $(arg(&mut args, stringify!($a), chans)?),*).await?;
-                    Ok(serde_json::to_value(r)?)
-                })*
-                other => Err(CmdError(format!("unknown command {other}"))),
-            }
+            CALLER.scope(caller, async move {
+                match cmd {
+                    $(stringify!($name) => {
+                        let r = $name(state, $(arg(&mut args, stringify!($a), chans)?),*).await?;
+                        Ok(serde_json::to_value(r)?)
+                    })*
+                    other => Err(CmdError(format!("unknown command {other}"))),
+                }
+            })
+            .await
         }
     };
 }
@@ -266,6 +290,12 @@ commands! {
     team_detail(team_id);
     team_board(team_id);
     team_decision_answer(team_id, decision_id, answer);
+    list_library_roles();
+    save_library_role(id, name, prompt, takeover);
+    delete_library_role(id);
+    set_session_role(id, role_id);
+    apply_session_role(id, role_id, takes_over);
+    restart_session_with_role(session_id);
     list_prompts();
     save_prompt(id, name, content);
     delete_prompt(id);
@@ -354,6 +384,17 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduled_commands_are_the_desktop_windows_alone() {
+        for cmd in ["scheduled_task_save", "scheduled_task_preview", "scheduled_run_now", "scheduled_tasks"] {
+            assert!(refusal(Caller::Desktop, cmd).is_none(), "{cmd}");
+            for caller in [Caller::Socket, Caller::Web] {
+                assert!(refusal(caller, cmd).is_some(), "{cmd} for {caller:?}");
+            }
+        }
+        assert!(refusal(Caller::Web, "list_providers").is_none());
+    }
 
     #[test]
     fn camel_case_keys() {

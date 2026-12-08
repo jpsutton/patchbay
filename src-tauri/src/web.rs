@@ -628,17 +628,17 @@ mod tests {
     use axum::body::{Body, to_bytes};
     use tower::ServiceExt;
 
-    fn state(tag: &str) -> (AppState, PathBuf) {
+    fn state(tag: &str) -> (AppState, crate::test_support::TestDir) {
         let dir = crate::test_support::short_dir(tag);
         std::fs::create_dir_all(&dir).unwrap();
         let db = Arc::new(crate::db::Db::open(&dir.join("db.sqlite")).unwrap());
         let mesh =
-            crate::mesh::Mesh::new(db.clone(), dir.clone(), Arc::new(crate::mesh::keys::MemKeyStore::default())).unwrap();
+            crate::mesh::Mesh::new(db.clone(), dir.to_path_buf(), Arc::new(crate::mesh::keys::MemKeyStore::default())).unwrap();
         let emit: crate::mesh::node::UiSink = Arc::new(|_: &str, _: Value| {});
-        (AppState::new(db, dir.clone(), mesh, emit), dir)
+        (AppState::new(db, dir.to_path_buf(), mesh, emit), dir)
     }
 
-    fn app(tag: &str, with_devices: bool) -> (Router, Option<Arc<Devices>>, PathBuf) {
+    fn app(tag: &str, with_devices: bool) -> (Router, Option<Arc<Devices>>, crate::test_support::TestDir) {
         let (st, dir) = state(tag);
         let devices = with_devices.then(|| {
             let d = Devices::load(&dir);
@@ -679,8 +679,9 @@ mod tests {
         let credential = paired["credential"].as_str().unwrap().to_owned();
         assert_eq!(send(&app, "GET", &uri, "", None).await.0, StatusCode::GONE, "handed over once");
 
+        let (ctx_state, _ctx_dir) = state("browser-ctx");
         let ctx = Ctx {
-            state: state("browser-ctx").0,
+            state: ctx_state,
             events: tokio::sync::broadcast::channel(4).0,
             ui: Arc::new(Ui::Dir(PathBuf::new())),
             token: "sharedtoken".into(),
@@ -1124,15 +1125,18 @@ mod tests {
         let dir = crate::test_support::short_dir("web-ws");
         std::fs::create_dir_all(&dir).unwrap();
         let db = Arc::new(crate::db::Db::open(&dir.join("db.sqlite")).unwrap());
-        let mesh = crate::mesh::Mesh::new(db.clone(), dir.clone(), Arc::new(crate::mesh::keys::MemKeyStore::default())).unwrap();
+        let mesh = crate::mesh::Mesh::new(db.clone(), dir.to_path_buf(), Arc::new(crate::mesh::keys::MemKeyStore::default())).unwrap();
         let emit: crate::mesh::node::UiSink = Arc::new(|_: &str, _: Value| {});
-        let state = AppState::new(db, dir, mesh, emit);
+        let state = AppState::new(db, dir.to_path_buf(), mesh, emit);
         let (events, _) = tokio::sync::broadcast::channel(16);
         let ctx = Ctx { state, events, ui: Arc::new(Ui::Dir(PathBuf::new())), token: TOKEN.into(), devices: None, epoch: 0 };
         let app = Router::new().route("/ws", get(ws)).with_state(ctx);
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
-        tokio::spawn(serve_listener_for(l, app, Slots::counting_loopback(), idle, REQUEST_TIMEOUT));
+        tokio::spawn(async move {
+            let _dir = dir; // the data folder lives as long as the server
+            serve_listener_for(l, app, Slots::counting_loopback(), idle, REQUEST_TIMEOUT).await
+        });
         addr
     }
 
@@ -1319,10 +1323,10 @@ mod tests {
         let dir = crate::test_support::short_dir("web-slots");
         std::fs::create_dir_all(&dir).unwrap();
         let db = Arc::new(crate::db::Db::open(&dir.join("db.sqlite")).unwrap());
-        let mesh = crate::mesh::Mesh::new(db.clone(), dir.clone(), Arc::new(crate::mesh::keys::MemKeyStore::default())).unwrap();
+        let mesh = crate::mesh::Mesh::new(db.clone(), dir.to_path_buf(), Arc::new(crate::mesh::keys::MemKeyStore::default())).unwrap();
         let emit: crate::mesh::node::UiSink = Arc::new(|_: &str, _: Value| {});
         let ctx = Ctx {
-            state: AppState::new(db, dir, mesh, emit),
+            state: AppState::new(db, dir.to_path_buf(), mesh, emit),
             events: tokio::sync::broadcast::channel(16).0,
             ui: Arc::new(Ui::Dir(PathBuf::new())),
             token: TOKEN.into(),

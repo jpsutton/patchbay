@@ -726,6 +726,24 @@ struct UpdateInfo {
     notes: Option<String>,
 }
 
+/// Offer a release only when it is strictly newer than the running build — never an equal or
+/// older one (pb-20261205-09). Same rule as the updater's default; pinned here so a config or
+/// plugin change cannot turn it into a downgrade offer.
+fn is_upgrade<V: PartialOrd>(current: &V, remote: &V) -> bool {
+    remote > current
+}
+
+/// False for builds that update through a package manager (.deb, .rpm, Arch): their check finds
+/// nothing, which the UI must not report as "up to date".
+fn can_self_update() -> bool {
+    !(cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_none())
+}
+
+#[tauri::command]
+fn update_supported() -> bool {
+    can_self_update()
+}
+
 /// Ask the release feed (`plugins.updater` in tauri.conf.json) for a newer version. Only builds
 /// that can replace themselves look: the macOS app, the Windows installers and the AppImage.
 /// .deb, .rpm and Arch installs update through their package manager.
@@ -735,10 +753,15 @@ async fn update_check(
     pending: tauri::State<'_, PendingUpdate>,
 ) -> crate::CmdResult<Option<UpdateInfo>> {
     use tauri_plugin_updater::UpdaterExt;
-    if cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_none() {
+    if !can_self_update() {
         return Ok(None);
     }
-    let update = app.updater()?.check().await?;
+    let update = app
+        .updater_builder()
+        .version_comparator(|current, remote| is_upgrade(&current, &remote.version))
+        .build()?
+        .check()
+        .await?;
     let info = update.as_ref().map(|u| UpdateInfo { version: u.version.clone(), notes: u.body.clone() });
     *pending.0.lock().await = update;
     Ok(info)
@@ -844,7 +867,7 @@ fn quit_status_pending(showing: bool, after: Option<QuitAfter>) -> bool {
 /// (ExitRequested), and the updater's restart (gated before `request_restart`).
 fn begin_quit(app: &AppHandle, after: QuitAfter) {
     let state = app.try_state::<crate::AppState>();
-    let active = state.as_ref().map(|s| s.code.busy_sessions().len()).unwrap_or(0);
+    let active = state.as_ref().map(|s| crate::scheduler::cut_off_by_quit(s).len()).unwrap_or(0);
     let flow = app.state::<QuitFlow>();
     let plan = {
         let g = flow.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -944,8 +967,7 @@ fn quit_wait_status(app: AppHandle) -> serde_json::Value {
     let active: Vec<serde_json::Value> = app
         .try_state::<crate::AppState>()
         .map(|s| {
-            s.code
-                .busy_sessions()
+            crate::scheduler::cut_off_by_quit(&s)
                 .into_iter()
                 .map(|id| {
                     let title = s
@@ -992,6 +1014,7 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'stat
             open_local_path,
             reveal_local_path,
             update_check,
+            update_supported,
             update_install,
             quit_proceed,
             quit_cancel,
@@ -1112,6 +1135,9 @@ fn open_owned(
             Some(rt.inner().enter())
         }
     };
+    // Only the desktop app runs scheduled tasks; `patchbayd` never starts this.
+    #[cfg(not(test))]
+    crate::scheduler::spawn_loop(state.clone());
     if let Err(e) = server::start(state.clone(), events.clone(), &data_dir) {
         tracing::warn!("local command-line tools can't reach this app: {e:#}");
     }
@@ -1335,7 +1361,7 @@ mod ipc_tests {
 
     #[test]
     fn window_commands_go_through_the_dispatcher() {
-        let dir = std::env::temp_dir().join(format!("pb-ipc-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "ipc");
         let app = mock_builder()
             .invoke_handler(|i| {
                 super::dispatch(i);
@@ -1344,7 +1370,7 @@ mod ipc_tests {
             .build(mock_context(noop_assets()))
             .unwrap();
         let emit: crate::mesh::node::UiSink = std::sync::Arc::new(|_: &str, _: Value| {});
-        app.manage(crate::open_state(dir.clone(), emit).unwrap());
+        app.manage(crate::open_state(dir.to_path_buf(), emit).unwrap());
         let w = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
 
         let p = invoke(&w, "save_prompt", json!({ "name": "Greet", "content": "Say hi" })).unwrap();
@@ -1383,6 +1409,21 @@ mod ipc_tests {
 
         // Once ready, subsequent already-running deep links emit directly to the active window.
         assert_eq!(super::queue_or_emit_deep_link(handle, id2).as_deref(), Some("main"));
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::is_upgrade;
+
+    #[test]
+    fn only_a_strictly_newer_release_is_offered() {
+        // (major, minor, patch) orders like the versions the updater compares.
+        assert!(is_upgrade(&(0, 30, 0), &(0, 30, 1)));
+        assert!(is_upgrade(&(0, 29, 9), &(0, 30, 0)));
+        assert!(!is_upgrade(&(0, 30, 0), &(0, 30, 0)), "same version offered");
+        assert!(!is_upgrade(&(0, 30, 1), &(0, 30, 0)), "downgrade offered");
+        assert!(!is_upgrade(&(1, 0, 0), &(0, 99, 99)), "downgrade offered");
     }
 }
 
@@ -1435,19 +1476,19 @@ mod file_link_tests {
         }
     }
 
-    fn reveal_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("pb-reveal-{tag}-{}", crate::db::new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn reveal_dir(tag: &str) -> (crate::test_support::TestDir, std::path::PathBuf) {
+        let dir = crate::test_support::TestDir::new("pb", &format!("reveal-{tag}"));
         // The form the product asks about: canonicalized, then a verbatim drive path (`\\?\C:\x`, Windows)
         // back to the plain one, as `plan_open` hands it on.
-        opener_path(dir.canonicalize().unwrap())
+        let path = opener_path(dir.canonicalize().unwrap());
+        (dir, path)
     }
 
     /// pb-20261205-16: revealing a path asks the same scan about the folder HOLDING it (the one the file
     /// manager draws), and a refused folder gets the path copied as written, nothing revealed.
     #[test]
     fn a_reveal_asks_about_the_parent_and_a_refused_one_is_copied_never_revealed() {
-        let dir = reveal_dir("parent");
+        let (_guard, dir) = reveal_dir("parent");
         let sub = dir.join("session-folder");
         std::fs::create_dir_all(&sub).unwrap();
         let text = sub.display().to_string();
@@ -1468,7 +1509,7 @@ mod file_link_tests {
     /// clean, whatever the case of its extension: the shell fetches its icon when it draws the folder.
     #[test]
     fn a_reveal_of_a_copy_only_file_copies_even_with_a_clean_parent() {
-        let dir = reveal_dir("copyonly");
+        let (_guard, dir) = reveal_dir("copyonly");
         for name in ["a.lnk", "a.url", "a.scf", "a.library-ms", "a.searchconnector-ms", "B.LNK", "c.Url"] {
             let file = dir.join(name);
             std::fs::write(&file, "x").unwrap();
@@ -1537,7 +1578,7 @@ mod file_link_tests {
                 self.refuse
             }
         }
-        let dir = std::env::temp_dir().join(format!("pb-click-folder-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "click-folder");
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("a.txt");
         std::fs::write(&file, "x").unwrap();
@@ -1554,11 +1595,11 @@ mod file_link_tests {
 
         // Which folder is drawn: a folder is, a file revealed instead of opened is (its parent), a plain file is not.
         let meta = |p: &std::path::Path| std::fs::metadata(p).unwrap();
-        assert_eq!(rendered_folder(&dir, &meta(&dir)), Some(dir.clone()));
+        assert_eq!(rendered_folder(&dir, &meta(&dir)), Some(dir.to_path_buf()));
         assert_eq!(rendered_folder(&file, &meta(&file)), None, "a text file opens in its app, no folder is drawn");
         let exe = dir.join("run.exe");
         std::fs::write(&exe, "x").unwrap();
-        assert_eq!(rendered_folder(&exe, &meta(&exe)), Some(dir.clone()), "revealed, so its folder is drawn");
+        assert_eq!(rendered_folder(&exe, &meta(&exe)), Some(dir.to_path_buf()), "revealed, so its folder is drawn");
     }
 
     /// A network location in an agent's text is not looked at to draw its link, and a click on it
@@ -1639,7 +1680,7 @@ mod file_link_tests {
     #[test]
     #[cfg(windows)]
     fn a_mention_behind_a_link_to_a_share_is_drawn_without_a_probe() {
-        let dir = std::env::temp_dir().join(format!("pb-mention-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "mention");
         // `PB_E2E_LINK`: a link made earlier by whoever watches the network, so the OS's own reaction to
         // creating a link to a share is over before the call under test (its folder is then the project).
         let pre = std::env::var("PB_E2E_LINK").ok().map(std::path::PathBuf::from);
@@ -1733,7 +1774,7 @@ mod file_link_tests {
                 Ok(())
             }
         }
-        let proj = std::env::temp_dir().join("pb-url-proj");
+        let proj = crate::test_support::TestDir::new("pb", "url-proj");
         let cwd = proj.to_string_lossy().into_owned();
         for url in [
             "smb://203.0.113.1/share/a.png",
@@ -1984,7 +2025,7 @@ mod owned_socket_tests {
         let window = Arc::new(Mutex::new(Vec::new()));
         let w = window.clone();
         let ui: crate::mesh::node::UiSink = Arc::new(move |name: &str, _: Value| w.lock().unwrap().push(name.to_owned()));
-        let (state, _) = super::open_owned(dir.clone(), ui, Arc::new(NoHooks)).unwrap();
+        let (state, _) = super::open_owned(dir.to_path_buf(), ui, Arc::new(NoHooks)).unwrap();
         let id = state.db.create_code_session("/w/owned", None, "patchbay", "default").unwrap().id;
 
         // User-only, like patchbayd's.
@@ -2019,25 +2060,25 @@ mod owned_socket_tests {
         crate::ipc::server::cleanup(&dir);
         assert!(!dir.join("patchbayd.sock").exists() && !dir.join("ipc-token").exists());
         state.shutdown();
-        let _ = std::fs::remove_dir_all(dir);
+        drop(dir);
     }
 
     /// An app-owned socket with a signed-in local tool, and the state behind it.
-    async fn app_socket(tag: &str) -> (crate::AppState, Arc<Conn>, std::path::PathBuf) {
+    async fn app_socket(tag: &str) -> (crate::AppState, Arc<Conn>, crate::test_support::TestDir) {
         crate::test_support::raise_fd_limit();
         let dir = crate::test_support::short_dir(tag);
         assert!(crate::lock_data_dir(&dir).unwrap());
         let ui: crate::mesh::node::UiSink = Arc::new(|_: &str, _: Value| {});
-        let (state, _) = super::open_owned(dir.clone(), ui, Arc::new(NoHooks)).unwrap();
+        let (state, _) = super::open_owned(dir.to_path_buf(), ui, Arc::new(NoHooks)).unwrap();
         let conn = Conn::open(&dir, true, Arc::new(|_, _| {}), || {}).await.unwrap();
         (state, conn, dir)
     }
 
-    async fn close(state: crate::AppState, conn: Arc<Conn>, dir: std::path::PathBuf) {
+    async fn close(state: crate::AppState, conn: Arc<Conn>, dir: crate::test_support::TestDir) {
         drop(conn);
         crate::ipc::server::cleanup(&dir);
         state.shutdown();
-        let _ = std::fs::remove_dir_all(dir);
+        drop(dir);
     }
 
     /// The commands the app's socket accepts, exactly. Adding one is a reviewed change.
@@ -2146,7 +2187,7 @@ mod owned_socket_tests {
         let window = Arc::new(Mutex::new(Vec::new()));
         let w = window.clone();
         let ui: crate::mesh::node::UiSink = Arc::new(move |name: &str, p: Value| w.lock().unwrap().push((name.to_owned(), p)));
-        let (state, _) = super::open_owned(dir.clone(), ui, Arc::new(NoHooks)).unwrap();
+        let (state, _) = super::open_owned(dir.to_path_buf(), ui, Arc::new(NoHooks)).unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s = seen.clone();
         let conn = Conn::open(&dir, true, Arc::new(move |name: &str, p| s.lock().unwrap().push((name.to_owned(), p))), || {})

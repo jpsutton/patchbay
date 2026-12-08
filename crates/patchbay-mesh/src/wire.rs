@@ -46,21 +46,24 @@ pub const FEATURE_SECRET_REMOVAL: &str = "secret-removal";
 
 /// In `Hello::features`: this node runs the host-side checks that make a member scope hold on every hop a
 /// gateway passes on (the stamped `code.stop`, `mesh.file` and `share.get`, the canonical folder of a made
-/// session, join requests and the member list withheld from a limited phone). Only builds that contain those checks
-/// announce it. In 0.30.0 no gate requires it (see [`enforces_scopes`]), so a v0.29.0 computer is still accepted; the
-/// next release requires it again.
+/// session, join requests and the member list withheld from a limited phone). A computer without it is
+/// refused while a scoped phone exists, and no scope is minted or widened while one is a member. Only builds
+/// that contain those checks announce it; [`FEATURE_SCOPES`] alone does not say so, and this bit alone does not say its node refuses un-hopped peers
+/// ([`FEATURE_SCOPE_STRICT`] does).
 pub const FEATURE_SCOPE_HOPS: &str = "scope-hops";
 
-/// Whether a Hello's `features` say its node can hold a scoped phone. Every gate that asks "can this node hold a scoped
-/// phone" asks this.
-///
-/// For 0.30.0 this is [`FEATURE_SCOPES`] ALONE: a v0.29.0 computer is still accepted beside a scoped phone, so a mesh of
-/// mixed versions does not split. It serves such a phone at its own v0.29.0 enforcement, and the limits this release
-/// adds (the host-side hop checks, the allowed agents) hold only on 0.30.0 computers. [`FEATURE_SCOPE_HOPS`] is still
-/// announced; the next release makes the gate strict again by also requiring it:
-/// `features.iter().any(|f| f == FEATURE_SCOPES) && features.iter().any(|f| f == FEATURE_SCOPE_HOPS)`.
+/// In `Hello::features`: this node runs the hop checks ([`FEATURE_SCOPE_HOPS`]) AND refuses any peer that does not announce
+/// this bit while a scoped member exists. 0.30.0 announces `scope-hops` but accepts a peer without it (#671), so
+/// `scope-hops` alone cannot tell a 0.30.0 computer from a 0.31.0 one; this bit can. Never inferred from a version or
+/// protocol number, and never read off a flooded `LinkReport`: only a live session's own Hello says it.
+pub const FEATURE_SCOPE_STRICT: &str = "scope-strict";
+
+/// Whether a Hello's `features` say its node can enforce member scopes end to end: [`FEATURE_SCOPES`] AND
+/// [`FEATURE_SCOPE_STRICT`]. Every gate that asks "can this node hold a scoped phone" asks this, and nothing else asks
+/// either bit directly (a build with [`FEATURE_SCOPES`] alone predates the hop checks; one with only
+/// [`FEATURE_SCOPE_HOPS`] runs them but still accepts un-hopped peers).
 pub fn enforces_scopes(features: &[String]) -> bool {
-    features.iter().any(|f| f == FEATURE_SCOPES)
+    features.iter().any(|f| f == FEATURE_SCOPES) && features.iter().any(|f| f == FEATURE_SCOPE_STRICT)
 }
 
 /// In `Hello::features`: this node serves remote members (see docs/design/mobile.md).
@@ -215,15 +218,36 @@ pub enum Msg {
 
 #[cfg(test)]
 mod tests {
-    /// 0.30.0 holds a scoped phone on `member-scopes` alone (a v0.29.0 computer is accepted); the strict gate is a one-line
-    /// flip in the next release, and this pins today's.
+    /// Old peers ignore a feature they do not know, and this build reads a 0.29.0- and a 0.30.0-shaped Hello with the new bit
+    /// present or absent: the bit is only ever a name in `features`.
     #[test]
-    fn scopes_are_enforced_on_member_scopes_alone_in_this_release() {
+    fn a_hello_parses_with_the_strict_bit_present_or_absent() {
+        let hello = |features: &[&str]| {
+            serde_json::json!({
+                "nodeId": "n", "name": "n", "signPub": "k", "version": 1, "meshId": null, "record": null, "joining": false,
+                "dataKeyGen": 0, "addrs": [], "listenPort": null, "role": null, "features": features, "appVersion": null
+            })
+        };
+        for (features, strict) in [
+            (vec!["member-scopes"], false),
+            (vec!["member-scopes", "scope-hops"], false),
+            (vec!["member-scopes", "scope-hops", "scope-strict"], true),
+            (vec!["scope-strict", "some-future-bit"], false),
+        ] {
+            let h: Hello = serde_json::from_value(hello(&features)).expect("parses");
+            assert_eq!(enforces_scopes(&h.features), strict, "{features:?}");
+        }
+    }
+
+    /// A scoped phone needs `member-scopes` AND `scope-strict`: a v0.29.0 (member-scopes) or 0.30.0 (plus scope-hops) computer is refused.
+    #[test]
+    fn scopes_are_enforced_only_with_member_scopes_and_scope_strict() {
         let f = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
-        assert!(enforces_scopes(&f(&[FEATURE_SCOPES])), "a v0.29.0 computer announces only this");
-        assert!(enforces_scopes(&f(&[FEATURE_SCOPES, FEATURE_SCOPE_HOPS])));
-        assert!(!enforces_scopes(&f(&[FEATURE_SCOPE_HOPS])), "the hop bit alone says nothing about scopes");
-        assert!(!enforces_scopes(&f(&[])), "a build that predates scopes");
+        assert!(enforces_scopes(&f(&[FEATURE_SCOPES, FEATURE_SCOPE_HOPS, FEATURE_SCOPE_STRICT])));
+        assert!(!enforces_scopes(&f(&[FEATURE_SCOPES, FEATURE_SCOPE_HOPS])), "a 0.30.0 computer announces this much");
+        assert!(!enforces_scopes(&f(&[FEATURE_SCOPES])), "a v0.29.0 computer announces only this");
+        assert!(!enforces_scopes(&f(&[FEATURE_SCOPE_HOPS, FEATURE_SCOPE_STRICT])), "the strict bit alone says nothing about scopes");
+        assert!(!enforces_scopes(&f(&[])));
     }
 
     #[test]

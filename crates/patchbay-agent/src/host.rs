@@ -2,8 +2,11 @@
 
 use std::path::PathBuf;
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
-use patchbay_llm::{Client, Effort, SystemBlock};
+use patchbay_llm::{Bearer, ChatgptClient, Client, Effort, Event, Request, Response, SystemBlock};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Default)]
 pub struct ModelInfo {
@@ -25,6 +28,78 @@ pub struct ModelClient {
     /// A Claude plan's usage limit stops runaway turns on this model, so a prompt needs no step cap
     /// of its own unless the user sets one.
     pub plan_guarded: bool,
+    /// A ChatGPT plan sign-in: every request goes through here, never through `client` (which then only
+    /// carries the settings the turn reads: effort, timeouts, cache TTL).
+    pub chatgpt: Option<Chatgpt>,
+}
+
+/// Shown when a ChatGPT plan sign-in would serve something other than the user's own turn.
+pub const CHATGPT_OWN_TURNS_ONLY: &str = "ChatGPT plan sign-in can only run your own turns in this session; Task subagents, web page reading and other background requests need another provider. Pick another model for them in Settings.";
+
+/// A 429 on the ChatGPT plan route: stop, no retry, no invented reset time.
+pub const CHATGPT_PLAN_LIMIT: &str = "Your ChatGPT plan's usage limit was reached, so Patchbay stopped this request. See your usage and when it resets at https://chatgpt.com/settings/usage, or pick another model.";
+
+/// The host's credential for a ChatGPT plan sign-in, asked for on EVERY request. The agent never keeps a
+/// `Bearer` beyond the call it was fetched for.
+#[async_trait]
+pub trait BearerSource: Send + Sync {
+    /// A bearer for one request. `after_401`: the previous request was answered 401; the host gives a
+    /// DIFFERENT (renewed) token or an error, never the one just refused.
+    async fn bearer(&self, after_401: bool) -> Result<Bearer, String>;
+}
+
+/// One long-lived client per provider and model; the bearer comes from `source` per request.
+#[derive(Clone)]
+pub struct Chatgpt {
+    pub client: Arc<ChatgptClient>,
+    pub source: Arc<dyn BearerSource>,
+    /// The client for this model at a session's own reasoning effort.
+    pub with_effort: Arc<dyn Fn(Effort) -> Result<Arc<ChatgptClient>, String> + Send + Sync>,
+}
+
+impl Chatgpt {
+    async fn complete(
+        &self,
+        req: &Request,
+        cancel: &CancellationToken,
+        mut on_event: impl FnMut(Event) + Send,
+    ) -> patchbay_llm::Result<Response> {
+        let bearer = self.source.bearer(false).await.map_err(patchbay_llm::Error::new)?;
+        let out = match self.client.complete(&bearer, req, cancel, &mut on_event).await {
+            // One renewal and one retry: a second 401 fails as it is.
+            Err(e) if e.status == Some(401) => {
+                drop(bearer);
+                let bearer = self.source.bearer(true).await.map_err(patchbay_llm::Error::new)?;
+                self.client.complete(&bearer, req, cancel, &mut on_event).await
+            }
+            r => r,
+        };
+        out.map_err(|e| if e.status == Some(429) { patchbay_llm::Error::new(CHATGPT_PLAN_LIMIT) } else { e })
+    }
+}
+
+impl ModelClient {
+    /// One reply for the user's own turn (its steps, compaction, goal checks).
+    pub async fn complete(
+        &self,
+        req: &Request,
+        cancel: &CancellationToken,
+        on_event: impl FnMut(Event) + Send,
+    ) -> patchbay_llm::Result<Response> {
+        match &self.chatgpt {
+            Some(c) => c.complete(req, cancel, on_event).await,
+            None => self.client.complete(req, cancel, on_event).await,
+        }
+    }
+
+    /// The plain client, for requests that are not the user's own turn (subagents, web page reading,
+    /// cache keep-warm). A ChatGPT plan sign-in refuses them.
+    pub fn background(&self) -> Result<&Client, String> {
+        match self.chatgpt {
+            Some(_) => Err(CHATGPT_OWN_TURNS_ONLY.to_owned()),
+            None => Ok(&self.client),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

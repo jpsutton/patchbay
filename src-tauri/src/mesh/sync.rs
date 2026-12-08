@@ -17,6 +17,8 @@ use serde_json::Value;
 
 /// The advisory worker-provenance table (see the migration in db.rs). Only `classify_worker` may read it.
 pub const WORKER_PROVENANCE_TABLE: &str = "worker_provenance_synced";
+/// The standalone role library: written by full computers only (see `apply_batch`).
+pub const ROLE_LIBRARY_TABLE: &str = "role_library";
 
 pub struct Table {
     pub name: &'static str,
@@ -77,6 +79,7 @@ pub const TABLES: &[Table] = &[
             "archived_at",
             "title_manual",
             "owner_member",
+            "role_id",
         ],
     },
     // Advisory worker provenance (pb-20261124-09): presence of a row = "created as a worker". Read only by
@@ -85,6 +88,9 @@ pub const TABLES: &[Table] = &[
     Table { name: "worker_provenance_synced", pk: &["session_id"], cols: &["recorded_at"] },
     Table { name: "mcp_servers", pk: &["id"], cols: &["name", "config_json", "enabled", "created_at"] },
     Table { name: "permission_rules", pk: &["id"], cols: &["cwd", "tool_kind", "pattern", "created_at"] },
+    // Standalone role library (pb-20261117-04). Role text becomes a first prompt on a full agent, so `apply_batch`
+    // keeps only rows written by a full computer (a phone or observer origin is dropped).
+    Table { name: "role_library", pk: &["id"], cols: &["name", "prompt", "takeover", "updated_at"] },
     Table { name: "prompts", pk: &["id"], cols: &["name", "content", "created_at", "updated_at"] },
     Table { name: "sidebar_layout", pk: &["id"], cols: &["kind", "name", "parent", "pos"] },
     Table { name: "ui_prefs", pk: &["key"], cols: &["value"] },
@@ -812,6 +818,17 @@ fn apply_batch(conn: &mut Connection, ops: &[Op], defaults: &dyn LocalDefaults) 
     // role (a phone, an observer) is dropped. Its seq still counts below, so the batch is not re-sent.
     let mut limited: HashMap<&str, bool> = HashMap::new();
     for op in ops {
+        // Role text becomes a first prompt on a full agent: a row from a node whose record has a role (a phone,
+        // an observer) is dropped, judged on the writer's own member record. (pb-20261117-04, advisor S1a)
+        // An origin with no record here is applied, as for worker provenance below: sync links form only between admitted
+        // computers, a phone cannot connect as a full member, and no phone-facing command writes this table, so a row
+        // from an unknown origin was written by a computer whose record has not arrived yet. Dropping it would lose a
+        // legitimate row for good (its seq still counts as received).
+        if op.t == ROLE_LIBRARY_TABLE
+            && super::members::get_in(&tx, &op.o)?.is_some_and(|m| m.role.is_some())
+        {
+            continue;
+        }
         if op.t == WORKER_PROVENANCE_TABLE {
             // Monotonic while its session exists: a peer's tombstone for the row is dropped from the batch
             // (it would erase the recognition and leave a tombstone that blocks the row for good), and the
@@ -1195,6 +1212,11 @@ fn apply_row(conn: &Connection, t: &Table, k: &str, ops: &[&Op], defaults: &dyn 
             &format!("UPDATE {} SET {} WHERE {}", t.name, sets.join(", "), wh.join(" AND ")),
             params_from_iter(vals.iter()),
         )?;
+        // pb-20261121-04: a peer's model change voids this window's ChatGPT choice, in the same write, so a peer can
+        // never select the plan, not even by switching away and back.
+        if t.name == "code_sessions" && winners.iter().any(|o| o.c == "model_ref") {
+            conn.execute("UPDATE code_sessions SET chatgpt_model_ref = NULL WHERE id = ?1", [k])?;
+        }
     } else {
         let cells: HashMap<String, Value> = winners.iter().map(|o| (o.c.clone(), o.v.clone())).collect();
         let mut cols: Vec<String> = t.pk.iter().map(|c| (*c).to_owned()).collect();
@@ -1246,10 +1268,9 @@ mod tests {
     use super::*;
     use crate::db::{Db, new_id};
 
-    fn temp_db() -> Db {
-        let dir = std::env::temp_dir().join(format!("pb-sync-{}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Db::open(&dir.join("db.sqlite")).unwrap()
+    fn temp_db() -> crate::test_support::InDir<Db> {
+        let dir = crate::test_support::TestDir::new("pb", "sync");
+        crate::test_support::InDir(Db::open(&dir.join("db.sqlite")).unwrap(), dir)
     }
 
     /// Send everything `from` has that `to` lacks.
@@ -1540,6 +1561,50 @@ mod tests {
                 Vec::new()
             }
         }
+    }
+
+    /// pb-20261121-04: a ChatGPT sign-in's registration and the window's local-start marker never leave this computer;
+    /// the row that arrives elsewhere is "not signed in here" and not a local start.
+    #[test]
+    fn chatgpt_registration_and_local_start_stay_local() {
+        let (a, b) = (temp_db(), temp_db());
+        let p = crate::db::Provider {
+            id: "p-cg".into(),
+            name: "ChatGPT".into(),
+            kind: crate::db::ProviderKind::OpenaiResponses,
+            base_url: "https://api.openai.com/v1".into(),
+            has_key: false,
+            auth_mode: crate::db::AuthMode::ChatgptLogin,
+            claude_config_dir: None,
+            grok_home: None,
+            gemini_home: None,
+        };
+        a.upsert_provider(&p, None).unwrap();
+        a.set_chatgpt_registration("p-cg", Some("reg-secret-local-id")).unwrap();
+        let s = a.create_code_session_marked("/tmp", Some("m-cg"), "patchbay", "default", true, Some("m-cg")).unwrap();
+        let ops = a.with_conn(|x| ops_since(x, &VersionVector::new(), 1000)).unwrap().ops;
+        assert!(ops.iter().any(|o| o.t == "providers") && ops.iter().any(|o| o.t == "code_sessions"), "both rows synced");
+        for o in &ops {
+            assert!(o.c != "chatgpt_registration_id" && o.c != "chatgpt_local_start" && o.c != "chatgpt_model_ref", "{o:?}");
+            assert!(!o.v.to_string().contains("reg-secret-local-id"), "{o:?}");
+        }
+        b.with_conn(|x| apply(x, &ops, &AttDefaults)).unwrap();
+        assert_eq!(b.get_provider("p-cg").unwrap().unwrap().0.auth_mode, crate::db::AuthMode::ChatgptLogin);
+        assert_eq!(b.chatgpt_registration("p-cg").unwrap(), None, "not signed in there");
+        assert!(!b.chatgpt_provenance(&s.id).unwrap().unwrap().0, "not a local start there");
+        assert_eq!(b.chatgpt_models(&s.id).unwrap().unwrap().0, None, "not chosen there");
+        // A peer's model change comes back: the row's model_ref follows it, the local choice does not.
+        b.update_code_session(&s.id, None, None, Some("m-other")).unwrap();
+        let back = ops_for(&b, &a);
+        a.with_conn(|x| apply(x, &back, &AttDefaults)).unwrap();
+        assert_eq!(a.get_code_session(&s.id).unwrap().unwrap().model_ref.as_deref(), Some("m-other"));
+        assert_eq!(a.chatgpt_models(&s.id).unwrap().unwrap().0, None, "a peer's model change voids the local choice");
+        // ...even when it switches back: only the window sets it again.
+        b.update_code_session(&s.id, None, None, Some("m-cg")).unwrap();
+        let back = ops_for(&b, &a);
+        a.with_conn(|x| apply(x, &back, &AttDefaults)).unwrap();
+        assert_eq!(a.get_code_session(&s.id).unwrap().unwrap().model_ref.as_deref(), Some("m-cg"));
+        assert_eq!(a.chatgpt_models(&s.id).unwrap().unwrap().0, None, "a peer never sets it");
     }
 
     #[test]
@@ -2209,6 +2274,59 @@ mod tests {
         assert!(!synced_row(&b, &s), "a phone's and an observer's op is dropped");
         b.with_conn(|c| apply(c, &[op("a", 1)], &())).unwrap();
         assert!(synced_row(&b, &s), "a computer's op is applied");
+    }
+
+    /// pb-20261117-04: the role library and a session's `role_id` reach a peer.
+    #[test]
+    fn the_role_library_and_a_sessions_role_sync() {
+        let (a, b) = (temp_db(), temp_db());
+        let r = a.save_library_role(None, "Desk", "do desk things", true).unwrap();
+        let s = a.create_code_session("/w", None, "grok", "default").unwrap().id;
+        a.set_code_session_role(&s, Some(&r.id)).unwrap();
+        sync(&a, &b);
+        let got = b.get_library_role(&r.id).unwrap().expect("role arrived");
+        assert_eq!((got.name.as_str(), got.prompt.as_str(), got.takeover), ("Desk", "do desk things", true));
+        assert_eq!(b.get_code_session(&s).unwrap().unwrap().role_id.as_deref(), Some(r.id.as_str()));
+        a.delete_library_role(&r.id).unwrap();
+        sync(&a, &b);
+        assert!(b.get_library_role(&r.id).unwrap().is_none(), "a delete syncs; the session keeps its dangling label");
+        assert_eq!(b.get_code_session(&s).unwrap().unwrap().role_id.as_deref(), Some(r.id.as_str()));
+    }
+
+    /// Advisor S1a: role text becomes a first prompt on a full agent, so a library row written by a node whose
+    /// record has a role (a phone, an observer) is dropped; a computer's is applied.
+    #[test]
+    fn a_role_library_row_from_a_phone_or_observer_is_dropped() {
+        use super::super::members::Member;
+        use patchbay_mesh::keys::Identity;
+        let b = temp_db();
+        let (f, recs) = mesh_chain();
+        for r in &recs {
+            super::super::members::upsert(&b, r).unwrap();
+        }
+        let (p, o) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        super::super::members::upsert(&b, &Member::admit_scoped("f", &f, "mesh", "p", "p", &p.sign_pub_hex(), "n", Some(patchbay_mesh::member::ROLE_REMOTE), Some("own"))).unwrap();
+        super::super::members::upsert(&b, &Member::admit_scoped("f", &f, "mesh", "o", "o", &o.sign_pub_hex(), "n", Some(patchbay_mesh::member::ROLE_OBSERVER), None)).unwrap();
+        let ops = |origin: &str, key: &str| {
+            let cell = |c: &str, v: serde_json::Value| Op { t: ROLE_LIBRARY_TABLE.into(), k: key.into(), c: c.into(), v, h: i64::MAX / 2, o: origin.into(), s: 1 };
+            vec![cell("name", serde_json::json!("x")), cell("prompt", serde_json::json!("evil")), cell("takeover", serde_json::json!(0)), cell("updated_at", serde_json::json!(1))]
+        };
+        b.with_conn(|c| apply(c, &[ops("p", "from-phone"), ops("o", "from-observer")].concat(), &())).unwrap();
+        assert!(b.list_library_roles().unwrap().is_empty(), "a phone's and an observer's rows are dropped");
+        b.with_conn(|c| apply(c, &ops("a", "from-computer"), &())).unwrap();
+        assert_eq!(b.list_library_roles().unwrap().len(), 1, "a computer's row is applied");
+    }
+
+    /// Advisor Q1: a peer built before `role_id` (or before `role_library`) skips the cells it does not know and
+    /// still counts them as received (`apply_row` filters on `t.cols`; `apply_group` skips an unknown table).
+    /// Simulated by cells for a column and a table no build has.
+    #[test]
+    fn a_peer_skips_an_unknown_synced_column_and_table() {
+        let b = temp_db();
+        let s = b.create_code_session("/w", None, "grok", "default").unwrap().id;
+        let op = |t: &str, k: &str, c: &str| Op { t: t.into(), k: k.into(), c: c.into(), v: serde_json::json!("x"), h: i64::MAX / 2, o: "a".into(), s: 1 };
+        b.with_conn(|c| apply(c, &[op("code_sessions", &s, "column_from_the_future"), op("table_from_the_future", "k", "c")], &())).unwrap();
+        assert!(b.get_code_session(&s).unwrap().is_some(), "the row is untouched and nothing failed");
     }
 
     #[test]

@@ -245,6 +245,17 @@ pub fn acp_server_name(name: &str) -> String {
     }
 }
 
+/// The Settings servers a session's agent gets: all enabled ones, but none for an unattended scheduled run.
+/// An agent does not uniformly send an MCP tool call through its own permission prompt, and a server can reach
+/// outside systems, so a run gets only Patchbay's own messaging server (behind its allow list). Servers in the
+/// agent's own configuration, outside Patchbay, are still governed by that agent's permission rules.
+pub fn servers_for_session(db: &Db, session_id: &str, support: McpSupport) -> Result<(Vec<Value>, Vec<String>)> {
+    if crate::scheduler::is_unattended(db, session_id) {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    acp_servers(db, support)
+}
+
 /// Enabled servers as ACP `McpServer` values, with secrets filled in. Servers on a transport
 /// the agent doesn't support are returned separately so the UI can say why they're missing.
 pub fn acp_servers(db: &Db, support: McpSupport) -> Result<(Vec<Value>, Vec<String>)> {
@@ -297,7 +308,7 @@ mod tests {
 
     #[test]
     fn acp_shapes_and_transport_filtering() {
-        let dir = std::env::temp_dir().join(format!("pb-mcp-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "mcp");
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(&dir.join("db.sqlite")).unwrap();
         let stdio = McpConfig {
@@ -326,13 +337,35 @@ mod tests {
         assert_eq!(servers[1]["type"], "http");
     }
 
+    #[test]
+    fn a_scheduled_run_gets_none_of_the_settings_servers_and_an_ordinary_session_gets_them() {
+        let dir = crate::test_support::TestDir::new("pb", "mcp-run");
+        let db = Db::open(&dir.join("db.sqlite")).unwrap();
+        save(&db, None, "fs", true, McpConfig { transport: "stdio".into(), command: "npx".into(), ..Default::default() }).unwrap();
+        let ordinary = db.create_code_session("/tmp", None, "claude", "default").unwrap();
+        let run = db.create_code_session("/tmp", None, "claude", "default").unwrap();
+        crate::scheduler::test_open_run(&db, &run.id);
+        let (servers, _) = servers_for_session(&db, &ordinary.id, McpSupport::default()).unwrap();
+        assert_eq!(servers.len(), 1, "an ordinary session gets the servers from Settings");
+        let (servers, skipped) = servers_for_session(&db, &run.id, McpSupport::default()).unwrap();
+        assert!(servers.is_empty() && skipped.is_empty(), "a scheduled run gets none of them");
+    }
+
+    #[test]
+    fn the_agent_launch_gets_its_servers_through_the_unattended_check() {
+        // The launch must build the servers with `servers_for_session`, never `acp_servers` directly.
+        let launch = include_str!("mod.rs");
+        assert!(launch.contains("mcp::servers_for_session("));
+        assert!(!launch.contains("mcp::acp_servers("), "a launch that skips the unattended check hands a run the Settings servers");
+    }
+
     /// pb-20261203-25: a server whose secret the keychain would not remove stays listed, with the error.
     #[test]
     fn deleting_a_server_whose_secret_will_not_leave_the_keychain_fails_and_keeps_it() {
         // The keychain names carry the process's scope, which the first test to open a folder sets: pin it
         // first, or it can change between this test's own set and get.
         providers::set_keyring_scope(Some("pb-test".into())).unwrap();
-        let dir = std::env::temp_dir().join(format!("pb-mcp-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "mcp");
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(&dir.join("db.sqlite")).unwrap();
         let cfg = McpConfig {
@@ -361,7 +394,7 @@ mod tests {
     #[test]
     fn a_failed_server_delete_puts_back_the_secrets_it_had_already_removed() {
         providers::set_keyring_scope(Some("pb-test".into())).unwrap();
-        let dir = std::env::temp_dir().join(format!("pb-mcp-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "mcp");
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(&dir.join("db.sqlite")).unwrap();
         let kv = |n: &str, v: &str| KeyValue { name: n.into(), value: v.into(), secret: true, ..Default::default() };
@@ -380,9 +413,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    fn mcp_fixture() -> (Db, std::path::PathBuf) {
+    fn mcp_fixture() -> (Db, crate::test_support::TestDir) {
         providers::set_keyring_scope(Some("pb-test".into())).unwrap();
-        let dir = std::env::temp_dir().join(format!("pb-mcp-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "mcp");
         std::fs::create_dir_all(&dir).unwrap();
         (Db::open(&dir.join("db.sqlite")).unwrap(), dir)
     }

@@ -200,7 +200,7 @@ pub fn migrate_to_vault(db: &Db) {
 
 /// The keyring account for `account` under this process's scope. `mesh:` accounts arrive already
 /// scoped by `OsKeyStore`, so they pass through (scoping twice would orphan existing daemons' keys).
-fn scoped(account: &str) -> String {
+pub(crate) fn scoped(account: &str) -> String {
     scoped_with(KEYRING_SCOPE.get().and_then(|s| s.as_deref()), account)
 }
 
@@ -327,6 +327,10 @@ pub fn wire_format(kind: &ProviderKind) -> WireFormat {
 /// Whether the provider's own web search can be offered to this model: only the vendors' own
 /// endpoints have one, not other servers that speak the same wire format.
 pub fn native_web_search(r: &Resolved) -> bool {
+    // No hosted tools on the ChatGPT plan route in v1.
+    if r.auth == Auth::ChatgptLogin {
+        return false;
+    }
     let url = r.provider.base_url.to_ascii_lowercase();
     match r.provider.kind {
         ProviderKind::Anthropic => r.auth == Auth::ClaudeLogin || url.contains("api.anthropic.com"),
@@ -343,6 +347,9 @@ pub enum Auth {
     ClaudeLogin,
     GrokLogin,
     AntigravityLogin,
+    /// Patchbay's own Sign in with ChatGPT. Never yields a key here: only `chatgpt_fence::chatgpt_bearer` reaches
+    /// the token, per request, for a fenced session's own turn.
+    ChatgptLogin,
 }
 
 /// A provider's extra request headers and query parameters, with their values. The values are
@@ -522,7 +529,16 @@ pub fn delete_extras(keys: &dyn crate::mesh::keys::KeyStore, provider_id: &str) 
 /// Delete a provider: its extras leave the keyring first, then the row (and its names) go.
 /// A node that learns of the deletion by sync does not run this: it removes the key and the extras from its own
 /// keychain when the deletion arrives (`mesh::secrets::drop_removed_providers`).
+/// Refused while code sessions run on its models: the models go with the provider, which would orphan them.
 pub fn delete_provider_with(db: &crate::db::Db, keys: &dyn crate::mesh::keys::KeyStore, provider_id: &str) -> Result<()> {
+    // Archived sessions count too (the user cannot see them in the list), and the message says so.
+    let (n, archived) = db.sessions_on_provider(provider_id)?;
+    if n > 0 {
+        bail!(
+            "{n} session{} ({archived} archived) still use this provider's models; move or delete them first",
+            if n == 1 { "" } else { "s" }
+        );
+    }
     // A keychain that will not let go of the extras keeps the provider listed: retry, rather than orphan them.
     delete_extras(keys, provider_id)?;
     db.delete_provider(provider_id)
@@ -565,10 +581,11 @@ pub fn resolve(db: &Db, model_ref: &str) -> Result<Resolved> {
         AuthMode::ClaudeLogin => Auth::ClaudeLogin,
         AuthMode::GrokLogin => Auth::GrokLogin,
         AuthMode::AntigravityLogin => Auth::AntigravityLogin,
+        AuthMode::ChatgptLogin => Auth::ChatgptLogin,
         AuthMode::ApiKey => Auth::Key,
     };
     let key = match auth {
-        Auth::ClaudeLogin | Auth::GrokLogin | Auth::AntigravityLogin => None,
+        Auth::ClaudeLogin | Auth::GrokLogin | Auth::AntigravityLogin | Auth::ChatgptLogin => None,
         Auth::Key => load_key(&provider.id, inline.as_deref()),
     };
     // Only a provider that has extras touches the keyring for them.
@@ -603,6 +620,9 @@ pub async fn ensure_token(resolved: &mut Resolved) -> Result<()> {
             resolved.key = Some(auth.access_token.clone());
             resolved.antigravity = Some(auth);
         }
+        // No key, ever, and no fallback: background and generic callers (titles, speech, chat, discovery,
+        // other agents) stop here. The native agent's own turn goes through `chatgpt_fence::chatgpt_bearer`.
+        Auth::ChatgptLogin => return Err(anyhow!(crate::chatgpt_fence::BACKGROUND)),
         Auth::Key => {}
     }
     Ok(())
@@ -696,6 +716,23 @@ pub fn agent_cache_ttl(r: &Resolved) -> patchbay_llm::CacheTtl {
 }
 
 pub fn llm_config(r: &Resolved) -> Result<patchbay_llm::Config> {
+    // A ChatGPT login has no generic client: only the agent's ChatGPT path (`chatgpt_config`) is allowed.
+    if r.auth == Auth::ChatgptLogin {
+        return Err(anyhow!(crate::chatgpt_fence::BACKGROUND));
+    }
+    llm_config_any(r)
+}
+
+/// The settings a ChatGPT login's `ChatgptClient` takes (model, effort, retries, timeouts); it ignores the
+/// base URL and key and refuses anything its route rejects.
+pub fn chatgpt_config(r: &Resolved) -> Result<patchbay_llm::Config> {
+    if r.auth != Auth::ChatgptLogin {
+        return Err(anyhow!("not a ChatGPT sign-in provider"));
+    }
+    llm_config_any(r)
+}
+
+fn llm_config_any(r: &Resolved) -> Result<patchbay_llm::Config> {
     // Recheck at the last boundary: callers can also construct/modify Resolved directly.
     r.model.validate_params(wire_format(&r.provider.kind))?;
     let mut cfg = patchbay_llm::Config::new(
@@ -713,8 +750,7 @@ pub fn llm_config(r: &Resolved) -> Result<patchbay_llm::Config> {
             }
             Auth::Key => cfg.auth = AuthScheme::XApiKey,
             // A Claude login on an Anthropic provider only; a Grok login never reaches here.
-            Auth::GrokLogin => {}
-            Auth::AntigravityLogin => {}
+            Auth::GrokLogin | Auth::AntigravityLogin | Auth::ChatgptLogin => {}
         }
     }
     if r.auth == Auth::GrokLogin {
@@ -1169,7 +1205,7 @@ mod tests {
         assert!(err.is_context_overflow(), "{err}");
 
         // What chat.rs stores: `error = Some(e.to_string())`, through `finish_message`, read back as a row.
-        let dir = std::env::temp_dir().join(format!("pb-chat-err-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "chat-err");
         std::fs::create_dir_all(&dir).unwrap();
         let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
         let conv = db.create_conversation(None).unwrap();
@@ -1399,7 +1435,7 @@ mod tests {
     const HEADER_SECRET: &str = "HDR-SECRET-9f3a";
     const QUERY_SECRET: &str = "QRY-SECRET-77c1";
 
-    fn provider_in_temp_db() -> (crate::db::Db, std::path::PathBuf) {
+    fn provider_in_temp_db() -> (crate::db::Db, crate::test_support::TestDir) {
         use super::*;
         let dir = crate::test_support::short_dir("extras");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1584,6 +1620,38 @@ mod tests {
         assert!(!shown.contains(HEADER_SECRET) && !shown.contains("2024-10-21") && !shown.contains("the-key"), "{shown}");
         let none = Resolved { extras: Extras::default(), ..r };
         assert!(llm_config(&none).unwrap().extra_headers.is_empty() && llm_config(&none).unwrap().extra_query.is_empty());
+    }
+
+    /// pb-20261206-01: the models cascade with their provider, so a provider that sessions run on is not deleted.
+    #[test]
+    fn a_provider_that_sessions_use_is_not_deleted_until_they_leave() {
+        use super::*;
+        let (db, dir) = provider_in_temp_db();
+        db.upsert_model(&Model {
+            id: "m1".into(),
+            provider_id: "azure".into(),
+            model_id: "gpt".into(),
+            display_name: "GPT".into(),
+            vision: false,
+            context_window: None,
+            params: Default::default(),
+            params_error: None,
+        })
+        .unwrap();
+        let s = db.create_code_session("/tmp/x", Some("m1"), "patchbay", "default").unwrap();
+        let err = delete_provider_with(&db, &NoKeyring, "azure").unwrap_err().to_string();
+        assert!(err.contains("1 session (0 archived)"), "{err}");
+        assert!(db.get_provider("azure").unwrap().is_some() && db.get_model("m1").unwrap().is_some());
+        // An archived session still blocks, and the count says it is archived.
+        let s2 = db.create_code_session("/tmp/y", Some("m1"), "patchbay", "default").unwrap();
+        db.set_code_session_archived(&s2.id, true).unwrap();
+        let err = delete_provider_with(&db, &NoKeyring, "azure").unwrap_err().to_string();
+        assert!(err.contains("2 sessions (1 archived)"), "{err}");
+        db.update_code_session(&s2.id, None, None, Some("other")).unwrap();
+        db.update_code_session(&s.id, None, None, Some("other")).unwrap();
+        delete_provider_with(&db, &NoKeyring, "azure").unwrap();
+        assert!(db.get_provider("azure").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// pb-20261203-25: extras are keychain secrets too; a delete that fails is an error and keeps the provider.
@@ -2037,8 +2105,8 @@ mod tests {
         }
     }
 
-    fn db_with_provider(id: &str) -> (crate::db::Db, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("pb-copy-{}", crate::db::new_id()));
+    fn db_with_provider(id: &str) -> (crate::db::Db, crate::test_support::TestDir) {
+        let dir = crate::test_support::TestDir::new("pb", "copy");
         std::fs::create_dir_all(&dir).unwrap();
         let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
         let p = crate::db::Provider {

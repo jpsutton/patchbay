@@ -147,7 +147,7 @@ pub async fn compact(
     system.push(SystemBlock::new(p.msg("compact_system", &[])));
     let request = Request { system, messages, ..Default::default() };
     let mut timer = ReqTimer::start();
-    let result = mc.client.complete(&request, cancel, |ev| timer.event(&ev)).await;
+    let result = mc.complete(&request, cancel, |ev| timer.event(&ev)).await;
     session.store.append(&Entry::Req(timer.finish(&mc.client.config, Some("compact"), &result)));
     let summary = result
         .map(|r| r.message.text())
@@ -213,7 +213,7 @@ pub async fn compact_overflow(
     system.push(SystemBlock::new(p.msg("compact_system", &[])));
     let request = Request { system, messages, ..Default::default() };
     let mut timer = ReqTimer::start();
-    let result = mc.client.complete(&request, cancel, |ev| timer.event(&ev)).await;
+    let result = mc.complete(&request, cancel, |ev| timer.event(&ev)).await;
     session.store.append(&Entry::Req(timer.finish(&mc.client.config, Some("compact_overflow"), &result)));
     let summary = result
         .map(|r| r.message.text())

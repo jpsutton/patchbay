@@ -82,9 +82,11 @@ pub fn with_error_bodies_debug(name: &str) {
 /// A fresh folder under the temp dir whose path leaves room for a Unix socket inside it: macOS
 /// puts `temp_dir()` under `/var/folders/…` (about 50 characters) and caps a socket path at
 /// 104, which a full uuid in the name overruns.
-pub fn short_dir(tag: &str) -> PathBuf {
+pub fn short_dir(tag: &str) -> TestDir {
     let id = crate::db::new_id();
-    std::env::temp_dir().join(format!("pb-{tag}-{}", &id[..8]))
+    let dir = std::env::temp_dir().join(format!("pb-{tag}-{}", &id[..8]));
+    remember(&dir);
+    TestDir(dir)
 }
 
 /// A test's scratch folder, removed when it is dropped. The mesh tests make one per node (a
@@ -96,18 +98,74 @@ pub fn short_dir(tag: &str) -> PathBuf {
 /// Set `PB_KEEP_TEST_DIRS=1` to keep the folders of a test that FAILED, for a post-mortem.
 pub struct TestDir(PathBuf);
 
+/// Every folder a `TestDir` made in this process. Tasks a test started on the shared runtime (a
+/// log line, a token file) can write into a folder after its test ended and the folder was removed,
+/// which creates it again; a last sweep at process exit removes those too.
+static MADE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(unix)]
+extern "C" fn sweep_test_dirs_at_exit() {
+    for _ in 0..2 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        for dir in MADE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(PathBuf::as_path).chain(SANDBOX.get().map(|p| p.as_path())) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn remember(dir: &Path) {
+    #[cfg(unix)]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        // SAFETY: registers a plain function that only removes folders this process made.
+        ONCE.call_once(|| unsafe {
+            libc::atexit(sweep_test_dirs_at_exit);
+        });
+    }
+    MADE.lock().unwrap_or_else(|e| e.into_inner()).push(dir.to_path_buf());
+}
+
 impl TestDir {
     /// `<temp>/<prefix>-<name>-<id>`, created.
     pub fn new(prefix: &str, name: &str) -> TestDir {
-        let dir = std::env::temp_dir().join(format!("{prefix}-{name}-{}", crate::db::new_id()));
+        TestDir::under(&std::env::temp_dir(), prefix, name)
+    }
+
+    /// Like `new`, below `base` instead of the temp dir.
+    pub fn under(base: &Path, prefix: &str, name: &str) -> TestDir {
+        let dir = base.join(format!("{prefix}-{name}-{}", crate::db::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
+        remember(&dir);
         TestDir(dir)
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for TestDir {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.0.as_os_str()
+    }
+}
+
+impl AsRef<Path> for TestDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
     }
 }
 
 impl std::ops::Deref for TestDir {
     type Target = Path;
     fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+/// A value that lives in a `TestDir` (a database, a store): the value drops first, then the folder
+/// goes, so a helper can return one thing and the folder still outlives it.
+pub struct InDir<T>(pub T, pub TestDir);
+
+impl<T> std::ops::Deref for InDir<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
         &self.0
     }
 }
@@ -125,8 +183,8 @@ impl Drop for TestDir {
         }
         for _ in 0..20 {
             match std::fs::remove_dir_all(&self.0) {
-                Ok(()) => return,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
                 Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
             }
         }
@@ -179,7 +237,11 @@ static SANDBOX: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 #[cfg(unix)]
 extern "C" fn remove_sandbox_at_exit() {
     if let Some(dir) = SANDBOX.get() {
-        let _ = std::fs::remove_dir_all(dir);
+        // Twice: a straggler thread can still create `.claude` inside while the first pass runs.
+        for _ in 0..2 {
+            let _ = std::fs::remove_dir_all(dir);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 }
 
@@ -641,4 +703,67 @@ fn the_test_exe_gets_common_controls_v6() {
     };
     assert!(!module.is_null(), "comctl32.dll did not load");
     assert!(!export.is_null(), "comctl32 v5.82 is loaded: this exe has no Common-Controls v6 manifest");
+}
+
+/// Source scan: a test that makes its scratch folder with `temp_dir().join("pb-..")` leaks it
+/// (449k `pb-*` folders piled up in one temp dir). Use `test_support::TestDir` here, or
+/// `test_dir::TestDir` in `crates/patchbay-agent` (shared by `patchbay-mesh` through `#[path]`).
+#[cfg(test)]
+mod tmp_leak_guard {
+    use std::path::{Path, PathBuf};
+
+    /// Files that may name a `pb-` folder under the temp dir: the helpers themselves, and the
+    /// ignored real-agent e2e tests (they need a live model; they remove their own folders).
+    /// A line marked `pb-tmp-ok` is product code (not a test) that removes its own scratch folder.
+    const ALLOWED: [&str; 3] = ["src-tauri/src/test_support.rs", "crates/patchbay-agent/src/test_dir.rs", "crates/patchbay-agent/tests/e2e.rs"];
+
+    fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if p.file_name().is_some_and(|n| n != "target" && n != "node_modules") {
+                    rs_files(&p, out);
+                }
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    /// `path:line` of every line that joins a `pb-` literal onto the temp dir.
+    fn leaks(files: &[(String, String)]) -> Vec<String> {
+        let (call, lit) = (["temp_dir()", ".join("].concat(), ["\"", "pb-"].concat());
+        let mut found = Vec::new();
+        for (path, text) in files.iter().filter(|(p, _)| !ALLOWED.contains(&p.as_str())) {
+            for (i, line) in text.lines().enumerate() {
+                if line.contains(&call) && line.contains(&lit) && !line.contains("pb-tmp-ok") {
+                    found.push(format!("{path}:{}", i + 1));
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn no_test_makes_a_pb_folder_in_the_temp_dir_by_hand() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut paths = Vec::new();
+        for d in ["src-tauri/src", "src-tauri/tests", "crates", "remote"] {
+            rs_files(&root.join(d), &mut paths);
+        }
+        assert!(paths.len() > 50, "the scan found only {} files: wrong root?", paths.len());
+        let files: Vec<(String, String)> = paths
+            .iter()
+            .map(|p| (p.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/"), std::fs::read_to_string(p).unwrap_or_default()))
+            .collect();
+        let found = leaks(&files);
+        assert!(found.is_empty(), "use TestDir (removed on drop), not temp_dir().join(\"pb-..\"):\n{}", found.join("\n"));
+    }
+
+    #[test]
+    fn a_planted_leak_is_reported_and_a_helper_file_is_not() {
+        let bad = ["let d = std::env::temp_dir()", ".join(format!(\"pb-x-{}\", 1));"].concat();
+        let files = vec![("src-tauri/src/a.rs".to_string(), format!("fn t() {{\n{bad}\n}}")), ("src-tauri/src/test_support.rs".to_string(), bad.clone())];
+        assert_eq!(leaks(&files), ["src-tauri/src/a.rs:2"]);
+    }
 }

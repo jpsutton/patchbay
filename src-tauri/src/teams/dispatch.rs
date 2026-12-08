@@ -1045,6 +1045,10 @@ fn brief(p: &Plan, path: &Path, branch: &str, hooks_path: &Path) -> String {
 
 /// Run `dispatch_item` for the desk session `desk`.
 pub async fn dispatch_item(state: &AppState, desk: &str, args: &Value) -> Result<Value> {
+    // Defense in depth: `call_tool` and the bridge's allow list refuse a run's session before this is reached.
+    if let Some(why) = crate::scheduler::refuse_unattended(&state.db, desk, "dispatching workers") {
+        bail!(why);
+    }
     let p = {
         let state = state.clone();
         let (desk, args) = (desk.to_owned(), args.clone());
@@ -1195,7 +1199,7 @@ mod tests {
 
     #[test]
     fn released_worktree_loses_only_tagged_cargo_build_output() {
-        let wt = std::env::temp_dir().join(format!("pb-build-out-{}", crate::db::new_id()));
+        let wt = crate::test_support::TestDir::new("pb", "build-out");
         let tag = |d: &Path| { std::fs::create_dir_all(d.join("debug")).unwrap(); std::fs::write(d.join("CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55").unwrap(); };
         tag(&wt.join("target"));
         tag(&wt.join("src-tauri/target"));
@@ -1204,7 +1208,7 @@ mod tests {
         tag(&wt.join("a/b/c/target")); // deeper than two levels: kept
         std::fs::create_dir_all(wt.join("crate/target")).unwrap(); // no tag: not Cargo's, kept
         std::fs::write(wt.join("src-tauri/main.rs"), "").unwrap();
-        let outside = std::env::temp_dir().join(format!("pb-build-out-ext-{}", crate::db::new_id()));
+        let outside = crate::test_support::TestDir::new("pb", "build-out-ext");
         tag(&outside.join("target"));
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, wt.join("linked")).unwrap();
@@ -1238,8 +1242,8 @@ mod tests {
         assert!(out.contains("<b>ok</b>"));
     }
 
-    fn setup() -> (std::path::PathBuf, TeamsDb, Team) {
-        let d = std::env::temp_dir().join(format!("pb-disp-{}", crate::db::new_id()));
+    fn setup() -> (crate::test_support::TestDir, TeamsDb, Team) {
+        let d = crate::test_support::TestDir::new("pb", "disp");
         std::fs::create_dir_all(d.join("proj")).unwrap();
         let t = TeamsDb::open(&d).unwrap();
         let team = t
@@ -1279,28 +1283,28 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    fn config_repo() -> (std::path::PathBuf, String) {
-        let root = std::env::temp_dir().join(format!("pb-config-gate-{}", crate::db::new_id()));
+    fn config_repo() -> (crate::test_support::TestDir, String) {
+        let root = crate::test_support::TestDir::new("pb", "config-gate");
         std::fs::create_dir_all(&root).unwrap();
         let run = |args: &[&str]| {
-            let out = patchbay_agent::proc::git_command().arg("-C").arg(&root).args(args).output().unwrap();
+            let out = patchbay_agent::proc::git_command().arg("-C").arg(root.as_os_str()).args(args).output().unwrap();
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
         run(&["init", "-q", "-b", "main"]);
         run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base"]);
-        let out = patchbay_agent::proc::git_command().arg("-C").arg(&root).args(["rev-parse", "HEAD"]).output().unwrap();
+        let out = patchbay_agent::proc::git_command().arg("-C").arg(root.as_os_str()).args(["rev-parse", "HEAD"]).output().unwrap();
         (root, String::from_utf8(out.stdout).unwrap().trim().to_owned())
     }
 
     #[test]
     fn codex_spawn_gate_refuses_any_gated_root_entry_and_allows_clean_root() {
         let (root, _) = config_repo();
-        assert!(check_agent_config_roots(&[root.clone()], "codex").is_ok());
+        assert!(check_agent_config_roots(&[root.to_path_buf()], "codex").is_ok());
         for name in [".codex/config.toml", ".agents/skills/x/run.sh", "config.toml"] {
             let path = root.join(name);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, "marker").unwrap();
-            let err = check_agent_config_roots(&[root.clone()], "codex").unwrap_err().to_string();
+            let err = check_agent_config_roots(&[root.to_path_buf()], "codex").unwrap_err().to_string();
             assert!(err.contains(name.split('/').next().unwrap()), "{name}: {err}");
             let gated_root = root.join(name.split('/').next().unwrap());
             if path == gated_root { std::fs::remove_file(&path).unwrap(); }
@@ -1317,7 +1321,7 @@ mod tests {
         let outside = root.join("outside");
         std::fs::create_dir(&outside).unwrap();
         symlink(&outside, root.join(".codex")).unwrap();
-        let err = check_agent_config_roots(&[root.clone()], "codex").unwrap_err().to_string();
+        let err = check_agent_config_roots(&[root.to_path_buf()], "codex").unwrap_err().to_string();
         assert!(err.contains(".codex"), "{err}");
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1531,7 +1535,7 @@ mod tests {
     #[test]
     fn refresh_refuses_an_unregistered_worktree_and_hides_git_errors() {
         let (root, base) = config_repo();
-        let stray = std::env::temp_dir().join(format!("pb-stray-{}", crate::db::new_id()));
+        let stray = crate::test_support::TestDir::new("pb", "stray");
         std::fs::create_dir_all(&stray).unwrap();
         let e = format!("{:#}", trusted_refresh_head(&root, &stray, &base).unwrap_err());
         assert!(e.contains("not registered"), "{e}");
@@ -1600,7 +1604,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn swap_fixture() -> (std::path::PathBuf, TeamsDb, Team, String, PathBuf) {
+    fn swap_fixture() -> (crate::test_support::TestDir, TeamsDb, Team, String, PathBuf) {
         let (d, t, team) = setup();
         let cwd = d.join("proj");
         git(&cwd, &["init", "-q", "-b", "main"]).unwrap();
@@ -1967,7 +1971,7 @@ mod tests {
 
     #[test]
     fn empty_worktree_root_defaults_to_dot_trees_and_can_dispatch() {
-        let d = std::env::temp_dir().join(format!("pb-disp-empty-{}", crate::db::new_id()));
+        let d = crate::test_support::TestDir::new("pb", "disp-empty");
         std::fs::create_dir_all(d.join("proj")).unwrap();
         let t = TeamsDb::open(&d).unwrap();
         let team = t

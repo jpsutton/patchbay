@@ -192,6 +192,10 @@ pub async fn send(
         .get_conversation(&conversation_id)?
         .ok_or_else(|| anyhow!("conversation not found"))?;
     let mut resolved = providers::resolve(&db, &model_ref)?;
+    // v1: Chat never uses a ChatGPT plan sign-in (pb-20261121-04; ensure_token would refuse it too).
+    if resolved.auth == providers::Auth::ChatgptLogin {
+        return Err(anyhow!(crate::chatgpt_fence::CHAT));
+    }
     providers::ensure_token(&mut resolved).await?;
     if let Some(e) = reasoning_effort.filter(|e| !e.is_empty() && e != "default") {
         resolved.model.params.reasoning_effort = Some(e);

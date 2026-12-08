@@ -4,12 +4,9 @@ import { create } from "zustand";
 import { api, errorText } from "./ipc";
 import { isRemoteApp, isWeb } from "./platform";
 import { useStore } from "./store";
+import { checkMessage, runCheck, subscribe, type UpdateInfo } from "./updateLogic";
 
-/** A newer release the app can install itself (see `update_check` in src-tauri/src/desktop.rs). */
-export interface UpdateInfo {
-  version: string;
-  notes: string | null;
-}
+export type { UpdateInfo };
 
 const FIRST_CHECK_MS = 15_000;
 const CHECK_EVERY_MS = 6 * 60 * 60 * 1000;
@@ -24,25 +21,39 @@ export const useUpdate = create<{ available: UpdateInfo | null; installing: bool
 export function useUpdateChecks() {
   useEffect(() => {
     if (isWeb() || isRemoteApp()) return;
-    const check = () =>
-      api
-        .updateCheck()
-        .then((available) => useUpdate.setState({ available }))
-        .catch((e) => console.warn("update check:", errorText(e)));
-    const first = setTimeout(check, FIRST_CHECK_MS);
-    const every = setInterval(check, CHECK_EVERY_MS);
+    const check = (clearOnFail = false) => runCheck(checkDeps, { clearOnFail }).then((r) => {
+      if (r.kind === "failed") console.warn("update check:", r.message);
+    });
+    const first = setTimeout(() => check(), FIRST_CHECK_MS);
+    const every = setInterval(() => check(), CHECK_EVERY_MS);
     // Cancelling the quit wait (Keep Patchbay open) must not leave this button dead for the
-    // whole session: clear `installing` and re-check, which refills the pending update so the
-    // install is retryable (pb-20261111-22).
-    listen("quit://cancelled", () => {
+    // whole session: clear `installing` and, only if an install was under way, re-check, which
+    // refills the pending update so the install is retryable (pb-20261111-22).
+    const unlisten = subscribe((h) => listen("quit://cancelled", h), () => {
+      const wasInstalling = useUpdate.getState().installing;
       useUpdate.setState({ installing: false });
-      check();
-    }).catch(() => {});
+      if (wasInstalling) check(true);
+    });
     return () => {
       clearTimeout(first);
       clearInterval(every);
+      unlisten();
     };
   }, []);
+}
+
+const checkDeps = {
+  supported: () => api.updateSupported(),
+  check: () => api.updateCheck(),
+  setAvailable: (available: UpdateInfo | null) => useUpdate.setState({ available }),
+  errorText,
+};
+
+/** "Check for updates": run it now and say what came of it. */
+export async function checkForUpdatesNow() {
+  if (useUpdate.getState().installing) return useStore.getState().setToast("An update is installing.");
+  const r = await runCheck(checkDeps);
+  useStore.getState().setToast(checkMessage(r));
 }
 
 /** Ask, then install the update and restart into it. */

@@ -749,7 +749,7 @@ mod tests {
     #[cfg(feature = "desktop")]
     #[test]
     fn only_the_default_folder_keeps_4420() {
-        let other = std::env::temp_dir().join("pb-scratch-port");
+        let other = crate::test_support::TestDir::new("pb", "scratch-port");
         assert_ne!(default_base_url(&other), DEFAULT_BASE_URL);
         assert_eq!(default_base_url(&crate::default_data_dir().unwrap()), DEFAULT_BASE_URL);
     }

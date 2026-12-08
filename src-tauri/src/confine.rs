@@ -56,10 +56,9 @@ pub(crate) fn confine_with(roots: &[String], path: &Path, links: &dyn LinkReader
 mod tests {
     use super::*;
 
-    fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("pb-confine-{name}-{}", crate::db::new_id()));
-        std::fs::create_dir_all(&d).unwrap();
-        d.canonicalize().unwrap()
+    fn tmp(name: &str) -> crate::test_support::TestDir {
+        // Canonical: macOS keeps the temp dir behind a `/var` link.
+        crate::test_support::TestDir::under(&std::env::temp_dir().canonicalize().unwrap(), "pb", &format!("confine-{name}"))
     }
 
     fn roots(p: &Path) -> Vec<String> {
@@ -94,7 +93,7 @@ mod tests {
         no(root.join("../other"));
         no(root.join("a/../../other"));
         no(t.join("proj2")); // shares the prefix, is not inside
-        no(t.clone());
+        no(t.to_path_buf());
         no(root.join("missing"));
         assert!(confine_to_roots(&r, Path::new("proj")).is_err(), "not a full path");
         assert!(confine_to_roots(&[], &root).is_err(), "no roots, no folders");

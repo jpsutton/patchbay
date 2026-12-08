@@ -35,7 +35,9 @@ fn s(v: &str) -> Value {
 
 pub fn render(db: &Db, default_model_ref: Option<&str>) -> Result<Rendered> {
     let models = db.list_models()?;
-    let catalog = db.list_providers()?;
+    // A ChatGPT plan sign-in serves only Patchbay's own agent (pb-20261121-04): never exported, so no stale key of
+    // its row can stand in for it.
+    let catalog: Vec<_> = db.list_providers()?.into_iter().filter(|(p, _)| p.auth_mode != crate::db::AuthMode::ChatgptLogin).collect();
     if let Some(selected) = default_model_ref.and_then(|id| models.iter().find(|m| m.id == id)) {
         if let Some((provider, _)) = catalog.iter().find(|(p, _)| p.id == selected.provider_id) {
             selected.validate_params(providers::wire_format(&provider.kind))?;
@@ -227,7 +229,7 @@ mod tests {
 
     #[test]
     fn renders_model_params() {
-        let dir = std::env::temp_dir().join(format!("pb-gc-{}", std::process::id()));
+        let dir = crate::test_support::TestDir::new("pb", "gc");
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(&dir.join("db.sqlite")).unwrap();
         db.upsert_provider(
@@ -299,7 +301,7 @@ mod tests {
 
     #[test]
     fn invalid_stored_params_refuse_grok_session_and_are_omitted() {
-        let dir = std::env::temp_dir().join(format!("pb-gc-invalid-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "gc-invalid");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("db.sqlite");
         let db = Db::open(&path).unwrap();
@@ -346,7 +348,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_grok_login_provider_gets_its_token_in_the_environment() {
-        let dir = std::env::temp_dir().join(format!("pb-gc-grok-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "gc-grok");
         let home = dir.join("grok-home");
         std::fs::create_dir_all(&home).unwrap();
         let login = serde_json::json!({ "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828": {

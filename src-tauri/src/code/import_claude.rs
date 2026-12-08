@@ -722,14 +722,13 @@ mod tests {
     }
 
     /// A config directory holding `projects/-work-proj/<id>.jsonl`, each file a session with `title`.
-    fn config_with(sessions: &[(&str, &str)]) -> PathBuf {
-        let dir = tempdir();
+    fn config_with(dir: &Path, sessions: &[(&str, &str)]) -> PathBuf {
         let proj = dir.join("projects/-work-proj");
         std::fs::create_dir_all(&proj).unwrap();
         for (id, title) in sessions {
             std::fs::write(proj.join(format!("{id}.jsonl")), fixture().replace("Fix it", title)).unwrap();
         }
-        dir
+        dir.to_path_buf()
     }
 
     fn desktop_file(root: &Path, name: &str, cli: &str, title: &str, archived: bool, active: i64) {
@@ -741,7 +740,8 @@ mod tests {
 
     #[test]
     fn lists_every_account_once_with_desktop_titles() {
-        let (a, b) = (config_with(&[("s1", "Mine"), ("s2", "Old")]), config_with(&[("s1", "Dup"), ("s3", "Other account")]));
+        let (root_a, root_b) = (tempdir(), tempdir());
+        let (a, b) = (config_with(&root_a, &[("s1", "Mine"), ("s2", "Old")]), config_with(&root_b, &[("s1", "Dup"), ("s3", "Other account")]));
         // `s2` was never named in Claude Code, so Desktop's name shows.
         let s2 = a.join("projects/-work-proj/s2.jsonl");
         let unnamed: String = std::fs::read_to_string(&s2).unwrap().lines().skip(1).map(|l| format!("{l}\n")).collect();
@@ -768,32 +768,35 @@ mod tests {
 
     #[test]
     fn config_dirs_skip_repeats_and_empty_ones() {
-        let a = config_with(&[("s1", "x")]);
+        let root_a = tempdir();
+        let a = config_with(&root_a, &[("s1", "x")]);
         let empty = tempdir();
-        let alias = tempdir().join("alias");
+        let alias_dir = tempdir();
+        let alias = alias_dir.join("alias");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&a, &alias).unwrap();
         #[cfg(unix)]
-        assert_eq!(distinct_dirs([a.clone(), empty.clone(), alias, a.clone()]), [a]);
+        assert_eq!(distinct_dirs([a.to_path_buf(), empty.to_path_buf(), alias, a.clone()]), [a]);
         #[cfg(not(unix))]
-        assert_eq!(distinct_dirs([a.clone(), empty, a.clone()]), [a]);
+        assert_eq!(distinct_dirs([a.clone(), empty.to_path_buf(), a.clone()]), [a]);
     }
 
     /// A Code session for the fixture session `s1` of a config dir (its folder is `-work-proj`).
-    fn attach_fixture(agent: &str, cwd_exists: bool, file_cwd: &str) -> (crate::db::Db, crate::db::CodeSession) {
-        let config = config_with(&[("s1", "Fix it")]);
-        let db = crate::db::Db::open(&tempdir().join("db.sqlite")).unwrap();
-        let s = db.create_code_session(&tempdir().to_string_lossy(), None, agent, "default").unwrap();
+    fn attach_fixture(agent: &str, cwd_exists: bool, file_cwd: &str) -> (crate::db::Db, crate::db::CodeSession, crate::test_support::TestDir) {
+        let dir = tempdir();
+        let config = config_with(&dir, &[("s1", "Fix it")]);
+        let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
+        let s = db.create_code_session(&dir.to_string_lossy(), None, agent, "default").unwrap();
         let info = list_all(&[config], &HashMap::new()).remove(0);
         let mut conv = convert(&info.path).unwrap();
         conv.cwd = file_cwd.into();
         attach(&db, &s, &info, &conv, cwd_exists).unwrap();
-        (db, s)
+        (db, s, dir)
     }
 
     #[test]
     fn a_resumed_import_keeps_no_transcript_but_a_waiting_copy() {
-        let (db, s) = attach_fixture("claude-code", true, "/work/proj");
+        let (db, s, _dir) = attach_fixture("claude-code", true, "/work/proj");
         let acp = db.get_code_session(&s.id).unwrap().unwrap().acp_session_id;
         assert_eq!(acp.as_deref(), Some("s1"));
         assert_eq!(db.code_transcript(&s.id).unwrap(), None, "the replay would show it twice");
@@ -806,7 +809,7 @@ mod tests {
     fn other_imports_get_the_text_copy() {
         // Another agent, a folder that is gone, a file filed under another folder than its cwd.
         for (agent, exists, cwd) in [("opencode", true, "/work/proj"), ("claude-code", false, "/work/proj"), ("claude-code", true, "/elsewhere")] {
-            let (db, s) = attach_fixture(agent, exists, cwd);
+            let (db, s, _dir) = attach_fixture(agent, exists, cwd);
             assert!(db.code_transcript(&s.id).unwrap().unwrap().contains("earlier"), "{agent} {exists} {cwd}");
             assert!(db.get_setting(&format!("mesh.handoff.{}", s.id)).unwrap().is_some());
             assert_eq!(db.get_setting(&fallback_key(&s.id)).unwrap(), None);
@@ -817,13 +820,13 @@ mod tests {
     #[test]
     fn a_failed_load_restores_the_copy_and_a_good_one_drops_it() {
         for loaded in [true, false] {
-            let (db, s) = attach_fixture("claude-code", true, "/work/proj");
+            let (db, s, _dir) = attach_fixture("claude-code", true, "/work/proj");
             settle_fallback(&db, &s.id, loaded);
             assert_eq!(db.code_transcript(&s.id).unwrap().is_some(), !loaded);
             assert_eq!(db.get_setting(&format!("mesh.handoff.{}", s.id)).unwrap().is_some(), !loaded);
             assert_eq!(db.get_setting(&fallback_key(&s.id)).unwrap(), None);
         }
-        let (db, s) = attach_fixture("opencode", true, "/work/proj");
+        let (db, s, _dir) = attach_fixture("opencode", true, "/work/proj");
         settle_fallback(&db, &s.id, false);
         assert!(db.get_setting(&format!("mesh.handoff.{}", s.id)).unwrap().is_some(), "untouched: nothing was waiting");
     }
@@ -837,7 +840,8 @@ mod tests {
 
     #[test]
     fn a_name_given_in_claude_code_beats_desktops() {
-        let config = config_with(&[("s1", "Named in the CLI")]);
+        let root = tempdir();
+        let config = config_with(&root, &[("s1", "Named in the CLI")]);
         let meta = HashMap::from([("s1".to_owned(), Desktop { title: "Desktop's".into(), archived: false, last_activity: 1 })]);
         assert_eq!(list_all(&[config], &meta)[0].title, "Named in the CLI");
     }
@@ -856,8 +860,8 @@ mod tests {
         eprintln!("{} ({} MB) -> {} KB, {} turns, {:?}, title {:?}", biggest.id, biggest.size / 1_000_000, c.transcript.len() / 1000, c.turns, t.elapsed(), c.title);
     }
 
-    fn tempdir() -> PathBuf {
-        let p = std::env::temp_dir().join(format!("pb-import-{}", crate::db::new_id()));
+    fn tempdir() -> crate::test_support::TestDir {
+        let p = crate::test_support::TestDir::new("pb", "import");
         std::fs::create_dir_all(&p).unwrap();
         p
     }

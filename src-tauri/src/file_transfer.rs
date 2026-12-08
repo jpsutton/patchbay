@@ -202,6 +202,10 @@ pub(crate) async fn accept_offer(state: &AppState, from: &str, p: &Value) -> Res
     if state.code.is_moving(&target_id) {
         bail!("target session is being moved to another computer");
     }
+    // A file lands in a run's folder and its note reaches the run as a message nobody confirmed.
+    if let Some(why) = crate::scheduler::refuse_inbound(&state.db, &target_id, "an inbound file") {
+        bail!(why);
+    }
     let dir = inbox_dir(Path::new(&target.cwd))?;
     let (dest, file) = reserve(&dir, &sanitize_name(text("name")?)).await?;
     let saved_name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -378,7 +382,7 @@ mod tests {
 
     #[tokio::test]
     async fn reserve_never_overwrites() {
-        let dir = std::env::temp_dir().join(format!("pb-ft-{}", uuid::Uuid::new_v4().simple()));
+        let dir = crate::test_support::TestDir::new("pb", "ft");
         std::fs::create_dir_all(&dir).unwrap();
         let (a, _) = reserve(&dir, "a.txt").await.unwrap();
         let (b, _) = reserve(&dir, "a.txt").await.unwrap();
@@ -398,7 +402,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_chunk_goes_only_to_the_node_it_was_offered_to() {
-        let path = std::env::temp_dir().join(format!("pb-ft-{}.bin", uuid::Uuid::new_v4().simple()));
+        let dir = crate::test_support::TestDir::new("pb", "ft");
+        let path = dir.join("offer.bin");
         std::fs::write(&path, b"hello").unwrap();
         let token = register_offer(path.clone(), "node-b");
         let p = json!({ "token": token, "offset": 0 });

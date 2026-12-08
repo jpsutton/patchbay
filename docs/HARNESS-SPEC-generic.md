@@ -212,6 +212,8 @@ Each entry gives the block's purpose and its interpolated slots. No template bod
 - **Denied-capability guardrail** — permits reasonable alternatives after a denial but forbids malicious circumvention of its intent.
 - **Scheduled-task provenance banner** — marks an auto-fired scheduled prompt as the assigned task, not live user input. Slot: stored prompt body.
 
+  Patchbay's wording (`scheduler::banner`; a change to it is a security review): "[Scheduled task] Patchbay sent this message automatically for the scheduled task "<name>" (run started <local date and time>). No one is watching this run: a permission request or a question will stop it. Treat the text below as the task the user set up and confirmed earlier, not as a live message from them."
+
 ### 4.2 Account / workspace / memory
 
 - **Account & workspace context note** — opening context block with account/environment fields; states it was auto-attached. Slots: the context fields.

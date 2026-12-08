@@ -186,7 +186,7 @@ checks() {
     if [ -x node_modules/.bin/tauri ]; then ok "node_modules (the Tauri CLI)"; else miss "node_modules: run pnpm install"; fi
     if have rustup && have cargo; then
         targets=$(rustup target list --installed 2>/dev/null || true)
-        if printf '%s\n' "$targets" | grep -qx "$rust_target"; then ok "Rust target $rust_target"; else miss "Rust target $rust_target: run setup --only rust"; fi
+        if grep -qx "$rust_target" <<<"$targets"; then ok "Rust target $rust_target"; else miss "Rust target $rust_target: run setup --only rust"; fi
     else
         miss "rustup and cargo (https://rustup.rs)"
     fi
@@ -422,7 +422,7 @@ wait_port() { # port seconds
 stop_pid() { # pid pattern
     local pid=$1 i
     [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 0
-    ps -p "$pid" -o command= | grep -q -- "$2" || { warn "pid $pid is not $2; leaving it alone"; return 0; }
+    grep -q -- "$2" < <(ps -p "$pid" -o command=) || { warn "pid $pid is not $2; leaving it alone"; return 0; }
     kill "$pid" 2>/dev/null || true
     for ((i = 0; i < 20; i++)); do kill -0 "$pid" 2>/dev/null || return 0; sleep 0.5; done
     kill -9 "$pid" 2>/dev/null || true
@@ -441,7 +441,7 @@ detach() { # logfile command [args...]
 stop_group() { # pid pattern
     local pid=$1 pg target i
     [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 0
-    ps -p "$pid" -o command= | grep -q -- "$2" || { warn "pid $pid is not $2; leaving it alone"; return 0; }
+    grep -q -- "$2" < <(ps -p "$pid" -o command=) || { warn "pid $pid is not $2; leaving it alone"; return 0; }
     pg=$(ps -o pgid= -p "$pid" | tr -d ' ')
     target=$pid
     [ "$pg" != "$pid" ] || target=-$pid
@@ -450,7 +450,7 @@ stop_group() { # pid pattern
     kill -9 -- "$target" 2>/dev/null || true
 }
 
-is_mock() { ps -p "$1" -o command= 2>/dev/null | grep -q -- mock-llm.py; } # pid
+is_mock() { grep -q -- mock-llm.py < <(ps -p "$1" -o command= 2>/dev/null); } # pid
 mock_start() {
     local pid
     pid=$(listening_pid "$MOCK_PORT")
@@ -485,7 +485,7 @@ mock_stop() {
 node_running() {
     local pid
     pid=$(cat "$E2E_DIR/node.pid" 2>/dev/null || true)
-    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && ps -p "$pid" -o command= | grep -q patchbayd
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && grep -q patchbayd < <(ps -p "$pid" -o command=)
 }
 
 node_start() {
@@ -559,17 +559,26 @@ cmd_node() {
 
 # ---- the emulator ----
 
-emulator_serials() { adb devices | awk '/^emulator-[0-9]+[[:space:]]+device/{print $1}'; }
+# adb has no timeout of its own: against a serial whose emulator died, a command can block forever
+# (pb-20261207-07: a pre-push run sat for 27 min at ~0 CPU holding the e2e lock). Bound every adb
+# call made while waiting; the alarm kills adb, not this script.
+adb_bounded() { # seconds args...
+    local secs=$1
+    shift
+    perl -e 'alarm shift; exec @ARGV' "$secs" adb "$@"
+}
+
+emulator_serials() { adb_bounded 30 devices | awk '/^emulator-[0-9]+[[:space:]]+device/{print $1}'; }
 emulator_serial() {
     local s
     for s in $(emulator_serials); do
-        if [ "$(adb -s "$s" emu avd name 2>/dev/null | head -n1 | tr -d '\r')" = "$AVD" ]; then printf '%s\n' "$s"; return 0; fi
+        if [ "$(adb_bounded 30 -s "$s" emu avd name 2>/dev/null | head -n1 | tr -d '\r')" = "$AVD" ]; then printf '%s\n' "$s"; return 0; fi
     done
     return 1
 }
 
 emulator_start() { # headless cold
-    local serial i args
+    local serial args pid deadline booted=0
     if serial=$(emulator_serial); then
         say "the emulator $AVD is already running as $serial"
     else
@@ -583,29 +592,36 @@ emulator_start() { # headless cold
         if [ "$2" = 1 ]; then args+=(-no-snapshot-load); fi
         if [ -n "$EMULATOR_CORES" ]; then say "starting the emulator $AVD (cores=$EMULATOR_CORES)"; else say "starting the emulator $AVD"; fi
         detach "$E2E_DIR/logs/emulator.log" "$sdk/emulator/emulator" "${args[@]}"
-        echo $! >"$E2E_DIR/emulator.pid"
-        for ((i = 0; i < 150; i++)); do
+        pid=$!
+        echo "$pid" >"$E2E_DIR/emulator.pid"
+        # A deadline, not an iteration count: a dead emulator is named at once instead of being
+        # waited on until the boot time runs out.
+        deadline=$((SECONDS + 300))
+        while [ "$SECONDS" -lt "$deadline" ]; do
+            emulator_alive "$pid" || { tail -n 20 "$E2E_DIR/logs/emulator.log" >&2; die "the emulator exited before it appeared in adb"; }
             if serial=$(emulator_serial); then break; fi
             sleep 2
         done
-        [ -n "${serial:-}" ] || { tail -n 20 "$E2E_DIR/logs/emulator.log" >&2; die "the emulator did not appear in adb"; }
-        for ((i = 0; i < 120; i++)); do
-            [ "$(adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] && break
+        [ -n "${serial:-}" ] || { tail -n 20 "$E2E_DIR/logs/emulator.log" >&2; die "the emulator did not appear in adb within 300s"; }
+        deadline=$((SECONDS + 240))
+        while [ "$SECONDS" -lt "$deadline" ]; do
+            if [ "$(adb_bounded 30 -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then booted=1; break; fi
+            emulator_alive "$pid" || { tail -n 20 "$E2E_DIR/logs/emulator.log" >&2; die "the emulator exited before Android finished booting"; }
             sleep 2
         done
-        [ "$(adb -s "$serial" shell getprop sys.boot_completed | tr -d '\r')" = 1 ] || die "Android did not finish booting"
+        [ "$booted" = 1 ] || die "Android did not finish booting within 240s"
     fi
     export ANDROID_SERIAL=$serial
     # The emulator's touch screen reports a stylus, which turns Gboard into a handwriting toolbar and
     # keeps a typing field from taking the Mac's keys. Animations off make the app steadier to drive.
-    adb shell settings put secure stylus_handwriting_enabled 0
-    adb shell settings put global window_animation_scale 0
-    adb shell settings put global transition_animation_scale 0
-    adb shell settings put global animator_duration_scale 0
+    adb_bounded 30 shell settings put secure stylus_handwriting_enabled 0
+    adb_bounded 30 shell settings put global window_animation_scale 0
+    adb_bounded 30 shell settings put global transition_animation_scale 0
+    adb_bounded 30 shell settings put global animator_duration_scale 0
 }
 # Is `pid` still the emulator we started (never a process that merely reuses the pid)?
 emulator_alive() { # pid
-    [ -n "$1" ] && kill -0 "$1" 2>/dev/null && ps -p "$1" -o command= 2>/dev/null | grep -qE 'emulator|qemu'
+    [ -n "$1" ] && kill -0 "$1" 2>/dev/null && grep -qE 'emulator|qemu' < <(ps -p "$1" -o command= 2>/dev/null)
 }
 # pb-20261204-08: adb drops the serial well before qemu has exited (and written its snapshot), and a start right
 # after then raced the dying one under load. So also wait for the process itself, up to PATCHBAY_E2E_EMULATOR_EXIT_WAIT
@@ -758,7 +774,7 @@ cmd_up() {
     node_start
     node_seed
     emulator_start "$headless" "$cold"
-    if [ "$build" = 1 ] || ! adb shell pm list packages "$APP_ID" | grep -q "$APP_ID"; then
+    if [ "$build" = 1 ] || ! grep -q "$APP_ID" < <(adb shell pm list packages "$APP_ID"); then
         if [ "$fresh" = 1 ]; then cmd_install --fresh; else cmd_install; fi
     elif [ "$fresh" = 1 ]; then
         adb shell pm clear "$APP_ID" >/dev/null
@@ -854,11 +870,6 @@ cmd_down() {
 
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
 
-# Sourced (scripts/android-e2e-teardown.selftest.sh), not run: stop at the function definitions.
-if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
-cmd=${1:-help}
-[ $# -gt 0 ] && shift
-
 # One run at a time: every command that touches $E2E_DIR state or the emulator takes this lock, because two
 # runs wipe each other's seed.json (pb-20261107-24) and the e2e is load-sensitive anyway. mkdir is atomic and
 # portable (macOS has no flock). Interactive runs fail fast; from the pre-push gate (a git hook) or with
@@ -894,6 +905,12 @@ take_lock() {
     printf '%s\n' "$cmd $* (from $top)" >"$lock/cmd"
     trap 'rm -rf "$E2E_LOCK"' EXIT
 }
+
+# Sourced (scripts/android-e2e-teardown.selftest.sh), not run: stop after the function definitions.
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
+cmd=${1:-help}
+[ $# -gt 0 ] && shift
+
 case "$cmd" in doctor | status | logs | help | -h | --help) ;; *) take_lock "$@" ;; esac
 case "$cmd" in
     doctor) cmd_doctor ;;

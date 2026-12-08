@@ -213,6 +213,12 @@ impl Stream {
         Stream { info: summary(resp), started: Instant::now(), chunks: 0, bytes: 0, capture }
     }
 
+    /// A stream that shows no response header and writes no capture: for a request that carries a
+    /// bearer, whose server could echo it in a header or the body.
+    pub fn inert() -> Stream {
+        Stream { info: "headers not shown".into(), started: Instant::now(), chunks: 0, bytes: 0, capture: None }
+    }
+
     pub fn chunk(&mut self, bytes: &[u8]) {
         self.chunks += 1;
         self.bytes += bytes.len() as u64;

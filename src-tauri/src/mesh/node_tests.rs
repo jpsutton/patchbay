@@ -359,7 +359,8 @@ async fn a_phone_signed_admission_is_refused() {
         assert!(crate::mesh::members::verify_record(&a.db, &by_phone).is_err(), "sync verify");
     }
     assert!(!d.mesh.is_member());
-    // A computer's signature still works.
+    // A computer's signature still works, but only once B has heard of the request: the host announces it.
+    until("request on bravo", 30, || pending(&b).iter().any(|r| r["nodeId"] == did.as_str())).await;
     b.mesh.approve(&did).await.unwrap();
     until("delta joins", 10, || d.mesh.is_member()).await;
 }

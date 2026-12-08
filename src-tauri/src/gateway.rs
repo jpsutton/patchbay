@@ -1078,6 +1078,11 @@ async fn upload(state: &AppState, from: &str, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn no_phone_method_reaches_scheduled_tasks() {
+        assert!(super::CODE_METHODS.iter().all(|m| !m.contains("schedul")));
+    }
+
     use super::*;
 
     #[test]
@@ -1160,7 +1165,7 @@ mod observer_tests {
             assert!(class_of_call(m, &Value::Null).is_none(), "{m} must stay unclassed");
         }
         // A scoped phone is refused an unclassed method, and `all` is not.
-        let dir = std::env::temp_dir().join(format!("pb-gw-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "gw");
         std::fs::create_dir_all(&dir).unwrap();
         let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
         assert!(scope_allows(&db, "p", &Scope::Own, "remote.future_method", &Value::Null).is_err());
@@ -1219,7 +1224,7 @@ mod observer_tests {
         allow.sort_unstable();
         assert_eq!(view, allow);
 
-        let dir = std::env::temp_dir().join(format!("pb-gw-view-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "gw-view");
         std::fs::create_dir_all(&dir).unwrap();
         let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
         let sid = db.create_code_session("/tmp", None, "claude-code", "default").unwrap().id;
@@ -1251,7 +1256,7 @@ mod observer_tests {
     /// outside the roots, or reached through `..`, is turned away before anything is forwarded.
     #[test]
     fn the_gateway_turns_a_folder_outside_the_roots_away_by_its_text() {
-        let dir = std::env::temp_dir().join(format!("pb-gw-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "gw");
         std::fs::create_dir_all(&dir).unwrap();
         let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
         let scope = Scope::Folders(vec!["/srv/proj".into()]);
@@ -1265,5 +1270,33 @@ mod observer_tests {
         }
         assert!(scope_allows(&db, "p", &scope, "remote.create_code_session", &json!({ "host": me })).is_err(), "no folder named");
         assert!(scope_allows(&db, "p", &scope, "remote.create_code_session", &json!({ "host": "elsewhere", "cwd": "/srv/proj/x" })).is_err(), "another computer");
+    }
+    /// pb-20261117-04, advisor S1c: the standalone-role commands are desktop/browser commands only. A phone, a scoped
+    /// phone and an observer are refused every one of them, by name and through the Code wrapper; nothing was
+    /// allow-listed to make that so (these names are in neither allow list).
+    #[test]
+    fn the_session_role_commands_are_refused_to_phones_scoped_phones_and_observers() {
+        let names = [
+            "list_library_roles",
+            "save_library_role",
+            "delete_library_role",
+            "set_session_role",
+            "apply_session_role",
+            "restart_session_with_role",
+        ];
+        let dir = crate::test_support::TestDir::new("pb", "gw-roles");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
+        for n in names {
+            for m in [n.to_owned(), format!("remote.{n}"), format!("code.{n}")] {
+                assert!(!OBSERVER_METHODS.contains(&m.as_str()) && !VIEW_ONLY_CODE_METHODS.contains(&m.as_str()), "{m} was allow-listed");
+                assert!(observer_allows(&m, &Value::Null).is_err(), "{m} reaches an observer");
+                for scope in [Scope::Own, Scope::Folders(vec!["/".into()])] {
+                    assert!(scope_allows(&db, "p", &scope, &m, &json!({ "id": "x", "sessionId": "x" })).is_err(), "{m} reaches a scoped phone");
+                    let wrapped = json!({ "method": m, "params": { "id": "x" } });
+                    assert!(scope_allows(&db, "p", &scope, "remote.code", &wrapped).is_err(), "{m} via remote.code reaches a scoped phone");
+                }
+            }
+        }
     }
 }

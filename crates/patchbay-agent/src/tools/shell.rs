@@ -453,7 +453,7 @@ itself; a pattern that does is refused."
             return start_background(session, &ctx.call_id, self.title(&input), command, &dir);
         }
         let timeout_ms = u64_arg(&input, "timeout").unwrap_or(ctx.session.host.settings().limits.shell_timeout_ms).clamp(1, MAX_TIMEOUT_MS);
-        let cwd_file = std::env::temp_dir().join(format!("pb-cwd-{}", uuid::Uuid::new_v4()));
+        let cwd_file = std::env::temp_dir().join(format!("pb-cwd-{}", uuid::Uuid::new_v4())); // pb-tmp-ok: product code, removed after the read
         let stream_ctx = (ctx.session.clone(), ctx.call_id.clone());
         let on_chunk: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |t: &str| {
             stream_ctx.0.update(json!({
@@ -751,7 +751,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_stop_waits_for_background_group_members() {
-        let dir = std::env::temp_dir().join(format!("pb-shell-group-{}", uuid::Uuid::new_v4()));
+        let dir = crate::test_dir::TestDir::new("shell-group");
         std::fs::create_dir_all(&dir).unwrap();
         let marker = dir.join("late-marker");
         let command = format!("(sleep 1; touch {}) & wait", marker.display());

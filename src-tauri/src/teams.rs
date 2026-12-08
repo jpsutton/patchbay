@@ -35,7 +35,8 @@ pub(crate) fn gate_session_start(db: &crate::db::Db, data_dir: &Path, manager: &
     dispatch::gate_session_root(data_dir, db, manager, &session.id, None)
 }
 #[cfg(test)]
-pub(crate) use dispatch::{FailStartAgent, fail_start_agent_in, start_agent};
+pub(crate) use dispatch::{FailStartAgent, fail_start_agent_in};
+pub(crate) use dispatch::start_agent;
 /// The prompt each refreshed session was sent, so a test can see what the new worker is told.
 #[cfg(test)]
 pub(crate) static REFRESH_PROMPTS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
@@ -45,6 +46,8 @@ pub fn dispatch_prompts() -> Vec<(String, String)> {
 }
 pub(crate) use items::{team_board, team_decision_answer};
 pub use items::{call_tool, is_member, is_tool, refuse_create_if_team_member, tool_defs};
+#[cfg(test)]
+pub(crate) use items::TOOLS as TOOLS_FOR_TESTS;
 
 const MIGRATIONS: &[&str] = &[r#"
 CREATE TABLE IF NOT EXISTS roles (
@@ -122,6 +125,9 @@ CREATE TABLE IF NOT EXISTS session_process_facts (
 -- A dispatch's worktree is an explicit assignment; legacy NULL records fail closed.
 "#, r#"
 -- Items carry the lane of the coordinator that added them (NULL: team-wide). Idempotent ADD COLUMN.
+"#, r#"
+-- A team role may point at a standalone library role (role_library in patchbay.sqlite); NULL: stored
+-- instructions. Idempotent ADD COLUMN via ensure_column.
 "#];
 
 /// Per-step side effects for migrations whose SQL is intentionally empty (idempotent ALTER).
@@ -137,6 +143,11 @@ fn migration_side_effect(conn: &Connection, index: usize) -> Result<()> {
         9 => ensure_column(conn, "dispatches", "base_commit", "TEXT"),
         10 => ensure_column(conn, "dispatches", "worktree_path", "TEXT"),
         11 => ensure_column(conn, "items", "lane", "TEXT"),
+        12 => {
+            ensure_column(conn, "roles", "library_role_id", "TEXT")?;
+            // The role text a library-linked member was started with; later library edits wait for a restart.
+            ensure_column(conn, "members", "role_text", "TEXT")
+        }
         _ => Ok(()),
     }
 }
@@ -179,6 +190,9 @@ pub struct Role {
     pub reports_to: Option<String>,
     pub builtin: bool,
     pub updated_at: i64,
+    /// Standalone library role whose CURRENT prompt replaces `instructions` when it still exists.
+    #[serde(default)]
+    pub library_role_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -403,6 +417,7 @@ fn role_seed(id: &str, name: &str, standing: bool, caps: Caps, reports_to: Optio
         reports_to: reports_to.map(Into::into),
         builtin: true,
         updated_at: 0,
+        library_role_id: None,
     }
 }
 
@@ -560,14 +575,14 @@ impl TeamsDb {
 
     pub fn roles(&self) -> Result<Vec<Role>> {
         let mut st = self.0.prepare(
-            "SELECT id, name, standing, instructions, caps_json, reports_to, builtin, updated_at FROM roles ORDER BY builtin DESC, name",
+            "SELECT id, name, standing, instructions, caps_json, reports_to, builtin, updated_at, library_role_id FROM roles ORDER BY builtin DESC, name",
         )?;
         let rows = st.query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, String>(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, String>(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
         })?;
         rows.map(|r| {
-            let (id, name, standing, instructions, caps, reports_to, builtin, updated_at) = r?;
-            Ok(Role { id, name, standing, instructions, caps: serde_json::from_str(&caps)?, reports_to, builtin, updated_at })
+            let (id, name, standing, instructions, caps, reports_to, builtin, updated_at, library_role_id) = r?;
+            Ok(Role { id, name, standing, instructions, caps: serde_json::from_str(&caps)?, reports_to, builtin, updated_at, library_role_id })
         })
         .collect()
     }
@@ -758,7 +773,7 @@ impl TeamsDb {
     }
 
     /// The live team membership of a session, if any (archived teams don't count).
-    fn membership(&self, session_id: &str) -> Result<Option<(Team, Member)>> {
+    pub(crate) fn membership(&self, session_id: &str) -> Result<Option<(Team, Member)>> {
         let team_id: Option<String> = self
             .0
             .query_row(
@@ -1025,10 +1040,10 @@ impl TeamsDb {
             None => new_id(),
         };
         self.0.execute(
-            "INSERT INTO roles(id, name, standing, instructions, caps_json, reports_to, builtin, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7) \
-             ON CONFLICT(id) DO UPDATE SET name = ?2, standing = ?3, instructions = ?4, caps_json = ?5, reports_to = ?6, updated_at = ?7",
-            params![id, name, input.standing, input.instructions, serde_json::to_string(&input.caps)?, input.reports_to, now_ms()],
+            "INSERT INTO roles(id, name, standing, instructions, caps_json, reports_to, builtin, updated_at, library_role_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8) \
+             ON CONFLICT(id) DO UPDATE SET name = ?2, standing = ?3, instructions = ?4, caps_json = ?5, reports_to = ?6, updated_at = ?7, library_role_id = ?8",
+            params![id, name, input.standing, input.instructions, serde_json::to_string(&input.caps)?, input.reports_to, now_ms(), input.library_role_id.filter(|l| !l.is_empty())],
         )?;
         self.role(&id)
     }
@@ -1222,6 +1237,8 @@ pub struct RoleInput {
     #[serde(default)]
     pub caps: Caps,
     pub reports_to: Option<String>,
+    #[serde(default)]
+    pub library_role_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1277,6 +1294,26 @@ pub fn instructions_for(data_dir: &Path, db: &Db, session_id: &str) -> Option<St
     }
 }
 
+/// Role text for a seat. A role linked to a library role is resolved once, at the member's first
+/// instructions (its start or restart, which makes a new member row), and pinned on the member so a
+/// later library edit, synced from any computer, never changes a running seat. A deleted library
+/// role falls back to the saved text. Only `prompt` is read: the library's takeover flag and
+/// predecessor block mean nothing to a team seat, and caps/standing/reports_to stay on the team role.
+fn role_text(tdb: &TeamsDb, role: &Role, session_id: &str, db: &Db) -> Result<String> {
+    let Some(lib) = role.library_role_id.as_deref() else { return Ok(role.instructions.clone()) };
+    let pinned: Option<String> = tdb
+        .0
+        .query_row("SELECT role_text FROM members WHERE session_id = ?1 AND left_at IS NULL", [session_id], |r| r.get(0))
+        .optional()?
+        .flatten();
+    if let Some(p) = pinned {
+        return Ok(p);
+    }
+    let text = db.get_library_role(lib).ok().flatten().map_or_else(|| role.instructions.clone(), |l| l.prompt);
+    tdb.0.execute("UPDATE members SET role_text = ?2 WHERE session_id = ?1 AND left_at IS NULL", params![session_id, text])?;
+    Ok(text)
+}
+
 fn build_instructions(data_dir: &Path, db: &Db, session_id: &str) -> Result<Option<String>> {
     let tdb = TeamsDb::open(data_dir)?;
     let Some((team, me)) = tdb.membership(session_id)? else { return Ok(None) };
@@ -1284,7 +1321,7 @@ fn build_instructions(data_dir: &Path, db: &Db, session_id: &str) -> Result<Opti
     let tpl = tdb.template(&team.template_id)?;
     let roles = tdb.roles()?;
     let mut out = String::new();
-    out.push_str(role.instructions.trim());
+    out.push_str(role_text(&tdb, &role, session_id, db)?.trim());
     if !team.project_rules.trim().is_empty() {
         out.push_str("\n\nProject rules:\n");
         out.push_str(team.project_rules.trim());
@@ -1527,7 +1564,13 @@ pub(crate) async fn list_roles(state: &AppState) -> CmdResult<Vec<Role>> {
     Ok(open(state)?.roles()?)
 }
 
-pub(crate) async fn save_role(state: &AppState, input: RoleInput) -> CmdResult<Role> {
+pub(crate) async fn save_role(state: &AppState, mut input: RoleInput) -> CmdResult<Role> {
+    input.library_role_id = input.library_role_id.filter(|l| !l.is_empty());
+    // Linking snapshots the library prompt into the saved text, so a later delete has something to fall back on.
+    if let Some(l) = &input.library_role_id {
+        let lib = state.db.get_library_role(l)?.ok_or_else(|| CmdError("that library role no longer exists".into()))?;
+        input.instructions = lib.prompt;
+    }
     Ok(open(state)?.save_role(input)?)
 }
 
@@ -1565,6 +1608,10 @@ pub(crate) async fn create_team(state: &AppState, input: NewTeam) -> CmdResult<T
 
 pub(crate) async fn team_attach(state: &AppState, team_id: String, session_id: String, seat: String) -> CmdResult<Member> {
     let session = state.db.get_code_session(&session_id)?.ok_or_else(|| CmdError("unknown Code session".into()))?;
+    // A scheduled run is never a team member: team tools and standing approvals must stay out of its reach.
+    if crate::scheduler::is_unattended(&state.db, &session_id) {
+        return Err(CmdError("this session is running a scheduled task; attach it to a team after the run ends".into()));
+    }
     let tdb = open(state)?;
     let team = tdb.team(&team_id)?;
     let tpl = tdb.template(&team.template_id)?;
@@ -2002,8 +2049,8 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
-    fn dir() -> PathBuf {
-        let d = std::env::temp_dir().join(format!("pb-teams-{}", new_id()));
+    fn dir() -> crate::test_support::TestDir {
+        let d = crate::test_support::TestDir::new("pb", "teams");
         std::fs::create_dir_all(&d).unwrap();
         d
     }
@@ -2078,10 +2125,10 @@ mod tests {
 
     fn assert_teams_schema(conn: &Connection) {
         let expected: &[(&str, &[&str])] = &[
-            ("roles", &["id", "name", "standing", "instructions", "caps_json", "reports_to", "builtin", "updated_at"]),
+            ("roles", &["id", "name", "standing", "instructions", "caps_json", "reports_to", "builtin", "updated_at", "library_role_id"]),
             ("templates", &["id", "name", "seats_json", "routing_json", "allow_worker_commit", "updated_at"]),
             ("teams", &["id", "slug", "template_id", "cwd", "id_prefix", "pr_base", "worktree_root", "project_rules", "export_dir", "created_at", "archived_at"]),
-            ("members", &["team_id", "session_id", "seat", "role_id", "status", "item_id", "joined_at", "left_at", "git_env_scrubbed", "acp_runtime_version"]),
+            ("members", &["team_id", "session_id", "seat", "role_id", "status", "item_id", "joined_at", "left_at", "git_env_scrubbed", "acp_runtime_version", "role_text"]),
             ("items", &["team_id", "id", "title", "type", "severity", "status", "member_session", "plan", "pr_url", "created_at", "updated_at", "lane"]),
             ("item_events", &["id", "team_id", "item_id", "at", "actor_session", "kind", "text"]),
             ("id_seq", &["team_id", "scope", "n"]),
@@ -2168,6 +2215,28 @@ mod tests {
         assert!(flags("read SKILL.md first"));
         assert!(flags("per ADR-007"));
         assert!(!flags("no wrapper or prefix before the git binary (not even `git`); use `cargo test` and `-c core.x=y git`; edit `.pb-commit-msg` in /workspace; e.g. `Cargo.toml`"));
+    }
+
+    /// pb-20261117-04: the standalone role feature's shipped text (example roles, the takeover block, the UI strings
+    /// and confirm text) is held to the same rule as the built-in team roles: Patchbay features and generic tools only.
+    /// Scoped to the files this feature added, so an older file with its own history is not swept in.
+    #[test]
+    fn shipped_session_role_text_is_portable() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut count = 0;
+        for rel in ["src/lib/roleTemplates.ts", "src/lib/roles.ts", "src/settings/RolesPage.tsx", "src-tauri/src/roles.rs", "src/settings/TeamEditors.tsx", "src/lib/teamRoles.ts"] {
+            let text = std::fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+            assert_portable_shipped_text(rel, &text);
+            count += 1;
+        }
+        // The text the backend builds around a role: the takeover block, for a live and for an archived predecessor.
+        let role = crate::db::LibraryRole { id: "r".into(), name: "n".into(), prompt: "p".into(), takeover: true, updated_at: 0 };
+        for archived in [false, true] {
+            let pred = crate::roles::Predecessor { id: "s1".into(), title: "t".into(), computer: "c".into(), archived };
+            assert_portable_shipped_text("takeover block", &crate::roles::first_prompt(&role, Some(&pred)));
+            count += 1;
+        }
+        assert_eq!(count, 8, "the scan must cover every file and block it names");
     }
 
     #[test]
@@ -2258,7 +2327,7 @@ mod tests {
         // Rewind to the previous final schema: no items.lane, and seats stored without a lane key.
         t.0.execute_batch("ALTER TABLE items DROP COLUMN lane").unwrap();
         t.0.execute("UPDATE templates SET seats_json = replace(seats_json, ',\"lane\":null', '')", []).unwrap();
-        t.0.pragma_update(None, "user_version", (MIGRATIONS.len() - 1) as i64).unwrap();
+        t.0.pragma_update(None, "user_version", 11).unwrap(); // the lane migration is index 11
         assert!(!table_columns(&t.0, "items").contains("lane"));
         drop(t);
 
@@ -2432,6 +2501,78 @@ mod tests {
         assert!(instructions_for(&d, &db, &s.id).is_none(), "archived teams stop instructing");
     }
 
+    fn linked_seat(d: &Path, db: &Db, lib_prompt: &str) -> (TeamsDb, String, String) {
+        let s = db.create_code_session(&d.to_string_lossy(), None, "opencode", "default").unwrap();
+        let t = TeamsDb::open(d).unwrap();
+        let team = t.create_team(new_team("demo", &proj(d), &d.join("out"))).unwrap();
+        let lib = db.save_library_role(None, "Desk", lib_prompt, true).unwrap();
+        let caps = Caps { dispatches: true, ..Caps::default() };
+        let role = t.save_role(RoleInput { id: None, name: "Mine".into(), standing: true, instructions: "saved text".into(), caps: caps.clone(), reports_to: None, library_role_id: Some(lib.id.clone()) }).unwrap();
+        t.attach(&team.id, &s.id, "coordinator").unwrap();
+        t.0.execute("UPDATE members SET role_id = ?1 WHERE session_id = ?2", [&role.id, &s.id]).unwrap();
+        (t, s.id, lib.id)
+    }
+
+    #[test]
+    fn a_library_linked_role_pins_its_text_at_the_seats_first_instructions() {
+        let d = dir();
+        let db = Db::open(&d.join("patchbay.sqlite")).unwrap();
+        let (t, sid, lib) = linked_seat(&d, &db, "library v1");
+        let first = instructions_for(&d, &db, &sid).unwrap();
+        assert!(first.starts_with("library v1"));
+        // takeover flag is set on the library role; a team seat never gets the takeover block.
+        assert!(!first.contains("taking over") && !first.contains("stand down"));
+        // A synced edit does not reach the running seat...
+        db.save_library_role(Some(&lib), "Desk", "library v2", true).unwrap();
+        assert!(instructions_for(&d, &db, &sid).unwrap().starts_with("library v1"));
+        // ...but a restart (a new member row) reads the current text.
+        let s2 = db.create_code_session(&d.to_string_lossy(), None, "opencode", "default").unwrap();
+        let (team, me) = t.membership(&sid).unwrap().unwrap();
+        let role_id = me.role_id;
+        t.detach(&team.id, &sid).unwrap();
+        t.attach(&team.id, &s2.id, "coordinator").unwrap();
+        t.0.execute("UPDATE members SET role_id = ?1 WHERE session_id = ?2", [&role_id, &s2.id]).unwrap();
+        assert!(instructions_for(&d, &db, &s2.id).unwrap().starts_with("library v2"));
+        // Structure stays on the team role.
+        let r = t.role(&role_id).unwrap();
+        assert!(r.standing && r.caps.dispatches && r.reports_to.is_none());
+    }
+
+    #[test]
+    fn a_dangling_library_link_falls_back_to_saved_text_and_seed_leaves_links_alone() {
+        let d = dir();
+        let db = Db::open(&d.join("patchbay.sqlite")).unwrap();
+        let (t, sid, lib) = linked_seat(&d, &db, "library v1");
+        db.delete_library_role(&lib).unwrap();
+        assert!(instructions_for(&d, &db, &sid).unwrap().starts_with("saved text"));
+        drop(t);
+        let t = TeamsDb::open(&d).unwrap(); // reseeds built-ins
+        assert_eq!(t.roles().unwrap().iter().filter(|r| r.library_role_id.as_deref() == Some(lib.as_str())).count(), 1);
+        assert!(t.roles().unwrap().iter().filter(|r| r.builtin).all(|r| r.library_role_id.is_none()));
+        let role = |id: &str| RoleInput { id: Some(id.into()), name: "x".into(), standing: false, instructions: "i".into(), caps: Caps::default(), reports_to: None, library_role_id: Some(lib.clone()) };
+        assert!(t.save_role(role("builtin-worker")).unwrap_err().to_string().contains("copy it first"));
+    }
+
+    #[test]
+    fn the_library_link_migration_upgrades_an_old_teams_db_and_is_idempotent() {
+        let d = dir();
+        {
+            let conn = Connection::open(d.join("teams.db")).unwrap();
+            for (i, sql) in MIGRATIONS[..12].iter().enumerate() {
+                conn.execute_batch(sql).unwrap();
+                migration_side_effect(&conn, i).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 12).unwrap();
+            conn.execute("INSERT INTO roles(id, name, standing, instructions, caps_json, builtin, updated_at) VALUES ('old', 'Old', 0, 'keep me', ?1, 0, 0)", [serde_json::to_string(&Caps::default()).unwrap()]).unwrap();
+        }
+        for _ in 0..2 {
+            let t = TeamsDb::open(&d).unwrap();
+            let r = t.role("old").unwrap();
+            assert_eq!((r.instructions.as_str(), r.library_role_id), ("keep me", None));
+            assert!(t.0.prepare("SELECT role_text FROM members").is_ok());
+        }
+    }
+
     #[test]
     fn prompt_hook_agents_are_the_documented_four() {
         for (id, hook) in [("grok", true), ("claude-code", true), ("antigravity", true), ("codex", true), ("opencode", false), ("cursor", false), ("kilo", false), ("patchbay", false)] {
@@ -2447,7 +2588,7 @@ mod tests {
     fn roles_and_templates_are_copied_not_edited_and_in_use_ones_stay() {
         let d = dir();
         let t = TeamsDb::open(&d).unwrap();
-        let role = |id: Option<&str>| RoleInput { id: id.map(Into::into), name: "Careful worker".into(), standing: false, instructions: "Be careful.".into(), caps: Caps::default(), reports_to: Some("builtin-desk".into()) };
+        let role = |id: Option<&str>| RoleInput { id: id.map(Into::into), name: "Careful worker".into(), standing: false, instructions: "Be careful.".into(), caps: Caps::default(), reports_to: Some("builtin-desk".into()), library_role_id: None };
         assert!(t.save_role(role(Some("builtin-worker"))).unwrap_err().to_string().contains("copy it first"));
         assert!(t.delete_role("builtin-worker").is_err());
         let mine = t.save_role(role(None)).unwrap();
