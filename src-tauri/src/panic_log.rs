@@ -294,7 +294,7 @@ mod tests {
 
     /// The tao patch catches a real `NSException`, reports it once, rate-limits the repeat,
     /// and the caller carries on.
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "desktop"))]
     #[test]
     fn a_caught_objc_exception_is_logged_and_the_caller_carries_on() {
         use std::cell::Cell;
