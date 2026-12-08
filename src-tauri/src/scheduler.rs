@@ -653,10 +653,20 @@ pub async fn take_over_with<H: TakeOverHost + ?Sized>(
             bail!("this run is already being taken over");
         }
     }
+    let deadline = tokio::time::Instant::now() + bound;
+    // The prompt boundary holds the same per-session admission lock from its refusal check until the
+    // agent has taken the prompt. Waiting for it here means no prompt is between those two points
+    // when the turn is cancelled: either it is already the turn we cancel, or it is refused later.
+    let _admitted = match tokio::time::timeout_at(deadline, crate::chatgpt_fence::admission(&session_id)).await {
+        Ok(guard) => guard,
+        Err(_) => {
+            TAKING_OVER.lock().unwrap_or_else(|e| e.into_inner()).remove(&session_id);
+            bail!("The run is still working and didn't stop its current step. Try again, or stop the session.");
+        }
+    };
     host.cancel_turn(&session_id);
-    let deadline = std::time::Instant::now() + bound;
     while host.turn_running(&session_id) {
-        if std::time::Instant::now() >= deadline {
+        if tokio::time::Instant::now() >= deadline {
             TAKING_OVER.lock().unwrap_or_else(|e| e.into_inner()).remove(&session_id);
             bail!("The run is still working and didn't stop its current step. Try again, or stop the session.");
         }
@@ -670,7 +680,14 @@ pub async fn take_over_with<H: TakeOverHost + ?Sized>(
 /// The write half of Take over: one conditional UPDATE under the stopping marker's lock, then the
 /// marker is removed. No await is held across the lock.
 fn close_taken_over(db: &Db, run_id: &str, session_id: Option<&str>, now_ms: i64) -> Result<Option<String>> {
-    let mut marker = stopping();
+    let marker = stopping();
+    // A marker means a stop is in flight: that stop owns the agent's end, and Take over never
+    // removes a marker it does not own. It refuses, fail closed, until the stop is confirmed.
+    if let Some(sid) = session_id
+        && marker.contains_key(sid)
+    {
+        bail!("This run is already ending on its own. Open its session once it has stopped.");
+    }
     let changed = db.with_conn(|c| {
         c.execute(
             &format!(
@@ -686,9 +703,7 @@ fn close_taken_over(db: &Db, run_id: &str, session_id: Option<&str>, now_ms: i64
     if changed == 0 {
         bail!("that run has already ended");
     }
-    if let Some(sid) = session_id {
-        marker.remove(sid);
-    }
+    drop(marker);
     Ok(session_id.map(str::to_owned))
 }
 
@@ -2040,7 +2055,6 @@ mod tests {
         let run_id = list_runs(&db, &id).unwrap()[0].id.clone();
         let sid = unique_session(&db, &id);
         let next = get_task(&db, &id).unwrap().unwrap().next_run_at;
-        let token = hold_for_stop(&sid);
         let host = Host::new(&db, &run_id).with_turn_ending(|| {});
         let out = take_over_with(&db, &host, &run_id, at("2026-12-02 09:01"), Wait::from_secs(1), Wait::from_millis(1)).await.unwrap();
         assert_eq!(out.as_deref(), Some(sid.as_str()));
@@ -2051,12 +2065,12 @@ mod tests {
         assert_eq!(r.state, "interrupted");
         assert_eq!(r.reason.as_deref(), Some("taken over by you"));
         assert!(r.ended_at.is_some());
-        assert!(!is_unattended(&db, &sid), "the stopping marker is gone");
-        assert!(refuse_prompt(&db, &sid, "user").is_none(), "it is an ordinary session now");
+        assert!(!stopping().contains_key(&sid), "no marker was present and none is created");
+        assert!(!is_unattended(&db, &sid), "it is an ordinary session now");
+        assert!(refuse_prompt(&db, &sid, "user").is_none());
         assert_eq!(get_task(&db, &id).unwrap().unwrap().next_run_at, next);
         assert!(fake.stopped.borrow().is_empty(), "the agent is kept, not stopped");
         assert!(take_over_with(&db, &host, &run_id, at("2026-12-02 09:02"), Wait::from_millis(20), Wait::from_millis(1)).await.is_err());
-        release_stop(&sid, token);
     }
 
     #[tokio::test]
@@ -2113,7 +2127,6 @@ mod tests {
         Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
         let run_id = list_runs(&db, &id).unwrap()[0].id.clone();
         let sid = unique_session(&db, &id);
-        let token = hold_for_stop(&sid);
         let host = Host::new(&db, &run_id);
         let err = take_over_with(&db, &host, &run_id, at("2026-12-02 09:01"), Wait::from_millis(20), Wait::from_millis(1)).await.unwrap_err();
         assert_eq!(
@@ -2122,13 +2135,25 @@ mod tests {
         );
         let r = find_run(&db, &run_id).unwrap().unwrap();
         assert_eq!((r.state.as_str(), r.ended_at, r.reason.as_deref()), ("running", None, None), "the run is unchanged");
-        assert!(stopping().contains_key(&sid), "the marker is untouched");
         assert!(!taking_over(&sid), "TAKING_OVER is cleared, so a retry is not refused as already in progress");
         assert!(is_unattended(&db, &sid), "still unattended");
-        // A second Take over proceeds (the run is closed here, which ends the hold).
+        // The retry proceeds: the run is closed here.
         let retry = Host::new(&db, &run_id).idle();
         assert_eq!(take_over_with(&db, &retry, &run_id, at("2026-12-02 09:02"), Wait::from_secs(1), Wait::from_millis(1)).await.unwrap().as_deref(), Some(sid.as_str()));
-        release_stop(&sid, token);
+
+        // With a stop in flight the marker stays, and a retry is refused by it (H2), not by TAKING_OVER.
+        let id2 = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
+        let run2 = list_runs(&db, &id2).unwrap()[0].id.clone();
+        let sid2 = unique_session(&db, &id2);
+        let token = hold_for_stop(&sid2);
+        let host2 = Host::new(&db, &run2).idle();
+        take_over_with(&db, &host2, &run2, at("2026-12-02 09:01"), Wait::from_millis(20), Wait::from_millis(1)).await.unwrap_err();
+        assert!(stopping().contains_key(&sid2), "the marker is untouched");
+        assert_eq!(find_run(&db, &run2).unwrap().unwrap().state, "running");
+        let err = take_over_with(&db, &host2, &run2, at("2026-12-02 09:02"), Wait::from_millis(20), Wait::from_millis(1)).await.unwrap_err();
+        assert_eq!(err.to_string(), "This run is already ending on its own. Open its session once it has stopped.");
+        release_stop(&sid2, token);
     }
 
     #[tokio::test]
@@ -2139,12 +2164,52 @@ mod tests {
         Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
         let run_id = list_runs(&db, &id).unwrap()[0].id.clone();
         let sid = unique_session(&db, &id);
-        let token = hold_for_stop(&sid);
         db.with_conn(|c| c.execute_batch("CREATE TRIGGER no_close BEFORE UPDATE ON scheduled_runs BEGIN SELECT RAISE(ABORT, 'boom'); END;"))
             .unwrap();
         let host = Host::new(&db, &run_id).idle();
         assert!(take_over_with(&db, &host, &run_id, at("2026-12-02 09:01"), Wait::from_secs(1), Wait::from_millis(1)).await.is_err());
-        assert!(stopping().contains_key(&sid), "the marker is not cleared before a write that may fail");
+        assert_eq!(find_run(&db, &run_id).unwrap().unwrap().state, "running", "a failed write leaves the run open");
+        assert!(is_unattended(&db, &sid), "and unattended");
+        assert!(!stopping().contains_key(&sid), "no marker was created");
+    }
+
+    #[tokio::test]
+    async fn take_over_waits_for_a_prompt_being_admitted_and_a_late_scheduled_prompt_is_refused() {
+        let (db, _dir) = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
+        let run_id = list_runs(&db, &id).unwrap()[0].id.clone();
+        let sid = unique_session(&db, &id);
+        let origin = format!("scheduled:{id}:{run_id}");
+        // A prompt is between its refusal check and the agent taking it: it holds the admission lock.
+        let admitted = crate::chatgpt_fence::admission(&sid).await;
+        let host = Host::new(&db, &run_id).with_turn_ending(|| {});
+        let fut = take_over_with(&db, &host, &run_id, at("2026-12-02 09:01"), Wait::from_secs(1), Wait::from_millis(1));
+        tokio::pin!(fut);
+        assert!(tokio::time::timeout(Wait::from_millis(30), &mut fut).await.is_err(), "Take over waits for the admitted prompt");
+        assert_eq!(host.cancels.get(), 0, "nothing is cancelled while a prompt is being admitted");
+        drop(admitted);
+        let out = tokio::time::timeout(Wait::from_secs(2), fut).await.unwrap().unwrap();
+        assert_eq!(out.as_deref(), Some(sid.as_str()));
+        // A scheduled prompt arriving after the close is refused by the shared prompt boundary.
+        assert_eq!(refuse_prompt(&db, &sid, &origin).as_deref(), Some(PROMPT_REFUSAL));
+    }
+
+    #[tokio::test]
+    async fn take_over_refuses_a_run_whose_stop_is_already_in_flight() {
+        let (db, _dir) = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
+        let run_id = list_runs(&db, &id).unwrap()[0].id.clone();
+        let sid = unique_session(&db, &id);
+        let token = hold_for_stop(&sid);
+        let host = Host::new(&db, &run_id).idle();
+        let err = take_over_with(&db, &host, &run_id, at("2026-12-02 09:01"), Wait::from_secs(1), Wait::from_millis(1)).await.unwrap_err();
+        assert_eq!(err.to_string(), "This run is already ending on its own. Open its session once it has stopped.");
+        assert_eq!(find_run(&db, &run_id).unwrap().unwrap().state, "running", "nothing was written");
+        assert!(stopping().contains_key(&sid), "the stop's marker is kept");
         release_stop(&sid, token);
     }
 
