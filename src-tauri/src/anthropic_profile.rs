@@ -101,38 +101,28 @@ pub fn profile_name(setting: Option<&str>) -> Result<String> {
     Ok(name.to_owned())
 }
 
-/// The Anthropic config directory a provider names (`~/` expanded), else `$ANTHROPIC_CONFIG_DIR`, else the
-/// platform default, as `ant` looks it up. Used only to point `ant` (and the credentials' workspace name) at it.
-pub fn resolve_dir(setting: Option<&str>) -> Result<PathBuf> {
-    let home = crate::claude_auth::home;
-    let expand = |d: &str| -> Result<PathBuf> {
-        Ok(match d {
-            "~" => home()?,
-            d => match d.strip_prefix("~/") {
-                Some(rest) => home()?.join(rest),
-                None => PathBuf::from(d),
-            },
-        })
-    };
-    if let Some(d) = setting.map(str::trim).filter(|d| !d.is_empty()) {
-        return Ok(expand(d)?.components().collect());
+/// The Anthropic config directory a provider names: an absolute path with no `..`, else none (ant's own default,
+/// or `$ANTHROPIC_CONFIG_DIR` of the Patchbay process). Checked at save and at every use.
+pub fn config_dir(setting: Option<&str>) -> Result<Option<PathBuf>> {
+    let Some(d) = setting.map(str::trim).filter(|d| !d.is_empty()) else { return Ok(None) };
+    let p = PathBuf::from(d);
+    if !p.is_absolute() || p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        bail!("The Anthropic config directory must be an absolute path (no `~`, no `..`); leave it empty for ant's default");
     }
-    #[cfg(not(test))]
-    if let Some(d) = std::env::var("ANTHROPIC_CONFIG_DIR").ok().map(|d| d.trim().to_owned()).filter(|d| !d.is_empty()) {
-        return Ok(expand(&d)?.components().collect());
+    Ok(Some(p.components().collect()))
+}
+
+/// Where ant keeps its profile files, for reading the workspace's display name only.
+fn credentials_dir(setting: Option<&str>) -> Option<PathBuf> {
+    if let Some(d) = config_dir(setting).ok()? {
+        return Some(d.join("credentials"));
     }
-    if cfg!(windows) {
-        #[cfg(not(test))]
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            return Ok(PathBuf::from(appdata).join("Anthropic"));
-        }
-        return Ok(home()?.join("AppData").join("Roaming").join("Anthropic"));
-    }
-    #[cfg(not(test))]
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|x| !x.is_empty()) {
-        return Ok(PathBuf::from(xdg).join("anthropic"));
-    }
-    Ok(home()?.join(".config").join("anthropic"))
+    let env = std::env::var("ANTHROPIC_CONFIG_DIR").ok().map(PathBuf::from).filter(|d| d.is_absolute());
+    let base = env.or_else(|| {
+        let home = crate::claude_auth::home().ok()?;
+        Some(if cfg!(windows) { home.join("AppData").join("Roaming").join("Anthropic") } else { home.join(".config").join("anthropic") })
+    })?;
+    Some(base.join("credentials"))
 }
 
 /// `ant` on this computer. On Windows only `ant.exe`: a `.cmd`/`.bat` shim runs through `cmd.exe` with its own
@@ -166,7 +156,23 @@ fn token_shape(out: &str) -> Option<&str> {
     ok.then_some(t)
 }
 
-static MEMO: StdMutex<BTreeMap<String, (Instant, String)>> = StdMutex::new(BTreeMap::new());
+/// An access token. `Debug` never shows it.
+#[derive(Clone, PartialEq)]
+struct AntToken(String);
+
+impl AntToken {
+    fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for AntToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AntToken(<redacted>)")
+    }
+}
+
+static MEMO: StdMutex<BTreeMap<String, (Instant, AntToken)>> = StdMutex::new(BTreeMap::new());
 // shortcut: one lock for every profile, so Patchbay's own spawns never overlap; split per profile if more than one
 // is ever in use at once.
 static SPAWN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -175,7 +181,7 @@ fn memo_key(dir: Option<&str>, profile: &str) -> String {
     format!("{}\n{profile}", dir.map(str::trim).unwrap_or(""))
 }
 
-fn memo_get(key: &str) -> Option<String> {
+fn memo_get(key: &str) -> Option<AntToken> {
     let g = MEMO.lock().unwrap_or_else(|e| e.into_inner());
     g.get(key).filter(|(at, _)| at.elapsed() < MEMO_TTL).map(|(_, t)| t.clone())
 }
@@ -193,22 +199,21 @@ pub async fn access_token(base_url: &str, dir: Option<&str>, profile: Option<&st
     let name = profile_name(profile)?;
     let key = memo_key(dir, &name);
     if let Some(t) = memo_get(&key) {
-        return Ok(t);
+        return Ok(t.expose().to_owned());
     }
     let _one = SPAWN.lock().await;
     if let Some(t) = memo_get(&key) {
-        return Ok(t);
+        return Ok(t.expose().to_owned());
     }
     let ant = locate_ant().ok_or_else(|| anyhow!(NO_ANT))?;
-    let dir_path = dir.map(str::trim).filter(|d| !d.is_empty()).map(|_| resolve_dir(dir)).transpose()?;
-    let token = run_ant(&ant, &name, child_env(std::env::vars(), dir_path.as_deref())).await?;
+    let token = run_ant(&ant, &name, child_env(std::env::vars(), config_dir(dir)?.as_deref())).await?;
     MEMO.lock().unwrap_or_else(|e| e.into_inner()).insert(key, (Instant::now(), token.clone()));
-    Ok(token)
+    Ok(token.expose().to_owned())
 }
 
 /// `ant auth print-credentials --profile <name> --access-token`. stdout is the token; stderr is discarded (it can
 /// hold authorize URLs); nothing ant prints enters an error.
-async fn run_ant(ant: &Path, name: &str, env: Vec<(String, String)>) -> Result<String> {
+async fn run_ant(ant: &Path, name: &str, env: Vec<(String, String)>) -> Result<AntToken> {
     let mut cmd = tokio::process::Command::new(ant);
     cmd.args(["auth", "print-credentials", "--profile", name, "--access-token"])
         .env_clear()
@@ -233,7 +238,7 @@ async fn run_ant(ant: &Path, name: &str, env: Vec<(String, String)>) -> Result<S
     // A profile that does not exist or is signed out exits non-zero or prints nothing usable: both mean "sign in".
     let fits = status.success() && out.len() as u64 <= MAX_OUT;
     let out = String::from_utf8(out).ok().filter(|_| fits);
-    out.as_deref().and_then(token_shape).map(str::to_owned).ok_or_else(|| anyhow!(renew_error(name)))
+    out.as_deref().and_then(token_shape).map(|t| AntToken(t.to_owned())).ok_or_else(|| anyhow!(renew_error(name)))
 }
 
 /// What Settings shows for a profile provider. Never a token.
@@ -265,27 +270,42 @@ fn workspace_name(dir: Option<&str>, profile: &str) -> Option<String> {
     if !valid_profile(profile) {
         return None;
     }
-    let path = resolve_dir(dir).ok()?.join("credentials").join(format!("{profile}.json"));
+    let path = credentials_dir(dir)?.join(format!("{profile}.json"));
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
     v.get("workspace_name")?.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
-/// `ant auth login` for a provider's profile, to run in a terminal: it opens the browser (or prints a link and
-/// asks for the code) and writes the profile into ant's directory.
+/// Names of `parent` that a sign-in terminal must not inherit: everything except the allowlist and PATH. (The
+/// terminal builder starts from the app's environment and can only remove names.)
+fn login_env_remove(parent: impl Iterator<Item = String>) -> Vec<String> {
+    let mut gone: Vec<String> = parent
+        .filter(|k| !CHILD_ENV.iter().chain(&["PATH"]).any(|a| a.eq_ignore_ascii_case(k)))
+        .collect();
+    gone.extend(COMPETING_ENV.iter().map(|v| (*v).to_owned()));
+    gone.sort();
+    gone.dedup();
+    gone
+}
+
+/// `ant auth login --profile <p>` for a provider's profile, to run in a terminal: it opens the browser (or prints a
+/// link and asks for the code) and writes the profile into ant's directory. Same profile validation and
+/// environment allowlist as the token path; Patchbay never runs `ant auth logout`.
 pub fn login_program(dir: Option<&str>, profile: Option<&str>) -> Result<crate::terminal::Program> {
     let name = profile_name(profile)?;
     let ant = locate_ant().ok_or_else(|| anyhow!(NO_ANT))?;
     let mut env = Vec::new();
-    if dir.is_some_and(|d| !d.trim().is_empty()) {
-        let d = resolve_dir(dir)?;
+    if let Some(d) = config_dir(dir)? {
         std::fs::create_dir_all(&d).with_context(|| format!("create {}", d.display()))?;
         env.push(("ANTHROPIC_CONFIG_DIR".to_owned(), d.to_string_lossy().into_owned()));
+    }
+    if let Some(path) = patchbay_agent::proc::child_path(None) {
+        env.push(("PATH".to_owned(), path));
     }
     Ok(crate::terminal::Program {
         program: ant.to_string_lossy().into_owned(),
         args: vec!["auth".into(), "login".into(), "--profile".into(), name],
         env,
-        env_remove: COMPETING_ENV.iter().map(|v| (*v).to_owned()).collect(),
+        env_remove: login_env_remove(std::env::vars().map(|(k, _)| k)),
     })
 }
 
@@ -360,6 +380,29 @@ mod tests {
     }
 
     #[test]
+    fn the_config_dir_is_an_absolute_path_without_dotdot_or_nothing() {
+        assert_eq!(config_dir(None).unwrap(), None);
+        assert_eq!(config_dir(Some("  ")).unwrap(), None);
+        let abs = if cfg!(windows) { "C:\\ant\\cfg" } else { "/ant/cfg" };
+        assert_eq!(config_dir(Some(abs)).unwrap().unwrap(), PathBuf::from(abs));
+        for bad in ["~", "~/ant", "ant/cfg", "./cfg", "/a/../b", "relative"] {
+            assert!(config_dir(Some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_sign_in_terminal_inherits_only_the_allowlist() {
+        let parent = ["ANTHROPIC_API_KEY", "ANTHROPIC_PROFILE", "FOO", "HOME", "PATH", "HTTPS_PROXY"].map(str::to_owned);
+        let gone = login_env_remove(parent.into_iter());
+        for g in ["ANTHROPIC_API_KEY", "ANTHROPIC_PROFILE", "FOO", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"] {
+            assert!(gone.iter().any(|n| n == g), "{g} must be removed: {gone:?}");
+        }
+        for kept in ["HOME", "PATH", "HTTPS_PROXY"] {
+            assert!(!gone.iter().any(|n| n == kept), "{kept} must stay: {gone:?}");
+        }
+    }
+
+    #[test]
     fn windows_runs_only_exe() {
         if cfg!(windows) {
             assert!(exe_ok(Path::new("C:/x/ant.exe")) && exe_ok(Path::new("C:/x/ANT.EXE")));
@@ -376,7 +419,8 @@ mod tests {
         let dump = t.join("seen");
         let ant = fake_ant(&t, &format!("echo \"$@\" > '{0}'; env >> '{0}'; echo {FAKE}", dump.display()));
         let got = run_ant(&ant, "defense", env()).await.unwrap();
-        assert_eq!(got, FAKE);
+        assert_eq!(got.expose(), FAKE);
+        assert!(!format!("{got:?}").contains(FAKE), "Debug must redact the token");
         let seen = std::fs::read_to_string(&dump).unwrap();
         assert!(seen.starts_with("auth print-credentials --profile defense --access-token\n"), "{seen}");
         for line in seen.lines().skip(1) {
@@ -430,12 +474,12 @@ mod tests {
     #[test]
     fn the_memo_expires_and_can_be_dropped() {
         let key = memo_key(Some("/d"), "memo-test");
-        MEMO.lock().unwrap().insert(key.clone(), (Instant::now(), "t".into()));
-        assert_eq!(memo_get(&key).as_deref(), Some("t"));
+        MEMO.lock().unwrap().insert(key.clone(), (Instant::now(), AntToken("t".into())));
+        assert_eq!(memo_get(&key).map(|t| t.expose().to_owned()).as_deref(), Some("t"));
         invalidate(Some("/d"), Some("memo-test"));
         assert!(memo_get(&key).is_none());
         let old = Instant::now().checked_sub(MEMO_TTL + Duration::from_secs(1)).unwrap();
-        MEMO.lock().unwrap().insert(key.clone(), (old, "t".into()));
+        MEMO.lock().unwrap().insert(key.clone(), (old, AntToken("t".into())));
         assert!(memo_get(&key).is_none(), "a token older than the TTL must not be reused");
     }
 
@@ -457,6 +501,8 @@ mod tests {
         .unwrap();
         let dir = t.to_string_lossy().into_owned();
         assert_eq!(workspace_name(Some(&dir), "defense").as_deref(), Some("Defense"));
-        assert!(workspace_name(Some(&dir), "../defense").is_none());
+        // A name that climbs out of credentials/ finds a file there, and must still be refused.
+        std::fs::write(t.join("outside.json"), serde_json::json!({"workspace_name": "Leak"}).to_string()).unwrap();
+        assert!(workspace_name(Some(&dir), "../outside").is_none());
     }
 }

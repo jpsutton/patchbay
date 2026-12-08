@@ -9889,3 +9889,24 @@ async fn a_peer_cannot_use_the_schedulers_origin() {
     r.unwrap();
     assert_eq!(got.origin, own);
 }
+
+/// The provider sign-in terminal and status are served to the desktop window only: a paired browser, the CLI
+/// socket and the phone are refused before the provider is even looked up (the terminal streams the authorize
+/// link and the code prompt; the status names a workspace).
+#[tokio::test]
+async fn provider_sign_in_commands_refuse_every_caller_but_the_desktop_window() {
+    use crate::api::{self, Caller};
+    let a = node("alpha-sign-in-guard");
+    let chans: api::ChanFactory = Arc::new(|_| Some(Arc::new(|_: Value| true)));
+    let status = serde_json::json!({ "id": "nope" });
+    let term = serde_json::json!({ "id": "t1", "cwd": "/", "cols": 80, "rows": 24, "onEvent": "__CHANNEL__:1", "loginProvider": "nope" });
+    for (cmd, args) in [("provider_sign_in_status", status), ("term_open", term)] {
+        for caller in [Caller::Web, Caller::Socket] {
+            let e = api::call(&a.state, caller, cmd, args.clone(), &chans).await.unwrap_err().0;
+            assert!(e.contains("desktop window"), "{cmd} {caller:?}: {e}");
+        }
+        // Control: the desktop window gets past the guard (and then finds no such provider).
+        let e = api::call(&a.state, Caller::Desktop, cmd, args, &chans).await.unwrap_err().0;
+        assert!(e.contains("provider not found"), "{cmd} desktop: {e}");
+    }
+}

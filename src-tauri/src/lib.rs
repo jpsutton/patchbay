@@ -335,6 +335,7 @@ async fn save_provider(state: &AppState, input: ProviderInput) -> CmdResult<Prov
         // Only the name and the host are checked (again at every use): the provider may be saved before its first
         // sign-in. An unset profile is refused: it would follow `ant profile activate`.
         anthropic_profile::profile_name(p.anthropic_profile.as_deref())?;
+        anthropic_profile::config_dir(p.anthropic_config_dir.as_deref())?;
         anthropic_profile::check_host(&p.base_url)?;
     }
     let drop_key = matches!(

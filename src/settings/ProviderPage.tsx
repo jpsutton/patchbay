@@ -390,11 +390,10 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
               className={`${input} font-mono`}
               value={anthropicDir}
               onChange={(e) => setAnthropicDir(e.target.value)}
-              placeholder="$ANTHROPIC_CONFIG_DIR, else ~/.config/anthropic (default)"
+              placeholder="empty: the ant CLI's default directory"
             />
             <span>
-              A directory of its own (e.g. ~/.local/share/patchbay/cvp) keeps this sign-in away from claude and ant
-              in your terminal, so they keep their own login.
+              Optional. An absolute path (no ~ and no ..), passed to ant as ANTHROPIC_CONFIG_DIR. Stays on this computer.
             </span>
           </label>
           <label className="flex flex-col gap-1 text-xs text-muted">
