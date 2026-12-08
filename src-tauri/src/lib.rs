@@ -5265,6 +5265,14 @@ fn desktop_only() -> CmdResult<()> {
     }
 }
 
+/// Sign-in terminals are named `login-<provider id>` (TerminalPane). A terminal is addressed by id alone, so the id
+/// is guarded as well: a browser must not type into, resize, close or replace the desktop's sign-in.
+const LOGIN_TERM_PREFIX: &str = "login-";
+
+fn guard_login_term(id: &str) -> CmdResult<()> {
+    if id.starts_with(LOGIN_TERM_PREFIX) { desktop_only() } else { Ok(()) }
+}
+
 /// The command that signs a provider on this computer in: the fixed login of its auth mode, built here from the
 /// stored provider (the window names only the provider), with the provider's own directory.
 fn provider_login_program(state: &AppState, provider_id: &str) -> anyhow::Result<terminal::Program> {
@@ -5343,8 +5351,12 @@ async fn term_open(
     auth_method: Option<String>,
     login_provider: Option<String>,
 ) -> CmdResult<()> {
+    guard_login_term(&id)?;
     if let Some(provider_id) = login_provider {
         desktop_only()?;
+        if !id.starts_with(LOGIN_TERM_PREFIX) {
+            return Err(CmdError("a provider sign-in terminal is named login-<provider>".into()));
+        }
         if session_id.is_some() || auth_method.is_some() {
             return Err(CmdError("a provider sign-in terminal takes no session".into()));
         }
@@ -5520,6 +5532,7 @@ fn remote_term(state: &AppState, id: &str, method: &str, params: serde_json::Val
 }
 
 async fn term_write(state: &AppState, id: String, data: String) -> CmdResult<()> {
+    guard_login_term(&id)?;
     if remote_term(state, &id, "term.write", serde_json::json!({ "termId": id, "data": data })) {
         return Ok(());
     }
@@ -5527,6 +5540,7 @@ async fn term_write(state: &AppState, id: String, data: String) -> CmdResult<()>
 }
 
 async fn term_resize(state: &AppState, id: String, cols: u16, rows: u16) -> CmdResult<()> {
+    guard_login_term(&id)?;
     if remote_term(state, &id, "term.resize", serde_json::json!({ "termId": id, "cols": cols, "rows": rows })) {
         return Ok(());
     }
@@ -5534,6 +5548,7 @@ async fn term_resize(state: &AppState, id: String, cols: u16, rows: u16) -> CmdR
 }
 
 async fn term_close(state: &AppState, id: String) -> CmdResult<()> {
+    guard_login_term(&id)?;
     if remote_term(state, &id, "term.close", serde_json::json!({ "termId": id })) {
         state.remote_terms.lock().unwrap().remove(&id);
         return Ok(());

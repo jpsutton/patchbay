@@ -193,6 +193,16 @@ pub fn invalidate(dir: Option<&str>, profile: Option<&str>) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn test_seed(dir: Option<&str>, profile: &str) {
+    MEMO.lock().unwrap().insert(memo_key(dir, profile), (Instant::now(), AntToken("sk-ant-oat01-SEEDED-TEST-TOKEN".into())));
+}
+
+#[cfg(test)]
+pub(crate) fn test_remembered(dir: Option<&str>, profile: &str) -> bool {
+    memo_get(&memo_key(dir, profile)).is_some()
+}
+
 /// A bearer for the provider's profile, from `ant`. `base_url` is checked first, before `ant` is started.
 pub async fn access_token(base_url: &str, dir: Option<&str>, profile: Option<&str>) -> Result<String> {
     check_host(base_url)?;
@@ -211,17 +221,25 @@ pub async fn access_token(base_url: &str, dir: Option<&str>, profile: Option<&st
     Ok(token.expose().to_owned())
 }
 
+/// How long a timed-out `ant` may keep running before it is killed. ant may be renewing the token: killing it after
+/// the server spent the refresh token and before ant saved the new one would sign the profile out.
+const REAP_AFTER: Duration = Duration::from_secs(120);
+
 /// `ant auth print-credentials --profile <name> --access-token`. stdout is the token; stderr is discarded (it can
 /// hold authorize URLs); nothing ant prints enters an error.
 async fn run_ant(ant: &Path, name: &str, env: Vec<(String, String)>) -> Result<AntToken> {
+    run_ant_in(ant, name, env, ANT_TIMEOUT, REAP_AFTER).await
+}
+
+async fn run_ant_in(ant: &Path, name: &str, env: Vec<(String, String)>, timeout: Duration, reap_after: Duration) -> Result<AntToken> {
     let mut cmd = tokio::process::Command::new(ant);
+    // No kill_on_drop: a caller that goes away (or a timeout) must not interrupt a renewal in progress.
     cmd.args(["auth", "print-credentials", "--profile", name, "--access-token"])
         .env_clear()
         .envs(env)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
+        .stderr(std::process::Stdio::null());
     let mut child = cmd.spawn().map_err(|_| anyhow!(NO_ANT))?;
     let mut stdout = child.stdout.take().ok_or_else(|| anyhow!(renew_error(name)))?;
     let work = async {
@@ -231,9 +249,18 @@ async fn run_ant(ant: &Path, name: &str, env: Vec<(String, String)>) -> Result<A
         let status = child.wait().await?;
         Ok::<_, std::io::Error>((status, out))
     };
-    let (status, out) = match tokio::time::timeout(ANT_TIMEOUT, work).await {
+    let (status, out) = match tokio::time::timeout(timeout, work).await {
         Ok(r) => r.map_err(|_| anyhow!(renew_error(name)))?,
-        Err(_) => bail!(timeout_error(name)),
+        Err(_) => {
+            // Let it finish (it keeps its stdout, so it is not cut off by a closed pipe), then kill a hung one.
+            tokio::spawn(async move {
+                if tokio::time::timeout(reap_after, child.wait()).await.is_err() {
+                    let _ = child.kill().await;
+                }
+                drop(stdout);
+            });
+            bail!(timeout_error(name))
+        }
     };
     // A profile that does not exist or is signed out exits non-zero or prints nothing usable: both mean "sign in".
     let fits = status.success() && out.len() as u64 <= MAX_OUT;
@@ -455,9 +482,55 @@ mod tests {
         let t = TestDir::new("pb-ant", "hang");
         let ant = fake_ant(&t, "sleep 60");
         let start = Instant::now();
-        let e = tokio::time::timeout(Duration::from_secs(25), run_ant(&ant, "p2", env())).await.expect("own timeout").unwrap_err();
+        let e = run_ant_in(&ant, "p2", env(), Duration::from_millis(300), Duration::from_millis(300)).await.unwrap_err();
         assert_eq!(e.to_string(), timeout_error("p2"));
-        assert!(start.elapsed() < Duration::from_secs(20));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timed_out_ant_is_left_to_finish_its_renewal() {
+        let t = TestDir::new("pb-ant", "slow");
+        let marker = t.join("saved");
+        let ant = fake_ant(&t, &format!("sleep 2; touch '{}'; echo {FAKE}", marker.display()));
+        let e = run_ant_in(&ant, "p3", env(), Duration::from_millis(300), Duration::from_secs(30)).await.unwrap_err();
+        assert_eq!(e.to_string(), timeout_error("p3"));
+        for _ in 0..80 {
+            if marker.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("ant was killed before it finished renewing");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_caller_that_goes_away_does_not_kill_a_renewal_either() {
+        let t = TestDir::new("pb-ant", "cancel");
+        let marker = t.join("saved");
+        let ant = fake_ant(&t, &format!("sleep 2; touch '{}'; echo {FAKE}", marker.display()));
+        // The caller's own deadline drops the future while ant is still running.
+        let r = tokio::time::timeout(Duration::from_millis(300), run_ant_in(&ant, "p5", env(), Duration::from_secs(30), Duration::from_secs(30))).await;
+        assert!(r.is_err(), "the caller was cancelled");
+        for _ in 0..80 {
+            if marker.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("ant was killed when its caller went away");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hung_ant_is_killed_after_the_reap_time() {
+        let t = TestDir::new("pb-ant", "hung2");
+        let marker = t.join("alive");
+        let ant = fake_ant(&t, &format!("sleep 3; touch '{}'", marker.display()));
+        let _ = run_ant_in(&ant, "p4", env(), Duration::from_millis(200), Duration::from_millis(500)).await.unwrap_err();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!marker.exists(), "a hung ant must be killed after the reap time");
     }
 
     #[tokio::test]

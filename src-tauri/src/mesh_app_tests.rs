@@ -9899,7 +9899,7 @@ async fn provider_sign_in_commands_refuse_every_caller_but_the_desktop_window() 
     let a = node("alpha-sign-in-guard");
     let chans: api::ChanFactory = Arc::new(|_| Some(Arc::new(|_: Value| true)));
     let status = serde_json::json!({ "id": "nope" });
-    let term = serde_json::json!({ "id": "t1", "cwd": "/", "cols": 80, "rows": 24, "onEvent": "__CHANNEL__:1", "loginProvider": "nope" });
+    let term = serde_json::json!({ "id": "login-nope", "cwd": "/", "cols": 80, "rows": 24, "onEvent": "__CHANNEL__:1", "loginProvider": "nope" });
     for (cmd, args) in [("provider_sign_in_status", status), ("term_open", term)] {
         for caller in [Caller::Web, Caller::Socket] {
             let e = api::call(&a.state, caller, cmd, args.clone(), &chans).await.unwrap_err().0;
@@ -9909,4 +9909,61 @@ async fn provider_sign_in_commands_refuse_every_caller_but_the_desktop_window() 
         let e = api::call(&a.state, Caller::Desktop, cmd, args, &chans).await.unwrap_err().0;
         assert!(e.contains("provider not found"), "{cmd} desktop: {e}");
     }
+    // The terminal is addressed by id alone: a browser or the socket cannot type into, resize, close or replace
+    // the desktop's sign-in terminal either.
+    for (cmd, args) in [
+        ("term_write", serde_json::json!({ "id": "login-p1", "data": "x" })),
+        ("term_resize", serde_json::json!({ "id": "login-p1", "cols": 80, "rows": 24 })),
+        ("term_close", serde_json::json!({ "id": "login-p1" })),
+        ("term_open", serde_json::json!({ "id": "login-p1", "cwd": "/", "cols": 80, "rows": 24, "onEvent": "__CHANNEL__:1" })),
+    ] {
+        for caller in [Caller::Web, Caller::Socket] {
+            let e = api::call(&a.state, caller, cmd, args.clone(), &chans).await.unwrap_err().0;
+            assert!(e.contains("desktop window"), "{cmd} {caller:?}: {e}");
+        }
+        // Control: an id that is not a sign-in terminal is not refused for being one.
+        let other = args.to_string().replace("login-p1", "term-1");
+        let other: Value = serde_json::from_str(&other).unwrap();
+        let r = api::call(&a.state, Caller::Web, cmd, other, &chans).await;
+        assert!(!r.err().map(|e| e.0.contains("desktop window")).unwrap_or(false), "{cmd}: an ordinary terminal id must not hit the sign-in guard");
+    }
+}
+
+/// Saving an Anthropic profile provider refuses an unset or unsafe profile, a relative config directory and any
+/// base URL but https://api.anthropic.com (use-time checks repeat them; these are the save-time refusals).
+#[tokio::test]
+async fn saving_an_anthropic_profile_provider_refuses_bad_profile_dir_and_host() {
+    let a = node("alpha-save-profile");
+    let input = |profile: Option<&str>, dir: Option<&str>, url: &str| ProviderInput {
+        id: None,
+        name: "Defense".into(),
+        kind: db::ProviderKind::Anthropic,
+        base_url: url.into(),
+        api_key: None,
+        auth_mode: db::AuthMode::AnthropicProfile,
+        claude_config_dir: None,
+        grok_home: None,
+        gemini_home: None,
+        anthropic_config_dir: dir.map(str::to_owned),
+        anthropic_profile: profile.map(str::to_owned),
+    };
+    let ok_url = "https://api.anthropic.com/v1";
+    for (what, i) in [
+        ("no profile", input(None, None, ok_url)),
+        ("blank profile", input(Some("  "), None, ok_url)),
+        ("leading dash", input(Some("--admin"), None, ok_url)),
+        ("slash in profile", input(Some("a/b"), None, ok_url)),
+        ("relative config dir", input(Some("defense"), Some("cfg/ant"), ok_url)),
+        ("tilde config dir", input(Some("defense"), Some("~/ant"), ok_url)),
+        ("dotdot config dir", input(Some("defense"), Some("/a/../b"), ok_url)),
+        ("proxy host", input(Some("defense"), None, "https://proxy.example/v1")),
+        ("http", input(Some("defense"), None, "http://api.anthropic.com/v1")),
+        ("lookalike host", input(Some("defense"), None, "https://api.anthropic.com.evil.example/v1")),
+    ] {
+        assert!(save_provider(&a.state, i).await.is_err(), "{what} must be refused");
+        assert!(a.state.db.list_providers().unwrap().is_empty(), "{what}: nothing saved");
+    }
+    let dir = if cfg!(windows) { "C:\\ant" } else { "/ant" };
+    let saved = save_provider(&a.state, input(Some("defense"), Some(dir), ok_url)).await.unwrap();
+    assert_eq!(saved.anthropic_profile.as_deref(), Some("defense"));
 }

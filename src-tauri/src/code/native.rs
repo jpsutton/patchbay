@@ -135,6 +135,7 @@ impl Host for AppHost {
             context_window: resolved.model.context_window.and_then(|c| u64::try_from(c).ok()),
             auto_compact_percent: resolved.model.params.auto_compact_percent,
             plan_guarded,
+            on_unauthorized: providers::unauthorized_hook(&resolved),
         })
     }
 

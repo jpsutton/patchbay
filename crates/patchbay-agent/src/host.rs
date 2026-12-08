@@ -31,6 +31,9 @@ pub struct ModelClient {
     /// A ChatGPT plan sign-in: every request goes through here, never through `client` (which then only
     /// carries the settings the turn reads: effort, timeouts, cache TTL).
     pub chatgpt: Option<Chatgpt>,
+    /// Called when the server answers the user's own turn with a 401 (a login token that was refused), so the host
+    /// drops a remembered token and the next request asks for a fresh one. Not a retry.
+    pub on_unauthorized: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// Shown when a ChatGPT plan sign-in would serve something other than the user's own turn.
@@ -88,7 +91,15 @@ impl ModelClient {
     ) -> patchbay_llm::Result<Response> {
         match &self.chatgpt {
             Some(c) => c.complete(req, cancel, on_event).await,
-            None => self.client.complete(req, cancel, on_event).await,
+            None => {
+                let out = self.client.complete(req, cancel, on_event).await;
+                if let (Err(e), Some(hook)) = (&out, &self.on_unauthorized) {
+                    if e.status == Some(401) {
+                        hook();
+                    }
+                }
+                out
+            }
         }
     }
 
@@ -282,5 +293,45 @@ mod tests {
         assert_eq!(set.steps(false), 7);
         assert_eq!(set.steps(true), 7);
         assert_eq!(Limits { max_steps: Some(0), ..Limits::default() }.steps(true), 1);
+    }
+
+    /// A 401 on the user's own turn calls the host's hook (so a refused login token is dropped); other statuses and
+    /// successes do not.
+    #[tokio::test]
+    async fn a_401_calls_the_unauthorized_hook_once_and_other_answers_do_not() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (status, expected) in [("401 Unauthorized", 1usize), ("500 Internal Server Error", 0)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { return };
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(format!("HTTP/1.1 {status}\r\ncontent-length: 2\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{{}}").as_bytes()).await;
+                }
+            });
+            let mut cfg = patchbay_llm::Config::new(patchbay_llm::WireFormat::Anthropic, &base, "m");
+            cfg.max_retries = 0;
+            cfg.key = Some("k".into());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = calls.clone();
+            let mc = ModelClient {
+                client: Client::new(cfg),
+                system_prefix: Vec::new(),
+                context_window: None,
+                auto_compact_percent: None,
+                plan_guarded: false,
+                chatgpt: None,
+                on_unauthorized: Some(Arc::new(move || {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                })),
+            };
+            let req = Request { messages: vec![patchbay_llm::Message::user("hi")], ..Default::default() };
+            let err = mc.complete(&req, &CancellationToken::new(), |_| {}).await.unwrap_err();
+            assert!(err.status.is_some(), "{status}: {err:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), expected, "{status}");
+        }
     }
 }

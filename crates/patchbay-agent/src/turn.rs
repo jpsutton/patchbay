@@ -1505,7 +1505,7 @@ mod tests {
                 system_prefix: Vec::new(),
                 context_window: self.window,
                 auto_compact_percent: None,
-                plan_guarded: false, chatgpt: None,
+                plan_guarded: false, chatgpt: None, on_unauthorized: None,
             })
         }
         fn data_dir(&self) -> std::path::PathBuf {
@@ -1870,7 +1870,7 @@ mod tests {
                 system_prefix: Vec::new(),
                 context_window: None,
                 auto_compact_percent: None,
-                plan_guarded: false, chatgpt: None,
+                plan_guarded: false, chatgpt: None, on_unauthorized: None,
             })
         }
         fn data_dir(&self) -> std::path::PathBuf {

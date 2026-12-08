@@ -641,6 +641,15 @@ pub async fn ensure_token(resolved: &mut Resolved) -> Result<()> {
     Ok(())
 }
 
+/// What to do when the server refuses this provider's login token (a 401 on the user's own turn): for an Anthropic
+/// profile, forget the remembered ant token so the next request asks ant again. Nothing for other providers.
+pub fn unauthorized_hook(r: &Resolved) -> Option<std::sync::Arc<dyn Fn() + Send + Sync>> {
+    (r.auth == Auth::AnthropicProfile).then(|| {
+        let (dir, profile) = (r.provider.anthropic_config_dir.clone(), r.provider.anthropic_profile.clone());
+        std::sync::Arc::new(move || crate::anthropic_profile::invalidate(dir.as_deref(), profile.as_deref())) as std::sync::Arc<dyn Fn() + Send + Sync>
+    })
+}
+
 /// Grok Build's version as the proxy sees it (`x-grok-client-version`): what the installed
 /// `grok --version` reports, else the version this was written against. The proxy turns away
 /// clients below its minimum, so a current `grok` keeps Patchbay current too.
@@ -2393,6 +2402,21 @@ mod anthropic_profile_tests {
         let got = resolve(&db, "m").unwrap();
         assert!(got.key.is_none(), "no key fallback");
         assert_eq!(got.auth, Auth::AnthropicProfile);
+    }
+
+    #[test]
+    fn a_401_drops_the_remembered_ant_token_for_that_profile_only() {
+        let mut r = resolved("https://api.anthropic.com/v1", None);
+        r.provider.anthropic_profile = Some("hook-p".into());
+        crate::anthropic_profile::test_seed(None, "hook-p");
+        crate::anthropic_profile::test_seed(None, "hook-other");
+        let hook = unauthorized_hook(&r).expect("an Anthropic profile gets the hook");
+        assert!(crate::anthropic_profile::test_remembered(None, "hook-p"));
+        hook();
+        assert!(!crate::anthropic_profile::test_remembered(None, "hook-p"), "the refused token must be dropped");
+        assert!(crate::anthropic_profile::test_remembered(None, "hook-other"), "another profile's token stays");
+        r.auth = Auth::Key;
+        assert!(unauthorized_hook(&r).is_none());
     }
 
     #[test]
