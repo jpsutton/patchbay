@@ -36,6 +36,9 @@ pub const MAX_NAME_CHARS: usize = 80;
 /// runs more often than every 15 minutes.
 const MISSED_COUNT_CAP: u32 = 10_000;
 
+/// The reason a run taken over carries. One constant: the check after a launch reads the same text.
+pub const TAKEN_OVER: &str = "taken over by you";
+
 /// Told to the local windows when tasks or runs changed, so the page can refresh. It carries no
 /// task content: at most the ids of the runs that changed.
 pub const EV_CHANGED: &str = "scheduled://changed";
@@ -677,6 +680,14 @@ pub async fn take_over_with<H: TakeOverHost + ?Sized>(
     closed
 }
 
+/// Whether the run was taken over: closed as interrupted with the Take over reason. Such a run's
+/// session is the person's now, so a launch that loses it keeps the session instead of discarding it.
+pub fn was_taken_over(db: &Db, run_id: &str) -> bool {
+    find_run(db, run_id).ok().flatten().is_some_and(|r| {
+        r.state == "interrupted" && r.reason.is_some_and(|why| why.contains(TAKEN_OVER))
+    })
+}
+
 /// The write half of Take over: one conditional UPDATE under the stopping marker's lock, then the
 /// marker is removed. No await is held across the lock.
 fn close_taken_over(db: &Db, run_id: &str, session_id: Option<&str>, now_ms: i64) -> Result<Option<String>> {
@@ -692,9 +703,9 @@ fn close_taken_over(db: &Db, run_id: &str, session_id: Option<&str>, now_ms: i64
         c.execute(
             &format!(
                 "UPDATE scheduled_runs SET state = 'interrupted', ended_at = ?2,
-                     reason = CASE WHEN reason IS NULL THEN 'taken over by you'
-                                   WHEN instr(reason, 'taken over by you') > 0 THEN reason
-                                   ELSE reason || '; taken over by you' END
+                     reason = CASE WHEN reason IS NULL THEN '{TAKEN_OVER}'
+                                   WHEN instr(reason, '{TAKEN_OVER}') > 0 THEN reason
+                                   ELSE reason || '; {TAKEN_OVER}' END
                  WHERE id = ?1 AND {OPEN}"
             ),
             params![run_id, now_ms],
@@ -1135,6 +1146,11 @@ fn when_label(now_ms: i64) -> String {
 pub(crate) async fn launch_run_session(st: &crate::AppState, sid: &str, run_id: &str, text: String, origin: String) {
     let runner = AppRunner(st.clone());
     if !run_open_for_session(&st.db, run_id, sid) {
+        // Taken over: the session and its agent are the person's now, not ours to discard.
+        if was_taken_over(&st.db, run_id) {
+            tracing::info!("scheduled run {run_id}: taken over before the launch; keeping session {sid}");
+            return;
+        }
         discard(st, sid);
         return;
     }
@@ -1150,6 +1166,12 @@ pub(crate) async fn launch_run_session(st: &crate::AppState, sid: &str, run_id: 
     }
     .await;
     if let Err(e) = sent {
+        // The same when the failure is a Take over (a start that lost the run, or a prompt refused
+        // because the run closed first): the session stays.
+        if was_taken_over(&st.db, run_id) {
+            tracing::info!("scheduled run {run_id}: taken over while starting; keeping session {sid}: {e:#}");
+            return;
+        }
         let _ = on_start_failed(&st.db, &runner, sid, &format!("{e:#}"), crate::db::now_ms());
         discard(st, sid);
     }

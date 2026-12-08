@@ -9843,6 +9843,66 @@ async fn a_lost_run_session_is_not_restarted_and_a_late_launch_starts_nothing() 
     until("the unusable session is removed", 10, || a.state.db.get_code_session(&late.id).unwrap().is_none()).await;
 }
 
+/// A launch that loses its run to Take over keeps the session: the person was given it, so the
+/// failed prompt must not delete it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_taken_over_launch_keeps_the_session() {
+    /// Answer what the app's discard path awaits (a queue drain), and count delivered prompts.
+    fn serve(mut rx: tokio::sync::mpsc::UnboundedReceiver<code::acp::AgentCmd>, prompts: Arc<std::sync::atomic::AtomicUsize>) {
+        tokio::spawn(async move {
+            while let Some(cmd) = rx.recv().await {
+                match cmd {
+                    code::acp::AgentCmd::DrainQueuedAgent { reply } => {
+                        let _ = reply.send(Vec::new());
+                    }
+                    code::acp::AgentCmd::Prompt { .. } => {
+                        prompts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+    let a = node("alpha-sched-takeover-launch");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let run = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let rx = a.state.code.attach_test_agent(&run.id);
+    crate::scheduler::test_open_run(&a.state.db, &run.id);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let prompts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // A turn is in flight: Take over cancels it and waits while holding the admission lock.
+    a.state.code.set_busy(&run.id, true);
+    let take = crate::scheduler::take_over(&a.state, &run.id);
+    tokio::pin!(take);
+    let mut rx = rx;
+    tokio::select! {
+        _ = &mut take => panic!("Take over finished while a turn was in flight"),
+        cmd = rx.recv() => assert!(matches!(cmd, Some(code::acp::AgentCmd::Cancel)), "the first command is the cancel"),
+    }
+    serve(rx, prompts.clone());
+    // The launch passes its re-check (the run is still open), then waits on admission.
+    let launch = crate::scheduler::launch_run_session(&a.state, &run.id, &run.id, "the scheduled prompt".into(), format!("scheduled:t:{}", run.id));
+    tokio::pin!(launch);
+    assert!(tokio::time::timeout(Duration::from_millis(100), &mut launch).await.is_err(), "the launch waits for Take over's admission lock");
+    let (_id, new_agent) = tokio::time::timeout(Duration::from_secs(1), started.recv()).await.expect("the launch started an agent").expect("channel open");
+    serve(new_agent, prompts.clone());
+    // The turn ends: Take over closes the run and releases admission; the launch's prompt is refused.
+    a.state.code.set_busy(&run.id, false);
+    tokio::time::timeout(Duration::from_secs(5), &mut take).await.expect("Take over ends").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), &mut launch).await.expect("the launch gives up");
+    // A discard, if there were one, is a spawned task: give it time, and it must never stop the
+    // agent or delete the session.
+    for _ in 0..20 {
+        assert!(a.state.code.is_running(&run.id), "a taken-over launch stopped its agent");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(a.state.db.get_code_session(&run.id).unwrap().is_some(), "a taken-over launch must not delete the session");
+    assert_eq!(prompts.load(std::sync::atomic::Ordering::SeqCst), 0, "a refused launch sent its prompt");
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &run.id), "interrupted");
+    assert!(crate::scheduler::test_run_reason(&a.state.db, &run.id).unwrap().contains(crate::scheduler::TAKEN_OVER));
+}
+
 /// A peer cannot pass for the scheduler: a `code.prompt` from another computer that carries the run's exact own
 /// origin (with its real ids) is refused while the run is open, noted on the run, and delivers nothing. The
 /// scheduler's own prompt, in this process, still gets in.
