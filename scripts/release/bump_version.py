@@ -31,8 +31,32 @@ VERSION = r"[0-9]+\.[0-9]+\.[0-9]+"
 JSON_RE = re.compile(r'(?m)^  "version": "([^"]*)",$')
 TOML_RE = re.compile(r'(?m)^\[package\]\n(?:(?!\[).*\n)*?version = "([^"]*)"')
 PKGBUILD_RE = re.compile(r"(?m)^pkgver=(.*)$")
-# In a lockfile, the repo's own packages are the ones without a `source` line.
-LOCK_RE = re.compile(r'\[\[package\]\]\nname = "[^"]+"\nversion = "([^"]*)"\n(?!source = )')
+# In a lockfile, the repo's own packages are the ones without a `source` line. A path-patched
+# crate (`[patch.crates-io]`, e.g. vendor/tao) has none either, so its name is captured too and
+# skipped: it is third-party and must keep its upstream version.
+LOCK_RE = re.compile(r'\[\[package\]\]\nname = "([^"]+)"\nversion = "([^"]*)"\n(?!source = )')
+# Crates patched to a vendored copy in src-tauri/Cargo.toml. Never bump them.
+PATCHED = {"tao"}
+
+
+def versions(file, text):
+    """The version strings a file holds: the repo's own packages, never a patched third party."""
+    if file.endswith(".lock"):
+        return [v for name, v in LOCK_RE.findall(text) if name not in PATCHED]
+    return pattern(file).findall(text)
+
+
+def tracked_manifests(root):
+    """Every tracked Cargo.toml/Cargo.lock that holds the app version.
+
+    vendor/ is excluded: it holds third-party sources (a patched copy of a crate), not the app.
+    """
+    out = subprocess.run(
+        ["git", "ls-files", "*Cargo.toml", "*Cargo.lock"],
+        cwd=root, check=True, capture_output=True, text=True,
+    ).stdout.split()
+    return [f for f in out if not f.startswith("vendor/")]
+
 
 
 def pattern(file):
@@ -47,7 +71,7 @@ def found(root):
     """{file: versions found in it}: one each, except lockfiles (one per own package)."""
     out = {}
     for file in FILES:
-        got = pattern(file).findall((root / file).read_text())
+        got = versions(file, (root / file).read_text())
         if not got or (len(got) > 1 and not file.endswith(".lock")):
             raise SystemExit(f"{file}: expected a version, found {got}")
         out[file] = got
@@ -68,8 +92,16 @@ def current(root):
 def rewrite(root, new):
     for file in FILES:
         path = root / file
-        # Replace the captured version only, not other text of the match that happens to equal it.
-        text = pattern(file).sub(lambda m: m.string[m.start(0):m.start(1)] + new + m.string[m.end(1):m.end(0)], path.read_text())
+        text = path.read_text()
+        if file.endswith(".lock"):
+            text = LOCK_RE.sub(
+                lambda m: m.group(0) if m.group(1) in PATCHED
+                else f'[[package]]\nname = "{m.group(1)}"\nversion = "{new}"\n',
+                text,
+            )
+        else:
+            # Replace the captured version only, not other text of the match that happens to equal it.
+            text = pattern(file).sub(lambda m: m.string[m.start(0):m.start(1)] + new + m.string[m.end(1):m.end(0)], text)
         path.write_text(text)
 
 

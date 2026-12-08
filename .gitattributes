@@ -3,3 +3,7 @@
 # regeneration writes LF, so the notices gate's byte comparison sees a
 # line-ending difference as staleness (pb-20261106-13).
 THIRD_PARTY_NOTICES.md text eol=lf
+
+# vendor/ is an upstream copy kept byte-for-byte so it can be diffed against the published
+# crate: never rewrite its line endings on checkout (a Windows core.autocrlf would).
+vendor/** -text
