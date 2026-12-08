@@ -1028,6 +1028,8 @@ struct ActiveSignIn {
     ended_rx: Option<tokio::sync::oneshot::Receiver<()>>,
     /// Taken by the waiting command. `None` while a wait holds it.
     sign_in: Option<chatgpt_auth::SignIn>,
+    /// The registration this flow began with: the wait refuses if the provider changed it meanwhile.
+    registration: String,
     auth: std::sync::Arc<dyn crate::chatgpt_fence::AccessToken>,
 }
 
@@ -1038,6 +1040,10 @@ fn next_sign_in_id() -> u64 {
 
 const NOT_CHATGPT_PROVIDER: &str =
     "This provider does not use a ChatGPT sign-in. Choose ChatGPT subscription as its login first.";
+
+/// A sign-in that finished after its provider was deleted or re-pointed: it is ended, not saved.
+const PROVIDER_REMOVED_DURING_SIGN_IN: &str =
+    "This provider was removed while you were signing in. The sign-in was ended; nothing was saved for it.";
 
 /// The provider, if it is a ChatGPT sign-in provider of this data folder. The webview passes only this id.
 fn chatgpt_provider(db: &crate::db::Db, provider_id: &str) -> Result<crate::db::Provider, String> {
@@ -1084,10 +1090,14 @@ async fn chatgpt_sign_in_begin_for(
 ) -> Result<(ChatGptStatus, String), String> {
     chatgpt_provider(&state.db, provider_id)?;
     // A row from another computer has no registration here: the first sign-in makes one, locally only.
-    if state.db.chatgpt_registration(provider_id).map_err(|e| e.to_string())?.is_none() {
-        let r = chatgpt_auth::new_registration_id();
-        state.db.set_chatgpt_registration(provider_id, Some(&r)).map_err(|e| e.to_string())?;
-    }
+    let registration = match state.db.chatgpt_registration(provider_id).map_err(|e| e.to_string())? {
+        Some(r) => r,
+        None => {
+            let r = chatgpt_auth::new_registration_id();
+            state.db.set_chatgpt_registration(provider_id, Some(&r)).map_err(|e| e.to_string())?;
+            r
+        }
+    };
     // A6: the previous flow's listener is closed before a new one starts.
     let old = flow.inner.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(mut old) = old {
@@ -1111,21 +1121,22 @@ async fn chatgpt_sign_in_begin_for(
         ended_tx: Some(ended_tx),
         ended_rx: Some(ended_rx),
         sign_in: Some(sign_in),
+        registration,
         auth,
     });
     Ok((ChatGptStatus { provider_id: provider_id.to_owned(), registration: true, signed_in: false }, url))
 }
 
 /// Wait for the browser callback and finish the sign-in. Returns status only: no token, code, state or verifier.
-async fn chatgpt_sign_in_wait_for(flow: &ChatGptLogin, provider_id: &str) -> Result<ChatGptStatus, String> {
-    let (id, cancel, sign_in, auth, ended) = {
+async fn chatgpt_sign_in_wait_for(db: &crate::db::Db, flow: &ChatGptLogin, provider_id: &str) -> Result<ChatGptStatus, String> {
+    let (id, cancel, sign_in, auth, ended, registration) = {
         let mut g = flow.inner.lock().unwrap_or_else(|e| e.into_inner());
         let a = g.as_mut().ok_or_else(|| "No ChatGPT sign-in is waiting. Start one first.".to_owned())?;
         if a.provider_id != provider_id {
             return Err("This ChatGPT sign-in belongs to another provider.".to_owned());
         }
         let sign_in = a.sign_in.take().ok_or_else(|| "This ChatGPT sign-in is already being completed.".to_owned())?;
-        (a.id, a.cancel.clone(), sign_in, a.auth.clone(), a.ended_tx.take())
+        (a.id, a.cancel.clone(), sign_in, a.auth.clone(), a.ended_tx.take(), a.registration.clone())
     };
     let waited = tokio::select! {
         r = sign_in.wait() => Some(r),
@@ -1146,6 +1157,14 @@ async fn chatgpt_sign_in_wait_for(flow: &ChatGptLogin, provider_id: &str) -> Res
         }
     }
     outcome?;
+    // The provider may have been deleted or re-pointed while the browser was open: the new sign-in is ended at
+    // once rather than saved for a row that no longer owns it.
+    let still_ours = db.get_provider(provider_id).ok().flatten().is_some_and(|p| p.0.auth_mode == crate::db::AuthMode::ChatgptLogin)
+        && db.chatgpt_registration(provider_id).ok().flatten().as_deref() == Some(registration.as_str());
+    if !still_ours {
+        auth.sign_out().await;
+        return Err(PROVIDER_REMOVED_DURING_SIGN_IN.to_owned());
+    }
     Ok(ChatGptStatus { provider_id: provider_id.to_owned(), registration: true, signed_in: auth.is_signed_in() })
 }
 
@@ -1228,8 +1247,12 @@ async fn chatgpt_sign_in_begin(
 }
 
 #[tauri::command]
-async fn chatgpt_sign_in_wait(flow: tauri::State<'_, ChatGptLogin>, provider_id: String) -> Result<ChatGptStatus, String> {
-    chatgpt_sign_in_wait_for(&flow, &provider_id).await
+async fn chatgpt_sign_in_wait(
+    state: tauri::State<'_, crate::AppState>,
+    flow: tauri::State<'_, ChatGptLogin>,
+    provider_id: String,
+) -> Result<ChatGptStatus, String> {
+    chatgpt_sign_in_wait_for(&state.db, &flow, &provider_id).await
 }
 
 #[tauri::command]
@@ -2796,7 +2819,8 @@ mod chatgpt_login_tests {
         let flow = Arc::new(ChatGptLogin::default());
         let (_, url) = chatgpt_sign_in_begin_for(&fx.state, &flow, "p-cg").await.unwrap();
         let f = flow.clone();
-        let wait = tokio::spawn(async move { chatgpt_sign_in_wait_for(&f, "p-cg").await });
+        let db = fx.state.db.clone();
+        let wait = tokio::spawn(async move { chatgpt_sign_in_wait_for(&db, &f, "p-cg").await });
         wait_taken(&flow).await;
         chatgpt_sign_in_cancel_for(&flow);
         let e = wait.await.unwrap().unwrap_err();
@@ -2882,5 +2906,62 @@ mod chatgpt_login_tests {
         for line in block.lines().filter(|l| l.trim_start().starts_with("async fn chatgpt_") || l.trim_start().starts_with("fn chatgpt_")) {
             assert!(!line.contains("registration") && !line.contains("token"), "no registration or token argument: {line}");
         }
+    }
+
+    /// Begins through the real listener, completes through a scripted fake (no network), counts sign-outs.
+    struct Hybrid {
+        real: chatgpt_auth::Auth<TestVault>,
+        signed_out: Arc<Fake>,
+    }
+
+    #[async_trait]
+    impl AccessToken for Hybrid {
+        async fn access_token(&self) -> Result<String, chatgpt_auth::AuthError> {
+            self.signed_out.access_token().await
+        }
+        fn is_signed_in(&self) -> bool {
+            true
+        }
+        async fn sign_out(&self) -> chatgpt_auth::SignOut {
+            self.signed_out.sign_out().await
+        }
+        async fn begin_sign_in(&self, host_id: &str) -> Result<chatgpt_auth::SignIn, chatgpt_auth::AuthError> {
+            self.real.begin_sign_in(host_id).await
+        }
+        async fn complete_sign_in(&self, _si: &chatgpt_auth::SignIn, _cb: chatgpt_auth::Callback) -> Result<Option<String>, chatgpt_auth::AuthError> {
+            Ok(None)
+        }
+    }
+
+    fn state_of(url: &str) -> String {
+        url::Url::parse(url).unwrap().query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned()
+    }
+
+    /// The browser's callback, on the loopback listener.
+    async fn callback(port: u16, state: &str) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!("GET /auth/callback?state={state}&code=test-code HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = s.read(&mut buf).await;
+    }
+
+    /// A sign-in that finishes after its provider was deleted is ended at once, never saved.
+    #[tokio::test]
+    async fn a_sign_in_that_finishes_after_its_provider_was_deleted_is_ended() {
+        let fx = fixture("cgc-deleted-during");
+        let f = fake(vec![Ok("tok".into())]);
+        let real = chatgpt_auth::Auth::new(TestVault::default(), REG.to_owned(), endpoints(), fx.state.data_dir.clone());
+        install(&fx.state.data_dir, REG, Arc::new(Hybrid { real, signed_out: f.clone() })).await;
+        let flow = ChatGptLogin::default();
+        let (_, url) = chatgpt_sign_in_begin_for(&fx.state, &flow, "p-cg").await.unwrap();
+        // The row is deleted while the browser is open.
+        fx.state.db.delete_provider("p-cg").unwrap();
+        let db = fx.state.db.clone();
+        let (port, state) = (port(&url), state_of(&url));
+        let (r, _) = tokio::join!(chatgpt_sign_in_wait_for(&db, &flow, "p-cg"), callback(port, &state));
+        assert_eq!(r.unwrap_err(), PROVIDER_REMOVED_DURING_SIGN_IN);
+        assert_eq!(f.sign_outs.load(Ordering::SeqCst), 1, "the finished sign-in is ended");
     }
 }
