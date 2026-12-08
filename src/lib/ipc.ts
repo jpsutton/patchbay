@@ -1141,6 +1141,58 @@ export interface AgentEngine {
  * every node of the mesh: group by project, send key, launch tab, reasoning, titles, chat web
  * search, default agent and auto-archive.
  */
+/** A scheduled task's cadence; the tag values mirror `scheduler::Cadence`. */
+export type Cadence =
+  | { kind: "every_minutes"; minutes: number }
+  | { kind: "hourly"; minute: number }
+  | { kind: "daily"; hour: number; minute: number }
+  | { kind: "weekdays"; hour: number; minute: number }
+  | { kind: "weekly"; weekday: number; hour: number; minute: number };
+
+/** What a person confirms before a task is saved or run. */
+export interface ScheduledTaskDraft {
+  name: string;
+  prompt: string;
+  agent: string;
+  modelRef: string | null;
+  cwd: string;
+  cadence: Cadence;
+}
+
+export interface ScheduledTask {
+  id: string;
+  draft: ScheduledTaskDraft;
+  enabled: boolean;
+  nextRunAt: number;
+  confirmedDigest: string;
+}
+
+export interface ScheduledRun {
+  id: string;
+  taskId: string;
+  scheduledFor: number;
+  startedAt: number | null;
+  endedAt: number | null;
+  state: string;
+  reason: string | null;
+  sessionId: string | null;
+  tool: string | null;
+  argsJson: string | null;
+  missedLast: number | null;
+  missedCount: number | null;
+}
+
+export interface ScheduledPreview {
+  card: string;
+  digest: string;
+}
+
+/** The Scheduled page's snapshot: every task and the newest runs. */
+export interface ScheduledSnapshot {
+  tasks: ScheduledTask[];
+  runs: ScheduledRun[];
+}
+
 export interface Preferences {
   theme: "system" | "light" | "dark";
   textSize: "small" | "default" | "large";
@@ -1208,6 +1260,8 @@ export interface Preferences {
   readAloudServerSampleRate: number;
   /** Model ref that rewrites a reply for the ear before it is spoken. Empty means off. */
   readAloudRewriteModel: string;
+  /** Which backend answered: the app's own, or a patchbayd it attached to. Read-only, set by get_preferences. */
+  backend?: "app" | "daemon";
 }
 
 export const defaultPreferences: Preferences = {
@@ -1664,6 +1718,14 @@ export const api = {
   codeTakeOver: (id: string, cwd: string) => invoke<string | null>("code_take_over", { id, cwd }),
 
   browserAccessStatus: () => invoke<BrowserAccessStatus>("browser_access_status"),
+  scheduledTasks: () => invoke<ScheduledSnapshot>("scheduled_tasks"),
+  scheduledTaskPreview: (draft: ScheduledTaskDraft) => invoke<ScheduledPreview>("scheduled_task_preview", { draft }),
+  scheduledTaskSave: (id: string | null, draft: ScheduledTaskDraft, digest: string) =>
+    invoke<string>("scheduled_task_save", { id, draft, digest }),
+  scheduledTaskSetEnabled: (id: string, enabled: boolean) => invoke<void>("scheduled_task_set_enabled", { id, enabled }),
+  scheduledTaskDelete: (id: string) => invoke<void>("scheduled_task_delete", { id }),
+  scheduledRunNow: (id: string, digest: string) => invoke<string>("scheduled_run_now", { id, digest }),
+  scheduledTakeOver: (runId: string) => invoke<string | null>("scheduled_take_over", { runId }),
   browserAccessSet: (cfg: { enabled?: boolean; listen?: string }) => invoke<BrowserAccessStatus>("browser_access_set", cfg),
   browserPairStart: () => invoke<BrowserAccessStatus>("browser_pair_start"),
   browserPairCancel: () => invoke<BrowserAccessStatus>("browser_pair_cancel"),

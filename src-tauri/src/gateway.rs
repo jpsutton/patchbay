@@ -1013,11 +1013,17 @@ async fn attach_any(state: &AppState, from: &str, id: &str, catch_up: bool) -> R
     })
 }
 
+/// Why a phone may not send Code `method`, or `None`. The allowlist is the one place a phone's
+/// reach into Code is decided.
+fn phone_code_method(method: &str) -> Option<String> {
+    (!CODE_METHODS.contains(&method)).then(|| format!("{method} isn't available to a phone"))
+}
+
 /// Run a Code command here when this node hosts the session, else pass it to the host.
 async fn forward_code(state: &AppState, from: &str, p: &Value) -> Result<Value> {
     let method = p["method"].as_str().ok_or_else(|| anyhow!("missing method"))?;
-    if !CODE_METHODS.contains(&method) {
-        bail!("{method} isn't available to a phone");
+    if let Some(why) = phone_code_method(method) {
+        bail!("{why}");
     }
     let mut params = p["params"].clone();
     let id = params["id"].as_str().ok_or_else(|| anyhow!("missing id"))?.to_owned();
@@ -1081,6 +1087,10 @@ mod tests {
     #[test]
     fn no_phone_method_reaches_scheduled_tasks() {
         assert!(super::CODE_METHODS.iter().all(|m| !m.contains("schedul")));
+        assert_eq!(
+            super::phone_code_method("scheduled_take_over").as_deref(),
+            Some("scheduled_take_over isn't available to a phone")
+        );
     }
 
     use super::*;

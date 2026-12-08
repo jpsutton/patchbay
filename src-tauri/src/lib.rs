@@ -494,8 +494,14 @@ async fn delete_model(state: &AppState, id: String) -> CmdResult<()> {
     Ok(state.db.delete_model(&id)?)
 }
 
-async fn get_preferences(state: &AppState) -> CmdResult<prefs::Preferences> {
-    Ok(prefs::load(&state.db))
+async fn get_preferences(state: &AppState) -> CmdResult<serde_json::Value> {
+    let mut v = serde_json::to_value(prefs::load(&state.db))?;
+    // Which backend this caller talks to: the app's own, or a patchbayd the window attached to
+    // (browsers and the phone reach the daemon too). The Scheduled page is available only on the
+    // app's own backend, and learns that from this field rather than from a refusal.
+    let backend = if api::caller() == Some(api::Caller::Desktop) { "app" } else { "daemon" };
+    v["backend"] = backend.into();
+    Ok(v)
 }
 
 /// Speech from a speech server, streamed to the screen that asked as the server makes it (see

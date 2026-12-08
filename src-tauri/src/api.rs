@@ -303,6 +303,13 @@ commands! {
     list_dirs(path, host);
     new_session_options(host);
     host_info(host);
+    scheduled_tasks();
+    scheduled_task_preview(draft);
+    scheduled_task_save(id, draft, digest);
+    scheduled_task_set_enabled(id, enabled);
+    scheduled_task_delete(id);
+    scheduled_run_now(id, digest);
+    scheduled_take_over(run_id);
 }
 
 async fn browser_access_status(state: &AppState) -> CmdResult<Value> {
@@ -331,6 +338,69 @@ async fn browser_device_remove(state: &AppState, id: String) -> CmdResult<Value>
 
 async fn browser_rotate_all(state: &AppState) -> CmdResult<Value> {
     browser_access::cmd::rotate_all(state)
+}
+
+// ---------------- scheduled tasks ----------------
+//
+// Desktop window only: `refusal` keys on the `scheduled_` prefix. The scheduler runs only in the
+// desktop app's own backend (scheduler::spawn_loop), never in patchbayd.
+
+/// How many runs the Scheduled page is given; the rest of the history stays in the database.
+const SCHEDULED_HISTORY: i64 = 200;
+
+/// The page's snapshot: every task and the newest runs.
+async fn scheduled_tasks(state: &AppState) -> CmdResult<Value> {
+    Ok(serde_json::json!({
+        "tasks": scheduler::list_tasks(&state.db)?,
+        "runs": scheduler::recent_runs(&state.db, SCHEDULED_HISTORY)?,
+    }))
+}
+
+/// The card a person confirms, and its digest. No write.
+async fn scheduled_task_preview(_state: &AppState, draft: scheduler::TaskDraft) -> CmdResult<scheduler::Preview> {
+    Ok(draft.preview()?)
+}
+
+/// Save a new task (`id` null) or an edit. `digest` is the one from the card that showed this content.
+async fn scheduled_task_save(state: &AppState, id: Option<String>, draft: scheduler::TaskDraft, digest: String) -> CmdResult<String> {
+    let (now, tz) = (crate::db::now_ms(), scheduler::SystemLocal);
+    let id = match id {
+        Some(id) => {
+            scheduler::update_task(&state.db, &id, &draft, &digest, now, &tz)?;
+            id
+        }
+        None => scheduler::create_task(&state.db, &draft, &digest, now, &tz)?,
+    };
+    scheduler::announce(state, &[]);
+    Ok(id)
+}
+
+async fn scheduled_task_set_enabled(state: &AppState, id: String, enabled: bool) -> CmdResult<()> {
+    scheduler::set_enabled(&state.db, &id, enabled, crate::db::now_ms(), &scheduler::SystemLocal)?;
+    scheduler::announce(state, &[]);
+    Ok(())
+}
+
+async fn scheduled_task_delete(state: &AppState, id: String) -> CmdResult<()> {
+    scheduler::delete_task(&state.db, &id)?;
+    scheduler::announce(state, &[]);
+    Ok(())
+}
+
+/// One immediate run of the stored prompt, through the clock's own claim path. The digest must be
+/// the task's confirmed one, and `next_run_at` is left alone.
+async fn scheduled_run_now(state: &AppState, id: String, digest: String) -> CmdResult<String> {
+    let runner = scheduler::AppRunner(state.clone());
+    let run = scheduler::run_now(&state.db, &runner, &id, &digest, crate::db::now_ms(), &scheduler::SystemLocal)?;
+    scheduler::announce(state, &[&run]);
+    Ok(run)
+}
+
+/// End an open run and hand its session to the person (scheduler::take_over).
+async fn scheduled_take_over(state: &AppState, run_id: String) -> CmdResult<Option<String>> {
+    let session = scheduler::take_over(state, &run_id).await?;
+    scheduler::announce(state, &[&run_id]);
+    Ok(session)
 }
 
 /// The Patchbay version and operating system of this computer, or with `host` of that computer.
@@ -385,9 +455,44 @@ where
 mod tests {
     use super::*;
 
+    /// Every scheduled command, pinned. The `scheduled_` prefix is what `refusal` keys on, so a
+    /// command that reaches the scheduler under another name would bypass every caller check.
+    const SCHEDULED_COMMANDS: &[&str] = &[
+        "scheduled_tasks",
+        "scheduled_task_preview",
+        "scheduled_task_save",
+        "scheduled_task_set_enabled",
+        "scheduled_task_delete",
+        "scheduled_run_now",
+        "scheduled_take_over",
+    ];
+
+    /// The body of `async fn name(...)` in api.rs source, up to its closing brace at column 0.
+    fn body_of<'a>(src: &'a str, name: &str) -> &'a str {
+        let head = format!("async fn {name}(");
+        let start = src.find(&head).unwrap_or_else(|| panic!("no wrapper for {name}"));
+        let rest = &src[start..];
+        &rest[..rest.find("\n}").unwrap()]
+    }
+
+    #[test]
+    fn every_command_that_reaches_the_scheduler_is_scheduled_prefixed_and_pinned() {
+        let src = include_str!("api.rs");
+        // Only commands with a wrapper here can reach the scheduler from this file.
+        let wrappers = COMMANDS.iter().copied().filter(|c| src.contains(&format!("async fn {c}(")));
+        let reaching: Vec<&str> = wrappers.filter(|c| body_of(src, c).contains("scheduler::")).collect();
+        assert_eq!(reaching, SCHEDULED_COMMANDS, "each pinned, and each pinned one reaches the scheduler");
+        for cmd in reaching {
+            assert!(cmd.starts_with("scheduled_"), "{cmd} would bypass the refusal gate");
+        }
+        for cmd in SCHEDULED_COMMANDS {
+            assert!(COMMANDS.contains(cmd), "{cmd} is not served");
+        }
+    }
+
     #[test]
     fn scheduled_commands_are_the_desktop_windows_alone() {
-        for cmd in ["scheduled_task_save", "scheduled_task_preview", "scheduled_run_now", "scheduled_tasks"] {
+        for cmd in SCHEDULED_COMMANDS {
             assert!(refusal(Caller::Desktop, cmd).is_none(), "{cmd}");
             for caller in [Caller::Socket, Caller::Web] {
                 assert!(refusal(caller, cmd).is_some(), "{cmd} for {caller:?}");

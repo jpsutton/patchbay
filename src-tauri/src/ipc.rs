@@ -126,6 +126,11 @@ pub mod server {
     /// A `UiSink` that hands events to the attached clients.
     pub fn ui_sink(events: Events) -> crate::mesh::node::UiSink {
         Arc::new(move |name: &str, payload: Value| {
+            // Scheduled tasks are local to the window that runs them: their events never go to
+            // another client (a browser under Browser access, the phone, or a CLI on the socket).
+            if name.starts_with("scheduled://") {
+                return;
+            }
             // No receivers just means no client is attached.
             let _ = events.send(json!({ "event": name, "payload": payload }).to_string().into());
         })
@@ -1699,6 +1704,19 @@ mod tests {
         state.shutdown();
         server::cleanup(&dir);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Scheduled-task events are for the local window only: the socket (and so a browser under
+    /// Browser access or the phone, which ride it) never sees them.
+    #[test]
+    fn scheduled_events_never_reach_the_socket() {
+        let (events, mut rx) = tokio::sync::broadcast::channel(4);
+        let sink = server::ui_sink(events);
+        sink("scheduled://changed", json!({ "runIds": [] }));
+        sink("code://event", json!(1));
+        let got = rx.try_recv().expect("the ordinary event is sent");
+        assert!(got.contains("code://event"), "{got}");
+        assert!(rx.try_recv().is_err(), "the scheduled event was sent");
     }
 
     /// Channel messages reach the channel passed as an argument, under the client's own number.

@@ -4,6 +4,7 @@ import { memberName, remoteHost, useStore } from "../lib/store";
 import { ArchivedToggle, SectionLabel, SidebarItem } from "../components/SidebarItem";
 import { archiveSessions, sessionActions, toggleSessionArchive } from "../lib/itemActions";
 import { fmtShort, matchesQuery } from "../lib/format";
+import { isRemoteApp, isWeb } from "../lib/platform";
 import { ChevronRightIcon, GripVerticalIcon, PlusIcon } from "../components/icons";
 import { activityOf, strongest } from "../lib/activity";
 import { installedAgents, newSessionIn } from "./CodeView";
@@ -124,6 +125,8 @@ export function CodeSidebar() {
   const askConfirm = useStore((s) => s.askConfirm);
   const query = useStore((s) => s.sidebarQuery);
   const prefs = useStore((s) => s.prefs);
+  const scheduledTasks = useStore((s) => s.scheduledTasks);
+  const setScheduledOpen = useStore((s) => s.setScheduledOpen);
   const mesh = useStore((s) => s.mesh);
   const teamRoles = useTeamRoles();
   const [collapsed, setCollapsed] = useState(loadCollapsed);
@@ -480,8 +483,26 @@ export function CodeSidebar() {
     else if (siblings.length > 0) line = { key: siblings[siblings.length - 1], edge: "bottom" };
   }
 
+  // The Scheduled page has no browser or phone form (its commands are the desktop window's alone).
+  const enabledTasks = scheduledTasks.filter((t) => t.enabled).length;
+  const scheduledRow = isWeb() || isRemoteApp() ? null : (
+    <button
+      className="mx-2 mb-1 flex w-[calc(100%-1rem)] items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-fg/85 hover:bg-panel-2/60"
+      onClick={() => setScheduledOpen(true)}
+      data-testid="scheduled-entry"
+    >
+      <span className="w-4 shrink-0 text-center font-mono" aria-hidden="true">◷</span>
+      <span className="min-w-0 flex-1 truncate">Scheduled tasks</span>
+      <span className="shrink-0 text-[11px] text-muted">{enabledTasks > 0 ? `${enabledTasks} on` : "none on"}</span>
+    </button>
+  );
   if (sessions.length === 0) {
-    return <div className="px-4 py-2 text-xs text-muted">No code sessions yet</div>;
+    return (
+      <>
+        {scheduledRow}
+        <div className="px-4 py-2 text-xs text-muted">No code sessions yet</div>
+      </>
+    );
   }
   const viewBar = (
     <ViewBar view={view} agentIds={agentIds} onChange={changeView} />
@@ -868,6 +889,7 @@ export function CodeSidebar() {
   return (
     <>
       {viewBar}
+      {scheduledRow}
       {chosen.length > 0 && (
         <div className="sticky top-0 z-10 mx-2 mb-1 flex items-center gap-1 rounded-lg border border-line bg-panel px-2 py-1 text-[13px]">
           <span className="min-w-0 flex-1 truncate text-fg/90">{chosen.length} selected</span>
