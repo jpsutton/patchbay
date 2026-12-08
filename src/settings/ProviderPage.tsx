@@ -398,13 +398,17 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
             </span>
           </label>
           <label className="flex flex-col gap-1 text-xs text-muted">
-            Profile
+            ant profile
             <input
               className={`${input} font-mono`}
               value={anthropicProfile}
               onChange={(e) => setAnthropicProfile(e.target.value)}
-              placeholder="the directory's active profile (default)"
+              placeholder="defense"
             />
+            <span>
+              Required: the profile you signed in under, one per workspace (`ant auth login --profile NAME`). Only
+              https://api.anthropic.com is used with it.
+            </span>
           </label>
           {savedSignIn ? (
             <SignInPanel provider={savedSignIn} tool="ant auth login" />
@@ -453,7 +457,7 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
       <div className="flex gap-2">
         <button
           className="rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-accent-fg disabled:opacity-50"
-          disabled={busy || !name.trim() || !baseUrl.trim()}
+          disabled={busy || !name.trim() || !baseUrl.trim() || (useAnthropicProfile && !anthropicProfile.trim())}
           onClick={async () => {
             setBusy(true);
             try {
@@ -504,13 +508,6 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
   );
 }
 
-/** When an epoch-seconds expiry falls, in words. */
-function expiryText(at: number): string {
-  const mins = Math.round((at * 1000 - Date.now()) / 60000);
-  if (mins <= 0) return "expired";
-  return mins < 90 ? `expires in ${mins} min` : `expires in ${Math.round(mins / 60)} h`;
-}
-
 /**
  * A sign-in provider's login on this computer, and a button that runs its sign-in (`claude auth login`, or
  * `ant auth login` for an Anthropic profile) in a terminal here, then reads back what it wrote.
@@ -533,8 +530,9 @@ function SignInPanel({ provider, tool }: { provider: Provider; tool: string }) {
     refresh();
   }, [settings]);
 
-  const who = status?.accountEmail ?? status?.organizationName;
-  const where = status?.workspaceName ?? status?.workspaceId;
+  // A Claude login shows its account; an Anthropic profile shows only its profile and workspace names.
+  const who = status?.accountEmail;
+  const where = status?.workspaceName;
   return (
     <div className="flex flex-col gap-2 rounded-md border border-border p-2 text-xs">
       <div className="flex flex-wrap items-center gap-2">
@@ -547,8 +545,6 @@ function SignInPanel({ provider, tool }: { provider: Provider; tool: string }) {
                   who && `as ${who}`,
                   where && `· workspace ${where}`,
                   status.profile && `· profile ${status.profile}`,
-                  status.expiresAt != null && `· token ${expiryText(status.expiresAt)}`,
-                  status.renewable === false && "(not renewable)",
                 ]
                   .filter(Boolean)
                   .join(" ")

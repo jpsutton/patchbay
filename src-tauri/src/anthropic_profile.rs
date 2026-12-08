@@ -1,39 +1,108 @@
-//! Anthropic profiles: the Console OAuth sign-in that `ant auth login` (the Claude Platform CLI) and Claude Code's
-//! keyless Console sign-in store, for workspaces that allow no API keys (a Cyber Verification Program grant, for one).
+//! Anthropic profiles: the Console OAuth sign-in of `ant auth login` (the Claude Platform CLI), for workspaces that
+//! allow no API keys (a Cyber Verification Program grant, for one).
 //!
-//! A profile lives in an Anthropic config directory (`$ANTHROPIC_CONFIG_DIR`, else `~/.config/anthropic`):
-//! `configs/<profile>.json` names the OAuth client, organization and workspace, and `credentials/<profile>.json`
-//! holds a short-lived access token (`sk-ant-oat01-`), its expiry in epoch seconds, and a refresh token. The
-//! token works only for the profile's workspace, sent as `Authorization: Bearer` with the `oauth-2025-04-20` beta
-//! and an `anthropic-workspace-id` header. Refreshing follows Anthropic's SDKs: a `refresh_token` grant to
-//! `<base_url>/v1/oauth/token` with the profile's client id, the rotated tokens written back in place so `ant` and
-//! Claude Code stay signed in.
+//! Patchbay holds no token at rest and never refreshes or writes ant's credentials: when it needs a bearer it asks
+//! `ant auth print-credentials --profile <p> --access-token`, which renews the token itself. The token goes only to
+//! `https://api.anthropic.com` (checked at every use, see [`check_host`]), as `Authorization: Bearer`.
+//! If ant, Claude Code or another tool renews the same profile at the same moment, one renewal can lose and the
+//! profile then needs `ant auth login` again; Patchbay shows that as [`renew_error`] and never retries in a loop.
+//! A profile of its own (e.g. `defense-patchbay`) avoids it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex as StdMutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use tokio::sync::Mutex;
+use serde::Serialize;
+use tokio::io::AsyncReadExt;
 
-/// The `anthropic-beta` value OAuth bearer tokens need, on API requests and on refresh grants.
-pub const OAUTH_BETA: &str = "oauth-2025-04-20";
-/// The header that scopes a request to the profile's workspace.
-pub const WORKSPACE_HEADER: &str = "anthropic-workspace-id";
-const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
-/// Refresh when fewer than this many seconds remain until expiry.
-const REFRESH_SKEW_SECS: i64 = 5 * 60;
+/// An ant token is remembered this long at most, so a sign-out or re-login elsewhere is picked up within a minute.
+const MEMO_TTL: Duration = Duration::from_secs(60);
+const ANT_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_OUT: u64 = 16 * 1024;
 
-fn now_secs() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+/// The only host that may receive the token.
+const API_HOST: &str = "api.anthropic.com";
+
+/// Variables the `ant` child may see. Everything else (above all `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
+/// `ANTHROPIC_PROFILE` and the federation variables) is dropped, so only the named profile can be used.
+const CHILD_ENV: &[&str] = &[
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "ANTHROPIC_CONFIG_DIR",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
+/// Variables that would make a sign-in use something other than the profile.
+const COMPETING_ENV: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_PROFILE",
+    "ANTHROPIC_FEDERATION_RULE_ID",
+    "ANTHROPIC_IDENTITY_TOKEN",
+    "ANTHROPIC_IDENTITY_TOKEN_FILE",
+];
+
+const NO_ANT: &str = "Not sent: this provider signs in with the ant CLI, and Patchbay can't find `ant` on this computer. Install it (https://platform.claude.com/docs/en/manage-claude/authentication#sign-in-with-the-cli) and try again.";
+const NO_PROFILE: &str = "Not sent: this provider signs in with the ant CLI, but no ant profile is set for it on this computer. Set one in Settings → Providers.";
+const BAD_HOST: &str = "Not sent: an Anthropic profile sign-in may only be used with https://api.anthropic.com. Set the provider's base URL to it.";
+
+fn renew_error(profile: &str) -> String {
+    format!(
+        "Not sent: the ant sign-in for profile \"{profile}\" has expired or was signed out. Run `ant auth login --profile {profile}` in a terminal, then try again."
+    )
+}
+
+fn timeout_error(profile: &str) -> String {
+    format!("Not sent: the ant CLI did not answer within 15 seconds. Run `ant auth status --profile {profile}` in a terminal to check it.")
+}
+
+/// The token may go only to `https://api.anthropic.com`: no other scheme, host, port or credentials in the URL.
+/// Called before the token is fetched and again where it is attached, never trusting what was checked at save
+/// (a provider's base URL also arrives by mesh sync).
+pub fn check_host(base_url: &str) -> Result<()> {
+    let ok = reqwest::Url::parse(base_url.trim()).ok().is_some_and(|u| {
+        u.scheme() == "https"
+            && u.host_str() == Some(API_HOST)
+            && u.port().is_none()
+            && u.username().is_empty()
+            && u.password().is_none()
+    });
+    if ok { Ok(()) } else { bail!(BAD_HOST) }
+}
+
+/// A profile name `ant` accepts, safe as an argument (never starts with `-`) and as a file name.
+fn valid_profile(name: &str) -> bool {
+    let b = name.as_bytes();
+    !b.is_empty()
+        && b.len() <= 64
+        && b[0].is_ascii_alphanumeric()
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+}
+
+/// The profile a provider names. There is no default: an unset profile would follow `ant profile activate`.
+pub fn profile_name(setting: Option<&str>) -> Result<String> {
+    let name = setting.map(str::trim).filter(|p| !p.is_empty()).ok_or_else(|| anyhow!(NO_PROFILE))?;
+    if !valid_profile(name) {
+        bail!("Anthropic profile name {name:?} is not valid: start with a letter or digit, then letters, digits, '-', '_' and '.' (64 at most)");
+    }
+    Ok(name.to_owned())
 }
 
 /// The Anthropic config directory a provider names (`~/` expanded), else `$ANTHROPIC_CONFIG_DIR`, else the
-/// platform default (`$XDG_CONFIG_HOME/anthropic` or `~/.config/anthropic`; `%APPDATA%\Anthropic` on Windows),
-/// as the SDKs, `ant` and Claude Code look it up.
+/// platform default, as `ant` looks it up. Used only to point `ant` (and the credentials' workspace name) at it.
 pub fn resolve_dir(setting: Option<&str>) -> Result<PathBuf> {
     let home = crate::claude_auth::home;
     let expand = |d: &str| -> Result<PathBuf> {
@@ -66,408 +135,158 @@ pub fn resolve_dir(setting: Option<&str>) -> Result<PathBuf> {
     Ok(home()?.join(".config").join("anthropic"))
 }
 
-/// A profile name that is safe to put in a path: what `ant` itself accepts in practice.
-fn valid_profile(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name != "."
-        && name != ".."
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+/// `ant` on this computer. On Windows only `ant.exe`: a `.cmd`/`.bat` shim runs through `cmd.exe` with its own
+/// argument parsing.
+fn locate_ant() -> Option<PathBuf> {
+    crate::code::agents::which("ant").filter(|p| exe_ok(p))
 }
 
-/// The profile a provider names, else the directory's active one (`active_config`), else `default`.
-pub fn resolve_profile(dir: &Path, setting: Option<&str>) -> Result<String> {
-    let name = match setting.map(str::trim).filter(|p| !p.is_empty()) {
-        Some(p) => p.to_owned(),
-        None => std::fs::read_to_string(dir.join("active_config"))
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "default".to_owned()),
+fn exe_ok(p: &Path) -> bool {
+    !cfg!(windows) || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+}
+
+/// The environment `ant` runs with: the allowlisted names of `parent`, a PATH, and the provider's config directory.
+fn child_env(parent: impl Iterator<Item = (String, String)>, dir: Option<&Path>) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> =
+        parent.filter(|(k, _)| CHILD_ENV.iter().any(|a| a.eq_ignore_ascii_case(k))).collect();
+    if let Some(path) = patchbay_agent::proc::child_path(None) {
+        env.push(("PATH".to_owned(), path));
+    }
+    if let Some(d) = dir {
+        env.retain(|(k, _)| !k.eq_ignore_ascii_case("ANTHROPIC_CONFIG_DIR"));
+        env.push(("ANTHROPIC_CONFIG_DIR".to_owned(), d.to_string_lossy().into_owned()));
+    }
+    env
+}
+
+/// One line, `sk-ant-` prefixed, no whitespace or control characters, 20..=4096 bytes.
+fn token_shape(out: &str) -> Option<&str> {
+    let t = out.trim_end_matches(['\n', '\r']);
+    let ok = (20..=4096).contains(&t.len()) && t.starts_with("sk-ant-") && t.bytes().all(|b| b.is_ascii_graphic());
+    ok.then_some(t)
+}
+
+static MEMO: StdMutex<BTreeMap<String, (Instant, String)>> = StdMutex::new(BTreeMap::new());
+// shortcut: one lock for every profile, so Patchbay's own spawns never overlap; split per profile if more than one
+// is ever in use at once.
+static SPAWN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn memo_key(dir: Option<&str>, profile: &str) -> String {
+    format!("{}\n{profile}", dir.map(str::trim).unwrap_or(""))
+}
+
+fn memo_get(key: &str) -> Option<String> {
+    let g = MEMO.lock().unwrap_or_else(|e| e.into_inner());
+    g.get(key).filter(|(at, _)| at.elapsed() < MEMO_TTL).map(|(_, t)| t.clone())
+}
+
+/// Forget the remembered token (after a new sign-in, or a 401).
+pub fn invalidate(dir: Option<&str>, profile: Option<&str>) {
+    if let Some(p) = profile.map(str::trim) {
+        MEMO.lock().unwrap_or_else(|e| e.into_inner()).remove(&memo_key(dir, p));
+    }
+}
+
+/// A bearer for the provider's profile, from `ant`. `base_url` is checked first, before `ant` is started.
+pub async fn access_token(base_url: &str, dir: Option<&str>, profile: Option<&str>) -> Result<String> {
+    check_host(base_url)?;
+    let name = profile_name(profile)?;
+    let key = memo_key(dir, &name);
+    if let Some(t) = memo_get(&key) {
+        return Ok(t);
+    }
+    let _one = SPAWN.lock().await;
+    if let Some(t) = memo_get(&key) {
+        return Ok(t);
+    }
+    let ant = locate_ant().ok_or_else(|| anyhow!(NO_ANT))?;
+    let dir_path = dir.map(str::trim).filter(|d| !d.is_empty()).map(|_| resolve_dir(dir)).transpose()?;
+    let token = run_ant(&ant, &name, child_env(std::env::vars(), dir_path.as_deref())).await?;
+    MEMO.lock().unwrap_or_else(|e| e.into_inner()).insert(key, (Instant::now(), token.clone()));
+    Ok(token)
+}
+
+/// `ant auth print-credentials --profile <name> --access-token`. stdout is the token; stderr is discarded (it can
+/// hold authorize URLs); nothing ant prints enters an error.
+async fn run_ant(ant: &Path, name: &str, env: Vec<(String, String)>) -> Result<String> {
+    let mut cmd = tokio::process::Command::new(ant);
+    cmd.args(["auth", "print-credentials", "--profile", name, "--access-token"])
+        .env_clear()
+        .envs(env)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|_| anyhow!(NO_ANT))?;
+    let mut stdout = child.stdout.take().ok_or_else(|| anyhow!(renew_error(name)))?;
+    let work = async {
+        let mut out = Vec::new();
+        // One byte over the cap, so an oversized answer is told from one that fits.
+        (&mut stdout).take(MAX_OUT + 1).read_to_end(&mut out).await?;
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>((status, out))
     };
-    if !valid_profile(&name) {
-        bail!("Anthropic profile name {name:?} is not valid: use letters, digits, '-', '_' and '.'");
-    }
-    Ok(name)
-}
-
-/// A provider's profile, resolved: where it lives and what its config says.
-#[derive(Debug, Clone)]
-pub struct Profile {
-    pub dir: PathBuf,
-    pub name: String,
-    client_id: Option<String>,
-    credentials_path: PathBuf,
-    pub workspace_id: Option<String>,
-    /// Where the token is refreshed (the profile's `base_url`, else the public API).
-    base_url: String,
-}
-
-fn str_at<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
-    v.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
-}
-
-fn sign_in_hint(dir: &Path, name: &str) -> String {
-    format!(
-        "Sign in from Settings → Providers, or run `ANTHROPIC_CONFIG_DIR={} ant auth login --profile {name}`",
-        dir.display()
-    )
-}
-
-/// Read profile `profile` (`None`: the active one) in config directory `dir` (`None`: the default).
-pub fn load(dir: Option<&str>, profile: Option<&str>) -> Result<Profile> {
-    let dir = resolve_dir(dir)?;
-    let name = resolve_profile(&dir, profile)?;
-    let config_path = dir.join("configs").join(format!("{name}.json"));
-    let raw = match std::fs::read_to_string(&config_path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            bail!("No Anthropic profile \"{name}\" in {}. {}", dir.display(), sign_in_hint(&dir, &name))
-        }
-        Err(e) => return Err(e).with_context(|| format!("read {}", config_path.display())),
+    let (status, out) = match tokio::time::timeout(ANT_TIMEOUT, work).await {
+        Ok(r) => r.map_err(|_| anyhow!(renew_error(name)))?,
+        Err(_) => bail!(timeout_error(name)),
     };
-    let config: Value = serde_json::from_str(&raw).with_context(|| format!("{} is not valid JSON", config_path.display()))?;
-    let auth = &config["authentication"];
-    match str_at(auth, "type") {
-        Some("user_oauth") => {}
-        Some("oidc_federation") => bail!(
-            "Anthropic profile \"{name}\" uses Workload Identity Federation, which Patchbay does not support; sign in with `ant auth login` under another profile"
-        ),
-        other => bail!("Anthropic profile \"{name}\" has an unsupported authentication type {:?}", other.unwrap_or("(none)")),
-    }
-    let credentials_path = match str_at(auth, "credentials_path") {
-        Some(p) => PathBuf::from(p),
-        None => dir.join("credentials").join(format!("{name}.json")),
-    };
-    let base_url = str_at(&config, "base_url").unwrap_or(DEFAULT_BASE_URL).trim_end_matches('/').to_owned();
-    Ok(Profile {
-        client_id: str_at(auth, "client_id").map(str::to_owned),
-        workspace_id: str_at(&config, "workspace_id").map(str::to_owned),
-        credentials_path,
-        base_url,
-        dir,
-        name,
-    })
-}
-
-#[derive(Deserialize)]
-struct Credentials {
-    #[serde(default)]
-    access_token: String,
-    #[serde(default)]
-    refresh_token: Option<String>,
-    /// Epoch seconds; absent means no known expiry.
-    #[serde(default)]
-    expires_at: Option<i64>,
-}
-
-fn read_credentials(p: &Profile) -> Result<(Value, Credentials)> {
-    let raw = match std::fs::read_to_string(&p.credentials_path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            bail!("Anthropic profile \"{}\" is not signed in. {}", p.name, sign_in_hint(&p.dir, &p.name))
-        }
-        Err(e) => return Err(e).with_context(|| format!("read {}", p.credentials_path.display())),
-    };
-    let root: Value =
-        serde_json::from_str(&raw).with_context(|| format!("{} is not valid JSON", p.credentials_path.display()))?;
-    let creds: Credentials = serde_json::from_value(root.clone())
-        .with_context(|| format!("{} is not an Anthropic credentials file", p.credentials_path.display()))?;
-    if creds.access_token.trim().is_empty() {
-        bail!("{} holds no access token. {}", p.credentials_path.display(), sign_in_hint(&p.dir, &p.name));
-    }
-    Ok((root, creds))
-}
-
-/// Rewrite the credentials file atomically (mode 0600), keeping every other key.
-fn write_credentials(path: &Path, mut root: Value, access: &str, refresh: &str, expires_at: i64) -> Result<()> {
-    let obj = root.as_object_mut().ok_or_else(|| anyhow!("{} is not a JSON object", path.display()))?;
-    obj.insert("access_token".into(), Value::String(access.to_owned()));
-    obj.insert("refresh_token".into(), Value::String(refresh.to_owned()));
-    obj.insert("expires_at".into(), Value::Number(expires_at.into()));
-    let parent = path.parent().ok_or_else(|| anyhow!("credentials path has no parent directory"))?;
-    let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = parent.join(format!(".{file}.patchbay-{}.tmp", std::process::id()));
-    {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        use std::io::Write;
-        let mut f = opts.open(&tmp).with_context(|| format!("write {}", tmp.display()))?;
-        f.write_all(&serde_json::to_vec_pretty(&root)?)?;
-        f.sync_all()?;
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("replace {}", path.display()));
-    }
-    Ok(())
-}
-
-#[derive(Deserialize)]
-struct TokenResponse {
-    access_token: String,
-    #[serde(default)]
-    refresh_token: Option<String>,
-    expires_in: i64,
-}
-
-/// A refresh token goes only over https (or to a loopback test server).
-fn check_token_url(base: &str) -> Result<()> {
-    let url = reqwest::Url::parse(base).with_context(|| format!("profile base_url {base:?} is not a URL"))?;
-    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]" | "::1"));
-    if url.scheme() == "https" || (url.scheme() == "http" && loopback) {
-        Ok(())
-    } else {
-        bail!("refusing to send an Anthropic refresh token to a non-https base_url")
-    }
-}
-
-async fn refresh_http(p: &Profile, client_id: &str, refresh_token: &str) -> Result<TokenResponse> {
-    check_token_url(&p.base_url)?;
-    // No redirects: a 307/308 would replay the refresh token to wherever it points.
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    let url = format!("{}/v1/oauth/token", p.base_url);
-    let resp = client
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .header("anthropic-beta", OAUTH_BETA)
-        .json(&serde_json::json!({
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-            "client_id": client_id,
-        }))
-        .send()
-        .await
-        .with_context(|| format!("POST {url}"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        if body.contains("invalid_grant") {
-            bail!(
-                "The sign-in for Anthropic profile \"{}\" has ended. {}",
-                p.name,
-                sign_in_hint(&p.dir, &p.name)
-            );
-        }
-        bail!("Anthropic profile token refresh failed ({status}){}", patchbay_llm::errbody::detail(&body));
-    }
-    resp.json::<TokenResponse>().await.context("parse Anthropic token refresh response")
-}
-
-struct Cached {
-    token: String,
-    expires_at: Option<i64>,
-}
-
-/// Tokens by credentials file, and one refresh at a time per file.
-static CACHE: RwLock<BTreeMap<PathBuf, Cached>> = RwLock::new(BTreeMap::new());
-static LOCKS: std::sync::Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>> = std::sync::Mutex::new(BTreeMap::new());
-
-fn lock_for(path: &Path) -> Arc<Mutex<()>> {
-    let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(l) = locks.get(path).and_then(Weak::upgrade) {
-        return l;
-    }
-    locks.retain(|_, l| l.strong_count() != 0);
-    let l = Arc::new(Mutex::new(()));
-    locks.insert(path.to_owned(), Arc::downgrade(&l));
-    l
-}
-
-fn fresh(expires_at: Option<i64>) -> bool {
-    expires_at.is_none_or(|e| e - now_secs() > REFRESH_SKEW_SECS)
-}
-
-fn cache_get(path: &Path) -> Option<String> {
-    let g = CACHE.read().ok()?;
-    let c = g.get(path)?;
-    fresh(c.expires_at).then(|| c.token.clone())
-}
-
-fn cache_set(path: &Path, token: &str, expires_at: Option<i64>) {
-    if let Ok(mut g) = CACHE.write() {
-        g.insert(path.to_owned(), Cached { token: token.to_owned(), expires_at });
-    }
-}
-
-fn cache_take(path: &Path) -> Option<String> {
-    CACHE.write().ok().and_then(|mut g| g.remove(path)).map(|c| c.token)
-}
-
-/// A usable access token for a provider's profile and the workspace it is scoped to.
-pub struct Token {
-    pub access_token: String,
-    pub workspace_id: Option<String>,
-}
-
-/// A usable access token for profile `profile` in directory `dir`, refreshed (and written back) when near expiry.
-/// `force`: the last request with the cached token was refused (401), so refresh even if it looks fresh.
-pub async fn access_token(dir: Option<&str>, profile: Option<&str>, force: bool) -> Result<Token> {
-    let p = load(dir, profile)?;
-    let path = p.credentials_path.clone();
-    if !force && let Some(t) = cache_get(&path) {
-        return Ok(Token { access_token: t, workspace_id: p.workspace_id });
-    }
-    let lock = lock_for(&path);
-    let guard = lock.lock_owned().await;
-    // The token the server refused, if this process handed it out.
-    let refused = if force { cache_take(&path) } else { None };
-    // If a caller disconnects mid-rotation, the new tokens are still saved before the lock is let go.
-    tokio::spawn(async move {
-        let _guard = guard;
-        token_from(&p, force, refused).await
-    })
-    .await?
-}
-
-async fn token_from(p: &Profile, force: bool, refused: Option<String>) -> Result<Token> {
-    let path = &p.credentials_path;
-    // Another waiter may have refreshed while this one queued.
-    if !force && let Some(t) = cache_get(path) {
-        return Ok(Token { access_token: t, workspace_id: p.workspace_id.clone() });
-    }
-    let (root, creds) = read_credentials(p)?;
-    // After a 401 the file may hold a newer token than the refused one (ant or Claude Code renewed it): use it.
-    if fresh(creds.expires_at) && (!force || refused.as_deref().is_some_and(|r| r != creds.access_token)) {
-        cache_set(path, &creds.access_token, creds.expires_at);
-        return Ok(Token { access_token: creds.access_token, workspace_id: p.workspace_id.clone() });
-    }
-    let (Some(client_id), Some(spent)) = (p.client_id.as_deref(), creds.refresh_token.as_deref().filter(|r| !r.is_empty())) else {
-        bail!(
-            "The sign-in for Anthropic profile \"{}\" has expired and cannot be renewed. {}",
-            p.name,
-            sign_in_hint(&p.dir, &p.name)
-        );
-    };
-    let resp = refresh_http(p, client_id, spent).await?;
-    let expires_at = now_secs() + resp.expires_in;
-    let refresh = resp.refresh_token.clone().filter(|r| !r.is_empty()).unwrap_or_else(|| spent.to_owned());
-    // Save only over the login that was read: if ant or Claude Code rotated it meanwhile, theirs stays.
-    match read_credentials(p) {
-        Ok((_, now)) if now.refresh_token.as_deref() == Some(spent) => {
-            if let Err(e) = write_credentials(path, root, &resp.access_token, &refresh, expires_at) {
-                tracing::warn!("anthropic profile: could not save the renewed sign-in: {e:#}");
-            }
-        }
-        _ => tracing::info!("anthropic profile: credentials changed during refresh; not overwritten"),
-    }
-    cache_set(path, &resp.access_token, Some(expires_at));
-    Ok(Token { access_token: resp.access_token, workspace_id: p.workspace_id.clone() })
+    // A profile that does not exist or is signed out exits non-zero or prints nothing usable: both mean "sign in".
+    let fits = status.success() && out.len() as u64 <= MAX_OUT;
+    let out = String::from_utf8(out).ok().filter(|_| fits);
+    out.as_deref().and_then(token_shape).map(str::to_owned).ok_or_else(|| anyhow!(renew_error(name)))
 }
 
 /// What Settings shows for a profile provider. Never a token.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
-    pub dir: String,
-    pub profile: Option<String>,
     pub signed_in: bool,
-    pub account_email: Option<String>,
-    pub organization_name: Option<String>,
-    pub workspace_id: Option<String>,
+    pub profile: Option<String>,
     pub workspace_name: Option<String>,
-    /// Epoch seconds when the current access token expires.
-    pub expires_at: Option<i64>,
-    /// Whether the sign-in can renew itself (a refresh token and the profile's client id are present).
-    pub renewable: bool,
     pub error: Option<String>,
 }
 
-/// The sign-in state of a provider's profile, read from disk (no network).
-pub fn status(dir: Option<&str>, profile: Option<&str>) -> Status {
-    let shown_dir = resolve_dir(dir).map(|d| d.display().to_string()).unwrap_or_default();
-    let mut s = Status {
-        dir: shown_dir,
-        profile: None,
-        signed_in: false,
-        account_email: None,
-        organization_name: None,
-        workspace_id: None,
-        workspace_name: None,
-        expires_at: None,
-        renewable: false,
-        error: None,
-    };
-    let p = match load(dir, profile) {
-        Ok(p) => p,
-        Err(e) => {
-            s.profile = resolve_dir(dir).ok().and_then(|d| resolve_profile(&d, profile).ok());
-            s.error = Some(format!("{e:#}"));
-            return s;
+/// Ask `ant` for a token (renewing it) and discard it; then read the workspace's name from the profile.
+pub async fn status(base_url: &str, dir: Option<&str>, profile: Option<&str>) -> Status {
+    let mut s = Status { signed_in: false, profile: profile.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()), workspace_name: None, error: None };
+    invalidate(dir, profile);
+    match access_token(base_url, dir, profile).await {
+        Ok(_) => {
+            s.signed_in = true;
+            s.workspace_name = profile.and_then(|p| workspace_name(dir, p.trim()));
         }
-    };
-    s.profile = Some(p.name.clone());
-    s.workspace_id = p.workspace_id.clone();
-    match read_credentials(&p) {
-        Ok((root, creds)) => {
-            let text = |k: &str| str_at(&root, k).map(str::to_owned);
-            s.account_email = text("account_email");
-            s.organization_name = text("organization_name");
-            s.workspace_name = text("workspace_name");
-            s.expires_at = creds.expires_at;
-            s.renewable = p.client_id.is_some() && creds.refresh_token.is_some_and(|r| !r.is_empty());
-            s.signed_in = s.renewable || fresh(creds.expires_at);
-        }
-        Err(e) => s.error = Some(format!("{e:#}")),
+        Err(e) => s.error = Some(e.to_string()),
     }
     s
 }
 
-/// The environment that points Claude Code at a provider's profile: the directory and the profile by name (a
-/// profile Claude Code is not told the name of ranks below its own claude.ai login).
-pub fn claude_code_env(dir: Option<&str>, profile: Option<&str>) -> Result<Vec<(String, String)>> {
-    let d = resolve_dir(dir)?;
-    let name = resolve_profile(&d, profile)?;
-    Ok(vec![
-        ("ANTHROPIC_CONFIG_DIR".to_owned(), d.to_string_lossy().into_owned()),
-        ("ANTHROPIC_PROFILE".to_owned(), name),
-    ])
+/// The `workspace_name` ant stored with the credentials (display only: nothing else is read from that file).
+fn workspace_name(dir: Option<&str>, profile: &str) -> Option<String> {
+    if !valid_profile(profile) {
+        return None;
+    }
+    let path = resolve_dir(dir).ok()?.join("credentials").join(format!("{profile}.json"));
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    v.get("workspace_name")?.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
-/// Variables that would make a login or a Claude Code run use something other than the profile.
-pub const COMPETING_ENV: &[&str] = &[
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "ANTHROPIC_FEDERATION_RULE_ID",
-    "ANTHROPIC_IDENTITY_TOKEN",
-    "ANTHROPIC_IDENTITY_TOKEN_FILE",
-];
-
 /// `ant auth login` for a provider's profile, to run in a terminal: it opens the browser (or prints a link and
-/// asks for the code) and writes the profile's config and credentials into the provider's directory.
+/// asks for the code) and writes the profile into ant's directory.
 pub fn login_program(dir: Option<&str>, profile: Option<&str>) -> Result<crate::terminal::Program> {
-    let d = resolve_dir(dir)?;
-    let name = resolve_profile(&d, profile)?;
-    let ant = crate::code::agents::which("ant").ok_or_else(|| {
-        anyhow!(
-            "The ant CLI (Claude Platform CLI) is not installed. Install it (https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart), then sign in again"
-        )
-    })?;
-    std::fs::create_dir_all(&d).with_context(|| format!("create {}", d.display()))?;
-    let mut env_remove: Vec<String> = COMPETING_ENV.iter().map(|v| (*v).to_owned()).collect();
-    env_remove.push("ANTHROPIC_PROFILE".to_owned());
+    let name = profile_name(profile)?;
+    let ant = locate_ant().ok_or_else(|| anyhow!(NO_ANT))?;
+    let mut env = Vec::new();
+    if dir.is_some_and(|d| !d.trim().is_empty()) {
+        let d = resolve_dir(dir)?;
+        std::fs::create_dir_all(&d).with_context(|| format!("create {}", d.display()))?;
+        env.push(("ANTHROPIC_CONFIG_DIR".to_owned(), d.to_string_lossy().into_owned()));
+    }
     Ok(crate::terminal::Program {
         program: ant.to_string_lossy().into_owned(),
         args: vec!["auth".into(), "login".into(), "--profile".into(), name],
-        env: vec![("ANTHROPIC_CONFIG_DIR".to_owned(), d.to_string_lossy().into_owned())],
-        env_remove,
+        env,
+        env_remove: COMPETING_ENV.iter().map(|v| (*v).to_owned()).collect(),
     })
-}
-
-/// Forget any cached token for a provider's profile (after a new sign-in).
-pub fn forget(dir: Option<&str>, profile: Option<&str>) {
-    if let Ok(p) = load(dir, profile) {
-        cache_take(&p.credentials_path);
-    }
 }
 
 #[cfg(test)]
@@ -475,109 +294,169 @@ mod tests {
     use super::*;
     use crate::test_support::TestDir;
 
-    fn write(path: &Path, v: &Value) {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, serde_json::to_vec(v).unwrap()).unwrap();
+    const FAKE: &str = "sk-ant-oat01-FAKE-TOKEN-FOR-TESTS";
+
+    /// A fake `ant` (never the real one): runs `body` as a shell script.
+    #[cfg(unix)]
+    fn fake_ant(t: &TestDir, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = t.join("ant");
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
     }
 
-    fn profile_dir(name: &str, expires_at: i64) -> TestDir {
-        let t = TestDir::new("pb-anthropic", "profile");
-        write(
-            &t.join("configs").join(format!("{name}.json")),
-            &serde_json::json!({
-                "version": "1.0",
-                "authentication": {"type": "user_oauth", "client_id": "client-1"},
-                "organization_id": "org-1",
-                "workspace_id": "wrkspc_1"
-            }),
-        );
-        write(
-            &t.join("credentials").join(format!("{name}.json")),
-            &serde_json::json!({
-                "version": "1.0", "type": "oauth_token",
-                "access_token": "sk-ant-oat01-TOKEN", "refresh_token": "sk-ant-ort01-REFRESH",
-                "expires_at": expires_at, "workspace_name": "Defense", "account_email": "a@b.c"
-            }),
-        );
-        std::fs::write(t.join("active_config"), name).unwrap();
-        t
+    fn env() -> Vec<(String, String)> {
+        child_env(std::env::vars(), None)
+    }
+
+    #[test]
+    fn only_https_api_anthropic_com_may_receive_the_token() {
+        for ok in ["https://api.anthropic.com", "https://api.anthropic.com/v1", "https://api.anthropic.com:443/v1"] {
+            assert!(check_host(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://api.anthropic.com",
+            "https://proxy.example/v1",
+            "https://api.anthropic.com.evil.example",
+            "https://api.anthropic.com@evil.example",
+            "https://user:pw@api.anthropic.com",
+            "https://api.anthropic.com:8443",
+            "http://127.0.0.1:9",
+            "",
+        ] {
+            assert!(check_host(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn profile_names_are_explicit_and_safe_as_arguments() {
+        assert_eq!(profile_name(Some(" defense ")).unwrap(), "defense");
+        assert_eq!(profile_name(Some("a.b_c-1")).unwrap(), "a.b_c-1");
+        for bad in [None, Some(""), Some("  "), Some("-x"), Some("--profile"), Some("--admin"), Some(".hidden"), Some("a b"), Some("../x"), Some("a/b"), Some("a\\b"), Some(&*"a".repeat(65))] {
+            assert!(profile_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_child_sees_only_allowlisted_names() {
+        let parent = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "ANTHROPIC_FEDERATION_RULE_ID", "FOO", "HOME", "https_proxy", "HTTPS_PROXY"]
+            .map(|k| (k.to_owned(), "v".to_owned()));
+        let names: Vec<String> = child_env(parent.into_iter(), Some(Path::new("/d"))).into_iter().map(|(k, _)| k).collect();
+        for gone in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "ANTHROPIC_FEDERATION_RULE_ID", "FOO"] {
+            assert!(!names.iter().any(|n| n == gone), "{gone} reached ant: {names:?}");
+        }
+        for kept in ["HOME", "HTTPS_PROXY", "ANTHROPIC_CONFIG_DIR"] {
+            assert!(names.iter().any(|n| n == kept), "{kept} missing: {names:?}");
+        }
+    }
+
+    #[test]
+    fn token_shape_rejects_anything_but_one_token_line() {
+        assert_eq!(token_shape(&format!("{FAKE}\n")), Some(FAKE));
+        for bad in ["", "sk-ant-short", "no-prefix-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "sk-ant-oat01-a b-xxxxxxxxxxxxxxxxxxxx", "sk-ant-oat01-xxxxxxxxxxxxxxxxxx\nsk-ant-oat01-yyyy", &format!("sk-ant-{}", "x".repeat(5000))] {
+            assert!(token_shape(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn windows_runs_only_exe() {
+        if cfg!(windows) {
+            assert!(exe_ok(Path::new("C:/x/ant.exe")) && exe_ok(Path::new("C:/x/ANT.EXE")));
+            assert!(!exe_ok(Path::new("C:/x/ant.cmd")) && !exe_ok(Path::new("C:/x/ant.bat")));
+        } else {
+            assert!(exe_ok(Path::new("/x/ant")));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_token_comes_from_ant_with_the_fixed_argv_and_a_clean_env() {
+        let t = TestDir::new("pb-ant", "ok");
+        let dump = t.join("seen");
+        let ant = fake_ant(&t, &format!("echo \"$@\" > '{0}'; env >> '{0}'; echo {FAKE}", dump.display()));
+        let got = run_ant(&ant, "defense", env()).await.unwrap();
+        assert_eq!(got, FAKE);
+        let seen = std::fs::read_to_string(&dump).unwrap();
+        assert!(seen.starts_with("auth print-credentials --profile defense --access-token\n"), "{seen}");
+        for line in seen.lines().skip(1) {
+            let name = line.split('=').next().unwrap();
+            assert!(
+                CHILD_ENV.iter().chain(&["PATH", "PWD", "SHLVL", "_", "OLDPWD"]).any(|a| a.eq_ignore_ascii_case(name)),
+                "unexpected env name {name}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_or_unusable_ant_means_sign_in_again_and_never_echoes_its_output() {
+        let t = TestDir::new("pb-ant", "bad");
+        for (body, what) in [
+            ("echo oops-stderr >&2; exit 1", "exit 1"),
+            ("exit 0", "exit 0, nothing printed"),
+            ("echo junk-not-a-token-line-at-all", "junk"),
+            (&format!("echo {FAKE}; exit 3"), "token but non-zero exit"),
+        ] {
+            let ant = fake_ant(&t, body);
+            let e = run_ant(&ant, "p1", env()).await.unwrap_err().to_string();
+            assert_eq!(e, renew_error("p1"), "{what}");
+            assert!(!e.contains("junk") && !e.contains(FAKE) && !e.contains("oops"), "{what}: {e}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hung_ant_times_out() {
+        let t = TestDir::new("pb-ant", "hang");
+        let ant = fake_ant(&t, "sleep 60");
+        let start = Instant::now();
+        let e = tokio::time::timeout(Duration::from_secs(25), run_ant(&ant, "p2", env())).await.expect("own timeout").unwrap_err();
+        assert_eq!(e.to_string(), timeout_error("p2"));
+        assert!(start.elapsed() < Duration::from_secs(20));
     }
 
     #[tokio::test]
-    async fn a_fresh_token_is_used_as_stored_with_its_workspace() {
-        let t = profile_dir("cvp", now_secs() + 3600);
-        let dir = t.to_string_lossy().into_owned();
-        let tok = access_token(Some(&dir), Some("cvp"), false).await.unwrap();
-        assert_eq!(tok.access_token, "sk-ant-oat01-TOKEN");
-        assert_eq!(tok.workspace_id.as_deref(), Some("wrkspc_1"));
-        // No profile named: the directory's active one.
-        assert_eq!(access_token(Some(&dir), None, false).await.unwrap().access_token, "sk-ant-oat01-TOKEN");
+    async fn a_changed_base_url_is_refused_before_anything_runs() {
+        // The host check comes first: no ant is looked up, so this holds on a machine without one.
+        for bad in ["http://api.anthropic.com/v1", "https://proxy.example/v1"] {
+            let e = access_token(bad, None, Some("defense")).await.unwrap_err().to_string();
+            assert_eq!(e, BAD_HOST, "{bad}");
+        }
+        let e = access_token("https://api.anthropic.com/v1", None, None).await.unwrap_err().to_string();
+        assert_eq!(e, NO_PROFILE);
     }
 
     #[test]
-    fn status_shows_the_sign_in_but_never_the_token() {
-        let t = profile_dir("cvp", now_secs() + 3600);
-        let dir = t.to_string_lossy().into_owned();
-        let s = status(Some(&dir), None);
-        assert!(s.signed_in && s.renewable, "{s:?}");
-        assert_eq!(s.profile.as_deref(), Some("cvp"));
-        assert_eq!(s.workspace_name.as_deref(), Some("Defense"));
+    fn the_memo_expires_and_can_be_dropped() {
+        let key = memo_key(Some("/d"), "memo-test");
+        MEMO.lock().unwrap().insert(key.clone(), (Instant::now(), "t".into()));
+        assert_eq!(memo_get(&key).as_deref(), Some("t"));
+        invalidate(Some("/d"), Some("memo-test"));
+        assert!(memo_get(&key).is_none());
+        let old = Instant::now().checked_sub(MEMO_TTL + Duration::from_secs(1)).unwrap();
+        MEMO.lock().unwrap().insert(key.clone(), (old, "t".into()));
+        assert!(memo_get(&key).is_none(), "a token older than the TTL must not be reused");
+    }
+
+    #[test]
+    fn status_json_has_no_token_email_or_organization() {
+        let s = Status { signed_in: true, profile: Some("defense".into()), workspace_name: Some("Defense".into()), error: None };
         let shown = serde_json::to_string(&s).unwrap();
-        assert!(!shown.contains("sk-ant"), "{shown}");
+        assert_eq!(shown, r#"{"signedIn":true,"profile":"defense","workspaceName":"Defense","error":null}"#);
     }
 
     #[test]
-    fn a_missing_profile_says_how_to_sign_in() {
-        let t = TestDir::new("pb-anthropic", "profile");
+    fn only_the_workspace_name_is_read_from_the_credentials_file() {
+        let t = TestDir::new("pb-ant", "ws");
+        std::fs::create_dir_all(t.join("credentials")).unwrap();
+        std::fs::write(
+            t.join("credentials").join("defense.json"),
+            serde_json::json!({"access_token": FAKE, "workspace_name": "Defense", "account_email": "a@b.c"}).to_string(),
+        )
+        .unwrap();
         let dir = t.to_string_lossy().into_owned();
-        let e = format!("{:#}", load(Some(&dir), Some("cvp")).unwrap_err());
-        assert!(e.contains("ant auth login --profile cvp"), "{e}");
-        assert!(!status(Some(&dir), Some("cvp")).signed_in);
-    }
-
-    #[test]
-    fn profile_names_cannot_leave_the_directory() {
-        let t = TestDir::new("pb-anthropic", "profile");
-        for bad in ["../x", "a/b", "..", "a\\b"] {
-            assert!(resolve_profile(&t, Some(bad)).is_err(), "{bad}");
-        }
-        assert_eq!(resolve_profile(&t, None).unwrap(), "default");
-    }
-
-    #[test]
-    fn federation_profiles_are_refused() {
-        let t = TestDir::new("pb-anthropic", "profile");
-        write(
-            &t.join("configs").join("wif.json"),
-            &serde_json::json!({"authentication": {"type": "oidc_federation", "federation_rule_id": "fdrl_1"}}),
-        );
-        let dir = t.to_string_lossy().into_owned();
-        let e = format!("{:#}", load(Some(&dir), Some("wif")).unwrap_err());
-        assert!(e.contains("Workload Identity Federation"), "{e}");
-    }
-
-    #[test]
-    fn rewriting_keeps_other_keys_and_is_private() {
-        let t = profile_dir("cvp", 1);
-        let path = t.join("credentials").join("cvp.json");
-        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        write_credentials(&path, root, "new-access", "new-refresh", 42).unwrap();
-        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(v["access_token"], "new-access");
-        assert_eq!(v["refresh_token"], "new-refresh");
-        assert_eq!(v["expires_at"], 42);
-        assert_eq!(v["workspace_name"], "Defense");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        }
-    }
-
-    #[test]
-    fn refresh_tokens_go_only_over_https() {
-        assert!(check_token_url("https://api.anthropic.com").is_ok());
-        assert!(check_token_url("http://127.0.0.1:9").is_ok());
-        assert!(check_token_url("http://api.anthropic.com").is_err());
+        assert_eq!(workspace_name(Some(&dir), "defense").as_deref(), Some("Defense"));
+        assert!(workspace_name(Some(&dir), "../defense").is_none());
     }
 }

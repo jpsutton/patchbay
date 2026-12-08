@@ -1354,7 +1354,7 @@ export function install() {
               : { signedIn: false, error: "Claude Code is not signed in on this computer." };
           }
           return p.authMode === "anthropic_profile"
-            ? { signedIn: true, dir: p.anthropicConfigDir ?? "~/.config/anthropic", profile: p.anthropicProfile ?? "default", accountEmail: "demo@example.com", organizationName: "Demo", workspaceId: "wrkspc_demo", workspaceName: "Defense Access", expiresAt: Math.floor(Date.now() / 1000) + 8 * 3600, renewable: true }
+            ? { signedIn: true, profile: p.anthropicProfile ?? "defense", workspaceName: "Defense Access" }
             : { signedIn: true, accountEmail: "demo@example.com" };
         }
         case "provider_extras":

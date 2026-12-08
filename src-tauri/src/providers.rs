@@ -629,15 +629,9 @@ pub async fn ensure_token(resolved: &mut Resolved) -> Result<()> {
             resolved.antigravity = Some(auth);
         }
         Auth::AnthropicProfile => {
+            // Host pin first: the token is not even asked for unless the URL is api.anthropic.com.
             let p = &resolved.provider;
-            let t = crate::anthropic_profile::access_token(p.anthropic_config_dir.as_deref(), p.anthropic_profile.as_deref(), false).await?;
-            resolved.key = Some(t.access_token);
-            // The token serves only its workspace; the header names it (once, however often this runs).
-            let h = &mut resolved.extras.headers;
-            h.retain(|(name, _)| !name.eq_ignore_ascii_case(crate::anthropic_profile::WORKSPACE_HEADER));
-            if let Some(ws) = t.workspace_id {
-                h.push((crate::anthropic_profile::WORKSPACE_HEADER.to_owned(), ws));
-            }
+            resolved.key = Some(crate::anthropic_profile::access_token(&p.base_url, p.anthropic_config_dir.as_deref(), p.anthropic_profile.as_deref()).await?);
         }
         // No key, ever, and no fallback: background and generic callers (titles, speech, chat, discovery,
         // other agents) stop here. The native agent's own turn goes through `chatgpt_fence::chatgpt_bearer`.
@@ -763,9 +757,15 @@ fn llm_config_any(r: &Resolved) -> Result<patchbay_llm::Config> {
     cfg.key = r.key.clone();
     if r.provider.kind == ProviderKind::Anthropic {
         match r.auth {
-            Auth::ClaudeLogin | Auth::AnthropicProfile => {
+            Auth::ClaudeLogin => {
                 cfg.auth = AuthScheme::Bearer;
                 cfg.extra_headers.push(("anthropic-beta".into(), ANTHROPIC_OAUTH_BETA.into()));
+            }
+            // An ant token is a plain Console bearer: no oauth beta (docs show only Bearer + anthropic-version).
+            // Checked again here, where the bearer is attached, whatever `ensure_token` saw.
+            Auth::AnthropicProfile => {
+                crate::anthropic_profile::check_host(&r.provider.base_url)?;
+                cfg.auth = AuthScheme::Bearer;
             }
             Auth::Key => cfg.auth = AuthScheme::XApiKey,
             // A Claude login on an Anthropic provider only; a Grok login never reaches here.
@@ -915,11 +915,15 @@ pub async fn discover_models_for(
         .build()?;
     let mut req = client.get(&url);
     match (kind, auth, key) {
-        (ProviderKind::Anthropic, Auth::ClaudeLogin | Auth::AnthropicProfile, Some(k)) => {
+        (ProviderKind::Anthropic, Auth::ClaudeLogin, Some(k)) => {
             req = req
                 .bearer_auth(k)
                 .header("anthropic-version", ANTHROPIC_VERSION)
                 .header("anthropic-beta", ANTHROPIC_OAUTH_BETA);
+        }
+        (ProviderKind::Anthropic, Auth::AnthropicProfile, Some(k)) => {
+            crate::anthropic_profile::check_host(base_url)?;
+            req = req.bearer_auth(k).header("anthropic-version", ANTHROPIC_VERSION);
         }
         (ProviderKind::Anthropic, Auth::ClaudeLogin, None) => {
             return Err(anyhow!("Claude Code login required to discover models"));
@@ -2316,5 +2320,87 @@ mod tests {
         assert!(!kc.map.borrow().contains_key("mcp:srv-1:env:PLAIN#s1"), "a non-secret value is not a keychain account");
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(dir2);
+    }
+}
+
+#[cfg(test)]
+mod anthropic_profile_tests {
+    use super::*;
+
+    const SENTINEL: &str = "sk-ant-oat01-SENTINEL-DO-NOT-LEAK";
+
+    fn resolved(base_url: &str, key: Option<&str>) -> Resolved {
+        Resolved {
+            extras: Extras::default(),
+            provider: Provider {
+                id: "p".into(), name: "Defense".into(), kind: ProviderKind::Anthropic, base_url: base_url.into(), has_key: false,
+                auth_mode: AuthMode::AnthropicProfile, claude_config_dir: None, grok_home: None, gemini_home: None,
+                anthropic_config_dir: None, anthropic_profile: Some("defense".into()),
+            },
+            model: Model { params_error: None, id: "m".into(), provider_id: "p".into(), model_id: "claude-x".into(), display_name: "x".into(), vision: false, context_window: None, params: Default::default() },
+            key: key.map(str::to_owned),
+            auth: Auth::AnthropicProfile,
+            server_max_concurrent: None,
+            grok_user: None,
+            antigravity: None,
+        }
+    }
+
+    #[test]
+    fn an_ant_token_is_a_plain_bearer_with_no_oauth_beta_and_no_workspace_header() {
+        let cfg = llm_config(&resolved("https://api.anthropic.com/v1", Some(SENTINEL))).unwrap();
+        assert!(matches!(cfg.auth, AuthScheme::Bearer));
+        assert!(!cfg.extra_headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("anthropic-beta") || n.eq_ignore_ascii_case("anthropic-workspace-id")), "{:?}", cfg.extra_headers);
+    }
+
+    #[test]
+    fn the_bearer_is_never_attached_for_another_host_even_if_the_token_is_already_set() {
+        // A base URL changed after save (edit, mesh sync) is caught where the bearer is attached.
+        for bad in ["http://api.anthropic.com/v1", "https://proxy.example/v1", "https://api.anthropic.com.evil.example/v1"] {
+            let e = llm_config(&resolved(bad, Some(SENTINEL))).unwrap_err().to_string();
+            assert!(e.contains("https://api.anthropic.com"), "{bad}: {e}");
+            assert!(!e.contains(SENTINEL));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_token_is_not_asked_for_when_the_base_url_was_changed_after_save() {
+        let mut r = resolved("https://proxy.example/v1", None);
+        let e = ensure_token(&mut r).await.unwrap_err().to_string();
+        assert!(e.contains("https://api.anthropic.com"), "{e}");
+        assert!(r.key.is_none(), "no token may be read for a refused host");
+    }
+
+    #[tokio::test]
+    async fn discovery_refuses_the_bearer_for_another_host() {
+        let e = discover_models_for(&ProviderKind::Anthropic, "https://proxy.example/v1", Some(SENTINEL), Auth::AnthropicProfile, None, &Extras::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("https://api.anthropic.com") && !e.contains(SENTINEL), "{e}");
+    }
+
+    #[test]
+    fn a_stored_key_is_never_used_for_an_anthropic_profile() {
+        let (db, _dir) = {
+            let d = crate::test_support::TestDir::new("pb", "apkey");
+            std::fs::create_dir_all(&d).unwrap();
+            (crate::db::Db::open(&d.join("db.sqlite")).unwrap(), d)
+        };
+        let r = resolved("https://api.anthropic.com/v1", None);
+        db.upsert_provider(&r.provider, Some("stored-api-key")).unwrap();
+        db.upsert_model(&r.model).unwrap();
+        let got = resolve(&db, "m").unwrap();
+        assert!(got.key.is_none(), "no key fallback");
+        assert_eq!(got.auth, Auth::AnthropicProfile);
+    }
+
+    #[test]
+    fn the_token_does_not_show_in_debug_output() {
+        let r = resolved("https://api.anthropic.com/v1", Some(SENTINEL));
+        let cfg = llm_config(&r).unwrap();
+        for shown in [format!("{cfg:?}"), format!("{:?}", r.provider), format!("{:?}", r.extras)] {
+            assert!(!shown.contains(SENTINEL), "{shown}");
+        }
     }
 }

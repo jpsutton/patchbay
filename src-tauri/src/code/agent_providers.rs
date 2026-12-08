@@ -66,19 +66,20 @@ fn claude_code(db: &Db, model_ref: &str) -> Result<Setup> {
             r.provider.name
         );
     }
+    // Not yet confirmed: that Claude Code takes a Console `user_oauth` profile. Without it, it would silently
+    // run on its own claude.ai login, in the wrong workspace.
+    if r.auth == providers::Auth::AnthropicProfile {
+        bail!(
+            "Claude Code can't use an Anthropic profile sign-in provider yet. Pick another model in Settings → Coding agents → Claude Code."
+        );
+    }
     // Claude Code adds `/v1/messages` itself.
     let base = providers::normalize_base_url(&r.provider.base_url);
     let base = base.strip_suffix("/v1").unwrap_or(&base).to_owned();
     let model = r.model.model_id;
     let mut env = vec![("ANTHROPIC_BASE_URL".to_owned(), base)];
-    let mut env_remove = vec!["ANTHROPIC_AUTH_TOKEN".to_owned()];
-    if r.auth == providers::Auth::AnthropicProfile {
-        // Claude Code signs in with the profile itself (and renews it), once the profile is named; any key or
-        // token in the environment would win over it.
-        let p = &r.provider;
-        env.extend(crate::anthropic_profile::claude_code_env(p.anthropic_config_dir.as_deref(), p.anthropic_profile.as_deref())?);
-        env_remove = crate::anthropic_profile::COMPETING_ENV.iter().map(|v| (*v).to_owned()).collect();
-    } else if let Some(key) = r.key {
+    let env_remove = vec!["ANTHROPIC_AUTH_TOKEN".to_owned()];
+    if let Some(key) = r.key {
         env.push(("ANTHROPIC_API_KEY".to_owned(), key));
     }
     for var in [
@@ -273,6 +274,30 @@ mod tests {
         assert_eq!(env["ANTHROPIC_MODEL"], "claude-sonnet-5-5");
         assert_eq!(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "claude-sonnet-5-5");
         assert_eq!(s.env_remove, vec!["ANTHROPIC_AUTH_TOKEN".to_owned()]);
+    }
+
+    #[test]
+    fn an_anthropic_profile_provider_is_refused_for_claude_code_and_not_exported() {
+        let (db, dir) = db();
+        let p = Provider {
+            id: "prof".into(), name: "DEFENSE".into(), kind: ProviderKind::Anthropic,
+            base_url: "https://api.anthropic.com/v1".into(), has_key: false,
+            auth_mode: crate::db::AuthMode::AnthropicProfile, claude_config_dir: None, grok_home: None, gemini_home: None,
+            anthropic_config_dir: None, anthropic_profile: Some("defense".into()),
+        };
+        db.upsert_provider(&p, None).unwrap();
+        db.upsert_model(&Model {
+            params_error: None, id: "pm".into(), provider_id: "prof".into(), model_id: "claude-opus-5-5".into(),
+            display_name: "Opus".into(), vision: false, context_window: None, params: ModelParams::default(),
+        })
+        .unwrap();
+        let cc = setup(&db, AgentKind::ClaudeCode, "pm").unwrap_err();
+        let oc_default = setup(&db, AgentKind::Opencode, "pm").unwrap_err();
+        let exported = setup(&db, AgentKind::Opencode, "glm").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(format!("{cc:#}").contains("can't use an Anthropic profile"), "{cc:#}");
+        assert!(format!("{oc_default:#}").contains("Anthropic profile"), "{oc_default:#}");
+        assert!(!serde_json::Value::Object(exported.config.clone()).to_string().contains("claude-opus-5-5"), "profile models are not exported");
     }
 
     #[test]

@@ -48,15 +48,10 @@ export interface Provider {
 /** A sign-in provider's login as read from disk. Never a token. */
 export interface ProviderSignIn {
   signedIn: boolean;
-  dir?: string;
   profile?: string | null;
+  /** A Claude login's account only; an Anthropic profile never sends one. */
   accountEmail?: string | null;
-  organizationName?: string | null;
-  workspaceId?: string | null;
   workspaceName?: string | null;
-  /** Epoch seconds when the current access token expires. */
-  expiresAt?: number | null;
-  renewable?: boolean;
   error?: string | null;
 }
 

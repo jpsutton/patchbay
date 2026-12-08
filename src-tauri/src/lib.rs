@@ -331,9 +331,11 @@ async fn save_provider(state: &AppState, input: ProviderInput) -> CmdResult<Prov
     if p.auth_mode == db::AuthMode::AntigravityLogin {
         antigravity_auth::check(p.gemini_home.as_deref()).await?;
     }
-    if let Some(name) = &p.anthropic_profile {
-        // Only the name is checked: the provider may be saved before its first sign-in.
-        anthropic_profile::resolve_profile(std::path::Path::new(""), Some(name))?;
+    if p.auth_mode == db::AuthMode::AnthropicProfile {
+        // Only the name and the host are checked (again at every use): the provider may be saved before its first
+        // sign-in. An unset profile is refused: it would follow `ant profile activate`.
+        anthropic_profile::profile_name(p.anthropic_profile.as_deref())?;
+        anthropic_profile::check_host(&p.base_url)?;
     }
     let drop_key = matches!(
         p.auth_mode,
@@ -442,7 +444,6 @@ async fn discover_models(
         db::AuthMode::ApiKey => providers::Auth::Key,
     };
     let mut grok_user = None;
-    let mut workspace = None;
     let key = match auth {
         providers::Auth::ClaudeLogin => Some(claude_auth::access_token(p.claude_config_dir.as_deref()).await?),
         providers::Auth::GrokLogin => {
@@ -451,17 +452,12 @@ async fn discover_models(
             Some(c.token)
         }
         providers::Auth::AnthropicProfile => {
-            let t = anthropic_profile::access_token(p.anthropic_config_dir.as_deref(), p.anthropic_profile.as_deref(), false).await?;
-            workspace = t.workspace_id;
-            Some(t.access_token)
+            Some(anthropic_profile::access_token(&p.base_url, p.anthropic_config_dir.as_deref(), p.anthropic_profile.as_deref()).await?)
         }
         providers::Auth::AntigravityLogin | providers::Auth::ChatgptLogin => None,
         providers::Auth::Key => providers::load_key(&p.id, inline.as_deref()),
     };
-    let mut extras = providers::required_extras(&state.db, &providers::Keyring, &p.id)?;
-    if let Some(ws) = workspace {
-        extras.headers.push((anthropic_profile::WORKSPACE_HEADER.to_owned(), ws));
-    }
+    let extras = providers::required_extras(&state.db, &providers::Keyring, &p.id)?;
     if auth == providers::Auth::AntigravityLogin {
         return Ok(providers::discover_antigravity_models(&p.base_url, p.gemini_home.as_deref(), &extras).await?);
     }
@@ -5258,6 +5254,16 @@ async fn mesh_chat_streams(state: &AppState) -> CmdResult<Vec<mesh::node::Stream
 // A provider that signs in through another tool's login (Claude Code's, or the ant CLI's Anthropic profile) can
 // run that tool's sign-in in a terminal from Settings, then read back what it wrote.
 
+/// The sign-in terminal and its status are for this computer's user at the Patchbay window: not for Browser access,
+/// the phone, the CLI socket or the mesh (the terminal streams the authorize link and the code prompt).
+fn desktop_only() -> CmdResult<()> {
+    if api::caller() == Some(api::Caller::Desktop) {
+        Ok(())
+    } else {
+        Err(CmdError("Provider sign-in runs only in the Patchbay desktop window.".into()))
+    }
+}
+
 /// The command that signs a provider on this computer in: the fixed login of its auth mode, built here from the
 /// stored provider (the window names only the provider), with the provider's own directory.
 fn provider_login_program(state: &AppState, provider_id: &str) -> anyhow::Result<terminal::Program> {
@@ -5294,12 +5300,12 @@ fn provider_login_program(state: &AppState, provider_id: &str) -> anyhow::Result
 /// What a sign-in provider's login looks like now (read after its sign-in terminal ends, and when Settings opens).
 /// Never a token. Any token cached for the provider is dropped first, so a new sign-in is used at once.
 async fn provider_sign_in_status(state: &AppState, id: String) -> CmdResult<serde_json::Value> {
+    desktop_only()?;
     let (p, _) = state.db.get_provider(&id)?.ok_or_else(|| CmdError("provider not found".into()))?;
     Ok(match p.auth_mode {
         db::AuthMode::AnthropicProfile => {
             let (dir, profile) = (p.anthropic_config_dir.as_deref(), p.anthropic_profile.as_deref());
-            anthropic_profile::forget(dir, profile);
-            serde_json::to_value(anthropic_profile::status(dir, profile))?
+            serde_json::to_value(anthropic_profile::status(&p.base_url, dir, profile).await)?
         }
         db::AuthMode::ClaudeLogin => {
             let dir = p.claude_config_dir.as_deref();
@@ -5337,6 +5343,7 @@ async fn term_open(
     login_provider: Option<String>,
 ) -> CmdResult<()> {
     if let Some(provider_id) = login_provider {
+        desktop_only()?;
         if session_id.is_some() || auth_method.is_some() {
             return Err(CmdError("a provider sign-in terminal takes no session".into()));
         }
@@ -5878,3 +5885,19 @@ pub fn init_tracing() {
 pub use desktop::run;
 
 pub use mesh::node::UiSink;
+
+#[cfg(test)]
+mod provider_sign_in_guard_tests {
+    use super::*;
+
+    /// The sign-in terminal streams the authorize link and the code prompt, and the status names the workspace:
+    /// only the desktop window may use them, not Browser access, the CLI socket, or code off a command (mesh RPC).
+    #[tokio::test]
+    async fn provider_sign_in_is_for_the_desktop_window_only() {
+        assert!(api::as_caller(api::Caller::Desktop, async { desktop_only() }).await.is_ok());
+        for c in [api::Caller::Web, api::Caller::Socket] {
+            assert!(api::as_caller(c, async { desktop_only() }).await.is_err(), "{c:?}");
+        }
+        assert!(desktop_only().is_err(), "off a command (mesh, scheduler)");
+    }
+}

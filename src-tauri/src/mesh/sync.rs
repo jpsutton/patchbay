@@ -1563,6 +1563,38 @@ mod tests {
         }
     }
 
+    /// An Anthropic profile's name and config directory name a sign-in on this computer: they never sync, and a peer
+    /// gets the row (auth mode, base URL) with no profile.
+    #[test]
+    fn anthropic_profile_columns_stay_local() {
+        let (a, b) = (temp_db(), temp_db());
+        let p = crate::db::Provider {
+            id: "p-ap".into(),
+            name: "Defense".into(),
+            kind: crate::db::ProviderKind::Anthropic,
+            base_url: "https://api.anthropic.com/v1".into(),
+            has_key: false,
+            auth_mode: crate::db::AuthMode::AnthropicProfile,
+            claude_config_dir: None,
+            grok_home: None,
+            gemini_home: None,
+            anthropic_config_dir: Some("/SECRET-ANT-DIR".into()),
+            anthropic_profile: Some("SECRET-PROFILE".into()),
+        };
+        a.upsert_provider(&p, None).unwrap();
+        let ops = a.with_conn(|x| ops_since(x, &VersionVector::new(), 1000)).unwrap().ops;
+        assert!(ops.iter().any(|o| o.t == "providers"), "the row synced");
+        for o in &ops {
+            assert!(o.c != "anthropic_config_dir" && o.c != "anthropic_profile", "{o:?}");
+            let v = o.v.to_string();
+            assert!(!v.contains("SECRET-ANT-DIR") && !v.contains("SECRET-PROFILE"), "{o:?}");
+        }
+        b.with_conn(|x| apply(x, &ops, &AttDefaults)).unwrap();
+        let got = b.get_provider("p-ap").unwrap().unwrap().0;
+        assert_eq!(got.auth_mode, crate::db::AuthMode::AnthropicProfile);
+        assert!(got.anthropic_profile.is_none() && got.anthropic_config_dir.is_none());
+    }
+
     /// pb-20261121-04: a ChatGPT sign-in's registration and the window's local-start marker never leave this computer;
     /// the row that arrives elsewhere is "not signed in here" and not a local start.
     #[test]
