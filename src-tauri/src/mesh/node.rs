@@ -2670,6 +2670,9 @@ impl Inner {
     }
 
     async fn apply_ops(self: Arc<Self>, ops: Vec<Op>, upto: VersionVector) -> Result<()> {
+        // A peer's provider delete must end this computer's ChatGPT sign-in (A4): the local registration is
+        // captured before the row is deleted (it is local-only, so the synced ops never carry it).
+        let chatgpt_deletes = Self::chatgpt_deletes_to_sign_out(&self.db, &ops);
         let db = self.db.clone();
         let defaults = Defaults { data_dir: self.data_dir.clone() };
         let applied = tokio::task::spawn_blocking(move || {
@@ -2684,9 +2687,24 @@ impl Inner {
             return Ok(());
         }
         self.after_apply(&applied);
+        if !chatgpt_deletes.is_empty() {
+            let (db, data_dir) = (self.db.clone(), self.data_dir.clone());
+            crate::api::spawn(async move {
+                crate::chatgpt_fence::sign_out_deleted_registrations(&db, &data_dir, chatgpt_deletes).await;
+            });
+        }
         // Other peers may lack these too.
         self.changed.send_modify(|v| *v += 1);
         Ok(())
+    }
+
+    /// The local ChatGPT registrations behind provider deletes in `ops`, read BEFORE they are applied: the
+    /// registration is a local-only column, so a synced tombstone never carries it.
+    fn chatgpt_deletes_to_sign_out(db: &Db, ops: &[Op]) -> Vec<(String, String)> {
+        ops.iter()
+            .filter(|o| o.t == "providers" && o.c == sync::TOMBSTONE)
+            .filter_map(|o| db.chatgpt_registration(&o.k).ok().flatten().map(|r| (o.k.clone(), r)))
+            .collect()
     }
 
     fn after_apply(&self, applied: &Applied) {
@@ -3882,5 +3900,105 @@ fn observer_fit(me: &str, m: Msg) -> Msg {
         Msg::Event { .. } => Msg::Event { name: rmt::EV_INDEX.into(), payload: Value::Null },
         // The remaining variants are small by construction (a reason, a ticket, a ping).
         other => other,
+    }
+}
+
+/// A4 wiring: the apply path captures a ChatGPT provider's local registration BEFORE the synced delete and
+/// signs it out afterwards. The helper's own behaviour is tested in desktop's chatgpt_login_tests; this pins
+/// the call in `apply_ops` so commenting it out cannot stay green.
+#[cfg(test)]
+mod chatgpt_delete_wiring {
+    #[test]
+    fn a_synced_provider_delete_captures_first_and_signs_out_after() {
+        let src = include_str!("node.rs");
+        let raw = &src[src.find("async fn apply_ops(").unwrap()..];
+        let raw = &raw[..raw.find("#[cfg(test)]\nmod chatgpt_delete_wiring").unwrap()];
+        // Comments do not count: a commented-out call must fail the guard.
+        let body = raw.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        let capture = body.find("chatgpt_deletes_to_sign_out(").expect("the registration is captured");
+        let apply = body.find("sync::apply(").expect("the ops are applied");
+        let sign_out = body.find("sign_out_deleted_registrations(").expect("the deleted row is signed out");
+        assert!(capture < apply, "captured before the row is deleted");
+        assert!(apply < sign_out, "signed out after the delete is known");
+        assert!(
+            body[sign_out.saturating_sub(200)..sign_out].contains("spawn"),
+            "off the apply path, so a slow sign-out cannot hold the sync"
+        );
+    }
+
+    use super::{Db, Inner};
+    use crate::chatgpt_fence::{self, AccessToken};
+    use crate::mesh::sync;
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn temp_db() -> crate::test_support::InDir<Db> {
+        let dir = crate::test_support::TestDir::new("pb", "chatgpt-delete-wiring");
+        crate::test_support::InDir(Db::open(&dir.join("db.sqlite")).unwrap(), dir)
+    }
+
+    #[derive(Default)]
+    struct SignOuts(AtomicUsize);
+
+    #[async_trait]
+    impl AccessToken for SignOuts {
+        async fn access_token(&self) -> Result<String, crate::chatgpt_auth::AuthError> {
+            Ok("tok".into())
+        }
+        async fn sign_out(&self) -> crate::chatgpt_auth::SignOut {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            crate::chatgpt_auth::SignOut { accepted: 0, unconfirmed: 0, local_failure: None }
+        }
+    }
+
+    /// A4: the capture runs on sync's own op generation before the rows are applied, and the row that is gone
+    /// afterwards gets its local sign-in ended.
+    #[tokio::test]
+    async fn a_synced_provider_delete_captures_its_registration_and_signs_out() {
+        let a = temp_db();
+        let b = temp_db();
+        let p = crate::db::Provider {
+            id: "p-cg".into(),
+            name: "cg".into(),
+            kind: crate::db::ProviderKind::OpenaiResponses,
+            base_url: "https://api.openai.com/v1".into(),
+            has_key: false,
+            auth_mode: crate::db::AuthMode::ChatgptLogin,
+            claude_config_dir: None,
+            grok_home: None,
+            gemini_home: None,
+            anthropic_config_dir: None,
+            anthropic_profile: None,
+        };
+        a.upsert_provider(&p, None).unwrap();
+        // B first receives the row, and signs in to it locally (the registration never syncs).
+        let insert = a.with_conn(|c| sync::ops_since(c, &Default::default(), 1000)).unwrap();
+        b.with_conn(|c| sync::apply(c, &insert.ops, &())).unwrap();
+        b.set_chatgpt_registration("p-cg", Some("reg-wire")).unwrap();
+        // A's normal local delete, then the ops sync actually sends (not a hand-built Op).
+        a.delete_provider("p-cg").unwrap();
+        let ops = a.with_conn(|c| sync::ops_since(c, &insert.upto, 1000)).unwrap().ops;
+        assert!(ops.iter().any(|o| o.t == "providers" && o.c == sync::TOMBSTONE), "{ops:?}");
+        // B captures before applying: the row (and its local registration) is still there.
+        let captured = Inner::chatgpt_deletes_to_sign_out(&b, &ops);
+        assert_eq!(captured, vec![("p-cg".to_owned(), "reg-wire".to_owned())]);
+        // A non-tombstone provider op and a tombstone of another table capture nothing.
+        let edited = sync::Op { t: "providers".into(), k: "p-cg".into(), c: "name".into(), v: serde_json::json!("x"), h: 1, o: "n".into(), s: 1 };
+        let other = sync::Op { t: "conversations".into(), k: "c1".into(), c: sync::TOMBSTONE.into(), v: serde_json::Value::Null, h: 1, o: "n".into(), s: 1 };
+        assert!(Inner::chatgpt_deletes_to_sign_out(&b, &[edited, other]).is_empty());
+        // Applied on B: the row is gone, and the captured registration is signed out through a fake Auth.
+        b.with_conn(|c| sync::apply(c, &ops, &())).unwrap();
+        assert!(b.get_provider("p-cg").unwrap().is_none());
+        let f = Arc::new(SignOuts::default());
+        chatgpt_fence::registry(&b.1)
+            .auth("reg-wire", || {
+                let f = f.clone();
+                async move { Ok(f as Arc<dyn AccessToken>) }
+            })
+            .await
+            .unwrap();
+        chatgpt_fence::sign_out_deleted_registrations(&b, &b.1, captured).await;
+        assert_eq!(f.0.load(Ordering::SeqCst), 1);
     }
 }

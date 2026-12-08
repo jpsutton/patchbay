@@ -11,6 +11,8 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
+use crate::chatgpt_auth;
+
 pub const QUICK: &str = "quick";
 /// Main window events: `tray://new-chat`, `quick://prompt` (payload: the text),
 /// `notification://open` (payload: the `open` extra of the clicked notification).
@@ -1003,6 +1005,283 @@ fn quit_cancel(app: AppHandle) {
     let _ = app.emit("quit://cancelled", ());
 }
 
+// ---------------- ChatGPT plan sign-in (pb-20261121-04, PR C) ----------------
+//
+// Every command here is a desktop-only `#[tauri::command]`, registered in `invoke_handler` below and NOT in
+// `crate::api::COMMANDS`: no web, socket, phone, mesh or daemon path can reach a sign-in, sign-out, status or
+// model list. They never run inside `api::call`, so the B2 caller task_local is unset there; that is fine
+// because none of them prompts a session.
+
+/// One ChatGPT sign-in at a time per data folder (A6): a second begin cancels the first listener.
+#[derive(Default)]
+struct ChatGptLogin {
+    inner: Mutex<Option<ActiveSignIn>>,
+}
+
+struct ActiveSignIn {
+    id: u64,
+    provider_id: String,
+    cancel: tokio_util::sync::CancellationToken,
+    /// The waiting command holds the sender: dropping it tells a new begin the listener is closed.
+    ended_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    /// The next begin waits on this.
+    ended_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// Taken by the waiting command. `None` while a wait holds it.
+    sign_in: Option<chatgpt_auth::SignIn>,
+    /// The registration this flow began with: the wait refuses if the provider changed it meanwhile.
+    registration: String,
+    auth: std::sync::Arc<dyn crate::chatgpt_fence::AccessToken>,
+}
+
+fn next_sign_in_id() -> u64 {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+const NOT_CHATGPT_PROVIDER: &str =
+    "This provider does not use a ChatGPT sign-in. Choose ChatGPT subscription as its login first.";
+
+/// A sign-in that finished after its provider was deleted or re-pointed: it is ended, not saved.
+const PROVIDER_REMOVED_DURING_SIGN_IN: &str =
+    "This provider was removed while you were signing in. The sign-in was ended; nothing was saved for it.";
+
+/// The provider, if it is a ChatGPT sign-in provider of this data folder. The webview passes only this id.
+fn chatgpt_provider(db: &crate::db::Db, provider_id: &str) -> Result<crate::db::Provider, String> {
+    let (p, _) = db.get_provider(provider_id).map_err(|e| e.to_string())?.ok_or_else(|| "provider not found".to_owned())?;
+    if p.auth_mode != crate::db::AuthMode::ChatgptLogin {
+        return Err(NOT_CHATGPT_PROVIDER.to_owned());
+    }
+    Ok(p)
+}
+
+/// The shared per-registration `Auth` (one instance per data folder), or the not-signed-in text.
+async fn chatgpt_auth(state: &crate::AppState, provider_id: &str) -> Result<std::sync::Arc<dyn crate::chatgpt_fence::AccessToken>, String> {
+    let registration = state
+        .db
+        .chatgpt_registration(provider_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| chatgpt_auth::AuthError::NotSignedIn.to_string())?;
+    crate::chatgpt_fence::registry(&state.data_dir).auth_for(&registration, &state.data_dir).await.map_err(|e| e.to_string())
+}
+
+#[derive(serde::Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct ChatGptStatus {
+    provider_id: String,
+    /// False for a row synced from another computer (or never signed in here): "Not signed in on this computer".
+    registration: bool,
+    signed_in: bool,
+}
+
+async fn chatgpt_status_for(state: &crate::AppState, provider_id: &str) -> Result<ChatGptStatus, String> {
+    chatgpt_provider(&state.db, provider_id)?;
+    if state.db.chatgpt_registration(provider_id).map_err(|e| e.to_string())?.is_none() {
+        return Ok(ChatGptStatus { provider_id: provider_id.to_owned(), registration: false, signed_in: false });
+    }
+    let auth = chatgpt_auth(state, provider_id).await?;
+    Ok(ChatGptStatus { provider_id: provider_id.to_owned(), registration: true, signed_in: auth.is_signed_in() })
+}
+
+/// Start a sign-in and return the browser URL to open (status only crosses to the webview).
+async fn chatgpt_sign_in_begin_for(
+    state: &crate::AppState,
+    flow: &ChatGptLogin,
+    provider_id: &str,
+) -> Result<(ChatGptStatus, String), String> {
+    chatgpt_provider(&state.db, provider_id)?;
+    // A row from another computer has no registration here: the first sign-in makes one, locally only.
+    let registration = match state.db.chatgpt_registration(provider_id).map_err(|e| e.to_string())? {
+        Some(r) => r,
+        None => {
+            let r = chatgpt_auth::new_registration_id();
+            state.db.set_chatgpt_registration(provider_id, Some(&r)).map_err(|e| e.to_string())?;
+            r
+        }
+    };
+    // A6: the previous flow's listener is closed before a new one starts.
+    let old = flow.inner.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(mut old) = old {
+        old.cancel.cancel();
+        old.sign_in.take();
+        // No wait took the sender: it drops here and the receiver resolves at once.
+        old.ended_tx.take();
+        if let Some(ended) = old.ended_rx.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), ended).await;
+        }
+    }
+    let host = chatgpt_auth::host_id(&state.data_dir).map_err(|e| e.to_string())?;
+    // The Auth of the registration THIS flow captured: a second begin must not make the later registration
+    // win, or the completion would sign out the only valid sign-in.
+    let auth = crate::chatgpt_fence::registry(&state.data_dir).auth_for(&registration, &state.data_dir).await.map_err(|e| e.to_string())?;
+    let sign_in = auth.begin_sign_in(&host).await.map_err(|e| e.to_string())?;
+    let url = sign_in.url.clone();
+    let (ended_tx, ended_rx) = tokio::sync::oneshot::channel();
+    *flow.inner.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveSignIn {
+        id: next_sign_in_id(),
+        provider_id: provider_id.to_owned(),
+        cancel: Default::default(),
+        ended_tx: Some(ended_tx),
+        ended_rx: Some(ended_rx),
+        sign_in: Some(sign_in),
+        registration,
+        auth,
+    });
+    Ok((ChatGptStatus { provider_id: provider_id.to_owned(), registration: true, signed_in: false }, url))
+}
+
+/// Wait for the browser callback and finish the sign-in. Returns status only: no token, code, state or verifier.
+async fn chatgpt_sign_in_wait_for(db: &crate::db::Db, flow: &ChatGptLogin, provider_id: &str) -> Result<ChatGptStatus, String> {
+    let (id, cancel, sign_in, auth, ended, registration) = {
+        let mut g = flow.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let a = g.as_mut().ok_or_else(|| "No ChatGPT sign-in is waiting. Start one first.".to_owned())?;
+        if a.provider_id != provider_id {
+            return Err("This ChatGPT sign-in belongs to another provider.".to_owned());
+        }
+        let sign_in = a.sign_in.take().ok_or_else(|| "This ChatGPT sign-in is already being completed.".to_owned())?;
+        (a.id, a.cancel.clone(), sign_in, a.auth.clone(), a.ended_tx.take(), a.registration.clone())
+    };
+    let waited = tokio::select! {
+        r = sign_in.wait() => Some(r),
+        _ = cancel.cancelled() => None,
+    };
+    let outcome = match waited {
+        Some(Ok(cb)) => auth.complete_sign_in(&sign_in, cb).await.map_err(|e| e.to_string()),
+        Some(Err(e)) => Err(e.to_string()),
+        // Cancelled by the user, a new begin or a closing window: PR A's own text for a declined sign-in.
+        None => Err(chatgpt_auth::AuthError::Declined.to_string()),
+    };
+    drop(sign_in);
+    drop(ended);
+    {
+        let mut g = flow.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_some_and(|a| a.id == id) {
+            *g = None;
+        }
+    }
+    outcome?;
+    // The provider may have been deleted or re-pointed while the browser was open: the new sign-in is ended at
+    // once rather than saved for a row that no longer owns it.
+    let still_ours = db.get_provider(provider_id).ok().flatten().is_some_and(|p| p.0.auth_mode == crate::db::AuthMode::ChatgptLogin)
+        && db.chatgpt_registration(provider_id).ok().flatten().as_deref() == Some(registration.as_str());
+    if !still_ours {
+        let out = auth.sign_out().await;
+        if out.unconfirmed > 0 || out.local_failure.is_some() {
+            return Err(format!("This provider was removed while you were signing in. {}", out.message()));
+        }
+        return Err(PROVIDER_REMOVED_DURING_SIGN_IN.to_owned());
+    }
+    Ok(ChatGptStatus { provider_id: provider_id.to_owned(), registration: true, signed_in: auth.is_signed_in() })
+}
+
+fn chatgpt_sign_in_cancel_for(flow: &ChatGptLogin) {
+    let mut g = flow.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(a) = g.as_mut() {
+        a.cancel.cancel();
+        // No waiting command holds the sign-in: drop the listener now (a wait does it when it returns).
+        if a.sign_in.is_some() {
+            a.sign_in.take();
+            a.ended_tx.take();
+            *g = None;
+        }
+    }
+}
+
+async fn chatgpt_sign_out_for(state: &crate::AppState, provider_id: &str) -> Result<String, String> {
+    chatgpt_provider(&state.db, provider_id)?;
+    if state.db.chatgpt_registration(provider_id).map_err(|e| e.to_string())?.is_none() {
+        return Err(chatgpt_auth::AuthError::NotSignedIn.to_string());
+    }
+    let auth = chatgpt_auth(state, provider_id).await?;
+    Ok(auth.sign_out().await.message())
+}
+
+/// List the plan's models: ids and display names only, never a token. Desktop-only and sessionless.
+async fn chatgpt_discover_models_for(state: &crate::AppState, provider_id: &str) -> Result<Vec<crate::providers::DiscoveredModel>, String> {
+    let provider = chatgpt_provider(&state.db, provider_id)?;
+    let registry = crate::chatgpt_fence::registry(&state.data_dir);
+    let bearer = crate::chatgpt_fence::chatgpt_bearer_for_discovery(&registry, &state.db, &state.data_dir, provider_id).await?;
+    let mut cfg = patchbay_llm::Config::new(crate::providers::wire_format(&provider.kind), provider.base_url.clone(), "model-list".to_owned());
+    cfg.max_retries = 0;
+    let client = patchbay_llm::ChatgptClient::new(&cfg).map_err(|e| e.message)?;
+    let models = client.list_models(&bearer, &tokio_util::sync::CancellationToken::new()).await.map_err(|e| e.message)?;
+    Ok(models.into_iter().map(|m| crate::providers::DiscoveredModel { id: m.slug, display_name: m.display_name, context_window: None }).collect())
+}
+
+/// A3/A8: a different account gets a NEW provider row with its own registration. The old row, its keychain
+/// item and its sessions are untouched; nothing is switched in place.
+fn chatgpt_other_account(db: &crate::db::Db, provider_id: &str) -> Result<crate::db::Provider, String> {
+    let old = chatgpt_provider(db, provider_id)?;
+    let id = crate::new_id();
+    let registration = chatgpt_auth::new_registration_id();
+    let p = crate::db::Provider {
+        id: id.clone(),
+        name: old.name,
+        kind: old.kind,
+        base_url: old.base_url,
+        has_key: false,
+        auth_mode: crate::db::AuthMode::ChatgptLogin,
+        claude_config_dir: None,
+        grok_home: None,
+        gemini_home: None,
+        anthropic_config_dir: None,
+        anthropic_profile: None,
+    };
+    db.upsert_provider(&p, None).map_err(|e| e.to_string())?;
+    db.set_chatgpt_registration(&id, Some(&registration)).map_err(|e| e.to_string())?;
+    Ok(p)
+}
+
+#[tauri::command]
+async fn chatgpt_status(state: tauri::State<'_, crate::AppState>, provider_id: String) -> Result<ChatGptStatus, String> {
+    chatgpt_status_for(&state, &provider_id).await
+}
+
+#[tauri::command]
+async fn chatgpt_sign_in_begin(
+    app: AppHandle,
+    state: tauri::State<'_, crate::AppState>,
+    flow: tauri::State<'_, ChatGptLogin>,
+    provider_id: String,
+) -> Result<ChatGptStatus, String> {
+    let (status, url) = chatgpt_sign_in_begin_for(&state, &flow, &provider_id).await?;
+    // Opened here, so the authorization URL (which carries the state) never crosses to the webview.
+    if tauri_plugin_opener::OpenerExt::opener(&app).open_url(url, None::<&str>).is_err() {
+        chatgpt_sign_in_cancel_for(&flow);
+        // No URL or OS error text here: either could carry the state.
+        return Err("Could not open the browser for the ChatGPT sign-in. Try again.".to_owned());
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+async fn chatgpt_sign_in_wait(
+    state: tauri::State<'_, crate::AppState>,
+    flow: tauri::State<'_, ChatGptLogin>,
+    provider_id: String,
+) -> Result<ChatGptStatus, String> {
+    chatgpt_sign_in_wait_for(&state.db, &flow, &provider_id).await
+}
+
+#[tauri::command]
+fn chatgpt_sign_in_cancel(flow: tauri::State<'_, ChatGptLogin>) {
+    chatgpt_sign_in_cancel_for(&flow);
+}
+
+#[tauri::command]
+async fn chatgpt_sign_out(state: tauri::State<'_, crate::AppState>, provider_id: String) -> Result<String, String> {
+    chatgpt_sign_out_for(&state, &provider_id).await
+}
+
+#[tauri::command]
+async fn chatgpt_discover_models(state: tauri::State<'_, crate::AppState>, provider_id: String) -> Result<Vec<crate::providers::DiscoveredModel>, String> {
+    chatgpt_discover_models_for(&state, &provider_id).await
+}
+
+#[tauri::command]
+async fn chatgpt_use_other_account(state: tauri::State<'_, crate::AppState>, provider_id: String) -> Result<crate::db::Provider, String> {
+    chatgpt_other_account(&state.db, &provider_id)
+}
+
 fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
     let desktop_only: Box<dyn Fn(tauri::ipc::Invoke) -> bool + Send + Sync> =
         Box::new(tauri::generate_handler![
@@ -1022,7 +1301,14 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'stat
             list_native_voices,
             speak_native,
             stop_native,
-            take_pending_deep_link
+            take_pending_deep_link,
+            chatgpt_status,
+            chatgpt_sign_in_begin,
+            chatgpt_sign_in_wait,
+            chatgpt_sign_in_cancel,
+            chatgpt_sign_out,
+            chatgpt_discover_models,
+            chatgpt_use_other_account
         ]);
     move |invoke| {
         if crate::api::COMMANDS.contains(&invoke.message.command()) {
@@ -1183,6 +1469,7 @@ pub fn run() {
         .manage(PendingUpdate::default())
         .manage(PendingDeepLink::default())
         .manage(QuitFlow::default())
+        .manage(ChatGptLogin::default())
         .setup(|app| {
             let handle = app.handle().clone();
             let data_dir = app.path().app_data_dir()?;
@@ -1274,6 +1561,10 @@ pub fn run() {
             }
             // The hidden quick-entry window must not keep the app alive after normal windows close.
             if w.label() != QUICK && matches!(ev, tauri::WindowEvent::Destroyed) {
+                // A closing window tears down a waiting ChatGPT sign-in listener (A6).
+                if let Some(flow) = w.app_handle().try_state::<ChatGptLogin>() {
+                    chatgpt_sign_in_cancel_for(&flow);
+                }
                 let remaining = w
                     .app_handle()
                     .webview_windows()
@@ -2233,5 +2524,510 @@ mod owned_socket_tests {
         }
         crate::ipc::server::cleanup(&dir);
         state.shutdown();
+    }
+}
+
+/// PR C: the ChatGPT plan commands, their guards and the one-flow state. No keyring and no network.
+#[cfg(test)]
+mod chatgpt_login_tests {
+    use super::*;
+    use crate::api::{self, Caller};
+    use crate::chatgpt_fence::{self, AccessToken};
+    use crate::db::{AuthMode, Model, Provider as DbProvider, ProviderKind};
+    use crate::test_support::TestDir;
+    use async_trait::async_trait;
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    const REG: &str = "reg-fake-c";
+    const CG_MODEL: &str = "m-cg";
+    /// A token value that must never appear in a command result, event, log or error.
+    const SENTINEL: &str = "sk-SENTINEL-never-shown";
+
+    struct Fx {
+        dir: TestDir,
+        state: crate::AppState,
+    }
+
+    fn fixture(name: &str) -> Fx {
+        let dir = TestDir::new("pb", name);
+        let state = crate::open_state(dir.to_path_buf(), Arc::new(|_: &str, _: serde_json::Value| {})).unwrap();
+        for (id, mode) in [("p-cg", AuthMode::ChatgptLogin), ("p-key", AuthMode::ApiKey)] {
+            let p = DbProvider {
+                id: id.into(),
+                name: id.into(),
+                kind: ProviderKind::OpenaiResponses,
+                base_url: "https://api.openai.com/v1".into(),
+                has_key: false,
+                auth_mode: mode,
+                claude_config_dir: None,
+                grok_home: None,
+                gemini_home: None,
+                anthropic_config_dir: None,
+                anthropic_profile: None,
+            };
+            state.db.upsert_provider(&p, None).unwrap();
+        }
+        state.db.set_chatgpt_registration("p-cg", Some(REG)).unwrap();
+        let m = Model {
+            id: CG_MODEL.into(),
+            provider_id: "p-cg".into(),
+            model_id: "gpt-x".into(),
+            display_name: CG_MODEL.into(),
+            vision: false,
+            context_window: None,
+            params: Default::default(),
+            params_error: None,
+        };
+        state.db.upsert_model(&m).unwrap();
+        Fx { dir, state }
+    }
+
+    impl Fx {
+        fn cwd(&self) -> String {
+            self.dir.to_string_lossy().into_owned()
+        }
+        async fn session(&self) -> crate::db::CodeSession {
+            let args = serde_json::json!({ "cwd": self.cwd(), "modelRef": CG_MODEL, "agent": "patchbay" });
+            let chans: api::ChanFactory = Arc::new(|_| None);
+            let v = api::call(&self.state, Caller::Desktop, "create_code_session", args, &chans).await.unwrap();
+            self.state.db.get_code_session(v["id"].as_str().unwrap()).unwrap().unwrap()
+        }
+    }
+
+    /// A scripted token source: counts sign-outs and hands out the tokens in order (the last repeats).
+    struct Fake {
+        tokens: std::sync::Mutex<Vec<Result<String, chatgpt_auth::AuthError>>>,
+        calls: AtomicUsize,
+        sign_outs: AtomicUsize,
+        signed_in: std::sync::atomic::AtomicBool,
+        out: std::sync::Mutex<Option<chatgpt_auth::SignOut>>,
+    }
+
+    fn fake(tokens: Vec<Result<String, chatgpt_auth::AuthError>>) -> Arc<Fake> {
+        Arc::new(Fake {
+            tokens: std::sync::Mutex::new(tokens),
+            calls: AtomicUsize::new(0),
+            sign_outs: AtomicUsize::new(0),
+            signed_in: std::sync::atomic::AtomicBool::new(true),
+            out: std::sync::Mutex::new(None),
+        })
+    }
+
+    #[async_trait]
+    impl AccessToken for Fake {
+        async fn access_token(&self) -> Result<String, chatgpt_auth::AuthError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            let t = self.tokens.lock().unwrap();
+            match &t[n.min(t.len() - 1)] {
+                Ok(s) => Ok(s.clone()),
+                Err(e) => Err(match e {
+                    chatgpt_auth::AuthError::SignInAgain => chatgpt_auth::AuthError::SignInAgain,
+                    chatgpt_auth::AuthError::PlanRemoved => chatgpt_auth::AuthError::PlanRemoved,
+                    chatgpt_auth::AuthError::TooEarly => chatgpt_auth::AuthError::TooEarly,
+                    chatgpt_auth::AuthError::NotPersisted => chatgpt_auth::AuthError::NotPersisted,
+                    chatgpt_auth::AuthError::TooManyUnrevoked => chatgpt_auth::AuthError::TooManyUnrevoked,
+                    _ => chatgpt_auth::AuthError::NotSignedIn,
+                }),
+            }
+        }
+        fn is_signed_in(&self) -> bool {
+            self.signed_in.load(Ordering::SeqCst)
+        }
+        async fn sign_out(&self) -> chatgpt_auth::SignOut {
+            self.sign_outs.fetch_add(1, Ordering::SeqCst);
+            self.out.lock().unwrap().take().unwrap_or(chatgpt_auth::SignOut { accepted: 0, unconfirmed: 0, local_failure: None })
+        }
+    }
+
+    async fn install(dir: &Path, registration: &str, auth: Arc<dyn AccessToken>) {
+        chatgpt_fence::registry(dir).auth(registration, || async { Ok(auth) }).await.unwrap();
+    }
+
+    /// The real `Auth` over an in-memory vault: `begin_sign_in` binds a loopback listener without any network.
+    #[derive(Default)]
+    struct TestVault {
+        m: std::sync::Mutex<HashMap<String, String>>,
+    }
+
+    impl chatgpt_auth::Vault for TestVault {
+        fn try_get(&self, a: &str) -> Result<Option<String>, String> {
+            Ok(self.m.lock().unwrap().get(a).cloned())
+        }
+        fn set(&self, a: &str, v: &str) -> bool {
+            self.m.lock().unwrap().insert(a.into(), v.into());
+            true
+        }
+        fn delete(&self, a: &str) -> crate::secret_vault::Deleted {
+            if self.m.lock().unwrap().remove(a).is_some() { crate::secret_vault::Deleted::Removed } else { crate::secret_vault::Deleted::NotFound }
+        }
+    }
+
+    fn endpoints() -> chatgpt_auth::Endpoints {
+        chatgpt_auth::Endpoints::from_discovery(&serde_json::json!({
+            "issuer": chatgpt_auth::ISSUER,
+            "authorization_endpoint": "https://auth.openai.com/authorize",
+            "token_endpoint": "https://auth.openai.com/token",
+            "jwks_uri": "https://auth.openai.com/jwks",
+            "revocation_endpoint": "https://auth.openai.com/revoke",
+        }))
+        .unwrap()
+    }
+
+    async fn install_real(fx: &Fx) {
+        let auth = chatgpt_auth::Auth::new(TestVault::default(), REG.to_owned(), endpoints(), fx.state.data_dir.clone());
+        install(&fx.state.data_dir, REG, Arc::new(auth)).await;
+    }
+
+    fn port(url: &str) -> u16 {
+        // The listener's port is in the redirect_uri query parameter, not the authorization URL's own authority.
+        let u = url::Url::parse(url).unwrap();
+        let redirect = u.query_pairs().find(|(k, _)| k == "redirect_uri").unwrap().1.into_owned();
+        url::Url::parse(&redirect).unwrap().port().unwrap()
+    }
+
+    async fn closed(port: u16) -> bool {
+        tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err()
+    }
+
+    async fn wait_taken(flow: &ChatGptLogin) {
+        for _ in 0..200 {
+            if flow.inner.lock().unwrap().as_ref().is_some_and(|a| a.sign_in.is_none()) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the waiting command never took the sign-in");
+    }
+
+    // ---- status, validation, no token in the result ----
+
+    #[tokio::test]
+    async fn status_is_status_only_and_validates_the_provider() {
+        let fx = fixture("cgc-status");
+        install(&fx.state.data_dir, REG, fake(vec![Ok(SENTINEL.into())])).await;
+        let s = chatgpt_status_for(&fx.state, "p-cg").await.unwrap();
+        assert!(s.registration && s.signed_in);
+        // Result shape: ids and booleans only, never a token.
+        let v = serde_json::to_value(&s).unwrap();
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, ["providerId", "registration", "signedIn"]);
+        assert!(!v.to_string().contains(SENTINEL), "{v}");
+        // A row synced from another computer: no registration here.
+        fx.state.db.set_chatgpt_registration("p-cg", None).unwrap();
+        let s = chatgpt_status_for(&fx.state, "p-cg").await.unwrap();
+        assert!(!s.registration && !s.signed_in);
+        // Bogus and foreign provider ids are refused.
+        assert_eq!(chatgpt_status_for(&fx.state, "nope").await.unwrap_err(), "provider not found");
+        assert_eq!(chatgpt_status_for(&fx.state, "p-key").await.unwrap_err(), NOT_CHATGPT_PROVIDER);
+    }
+
+    // ---- A2: sessionless model discovery ----
+
+    #[tokio::test]
+    async fn discovery_uses_the_token_without_poisoning_a_session_401() {
+        let fx = fixture("cgc-discovery");
+        let f = fake(vec![Ok("tok-1".into())]);
+        install(&fx.state.data_dir, REG, f.clone()).await;
+        let s = fx.session().await;
+        let reg = chatgpt_fence::registry(&fx.state.data_dir);
+        chatgpt_fence::chatgpt_bearer_for_discovery(&reg, &fx.state.db, &fx.state.data_dir, "p-cg").await.unwrap();
+        assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+        // No `issued` digest was recorded by discovery: a 401 retry gets an (unchanged) token back, not "sign in again".
+        chatgpt_fence::chatgpt_bearer(&reg, &fx.state.db, &fx.state.data_dir, &s.id, CG_MODEL, true).await.unwrap();
+        // A non-ChatGPT provider and an unknown one get nothing.
+        assert_eq!(chatgpt_fence::chatgpt_bearer_for_discovery(&reg, &fx.state.db, &fx.state.data_dir, "p-key").await.unwrap_err(), chatgpt_auth::AuthError::NotSignedIn.to_string());
+        assert_eq!(chatgpt_fence::chatgpt_bearer_for_discovery(&reg, &fx.state.db, &fx.state.data_dir, "nope").await.unwrap_err(), chatgpt_auth::AuthError::NotSignedIn.to_string());
+    }
+
+    // ---- A3/A8: another account is a new provider row ----
+
+    #[tokio::test]
+    async fn another_account_is_a_new_row_and_the_old_sign_in_is_untouched() {
+        let fx = fixture("cgc-other");
+        let f = fake(vec![Ok("tok-old".into())]);
+        install(&fx.state.data_dir, REG, f.clone()).await;
+        let s = fx.session().await;
+        let newp = chatgpt_other_account(&fx.state.db, "p-cg").unwrap();
+        assert_ne!(newp.id, "p-cg");
+        assert_eq!(newp.auth_mode, AuthMode::ChatgptLogin);
+        let old_reg = fx.state.db.chatgpt_registration("p-cg").unwrap();
+        let new_reg = fx.state.db.chatgpt_registration(&newp.id).unwrap();
+        assert_eq!(old_reg.as_deref(), Some(REG), "the old row keeps its registration");
+        assert!(new_reg.is_some() && new_reg != old_reg, "a new registration, never re-pointed");
+        // The old session still gets the OLD registration's token.
+        let reg = chatgpt_fence::registry(&fx.state.data_dir);
+        chatgpt_fence::chatgpt_bearer(&reg, &fx.state.db, &fx.state.data_dir, &s.id, CG_MODEL, false).await.unwrap();
+        assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+        // The mismatch text sends the user to a deliberate choice, not an in-place switch.
+        assert!(chatgpt_auth::AuthError::AccountMismatch.to_string().contains("different ChatGPT account"));
+    }
+
+    // ---- A4: sign-out before a delete, row goes even when unconfirmed ----
+
+    #[tokio::test]
+    async fn a_provider_delete_signs_out_first_and_still_deletes() {
+        let fx = fixture("cgc-delete");
+        let f = fake(vec![Ok("tok".into())]);
+        *f.out.lock().unwrap() = Some(chatgpt_auth::SignOut { accepted: 1, unconfirmed: 2, local_failure: None });
+        install(&fx.state.data_dir, REG, f.clone()).await;
+        let msg = crate::chatgpt_before_provider_delete(&fx.state, "p-cg").await.unwrap().unwrap();
+        assert_eq!(f.sign_outs.load(Ordering::SeqCst), 1);
+        assert!(msg.contains("could not confirm"), "{msg}");
+        assert!(msg.contains(chatgpt_auth::text::LOGIN_CONNECTIONS), "{msg}");
+        assert!(!msg.contains("verified"), "never claims verification: {msg}");
+        // A non-ChatGPT provider is not signed out.
+        let none = crate::chatgpt_before_provider_delete(&fx.state, "p-key").await.unwrap();
+        assert_eq!(none, None);
+        assert_eq!(f.sign_outs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_synced_provider_delete_signs_out_locally_only_when_the_row_is_gone() {
+        let fx = fixture("cgc-mesh-delete");
+        let f = fake(vec![Ok("tok".into())]);
+        install(&fx.state.data_dir, REG, f.clone()).await;
+        // Still present (a concurrent local re-create): nothing is signed out.
+        chatgpt_fence::sign_out_deleted_registrations(&fx.state.db, &fx.state.data_dir, vec![("p-cg".into(), REG.into())]).await;
+        assert_eq!(f.sign_outs.load(Ordering::SeqCst), 0);
+        // The peer's delete landed: the local sign-in ends.
+        fx.state.db.delete_provider("p-cg").unwrap();
+        chatgpt_fence::sign_out_deleted_registrations(&fx.state.db, &fx.state.data_dir, vec![("p-cg".into(), REG.into())]).await;
+        assert_eq!(f.sign_outs.load(Ordering::SeqCst), 1);
+    }
+
+    // ---- A6: one flow at a time, cancel and close tear the listener down ----
+
+    #[tokio::test]
+    async fn a_second_begin_closes_the_first_listener() {
+        let fx = fixture("cgc-two-begins");
+        install_real(&fx).await;
+        let flow = ChatGptLogin::default();
+        let (_, url1) = chatgpt_sign_in_begin_for(&fx.state, &flow, "p-cg").await.unwrap();
+        let p1 = port(&url1);
+        assert!(!closed(p1).await, "the first listener is open");
+        let (_, url2) = chatgpt_sign_in_begin_for(&fx.state, &flow, "p-cg").await.unwrap();
+        assert_ne!(port(&url2), p1);
+        assert!(closed(p1).await, "the first listener is closed before the new one starts");
+        assert!(!closed(port(&url2)).await);
+    }
+
+    #[tokio::test]
+    async fn cancel_and_window_close_close_the_listener() {
+        let fx = fixture("cgc-cancel");
+        install_real(&fx).await;
+        // No waiting command: cancel drops the stored sign-in itself.
+        let flow = ChatGptLogin::default();
+        let (_, url) = chatgpt_sign_in_begin_for(&fx.state, &flow, "p-cg").await.unwrap();
+        chatgpt_sign_in_cancel_for(&flow);
+        assert!(closed(port(&url)).await);
+        // A waiting command: cancel ends the wait with PR A's declined text and closes the listener.
+        let flow = Arc::new(ChatGptLogin::default());
+        let (_, url) = chatgpt_sign_in_begin_for(&fx.state, &flow, "p-cg").await.unwrap();
+        let f = flow.clone();
+        let db = fx.state.db.clone();
+        let wait = tokio::spawn(async move { chatgpt_sign_in_wait_for(&db, &f, "p-cg").await });
+        wait_taken(&flow).await;
+        chatgpt_sign_in_cancel_for(&flow);
+        let e = wait.await.unwrap().unwrap_err();
+        assert_eq!(e, chatgpt_auth::AuthError::Declined.to_string());
+        assert!(closed(port(&url)).await);
+    }
+
+    /// A4: the sign-out runs before the row is removed.
+    #[test]
+    fn delete_provider_signs_out_before_removing_the_row() {
+        let src = include_str!("lib.rs");
+        let from = src.find("async fn delete_provider(").unwrap();
+        let body = &src[from..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let sign_out = body.find("chatgpt_before_provider_delete").expect("signs out first");
+        let delete = body.find("delete_provider_with").expect("removes the row");
+        assert!(sign_out < delete, "sign-out before the row goes");
+    }
+
+    // ---- A1, A5, A8, criterion 8/10: static and runtime exposure guards ----
+
+    const CHATGPT_COMMANDS: [&str; 7] =
+        ["chatgpt_status", "chatgpt_sign_in_begin", "chatgpt_sign_in_wait", "chatgpt_sign_in_cancel", "chatgpt_sign_out", "chatgpt_discover_models", "chatgpt_use_other_account"];
+
+    fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(walk(&p));
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn no_chatgpt_command_is_reachable_outside_the_desktop_window() {
+        // Runtime: api::call (web, socket, daemon) does not know any of them.
+        let fx = fixture("cgc-exposure");
+        let chans: api::ChanFactory = Arc::new(|_| None);
+        for cmd in CHATGPT_COMMANDS {
+            for caller in [Caller::Web, Caller::Socket] {
+                let e = api::call(&fx.state, caller, cmd, serde_json::json!({}), &chans).await.unwrap_err();
+                assert!(e.0.contains("unknown command"), "{cmd} for {caller:?}: {}", e.0);
+            }
+        }
+        // Static: the names appear in no allowlist or other Rust file, and only desktop.rs defines them.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for f in walk(&root) {
+            let text = std::fs::read_to_string(&f).unwrap();
+            let rel = f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+            for cmd in CHATGPT_COMMANDS {
+                if rel == "desktop.rs" {
+                    continue;
+                }
+                assert!(!text.contains(cmd), "{cmd} outside desktop.rs: {rel}");
+            }
+        }
+        // The commands are Tauri-only, in the desktop module's own handler list, and desktop.rs is compiled out
+        // of web/daemon builds.
+        let desk = std::fs::read_to_string(root.join("desktop.rs")).unwrap();
+        let handlers = &desk[desk.find("tauri::generate_handler![").unwrap()..];
+        let handlers = &handlers[..handlers.find(']').unwrap()];
+        for cmd in CHATGPT_COMMANDS {
+            assert!(handlers.contains(cmd), "{cmd} in the desktop handler list");
+            assert!(desk.contains(&format!("async fn {cmd}(")) || desk.contains(&format!("fn {cmd}(")), "{cmd} defined here");
+        }
+        let lib = std::fs::read_to_string(root.join("lib.rs")).unwrap();
+        assert!(lib.contains("#[cfg(feature = \"desktop\")]\nmod desktop;"), "desktop.rs is desktop-only");
+        // No capability grants a remote surface anything.
+        let caps = std::fs::read_dir(root.join("../capabilities")).unwrap().flatten();
+        for c in caps {
+            let text = std::fs::read_to_string(c.path()).unwrap();
+            assert!(!text.contains("\"remote\""), "{}", c.path().display());
+        }
+        // A5: the ChatGPT block emits no event at all, so none can be forwarded to Browser access, phone or mesh.
+        let block = &desk[desk.find("// ---------------- ChatGPT plan sign-in").unwrap()..desk.find("fn invoke_handler").unwrap()];
+        assert!(!block.contains("emit"), "no ChatGPT event");
+        assert!(!block.contains("chatgpt://"), "no ChatGPT event name");
+        // The webview passes only a provider id.
+        for line in block.lines().filter(|l| l.trim_start().starts_with("async fn chatgpt_") || l.trim_start().starts_with("fn chatgpt_")) {
+            assert!(!line.contains("registration") && !line.contains("token"), "no registration or token argument: {line}");
+        }
+    }
+
+    /// Begins through the real listener, completes through a scripted fake (no network), counts sign-outs.
+    struct Hybrid {
+        real: chatgpt_auth::Auth<TestVault>,
+        signed_out: Arc<Fake>,
+    }
+
+    #[async_trait]
+    impl AccessToken for Hybrid {
+        async fn access_token(&self) -> Result<String, chatgpt_auth::AuthError> {
+            self.signed_out.access_token().await
+        }
+        fn is_signed_in(&self) -> bool {
+            true
+        }
+        async fn sign_out(&self) -> chatgpt_auth::SignOut {
+            self.signed_out.sign_out().await
+        }
+        async fn begin_sign_in(&self, host_id: &str) -> Result<chatgpt_auth::SignIn, chatgpt_auth::AuthError> {
+            self.real.begin_sign_in(host_id).await
+        }
+        async fn complete_sign_in(&self, _si: &chatgpt_auth::SignIn, _cb: chatgpt_auth::Callback) -> Result<Option<String>, chatgpt_auth::AuthError> {
+            Ok(None)
+        }
+    }
+
+    fn state_of(url: &str) -> String {
+        url::Url::parse(url).unwrap().query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned()
+    }
+
+    /// The browser's callback, on the loopback listener.
+    async fn callback(port: u16, state: &str) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!("GET /auth/callback?state={state}&code=test-code HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = s.read(&mut buf).await;
+    }
+
+    /// A sign-in that finishes after its provider was deleted is ended at once, never saved.
+    #[tokio::test]
+    async fn a_sign_in_that_finishes_after_its_provider_was_deleted_is_ended() {
+        let fx = fixture("cgc-deleted-during");
+        let f = fake(vec![Ok("tok".into())]);
+        let real = chatgpt_auth::Auth::new(TestVault::default(), REG.to_owned(), endpoints(), fx.state.data_dir.clone());
+        install(&fx.state.data_dir, REG, Arc::new(Hybrid { real, signed_out: f.clone() })).await;
+        let flow = ChatGptLogin::default();
+        let (_, url) = chatgpt_sign_in_begin_for(&fx.state, &flow, "p-cg").await.unwrap();
+        // The row is deleted while the browser is open.
+        fx.state.db.delete_provider("p-cg").unwrap();
+        let db = fx.state.db.clone();
+        let (port, state) = (port(&url), state_of(&url));
+        let (r, _) = tokio::join!(chatgpt_sign_in_wait_for(&db, &flow, "p-cg"), callback(port, &state));
+        assert_eq!(r.unwrap_err(), PROVIDER_REMOVED_DURING_SIGN_IN);
+        assert_eq!(f.sign_outs.load(Ordering::SeqCst), 1, "the finished sign-in is ended");
+    }
+
+    /// C1: begin uses the Auth of the registration it captured, so a later row registration cannot make the
+    /// completion sign out the wrong (possibly only valid) sign-in.
+    #[tokio::test]
+    async fn a_begin_uses_the_registration_it_captured_not_the_rows_later_one() {
+        let fx = fixture("cgc-captured-reg");
+        let f = fake(vec![Ok("tok".into())]);
+        let real = chatgpt_auth::Auth::new(TestVault::default(), REG.to_owned(), endpoints(), fx.state.data_dir.clone());
+        install(&fx.state.data_dir, REG, Arc::new(Hybrid { real, signed_out: f.clone() })).await;
+        let other = fake(vec![Ok("tok-other".into())]);
+        install(&fx.state.data_dir, "reg-other", other.clone()).await;
+        let flow = ChatGptLogin::default();
+        let (_, url) = chatgpt_sign_in_begin_for(&fx.state, &flow, "p-cg").await.unwrap();
+        // The row moves to another registration before the browser finishes.
+        fx.state.db.set_chatgpt_registration("p-cg", Some("reg-other")).unwrap();
+        let db = fx.state.db.clone();
+        let (port, state) = (port(&url), state_of(&url));
+        let (r, _) = tokio::join!(chatgpt_sign_in_wait_for(&db, &flow, "p-cg"), callback(port, &state));
+        assert_eq!(r.unwrap_err(), PROVIDER_REMOVED_DURING_SIGN_IN);
+        assert_eq!(f.sign_outs.load(Ordering::SeqCst), 1, "the flow's own Auth is signed out");
+        assert_eq!(other.sign_outs.load(Ordering::SeqCst), 0, "never the row's later registration");
+    }
+
+    /// C2: an unclean SignOut keeps the first sentence and carries its own message.
+    #[tokio::test]
+    async fn an_unclean_sign_out_after_a_delete_shows_its_message() {
+        let fx = fixture("cgc-deleted-unclean");
+        let f = fake(vec![Ok("tok".into())]);
+        *f.out.lock().unwrap() = Some(chatgpt_auth::SignOut { accepted: 0, unconfirmed: 1, local_failure: Some("locked".into()) });
+        let real = chatgpt_auth::Auth::new(TestVault::default(), REG.to_owned(), endpoints(), fx.state.data_dir.clone());
+        install(&fx.state.data_dir, REG, Arc::new(Hybrid { real, signed_out: f.clone() })).await;
+        let flow = ChatGptLogin::default();
+        let (_, url) = chatgpt_sign_in_begin_for(&fx.state, &flow, "p-cg").await.unwrap();
+        fx.state.db.delete_provider("p-cg").unwrap();
+        let db = fx.state.db.clone();
+        let (port, state) = (port(&url), state_of(&url));
+        let (r, _) = tokio::join!(chatgpt_sign_in_wait_for(&db, &flow, "p-cg"), callback(port, &state));
+        let text = r.unwrap_err();
+        assert!(text.starts_with("This provider was removed while you were signing in. "), "{text}");
+        assert!(text.contains("could not remove the sign-in from your system password store (locked)"), "{text}");
+        assert_ne!(text, PROVIDER_REMOVED_DURING_SIGN_IN);
+    }
+
+    /// C1 source guard: begin binds its Auth to the registration it captured, never re-reads the row for it.
+    /// The race itself is not forced; the behavioural test above is the regression guard for its effect.
+    #[test]
+    fn begin_binds_the_auth_to_the_registration_it_captured() {
+        let src = include_str!("desktop.rs");
+        let from = src.find("async fn chatgpt_sign_in_begin_for(").unwrap();
+        let rest = &src[from..];
+        let raw = &rest[..rest.find("\n}\n").unwrap()];
+        let body = raw.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        assert!(body.contains("auth_for(&registration"), "{body}");
+        assert!(!body.contains("chatgpt_auth(state"), "{body}");
+        let capture = body.find("auth_for(&registration").unwrap();
+        assert!(!body[capture..].contains("chatgpt_registration("), "no registration read after the capture");
     }
 }

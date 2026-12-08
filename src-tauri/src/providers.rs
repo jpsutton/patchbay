@@ -532,8 +532,8 @@ pub fn delete_extras(keys: &dyn crate::mesh::keys::KeyStore, provider_id: &str) 
 /// A node that learns of the deletion by sync does not run this: it removes the key and the extras from its own
 /// keychain when the deletion arrives (`mesh::secrets::drop_removed_providers`).
 /// Refused while code sessions run on its models: the models go with the provider, which would orphan them.
-pub fn delete_provider_with(db: &crate::db::Db, keys: &dyn crate::mesh::keys::KeyStore, provider_id: &str) -> Result<()> {
-    // Archived sessions count too (the user cannot see them in the list), and the message says so.
+/// Refuse to delete a provider whose models still serve sessions (archived ones count too).
+pub fn check_no_sessions(db: &crate::db::Db, provider_id: &str) -> Result<()> {
     let (n, archived) = db.sessions_on_provider(provider_id)?;
     if n > 0 {
         bail!(
@@ -541,6 +541,11 @@ pub fn delete_provider_with(db: &crate::db::Db, keys: &dyn crate::mesh::keys::Ke
             if n == 1 { "" } else { "s" }
         );
     }
+    Ok(())
+}
+
+pub fn delete_provider_with(db: &crate::db::Db, keys: &dyn crate::mesh::keys::KeyStore, provider_id: &str) -> Result<()> {
+    check_no_sessions(db, provider_id)?;
     // A keychain that will not let go of the extras keeps the provider listed: retry, rather than orphan them.
     delete_extras(keys, provider_id)?;
     db.delete_provider(provider_id)

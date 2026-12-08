@@ -397,7 +397,18 @@ async fn set_provider_extras(
     Ok(state.db.provider_extra_names(&id)?)
 }
 
-async fn delete_provider(state: &AppState, id: String) -> CmdResult<()> {
+/// End a ChatGPT sign-in before its provider row is deleted (A4). The row goes even when the revoke was not
+/// confirmed; the returned text is `SignOut::message` for the user.
+async fn chatgpt_before_provider_delete(state: &AppState, id: &str) -> CmdResult<Option<String>> {
+    let registry = chatgpt_fence::registry(&state.data_dir);
+    Ok(chatgpt_fence::sign_out_provider(&registry, &state.db, &state.data_dir, id).await.map_err(CmdError)?.map(|o| o.message()))
+}
+
+async fn delete_provider(state: &AppState, id: String) -> CmdResult<Option<String>> {
+    // Refused before anything is changed, so a sign-out never runs for a provider that stays.
+    providers::check_no_sessions(&state.db, &id)?;
+    // A ChatGPT sign-in ends on this computer first (marker, revoke, local delete); the row goes after.
+    let sign_out = chatgpt_before_provider_delete(state, &id).await?;
     // A key that could not be removed keeps its provider, so the user can try again; and a provider kept
     // because its extras would not go gets its key back, so it still works.
     let key = providers::keyring_try_get(&id)
@@ -410,7 +421,7 @@ async fn delete_provider(state: &AppState, id: String) -> CmdResult<()> {
         return Err(e.into());
     }
     state.mesh.secrets_changed();
-    Ok(())
+    Ok(sign_out)
 }
 
 async fn discover_models(
