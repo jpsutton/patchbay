@@ -1187,6 +1187,10 @@ pub fn run() {
             let handle = app.handle().clone();
             let data_dir = app.path().app_data_dir()?;
             crate::panic_log::set_dir(&data_dir);
+            // The patched tao catches AppKit's NSExceptions in sendEvent: and logs them here
+            // instead of aborting (macOS 27's text-selection affordance assertion).
+            #[cfg(target_os = "macos")]
+            tao::platform::macos::exception::set_handler(crate::panic_log::record_exception);
             let (title_bar, quick_entry_shortcut) = match start_backend(&handle, data_dir) {
                 Ok(p) => p,
                 Err(message) => {

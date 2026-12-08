@@ -14,16 +14,30 @@
 use std::io::Write;
 use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
-use std::sync::{Once, OnceLock};
+use std::sync::{Mutex, Once, OnceLock};
+use std::time::{Duration, Instant};
 
 /// File name inside `<data dir>/logs/`.
 const FILE: &str = "panic.log";
 /// The log is rotated to `panic.log.1` when it passes this size, so a panic loop cannot fill
 /// the disk.
 const MAX_BYTES: u64 = 1024 * 1024;
+/// At most one Objective-C exception entry in this long, so a repeating AppKit assertion cannot
+/// flood the log.
+const EXCEPTION_INTERVAL: Duration = Duration::from_secs(60);
+/// The reason is capped: it can quote window titles and paths.
+const MAX_REASON_CHARS: usize = 200;
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 static INSTALL: Once = Once::new();
+
+#[derive(Default)]
+struct ExceptionLog {
+    last: Option<Instant>,
+    suppressed: u32,
+}
+
+static EXCEPTIONS: Mutex<ExceptionLog> = Mutex::new(ExceptionLog { last: None, suppressed: 0 });
 
 /// Install the hook. Safe to call more than once; only the first call does anything.
 pub fn install() {
@@ -66,6 +80,46 @@ fn record(info: &PanicHookInfo<'_>) {
     tracing::error!(target: "panic", "{}", report.trim_end());
 }
 
+/// Log a caught Objective-C exception (macOS) to the same file and format as a panic.
+///
+/// Installed as tao's exception handler: AppKit can raise an `NSException` from inside
+/// `sendEvent:` (macOS 27's `NSCampoLightweightUIController` assertion does), and tao catches it
+/// there and hands it here instead of letting it abort the process.
+///
+/// The exception repeats for as long as the user keeps hovering, so entries are rate-limited:
+/// [`EXCEPTION_INTERVAL`] at most, with the suppressed count on the next one.
+pub fn record_exception(name: &str, reason: &str, symbols: &str) {
+    record_exception_at(path().as_deref(), name, reason, symbols);
+}
+
+fn record_exception_at(path: Option<&Path>, name: &str, reason: &str, symbols: &str) {
+    let mut state = EXCEPTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if state.last.is_some_and(|last| now.duration_since(last) < EXCEPTION_INTERVAL) {
+        state.suppressed += 1;
+        return;
+    }
+    let suppressed = std::mem::take(&mut state.suppressed);
+    state.last = Some(now);
+    drop(state);
+    let report = format_exception(now_ms(), name, &clean_reason(reason), symbols, suppressed);
+    // File first, like `record`.
+    if let Some(path) = path {
+        let _ = append(path, &report);
+    }
+    tracing::error!(target: "panic", "{}", report.trim_end());
+}
+
+/// A reason can carry window titles and file paths, and can span lines: keep it printable,
+/// single-line and short.
+fn clean_reason(reason: &str) -> String {
+    let mut out: String = reason.chars().filter(|c| !c.is_control()).take(MAX_REASON_CHARS).collect();
+    if reason.chars().filter(|c| !c.is_control()).count() > MAX_REASON_CHARS {
+        out.push('…');
+    }
+    out
+}
+
 /// The text a panic carries: `panic!("literal")` is a `&str`, `panic!("{x}")` a `String`.
 fn payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
@@ -92,6 +146,21 @@ fn format_report(ts_ms: u128, thread: &str, location: Option<&str>, message: &st
         location.unwrap_or("<unknown>")
     );
     for line in backtrace.lines() {
+        out.push_str("    ");
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// One exception entry, ending in a newline: the same `ts=` first line as a panic, with the
+/// exception's name and (cleaned) reason, how many repeats were suppressed, then its call stack
+/// symbols indented.
+fn format_exception(ts_ms: u128, name: &str, reason: &str, symbols: &str, suppressed: u32) -> String {
+    let mut out = format!(
+        "ts={ts_ms} event=objc-exception name={name:?} reason={reason:?} suppressed={suppressed}\n"
+    );
+    for line in symbols.lines() {
         out.push_str("    ");
         out.push_str(line);
         out.push('\n');
@@ -199,5 +268,90 @@ mod tests {
         assert!(text.contains("message=\"hook test 7\""), "{text}");
         assert!(text.contains("panic_log.rs"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exception_report_names_the_exception_and_indents_its_stack() {
+        let r = format_exception(1796302509285, "NSInvalidArgumentException", "boom \"x\"", "0: foo\n1: bar", 0);
+        let mut lines = r.lines();
+        assert_eq!(
+            lines.next().unwrap(),
+            "ts=1796302509285 event=objc-exception name=\"NSInvalidArgumentException\" reason=\"boom \\\"x\\\"\" suppressed=0"
+        );
+        assert_eq!(lines.next().unwrap(), "    0: foo");
+        assert_eq!(lines.next().unwrap(), "    1: bar");
+        assert!(r.ends_with('\n'));
+    }
+
+    #[test]
+    fn a_reason_is_single_line_and_capped() {
+        assert_eq!(clean_reason("a\nb\tc\u{0}"), "abc");
+        let long = "x".repeat(MAX_REASON_CHARS + 10);
+        let cleaned = clean_reason(&long);
+        assert_eq!(cleaned.chars().count(), MAX_REASON_CHARS + 1);
+        assert!(cleaned.ends_with('…'));
+    }
+
+    /// The tao patch catches a real `NSException`, reports it once, rate-limits the repeat,
+    /// and the caller carries on.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_caught_objc_exception_is_logged_and_the_caller_carries_on() {
+        use std::cell::Cell;
+        use std::sync::Mutex;
+
+        static LOG: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+        fn handler(name: &str, reason: &str, symbols: &str) {
+            let path = LOG.lock().unwrap().clone().unwrap();
+            record_exception_at(Some(&path), name, reason, symbols);
+        }
+
+        let throw = || {
+            tao::platform::macos::exception::catch(|| {
+                let object = objc2::runtime::NSObject::new();
+                let _: () = unsafe { objc2::msg_send![&object, patchbayNoSuchSelector] };
+            });
+        };
+
+        let dir = scratch("objc");
+        let path = dir.join("logs").join(FILE);
+        *LOG.lock().unwrap() = Some(path.clone());
+        tao::platform::macos::exception::set_handler(handler);
+        let after_send = Cell::new(false);
+        tao::platform::macos::exception::catch(|| {
+            let object = objc2::runtime::NSObject::new();
+            let _: () = unsafe { objc2::msg_send![&object, patchbayNoSuchSelector] };
+            after_send.set(true);
+        });
+        assert!(!after_send.get(), "the guarded closure stopped at the exception");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("event=objc-exception"), "{text}");
+        assert!(text.contains("name=\"NSInvalidArgumentException\""), "{text}");
+        assert!(text.contains("unrecognized selector"), "{text}");
+        assert_eq!(text.matches("event=objc-exception").count(), 1);
+
+        // Two repeats inside the interval are suppressed, and the next entry says how many.
+        throw();
+        throw();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().matches("event=objc-exception").count(), 1);
+        EXCEPTIONS.lock().unwrap().last = Some(Instant::now() - EXCEPTION_INTERVAL);
+        throw();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("event=objc-exception").count(), 2, "{text}");
+        assert!(text.contains("suppressed=2"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The tao patch is actually applied: the manifest redirects tao to vendor/tao, and the
+    /// vendored `sendEvent:` runs the superclass call inside the exception catch.
+    #[test]
+    fn the_vendored_tao_patch_is_wired_up() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest = std::fs::read_to_string(manifest_dir.join("Cargo.toml")).unwrap();
+        assert!(manifest.contains("[patch.crates-io]"), "no [patch.crates-io]");
+        assert!(manifest.contains("tao = { path = \"../vendor/tao\" }"), "tao is not patched to vendor/tao");
+        let app = std::fs::read_to_string(manifest_dir.join("../vendor/tao/src/platform_impl/macos/app.rs")).unwrap();
+        assert!(app.contains("exception::catch"), "vendored sendEvent: does not catch");
     }
 }
