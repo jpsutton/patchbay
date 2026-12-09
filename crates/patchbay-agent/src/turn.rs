@@ -1335,12 +1335,19 @@ mod tests {
     struct MockOverflowHost {
         base_url: String,
         window: Option<u64>,
+        max_steps: Option<usize>,
     }
 
     #[async_trait::async_trait]
     impl crate::host::Host for MockOverflowHost {
         fn models(&self) -> Vec<crate::host::ModelInfo> {
             vec![crate::host::ModelInfo { id: "mock-model".into(), name: "Mock".into(), effort: None }]
+        }
+        fn settings(&self) -> crate::host::Settings {
+            crate::host::Settings {
+                limits: crate::host::Limits { max_steps: self.max_steps, ..Default::default() },
+                ..Default::default()
+            }
         }
         async fn model_client(&self, _model_id: &str) -> Result<crate::host::ModelClient, String> {
             let mut cfg = patchbay_llm::Config::new(patchbay_llm::WireFormat::ChatCompletions, &self.base_url, "mock-model");
@@ -1428,6 +1435,18 @@ mod tests {
         let _ = stream.write_all(resp.as_bytes()).await;
     }
 
+    async fn write_sse_tool_call<W: tokio::io::AsyncWrite + Unpin>(stream: &mut W, id: &str, name: &str, args: &str) {
+        use tokio::io::AsyncWriteExt;
+        let event1 = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":args}}]},"finish_reason":null}]});
+        let event2 = json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]});
+        let sse_body = format!("data: {event1}\n\ndata: {event2}\n\ndata: [DONE]\n\n");
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse_body}",
+            sse_body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+    }
+
     #[tokio::test]
     async fn context_overflow_without_context_window_compacts_and_retries_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1476,6 +1495,7 @@ mod tests {
         let host = Arc::new(MockOverflowHost {
             base_url: format!("http://127.0.0.1:{port}/v1"),
             window: None, // UNSET context window
+            max_steps: None,
         });
 
         let session = Session::new("overflow-session-1".into(), cwd.clone(), host, peer, "mock-model".into(), Mode::Default);
@@ -1540,6 +1560,7 @@ mod tests {
         let host = Arc::new(MockOverflowHost {
             base_url: format!("http://127.0.0.1:{port}/v1"),
             window: None,
+            max_steps: None,
         });
 
         let session = Session::new("overflow-session-2".into(), cwd.clone(), host, peer, "mock-model".into(), Mode::Default);
@@ -1591,6 +1612,7 @@ mod tests {
         let host = Arc::new(MockOverflowHost {
             base_url: format!("http://127.0.0.1:{port}/v1"),
             window: None,
+            max_steps: None,
         });
 
         let session = Session::new("overflow-session-3".into(), cwd.clone(), host, peer, "mock-model".into(), Mode::Default);
@@ -1680,6 +1702,7 @@ mod tests {
         let host = Arc::new(MockOverflowHost {
             base_url: format!("http://127.0.0.1:{port}/v1"),
             window: None,
+            max_steps: None,
         });
 
         let session = Session::new("overflow-session-4".into(), cwd.clone(), host, peer, "mock-model".into(), Mode::Default);
@@ -1692,6 +1715,54 @@ mod tests {
         assert_eq!(tool_permission_count.load(Ordering::SeqCst), 1, "tool was executed exactly once across the turn");
         assert_eq!(std::fs::read_to_string(cwd.join("output.txt")).unwrap(), "hello");
 
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[tokio::test]
+    async fn the_step_budget_is_shown_only_near_the_cap() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cap = 12usize;
+        let bodies = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let save = bodies.clone();
+
+        let server = tokio::spawn(async move {
+            for i in 0..cap {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (headers, body) = read_http_request(&mut sock).await;
+                assert!(!headers.is_empty());
+                save.lock().await.push(body);
+                let args = json!({"todos":[{"content":format!("step {i}"),"status":"in_progress","activeForm":"stepping"}]}).to_string();
+                write_sse_tool_call(&mut sock, &format!("call_{i}"), "TodoWrite", &args).await;
+            }
+        });
+
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (peer, mut incoming) = crate::rpc::connect(a, b);
+        tokio::spawn(async move {
+            while let Some(msg) = incoming.recv().await {
+                if let crate::rpc::Incoming::Request { reply, .. } = msg {
+                    reply.send(Ok(json!({"outcome": {"outcome": "selected", "optionId": "allow"}})));
+                }
+            }
+        });
+
+        let cwd = std::env::temp_dir().join(format!("pb-step-budget-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let host = Arc::new(MockOverflowHost { base_url: format!("http://127.0.0.1:{port}/v1"), window: None, max_steps: Some(cap) });
+        let session = Session::new("step-budget-session".into(), cwd.clone(), host, peer, "mock-model".into(), Mode::Default);
+        let prompt = json!([{"type": "text", "text": "keep working"}]);
+        let result = run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap();
+        assert_eq!(result.stop_reason, "max_turn_requests");
+
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), cap);
+        // Request i has used i steps, so left = cap - i, and the note starts once 10 are left (i = 2).
+        for (i, body) in bodies.iter().enumerate() {
+            let shown = body.contains("steps left in this turn");
+            assert_eq!(shown, i >= 2, "request {i}: shown = {shown}");
+        }
         let _ = server.await;
         let _ = std::fs::remove_dir_all(&cwd);
     }
