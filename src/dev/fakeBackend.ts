@@ -1335,14 +1335,16 @@ export function install() {
               ? "claude_login"
               : i.kind === "openai_responses" && i.authMode === "grok_login"
                 ? "grok_login"
-                : i.kind === "gemini" && i.authMode === "antigravity_login"
-                  ? "antigravity_login"
-                  : "api_key";
+                : i.kind === "openai_responses" && i.authMode === "chatgpt_login"
+                  ? "chatgpt_login"
+                  : i.kind === "gemini" && i.authMode === "antigravity_login"
+                    ? "antigravity_login"
+                    : "api_key";
           const claudeConfigDir = authMode === "claude_login" ? i.claudeConfigDir?.trim() || null : null;
           const grokHome = authMode === "grok_login" ? i.grokHome?.trim() || null : null;
           const geminiHome = authMode === "antigravity_login" ? i.geminiHome?.trim() || null : null;
           Object.assign(x, { name: i.name, kind: i.kind, baseUrl: i.baseUrl, authMode, claudeConfigDir, grokHome, geminiHome });
-          if (authMode === "claude_login" || authMode === "grok_login" || authMode === "antigravity_login") x.hasKey = false;
+          if (authMode === "claude_login" || authMode === "grok_login" || authMode === "antigravity_login" || authMode === "chatgpt_login") x.hasKey = false;
           else if (i.apiKey !== undefined) x.hasKey = i.apiKey !== "";
           return { ...x };
         }
@@ -1363,6 +1365,28 @@ export function install() {
         case "discover_models":
           await sleep(300);
           return [["gpt-demo-mini", 128000], ["gpt-demo-large", 400000], ["claude-demo", null]].map(([x, c]) => ({ id: x as string, displayName: x as string, contextWindow: c as number | null }));
+        // Desktop-only ChatGPT plan commands: the web dev build answers them like the window would.
+        case "chatgpt_status":
+          return { providerId: a.providerId as string, registration: true, signedIn: true };
+        case "chatgpt_sign_in_begin":
+          return { providerId: a.providerId as string, registration: true, signedIn: false };
+        case "chatgpt_sign_in_wait":
+          await sleep(200);
+          return { providerId: a.providerId as string, registration: true, signedIn: true };
+        case "chatgpt_sign_in_cancel":
+          return null;
+        case "chatgpt_sign_out":
+          return "Signed out of ChatGPT on this computer. OpenAI accepted the sign-out. Signing out in Patchbay alone does not remove Patchbay's access to your ChatGPT plan.";
+        case "chatgpt_discover_models":
+          await sleep(300);
+          return [["gpt-plan-mini", 128000], ["gpt-plan-large", 400000]].map(([x, c]) => ({ id: x as string, displayName: x as string, contextWindow: c as number | null }));
+        case "chatgpt_use_other_account": {
+          const old = db.providers.find((q) => q.id === a.providerId);
+          if (!old) throw new Error("provider not found");
+          const p: Provider = { ...old, id: id(), hasKey: false };
+          db.providers.push(p);
+          return { ...p };
+        }
         case "list_models": return db.models;
         case "save_model": {
           const i = a.input as Partial<Model> & { providerId: string; modelId: string };

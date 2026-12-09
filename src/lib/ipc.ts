@@ -6,7 +6,7 @@ import { isDesktopApp, isRemoteApp } from "./platform";
 import type { CodeLive } from "./sessionLive";
 
 export type ProviderKind = "openai_chat" | "openai_responses" | "anthropic" | "gemini";
-export type AuthMode = "api_key" | "claude_login" | "grok_login" | "antigravity_login";
+export type AuthMode = "api_key" | "claude_login" | "grok_login" | "antigravity_login" | "chatgpt_login";
 
 /** Names of a provider's extra headers and query parameters. Values never leave the backend. */
 export interface ProviderExtraNames {
@@ -33,6 +33,13 @@ export interface Provider {
   grokHome?: string | null;
   /** For Antigravity login: the Gemini home whose login to use (null: $GEMINI_HOME, else ~/.gemini). */
   geminiHome?: string | null;
+}
+
+export interface ChatGptStatus {
+  providerId: string;
+  /** False for a provider row synced from another computer: not signed in here. */
+  registration: boolean;
+  signedIn: boolean;
 }
 
 /** USD per 1M tokens. */
@@ -1399,11 +1406,23 @@ export const api = {
     grokHome?: string;
     geminiHome?: string;
   }) => invoke<Provider>("save_provider", { input }),
-  deleteProvider: (id: string) => invoke<void>("delete_provider", { id }),
+  /** Returns the ChatGPT sign-out text when the provider had one, else null. */
+  deleteProvider: (id: string) => invoke<string | null>("delete_provider", { id }),
   providerExtras: (id: string) => invoke<ProviderExtraNames>("provider_extras", { id }),
   setProviderExtras: (id: string, headers: ProviderExtraEntry[], query: ProviderExtraEntry[]) =>
     invoke<ProviderExtraNames>("set_provider_extras", { id, headers, query }),
   discoverModels: (providerId: string) => invoke<DiscoveredModel[]>("discover_models", { providerId }),
+  /** Desktop-only ChatGPT plan commands: never served to a browser, the CLI, the phone or the mesh. */
+  chatgptStatus: (providerId: string) => invoke<ChatGptStatus>("chatgpt_status", { providerId }),
+  /** Opens the browser itself; the authorization URL never crosses to the webview. */
+  chatgptSignInBegin: (providerId: string) => invoke<ChatGptStatus>("chatgpt_sign_in_begin", { providerId }),
+  /** Waits for the browser callback; returns status only. */
+  chatgptSignInWait: (providerId: string) => invoke<ChatGptStatus>("chatgpt_sign_in_wait", { providerId }),
+  chatgptSignInCancel: () => invoke<void>("chatgpt_sign_in_cancel"),
+  chatgptSignOut: (providerId: string) => invoke<string>("chatgpt_sign_out", { providerId }),
+  chatgptDiscoverModels: (providerId: string) => invoke<DiscoveredModel[]>("chatgpt_discover_models", { providerId }),
+  /** A3: a new provider row with a new registration; the old row and its sessions are untouched. */
+  chatgptUseOtherAccount: (providerId: string) => invoke<Provider>("chatgpt_use_other_account", { providerId }),
   listModels: () => invoke<Model[]>("list_models"),
   saveModel: (input: {
     id?: string;
