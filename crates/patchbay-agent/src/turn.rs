@@ -29,6 +29,8 @@ pub(crate) const MAX_CUT_OFF_CONTINUES: usize = 3;
 /// Replies in a row that a hosted tool paused (Anthropic's `pause_turn`) that a turn picks up again
 /// before it stops. Each pause is one more stretch of server-side searching.
 pub(crate) const MAX_PAUSE_CONTINUES: usize = 5;
+/// Steps left in a turn when the model is first told how many remain.
+const STEP_WARNING: usize = 10;
 
 /// Whether the provider paused a reply to run a hosted tool longer (Anthropic's `pause_turn`). The
 /// reply is not an answer: the next request sends it back as it is, with no new user message, and
@@ -482,7 +484,9 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
         let mc = session.model_client(&model_id).await?;
         // Checked at the top so every way of going on (tool results, a cut-off reply, a Stop hook)
         // counts. The cap follows the model in use: a plan-guarded one has none unless set.
-        if step - round_start >= settings.limits.steps(mc.plan_guarded) {
+        let cap = settings.limits.steps(mc.plan_guarded);
+        let used = step - round_start;
+        if used >= cap {
             return Ok(TurnResult { stop_reason: "max_turn_requests", usage: totals });
         }
         let percent = mc
@@ -498,7 +502,16 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
             }
             session.text_chunk("agent_thought_chunk", &format!("Could not compact the conversation: {e}\n"));
         }
-        let messages = session.state.lock().await.messages.clone();
+        let mut messages = session.state.lock().await.messages.clone();
+        // Near the cap, say how much is left so the model can finish inside it. Not stored: it
+        // describes this turn only.
+        let left = cap.saturating_sub(used);
+        if left <= STEP_WARNING {
+            let note = session
+                .prompts()
+                .msg("step_budget_low", &[("remaining", &left.to_string()), ("steps", &cap.to_string())]);
+            messages.push(Message::user(prompt::reminder(&note)));
+        }
         let (registry, request) = build_request(&session, &mc, &model_id, mode, messages).await;
 
         let mut streamed = String::new();
@@ -1490,12 +1503,19 @@ mod tests {
     struct MockOverflowHost {
         base_url: String,
         window: Option<u64>,
+        max_steps: Option<usize>,
     }
 
     #[async_trait::async_trait]
     impl crate::host::Host for MockOverflowHost {
         fn models(&self) -> Vec<crate::host::ModelInfo> {
             vec![crate::host::ModelInfo { id: "mock-model".into(), name: "Mock".into(), effort: None }]
+        }
+        fn settings(&self) -> crate::host::Settings {
+            crate::host::Settings {
+                limits: crate::host::Limits { max_steps: self.max_steps, ..Default::default() },
+                ..Default::default()
+            }
         }
         async fn model_client(&self, _model_id: &str) -> Result<crate::host::ModelClient, String> {
             let mut cfg = patchbay_llm::Config::new(patchbay_llm::WireFormat::ChatCompletions, &self.base_url, "mock-model");
@@ -1583,6 +1603,18 @@ mod tests {
         let _ = stream.write_all(resp.as_bytes()).await;
     }
 
+    async fn write_sse_tool_call<W: tokio::io::AsyncWrite + Unpin>(stream: &mut W, id: &str, name: &str, args: &str) {
+        use tokio::io::AsyncWriteExt;
+        let event1 = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":args}}]},"finish_reason":null}]});
+        let event2 = json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]});
+        let sse_body = format!("data: {event1}\n\ndata: {event2}\n\ndata: [DONE]\n\n");
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse_body}",
+            sse_body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+    }
+
     #[tokio::test]
     async fn context_overflow_without_context_window_compacts_and_retries_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1631,6 +1663,7 @@ mod tests {
         let host = Arc::new(MockOverflowHost {
             base_url: format!("http://127.0.0.1:{port}/v1"),
             window: None, // UNSET context window
+            max_steps: None,
         });
 
         let session = Session::new("overflow-session-1".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
@@ -1695,6 +1728,7 @@ mod tests {
         let host = Arc::new(MockOverflowHost {
             base_url: format!("http://127.0.0.1:{port}/v1"),
             window: None,
+            max_steps: None,
         });
 
         let session = Session::new("overflow-session-2".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
@@ -1747,6 +1781,7 @@ mod tests {
         let host = Arc::new(MockOverflowHost {
             base_url: format!("http://127.0.0.1:{port}/v1"),
             window: None,
+            max_steps: None,
         });
 
         let session = Session::new("overflow-session-3".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
@@ -1836,6 +1871,7 @@ mod tests {
         let host = Arc::new(MockOverflowHost {
             base_url: format!("http://127.0.0.1:{port}/v1"),
             window: None,
+            max_steps: None,
         });
 
         let session = Session::new("overflow-session-4".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
@@ -1850,6 +1886,52 @@ mod tests {
 
         let _ = server.await;
         let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[tokio::test]
+    async fn the_step_budget_is_shown_only_near_the_cap() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cap = 12usize;
+        let bodies = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let save = bodies.clone();
+
+        let server = tokio::spawn(async move {
+            for i in 0..cap {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (headers, body) = read_http_request(&mut sock).await;
+                assert!(!headers.is_empty());
+                save.lock().await.push(body);
+                let args = json!({"todos":[{"content":format!("step {i}"),"status":"in_progress","activeForm":"stepping"}]}).to_string();
+                write_sse_tool_call(&mut sock, &format!("call_{i}"), "TodoWrite", &args).await;
+            }
+        });
+
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (peer, mut incoming) = crate::rpc::connect(a, b);
+        tokio::spawn(async move {
+            while let Some(msg) = incoming.recv().await {
+                if let crate::rpc::Incoming::Request { reply, .. } = msg {
+                    reply.send(Ok(json!({"outcome": {"outcome": "selected", "optionId": "allow"}})));
+                }
+            }
+        });
+
+        let cwd = crate::test_dir::TestDir::new("step-budget");
+        let host = Arc::new(MockOverflowHost { base_url: format!("http://127.0.0.1:{port}/v1"), window: None, max_steps: Some(cap) });
+        let session = Session::new("step-budget-session".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
+        let prompt = json!([{"type": "text", "text": "keep working"}]);
+        let result = run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap();
+        assert_eq!(result.stop_reason, "max_turn_requests");
+
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), cap);
+        // Request i has used i steps, so left = cap - i, and the note starts once 10 are left (i = 2).
+        for (i, body) in bodies.iter().enumerate() {
+            let shown = body.contains("steps left in this turn");
+            assert_eq!(shown, i >= 2, "request {i}: shown = {shown}");
+        }
+        let _ = server.await;
     }
 
     /// A host for the repeat-limit tests: the mock server, with a limit of two identical calls.
