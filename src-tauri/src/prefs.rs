@@ -23,6 +23,7 @@ pub const SYNCED: &[&str] = &[
     "chatWebSearch",
     "defaultAgent",
     "autoArchiveDays",
+    "textToolCallNotice",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -51,6 +52,9 @@ pub struct Preferences {
     pub group_by_project: bool,
     /// Code sidebar: group sessions by team at the top of the sidebar.
     pub group_by_team: bool,
+    /// Code: under a reply that ended with tool-call markup the model wrote as text (so it never
+    /// ran), show a notice with a Retry action. On by default.
+    pub text_tool_call_notice: bool,
 
     // ---- Chat ----
     /// Copied into each new conversation; editable per conversation afterwards.
@@ -70,6 +74,9 @@ pub struct Preferences {
     pub read_aloud_rate: String,
     /// Speak each new finished reply while its chat or session is on screen.
     pub read_aloud_listen: bool,
+    /// Phone dictation: send the message as soon as the button is released, instead of leaving the
+    /// transcript in the box to check first.
+    pub dictation_auto_send: bool,
     /// OpenAI-compatible `POST /v1/audio/speech` base URL, used when no provider is chosen.
     pub read_aloud_server_url: String,
     /// Speech model name (`tts-1`, a local server's model, …). Empty means `tts-1`.
@@ -173,8 +180,19 @@ pub struct AgentEngine {
     pub request_retries: Option<u32>,
     /// Give up on a reply stream silent this long, in seconds (default 180).
     pub idle_timeout_secs: Option<u32>,
+    /// Give up on a request whose server has sent nothing this long, in seconds: the time it takes
+    /// to read the prompt. Default: the idle timeout, or 900 for a server on the local network.
+    pub first_byte_timeout_secs: Option<u32>,
     /// Shell commands time out after this many seconds unless the agent asks for longer (default 120).
     pub shell_timeout_secs: Option<u32>,
+    /// Stop a turn whose model repeats the same tool call (same tool, same input) this many times
+    /// in a row; it gets a warning one call earlier. `None` = off.
+    pub repeat_call_limit: Option<u32>,
+    /// Keep the start of every request the same for the whole session, so a local server's prompt
+    /// cache keeps matching: the date stays the session's first, and plan mode keeps every tool
+    /// listed (refusing the ones that change things) and says so in the conversation instead of
+    /// the system prompt.
+    pub stable_prefix: bool,
 }
 
 /// Stop agent turns once a plan usage window reaches `percent`. Claude's default is on; Cursor's
@@ -231,6 +249,7 @@ impl Default for Preferences {
             title_bar: "system".into(),
             group_by_project: false,
             group_by_team: false,
+            text_tool_call_notice: true,
             default_system_prompt: String::new(),
             expand_reasoning: false,
             generate_titles: true,
@@ -239,6 +258,7 @@ impl Default for Preferences {
             read_aloud_voice: String::new(),
             read_aloud_rate: "normal".into(),
             read_aloud_listen: false,
+            dictation_auto_send: false,
             read_aloud_server_url: String::new(),
             read_aloud_server_model: String::new(),
             read_aloud_server_voice: String::new(),
@@ -437,6 +457,10 @@ mod tests {
         assert_eq!(p.icon_size, "medium");
         assert_eq!(p.read_aloud_engine, "auto");
         assert!(!p.read_aloud_listen);
+        assert!(!p.dictation_auto_send, "dictation leaves the transcript to check by default");
+        let on: Preferences = serde_json::from_str(r#"{"dictationAutoSend":true}"#).unwrap();
+        assert!(on.dictation_auto_send);
+        assert_eq!(serde_json::to_value(&on).unwrap()["dictationAutoSend"], true);
         assert!(p.background_summaries);
         assert!(p.generate_titles);
         assert!(!p.group_by_project);

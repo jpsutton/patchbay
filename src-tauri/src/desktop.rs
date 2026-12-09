@@ -11,10 +11,14 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
+use crate::chatgpt_auth;
+
 pub const QUICK: &str = "quick";
 /// Main window events: `tray://new-chat`, `quick://prompt` (payload: the text),
 /// `notification://open` (payload: the `open` extra of the clicked notification).
 pub const EV_NEW_CHAT: &str = "tray://new-chat";
+/// Opens the Scheduled page in the local window (tray item; see `scheduler::EV_CHANGED`).
+pub const EV_SCHEDULED_OPEN: &str = "scheduled://open";
 pub const EV_QUICK_PROMPT: &str = "quick://prompt";
 pub const EV_NOTIFICATION_OPEN: &str = "notification://open";
 pub const EV_DEEP_LINK_SESSION: &str = "deep-link://session";
@@ -303,10 +307,11 @@ pub fn build_tray(app: &AppHandle) -> Result<()> {
     let show = MenuItem::with_id(app, "show", "Show Patchbay", true, None::<&str>)?;
     let new_win = MenuItem::with_id(app, "new-window", "New window", true, None::<&str>)?;
     let new_chat = MenuItem::with_id(app, "new-chat", "New chat", true, None::<&str>)?;
+    let scheduled = MenuItem::with_id(app, "scheduled", "Scheduled tasks…", true, None::<&str>)?;
     let quick = MenuItem::with_id(app, "quick", "Quick entry…", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&show, &new_win, &new_chat, &quick, &sep, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &new_win, &new_chat, &scheduled, &quick, &sep, &quit])?;
     let mut builder = TrayIconBuilder::with_id("main")
         .tooltip("Patchbay")
         .menu(&menu)
@@ -323,6 +328,12 @@ pub fn build_tray(app: &AppHandle) -> Result<()> {
                 show_main(app);
                 if let Some(target) = active_normal_window(app) {
                     let _ = app.emit_to(target.label(), EV_NEW_CHAT, ());
+                }
+            }
+            "scheduled" => {
+                show_main(app);
+                if let Some(target) = active_normal_window(app) {
+                    let _ = app.emit_to(target.label(), EV_SCHEDULED_OPEN, ());
                 }
             }
             "quick" => toggle_quick(app),
@@ -435,6 +446,8 @@ fn resolve_mentioned(path: &str, cwd: Option<&str>) -> Option<std::path::PathBuf
 
 /// Something the OS would run rather than show: an executable file, a Windows script or
 /// installer, or a macOS app bundle. Agents write these too, so a click reveals them instead.
+/// Also a file that makes Windows connect to a share or host NAMED IN ITS CONTENT when it is opened
+/// (the same credential theft as a UNC path, through the file instead: `SHARE_CONNECTING`).
 fn runs_when_opened(p: &std::path::Path, meta: &std::fs::Metadata) -> bool {
     let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     if meta.is_dir() {
@@ -451,7 +464,28 @@ fn runs_when_opened(p: &std::path::Path, meta: &std::fs::Metadata) -> bool {
         ext.as_str(),
         "exe" | "bat" | "cmd" | "com" | "ps1" | "vbs" | "vbe" | "js" | "jse" | "wsf" | "wsh" | "msi" | "msc"
             | "scr" | "lnk" | "url" | "hta" | "cpl" | "reg" | "desktop" | "command" | "jar"
-    )
+    ) || SHARE_CONNECTING.contains(&ext.as_str())
+}
+
+/// Extensions whose file names a share or host inside it, which the default app or the shell then
+/// connects to, sending the user's credentials (the forced-authentication set, `ntlm_theft`):
+/// `search-ms` (the location it opens),
+/// `theme` / `themepack` (wallpaper and style paths), `rdp` (the host), `application` / `appref-ms`
+/// (ClickOnce: fetches and runs from a URL), `jnlp` (Java Web Start, same), and the playlists
+/// `m3u` / `m3u8` / `asx` / `wax` / `wvx` / `wmx` (entries the player fetches). Revealed, not opened.
+const SHARE_CONNECTING: &[&str] = &[
+    "search-ms", "theme", "themepack", "rdp", "application", "appref-ms", "jnlp", "m3u", "m3u8", "asx", "wax", "wvx", "wmx",
+];
+
+/// Files whose icon the shell fetches when it merely DRAWS the folder holding them, so even revealing
+/// one can make Windows connect to the share the file names: `lnk`, `url`, `scf` (IconFile),
+/// `library-ms`, `searchconnector-ms`. A click copies the path instead of opening or revealing.
+const COPY_ONLY: &[&str] = &["lnk", "url", "scf", "library-ms", "searchconnector-ms"];
+
+/// Whether `p` (the resolved path) is one of [`COPY_ONLY`], by extension, case-insensitively.
+fn copy_only(p: &std::path::Path) -> bool {
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    COPY_ONLY.contains(&ext.as_str())
 }
 
 /// Whether a path mentioned in a session's transcript exists on this computer, so the view only
@@ -506,7 +540,41 @@ fn plan_open_with(path: &str, cwd: Option<&str>, links: &dyn patchbay_agent::Lin
         return Some(ClickPlan::Copy(path.to_string()));
     }
     let p = resolve_mentioned(path, cwd)?;
-    Some(if patchbay_agent::foreign_target_with(home, &p, links) { ClickPlan::Copy(path.to_string()) } else { ClickPlan::Open(p) })
+    if patchbay_agent::foreign_target_with(home, &p, links) {
+        return Some(ClickPlan::Copy(path.to_string()));
+    }
+    // Resolve the links ONCE and open what that gave, not the path that was judged: an opener that
+    // follows links would otherwise follow whatever the link points at by then (a link flipped to
+    // another machine's share between this check and the open). The resolved path is judged again,
+    // and its extension is what `runs_when_opened` sees, not the link's name. A share found on the
+    // way gives `None` before it is touched. Residual: a folder on the path swapped for a link after
+    // this returns is still followed by the opener (needs write access to that folder).
+    Some(match patchbay_agent::resolve_for_open(&p) {
+        Some(real) if copy_only(&real) => ClickPlan::Copy(path.to_string()),
+        Some(real) if !patchbay_agent::foreign_target_with(home, &real, links) => ClickPlan::Open(opener_path(real)),
+        _ => ClickPlan::Copy(path.to_string()),
+    })
+}
+
+/// A resolved path in the form the shell opens reliably: canonicalizing on Windows gives `\\?\C:\x`, which
+/// ShellExecute and the folder-reveal call handle badly, so a verbatim DRIVE path goes back to `C:\x`
+/// (when it is short enough to need no verbatim form). `\\?\UNC\...` and every other shape stay as they
+/// are. Judged first, in the verbatim form; the plain form names the same file.
+fn opener_path(p: std::path::PathBuf) -> std::path::PathBuf {
+    let text = p.to_string_lossy();
+    let Some(rest) = text.strip_prefix(r"\\?\") else { return p };
+    let b = rest.as_bytes();
+    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
+    // Win32 normalizes a plain path (trailing dots and spaces dropped, device names like `NUL`), a
+    // verbatim one it does not: strip only when no component would change, so the plain form names
+    // the same file and `runs_when_opened` judged that file.
+    let invariant = rest.get(3..).unwrap_or("").split('\\').all(|c| {
+        let stem = c.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+        let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+            || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit());
+        !device && !c.ends_with('.') && !c.ends_with(' ')
+    });
+    if drive && invariant && rest.len() < 260 { std::path::PathBuf::from(rest) } else { p }
 }
 
 /// What a click did, for the toast the page shows.
@@ -523,6 +591,32 @@ trait ClickOps {
     fn copy(&mut self, text: &str) -> anyhow::Result<()>;
     /// Look at the path (it may run) and open it, or reveal it in the file manager.
     fn open(&mut self, p: &std::path::Path) -> anyhow::Result<()>;
+    /// Whether the folder the file manager would draw for `open(p)` holds a file that makes Windows
+    /// connect to another machine (`folder_scan`); the click then copies instead. Nothing is refused
+    /// by default, so only Windows' real click asks.
+    fn folder_refused(&mut self, _p: &std::path::Path) -> bool {
+        false
+    }
+    /// Whether the folder `dir`, as the file manager would draw it, is refused (the scan
+    /// `folder_refused` asks, for a folder already known).
+    fn dir_refused(&mut self, _dir: &std::path::Path) -> bool {
+        false
+    }
+    /// Show `p` selected in its folder in the file manager.
+    fn reveal(&mut self, p: &std::path::Path) -> anyhow::Result<()>;
+}
+
+/// The folder the file manager draws when `p` is opened or revealed: `p` itself when it is a folder,
+/// the folder holding it when it is revealed instead of opened (`runs_when_opened`), and none when a
+/// plain file goes to its default app and no folder is drawn.
+fn rendered_folder(p: &std::path::Path, meta: &std::fs::Metadata) -> Option<std::path::PathBuf> {
+    if meta.is_dir() {
+        Some(p.to_path_buf())
+    } else if runs_when_opened(p, meta) {
+        p.parent().map(std::path::Path::to_path_buf)
+    } else {
+        None
+    }
 }
 
 /// The click: a network location or device path is copied as written (no filesystem or network
@@ -530,9 +624,37 @@ trait ClickOps {
 fn click(path: &str, cwd: Option<&str>, ops: &mut impl ClickOps) -> anyhow::Result<ClickDone> {
     match plan_open(path, cwd).ok_or_else(|| anyhow!("{path} is relative and has no folder"))? {
         ClickPlan::Open(p) => {
+            // Explorer draws the whole folder, and a planted file in it can name a share: copy instead.
+            if ops.folder_refused(&p) {
+                ops.copy(path)?;
+                return Ok(ClickDone::Copied);
+            }
             ops.open(&p)?;
             Ok(ClickDone::Opened)
         }
+        ClickPlan::Copy(text) => {
+            ops.copy(&text)?;
+            Ok(ClickDone::Copied)
+        }
+    }
+}
+
+/// Show a path in the file manager (the folder holding it is what gets drawn). Decided exactly as a
+/// click is: the same plan (`plan_open`: a network location, or a file of a copy-only type once its
+/// links are followed, is copied as written), then the same scan, asked about the PARENT folder. A
+/// path with no parent (a drive root, `/`) is copied: there is no folder to scan or to show it in.
+fn reveal(path: &str, cwd: Option<&str>, ops: &mut impl ClickOps) -> anyhow::Result<ClickDone> {
+    match plan_open(path, cwd).ok_or_else(|| anyhow!("{path} is relative and has no folder"))? {
+        ClickPlan::Open(p) => match p.parent().filter(|d| !d.as_os_str().is_empty()) {
+            Some(dir) if !ops.dir_refused(dir) => {
+                ops.reveal(&p)?;
+                Ok(ClickDone::Opened)
+            }
+            _ => {
+                ops.copy(path)?;
+                Ok(ClickDone::Copied)
+            }
+        },
         ClickPlan::Copy(text) => {
             ops.copy(&text)?;
             Ok(ClickDone::Copied)
@@ -546,6 +668,33 @@ impl ClickOps for RealClick<'_> {
     fn copy(&mut self, text: &str) -> anyhow::Result<()> {
         use tauri_plugin_clipboard_manager::ClipboardExt;
         self.0.clipboard().write_text(text.to_string())?;
+        Ok(())
+    }
+
+    fn folder_refused(&mut self, p: &std::path::Path) -> bool {
+        if !cfg!(windows) {
+            return false;
+        }
+        // No metadata: `open` fails the same way next, so nothing is drawn.
+        let Some(dir) = std::fs::metadata(p).ok().and_then(|m| rendered_folder(p, &m)) else { return false };
+        self.dir_refused(&dir)
+    }
+
+    fn dir_refused(&mut self, dir: &std::path::Path) -> bool {
+        if !cfg!(windows) {
+            return false;
+        }
+        match crate::folder_scan::refuse_reason(dir) {
+            Some(why) => {
+                tracing::warn!("not revealing: {why}");
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn reveal(&mut self, p: &std::path::Path) -> anyhow::Result<()> {
+        tauri_plugin_opener::reveal_item_in_dir(p)?;
         Ok(())
     }
 
@@ -568,6 +717,14 @@ async fn open_local_path(app: tauri::AppHandle, path: String, cwd: Option<String
     Ok(click(&path, cwd.as_deref(), &mut RealClick(&app))?)
 }
 
+/// Show a mentioned file or folder in the file manager (the folder holding it is drawn). The same rules
+/// as a click: a network location, a copy-only type or a folder the scan refuses is copied to the
+/// clipboard instead (`Copied`), never revealed. The only way the app reveals a path.
+#[tauri::command]
+async fn reveal_local_path(app: tauri::AppHandle, path: String, cwd: Option<String>) -> crate::CmdResult<ClickDone> {
+    Ok(reveal(&path, cwd.as_deref(), &mut RealClick(&app))?)
+}
+
 // ---------------- updates ----------------
 
 /// A newer release, found by `update_check` and kept until `update_install` applies it.
@@ -580,6 +737,24 @@ struct UpdateInfo {
     notes: Option<String>,
 }
 
+/// Offer a release only when it is strictly newer than the running build — never an equal or
+/// older one (pb-20261205-09). Same rule as the updater's default; pinned here so a config or
+/// plugin change cannot turn it into a downgrade offer.
+fn is_upgrade<V: PartialOrd>(current: &V, remote: &V) -> bool {
+    remote > current
+}
+
+/// False for builds that update through a package manager (.deb, .rpm, Arch): their check finds
+/// nothing, which the UI must not report as "up to date".
+fn can_self_update() -> bool {
+    !(cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_none())
+}
+
+#[tauri::command]
+fn update_supported() -> bool {
+    can_self_update()
+}
+
 /// Ask the release feed (`plugins.updater` in tauri.conf.json) for a newer version. Only builds
 /// that can replace themselves look: the macOS app, the Windows installers and the AppImage.
 /// .deb, .rpm and Arch installs update through their package manager.
@@ -589,10 +764,15 @@ async fn update_check(
     pending: tauri::State<'_, PendingUpdate>,
 ) -> crate::CmdResult<Option<UpdateInfo>> {
     use tauri_plugin_updater::UpdaterExt;
-    if cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_none() {
+    if !can_self_update() {
         return Ok(None);
     }
-    let update = app.updater()?.check().await?;
+    let update = app
+        .updater_builder()
+        .version_comparator(|current, remote| is_upgrade(&current, &remote.version))
+        .build()?
+        .check()
+        .await?;
     let info = update.as_ref().map(|u| UpdateInfo { version: u.version.clone(), notes: u.body.clone() });
     *pending.0.lock().await = update;
     Ok(info)
@@ -698,7 +878,7 @@ fn quit_status_pending(showing: bool, after: Option<QuitAfter>) -> bool {
 /// (ExitRequested), and the updater's restart (gated before `request_restart`).
 fn begin_quit(app: &AppHandle, after: QuitAfter) {
     let state = app.try_state::<crate::AppState>();
-    let active = state.as_ref().map(|s| s.code.busy_sessions().len()).unwrap_or(0);
+    let active = state.as_ref().map(|s| crate::scheduler::cut_off_by_quit(s).len()).unwrap_or(0);
     let flow = app.state::<QuitFlow>();
     let plan = {
         let g = flow.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -798,8 +978,7 @@ fn quit_wait_status(app: AppHandle) -> serde_json::Value {
     let active: Vec<serde_json::Value> = app
         .try_state::<crate::AppState>()
         .map(|s| {
-            s.code
-                .busy_sessions()
+            crate::scheduler::cut_off_by_quit(&s)
                 .into_iter()
                 .map(|id| {
                     let title = s
@@ -835,6 +1014,281 @@ fn quit_cancel(app: AppHandle) {
     let _ = app.emit("quit://cancelled", ());
 }
 
+// ---------------- ChatGPT plan sign-in (pb-20261121-04, PR C) ----------------
+//
+// Every command here is a desktop-only `#[tauri::command]`, registered in `invoke_handler` below and NOT in
+// `crate::api::COMMANDS`: no web, socket, phone, mesh or daemon path can reach a sign-in, sign-out, status or
+// model list. They never run inside `api::call`, so the B2 caller task_local is unset there; that is fine
+// because none of them prompts a session.
+
+/// One ChatGPT sign-in at a time per data folder (A6): a second begin cancels the first listener.
+#[derive(Default)]
+struct ChatGptLogin {
+    inner: Mutex<Option<ActiveSignIn>>,
+}
+
+struct ActiveSignIn {
+    id: u64,
+    provider_id: String,
+    cancel: tokio_util::sync::CancellationToken,
+    /// The waiting command holds the sender: dropping it tells a new begin the listener is closed.
+    ended_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    /// The next begin waits on this.
+    ended_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// Taken by the waiting command. `None` while a wait holds it.
+    sign_in: Option<chatgpt_auth::SignIn>,
+    /// The registration this flow began with: the wait refuses if the provider changed it meanwhile.
+    registration: String,
+    auth: std::sync::Arc<dyn crate::chatgpt_fence::AccessToken>,
+}
+
+fn next_sign_in_id() -> u64 {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+const NOT_CHATGPT_PROVIDER: &str =
+    "This provider does not use a ChatGPT sign-in. Choose ChatGPT subscription as its login first.";
+
+/// A sign-in that finished after its provider was deleted or re-pointed: it is ended, not saved.
+const PROVIDER_REMOVED_DURING_SIGN_IN: &str =
+    "This provider was removed while you were signing in. The sign-in was ended; nothing was saved for it.";
+
+/// The provider, if it is a ChatGPT sign-in provider of this data folder. The webview passes only this id.
+fn chatgpt_provider(db: &crate::db::Db, provider_id: &str) -> Result<crate::db::Provider, String> {
+    let (p, _) = db.get_provider(provider_id).map_err(|e| e.to_string())?.ok_or_else(|| "provider not found".to_owned())?;
+    if p.auth_mode != crate::db::AuthMode::ChatgptLogin {
+        return Err(NOT_CHATGPT_PROVIDER.to_owned());
+    }
+    Ok(p)
+}
+
+/// The shared per-registration `Auth` (one instance per data folder), or the not-signed-in text.
+async fn chatgpt_auth(state: &crate::AppState, provider_id: &str) -> Result<std::sync::Arc<dyn crate::chatgpt_fence::AccessToken>, String> {
+    let registration = state
+        .db
+        .chatgpt_registration(provider_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| chatgpt_auth::AuthError::NotSignedIn.to_string())?;
+    crate::chatgpt_fence::registry(&state.data_dir).auth_for(&registration, &state.data_dir).await.map_err(|e| e.to_string())
+}
+
+#[derive(serde::Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct ChatGptStatus {
+    provider_id: String,
+    /// False for a row synced from another computer (or never signed in here): "Not signed in on this computer".
+    registration: bool,
+    signed_in: bool,
+}
+
+async fn chatgpt_status_for(state: &crate::AppState, provider_id: &str) -> Result<ChatGptStatus, String> {
+    chatgpt_provider(&state.db, provider_id)?;
+    if state.db.chatgpt_registration(provider_id).map_err(|e| e.to_string())?.is_none() {
+        return Ok(ChatGptStatus { provider_id: provider_id.to_owned(), registration: false, signed_in: false });
+    }
+    let auth = chatgpt_auth(state, provider_id).await?;
+    Ok(ChatGptStatus { provider_id: provider_id.to_owned(), registration: true, signed_in: auth.is_signed_in() })
+}
+
+/// Start a sign-in and return the browser URL to open (status only crosses to the webview).
+async fn chatgpt_sign_in_begin_for(
+    state: &crate::AppState,
+    flow: &ChatGptLogin,
+    provider_id: &str,
+) -> Result<(ChatGptStatus, String), String> {
+    chatgpt_provider(&state.db, provider_id)?;
+    // A row from another computer has no registration here: the first sign-in makes one, locally only.
+    let registration = match state.db.chatgpt_registration(provider_id).map_err(|e| e.to_string())? {
+        Some(r) => r,
+        None => {
+            let r = chatgpt_auth::new_registration_id();
+            state.db.set_chatgpt_registration(provider_id, Some(&r)).map_err(|e| e.to_string())?;
+            r
+        }
+    };
+    // A6: the previous flow's listener is closed before a new one starts.
+    let old = flow.inner.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(mut old) = old {
+        old.cancel.cancel();
+        old.sign_in.take();
+        // No wait took the sender: it drops here and the receiver resolves at once.
+        old.ended_tx.take();
+        if let Some(ended) = old.ended_rx.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), ended).await;
+        }
+    }
+    let host = chatgpt_auth::host_id(&state.data_dir).map_err(|e| e.to_string())?;
+    // The Auth of the registration THIS flow captured: a second begin must not make the later registration
+    // win, or the completion would sign out the only valid sign-in.
+    let auth = crate::chatgpt_fence::registry(&state.data_dir).auth_for(&registration, &state.data_dir).await.map_err(|e| e.to_string())?;
+    let sign_in = auth.begin_sign_in(&host).await.map_err(|e| e.to_string())?;
+    let url = sign_in.url.clone();
+    let (ended_tx, ended_rx) = tokio::sync::oneshot::channel();
+    *flow.inner.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveSignIn {
+        id: next_sign_in_id(),
+        provider_id: provider_id.to_owned(),
+        cancel: Default::default(),
+        ended_tx: Some(ended_tx),
+        ended_rx: Some(ended_rx),
+        sign_in: Some(sign_in),
+        registration,
+        auth,
+    });
+    Ok((ChatGptStatus { provider_id: provider_id.to_owned(), registration: true, signed_in: false }, url))
+}
+
+/// Wait for the browser callback and finish the sign-in. Returns status only: no token, code, state or verifier.
+async fn chatgpt_sign_in_wait_for(db: &crate::db::Db, flow: &ChatGptLogin, provider_id: &str) -> Result<ChatGptStatus, String> {
+    let (id, cancel, sign_in, auth, ended, registration) = {
+        let mut g = flow.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let a = g.as_mut().ok_or_else(|| "No ChatGPT sign-in is waiting. Start one first.".to_owned())?;
+        if a.provider_id != provider_id {
+            return Err("This ChatGPT sign-in belongs to another provider.".to_owned());
+        }
+        let sign_in = a.sign_in.take().ok_or_else(|| "This ChatGPT sign-in is already being completed.".to_owned())?;
+        (a.id, a.cancel.clone(), sign_in, a.auth.clone(), a.ended_tx.take(), a.registration.clone())
+    };
+    let waited = tokio::select! {
+        r = sign_in.wait() => Some(r),
+        _ = cancel.cancelled() => None,
+    };
+    let outcome = match waited {
+        Some(Ok(cb)) => auth.complete_sign_in(&sign_in, cb).await.map_err(|e| e.to_string()),
+        Some(Err(e)) => Err(e.to_string()),
+        // Cancelled by the user, a new begin or a closing window: PR A's own text for a declined sign-in.
+        None => Err(chatgpt_auth::AuthError::Declined.to_string()),
+    };
+    drop(sign_in);
+    drop(ended);
+    {
+        let mut g = flow.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_some_and(|a| a.id == id) {
+            *g = None;
+        }
+    }
+    outcome?;
+    // The provider may have been deleted or re-pointed while the browser was open: the new sign-in is ended at
+    // once rather than saved for a row that no longer owns it.
+    let still_ours = db.get_provider(provider_id).ok().flatten().is_some_and(|p| p.0.auth_mode == crate::db::AuthMode::ChatgptLogin)
+        && db.chatgpt_registration(provider_id).ok().flatten().as_deref() == Some(registration.as_str());
+    if !still_ours {
+        let out = auth.sign_out().await;
+        if out.unconfirmed > 0 || out.local_failure.is_some() {
+            return Err(format!("This provider was removed while you were signing in. {}", out.message()));
+        }
+        return Err(PROVIDER_REMOVED_DURING_SIGN_IN.to_owned());
+    }
+    Ok(ChatGptStatus { provider_id: provider_id.to_owned(), registration: true, signed_in: auth.is_signed_in() })
+}
+
+fn chatgpt_sign_in_cancel_for(flow: &ChatGptLogin) {
+    let mut g = flow.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(a) = g.as_mut() {
+        a.cancel.cancel();
+        // No waiting command holds the sign-in: drop the listener now (a wait does it when it returns).
+        if a.sign_in.is_some() {
+            a.sign_in.take();
+            a.ended_tx.take();
+            *g = None;
+        }
+    }
+}
+
+async fn chatgpt_sign_out_for(state: &crate::AppState, provider_id: &str) -> Result<String, String> {
+    chatgpt_provider(&state.db, provider_id)?;
+    if state.db.chatgpt_registration(provider_id).map_err(|e| e.to_string())?.is_none() {
+        return Err(chatgpt_auth::AuthError::NotSignedIn.to_string());
+    }
+    let auth = chatgpt_auth(state, provider_id).await?;
+    Ok(auth.sign_out().await.message())
+}
+
+/// List the plan's models: ids and display names only, never a token. Desktop-only and sessionless.
+async fn chatgpt_discover_models_for(state: &crate::AppState, provider_id: &str) -> Result<Vec<crate::providers::DiscoveredModel>, String> {
+    let provider = chatgpt_provider(&state.db, provider_id)?;
+    let registry = crate::chatgpt_fence::registry(&state.data_dir);
+    let bearer = crate::chatgpt_fence::chatgpt_bearer_for_discovery(&registry, &state.db, &state.data_dir, provider_id).await?;
+    let mut cfg = patchbay_llm::Config::new(crate::providers::wire_format(&provider.kind), provider.base_url.clone(), "model-list".to_owned());
+    cfg.max_retries = 0;
+    let client = patchbay_llm::ChatgptClient::new(&cfg).map_err(|e| e.message)?;
+    let models = client.list_models(&bearer, &tokio_util::sync::CancellationToken::new()).await.map_err(|e| e.message)?;
+    Ok(models.into_iter().map(|m| crate::providers::DiscoveredModel { id: m.slug, display_name: m.display_name, context_window: None }).collect())
+}
+
+/// A3/A8: a different account gets a NEW provider row with its own registration. The old row, its keychain
+/// item and its sessions are untouched; nothing is switched in place.
+fn chatgpt_other_account(db: &crate::db::Db, provider_id: &str) -> Result<crate::db::Provider, String> {
+    let old = chatgpt_provider(db, provider_id)?;
+    let id = crate::new_id();
+    let registration = chatgpt_auth::new_registration_id();
+    let p = crate::db::Provider {
+        id: id.clone(),
+        name: old.name,
+        kind: old.kind,
+        base_url: old.base_url,
+        has_key: false,
+        auth_mode: crate::db::AuthMode::ChatgptLogin,
+        claude_config_dir: None,
+        grok_home: None,
+        gemini_home: None,
+    };
+    db.upsert_provider(&p, None).map_err(|e| e.to_string())?;
+    db.set_chatgpt_registration(&id, Some(&registration)).map_err(|e| e.to_string())?;
+    Ok(p)
+}
+
+#[tauri::command]
+async fn chatgpt_status(state: tauri::State<'_, crate::AppState>, provider_id: String) -> Result<ChatGptStatus, String> {
+    chatgpt_status_for(&state, &provider_id).await
+}
+
+#[tauri::command]
+async fn chatgpt_sign_in_begin(
+    app: AppHandle,
+    state: tauri::State<'_, crate::AppState>,
+    flow: tauri::State<'_, ChatGptLogin>,
+    provider_id: String,
+) -> Result<ChatGptStatus, String> {
+    let (status, url) = chatgpt_sign_in_begin_for(&state, &flow, &provider_id).await?;
+    // Opened here, so the authorization URL (which carries the state) never crosses to the webview.
+    if tauri_plugin_opener::OpenerExt::opener(&app).open_url(url, None::<&str>).is_err() {
+        chatgpt_sign_in_cancel_for(&flow);
+        // No URL or OS error text here: either could carry the state.
+        return Err("Could not open the browser for the ChatGPT sign-in. Try again.".to_owned());
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+async fn chatgpt_sign_in_wait(
+    state: tauri::State<'_, crate::AppState>,
+    flow: tauri::State<'_, ChatGptLogin>,
+    provider_id: String,
+) -> Result<ChatGptStatus, String> {
+    chatgpt_sign_in_wait_for(&state.db, &flow, &provider_id).await
+}
+
+#[tauri::command]
+fn chatgpt_sign_in_cancel(flow: tauri::State<'_, ChatGptLogin>) {
+    chatgpt_sign_in_cancel_for(&flow);
+}
+
+#[tauri::command]
+async fn chatgpt_sign_out(state: tauri::State<'_, crate::AppState>, provider_id: String) -> Result<String, String> {
+    chatgpt_sign_out_for(&state, &provider_id).await
+}
+
+#[tauri::command]
+async fn chatgpt_discover_models(state: tauri::State<'_, crate::AppState>, provider_id: String) -> Result<Vec<crate::providers::DiscoveredModel>, String> {
+    chatgpt_discover_models_for(&state, &provider_id).await
+}
+
+#[tauri::command]
+async fn chatgpt_use_other_account(state: tauri::State<'_, crate::AppState>, provider_id: String) -> Result<crate::db::Provider, String> {
+    chatgpt_other_account(&state.db, &provider_id)
+}
+
 fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
     let desktop_only: Box<dyn Fn(tauri::ipc::Invoke) -> bool + Send + Sync> =
         Box::new(tauri::generate_handler![
@@ -844,7 +1298,9 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'stat
             write_text_file,
             local_path_exists,
             open_local_path,
+            reveal_local_path,
             update_check,
+            update_supported,
             update_install,
             quit_proceed,
             quit_cancel,
@@ -852,7 +1308,14 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'stat
             list_native_voices,
             speak_native,
             stop_native,
-            take_pending_deep_link
+            take_pending_deep_link,
+            chatgpt_status,
+            chatgpt_sign_in_begin,
+            chatgpt_sign_in_wait,
+            chatgpt_sign_in_cancel,
+            chatgpt_sign_out,
+            chatgpt_discover_models,
+            chatgpt_use_other_account
         ]);
     move |invoke| {
         if crate::api::COMMANDS.contains(&invoke.message.command()) {
@@ -965,6 +1428,9 @@ fn open_owned(
             Some(rt.inner().enter())
         }
     };
+    // Only the desktop app runs scheduled tasks; `patchbayd` never starts this.
+    #[cfg(not(test))]
+    crate::scheduler::spawn_loop(state.clone());
     if let Err(e) = server::start(state.clone(), events.clone(), &data_dir) {
         tracing::warn!("local command-line tools can't reach this app: {e:#}");
     }
@@ -1010,9 +1476,16 @@ pub fn run() {
         .manage(PendingUpdate::default())
         .manage(PendingDeepLink::default())
         .manage(QuitFlow::default())
+        .manage(ChatGptLogin::default())
         .setup(|app| {
             let handle = app.handle().clone();
-            let (title_bar, quick_entry_shortcut) = match start_backend(&handle, app.path().app_data_dir()?) {
+            let data_dir = app.path().app_data_dir()?;
+            crate::panic_log::set_dir(&data_dir);
+            // The patched tao catches AppKit's NSExceptions in sendEvent: and logs them here
+            // instead of aborting (macOS 27's text-selection affordance assertion).
+            #[cfg(target_os = "macos")]
+            tao::platform::macos::exception::set_handler(crate::panic_log::record_exception);
+            let (title_bar, quick_entry_shortcut) = match start_backend(&handle, data_dir) {
                 Ok(p) => p,
                 Err(message) => {
                     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
@@ -1099,6 +1572,10 @@ pub fn run() {
             }
             // The hidden quick-entry window must not keep the app alive after normal windows close.
             if w.label() != QUICK && matches!(ev, tauri::WindowEvent::Destroyed) {
+                // A closing window tears down a waiting ChatGPT sign-in listener (A6).
+                if let Some(flow) = w.app_handle().try_state::<ChatGptLogin>() {
+                    chatgpt_sign_in_cancel_for(&flow);
+                }
                 let remaining = w
                     .app_handle()
                     .webview_windows()
@@ -1186,7 +1663,7 @@ mod ipc_tests {
 
     #[test]
     fn window_commands_go_through_the_dispatcher() {
-        let dir = std::env::temp_dir().join(format!("pb-ipc-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "ipc");
         let app = mock_builder()
             .invoke_handler(|i| {
                 super::dispatch(i);
@@ -1195,7 +1672,7 @@ mod ipc_tests {
             .build(mock_context(noop_assets()))
             .unwrap();
         let emit: crate::mesh::node::UiSink = std::sync::Arc::new(|_: &str, _: Value| {});
-        app.manage(crate::open_state(dir.clone(), emit).unwrap());
+        app.manage(crate::open_state(dir.to_path_buf(), emit).unwrap());
         let w = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
 
         let p = invoke(&w, "save_prompt", json!({ "name": "Greet", "content": "Say hi" })).unwrap();
@@ -1238,19 +1715,193 @@ mod ipc_tests {
 }
 
 #[cfg(test)]
+mod update_tests {
+    use super::is_upgrade;
+
+    #[test]
+    fn only_a_strictly_newer_release_is_offered() {
+        // (major, minor, patch) orders like the versions the updater compares.
+        assert!(is_upgrade(&(0, 30, 0), &(0, 30, 1)));
+        assert!(is_upgrade(&(0, 29, 9), &(0, 30, 0)));
+        assert!(!is_upgrade(&(0, 30, 0), &(0, 30, 0)), "same version offered");
+        assert!(!is_upgrade(&(0, 30, 1), &(0, 30, 0)), "downgrade offered");
+        assert!(!is_upgrade(&(1, 0, 0), &(0, 99, 99)), "downgrade offered");
+    }
+}
+
+#[cfg(test)]
 mod file_link_tests {
     use super::*;
 
     #[test]
     fn resolves_mentioned_paths() {
-        assert_eq!(resolve_mentioned("/etc/hosts", None), Some("/etc/hosts".into()));
-        assert_eq!(resolve_mentioned("re/SPEC.md", Some("/w/proj")), Some("/w/proj/re/SPEC.md".into()));
-        assert_eq!(resolve_mentioned("/abs/x.md", Some("/w/proj")), Some("/abs/x.md".into()));
+        // Absolute means the platform's own form: a drive letter on Windows, a leading slash elsewhere.
+        // Nothing here touches the filesystem, so the paths need not exist.
+        let (hosts, abs, cwd) = if cfg!(windows) {
+            (r"C:\Windows\System32\drivers\etc\hosts", r"C:\abs\x.md", r"C:\w\proj")
+        } else {
+            ("/etc/hosts", "/abs/x.md", "/w/proj")
+        };
+        assert_eq!(resolve_mentioned(hosts, None), Some(hosts.into()));
+        assert_eq!(resolve_mentioned("re/SPEC.md", Some(cwd)), Some(std::path::Path::new(cwd).join("re/SPEC.md")));
+        assert_eq!(resolve_mentioned(abs, Some(cwd)), Some(abs.into()));
         assert_eq!(resolve_mentioned("re/SPEC.md", None), None);
         assert_eq!(resolve_mentioned("re/SPEC.md", Some("")), None);
         if let Some(home) = crate::code::agents::home_dir() {
             assert_eq!(resolve_mentioned("~/notes.md", None), Some(home.join("notes.md")));
         }
+    }
+
+    /// What a reveal does, for the mocked tests: nothing touches the clipboard, the opener or a scan.
+    #[derive(Default)]
+    struct RevealMock {
+        refuse: bool,
+        asked: Vec<std::path::PathBuf>,
+        copied: Vec<String>,
+        revealed: Vec<std::path::PathBuf>,
+    }
+    impl ClickOps for RevealMock {
+        fn copy(&mut self, text: &str) -> anyhow::Result<()> {
+            self.copied.push(text.to_string());
+            Ok(())
+        }
+        fn open(&mut self, _p: &std::path::Path) -> anyhow::Result<()> {
+            panic!("a reveal never opens")
+        }
+        fn dir_refused(&mut self, dir: &std::path::Path) -> bool {
+            self.asked.push(dir.to_path_buf());
+            self.refuse
+        }
+        fn reveal(&mut self, p: &std::path::Path) -> anyhow::Result<()> {
+            self.revealed.push(p.to_path_buf());
+            Ok(())
+        }
+    }
+
+    fn reveal_dir(tag: &str) -> (crate::test_support::TestDir, std::path::PathBuf) {
+        let dir = crate::test_support::TestDir::new("pb", &format!("reveal-{tag}"));
+        // The form the product asks about: canonicalized, then a verbatim drive path (`\\?\C:\x`, Windows)
+        // back to the plain one, as `plan_open` hands it on.
+        let path = opener_path(dir.canonicalize().unwrap());
+        (dir, path)
+    }
+
+    /// pb-20261205-16: revealing a path asks the same scan about the folder HOLDING it (the one the file
+    /// manager draws), and a refused folder gets the path copied as written, nothing revealed.
+    #[test]
+    fn a_reveal_asks_about_the_parent_and_a_refused_one_is_copied_never_revealed() {
+        let (_guard, dir) = reveal_dir("parent");
+        let sub = dir.join("session-folder");
+        std::fs::create_dir_all(&sub).unwrap();
+        let text = sub.display().to_string();
+
+        let mut ops = RevealMock { refuse: true, ..RevealMock::default() };
+        assert_eq!(reveal(&text, None, &mut ops).unwrap(), ClickDone::Copied);
+        assert_eq!(ops.asked, vec![dir.clone()], "asked about the PARENT of the path, not the path");
+        assert_eq!((ops.copied.as_slice(), ops.revealed.len()), (&[text.clone()][..], 0), "copied as written, nothing revealed");
+
+        let mut ops = RevealMock::default();
+        assert_eq!(reveal(&text, None, &mut ops).unwrap(), ClickDone::Opened);
+        assert_eq!(ops.revealed, vec![sub.clone()], "a clean parent reveals the path");
+        assert!(ops.copied.is_empty());
+        assert_eq!(ops.asked, vec![dir]);
+    }
+
+    /// pb-20261205-16 (advisor): a file of a copy-only type is copied by a reveal even when its parent is
+    /// clean, whatever the case of its extension: the shell fetches its icon when it draws the folder.
+    #[test]
+    fn a_reveal_of_a_copy_only_file_copies_even_with_a_clean_parent() {
+        let (_guard, dir) = reveal_dir("copyonly");
+        for name in ["a.lnk", "a.url", "a.scf", "a.library-ms", "a.searchconnector-ms", "B.LNK", "c.Url"] {
+            let file = dir.join(name);
+            std::fs::write(&file, "x").unwrap();
+            let text = file.display().to_string();
+            let mut ops = RevealMock::default();
+            assert_eq!(reveal(&text, None, &mut ops).unwrap(), ClickDone::Copied, "{name}");
+            assert_eq!((ops.copied.as_slice(), ops.revealed.len()), (&[text][..], 0), "{name}");
+            assert!(ops.asked.is_empty(), "{name}: decided before any scan");
+        }
+        let plain = dir.join("notes.txt");
+        std::fs::write(&plain, "x").unwrap();
+        let mut ops = RevealMock::default();
+        assert_eq!(reveal(&plain.display().to_string(), None, &mut ops).unwrap(), ClickDone::Opened, "an ordinary file is revealed");
+    }
+
+    /// pb-20261205-16 (advisor): a path with no parent (a drive root, `/`) is copied: no folder to scan or
+    /// to show it in.
+    #[test]
+    fn a_reveal_of_a_path_with_no_parent_is_copied() {
+        let root = if cfg!(windows) { r"C:\" } else { "/" };
+        let mut ops = RevealMock::default();
+        assert_eq!(reveal(root, None, &mut ops).unwrap(), ClickDone::Copied);
+        assert_eq!((ops.copied.as_slice(), ops.revealed.len(), ops.asked.len()), (&[root.to_string()][..], 0, 0));
+    }
+
+    /// pb-20261205-16: a network location is copied by a reveal as by a click, with no scan and nothing
+    /// revealed. WINDOWS ONLY: only Windows reads a UNC path as another machine.
+    #[test]
+    fn a_reveal_of_a_network_location_is_copied() {
+        if !cfg!(windows) {
+            return;
+        }
+        for spelling in [r"\\203.0.113.1\s\x.txt", "//203.0.113.1/s/x.txt", r"\\?\UNC\203.0.113.1\s\x"] {
+            let mut ops = RevealMock::default();
+            assert_eq!(reveal(spelling, None, &mut ops).unwrap(), ClickDone::Copied, "{spelling}");
+            assert_eq!((ops.copied.as_slice(), ops.revealed.len(), ops.asked.len()), (&[spelling.to_string()][..], 0, 0), "{spelling}");
+        }
+    }
+
+    /// A folder that holds a planted file naming a share is not drawn: the click copies the path as
+    /// written and hands nothing to the opener. The refusal is mocked here (`folder_scan` has its own
+    /// tests); `rendered_folder` says which folder a click would make the file manager draw.
+    #[test]
+    fn a_refused_folder_is_copied_never_opened_and_the_drawn_folder_is_the_right_one() {
+        #[derive(Default)]
+        struct Mock {
+            refuse: bool,
+            asked: Vec<std::path::PathBuf>,
+            copied: Vec<String>,
+            opened: Vec<std::path::PathBuf>,
+        }
+        impl ClickOps for Mock {
+            fn copy(&mut self, text: &str) -> anyhow::Result<()> {
+                self.copied.push(text.to_string());
+                Ok(())
+            }
+            fn reveal(&mut self, _p: &std::path::Path) -> anyhow::Result<()> {
+                panic!("a click never reveals")
+            }
+            fn open(&mut self, p: &std::path::Path) -> anyhow::Result<()> {
+                self.opened.push(p.to_path_buf());
+                Ok(())
+            }
+            fn folder_refused(&mut self, p: &std::path::Path) -> bool {
+                self.asked.push(p.to_path_buf());
+                self.refuse
+            }
+        }
+        let dir = crate::test_support::TestDir::new("pb", "click-folder");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        let text = file.display().to_string();
+
+        let mut ops = Mock { refuse: true, ..Mock::default() };
+        assert_eq!(click(&text, None, &mut ops).unwrap(), ClickDone::Copied);
+        assert_eq!((ops.copied.as_slice(), ops.opened.len()), (&[text.clone()][..], 0), "copied as written, nothing opened");
+        assert_eq!(ops.asked.len(), 1, "asked once, about the path that would be opened");
+
+        let mut ops = Mock::default();
+        assert_eq!(click(&text, None, &mut ops).unwrap(), ClickDone::Opened);
+        assert!(ops.copied.is_empty() && ops.opened.len() == 1);
+
+        // Which folder is drawn: a folder is, a file revealed instead of opened is (its parent), a plain file is not.
+        let meta = |p: &std::path::Path| std::fs::metadata(p).unwrap();
+        assert_eq!(rendered_folder(&dir, &meta(&dir)), Some(dir.to_path_buf()));
+        assert_eq!(rendered_folder(&file, &meta(&file)), None, "a text file opens in its app, no folder is drawn");
+        let exe = dir.join("run.exe");
+        std::fs::write(&exe, "x").unwrap();
+        assert_eq!(rendered_folder(&exe, &meta(&exe)), Some(dir.to_path_buf()), "revealed, so its folder is drawn");
     }
 
     /// A network location in an agent's text is not looked at to draw its link, and a click on it
@@ -1269,6 +1920,9 @@ mod file_link_tests {
             fn copy(&mut self, text: &str) -> anyhow::Result<()> {
                 self.copied.push(text.to_string());
                 Ok(())
+            }
+            fn reveal(&mut self, _p: &std::path::Path) -> anyhow::Result<()> {
+                panic!("a click never reveals")
             }
             fn open(&mut self, p: &std::path::Path) -> anyhow::Result<()> {
                 self.opened.push(p.to_path_buf());
@@ -1311,13 +1965,14 @@ mod file_link_tests {
         // Everywhere: a path on this computer is opened as before, and nothing is copied.
         let mut ops = Mock::default();
         assert_eq!(click(&here.display().to_string(), None, &mut ops).unwrap(), ClickDone::Opened);
-        assert_eq!(ops.opened, vec![here.clone()]);
+        // The opener gets the resolved (canonical) form of the path.
+        assert_eq!(ops.opened, vec![opener_path(patchbay_agent::resolve_for_open(&here).unwrap())]);
         assert!(ops.copied.is_empty());
         // A relative path inside the folder opens as before too.
         let mut ops = Mock::default();
         let dir = std::env::temp_dir();
         assert_eq!(click("sub/a.txt", Some(&dir.display().to_string()), &mut ops).unwrap(), ClickDone::Opened);
-        assert_eq!(ops.opened, vec![dir.join("sub/a.txt")]);
+        assert_eq!(ops.opened, vec![opener_path(patchbay_agent::resolve_for_open(&dir.join("sub/a.txt")).unwrap())]);
         assert!(ops.copied.is_empty());
     }
 
@@ -1327,7 +1982,7 @@ mod file_link_tests {
     #[test]
     #[cfg(windows)]
     fn a_mention_behind_a_link_to_a_share_is_drawn_without_a_probe() {
-        let dir = std::env::temp_dir().join(format!("pb-mention-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "mention");
         // `PB_E2E_LINK`: a link made earlier by whoever watches the network, so the OS's own reaction to
         // creating a link to a share is over before the call under test (its folder is then the project).
         let pre = std::env::var("PB_E2E_LINK").ok().map(std::path::PathBuf::from);
@@ -1413,12 +2068,15 @@ mod file_link_tests {
                 self.copied.push(text.to_string());
                 Ok(())
             }
+            fn reveal(&mut self, _p: &std::path::Path) -> anyhow::Result<()> {
+                panic!("a click never reveals")
+            }
             fn open(&mut self, p: &std::path::Path) -> anyhow::Result<()> {
                 self.opened.push(p.to_path_buf());
                 Ok(())
             }
         }
-        let proj = std::env::temp_dir().join("pb-url-proj");
+        let proj = crate::test_support::TestDir::new("pb", "url-proj");
         let cwd = proj.to_string_lossy().into_owned();
         for url in [
             "smb://203.0.113.1/share/a.png",
@@ -1437,7 +2095,8 @@ mod file_link_tests {
                 } else {
                     // Not copied is fine; what must never happen is the opener getting the URL.
                     for p in &ops.opened {
-                        assert!(p.starts_with(&proj), "{url} opened outside the project: {}", p.display());
+                        let proj_real = opener_path(patchbay_agent::resolve_for_open(&proj).unwrap());
+                        assert!(p.starts_with(&proj_real), "{url} opened outside the project: {}", p.display());
                         let text = p.to_string_lossy().to_ascii_lowercase();
                         assert!(!text.starts_with("smb:") && !text.starts_with("file:"), "{url} reached the opener as a URL: {text}");
                         assert!(!p.exists(), "{url} opened an existing path: {}", p.display());
@@ -1474,6 +2133,134 @@ mod file_link_tests {
             std::fs::write(&sh, "#!/bin/sh").unwrap();
             std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert!(runs(&sh));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// pb-20261117-13: files the shell fetches an icon for when it draws their folder are copied, never
+    /// opened and not even revealed (the folder view alone can connect); this includes a link whose
+    /// TARGET is one, and `.lnk` / `.url`, which used to be revealed.
+    #[test]
+    fn icon_fetching_files_are_copied_not_opened_or_revealed() {
+        let dir = std::env::temp_dir().join(format!("patchbay-copy-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        for name in ["a.scf", "a.library-ms", "a.searchConnector-ms", "a.lnk", "a.url", "UPPER.LNK", "Mixed.Library-MS"] {
+            std::fs::write(dir.join(name), "x").unwrap();
+            assert_eq!(plan_open(name, Some(&cwd)), Some(ClickPlan::Copy(name.to_string())), "{name}");
+        }
+        // Neighbours keep their action: a theme is revealed (still an Open plan, judged by `runs_when_opened`).
+        std::fs::write(dir.join("a.theme"), "x").unwrap();
+        assert!(matches!(plan_open("a.theme", Some(&cwd)), Some(ClickPlan::Open(_))));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("a.scf"), dir.join("notes.txt")).unwrap();
+            assert_eq!(plan_open("notes.txt", Some(&cwd)), Some(ClickPlan::Copy("notes.txt".into())), "a link to a .scf");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// pb-20261117-13: only a short verbatim drive path is turned back into a plain one.
+    #[test]
+    fn the_opener_gets_a_plain_drive_path_not_a_verbatim_one() {
+        let p = |s: &str| std::path::PathBuf::from(s);
+        assert_eq!(opener_path(p(r"\\?\C:\Users\x\a.txt")), p(r"C:\Users\x\a.txt"));
+        assert_eq!(opener_path(p(r"\\?\d:\a")), p(r"d:\a"));
+        // Not a drive path, or too long for the plain form: unchanged.
+        assert_eq!(opener_path(p(r"\\?\UNC\h\s\a")), p(r"\\?\UNC\h\s\a"));
+        assert_eq!(opener_path(p(r"\\?\Volume{1}\a")), p(r"\\?\Volume{1}\a"));
+        assert_eq!(opener_path(p(r"C:\a")), p(r"C:\a"));
+        assert_eq!(opener_path(p("/tmp/a")), p("/tmp/a"));
+        // A component the Win32 spelling would change stays verbatim.
+        for odd in [r"\\?\C:\x\a.scf.", r"\\?\C:\x\a ", r"\\?\C:\x\NUL", r"\\?\C:\x\nul.txt", r"\\?\C:\x\COM1", r"\\?\C:\x.\a"] {
+            assert_eq!(opener_path(p(odd)), p(odd), "{odd}");
+        }
+        assert_eq!(opener_path(p(r"\\?\C:\x\com10\a")), p(r"C:\x\com10\a"));
+        let long = format!(r"\\?\C:\{}", "a".repeat(300));
+        assert_eq!(opener_path(p(&long)), p(&long));
+    }
+
+    /// pb-20261117-13: a file whose content names a share or host reaches the opener only as a reveal.
+    #[test]
+    fn share_connecting_files_are_revealed_not_opened() {
+        let dir = std::env::temp_dir().join(format!("patchbay-share-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runs = |name: &str| {
+            let f = dir.join(name);
+            std::fs::write(&f, "x").unwrap();
+            runs_when_opened(&f, &std::fs::metadata(&f).unwrap())
+        };
+        for name in [
+            "a.search-ms", "a.theme", "a.themepack", "a.rdp", "a.application", "a.appref-ms", "a.jnlp", "a.m3u", "a.m3u8",
+            "a.asx", "a.wax", "a.wvx", "a.wmx", "UPPER.THEME", "Mixed.Search-MS",
+        ] {
+            assert!(runs(name), "{name} must be revealed, not opened");
+        }
+        // Not in the set: a plain document, text and a playlist-lookalike name.
+        for name in ["notes.md", "a.txt", "desktop.ini", "scf", "a.scfx", "a.theme.txt"] {
+            assert!(!runs(name), "{name} opens as before");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// pb-20261117-13: the opener gets the path with every link resolved once, not the path that was
+    /// judged, and the file it names is what `runs_when_opened` sees. A link flipped between two
+    /// local folders is followed at plan time each way.
+    #[cfg(unix)]
+    #[test]
+    fn a_click_opens_the_resolved_path_not_the_link() {
+        let dir = std::env::temp_dir().join(format!("patchbay-click-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let real = |n: &str| std::fs::canonicalize(dir.join(n)).unwrap();
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        std::fs::write(dir.join("a/t.theme"), "x").unwrap();
+        std::fs::write(dir.join("b/t.theme"), "y").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        // A harmless-looking name whose target is a share-connecting file: judged by the TARGET.
+        std::os::unix::fs::symlink(dir.join("a/t.theme"), dir.join("notes.txt")).unwrap();
+        let Some(ClickPlan::Open(p)) = plan_open("notes.txt", Some(&cwd)) else { panic!("not an open") };
+        assert_eq!(p, real("a").join("t.theme"));
+        assert!(runs_when_opened(&p, &std::fs::metadata(&p).unwrap()), "the target decides, not the link name");
+        // Flip a link folder between two local folders: each plan follows where it points now.
+        std::os::unix::fs::symlink(dir.join("a"), dir.join("flip")).unwrap();
+        assert_eq!(plan_open("flip/t.theme", Some(&cwd)), Some(ClickPlan::Open(real("a").join("t.theme"))));
+        std::fs::remove_file(dir.join("flip")).unwrap();
+        std::os::unix::fs::symlink(dir.join("b"), dir.join("flip")).unwrap();
+        assert_eq!(plan_open("flip/t.theme", Some(&cwd)), Some(ClickPlan::Open(real("b").join("t.theme"))));
+        // A plain file opens as itself (canonical form).
+        assert_eq!(plan_open("a/t.theme", Some(&cwd)), Some(ClickPlan::Open(real("a").join("t.theme"))));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// pb-20261117-13, Windows only (needs symlink rights; skipped without them): a link flipped
+    /// between a local folder and another machine's share. The share is never opened or probed (the
+    /// host does not exist); the path is copied, and flipping back opens the local folder.
+    #[cfg(windows)]
+    #[test]
+    fn a_link_flipped_to_a_share_is_copied_and_back_is_opened() {
+        let dir = std::env::temp_dir().join(format!("patchbay-click-flip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("local")).unwrap();
+        std::fs::write(dir.join("local/t.txt"), "x").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let link = dir.join("flip");
+        let share = std::path::Path::new(r"\\patchbay-nonexistent-host.invalid\share");
+        for round in 0..2 {
+            if std::os::windows::fs::symlink_dir(&dir.join("local"), &link).is_err() {
+                eprintln!("no symlink rights: skipped");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            let want = opener_path(std::fs::canonicalize(dir.join("local")).unwrap().join("t.txt"));
+            assert_eq!(plan_open("flip/t.txt", Some(&cwd)), Some(ClickPlan::Open(want)), "round {round}: local");
+            std::fs::remove_dir(&link).unwrap();
+            std::os::windows::fs::symlink_dir(share, &link).unwrap();
+            let started = std::time::Instant::now();
+            assert_eq!(plan_open("flip/t.txt", Some(&cwd)), Some(ClickPlan::Copy("flip/t.txt".into())), "round {round}: share");
+            assert!(started.elapsed() < std::time::Duration::from_secs(2), "the share was probed");
+            std::fs::remove_dir(&link).unwrap();
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1540,7 +2327,7 @@ mod owned_socket_tests {
         let window = Arc::new(Mutex::new(Vec::new()));
         let w = window.clone();
         let ui: crate::mesh::node::UiSink = Arc::new(move |name: &str, _: Value| w.lock().unwrap().push(name.to_owned()));
-        let (state, _) = super::open_owned(dir.clone(), ui, Arc::new(NoHooks)).unwrap();
+        let (state, _) = super::open_owned(dir.to_path_buf(), ui, Arc::new(NoHooks)).unwrap();
         let id = state.db.create_code_session("/w/owned", None, "patchbay", "default").unwrap().id;
 
         // User-only, like patchbayd's.
@@ -1548,6 +2335,8 @@ mod owned_socket_tests {
             let mode = std::fs::metadata(dir.join(f)).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{f}");
         }
+        // And the folder they sit in (pb-20261201-04 F1): the OS default would leave it 0755.
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700, "the data folder");
 
         // A local tool (accept_app) runs the commands it is allowed, and is sent no app events: the
         // window gets them, the socket carries commands only.
@@ -1573,25 +2362,25 @@ mod owned_socket_tests {
         crate::ipc::server::cleanup(&dir);
         assert!(!dir.join("patchbayd.sock").exists() && !dir.join("ipc-token").exists());
         state.shutdown();
-        let _ = std::fs::remove_dir_all(dir);
+        drop(dir);
     }
 
     /// An app-owned socket with a signed-in local tool, and the state behind it.
-    async fn app_socket(tag: &str) -> (crate::AppState, Arc<Conn>, std::path::PathBuf) {
+    async fn app_socket(tag: &str) -> (crate::AppState, Arc<Conn>, crate::test_support::TestDir) {
         crate::test_support::raise_fd_limit();
         let dir = crate::test_support::short_dir(tag);
         assert!(crate::lock_data_dir(&dir).unwrap());
         let ui: crate::mesh::node::UiSink = Arc::new(|_: &str, _: Value| {});
-        let (state, _) = super::open_owned(dir.clone(), ui, Arc::new(NoHooks)).unwrap();
+        let (state, _) = super::open_owned(dir.to_path_buf(), ui, Arc::new(NoHooks)).unwrap();
         let conn = Conn::open(&dir, true, Arc::new(|_, _| {}), || {}).await.unwrap();
         (state, conn, dir)
     }
 
-    async fn close(state: crate::AppState, conn: Arc<Conn>, dir: std::path::PathBuf) {
+    async fn close(state: crate::AppState, conn: Arc<Conn>, dir: crate::test_support::TestDir) {
         drop(conn);
         crate::ipc::server::cleanup(&dir);
         state.shutdown();
-        let _ = std::fs::remove_dir_all(dir);
+        drop(dir);
     }
 
     /// The commands the app's socket accepts, exactly. Adding one is a reviewed change.
@@ -1615,6 +2404,8 @@ mod owned_socket_tests {
             assert!(crate::api::COMMANDS.contains(c), "{c}");
         }
         assert!(!crate::ipc::server::APP_SOCKET_COMMANDS.contains(&"mesh_approve"));
+        // A scheduled task is a standing unattended grant: never reachable from the socket.
+        assert!(crate::ipc::server::APP_SOCKET_COMMANDS.iter().all(|c| !c.starts_with("scheduled_")));
     }
 
     /// Every other command is refused before it reaches `api::call`: nothing it would do happens.
@@ -1700,7 +2491,7 @@ mod owned_socket_tests {
         let window = Arc::new(Mutex::new(Vec::new()));
         let w = window.clone();
         let ui: crate::mesh::node::UiSink = Arc::new(move |name: &str, p: Value| w.lock().unwrap().push((name.to_owned(), p)));
-        let (state, _) = super::open_owned(dir.clone(), ui, Arc::new(NoHooks)).unwrap();
+        let (state, _) = super::open_owned(dir.to_path_buf(), ui, Arc::new(NoHooks)).unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s = seen.clone();
         let conn = Conn::open(&dir, true, Arc::new(move |name: &str, p| s.lock().unwrap().push((name.to_owned(), p))), || {})
@@ -1746,5 +2537,508 @@ mod owned_socket_tests {
         }
         crate::ipc::server::cleanup(&dir);
         state.shutdown();
+    }
+}
+
+/// PR C: the ChatGPT plan commands, their guards and the one-flow state. No keyring and no network.
+#[cfg(test)]
+mod chatgpt_login_tests {
+    use super::*;
+    use crate::api::{self, Caller};
+    use crate::chatgpt_fence::{self, AccessToken};
+    use crate::db::{AuthMode, Model, Provider as DbProvider, ProviderKind};
+    use crate::test_support::TestDir;
+    use async_trait::async_trait;
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    const REG: &str = "reg-fake-c";
+    const CG_MODEL: &str = "m-cg";
+    /// A token value that must never appear in a command result, event, log or error.
+    const SENTINEL: &str = "sk-SENTINEL-never-shown";
+
+    struct Fx {
+        dir: TestDir,
+        state: crate::AppState,
+    }
+
+    fn fixture(name: &str) -> Fx {
+        let dir = TestDir::new("pb", name);
+        let state = crate::open_state(dir.to_path_buf(), Arc::new(|_: &str, _: serde_json::Value| {})).unwrap();
+        for (id, mode) in [("p-cg", AuthMode::ChatgptLogin), ("p-key", AuthMode::ApiKey)] {
+            let p = DbProvider {
+                id: id.into(),
+                name: id.into(),
+                kind: ProviderKind::OpenaiResponses,
+                base_url: "https://api.openai.com/v1".into(),
+                has_key: false,
+                auth_mode: mode,
+                claude_config_dir: None,
+                grok_home: None,
+                gemini_home: None,
+            };
+            state.db.upsert_provider(&p, None).unwrap();
+        }
+        state.db.set_chatgpt_registration("p-cg", Some(REG)).unwrap();
+        let m = Model {
+            id: CG_MODEL.into(),
+            provider_id: "p-cg".into(),
+            model_id: "gpt-x".into(),
+            display_name: CG_MODEL.into(),
+            vision: false,
+            context_window: None,
+            params: Default::default(),
+            params_error: None,
+        };
+        state.db.upsert_model(&m).unwrap();
+        Fx { dir, state }
+    }
+
+    impl Fx {
+        fn cwd(&self) -> String {
+            self.dir.to_string_lossy().into_owned()
+        }
+        async fn session(&self) -> crate::db::CodeSession {
+            let args = serde_json::json!({ "cwd": self.cwd(), "modelRef": CG_MODEL, "agent": "patchbay" });
+            let chans: api::ChanFactory = Arc::new(|_| None);
+            let v = api::call(&self.state, Caller::Desktop, "create_code_session", args, &chans).await.unwrap();
+            self.state.db.get_code_session(v["id"].as_str().unwrap()).unwrap().unwrap()
+        }
+    }
+
+    /// A scripted token source: counts sign-outs and hands out the tokens in order (the last repeats).
+    struct Fake {
+        tokens: std::sync::Mutex<Vec<Result<String, chatgpt_auth::AuthError>>>,
+        calls: AtomicUsize,
+        sign_outs: AtomicUsize,
+        signed_in: std::sync::atomic::AtomicBool,
+        out: std::sync::Mutex<Option<chatgpt_auth::SignOut>>,
+    }
+
+    fn fake(tokens: Vec<Result<String, chatgpt_auth::AuthError>>) -> Arc<Fake> {
+        Arc::new(Fake {
+            tokens: std::sync::Mutex::new(tokens),
+            calls: AtomicUsize::new(0),
+            sign_outs: AtomicUsize::new(0),
+            signed_in: std::sync::atomic::AtomicBool::new(true),
+            out: std::sync::Mutex::new(None),
+        })
+    }
+
+    #[async_trait]
+    impl AccessToken for Fake {
+        async fn access_token(&self) -> Result<String, chatgpt_auth::AuthError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            let t = self.tokens.lock().unwrap();
+            match &t[n.min(t.len() - 1)] {
+                Ok(s) => Ok(s.clone()),
+                Err(e) => Err(match e {
+                    chatgpt_auth::AuthError::SignInAgain => chatgpt_auth::AuthError::SignInAgain,
+                    chatgpt_auth::AuthError::PlanRemoved => chatgpt_auth::AuthError::PlanRemoved,
+                    chatgpt_auth::AuthError::TooEarly => chatgpt_auth::AuthError::TooEarly,
+                    chatgpt_auth::AuthError::NotPersisted => chatgpt_auth::AuthError::NotPersisted,
+                    chatgpt_auth::AuthError::TooManyUnrevoked => chatgpt_auth::AuthError::TooManyUnrevoked,
+                    _ => chatgpt_auth::AuthError::NotSignedIn,
+                }),
+            }
+        }
+        fn is_signed_in(&self) -> bool {
+            self.signed_in.load(Ordering::SeqCst)
+        }
+        async fn sign_out(&self) -> chatgpt_auth::SignOut {
+            self.sign_outs.fetch_add(1, Ordering::SeqCst);
+            self.out.lock().unwrap().take().unwrap_or(chatgpt_auth::SignOut { accepted: 0, unconfirmed: 0, local_failure: None })
+        }
+    }
+
+    async fn install(dir: &Path, registration: &str, auth: Arc<dyn AccessToken>) {
+        chatgpt_fence::registry(dir).auth(registration, || async { Ok(auth) }).await.unwrap();
+    }
+
+    /// The real `Auth` over an in-memory vault: `begin_sign_in` binds a loopback listener without any network.
+    #[derive(Default)]
+    struct TestVault {
+        m: std::sync::Mutex<HashMap<String, String>>,
+    }
+
+    impl chatgpt_auth::Vault for TestVault {
+        fn try_get(&self, a: &str) -> Result<Option<String>, String> {
+            Ok(self.m.lock().unwrap().get(a).cloned())
+        }
+        fn set(&self, a: &str, v: &str) -> bool {
+            self.m.lock().unwrap().insert(a.into(), v.into());
+            true
+        }
+        fn delete(&self, a: &str) -> crate::secret_vault::Deleted {
+            if self.m.lock().unwrap().remove(a).is_some() { crate::secret_vault::Deleted::Removed } else { crate::secret_vault::Deleted::NotFound }
+        }
+    }
+
+    fn endpoints() -> chatgpt_auth::Endpoints {
+        chatgpt_auth::Endpoints::from_discovery(&serde_json::json!({
+            "issuer": chatgpt_auth::ISSUER,
+            "authorization_endpoint": "https://auth.openai.com/authorize",
+            "token_endpoint": "https://auth.openai.com/token",
+            "jwks_uri": "https://auth.openai.com/jwks",
+            "revocation_endpoint": "https://auth.openai.com/revoke",
+        }))
+        .unwrap()
+    }
+
+    async fn install_real(fx: &Fx) {
+        let auth = chatgpt_auth::Auth::new(TestVault::default(), REG.to_owned(), endpoints(), fx.state.data_dir.clone());
+        install(&fx.state.data_dir, REG, Arc::new(auth)).await;
+    }
+
+    fn port(url: &str) -> u16 {
+        // The listener's port is in the redirect_uri query parameter, not the authorization URL's own authority.
+        let u = url::Url::parse(url).unwrap();
+        let redirect = u.query_pairs().find(|(k, _)| k == "redirect_uri").unwrap().1.into_owned();
+        url::Url::parse(&redirect).unwrap().port().unwrap()
+    }
+
+    async fn closed(port: u16) -> bool {
+        tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err()
+    }
+
+    async fn wait_taken(flow: &ChatGptLogin) {
+        for _ in 0..200 {
+            if flow.inner.lock().unwrap().as_ref().is_some_and(|a| a.sign_in.is_none()) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the waiting command never took the sign-in");
+    }
+
+    // ---- status, validation, no token in the result ----
+
+    #[tokio::test]
+    async fn status_is_status_only_and_validates_the_provider() {
+        let fx = fixture("cgc-status");
+        install(&fx.state.data_dir, REG, fake(vec![Ok(SENTINEL.into())])).await;
+        let s = chatgpt_status_for(&fx.state, "p-cg").await.unwrap();
+        assert!(s.registration && s.signed_in);
+        // Result shape: ids and booleans only, never a token.
+        let v = serde_json::to_value(&s).unwrap();
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, ["providerId", "registration", "signedIn"]);
+        assert!(!v.to_string().contains(SENTINEL), "{v}");
+        // A row synced from another computer: no registration here.
+        fx.state.db.set_chatgpt_registration("p-cg", None).unwrap();
+        let s = chatgpt_status_for(&fx.state, "p-cg").await.unwrap();
+        assert!(!s.registration && !s.signed_in);
+        // Bogus and foreign provider ids are refused.
+        assert_eq!(chatgpt_status_for(&fx.state, "nope").await.unwrap_err(), "provider not found");
+        assert_eq!(chatgpt_status_for(&fx.state, "p-key").await.unwrap_err(), NOT_CHATGPT_PROVIDER);
+    }
+
+    // ---- A2: sessionless model discovery ----
+
+    #[tokio::test]
+    async fn discovery_uses_the_token_without_poisoning_a_session_401() {
+        let fx = fixture("cgc-discovery");
+        let f = fake(vec![Ok("tok-1".into())]);
+        install(&fx.state.data_dir, REG, f.clone()).await;
+        let s = fx.session().await;
+        let reg = chatgpt_fence::registry(&fx.state.data_dir);
+        chatgpt_fence::chatgpt_bearer_for_discovery(&reg, &fx.state.db, &fx.state.data_dir, "p-cg").await.unwrap();
+        assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+        // No `issued` digest was recorded by discovery: a 401 retry gets an (unchanged) token back, not "sign in again".
+        chatgpt_fence::chatgpt_bearer(&reg, &fx.state.db, &fx.state.data_dir, &s.id, CG_MODEL, true).await.unwrap();
+        // A non-ChatGPT provider and an unknown one get nothing.
+        assert_eq!(chatgpt_fence::chatgpt_bearer_for_discovery(&reg, &fx.state.db, &fx.state.data_dir, "p-key").await.unwrap_err(), chatgpt_auth::AuthError::NotSignedIn.to_string());
+        assert_eq!(chatgpt_fence::chatgpt_bearer_for_discovery(&reg, &fx.state.db, &fx.state.data_dir, "nope").await.unwrap_err(), chatgpt_auth::AuthError::NotSignedIn.to_string());
+    }
+
+    // ---- A3/A8: another account is a new provider row ----
+
+    #[tokio::test]
+    async fn another_account_is_a_new_row_and_the_old_sign_in_is_untouched() {
+        let fx = fixture("cgc-other");
+        let f = fake(vec![Ok("tok-old".into())]);
+        install(&fx.state.data_dir, REG, f.clone()).await;
+        let s = fx.session().await;
+        let newp = chatgpt_other_account(&fx.state.db, "p-cg").unwrap();
+        assert_ne!(newp.id, "p-cg");
+        assert_eq!(newp.auth_mode, AuthMode::ChatgptLogin);
+        let old_reg = fx.state.db.chatgpt_registration("p-cg").unwrap();
+        let new_reg = fx.state.db.chatgpt_registration(&newp.id).unwrap();
+        assert_eq!(old_reg.as_deref(), Some(REG), "the old row keeps its registration");
+        assert!(new_reg.is_some() && new_reg != old_reg, "a new registration, never re-pointed");
+        // The old session still gets the OLD registration's token.
+        let reg = chatgpt_fence::registry(&fx.state.data_dir);
+        chatgpt_fence::chatgpt_bearer(&reg, &fx.state.db, &fx.state.data_dir, &s.id, CG_MODEL, false).await.unwrap();
+        assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+        // The mismatch text sends the user to a deliberate choice, not an in-place switch.
+        assert!(chatgpt_auth::AuthError::AccountMismatch.to_string().contains("different ChatGPT account"));
+    }
+
+    // ---- A4: sign-out before a delete, row goes even when unconfirmed ----
+
+    #[tokio::test]
+    async fn a_provider_delete_signs_out_first_and_still_deletes() {
+        let fx = fixture("cgc-delete");
+        let f = fake(vec![Ok("tok".into())]);
+        *f.out.lock().unwrap() = Some(chatgpt_auth::SignOut { accepted: 1, unconfirmed: 2, local_failure: None });
+        install(&fx.state.data_dir, REG, f.clone()).await;
+        let msg = crate::chatgpt_before_provider_delete(&fx.state, "p-cg").await.unwrap().unwrap();
+        assert_eq!(f.sign_outs.load(Ordering::SeqCst), 1);
+        assert!(msg.contains("could not confirm"), "{msg}");
+        assert!(msg.contains(chatgpt_auth::text::LOGIN_CONNECTIONS), "{msg}");
+        assert!(!msg.contains("verified"), "never claims verification: {msg}");
+        // A non-ChatGPT provider is not signed out.
+        let none = crate::chatgpt_before_provider_delete(&fx.state, "p-key").await.unwrap();
+        assert_eq!(none, None);
+        assert_eq!(f.sign_outs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_synced_provider_delete_signs_out_locally_only_when_the_row_is_gone() {
+        let fx = fixture("cgc-mesh-delete");
+        let f = fake(vec![Ok("tok".into())]);
+        install(&fx.state.data_dir, REG, f.clone()).await;
+        // Still present (a concurrent local re-create): nothing is signed out.
+        chatgpt_fence::sign_out_deleted_registrations(&fx.state.db, &fx.state.data_dir, vec![("p-cg".into(), REG.into())]).await;
+        assert_eq!(f.sign_outs.load(Ordering::SeqCst), 0);
+        // The peer's delete landed: the local sign-in ends.
+        fx.state.db.delete_provider("p-cg").unwrap();
+        chatgpt_fence::sign_out_deleted_registrations(&fx.state.db, &fx.state.data_dir, vec![("p-cg".into(), REG.into())]).await;
+        assert_eq!(f.sign_outs.load(Ordering::SeqCst), 1);
+    }
+
+    // ---- A6: one flow at a time, cancel and close tear the listener down ----
+
+    #[tokio::test]
+    async fn a_second_begin_closes_the_first_listener() {
+        let fx = fixture("cgc-two-begins");
+        install_real(&fx).await;
+        let flow = ChatGptLogin::default();
+        let (_, url1) = chatgpt_sign_in_begin_for(&fx.state, &flow, "p-cg").await.unwrap();
+        let p1 = port(&url1);
+        assert!(!closed(p1).await, "the first listener is open");
+        let (_, url2) = chatgpt_sign_in_begin_for(&fx.state, &flow, "p-cg").await.unwrap();
+        assert_ne!(port(&url2), p1);
+        assert!(closed(p1).await, "the first listener is closed before the new one starts");
+        assert!(!closed(port(&url2)).await);
+    }
+
+    #[tokio::test]
+    async fn cancel_and_window_close_close_the_listener() {
+        let fx = fixture("cgc-cancel");
+        install_real(&fx).await;
+        // No waiting command: cancel drops the stored sign-in itself.
+        let flow = ChatGptLogin::default();
+        let (_, url) = chatgpt_sign_in_begin_for(&fx.state, &flow, "p-cg").await.unwrap();
+        chatgpt_sign_in_cancel_for(&flow);
+        assert!(closed(port(&url)).await);
+        // A waiting command: cancel ends the wait with PR A's declined text and closes the listener.
+        let flow = Arc::new(ChatGptLogin::default());
+        let (_, url) = chatgpt_sign_in_begin_for(&fx.state, &flow, "p-cg").await.unwrap();
+        let f = flow.clone();
+        let db = fx.state.db.clone();
+        let wait = tokio::spawn(async move { chatgpt_sign_in_wait_for(&db, &f, "p-cg").await });
+        wait_taken(&flow).await;
+        chatgpt_sign_in_cancel_for(&flow);
+        let e = wait.await.unwrap().unwrap_err();
+        assert_eq!(e, chatgpt_auth::AuthError::Declined.to_string());
+        assert!(closed(port(&url)).await);
+    }
+
+    /// A4: the sign-out runs before the row is removed.
+    #[test]
+    fn delete_provider_signs_out_before_removing_the_row() {
+        let src = include_str!("lib.rs");
+        let from = src.find("async fn delete_provider(").unwrap();
+        let body = &src[from..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let sign_out = body.find("chatgpt_before_provider_delete").expect("signs out first");
+        let delete = body.find("delete_provider_with").expect("removes the row");
+        assert!(sign_out < delete, "sign-out before the row goes");
+    }
+
+    // ---- A1, A5, A8, criterion 8/10: static and runtime exposure guards ----
+
+    const CHATGPT_COMMANDS: [&str; 7] =
+        ["chatgpt_status", "chatgpt_sign_in_begin", "chatgpt_sign_in_wait", "chatgpt_sign_in_cancel", "chatgpt_sign_out", "chatgpt_discover_models", "chatgpt_use_other_account"];
+
+    fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(walk(&p));
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn no_chatgpt_command_is_reachable_outside_the_desktop_window() {
+        // Runtime: api::call (web, socket, daemon) does not know any of them.
+        let fx = fixture("cgc-exposure");
+        let chans: api::ChanFactory = Arc::new(|_| None);
+        for cmd in CHATGPT_COMMANDS {
+            for caller in [Caller::Web, Caller::Socket] {
+                let e = api::call(&fx.state, caller, cmd, serde_json::json!({}), &chans).await.unwrap_err();
+                assert!(e.0.contains("unknown command"), "{cmd} for {caller:?}: {}", e.0);
+            }
+        }
+        // Static: the names appear in no allowlist or other Rust file, and only desktop.rs defines them.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for f in walk(&root) {
+            let text = std::fs::read_to_string(&f).unwrap();
+            let rel = f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+            for cmd in CHATGPT_COMMANDS {
+                if rel == "desktop.rs" {
+                    continue;
+                }
+                assert!(!text.contains(cmd), "{cmd} outside desktop.rs: {rel}");
+            }
+        }
+        // The commands are Tauri-only, in the desktop module's own handler list, and desktop.rs is compiled out
+        // of web/daemon builds.
+        let desk = std::fs::read_to_string(root.join("desktop.rs")).unwrap();
+        let handlers = &desk[desk.find("tauri::generate_handler![").unwrap()..];
+        let handlers = &handlers[..handlers.find(']').unwrap()];
+        for cmd in CHATGPT_COMMANDS {
+            assert!(handlers.contains(cmd), "{cmd} in the desktop handler list");
+            assert!(desk.contains(&format!("async fn {cmd}(")) || desk.contains(&format!("fn {cmd}(")), "{cmd} defined here");
+        }
+        let lib = std::fs::read_to_string(root.join("lib.rs")).unwrap();
+        assert!(lib.contains("#[cfg(feature = \"desktop\")]\nmod desktop;"), "desktop.rs is desktop-only");
+        // No capability grants a remote surface anything.
+        let caps = std::fs::read_dir(root.join("../capabilities")).unwrap().flatten();
+        for c in caps {
+            let text = std::fs::read_to_string(c.path()).unwrap();
+            assert!(!text.contains("\"remote\""), "{}", c.path().display());
+        }
+        // A5: the ChatGPT block emits no event at all, so none can be forwarded to Browser access, phone or mesh.
+        let block = &desk[desk.find("// ---------------- ChatGPT plan sign-in").unwrap()..desk.find("fn invoke_handler").unwrap()];
+        assert!(!block.contains("emit"), "no ChatGPT event");
+        assert!(!block.contains("chatgpt://"), "no ChatGPT event name");
+        // The webview passes only a provider id.
+        for line in block.lines().filter(|l| l.trim_start().starts_with("async fn chatgpt_") || l.trim_start().starts_with("fn chatgpt_")) {
+            assert!(!line.contains("registration") && !line.contains("token"), "no registration or token argument: {line}");
+        }
+    }
+
+    /// Begins through the real listener, completes through a scripted fake (no network), counts sign-outs.
+    struct Hybrid {
+        real: chatgpt_auth::Auth<TestVault>,
+        signed_out: Arc<Fake>,
+    }
+
+    #[async_trait]
+    impl AccessToken for Hybrid {
+        async fn access_token(&self) -> Result<String, chatgpt_auth::AuthError> {
+            self.signed_out.access_token().await
+        }
+        fn is_signed_in(&self) -> bool {
+            true
+        }
+        async fn sign_out(&self) -> chatgpt_auth::SignOut {
+            self.signed_out.sign_out().await
+        }
+        async fn begin_sign_in(&self, host_id: &str) -> Result<chatgpt_auth::SignIn, chatgpt_auth::AuthError> {
+            self.real.begin_sign_in(host_id).await
+        }
+        async fn complete_sign_in(&self, _si: &chatgpt_auth::SignIn, _cb: chatgpt_auth::Callback) -> Result<Option<String>, chatgpt_auth::AuthError> {
+            Ok(None)
+        }
+    }
+
+    fn state_of(url: &str) -> String {
+        url::Url::parse(url).unwrap().query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned()
+    }
+
+    /// The browser's callback, on the loopback listener.
+    async fn callback(port: u16, state: &str) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!("GET /auth/callback?state={state}&code=test-code HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = s.read(&mut buf).await;
+    }
+
+    /// A sign-in that finishes after its provider was deleted is ended at once, never saved.
+    #[tokio::test]
+    async fn a_sign_in_that_finishes_after_its_provider_was_deleted_is_ended() {
+        let fx = fixture("cgc-deleted-during");
+        let f = fake(vec![Ok("tok".into())]);
+        let real = chatgpt_auth::Auth::new(TestVault::default(), REG.to_owned(), endpoints(), fx.state.data_dir.clone());
+        install(&fx.state.data_dir, REG, Arc::new(Hybrid { real, signed_out: f.clone() })).await;
+        let flow = ChatGptLogin::default();
+        let (_, url) = chatgpt_sign_in_begin_for(&fx.state, &flow, "p-cg").await.unwrap();
+        // The row is deleted while the browser is open.
+        fx.state.db.delete_provider("p-cg").unwrap();
+        let db = fx.state.db.clone();
+        let (port, state) = (port(&url), state_of(&url));
+        let (r, _) = tokio::join!(chatgpt_sign_in_wait_for(&db, &flow, "p-cg"), callback(port, &state));
+        assert_eq!(r.unwrap_err(), PROVIDER_REMOVED_DURING_SIGN_IN);
+        assert_eq!(f.sign_outs.load(Ordering::SeqCst), 1, "the finished sign-in is ended");
+    }
+
+    /// C1: begin uses the Auth of the registration it captured, so a later row registration cannot make the
+    /// completion sign out the wrong (possibly only valid) sign-in.
+    #[tokio::test]
+    async fn a_begin_uses_the_registration_it_captured_not_the_rows_later_one() {
+        let fx = fixture("cgc-captured-reg");
+        let f = fake(vec![Ok("tok".into())]);
+        let real = chatgpt_auth::Auth::new(TestVault::default(), REG.to_owned(), endpoints(), fx.state.data_dir.clone());
+        install(&fx.state.data_dir, REG, Arc::new(Hybrid { real, signed_out: f.clone() })).await;
+        let other = fake(vec![Ok("tok-other".into())]);
+        install(&fx.state.data_dir, "reg-other", other.clone()).await;
+        let flow = ChatGptLogin::default();
+        let (_, url) = chatgpt_sign_in_begin_for(&fx.state, &flow, "p-cg").await.unwrap();
+        // The row moves to another registration before the browser finishes.
+        fx.state.db.set_chatgpt_registration("p-cg", Some("reg-other")).unwrap();
+        let db = fx.state.db.clone();
+        let (port, state) = (port(&url), state_of(&url));
+        let (r, _) = tokio::join!(chatgpt_sign_in_wait_for(&db, &flow, "p-cg"), callback(port, &state));
+        assert_eq!(r.unwrap_err(), PROVIDER_REMOVED_DURING_SIGN_IN);
+        assert_eq!(f.sign_outs.load(Ordering::SeqCst), 1, "the flow's own Auth is signed out");
+        assert_eq!(other.sign_outs.load(Ordering::SeqCst), 0, "never the row's later registration");
+    }
+
+    /// C2: an unclean SignOut keeps the first sentence and carries its own message.
+    #[tokio::test]
+    async fn an_unclean_sign_out_after_a_delete_shows_its_message() {
+        let fx = fixture("cgc-deleted-unclean");
+        let f = fake(vec![Ok("tok".into())]);
+        *f.out.lock().unwrap() = Some(chatgpt_auth::SignOut { accepted: 0, unconfirmed: 1, local_failure: Some("locked".into()) });
+        let real = chatgpt_auth::Auth::new(TestVault::default(), REG.to_owned(), endpoints(), fx.state.data_dir.clone());
+        install(&fx.state.data_dir, REG, Arc::new(Hybrid { real, signed_out: f.clone() })).await;
+        let flow = ChatGptLogin::default();
+        let (_, url) = chatgpt_sign_in_begin_for(&fx.state, &flow, "p-cg").await.unwrap();
+        fx.state.db.delete_provider("p-cg").unwrap();
+        let db = fx.state.db.clone();
+        let (port, state) = (port(&url), state_of(&url));
+        let (r, _) = tokio::join!(chatgpt_sign_in_wait_for(&db, &flow, "p-cg"), callback(port, &state));
+        let text = r.unwrap_err();
+        assert!(text.starts_with("This provider was removed while you were signing in. "), "{text}");
+        assert!(text.contains("could not remove the sign-in from your system password store (locked)"), "{text}");
+        assert_ne!(text, PROVIDER_REMOVED_DURING_SIGN_IN);
+    }
+
+    /// C1 source guard: begin binds its Auth to the registration it captured, never re-reads the row for it.
+    /// The race itself is not forced; the behavioural test above is the regression guard for its effect.
+    #[test]
+    fn begin_binds_the_auth_to_the_registration_it_captured() {
+        let src = include_str!("desktop.rs");
+        let from = src.find("async fn chatgpt_sign_in_begin_for(").unwrap();
+        let rest = &src[from..];
+        let raw = &rest[..rest.find("\n}\n").unwrap()];
+        let body = raw.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        assert!(body.contains("auth_for(&registration"), "{body}");
+        assert!(!body.contains("chatgpt_auth(state"), "{body}");
+        let capture = body.find("auth_for(&registration").unwrap();
+        assert!(!body[capture..].contains("chatgpt_registration("), "no registration read after the capture");
     }
 }

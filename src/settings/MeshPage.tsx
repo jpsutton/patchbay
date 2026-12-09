@@ -409,7 +409,11 @@ function Member() {
                   m.role === "remote" || m.role === "observer"
                     ? `${m.name} is cut off from the mesh. It never held API keys or a copy of your data.`
                     : `${m.name} is cut off from the mesh and gets no further changes. What it already synced stays on it, ` +
-                      "including API keys, so consider replacing those keys with your providers.",
+                      "including API keys, so consider replacing those keys with your providers." +
+                      // The founder is the root every other member's admission traces back to.
+                      (m.approver === m.nodeId
+                        ? ` ${m.name} started this mesh: once removed it can't rejoin under the same identity.`
+                        : ""),
                 confirmLabel: "Remove",
                 danger: true,
               });

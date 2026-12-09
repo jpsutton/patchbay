@@ -6,7 +6,7 @@ import { isDesktopApp, isRemoteApp } from "./platform";
 import type { CodeLive } from "./sessionLive";
 
 export type ProviderKind = "openai_chat" | "openai_responses" | "anthropic" | "gemini";
-export type AuthMode = "api_key" | "claude_login" | "grok_login" | "antigravity_login";
+export type AuthMode = "api_key" | "claude_login" | "grok_login" | "antigravity_login" | "chatgpt_login";
 
 /** Names of a provider's extra headers and query parameters. Values never leave the backend. */
 export interface ProviderExtraNames {
@@ -35,6 +35,13 @@ export interface Provider {
   geminiHome?: string | null;
 }
 
+export interface ChatGptStatus {
+  providerId: string;
+  /** False for a provider row synced from another computer: not signed in here. */
+  registration: boolean;
+  signedIn: boolean;
+}
+
 /** USD per 1M tokens. */
 export interface Pricing {
   input: number | null;
@@ -55,6 +62,14 @@ export interface ModelParams {
   autoCompactPercent: number | null;
   /** Chat Completions only: send earlier reasoning back as `reasoning_content`. null = on. */
   sendReasoning: boolean | null;
+  /** Cap on thinking tokens, sent as `reasoning_budget_tokens` (Chat Completions, Responses; not OpenAI). */
+  reasoningBudget?: number | null;
+  /** Fields merged into every request body (`top_k`, `min_p`, `chat_template_kwargs`...). */
+  extraBody?: Record<string, unknown> | null;
+  /** At most this many requests at once to this model's server. null = no limit. */
+  maxConcurrent?: number | null;
+  /** Send the session id as `prompt_cache_key`. null = on. */
+  sendCacheKey?: boolean | null;
   pricing: Pricing;
 }
 
@@ -66,6 +81,8 @@ export interface Model {
   vision: boolean;
   contextWindow: number | null;
   params: ModelParams;
+  /** Locally computed validation error; invalid models remain visible but cannot be used. */
+  paramsError?: string | null;
 }
 
 export const emptyParams = (): ModelParams => ({
@@ -76,6 +93,10 @@ export const emptyParams = (): ModelParams => ({
   reasoningSummary: null,
   autoCompactPercent: null,
   sendReasoning: null,
+  reasoningBudget: null,
+  extraBody: null,
+  maxConcurrent: null,
+  sendCacheKey: null,
   pricing: { input: null, cachedInput: null, cacheWrite: null, output: null },
 });
 
@@ -317,6 +338,22 @@ export interface Message {
   siblingIds: string[];
 }
 
+/** One Code session whose saved transcript matches a search (one per session). */
+export interface CodeSearchHit {
+  sessionId: string;
+  title: string;
+  cwd: string;
+  /** Matches are wrapped in \u0001…\u0002. */
+  snippet: string;
+  updatedAt: number;
+}
+
+/** `pending`: sessions the host's background indexer has yet to read, so the hits may be incomplete. */
+export interface CodeSearch {
+  hits: CodeSearchHit[];
+  pending: number;
+}
+
 export interface SearchHit {
   conversationId: string;
   conversationTitle: string;
@@ -361,10 +398,12 @@ export interface PermissionRule {
 }
 
 export interface TeamCaps { writesItems: boolean; dispatches: boolean; decides: boolean; merges: boolean }
-export interface TeamRole { id: string; name: string; standing: boolean; instructions: string; caps: TeamCaps; reportsTo: string | null; builtin: boolean }
+export interface TeamRole { id: string; name: string; standing: boolean; instructions: string; caps: TeamCaps; reportsTo: string | null; builtin: boolean; libraryRoleId?: string | null }
 export interface TeamSeat {
   seat: string; roleId: string; agent: string; model: string | null; permissionMode: string; count: number;
   choices?: { agent: string; model: string | null }[];
+  /** A slice of the work: a coordinator seat owns only its lane's items, a worker seat is that lane's pool. Null: team-wide. */
+  lane?: string | null;
   /** The user's acknowledgement that workers may run agents that act without asking; lapses when the seat's agent, model, choices or mode change. */
   allowUnasked?: boolean;
   /** Read-only, from the backend: what each agent in the seat does without asking. */
@@ -404,6 +443,8 @@ export type TeamRoleInput = Omit<TeamRole, "id" | "builtin"> & { id?: string };
 export interface TeamItem {
   teamId: string; id: string; title: string; type: string; severity: string; status: string;
   memberSession: string | null; plan: string; prUrl: string | null; createdAt: number; updatedAt: number;
+  /** The lane that owns the item; null when it is team-wide. */
+  lane: string | null;
 }
 export interface TeamEvent { id: number; itemId: string; at: number; actorSession: string | null; kind: string; text: string }
 export interface TeamDecision {
@@ -428,6 +469,16 @@ export interface Prompt {
   name: string;
   content: string;
   createdAt: number;
+  updatedAt: number;
+}
+
+/** A standalone session role: a named first prompt (not a Teams role). */
+export interface LibraryRole {
+  id: string;
+  name: string;
+  prompt: string;
+  /** New Session also asks which running session this one takes over from. */
+  takeover: boolean;
   updatedAt: number;
 }
 
@@ -470,6 +521,8 @@ export interface CodeSession {
   titleManual?: boolean;
   /** The Code session whose agent created this one; absent when a person did. */
   createdBy?: string | null;
+  /** The library role it was started with: a label only (the role may since be deleted). */
+  roleId?: string | null;
 }
 
 // ---- mesh ----
@@ -591,6 +644,8 @@ export interface CodeAttach {
   offline?: boolean;
   /** The last live event the catch-up covers; later ones continue from here. */
   point?: EventPoint | null;
+  /** The reach of the saved transcript these events continue from (see `transcriptSlim`), when they do. */
+  through?: EventPoint | null;
   /**
    * The catch-up misses part of the turn while a saved transcript exists: this window's view
    * must not be saved over it.
@@ -1078,8 +1133,14 @@ export interface AgentEngine {
   requestRetries: number | null;
   /** Seconds a reply stream may stay silent (default 180). */
   idleTimeoutSecs: number | null;
+  /** Seconds a server may take to send anything (default: the idle timeout, 900 on the local network). */
+  firstByteTimeoutSecs?: number | null;
   /** Default shell command timeout in seconds (default 120). */
   shellTimeoutSecs: number | null;
+  /** Stop a turn after this many identical tool calls in a row. null = off. */
+  repeatCallLimit?: number | null;
+  /** Keep every request's prefix the same all session, for local prompt caches. */
+  stablePrefix?: boolean;
 }
 
 /**
@@ -1087,6 +1148,58 @@ export interface AgentEngine {
  * every node of the mesh: group by project, send key, launch tab, reasoning, titles, chat web
  * search, default agent and auto-archive.
  */
+/** A scheduled task's cadence; the tag values mirror `scheduler::Cadence`. */
+export type Cadence =
+  | { kind: "every_minutes"; minutes: number }
+  | { kind: "hourly"; minute: number }
+  | { kind: "daily"; hour: number; minute: number }
+  | { kind: "weekdays"; hour: number; minute: number }
+  | { kind: "weekly"; weekday: number; hour: number; minute: number };
+
+/** What a person confirms before a task is saved or run. */
+export interface ScheduledTaskDraft {
+  name: string;
+  prompt: string;
+  agent: string;
+  modelRef: string | null;
+  cwd: string;
+  cadence: Cadence;
+}
+
+export interface ScheduledTask {
+  id: string;
+  draft: ScheduledTaskDraft;
+  enabled: boolean;
+  nextRunAt: number;
+  confirmedDigest: string;
+}
+
+export interface ScheduledRun {
+  id: string;
+  taskId: string;
+  scheduledFor: number;
+  startedAt: number | null;
+  endedAt: number | null;
+  state: string;
+  reason: string | null;
+  sessionId: string | null;
+  tool: string | null;
+  argsJson: string | null;
+  missedLast: number | null;
+  missedCount: number | null;
+}
+
+export interface ScheduledPreview {
+  card: string;
+  digest: string;
+}
+
+/** The Scheduled page's snapshot: every task and the newest runs. */
+export interface ScheduledSnapshot {
+  tasks: ScheduledTask[];
+  runs: ScheduledRun[];
+}
+
 export interface Preferences {
   theme: "system" | "light" | "dark";
   textSize: "small" | "default" | "large";
@@ -1101,6 +1214,8 @@ export interface Preferences {
   groupByProject: boolean;
   /** Code sidebar: group sessions by team at the top of the sidebar. */
   groupByTeam: boolean;
+  /** Code: show a notice under a reply that ended with a tool call the model wrote as text. */
+  textToolCallNotice: boolean;
   defaultSystemPrompt: string;
   expandReasoning: boolean;
   generateTitles: boolean;
@@ -1140,6 +1255,8 @@ export interface Preferences {
   readAloudRate: "slower" | "normal" | "faster";
   /** Speak each new finished reply while its chat or session is on screen. */
   readAloudListen: boolean;
+  /** Phone dictation: send on release instead of leaving the transcript in the box. */
+  dictationAutoSend: boolean;
   /** OpenAI-compatible speech base URL, used when no provider is chosen. */
   readAloudServerUrl: string;
   readAloudServerModel: string;
@@ -1150,6 +1267,8 @@ export interface Preferences {
   readAloudServerSampleRate: number;
   /** Model ref that rewrites a reply for the ear before it is spoken. Empty means off. */
   readAloudRewriteModel: string;
+  /** Which backend answered: the app's own, or a patchbayd it attached to. Read-only, set by get_preferences. */
+  backend?: "app" | "daemon";
 }
 
 export const defaultPreferences: Preferences = {
@@ -1163,6 +1282,7 @@ export const defaultPreferences: Preferences = {
   titleBar: "system",
   groupByProject: false,
   groupByTeam: false,
+  textToolCallNotice: true,
   defaultSystemPrompt: "",
   expandReasoning: false,
   generateTitles: true,
@@ -1193,7 +1313,16 @@ export const defaultPreferences: Preferences = {
     disabledInstructions: [],
     disabledSkills: [],
   },
-  agentEngine: { maxSteps: null, subagentMaxSteps: null, requestRetries: null, idleTimeoutSecs: null, shellTimeoutSecs: null },
+  agentEngine: {
+    maxSteps: null,
+    subagentMaxSteps: null,
+    requestRetries: null,
+    idleTimeoutSecs: null,
+    firstByteTimeoutSecs: null,
+    shellTimeoutSecs: null,
+    repeatCallLimit: null,
+    stablePrefix: false,
+  },
   terminalShell: "",
   terminalFontSize: 13,
   terminalLocalEcho: "auto",
@@ -1201,6 +1330,7 @@ export const defaultPreferences: Preferences = {
   readAloudVoice: "",
   readAloudRate: "normal",
   readAloudListen: false,
+  dictationAutoSend: false,
   readAloudServerUrl: "",
   readAloudServerModel: "",
   readAloudServerVoice: "",
@@ -1218,6 +1348,14 @@ export type SpeechEvent =
   | { type: "start"; mime: string; pcm: boolean }
   | { type: "chunk"; data: string }
   | { type: "end" };
+
+/** What the phone's recognizer reports. `text` only on partial and final; `run` is the telemetry JSON (numbers only). */
+export type DictationEvent =
+  | { kind: "listening" }
+  | { kind: "partial"; text: string }
+  | { kind: "final"; text: string }
+  | { kind: "failed"; code: number; reason: string }
+  | { kind: "telemetry"; run: string };
 
 export interface NativeVoice {
   id: string;
@@ -1268,11 +1406,23 @@ export const api = {
     grokHome?: string;
     geminiHome?: string;
   }) => invoke<Provider>("save_provider", { input }),
-  deleteProvider: (id: string) => invoke<void>("delete_provider", { id }),
+  /** Returns the ChatGPT sign-out text when the provider had one, else null. */
+  deleteProvider: (id: string) => invoke<string | null>("delete_provider", { id }),
   providerExtras: (id: string) => invoke<ProviderExtraNames>("provider_extras", { id }),
   setProviderExtras: (id: string, headers: ProviderExtraEntry[], query: ProviderExtraEntry[]) =>
     invoke<ProviderExtraNames>("set_provider_extras", { id, headers, query }),
   discoverModels: (providerId: string) => invoke<DiscoveredModel[]>("discover_models", { providerId }),
+  /** Desktop-only ChatGPT plan commands: never served to a browser, the CLI, the phone or the mesh. */
+  chatgptStatus: (providerId: string) => invoke<ChatGptStatus>("chatgpt_status", { providerId }),
+  /** Opens the browser itself; the authorization URL never crosses to the webview. */
+  chatgptSignInBegin: (providerId: string) => invoke<ChatGptStatus>("chatgpt_sign_in_begin", { providerId }),
+  /** Waits for the browser callback; returns status only. */
+  chatgptSignInWait: (providerId: string) => invoke<ChatGptStatus>("chatgpt_sign_in_wait", { providerId }),
+  chatgptSignInCancel: () => invoke<void>("chatgpt_sign_in_cancel"),
+  chatgptSignOut: (providerId: string) => invoke<string>("chatgpt_sign_out", { providerId }),
+  chatgptDiscoverModels: (providerId: string) => invoke<DiscoveredModel[]>("chatgpt_discover_models", { providerId }),
+  /** A3: a new provider row with a new registration; the old row and its sessions are untouched. */
+  chatgptUseOtherAccount: (providerId: string) => invoke<Provider>("chatgpt_use_other_account", { providerId }),
   listModels: () => invoke<Model[]>("list_models"),
   saveModel: (input: {
     id?: string;
@@ -1296,6 +1446,16 @@ export const api = {
   listNativeVoices: () => invoke<NativeVoice[]>("list_native_voices"),
   speakNative: (text: string, voice: string, rate: string) => invoke<void>("speak_native", { text, voice, rate }),
   stopNative: () => invoke<void>("stop_native"),
+  /** Phone dictation. Asks for the microphone when it can be asked. */
+  dictationPermission: () => invoke<{ granted: boolean; available: boolean }>("dictation_permission"),
+  /** Button down: start listening. Events arrive on `onEvent`. */
+  dictationStart: (onEvent: (e: DictationEvent) => void) => {
+    const ch = new Channel<DictationEvent>();
+    ch.onmessage = onEvent;
+    return invoke<void>("dictation_start", { onEvent: ch });
+  },
+  /** Button up (`cancel` false) or abandon the run (`cancel` true). */
+  dictationStop: (cancel: boolean) => invoke<void>("dictation_stop", { cancel }),
   /**
    * Speech from a speech server, streamed to `onAudio` as the server makes it. Resolves once it
    * has all been sent, or after `cancelSpeech(streamId)`. `streamId` names this request.
@@ -1333,6 +1493,7 @@ export const api = {
   switchBranch: (conversationId: string, messageId: string) =>
     invoke<void>("switch_branch", { conversationId, messageId }),
   searchMessages: (query: string, limit?: number) => invoke<SearchHit[]>("search_messages", { query, limit }),
+  searchCodeSessions: (query: string, limit?: number) => invoke<CodeSearch>("search_code_sessions", { query, limit }),
   /** `parentId`: omitted = continue the visible branch, `""` = new first message, id = branch under it. */
   sendChatMessage: (
     conversationId: string,
@@ -1492,6 +1653,16 @@ export const api = {
   teamRestartMember: (teamId: string, sessionId: string) => invoke<TeamMember>("team_restart_member", { teamId, sessionId }),
   teamArchive: (teamId: string) => invoke<void>("team_archive", { teamId }),
 
+  listLibraryRoles: () => invoke<LibraryRole[]>("list_library_roles"),
+  saveLibraryRole: (input: { id?: string; name: string; prompt: string; takeover: boolean }) =>
+    invoke<LibraryRole>("save_library_role", { ...input, id: input.id ?? null }),
+  deleteLibraryRole: (id: string) => invoke<void>("delete_library_role", { id }),
+  setSessionRole: (id: string, roleId: string | null) => invoke<void>("set_session_role", { id, roleId }),
+  /** Label a new session with `roleId` and send the role's text as its first message. */
+  applySessionRole: (id: string, roleId: string, takesOver?: string | null) =>
+    invoke<void>("apply_session_role", { id, roleId, takesOver: takesOver ?? null }),
+  /** A new session from the role's CURRENT text; archives this one. Returns the new session. */
+  restartSessionWithRole: (sessionId: string) => invoke<CodeSession>("restart_session_with_role", { sessionId }),
   listPrompts: () => invoke<Prompt[]>("list_prompts"),
   savePrompt: (input: { id?: string; name: string; content: string }) => invoke<Prompt>("save_prompt", input),
   deletePrompt: (id: string) => invoke<void>("delete_prompt", { id }),
@@ -1539,9 +1710,10 @@ export const api = {
   wireLogClear: () => invoke<WireLogStatus>("wire_log_clear"),
   /** Write the log to a file; resolves to its path. */
   wireLogSave: () => invoke<string>("wire_log_save"),
-  codePermissionRespond: (requestId: string, optionId: string | null, sessionId?: string) =>
+  /** `sessionId` must own the request: the host refuses an answer that names another session or none. */
+  codePermissionRespond: (requestId: string, optionId: string | null, sessionId: string) =>
     invoke<void>("code_permission_respond", { requestId, optionId, id: sessionId }),
-  codeQuestionRespond: (requestId: string, answers: AgentQuestionAnswer[], sessionId?: string) =>
+  codeQuestionRespond: (requestId: string, answers: AgentQuestionAnswer[], sessionId: string) =>
     invoke<void>("code_question_respond", { requestId, answers, id: sessionId }),
   /**
    * `catchUp`: also the events since the session's last finished turn, which the saved transcript
@@ -1565,6 +1737,14 @@ export const api = {
   codeTakeOver: (id: string, cwd: string) => invoke<string | null>("code_take_over", { id, cwd }),
 
   browserAccessStatus: () => invoke<BrowserAccessStatus>("browser_access_status"),
+  scheduledTasks: () => invoke<ScheduledSnapshot>("scheduled_tasks"),
+  scheduledTaskPreview: (draft: ScheduledTaskDraft) => invoke<ScheduledPreview>("scheduled_task_preview", { draft }),
+  scheduledTaskSave: (id: string | null, draft: ScheduledTaskDraft, digest: string) =>
+    invoke<string>("scheduled_task_save", { id, draft, digest }),
+  scheduledTaskSetEnabled: (id: string, enabled: boolean) => invoke<void>("scheduled_task_set_enabled", { id, enabled }),
+  scheduledTaskDelete: (id: string) => invoke<void>("scheduled_task_delete", { id }),
+  scheduledRunNow: (id: string, digest: string) => invoke<string>("scheduled_run_now", { id, digest }),
+  scheduledTakeOver: (runId: string) => invoke<string | null>("scheduled_take_over", { runId }),
   browserAccessSet: (cfg: { enabled?: boolean; listen?: string }) => invoke<BrowserAccessStatus>("browser_access_set", cfg),
   browserPairStart: () => invoke<BrowserAccessStatus>("browser_pair_start"),
   browserPairCancel: () => invoke<BrowserAccessStatus>("browser_pair_cancel"),
@@ -1613,7 +1793,11 @@ export const api = {
   localPathExists: (path: string, cwd: string | null) => invoke<boolean>("local_path_exists", { path, cwd }),
   /** Native app only: open that path in the OS's default app, or reveal it if it would run. */
   openLocalPath: (path: string, cwd: string | null) => invoke<"opened" | "copied">("open_local_path", { path, cwd }),
+  /** Native app only: show that path in the file manager, or copy it when the folder is not safe to show. */
+  revealLocalPath: (path: string, cwd: string | null = null) => invoke<"opened" | "copied">("reveal_local_path", { path, cwd }),
   /** Native app only: a newer release it can install itself, or null. */
+  /** Native app only: false when this install updates through a package manager. */
+  updateSupported: () => invoke<boolean>("update_supported"),
   updateCheck: () => invoke<UpdateInfo | null>("update_check"),
   /** Native app only: install what `updateCheck` found and restart. */
   updateInstall: () => invoke<void>("update_install"),

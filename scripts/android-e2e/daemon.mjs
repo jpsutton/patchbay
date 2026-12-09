@@ -11,6 +11,7 @@
 // doesn't show up in `ps`. Needs Node 22 or newer (a global WebSocket).
 
 import { mkdirSync, readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 
 export const CHAT_TITLE = "E2E chat from the desktop";
 export const SESSION_TITLE = "E2E try !edit from the phone";
@@ -31,7 +32,7 @@ function need(f, ...names) {
   for (const n of names) if (!f[n]) throw new Error(`--${n} is required`);
 }
 
-class Client {
+export class Client {
   #ws;
   #next = 1;
   #pending = new Map();
@@ -39,7 +40,9 @@ class Client {
 
   static async open(url, token) {
     const c = new Client();
-    c.#ws = new WebSocket(url);
+    // The daemon checks the token in the upgrade request (web.rs), as a subprotocol.
+    const hex = Buffer.from(token).toString("hex");
+    c.#ws = new WebSocket(url, ["patchbay.v1", `patchbay.auth.${hex}`]);
     await new Promise((resolve, reject) => {
       c.#ws.addEventListener("error", () => reject(new Error(`cannot reach ${url}`)), { once: true });
       c.#ws.addEventListener("open", resolve, { once: true });
@@ -47,13 +50,11 @@ class Client {
     const ready = new Promise((resolve, reject) => {
       c.#ws.addEventListener("message", (ev) => {
         const m = JSON.parse(ev.data);
-        if (m.authError) reject(new Error(m.authError));
-        else if (m.ready) resolve();
+        if (m.ready) resolve();
         else c.#dispatch(m);
       });
       setTimeout(() => reject(new Error("the daemon never said ready")), 10_000);
     });
-    c.#ws.send(JSON.stringify({ auth: token }));
     await ready;
     return c;
   }
@@ -87,7 +88,7 @@ class Client {
   }
 }
 
-async function connect(f) {
+export async function connect(f) {
   need(f, "ws", "token-file");
   return Client.open(f.ws, readFileSync(f["token-file"], "utf8").trim());
 }
@@ -260,13 +261,16 @@ async function moreSessions(f) {
   }
 }
 
-const [cmd, ...rest] = process.argv.slice(2);
-const commands = { seed, approve, status, "more-sessions": moreSessions };
-if (!commands[cmd]) {
-  console.error("usage: daemon.mjs seed|approve|status|more-sessions --ws URL --token-file FILE ...");
-  process.exit(2);
+// Only a command-line run dispatches; scenarios.mjs imports `connect` to drive the same node.
+if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const [cmd, ...rest] = process.argv.slice(2);
+  const commands = { seed, approve, status, "more-sessions": moreSessions };
+  if (!commands[cmd]) {
+    console.error("usage: daemon.mjs seed|approve|status|more-sessions --ws URL --token-file FILE ...");
+    process.exit(2);
+  }
+  commands[cmd](flags(rest)).catch((e) => {
+    console.error(`daemon.mjs ${cmd}: ${e.message}`);
+    process.exit(1);
+  });
 }
-commands[cmd](flags(rest)).catch((e) => {
-  console.error(`daemon.mjs ${cmd}: ${e.message}`);
-  process.exit(1);
-});

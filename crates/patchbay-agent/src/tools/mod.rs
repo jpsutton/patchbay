@@ -75,6 +75,10 @@ pub trait Tool: Send + Sync {
     /// ACP tool kind: read, edit, delete, move, search, execute, think, fetch, switch_mode, other.
     fn kind(&self) -> &'static str;
     fn title(&self, input: &Value) -> String;
+    /// The card title when the session can add to it (a call that names an earlier one by id).
+    fn title_in(&self, input: &Value, _session: &Session) -> String {
+        self.title(input)
+    }
     fn locations(&self, _input: &Value, _session: &Session) -> Vec<String> {
         Vec::new()
     }
@@ -121,6 +125,9 @@ impl Tool for Refused {
     }
     fn title(&self, input: &Value) -> String {
         self.0.title(input)
+    }
+    fn title_in(&self, input: &Value, session: &Session) -> String {
+        self.0.title_in(input, session)
     }
     fn allowed_in_plan(&self) -> bool {
         self.0.allowed_in_plan()
@@ -601,6 +608,16 @@ fn resolve(p: &Path, own: Option<&str>) -> Option<PathBuf> {
     Some(canonical_prefix(real))
 }
 
+/// `p` with every link on the way followed ONCE, by the link's text, and the result canonicalized: the
+/// path to hand an opener instead of the one that was judged. Another machine's share or a device
+/// path (as the path, or as the target of any link on the way) gives `None` before anything on it is
+/// touched, so resolving cannot connect to it. What comes back has no link left in it, so an opener
+/// that follows links has nothing to follow. Residual: a component swapped for a link or junction
+/// after this returns (needs write access to a folder on the path) is still followed by the opener.
+pub fn resolve_for_open(p: &Path) -> Option<PathBuf> {
+    resolve(p, Some(""))
+}
+
 /// `real` with its longest EXISTING ancestor canonicalized and the rest (not there yet, so no
 /// link in it to follow) appended as written. A path that exists is canonicalized whole, as
 /// before. The old code gave up on a path that did not exist and returned it uncanonicalized:
@@ -683,7 +700,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_symlink_cannot_smuggle_dotdot_out_of_root() {
-        let base = std::env::temp_dir().join(format!("pb-inside-{}", uuid::Uuid::new_v4()));
+        let base = crate::test_dir::TestDir::new("inside");
         let root = base.join("root");
         std::fs::create_dir_all(root.join("nested")).unwrap();
         std::fs::create_dir_all(base.join("outside")).unwrap();
@@ -726,8 +743,8 @@ mod tests {
     // the escape directions on their own, on every platform, and add the Windows-only ones
     // (a junction, a directory symlink, an 8.3 short-name alias, mixed separators).
 
-    fn scratch(tag: &str) -> PathBuf {
-        let base = std::env::temp_dir().join(format!("pb-{tag}-{}", uuid::Uuid::new_v4()));
+    fn scratch(tag: &str) -> crate::test_dir::TestDir {
+        let base = crate::test_dir::TestDir::new(&format!("{tag}"));
         std::fs::create_dir_all(&base).unwrap();
         base
     }

@@ -21,7 +21,7 @@ use crate::handshake::{self, HandshakeError, Link, Secure, TICKET_ID_LEN};
 use crate::keys::{Identity, KeyStore, hex32, write_private};
 use crate::member::{self, Member, ROLE_OBSERVER, ROLE_REMOTE};
 use crate::remote::{self, Point};
-use crate::wire::{EV_JOIN_REQUEST, EV_JOIN_RESOLVED, FEATURE_GATEWAY, Hello, JoinRequest, Msg};
+use crate::wire::{EV_JOIN_REQUEST, EV_JOIN_RESOLVED, FEATURE_GATEWAY, FEATURE_SCOPE_HOPS, FEATURE_SCOPE_STRICT, FEATURE_SCOPES, Hello, JoinRequest, Msg, enforces_scopes};
 use crate::ws::{self, normalize_url, recv, send};
 
 /// Delivers an event to the app: (event name, payload).
@@ -507,9 +507,19 @@ impl Inner {
         }
         self.save();
         self.tickets.lock().unwrap().clear();
-        self.keys.delete(TICKETS);
-        self.keys.delete(PASSPHRASE);
+        // Both are tried even if the first is refused; a keystore that will not let go is shown, never hidden.
+        let stuck: Vec<String> = [TICKETS, PASSPHRASE]
+            .into_iter()
+            .filter_map(|account| self.keys.delete_checked(account).err().map(|e| format!("{account}: {e}")))
+            .collect();
         self.st.lock().unwrap().joining = None;
+        if !stuck.is_empty() {
+            tracing::warn!("remote: could not remove this device's mesh key from the keystore: {}", stuck.join("; "));
+            self.st.lock().unwrap().error = Some(format!(
+                "This device left the mesh, but could not remove its mesh key from the keystore ({}).",
+                stuck.join("; ")
+            ));
+        }
         self.emit_status();
         self.emit(EV_MEMBERS, Value::Null);
     }
@@ -681,12 +691,14 @@ impl Inner {
         let s = self.saved.lock().unwrap();
         let record = s.members.iter().find(|m| m.node_id == s.node_id && !m.is_removed()).cloned();
         let observer = s.role.as_deref() == Some(ROLE_OBSERVER);
+        // A phone with a scoped record speaks the scoped version; older gateways refuse it.
+        let scoped = record.as_ref().is_some_and(|m| m.is_scoped());
         Hello {
             node_id: s.node_id.clone(),
             name: s.name.clone(),
             sign_pub: self.ident().sign_pub_hex(),
             // Older nodes demand version 1 exactly, so an observer is refused there, not misread.
-            version: crate::wire::expected_version(if observer { Some(ROLE_OBSERVER) } else { Some(ROLE_REMOTE) }),
+            version: crate::wire::expected_version_scoped(if observer { Some(ROLE_OBSERVER) } else { Some(ROLE_REMOTE) }, scoped),
             mesh_id: if joining { None } else { s.mesh_id.clone() },
             record: if joining { None } else { record },
             joining,
@@ -694,7 +706,7 @@ impl Inner {
             addrs: Vec::new(),
             listen_port: None,
             role: Some(if observer { ROLE_OBSERVER } else { ROLE_REMOTE }.into()),
-            features: Vec::new(),
+            features: vec![FEATURE_SCOPES.into(), FEATURE_SCOPE_HOPS.into(), FEATURE_SCOPE_STRICT.into()],
             app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         }
     }
@@ -913,6 +925,17 @@ impl Inner {
             bail!("{url} is now another node");
         }
         send(&mut sec, &link, &Msg::Hello(Box::new(self.hello(false))))?;
+        // Defence in depth for an honest phone: a limited device does not use a computer that has not announced the
+        // checks that make its limit hold. Checked after the Hello so the computer's own refusal (an older one
+        // turns this version away at the handshake) stays what decides. Not the control: a phone that wants to
+        // can skip it; the computers refuse such a computer themselves.
+        let limited = {
+            let s = self.saved.lock().unwrap();
+            s.members.iter().any(|m| m.node_id == s.node_id && !m.is_removed() && m.is_scoped())
+        };
+        if limited && !enforces_scopes(&theirs.features) {
+            bail!("{} must be updated before this device's limit can hold there", theirs.name);
+        }
         Ok(Established { sec, link, gateway: node.to_owned(), name: theirs.name, url: url.to_owned(), resumed })
     }
 
@@ -1214,6 +1237,56 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A keystore that will not let go of the mesh key: leaving says so in the status (pb-20261204-10).
+    #[derive(Default)]
+    struct StuckKeys {
+        inner: crate::keys::MemKeyStore,
+        stuck: std::sync::atomic::AtomicBool,
+    }
+
+    impl KeyStore for StuckKeys {
+        fn get(&self, a: &str) -> Option<String> {
+            self.inner.get(a)
+        }
+        fn set(&self, a: &str, v: &str) -> bool {
+            self.inner.set(a, v)
+        }
+        fn delete(&self, a: &str) {
+            if !self.stuck.load(std::sync::atomic::Ordering::SeqCst) {
+                self.inner.delete(a);
+            }
+        }
+        fn delete_checked(&self, a: &str) -> std::result::Result<(), String> {
+            if self.stuck.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("locked".into());
+            }
+            self.inner.delete(a);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn leaving_with_a_keystore_that_will_not_let_go_shows_it_in_the_status() {
+        let dir = crate::test_dir::TestDir::new("client");
+        std::fs::create_dir_all(&dir).unwrap();
+        let keys = Arc::new(StuckKeys::default());
+        keys.set(PASSPHRASE, "pass-value");
+        keys.set(TICKETS, "ticket-value");
+        let client = RemoteClient::new(dir.to_path_buf(), keys.clone(), Arc::new(|_, _| {})).unwrap();
+        keys.stuck.store(true, std::sync::atomic::Ordering::SeqCst);
+        client.leave();
+        let status = client.status();
+        let error = status["error"].as_str().unwrap_or_default().to_owned();
+        assert!(error.starts_with("This device left the mesh, but could not remove its mesh key"), "{error}");
+        assert!(error.contains(PASSPHRASE) && error.contains(TICKETS), "both are tried and named: {error}");
+        assert!(!error.contains("pass-value") && !error.contains("ticket-value"));
+        assert!(keys.get(PASSPHRASE).is_some(), "still there, as the message says");
+        keys.stuck.store(false, std::sync::atomic::Ordering::SeqCst);
+        client.leave();
+        assert_eq!((keys.get(PASSPHRASE), keys.get(TICKETS)), (None, None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn coming_back_after_a_while_probes_briefly() {

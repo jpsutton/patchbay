@@ -6,7 +6,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{AuthMode, Db, Model, Provider, ProviderKind};
 
-const KEYRING_SERVICE: &str = "dev.patchbay.app";
+use crate::secret_vault::{Deleted, Os, Store, VAULT};
+
+/// macOS keeps all of Patchbay's secrets in one keychain item (one prompt per update, see
+/// `secret_vault`); other systems keep one item per account. Tests run the combined path against
+/// an in-memory keychain on every system.
+const USE_VAULT: bool = cfg!(any(target_os = "macos", test));
+
+/// This process's keychain: the combined item of its scope (`secret_vault::VAULT`, scoped like any
+/// other account so another data folder gets its own).
+fn store() -> &'static Store<Os> {
+    static STORE: std::sync::OnceLock<Store<Os>> = std::sync::OnceLock::new();
+    STORE.get_or_init(|| Store::new(Os, USE_VAULT, scoped(VAULT)))
+}
 
 /// Set once per process from the data folder (`open_locked_state`): None for the app's default
 /// folder, which keeps the unscoped names existing installs use; otherwise a tag so another
@@ -41,8 +53,9 @@ const COPIED_SETTING: &str = "keyring.unscoped_copied";
 
 /// Every keyring account this instance's database refers to: each provider's key and extras, each
 /// MCP secret, and the web-search key. The only accounts a migration may look at. An error reading
-/// the database is an error, not an empty list: it must not read as "nothing to copy".
-fn referenced_accounts(db: &Db) -> Result<Vec<String>> {
+/// the database is an error, not an empty list: it must not read as "nothing to copy". `strict`
+/// also makes an unreadable MCP configuration an error.
+fn referenced_accounts(db: &Db, strict: bool) -> Result<Vec<String>> {
     let mut out = Vec::new();
     // `set_web_search_key` always writes the inline setting (blank when the key is in the keychain),
     // so its presence is this database saying it has a web-search key.
@@ -54,7 +67,12 @@ fn referenced_accounts(db: &Db) -> Result<Vec<String>> {
         out.push(p.id);
     }
     for s in db.list_mcp_servers()? {
-        let Ok(cfg) = serde_json::from_value::<crate::code::mcp::McpConfig>(s.config) else { continue };
+        let cfg = match serde_json::from_value::<crate::code::mcp::McpConfig>(s.config) {
+            Ok(c) => c,
+            // The migration must know every secret it is leaving behind; a copy may skip one.
+            Err(_) if strict => bail!("the configuration of MCP server {} does not parse, so its secrets cannot be listed", s.id),
+            Err(_) => continue,
+        };
         for (section, list) in [("env", &cfg.env), ("header", &cfg.headers)] {
             out.extend(list.iter().filter(|kv| kv.secret).map(|kv| crate::code::mcp::secret_account(&s.id, section, &kv.name)));
         }
@@ -80,7 +98,7 @@ fn copy_unscoped_with(
     if matches!(db.get_setting(COPIED_SETTING), Ok(Some(_))) {
         return 0;
     }
-    let accounts = match referenced_accounts(db) {
+    let accounts = match referenced_accounts(db, false) {
         Ok(a) => a,
         Err(e) => {
             tracing::warn!("keychain copy skipped, could not read the database: {e:#}");
@@ -119,22 +137,70 @@ fn copy_unscoped_with(
 /// (not in tests, which open states against the real keychain).
 #[cfg_attr(test, allow(dead_code))]
 pub fn copy_unscoped_keys(db: &Db) {
-    let raw_get = |a: &str| match keyring::Entry::new(KEYRING_SERVICE, a).and_then(|e| e.get_password()) {
-        Ok(v) => Ok(Some(v).filter(|v| !v.is_empty())),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => Err(e.to_string()),
-    };
-    let raw_set = |a: &str, v: &str| keyring::Entry::new(KEYRING_SERVICE, a).and_then(|e| e.set_password(v)).is_ok();
     let scope = KEYRING_SCOPE.get().and_then(|s| s.as_deref());
+    let suffix = scope.map(|s| format!("#{s}"));
+    // A scoped name is this folder's own; an unscoped one is the default app's, in its combined
+    // item or its old per-account item.
+    let raw_get = |a: &str| match &suffix {
+        Some(sfx) if a.ends_with(sfx.as_str()) => store().try_get(a),
+        _ => store().get_foreign(VAULT, a),
+    };
+    let raw_set = |a: &str, v: &str| store().set(a, v);
     let n = copy_unscoped_with(db, scope, &raw_get, &raw_set);
     if n > 0 {
         tracing::info!("copied {n} keychain entries from the unscoped names to this data folder's; the originals stay");
     }
 }
 
+const VAULT_MIGRATED: &str = "keyring.vault_migrated";
+
+/// The marker names the combined item it moved this folder's secrets into, so a database copied
+/// or restored into another data folder (another scope, other old items) is migrated again.
+fn vault_migrated(db: &Db, vault_account: &str) -> bool {
+    matches!(db.get_setting(VAULT_MIGRATED), Ok(Some(done)) if done == vault_account)
+}
+
+/// Every account Patchbay's old per-account keychain items can have, under this process's scope:
+/// what the database refers to, plus the mesh passphrase and data key (`OsKeyStore` scopes those).
+fn old_item_accounts(db: &Db, scope: Option<&str>) -> Result<Vec<String>> {
+    let mut out: Vec<String> = referenced_accounts(db, true)?.iter().map(|a| scoped_with(scope, a)).collect();
+    for a in ["mesh:passphrase", "mesh:data_key"] {
+        out.push(match scope {
+            Some(s) => format!("{a}#{s}"),
+            None => a.to_owned(),
+        });
+    }
+    Ok(out)
+}
+
+/// Move this folder's old per-account keychain items into the combined item (copy, read back,
+/// then delete). Runs at every start until it has fully succeeded once, which is recorded in the
+/// database; until then the old items are still read. Never run in tests (they have their own).
+#[cfg_attr(test, allow(dead_code))]
+pub fn migrate_to_vault(db: &Db) {
+    if !USE_VAULT {
+        return;
+    }
+    if vault_migrated(db, &scoped(VAULT)) {
+        store().stop_legacy_fallback();
+        return;
+    }
+    let accounts = match old_item_accounts(db, KEYRING_SCOPE.get().and_then(|s| s.as_deref())) {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::warn!("keychain migration skipped, could not read the database: {e:#}");
+            return;
+        }
+    };
+    if store().migrate(&accounts) {
+        let _ = db.set_setting(VAULT_MIGRATED, &scoped(VAULT));
+        tracing::info!("Patchbay's secrets now live in one keychain item");
+    }
+}
+
 /// The keyring account for `account` under this process's scope. `mesh:` accounts arrive already
 /// scoped by `OsKeyStore`, so they pass through (scoping twice would orphan existing daemons' keys).
-fn scoped(account: &str) -> String {
+pub(crate) fn scoped(account: &str) -> String {
     scoped_with(KEYRING_SCOPE.get().and_then(|s| s.as_deref()), account)
 }
 
@@ -150,53 +216,49 @@ pub const ANTHROPIC_OAUTH_BETA: &str = "oauth-2025-04-20";
 /// Store a provider API key in the OS keyring. Falls back to the DB when no keyring service is
 /// available (e.g. headless Linux without a Secret Service daemon).
 pub fn store_key(db: &Db, provider: &Provider, key: &str) -> Result<()> {
-    let stored = keyring::Entry::new(KEYRING_SERVICE, &scoped(&provider.id))
-        .and_then(|e| e.set_password(key))
-        .is_ok();
-    if stored {
+    if keyring_set(&provider.id, key) {
         db.clear_inline_key(&provider.id)?;
         db.upsert_provider(provider, None)?;
     } else {
         tracing::warn!(provider = %provider.id, "keyring unavailable; storing key in database");
         db.upsert_provider(provider, Some(key))?;
     }
+    // Only once the key is really stored: a key typed here after a mesh removal may replace the removal
+    // marker (see mesh::secrets::write_marker); a failed write must leave the marker's guard in place.
+    crate::mesh::secrets::note_local_write(db, &provider.id).map_err(|e| {
+        anyhow!("The key was saved, but could not be marked as newer than a removal made on another computer ({e:#}); it may be removed again. Save it again to retry.")
+    })?;
     Ok(())
 }
 
-pub fn delete_key(provider_id: &str) {
-    if let Ok(e) = keyring::Entry::new(KEYRING_SERVICE, &scoped(provider_id)) {
-        let _ = e.delete_credential();
-    }
+/// Remove a provider's API key from the keychain; check the outcome before telling the user it is gone.
+pub fn delete_key(provider_id: &str) -> Deleted {
+    keyring_delete(provider_id)
 }
 
 pub fn load_key(provider_id: &str, inline: Option<&str>) -> Option<String> {
     if let Some(k) = inline.filter(|k| !k.is_empty()) {
         return Some(k.to_owned());
     }
-    keyring::Entry::new(KEYRING_SERVICE, &scoped(provider_id))
-        .and_then(|e| e.get_password())
-        .ok()
-        .filter(|k| !k.is_empty())
+    keyring_get(provider_id)
 }
 
 /// Store a secret under `account`; false when no keyring is available.
 pub fn keyring_set(account: &str, value: &str) -> bool {
-    keyring::Entry::new(KEYRING_SERVICE, &scoped(account))
-        .and_then(|e| e.set_password(value))
-        .is_ok()
+    store().set(&scoped(account), value)
 }
 
 pub fn keyring_get(account: &str) -> Option<String> {
-    keyring::Entry::new(KEYRING_SERVICE, &scoped(account))
-        .and_then(|e| e.get_password())
-        .ok()
-        .filter(|v| !v.is_empty())
+    store().get(&scoped(account))
 }
 
-pub fn keyring_delete(account: &str) {
-    if let Ok(e) = keyring::Entry::new(KEYRING_SERVICE, &scoped(account)) {
-        let _ = e.delete_credential();
-    }
+/// Like `keyring_get`, but a read the keychain refused is an error, not a missing secret.
+pub fn keyring_try_get(account: &str) -> Result<Option<String>, String> {
+    store().try_get(&scoped(account))
+}
+
+pub fn keyring_delete(account: &str) -> Deleted {
+    store().delete(&scoped(account))
 }
 
 const WEB_SEARCH_ACCOUNT: &str = "web-search.brave";
@@ -230,7 +292,7 @@ pub fn set_web_search_key(db: &Db, key: &str) -> Result<()> {
 }
 
 pub fn clear_web_search_key(db: &Db) -> Result<()> {
-    keyring_delete(WEB_SEARCH_ACCOUNT);
+    keyring_delete(WEB_SEARCH_ACCOUNT).into_result()?;
     db.set_setting(WEB_SEARCH_INLINE, "")?;
     Ok(())
 }
@@ -250,20 +312,8 @@ pub fn normalize_base_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_owned()
 }
 
-/// A configured URL as error text shows it: no user name, password, query or fragment, any of which
-/// can carry a secret (pb-20261202-12).
-pub fn url_for_errors(url: &str) -> String {
-    match reqwest::Url::parse(url) {
-        Ok(mut u) => {
-            let _ = u.set_username("");
-            let _ = u.set_password(None);
-            u.set_query(None);
-            u.set_fragment(None);
-            u.to_string()
-        }
-        Err(_) => "the configured URL".to_owned(),
-    }
-}
+// Shared with configuration Debug: keep one URL redactor for all diagnostics.
+pub use patchbay_llm::url_for_errors;
 
 pub fn wire_format(kind: &ProviderKind) -> WireFormat {
     match kind {
@@ -277,6 +327,10 @@ pub fn wire_format(kind: &ProviderKind) -> WireFormat {
 /// Whether the provider's own web search can be offered to this model: only the vendors' own
 /// endpoints have one, not other servers that speak the same wire format.
 pub fn native_web_search(r: &Resolved) -> bool {
+    // No hosted tools on the ChatGPT plan route in v1.
+    if r.auth == Auth::ChatgptLogin {
+        return false;
+    }
     let url = r.provider.base_url.to_ascii_lowercase();
     match r.provider.kind {
         ProviderKind::Anthropic => r.auth == Auth::ClaudeLogin || url.contains("api.anthropic.com"),
@@ -293,6 +347,9 @@ pub enum Auth {
     ClaudeLogin,
     GrokLogin,
     AntigravityLogin,
+    /// Patchbay's own Sign in with ChatGPT. Never yields a key here: only `chatgpt_fence::chatgpt_bearer` reaches
+    /// the token, per request, for a fenced session's own turn.
+    ChatgptLogin,
 }
 
 /// A provider's extra request headers and query parameters, with their values. The values are
@@ -409,7 +466,11 @@ impl crate::mesh::keys::KeyStore for Keyring {
         keyring_set(account, value)
     }
     fn delete(&self, account: &str) {
-        keyring_delete(account)
+        // Callers that must know use `delete_checked`; this one is for the mesh's cleanup.
+        let _ = keyring_delete(account);
+    }
+    fn delete_checked(&self, account: &str) -> Result<(), String> {
+        keyring_delete(account).into_result().map_err(|e| e.to_string())
     }
 }
 
@@ -452,7 +513,8 @@ pub fn set_extras(
         query: merge(&provider.kind, query, &old.query, "query parameter", false)?,
     };
     if next == Extras::default() {
-        keys.delete(&extras_account(provider_id));
+        // The names are only cleared once the secrets are really gone, or the UI says they are while they come back.
+        keys.delete_checked(&extras_account(provider_id)).map_err(|e| anyhow!(e))?;
     } else if !keys.set(&extras_account(provider_id), &serde_json::to_string(&next)?) {
         bail!("no keyring is available, and header values are never stored in the database");
     }
@@ -460,15 +522,30 @@ pub fn set_extras(
 }
 
 /// Remove a provider's extras (with the provider).
-pub fn delete_extras(keys: &dyn crate::mesh::keys::KeyStore, provider_id: &str) {
-    keys.delete(&extras_account(provider_id));
+pub fn delete_extras(keys: &dyn crate::mesh::keys::KeyStore, provider_id: &str) -> Result<()> {
+    keys.delete_checked(&extras_account(provider_id)).map_err(|e| anyhow!(e))
 }
 
 /// Delete a provider: its extras leave the keyring first, then the row (and its names) go.
-/// A node that learns of the deletion by sync does not run this, so its keyring entry stays (known
-/// limit, no cross-node cleanup in v1).
+/// A node that learns of the deletion by sync does not run this: it removes the key and the extras from its own
+/// keychain when the deletion arrives (`mesh::secrets::drop_removed_providers`).
+/// Refused while code sessions run on its models: the models go with the provider, which would orphan them.
+/// Refuse to delete a provider whose models still serve sessions (archived ones count too).
+pub fn check_no_sessions(db: &crate::db::Db, provider_id: &str) -> Result<()> {
+    let (n, archived) = db.sessions_on_provider(provider_id)?;
+    if n > 0 {
+        bail!(
+            "{n} session{} ({archived} archived) still use this provider's models; move or delete them first",
+            if n == 1 { "" } else { "s" }
+        );
+    }
+    Ok(())
+}
+
 pub fn delete_provider_with(db: &crate::db::Db, keys: &dyn crate::mesh::keys::KeyStore, provider_id: &str) -> Result<()> {
-    delete_extras(keys, provider_id);
+    check_no_sessions(db, provider_id)?;
+    // A keychain that will not let go of the extras keeps the provider listed: retry, rather than orphan them.
+    delete_extras(keys, provider_id)?;
     db.delete_provider(provider_id)
 }
 
@@ -476,6 +553,8 @@ pub fn delete_provider_with(db: &crate::db::Db, keys: &dyn crate::mesh::keys::Ke
 pub struct Resolved {
     pub provider: Provider,
     pub model: Model,
+    /// Minimum across usable configured models in this server/scope, even unused models.
+    pub server_max_concurrent: Option<u32>,
     pub key: Option<String>,
     /// The provider's extra headers and query parameters (values from the keyring).
     pub extras: Extras,
@@ -493,14 +572,25 @@ pub fn resolve(db: &Db, model_ref: &str) -> Result<Resolved> {
     let (provider, inline) = db
         .get_provider(&model.provider_id)?
         .ok_or_else(|| anyhow!("provider for model {} missing", model.display_name))?;
+    // Refuse invalid mesh/imported parameters before resolving any credential.
+    model.validate_params(wire_format(&provider.kind))?;
+    let server = patchbay_llm::normalized_server(&provider.base_url);
+    let local = patchbay_llm::Config::new(wire_format(&provider.kind), &provider.base_url, "").is_local();
+    let providers = db.list_providers()?;
+    let server_max_concurrent = db.list_models()?.iter()
+        .filter(|m| m.params_error.is_none())
+        .filter(|m| providers.iter().any(|(p, _)| p.id == m.provider_id && (local || p.id == provider.id) && patchbay_llm::normalized_server(&p.base_url) == server))
+        .filter_map(|m| m.params.max_concurrent)
+        .min();
     let auth = match provider.auth_mode {
         AuthMode::ClaudeLogin => Auth::ClaudeLogin,
         AuthMode::GrokLogin => Auth::GrokLogin,
         AuthMode::AntigravityLogin => Auth::AntigravityLogin,
+        AuthMode::ChatgptLogin => Auth::ChatgptLogin,
         AuthMode::ApiKey => Auth::Key,
     };
     let key = match auth {
-        Auth::ClaudeLogin | Auth::GrokLogin | Auth::AntigravityLogin => None,
+        Auth::ClaudeLogin | Auth::GrokLogin | Auth::AntigravityLogin | Auth::ChatgptLogin => None,
         Auth::Key => load_key(&provider.id, inline.as_deref()),
     };
     // Only a provider that has extras touches the keyring for them.
@@ -508,6 +598,7 @@ pub fn resolve(db: &Db, model_ref: &str) -> Result<Resolved> {
     Ok(Resolved {
         provider,
         model,
+        server_max_concurrent,
         key,
         extras,
         auth,
@@ -534,6 +625,9 @@ pub async fn ensure_token(resolved: &mut Resolved) -> Result<()> {
             resolved.key = Some(auth.access_token.clone());
             resolved.antigravity = Some(auth);
         }
+        // No key, ever, and no fallback: background and generic callers (titles, speech, chat, discovery,
+        // other agents) stop here. The native agent's own turn goes through `chatgpt_fence::chatgpt_bearer`.
+        Auth::ChatgptLogin => return Err(anyhow!(crate::chatgpt_fence::BACKGROUND)),
         Auth::Key => {}
     }
     Ok(())
@@ -626,12 +720,32 @@ pub fn agent_cache_ttl(r: &Resolved) -> patchbay_llm::CacheTtl {
     }
 }
 
-pub fn llm_config(r: &Resolved) -> patchbay_llm::Config {
+pub fn llm_config(r: &Resolved) -> Result<patchbay_llm::Config> {
+    // A ChatGPT login has no generic client: only the agent's ChatGPT path (`chatgpt_config`) is allowed.
+    if r.auth == Auth::ChatgptLogin {
+        return Err(anyhow!(crate::chatgpt_fence::BACKGROUND));
+    }
+    llm_config_any(r)
+}
+
+/// The settings a ChatGPT login's `ChatgptClient` takes (model, effort, retries, timeouts); it ignores the
+/// base URL and key and refuses anything its route rejects.
+pub fn chatgpt_config(r: &Resolved) -> Result<patchbay_llm::Config> {
+    if r.auth != Auth::ChatgptLogin {
+        return Err(anyhow!("not a ChatGPT sign-in provider"));
+    }
+    llm_config_any(r)
+}
+
+fn llm_config_any(r: &Resolved) -> Result<patchbay_llm::Config> {
+    // Recheck at the last boundary: callers can also construct/modify Resolved directly.
+    r.model.validate_params(wire_format(&r.provider.kind))?;
     let mut cfg = patchbay_llm::Config::new(
         wire_format(&r.provider.kind),
         normalize_base_url(&r.provider.base_url),
         r.model.model_id.clone(),
     );
+    cfg.concurrency_scope = Some(r.provider.id.clone());
     cfg.key = r.key.clone();
     if r.provider.kind == ProviderKind::Anthropic {
         match r.auth {
@@ -641,8 +755,7 @@ pub fn llm_config(r: &Resolved) -> patchbay_llm::Config {
             }
             Auth::Key => cfg.auth = AuthScheme::XApiKey,
             // A Claude login on an Anthropic provider only; a Grok login never reaches here.
-            Auth::GrokLogin => {}
-            Auth::AntigravityLogin => {}
+            Auth::GrokLogin | Auth::AntigravityLogin | Auth::ChatgptLogin => {}
         }
     }
     if r.auth == Auth::GrokLogin {
@@ -673,8 +786,20 @@ pub fn llm_config(r: &Resolved) -> patchbay_llm::Config {
     cfg.effort = p.reasoning_effort();
     cfg.summary = p.reasoning_summary();
     cfg.send_reasoning = p.send_reasoning.unwrap_or(true);
-    cfg
+    cfg.reasoning_budget = p.reasoning_budget;
+    cfg.extra_body = p.extra_body.clone().filter(|m| !m.is_empty());
+    cfg.send_cache_key = p.send_cache_key.unwrap_or(true);
+    cfg.max_concurrent = p.max_concurrent.into_iter().chain(r.server_max_concurrent).min();
+    // A model server on this machine or the local network may read a long prompt for minutes
+    // before it sends anything.
+    if cfg.is_local() {
+        cfg.first_byte_timeout = LOCAL_FIRST_BYTE_TIMEOUT;
+    }
+    Ok(cfg)
 }
+
+/// How long a local model server may stay silent before its first byte, unless Settings say otherwise.
+pub const LOCAL_FIRST_BYTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -810,6 +935,8 @@ pub async fn discover_models_for(
     if !extras.query.is_empty() {
         req = req.query(&extras.query);
     }
+    // A copy of the request (auth, extra headers, query) for the llama.cpp `/props` probe below.
+    let props_template = req.try_clone().and_then(|r| r.build().ok());
     // `without_url`: reqwest prints the full URL, and an extra query value is a secret.
     let shown = url_for_errors(&url);
     let resp = req.send().await.map_err(reqwest::Error::without_url).with_context(|| format!("GET {shown}"))?;
@@ -819,7 +946,7 @@ pub async fn discover_models_for(
     }
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("GET {shown} returned {status}: {}", truncate(&body, 400)));
+        return Err(anyhow!("GET {shown} returned {status}{}", patchbay_llm::errbody::detail(&body)));
     }
     if *kind == ProviderKind::Gemini {
         let body: serde_json::Value = resp.json().await.context("parse model list")?;
@@ -828,6 +955,17 @@ pub async fn discover_models_for(
         return Ok(out);
     }
     let list: ModelList = resp.json().await.context("parse model list")?;
+    // llama.cpp lists only the trained context (`meta.n_ctx_train`); the window the server was started
+    // with (`-c`) is on `/props`. Asked only for a llama.cpp list with a model still missing a window.
+    let llama = list.data.iter().any(|m| m.rest.get("meta").is_some_and(serde_json::Value::is_object));
+    let served_ctx = if llama && list.data.iter().any(|m| context_window_of(&m.rest).is_none()) {
+        match props_template {
+            Some(r) => llama_served_context(&client, r).await,
+            None => None,
+        }
+    } else {
+        None
+    };
     let mut out: Vec<DiscoveredModel> = list
         .data
         .into_iter()
@@ -837,12 +975,33 @@ pub async fn discover_models_for(
                 // Grok's list names its models (`name: "Grok 4.7"`).
                 .or_else(|| (auth == Auth::GrokLogin).then(|| m.rest.get("name").and_then(|n| n.as_str()).map(str::to_owned)).flatten())
                 .unwrap_or_else(|| m.id.clone()),
-            context_window: context_window_of(&m.rest),
+            context_window: context_window_of(&m.rest).or(served_ctx),
             id: m.id,
         })
         .collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(out)
+}
+
+/// The `/props` path next to a llama.cpp server's `/v1/models` (`/v1/models` and `/models` both
+/// answer there; `/props` sits at the server root).
+fn llama_props_path(models_path: &str) -> String {
+    let base = models_path.trim_end_matches('/').trim_end_matches("/models");
+    let root = base.strip_suffix("/v1").unwrap_or(base);
+    format!("{root}/props")
+}
+
+/// The per-request context of a llama.cpp server, from `/props`
+/// (`default_generation_settings.n_ctx`: one slot's share when it runs several). `None` on any failure.
+async fn llama_served_context(client: &reqwest::Client, mut req: reqwest::Request) -> Option<u64> {
+    let path = llama_props_path(req.url().path());
+    req.url_mut().set_path(&path);
+    let resp = client.execute(req).await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    body.get("default_generation_settings")?.get("n_ctx")?.as_u64().filter(|n| *n > 0)
 }
 
 pub async fn discover_antigravity_models(base_url: &str, gemini_home: Option<&str>, extras: &Extras) -> Result<Vec<DiscoveredModel>> {
@@ -868,11 +1027,13 @@ async fn fetch_antigravity_models(base_url: &str, auth: &crate::antigravity_auth
         .header("Content-Type", "application/json")
         .json(&serde_json::json!({}));
     for (name, value) in &extras.headers { req = req.header(name, value); }
-    let resp = req.send().await.map_err(reqwest::Error::without_url).with_context(|| format!("POST {url}"))?;
+    // An error names the URL without what can hold a secret (credentials, query, fragment).
+    let shown = url_for_errors(&url);
+    let resp = req.send().await.map_err(reqwest::Error::without_url).with_context(|| format!("POST {shown}"))?;
     let status = resp.status();
-    if status.is_redirection() { bail!("POST {url} answered a redirect ({status}); Patchbay does not follow redirects with a login token"); }
+    if status.is_redirection() { bail!("POST {shown} answered a redirect ({status}); Patchbay does not follow redirects with a login token"); }
     let body: serde_json::Value = resp.json().await.context("parse Antigravity model list")?;
-    if !status.is_success() { return Err(anyhow!("POST {url} returned {status}")); }
+    if !status.is_success() { return Err(anyhow!("POST {shown} returned {status}")); }
     let mut out: Vec<_> = body.get("models").and_then(|v| v.as_object()).into_iter().flat_map(|models| models.iter())
         .filter(|(_, model)| model.get("disabled").and_then(|v| v.as_bool()) != Some(true))
         .map(|(id, model)| DiscoveredModel {
@@ -884,17 +1045,17 @@ async fn fetch_antigravity_models(base_url: &str, auth: &crate::antigravity_auth
     Ok(out)
 }
 
-fn truncate(s: &str, n: usize) -> &str {
-    match s.char_indices().nth(n) {
-        Some((i, _)) => &s[..i],
-        None => s,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{context_window_of, parse_grok_version, scoped_with};
+    use super::{context_window_of, llama_props_path, parse_grok_version, scoped_with};
     use super::{Extras, Resolved};
+
+    #[test]
+    fn llama_props_sits_at_the_server_root() {
+        assert_eq!(llama_props_path("/v1/models"), "/props");
+        assert_eq!(llama_props_path("/models"), "/props");
+        assert_eq!(llama_props_path("/llama/v1/models"), "/llama/props");
+    }
 
     #[test]
     fn reads_grok_s_version_from_its_banner() {
@@ -914,15 +1075,15 @@ mod tests {
                 base_url: "https://daily-cloudcode-pa.googleapis.com".into(), has_key: false,
                 auth_mode: AuthMode::AntigravityLogin, claude_config_dir: None, grok_home: None, gemini_home: None,
             },
-            model: Model { id: "m".into(), provider_id: "p".into(), model_id: "models/gemini-3".into(), display_name: "Gemini 3".into(), vision: false, context_window: None, params: Default::default() },
+            model: Model { params_error: None, id: "m".into(), provider_id: "p".into(), model_id: "models/gemini-3".into(), display_name: "Gemini 3".into(), vision: false, context_window: None, params: Default::default() },
             key: Some("fixture-access-token".into()), extras: Extras::default(), auth: Auth::AntigravityLogin,
-            grok_user: None,
+            server_max_concurrent: None, grok_user: None,
             antigravity: Some(crate::antigravity_auth::AntigravityAuth {
                 access_token: "fixture-access-token".into(), refresh_token: None, access_expires_at: None,
                 account_id: "account@example.test".into(), email: None, client_version: "9.8.7".into(),
             }),
         };
-        let cfg = llm_config(&r);
+        let cfg = llm_config(&r).unwrap();
         let get = |name: &str| cfg.extra_headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
         assert!(cfg.cloud_code);
         assert!(matches!(cfg.auth, AuthScheme::Bearer));
@@ -943,8 +1104,8 @@ mod tests {
                     id: "p".into(), name: "Antigravity".into(), kind: ProviderKind::Gemini, base_url: base.into(), has_key: false,
                     auth_mode: AuthMode::AntigravityLogin, claude_config_dir: None, grok_home: None, gemini_home: None,
                 },
-                model: Model { id: "m".into(), provider_id: "p".into(), model_id: "models/gemini-3".into(), display_name: "Gemini 3".into(), vision: false, context_window: None, params: Default::default() },
-                key: None, extras: Extras::default(), auth: Auth::AntigravityLogin, grok_user: None, antigravity: None,
+                model: Model { params_error: None, id: "m".into(), provider_id: "p".into(), model_id: "models/gemini-3".into(), display_name: "Gemini 3".into(), vision: false, context_window: None, params: Default::default() },
+                key: None, extras: Extras::default(), auth: Auth::AntigravityLogin, server_max_concurrent: None, grok_user: None, antigravity: None,
             };
             let e = ensure_token(&mut r).await.unwrap_err().to_string();
             assert!(e.contains("Antigravity login refused") && r.key.is_none(), "{base}: {e}");
@@ -1027,6 +1188,83 @@ mod tests {
         }
     }
 
+    /// A chat error reaches `messages.error` (a synced column) as `e.to_string()` (chat.rs). With the
+    /// server echoing a key in its body, the text the row stores, and the one the request log keeps, has
+    /// neither the body nor the key unless the debug flag is on; overflow is still detected from it
+    /// (pb-20261203-17). Rows stored before this change are not rewritten.
+    #[tokio::test]
+    async fn a_chat_error_hides_the_body_in_the_synced_row_unless_the_debug_flag_is_on() {
+        use super::*;
+        let base = crate::test_support::error_server(
+            400,
+            r#"{"error":{"type":"invalid_request_error","message":"bad key KSECRET-ECHOED; prompt is too long"}}"#,
+        )
+        .await;
+        let mut cfg = llm_config(&azure_resolved(&format!("{base}/openai/deployments/d"), Extras::default())).unwrap();
+        cfg.max_retries = 0;
+        let req = patchbay_llm::Request { messages: vec![patchbay_llm::Message::user("hi")], ..Default::default() };
+        let err = patchbay_llm::Client::new(cfg)
+            .complete(&req, &tokio_util::sync::CancellationToken::new(), |_| {})
+            .await
+            .unwrap_err();
+        assert!(err.is_context_overflow(), "{err}");
+
+        // What chat.rs stores: `error = Some(e.to_string())`, through `finish_message`, read back as a row.
+        let dir = crate::test_support::TestDir::new("pb", "chat-err");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
+        let conv = db.create_conversation(None).unwrap();
+        let id = db.insert_message(&conv.id, None, "assistant", "", None, &[]).unwrap();
+        db.finish_message(&id, "", None, Some(&err.to_string()), None).unwrap();
+        let stored = db.list_messages(&conv.id).unwrap().remove(0).error.expect("the error is stored");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(stored.contains("HTTP 400"), "{stored}");
+        if crate::test_support::error_bodies_debug_on() {
+            assert!(stored.contains("KSECRET-ECHOED"), "flag on: {stored}");
+        } else {
+            assert!(!stored.contains("ECHOED") && !err.message.contains("ECHOED") && !format!("{err:?}").contains("ECHOED"), "{stored}");
+            assert!(stored.contains("type invalid_request_error"), "{stored}");
+            crate::test_support::with_error_bodies_debug("providers::tests::a_chat_error_hides_the_body_in_the_synced_row_unless_the_debug_flag_is_on");
+        }
+    }
+
+    /// Model discovery's error names the status and the short code, not the server's body, which can
+    /// echo the key (pb-20261202-21); the debug flag puts the body back.
+    #[tokio::test]
+    async fn discovery_error_hides_the_body_unless_the_debug_flag_is_on() {
+        use super::*;
+        let base = crate::test_support::error_server(401, r#"{"error":{"type":"authentication_error","message":"invalid key KSECRET-ECHOED"}}"#).await;
+        let e = format!("{:#}", discover_models(&ProviderKind::OpenaiChat, &base, Some("KSECRET-ECHOED"), Auth::Key).await.unwrap_err());
+        assert!(e.contains("401"), "{e}");
+        if crate::test_support::error_bodies_debug_on() {
+            assert!(e.contains("KSECRET-ECHOED"), "flag on: {e}");
+        } else {
+            assert!(e.contains("type authentication_error") && !e.contains("ECHOED"), "{e}");
+            crate::test_support::with_error_bodies_debug("providers::tests::discovery_error_hides_the_body_unless_the_debug_flag_is_on");
+        }
+    }
+
+    /// Antigravity model discovery's errors name the URL as `url_for_errors` does: a base URL with
+    /// credentials never reaches an error message, on a failed send or a non-success answer
+    /// (pb-20261202-25).
+    #[tokio::test]
+    async fn antigravity_discovery_errors_never_print_url_credentials() {
+        use super::*;
+        let auth = crate::antigravity_auth::AntigravityAuth {
+            access_token: "TOKEN".into(), refresh_token: None, access_expires_at: None,
+            account_id: "account@example.test".into(), email: None, client_version: "9.8.7".into(),
+        };
+        // Nothing listens on port 1: the send fails.
+        let e = format!("{:#}", fetch_antigravity_models("http://u:PSECRET@127.0.0.1:1", &auth, &Extras::default()).await.unwrap_err());
+        assert!(e.contains("POST http://127.0.0.1:1/") && !e.contains("PSECRET"), "{e}");
+        // A server that answers 500: the status error.
+        let (base, ..) = crate::test_support::redirect_trap(500).await;
+        let base = base.replacen("http://", "http://u:PSECRET@", 1);
+        let e = format!("{:#}", fetch_antigravity_models(&base, &auth, &Extras::default()).await.unwrap_err());
+        assert!(!e.contains("PSECRET"), "{e}");
+    }
+
     /// A query or fragment on the base URL is refused, and no error text carries it.
     #[tokio::test]
     async fn a_base_url_with_a_query_is_refused_and_never_printed() {
@@ -1057,6 +1295,7 @@ mod tests {
                 grok_home: None, gemini_home: None,
             },
             model: Model {
+                params_error: None,
                 id: "m".into(),
                 provider_id: "p".into(),
                 model_id: "grok-4.7".into(),
@@ -1068,10 +1307,10 @@ mod tests {
             key: Some("tok".into()),
             extras: Extras::default(),
             auth: Auth::GrokLogin,
-            grok_user: Some("user-1".into()),
+            server_max_concurrent: None, grok_user: Some("user-1".into()),
             antigravity: None,
         };
-        let cfg = llm_config(&r);
+        let cfg = llm_config(&r).unwrap();
         let get = |k: &str| cfg.extra_headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str());
         assert_eq!(cfg.format, patchbay_llm::WireFormat::Responses);
         assert!(matches!(cfg.auth, AuthScheme::Bearer));
@@ -1088,7 +1327,7 @@ mod tests {
         // Nothing of Grok's goes to an API-key provider.
         let mut plain = r;
         plain.auth = Auth::Key;
-        let cfg = llm_config(&plain);
+        let cfg = llm_config(&plain).unwrap();
         assert!(cfg.extra_headers.is_empty() && cfg.session_headers.is_empty() && cfg.request_id_header.is_none());
     }
 
@@ -1131,6 +1370,7 @@ mod tests {
                 claude_config_dir: None, grok_home: None, gemini_home: None,
             },
             model: Model {
+                params_error: None,
                 id: "m".into(),
                 provider_id: "p".into(),
                 model_id: "claude-opus-4-8".into(),
@@ -1141,7 +1381,7 @@ mod tests {
             },
             key: None,
             auth,
-            grok_user: None,
+            server_max_concurrent: None, grok_user: None,
             antigravity: None,
         };
         let request = || patchbay_llm::Request {
@@ -1170,6 +1410,7 @@ mod tests {
             extras: Extras::default(),
             provider: Provider { id: "p".into(), name: "n".into(), kind, base_url: url.into(), has_key: false, auth_mode: Default::default(), claude_config_dir: None, grok_home: None, gemini_home: None },
             model: Model {
+                params_error: None,
                 id: "m".into(),
                 provider_id: "p".into(),
                 model_id: "x".into(),
@@ -1180,7 +1421,7 @@ mod tests {
             },
             key: None,
             auth,
-            grok_user: None,
+            server_max_concurrent: None, grok_user: None,
             antigravity: None,
         };
         assert!(native_web_search(&on(ProviderKind::Anthropic, "https://api.anthropic.com/v1", Auth::Key)));
@@ -1199,7 +1440,7 @@ mod tests {
     const HEADER_SECRET: &str = "HDR-SECRET-9f3a";
     const QUERY_SECRET: &str = "QRY-SECRET-77c1";
 
-    fn provider_in_temp_db() -> (crate::db::Db, std::path::PathBuf) {
+    fn provider_in_temp_db() -> (crate::db::Db, crate::test_support::TestDir) {
         use super::*;
         let dir = crate::test_support::short_dir("extras");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1362,6 +1603,7 @@ mod tests {
                 grok_home: None, gemini_home: None,
             },
             model: Model {
+                params_error: None,
                 id: "m".into(),
                 provider_id: "azure".into(),
                 model_id: "gpt-x".into(),
@@ -1373,16 +1615,71 @@ mod tests {
             key: Some("the-key".into()),
             extras: Extras { headers: vec![("api-key".into(), HEADER_SECRET.into())], query: vec![("api-version".into(), "2024-10-21".into())] },
             auth: Auth::Key,
-            grok_user: None,
+            server_max_concurrent: None, grok_user: None,
             antigravity: None,
         };
-        let cfg = llm_config(&r);
+        let cfg = llm_config(&r).unwrap();
         assert_eq!(cfg.extra_headers, vec![("api-key".to_owned(), HEADER_SECRET.to_owned())]);
         assert_eq!(cfg.extra_query, vec![("api-version".to_owned(), "2024-10-21".to_owned())]);
         let shown = format!("{cfg:?}");
         assert!(!shown.contains(HEADER_SECRET) && !shown.contains("2024-10-21") && !shown.contains("the-key"), "{shown}");
         let none = Resolved { extras: Extras::default(), ..r };
-        assert!(llm_config(&none).extra_headers.is_empty() && llm_config(&none).extra_query.is_empty());
+        assert!(llm_config(&none).unwrap().extra_headers.is_empty() && llm_config(&none).unwrap().extra_query.is_empty());
+    }
+
+    /// pb-20261206-01: the models cascade with their provider, so a provider that sessions run on is not deleted.
+    #[test]
+    fn a_provider_that_sessions_use_is_not_deleted_until_they_leave() {
+        use super::*;
+        let (db, dir) = provider_in_temp_db();
+        db.upsert_model(&Model {
+            id: "m1".into(),
+            provider_id: "azure".into(),
+            model_id: "gpt".into(),
+            display_name: "GPT".into(),
+            vision: false,
+            context_window: None,
+            params: Default::default(),
+            params_error: None,
+        })
+        .unwrap();
+        let s = db.create_code_session("/tmp/x", Some("m1"), "patchbay", "default").unwrap();
+        let err = delete_provider_with(&db, &NoKeyring, "azure").unwrap_err().to_string();
+        assert!(err.contains("1 session (0 archived)"), "{err}");
+        assert!(db.get_provider("azure").unwrap().is_some() && db.get_model("m1").unwrap().is_some());
+        // An archived session still blocks, and the count says it is archived.
+        let s2 = db.create_code_session("/tmp/y", Some("m1"), "patchbay", "default").unwrap();
+        db.set_code_session_archived(&s2.id, true).unwrap();
+        let err = delete_provider_with(&db, &NoKeyring, "azure").unwrap_err().to_string();
+        assert!(err.contains("2 sessions (1 archived)"), "{err}");
+        db.update_code_session(&s2.id, None, None, Some("other")).unwrap();
+        db.update_code_session(&s.id, None, None, Some("other")).unwrap();
+        delete_provider_with(&db, &NoKeyring, "azure").unwrap();
+        assert!(db.get_provider("azure").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// pb-20261203-25: extras are keychain secrets too; a delete that fails is an error and keeps the provider.
+    #[test]
+    fn extras_that_will_not_leave_the_keychain_fail_clearing_and_deleting_the_provider() {
+        // The names carry the process's keychain scope; pin it before the first keychain call (see the mcp test).
+        set_keyring_scope(Some("pb-test".into())).unwrap();
+        use super::*;
+        use crate::secret_vault::{fail_vault_writes_on_this_thread as fail, Os, Raw};
+        let (db, dir) = provider_in_temp_db();
+        assert!(Keyring.set(&extras_account("azure"), "{\"headers\":[],\"query\":[]}"));
+        Os.set(&scoped(&extras_account("azure")), "old-extras").unwrap();
+        fail(true);
+        let clear = set_extras(&db, &Keyring, "azure", &[], &[]).unwrap_err().to_string();
+        let del = delete_provider_with(&db, &Keyring, "azure").unwrap_err().to_string();
+        fail(false);
+        assert!(clear.starts_with("could not remove from the keychain"), "{clear}");
+        assert!(del.starts_with("could not remove from the keychain"), "{del}");
+        assert!(db.get_provider("azure").unwrap().is_some(), "the provider stays listed");
+        assert_eq!(Os.get(&scoped(&extras_account("azure"))), Ok(Some("old-extras".into())), "the old item stays");
+        delete_provider_with(&db, &Keyring, "azure").unwrap();
+        assert!(db.get_provider("azure").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1562,6 +1859,7 @@ mod tests {
                 grok_home: None, gemini_home: None,
             },
             model: Model {
+                params_error: None,
                 id: "m".into(),
                 provider_id: "azure".into(),
                 model_id: "gpt-x".into(),
@@ -1573,9 +1871,98 @@ mod tests {
             key: Some("the-key".into()),
             extras,
             auth: Auth::Key,
-            grok_user: None,
+            server_max_concurrent: None, grok_user: None,
             antigravity: None,
         }
+    }
+
+    #[test]
+    fn request_config_revalidates_model_params_even_without_a_catalog_read() {
+        use super::*;
+        let mut resolved = azure_resolved("http://127.0.0.1:1/v1", Extras::default());
+        resolved.model.params.max_concurrent = Some(0);
+        let error = llm_config(&resolved).err().expect("invalid params must never become Config");
+        assert!(error.to_string().contains("GPT") && error.to_string().contains("concurrent requests"));
+        resolved.model.params.max_concurrent = Some(2);
+        resolved.model.params.extra_body = Some(serde_json::from_value(serde_json::json!({"instructions": "user choice"})).unwrap());
+        // Wire-specific validation must be based on the provider used for this request.
+        resolved.provider.kind = ProviderKind::OpenaiResponses;
+        assert!(llm_config(&resolved).err().expect("Responses owns instructions").to_string().contains("instructions"));
+        resolved.model.params.extra_body = None;
+        assert_eq!(llm_config(&resolved).unwrap().max_concurrent, Some(2));
+    }
+
+    #[test]
+    fn server_limits_include_unused_configured_models_and_follow_catalog_edits() {
+        use super::*;
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        for (id, base) in [
+            ("one", "HTTP://CATALOG-LIMIT.LOCAL:80/v1/"),
+            ("two", "http://catalog-limit.local/v1"),
+            ("unlimited", "http://catalog-limit.local:80/v1///"),
+            ("other", "http://other-catalog-limit.local/v1"),
+        ] {
+            let provider = Provider {
+                id: id.into(), name: id.into(), kind: ProviderKind::OpenaiChat,
+                base_url: base.into(), has_key: false, auth_mode: AuthMode::ApiKey,
+                claude_config_dir: None, grok_home: None, gemini_home: None,
+            };
+            db.upsert_provider(&provider, None).unwrap();
+            db.upsert_model(&Model {
+                id: id.into(), provider_id: id.into(), model_id: id.into(), display_name: id.into(),
+                vision: false, context_window: None, params_error: None,
+                params: crate::db::ModelParams {
+                    max_concurrent: match id { "one" | "other" => Some(1), "two" => Some(2), _ => None },
+                    ..Default::default()
+                },
+            }).unwrap();
+        }
+        // The strict model is never resolved or made into a Client. It still limits both peers.
+        for id in ["two", "unlimited"] {
+            let resolved = resolve(&db, id).unwrap();
+            assert_eq!(llm_config(&resolved).unwrap().max_concurrent, Some(1), "unused configured model must set server minimum");
+            assert_eq!(resolved.model.params.max_concurrent, if id == "two" { Some(2) } else { None }, "the model's own setting stays unchanged");
+        }
+        let mut strict = db.get_model("one").unwrap().unwrap();
+        strict.params.max_concurrent = Some(3);
+        db.upsert_model(&strict).unwrap();
+        assert_eq!(llm_config(&resolve(&db, "unlimited").unwrap()).unwrap().max_concurrent, Some(2), "raising a cap must re-read the catalog");
+        db.delete_model("two").unwrap();
+        assert_eq!(llm_config(&resolve(&db, "unlimited").unwrap()).unwrap().max_concurrent, Some(3));
+        db.delete_model("one").unwrap();
+        assert_eq!(llm_config(&resolve(&db, "unlimited").unwrap()).unwrap().max_concurrent, None, "another server must not constrain this one");
+        assert_eq!(llm_config(&resolve(&db, "other").unwrap()).unwrap().max_concurrent, Some(1));
+    }
+
+    #[test]
+    fn cloud_server_limits_minimum_is_within_provider_only() {
+        use super::*;
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        for id in ["cloud-a", "cloud-b"] {
+            db.upsert_provider(&Provider {
+                id: id.into(), name: id.into(), kind: ProviderKind::OpenaiChat,
+                base_url: "https://cloud-catalog.test/v1".into(), has_key: false,
+                auth_mode: AuthMode::ApiKey, claude_config_dir: None, grok_home: None, gemini_home: None,
+            }, None).unwrap();
+        }
+        for (id, provider, limit) in [("strict", "cloud-a", Some(1)), ("unlimited", "cloud-a", None), ("other", "cloud-b", Some(2))] {
+            db.upsert_model(&Model {
+                id: id.into(), provider_id: provider.into(), model_id: id.into(), display_name: id.into(),
+                vision: false, context_window: None, params_error: None,
+                params: crate::db::ModelParams { max_concurrent: limit, ..Default::default() },
+            }).unwrap();
+        }
+        let a = llm_config(&resolve(&db, "unlimited").unwrap()).unwrap();
+        let b = llm_config(&resolve(&db, "other").unwrap()).unwrap();
+        assert_eq!(a.max_concurrent, Some(1), "unused model contributes within its cloud provider");
+        assert_eq!(b.max_concurrent, Some(2), "other cloud provider must not inherit the stricter limit");
+        assert_eq!(a.concurrency_scope.as_deref(), Some("cloud-a"));
+        assert_eq!(b.concurrency_scope.as_deref(), Some("cloud-b"));
+        let mut strict = db.get_model("strict").unwrap().unwrap();
+        strict.params.max_concurrent = Some(3);
+        db.upsert_model(&strict).unwrap();
+        assert_eq!(llm_config(&resolve(&db, "unlimited").unwrap()).unwrap().max_concurrent, Some(3));
+        assert_eq!(llm_config(&resolve(&db, "other").unwrap()).unwrap().max_concurrent, Some(2));
     }
 
     /// The error text of a failed call goes to `messages.error` (a synced column: chat.rs stores
@@ -1610,7 +1997,7 @@ mod tests {
                 headers: vec![("api-key".into(), HEADER_SECRET.into())],
                 query: vec![("code".into(), QUERY_SECRET.into())],
             };
-            let mut cfg = llm_config(&azure_resolved(&format!("http://127.0.0.1:{port}/openai/deployments/d"), extras));
+            let mut cfg = llm_config(&azure_resolved(&format!("http://127.0.0.1:{port}/openai/deployments/d"), extras)).unwrap();
             cfg.max_retries = if status.is_none() { 1 } else { 0 };
             let debug_of_config = format!("{cfg:?}");
             let req = patchbay_llm::Request { messages: vec![patchbay_llm::Message::user("hi")], ..Default::default() };
@@ -1670,36 +2057,26 @@ mod tests {
         assert_eq!(scoped_with(Some("aa11"), "mesh:passphrase#aa11"), "mesh:passphrase#aa11");
     }
 
-    /// Against the real macOS keychain (hence ignored): a process that opened a non-default data
-    /// folder writes ONLY the scoped account, reads it back, and leaves nothing when it deletes it.
-    /// Run by hand or from `scripts/scratch_rig.py`: `cargo test --lib -- --ignored scoped_keychain`.
-    #[cfg(target_os = "macos")]
+    /// The combined item is per data folder: a non-default folder gets its own, and the live app's
+    /// name (`secrets-v1`) is never written by it. (Tests use an in-memory keychain, so this is
+    /// checked on the names; `scratch_rig.py` removes every item ending in `#<scope>`.)
     #[test]
-    #[ignore = "writes the real OS keychain under a unique probe name"]
-    fn scoped_keychain_entry_is_the_only_one_written() {
-        let dir = std::env::temp_dir().join(format!("pb-scope-{}", crate::db::new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let scope = crate::mesh::keys::data_dir_scope(&dir).expect("a temp folder is not the default folder");
-        super::set_keyring_scope(Some(scope.clone())).unwrap();
-        let id = format!("pb67-probe-{}", crate::db::new_id());
-        let exists = |account: &str| {
-            std::process::Command::new("security")
-                .args(["find-generic-password", "-s", "dev.patchbay.app", "-a", account])
-                .output()
-                .unwrap()
-                .status
-                .success()
-        };
-        assert!(super::keyring_set(&id, "probe-value"), "the keychain accepted the write");
-        let (scoped_there, unscoped_there) = (exists(&format!("{id}#{scope}")), exists(&id));
-        let read_back = super::keyring_get(&id);
-        super::keyring_delete(&id);
-        let gone = !exists(&format!("{id}#{scope}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(scoped_there, "the scoped account was written");
-        assert!(!unscoped_there, "the unscoped account (the live app's name) was NOT written");
-        assert_eq!(read_back.as_deref(), Some("probe-value"));
-        assert!(gone, "deleting removed the scoped entry");
+    fn a_migration_marker_copied_from_another_data_folder_does_not_count() {
+        let (db, dir) = db_with_provider("prov-1");
+        let mine = scoped_with(Some("aa11"), crate::secret_vault::VAULT);
+        assert!(!super::vault_migrated(&db, &mine), "nothing recorded yet");
+        db.set_setting(super::VAULT_MIGRATED, &mine).unwrap();
+        assert!(super::vault_migrated(&db, &mine));
+        assert!(!super::vault_migrated(&db, &scoped_with(Some("bb22"), crate::secret_vault::VAULT)), "another scope's marker");
+        assert!(!super::vault_migrated(&db, &scoped_with(None, crate::secret_vault::VAULT)), "the default folder's name");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_combined_item_is_named_per_data_folder() {
+        assert_eq!(scoped_with(None, crate::secret_vault::VAULT), "secrets-v1");
+        assert_eq!(scoped_with(Some("aa11"), crate::secret_vault::VAULT), "secrets-v1#aa11");
+        assert_ne!(scoped_with(Some("aa11"), crate::secret_vault::VAULT), scoped_with(Some("bb22"), crate::secret_vault::VAULT));
     }
 
     use std::cell::RefCell;
@@ -1733,8 +2110,8 @@ mod tests {
         }
     }
 
-    fn db_with_provider(id: &str) -> (crate::db::Db, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("pb-copy-{}", crate::db::new_id()));
+    fn db_with_provider(id: &str) -> (crate::db::Db, crate::test_support::TestDir) {
+        let dir = crate::test_support::TestDir::new("pb", "copy");
         std::fs::create_dir_all(&dir).unwrap();
         let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
         let p = crate::db::Provider {
@@ -1749,6 +2126,73 @@ mod tests {
         };
         db.upsert_provider(&p, None).unwrap();
         (db, dir)
+    }
+
+    #[test]
+    fn the_migration_lists_what_the_database_refers_to_and_the_mesh_secrets_under_the_scope() {
+        let (db, dir) = db_with_provider("prov-1");
+        let default = super::old_item_accounts(&db, None).unwrap();
+        for a in ["prov-1", "extras:prov-1", "mesh:passphrase", "mesh:data_key"] {
+            assert!(default.contains(&a.to_owned()), "{a} in {default:?}");
+        }
+        let scoped = super::old_item_accounts(&db, Some("s1")).unwrap();
+        for a in ["prov-1#s1", "extras:prov-1#s1", "mesh:passphrase#s1", "mesh:data_key#s1"] {
+            assert!(scoped.contains(&a.to_owned()), "{a} in {scoped:?}");
+        }
+        assert!(!scoped.contains(&"prov-1".to_owned()), "another scope's names are never touched");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_mcp_server_whose_config_does_not_parse_stops_the_migration_inventory() {
+        let (db, dir) = db_with_provider("prov-1");
+        db.upsert_mcp_server(&crate::db::McpServer { id: "m1".into(), name: "m".into(), enabled: true, config: serde_json::json!("not a config") }).unwrap();
+        assert!(super::old_item_accounts(&db, None).is_err(), "a secret could be left behind unseen");
+        assert!(super::referenced_accounts(&db, false).is_ok(), "the copy still skips it");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// pb-20261203-25: a keychain that refuses the combined item's write must not look like a removal.
+    #[test]
+    fn removing_a_key_reports_a_keychain_that_will_not_commit_and_keeps_the_old_item() {
+        // The names carry the process's keychain scope; pin it before the first keychain call (see the mcp test).
+        super::set_keyring_scope(Some("pb-test".into())).unwrap();
+        use crate::secret_vault::{fail_vault_writes_on_this_thread as fail, Os, Raw};
+        let (db, dir) = db_with_provider("prov-nodel");
+        assert!(super::keyring_set("prov-nodel", "sk-keep"));
+        super::set_web_search_key(&db, "brave-keep").unwrap();
+        // An old per-account item for each, as an install before the combined item has.
+        Os.set(&super::scoped("prov-nodel"), "sk-old").unwrap();
+        Os.set(&super::scoped(super::WEB_SEARCH_ACCOUNT), "brave-old").unwrap();
+        fail(true);
+        let err = super::delete_key("prov-nodel").into_result().unwrap_err().to_string();
+        let web = super::clear_web_search_key(&db).unwrap_err().to_string();
+        fail(false);
+        assert!(err.starts_with("could not remove from the keychain"), "{err}");
+        assert!(web.starts_with("could not remove from the keychain"), "{web}");
+        assert!(!err.contains("sk-") && !web.contains("brave-"), "no secret in the message");
+        assert_eq!(Os.get(&super::scoped("prov-nodel")), Ok(Some("sk-old".into())), "the old item stays");
+        assert_eq!(Os.get(&super::scoped(super::WEB_SEARCH_ACCOUNT)), Ok(Some("brave-old".into())));
+        assert_eq!(super::load_key("prov-nodel", None).as_deref(), Some("sk-keep"), "still stored");
+        // With the keychain back, the same removal succeeds and the key is gone.
+        super::clear_web_search_key(&db).unwrap();
+        assert_eq!(super::delete_key("prov-nodel"), super::Deleted::Removed);
+        assert_eq!(super::load_key("prov-nodel", None), None);
+        assert_eq!(super::web_search_key(&db).map(|k| k.1).filter(|s| *s == "keychain"), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn provider_keys_go_through_the_combined_item() {
+        super::set_keyring_scope(Some("pb-test".into())).unwrap(); // the names carry the process scope; pin it first
+        let (db, dir) = db_with_provider("prov-vault");
+        let p = db.list_providers().unwrap().remove(0).0;
+        super::store_key(&db, &p, "sk-vault").unwrap();
+        assert_eq!(super::load_key("prov-vault", None).as_deref(), Some("sk-vault"));
+        assert!(db.list_providers().unwrap()[0].1.is_none(), "not stored inline when the keychain took it");
+        assert_eq!(super::delete_key("prov-vault"), super::Deleted::Removed);
+        assert_eq!(super::load_key("prov-vault", None), None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

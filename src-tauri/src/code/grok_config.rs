@@ -34,6 +34,21 @@ fn s(v: &str) -> Value {
 }
 
 pub fn render(db: &Db, default_model_ref: Option<&str>) -> Result<Rendered> {
+    let models = db.list_models()?;
+    // A ChatGPT plan sign-in serves only Patchbay's own agent (pb-20261121-04): never exported, so no stale key of
+    // its row can stand in for it.
+    let catalog: Vec<_> = db.list_providers()?.into_iter().filter(|(p, _)| p.auth_mode != crate::db::AuthMode::ChatgptLogin).collect();
+    if let Some(selected) = default_model_ref.and_then(|id| models.iter().find(|m| m.id == id)) {
+        if let Some((provider, _)) = catalog.iter().find(|(p, _)| p.id == selected.provider_id) {
+            selected.validate_params(providers::wire_format(&provider.kind))?;
+        }
+    }
+    // ACP agents send requests themselves: listing an invalid model would allow a silent fallback.
+    let models: Vec<_> = models
+        .into_iter()
+        .filter(|m| catalog.iter().any(|(p, _)| p.id == m.provider_id && super::agent_providers::exportable(m, &p.kind)))
+        .collect();
+    let providers_by_id: Vec<_> = catalog.iter().map(|(p, _)| p.id.clone()).collect();
     let mut root = Table::new();
     let mut env = Vec::new();
     let prefs = crate::prefs::load(db);
@@ -94,7 +109,8 @@ pub fn render(db: &Db, default_model_ref: Option<&str>) -> Result<Rendered> {
     );
 
     let mut provider_tables = Table::new();
-    for (i, (p, inline)) in db.list_providers()?.into_iter().enumerate() {
+    for (i, (p, inline)) in catalog.into_iter().enumerate() {
+        if !models.iter().any(|m| m.provider_id == p.id) { continue; }
         let mut t = Table::new();
         let mut base_url = providers::normalize_base_url(&p.base_url);
         if p.kind == ProviderKind::Gemini {
@@ -133,13 +149,7 @@ pub fn render(db: &Db, default_model_ref: Option<&str>) -> Result<Rendered> {
         provider_tables.insert(format!("p{i}"), Value::Table(t));
     }
 
-    let providers_by_id: Vec<String> = db
-        .list_providers()?
-        .into_iter()
-        .map(|(p, _)| p.id)
-        .collect();
     let mut model_tables = Table::new();
-    let models = db.list_models()?;
     for m in &models {
         let Some(idx) = providers_by_id.iter().position(|id| *id == m.provider_id) else {
             continue;
@@ -219,7 +229,7 @@ mod tests {
 
     #[test]
     fn renders_model_params() {
-        let dir = std::env::temp_dir().join(format!("pb-gc-{}", std::process::id()));
+        let dir = crate::test_support::TestDir::new("pb", "gc");
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(&dir.join("db.sqlite")).unwrap();
         db.upsert_provider(
@@ -236,6 +246,7 @@ mod tests {
         )
         .unwrap();
         db.upsert_model(&Model {
+            params_error: None,
             id: "m".into(),
             provider_id: "p".into(),
             model_id: "gpt-x".into(),
@@ -251,6 +262,7 @@ mod tests {
                 auto_compact_percent: Some(70),
                 send_reasoning: None,
                 pricing: Pricing::default(),
+                ..Default::default()
             },
         })
         .unwrap();
@@ -287,9 +299,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn invalid_stored_params_refuse_grok_session_and_are_omitted() {
+        let dir = crate::test_support::TestDir::new("pb", "gc-invalid");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.sqlite");
+        let db = Db::open(&path).unwrap();
+        db.upsert_provider(&Provider {
+            id: "p".into(), name: "provider".into(), kind: ProviderKind::OpenaiResponses,
+            base_url: "http://local/v1".into(), has_key: false, auth_mode: Default::default(),
+            claude_config_dir: None, grok_home: None, gemini_home: None,
+        }, None).unwrap();
+        let params = ModelParams {
+            max_output_tokens: Some(4096), temperature: Some(0.5), top_p: Some(0.9),
+            reasoning_effort: Some("high".into()), reasoning_summary: Some("detailed".into()),
+            auto_compact_percent: Some(70), ..Default::default()
+        };
+        for id in ["valid", "invalid"] {
+            db.upsert_model(&Model {
+                id: id.into(), provider_id: "p".into(), model_id: id.into(), display_name: id.into(),
+                vision: false, context_window: Some(64000), params: params.clone(), params_error: None,
+            }).unwrap();
+        }
+        let before: toml::Table = toml::from_str(&super::render(&db, Some("valid")).unwrap().toml).unwrap();
+        let mut raw = serde_json::to_value(&params).unwrap();
+        raw["extraBody"] = serde_json::json!({"instructions": "reserved"});
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute("UPDATE models SET params_json = ?1 WHERE id = 'invalid'", [raw.to_string()]).unwrap();
+        let invalid = db.get_model("invalid").unwrap().unwrap();
+        let diagnostic = invalid.params_error.as_ref().expect("fixture must be refused on read");
+        let refusal = super::render(&db, Some("invalid")).err().expect("invalid Grok session must refuse");
+        assert_eq!(refusal.to_string(), *diagnostic, "selected model must return native diagnostic");
+        let after: toml::Table = toml::from_str(&super::render(&db, Some("valid")).unwrap().toml).unwrap();
+        assert_eq!(after["model"]["pb-valid"], before["model"]["pb-valid"], "valid overrides must be unchanged");
+        assert!(after["model"].get("pb-invalid").is_none(), "invalid non-session Grok model must be omitted");
+        for selection in [None, Some("missing")] {
+            let fallback: toml::Table = toml::from_str(&super::render(&db, selection).unwrap().toml).unwrap();
+            assert_eq!(fallback["models"]["default"].as_str(), Some("pb-valid"), "fallback must skip invalid models");
+        }
+        db.delete_model("valid").unwrap();
+        let empty: toml::Table = toml::from_str(&super::render(&db, None).unwrap().toml).unwrap();
+        assert!(empty["model"].as_table().unwrap().is_empty());
+        assert!(empty["model_providers"].as_table().unwrap().is_empty(), "provider with only invalid models must be omitted");
+        assert!(empty["models"].get("default").is_none());
+        drop(writer); drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[tokio::test]
     async fn a_grok_login_provider_gets_its_token_in_the_environment() {
-        let dir = std::env::temp_dir().join(format!("pb-gc-grok-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "gc-grok");
         let home = dir.join("grok-home");
         std::fs::create_dir_all(&home).unwrap();
         let login = serde_json::json!({ "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828": {
@@ -313,6 +372,7 @@ mod tests {
         )
         .unwrap();
         db.upsert_model(&Model {
+            params_error: None,
             id: "m".into(),
             provider_id: "g".into(),
             model_id: "grok-4.7".into(),
@@ -344,12 +404,12 @@ mod tests {
         let bad = |f: fn(&mut ModelParams)| {
             let mut p = ModelParams::default();
             f(&mut p);
-            p.validate().is_err()
+            p.validate(patchbay_llm::WireFormat::ChatCompletions).is_err()
         };
         assert!(bad(|p| p.temperature = Some(3.0)));
         assert!(bad(|p| p.top_p = Some(1.5)));
         assert!(bad(|p| p.reasoning_effort = Some("extreme".into())));
         assert!(bad(|p| p.pricing.input = Some(-1.0)));
-        assert!(ModelParams::default().validate().is_ok());
+        assert!(ModelParams::default().validate(patchbay_llm::WireFormat::ChatCompletions).is_ok());
     }
 }

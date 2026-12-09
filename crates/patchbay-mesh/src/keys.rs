@@ -13,7 +13,15 @@ pub trait KeyStore: Send + Sync {
     fn get(&self, account: &str) -> Option<String>;
     /// False when the value could not be stored.
     fn set(&self, account: &str, value: &str) -> bool;
+    /// Best effort, reports nothing: a caller that removes a secret on purpose (a removal, a leave) must use
+    /// `delete_checked` and act on a refusal.
     fn delete(&self, account: &str);
+    /// Like `delete`, but says when the secret is still stored (a keychain that would not let go).
+    /// The default cannot tell, so it reports success: only stores that can fail override it.
+    fn delete_checked(&self, account: &str) -> Result<(), String> {
+        self.delete(account);
+        Ok(())
+    }
 }
 
 #[derive(Default)]

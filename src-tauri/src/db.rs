@@ -7,6 +7,9 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+/// How long a statement waits on another connection's write lock before failing with SQLITE_BUSY.
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub struct Db(Mutex<Connection>);
 
 const MIGRATIONS: &[&str] = &[r#"
@@ -271,7 +274,115 @@ CREATE TABLE IF NOT EXISTS session_launch_history (
     session_id TEXT PRIMARY KEY REFERENCES code_sessions(id) ON DELETE CASCADE,
     launched INTEGER NOT NULL CHECK (launched IN (0, 1))
 );
-"#];
+"#, r#"
+-- Search across Code sessions' saved transcripts (pb-20261203-03). Local and derived: rebuilt in the
+-- background from `code_sessions.transcript_json` (transcript_search.rs), never synced. `transcript_rev`
+-- counts writes to that cell (a trigger, so the window's save, a handoff and mesh sync all count, and
+-- a same-size rewrite does too); `code_search_index.rev` is the one a session was indexed at, so a
+-- missing or different entry is the whole definition of stale. Its `rid` is the FTS row. Deleting a
+-- session drops both.
+ALTER TABLE code_sessions ADD COLUMN transcript_rev INTEGER NOT NULL DEFAULT 0;
+CREATE TRIGGER code_sessions_transcript_rev AFTER UPDATE OF transcript_json ON code_sessions BEGIN
+    UPDATE code_sessions SET transcript_rev = transcript_rev + 1 WHERE id = new.id;
+END;
+CREATE VIRTUAL TABLE code_fts USING fts5(content);
+CREATE TABLE code_search_index (
+    rid INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL UNIQUE REFERENCES code_sessions(id) ON DELETE CASCADE,
+    rev INTEGER NOT NULL
+);
+CREATE TRIGGER code_search_index_ad AFTER DELETE ON code_search_index BEGIN
+    DELETE FROM code_fts WHERE rowid = old.rid;
+END;
+"#,
+    // Member scope (a limit on a phone), signed into the record. NULL = unscoped.
+    "ALTER TABLE mesh_members ADD COLUMN scope TEXT;",
+    // Who made a session or conversation, as a namespaced key (`phone:<node_id>`; `web:<host>:<device>`
+    // later). NULL = nobody a scoped phone can name (everything made before scopes).
+    "ALTER TABLE code_sessions ADD COLUMN owner_member TEXT;",
+    "ALTER TABLE conversations ADD COLUMN owner_member TEXT;",
+    // Who uploaded an attachment: what lets a scoped phone use a file it uploaded before the message
+    // that carries it exists.
+    "ALTER TABLE attachments ADD COLUMN owner_member TEXT;",
+    // Why an agent created a session: NULL = an ordinary child, `successor` = a desk's replacement for
+    // itself (does not count toward the creator's live cap; at most one unarchived per creator).
+    // Not mesh-synced, like `created_by`.
+    "ALTER TABLE code_sessions ADD COLUMN created_purpose TEXT;",
+    // The root desk of a successor chain (the first desk's id), set on a successor when it is created and
+    // kept if `created_by` is later cleared. Local, not mesh-synced. At most 2 unarchived desks per lineage.
+    "ALTER TABLE code_sessions ADD COLUMN lineage TEXT;",
+    // Mesh-synced, ADVISORY worker provenance (pb-20261124-09): "this session was created as a worker", so a
+    // computer that takes the session over can recognise it. Presence only; `recorded_at` exists because a
+    // synced row needs one synced cell, and nothing reads it. Read ONLY by `classify_worker` (teams/dispatch.rs)
+    // and nothing that grants authority (cap, depth, mode ceiling, successor checks, messaging): a source-scan
+    // test enforces it. Not the local `worker_spawn_provenance` (its `claimed` bit stays local).
+    r#"
+CREATE TABLE IF NOT EXISTS worker_provenance_synced (
+    session_id TEXT PRIMARY KEY REFERENCES code_sessions(id) ON DELETE CASCADE,
+    recorded_at INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO worker_provenance_synced(session_id, recorded_at)
+    SELECT p.session_id, CAST(strftime('%s','now') AS INTEGER) * 1000 FROM worker_spawn_provenance p;
+"#,
+    // Standalone session roles (pb-20261117-04): a mesh-synced library of named prompts, and the role a
+    // session was started with. `role_id` is a label only: it never grants authority and never picks a
+    // takeover target. Distinct from the Teams role tables in teams.db.
+    r#"
+CREATE TABLE IF NOT EXISTS role_library (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    takeover INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);
+"#,
+    "ALTER TABLE code_sessions ADD COLUMN role_id TEXT;",
+    // Scheduled tasks and their runs (scheduler.rs). Local to this node and never synced (not in
+    // `mesh::sync::TABLES`): a task is an unattended execution grant made on one computer.
+    // `next_run_at` and the run row are written in one transaction before anything is spawned.
+    r#"
+CREATE TABLE scheduled_tasks (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    model_ref TEXT,
+    cwd TEXT NOT NULL,
+    cadence_json TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    next_run_at INTEGER NOT NULL,
+    confirmed_digest TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE scheduled_runs (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES scheduled_tasks(id) ON DELETE CASCADE,
+    scheduled_for INTEGER NOT NULL,
+    started_at INTEGER,
+    ended_at INTEGER,
+    state TEXT NOT NULL CHECK (state IN
+        ('starting', 'running', 'done', 'failed', 'blocked', 'timed_out', 'skipped', 'interrupted', 'missed')),
+    reason TEXT,
+    session_id TEXT,
+    tool TEXT,
+    args_json TEXT,
+    missed_last INTEGER,
+    missed_count INTEGER
+);
+CREATE INDEX scheduled_runs_task ON scheduled_runs(task_id, scheduled_for);
+CREATE INDEX scheduled_runs_session ON scheduled_runs(session_id);
+"#,
+    // The opaque local ChatGPT registration a chatgpt_login provider signs in with (pb-20261121-04). Local, not
+    // mesh-synced: a row that arrives from another computer has none here, so it is "not signed in here".
+    "ALTER TABLE providers ADD COLUMN chatgpt_registration_id TEXT;",
+    // Set only when this computer's user started the session from the Patchbay window (pb-20261121-04 fence).
+    // Local, not mesh-synced. NULL for every other start (mesh, phone, browser, CLI, agent, scheduler, fork).
+    "ALTER TABLE code_sessions ADD COLUMN chatgpt_local_start INTEGER;",
+    // The ChatGPT sign-in model this computer's window chose for the session (its create, or a switch that passed
+    // the fence); NULL after any switch away. Local, not mesh-synced: a model_ref written by a peer never sets it.
+    "ALTER TABLE code_sessions ADD COLUMN chatgpt_model_ref TEXT;",
+];
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -310,6 +421,12 @@ impl ProviderKind {
     }
 }
 
+/// `Db::chatgpt_provenance`: (local start by the window, `created_by`, `owner_member`).
+pub type Provenance = (bool, Option<String>, Option<String>);
+
+/// `Db::chatgpt_models`: (the ChatGPT model this window chose, the stored `model_ref`).
+pub type ChosenAndStored = (Option<String>, Option<String>);
+
 /// How a provider supplies credentials for Chat sampling.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -322,6 +439,9 @@ pub enum AuthMode {
     GrokLogin,
     /// Reuse Antigravity's subscription OAuth token from its Gemini home.
     AntigravityLogin,
+    /// Patchbay's own Sign in with ChatGPT (`chatgpt_auth`), on an OpenAI Responses provider. The row holds only
+    /// this mode; the registration id is a local-only column.
+    ChatgptLogin,
 }
 
 impl AuthMode {
@@ -331,6 +451,7 @@ impl AuthMode {
             Self::ClaudeLogin => "claude_login",
             Self::GrokLogin => "grok_login",
             Self::AntigravityLogin => "antigravity_login",
+            Self::ChatgptLogin => "chatgpt_login",
         }
     }
 
@@ -339,6 +460,7 @@ impl AuthMode {
             "claude_login" => Self::ClaudeLogin,
             "grok_login" => Self::GrokLogin,
             "antigravity_login" => Self::AntigravityLogin,
+            "chatgpt_login" => Self::ChatgptLogin,
             _ => Self::ApiKey,
         }
     }
@@ -359,7 +481,7 @@ impl ExtraNames {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Provider {
     pub id: String,
@@ -382,6 +504,45 @@ pub struct Provider {
     pub gemini_home: Option<String>,
 }
 
+impl std::fmt::Debug for Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Provider")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("base_url", &patchbay_llm::url_for_errors(&self.base_url))
+            .field("has_key", &self.has_key)
+            .field("auth_mode", &self.auth_mode)
+            .field("claude_config_dir", &self.claude_config_dir)
+            .field("grok_home", &self.grok_home)
+            .field("gemini_home", &self.gemini_home)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod provider_debug_tests {
+    use super::*;
+
+    #[test]
+    fn provider_debug_redacts_url_but_preserves_storage() {
+        let base = "https://USERSECRET:PASSSECRET@example.test/v1?key=QUERYSECRET#FRAGMENTSECRET";
+        let provider = Provider {
+            id: "provider".into(), name: "Provider".into(), kind: ProviderKind::OpenaiChat,
+            base_url: base.into(), has_key: true, auth_mode: AuthMode::ApiKey,
+            claude_config_dir: None, grok_home: None, gemini_home: None,
+        };
+        for shown in [format!("{provider:?}"), format!("{provider:#?}")] {
+            for secret in ["USERSECRET", "PASSSECRET", "QUERYSECRET", "FRAGMENTSECRET"] {
+                assert!(!shown.contains(secret), "URL credential leaked into Provider Debug");
+            }
+            assert!(shown.contains("https://example.test/v1"));
+        }
+        assert_eq!(provider.base_url, base);
+        assert_eq!(serde_json::to_value(&provider).unwrap()["baseUrl"], base, "storage is unchanged");
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Model {
@@ -393,6 +554,23 @@ pub struct Model {
     pub context_window: Option<i64>,
     #[serde(default)]
     pub params: ModelParams,
+    /// Read-time diagnostic, computed locally; never trusted from a synced model row.
+    #[serde(default, skip_deserializing)]
+    pub params_error: Option<String>,
+}
+
+impl Model {
+    fn params_error_message(&self, reason: &str) -> String {
+        format!("Model \"{}\" has invalid parameters: {reason}", self.display_name)
+    }
+
+    /// Shared by catalog reads and request construction, including newly added parameters.
+    pub fn validate_params(&self, format: patchbay_llm::WireFormat) -> Result<()> {
+        if let Some(error) = &self.params_error {
+            anyhow::bail!("{error}");
+        }
+        self.params.validate(format).map_err(|reason| anyhow::anyhow!(self.params_error_message(&reason)))
+    }
 }
 
 /// Optional per-model request parameters and user-entered pricing. `None` = provider default.
@@ -411,7 +589,88 @@ pub struct ModelParams {
     /// Chat Completions only: send earlier reasoning back as `reasoning_content`. `None` = on;
     /// turn it off for a server that rejects the field.
     pub send_reasoning: Option<bool>,
+    /// Cap on thinking tokens per reply, sent as `reasoning_budget_tokens` on Chat Completions and
+    /// Responses to servers other than OpenAI's (Gufo, llama.cpp). Other formats ignore it.
+    pub reasoning_budget: Option<u32>,
+    /// Fields merged into the top level of every request body, for parameters Patchbay has no
+    /// setting for (`top_k`, `min_p`, `presence_penalty`, `chat_template_kwargs`...). Objects merge
+    /// one level deep; other values replace Patchbay's.
+    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+    /// At most this many requests at once to this model's server (its base URL), across all
+    /// sessions and subagents. `None` = no limit. A local server on one GPU wants 1 or 2.
+    pub max_concurrent: Option<u32>,
+    /// Send the session id as `prompt_cache_key` (Chat Completions and Responses). `None` = on;
+    /// turn it off for a server that rejects unknown fields.
+    pub send_cache_key: Option<bool>,
     pub pricing: Pricing,
+}
+
+/// The path of the first key in an extra body, at any depth (arrays of objects included), whose name
+/// reads as a credential: `api_key`, `Authorization`, `chat_template_kwargs.access_token`, `a[0].secret`.
+/// The extra body is saved with the model and synced to every computer, so it must not hold keys.
+///
+/// Matched by WORD, not by substring: a name is split at `_`, `-`, `.`, spaces, digit-to-capital and
+/// lower-to-upper case changes (`apiKey` is `api` `key`, `APIKey` is `API` `Key`, `v2Token` is `v2`
+/// `token`), lowercased, trailing digits dropped (`token2` is `token`), and refused when a word is
+/// `token`, `secret(s)`, `password(s)`, `passwd`, `bearer`, `authorization`, `credential(s)` or `apikey`,
+/// or two words in a row are `api`/`private`/`access` and `key(s)` (a word that merely ends in `api`
+/// counts, for `XAPIKey`). So `max_tokens`, `budget_tokens`, `reasoning_budget_tokens` and `top_k` pass
+/// (`tokens` is not `token`), and so do `tokenizer` and `author`. Only names are read: a key hidden in a
+/// string value is not seen, and names such as `passphrase`, `pwd`, `jwt`, `cookie`, `session_key` and
+/// `auth` are not on the list.
+fn secret_key_path(extra: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    secret_path_in_map(extra, "")
+}
+
+fn secret_path_in_map(map: &serde_json::Map<String, serde_json::Value>, path: &str) -> Option<String> {
+    map.iter().find_map(|(k, v)| {
+        let here = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
+        if is_secret_name(k) { Some(here) } else { secret_path_in(v, &here) }
+    })
+}
+
+fn secret_path_in(v: &serde_json::Value, path: &str) -> Option<String> {
+    match v {
+        serde_json::Value::Object(m) => secret_path_in_map(m, path),
+        serde_json::Value::Array(a) => a.iter().enumerate().find_map(|(i, v)| secret_path_in(v, &format!("{path}[{i}]"))),
+        _ => None,
+    }
+}
+
+fn is_secret_name(name: &str) -> bool {
+    const WORDS: &[&str] =
+        &["token", "secret", "secrets", "password", "passwords", "passwd", "bearer", "authorization", "credential", "credentials", "apikey"];
+    let words: Vec<String> = name_words(name).into_iter().map(|w| w.trim_end_matches(|c: char| c.is_ascii_digit()).to_owned()).collect();
+    words.iter().any(|w| WORDS.contains(&w.as_str()))
+        || words.windows(2).any(|p| {
+            (p[0].ends_with("api") || p[0] == "private" || p[0] == "access") && (p[1] == "key" || p[1] == "keys")
+        })
+}
+
+/// A name's words, lowercased: split at anything not a letter or digit and where a capital starts a
+/// word (after a lowercase letter or a digit, or before the lowercase tail of `APIKey`).
+fn name_words(name: &str) -> Vec<String> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if !c.is_alphanumeric() {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        let after_lower = i > 0 && (chars[i - 1].is_lowercase() || chars[i - 1].is_ascii_digit());
+        let acronym_tail = i > 0 && chars[i - 1].is_uppercase() && chars.get(i + 1).is_some_and(|n| n.is_lowercase());
+        if c.is_uppercase() && (after_lower || acronym_tail) && !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+        cur.extend(c.to_lowercase());
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
 }
 
 /// USD per 1M tokens, used to estimate cost when the provider reports none.
@@ -434,7 +693,7 @@ impl ModelParams {
     }
 
     /// Reject values providers would refuse, so mistakes surface in Settings, not mid-chat.
-    pub fn validate(&self) -> std::result::Result<(), String> {
+    pub fn validate(&self, format: patchbay_llm::WireFormat) -> std::result::Result<(), String> {
         if let Some(t) = self.temperature
             && !(0.0..=2.0).contains(&t)
         {
@@ -447,6 +706,32 @@ impl ModelParams {
         }
         if self.max_output_tokens == Some(0) {
             return Err("max output tokens must be positive".into());
+        }
+        if let Some(b) = self.reasoning_budget
+            && b > i32::MAX as u32
+        {
+            return Err("reasoning budget is too large".into());
+        }
+        if let Some(n) = self.max_concurrent
+            && !(1..=64).contains(&n)
+        {
+            return Err("concurrent requests must be between 1 and 64".into());
+        }
+        if let Some(extra) = &self.extra_body {
+            let reserved = patchbay_llm::wire::reserved_body_fields(format);
+            if let Some(k) = extra.keys().find(|k| reserved.contains(&k.as_str())) {
+                return Err(format!("extra body field {k} is set by Patchbay and can't be overridden"));
+            }
+            if let Some(path) = secret_key_path(extra) {
+                // The path is the user's own text (a key typed as a name would be echoed): bound it.
+                let path = if path.chars().count() > 80 { format!("{}…", path.chars().take(80).collect::<String>()) } else { path };
+                return Err(format!(
+                    "extra body field {path} looks like a credential. The extra body is synced to your other computers, so keys don't belong here: use the provider's API key or header fields, which are kept in the keychain"
+                ));
+            }
+            if serde_json::to_string(extra).map_or(0, |s| s.len()) > 16_384 {
+                return Err("extra body must be under 16 KB".into());
+            }
         }
         if let Some(p) = self.auto_compact_percent
             && !(10..=99).contains(&p)
@@ -580,6 +865,32 @@ pub struct SearchHit {
     pub created_at: i64,
 }
 
+/// One Code session whose saved transcript matches a search.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeSearchHit {
+    pub session_id: String,
+    pub title: String,
+    pub cwd: String,
+    /// Snippet with matches wrapped in \u{1}…\u{2}.
+    pub snippet: String,
+    pub updated_at: i64,
+}
+
+/// Hits, and how many sessions the background indexer has yet to read (so a search made while it
+/// is still catching up can say so).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeSearch {
+    pub hits: Vec<CodeSearchHit>,
+    pub pending: i64,
+}
+
+/// A session whose index entry is missing or out of date.
+pub struct StaleCodeSearch {
+    pub id: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatUsageRow {
@@ -633,7 +944,25 @@ pub struct CodeSession {
     /// The Code session whose agent created this one; None when a person did.
     #[serde(default)]
     pub created_by: Option<String>,
+    /// The library role this session was started with (a label only; the role may since be deleted).
+    #[serde(default)]
+    pub role_id: Option<String>,
 }
+
+/// One entry of the standalone role library (`role_library`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryRole {
+    pub id: String,
+    pub name: String,
+    pub prompt: String,
+    /// A takeover role: New Session also asks which running session this one replaces.
+    pub takeover: bool,
+    pub updated_at: i64,
+}
+
+/// `code_sessions.created_purpose` of a desk's own successor (see `create_agent_session`).
+pub const PURPOSE_SUCCESSOR: &str = "successor";
 
 /// Values `code_sessions.activity` may hold.
 pub const CODE_ACTIVITIES: &[&str] = &["chat", "edit", "commit", "branch", "pr"];
@@ -656,6 +985,9 @@ impl Db {
 
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
+        // Set first: the statements below may wait on another connection (a second process, a test's
+        // second `Db`), and must wait a known time, not whatever the driver defaults to.
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -764,6 +1096,16 @@ impl Db {
         Ok(())
     }
 
+    /// Code sessions pinned to one of the provider's models (its models go with it), and how many of them are archived.
+    pub fn sessions_on_provider(&self, provider_id: &str) -> Result<(i64, i64)> {
+        Ok(self.conn().query_row(
+            "SELECT COUNT(*), COALESCE(SUM(archived_at IS NOT NULL), 0) FROM code_sessions
+             WHERE model_ref IN (SELECT id FROM models WHERE provider_id = ?1)",
+            [provider_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
     pub fn delete_provider(&self, id: &str) -> Result<()> {
         self.conn().execute("DELETE FROM providers WHERE id = ?1", [id])?;
         Ok(())
@@ -775,23 +1117,36 @@ impl Db {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT m.id, m.provider_id, m.model_id, m.display_name, m.vision, m.context_window,
-                    m.params_json
+                    m.params_json, p.kind
              FROM models m JOIN providers p ON p.id = m.provider_id
              ORDER BY p.created_at, m.display_name",
         )?;
         let rows = stmt.query_map([], |r| {
-            Ok(Model {
+            let raw = r.get::<_, Option<String>>(6)?;
+            let (params, parse_error) = match raw {
+                None => (ModelParams::default(), None),
+                Some(json) => match serde_json::from_str(&json) {
+                    Ok(params) => (params, None),
+                    // Do not echo the JSON or serde's offending value in a user-visible error.
+                    Err(_) => (ModelParams::default(), Some("parameters JSON is malformed or has invalid types")),
+                },
+            };
+            let mut model = Model {
                 id: r.get(0)?,
                 provider_id: r.get(1)?,
                 model_id: r.get(2)?,
                 display_name: r.get(3)?,
                 vision: r.get::<_, i64>(4)? != 0,
                 context_window: r.get(5)?,
-                params: r
-                    .get::<_, Option<String>>(6)?
-                    .and_then(|j| serde_json::from_str(&j).ok())
-                    .unwrap_or_default(),
-            })
+                params,
+                params_error: None,
+            };
+            model.params_error = match parse_error {
+                Some(reason) => Some(model.params_error_message(reason)),
+                None => model.validate_params(crate::providers::wire_format(&ProviderKind::parse(&r.get::<_, String>(7)?)))
+                    .err().map(|error| error.to_string()),
+            };
+            Ok(model)
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -846,6 +1201,112 @@ impl Db {
                 [id],
                 map_conversation,
             )
+            .optional()?)
+    }
+
+    pub fn attachment_owner(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT owner_member FROM attachments WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_attachment_owner(&self, id: &str, owner: &str) -> Result<()> {
+        self.conn().execute("UPDATE attachments SET owner_member = ?2 WHERE id = ?1", params![id, owner])?;
+        Ok(())
+    }
+
+    /// Ids of the stored attachments with this content hash.
+    pub fn attachment_ids_by_sha(&self, sha: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT id FROM attachments WHERE sha256 = ?1")?;
+        let rows = stmt.query_map([sha], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The conversations whose messages carry this attachment (none: it is not part of any chat).
+    pub fn attachment_conversations(&self, attachment_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT m.conversation_id FROM message_attachments ma JOIN messages m ON m.id = ma.message_id
+             WHERE ma.attachment_id = ?1",
+        )?;
+        let rows = stmt.query_map([attachment_id], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The conversation a message belongs to, if it exists here.
+    pub fn message_conversation(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.conn().query_row("SELECT conversation_id FROM messages WHERE id = ?1", [id], |r| r.get::<_, String>(0)).optional()?)
+    }
+
+    /// Who created this conversation (see [`MIGRATIONS`]), if anyone a scoped phone can name.
+    pub fn conversation_owner(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT owner_member FROM conversations WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_conversation_owner(&self, id: &str, owner: &str) -> Result<()> {
+        self.conn().execute("UPDATE conversations SET owner_member = ?2 WHERE id = ?1", params![id, owner])?;
+        Ok(())
+    }
+
+    /// Who created this Code session, if anyone a scoped phone can name.
+    pub fn code_session_owner(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT owner_member FROM code_sessions WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_code_session_owner(&self, id: &str, owner: &str) -> Result<()> {
+        self.conn().execute("UPDATE code_sessions SET owner_member = ?2 WHERE id = ?1", params![id, owner])?;
+        Ok(())
+    }
+
+    /// The local ChatGPT registration a provider signs in with; `None` for a row synced from elsewhere.
+    pub fn chatgpt_registration(&self, provider_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT chatgpt_registration_id FROM providers WHERE id = ?1", [provider_id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // PR C's sign-in binds the registration.
+    pub fn set_chatgpt_registration(&self, provider_id: &str, registration_id: Option<&str>) -> Result<()> {
+        self.conn().execute("UPDATE providers SET chatgpt_registration_id = ?2 WHERE id = ?1", params![provider_id, registration_id])?;
+        Ok(())
+    }
+
+    /// The ChatGPT sign-in model this computer's window chose for the session and its stored model, in ONE query (a
+    /// consistent pair: a peer's sync that changes both can't land between them). `None`: no such session.
+    pub fn chatgpt_models(&self, id: &str) -> Result<Option<ChosenAndStored>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT chatgpt_model_ref, model_ref FROM code_sessions WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?)
+    }
+
+    /// Only `chatgpt_fence::record_switch` calls this.
+    pub fn set_chatgpt_model_ref(&self, id: &str, model_ref: Option<&str>) -> Result<()> {
+        self.conn().execute("UPDATE code_sessions SET chatgpt_model_ref = ?2 WHERE id = ?1", params![id, model_ref])?;
+        Ok(())
+    }
+
+    /// What the ChatGPT fence reads, fresh on every call: (`chatgpt_local_start`, `created_by`, `owner_member`).
+    /// `None` when the session does not exist.
+    pub fn chatgpt_provenance(&self, id: &str) -> Result<Option<Provenance>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT chatgpt_local_start, created_by, owner_member FROM code_sessions WHERE id = ?1", [id], |r| {
+                Ok((r.get::<_, Option<i64>>(0)? == Some(1), r.get(1)?, r.get(2)?))
+            })
             .optional()?)
     }
 
@@ -1070,6 +1531,95 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Full-text search over every Code session's saved transcript, newest session first, one hit
+    /// per session. Reads the index only (see `transcript_search`), so it is fast however many
+    /// sessions there are; `pending` is how many it has not read yet.
+    pub fn search_code_sessions(&self, query: &str, limit: usize) -> Result<CodeSearch> {
+        let conn = self.conn();
+        let pending = Self::stale_count(&conn)?;
+        let Some(fts) = fts_query(query) else {
+            return Ok(CodeSearch { hits: Vec::new(), pending });
+        };
+        let terms: Vec<String> = query.split_whitespace().map(|t| t.replace('"', "")).filter(|t| !t.is_empty()).collect();
+        // The snippet is cut here, not by FTS5's `snippet()`: that one costs seconds for a word found tens of
+        // thousands of times in one transcript (measured: 4 s a row at 36 000 hits). The window is a substring
+        // around the longest term (ASCII-lowercased, as SQLite's `lower()` is; a non-ASCII term gets a window from the
+        // start of the text); only the newest `limit` sessions are cut, after they are picked.
+        let focus = terms.iter().max_by_key(|t| t.chars().count()).map(|t| t.to_ascii_lowercase()).unwrap_or_default();
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.title, s.cwd, substr(code_fts.content, max(1, instr(lower(code_fts.content), ?3) - 40), 140),
+                    max(1, instr(lower(code_fts.content), ?3) - 40) > 1, s.updated_at
+             FROM code_fts
+             JOIN code_search_index i ON i.rid = code_fts.rowid
+             JOIN code_sessions s ON s.id = i.session_id
+             WHERE code_fts.rowid IN (
+                   SELECT i2.rid FROM code_search_index i2 JOIN code_sessions s2 ON s2.id = i2.session_id
+                   WHERE i2.rid IN (SELECT rowid FROM code_fts WHERE code_fts MATCH ?1)
+                   ORDER BY s2.updated_at DESC LIMIT ?2)
+             ORDER BY s.updated_at DESC",
+        )?;
+        let rows = stmt.query_map(params![fts, limit as i64, focus], |r| {
+            let (window, cut): (String, bool) = (r.get(3)?, r.get(4)?);
+            Ok(CodeSearchHit {
+                session_id: r.get(0)?,
+                title: r.get(1)?,
+                cwd: r.get(2)?,
+                snippet: mark_snippet(&window, &terms, cut),
+                updated_at: r.get(5)?,
+            })
+        })?;
+        Ok(CodeSearch { hits: rows.collect::<rusqlite::Result<_>>()?, pending })
+    }
+
+    // Stale: never indexed, or written since (`transcript_rev`, bumped by a trigger on every write to the cell).
+    const STALE: &'static str = "FROM code_sessions s LEFT JOIN code_search_index i ON i.session_id = s.id
+         WHERE s.transcript_json IS NOT NULL AND (i.rid IS NULL OR i.rev != s.transcript_rev)";
+
+    fn stale_count(conn: &Connection) -> Result<i64> {
+        Ok(conn.query_row(&format!("SELECT count(*) {}", Self::STALE), [], |r| r.get(0))?)
+    }
+
+    /// Up to `limit` sessions whose search index is missing or out of date, newest first.
+    pub fn stale_code_search(&self, limit: usize) -> Result<Vec<StaleCodeSearch>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT s.id {} ORDER BY s.updated_at DESC LIMIT ?1",
+            Self::STALE
+        ))?;
+        let rows = stmt.query_map([limit as i64], |r| Ok(StaleCodeSearch { id: r.get(0)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A session's saved transcript with the revision it is at, read together so an index entry made from
+    /// it carries the revision of the text it was made from.
+    pub fn code_transcript_rev(&self, id: &str) -> Result<Option<(i64, String)>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT transcript_rev, transcript_json FROM code_sessions WHERE id = ?1", [id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default()))
+            })
+            .optional()?)
+    }
+
+    /// Replace a session's index entry with `text`, read from its transcript at revision `rev`.
+    pub fn put_code_search(&self, id: &str, rev: i64, text: &str) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        // Dropping the entry drops its FTS row (the trigger); a session deleted meanwhile has nothing to add.
+        tx.execute("DELETE FROM code_search_index WHERE session_id = ?1", [id])?;
+        let exists: bool = tx.query_row("SELECT count(*) > 0 FROM code_sessions WHERE id = ?1", [id], |r| r.get(0))?;
+        if exists {
+            tx.execute(
+                "INSERT INTO code_search_index (session_id, rev) VALUES (?1, ?2)",
+                params![id, rev],
+            )?;
+            let rid = tx.last_insert_rowid();
+            tx.execute("INSERT INTO code_fts (rowid, content) VALUES (?1, ?2)", params![rid, text])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Insert a message under `parent_id` and make it the conversation's active leaf.
     pub fn insert_message(
         &self,
@@ -1146,7 +1696,7 @@ impl Db {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT id, cwd, acp_session_id, title, model_ref, created_at, updated_at, pinned, activity,
-                    agent, agent_model, host_node, epoch, permission_mode, archived_at, title_manual, created_by
+                    agent, agent_model, host_node, epoch, permission_mode, archived_at, title_manual, created_by, role_id
              FROM code_sessions ORDER BY updated_at DESC",
         )?;
         let rows = stmt.query_map([], map_code_session)?;
@@ -1158,7 +1708,7 @@ impl Db {
             .conn()
             .query_row(
                 "SELECT id, cwd, acp_session_id, title, model_ref, created_at, updated_at, pinned, activity,
-                        agent, agent_model, host_node, epoch, permission_mode, archived_at, title_manual, created_by
+                        agent, agent_model, host_node, epoch, permission_mode, archived_at, title_manual, created_by, role_id
                  FROM code_sessions WHERE id = ?1",
                 [id],
                 map_code_session,
@@ -1173,15 +1723,83 @@ impl Db {
         agent: &str,
         permission_mode: &str,
     ) -> Result<CodeSession> {
+        self.create_code_session_marked(cwd, model_ref, agent, permission_mode, false, None)
+    }
+
+    /// `local_user`: this computer's user started it from the Patchbay window (the ChatGPT fence's marker),
+    /// written by the same INSERT as the row.
+    pub fn create_code_session_marked(
+        &self,
+        cwd: &str,
+        model_ref: Option<&str>,
+        agent: &str,
+        permission_mode: &str,
+        local_user: bool,
+        chatgpt_model_ref: Option<&str>,
+    ) -> Result<CodeSession> {
         let mode = if PERMISSION_MODES.contains(&permission_mode) {
             permission_mode
         } else {
             "default"
         };
+        let s = self.new_code_session_row(cwd, model_ref, agent, mode);
+        self.conn().execute(
+            "INSERT INTO code_sessions (id, cwd, acp_session_id, title, model_ref, created_at, updated_at,
+                                        agent, host_node, epoch, permission_mode, chatgpt_local_start, chatgpt_model_ref)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?5, ?6, ?7, 0, ?8, ?9, ?10)",
+            params![
+                s.id,
+                s.cwd,
+                s.title,
+                s.model_ref,
+                s.created_at,
+                s.agent,
+                s.host_node,
+                s.permission_mode,
+                local_user.then_some(1),
+                chatgpt_model_ref.filter(|_| local_user)
+            ],
+        )?;
+        Ok(s)
+    }
+
+    /// A session for a scheduled run: the row and its place on the run are written in ONE transaction, so there
+    /// is no moment when the session can be seen (listed, synced, prompted) and is not yet the run's. Fails,
+    /// creating nothing, when the run is no longer open.
+    pub fn create_code_session_for_run(
+        &self,
+        run_id: &str,
+        cwd: &str,
+        model_ref: Option<&str>,
+        agent: &str,
+        permission_mode: &str,
+    ) -> Result<CodeSession> {
+        let mode = if PERMISSION_MODES.contains(&permission_mode) { permission_mode } else { "default" };
+        let s = self.new_code_session_row(cwd, model_ref, agent, mode);
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO code_sessions (id, cwd, acp_session_id, title, model_ref, created_at, updated_at,
+                                        agent, host_node, epoch, permission_mode)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?5, ?6, ?7, 0, ?8)",
+            params![s.id, s.cwd, s.title, s.model_ref, s.created_at, s.agent, s.host_node, s.permission_mode],
+        )?;
+        let attached = tx.execute(
+            "UPDATE scheduled_runs SET session_id = ?2 WHERE id = ?1 AND state IN ('starting', 'running')",
+            params![run_id, s.id],
+        )?;
+        if attached != 1 {
+            anyhow::bail!("the scheduled run is no longer open");
+        }
+        tx.commit()?;
+        Ok(s)
+    }
+
+    fn new_code_session_row(&self, cwd: &str, model_ref: Option<&str>, agent: &str, mode: &str) -> CodeSession {
         let now = now_ms();
         // The sidebar groups sessions under their folder; the first prompt retitles it.
         let title = "New session".to_owned();
-        let s = CodeSession {
+        CodeSession {
             id: new_id(),
             cwd: cwd.to_owned(),
             acp_session_id: None,
@@ -1199,26 +1817,84 @@ impl Db {
             archived_at: None,
             title_manual: false,
             created_by: None,
-        };
-        self.conn().execute(
-            "INSERT INTO code_sessions (id, cwd, acp_session_id, title, model_ref, created_at, updated_at,
-                                        agent, host_node, epoch, permission_mode)
-             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?5, ?6, ?7, 0, ?8)",
-            params![s.id, s.cwd, s.title, s.model_ref, now, s.agent, s.host_node, s.permission_mode],
-        )?;
-        Ok(s)
+            role_id: None,
+        }
     }
 
-    /// Forgets who created `id`, so a session that couldn't be removed stops counting toward its
-    /// creator's cap.
+    /// Detaches `id` from its creator, so a session that couldn't be removed stops counting toward its
+    /// creator's cap and its lineage's. `created_by` is pointed at a row that never exists (`cleared:<id>`),
+    /// NOT set to NULL: NULL reads as "started by a person", depth 0, which would let a retained depth-2
+    /// worker create as a root. The create-depth walk fails closed on a missing creator.
     pub fn clear_code_session_created_by(&self, id: &str) -> Result<()> {
-        self.conn().execute("UPDATE code_sessions SET created_by = NULL WHERE id = ?1", [id])?;
+        self.conn().execute(
+            "UPDATE code_sessions SET created_by = 'cleared:' || ?1, created_purpose = NULL, lineage = NULL WHERE id = ?1",
+            [id],
+        )?;
         Ok(())
+    }
+
+    /// A replacement session (a team restart) takes over `old`'s place in the creation tree: its creator, its
+    /// successor purpose and its lineage. A root hands its own id on as the lineage (even before it has a
+    /// successor), so the replacement and the archived original stay one lineage and the 2-desk cap holds
+    /// across a restore.
+    pub fn inherit_code_session_provenance(&self, old: &str, new: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE code_sessions SET
+                 created_by = (SELECT created_by FROM code_sessions WHERE id = ?1),
+                 created_purpose = (SELECT created_purpose FROM code_sessions WHERE id = ?1),
+                 lineage = COALESCE((SELECT lineage FROM code_sessions WHERE id = ?1), ?1)
+             WHERE id = ?2",
+            params![old, new],
+        )?;
+        Ok(())
+    }
+
+    /// Records that `id` was created as a successor in the lineage rooted at `root` ([`PURPOSE_SUCCESSOR`]).
+    pub fn set_code_session_successor(&self, id: &str, root: &str) -> Result<()> {
+        self.conn().execute("UPDATE code_sessions SET created_purpose = ?2, lineage = ?3 WHERE id = ?1", params![id, PURPOSE_SUCCESSOR, root])?;
+        Ok(())
+    }
+
+    /// The ids of `creator`'s successors that are not archived (running state does not matter).
+    pub fn unarchived_successors_created_by(&self, creator: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut q = conn.prepare("SELECT id FROM code_sessions WHERE created_by = ?1 AND created_purpose = ?2 AND archived_at IS NULL")?;
+        Ok(q.query_map(params![creator, PURPOSE_SUCCESSOR], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The lineage root recorded on `id` (a successor), `None` for a session that never was one.
+    pub fn lineage_of(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.conn().query_row("SELECT lineage FROM code_sessions WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten())
+    }
+
+    /// The unarchived members of the lineage rooted at `root`, the root included. A deleted row is absent,
+    /// so it counts as archived.
+    pub fn unarchived_in_lineage(&self, root: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut q = conn.prepare("SELECT id FROM code_sessions WHERE (id = ?1 OR lineage = ?1) AND archived_at IS NULL ORDER BY created_at, id")?;
+        Ok(q.query_map([root], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Whether `id` was created as a successor.
+    pub fn is_successor(&self, id: &str) -> Result<bool> {
+        let n: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM code_sessions WHERE id = ?1 AND created_purpose = ?2",
+            params![id, PURPOSE_SUCCESSOR],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
     }
 
     /// How many sessions `creator` has created, archived ones included.
     pub fn count_created_by(&self, creator: &str) -> Result<i64> {
         Ok(self.conn().query_row("SELECT COUNT(*) FROM code_sessions WHERE created_by = ?1", [creator], |r| r.get(0))?)
+    }
+
+    /// The ids of `creator`'s created sessions that are not archived (a deleted one has no row).
+    pub fn unarchived_created_by(&self, creator: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut q = conn.prepare("SELECT id FROM code_sessions WHERE created_by = ?1 AND archived_at IS NULL")?;
+        Ok(q.query_map([creator], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Records the session whose agent created `id`.
@@ -1386,8 +2062,17 @@ impl Db {
 
     /// Record a newly created worker before any launch. Never reset an existing claim.
     pub fn record_worker_provenance(&self, id: &str) -> Result<()> {
-        self.conn().execute("INSERT INTO worker_spawn_provenance(session_id, claimed) VALUES (?1, 0)", [id])?;
+        let conn = self.conn();
+        conn.execute("INSERT INTO worker_spawn_provenance(session_id, claimed) VALUES (?1, 0)", [id])?;
+        // The advisory copy other computers sync (see the migration). Never reset, never read for authority.
+        conn.execute("INSERT OR IGNORE INTO worker_provenance_synced(session_id, recorded_at) VALUES (?1, ?2)", params![id, now_ms()])?;
         Ok(())
+    }
+
+    /// Whether a computer recorded `id` as a worker and that reached this one by sync (or was recorded here).
+    /// ADVISORY: only worker recognition on take-over may read this ([`classify_worker`]); see the migration.
+    pub fn worker_provenance_synced(&self, id: &str) -> Result<bool> {
+        Ok(self.conn().query_row("SELECT 1 FROM worker_provenance_synced WHERE session_id=?1", [id], |_| Ok(())).optional()?.is_some())
     }
 
     pub fn worker_provenance_claimed(&self, id: &str) -> Result<Option<bool>> {
@@ -1486,6 +2171,18 @@ impl Db {
             )
             .optional()?
             .flatten())
+    }
+
+    /// How far the saved transcript goes (see `remote::saved_through`), from its first bytes only.
+    pub fn code_transcript_through(&self, id: &str) -> Option<patchbay_mesh::remote::Point> {
+        let head: Option<String> = self
+            .conn()
+            .query_row("SELECT substr(transcript_json, 1, 200) FROM code_sessions WHERE id = ?1", [id], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+            .flatten();
+        patchbay_mesh::remote::saved_through(&head?)
     }
 
     pub fn set_code_transcript(&self, id: &str, json: &str) -> Result<()> {
@@ -1667,6 +2364,45 @@ impl Db {
         Ok(())
     }
 
+    // ---- role library ----
+
+    pub fn list_library_roles(&self) -> Result<Vec<LibraryRole>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, prompt, takeover, updated_at FROM role_library ORDER BY name COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map([], map_library_role)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn get_library_role(&self, id: &str) -> Result<Option<LibraryRole>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT id, name, prompt, takeover, updated_at FROM role_library WHERE id = ?1", [id], map_library_role)
+            .optional()?)
+    }
+
+    pub fn save_library_role(&self, id: Option<&str>, name: &str, prompt: &str, takeover: bool) -> Result<LibraryRole> {
+        let id = id.map(str::to_owned).unwrap_or_else(new_id);
+        self.conn().execute(
+            "INSERT INTO role_library (id, name, prompt, takeover, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET name = ?2, prompt = ?3, takeover = ?4, updated_at = ?5",
+            params![id, name, prompt, takeover, now_ms()],
+        )?;
+        Ok(self.get_library_role(&id)?.expect("just saved"))
+    }
+
+    /// Sessions keep a dangling `role_id`; restart is disabled for them.
+    pub fn delete_library_role(&self, id: &str) -> Result<()> {
+        self.conn().execute("DELETE FROM role_library WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn set_code_session_role(&self, id: &str, role_id: Option<&str>) -> Result<()> {
+        self.conn().execute("UPDATE code_sessions SET role_id = ?2 WHERE id = ?1", params![id, role_id])?;
+        Ok(())
+    }
+
     // ---- usage report ----
 
     /// Chat replies since `since_ms`, summed per local day and model.
@@ -1739,6 +2475,40 @@ impl Db {
     }
 }
 
+/// `window` (a stretch of a transcript's text) on one line, each of `terms` wrapped in \u{1}…\u{2} (ASCII
+/// case-insensitive), and a leading `…` when `cut` says it starts mid-text.
+fn mark_snippet(window: &str, terms: &[String], cut: bool) -> String {
+    let flat: String = window.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
+    let lower = flat.to_ascii_lowercase();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for t in terms {
+        let t = t.to_ascii_lowercase();
+        let mut from = 0;
+        while let Some(at) = lower[from..].find(&t) {
+            spans.push((from + at, from + at + t.len()));
+            from += at + t.len().max(1);
+        }
+    }
+    spans.sort();
+    let mut out = String::with_capacity(flat.len() + 8);
+    if cut {
+        out.push('…');
+    }
+    let mut at = 0;
+    for (a, b) in spans {
+        if a < at {
+            continue;
+        }
+        out.push_str(&flat[at..a]);
+        out.push('\u{1}');
+        out.push_str(&flat[a..b]);
+        out.push('\u{2}');
+        at = b;
+    }
+    out.push_str(&flat[at..]);
+    out
+}
+
 /// Turn free text into an FTS5 query: each term quoted, the last one a prefix match.
 fn fts_query(q: &str) -> Option<String> {
     let terms: Vec<String> = q
@@ -1782,6 +2552,10 @@ fn map_attachment(r: &rusqlite::Row<'_>) -> rusqlite::Result<Attachment> {
     })
 }
 
+fn map_library_role(r: &rusqlite::Row<'_>) -> rusqlite::Result<LibraryRole> {
+    Ok(LibraryRole { id: r.get(0)?, name: r.get(1)?, prompt: r.get(2)?, takeover: r.get(3)?, updated_at: r.get(4)? })
+}
+
 fn map_code_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<CodeSession> {
     Ok(CodeSession {
         id: r.get(0)?,
@@ -1801,6 +2575,7 @@ fn map_code_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<CodeSession> {
         archived_at: r.get(14)?,
         title_manual: r.get(15)?,
         created_by: r.get(16)?,
+        role_id: r.get(17)?,
     })
 }
 
@@ -1808,11 +2583,143 @@ fn map_code_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<CodeSession> {
 mod tests {
     use super::*;
 
-    fn temp_db() -> (Db, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("pb-db-{}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+    /// Saving model settings refuses every reserved extra body field of the provider's wire format, and
+    /// one format's field is fine in another (`mcp_servers` on Gemini, `instructions` on Anthropic).
+    #[test]
+    fn extra_body_reserved_fields_are_refused_on_save_per_format() {
+        use patchbay_llm::WireFormat::*;
+        let with = |key: &str| ModelParams {
+            extra_body: Some(serde_json::Map::from_iter([(key.to_owned(), serde_json::json!(1))])),
+            ..Default::default()
+        };
+        for format in [ChatCompletions, Responses, Anthropic, Gemini] {
+            for field in patchbay_llm::wire::reserved_body_fields(format) {
+                let e = with(field).validate(format).unwrap_err();
+                assert!(e.contains(field), "{format:?} {field}: {e}");
+            }
+            assert!(with("top_k").validate(format).is_ok());
+        }
+        for (format, field) in [
+            (Responses, "instructions"),
+            (Responses, "previous_response_id"),
+            (Responses, "conversation"),
+            (Responses, "store"),
+            (Anthropic, "mcp_servers"),
+            (Anthropic, "container"),
+            (ChatCompletions, "web_search_options"),
+            (Gemini, "cachedContent"),
+        ] {
+            assert!(with(field).validate(format).is_err(), "{format:?} {field}");
+        }
+        // Not reserved where the format has no such field.
+        assert!(with("mcp_servers").validate(Gemini).is_ok());
+        assert!(with("instructions").validate(Anthropic).is_ok());
+    }
+
+    /// The extra body is synced to every computer, so a key in it is refused at save: any depth, any
+    /// case, by word (`max_tokens` stays allowed). The error names the path and points at the key fields.
+    #[test]
+    fn extra_body_refuses_credential_like_keys_at_any_depth() {
+        use patchbay_llm::WireFormat::*;
+        let with = |v: serde_json::Value| ModelParams { extra_body: v.as_object().cloned(), ..Default::default() };
+        for key in [
+            "api_key", "apikey", "API_KEY", "apiKey", "APIKey", "api-key", "x-api-key", "api_keys", "Authorization", "authorization",
+            "token", "Token", "access_token", "accessToken", "auth_token", "secret", "client_secret", "secrets", "password", "passwd",
+            "bearer", "Bearer", "credentials", "credential", "private_key", "privateKey", "access_key", "accessKey", "secret_access_key",
+            "v2Token", "2Token", "token2", "secret2", "apikey2", "XAPIKey", "OPENAIAPIKey", "X-Auth-Token",
+        ] {
+            let e = with(serde_json::json!({ key: "x" })).validate(ChatCompletions).unwrap_err();
+            assert!(e.contains(&format!("extra body field {key} ")) && e.contains("keychain") && e.contains("header fields"), "{key}: {e}");
+            let nested = with(serde_json::json!({"chat_template_kwargs": {"deep": [{ key: "x" }]}}));
+            let e = nested.validate(Gemini).unwrap_err();
+            assert!(e.contains(&format!("chat_template_kwargs.deep[0].{key} ")), "{key} nested: {e}");
+            // The same key one level down in an object (no array).
+            let e = with(serde_json::json!({"headers": { key: "x" }})).validate(Anthropic).unwrap_err();
+            assert!(e.contains(&format!("headers.{key} ")), "{key} in an object: {e}");
+        }
+        for key in [
+            "max_tokens", "max_completion_tokens", "budget_tokens", "reasoning_budget_tokens", "maxTokens", "top_k", "min_p",
+            "presence_penalty", "chat_template_kwargs", "enable_thinking", "tokenizer", "author", "keyboard", "secretary", "seed",
+            "thinking_budget",
+        ] {
+            for format in [ChatCompletions, Responses, Anthropic, Gemini] {
+                assert!(with(serde_json::json!({ key: 1 })).validate(format).is_ok(), "{key} must be allowed ({format:?})");
+                assert!(with(serde_json::json!({"outer": [{ key: 1 }]})).validate(format).is_ok(), "{key} nested must be allowed ({format:?})");
+            }
+        }
+        // A very long key name (a pasted key) is cut short in the error.
+        let long = format!("sk-{}", "a".repeat(200));
+        let e = with(serde_json::json!({ long.as_str(): {"token": 1} })).validate(Gemini).unwrap_err();
+        assert!(!e.contains(&"a".repeat(100)) && e.contains('…'), "{e}");
+        // The refusal names the key path and the rule, never the value it was given.
+        for planted in [
+            serde_json::json!({"api_key": "PARAMS_SECRET"}),
+            serde_json::json!({"headers": {"Authorization": "Bearer PARAMS_SECRET"}}),
+            serde_json::json!({"a": [{"client_secret": "PARAMS_SECRET"}]}),
+        ] {
+            let e = with(planted).validate(Responses).unwrap_err();
+            assert!(!e.contains("PARAMS_SECRET") && !e.contains("Bearer"), "the value leaked into the error: {e}");
+        }
+        // A key only in a value is not read (documented limit).
+        assert!(with(serde_json::json!({"note": "api_key"})).validate(ChatCompletions).is_ok());
+        // A reserved field is still reported as reserved, not as a credential.
+        assert!(with(serde_json::json!({"model": "x"})).validate(ChatCompletions).unwrap_err().contains("set by Patchbay"));
+    }
+
+    #[test]
+    fn name_words_split_like_a_reader_would() {
+        assert_eq!(name_words("apiKey"), ["api", "key"]);
+        assert_eq!(name_words("APIKey"), ["api", "key"]);
+        assert_eq!(name_words("x-api_key"), ["x", "api", "key"]);
+        assert_eq!(name_words("max_tokens"), ["max", "tokens"]);
+        assert_eq!(name_words("accessToken2"), ["access", "token2"]);
+        assert_eq!(name_words("v2Token"), ["v2", "token"]);
+        assert_eq!(name_words("XAPIKey"), ["xapi", "key"]);
+        assert_eq!(name_words("top_k"), ["top", "k"]);
+    }
+
+    /// The settings page keeps a copy of the reserved lists (`src/lib/reservedBodyFields.ts`); it must
+    /// hold exactly what `reserved_body_fields` says for the format each provider kind uses.
+    #[test]
+    fn reserved_lists_match_the_settings_page() {
+        let ts = include_str!("../../src/lib/reservedBodyFields.ts");
+        for kind in [ProviderKind::OpenaiChat, ProviderKind::OpenaiResponses, ProviderKind::Anthropic, ProviderKind::Gemini] {
+            let key = format!("  {}: [", kind.as_str());
+            let start = ts.find(&key).unwrap_or_else(|| panic!("{} missing from reservedBodyFields.ts", kind.as_str())) + key.len();
+            let list = &ts[start..start + ts[start..].find(']').expect("list end")];
+            let mut page: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
+            let mut rust = patchbay_llm::wire::reserved_body_fields(crate::providers::wire_format(&kind));
+            page.sort_unstable();
+            rust.sort_unstable();
+            assert_eq!(page, rust, "{}: the settings page and the backend disagree", kind.as_str());
+        }
+    }
+
+    /// The folder is the second value: keep it for the whole test, it is removed when dropped.
+    fn temp_db() -> (Db, crate::test_support::TestDir) {
+        let dir = crate::test_support::TestDir::new("pb", "db");
+        (Db::open(&dir.join("db.sqlite")).unwrap(), dir)
+    }
+
+    /// pb-20261117-04: the role library round-trips, a session carries a role label, a delete leaves the label
+    /// dangling, and reopening the database (the migration list runs again) keeps everything.
+    #[test]
+    fn the_role_library_round_trips_and_survives_a_reopen() {
+        let (db, dir) = temp_db();
         let path = dir.join("db.sqlite");
-        (Db::open(&path).unwrap(), path)
+        let r = db.save_library_role(None, "Desk", "text", true).unwrap();
+        let again = db.save_library_role(Some(&r.id), "Desk 2", "text 2", false).unwrap();
+        assert_eq!((again.id.as_str(), again.name.as_str(), again.prompt.as_str(), again.takeover), (r.id.as_str(), "Desk 2", "text 2", false));
+        let s = db.create_code_session("/w", None, "grok", "default").unwrap();
+        assert!(s.role_id.is_none());
+        db.set_code_session_role(&s.id, Some(&r.id)).unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.list_library_roles().unwrap().len(), 1);
+        assert_eq!(db.get_code_session(&s.id).unwrap().unwrap().role_id.as_deref(), Some(r.id.as_str()));
+        db.delete_library_role(&r.id).unwrap();
+        assert!(db.get_library_role(&r.id).unwrap().is_none());
+        assert_eq!(db.get_code_session(&s.id).unwrap().unwrap().role_id.as_deref(), Some(r.id.as_str()), "the label dangles");
     }
 
     /// pb-20261111-22: migrations apply BY INDEX — a DB already migrated through #434's
@@ -1821,7 +2728,7 @@ mod tests {
     /// plant (mine before #434's) turns this red while the rest of the suite stays green.
     #[test]
     fn upgrade_from_extra_names_adds_active_turn_since_last() {
-        let dir = std::env::temp_dir().join(format!("pb-migrate-upgrade-{}", new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "migrate-upgrade");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("db.sqlite");
         let idx = MIGRATIONS.iter().position(|m| m.contains("extra_names")).expect("#434 migration present");
@@ -1887,7 +2794,7 @@ mod tests {
 
     #[test]
     fn code_session_activity_is_stored_without_bumping_updated_at() {
-        let (db, _) = temp_db();
+        let (db, _dir) = temp_db();
         let s = db.create_code_session("/tmp", None, "grok", "default").unwrap();
         assert_eq!(db.get_code_session(&s.id).unwrap().unwrap().activity, None);
         db.set_code_session_activity(&s.id, "branch").unwrap();
@@ -1899,7 +2806,7 @@ mod tests {
 
     #[test]
     fn code_usage_rows_carry_the_agent() {
-        let (db, _) = temp_db();
+        let (db, _dir) = temp_db();
         let s = db.create_code_session("/tmp", Some("m1"), "claude-code", "default").unwrap();
         db.set_code_usage(&s.id, &Default::default()).unwrap();
         let rows = db.code_usage_rows().unwrap();
@@ -1910,7 +2817,7 @@ mod tests {
 
     #[test]
     fn lowering_a_creators_mode_lowers_the_sessions_it_created() {
-        let (db, _) = temp_db();
+        let (db, _dir) = temp_db();
         let creator = db.create_code_session("/p", None, "grok", "always-approve").unwrap();
         let child = db.create_code_session("/p", None, "grok", "always-approve").unwrap();
         let grand = db.create_code_session("/p", None, "grok", "auto").unwrap();
@@ -1928,7 +2835,7 @@ mod tests {
 
     #[test]
     fn code_session_permission_mode_is_stored() {
-        let (db, _) = temp_db();
+        let (db, _dir) = temp_db();
         let s = db.create_code_session("/tmp", None, "grok", "auto").unwrap();
         assert_eq!(s.permission_mode, "auto");
         db.set_code_session_permission_mode(&s.id, "always-approve").unwrap();
@@ -1940,7 +2847,7 @@ mod tests {
 
     #[test]
     fn archiving_keeps_the_row_and_its_place() {
-        let (db, _) = temp_db();
+        let (db, _dir) = temp_db();
         let c = db.create_conversation(None).unwrap();
         let s = db.create_code_session("/tmp", None, "grok", "default").unwrap();
         db.set_conversation_archived(&c.id, true).unwrap();
@@ -1959,7 +2866,7 @@ mod tests {
 
     #[test]
     fn stale_sessions_skip_pinned_archived_fresh_and_foreign_ones() {
-        let (db, _) = temp_db();
+        let (db, _dir) = temp_db();
         let mk = || db.create_code_session("/tmp", None, "grok", "default").unwrap().id;
         let (old, pinned, archived, fresh, foreign) = (mk(), mk(), mk(), mk(), mk());
         db.set_code_session_pinned(&pinned, true).unwrap();
@@ -1975,7 +2882,7 @@ mod tests {
 
     #[test]
     fn branches_and_switching() {
-        let (db, _) = temp_db();
+        let (db, _dir) = temp_db();
         let c = db.create_conversation(None).unwrap();
         let u1 = db.insert_message(&c.id, None, "user", "hello", None, &[]).unwrap();
         let a1 = db.insert_message(&c.id, Some(&u1), "assistant", "hi", None, &[]).unwrap();
@@ -2001,7 +2908,7 @@ mod tests {
 
     #[test]
     fn full_text_search_tracks_inserts_updates_and_deletes() {
-        let (db, _) = temp_db();
+        let (db, _dir) = temp_db();
         let c = db.create_conversation(None).unwrap();
         db.update_conversation(&c.id, Some("Borrow checker"), None, None).unwrap();
         let u = db.insert_message(&c.id, None, "user", "explain lifetimes please", None, &[]).unwrap();
@@ -2018,13 +2925,95 @@ mod tests {
         assert!(db.search_messages("lifetimes", 10).unwrap().is_empty());
     }
 
+    /// The file's schema version: it moves on every CREATE or DROP, so it shows a start that rewrote triggers.
+    fn schema_version(db: &Db) -> i64 {
+        db.with_conn(|c| c.query_row("PRAGMA schema_version", [], |r| r.get(0))).unwrap()
+    }
+
+    fn sync_triggers(db: &Db) -> Vec<String> {
+        db.with_conn(|c| {
+            c.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'sync\\_a_\\_%' ESCAPE '\\' ORDER BY name")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        })
+    }
+
+    /// pb-20261202-04: opening a database whose sync triggers are current writes nothing, so a second
+    /// connection that is writing is not held up by the open, and every connection has a busy timeout.
     #[test]
-    fn worker_provenance_migration_is_idempotent() {
-        let path = std::env::temp_dir().join(format!("pb-provenance-{}.sqlite", new_id()));
+    fn opening_current_triggers_is_not_a_write_and_the_connection_waits_a_known_time() {
+        let dir = crate::test_support::TestDir::new("pb", "open");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.sqlite");
+        let first = Db::open(&path).unwrap();
+        assert_eq!(first.with_conn(|c| c.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))).unwrap(), 10_000);
+        let before = schema_version(&first);
+        let triggers = sync_triggers(&first);
+        assert_eq!(triggers.len(), 3 * crate::mesh::sync::TABLES.len());
+        drop(first);
+
+        let again = Db::open(&path).unwrap();
+        assert_eq!(schema_version(&again), before, "a start with current triggers rewrites no schema");
+        assert_eq!(sync_triggers(&again), triggers);
+
+        // A writer holds the file's write lock; the open must not wait for it.
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = std::time::Instant::now();
+        let third = Db::open(&path).unwrap();
+        let took = started.elapsed();
+        writer.execute_batch("COMMIT").unwrap();
+        assert!(took < std::time::Duration::from_millis(500), "the open waited {took:?} on another connection's write");
+        drop((again, third));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The compare is not a skip: a trigger that is missing or differs from what `TABLES` calls for is
+    /// rewritten at the next start, and the change capture works after it.
+    #[test]
+    fn a_missing_or_changed_sync_trigger_is_put_right_at_open() {
+        let dir = crate::test_support::TestDir::new("pb", "open-fix");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.sqlite");
+        let db = Db::open(&path).unwrap();
+        let triggers = sync_triggers(&db);
+        let clocks = |db: &Db| -> i64 { db.with_conn(|c| c.query_row("SELECT count(*) FROM sync_clock WHERE tbl = 'prompts'", [], |r| r.get(0))).unwrap() };
+        drop(db);
         {
             let conn = Connection::open(&path).unwrap();
-            for sql in &MIGRATIONS[..MIGRATIONS.len() - 1] { conn.execute_batch(sql).unwrap(); }
-            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 1) as i64).unwrap();
+            // One gone (a migration that rebuilt a table does this), one with another body.
+            conn.execute_batch("DROP TRIGGER sync_ai_prompts; DROP TRIGGER sync_au_prompts;
+                 CREATE TRIGGER sync_au_prompts AFTER UPDATE ON prompts BEGIN SELECT 1; END;").unwrap();
+        }
+        let fixed = Db::open(&path).unwrap();
+        assert_eq!(sync_triggers(&fixed), triggers, "all of them are back");
+        let before = clocks(&fixed);
+        fixed.with_conn(|c| c.execute("INSERT INTO prompts (id, name, content, created_at, updated_at) VALUES ('p', 'n', 'c', 1, 1)", [])).unwrap();
+        assert!(clocks(&fixed) > before, "an insert is captured again");
+        let n = clocks(&fixed);
+        fixed.with_conn(|c| c.execute("UPDATE prompts SET content = 'd' WHERE id = 'p'", [])).unwrap();
+        assert!(clocks(&fixed) >= n);
+        let hlc_moved: i64 = fixed
+            .with_conn(|c| c.query_row("SELECT count(*) FROM sync_clock WHERE tbl = 'prompts' AND col = 'content' AND seq = (SELECT seq FROM sync_meta)", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(hlc_moved, 1, "the update is captured with the newest seq");
+        drop(fixed);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn worker_provenance_migration_is_idempotent() {
+        let dir = crate::test_support::TestDir::new("pb", "provenance");
+        let path = dir.join("db.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            // The database as it was just before the provenance migration (later migrations run on open).
+            let at = MIGRATIONS.iter().position(|m| m.contains("CREATE TABLE IF NOT EXISTS worker_provenance_synced")).unwrap();
+            for sql in &MIGRATIONS[..at] { conn.execute_batch(sql).unwrap(); }
+            conn.pragma_update(None, "user_version", at as i64).unwrap();
         }
         let first = Db::open(&path).unwrap();
         let session = first.create_code_session("/tmp", None, "grok", "default").unwrap();
@@ -2043,9 +3032,34 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    /// The migration backfills the synced advisory table from existing local worker rows, and the backfilled
+    /// row reaches peers (it shows up in `ops_since`).
+    #[test]
+    fn worker_provenance_backfill_migrates_existing_workers_and_syncs() {
+        let dir = crate::test_support::TestDir::new("pb", "provenance-backfill");
+        let path = dir.join("db.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            // The database as it was just before the provenance migration (later migrations run on open).
+            let at = MIGRATIONS.iter().position(|m| m.contains("CREATE TABLE IF NOT EXISTS worker_provenance_synced")).unwrap();
+            for sql in &MIGRATIONS[..at] { conn.execute_batch(sql).unwrap(); }
+            conn.pragma_update(None, "user_version", at as i64).unwrap();
+            conn.execute("INSERT INTO code_sessions (id, cwd, title, created_at, updated_at) VALUES ('w1', '/tmp', 't', 1, 1), ('p1', '/tmp', 't', 1, 1)", []).unwrap();
+            conn.execute("INSERT INTO worker_spawn_provenance (session_id, claimed) VALUES ('w1', 1)", []).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert!(db.worker_provenance_synced("w1").unwrap(), "an existing worker is backfilled");
+        assert!(!db.worker_provenance_synced("p1").unwrap(), "an ordinary session is not");
+        let ops = db.with_conn(|c| crate::mesh::sync::ops_since(c, &Default::default(), 10_000)).unwrap().ops;
+        assert!(ops.iter().any(|o| o.t == crate::mesh::sync::WORKER_PROVENANCE_TABLE && o.k == "w1" && o.c == "recorded_at"), "the backfilled row syncs");
+        assert!(!ops.iter().any(|o| o.t == crate::mesh::sync::WORKER_PROVENANCE_TABLE && o.k == "p1"));
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn migration_links_existing_messages_into_a_chain() {
-        let dir = std::env::temp_dir().join(format!("pb-db-{}", new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "db");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("db.sqlite");
         {

@@ -375,8 +375,7 @@ pub async fn synthesize_stream(
     }
     if !status.is_success() {
         let err_body = resp.text().await.unwrap_or_default();
-        let err_body = truncate(&err_body, 300);
-        return Err(anyhow!("the speech server returned {status}: {err_body}"));
+        return Err(anyhow!("the speech server returned {status}{}", patchbay_llm::errbody::detail(&err_body)));
     }
     // A server that ignores `response_format` sends a whole file. The page cannot play that as
     // it arrives, so it gets the file at the end, under the old size limit.
@@ -439,13 +438,6 @@ fn resolve_server(db: &Db, provider_id: &str, base_url: &str) -> Result<(String,
         return Err(anyhow!("add a speech server URL in Settings, or choose a provider"));
     }
     Ok((providers::normalize_base_url(url), None))
-}
-
-fn truncate(s: &str, n: usize) -> &str {
-    match s.char_indices().nth(n) {
-        Some((i, _)) => &s[..i],
-        None => s,
-    }
 }
 
 const REWRITE_PROMPT: &str = "You rewrite part of an assistant's reply from a coding session so a \
@@ -522,6 +514,22 @@ not a voice line
         assert_eq!(voices[0].id, "Albert");
         assert_eq!(voices[0].name, "Albert (en_US)");
         assert_eq!(voices[1].id, "Samantha");
+    }
+
+    /// The speech server's error names the status and the short code, not the body
+    /// (pb-20261202-21); the debug flag puts the body back.
+    #[tokio::test]
+    async fn speech_error_hides_the_body_unless_the_debug_flag_is_on() {
+        let dir = crate::test_support::TestDir::new("pb-speech", "errbody");
+        let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
+        let base = crate::test_support::error_server(401, r#"{"error":{"code":"invalid_api_key","message":"key KSECRET-ECHOED"}}"#).await;
+        let e = super::synthesize_stream(&db, "", &base, "", "", "hello", "errbody", |_| true).await.unwrap_err().to_string();
+        if crate::test_support::error_bodies_debug_on() {
+            assert!(e.contains("KSECRET-ECHOED"), "flag on: {e}");
+        } else {
+            assert!(e.contains("401") && e.contains("code invalid_api_key") && !e.contains("ECHOED"), "{e}");
+            crate::test_support::with_error_bodies_debug("speech::tests::speech_error_hides_the_body_unless_the_debug_flag_is_on");
+        }
     }
 
     /// A speech server's 3xx is not followed (it would take the key along): one hit on the server,

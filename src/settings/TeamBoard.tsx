@@ -16,6 +16,7 @@ export function TeamBoard({ teamId }: { teamId: string }) {
   const setToast = useStore((s) => s.setToast);
   const [board, setBoard] = useState<Board | null>(null);
   const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [lane, setLane] = useState<string | null>(null);
   const load = () => api.teamBoard(teamId).then(setBoard, () => {});
   useEffect(() => {
     let live = true;
@@ -29,7 +30,12 @@ export function TeamBoard({ teamId }: { teamId: string }) {
   }, [teamId]);
   if (!board) return null;
 
-  const { waiting, other } = splitTeamDecisions(board.decisions);
+  const lanes = [...new Set(board.items.map((i) => i.lane).filter((l): l is string => !!l))].sort();
+  const laneOf = (itemId: string | null) => board.items.find((i) => i.id === itemId)?.lane ?? null;
+  // A lane filter hides other lanes' items and the decisions about them; team-wide decisions stay.
+  const keep = (l: string | null) => !lane || !l || l === lane;
+  const { waiting, other } = splitTeamDecisions(board.decisions.filter((d) => keep(laneOf(d.itemId))));
+  const items = board.items.filter((i) => !lane || i.lane === lane);
   const answer = (d: TeamDecision, text: string) =>
     api.teamDecisionAnswer(teamId, d.id, text).then(() => { setAnswers((a) => ({ ...a, [d.id]: "" })); return load(); }, (e) => setToast(errorText(e)));
 
@@ -40,7 +46,7 @@ export function TeamBoard({ teamId }: { teamId: string }) {
         {waiting.length === 0 && <div className="text-muted">Nothing waiting.</div>}
         {waiting.map((d) => (
           <div key={d.id} className={`mb-2 rounded-md border p-2 ${d.disagrees ? "border-yellow-500" : "border-border"}`}>
-            <div className="font-medium">{d.id}{d.itemId ? ` · ${d.itemId}` : ""}: {d.question}</div>
+            <div className="font-medium">{d.id}{d.itemId ? ` · ${d.itemId}` : ""}{laneOf(d.itemId) ? ` · lane ${laneOf(d.itemId)}` : ""}: {d.question}</div>
             <div className="text-muted">{STATUS_LABEL[d.status]}</div>
             {d.disagrees && <div className="my-1 rounded bg-yellow-500/20 px-1.5 py-0.5 font-medium">The advisor disagrees with the coordinator.</div>}
             <div className="mt-1 grid grid-cols-2 gap-2">
@@ -78,16 +84,28 @@ export function TeamBoard({ teamId }: { teamId: string }) {
         )}
       </div>
       <div>
-        <div className="mb-1 font-medium">Board · {board.items.length} items</div>
-        {board.items.length === 0 && <div className="text-muted">No items yet. The coordinator adds them with item_add.</div>}
+        <div className="mb-1 flex flex-wrap items-center gap-1.5 font-medium">
+          <span>Board · {items.length} items</span>
+          {lanes.length > 0 && [null, ...lanes].map((l) => (
+            <button
+              key={l ?? "all"}
+              className={`rounded-md border px-1.5 py-0.5 text-[11px] font-normal ${lane === l ? "border-accent text-fg" : "border-border text-muted"}`}
+              aria-pressed={lane === l}
+              onClick={() => setLane(l)}
+            >
+              {l ?? "all lanes"}
+            </button>
+          ))}
+        </div>
+        {items.length === 0 && <div className="text-muted">No items yet. The coordinator adds them with item_add.</div>}
         <div className="grid grid-cols-2 gap-2">
-          {board.statuses.filter((st) => board.items.some((i) => i.status === st)).map((st) => (
+          {board.statuses.filter((st) => items.some((i) => i.status === st)).map((st) => (
             <div key={st} className="rounded-md border border-border p-2">
               <div className="mb-1 font-mono text-[11px] uppercase text-muted">{st}</div>
-              {board.items.filter((i) => i.status === st).map((i) => (
+              {items.filter((i) => i.status === st).map((i) => (
                 <div key={i.id} className="py-0.5">
                   <span className="font-mono text-muted">{i.id}</span> {i.title}
-                  <span className="text-muted"> · {i.type} · {i.severity}</span>
+                  <span className="text-muted"> · {i.type} · {i.severity}{i.lane ? ` · lane ${i.lane}` : ""}</span>
                 </div>
               ))}
             </div>

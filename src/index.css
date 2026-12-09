@@ -323,3 +323,15 @@ html.rounded-window #root {
   background-color: var(--color-accent);
   color: var(--color-bg);
 }
+
+/*
+ * The copy / read aloud / edit / time row under a message is revealed on hover (`group-hover:opacity-100`). Tailwind 4
+ * only applies `hover:` variants inside `@media (hover: hover)`, so on a screen whose primary input cannot hover (a
+ * touch-first Windows laptop or tablet, a pen) the row would stay invisible with no way to reveal it (pb-20261117-21).
+ * There the row is always shown, as on the phone (remote/remote.css). Unlayered, so it beats the `opacity-0` utility.
+ */
+@media (hover: none) {
+  .action-row {
+    opacity: 1;
+  }
+}

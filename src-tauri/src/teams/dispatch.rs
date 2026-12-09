@@ -273,7 +273,10 @@ fn classify_worker(
 ) -> Result<WorkerClass> {
     let known = known_before_stop || super::allow::daemon_knows_worker_session(&session.id)
         || manager.process_launched_as_worker(&session.id)
-        || db.worker_provenance_claimed(&session.id)?.is_some();
+        || db.worker_provenance_claimed(&session.id)?.is_some()
+        // A worker another computer recorded and synced (pb-20261124-09): recognition only. Its local claim
+        // is absent, so a taken-over worker never gets a fresh-start claim here (see `claim_fresh_worker_start`).
+        || db.worker_provenance_synced(&session.id)?;
     if known { return Ok(WorkerClass::Worker); }
     let lookup = || -> Result<bool> {
         if !data_dir.join("teams.db").is_file() { bail!("team history unavailable"); }
@@ -527,7 +530,8 @@ pub fn is_active_dispatched_worker_in(data_dir: &std::path::Path, session: &str)
 }
 
 /// How many of the sessions `desk` created were dispatched workers, which don't count toward the
-/// creator's cap. Only sessions that still exist and are recorded under `desk` are counted.
+/// creator's cap. (The cap itself counts live children: [`dispatched_among`]; this is its test oracle.) Only sessions that still exist and are recorded under `desk` are counted.
+#[cfg(test)]
 pub fn dispatched_by(state: &AppState, desk: &str) -> i64 {
     let Some(t) = open_if_any(state) else { return 0 };
     t.dispatched_sessions(desk)
@@ -535,6 +539,13 @@ pub fn dispatched_by(state: &AppState, desk: &str) -> i64 {
         .iter()
         .filter(|id| state.db.get_code_session(id).ok().flatten().is_some_and(|s| s.created_by.as_deref() == Some(desk)))
         .count() as i64
+}
+
+/// Of `ids`, the sessions `desk` created that were dispatched workers: the ones [`dispatched_by`]
+/// takes out of the cap, restricted to those a live count (see `live_created_count`) holds.
+pub fn dispatched_among(state: &AppState, desk: &str, ids: &[String]) -> i64 {
+    let Some(t) = open_if_any(state) else { return 0 };
+    t.dispatched_sessions(desk).unwrap_or_default().iter().filter(|id| ids.contains(id)).count() as i64
 }
 
 /// Validate that an agent and model choice matches the seat's configured agent or one of its choices,
@@ -591,12 +602,14 @@ fn plan(state: &AppState, desk: &str, args: &Value) -> Result<Plan> {
         bail!("dispatch works only from a session running on this computer");
     }
     let item = tdb.item(&c.team.id, s("itemId").ok_or_else(|| anyhow!("itemId is required"))?)?;
+    c.own_item(&item)?;
     if !matches!(item.status.as_str(), "noticed" | "triaged" | "blocked") {
         bail!("{} is {}; only noticed, triaged or blocked items can be dispatched", item.id, item.status);
     }
     let tpl = tdb.template(&c.team.template_id)?;
     let roles = tdb.roles()?;
-    let is_pool = |seat: &Seat| roles.iter().any(|r| r.id == seat.role_id && !r.standing);
+    // A worker seat serves the item's lane: same lane, or no lane on both.
+    let is_pool = |seat: &Seat| roles.iter().any(|r| r.id == seat.role_id && !r.standing) && seat.lane == item.lane;
     let seat = match s("seat") {
         Some(name) => tpl.seats.iter().find(|x| x.seat == name).ok_or_else(|| anyhow!("the template has no seat {name}"))?,
         None => {
@@ -609,7 +622,7 @@ fn plan(state: &AppState, desk: &str, args: &Value) -> Result<Plan> {
         }
     };
     if !is_pool(seat) {
-        bail!("seat {} is a standing seat; dispatch fills worker seats only", seat.seat);
+        bail!("seat {} is not a worker seat for this item's lane ({}); dispatch fills worker seats of that lane only", seat.seat, item.lane.as_deref().unwrap_or("none"));
     }
     // Only the seat's own agent or one of its listed choices, never what the item text suggests.
     let (agent, model) = check_seat_agent(&c.team.template_id, seat, s("agent"), s("model"))?;
@@ -926,12 +939,36 @@ pub(crate) async fn start_agent(state: &AppState, id: &str) -> Result<()> {
 #[cfg(test)]
 pub(crate) static FAKE_PROMPTS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
 
+/// Data dirs whose agent starts a test has asked to fail. Keyed by the state's own data dir (unique
+/// per test node), never process-wide: tests run in parallel threads in one process, and a global
+/// switch made another test's `start_agent` fail with "simulated start_agent failure".
 #[cfg(test)]
-pub(crate) static FAIL_START_AGENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FAIL_START_AGENT_DIRS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// While held, `start_agent` fails for the state whose data dir is `data_dir`, and for no other.
+#[cfg(test)]
+#[must_use = "the simulated failure ends when this is dropped"]
+pub(crate) struct FailStartAgent(std::path::PathBuf);
+
+#[cfg(test)]
+pub(crate) fn fail_start_agent_in(data_dir: &Path) -> FailStartAgent {
+    FAIL_START_AGENT_DIRS.lock().unwrap_or_else(|e| e.into_inner()).push(data_dir.to_path_buf());
+    FailStartAgent(data_dir.to_path_buf())
+}
+
+#[cfg(test)]
+impl Drop for FailStartAgent {
+    fn drop(&mut self) {
+        let mut dirs = FAIL_START_AGENT_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = dirs.iter().position(|d| *d == self.0) {
+            dirs.remove(i);
+        }
+    }
+}
 
 #[cfg(test)]
 pub(crate) async fn start_agent(state: &AppState, id: &str) -> Result<()> {
-    if FAIL_START_AGENT.load(std::sync::atomic::Ordering::SeqCst) {
+    if FAIL_START_AGENT_DIRS.lock().unwrap_or_else(|e| e.into_inner()).contains(&state.data_dir) {
         bail!("simulated start_agent failure");
     }
     if let Ok(tdb) = TeamsDb::open(&state.data_dir)
@@ -986,7 +1023,7 @@ fn brief(p: &Plan, path: &Path, branch: &str, hooks_path: &Path) -> String {
     );
     format!(
         "You are the {role} on team \"{slug}\", started by the coordinator for item {id}.\n\
-         Work only in {path} (git branch {branch}, from {base}). Your shell already starts inside your assigned worktree folder ({path}). For changes, use exactly these plain command templates (no heredoc, no $(...), no multi-line message, no wrapper or prefix before the git binary (not even `rtk`), no chaining, no extra -c flags). The first token is the absolute path of the git binary Patchbay resolved — never bare `git` (a login shell may alias it). Commands must be a clean string: tokens from [A-Za-z0-9._/:,@+=-], single ASCII spaces, no quotes, no leading/trailing space, no token starting with '='. If a project path or filename contains a space or other forbidden byte, that item's commit cannot use this template and will prompt as a non-template command.\n\
+         Work only in {path} (git branch {branch}, from {base}). Your shell already starts inside your assigned worktree folder ({path}). For changes, use exactly these plain command templates (no heredoc, no $(...), no multi-line message, no wrapper or prefix before the git binary, no chaining, no extra -c flags). The first token is the absolute path of the git binary Patchbay resolved — never bare `git` (a login shell may alias it). Commands must be a clean string: tokens from [A-Za-z0-9._/:,@+=-], single ASCII spaces, no quotes, no leading/trailing space, no token starting with '='. If a project path or filename contains a space or other forbidden byte, that item's commit cannot use this template and will prompt as a non-template command.\n\
          `{git_pfx} add -- <work-paths-only>`\n\
          Write the commit message to the fixed relative file `.pb-commit-msg` inside the worktree first (normal in-sandbox write; do not stage it — never include `.pb-commit-msg` in the add pathspec), then commit with -F only (never -m):\n\
          `{git_pfx} commit --no-verify -F .pb-commit-msg`\n\
@@ -1008,6 +1045,10 @@ fn brief(p: &Plan, path: &Path, branch: &str, hooks_path: &Path) -> String {
 
 /// Run `dispatch_item` for the desk session `desk`.
 pub async fn dispatch_item(state: &AppState, desk: &str, args: &Value) -> Result<Value> {
+    // Defense in depth: `call_tool` and the bridge's allow list refuse a run's session before this is reached.
+    if let Some(why) = crate::scheduler::refuse_unattended(&state.db, desk, "dispatching workers") {
+        bail!(why);
+    }
     let p = {
         let state = state.clone();
         let (desk, args) = (desk.to_owned(), args.clone());
@@ -1121,6 +1162,7 @@ pub async fn member_release(state: &AppState, desk: &str, args: &Value) -> Resul
         }
         let item_id = tdb.dispatch_item_of(&worker)?.ok_or_else(|| anyhow!("no item recorded for {worker}"))?;
         let item = tdb.item(&c.team.id, &item_id)?;
+        c.own_item(&item)?;
         if !matches!(item.status.as_str(), "done" | "dropped" | "awaiting-review") {
             bail!("{} is {}; a worker is released once its item is done, dropped or awaiting-review", item.id, item.status);
         }
@@ -1157,7 +1199,7 @@ mod tests {
 
     #[test]
     fn released_worktree_loses_only_tagged_cargo_build_output() {
-        let wt = std::env::temp_dir().join(format!("pb-build-out-{}", crate::db::new_id()));
+        let wt = crate::test_support::TestDir::new("pb", "build-out");
         let tag = |d: &Path| { std::fs::create_dir_all(d.join("debug")).unwrap(); std::fs::write(d.join("CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55").unwrap(); };
         tag(&wt.join("target"));
         tag(&wt.join("src-tauri/target"));
@@ -1166,7 +1208,7 @@ mod tests {
         tag(&wt.join("a/b/c/target")); // deeper than two levels: kept
         std::fs::create_dir_all(wt.join("crate/target")).unwrap(); // no tag: not Cargo's, kept
         std::fs::write(wt.join("src-tauri/main.rs"), "").unwrap();
-        let outside = std::env::temp_dir().join(format!("pb-build-out-ext-{}", crate::db::new_id()));
+        let outside = crate::test_support::TestDir::new("pb", "build-out-ext");
         tag(&outside.join("target"));
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, wt.join("linked")).unwrap();
@@ -1200,8 +1242,8 @@ mod tests {
         assert!(out.contains("<b>ok</b>"));
     }
 
-    fn setup() -> (std::path::PathBuf, TeamsDb, Team) {
-        let d = std::env::temp_dir().join(format!("pb-disp-{}", crate::db::new_id()));
+    fn setup() -> (crate::test_support::TestDir, TeamsDb, Team) {
+        let d = crate::test_support::TestDir::new("pb", "disp");
         std::fs::create_dir_all(d.join("proj")).unwrap();
         let t = TeamsDb::open(&d).unwrap();
         let team = t
@@ -1219,28 +1261,50 @@ mod tests {
         (d, t, team)
     }
 
-    fn config_repo() -> (std::path::PathBuf, String) {
-        let root = std::env::temp_dir().join(format!("pb-config-gate-{}", crate::db::new_id()));
+    #[test]
+    fn shipped_dispatch_brief_is_portable() {
+        let (dir, db, team) = setup();
+        let item = db.add_item(&team, None, "20261205", "fixture work", "chore", "normal", "", None).unwrap();
+        let plan = Plan {
+            team, item, agent: "codex".into(), model: None, mode: "default".into(), place: "reserved".into(),
+            dispatch_id: 0, desk: "coordinator".into(), role_name: "Worker".into(), base_commit: String::new(),
+            previous_worktrees: vec![],
+        };
+        let text = brief(&plan, Path::new("/workspace"), "work", Path::new("/workspace/hooks"));
+        // The resolved git executable is runtime input, not shipped prompt wording.
+        // Only when git resolves to its own path: with no such path there is nothing to mask, and masking the
+        // word `git` itself would hide a wrapper written in front of it.
+        let masked = match super::super::allow::resolved_worker_git_token() {
+            Some(git) => text.replace(&git, "<git>"),
+            None => text,
+        };
+        super::super::tests::assert_portable_shipped_text("dispatch brief", &masked);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn config_repo() -> (crate::test_support::TestDir, String) {
+        let root = crate::test_support::TestDir::new("pb", "config-gate");
         std::fs::create_dir_all(&root).unwrap();
         let run = |args: &[&str]| {
-            let out = patchbay_agent::proc::git_command().arg("-C").arg(&root).args(args).output().unwrap();
+            let out = patchbay_agent::proc::git_command().arg("-C").arg(root.as_os_str()).args(args).output().unwrap();
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
         run(&["init", "-q", "-b", "main"]);
         run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base"]);
-        let out = patchbay_agent::proc::git_command().arg("-C").arg(&root).args(["rev-parse", "HEAD"]).output().unwrap();
+        let out = patchbay_agent::proc::git_command().arg("-C").arg(root.as_os_str()).args(["rev-parse", "HEAD"]).output().unwrap();
         (root, String::from_utf8(out.stdout).unwrap().trim().to_owned())
     }
 
     #[test]
     fn codex_spawn_gate_refuses_any_gated_root_entry_and_allows_clean_root() {
         let (root, _) = config_repo();
-        assert!(check_agent_config_roots(&[root.clone()], "codex").is_ok());
+        assert!(check_agent_config_roots(&[root.to_path_buf()], "codex").is_ok());
         for name in [".codex/config.toml", ".agents/skills/x/run.sh", "config.toml"] {
             let path = root.join(name);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, "marker").unwrap();
-            let err = check_agent_config_roots(&[root.clone()], "codex").unwrap_err().to_string();
+            let err = check_agent_config_roots(&[root.to_path_buf()], "codex").unwrap_err().to_string();
             assert!(err.contains(name.split('/').next().unwrap()), "{name}: {err}");
             let gated_root = root.join(name.split('/').next().unwrap());
             if path == gated_root { std::fs::remove_file(&path).unwrap(); }
@@ -1257,7 +1321,7 @@ mod tests {
         let outside = root.join("outside");
         std::fs::create_dir(&outside).unwrap();
         symlink(&outside, root.join(".codex")).unwrap();
-        let err = check_agent_config_roots(&[root.clone()], "codex").unwrap_err().to_string();
+        let err = check_agent_config_roots(&[root.to_path_buf()], "codex").unwrap_err().to_string();
         assert!(err.contains(".codex"), "{err}");
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1471,7 +1535,7 @@ mod tests {
     #[test]
     fn refresh_refuses_an_unregistered_worktree_and_hides_git_errors() {
         let (root, base) = config_repo();
-        let stray = std::env::temp_dir().join(format!("pb-stray-{}", crate::db::new_id()));
+        let stray = crate::test_support::TestDir::new("pb", "stray");
         std::fs::create_dir_all(&stray).unwrap();
         let e = format!("{:#}", trusted_refresh_head(&root, &stray, &base).unwrap_err());
         assert!(e.contains("not registered"), "{e}");
@@ -1540,7 +1604,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn swap_fixture() -> (std::path::PathBuf, TeamsDb, Team, String, PathBuf) {
+    fn swap_fixture() -> (crate::test_support::TestDir, TeamsDb, Team, String, PathBuf) {
         let (d, t, team) = setup();
         let cwd = d.join("proj");
         git(&cwd, &["init", "-q", "-b", "main"]).unwrap();
@@ -1907,7 +1971,7 @@ mod tests {
 
     #[test]
     fn empty_worktree_root_defaults_to_dot_trees_and_can_dispatch() {
-        let d = std::env::temp_dir().join(format!("pb-disp-empty-{}", crate::db::new_id()));
+        let d = crate::test_support::TestDir::new("pb", "disp-empty");
         std::fs::create_dir_all(d.join("proj")).unwrap();
         let t = TeamsDb::open(&d).unwrap();
         let team = t

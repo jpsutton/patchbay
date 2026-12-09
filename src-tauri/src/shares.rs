@@ -140,6 +140,8 @@ impl ShareRegistry {
     /// Phase-1 `/share/{token}` link recorded before this build) yields a current, routable link.
     pub fn load(data_dir: &Path, base_url: String, node_id: String) -> Self {
         let file = data_dir.join(SHARES_FILE);
+        // A crash between creating the temp file and renaming it left one behind.
+        crate::owner_file::remove_stale_tmp(data_dir, SHARES_FILE);
         let mut records = HashMap::new();
         if let Ok(text) = std::fs::read_to_string(&file) {
             if let Ok(list) = serde_json::from_str::<Vec<ShareRecord>>(&text) {
@@ -275,16 +277,9 @@ impl ShareRegistry {
     fn persist(&self, map: &HashMap<String, ShareRecord>) -> Result<()> {
         let records: Vec<&ShareRecord> = map.values().collect();
         let json = serde_json::to_string(&records)?;
-        // Atomic so a crash mid-write never leaves a truncated registry.
-        let tmp = self.file.with_file_name("shares.json.tmp");
-        std::fs::write(&tmp, json.as_bytes())?;
-        // The file holds capability tokens: readable by this user only.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-        }
-        std::fs::rename(&tmp, &self.file)?;
+        // The file holds capability tokens: 0600 from its creation, atomic so a crash mid-write never
+        // leaves a truncated registry, and never written through a symlink.
+        crate::owner_file::write_atomic(&self.file, json.as_bytes())?;
         Ok(())
     }
 }
@@ -593,8 +588,21 @@ where
 /// Shared by the gateway's HTTP proxy route (`web.rs`) and the phone's `remote.share_get` RPC, so
 /// both surfaces enforce validity on the owning node and preserve the same headers.
 pub async fn gateway_fetch(state: &crate::AppState, node: &str, token: &str) -> Fetch {
+    gateway_fetch_for(state, node, token, None).await
+}
+
+/// [`gateway_fetch`] for a phone (`from`): the relay names the phone and the scope the gateway attested, so the
+/// owning computer re-checks that this phone may be given a share (R1). A browser asking through the proxy has
+/// no phone to name.
+pub async fn gateway_fetch_for(state: &crate::AppState, node: &str, token: &str, from: Option<&str>) -> Fetch {
     let r = route(node, state.mesh.node_id(), state.mesh.connected(node));
-    relay(r, token, &state.shares, |n, m, p| async move { state.mesh.rpc(&n, &m, p).await }).await
+    relay(r, token, &state.shares, |n, m, mut p| async move {
+        if let Some(from) = from {
+            crate::gateway::stamp(state, from, &n, &mut p)?;
+        }
+        state.mesh.rpc(&n, &m, p).await
+    })
+    .await
 }
 
 /// Gateway HTTP proxy: turn a relayed `Fetch` into the response, preserving the owning node's
@@ -741,7 +749,7 @@ mod tests {
     #[cfg(feature = "desktop")]
     #[test]
     fn only_the_default_folder_keeps_4420() {
-        let other = std::env::temp_dir().join("pb-scratch-port");
+        let other = crate::test_support::TestDir::new("pb", "scratch-port");
         assert_ne!(default_base_url(&other), DEFAULT_BASE_URL);
         assert_eq!(default_base_url(&crate::default_data_dir().unwrap()), DEFAULT_BASE_URL);
     }
@@ -1011,6 +1019,34 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].url, info.url);
         assert!(r2.resolve(&info.token).is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// pb-20261202-10: the registry holds capability tokens, so it is 0600 from the moment it exists,
+    /// not chmod-ed after a write under the umask, and a symlink planted at its path or at the old
+    /// fixed temp name is never written through.
+    #[cfg(unix)]
+    #[test]
+    fn the_registry_is_owner_only_and_not_written_through_a_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = crate::test_support::short_dir("share-owner");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = write_file(&dir, "report.html", b"hi");
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "keep me").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&victim, dir.join(SHARES_FILE)).unwrap();
+        symlink(&victim, dir.join("shares.json.tmp")).unwrap();
+        let r = registry(&dir, "https://gateway.example/patchbay");
+        r.create(&file.to_string_lossy(), None, None).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me", "the target is untouched");
+        assert_eq!(std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777, 0o644);
+        let meta = std::fs::symlink_metadata(dir.join(SHARES_FILE)).unwrap();
+        assert!(!meta.file_type().is_symlink(), "the symlink was replaced");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert!(std::fs::read_to_string(dir.join(SHARES_FILE)).unwrap().contains("report.html"));
+        let leftovers = std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp")).count();
+        assert_eq!(leftovers, 1, "only the planted symlink is left; the write made no temp file of its own");
         let _ = std::fs::remove_dir_all(dir);
     }
 

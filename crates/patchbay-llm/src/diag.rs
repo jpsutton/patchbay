@@ -13,6 +13,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+/// A configured URL as error text shows it: no user name, password, query or fragment, any of which
+/// can carry a secret (pb-20261202-12).
+pub fn url_for_errors(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(mut u) => {
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            u.set_query(None);
+            u.set_fragment(None);
+            u.to_string()
+        }
+        Err(_) => "the configured URL".to_owned(),
+    }
+}
+
+
 /// The environment variable that turns the capture on.
 pub const ENV: &str = "PATCHBAY_LLM_DEBUG";
 
@@ -55,8 +71,23 @@ fn dir_from(value: Option<&str>) -> Option<PathBuf> {
     }
 }
 
-fn header<'a>(resp: &'a reqwest::Response, name: &str) -> &'a str {
-    resp.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("none")
+/// A response header's value for an error message. A server picks header values, so unless the
+/// error-body debug flag is on only a framing or media type a server uses to describe a body shows;
+/// any other value is "other" (it could carry text of the server's choosing).
+fn header(resp: &reqwest::Response, name: &str) -> String {
+    let Some(v) = resp.headers().get(name).and_then(|v| v.to_str().ok()) else { return "none".into() };
+    let base = v.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    const KNOWN: &[&str] = &[
+        "gzip", "br", "deflate", "zstd", "identity", "chunked", "text/event-stream", "application/json", "application/x-ndjson",
+        "text/plain", "text/html",
+    ];
+    if crate::errbody::debug() {
+        v.to_owned()
+    } else if KNOWN.contains(&base.as_str()) {
+        base
+    } else {
+        "other".into()
+    }
 }
 
 /// The facts of a response that decide how its body is framed and decoded.
@@ -182,6 +213,12 @@ impl Stream {
         Stream { info: summary(resp), started: Instant::now(), chunks: 0, bytes: 0, capture }
     }
 
+    /// A stream that shows no response header and writes no capture: for a request that carries a
+    /// bearer, whose server could echo it in a header or the body.
+    pub fn inert() -> Stream {
+        Stream { info: "headers not shown".into(), started: Instant::now(), chunks: 0, bytes: 0, capture: None }
+    }
+
     pub fn chunk(&mut self, bytes: &[u8]) {
         self.chunks += 1;
         self.bytes += bytes.len() as u64;
@@ -201,6 +238,10 @@ impl Stream {
     /// The error message for a stream that broke: `why`, then how far the stream got, then the
     /// start of the event it was in the middle of (`pending`). Keeps the capture, if there is one.
     pub fn failure(&mut self, why: &str, pending: &str) -> String {
+        self.failure_with(why, pending, crate::errbody::debug())
+    }
+
+    fn failure_with(&mut self, why: &str, pending: &str, debug: bool) -> String {
         let mut detail = format!(
             "{}; {} chunks, {} bytes in {} ms",
             self.info,
@@ -208,7 +249,8 @@ impl Stream {
             self.bytes,
             self.started.elapsed().as_millis()
         );
-        let pending = tail(pending, TAIL_CHARS);
+        // The unfinished event is the server's own text: shown only with the error-body debug flag.
+        let pending = if debug { tail(pending, TAIL_CHARS) } else { String::new() };
         if !pending.is_empty() {
             let _ = write!(detail, "; unfinished event {pending:?}");
         }
@@ -310,11 +352,14 @@ mod tests {
         let mut s = Stream { info: "HTTP/2.0, content-encoding none".into(), started: Instant::now(), chunks: 0, bytes: 0, capture: None };
         s.chunk(b"data: 1\n\n");
         s.chunk(b"data: 2");
-        let m = s.failure("stream error: error decoding response body: reset", "{\"x\":");
+        let m = s.failure_with("stream error: error decoding response body: reset", "{\"x\":", true);
         assert!(m.starts_with("stream error: error decoding response body: reset (HTTP/2.0, content-encoding none; 2 chunks, 16 bytes in "), "{m}");
         assert!(m.ends_with("; unfinished event \"{\\\"x\\\":\")"), "{m}");
-        let m = s.failure("no data for 180s", "");
+        let m = s.failure_with("no data for 180s", "", true);
         assert!(!m.contains("unfinished"), "{m}");
+        // Without the error-body debug flag the server's unfinished event is never quoted.
+        let m = s.failure_with("stream error: reset", "{\"error\":\"KSECRET-ECHOED", false);
+        assert!(!m.contains("ECHOED") && !m.contains("unfinished"), "{m}");
     }
 
     #[test]

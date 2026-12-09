@@ -7,6 +7,7 @@ import { AgentPage, AgentsPage, useAgentList } from "./AgentsPage";
 import { AgentPromptPage } from "./AgentPromptPage";
 import { isWeb } from "../lib/platform";
 import { PREF_SECTIONS, PreferencesPage, type PrefSection } from "./PreferencesPage";
+import { CHATGPT_BADGE } from "./chatgptLogin";
 
 type Selection =
   | { kind: "section"; id: PrefSection }
@@ -149,7 +150,9 @@ export function Settings() {
                       onClick={() => setSel({ kind: "provider", id: p.id })}
                     >
                       <span className="truncate text-xs font-medium text-fg">{p.name}</span>
-                      <span className="truncate text-[11px] text-muted">{p.baseUrl}</span>
+                      <span className="truncate text-[11px] text-muted">
+                        {p.authMode === "chatgpt_login" ? `${CHATGPT_BADGE} · ${p.baseUrl}` : p.baseUrl}
+                      </span>
                     </button>
                     <span className="shrink-0 text-[11px] text-muted">{ms.length}</span>
                   </div>
@@ -166,6 +169,7 @@ export function Settings() {
                           title={m.modelId}
                         >
                           <span className="min-w-0 flex-1 truncate">{m.displayName}</span>
+                          {m.paramsError && <span className="text-xs text-danger" title={m.paramsError}>Invalid settings</span>}
                           {m.id === defaultModelRef && (
                             <span className="shrink-0 font-mono text-[10px] text-faint" title="Default model">default</span>
                           )}
@@ -208,7 +212,8 @@ export function Settings() {
                       danger: true,
                     });
                     if (!ok) return;
-                    await api.deleteProvider(selProvider.id);
+                    const message = await api.deleteProvider(selProvider.id);
+                    if (message) useStore.getState().setToast(message);
                     await refreshCatalog();
                     setSel({ kind: "new" });
                   }}

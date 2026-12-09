@@ -99,6 +99,55 @@ async fn until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
     }
 }
 
+/// The safety bound for a phone's join, not the condition: one attempt may spend 8 s dialing, a 15 s handshake
+/// step and 10 s for the gateway's Hello (`DIAL_TIMEOUT`, `STEP_TIMEOUT`, `HELLO_TIMEOUT`), and a machine running
+/// a whole suite in parallel can stretch every one of them. The real signal is the phone's own state (see
+/// `until_join`), so this only ends a wait nothing else will.
+const JOIN_WAIT: Duration = Duration::from_secs(120);
+
+/// Like `until`, for a phone's join: waits `JOIN_WAIT`, and a join the phone reports as FAILED or REJECTED ends the
+/// wait at once with the phone's own error (it never retries one by itself), instead of a bare timeout.
+async fn until_join(what: &str, p: &Phone, mut f: impl FnMut() -> bool) {
+    let t0 = std::time::Instant::now();
+    while !f() {
+        let st = p.client.status();
+        let status = st["joining"]["status"].as_str().unwrap_or("");
+        assert!(status != "failed", "the join failed while waiting for {what}: {}", st["joining"]["error"]);
+        assert!(status != "rejected", "the join was rejected while waiting for {what}: {}", st["joining"]["error"]);
+        assert!(t0.elapsed() < JOIN_WAIT, "timed out waiting for {what} (the phone says: {})", st["joining"]);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// pb-20261204-34: a node whose configured port is held for a moment (a restart's old accept task drops its
+/// socket a moment after `stop`) must listen again within seconds, not after a whole 10 s rescan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listener_whose_port_is_briefly_taken_binds_again_within_seconds() {
+    let a = node("alpha-bind-retry");
+    let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = holder.local_addr().unwrap().port();
+    a.state.mesh.set_config(None, Some(&format!("127.0.0.1:{port}")), None).unwrap();
+    a.state.mesh.create(PASS, "a").unwrap();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(a.state.mesh.bound_port(), None, "the port is held, so nothing is bound yet");
+    drop(holder);
+    let t0 = std::time::Instant::now();
+    until("the listener binds the freed port", 5, || a.state.mesh.bound_port() == Some(port)).await;
+    assert!(t0.elapsed() < Duration::from_secs(4), "took {:?}", t0.elapsed());
+}
+
+/// What a node's mesh looks like, for a timeout message: whether it listens (and on what), its problem, who it sees.
+fn mesh_diag(n: &Node) -> String {
+    let st = n.state.mesh.status();
+    let seen: Vec<String> = st["members"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|m| format!("{}={}", m["name"].as_str().unwrap_or("?"), m["connected"]))
+        .collect();
+    format!("running={} port={} listen={} problem={} members=[{}]", st["running"], st["port"], st["listen"], st["problem"], seen.join(" "))
+}
+
 async fn link(a: &Node, b: &Node) {
     a.state.mesh.create(PASS, "a").unwrap();
     until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
@@ -117,7 +166,11 @@ async fn link(a: &Node, b: &Node) {
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = patchbay_agent::proc::git_command().arg("-C").arg(dir).args(args).output().unwrap();
+    // Not `output()`: a long-lived child another test forks at the same moment can hold its pipe open
+    // (pb-20261204-14), and that blocking read would park the whole test run.
+    let mut cmd = patchbay_agent::proc::git_command();
+    cmd.arg("-C").arg(dir).args(args);
+    let out = patchbay_agent::proc::output_after_exit(&mut cmd, b"").unwrap();
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
@@ -136,6 +189,15 @@ fn host_of(n: &Node, id: &str) -> Option<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn move_take_over_and_orphaned_work() {
+    // Backstop, not a guarantee: it fires only while the body yields (a blocked `spawn_blocking` thread would
+    // still hold the runtime's drop). The hang itself is fixed in `proc::output_after_exit` (pb-20261204-14,
+    // where the run parked 75 minutes).
+    tokio::time::timeout(Duration::from_secs(180), move_take_over_and_orphaned_work_body())
+        .await
+        .expect("move_take_over_and_orphaned_work did not finish in 180 s");
+}
+
+async fn move_take_over_and_orphaned_work_body() {
     let (a, b) = (node("alpha"), node("bravo"));
     link(&a, &b).await;
     let (an, bn) = (a.state.mesh.node_id().to_owned(), b.state.mesh.node_id().to_owned());
@@ -214,6 +276,10 @@ async fn desktop_starts_a_session_in_a_remote_folder() {
     let proj = a.dir.join("proj");
     repo(&proj);
     let cwd = proj.to_string_lossy().into_owned();
+    // `link` returns when B is a member, which is when the admission reaches it; B's own session with A (the one a
+    // call to A is sent over) is opened a moment after, and a call made before it exists is refused as "offline"
+    // (which is right). Wait for the session, as the other tests that call the host do.
+    until("B's session with A", 30, || b.state.mesh.connected(&an)).await;
 
     // Started from B with A as host, it runs on A, and B has its row when the call returns.
     let s = create_code_session(&b.state, cwd.clone(), None, Some("grok".into()), Some(an.clone()), None).await.unwrap();
@@ -337,7 +403,7 @@ async fn peer_and_agent_named_paths_on_a_share_are_refused_before_they_are_touch
     let n = node("share-peer");
     let started = std::time::Instant::now();
     for share in [r"\\192.0.2.1\s\w", "//192.0.2.1/s/w", r"\\?\UNC\192.0.2.1\s\w"] {
-        let e = gateway::list_dirs_local(Some(share)).unwrap_err().to_string();
+        let e = gateway::list_dirs_local(Some(share), &[]).unwrap_err().to_string();
         assert!(e.contains("another machine's share"), "fs.dirs {share}: {e}");
         let e = create_code_session_local(&n.state, share, None, None, None).unwrap_err().to_string();
         assert!(e.contains("another machine's share"), "code.create {share}: {e}");
@@ -356,7 +422,8 @@ async fn peer_and_agent_named_paths_on_a_share_are_refused_before_they_are_touch
     .unwrap();
     // An absolute local path stands for "anywhere on the disk" (a scratch folder, so that a regression
     // leaves nothing in a real place).
-    let escape = std::env::temp_dir().join(format!("pb-token-escape-{}", db::new_id())).to_string_lossy().into_owned();
+    let scratch = crate::test_support::TestDir::new("pb", "token-escape");
+    let escape = scratch.join("x").to_string_lossy().into_owned();
     for bad in [r"\\192.0.2.1\s\x".to_owned(), escape.clone(), "C:x".to_owned(), "../x".to_owned(), "a/b".to_owned(), ".hidden".to_owned(), String::new()] {
         let e = fetch_package(&n.state, "peer", &bad, &meta).await.unwrap_err().to_string();
         assert!(e.contains("has a bad name"), "token {bad:?}: {e}");
@@ -418,7 +485,8 @@ async fn a_hostile_host_cannot_make_the_importer_create_anything_outside_its_inb
     let (a, b) = (node("alpha-pkg"), node("bravo-pkg"));
     link(&a, &b).await;
     let host = a.state.mesh.node_id().to_owned();
-    let scratch = std::env::temp_dir().join(format!("pb-pkg-escape-{}", db::new_id()));
+    let scratch_root = crate::test_support::TestDir::new("pb", "pkg-escape");
+    let scratch = scratch_root.join("pkg");
     let inbox = handoff::inbox(&b.dir);
     let beside = inbox.parent().unwrap().join("escaped");
     let meta: handoff::Meta = serde_json::from_value(json!({
@@ -691,6 +759,8 @@ async fn remote_session_commands_and_terminal() {
 struct Phone {
     client: patchbay_mesh::client::RemoteClient,
     events: Arc<Mutex<Vec<(String, Value)>>>,
+    /// Last: the client drops first, then its folder goes.
+    _dir: crate::test_support::TestDir,
 }
 
 impl Phone {
@@ -711,13 +781,53 @@ impl Phone {
 
 fn phone() -> Phone {
     crate::test_support::raise_fd_limit();
-    let dir = std::env::temp_dir().join(format!("pb-phone-{}", db::new_id()));
+    let dir = crate::test_support::TestDir::new("pb", "phone");
     let events = Arc::new(Mutex::new(Vec::new()));
     let ev = events.clone();
     let sink: patchbay_mesh::client::Sink = Arc::new(move |n: &str, p: Value| ev.lock().unwrap().push((n.to_owned(), p)));
-    let client = patchbay_mesh::client::RemoteClient::new(dir, Arc::new(MemKeyStore::default()), sink).unwrap();
+    let client = patchbay_mesh::client::RemoteClient::new(dir.to_path_buf(), Arc::new(MemKeyStore::default()), sink).unwrap();
     client.start();
-    Phone { client, events }
+    Phone { client, events, _dir: dir }
+}
+
+/// A join that takes longer than the old 10 s wait (a loaded machine) is waited for: the gateway lists the phone's
+/// request 11 s after it asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_join_request_is_waited_for() {
+    let a = node("alpha-slow-join");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    a.state.mesh.delay_next_join_for_test(Duration::from_secs(11));
+    let p = phone();
+    let pid = p.client.node_id();
+    let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
+    let t0 = std::time::Instant::now();
+    p.client.join(&url, PASS, "pocket").unwrap();
+    until_join("phone's join request", &p, || {
+        a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid)
+    })
+    .await;
+    assert!(t0.elapsed() >= Duration::from_secs(11), "the injected delay was in the wait: {:?}", t0.elapsed());
+}
+
+/// A join the phone reports as failed ends the wait at once with the phone's own error, not a timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_join_ends_the_wait_with_the_phones_error() {
+    let a = node("alpha-failed-join");
+    a.state.mesh.create(PASS, "a").unwrap();
+    // Nothing listens here: the dial is refused at once.
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let p = phone();
+    p.client.join(&format!("127.0.0.1:{dead}"), PASS, "pocket").unwrap();
+    let t0 = std::time::Instant::now();
+    let waited = tokio::spawn(async move {
+        until_join("phone's join request", &p, || false).await;
+    });
+    let err = waited.await.unwrap_err();
+    assert!(err.is_panic());
+    let msg = *err.into_panic().downcast::<String>().unwrap();
+    assert!(msg.starts_with("the join failed while waiting for phone's join request:"), "{msg}");
+    assert!(t0.elapsed() < Duration::from_secs(20), "it did not wait out the join budget: {:?}", t0.elapsed());
 }
 
 /// A phone that leaves tells its gateway, so the computers drop it from their lists. It keeps
@@ -732,7 +842,7 @@ async fn phone_rejoins_after_leaving() {
     let pid = p.client.node_id();
     let requested = || a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid);
     p.client.join(&url, PASS, "pocket").unwrap();
-    until("phone's join request", 10, requested).await;
+    until_join("phone's join request", &p, requested).await;
     a.state.mesh.approve(&pid).await.unwrap();
     until("phone online", 10, || p.client.status()["phase"] == "online").await;
 
@@ -740,7 +850,7 @@ async fn phone_rejoins_after_leaving() {
     until("A learns the phone left", 10, || members::get(&a.state.db, &pid).unwrap().unwrap().has_left()).await;
     assert!(!a.state.mesh.status()["members"].as_array().unwrap().iter().any(|m| m["nodeId"] == pid));
     p.client.join(&url, PASS, "pocket").unwrap();
-    until("phone's second join request", 10, requested).await;
+    until_join("phone's second join request", &p, requested).await;
     a.state.mesh.approve(&pid).await.unwrap();
     until("phone admitted again", 10, || p.client.is_member()).await;
     until("phone online again", 10, || p.client.status()["phase"] == "online").await;
@@ -752,7 +862,7 @@ async fn join_observer(a: &Node, p: &Phone, name: &str) -> String {
     let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
     p.client.join(&url, PASS, name).unwrap();
     let pid = p.client.node_id();
-    until("observer's join request", 10, || {
+    until_join("observer's join request", &p, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid && r["role"] == "observer")
     })
     .await;
@@ -820,7 +930,7 @@ async fn an_observer_may_only_read_its_allowlist() {
     let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
     r.client.join(&url, PASS, "driver").unwrap();
     let rid = r.client.node_id();
-    until("remote's join request", 10, || {
+    until_join("remote's join request", &r, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|q| q["nodeId"] == rid && q["role"] == "remote")
     })
     .await;
@@ -1001,6 +1111,1010 @@ async fn a_waiting_older_computer_is_refused_at_approval_once_an_observer_exists
     assert!(members::get(&a.state.db, &oid).unwrap().is_none(), "no record may be signed for it");
 }
 
+/// Join `p` through `a` as a plain remote phone and wait for its request.
+async fn join_remote(a: &Node, p: &Phone, name: &str) -> String {
+    let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
+    p.client.join(&url, PASS, name).unwrap();
+    let pid = p.client.node_id();
+    until_join("phone's join request", &p, || {
+        a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid && r["role"] == "remote")
+    })
+    .await;
+    pid
+}
+
+/// A computer that predates scopes would serve a limited phone as a full one, so the gateway
+/// refuses to sign a scoped record while one exists, and names the computer to update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scoped_phone_is_not_admitted_while_a_computer_predates_scopes() {
+    let (a, b) = (node("alpha-sc-old"), node("bravo-sc-old"));
+    link(&a, &b).await;
+    a.state.mesh.pretend_legacy(b.state.mesh.node_id());
+    let p = phone();
+    let pid = join_remote(&a, &p, "limited").await;
+    let rec = a.state.mesh.scoped_admission_for_test(&pid, "read");
+    let err = format!("{:#}", a.state.mesh.admit_record_for_test(rec).unwrap_err());
+    assert!(err.contains("Update b "), "the refusal should name the computer: {err}");
+    assert!(members::get(&a.state.db, &pid).unwrap().is_none(), "no record may be signed");
+    assert!(!p.client.is_member());
+}
+
+/// With every computer reporting support, a scoped phone is admitted, but nothing enforces the
+/// scope yet, so the gateway refuses to serve it at all rather than serve it as a full phone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scoped_phone_is_admitted_but_never_served_until_a_gateway_enforces_scopes() {
+    let (a, b) = (node("alpha-sc"), node("bravo-sc"));
+    link(&a, &b).await;
+    let p = phone();
+    let pid = join_remote(&a, &p, "limited").await;
+    // B must have reported support before A signs a scoped record.
+    let mut admitted = false;
+    for _ in 0..100 {
+        let rec = a.state.mesh.scoped_admission_for_test(&pid, "folders:/tmp/x");
+        if a.state.mesh.admit_record_for_test(rec).is_ok() {
+            admitted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(admitted, "A never admitted the scoped phone");
+    let rec = members::get(&a.state.db, &pid).unwrap().unwrap();
+    assert!(rec.is_scoped() && rec.is_remote());
+    until("B knows the scoped record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    // The phone connects at the scoped version (taken from its record) and is then turned away.
+    // The phone may show "online" for an instant between the handshake and the refusal; what
+    // matters is that the gateway never answers a request.
+    for _ in 0..12 {
+        let r = tokio::time::timeout(Duration::from_secs(5), p.client.rpc("remote.index", Value::Null)).await;
+        assert!(!matches!(r, Ok(Ok(_))), "a scoped phone was served without its scope enforced");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// A phone already online as a full phone loses that session when its record becomes scoped, and
+/// cannot get another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scoped_record_ends_the_phones_existing_full_session() {
+    let a = node("alpha-sr");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let p = phone();
+    let pid = join_remote(&a, &p, "pocket").await;
+    a.state.mesh.approve(&pid).await.unwrap();
+    until("phone online", 10, || p.client.status()["phase"] == "online").await;
+    p.client.rpc("remote.index", Value::Null).await.unwrap();
+
+    // A scoped record for this device arrives by sync (signed by this computer for the test).
+    a.state.mesh.sync_in_scoped_record_for_test(&pid, "read");
+    // The revocation is handed to the session task, so the first request can still be served: wait for
+    // the session to end, then check it stays refused and cannot get another.
+    let t0 = std::time::Instant::now();
+    loop {
+        let r = tokio::time::timeout(Duration::from_secs(5), p.client.rpc("remote.index", Value::Null)).await;
+        if !matches!(r, Ok(Ok(_))) {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(30), "the full session outlived the scoped record");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for _ in 0..12 {
+        let r = tokio::time::timeout(Duration::from_secs(5), p.client.rpc("remote.index", Value::Null)).await;
+        assert!(!matches!(r, Ok(Ok(_))), "the full session outlived the scoped record");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Even when nothing revoked the session (a missed or failed sync step), the next request of a
+/// phone whose stored record is scoped is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_from_a_phone_with_a_scoped_record_is_refused_even_without_a_revocation() {
+    let a = node("alpha-sq");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let p = phone();
+    let pid = join_remote(&a, &p, "pocket").await;
+    a.state.mesh.approve(&pid).await.unwrap();
+    until("phone online", 10, || p.client.status()["phase"] == "online").await;
+    p.client.rpc("remote.index", Value::Null).await.unwrap();
+    a.state.mesh.store_scoped_record_silently_for_test(&pid, "folders:/tmp/x");
+    let r = tokio::time::timeout(Duration::from_secs(5), p.client.rpc("remote.index", Value::Null)).await;
+    assert!(!matches!(r, Ok(Ok(_))), "a scoped phone's request was served");
+}
+
+/// Admit a phone with `scope` through the real admit path (its record is signed with the scope, as
+/// a later command will), and wait until it is online under it.
+async fn scoped_phone(a: &Node, scope: &str, name: &str) -> (Phone, String) {
+    let p = phone();
+    let pid = join_remote(a, &p, name).await;
+    // Other computers must have reported scope support before the record is signed.
+    let mut admitted = false;
+    for _ in 0..100 {
+        let rec = a.state.mesh.scoped_admission_for_test(&pid, scope);
+        if a.state.mesh.admit_record_for_test(rec).is_ok() {
+            admitted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(admitted, "the scoped phone was never admitted");
+    until("scoped phone online", 10, || p.client.status()["phase"] == "online").await;
+    (p, pid)
+}
+
+fn refused(r: anyhow::Result<Value>, needle: &str) {
+    let e = format!("{:#}", r.expect_err("must be refused"));
+    assert!(e.contains(needle), "{e}");
+}
+
+/// `own` reads every session but drives only the ones it created, never raises what an agent may
+/// do, and `read` drives nothing. Sessions made before scopes (no owner) belong to nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_own_phone_drives_only_what_it_created_and_a_read_phone_drives_nothing() {
+    let a = node("alpha-own");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let old = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let an = a.state.mesh.node_id().to_owned();
+
+    let (p, pid) = scoped_phone(&a, "own", "own-phone").await;
+    let idx = p.client.rpc("remote.index", Value::Null).await.unwrap();
+    assert!(idx["codeSessions"].as_array().unwrap().iter().any(|c| c["id"] == old.id.as_str()), "own reads every session");
+    p.client.rpc("remote.session_status", Value::Null).await.unwrap();
+    p.client.rpc("remote.transcript", json!({ "id": old.id })).await.unwrap();
+
+    // It never chooses the approval mode of what it creates: that comes from the host's preference.
+    refused(
+        p.client.rpc("remote.create_code_session", json!({ "host": an, "cwd": cwd, "agent": "grok", "permissionMode": "always-approve" })).await,
+        "approval mode",
+    );
+    // It creates a session (anywhere under home: R2), which it then owns.
+    let s = p.client.rpc("remote.create_code_session", json!({ "host": an, "cwd": cwd, "agent": "grok" })).await.unwrap();
+    let mine = s["id"].as_str().unwrap().to_owned();
+    assert_eq!(a.state.db.code_session_owner(&mine).unwrap().as_deref(), Some(format!("phone:{pid}").as_str()));
+    p.client.rpc("remote.update_code_session", json!({ "id": mine, "title": "mine" })).await.unwrap();
+    // The pre-scope session has no owner: readable, not drivable.
+    refused(p.client.rpc("remote.update_code_session", json!({ "id": old.id, "title": "x" })).await, "isn't yours");
+    let drive = |id: &str| json!({ "method": "code.cancel", "params": { "id": id } });
+    refused(p.client.rpc("remote.code", drive(&old.id)).await, "isn't yours");
+    let own_err = format!("{:#}", p.client.rpc("remote.code", drive(&mine)).await.unwrap_err());
+    assert!(!own_err.contains("isn't yours") && !own_err.contains("isn't available"), "its own session passes the gate: {own_err}");
+    // It never raises what an agent may do, on its own session either.
+    for m in ["code.set_permission_mode", "code.set_agent", "code.authenticate", "code.set_mode", "code.set_config_option"] {
+        refused(p.client.rpc("remote.code", json!({ "method": m, "params": { "id": mine } })).await, "isn't available");
+    }
+    // Nothing that approves, and nothing the table does not name.
+    refused(p.client.rpc("remote.admit", json!({})).await, "isn't available");
+    refused(p.client.rpc("remote.future_method", Value::Null).await, "isn't available");
+    refused(p.client.rpc("remote.code", json!({ "method": "code.import", "params": { "id": mine } })).await, "isn't available");
+
+    // `read`: the same reads, no writes of any kind.
+    let (r, _) = scoped_phone(&a, "read", "read-phone").await;
+    r.client.rpc("remote.index", Value::Null).await.unwrap();
+    r.client.rpc("remote.transcript", json!({ "id": old.id })).await.unwrap();
+    r.client.rpc("remote.catalog", Value::Null).await.unwrap();
+    for (m, params) in [
+        ("remote.update_code_session", json!({ "id": mine, "title": "x" })),
+        ("remote.create_code_session", json!({ "host": an, "cwd": cwd })),
+        ("remote.create_conversation", json!({ "modelRef": "m" })),
+        ("remote.code", json!({ "method": "code.prompt", "params": { "id": mine, "text": "hi" } })),
+        ("remote.code", json!({ "method": "code.cancel", "params": { "id": mine } })),
+        ("remote.attach_put", json!({})),
+    ] {
+        refused(r.client.rpc(m, params).await, "isn't available");
+    }
+}
+
+/// `own` sees, reads and writes only the conversations it created: not in the index or streams, not
+/// by id, not by subscription. `read` sees none. A phone with full access still sees all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_own_phone_sees_only_its_own_conversations() {
+    let a = node("alpha-chat");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let theirs = a.state.db.create_conversation(Some("m")).unwrap();
+    let (p, pid) = scoped_phone(&a, "own", "own-chat").await;
+    let mine = p.client.rpc("remote.create_conversation", json!({ "modelRef": "m" })).await.unwrap()["id"].as_str().unwrap().to_owned();
+    assert_eq!(a.state.db.conversation_owner(&mine).unwrap().as_deref(), Some(format!("phone:{pid}").as_str()));
+
+    let idx = p.client.rpc("remote.index", Value::Null).await.unwrap();
+    let ids: Vec<&str> = idx["conversations"].as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).collect();
+    assert_eq!(ids, [mine.as_str()], "own sees only the conversation it created");
+    p.client.rpc("remote.messages", json!({ "conversationId": mine })).await.unwrap();
+    p.client.rpc("remote.update_conversation", json!({ "id": mine, "title": "t" })).await.unwrap();
+    refused(p.client.rpc("remote.messages", json!({ "conversationId": theirs.id })).await, "isn't yours");
+    refused(p.client.rpc("remote.switch_branch", json!({ "conversationId": theirs.id, "messageId": "x" })).await, "isn't yours");
+    refused(p.client.rpc("remote.update_conversation", json!({ "id": theirs.id, "title": "x" })).await, "isn't yours");
+    refused(p.client.rpc("remote.chat_cancel", json!({ "conversationId": theirs.id })).await, "isn't yours");
+    // Two ids in one call: it is judged on the field the handler acts on, not the other one.
+    refused(p.client.rpc("remote.update_conversation", json!({ "conversationId": mine, "id": theirs.id, "title": "x" })).await, "isn't yours");
+    // An attachment is visible to a scoped phone if it uploaded it or a chat it can see carries it.
+    // Anything else is refused, including one of no chat: no link proves nothing (it may not have synced).
+    let att = crate::attachments::ingest(&a.state.db, &a.dir, "note.txt", b"private").unwrap();
+    a.state.db.insert_message(&theirs.id, None, "user", "see file", None, &[att.id.clone()]).unwrap();
+    refused(p.client.rpc("remote.thumbnail", json!({ "id": att.id })).await, "can see");
+    refused(p.client.rpc("mesh.file", json!({ "sha": att.sha256, "name": att.name })).await, "can see");
+    let free = crate::attachments::ingest(&a.state.db, &a.dir, "free.txt", b"unlinked").unwrap();
+    refused(p.client.rpc("remote.thumbnail", json!({ "id": free.id })).await, "can see");
+    refused(p.client.rpc("remote.thumbnail", json!({ "id": "no-such" })).await, "can see");
+    refused(p.client.rpc("mesh.file", json!({ "sha": "0".repeat(64), "name": "x" })).await, "isn't available");
+    // It may not carry another chat's attachment into its own conversation (or a Code prompt).
+    refused(
+        p.client.rpc("remote.chat_send", json!({ "conversationId": mine, "modelRef": "m", "text": "x", "attachmentIds": [att.id] })).await,
+        "isn't yours to send",
+    );
+    // What it uploaded itself is its own: visible, and sendable.
+    use base64::Engine;
+    let up = p
+        .client
+        .rpc("remote.attach_put", json!({ "uploadId": "up1", "name": "mine.txt", "offset": 0, "done": true, "data": base64::engine::general_purpose::STANDARD.encode(b"mine") }))
+        .await
+        .unwrap();
+    let up_id = up["id"].as_str().unwrap().to_owned();
+    assert_eq!(a.state.db.attachment_owner(&up_id).unwrap().as_deref(), Some(format!("phone:{pid}").as_str()));
+    // Past the gate: the handler's own answer (a text file has no thumbnail), not a refusal.
+    refused(p.client.rpc("remote.thumbnail", json!({ "id": up_id })).await, "not an image");
+    let ok = crate::gateway::scope_allows(
+        &a.state.db, &pid, &patchbay_mesh::scope::Scope::Own, "remote.chat_send",
+        &json!({ "conversationId": mine, "attachmentIds": [up_id] }),
+    );
+    assert!(ok.is_ok(), "{ok:?}");
+    // A parent in another conversation would pull that chat into this one's history.
+    let foreign = a.state.db.insert_message(&theirs.id, None, "user", "secret", None, &[]).unwrap();
+    refused(
+        p.client.rpc("remote.chat_send", json!({ "conversationId": mine, "modelRef": "m", "text": "x", "parentId": foreign })).await,
+        "isn't in this conversation",
+    );
+    refused(
+        p.client.rpc("remote.chat_regenerate", json!({ "conversationId": mine, "modelRef": "m", "userMessageId": foreign })).await,
+        "isn't in this conversation",
+    );
+    refused(p.client.rpc("remote.switch_branch", json!({ "conversationId": mine, "messageId": foreign })).await, "isn't in this conversation");
+    refused(p.client.rpc("remote.chat_send", json!({ "conversationId": theirs.id, "modelRef": "m", "text": "x" })).await, "isn't yours");
+    // Following another's conversation (and so receiving its EV_CHAT) is refused; following its own is not.
+    let topic = |id: &str| patchbay_mesh::remote::chat_topic(id);
+    assert!(p.client.subscribe(&topic(&theirs.id), true).await.is_err());
+    p.client.subscribe(&topic(&mine), true).await.unwrap();
+    assert_eq!(p.client.rpc("remote.streams", Value::Null).await.unwrap(), json!([]));
+
+    let (r, _) = scoped_phone(&a, "read", "read-chat").await;
+    let idx = r.client.rpc("remote.index", Value::Null).await.unwrap();
+    assert!(idx["conversations"].as_array().unwrap().is_empty(), "read sees no conversations");
+    refused(r.client.rpc("remote.messages", json!({ "conversationId": mine })).await, "isn't available");
+    assert!(r.client.subscribe(&topic(&mine), true).await.is_err());
+
+    // A phone with full access is unchanged: it sees both.
+    let all = phone();
+    let allid = join_remote(&a, &all, "full").await;
+    a.state.mesh.approve(&allid).await.unwrap();
+    until("full phone online", 10, || all.client.status()["phase"] == "online").await;
+    let idx = all.client.rpc("remote.index", Value::Null).await.unwrap();
+    assert_eq!(idx["conversations"].as_array().unwrap().len(), 2);
+    all.client.rpc("remote.messages", json!({ "conversationId": theirs.id })).await.unwrap();
+}
+
+/// R1: the host never takes the scope from the phone, and re-checks it against the phone's own
+/// verified record. The gateway overwrites `origin` and `scope`; the host requires both to permit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_host_rechecks_a_forwarded_call_against_the_phones_own_record() {
+    use crate::gateway::{host_gate, stamp};
+    let (a, b) = (node("alpha-r1"), node("bravo-r1"));
+    link(&a, &b).await;
+    let (an, bn) = (a.state.mesh.node_id().to_owned(), b.state.mesh.node_id().to_owned());
+    let (p, pid) = scoped_phone(&a, "own", "own-r1").await;
+    let full = phone();
+    let fid = join_remote(&a, &full, "full-r1").await;
+    a.state.mesh.approve(&fid).await.unwrap();
+    until("full phone online", 10, || full.client.status()["phase"] == "online").await;
+    until("B holds both records", 10, || {
+        members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped()) && members::get(&b.state.db, &fid).unwrap().is_some()
+    })
+    .await;
+
+    // A session the scoped phone creates on B is owned by it there.
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let s = p.client.rpc("remote.create_code_session", json!({ "host": bn, "cwd": cwd, "agent": "grok" })).await.unwrap();
+    let sid = s["id"].as_str().unwrap().to_owned();
+    assert_eq!(b.state.db.code_session_owner(&sid).unwrap().as_deref(), Some(format!("phone:{pid}").as_str()));
+
+    // The gateway overwrites what the phone sent: origin and scope are its own reading of the record.
+    let mut params = json!({ "id": sid, "scope": "all", "origin": "someone-else" });
+    stamp(&a.state, &pid, &bn, &mut params).unwrap();
+    assert_eq!((params["origin"].as_str(), params["scope"].as_str()), (Some(pid.as_str()), Some("own")));
+    let mut params = json!({ "id": sid, "scope": "own", "origin": "someone-else" });
+    stamp(&a.state, &fid, &bn, &mut params).unwrap();
+    assert_eq!(params["origin"].as_str(), Some(fid.as_str()));
+    assert!(params.get("scope").is_none(), "a full phone's call carries no scope, and the phone's own is discarded");
+    // A host that has not reported scope support is not sent a scoped call.
+    a.state.mesh.pretend_legacy(&bn);
+    let mut params = json!({ "id": sid });
+    let err = format!("{:#}", stamp(&a.state, &pid, &bn, &mut params).unwrap_err());
+    assert!(err.contains("must be updated"), "{err}");
+    a.state.mesh.forget_legacy(&bn);
+    assert!(a.state.mesh.scopes_supported(&bn), "B reports scope support again");
+
+    // On the host both must permit (the stricter wins), and a record that is not here refuses.
+    let call = |method: &str, origin: &str, scope: Option<&str>, id: &str| {
+        let mut p = json!({ "id": id, "origin": origin });
+        if let Some(s) = scope {
+            p["scope"] = json!(s);
+        }
+        host_gate(&b.state.db, method, &p)
+    };
+    assert!(call("code.prompt", &pid, Some("own"), &sid).is_ok(), "its own session");
+    // No attestation means `all`, but the phone's own record says `own`: limited to `own`.
+    assert!(call("code.set_permission_mode", &pid, None, &sid).is_err());
+    let other = b.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let e = format!("{:#}", call("code.prompt", &pid, None, &other.id).unwrap_err());
+    assert!(e.contains("isn't yours"), "{e}");
+    // `all` has no text spelling: an attestation that says it is unreadable, so it is refused.
+    let e = format!("{:#}", call("code.prompt", &pid, Some("all"), &sid).unwrap_err());
+    assert!(e.contains("unreadable"), "{e}");
+    // Attested `own` for a phone whose record says `all` is limited to `own`.
+    assert!(call("code.set_permission_mode", &fid, Some("own"), &sid).is_err());
+    assert!(call("code.set_permission_mode", &fid, None, &sid).is_ok(), "full access is unchanged");
+    // An attested scope with no verified record here is refused, not allowed.
+    let err = format!("{:#}", call("code.prompt", "ghost", Some("own"), &sid).unwrap_err());
+    assert!(err.contains("hasn't synced"), "{err}");
+    // No record here is refused even when nothing is attested (a gateway's `all` is not enough).
+    let err = format!("{:#}", call("code.prompt", "ghost", None, &sid).unwrap_err());
+    assert!(err.contains("hasn't synced"), "{err}");
+    // End to end: a call sent straight to the host, past the gateway's own check, is refused there.
+    let e = a
+        .state
+        .mesh
+        .rpc(&bn, "code.set_permission_mode", json!({ "id": sid, "mode": "always-approve", "origin": pid, "scope": "own" }))
+        .await;
+    assert!(format!("{:#}", e.unwrap_err()).contains("isn't available"));
+    let e = a
+        .state
+        .mesh
+        .rpc(&bn, "code.set_permission_mode", json!({ "id": sid, "mode": "always-approve", "origin": "ghost" }))
+        .await;
+    assert!(format!("{:#}", e.unwrap_err()).contains("hasn't synced"));
+    // The snapshot a phone asks of its gateway reaches the host stamped, so it is judged there too.
+    // A must hold B's session row, or the gateway answers `offline` without asking the host.
+    until("A holds B's session", 10, || a.state.db.get_code_session(&sid).unwrap().is_some()).await;
+    let snap = p.client.rpc("remote.snapshot", json!({ "id": sid, "catchUp": true })).await.unwrap();
+    assert!(snap["attach"].get("offline").is_none(), "the snapshot reached the host: {snap}");
+    let e = a.state.mesh.rpc(&bn, "code.attach", json!({ "id": sid, "catchUp": true, "origin": "ghost" })).await;
+    assert!(format!("{:#}", e.unwrap_err()).contains("hasn't synced"));
+    let e = a.state.mesh.rpc(&bn, "chat.cancel", json!({ "conversationId": "c1", "origin": "ghost" })).await;
+    assert!(format!("{:#}", e.unwrap_err()).contains("hasn't synced"));
+    // Listing folders and host info are judged the same way: no record, or a stricter one, is refused.
+    for method in ["fs.dirs", "host.info", "code.new_options"] {
+        let e = a.state.mesh.rpc(&bn, method, json!({ "origin": "ghost" })).await;
+        assert!(format!("{:#}", e.unwrap_err()).contains("hasn't synced"), "{method}");
+        // Global reads stay open to a limited device; a listing outside its folders does not.
+        if method == "fs.dirs" {
+            let e = a.state.mesh.rpc(&bn, method, json!({ "origin": pid, "scope": "folders:/tmp", "path": "/" })).await;
+            assert!(format!("{:#}", e.unwrap_err()).contains("outside this device's folders"), "{method}");
+        }
+        a.state.mesh.rpc(&bn, method, json!({ "origin": pid, "scope": "own" })).await.unwrap_or_else(|e| panic!("{method}: {e:#}"));
+    }
+    // No origin: not a phone's call, so not judged here.
+    assert!(host_gate(&b.state.db, "code.set_permission_mode", &json!({ "id": sid })).is_ok());
+    // A chat turn forwarded to this host is judged the same way: by the phone's own record and the
+    // attested scope, and by who owns the conversation.
+    let conv = p.client.rpc("remote.create_conversation", json!({ "modelRef": "m" })).await.unwrap()["id"].as_str().unwrap().to_owned();
+    until("B holds the conversation and its owner", 10, || b.state.db.conversation_owner(&conv).unwrap().is_some()).await;
+    let chat = |scope: Option<&str>, origin: &str, conv: &str| {
+        let mut p = json!({ "conversationId": conv, "origin": origin });
+        if let Some(s) = scope {
+            p["scope"] = json!(s);
+        }
+        host_gate(&b.state.db, "remote.chat_send", &p)
+    };
+    assert!(chat(Some("own"), &pid, &conv).is_ok());
+    assert!(chat(Some("read"), &pid, &conv).is_err(), "a stricter attestation than the record wins");
+    let theirs = b.state.db.create_conversation(Some("m")).unwrap();
+    assert!(chat(Some("own"), &pid, &theirs.id).is_err(), "not its conversation");
+    assert!(chat(None, &fid, &theirs.id).is_ok(), "full access is unchanged");
+    // R3: a `web:` key with the same id text is not this phone's.
+    b.state.db.set_code_session_owner(&other.id, &format!("web:{an}:{pid}")).unwrap();
+    assert!(call("code.prompt", &pid, Some("own"), &other.id).is_err());
+}
+
+/// R1 through the phone path: the gateway thinks the phone has full access, but the host's own copy of the
+/// phone's record is stricter, or missing. The snapshot the phone asks of its gateway is passed on stamped,
+/// and the host refuses it, so the phone is shown the session as unreachable, never its events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_host_refuses_a_phones_snapshot_when_its_own_record_is_stricter_or_missing() {
+    use crate::gateway::stamp;
+    let (a, b) = (node("alpha-snap"), node("bravo-snap"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let p = phone();
+    let pid = join_remote(&a, &p, "full-snap").await;
+    a.state.mesh.approve(&pid).await.unwrap();
+    until("the phone is online", 10, || p.client.status()["phase"] == "online").await;
+    until("B holds the phone's record", 10, || members::get(&b.state.db, &pid).unwrap().is_some()).await;
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let s = b.state.db.create_code_session(&proj.to_string_lossy(), None, "grok", "default").unwrap();
+    until("A holds B's session", 10, || a.state.db.get_code_session(&s.id).unwrap().is_some()).await;
+    assert!(a.state.mesh.connected(&bn), "so an `offline` answer below can only be the host's refusal");
+    let snapshot = || p.client.rpc("remote.snapshot", json!({ "id": s.id, "catchUp": true }));
+    // What A sends B for this phone, stamped the way the gateway stamps it.
+    let stamped = || {
+        let mut params = json!({ "id": s.id, "catchUp": true, "history": false });
+        stamp(&a.state, &pid, &bn, &mut params).unwrap();
+        params
+    };
+
+    // Control: both copies of the record agree (full access), and the snapshot reaches the host.
+    let snap = snapshot().await.unwrap();
+    assert!(snap["attach"].get("offline").is_none(), "the host answers while the records agree: {snap}");
+    a.state.mesh.rpc(&bn, "code.attach", stamped()).await.unwrap();
+
+    // The host's copy is stricter (limited to a folder this session is not in); A's is still full access.
+    let mine = a.state.mesh.record_for_test(&pid);
+    let elsewhere = b.dir.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    b.state.mesh.replace_record_here_only_for_test(&pid, Some(&format!("folders:{}", elsewhere.display())));
+    assert!(members::get(&a.state.db, &pid).unwrap().unwrap().scope.is_none(), "the gateway still sees full access");
+    let e = a.state.mesh.rpc(&bn, "code.attach", stamped()).await.unwrap_err();
+    // (Worded for the scope that refuses it: "isn't available with this device's access" while a folders
+    // scope is refused wholesale, "isn't in this device's folders" once it is enforced by folder.)
+    assert!(format!("{e:#}").contains("this device's"), "{e:#}");
+    let snap = snapshot().await.unwrap();
+    assert_eq!(snap["attach"]["offline"], true, "the host's refusal leaves the phone with nothing: {snap}");
+    assert!(snap["attach"]["events"].as_array().unwrap().is_empty());
+
+    // The host has no copy of the record at all (it never synced there).
+    b.state.mesh.forget_record_here_only_for_test(&pid);
+    let e = a.state.mesh.rpc(&bn, "code.attach", stamped()).await.unwrap_err();
+    assert!(format!("{e:#}").contains("hasn't synced"), "{e:#}");
+    let snap = snapshot().await.unwrap();
+    assert_eq!(snap["attach"]["offline"], true, "a host with no record refuses too: {snap}");
+
+    // Put the host's copy back and the same call works again: the refusals above were about the record.
+    b.state.mesh.put_record_here_only_for_test(&mine);
+    a.state.mesh.rpc(&bn, "code.attach", stamped()).await.unwrap();
+    let snap = snapshot().await.unwrap();
+    assert!(snap["attach"].get("offline").is_none(), "with the record back the host answers: {snap}");
+}
+
+/// A computer that connected while it supported scopes, and was then replaced by a build that does
+/// not, is refused on its next Hello, though the mesh already trusts it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_downgraded_after_it_connected_is_refused_once_a_scoped_phone_exists() {
+    let (a, b) = (node("alpha-dg"), node("bravo-dg"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let (_p, _pid) = scoped_phone(&a, "own", "own-dg").await;
+    // Control: the same member reconnects fine while it still supports scopes.
+    b.state.mesh.stop();
+    until("B drops", 15, || !a.state.mesh.connected(&bn)).await;
+    b.state.mesh.start();
+    until("B reconnects", 30, || a.state.mesh.connected(&bn)).await;
+    // Downgrade: B comes back as a build without the feature, and A keeps it out.
+    b.state.mesh.stop();
+    until("B drops again", 15, || !a.state.mesh.connected(&bn)).await;
+    b.state.mesh.pretend_legacy(&bn);
+    b.state.mesh.start();
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(!a.state.mesh.connected(&bn), "a downgraded member must not reconnect to a mesh with a scoped phone");
+}
+
+/// Admit a phone limited to `folders:<root>` (its record is signed with the scope, as a later command
+/// will). The gateway still refuses to serve it a connection until that command exists, so tests
+/// reach it through `gateway::call` and the host calls instead of a live link.
+async fn folders_phone(a: &Node, root: &Path, name: &str) -> (Phone, String) {
+    let p = phone();
+    let pid = join_remote(a, &p, name).await;
+    let scope = format!("folders:{}", root.display());
+    let mut admitted = false;
+    for _ in 0..100 {
+        let rec = a.state.mesh.scoped_admission_for_test(&pid, &scope);
+        if a.state.mesh.admit_record_for_test(rec).is_ok() {
+            admitted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(admitted, "the folders phone was never admitted");
+    (p, pid)
+}
+
+async fn gw(a: &Node, pid: &str, method: &str, params: Value) -> anyhow::Result<Value> {
+    crate::gateway::call(&a.state, pid, method, &params).await
+}
+
+fn refused_with(r: anyhow::Result<Value>, needle: &str) {
+    let e = format!("{:#}", r.expect_err("must be refused"));
+    assert!(e.contains(needle), "{e}");
+}
+
+/// A `folders` phone reaches only the sessions and folders inside its roots, by every route the plan
+/// lists: the index and subscriptions are filtered, a path outside is turned away at the gateway by
+/// its text and, with the gateway's check out of the way, by the host from where the folder really
+/// is (`..`, a link inside the root that leads out), `set_permission_mode` and chats are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folders_phone_reaches_only_what_is_inside_its_roots() {
+    let a = node("alpha-fold");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let an = a.state.mesh.node_id().to_owned();
+    let base = a.dir.join("fold");
+    let (root, sub, other, secret) = (base.join("proj"), base.join("proj/sub"), base.join("other"), base.join("secret"));
+    for d in [&sub, &other, &secret] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&secret, root.join("escape")).unwrap();
+    let cwd = |p: &Path| p.to_string_lossy().into_owned();
+    let s_in = a.state.db.create_code_session(&cwd(&sub), None, "grok", "default").unwrap();
+    let s_out = a.state.db.create_code_session(&cwd(&other), None, "grok", "default").unwrap();
+    let conv = a.state.db.create_conversation(Some("m")).unwrap();
+    let (_phone, pid) = folders_phone(&a, &root, "folders-phone").await;
+
+    // The index lists only the sessions inside the roots, no conversations, no sidebar groups.
+    let idx = gw(&a, &pid, "remote.index", Value::Null).await.unwrap();
+    let ids: Vec<&str> = idx["codeSessions"].as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).collect();
+    assert_eq!(ids, [s_in.id.as_str()]);
+    assert!(idx["conversations"].as_array().unwrap().is_empty() && idx["sidebarLayout"].as_array().unwrap().is_empty());
+    assert!(idx["live"].as_object().unwrap().keys().all(|k| k == &s_in.id));
+    refused_with(gw(&a, &pid, "remote.session_status", Value::Null).await, "isn't available");
+    refused_with(gw(&a, &pid, "remote.catalog", Value::Null).await, "isn't available");
+
+    // Reads and drives: inside yes, outside no (and a session this gateway has no row for, no).
+    gw(&a, &pid, "remote.transcript", json!({ "id": s_in.id })).await.unwrap();
+    refused_with(gw(&a, &pid, "remote.transcript", json!({ "id": s_out.id })).await, "isn't in this device's folders");
+    refused_with(gw(&a, &pid, "remote.transcript", json!({ "id": "unknown" })).await, "can reach");
+    let cancel = |id: &str| json!({ "method": "code.cancel", "params": { "id": id } });
+    let e = format!("{:#}", gw(&a, &pid, "remote.code", cancel(&s_in.id)).await.unwrap_err());
+    assert!(!e.contains("device's folders") && !e.contains("isn't available"), "inside passes both checks: {e}");
+    refused_with(gw(&a, &pid, "remote.code", cancel(&s_out.id)).await, "isn't in this device's folders");
+    refused_with(
+        gw(&a, &pid, "remote.code", json!({ "method": "code.set_permission_mode", "params": { "id": s_in.id, "mode": "always-approve" } })).await,
+        "isn't available",
+    );
+    refused_with(gw(&a, &pid, "remote.update_code_session", json!({ "id": s_out.id, "title": "x" })).await, "isn't in this device's folders");
+    refused_with(gw(&a, &pid, "remote.share_get", json!({ "nodeId": an, "token": "t" })).await, "isn't available");
+
+    // No chats at all, and no reading someone's attachment.
+    for (m, p) in [
+        ("remote.messages", json!({ "conversationId": conv.id })),
+        ("remote.create_conversation", json!({ "modelRef": "m" })),
+        ("remote.chat_send", json!({ "conversationId": conv.id, "modelRef": "m", "text": "x" })),
+        ("remote.streams", Value::Null),
+    ] {
+        refused_with(gw(&a, &pid, m, p).await, "isn't available");
+    }
+
+    // Subscriptions: the index, and sessions inside the roots; nothing else.
+    let sub_to = |topics: Value| crate::gateway::scope_gate(&a.state.db, &pid, "remote.subscribe", &json!({ "topics": topics }));
+    sub_to(json!([{ "topic": "index" }, { "topic": format!("session:{}", s_in.id) }])).unwrap();
+    assert!(sub_to(json!([{ "topic": format!("session:{}", s_out.id) }])).is_err());
+    assert!(sub_to(json!([{ "topic": format!("chat:{}", conv.id) }])).is_err());
+    assert!(sub_to(json!([{ "topic": "anything" }])).is_err());
+
+    // A session recorded inside the root whose folder is a link that leads out is not listed, readable or drivable.
+    #[cfg(unix)]
+    {
+        let linked = a.state.db.create_code_session(&cwd(&root.join("escape")), None, "grok", "default").unwrap();
+        refused_with(gw(&a, &pid, "remote.transcript", json!({ "id": linked.id })).await, "isn't in this device's folders");
+        refused_with(gw(&a, &pid, "remote.code", cancel(&linked.id)).await, "isn't in this device's folders");
+        let idx = gw(&a, &pid, "remote.index", Value::Null).await.unwrap();
+        assert!(idx["codeSessions"].as_array().unwrap().iter().all(|c| c["id"] != linked.id.as_str()), "the index resolves a local session's folder too");
+    }
+    // A new session: only into a folder inside the roots, and never with a chosen approval mode.
+    let made = gw(&a, &pid, "remote.create_code_session", json!({ "host": an, "cwd": cwd(&sub), "agent": "grok" })).await.unwrap();
+    assert_eq!(a.state.db.code_session_owner(made["id"].as_str().unwrap()).unwrap().as_deref(), Some(format!("phone:{pid}").as_str()));
+    for outside in [cwd(&other), cwd(&base), cwd(&root.join("..").join("other")), cwd(&root.join("sub/../../other"))] {
+        refused_with(gw(&a, &pid, "remote.create_code_session", json!({ "host": an, "cwd": outside })).await, "outside this device's folders");
+    }
+    refused_with(
+        gw(&a, &pid, "remote.create_code_session", json!({ "host": an, "cwd": cwd(&sub), "permissionMode": "always-approve" })).await,
+        "approval mode",
+    );
+    // The gateway's text check passes for a link inside the root; the host sees where it leads.
+    #[cfg(unix)]
+    {
+        let via_link = cwd(&root.join("escape"));
+        refused_with(gw(&a, &pid, "remote.create_code_session", json!({ "host": an, "cwd": via_link })).await, "outside this device's folders");
+        refused_with(gw(&a, &pid, "remote.list_dirs", json!({ "host": an, "path": via_link })).await, "outside this device's folders");
+    }
+
+    // Browsing: it starts at its root, cannot step above it, and `..` and outside paths are refused.
+    let top = root.canonicalize().unwrap();
+    let l = gw(&a, &pid, "remote.list_dirs", json!({ "host": an })).await.unwrap();
+    assert_eq!(l["path"], top.to_string_lossy().as_ref());
+    assert_eq!(l["home"], top.to_string_lossy().as_ref());
+    assert!(l["parent"].is_null(), "no way above a root: {l}");
+    assert!(l["dirs"].as_array().unwrap().iter().any(|d| d == "sub"));
+    let l = gw(&a, &pid, "remote.list_dirs", json!({ "host": an, "path": cwd(&sub) })).await.unwrap();
+    assert_eq!(l["parent"], top.to_string_lossy().as_ref());
+    for bad in [cwd(&base), cwd(&other), cwd(&root.join("..")), "/".to_owned()] {
+        refused_with(gw(&a, &pid, "remote.list_dirs", json!({ "host": an, "path": bad })).await, "outside this device's folders");
+    }
+    // The options it is offered start from its root and list only recent folders inside it.
+    let o = gw(&a, &pid, "remote.new_session_options", json!({ "host": an })).await.unwrap();
+    assert_eq!(o["home"], cwd(&root).as_str());
+    // The plain form of the real root: on Windows `canonicalize` is `\\?\C:\..`, and a recorded folder is the plain long name.
+    let real_root = cwd(&crate::win_path::strip_windows_verbatim(root.canonicalize().unwrap()).unwrap());
+    // A session a limited phone makes is recorded at the real folder (a link is resolved), which may spell the root differently.
+    assert!(o["recent"].as_array().unwrap().iter().all(|f| f.as_str().is_some_and(|f| f.starts_with(&cwd(&root)) || f.starts_with(&real_root))), "{o}");
+}
+
+/// A `folders` device that follows the index is told the live state of its own sessions only; the
+/// gateway serves it a connection here only because the test turns that on (production refuses until
+/// the minting command exists), so what it is sent is already right when that day comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folders_phone_is_sent_the_live_state_of_its_own_sessions_only() {
+    let a = node("alpha-live");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    a.state.mesh.serve_folders_for_test();
+    let base = a.dir.join("live");
+    let (root, other) = (base.join("proj"), base.join("other"));
+    for d in [&root, &other] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let cwd = |p: &Path| p.to_string_lossy().into_owned();
+    let s_in = a.state.db.create_code_session(&cwd(&root), None, "grok", "default").unwrap();
+    let s_out = a.state.db.create_code_session(&cwd(&other), None, "grok", "default").unwrap();
+    let an = a.state.mesh.node_id().to_owned();
+    let (p, _pid) = folders_phone(&a, &root, "folders-live").await;
+    until("the folders phone is online", 10, || p.client.status()["phase"] == "online").await;
+    p.client.subscribe("index", true).await.unwrap();
+    // It may follow a session in its folders, and is refused one outside.
+    p.client.subscribe(&patchbay_mesh::remote::session_topic(&s_in.id), true).await.unwrap();
+    assert!(p.client.subscribe(&patchbay_mesh::remote::session_topic(&s_out.id), true).await.is_err());
+    let status = |state: &str| code::acp::CodeEvent::Status { state: state.into(), message: None };
+    emit(&a, &s_out.id, status("busy"));
+    emit(&a, &s_in.id, status("busy"));
+    let live = |id: &str| p.count(|n, e| n == patchbay_mesh::remote::EV_LIVE && e["id"] == id);
+    until("its own session's live state arrives", 10, || live(&s_in.id) >= 1).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(live(&s_out.id), 0, "the live state of a session outside its folders was sent");
+    // Its requests are held to the folders too, now that it is connected.
+    let e = p.client.rpc("remote.transcript", json!({ "id": s_out.id })).await;
+    assert!(e.is_err());
+    p.client.rpc("remote.transcript", json!({ "id": s_in.id })).await.unwrap();
+
+    // The replay built when it subscribed is not handed over if the folder moved in between.
+    let s_mid = a.state.db.create_code_session(&cwd(&root), None, "grok", "default").unwrap();
+    let topic = patchbay_mesh::remote::session_topic(&s_mid.id);
+    let res = a
+        .state
+        .mesh
+        .subscribe_with_gap_for_test(&_pid, &json!({ "topics": [{ "topic": topic }] }), || {
+            a.state.db.set_code_session_host(&s_mid.id, &an, &cwd(&other), None).unwrap();
+        })
+        .await;
+    assert!(res.to_string().contains("denied"), "{res}");
+
+    // Whatever was captured for a session that moved out while the snapshot was awaited is not handed over.
+    let s_late = a.state.db.create_code_session(&cwd(&root), None, "grok", "default").unwrap();
+    let topic_late = patchbay_mesh::remote::session_topic(&s_late.id);
+    let roots = vec![cwd(&root)];
+    let captured = || vec![json!({ "topic": topic_late, "mode": "snapshot", "tail": [["x", { "secret": 1 }]] }), json!({ "topic": "index", "mode": "snapshot" })];
+    let kept = a.state.mesh.withhold_unreachable_for_test(&_pid, &roots, captured());
+    assert_eq!(kept[0]["mode"], "snapshot", "inside: handed over");
+    a.state.db.set_code_session_host(&s_late.id, &an, &cwd(&other), None).unwrap();
+    let out = a.state.mesh.withhold_unreachable_for_test(&_pid, &roots, captured());
+    assert_eq!(out[0], json!({ "topic": topic_late, "mode": "denied" }), "the capture was discarded: {out:?}");
+    assert_eq!(out[1]["mode"], "snapshot", "the index carries no session data");
+
+    // The subscription does not outlive where the session is: once its folder resolves outside the
+    // roots, what happens in it is no longer sent, and neither is its live state, though nothing
+    // unsubscribed.
+    let sent = |id: &str| p.count(|_, e| e["codeSessionId"] == id || e["id"] == id);
+    emit(&a, &s_in.id, chunk("still inside"));
+    until("an event for its session arrives while it is inside", 10, || sent(&s_in.id) > 0).await;
+    // Let what "still inside" set in motion land first, or a late one is counted as sent after the move.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    a.state.db.set_code_session_host(&s_in.id, &an, &cwd(&other), None).unwrap();
+    let before = sent(&s_in.id);
+    emit(&a, &s_in.id, chunk("now outside"));
+    emit(&a, &s_in.id, status("ready"));
+    emit(&a, &s_in.id, chunk("after move"));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(sent(&s_in.id), before, "an event for a session that moved outside the roots was sent");
+    // By content too, so a late "still inside" event can never explain away a leak: nothing emitted
+    // after the move reaches the phone.
+    let carrying = |marker: &str| p.count(|_, e| e.to_string().contains(marker));
+    assert!(carrying("still inside") > 0, "control: the pre-move chunk's text is visible to this check");
+    assert_eq!(carrying("now outside"), 0, "the post-move chunk reached the phone");
+    assert_eq!(carrying("after move"), 0, "the second post-move chunk reached the phone");
+}
+
+/// A phone connected with full access and then narrowed to folders (a record that syncs in) loses
+/// that connection and its subscriptions at once: nothing it was following is sent after the change,
+/// and it cannot come back (this build does not serve a folders device) until it is minted properly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn narrowing_a_connected_phone_to_folders_ends_its_session_and_its_events() {
+    let a = node("alpha-narrow");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let base = a.dir.join("narrow");
+    let (root, other) = (base.join("proj"), base.join("other"));
+    for d in [&root, &other] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let cwd = |p: &Path| p.to_string_lossy().into_owned();
+    let s_out = a.state.db.create_code_session(&cwd(&other), None, "grok", "default").unwrap();
+    let p = phone();
+    let pid = join_remote(&a, &p, "was-full").await;
+    a.state.mesh.approve(&pid).await.unwrap();
+    until("phone online", 10, || p.client.status()["phase"] == "online").await;
+    p.client.subscribe("index", true).await.unwrap();
+    p.client.subscribe(&patchbay_mesh::remote::session_topic(&s_out.id), true).await.unwrap();
+    let status = |state: &str| code::acp::CodeEvent::Status { state: state.into(), message: None };
+    let sent = || p.count(|_, e| e["codeSessionId"] == s_out.id.as_str() || e["id"] == s_out.id.as_str());
+    emit(&a, &s_out.id, status("busy"));
+    until("it is sent what it follows", 10, || sent() > 0).await;
+
+    a.state.mesh.sync_in_scoped_record_for_test(&pid, &format!("folders:{}", root.display()));
+    until("its connection ends", 10, || p.client.status()["phase"] != "online").await;
+    let before = sent();
+    emit(&a, &s_out.id, status("ready"));
+    emit(&a, &s_out.id, chunk("outside"));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(sent(), before, "an event outside the new folders reached a phone narrowed to them");
+    // It may show "online" for an instant after it reconnects; what matters is that nothing is answered.
+    for _ in 0..8 {
+        let r = tokio::time::timeout(Duration::from_secs(5), p.client.rpc("remote.index", Value::Null)).await;
+        assert!(!matches!(r, Ok(Ok(_))), "a folders device was served in a build that does not serve them");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// The host holds a folders device to the intersection of the scope the gateway attested and the
+/// scope on the device's own record: a path has to be inside the roots of both, and a host with no
+/// record of the device refuses to create, list or drive anything for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_host_holds_a_folders_phone_to_both_its_record_and_the_attested_roots() {
+    use crate::gateway::{host_gate, stamp};
+    let (a, b) = (node("alpha-fi"), node("bravo-fi"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let base = a.dir.join("inter");
+    let (r1, r2, both) = (base.join("one"), base.join("two"), base.join("one/shared"));
+    for d in [&r1, &r2, &both] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let cwd = |p: &Path| p.to_string_lossy().into_owned();
+    let (_phone, pid) = folders_phone(&a, &r1, "folders-fi").await;
+    until("B holds the record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    until("A knows B supports scopes", 10, || a.state.mesh.scopes_supported(&bn)).await;
+
+    // v1: a folders device acts on the computer it is connected to only. Another computer is refused at
+    // the gateway, and a session B hosts is neither listed nor readable here (this node holds a copy
+    // it cannot resolve), whatever its recorded folder says.
+    refused_with(
+        gw(&a, &pid, "remote.create_code_session", json!({ "host": bn, "cwd": cwd(&both), "agent": "grok" })).await,
+        "only the computer it is connected to",
+    );
+    refused_with(gw(&a, &pid, "remote.list_dirs", json!({ "host": bn })).await, "only the computer it is connected to");
+    let theirs = b.state.db.create_code_session(&cwd(&both), None, "grok", "default").unwrap();
+    until("A holds B's session", 10, || a.state.db.get_code_session(&theirs.id).unwrap().is_some()).await;
+    let idx = gw(&a, &pid, "remote.index", Value::Null).await.unwrap();
+    assert!(idx["codeSessions"].as_array().unwrap().iter().all(|c| c["id"] != theirs.id.as_str()), "a remote session is not listed");
+    refused_with(gw(&a, &pid, "remote.transcript", json!({ "id": theirs.id })).await, "isn't on this computer");
+    let sub = crate::gateway::scope_gate(&a.state.db, &pid, "remote.subscribe", &json!({ "topics": [{ "topic": format!("session:{}", theirs.id) }] }));
+    assert!(sub.is_err());
+
+    // On the host, straight from the wire: the record says `folders:one`; whatever is attested, a path
+    // must be under both.
+    let call = |method: &str, origin: &str, scope: Option<String>, cwd: &Path| {
+        let mut p = json!({ "origin": origin, "cwd": cwd.to_string_lossy(), "path": cwd.to_string_lossy() });
+        if let Some(s) = scope {
+            p["scope"] = json!(s);
+        }
+        host_gate(&b.state.db, method, &p)
+    };
+    let folders = |r: &Path| Some(format!("folders:{}", r.display()));
+    assert!(call("code.create", &pid, folders(&r1), &both).is_ok(), "under both");
+    assert!(call("code.create", &pid, folders(&r2), &both).is_err(), "attested two, record one: `shared` is under only one");
+    assert!(call("code.create", &pid, folders(&both), &r1).is_err(), "attested narrower than the record");
+    assert!(call("fs.dirs", &pid, folders(&r2), &both).is_err());
+    assert!(call("fs.dirs", &pid, folders(&r1), &both).is_ok());
+    assert!(call("code.create", &pid, None, &r2).is_err(), "no attestation: the record alone limits it");
+    assert!(call("code.create", &pid, None, &both).is_ok());
+    assert!(call("code.create", &pid, Some("own".into()), &both).is_ok(), "a looser attestation never widens the record");
+    assert!(call("code.create", &pid, Some("own".into()), &r2).is_err(), "the record still decides");
+    // What it is told it may browse is the intersection too: the top is a folder both accept.
+    let canon = |p: &Path| p.canonicalize().unwrap().to_string_lossy().into_owned();
+    let l = a.state.mesh.rpc(&bn, "fs.dirs", json!({ "origin": pid, "scope": format!("folders:{}", both.display()) })).await.unwrap();
+    assert_eq!((l["path"].clone(), l["roots"].clone()), (json!(canon(&both)), json!([canon(&both)])), "{l}");
+    let wider = format!("folders:{}", base.display());
+    let l = a.state.mesh.rpc(&bn, "fs.dirs", json!({ "origin": pid, "scope": wider })).await.unwrap();
+    assert_eq!(l["roots"], json!([canon(&r1)]), "a broader attestation does not widen the record: {l}");
+    // A host with no record of the device refuses, attested or not.
+    for scope in [None, folders(&r1)] {
+        let e = format!("{:#}", call("code.create", "ghost", scope, &both).unwrap_err());
+        assert!(e.contains("hasn't synced"), "{e}");
+    }
+    // And `stamp` itself attests the record's scope, discarding whatever the phone sent.
+    let mut params = json!({ "cwd": cwd(&both), "scope": "folders:/etc" });
+    stamp(&a.state, &pid, &bn, &mut params).unwrap();
+    assert_eq!(params["scope"], format!("folders:{}", r1.display()));
+}
+
+/// pb-20261204-23: a phone admitted by a computer that was removed before the host had the phone's record is
+/// refused (a removed approver admits nobody) and told what to do about it, not shown a failed connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phone_whose_approver_was_removed_is_told_to_ask_for_approval_again() {
+    let (a, b) = (node("alpha-ar"), node("bravo-ar"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let p = phone();
+    let pid = join_remote(&a, &p, "orphan").await;
+    // B decides the request, so the record is signed by B.
+    b.state.mesh.approve(&pid).await.unwrap();
+    until("phone online", 15, || p.client.status()["phase"] == "online").await;
+    // The client says "online" a few ms BEFORE the host registers the session (it reads the member record first);
+    // `drop_remote` before that kills nothing, the phone keeps the session it had and is never told (the gate
+    // flake pb-20261204-45: both failures show no "phone ... disconnected", the phone still online, removal 2 ms
+    // after its first connection). So wait until the host holds the phone's session.
+    until("the host holds the phone's session", 15, || {
+        a.state.mesh.status()["members"].as_array().unwrap().iter().any(|m| m["nodeId"] == pid.as_str() && m["state"] == "direct")
+    })
+    .await;
+    assert_eq!(members::get(&a.state.db, &pid).unwrap().unwrap().approver, bn);
+
+    // The host has no copy of the phone's record, and its approver is removed there.
+    a.state.mesh.forget_record_here_only_for_test(&pid);
+    a.state.mesh.remove(&bn).unwrap();
+    // The host drops the phone's session, so the phone connects again and presents its record.
+    a.state.mesh.drop_remote(&pid);
+    let mut told = false;
+    for _ in 0..80 {
+        p.client.kick();
+        if p.client.status()["error"].as_str().is_some_and(|e| e.contains("ask a computer in the mesh to approve this device again")) {
+            told = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(told, "the phone was not told: {}", p.client.status());
+    assert!(members::get(&a.state.db, &pid).unwrap().is_none(), "the refused record is not stored");
+}
+
+/// A computer already in the mesh, then replaced by a build that predates the observer role, would read an
+/// observer's synced record as a full member. Its next Hello is refused, though the mesh already trusts it
+/// (the check used to run only for a node asking to join).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_downgraded_after_it_connected_is_refused_once_an_observer_exists() {
+    let (a, b) = (node("alpha-od"), node("bravo-od"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let p = phone();
+    let pid = join_observer(&a, &p, "viewer").await;
+    // B must have reported support before A signs an observer.
+    let mut approved = false;
+    for _ in 0..100 {
+        if a.state.mesh.approve(&pid).await.is_ok() {
+            approved = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(approved, "A never approved the observer");
+    until("observer admitted", 10, || p.client.is_member()).await;
+    until("B holds the observer's record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_observer())).await;
+    // Control: the same member reconnects fine while it still has the feature.
+    b.state.mesh.stop();
+    until("B drops", 15, || !a.state.mesh.connected(&bn)).await;
+    b.state.mesh.start();
+    until("B reconnects", 30, || a.state.mesh.connected(&bn)).await;
+    // Downgrade: B comes back as a build without the observer feature, and A keeps it out.
+    b.state.mesh.stop();
+    until("B drops again", 15, || !a.state.mesh.connected(&bn)).await;
+    b.state.mesh.pretend_legacy(&bn);
+    b.state.mesh.start();
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(!a.state.mesh.connected(&bn), "a downgraded member must not reconnect to a mesh with an observer");
+}
+
+/// A member replaced by a build without the observer role connects to a computer that has not yet
+/// received the observer's record. That computer must not sync the record to it once it arrives
+/// (the per-Hello check only reads the receiving computer's own member list), and drops the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_observer_record_is_never_synced_to_a_downgraded_member_over_an_open_session() {
+    let (a, b, c) = (node("alpha-lag"), node("bravo-lag"), node("charlie-lag"));
+    link(&a, &b).await;
+    let (an, bn, cn) = (a.state.mesh.node_id().to_owned(), b.state.mesh.node_id().to_owned(), c.state.mesh.node_id().to_owned());
+    let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
+    c.state.mesh.start();
+    until("C's listener", 5, || c.state.mesh.bound_port().is_some()).await;
+    c.state.mesh.join(&url, PASS, "c").unwrap();
+    until("join request", 10, || !a.state.mesh.status()["pending"].as_array().unwrap().is_empty()).await;
+    a.state.mesh.approve(&cn).await.unwrap();
+    until("C is a member", 10, || c.state.mesh.is_member()).await;
+    // B and C come back on the ports the others already know.
+    for n in [&a, &b, &c] {
+        let port = n.state.mesh.bound_port().unwrap();
+        n.state.mesh.set_config(None, Some(&format!("127.0.0.1:{port}")), None).unwrap();
+    }
+    until("A sees B and C", 30, || a.state.mesh.connected(&bn) && a.state.mesh.connected(&cn)).await;
+    until("B and C see each other", 30, || b.state.mesh.connected(&cn)).await;
+    // B and C go offline; A admits an observer (both reported support while they were connected).
+    c.state.mesh.stop();
+    b.state.mesh.stop();
+    until("B and C drop", 15, || !a.state.mesh.connected(&cn) && !a.state.mesh.connected(&bn)).await;
+    let p = phone();
+    let pid = join_observer(&a, &p, "viewer").await;
+    let mut approved = false;
+    for _ in 0..100 {
+        if a.state.mesh.approve(&pid).await.is_ok() {
+            approved = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(approved, "A never approved the observer");
+    until("observer admitted", 10, || p.client.is_member()).await;
+    // A phone that reconnects to B or C hands its own record straight to them; keep it off.
+    p.client.shutdown();
+    assert!(members::get(&b.state.db, &pid).unwrap().is_none(), "B was offline, so it has no record");
+    // A goes offline, so only B and C can meet: B comes back as a build without the role, and C,
+    // which has no record yet, accepts its Hello.
+    a.state.mesh.stop();
+    b.state.mesh.pretend_legacy(&bn);
+    // C listens before B starts, so B's first dial (the one `start` makes at once) reaches it. Starting
+    // both together made that first dial hit a computer that was not listening yet, which costs a 2 s
+    // backoff and then waits for the next 3 s dial round; under load such failures stack (2+4+8+16 s)
+    // and used up the 40 s below (pb-20261204-34). Which side opens the link is unchanged: B, inbound at C.
+    c.state.mesh.start();
+    until("C's listener", 10, || c.state.mesh.bound_port().is_some()).await;
+    b.state.mesh.start();
+    {
+        let t0 = std::time::Instant::now();
+        while !c.state.mesh.connected(&bn) {
+            assert!(
+                t0.elapsed() < Duration::from_secs(40),
+                "timed out waiting for C accepts the downgraded B; B: {}; C: {}",
+                mesh_diag(&b),
+                mesh_diag(&c)
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    assert!(members::get(&c.state.db, &pid).unwrap().is_none(), "C must not hold the record yet");
+    // A returns: C syncs from it and must not pass the record on to B.
+    a.state.mesh.start();
+    until("C receives the observer's record from A", 60, || members::get(&c.state.db, &pid).unwrap().is_some_and(|m| m.is_observer())).await;
+    until("C drops the downgraded B", 20, || !c.state.mesh.connected(&bn)).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(members::get(&b.state.db, &pid).unwrap().is_none(), "the downgraded member must never be handed the observer's record");
+    // Its next Hello is refused too.
+    assert!(!c.state.mesh.connected(&bn), "the downgraded member must not reconnect to a computer holding the observer");
+}
+
+/// Once a mesh has a scoped phone, a computer that predates scopes may not join: it would read the
+/// phone's synced record as a full member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_that_predates_scopes_cannot_join_a_mesh_with_a_scoped_phone() {
+    let (a, old) = (node("alpha-sj"), node("bravo-sj"));
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let p = phone();
+    let pid = join_remote(&a, &p, "limited").await;
+    let rec = a.state.mesh.scoped_admission_for_test(&pid, "own");
+    a.state.mesh.admit_record_for_test(rec).unwrap();
+    until("scoped phone admitted", 10, || p.client.is_member()).await;
+
+    let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
+    old.state.mesh.pretend_legacy(old.state.mesh.node_id());
+    old.state.mesh.start();
+    until("old listener", 5, || old.state.mesh.bound_port().is_some()).await;
+    old.state.mesh.join(&url, PASS, "old").unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let oid = old.state.mesh.node_id().to_owned();
+    assert!(
+        !a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == oid.as_str()),
+        "the older computer must not even raise a request"
+    );
+}
+
 fn emit(n: &Node, id: &str, event: code::acp::CodeEvent) {
     code_sink(&n.state)(code::acp::Envelope { code_session_id: id.to_owned(), event });
 }
@@ -1025,7 +2139,7 @@ async fn phone_joins_follows_resumes_and_switches_gateway() {
     let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
     p.client.join(&url, PASS, "pocket").unwrap();
     let pid = p.client.node_id();
-    until("phone's join request", 10, || {
+    until_join("phone's join request", &p, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid && r["role"] == "remote")
     })
     .await;
@@ -1147,7 +2261,7 @@ async fn snapshot_leaves_out_a_turn_cut_off_from_its_host() {
     let url = format!("127.0.0.1:{}", b.state.mesh.bound_port().unwrap());
     p.client.join(&url, PASS, "pocket").unwrap();
     let pid = p.client.node_id();
-    until("phone's join request", 10, || {
+    until_join("phone's join request", &p, || {
         b.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid)
     })
     .await;
@@ -1197,7 +2311,7 @@ async fn snapshot_takes_the_hosts_record_when_the_gateway_missed_the_turn() {
     let url = format!("127.0.0.1:{}", b.state.mesh.bound_port().unwrap());
     p.client.join(&url, PASS, "pocket").unwrap();
     let pid = p.client.node_id();
-    until("phone's join request", 10, || {
+    until_join("phone's join request", &p, || {
         b.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid)
     })
     .await;
@@ -1228,7 +2342,7 @@ async fn phone_starts_a_session_on_another_computer() {
     let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
     p.client.join(&url, PASS, "pocket").unwrap();
     let pid = p.client.node_id();
-    until("phone's join request", 10, || {
+    until_join("phone's join request", &p, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid)
     })
     .await;
@@ -1349,7 +2463,7 @@ async fn online_remote(a: &Node, name: &str) -> Phone {
     let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
     p.client.join(&url, PASS, name).unwrap();
     let pid = p.client.node_id();
-    until("phone's join request", 10, || {
+    until_join("phone's join request", &p, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid)
     })
     .await;
@@ -1457,6 +2571,24 @@ async fn a_hung_or_dropped_fan_out_releases_the_lock() {
     assert_eq!(state_of_session(&env, &r.sid), "running", "the next window must not serve the hung answer");
 }
 
+/// A computer that is asked and never answers until released: it records when it was asked, so a test can measure
+/// the wait from there and not from the phone's own start (connection, dispatch and a loaded scheduler are not
+/// the silent host's doing).
+struct Silent {
+    asked: Arc<Mutex<Option<std::time::Instant>>>,
+    release: Arc<tokio::sync::Notify>,
+    answer: Value,
+}
+
+#[async_trait::async_trait]
+impl mesh::node::RpcHandler for Silent {
+    async fn call(&self, _from: String, _method: String, _params: Value) -> anyhow::Result<Value> {
+        self.asked.lock().unwrap().get_or_insert_with(std::time::Instant::now);
+        self.release.notified().await;
+        Ok(self.answer.clone())
+    }
+}
+
 /// A computer that answers every request with the same value, after a wait.
 struct Liar(Value, Duration);
 
@@ -1499,7 +2631,7 @@ async fn phone_reads_session_status_through_its_gateway() {
     let stranger = phone();
     stranger.client.join(&url, PASS, "stranger").unwrap();
     let sid = stranger.client.node_id();
-    until("stranger's join request", 10, || {
+    until_join("stranger's join request", &stranger, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == sid)
     })
     .await;
@@ -1510,7 +2642,7 @@ async fn phone_reads_session_status_through_its_gateway() {
     let p = phone();
     p.client.join(&url, PASS, "pocket").unwrap();
     let pid = p.client.node_id();
-    until("phone's join request", 10, || {
+    until_join("phone's join request", &p, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid)
     })
     .await;
@@ -1565,11 +2697,30 @@ async fn phone_reads_session_status_through_its_gateway() {
     assert_eq!(rb["state"], "needs_you");
     assert_eq!(rb["title"], local["sessions"].as_array().unwrap().iter().find(|r| r["id"] == sb.id).unwrap()["title"]);
     assert_eq!(rb["capabilities"]["can_answer"], false);
-    lie(json!({ "sessions": [{ "id": sb.id, "state": "done" }] }), 30);
+    // One that never answers: the phone still gets its reply without the host's (lying) "done". The wait that is
+    // bounded is the gateway's wait for the host (`HOST_WAIT`), so it is measured from when the host was asked:
+    // the phone's connection, the request's dispatch and a loaded scheduler come before it. A 6 s stall before the
+    // fan-out stands for a loaded machine and must not count against the host.
+    let asked = Arc::new(Mutex::new(None));
+    let release = Arc::new(tokio::sync::Notify::new());
+    b.state.mesh.set_handler(Arc::new(Silent {
+        asked: asked.clone(),
+        release: release.clone(),
+        answer: json!({ "sessions": [{ "id": sb.id, "state": "done" }] }),
+    }));
+    a.state.session_status.set_serve_delay(Duration::from_secs(6));
     let t0 = std::time::Instant::now();
     let env = p.client.rpc("remote.session_status", Value::Null).await.unwrap();
-    assert!(t0.elapsed() < Duration::from_secs(20), "waited {:?} for a silent computer", t0.elapsed());
-    assert_eq!(rec(&env, &sb.id)["state"], "unknown");
+    let (total, window) = (t0.elapsed(), asked.lock().unwrap().expect("the silent host was asked").elapsed());
+    a.state.session_status.set_serve_delay(Duration::ZERO);
+    assert!(total >= Duration::from_secs(6), "the stall is inside the measured call: {total:?}");
+    assert!(
+        window < crate::session_status::HOST_WAIT + Duration::from_secs(15),
+        "waited {window:?} for a silent computer (total {total:?}), the bound is {:?}",
+        crate::session_status::HOST_WAIT
+    );
+    assert_eq!(rec(&env, &sb.id)["state"], "unknown", "its answer was not waited for");
+    release.notify_waiters();
 
     // B is gone: nothing A holds says what B's session does now.
     b.state.mesh.stop();
@@ -1599,6 +2750,7 @@ async fn phone_chat_runs_on_the_picked_computer() {
         };
     db.upsert_provider(&prov, Some("k")).unwrap();
     let model = db::Model {
+        params_error: None,
         id: "m".into(),
         provider_id: "dead".into(),
         model_id: "m".into(),
@@ -1613,7 +2765,7 @@ async fn phone_chat_runs_on_the_picked_computer() {
     let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
     p.client.join(&url, PASS, "pocket").unwrap();
     let pid = p.client.node_id();
-    until("phone's join request", 10, || {
+    until_join("phone's join request", &p, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid)
     })
     .await;
@@ -1674,6 +2826,7 @@ async fn manual_phone_gateway() {
     db.upsert_provider(&p, Some("mock-key")).unwrap();
     for (id, model) in [("m-echo", "mock-echo"), ("m-agent", "mock-agent")] {
         db.upsert_model(&db::Model {
+            params_error: None,
             id: id.into(),
             provider_id: "mock".into(),
             model_id: model.into(),
@@ -1920,7 +3073,7 @@ fn unidentified_default_logs_for(node_id: &str) -> Vec<String> {
 
 struct TempClaudeEnv {
     _guard: tokio::sync::MutexGuard<'static, ()>,
-    dir: PathBuf,
+    dir: crate::test_support::TestDir,
     /// The pin this one replaced, put back on drop.
     prev: Option<(Option<PathBuf>, Option<String>)>,
 }
@@ -1934,7 +3087,7 @@ impl TempClaudeEnv {
         config_dir: Option<String>,
     ) -> Self {
         ensure_test_tracing();
-        let dir = std::env::temp_dir().join(format!("pb-claude-home-{}", db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-home");
         std::fs::create_dir_all(dir.join(".claude")).unwrap();
         if let Some((u, o, name)) = portable_default {
             let profile = serde_json::json!({ "oauthAccount": {
@@ -1943,7 +3096,7 @@ impl TempClaudeEnv {
             std::fs::write(dir.join(".claude.json"), profile.to_string()).unwrap();
         }
         let prev = claude_auth::test_pin();
-        claude_auth::set_test_env(Some(dir.clone()), Some(config_dir.unwrap_or_default()));
+        claude_auth::set_test_env(Some(dir.to_path_buf()), Some(config_dir.unwrap_or_default()));
         Self { _guard: guard, dir, prev: Some(prev) }
     }
 
@@ -1966,7 +3119,6 @@ impl TempClaudeEnv {
 impl Drop for TempClaudeEnv {
     fn drop(&mut self) {
         self.restore();
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -2008,7 +3160,7 @@ async fn pinned_default_account_is_the_temp_dirs() {
 /// profile) and they still pass. The child's output must show both tests actually ran.
 #[test]
 fn pinned_tests_ignore_an_exported_account_directory() {
-    let decoy = std::env::temp_dir().join(format!("pb-decoy-claude-{}", db::new_id()));
+    let decoy = crate::test_support::TestDir::new("pb", "decoy-claude");
     std::fs::create_dir_all(&decoy).unwrap();
     let profile = serde_json::json!({ "oauthAccount": {
         "accountUuid": "u-decoy", "organizationUuid": "o-decoy", "organizationName": "Decoy"
@@ -2021,7 +3173,7 @@ fn pinned_tests_ignore_an_exported_account_directory() {
             "mesh_app_tests::usage_limit_stops_claude_turns",
             "--test-threads=1",
         ])
-        .env("CLAUDE_CONFIG_DIR", &decoy)
+        .env("CLAUDE_CONFIG_DIR", decoy.as_os_str())
         .output()
         .unwrap();
     let _ = std::fs::remove_dir_all(&decoy);
@@ -2098,6 +3250,7 @@ async fn usage_limit_stops_claude_turns() {
     };
     a.state.db.upsert_provider(&teams, None).unwrap();
     let model = db::Model {
+        params_error: None,
         id: "tm".into(),
         provider_id: "teams".into(),
         model_id: "claude-x".into(),
@@ -2216,6 +3369,7 @@ async fn a_session_is_gated_only_by_its_own_accounts_report() {
             )
             .unwrap();
         let model = db::Model {
+            params_error: None,
             id: format!("m-{id}"),
             provider_id: id.into(),
             model_id: "claude-x".into(),
@@ -2304,6 +3458,7 @@ async fn a_grok_seat_gates_its_own_sessions() {
             )
             .unwrap();
         let model = db::Model {
+            params_error: None,
             id: format!("m-{id}"),
             provider_id: id.into(),
             model_id: "grok-4.7".into(),
@@ -3151,7 +4306,7 @@ async fn default_dir_via_symlink_trailing_slash_or_env_is_not_misread_as_seconda
     let link_trailing = format!("{}/", link_default.to_string_lossy());
 
     // Explicitly set CLAUDE_CONFIG_DIR to the default location with a trailing slash.
-    claude_auth::set_test_env(Some(env.dir.clone()), Some(trailing.clone()));
+    claude_auth::set_test_env(Some(env.dir.to_path_buf()), Some(trailing.clone()));
     assert!(crate::is_default_claude_dir_path(&real_default.to_string_lossy()));
     assert!(crate::is_default_claude_dir_path(&trailing));
     assert!(crate::is_default_claude_dir_path("~/.claude/"));
@@ -3372,16 +4527,16 @@ async fn cursor_plan_limits_reach_peers_on_the_same_account() {
     assert_eq!(b.state.code.cursor_plan.latest().unwrap().account_id, "42");
 }
 
-/// A phone can decide a join request that waits on any computer, with its own signature.
+/// A phone sees and can turn away join requests on any computer, but cannot approve them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn phone_decides_join_requests_waiting_on_any_computer() {
+async fn phone_rejects_but_cannot_approve_join_requests() {
     let (a, b, c, d) = (node("alpha8"), node("bravo8"), node("charlie8"), node("delta8"));
     link(&a, &b).await;
     let p = phone();
     let pid = p.client.node_id();
     let url_a = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
     p.client.join(&url_a, PASS, "pocket").unwrap();
-    until("phone's join request", 10, || {
+    until_join("phone's join request", &p, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid)
     })
     .await;
@@ -3400,10 +4555,33 @@ async fn phone_decides_join_requests_waiting_on_any_computer() {
     let seen = p.client.status()["pending"].as_array().unwrap().iter().find(|r| r["nodeId"] == cid.as_str()).cloned().unwrap();
     assert_eq!(seen["code"], c.state.mesh.status()["joining"]["code"], "the phone shows the joiner's code");
     assert_eq!(seen["host"], b.state.mesh.node_id());
-    p.client.approve(&cid).await.unwrap();
+    // pb-20261203-23: a phone approves nothing. The gateway refuses with a typed message and the
+    // request stays pending, so a computer can still decide it.
+    let err = format!("{:#}", p.client.approve(&cid).await.unwrap_err());
+    assert!(err.contains(patchbay_mesh::member::PHONE_CANNOT_APPROVE), "{err}");
+    assert!(!c.state.mesh.is_member());
+    assert!(waiting(&cid), "the refused request stays pending");
+    b.state.mesh.approve(&cid).await.unwrap();
     until("charlie joins", 10, || c.state.mesh.is_member()).await;
-    assert_eq!(members::get(&c.state.db, &cid).unwrap().unwrap().approver, pid, "the admission carries the phone's signature");
+    assert_eq!(members::get(&c.state.db, &cid).unwrap().unwrap().approver, b.state.mesh.node_id(), "a computer's signature");
     until("request clears", 10, || !waiting(&cid)).await;
+
+    // A phone-signed admission of a waiting phone is refused by the computer itself (admit_record
+    // and mesh.admit), not only by the gateway.
+    let p2 = phone();
+    let p2id = p2.client.node_id();
+    p2.client.join(&url_a, PASS, "pocket2").unwrap();
+    until("second phone's request", 10, || {
+        a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == p2id && r["role"] == "remote")
+    })
+    .await;
+    let rogue = patchbay_mesh::keys::Identity::generate().unwrap();
+    let by_phone = a.state.mesh.signed_admission_for_test(&p2id, &pid, &rogue, Some(members::ROLE_REMOTE));
+    let err = format!("{:#}", a.state.mesh.admit_record_for_test(by_phone.clone()).unwrap_err());
+    assert!(err.contains(patchbay_mesh::member::PHONE_CANNOT_APPROVE), "admit_record: {err}");
+    let err = format!("{:#}", a.state.mesh.serve_rpc_for_test(&pid, "mesh.admit", json!({ "record": by_phone })).await.unwrap_err());
+    assert!(err.contains(patchbay_mesh::member::PHONE_CANNOT_APPROVE), "mesh.admit: {err}");
+    a.state.mesh.reject(&p2id).await.unwrap();
 
     // And it can turn one away.
     d.state.mesh.join(&url_a, PASS, "d").unwrap();
@@ -3518,13 +4696,165 @@ async fn an_agent_creates_a_session_within_its_limits() {
     let err = create_agent_session(&a.state, &grand.id, &cwd, "x", None, None, None).await.unwrap_err();
     assert!(err.to_string().contains("depth"), "{err}");
 
-    // Cap: five created sessions, then no more (the one above counts).
+    // Cap: five running created sessions, then no more (the one above counts, as long as it runs).
+    let _rx_child = a.state.code.attach_test_agent(&child_id);
+    let mut _kept = Vec::new();
     for _ in 0..MAX_CREATED_SESSIONS - 1 {
         let s = a.state.db.create_code_session(&cwd, None, "grok", "auto").unwrap();
         a.state.db.set_code_session_created_by(&s.id, &sa.id).unwrap();
+        _kept.push(a.state.code.attach_test_agent(&s.id));
     }
     let err = create_agent_session(&a.state, &sa.id, &cwd, "x", None, None, None).await.unwrap_err();
     assert!(err.to_string().contains("at most"), "{err}");
+}
+
+/// pb-20261107-12: only LIVE children count toward the creator's cap: not archived, not deleted, agent
+/// running. A stopped child frees its slot and counts again when it is restarted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_live_children_count_toward_the_creation_cap() {
+    let a = node("alpha-create-live");
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let sa = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx_a = a.state.code.attach_test_agent(&sa.id);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    // A child started through the tool keeps its agent running until the test drops its end.
+    let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let k = kept.clone();
+    tokio::spawn(async move {
+        while let Some((id, mut rx)) = started.recv().await {
+            take_agent_message(&mut rx).await;
+            k.lock().unwrap().push((id, rx));
+        }
+    });
+    let create = |a: &Node| {
+        let (state, id, cwd) = (a.state.clone(), sa.id.clone(), cwd.clone());
+        async move { create_agent_session(&state, &id, &cwd, "x", None, None, None).await }
+    };
+    let mut ids = Vec::new();
+    for _ in 0..MAX_CREATED_SESSIONS {
+        ids.push(create(&a).await.unwrap()["sessionId"].as_str().unwrap().to_owned());
+    }
+    let full = create(&a).await.unwrap_err();
+    assert!(full.to_string().contains("at most") && full.to_string().contains("archive or stop"), "{full}");
+
+    // Archived: the slot is free.
+    // (The row, not `archive_code_session`: that also stops the agent and waits on a stand-in that never answers.)
+    a.state.db.set_code_session_archived(&ids[0], true).unwrap();
+    ids.push(create(&a).await.unwrap()["sessionId"].as_str().unwrap().to_owned());
+    assert!(create(&a).await.is_err(), "full again");
+
+    // Stopped (its agent is gone): the slot is free; the session itself is still there.
+    kept.lock().unwrap().retain(|(id, _)| id != &ids[1]);
+    assert!(a.state.db.get_code_session(&ids[1]).unwrap().is_some());
+    assert!(!a.state.code.is_running(&ids[1]));
+    ids.push(create(&a).await.unwrap()["sessionId"].as_str().unwrap().to_owned());
+    assert!(create(&a).await.is_err(), "full again");
+
+    // Restarted: it counts again, so one of the others has to go before a new one fits.
+    let _again = a.state.code.attach_test_agent(&ids[1]);
+    assert!(create(&a).await.is_err(), "a restarted child counts again");
+    // The history is not lost: all of them are still recorded as this creator's.
+    assert_eq!(a.state.db.count_created_by(&sa.id).unwrap(), MAX_CREATED_SESSIONS + 2);
+
+    // Depth is unchanged: a child's own child may not create.
+    let grand = a.state.db.create_code_session(&cwd, None, "grok", "auto").unwrap();
+    a.state.db.set_code_session_created_by(&grand.id, &ids[2]).unwrap();
+    let err = create_agent_session(&a.state, &grand.id, &cwd, "x", None, None, None).await.unwrap_err();
+    assert!(err.to_string().contains("depth"), "{err}");
+}
+
+/// pb-20261107-12: messaging a stopped child starts it, which is a start like a create: with the creator at
+/// its cap, the message is refused and the agent is not started; with a slot free it is delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_does_not_wake_a_stopped_child_past_the_creators_cap() {
+    let a = node("alpha-create-wake");
+    let an = a.state.mesh.node_id().to_owned();
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let sa = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx_a = a.state.code.attach_test_agent(&sa.id);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let k = kept.clone();
+    tokio::spawn(async move {
+        while let Some((id, mut rx)) = started.recv().await {
+            take_agent_message(&mut rx).await;
+            k.lock().unwrap().push((id, rx));
+        }
+    });
+    let create = || async { create_agent_session(&a.state, &sa.id, &cwd, "x", None, None, None).await };
+    let mut ids = Vec::new();
+    for _ in 0..MAX_CREATED_SESSIONS {
+        ids.push(create().await.unwrap()["sessionId"].as_str().unwrap().to_owned());
+    }
+    // One child's agent stops, and a replacement takes its slot: five are running again.
+    kept.lock().unwrap().retain(|(id, _)| id != &ids[0]);
+    assert!(!a.state.code.is_running(&ids[0]));
+    ids.push(create().await.unwrap()["sessionId"].as_str().unwrap().to_owned());
+    assert!(create().await.is_err(), "at the cap");
+
+    // Messaging the stopped one must not start it: that would be a sixth.
+    let err = send_agent_message(&a.state, &an, &sa.id, &ids[0], "wake up").await.unwrap_err().to_string();
+    assert!(err.contains("not delivered") && err.contains("at most"), "{err}");
+    assert!(!a.state.code.is_running(&ids[0]), "the agent was not started");
+    assert_eq!(a.state.db.unarchived_created_by(&sa.id).unwrap().iter().filter(|id| a.state.code.is_running(id)).count() as i64, MAX_CREATED_SESSIONS);
+
+    // A slot frees up (another child stops): now it is delivered and the child runs.
+    kept.lock().unwrap().retain(|(id, _)| id != &ids[1]);
+    let r = send_agent_message(&a.state, &an, &sa.id, &ids[0], "wake up").await.unwrap();
+    assert_eq!(r["accepted"], true, "{r}");
+    assert!(a.state.code.is_running(&ids[0]), "started once a slot was free");
+
+    // A user restarting the session is not this path: the same stopped session starts with the creator at its cap.
+    let _full = create().await; // back at the cap or refused: either way the next line must work
+    kept.lock().unwrap().retain(|(id, _)| id != &ids[2]);
+    assert!(!a.state.code.is_running(&ids[2]));
+    code_start_local(&a.state, ids[2].clone()).await.unwrap();
+    assert!(a.state.code.is_running(&ids[2]));
+}
+
+/// pb-20261107-12: two messages waking two stopped children at once, with ONE slot free, start exactly one:
+/// the creator's lock is held from the cap check to the running agent, as a create holds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_wakes_cannot_both_take_the_last_slot() {
+    let a = node("alpha-create-wake-race");
+    let an = a.state.mesh.node_id().to_owned();
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let sa = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx_a = a.state.code.attach_test_agent(&sa.id);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let k = kept.clone();
+    tokio::spawn(async move {
+        while let Some((id, mut rx)) = started.recv().await {
+            take_agent_message(&mut rx).await;
+            k.lock().unwrap().push((id, rx));
+        }
+    });
+    let mut ids = Vec::new();
+    for _ in 0..MAX_CREATED_SESSIONS {
+        ids.push(create_agent_session(&a.state, &sa.id, &cwd, "x", None, None, None).await.unwrap()["sessionId"].as_str().unwrap().to_owned());
+    }
+    // Two stop; a replacement fills one slot: four run, two stopped children wait, one slot is free.
+    kept.lock().unwrap().retain(|(id, _)| id != &ids[0] && id != &ids[1]);
+    create_agent_session(&a.state, &sa.id, &cwd, "x", None, None, None).await.unwrap();
+    let live = || a.state.db.unarchived_created_by(&sa.id).unwrap().iter().filter(|id| a.state.code.is_running(id)).count() as i64;
+    assert_eq!(live(), MAX_CREATED_SESSIONS - 1);
+
+    let (r0, r1) = tokio::join!(
+        send_agent_message(&a.state, &an, &sa.id, &ids[0], "wake"),
+        send_agent_message(&a.state, &an, &sa.id, &ids[1], "wake too"),
+    );
+    assert_eq!(r0.is_ok() as i64 + r1.is_ok() as i64, 1, "exactly one fits: {r0:?} {r1:?}");
+    assert_eq!(live(), MAX_CREATED_SESSIONS, "and the cap holds");
 }
 
 /// A restrictive creator can't spawn a looser session, whatever the global preference or agent.
@@ -3601,6 +4931,7 @@ async fn list_agent_models_hides_secrets_and_unknown_model_suggests() {
         a.state
             .db
             .upsert_model(&crate::db::Model {
+                params_error: None,
                 id: id.into(),
                 provider_id: "p1".into(),
                 model_id: model_id.into(),
@@ -3637,6 +4968,7 @@ async fn list_agent_models_hides_secrets_and_unknown_model_suggests() {
     a.state
         .db
         .upsert_model(&crate::db::Model {
+            params_error: None,
             id: "evil".into(),
             provider_id: "p1".into(),
             model_id: "evilmodel".into(),
@@ -3673,6 +5005,7 @@ async fn create_agent_session_model_is_stored_launched_or_refused() {
         a.state
             .db
             .upsert_model(&crate::db::Model {
+                params_error: None,
                 id: id.into(),
                 provider_id: "mock".into(),
                 model_id: id.into(),
@@ -3877,10 +5210,15 @@ async fn concurrent_creates_respect_the_cap() {
     let _rx_a = a.state.code.attach_test_agent(&sa.id);
     let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
     *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    // Each child's agent stays running (its end is kept), as it does in life: only running ones count.
+    let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let k = kept.clone();
     tokio::spawn(async move {
         while let Some((_, mut rx)) = started.recv().await {
+            let k = k.clone();
             tokio::spawn(async move {
                 take_agent_message(&mut rx).await;
+                k.lock().unwrap().push(rx);
             });
         }
     });
@@ -3959,6 +5297,61 @@ async fn remote_window_catches_up_and_saves_through_the_host() {
     assert_eq!(a.state.db.code_transcript(&s.id).unwrap().as_deref(), Some("{\"v\":1}"));
 }
 
+/// pb-20261109-02: a saved transcript says how far it goes (`through`). Turns that ended after that
+/// point, while no window kept the transcript up to date, come back from the host's ring when a
+/// window opens the session, where the old answer held only the turn in progress.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_saved_transcript_gets_the_turns_after_its_reach() {
+    let (a, b) = (node("alpha-through"), node("bravo-through"));
+    link(&a, &b).await;
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let s = a.state.db.create_code_session(&proj.to_string_lossy(), None, "grok", "default").unwrap();
+    until("session reaches B", 10, || b.state.db.get_code_session(&s.id).unwrap().is_some()).await;
+
+    let ev = |e: code::acp::CodeEvent| on_code_event(&a.state, code::acp::Envelope { code_session_id: s.id.clone(), event: e });
+    let turn = |n: &str| {
+        ev(user_prompt(&format!("p-{n}"), "me", code::acp::Delivery::Sent));
+        ev(code::acp::CodeEvent::Update { update: json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": format!("reply-{n}") } }) });
+        ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn") });
+    };
+    ev(code::acp::CodeEvent::Status { state: "starting".into(), message: None });
+    turn("one");
+    // A window saved its view after the first turn, and none was open for the rest.
+    let through = a.state.mesh.code_point(&s.id).expect("a point for the session");
+    let saved = format!("{{\"v\":1,\"through\":{},\"entries\":[],\"toolCalls\":{{}}}}", serde_json::to_string(&through).unwrap());
+    save_code_transcript(&a.state, s.id.clone(), saved).await.unwrap();
+    turn("two");
+    turn("three");
+
+    let texts = |attach: &Value| -> Vec<String> {
+        attach["events"].as_array().unwrap().iter().filter_map(|e| e["update"]["content"]["text"].as_str().map(str::to_owned)).collect()
+    };
+    let attach = code_attach(&b.state, s.id.clone(), None, None).await.unwrap();
+    let got = texts(&attach);
+    assert!(got.iter().any(|t| t == "reply-two") && got.iter().any(|t| t == "reply-three"), "the turns after the save: {attach}");
+    assert!(!got.iter().any(|t| t == "reply-one"), "what the save already holds is not sent again: {attach}");
+    assert_eq!(attach["partial"], false, "{attach}");
+    assert_eq!(attach["through"], serde_json::to_value(&through).unwrap(), "the answer names the reach it continues from: {attach}");
+    // Each replayed event says where it sits, so a window that saves while replaying can say how far its view goes.
+    let two = attach["events"].as_array().unwrap().iter().find(|e| e["update"]["content"]["text"] == "reply-two").unwrap();
+    assert!(two["_pt"]["n"].as_u64().is_some(), "a point on the replayed event: {two}");
+
+    // A window that reads the session's own history file gets no such turns from the ring (they are in the file).
+    let (events, covered, _, used) = a.state.mesh.code_catch_up(&s.id, true, false);
+    assert!(used.is_none());
+    assert!(covered);
+    assert!(!events.iter().any(|e| e["event"]["update"]["content"]["text"] == "reply-two"), "legacy catch-up: only the turn in progress");
+    let (events, _, _, used) = a.state.mesh.code_catch_up(&s.id, true, true);
+    assert_eq!(used, Some(through.clone()), "the reach the events continue from");
+    assert!(events.iter().any(|e| e["event"]["update"]["content"]["text"] == "reply-three"));
+
+    // An older save, with no reach: the old answer, nothing after the last finished turn.
+    save_code_transcript(&a.state, s.id.clone(), "{\"v\":1,\"entries\":[],\"toolCalls\":{}}".into()).await.unwrap();
+    let attach = code_attach(&b.state, s.id.clone(), None, None).await.unwrap();
+    assert!(!texts(&attach).iter().any(|t| t == "reply-two"), "a save without a reach behaves as before: {attach}");
+}
+
 /// pb-20261111-22: SIGKILL on a TEST instance — the mid-turn flag outlives a hard kill of the
 /// process that wrote it, and a relaunch lists exactly the sessions that were mid-turn.
 #[test]
@@ -3968,7 +5361,7 @@ fn sigkill_on_a_test_instance_leaves_mid_turn_flags_for_the_relaunch() {
         eprintln!("skipped: no python3");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("pb-resume-sigkill-{}", crate::db::new_id()));
+    let dir = crate::test_support::TestDir::new("pb", "resume-sigkill");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("db.sqlite");
     let mid = {
@@ -4039,6 +5432,7 @@ async fn resume_apply_unchecked_clears_the_flag_without_any_prompt() {
     a.state
         .db
         .upsert_model(&crate::db::Model {
+            params_error: None,
             id: "test-model".into(),
             provider_id: "mock".into(),
             model_id: "test-model".into(),
@@ -4098,6 +5492,7 @@ async fn resume_guards_skip_live_sessions_and_send_each_checked_once() {
     a.state
         .db
         .upsert_model(&crate::db::Model {
+            params_error: None,
             id: "test-model".into(),
             provider_id: "mock".into(),
             model_id: "test-model".into(),
@@ -4197,6 +5592,7 @@ async fn resume_apply_checked_sends_exactly_one_fixed_continue_prompt() {
     a.state
         .db
         .upsert_model(&crate::db::Model {
+            params_error: None,
             id: "test-model".into(),
             provider_id: "mock".into(),
             model_id: "test-model".into(),
@@ -4258,6 +5654,7 @@ async fn dropped_peer_messages_notify_each_sender_with_id_and_reason() {
     n.state
         .db
         .upsert_model(&crate::db::Model {
+            params_error: None,
             id: "test-model".into(),
             provider_id: "mock".into(),
             model_id: "test-model".into(),
@@ -4335,6 +5732,7 @@ fn seed_mock_model(n: &Node) {
     n.state
         .db
         .upsert_model(&crate::db::Model {
+            params_error: None,
             id: "test-model".into(),
             provider_id: "mock".into(),
             model_id: "test-model".into(),
@@ -4435,9 +5833,10 @@ async fn a_dropped_queue_tells_its_senders() {
         },
     );
     // The notice runs on its own thread (the agent's runtime is going away with the loop):
-    // poll for it rather than racing it.
+    // poll for it rather than racing it. 30s, not 5: a timeout only bounds a failure, and the pre-push
+    // gate runs this beside other builds (pb-20261203-10).
     let mut woke = false;
-    for _ in 0..100 {
+    for _ in 0..600 {
         woke = n.events.lock().unwrap().iter().any(|(name, p)| {
             *name == code::acp::EVENT
                 && p["codeSessionId"].as_str() == Some(sender.id.as_str())
@@ -4492,6 +5891,111 @@ async fn a_notice_that_cannot_be_delivered_is_logged_with_its_kind() {
     assert!(lines[0].contains("kind=not_found"), "{}", lines[0]);
     assert!(lines[0].contains("sender=no-such-session") && lines[0].contains(&format!("target={}", target.id)), "{}", lines[0]);
     assert!(!log_text(&log).contains("SECRET-BODY") && !lines[0].contains("crashed"), "no message text in the log");
+}
+
+/// Every prompt the stand-in agent is handed until it has been quiet for a while, each answered as sent.
+async fn collect_prompts(rx: &mut tokio::sync::mpsc::UnboundedReceiver<code::acp::AgentCmd>) -> Vec<String> {
+    let mut texts = Vec::new();
+    while let Ok(Some(cmd)) = tokio::time::timeout(Duration::from_millis(1500), rx.recv()).await {
+        if let code::acp::AgentCmd::Prompt { msg, reply, .. } = cmd {
+            reply.unwrap().send(Ok(code::acp::Delivery::Sent)).unwrap();
+            texts.push(msg.text);
+        }
+    }
+    texts
+}
+
+/// pb-20261205-25 (advisor): a dropped message that was itself a notice, by id or by text (raw or
+/// wrapped), is not answered with a drop notice; an ordinary one after them still is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_notice_is_never_answered_with_a_drop_notice() {
+    let n = node("alpha-drop-of-notice");
+    let nid = n.state.mesh.node_id().to_owned();
+    let (failing, sender, mut rx) = delivery_pair(&n);
+    let origin = format!("agent:{nid}:{}", sender.id);
+    let tag_json = format!("{} {{\"type\":\"{}\"}}", turn_failure::NOTICE_TAG, turn_failure::NOTICE_TAG);
+    n.state.turn_notices.mark_notice("skip-by-id");
+    let queued = |id: &str, preview: String| code::acp::QueuedAgentMessage { message_id: id.into(), preview, origin: origin.clone() };
+    let dropped = vec![
+        queued("skip-by-id", "an ordinary looking preview".into()),
+        queued("skip-by-text", tag_json.clone()),
+        queued("skip-wrapped", agent_messaging::peer_prompt_text("Worker", "sess-1", "LT02", "node-a", &tag_json)),
+        queued("keep-me", "hello".into()),
+    ];
+    let (_, texts) = tokio::join!(crate::tell_senders_of_dropped(&n.state, &failing.id, dropped, "the agent crashed"), collect_prompts(&mut rx));
+    assert_eq!(texts.len(), 1, "only the ordinary message is answered: {texts:?}");
+    assert!(texts[0].contains("keep-me"), "{texts:?}");
+}
+
+/// pb-20261205-25 (advisor): drop notices and turn-failure notices share ONE budget per (failing
+/// session, sender) pair: three notices, then the single suppression line, then nothing, whichever
+/// kind comes next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drop_notices_are_capped_per_pair_and_share_the_turn_failure_budget() {
+    let n = node("alpha-drop-cap");
+    let nid = n.state.mesh.node_id().to_owned();
+    let (failing, sender, mut rx) = delivery_pair(&n);
+    let origin = format!("agent:{nid}:{}", sender.id);
+    let cap = turn_failure::RATE_MAX as usize;
+    let dropped: Vec<_> = (0..cap + 2)
+        .map(|i| code::acp::QueuedAgentMessage { message_id: format!("drop-{i}"), preview: "hello".into(), origin: origin.clone() })
+        .collect();
+    let (_, texts) = tokio::join!(crate::tell_senders_of_dropped(&n.state, &failing.id, dropped, "the agent crashed"), collect_prompts(&mut rx));
+    assert_eq!(texts.len(), cap + 1, "{texts:?}");
+    for (i, t) in texts.iter().take(cap).enumerate() {
+        assert!(t.contains(&format!("drop-{i}")) && !t.contains("suppressed"), "{t}");
+    }
+    assert!(texts[cap].contains("are suppressed for"), "the next is the suppression line: {}", texts[cap]);
+    // The budget is spent: a turn-failure notice to the same pair sends nothing either.
+    let ended = turn_failure::TurnEnded {
+        session_id: failing.id.clone(),
+        turn_id: "t1".into(),
+        outcome: "error",
+        messages: vec![turn_failure::TurnMessage { id: "late".into(), origin: origin.clone(), text: "do it".into() }],
+        tool_calls: 0,
+        failure: Some(turn_failure::Failure { kind: "crash".into(), resets_at: None }),
+    };
+    let (_, texts) = tokio::join!(crate::notify_turn_failure(&n.state, ended), collect_prompts(&mut rx));
+    assert!(texts.is_empty(), "a spent pair stays silent for the other kind too: {texts:?}");
+}
+
+/// pb-20261205-25: a session whose turns keep failing tells one sender a few times, then once that
+/// further notices are suppressed, then nothing, through the real notify path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_failure_notices_to_one_sender_are_capped_then_one_suppression_line_then_silence() {
+    let n = node("alpha-notice-cap");
+    let nid = n.state.mesh.node_id().to_owned();
+    let (failing, sender, mut rx) = delivery_pair(&n);
+    let ended = |i: usize| turn_failure::TurnEnded {
+        session_id: failing.id.clone(),
+        turn_id: format!("t{i}"),
+        outcome: "error",
+        messages: vec![turn_failure::TurnMessage { id: format!("m{i}"), origin: format!("agent:{nid}:{}", sender.id), text: "do it".into() }],
+        tool_calls: 0,
+        failure: Some(turn_failure::Failure { kind: "crash".into(), resets_at: None }),
+    };
+    let mut got: Vec<Option<String>> = Vec::new();
+    for i in 0..turn_failure::RATE_MAX as usize + 3 {
+        let wait = Duration::from_secs(if i <= turn_failure::RATE_MAX as usize { 10 } else { 1 });
+        let (_, text) = tokio::join!(crate::notify_turn_failure(&n.state, ended(i)), async {
+            match tokio::time::timeout(wait, rx.recv()).await {
+                Ok(Some(code::acp::AgentCmd::Prompt { msg, reply, .. })) => {
+                    reply.unwrap().send(Ok(code::acp::Delivery::Sent)).unwrap();
+                    Some(msg.text)
+                }
+                _ => None,
+            }
+        });
+        got.push(text);
+    }
+    let cap = turn_failure::RATE_MAX as usize;
+    for (i, t) in got.iter().take(cap).enumerate() {
+        let t = t.as_deref().unwrap_or_else(|| panic!("notice {i} was not sent"));
+        assert!(t.contains(turn_failure::NOTICE_TAG) && !t.contains("suppressed"), "{t}");
+    }
+    let line = got[cap].as_deref().expect("the first notice over the cap is the suppression line");
+    assert!(line.contains(turn_failure::NOTICE_TAG) && line.contains("are suppressed for"), "{line}");
+    assert!(got[cap + 1..].iter().all(Option::is_none), "nothing is sent after the suppression line: {got:?}");
 }
 
 /// pb-20261107-30 (advisor condition 2, NO LOOP): once the quit guard is set, deliveries to
@@ -5448,6 +6952,12 @@ async fn the_coordinator_fills_a_pool_and_releases_workers() {
     // The workers don't count toward the coordinator's 5-per-creator cap.
     assert_eq!(a.state.db.count_created_by(&coord.id).unwrap(), 2);
     assert_eq!(teams::dispatched_by(&a.state, &coord.id), 2);
+    // pb-20261204-15: a successor is no way around the team rule: a team member (coordinator or worker) still
+    // can't create ad-hoc sessions, successor or not, and the dispatch accounting is unchanged.
+    let err = create_agent_session_for(&a.state, &coord.id, &cwd, "x", None, None, None, Some("successor")).await.unwrap_err().to_string();
+    assert!(err.contains("must dispatch workers through dispatch_item"), "{err}");
+    assert_eq!(a.state.db.count_created_by(&coord.id).unwrap(), 2);
+    assert_eq!(teams::dispatched_by(&a.state, &coord.id), 2);
     // A dispatched worker (active team member) can't create ad-hoc sessions.
     let err = create_agent_session(&a.state, &s1, &cwd, "x", None, None, None).await.unwrap_err().to_string();
     assert!(err.contains("dispatch_item") && err.contains("raise the blocker"), "{err}");
@@ -5477,6 +6987,89 @@ async fn the_coordinator_fills_a_pool_and_releases_workers() {
     assert!(call(&s1, "item_list", json!({})).await.unwrap_err().to_string().contains("not on a live team"));
     call(&coord.id, "dispatch_item", json!({ "itemId": ids[2] })).await.unwrap();
     let _ = s2;
+}
+
+/// Lanes: each lane coordinator adds, changes, dispatches and releases only its own lane's items, into its own
+/// lane's pool; the other lane's coordinator is refused on every fenced tool, and reads stay team-wide.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lane_coordinators_are_fenced_to_their_own_lane() {
+    let a = node("alpha-lanes");
+    let p = a.dir.join("proj");
+    repo(&p);
+    let cwd = p.to_string_lossy().into_owned();
+    let mk = |agent: &str| a.state.db.create_code_session(&cwd, None, agent, "default").unwrap();
+    let (ca, cb) = (mk("opencode"), mk("opencode"));
+    // The built-in tiered desk, copied so its worker seats carry the user's acknowledgement.
+    let builtin = teams::list_team_templates(&a.state).await.unwrap().into_iter().find(|t| t.id == "builtin-tiered-desk").unwrap();
+    let mut value = serde_json::to_value(&builtin).unwrap();
+    for s in value["seats"].as_array_mut().unwrap() {
+        if s["seat"].as_str().unwrap().starts_with("workers-") {
+            s["count"] = json!(1);
+            s["agent"] = json!("patchbay");
+            s["model"] = json!(null);
+            s["choices"] = json!([]);
+            s["allowUnasked"] = json!(true);
+        }
+    }
+    value["id"] = json!(null);
+    value["name"] = json!("lanes");
+    let tpl = teams::save_template(&a.state, serde_json::from_value(value).unwrap()).await.unwrap();
+    let team = teams::create_team(
+        &a.state,
+        serde_json::from_value(json!({
+            "templateId": tpl.id, "slug": "l", "idPrefix": "L", "cwd": cwd, "worktreeRoot": p.join("trees").to_string_lossy(),
+            "exportDir": a.dir.join("out").to_string_lossy(),
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    teams::team_attach(&a.state, team.id.clone(), ca.id.clone(), "coordinator-a".into()).await.unwrap();
+    teams::team_attach(&a.state, team.id.clone(), cb.id.clone(), "coordinator-b".into()).await.unwrap();
+    let call = |s: &str, tool: &str, args: Value| {
+        let state = a.state.clone();
+        let (s, tool) = (s.to_owned(), tool.to_owned());
+        async move { teams::call_tool(&state, &s, &tool, &args).await }
+    };
+    let ia = call(&ca.id, "item_add", json!({ "title": "in a" })).await.unwrap();
+    let ib = call(&cb.id, "item_add", json!({ "title": "in b" })).await.unwrap();
+    let (ia, ib) = (ia["id"].as_str().unwrap().to_owned(), ib["id"].as_str().unwrap().to_owned());
+    assert_eq!(call(&ca.id, "item_get", json!({ "itemId": ia })).await.unwrap()["item"]["lane"], "a");
+
+    // B's coordinator can read A's item but not change, note, ask about, dispatch or hand it off.
+    assert!(call(&cb.id, "item_get", json!({ "itemId": ia })).await.is_ok());
+    assert_eq!(call(&cb.id, "item_list", json!({})).await.unwrap().as_array().unwrap().len(), 2);
+    for (tool, args) in [
+        ("item_set", json!({ "itemId": ia, "severity": "high" })),
+        ("item_note", json!({ "itemId": ia, "text": "mine" })),
+        ("decision_open", json!({ "itemId": ia, "question": "q?", "class": "human" })),
+        ("dispatch_item", json!({ "itemId": ia })),
+    ] {
+        let err = call(&cb.id, tool, args).await.unwrap_err().to_string();
+        assert!(err.contains("lane a") && err.contains("lane b"), "{tool}: {err}");
+    }
+    // Nor may it assign its own item to a member of another lane.
+    let err = call(&cb.id, "item_set", json!({ "itemId": ib, "assignee": ca.id })).await.unwrap_err().to_string();
+    assert!(err.contains("not in lane b"), "{err}");
+    // A's coordinator can't borrow B's worker seat, even by naming it.
+    let err = call(&ca.id, "dispatch_item", json!({ "itemId": ia, "seat": "workers-b" })).await.unwrap_err().to_string();
+    assert!(err.contains("not a worker seat for this item's lane"), "{err}");
+
+    // Each lane dispatches into its own pool.
+    let wa = call(&ca.id, "dispatch_item", json!({ "itemId": ia })).await.unwrap()["sessionId"].as_str().unwrap().to_owned();
+    let wb = call(&cb.id, "dispatch_item", json!({ "itemId": ib })).await.unwrap()["sessionId"].as_str().unwrap().to_owned();
+    let seat_of = |s: &str| {
+        let t = rusqlite::Connection::open(a.state.data_dir.join("teams.db")).unwrap();
+        t.query_row("SELECT seat FROM members WHERE session_id = ?1", [s], |r| r.get::<_, String>(0)).unwrap()
+    };
+    assert_eq!((seat_of(&wa).as_str(), seat_of(&wb).as_str()), ("workers-a", "workers-b"));
+
+    // B's coordinator can't release A's worker, even once A's item is finished.
+    call(&ca.id, "item_set", json!({ "itemId": ia, "status": "awaiting-review" })).await.unwrap();
+    let err = call(&cb.id, "member_release", json!({ "sessionId": wa })).await.unwrap_err().to_string();
+    assert!(err.contains("lane a") && err.contains("lane b"), "{err}");
+    call(&ca.id, "member_release", json!({ "sessionId": wa })).await.unwrap();
 }
 
 #[cfg(unix)]
@@ -5647,6 +7240,28 @@ async fn worker_move_refused_before_stopping_or_packaging() {
     assert!(!a.state.code.is_moving(&session.id), "refusal must not mark the session moving");
     assert!(rx.try_recv().is_err(), "refusal must not request a queue drain or shutdown");
     assert!(!a.events.lock().unwrap()[events_before..].iter().any(|(_, value)| value.to_string().contains("queueDropped")), "refusal must not drop queued prompts");
+}
+
+/// pb-20261124-09: the destination of a take-over recognises a worker the origin recorded, from the synced row
+/// alone (no local provenance, no teams.db): it is a worker, so it never gets a fresh-start claim. A session
+/// the origin did not record as a worker is still ordinary there.
+#[test]
+fn a_taken_over_worker_is_recognised_from_synced_provenance() {
+    use crate::mesh::sync;
+    let a = node("takeover-origin");
+    let b = node("takeover-dest");
+    let worker = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "patchbay", "default").unwrap();
+    let plain = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "patchbay", "default").unwrap();
+    a.state.db.record_worker_provenance(&worker.id).unwrap();
+    let vv = b.state.db.with_conn(|c| sync::version_vector(c)).unwrap();
+    let ops = a.state.db.with_conn(|c| sync::ops_since(c, &vv, 10_000)).unwrap().ops;
+    b.state.db.with_conn(|c| sync::apply(c, &ops, &())).unwrap();
+    let (w, p) = (b.state.db.get_code_session(&worker.id).unwrap().unwrap(), b.state.db.get_code_session(&plain.id).unwrap().unwrap());
+    assert_eq!(b.state.db.worker_provenance_claimed(&worker.id).unwrap(), None, "no local provenance on the destination");
+    assert!(!b.state.data_dir.join("teams.db").exists());
+    let err = teams::claim_fresh_worker_start(&b.state.data_dir, &b.state.db, &b.state.code, &w, false).unwrap_err();
+    assert!(err.to_string().contains("fresh"), "recognised as a worker: {err:#}");
+    assert!(teams::claim_fresh_worker_start(&b.state.data_dir, &b.state.db, &b.state.code, &p, false).is_ok(), "an unrecorded session stays ordinary");
 }
 
 #[test]
@@ -6029,9 +7644,9 @@ async fn restart_member_failure_rollback_leaves_one_live_session() {
     let s1 = w1["sessionId"].as_str().unwrap().to_owned();
 
     // Trigger failure during start_agent in restart
-    crate::teams::FAIL_START_AGENT.store(true, std::sync::atomic::Ordering::SeqCst);
+    let failing = crate::teams::fail_start_agent_in(&a.state.data_dir);
     let err = teams::team_restart_member(&a.state, team.id.clone(), s1.clone()).await.unwrap_err();
-    crate::teams::FAIL_START_AGENT.store(false, std::sync::atomic::Ordering::SeqCst);
+    drop(failing);
     assert!(err.0.contains("simulated start_agent failure"), "{err:?}");
 
     // Rollback checks:
@@ -6057,7 +7672,7 @@ async fn restart_member_failure_rollback_leaves_one_live_session() {
 async fn dispatch_item_temp_project_keeps_codex_worker_read_only_with_hint_note() {
     let id = db::new_id();
     // System temp (unix often `/tmp` → `/private/tmp` on macOS; Windows `%TEMP%`).
-    let proj = std::env::temp_dir().join(format!("pb-f2-dispatch-{id}"));
+    let proj = crate::test_support::TestDir::new("pb", &format!("f2-dispatch-{id}"));
     let _ = std::fs::remove_dir_all(&proj);
     repo(&proj);
     let canon = proj.canonicalize().unwrap();
@@ -6313,8 +7928,8 @@ async fn a_remote_view_of_a_stopped_session_follows_the_process_its_first_send_s
 
     // B's first send starts it on A and delivers the text.
     let agent = tokio::spawn(async move {
-        let (_, mut rx) = tokio::time::timeout(Duration::from_secs(5), started.recv()).await.expect("no process started").unwrap();
-        match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("no prompt").unwrap() {
+        let (_, mut rx) = tokio::time::timeout(Duration::from_secs(30), started.recv()).await.expect("no process started").unwrap();
+        match tokio::time::timeout(Duration::from_secs(30), rx.recv()).await.expect("no prompt").unwrap() {
             AgentCmd::Prompt { msg, reply, .. } => {
                 assert_eq!(msg.text, "first send");
                 if let Some(reply) = reply {
@@ -6399,6 +8014,66 @@ async fn a_mesh_permission_answer_is_bound_to_its_session() {
     assert!(a.state.code.pending.lock().unwrap().contains_key("human"));
 }
 
+/// pb-20261202-19: the local commands (the window, a browser paired with this computer) bind an answer
+/// to its session like the mesh does: another session's id, or none, is an error and the request or card
+/// stays open; the owning session's id answers it. Through the web API too.
+#[tokio::test]
+async fn local_answers_are_bound_to_their_session() {
+    let a = node("alpha-bind");
+    let mk = || a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "grok", "default").unwrap().id;
+    let (owner, other) = (mk(), mk());
+    let (ptx, mut prx) = tokio::sync::oneshot::channel();
+    a.state.code.pending.lock().unwrap().insert(
+        "perm".into(),
+        code::acp::PendingPermission { session_id: owner.clone(), target_session_id: None, local_human_only: false, offered: vec!["allow".into()], tx: ptx },
+    );
+    let (qtx, mut qrx) = tokio::sync::oneshot::channel();
+    a.state.code.questions.lock().unwrap().insert("card".into(), (owner.clone(), qtx));
+    let chans: crate::api::ChanFactory = Arc::new(|_| None);
+    for caller in [crate::api::Caller::Desktop, crate::api::Caller::Web] {
+        for args in [json!({ "requestId": "perm", "optionId": "allow" }), json!({ "requestId": "perm", "optionId": "allow", "id": other })] {
+            let err = crate::api::call(&a.state, caller, "code_permission_respond", args.clone(), &chans).await.unwrap_err();
+            assert!(err.0.contains("name its session") || err.0.contains("does not own"), "{caller:?} {args}: {}", err.0);
+            assert!(prx.try_recv().is_err(), "{caller:?} {args}: answered");
+            assert!(a.state.code.pending.lock().unwrap().contains_key("perm"), "{caller:?} {args}: no longer pending");
+        }
+        for args in [json!({ "requestId": "card", "answers": [] }), json!({ "requestId": "card", "answers": [], "id": other })] {
+            let err = crate::api::call(&a.state, caller, "code_question_respond", args.clone(), &chans).await.unwrap_err();
+            assert!(err.0.contains("name its session") || err.0.contains("does not own"), "{caller:?} {args}: {}", err.0);
+            assert!(qrx.try_recv().is_err(), "{caller:?} {args}: answered");
+            assert!(a.state.code.questions.lock().unwrap().contains_key("card"), "{caller:?} {args}: no longer open");
+        }
+    }
+    // The owning session's id answers them, for the window and for a browser alike.
+    crate::api::call(&a.state, crate::api::Caller::Web, "code_permission_respond", json!({ "requestId": "perm", "optionId": "allow", "id": owner }), &chans).await.unwrap();
+    assert_eq!(prx.await.unwrap(), Some("allow".to_owned()));
+    crate::api::call(&a.state, crate::api::Caller::Desktop, "code_question_respond", json!({ "requestId": "card", "answers": [], "id": owner }), &chans).await.unwrap();
+    assert!(qrx.await.is_ok());
+}
+
+/// pb-20261202-20: a local-human-only confirmation is refused for a mesh answer by `respond_permission`
+/// itself, whichever way the answer arrives, and the local human's answer (with its session) still works.
+#[tokio::test]
+async fn a_local_human_confirmation_is_refused_to_the_mesh_inside_respond_permission() {
+    let a = node("alpha-human");
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    a.state.code.pending.lock().unwrap().insert(
+        "human".into(),
+        code::acp::PendingPermission { session_id: "owner".into(), target_session_id: None, local_human_only: true, offered: vec!["allow".into()], tx },
+    );
+    // The handler no longer checks first: the manager is what refuses, and says why.
+    let rpc = MeshRpc { state: a.state.clone() };
+    let err = mesh::RpcHandler::call(&rpc, "peer".into(), "code.permission".into(), json!({ "id": "owner", "requestId": "human", "optionId": "allow" }))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("answered on its local host"), "{err}");
+    let err = a.state.code.respond_permission("human", Some("allow".into()), "owner", code::Answerer::Mesh).unwrap_err();
+    assert!(err.to_string().contains("answered on its local host"), "{err}");
+    assert!(rx.try_recv().is_err() && a.state.code.pending.lock().unwrap().contains_key("human"));
+    a.state.code.respond_permission("human", Some("allow".into()), "owner", code::Answerer::Local).unwrap();
+    assert_eq!(rx.await.unwrap(), Some("allow".to_owned()));
+}
+
 /// pb-20261121-01: a turn cancelled with a card open ends with no failure, so its senders would
 /// hear nothing. The cancel's reason becomes the failure kind, once; a turn that ended any other
 /// way drops a note left for it, so a later cancel is never blamed for an older reason.
@@ -6469,4 +8144,1806 @@ async fn a_mesh_question_answer_is_bound_to_its_session() {
     answer(json!({ "id": "owner", "requestId": "card", "answers": [] })).await.unwrap();
     assert!(rx.await.is_ok(), "the owner's answer reaches the card");
     assert!(!a.state.code.questions.lock().unwrap().contains_key("card"));
+}
+
+/// pb-20261206-01: a provider that sessions run on is not deleted, and a session whose model is gone can be re-pointed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_in_use_stays_and_a_session_with_a_missing_model_can_pick_another() {
+    let a = node("alpha-orphan");
+    let model = |id: &str, provider: &str| db::Model {
+        id: id.into(),
+        provider_id: provider.into(),
+        model_id: id.into(),
+        display_name: id.into(),
+        vision: false,
+        context_window: None,
+        params: Default::default(),
+        params_error: None,
+    };
+    for p in ["prov-a", "prov-b"] {
+        let input = ProviderInput {
+            id: Some(p.into()),
+            name: p.into(),
+            kind: db::ProviderKind::Anthropic,
+            base_url: "https://example.invalid".into(),
+            api_key: None,
+            auth_mode: Default::default(),
+            claude_config_dir: None,
+            grok_home: None,
+            gemini_home: None,
+        };
+        save_provider(&a.state, input).await.unwrap();
+    }
+    a.state.db.upsert_model(&model("m-a", "prov-a")).unwrap();
+    a.state.db.upsert_model(&model("m-b", "prov-b")).unwrap();
+    let live = a.state.db.create_code_session("/tmp/orphan", Some("m-a"), "patchbay", "default").unwrap();
+    let err = delete_provider(&a.state, "prov-a".into()).await.unwrap_err().0;
+    assert!(err.contains("1 session (0 archived)"), "{err}");
+    assert!(a.state.db.get_model("m-a").unwrap().is_some(), "the model stays");
+    // A session already orphaned (model missing, agent not running) can still pick any catalog model.
+    let orphan = a.state.db.create_code_session("/tmp/orphan", Some("gone"), "patchbay", "default").unwrap();
+    code_set_model(&a.state, orphan.id.clone(), "pb-m-b".into()).await.unwrap();
+    assert_eq!(a.state.db.get_code_session(&orphan.id).unwrap().unwrap().model_ref.as_deref(), Some("m-b"));
+    let bad = code_set_model(&a.state, orphan.id.clone(), "pb-nope".into()).await.unwrap_err().0;
+    assert!(bad.contains("unknown model"), "{bad}");
+    // Same for a session that never had a model.
+    let empty = a.state.db.create_code_session("/tmp/orphan", None, "patchbay", "default").unwrap();
+    code_set_model(&a.state, empty.id.clone(), "pb-m-a".into()).await.unwrap();
+    assert_eq!(a.state.db.get_code_session(&empty.id).unwrap().unwrap().model_ref.as_deref(), Some("m-a"));
+    assert_eq!(a.state.db.get_code_session(&live.id).unwrap().unwrap().model_ref.as_deref(), Some("m-a"));
+}
+
+/// pb-20261203-25: a provider command that cannot remove a key from the keychain fails and changes nothing else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn provider_commands_fail_cleanly_when_the_keychain_will_not_let_go_of_a_key() {
+    use crate::secret_vault::fail_vault_writes_on_this_thread as fail;
+    crate::providers::set_keyring_scope(Some("pb-test".into())).unwrap();
+    let a = node("alpha-kc");
+    let input = |name: &str, key: Option<&str>| ProviderInput {
+        id: Some("prov-kc".into()),
+        name: name.into(),
+        kind: db::ProviderKind::Anthropic,
+        base_url: "https://example.invalid".into(),
+        api_key: key.map(str::to_owned),
+        auth_mode: Default::default(),
+        claude_config_dir: None,
+        grok_home: None,
+        gemini_home: None,
+    };
+    save_provider(&a.state, input("first", Some("sk-kc-key"))).await.unwrap();
+    assert_eq!(crate::providers::load_key("prov-kc", None).as_deref(), Some("sk-kc-key"));
+    // Clearing the key while the keychain refuses: an error, the key stays, the provider keeps its old name.
+    fail(true);
+    let err = save_provider(&a.state, input("second", Some(""))).await.unwrap_err().0;
+    let del = delete_provider(&a.state, "prov-kc".into()).await.unwrap_err().0;
+    fail(false);
+    assert!(err.starts_with("could not remove from the keychain"), "{err}");
+    assert!(del.starts_with("could not remove from the keychain"), "{del}");
+    assert!(!err.contains("sk-kc") && !del.contains("sk-kc"));
+    let kept = a.state.db.get_provider("prov-kc").unwrap().unwrap().0;
+    assert_eq!(kept.name, "first", "a failed removal leaves the saved settings as they were");
+    assert_eq!(crate::providers::load_key("prov-kc", None).as_deref(), Some("sk-kc-key"), "the key is still there");
+    // The keychain back: the same commands go through.
+    save_provider(&a.state, input("second", Some(""))).await.unwrap();
+    assert_eq!(crate::providers::load_key("prov-kc", None), None);
+    delete_provider(&a.state, "prov-kc".into()).await.unwrap();
+    assert!(a.state.db.get_provider("prov-kc").unwrap().is_none());
+}
+
+/// pb-20261204-07: a test's simulated `start_agent` failure belongs to its own state. It used to be a
+/// process-wide flag, so it also failed another parallel test's start ("simulated start_agent failure").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_simulated_start_failure_is_scoped_to_its_own_state() {
+    let (a, b) = (node("alpha-failstart"), node("bravo-failstart"));
+    let session = |n: &Node| {
+        let p = n.dir.join("proj");
+        repo(&p);
+        n.state.db.create_code_session(&p.to_string_lossy(), None, "grok", "default").unwrap().id
+    };
+    let (sa, sb) = (session(&a), session(&b));
+    let simulated = |r: &anyhow::Result<()>| format!("{r:?}").contains("simulated start_agent failure");
+    {
+        let _a_fails = crate::teams::fail_start_agent_in(&a.state.data_dir);
+        let ra = crate::teams::start_agent(&a.state, &sa).await;
+        assert!(simulated(&ra), "the state that asked for it fails: {ra:?}");
+        let rb = crate::teams::start_agent(&b.state, &sb).await;
+        assert!(!simulated(&rb), "another state's start is not failed by it: {rb:?}");
+    }
+    let ra = crate::teams::start_agent(&a.state, &sa).await;
+    assert!(!simulated(&ra), "the failure ends with its guard: {ra:?}");
+}
+
+/// pb-20261204-15: `purpose: "successor"` is a desk's replacement for itself. It is outside the cap of
+/// live children, but only ONE unarchived successor may exist per creator (running or not); it is an
+/// ordinary depth-1 child otherwise; an unknown purpose is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_successor_is_outside_the_cap_but_only_one_may_exist() {
+    let a = node("alpha-successor");
+    let an = a.state.mesh.node_id().to_owned();
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let sa = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx_a = a.state.code.attach_test_agent(&sa.id);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let k = kept.clone();
+    tokio::spawn(async move {
+        while let Some((id, mut rx)) = started.recv().await {
+            take_agent_message(&mut rx).await;
+            k.lock().unwrap().push((id, rx));
+        }
+    });
+    let make = |purpose: Option<&'static str>| {
+        let (state, id, cwd) = (&a.state, sa.id.clone(), cwd.clone());
+        async move { create_agent_session_for(state, &id, &cwd, "x", None, None, None, purpose).await }
+    };
+    let sid = |v: &serde_json::Value| v["sessionId"].as_str().unwrap().to_owned();
+
+    let mut ids = Vec::new();
+    for _ in 0..MAX_CREATED_SESSIONS {
+        ids.push(sid(&make(None).await.unwrap()));
+    }
+    let err = make(None).await.unwrap_err().to_string();
+    assert!(err.contains("at most"), "a normal create is refused at the cap: {err}");
+
+    // An unknown purpose is refused, and nothing is created.
+    let before = a.state.db.count_created_by(&sa.id).unwrap();
+    let err = make(Some("heir")).await.unwrap_err().to_string();
+    assert!(err.contains("unknown purpose"), "{err}");
+    assert_eq!(a.state.db.count_created_by(&sa.id).unwrap(), before);
+
+    // At five live children a successor still succeeds, once. Its creator is on record, and it is not counted.
+    let made = make(Some("successor")).await.unwrap();
+    assert_eq!(made["purpose"], "successor");
+    let succ = sid(&made);
+    let row = a.state.db.get_code_session(&succ).unwrap().unwrap();
+    assert_eq!(row.created_by.as_deref(), Some(sa.id.as_str()), "created_by is still set");
+    assert!(a.state.db.is_successor(&succ).unwrap() && !a.state.db.is_successor(&ids[0]).unwrap());
+    assert!(a.state.code.is_running(&succ));
+    assert_eq!(live_created_count(&a.state, &sa.id).unwrap(), MAX_CREATED_SESSIONS, "the successor does not count");
+    let err = make(Some("successor")).await.unwrap_err().to_string();
+    assert!(err.contains("only one successor running alongside it"), "{err}");
+    assert!(make(None).await.is_err(), "and the successor opened no normal slot");
+
+    // The limit is about unarchived successors, not running ones: a stopped one still holds it.
+    kept.lock().unwrap().retain(|(id, _)| id != &succ);
+    assert!(!a.state.code.is_running(&succ));
+    assert!(make(Some("successor")).await.is_err(), "a stopped successor still holds the limit");
+    // Waking it with the creator at its cap is allowed: it never counted.
+    let r = send_agent_message(&a.state, &an, &sa.id, &succ, "wake up").await.unwrap();
+    assert_eq!(r["accepted"], true, "{r}");
+    assert!(a.state.code.is_running(&succ), "a successor is woken past the cap");
+
+    // Archiving a normal child frees a normal slot (and only a normal one).
+    a.state.db.set_code_session_archived(&ids[0], true).unwrap();
+    ids.push(sid(&make(None).await.unwrap()));
+    assert!(make(None).await.is_err(), "full again");
+    assert!(make(Some("successor")).await.is_err(), "that did not free the successor limit");
+
+    // Depth is unchanged: a successor is depth 1, so it may create; its child may not.
+    let own = create_agent_session(&a.state, &succ, &cwd, "x", None, None, None).await.unwrap();
+    let grand = a.state.db.create_code_session(&cwd, None, "grok", "auto").unwrap();
+    a.state.db.set_code_session_created_by(&grand.id, &sid(&own)).unwrap();
+    let err = create_agent_session(&a.state, &grand.id, &cwd, "x", None, None, None).await.unwrap_err();
+    assert!(err.to_string().contains("depth"), "{err}");
+
+    // Archiving the successor frees the limit: a new one fits at the same time as five live children.
+    a.state.db.set_code_session_archived(&succ, true).unwrap();
+    let next = sid(&make(Some("successor")).await.unwrap());
+    assert_ne!(next, succ);
+    // Restoring the old successor while the new one is unarchived is refused (it would make two).
+    let err = crate::archive_code_session(&a.state, &succ, false).await.unwrap_err().to_string();
+    assert!(err.contains("only one successor running alongside it"), "{err}");
+    assert!(a.state.db.get_code_session(&succ).unwrap().unwrap().archived_at.is_some(), "still archived");
+    assert_eq!(live_created_count(&a.state, &sa.id).unwrap(), MAX_CREATED_SESSIONS);
+}
+
+/// pb-20261204-15 (multi-hop): a lineage is a desk and its successors; at most 2 are unarchived at once.
+/// A successor can name its own only after its predecessor is archived; restoring a member that would make
+/// 3 is refused; only effective depth 0 (a successor adds no hop) may name one; concurrent creates serialise.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_successor_lineage_holds_two_unarchived_desks_and_only_depth_zero_names_one() {
+    let a = node("alpha-lineage");
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let d = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    a.state.db.set_code_session_title(&d.id, "desk D", true).unwrap();
+    let _rx_d = a.state.code.attach_test_agent(&d.id);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let k = kept.clone();
+    tokio::spawn(async move {
+        while let Some((id, mut rx)) = started.recv().await {
+            take_agent_message(&mut rx).await;
+            k.lock().unwrap().push((id, rx));
+        }
+    });
+    let sid = |v: &serde_json::Value| v["sessionId"].as_str().unwrap().to_owned();
+    let succ = |by: &str, purpose: Option<&'static str>| {
+        let (state, by, cwd) = (&a.state, by.to_owned(), cwd.clone());
+        async move { create_agent_session_for(state, &by, &cwd, "x", None, None, None, purpose).await }
+    };
+
+    // 1. D names S; S cannot name S2 while D is unarchived (naming D), and can once D is archived.
+    let s1 = sid(&succ(&d.id, Some("successor")).await.unwrap());
+    assert_eq!(a.state.db.lineage_of(&s1).unwrap().as_deref(), Some(d.id.as_str()));
+    assert_eq!(a.state.db.get_code_session(&s1).unwrap().unwrap().created_by.as_deref(), Some(d.id.as_str()));
+    let err = succ(&s1, Some("successor")).await.unwrap_err().to_string();
+    assert!(err.contains("Archive 'desk D' first") && err.contains("only one successor running alongside it"), "{err}");
+    let err = succ(&d.id, Some("successor")).await.unwrap_err().to_string();
+    assert!(err.contains("alongside it"), "D cannot name a second one either: {err}");
+    a.state.db.set_code_session_archived(&d.id, true).unwrap();
+    let s2 = sid(&succ(&s1, Some("successor")).await.unwrap());
+    assert_eq!(a.state.db.lineage_of(&s2).unwrap().as_deref(), Some(d.id.as_str()), "the lineage root is carried down");
+    assert_eq!(a.state.db.get_code_session(&s2).unwrap().unwrap().created_by.as_deref(), Some(s1.as_str()), "created_by is the immediate predecessor");
+
+    // 4. Restoring D while S and S2 are unarchived would make 3: refused.
+    let err = crate::archive_code_session(&a.state, &d.id, false).await.unwrap_err().to_string();
+    assert!(err.contains("alongside it"), "{err}");
+    assert!(a.state.db.get_code_session(&d.id).unwrap().unwrap().archived_at.is_some());
+
+    // 2. S2 is depth 0 (a successor adds no hop): its ordinary child is depth 1 and may create; that child's
+    //    child is depth 2 and may not.
+    let c1 = sid(&succ(&s2, None).await.unwrap());
+    let c2 = sid(&succ(&c1, None).await.unwrap());
+    let err = succ(&c2, None).await.unwrap_err().to_string();
+    assert!(err.contains("depth"), "{err}");
+
+    // 3. A depth-1 worker may not name a successor.
+    let err = succ(&c1, Some("successor")).await.unwrap_err().to_string();
+    assert!(err.contains("only a desk started by a person can name a successor"), "{err}");
+
+    // Two concurrent creates in one lineage serialise: exactly one gets the slot. A deleted row counts as archived.
+    let d2 = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let (r1, r2) = tokio::join!(succ(&d2.id, Some("successor")), succ(&d2.id, Some("successor")));
+    assert_eq!(r1.is_ok() as u8 + r2.is_ok() as u8, 1, "{r1:?} {r2:?}");
+    let made = sid(r1.as_ref().or(r2.as_ref()).unwrap());
+    a.state.db.delete_code_session(&made).unwrap();
+    succ(&d2.id, Some("successor")).await.unwrap();
+}
+
+/// Remove a phone's record from `n`'s database, as if `n` had never been told about it.
+fn forget_member_for_test(n: &Node, id: &str) {
+    n.state.db.with_conn(|c| c.execute("DELETE FROM mesh_members WHERE node_id = ?1", [id])).unwrap();
+    assert!(members::get(&n.state.db, id).unwrap().is_none());
+}
+
+/// A computer that predates the observer role and scopes (`pretend_legacy`: it demands protocol version 1 from every
+/// peer) must refuse a phone that speaks version 2 (an observer) or 3 (a scoped phone) BEFORE `remote_conn` reads the
+/// record in its Hello, so the record is never stored there. The same computer WITHOUT the pretence takes the phone and
+/// stores the record, which is what gives the refusal teeth. pb-20261204-28.
+async fn legacy_gateway_refuses_a_phone_that_the_current_build_takes(a: &Node, b: &Node, p: &Phone, pid: &str, what: &str, unknown_first: bool) {
+    let bn = b.state.mesh.node_id().to_owned();
+    // Control: B as it is today takes the phone once A is gone (an observer it has never heard of is stored from its
+    // Hello; a scoped phone must already be in B's records, whose scope B reads, never the phone's claim).
+    if unknown_first {
+        forget_member_for_test(b, pid);
+    }
+    a.state.mesh.stop();
+    // B serves the phone while its own member list shows it attached directly. The bound follows the phone's retry
+    // schedule, not a sleep: each failed round backs off up to 30 s and one attempt may spend ~33 s (8 s dial, 15 s
+    // handshake step, 10 s Hello), so a loaded machine can need two rounds. `until` ends as soon as it is served.
+    let b_serves = || b.state.mesh.status()["members"].as_array().is_some_and(|ms| ms.iter().any(|m| m["nodeId"] == pid && m["state"] == "direct"));
+    until(&format!("the current build holds the {what} phone's record and serves it"), 120, || {
+        members::get(&b.state.db, pid).unwrap().is_some() && b_serves()
+    })
+    .await;
+
+    // B turns into a build that predates the role (same address: the phone knows it by it) and the phone's connection
+    // is cut, as a network change would: it dials again and is refused at the handshake, and nothing is stored.
+    b.state.mesh.pretend_legacy(&bn);
+    // (An unknown scoped phone is refused by the current build too, which reads its scope from the record it holds;
+    // so for it the record stays: only the legacy rule can then be what turns it away.)
+    if unknown_first {
+        forget_member_for_test(b, pid);
+    }
+    b.state.mesh.drop_remote(pid);
+    // The phone dials B again (after a back-off) and is turned away: wait for that, so "nothing happened" cannot
+    // be a phone that never came. Same retry schedule as above, so the same bound.
+    until(&format!("the legacy computer turns the {what} phone away"), 120, || b.state.mesh.legacy_refusals_for_test() > 0).await;
+    // Judged on B alone: the phone itself may still be served by A while A winds down under load.
+    // The old session's teardown may lag; what must never happen is a NEW one on the legacy computer.
+    until(&format!("the {what} phone's old session on B is gone"), 30, || !b_serves()).await;
+    for _ in 0..8 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!b_serves(), "the {what} phone got a session from a legacy computer");
+        if unknown_first {
+            assert!(members::get(&b.state.db, pid).unwrap().is_none(), "a legacy computer stored the {what} phone's record");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_legacy_computer_refuses_a_v2_observer_phone_before_storing_its_record() {
+    let (a, b) = (node("alpha-lo"), node("bravo-lo"));
+    link(&a, &b).await;
+    let p = online_observer(&a, &b).await;
+    let pid = p.client.node_id();
+    legacy_gateway_refuses_a_phone_that_the_current_build_takes(&a, &b, &p, &pid, "observer", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_legacy_computer_refuses_a_v3_scoped_phone_before_storing_its_record() {
+    let (a, b) = (node("alpha-ls"), node("bravo-ls"));
+    link(&a, &b).await;
+    let (p, pid) = scoped_phone(&a, "own", "own-phone").await;
+    until("B knows the scoped record", 30, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    legacy_gateway_refuses_a_phone_that_the_current_build_takes(&a, &b, &p, &pid, "scoped", false).await;
+}
+
+/// pb-20261204-25: a deleted creator leaves `created_by` dangling. The depth walk must not read that as the
+/// root: an ordinary child of a deleted creator can't create (its depth can't be checked), while a successor
+/// whose predecessor was deleted still can (the predecessor was depth 0, so the walk is exact).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_creator_fails_the_depth_walk_closed_except_for_a_successor() {
+    let a = node("alpha-depth-missing");
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let d = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx_d = a.state.code.attach_test_agent(&d.id);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let k = kept.clone();
+    tokio::spawn(async move {
+        while let Some((id, mut rx)) = started.recv().await {
+            take_agent_message(&mut rx).await;
+            k.lock().unwrap().push((id, rx));
+        }
+    });
+    let sid = |v: &serde_json::Value| v["sessionId"].as_str().unwrap().to_owned();
+    let make = |by: &str, purpose: Option<&'static str>| {
+        let (state, by, cwd) = (&a.state, by.to_owned(), cwd.clone());
+        async move { create_agent_session_for(state, &by, &cwd, "x", None, None, None, purpose).await }
+    };
+
+    // Control: an intact depth-1 child may create (its child is depth 2); a successor of the same desk too.
+    let child = sid(&make(&d.id, None).await.unwrap());
+    let succ = sid(&make(&d.id, Some("successor")).await.unwrap());
+    make(&child, None).await.unwrap();
+
+    // The creator is deleted: the ordinary child's chain is broken, so it may no longer create.
+    a.state.db.delete_code_session(&d.id).unwrap();
+    let err = make(&child, None).await.unwrap_err().to_string();
+    assert!(err.contains("creator no longer exists, so its depth can't be checked"), "{err}");
+    let err = make(&child, Some("successor")).await.unwrap_err().to_string();
+    assert!(err.contains("creator no longer exists") || err.contains("only a desk started by a person"), "{err}");
+
+    // A failed create whose cleanup could not delete the row detaches it from its creator; that must not
+    // promote it to a root either (a NULL created_by would read as depth 0).
+    let kept_child = sid(&make(&succ, None).await.unwrap());
+    let kept_grand = a.state.db.create_code_session(&cwd, None, "grok", "auto").unwrap();
+    a.state.db.set_code_session_created_by(&kept_grand.id, &kept_child).unwrap();
+    assert!(make(&kept_grand.id, None).await.is_err(), "depth 2 may not create");
+    a.state.db.clear_code_session_created_by(&kept_grand.id).unwrap();
+    assert!(a.state.db.get_code_session(&kept_grand.id).unwrap().unwrap().created_by.is_some(), "still marked as created by something");
+    let err = make(&kept_grand.id, None).await.unwrap_err().to_string();
+    assert!(err.contains("creator no longer exists"), "a retained leftover stays fail-closed: {err}");
+    let err = make(&kept_grand.id, Some("successor")).await.unwrap_err().to_string();
+    assert!(err.contains("creator no longer exists") || err.contains("only a desk started by a person"), "{err}");
+    assert_eq!(live_created_count(&a.state, &kept_child).unwrap(), 0, "and it no longer counts toward its creator's cap");
+
+    // A leftover successor (failed create, delete failed) releases its lineage slot as well as the cap.
+    let d2 = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx_d2 = a.state.code.attach_test_agent(&d2.id);
+    let left = sid(&make(&d2.id, Some("successor")).await.unwrap());
+    assert!(make(&d2.id, Some("successor")).await.is_err(), "the lineage is full");
+    a.state.db.clear_code_session_created_by(&left).unwrap();
+    make(&d2.id, Some("successor")).await.unwrap();
+
+    // A team restart's replacement keeps its place: a root that has a successor hands its id on as the
+    // lineage, a successor stays a successor, an ordinary child keeps its creator.
+    let (root_new, succ_new) = (
+        a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap(),
+        a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap(),
+    );
+    a.state.db.inherit_code_session_provenance(&d2.id, &root_new.id).unwrap();
+    assert_eq!(a.state.db.lineage_of(&root_new.id).unwrap().as_deref(), Some(d2.id.as_str()), "the replaced root's id is the lineage");
+    let succ_of_d2 = a.state.db.unarchived_successors_created_by(&d2.id).unwrap().remove(0);
+    a.state.db.inherit_code_session_provenance(&succ_of_d2, &succ_new.id).unwrap();
+    let row = a.state.db.get_code_session(&succ_new.id).unwrap().unwrap();
+    assert_eq!(row.created_by.as_deref(), Some(d2.id.as_str()));
+    assert!(a.state.db.is_successor(&succ_new.id).unwrap());
+    assert_eq!(a.state.db.lineage_of(&succ_new.id).unwrap().as_deref(), Some(d2.id.as_str()));
+    // A root restarted before it has any successor stays one lineage with its replacement too.
+    let (lone, lone_new) = (
+        a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap(),
+        a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap(),
+    );
+    a.state.db.inherit_code_session_provenance(&lone.id, &lone_new.id).unwrap();
+    assert_eq!(a.state.db.lineage_of(&lone_new.id).unwrap().as_deref(), Some(lone.id.as_str()));
+    // So the replacement root can't name a second successor beside the (still unarchived) first.
+    a.state.db.set_code_session_archived(&d2.id, true).unwrap();
+    assert!(make(&root_new.id, Some("successor")).await.is_err(), "the lineage still counts its members");
+
+    // A successor whose predecessor was deleted is still depth 0: it may create, and name its own successor.
+    make(&succ, None).await.unwrap();
+    let next = sid(&make(&succ, Some("successor")).await.unwrap());
+    assert_eq!(a.state.db.get_code_session(&next).unwrap().unwrap().created_by.as_deref(), Some(succ.as_str()));
+}
+
+/// The three calls a gateway used to pass on without naming the phone (an archive's `code.stop`, the file
+/// fetch behind a thumbnail, a share relay) now carry it, so the computer that does the work re-checks them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gateway_names_the_phone_on_the_three_calls_it_passed_on_blind() {
+    use sha2::{Digest, Sha256};
+    let (a, b) = (node("alpha-hops"), node("bravo-hops"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let root = a.dir.join("granted");
+    std::fs::create_dir_all(&root).unwrap();
+    let (_p, pid) = folders_phone(&a, &root, "folders-hops").await;
+    until("B holds the folders record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    let scope = format!("folders:{}", root.display());
+
+    // 1. Archiving a session B runs: B is told whose request it is, and refuses a folder the phone was not given.
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let mk = || {
+        let s = b.state.db.create_code_session(&proj.to_string_lossy(), None, "grok", "default").unwrap();
+        b.state.db.set_code_session_host(&s.id, &bn, &s.cwd, None).unwrap();
+        s.id
+    };
+    let (blind, named) = (mk(), mk());
+    until("A holds both sessions", 10, || host_of(&a, &blind).is_some() && host_of(&a, &named).is_some()).await;
+    let e = crate::archive_code_session_for(&a.state, &named, true, Some(&pid)).await.expect_err("B must refuse the phone's stop");
+    assert!(format!("{e:#}").contains("folders"), "{e:#}");
+    assert!(b.state.db.get_code_session(&named).unwrap().is_some_and(|s| s.archived_at.is_none()), "refused: not archived");
+    // Control: the same stop with no phone named (an archive from this computer's own window) goes through.
+    crate::archive_code_session_for(&a.state, &blind, true, None).await.unwrap();
+
+    // 2. The bytes behind an attachment B holds: B is told whose request it is and sees no attachment this phone may read.
+    let bytes = b"the file behind a thumbnail".to_vec();
+    let sha = hex::encode(Sha256::digest(&bytes));
+    let stored = crate::attachments::stored_path(&b.dir, &sha, "pic.png");
+    std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+    std::fs::write(&stored, &bytes).unwrap();
+    let e = a.state.mesh.ensure_file_for(&sha, "pic.png", (&pid, Some(&scope))).await.expect_err("B must refuse the phone");
+    assert!(format!("{e:#}").contains("no connected node has it"), "{e:#}");
+    assert!(!crate::attachments::stored_path(&a.dir, &sha, "pic.png").exists(), "nothing was copied for the phone");
+    // Control: this computer's own fetch (no phone) still gets it.
+    let got = a.state.mesh.ensure_file(&sha, "pic.png").await.unwrap();
+    assert_eq!(std::fs::read(got).unwrap(), bytes);
+
+    // 3. A share B owns, relayed for the phone: B refuses a device limited to folders; a browser's relay has no phone to name.
+    let file = b.dir.join("report.html");
+    std::fs::write(&file, "<h1>from B</h1>").unwrap();
+    let share = b.state.shares.create(&file.to_string_lossy(), None, None).unwrap();
+    let via = |from: Option<&str>| {
+        let (state, token, bn) = (a.state.clone(), share.token.clone(), bn.clone());
+        let from = from.map(str::to_owned);
+        async move { crate::shares::gateway_fetch_for(&state, &bn, &token, from.as_deref()).await.status }
+    };
+    assert_eq!(via(None).await, 200, "a browser's relay is unchanged");
+    assert_eq!(via(Some(&pid)).await, 404, "B refused the folders phone: the relay named it");
+}
+
+/// A device limited to a scope is not shown who is waiting to join, nor the other phones of the mesh; `all` is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_limited_phone_is_not_shown_join_requests_or_the_member_list() {
+    use patchbay_mesh::wire::EV_JOIN_REQUEST;
+    let (a, b, c) = (node("alpha-jr"), node("bravo-jr"), node("charlie-jr"));
+    link(&a, &b).await;
+    let (an, bn) = (a.state.mesh.node_id().to_owned(), b.state.mesh.node_id().to_owned());
+    let (own, own_id) = scoped_phone(&a, "own", "own-jr").await;
+    let full = phone();
+    let fid = join_remote(&a, &full, "full-jr").await;
+    a.state.mesh.approve(&fid).await.unwrap();
+    until("the full phone is online", 10, || full.client.status()["phase"] == "online").await;
+
+    // The member list: a limited device sees the computers and itself (to move to another computer when its gateway goes
+    // away), not the other phones; `all` sees everyone.
+    let ids = |v: &Value| {
+        let mut ids: Vec<String> = v["members"].as_array().unwrap().iter().map(|m| m["nodeId"].as_str().unwrap().to_owned()).collect();
+        ids.sort();
+        ids
+    };
+    let l = own.client.rpc("remote.members", Value::Null).await.unwrap();
+    let mut want = vec![an.clone(), bn.clone(), own_id.clone()];
+    want.sort();
+    assert_eq!(ids(&l), want, "{l}");
+    assert!(!ids(&l).contains(&fid), "another phone's record was shown to a limited one: {l}");
+    let f = full.client.rpc("remote.members", Value::Null).await.unwrap();
+    assert!(ids(&f).contains(&bn) && ids(&f).contains(&fid), "the full phone still sees the mesh: {f}");
+
+    // A node asks to join while both are connected: the full phone is told, the limited one is not.
+    let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
+    c.state.mesh.start();
+    until("C's listener", 5, || c.state.mesh.bound_port().is_some()).await;
+    c.state.mesh.join(&url, PASS, "c").unwrap();
+    until("the full phone is told", 10, || full.count(|n, _| n == EV_JOIN_REQUEST) >= 1).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(own.count(|n, _| n == EV_JOIN_REQUEST), 0, "a limited phone was told who is waiting to join");
+
+    // And when it connects later, with that request still waiting: the full phone is told then, the limited one is not.
+    let (own2, _) = scoped_phone(&a, "own", "own2-jr").await;
+    let full2 = phone();
+    let f2 = join_remote(&a, &full2, "full2-jr").await;
+    a.state.mesh.approve(&f2).await.unwrap();
+    until("the second full phone is online", 10, || full2.client.status()["phase"] == "online").await;
+    until("it is told who waits", 10, || full2.count(|n, _| n == EV_JOIN_REQUEST) >= 1).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(own2.count(|n, _| n == EV_JOIN_REQUEST), 0, "a limited phone that connected later was told who is waiting");
+}
+
+/// What a `folders` device makes is made where the check found it: the session records the real folder, so a link
+/// swapped in after the check cannot move it, and a link that stays inside the roots is resolved, not trusted.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folders_phone_creates_at_the_real_folder_not_the_one_it_named() {
+    let a = node("alpha-canon");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let an = a.state.mesh.node_id().to_owned();
+    let root = a.dir.join("granted");
+    let real = root.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, root.join("alias")).unwrap();
+    let (_p, pid) = folders_phone(&a, &root, "folders-canon").await;
+    let named = root.join("alias").to_string_lossy().into_owned();
+    let made = gw(&a, &pid, "remote.create_code_session", json!({ "host": an, "cwd": named, "agent": "grok" })).await.unwrap();
+    let stored = a.state.db.get_code_session(made["id"].as_str().unwrap()).unwrap().unwrap().cwd;
+    assert_eq!(Path::new(&stored), real.canonicalize().unwrap(), "recorded the folder the link leads to, not the link ({stored})");
+    // The host's own check hands back the same real folder for any scope that names it.
+    let mut params = json!({ "cwd": named, "origin": pid, "scope": format!("folders:{}", root.display()) });
+    crate::gateway::host_gate_canonical(&a.state.db, "code.create", &mut params).unwrap();
+    assert_eq!(Path::new(params["cwd"].as_str().unwrap()), real.canonicalize().unwrap());
+    // A call that makes no folder is left as it was.
+    let mut params = json!({ "id": made["id"], "origin": pid });
+    crate::gateway::host_gate_canonical(&a.state.db, "code.prompt", &mut params).ok();
+    assert!(params.get("cwd").is_none());
+}
+
+/// The same on the host's side of the mesh: a `code.create` another computer forwards for a `folders` phone is made at
+/// the real folder (the `MeshRpc` path, not the gateway's own).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forwarded_create_is_made_at_the_real_folder_on_the_host() {
+    let (a, b) = (node("alpha-fwd"), node("bravo-fwd"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let root = b.dir.join("granted");
+    let real = root.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, root.join("alias")).unwrap();
+    let (_p, pid) = folders_phone(&a, &root, "folders-fwd").await;
+    until("B holds the folders record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    let named = root.join("alias").to_string_lossy().into_owned();
+    let params = json!({ "cwd": named, "agent": "grok", "origin": pid, "scope": format!("folders:{}", root.display()) });
+    let made = a.state.mesh.rpc(&bn, "code.create", params).await.unwrap();
+    assert_eq!(Path::new(made["cwd"].as_str().unwrap()), real.canonicalize().unwrap(), "{made}");
+    let stored = b.state.db.get_code_session(made["id"].as_str().unwrap()).unwrap().unwrap().cwd;
+    assert_eq!(Path::new(&stored), real.canonicalize().unwrap());
+}
+
+/// A fork a limited phone asks for belongs to that phone, and it may fork only a session it owns (blocker 6 of the
+/// option B plan). No agent runs in tests, so the fork's copy of the conversation is stood in for; everything the
+/// gateway and the host decide around it is the real thing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_limited_phone_forks_only_what_it_owns_and_owns_the_fork() {
+    let (a, b) = (node("alpha-fork"), node("bravo-fork"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let _fork = crate::fake_fork_in(&b.dir);
+    let (p, pid) = scoped_phone(&a, "own", "own-fork").await;
+    let full = phone();
+    let fid = join_remote(&a, &full, "full-fork").await;
+    a.state.mesh.approve(&fid).await.unwrap();
+    until("full phone online", 10, || full.client.status()["phase"] == "online").await;
+    until("B holds both records", 10, || {
+        members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped()) && members::get(&b.state.db, &fid).unwrap().is_some()
+    })
+    .await;
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let owner_of = |id: &str| b.state.db.code_session_owner(id).unwrap();
+    let forks = |n: &Node| n.state.db.list_code_sessions().unwrap().iter().filter(|s| s.title.ends_with("(fork)")).count();
+
+    // A session the phone made on B is the phone's; its fork is too, and the phone is told where it is.
+    let made = p.client.rpc("remote.create_code_session", json!({ "host": bn, "cwd": cwd, "agent": "grok" })).await.unwrap();
+    let mine = made["id"].as_str().unwrap().to_owned();
+    assert_eq!(owner_of(&mine).as_deref(), Some(format!("phone:{pid}").as_str()));
+    // The gateway judges ownership from its own copy of the row, so it has to have synced.
+    until("A knows whose session it is", 15, || a.state.db.code_session_owner(&mine).unwrap().as_deref() == Some(format!("phone:{pid}").as_str())).await;
+    let forked = p.client.rpc("remote.code", json!({ "method": "code.fork", "params": { "id": mine } })).await.unwrap();
+    let fork_id = forked["id"].as_str().expect("the fork's session").to_owned();
+    assert_ne!(fork_id, mine);
+    assert_eq!(owner_of(&fork_id).as_deref(), Some(format!("phone:{pid}").as_str()), "the fork is the asking phone's");
+    assert_eq!(forks(&b), 1);
+
+    // A session someone else owns (no owner, or another phone's) is not the phone's to fork: refused, nothing made.
+    let theirs = b.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    b.state.db.set_code_session_host(&theirs.id, &bn, &theirs.cwd, None).unwrap();
+    until("A holds it", 10, || host_of(&a, &theirs.id).is_some()).await;
+    let e = p.client.rpc("remote.code", json!({ "method": "code.fork", "params": { "id": theirs.id } })).await;
+    assert!(e.is_err(), "a phone forked a session it does not own: {e:?}");
+    assert_eq!(forks(&b), 1, "no fork was made");
+    // Past the gateway's own check, straight to the host: refused there too, whoever the phone claims to be.
+    for origin in [pid.as_str(), "someone-else"] {
+        let e = a
+            .state
+            .mesh
+            .rpc(&bn, "code.fork", json!({ "id": theirs.id, "origin": origin, "scope": "own" }))
+            .await
+            .expect_err("the host must refuse");
+        assert!(!format!("{e:#}").is_empty());
+    }
+    assert_eq!(forks(&b), 1, "still no fork");
+
+    // A full phone may fork anything, and the fork is still recorded as its own (the owner is the origin, never a claim).
+    let by_full = full.client.rpc("remote.code", json!({ "method": "code.fork", "params": { "id": theirs.id, "origin": pid } })).await.unwrap();
+    assert_eq!(owner_of(by_full["id"].as_str().unwrap()).as_deref(), Some(format!("phone:{fid}").as_str()), "owner is the caller, not the origin it sent");
+}
+
+/// A fork keeps the source session's agent, so a limited phone forks a session only when it could start that agent
+/// (Codex round 2: forking was a way round the agent restriction). Decided on the host, whatever the gateway said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_limited_phone_cannot_fork_its_way_to_an_agent_it_may_not_start() {
+    let (a, b) = (node("alpha-forkagent"), node("bravo-forkagent"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let _fork = crate::fake_fork_in(&b.dir);
+    let (_p, pid) = scoped_phone(&a, "own", "own-forkagent").await;
+    until("B holds the record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let mine = |agent: &str| {
+        let s = b.state.db.create_code_session(&cwd, None, agent, "default").unwrap();
+        b.state.db.set_code_session_owner(&s.id, &format!("phone:{pid}")).unwrap();
+        s.id
+    };
+    let forks = || b.state.db.list_code_sessions().unwrap().iter().filter(|s| s.title.ends_with("(fork)")).count();
+    let fork = |id: String| {
+        let (a, bn, pid) = (a.state.mesh.clone(), bn.clone(), pid.clone());
+        async move { a.rpc(&bn, "code.fork", json!({ "id": id, "origin": pid, "scope": "own" })).await }
+    };
+    let (bad, good) = (mine("claude-code"), mine("grok"));
+    let e = format!("{:#}", fork(bad).await.expect_err("the host must refuse a fork of a disallowed agent"));
+    assert!(e.contains("can't be used from a limited phone"), "{e}");
+    assert_eq!(forks(), 0, "no fork was made");
+    fork(good).await.expect("an allowed agent's session forks");
+    assert_eq!(forks(), 1);
+}
+
+/// David, row pb-20261202-16, 'DAVID DECIDED 2026-12-05 view only': a limited phone may view, stop and cancel an
+/// EXISTING session whose stored agent is not on the allowed list, and nothing else (prompt, steer, queue, answer
+/// prompts, switch model). Judged on the computer running the session, also for a call relayed through a gateway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_limited_phone_may_only_view_stop_and_cancel_a_session_on_an_agent_it_may_not_use() {
+    let (a, b) = (node("alpha-viewonly"), node("bravo-viewonly"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let (_p, pid) = scoped_phone(&a, "own", "own-viewonly").await;
+    until("B holds the record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let mine = |agent: &str| {
+        let s = b.state.db.create_code_session(&cwd, None, agent, "default").unwrap();
+        b.state.db.set_code_session_owner(&s.id, &format!("phone:{pid}")).unwrap();
+        b.state.db.set_code_session_host(&s.id, &bn, &s.cwd, None).unwrap();
+        s.id
+    };
+    let (bad, good) = (mine("claude-code"), mine("grok"));
+    until("A holds both", 10, || host_of(&a, &bad).is_some() && host_of(&a, &good).is_some()).await;
+    // (method, params, also tried on the allowed-agent session). `auto_title` and `image` are refused too, and are not
+    // tried on the allowed one (a title call would reach for a model).
+    let steering = [
+        ("code.start", json!({}), true),
+        ("code.prompt", json!({ "text": "hi" }), true),
+        ("code.unqueue", json!({ "promptId": "x" }), true),
+        ("code.send_now", json!({ "promptId": "x" }), true),
+        ("code.set_model", json!({ "modelId": "m" }), true),
+        ("code.rewind", json!({ "ordinal": 0 }), true),
+        ("code.permission", json!({ "requestId": "r" }), true),
+        ("code.question", json!({ "requestId": "r", "answers": [] }), true),
+        ("code.auto_title", json!({}), false),
+        ("code.image", json!({ "path": "x.png" }), false),
+    ];
+    let host_call = |id: &str, method: &str, extra: &Value| {
+        let mut p = extra.clone();
+        p["id"] = json!(id);
+        p["origin"] = json!(pid);
+        p["scope"] = json!("own");
+        let (a, bn, method) = (a.state.mesh.clone(), bn.clone(), method.to_owned());
+        async move { a.rpc(&bn, &method, p).await }
+    };
+    let title_before = b.state.db.get_code_session(&bad).unwrap().unwrap().title;
+    for (method, extra, try_good) in &steering {
+        // Straight to the host (past the gateway), and through the gateway's relay.
+        let e = format!("{:#}", host_call(&bad, method, extra).await.expect_err(method));
+        assert!(e.contains("you can view it, stop it or cancel its work, nothing else"), "{method}: {e}");
+        let mut inner = extra.clone();
+        inner["id"] = json!(bad);
+        let e = gw(&a, &pid, "remote.code", json!({ "method": method, "params": inner })).await.expect_err(method);
+        assert!(format!("{e:#}").contains("nothing else"), "{method} via the gateway: {e:#}");
+        // The same call on a session whose agent is allowed is not turned away for its agent.
+        if *try_good {
+            if let Err(e) = host_call(&good, method, extra).await {
+                assert!(!format!("{e:#}").contains("nothing else"), "{method} on an allowed agent: {e:#}");
+            }
+        }
+    }
+    assert_eq!(b.state.db.get_code_session(&bad).unwrap().unwrap().title, title_before, "a refused auto_title changed the title");
+    // Viewing, stopping and cancelling stay open.
+    for method in ["code.stop", "code.cancel", "code.is_running", "code.attach", "code.commands"] {
+        if let Err(e) = host_call(&bad, method, &json!({})).await {
+            assert!(!format!("{e:#}").contains("nothing else"), "{method} is refused as view-only: {e:#}");
+        }
+    }
+    // One refusal type for creating, forking and driving.
+    let created = crate::gateway::limited_agent_allowed(&a.state.db, Some("claude-code")).unwrap_err();
+    assert!(created.downcast_ref::<crate::gateway::LimitedAgentRefused>().is_some(), "{created:#}");
+    let driven = crate::gateway::limited_may_steer(&b.state.db, &bad).unwrap_err();
+    assert!(driven.downcast_ref::<crate::gateway::LimitedAgentRefused>().is_some(), "{driven:#}");
+}
+
+/// Codex round 5: the host's check and the start it lets through are two reads of the stored agent. A desktop switching the
+/// agent in between must not get a disallowed agent launched for a limited phone: the start re-judges the row it launches from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_switched_between_the_check_and_the_start_is_not_launched_for_a_limited_phone() {
+    let (a, b) = (node("alpha-startrace"), node("bravo-startrace"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let (_p, pid) = scoped_phone(&a, "own", "own-startrace").await;
+    until("B holds the record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    for (method, extra) in [("code.start", json!({})), ("code.prompt", json!({ "text": "hi" }))] {
+        let s = b.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+        b.state.db.set_code_session_owner(&s.id, &format!("phone:{pid}")).unwrap();
+        b.state.db.set_code_session_host(&s.id, &bn, &s.cwd, None).unwrap();
+        let (reached, release) = crate::hold_next_in("start", &b.dir);
+        let mut p = extra.clone();
+        p["id"] = json!(s.id);
+        p["origin"] = json!(pid);
+        p["scope"] = json!("own");
+        let call = tokio::spawn({
+            let (mesh, bn) = (a.state.mesh.clone(), bn.clone());
+            async move { mesh.rpc(&bn, method, p).await }
+        });
+        // The check passed (grok is allowed); the start is held. Another window switches the agent.
+        tokio::time::timeout(Duration::from_secs(20), reached.notified()).await.expect("the start was held");
+        b.state.db.set_code_session_agent(&s.id, "claude-code").unwrap();
+        release.notify_one();
+        let e = format!("{:#}", call.await.unwrap().expect_err(method));
+        assert!(e.contains("nothing else"), "{method}: a disallowed agent was started for a limited phone: {e}");
+    }
+}
+
+/// Codex final round: a prompt for a session that is already running is judged by the host before it is prepared; the agent
+/// may be switched (and started) before it is delivered. A limited phone's prompt is judged again right before delivery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_switched_while_a_limited_phones_prompt_is_prepared_gets_no_prompt() {
+    let (a, b) = (node("alpha-promptrace"), node("bravo-promptrace"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let (_p, pid) = scoped_phone(&a, "own", "own-promptrace").await;
+    until("B holds the record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let s = b.state.db.create_code_session(&proj.to_string_lossy(), None, "grok", "default").unwrap();
+    b.state.db.set_code_session_owner(&s.id, &format!("phone:{pid}")).unwrap();
+    b.state.db.set_code_session_host(&s.id, &bn, &s.cwd, None).unwrap();
+    let mut agent = b.state.code.attach_test_agent(&s.id);
+    let (reached, release) = crate::hold_next_in("prompt", &b.dir);
+    let call = tokio::spawn({
+        let (mesh, bn, id, pid) = (a.state.mesh.clone(), bn.clone(), s.id.clone(), pid.clone());
+        async move { mesh.rpc(&bn, "code.prompt", json!({ "id": id, "text": "hi", "origin": pid, "scope": "own" })).await }
+    });
+    tokio::time::timeout(Duration::from_secs(20), reached.notified()).await.expect("the prompt was held");
+    b.state.db.set_code_session_agent(&s.id, "claude-code").unwrap();
+    release.notify_one();
+    let e = format!("{:#}", call.await.unwrap().expect_err("the prompt must be refused"));
+    assert!(e.contains("nothing else"), "{e}");
+    assert!(agent.try_recv().is_err(), "the disallowed agent was handed the prompt");
+}
+
+/// Wait for `n` to be connected to `peer` again after a restart.
+async fn reconnected(n: &Node, peer: &str) {
+    until("reconnected", 40, || n.state.mesh.connected(peer)).await;
+}
+
+/// How a test node pretends to be an older build: v0.29.0 (no scope-hops, no scope-strict) or 0.30.0 (scope-hops, no scope-strict).
+fn shape_v029(n: &Node, yes: bool) {
+    n.state.mesh.pretend_pre_hops(yes);
+}
+fn shape_v030(n: &Node, yes: bool) {
+    n.state.mesh.pretend_v030(yes);
+}
+
+/// PR 4 note 4: `member-scopes` alone (a v0.29.0 build) does not say a computer can hold a scoped phone; the scope-hops bit
+/// does. While a computer's LAST Hello lacks it, no scope is minted and no scoped call is sent to it; once it
+/// announces the bit again, both work.
+async fn a_scope_is_not_minted_while_a_computers_last_hello_lacks_scope_hops_body(shape: fn(&Node, bool)) {
+    let (a, b) = (node("alpha-hops"), node("bravo-hops"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let p = phone();
+    let pid = join_remote(&a, &p, "to-be-limited").await;
+    // B comes back as a build with member-scopes but without scope-hops.
+    b.state.mesh.stop();
+    until("B drops", 15, || !a.state.mesh.connected(&bn)).await;
+    shape(&b, true);
+    b.state.mesh.start();
+    reconnected(&a, &bn).await;
+    assert!(!a.state.mesh.scopes_supported(&bn), "no scoped call is sent to a computer without the bit");
+    // A record of a Hello that no live session carries (a discarded connection's) does not vouch for the session in use.
+    a.state.mesh.record_hello_for_test(&bn, &["remote-gateway", "observer-role", "member-scopes", "scope-hops", "scope-strict"]);
+    assert!(!a.state.mesh.scopes_supported(&bn), "the live session decides, not a node-level record");
+    let rec = a.state.mesh.scoped_admission_for_test(&pid, "own");
+    let e = a.state.mesh.admit_record_for_test(rec).expect_err("no scope while B's last Hello lacks the bit");
+    assert!(format!("{e:#}").contains("hasn't reported support for scopes"), "{e:#}");
+    assert!(members::get(&a.state.db, &pid).unwrap().is_none_or(|m| !m.is_scoped()), "nothing scoped was stored");
+    // B upgrades: its next Hello announces the bit, and the same admission now goes through.
+    b.state.mesh.stop();
+    until("B drops again", 15, || !a.state.mesh.connected(&bn)).await;
+    shape(&b, false);
+    b.state.mesh.start();
+    reconnected(&a, &bn).await;
+    assert!(a.state.mesh.scopes_supported(&bn));
+    let rec = a.state.mesh.scoped_admission_for_test(&pid, "own");
+    a.state.mesh.admit_record_for_test(rec).expect("every computer announced the bit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scope_is_not_minted_while_a_computers_last_hello_lacks_scope_hops() {
+    a_scope_is_not_minted_while_a_computers_last_hello_lacks_scope_hops_body(shape_v029).await;
+}
+
+/// Same, for a 0.30.0-shaped peer (member-scopes and scope-hops, no scope-strict): `scope-hops` alone must not pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scope_is_not_minted_while_a_computers_last_hello_lacks_scope_hops_v030() {
+    a_scope_is_not_minted_while_a_computers_last_hello_lacks_scope_hops_body(shape_v030).await;
+}
+
+/// PR 4 notes 2 and 4: a computer whose Hello lacks scope-hops cannot reconnect while a scoped record lives, and one that is
+/// already connected when the record is stored is dropped (and stays out).
+async fn a_computer_without_scope_hops_is_refused_and_dropped_while_a_scoped_phone_lives_body(shape: fn(&Node, bool)) {
+    let (a, b) = (node("alpha-hopd"), node("bravo-hopd"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    // B is connected, pre-hops, before any scoped record exists: A accepts it.
+    b.state.mesh.stop();
+    until("B drops", 15, || !a.state.mesh.connected(&bn)).await;
+    shape(&b, true);
+    b.state.mesh.start();
+    reconnected(&a, &bn).await;
+    // A scoped record then reaches A (as sync delivers one): B's session is dropped, and it cannot come back.
+    let p = phone();
+    let pid = join_remote(&a, &p, "limited-later").await;
+    a.state.mesh.approve(&pid).await.unwrap();
+    until("phone is a member", 10, || p.client.is_member()).await;
+    a.state.mesh.sync_in_scoped_record_for_test(&pid, "own");
+    until("B is dropped when the scoped record is stored", 15, || !a.state.mesh.connected(&bn)).await;
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(!a.state.mesh.connected(&bn), "a computer without the bit must not reconnect while a scoped record lives");
+    // Once it announces the bit it is welcome again.
+    shape(&b, false);
+    b.state.mesh.stop();
+    b.state.mesh.start();
+    reconnected(&a, &bn).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_without_scope_hops_is_refused_and_dropped_while_a_scoped_phone_lives() {
+    a_computer_without_scope_hops_is_refused_and_dropped_while_a_scoped_phone_lives_body(shape_v029).await;
+}
+
+/// Same, for a 0.30.0-shaped peer (member-scopes and scope-hops, no scope-strict): `scope-hops` alone must not pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_without_scope_hops_is_refused_and_dropped_while_a_scoped_phone_lives_v030() {
+    a_computer_without_scope_hops_is_refused_and_dropped_while_a_scoped_phone_lives_body(shape_v030).await;
+}
+
+/// Codex round 4: a computer's Hello is checked before its session is inserted. A scoped record stored in between
+/// finds no session to drop, and the late session must not stay (the post-insert `drop_unsupporting_sessions`).
+async fn a_computer_whose_hello_passed_before_a_scoped_record_is_dropped_when_it_is_inserted_body(shape: fn(&Node, bool)) {
+    let (a, b) = (node("alpha-race"), node("bravo-race"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    b.state.mesh.stop();
+    until("B drops", 15, || !a.state.mesh.connected(&bn)).await;
+    let p = phone();
+    let pid = join_remote(&a, &p, "limited-race").await;
+    a.state.mesh.approve(&pid).await.unwrap();
+    until("phone is a member", 10, || p.client.is_member()).await;
+    // B comes back without scope-hops: no scoped record yet, so its Hello passes; A holds its session before insertion.
+    let (reached, release) = a.state.mesh.hold_next_session_for_test();
+    let (inserted, finish) = a.state.mesh.hold_next_session_after_insert_for_test();
+    shape(&b, true);
+    b.state.mesh.start();
+    tokio::time::timeout(Duration::from_secs(20), reached.notified()).await.expect("B's session reached A and was held");
+    // The scoped record arrives while it is held: there is no session of B's to drop yet.
+    a.state.mesh.sync_in_scoped_record_for_test(&pid, "own");
+    assert!(!a.state.mesh.connected(&bn));
+    release.notify_one();
+    // Inserted and judged again BEFORE its loop (and so any sync, which would end it on its own) has started:
+    // told to end right there, not by something later.
+    tokio::time::timeout(Duration::from_secs(20), inserted.notified()).await.expect("the session was inserted");
+    assert_eq!(a.state.mesh.session_cancelled_for_test(&bn), Some(true), "the late session was left standing beside a scoped phone");
+    finish.notify_one();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(!a.state.mesh.connected(&bn), "a computer without the bit stayed connected beside a scoped phone");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_whose_hello_passed_before_a_scoped_record_is_dropped_when_it_is_inserted() {
+    a_computer_whose_hello_passed_before_a_scoped_record_is_dropped_when_it_is_inserted_body(shape_v029).await;
+}
+
+/// Same, for a 0.30.0-shaped peer (member-scopes and scope-hops, no scope-strict): `scope-hops` alone must not pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_whose_hello_passed_before_a_scoped_record_is_dropped_when_it_is_inserted_v030() {
+    a_computer_whose_hello_passed_before_a_scoped_record_is_dropped_when_it_is_inserted_body(shape_v030).await;
+}
+
+/// PR 4 note 4: a computer that announces member-scopes without scope-hops is refused at the door of a mesh that has a
+/// scoped phone (it does not even raise a join request).
+async fn a_computer_without_scope_hops_cannot_join_a_mesh_with_a_scoped_phone_body(shape: fn(&Node, bool)) {
+    let (a, old) = (node("alpha-hopj"), node("bravo-hopj"));
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let p = phone();
+    let pid = join_remote(&a, &p, "limited-j").await;
+    let rec = a.state.mesh.scoped_admission_for_test(&pid, "own");
+    a.state.mesh.admit_record_for_test(rec).unwrap();
+    until("scoped phone admitted", 10, || p.client.is_member()).await;
+    let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
+    shape(&old, true);
+    old.state.mesh.start();
+    until("old listener", 5, || old.state.mesh.bound_port().is_some()).await;
+    old.state.mesh.join(&url, PASS, "old").unwrap();
+    // Positive control: a current computer joining the same door afterwards does raise a request, so the door was
+    // reachable and the old computer had its chance first; only the missing bit can explain its absence.
+    let cur = node("charlie-hopj");
+    cur.state.mesh.start();
+    until("current listener", 5, || cur.state.mesh.bound_port().is_some()).await;
+    cur.state.mesh.join(&url, PASS, "current").unwrap();
+    let (oid, cid) = (old.state.mesh.node_id().to_owned(), cur.state.mesh.node_id().to_owned());
+    until("the current computer's join request", 15, || {
+        a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == cid.as_str())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        !a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == oid.as_str()),
+        "a computer without scope-hops must not even raise a request"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_without_scope_hops_cannot_join_a_mesh_with_a_scoped_phone() {
+    a_computer_without_scope_hops_cannot_join_a_mesh_with_a_scoped_phone_body(shape_v029).await;
+}
+
+/// Same, for a 0.30.0-shaped peer (member-scopes and scope-hops, no scope-strict): `scope-hops` alone must not pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_without_scope_hops_cannot_join_a_mesh_with_a_scoped_phone_v030() {
+    a_computer_without_scope_hops_cannot_join_a_mesh_with_a_scoped_phone_body(shape_v030).await;
+}
+
+/// PR 4 note 1: what a node can enforce is read from its last Hello, never from the flooded LinkReport. A report that
+/// claims a legacy computer enforces scopes and observers, with a far-future version, lifts no refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forged_link_report_does_not_say_a_computer_can_enforce_a_limit() {
+    let (a, b) = (node("alpha-forge"), node("bravo-forge"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    // B comes back as a build that announces neither the observer role nor scopes; A reads that from its Hello.
+    b.state.mesh.stop();
+    until("B drops", 15, || !a.state.mesh.connected(&bn)).await;
+    b.state.mesh.pretend_legacy(&bn);
+    b.state.mesh.start();
+    reconnected(&a, &bn).await;
+    let forged: patchbay_mesh::wire::LinkReport = serde_json::from_value(json!({
+        "origin": bn, "ver": 9_999_999_999_999i64, "links": [], "addrs": [], "scopes": true, "observerRole": true
+    }))
+    .unwrap();
+    a.state.mesh.deliver_for_test(&bn, patchbay_mesh::wire::Msg::Links(forged));
+    assert!(!a.state.mesh.scopes_supported(&bn), "a flooded report says nothing about what B enforces (its Hello announced nothing)");
+    // A scoped phone is still not given a limit while B is judged legacy by its Hello.
+    let p = phone();
+    let pid = join_remote(&a, &p, "forge-phone").await;
+    let rec = a.state.mesh.scoped_admission_for_test(&pid, "own");
+    let e = a.state.mesh.admit_record_for_test(rec).expect_err("the forged report must not lift the refusal");
+    assert!(format!("{e:#}").contains("hasn't reported support for scopes"), "{e:#}");
+    // Nor is an observer.
+    let o = phone();
+    let oid = join_observer(&a, &o, "forge-observer").await;
+    let e = a.state.mesh.approve(&oid).await.expect_err("nor an observer");
+    assert!(format!("{e:#}").contains("before adding an observer"), "{e:#}");
+}
+
+/// A flooded report that claims the new bit does not make a 0.30.0-shaped computer (scopes + scope-hops, no scope-strict)
+/// strict: its own Hello decides, for the scoped call and for minting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forged_link_report_does_not_say_a_v030_computer_is_strict() {
+    let (a, b) = (node("alpha-forge30"), node("bravo-forge30"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    b.state.mesh.stop();
+    until("B drops", 15, || !a.state.mesh.connected(&bn)).await;
+    b.state.mesh.pretend_v030(true);
+    b.state.mesh.start();
+    reconnected(&a, &bn).await;
+    let forged: patchbay_mesh::wire::LinkReport = serde_json::from_value(json!({
+        "origin": bn, "ver": 9_999_999_999_999i64, "links": [], "addrs": [], "scopes": true, "observerRole": true,
+        "scopeHops": true, "scopeStrict": true, "features": ["member-scopes", "scope-hops", "scope-strict"]
+    }))
+    .unwrap();
+    a.state.mesh.deliver_for_test(&bn, patchbay_mesh::wire::Msg::Links(forged));
+    assert!(!a.state.mesh.scopes_supported(&bn), "a flooded report cannot announce scope-strict for B");
+    let p = phone();
+    let pid = join_remote(&a, &p, "forge30-phone").await;
+    let rec = a.state.mesh.scoped_admission_for_test(&pid, "own");
+    let e = a.state.mesh.admit_record_for_test(rec).expect_err("the forged report must not lift the refusal");
+    assert!(format!("{e:#}").contains("hasn't reported support for scopes"), "{e:#}");
+}
+
+/// PR 4 note 3 (David's decision): a limited phone starts Grok, OpenCode, Kilo or Patchbay's own agent. Another agent,
+/// or an omitted agent when the host's default is another agent, is refused: at the gateway for a named one, and on the host
+/// whatever the gateway said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_limited_phone_starts_only_the_agents_it_may() {
+    let (a, b) = (node("alpha-agents"), node("bravo-agents"));
+    link(&a, &b).await;
+    let (an, bn) = (a.state.mesh.node_id().to_owned(), b.state.mesh.node_id().to_owned());
+    let (_p, pid) = scoped_phone(&a, "own", "own-agents").await;
+    until("B holds the record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let mk = |agent: Option<&str>| {
+        let mut p = json!({ "host": bn, "cwd": cwd });
+        if let Some(agent) = agent {
+            p["agent"] = json!(agent);
+        }
+        p
+    };
+    // Allowed agents work through the gateway.
+    for agent in ["grok", "opencode", "kilo", "patchbay"] {
+        gw(&a, &pid, "remote.create_code_session", mk(Some(agent))).await.unwrap_or_else(|e| panic!("{agent}: {e:#}"));
+    }
+    // The others are turned away at the gateway, naming what is allowed.
+    for agent in ["claude-code", "codex", "cursor", "antigravity"] {
+        let e = gw(&a, &pid, "remote.create_code_session", mk(Some(agent))).await.expect_err(agent);
+        let e = format!("{e:#}");
+        assert!(e.contains("can't be used from a limited phone") && e.contains("Patchbay, Grok Build, OpenCode or Kilo Code"), "{agent}: {e}");
+    }
+    // Straight to the host, past the gateway: refused there too (attested scope as the gateway would stamp it).
+    let direct = |agent: Option<&str>| {
+        let mut p = mk(agent);
+        p["cwd"] = json!(cwd);
+        p["origin"] = json!(pid);
+        p["scope"] = json!("own");
+        let (a, bn) = (a.state.mesh.clone(), bn.clone());
+        async move { a.rpc(&bn, "code.create", p).await }
+    };
+    assert!(direct(Some("grok")).await.is_ok());
+    let e = format!("{:#}", direct(Some("claude-code")).await.expect_err("host must refuse"));
+    assert!(e.contains("can't be used from a limited phone"), "{e}");
+    // An omitted agent means the host's default: fine while it is allowed, refused when it is not.
+    assert!(direct(None).await.is_ok(), "the host default (Patchbay's own agent) is allowed");
+    let mut prefs = prefs::load(&b.state.db);
+    prefs.default_agent = "claude-code".into();
+    prefs::save(&b.state.db, &prefs).unwrap();
+    let e = format!("{:#}", direct(None).await.expect_err("a default that is not allowed"));
+    assert!(e.contains("this computer's default agent can't be used from a limited phone"), "{e}");
+    // The gateway's own check, alone: a named agent a limited phone may not start is turned away before any host is asked.
+    let e = crate::gateway::scope_gate(&a.state.db, &pid, "remote.create_code_session", &mk(Some("claude-code"))).expect_err("gateway pre-check");
+    assert!(format!("{e:#}").contains("can't be used from a limited phone"), "{e:#}");
+    crate::gateway::scope_gate(&a.state.db, &pid, "remote.create_code_session", &mk(Some("grok"))).unwrap();
+    // The options offered say which agents a limited phone may pick.
+    let o = gw(&a, &pid, "remote.new_session_options", json!({ "host": an })).await.unwrap();
+    let flag = |id: &str| o["agents"].as_array().unwrap().iter().find(|x| x["id"] == id).map(|x| x["allowedForLimited"].clone());
+    assert_eq!((flag("grok"), flag("claude-code")), (Some(json!(true)), Some(json!(false))), "{o}");
+
+    // A phone with full access is unaffected: any agent, and an omitted agent whatever the host's default is
+    // (which is still the disallowed claude-code here).
+    let full = phone();
+    let fid = join_remote(&a, &full, "full-agents").await;
+    a.state.mesh.approve(&fid).await.unwrap();
+    until("the full phone is online", 10, || full.client.status()["phase"] == "online").await;
+    for agent in [Some("claude-code"), Some("codex"), None] {
+        gw(&a, &fid, "remote.create_code_session", mk(agent)).await.unwrap_or_else(|e| panic!("a full phone, agent {agent:?}: {e:#}"));
+    }
+}
+
+/// PR 4 note 4, phone side (defence in depth for an honest phone, not the control): a scoped phone does not stay on a gateway
+/// whose Hello lacks scope-hops, and comes back once it announces the bit.
+async fn a_scoped_phone_does_not_stay_on_a_gateway_without_scope_hops_body(shape: fn(&Node, bool)) {
+    let a = node("alpha-phonehop");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let (p, pid) = scoped_phone(&a, "own", "own-phonehop").await;
+    shape(&a, true);
+    let before = a.state.mesh.phone_sessions_for_test();
+    a.state.mesh.drop_remote(&pid);
+    until("the phone dials the gateway again", 60, || a.state.mesh.phone_sessions_for_test() > before).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_ne!(p.client.status()["phase"], "online", "a scoped phone stayed on a gateway without scope-hops");
+    shape(&a, false);
+    until("it returns once the gateway announces the bit", 60, || p.client.status()["phase"] == "online").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scoped_phone_does_not_stay_on_a_gateway_without_scope_hops() {
+    a_scoped_phone_does_not_stay_on_a_gateway_without_scope_hops_body(shape_v029).await;
+}
+
+/// Same, for a 0.30.0-shaped peer (member-scopes and scope-hops, no scope-strict): `scope-hops` alone must not pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scoped_phone_does_not_stay_on_a_gateway_without_scope_hops_v030() {
+    a_scoped_phone_does_not_stay_on_a_gateway_without_scope_hops_body(shape_v030).await;
+}
+
+fn role_prompt_for(id: &str) -> Option<String> {
+    crate::roles::ROLE_PROMPTS.lock().unwrap().iter().rev().find(|(s, _)| s == id).map(|(_, p)| p.clone())
+}
+
+/// pb-20261117-04: restart starts a new session from the role's CURRENT text, copies folder, agent, mode and title,
+/// archives the old one, and sends the text as an ordinary first message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_with_role_uses_the_current_role_text() {
+    let a = node("alpha-role-restart");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let role = a.state.db.save_library_role(None, "Reviewer", "first wording", false).unwrap();
+    let old = a.state.db.create_code_session(&cwd, None, "grok", "auto").unwrap();
+    a.state.db.set_code_session_role(&old.id, Some(&role.id)).unwrap();
+    a.state.db.set_code_session_title(&old.id, "my reviewer", true).unwrap();
+
+    a.state.db.save_library_role(Some(&role.id), "Reviewer", "second wording", false).unwrap();
+    let new = roles_restart(&a, &old.id).await.unwrap();
+    assert_ne!(new.id, old.id);
+    assert_eq!(role_prompt_for(&new.id).as_deref(), Some("second wording"), "the CURRENT library text, not the text at creation");
+    assert_eq!((new.cwd.as_str(), new.agent.as_str(), new.permission_mode.as_str(), new.title.as_str()), (cwd.as_str(), "grok", "auto", "my reviewer"));
+    assert_eq!(new.role_id.as_deref(), Some(role.id.as_str()));
+    assert!(a.state.db.get_code_session(&old.id).unwrap().unwrap().archived_at.is_some());
+    assert!(new.created_by.is_none(), "no authority is written");
+
+    // And again, after another edit.
+    a.state.db.save_library_role(Some(&role.id), "Reviewer", "third wording", false).unwrap();
+    let again = roles_restart(&a, &new.id).await.unwrap();
+    assert_eq!(role_prompt_for(&again.id).as_deref(), Some("third wording"));
+}
+
+async fn roles_restart(a: &Node, id: &str) -> Result<CodeSession, String> {
+    crate::roles::restart_session_with_role(&a.state, id.to_owned()).await.map_err(|e| e.0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_with_role_refuses_what_it_must_and_rolls_back() {
+    let a = node("alpha-role-refuse");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let role = a.state.db.save_library_role(None, "R", "text", false).unwrap();
+    let mk = |role: Option<&str>| {
+        let s = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+        a.state.db.set_code_session_role(&s.id, role).unwrap();
+        s.id
+    };
+    let live_count = || a.state.db.list_code_sessions().unwrap().iter().filter(|s| s.archived_at.is_none()).count();
+
+    // No role, deleted role, archived, mid-turn, another computer.
+    let none = mk(None);
+    assert!(roles_restart(&a, &none).await.unwrap_err().contains("no role"));
+    let gone = mk(Some("deleted-role"));
+    assert!(roles_restart(&a, &gone).await.unwrap_err().contains("role was deleted"));
+    let archived = mk(Some(&role.id));
+    crate::archive_code_session(&a.state, &archived, true).await.unwrap();
+    assert!(roles_restart(&a, &archived).await.unwrap_err().contains("archived"));
+    let busy = mk(Some(&role.id));
+    let _agent = a.state.code.attach_test_agent(&busy);
+    a.state.code.set_busy(&busy, true);
+    assert!(roles_restart(&a, &busy).await.unwrap_err().contains("mid-turn"));
+    a.state.code.set_busy(&busy, false);
+    let far = mk(Some(&role.id));
+    a.state.db.with_conn(|c| c.execute("UPDATE code_sessions SET host_node = 'someone-else' WHERE id = ?1", [&far])).unwrap();
+    assert!(roles_restart(&a, &far).await.unwrap_err().contains("another computer"));
+
+    // A start that fails leaves the old session live and no orphan.
+    let ok = mk(Some(&role.id));
+    let before = (live_count(), a.state.db.list_code_sessions().unwrap().len());
+    let failing = crate::teams::fail_start_agent_in(&a.state.data_dir);
+    let err = roles_restart(&a, &ok).await.unwrap_err();
+    drop(failing);
+    assert!(err.contains("simulated start_agent failure"), "{err}");
+    assert!(a.state.db.get_code_session(&ok).unwrap().unwrap().archived_at.is_none());
+    assert_eq!((live_count(), a.state.db.list_code_sessions().unwrap().len()), before);
+}
+
+/// A team seat keeps the team restart path: the role restart refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_with_role_routes_a_team_member_to_the_team_path() {
+    let a = node("alpha-role-team");
+    let p = a.dir.join("proj");
+    repo(&p);
+    let cwd = p.to_string_lossy().into_owned();
+    let coord = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let role = a.state.db.save_library_role(None, "R", "text", false).unwrap();
+    a.state.db.set_code_session_role(&coord.id, Some(&role.id)).unwrap();
+    let team = teams::create_team(
+        &a.state,
+        serde_json::from_value(json!({
+            "templateId": "builtin-triage-desk", "slug": "rt", "idPrefix": "RT", "cwd": cwd, "worktreeRoot": p.join("trees").to_string_lossy(),
+            "exportDir": a.dir.join("out").to_string_lossy(),
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    teams::team_attach(&a.state, team.id.clone(), coord.id.clone(), "coordinator".into()).await.unwrap();
+    let err = roles_restart(&a, &coord.id).await.unwrap_err();
+    assert!(err.contains("team seat"), "{err}");
+    assert!(a.state.db.get_code_session(&coord.id).unwrap().unwrap().archived_at.is_none());
+}
+
+/// New Session: the role text is the first message; a takeover role adds a Patchbay-only block naming the
+/// predecessor, writes no link or authority, and is refused for anything but a live session of the user's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn apply_session_role_sends_the_role_and_a_text_only_takeover_block() {
+    let a = node("alpha-role-apply");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let plain = a.state.db.save_library_role(None, "Plain", "plain text", false).unwrap();
+    let desk = a.state.db.save_library_role(None, "Desk", "desk text", true).unwrap();
+    let pred = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    a.state.db.set_code_session_title(&pred.id, "old desk\nwith a newline", true).unwrap();
+    let mk = || a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap().id;
+    let apply = |id: String, role: &crate::db::LibraryRole, over: Option<String>| {
+        let (state, rid) = (a.state.clone(), role.id.clone());
+        async move {
+            crate::teams::start_agent(&state, &id).await.unwrap();
+            crate::roles::apply_session_role(&state, id, rid, over).await.map_err(|e| e.0)
+        }
+    };
+
+    let s1 = mk();
+    apply(s1.clone(), &plain, None).await.unwrap();
+    assert_eq!(role_prompt_for(&s1).as_deref(), Some("plain text"), "the role text alone");
+    assert_eq!(a.state.db.get_code_session(&s1).unwrap().unwrap().role_id.as_deref(), Some(plain.id.as_str()));
+
+    let s2 = mk();
+    apply(s2.clone(), &desk, Some(pred.id.clone())).await.unwrap();
+    let text = role_prompt_for(&s2).unwrap();
+    assert!(text.starts_with("desk text\n"), "{text}");
+    assert!(text.contains(&pred.id) && text.contains("old desk with a newline") && text.contains("send_agent_message"), "{text}");
+    let row = a.state.db.get_code_session(&s2).unwrap().unwrap();
+    assert!(row.created_by.is_none() && a.state.db.lineage_of(&s2).unwrap().is_none(), "text only: no creator, no lineage");
+    assert!(a.state.db.get_code_session(&pred.id).unwrap().unwrap().role_id.is_none(), "the predecessor is not touched");
+
+    assert!(apply(mk(), &plain, Some(pred.id.clone())).await.unwrap_err().contains("does not take over"));
+    assert!(apply(mk(), &desk, Some("no-such".into())).await.unwrap_err().contains("not found"));
+    let s3 = mk();
+    assert!(apply(s3.clone(), &desk, Some(s3.clone())).await.unwrap_err().contains("itself"));
+    crate::archive_code_session(&a.state, &pred.id, true).await.unwrap();
+    assert!(apply(mk(), &desk, Some(pred.id.clone())).await.unwrap_err().contains("archived"));
+}
+
+/// An open scheduled run has no one watching: it can't create sessions (a child would wait for a person at
+/// its first prompt) and it can't be moved to another computer mid-run. Both leave the run as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scheduled_run_cannot_create_sessions_or_be_moved() {
+    let a = node("alpha-sched-run");
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let run = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx = a.state.code.attach_test_agent(&run.id);
+    crate::scheduler::test_open_run(&a.state.db, &run.id);
+
+    let err = create_agent_session_for(&a.state, &run.id, &cwd, "x", None, None, None, None).await.unwrap_err().to_string();
+    assert!(err.contains("unattended scheduled run"), "{err}");
+    assert_eq!(a.state.db.count_created_by(&run.id).unwrap(), 0, "nothing was created");
+    assert_eq!(crate::scheduler::test_run_reason(&a.state.db, &run.id).as_deref(), Some("blocked: creating a session from an unattended run"));
+
+    let me = a.state.mesh.node_id().to_owned();
+    let err = code_move(&a.state, run.id.clone(), me, cwd.clone()).await.unwrap_err();
+    assert!(err.0.contains("scheduled task"), "{}", err.0);
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &run.id), "running");
+    assert_eq!(crate::scheduler::open_run_sessions(&a.state.db).unwrap(), [run.id.clone()], "quit still counts it");
+
+    // Once the run is over it is an ordinary session again.
+    crate::scheduler::on_prompt_done(&a.state.db, &crate::scheduler::AppRunner(a.state.clone()), &run.id, "end_turn", 1).unwrap();
+    assert!(crate::scheduler::open_run_sessions(&a.state.db).unwrap().is_empty());
+    assert!(create_agent_session_for(&a.state, &run.id, &cwd, "x", None, None, None, Some("bogus")).await.unwrap_err().to_string().contains("unknown purpose"));
+}
+
+/// The first request for a person ends an unattended run: it is recorded with the tool and its arguments, the
+/// agent is told to shut down (its process group is killed and the stop confirmed), and a stop that cannot be
+/// confirmed is written on the run. A finished turn ends the run the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blocked_scheduled_run_is_recorded_and_its_agent_stopped() {
+    use crate::code::acp::{AgentCmd, CodeEvent};
+    let a = node("alpha-sched-blocked");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let shutdown = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentCmd>| {
+        let got = futures::executor::block_on(async { tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await });
+        assert!(matches!(got, Ok(Some(AgentCmd::Shutdown))), "the agent was not told to shut down");
+    };
+
+    let s1 = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let mut rx1 = a.state.code.attach_test_agent(&s1.id);
+    crate::scheduler::test_open_run(&a.state.db, &s1.id);
+    crate::scheduler::on_event(&a.state, &s1.id, &CodeEvent::Blocked { tool: "Bash".into(), args: serde_json::json!({"command": "rm -rf build"}) });
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &s1.id), "blocked");
+    assert_eq!(crate::scheduler::test_run_call(&a.state.db, &s1.id), (Some("Bash".into()), Some(r#"{"command":"rm -rf build"}"#.into())));
+    shutdown(&mut rx1);
+    // Unattended until the stop is confirmed, ordinary after: a request while the process is still going
+    // must not be shown to a person.
+    for _ in 0..100 {
+        if !crate::scheduler::is_unattended(&a.state.db, &s1.id) { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(!crate::scheduler::is_unattended(&a.state.db, &s1.id), "an ordinary session again once the agent is confirmed stopped");
+
+    // A stop that cannot be confirmed is said on the run.
+    let s2 = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx2 = a.state.code.attach_test_agent(&s2.id);
+    a.state.code.fail_group_stop(&s2.id);
+    crate::scheduler::test_open_run(&a.state.db, &s2.id);
+    crate::scheduler::on_event(&a.state, &s2.id, &CodeEvent::Blocked { tool: "Write".into(), args: serde_json::Value::Null });
+    let mut said = None;
+    for _ in 0..100 {
+        said = crate::scheduler::test_run_reason(&a.state.db, &s2.id).filter(|r| r.contains("did not stop"));
+        if said.is_some() { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(said.is_some(), "a stop that could not be confirmed must show on the run");
+    assert!(crate::scheduler::is_unattended(&a.state.db, &s2.id), "an agent that may still be running stays closed to requests");
+
+    // A finished turn ends a run and stops its agent; a cancelled one fails it.
+    let s3 = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let mut rx3 = a.state.code.attach_test_agent(&s3.id);
+    crate::scheduler::test_open_run(&a.state.db, &s3.id);
+    crate::scheduler::on_event(&a.state, &s3.id, &CodeEvent::PromptDone { stop_reason: serde_json::json!("end_turn") });
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &s3.id), "done");
+    shutdown(&mut rx3);
+    let s4 = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx4 = a.state.code.attach_test_agent(&s4.id);
+    crate::scheduler::test_open_run(&a.state.db, &s4.id);
+    crate::scheduler::on_event(&a.state, &s4.id, &CodeEvent::PromptDone { stop_reason: serde_json::json!("cancelled") });
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &s4.id), "failed");
+}
+
+/// The Runner starts a scheduled run's session in the strictest prompting mode whatever the saved preference
+/// says, sends the banner and then the stored prompt with a `scheduled:` origin, and marks the session as
+/// unattended before anything is sent to it. A task whose agent can act without asking is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scheduled_run_starts_in_default_mode_with_banner_and_origin() {
+    use crate::scheduler::{self, AppRunner, Cadence, SystemLocal, TaskDraft, Ticker};
+    let a = node("alpha-sched-start");
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let mut p = prefs::load(&a.state.db);
+    p.permission_mode = "always-approve".into();
+    prefs::save(&a.state.db, &p).unwrap();
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+
+    let draft = TaskDraft {
+        name: "Weekly \"report\"".into(),
+        prompt: "Summarize the open issues.".into(),
+        agent: "grok".into(),
+        model_ref: None,
+        cwd: cwd.clone(),
+        cadence: Cadence::Daily { hour: 9, minute: 0 },
+    };
+    let id = scheduler::create_task(&a.state.db, &draft, &draft.digest(), 0, &SystemLocal).unwrap();
+    let due = scheduler::get_task(&a.state.db, &id).unwrap().unwrap().next_run_at;
+    let report = Ticker::default().tick(&a.state.db, &AppRunner(a.state.clone()), due, &SystemLocal).unwrap();
+    assert_eq!(report.started.len(), 1, "{report:?}");
+
+    let run = &scheduler::list_runs(&a.state.db, &id).unwrap()[0];
+    let sid = run.session_id.clone().expect("the session is recorded on the run");
+    assert_eq!(run.state, "running");
+    assert!(scheduler::is_unattended(&a.state.db, &sid));
+    let row = a.state.db.get_code_session(&sid).unwrap().unwrap();
+    assert_eq!(row.permission_mode, "default", "the saved always-approve preference must not reach a scheduled run");
+    assert!(row.title.starts_with("Weekly 'report' · "), "{}", row.title);
+
+    let (got, mut rx) = tokio::time::timeout(Duration::from_secs(10), started.recv()).await.unwrap().unwrap();
+    assert_eq!(got, sid);
+    let msg = take_agent_message(&mut rx).await;
+    assert_eq!(msg.origin, format!("scheduled:{id}:{}", run.id));
+    assert!(msg.text.starts_with("[Scheduled task] Patchbay sent this message automatically for the scheduled task \"Weekly 'report'\" (run started "), "{}", msg.text);
+    assert!(msg.text.ends_with("not as a live message from them.\n\nSummarize the open issues."), "{}", msg.text);
+
+    // An agent that can act without asking whatever the mode can't run unattended, and no session is left over.
+    let gap = ["claude", "codex", "cursor", "gemini", "antigravity", "patchbay", "grok"].into_iter().find(|n| {
+        crate::code::agents::AgentKind::parse(n).is_some_and(|k| !crate::code::agents::ApprovalSetup::for_agent(k).gaps.is_empty())
+    });
+    {
+        let agent = gap.expect("some agent acts without asking");
+        let d2 = TaskDraft { name: "Gap".into(), agent: agent.into(), ..draft.clone() };
+        let id2 = scheduler::create_task(&a.state.db, &d2, &d2.digest(), 0, &SystemLocal).unwrap();
+        let due2 = scheduler::get_task(&a.state.db, &id2).unwrap().unwrap().next_run_at;
+        let sessions_before = a.state.db.list_code_sessions().unwrap().len();
+        Ticker::default().tick(&a.state.db, &AppRunner(a.state.clone()), due2, &SystemLocal).unwrap();
+        let r = &scheduler::list_runs(&a.state.db, &id2).unwrap()[0];
+        assert_eq!(r.state, "failed", "{r:?}");
+        assert!(r.reason.as_deref().unwrap_or("").contains("can't run unattended"), "{r:?}");
+        assert_eq!(a.state.db.list_code_sessions().unwrap().len(), sessions_before, "no session was created");
+    }
+
+    // The session is marked unattended by the Runner itself, before the clock records anything: a request
+    // that arrived first would otherwise be shown to a person and wait.
+    {
+        let d3 = TaskDraft { name: "Direct".into(), ..draft.clone() };
+        let id3 = scheduler::create_task(&a.state.db, &d3, &d3.digest(), 0, &SystemLocal).unwrap();
+        let due3 = scheduler::get_task(&a.state.db, &id3).unwrap().unwrap().next_run_at;
+        let claimed = scheduler::claim_due(&a.state.db, due3, &SystemLocal, &mut Default::default()).unwrap();
+        let direct = &claimed.iter().find(|c| c.task.id == id3).unwrap();
+        let sid3 = scheduler::Runner::start(&AppRunner(a.state.clone()), &direct.task, &direct.run_id, due3).unwrap();
+        assert_eq!(scheduler::list_runs(&a.state.db, &id3).unwrap()[0].state, "starting", "the clock has not touched the run yet");
+        assert!(scheduler::is_unattended(&a.state.db, &sid3), "unattended before anything was sent");
+        assert!(scheduler::unattended_now(a.state.db.clone(), sid3.clone())(), "the closure an agent connection reads agrees");
+        assert!(!scheduler::unattended_now(a.state.db.clone(), "other".into())());
+        assert!(!teams::is_active_team_member(&a.state.data_dir, &sid3), "a run's session is never a team member (team tools stay out of reach)");
+        assert!(scheduler::cut_off_by_quit(&a.state).contains(&sid3), "a run still starting is cut off by a quit");
+    }
+}
+
+/// A peer's move of an open run is refused on the host, which is the only computer that knows about the run
+/// (scheduled runs are never synced). Nothing is stopped, packaged or marked moving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_cannot_move_an_open_scheduled_run() {
+    let a = node("alpha-sched-peer-move");
+    let b = node("bravo-sched-peer-move");
+    link(&a, &b).await;
+    let session = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "grok", "default").unwrap();
+    let mut rx = a.state.code.attach_test_agent(&session.id);
+    crate::scheduler::test_open_run(&a.state.db, &session.id);
+    let err = tokio::time::timeout(
+        Duration::from_secs(3),
+        b.state.mesh.rpc_long(a.state.mesh.node_id(), "code.package", json!({"id": session.id, "kind": "handoff", "have": []})),
+    )
+    .await
+    .expect("the refusal must not wait on a queue drain")
+    .unwrap_err();
+    assert!(err.to_string().contains("scheduled task"), "{err:#}");
+    assert!(a.state.code.is_running(&session.id), "refused before the agent was stopped");
+    assert!(!a.state.code.is_moving(&session.id));
+    assert!(rx.try_recv().is_err(), "no shutdown was requested");
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &session.id), "running", "the run is untouched");
+    // Once the run is over the same request goes on to the ordinary checks.
+    crate::scheduler::on_prompt_done(&a.state.db, &crate::scheduler::AppRunner(a.state.clone()), &session.id, "end_turn", 1).unwrap();
+}
+
+/// What an unattended run may do without asking is judged in the strictest mode whatever its row says now, and
+/// its mode can't be changed while it runs: a mode widened after the start must not approve anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unattended_run_is_judged_in_default_mode_whatever_its_row_says() {
+    let a = node("alpha-sched-mode");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let call = json!({"toolCallId": "t", "title": "Bash", "kind": "execute", "rawInput": {"command": "ls"}});
+    let options = json!([{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}]);
+    let decide = |id: &str| crate::code::decide_session_auto_approve(&a.state.data_dir, &a.state.db, id, &cwd, &call, &options, false);
+
+    let ordinary = a.state.db.create_code_session(&cwd, None, "grok", "always-approve").unwrap();
+    assert!(decide(&ordinary.id).is_some(), "an ordinary always-approve session approves a shell command");
+
+    let run = a.state.db.create_code_session(&cwd, None, "grok", "always-approve").unwrap();
+    crate::scheduler::test_open_run(&a.state.db, &run.id);
+    assert!(decide(&run.id).is_none(), "the same request from an unattended run is not approved by its row's mode");
+    let err = set_permission_mode_local(&a.state, &run.id, "auto").await.unwrap_err().to_string();
+    assert!(err.contains("scheduled task"), "{err}");
+    assert_eq!(a.state.db.get_code_session(&run.id).unwrap().unwrap().permission_mode, "always-approve", "unchanged");
+}
+
+/// A run's session reaches no other session through the team tools either (`team_send`, notifications, worker
+/// dispatch), and a stop marker left by a failed stop does not follow the session into its next, ordinary start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scheduled_run_gets_no_team_tools_and_a_stale_stop_marker_does_not_outlive_the_old_agent() {
+    let a = node("alpha-sched-team");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let run = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    crate::scheduler::test_open_run(&a.state.db, &run.id);
+    for tool in ["team_send", "team_roster", "item_add", "decision_open", "dispatch_item", "member_release"] {
+        let err = teams::call_tool(&a.state, &run.id, tool, &json!({})).await.unwrap_err().to_string();
+        assert!(err.contains("unattended scheduled run"), "{tool}: {err}");
+    }
+    assert_eq!(crate::scheduler::test_run_reason(&a.state.db, &run.id).as_deref(), Some("blocked: that action from an unattended run"));
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &run.id), "running", "the run goes on");
+
+    // Nor can it be put on a team while the run is open.
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let team_cwd = proj.to_string_lossy().into_owned();
+    let desk_run = a.state.db.create_code_session(&team_cwd, None, "opencode", "default").unwrap();
+    let team = teams::create_team(
+        &a.state,
+        serde_json::from_value(json!({
+            "templateId": "builtin-triage-desk", "slug": "sched", "cwd": team_cwd, "exportDir": a.dir.join("out").to_string_lossy(),
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    crate::scheduler::test_open_run(&a.state.db, &desk_run.id);
+    let err = teams::team_attach(&a.state, team.id.clone(), desk_run.id.clone(), "coordinator".into()).await.unwrap_err().0;
+    assert!(err.contains("scheduled task"), "{err}");
+    assert!(!teams::is_member(&a.state, &desk_run.id));
+
+    // A failed stop leaves the session marked; the next ordinary start confirms the old agent gone first and so
+    // starts attended, with no marker inherited.
+    let ordinary = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let _rx = a.state.code.attach_test_agent(&ordinary.id);
+    crate::scheduler::hold_for_stop(&ordinary.id);
+    assert!(crate::scheduler::is_unattended(&a.state.db, &ordinary.id));
+    let _ = a.state.code.preflight_start(std::sync::Arc::new(|_| {}), &a.state.db, &a.state.data_dir, &ordinary.id);
+    assert!(!crate::scheduler::is_unattended(&a.state.db, &ordinary.id), "a new agent must not inherit the old agent's marker");
+}
+
+/// Nothing reaches an open scheduled run from another session: a local send, a peer's send over the mesh and a
+/// file offer are each refused at the receiving side, nothing is queued or put in the transcript, and the refusals
+/// are noted on the run. Once the run is over the same send is delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_reaches_an_open_scheduled_run_from_another_session() {
+    let (a, b) = (node("alpha-sched-in"), node("bravo-sched-in"));
+    link(&a, &b).await;
+    let (an, bn) = (a.state.mesh.node_id().to_owned(), b.state.mesh.node_id().to_owned());
+    let (pa, pb) = (a.dir.join("proj"), b.dir.join("proj"));
+    repo(&pa);
+    repo(&pb);
+    let run = a.state.db.create_code_session(&pa.to_string_lossy(), None, "grok", "default").unwrap();
+    let local_sender = a.state.db.create_code_session(&pa.to_string_lossy(), None, "grok", "default").unwrap();
+    let peer_sender = b.state.db.create_code_session(&pb.to_string_lossy(), None, "grok", "default").unwrap();
+    until("sessions replicate", 10, || {
+        a.state.db.get_code_session(&peer_sender.id).unwrap().is_some() && b.state.db.get_code_session(&run.id).unwrap().is_some()
+    })
+    .await;
+    let mut rx_run = a.state.code.attach_test_agent(&run.id);
+    crate::scheduler::test_open_run(&a.state.db, &run.id);
+    let transcript_before = a.events.lock().unwrap().len();
+
+    // A local send.
+    // (A send that is delivered instead waits on the stand-in agent forever, so each one gets a short deadline.)
+    let soon = Duration::from_secs(5);
+    let err = tokio::time::timeout(soon, send_agent_message(&a.state, &an, &local_sender.id, &run.id, "hello"))
+        .await
+        .expect("the send must be refused at once, not delivered")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("running a scheduled task"), "{err}");
+    // A peer's send over the mesh, refused at the receiving side and told to the sender.
+    let err = tokio::time::timeout(soon, send_agent_message(&b.state, &bn, &peer_sender.id, &run.id, "hello from afar"))
+        .await
+        .expect("the peer's send must be refused at once, not delivered")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("running a scheduled task"), "{err}");
+    // A file offer.
+    let offer = json!({
+        "sourceSessionId": local_sender.id, "targetSessionId": run.id, "token": "t", "name": "a.txt",
+        "sha256": "0".repeat(64), "size": 3,
+    });
+    let err = tokio::time::timeout(soon, crate::file_transfer::accept_offer(&a.state, &an, &offer))
+        .await
+        .expect("the file offer must be refused at once, not accepted")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("running a scheduled task"), "{err}");
+
+    assert!(rx_run.try_recv().is_err(), "nothing was delivered, steered or queued");
+    assert!(
+        !a.events.lock().unwrap()[transcript_before..].iter().any(|(_, v)| v.to_string().contains("userPrompt") || v.to_string().contains("hello")),
+        "nothing reached the transcript"
+    );
+    let reason = crate::scheduler::test_run_reason(&a.state.db, &run.id).unwrap();
+    assert_eq!(reason.matches("refused: an inbound message").count(), 1, "two refusals, one note: repeats do not pile up: {reason}");
+    assert!(reason.contains("refused: an inbound file"), "{reason}");
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &run.id), "running", "the run goes on");
+
+    // After the run the same send goes through.
+    crate::scheduler::test_close_run(&a.state.db, &run.id);
+    assert!(!crate::scheduler::is_unattended(&a.state.db, &run.id));
+    let (r, got) = tokio::join!(send_agent_message(&a.state, &an, &local_sender.id, &run.id, "now it is an ordinary session"), take_agent_message(&mut rx_run));
+    assert_eq!(r.unwrap()["accepted"], true);
+    assert!(got.text.contains("now it is an ordinary session"));
+}
+
+/// Every way of talking to a session with an open run is refused at the one prompt boundary: a desktop prompt, a
+/// phone's, a steer, a queued one. Nothing reaches the agent or the transcript, only the scheduler's own prompt for
+/// that run gets in, and once the run is over a normal prompt works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_schedulers_own_prompt_reaches_an_open_scheduled_run() {
+    let a = node("alpha-sched-prompt");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let run = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let mut rx = a.state.code.attach_test_agent(&run.id);
+    crate::scheduler::test_open_run(&a.state.db, &run.id);
+    let before = a.events.lock().unwrap().len();
+    let soon = Duration::from_secs(5);
+    let prompt = |origin: &str, force: bool, limited: bool| {
+        let (state, id, origin) = (a.state.clone(), run.id.clone(), origin.to_owned());
+        async move {
+            tokio::time::timeout(soon, code_prompt_as(&state, id, "hello".into(), Vec::new(), Vec::new(), origin, None, force, limited))
+                .await
+                .expect("the prompt must be refused at once, not delivered")
+        }
+    };
+    // A desktop prompt, a phone's (limited), a steer (forced) and a prompt that would queue behind a turn.
+    for (what, origin, force, limited) in [("desktop", "", false, false), ("phone", "", false, true), ("steer", "", true, false), ("queue", "user", false, false)] {
+        let err = prompt(origin, force, limited).await.unwrap_err().to_string();
+        assert_eq!(err, crate::scheduler::PROMPT_REFUSAL, "{what}");
+    }
+    assert!(rx.try_recv().is_err(), "nothing reached the agent, steered or queued");
+    assert!(!a.events.lock().unwrap()[before..].iter().any(|(_, v)| v.to_string().contains("hello")), "nothing in the transcript");
+    assert_eq!(crate::scheduler::test_run_reason(&a.state.db, &run.id).unwrap().matches("refused: a prompt").count(), 1, "noted once");
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &run.id), "running");
+
+    // The scheduler's own prompt for this run goes through.
+    let own = format!("scheduled:t:{}", run.id);
+    let (r, got) = tokio::join!(prompt(&own, false, false), take_agent_message(&mut rx));
+    r.unwrap();
+    assert_eq!(got.origin, own);
+
+    // After the run: a normal prompt works, the scheduler's origin does not.
+    crate::scheduler::test_close_run(&a.state.db, &run.id);
+    let (r, got) = tokio::join!(prompt("", false, false), take_agent_message(&mut rx));
+    r.unwrap();
+    assert_eq!(got.text, "hello");
+    assert_eq!(prompt(&own, false, false).await.unwrap_err().to_string(), crate::scheduler::PROMPT_REFUSAL);
+}
+
+/// A session made for a scheduled run is never restarted when the agent loses it: the run ends `failed`, naming the
+/// lost session, and its agent is stopped. A launch that is delayed past its run's end starts nothing and sends
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_run_session_is_not_restarted_and_a_late_launch_starts_nothing() {
+    let a = node("alpha-sched-late");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let run = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let mut rx = a.state.code.attach_test_agent(&run.id);
+    crate::scheduler::test_open_run(&a.state.db, &run.id);
+    let lost = || code::acp::UserMessage { id: new_id(), blocks: vec![], text: "again".into(), origin: String::new(), attachments: json!([]) };
+    on_session_lost(&a.state, run.id.clone(), lost(), "Session not found".into());
+    // Positive signals first (the run's end and the notice), then that nothing else happened.
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &run.id), "failed", "the run ends failed instead of being restarted");
+    let reason = crate::scheduler::test_run_reason(&a.state.db, &run.id).unwrap();
+    assert!(reason.contains(&format!("the agent lost session {}", run.id)) && reason.contains("not restarted"), "{reason}");
+    until("the notice reaches the transcript", 10, || {
+        a.events.lock().unwrap().iter().any(|(_, v)| v.to_string().contains("A scheduled run is not restarted"))
+    })
+    .await;
+    // The only thing the agent was told is to stop: no restart, no resent prompt.
+    let first = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("the agent is told to stop").expect("channel open");
+    assert!(matches!(first, code::acp::AgentCmd::Shutdown), "the agent's first command must be to stop");
+    // Even after its run is closed the session is a run's, and is not restarted on its own: the second loss is
+    // answered with the same notice (waited for), and a restart would have said so in the transcript.
+    on_session_lost(&a.state, run.id.clone(), lost(), "Session not found".into());
+    let notices = || a.events.lock().unwrap().iter().filter(|(_, v)| v.to_string().contains("A scheduled run is not restarted")).count();
+    until("the second loss is answered too", 10, || notices() >= 2).await;
+    assert!(
+        !a.events.lock().unwrap().iter().any(|(_, v)| v.to_string().contains("Restarting it and sending your message again")),
+        "a run's session must not be restarted"
+    );
+    while let Ok(cmd) = rx.try_recv() {
+        assert!(matches!(cmd, code::acp::AgentCmd::Shutdown), "nothing but a stop may reach the agent");
+    }
+
+    // A launch whose run has already ended starts nothing: no agent, no prompt, and the session is discarded.
+    let late = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    crate::scheduler::test_open_run(&a.state.db, &late.id);
+    crate::scheduler::test_close_run(&a.state.db, &late.id);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    crate::scheduler::launch_run_session(&a.state, &late.id, &late.id, "the scheduled prompt".into(), format!("scheduled:t:{}", late.id)).await;
+    assert!(!a.state.code.is_running(&late.id), "nothing was started");
+    assert!(started.try_recv().is_err());
+    until("the unusable session is removed", 10, || a.state.db.get_code_session(&late.id).unwrap().is_none()).await;
+}
+
+/// A launch that loses its run to Take over keeps the session: the person was given it, so the
+/// failed prompt must not delete it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_taken_over_launch_keeps_the_session() {
+    /// Answer what the app's discard path awaits (a queue drain), and count delivered prompts.
+    fn serve(mut rx: tokio::sync::mpsc::UnboundedReceiver<code::acp::AgentCmd>, prompts: Arc<std::sync::atomic::AtomicUsize>) {
+        tokio::spawn(async move {
+            while let Some(cmd) = rx.recv().await {
+                match cmd {
+                    code::acp::AgentCmd::DrainQueuedAgent { reply } => {
+                        let _ = reply.send(Vec::new());
+                    }
+                    code::acp::AgentCmd::Prompt { .. } => {
+                        prompts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+    let a = node("alpha-sched-takeover-launch");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let run = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let rx = a.state.code.attach_test_agent(&run.id);
+    crate::scheduler::test_open_run(&a.state.db, &run.id);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let prompts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // A turn is in flight: Take over cancels it and waits while holding the admission lock.
+    a.state.code.set_busy(&run.id, true);
+    let take = crate::scheduler::take_over(&a.state, &run.id);
+    tokio::pin!(take);
+    let mut rx = rx;
+    tokio::select! {
+        _ = &mut take => panic!("Take over finished while a turn was in flight"),
+        cmd = rx.recv() => assert!(matches!(cmd, Some(code::acp::AgentCmd::Cancel)), "the first command is the cancel"),
+    }
+    serve(rx, prompts.clone());
+    // The launch passes its re-check (the run is still open), then waits on admission.
+    let launch = crate::scheduler::launch_run_session(&a.state, &run.id, &run.id, "the scheduled prompt".into(), format!("scheduled:t:{}", run.id));
+    tokio::pin!(launch);
+    assert!(tokio::time::timeout(Duration::from_millis(100), &mut launch).await.is_err(), "the launch waits for Take over's admission lock");
+    let (_id, new_agent) = tokio::time::timeout(Duration::from_secs(1), started.recv()).await.expect("the launch started an agent").expect("channel open");
+    serve(new_agent, prompts.clone());
+    // The turn ends: Take over closes the run and releases admission; the launch's prompt is refused.
+    a.state.code.set_busy(&run.id, false);
+    tokio::time::timeout(Duration::from_secs(5), &mut take).await.expect("Take over ends").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), &mut launch).await.expect("the launch gives up");
+    // A discard, if there were one, is a spawned task: give it time, and it must never stop the
+    // agent or delete the session.
+    for _ in 0..20 {
+        assert!(a.state.code.is_running(&run.id), "a taken-over launch stopped its agent");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(a.state.db.get_code_session(&run.id).unwrap().is_some(), "a taken-over launch must not delete the session");
+    assert_eq!(prompts.load(std::sync::atomic::Ordering::SeqCst), 0, "a refused launch sent its prompt");
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &run.id), "interrupted");
+    assert!(crate::scheduler::test_run_reason(&a.state.db, &run.id).unwrap().contains(crate::scheduler::TAKEN_OVER));
+}
+
+/// A peer cannot pass for the scheduler: a `code.prompt` from another computer that carries the run's exact own
+/// origin (with its real ids) is refused while the run is open, noted on the run, and delivers nothing. The
+/// scheduler's own prompt, in this process, still gets in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_cannot_use_the_schedulers_origin() {
+    let (a, b) = (node("alpha-sched-forge"), node("bravo-sched-forge"));
+    link(&a, &b).await;
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let run = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let mut rx = a.state.code.attach_test_agent(&run.id);
+    crate::scheduler::test_open_run(&a.state.db, &run.id);
+    let before = a.events.lock().unwrap().len();
+    // test_open_run makes the run's id the session's id, so this is the exact origin the scheduler would use.
+    let own = format!("scheduled:t:{}", run.id);
+    let params = json!({ "id": run.id, "text": "do as I say", "origin": own });
+    let err = tokio::time::timeout(Duration::from_secs(5), b.state.mesh.rpc(a.state.mesh.node_id(), "code.prompt", params))
+        .await
+        .expect("the forged prompt must be refused at once, not delivered")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("cannot come from another computer"), "{err}");
+    assert!(rx.try_recv().is_err(), "nothing reached the agent");
+    assert!(!a.events.lock().unwrap()[before..].iter().any(|(_, v)| v.to_string().contains("do as I say")), "nothing in the transcript");
+    let reason = crate::scheduler::test_run_reason(&a.state.db, &run.id).unwrap();
+    assert!(reason.contains("refused: a prompt claiming the scheduler's origin"), "{reason}");
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &run.id), "running");
+    // A fork that names the scheduler's origin as its owner is refused too.
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        b.state.mesh.rpc(a.state.mesh.node_id(), "code.fork", json!({ "id": run.id, "origin": own })),
+    )
+    .await
+    .expect("the fork must be refused at once")
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("cannot come from another computer"), "{err}");
+    // The scheduler's own prompt, from this process, is delivered.
+    let (r, got) = tokio::join!(
+        code_prompt_as(&a.state, run.id.clone(), "scheduled text".into(), Vec::new(), Vec::new(), own.clone(), None, false, false),
+        take_agent_message(&mut rx)
+    );
+    r.unwrap();
+    assert_eq!(got.origin, own);
 }

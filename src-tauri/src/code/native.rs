@@ -18,15 +18,27 @@ pub struct AppHost {
     db: Arc<Db>,
     data_dir: PathBuf,
     team_worker: bool,
+    /// The Code session this agent serves, fixed for the host's life: the ChatGPT fence re-reads its row per request.
+    session_id: String,
 }
 
 /// The factory `acp::spawn` calls to start the agent on its pipe.
-pub fn launcher(db: Arc<Db>, data_dir: &Path, team_worker: bool) -> NativeAgent {
-    let host = Arc::new(AppHost { db, data_dir: data_dir.to_path_buf(), team_worker });
+pub fn launcher(db: Arc<Db>, data_dir: &Path, team_worker: bool, session_id: &str) -> NativeAgent {
+    let host = Arc::new(AppHost { db, data_dir: data_dir.to_path_buf(), team_worker, session_id: session_id.to_owned() });
     Arc::new(move |reader, writer| {
+        // A native session started on any path gets the scratch Claude home and the MCP gate first.
+        #[cfg(test)]
+        crate::test_support::isolate_agent_world();
         let host = host.clone();
         Box::pin(patchbay_agent::serve(host, reader, writer))
     })
+}
+
+#[cfg(test)]
+impl AppHost {
+    pub(crate) fn for_test(db: Arc<Db>, data_dir: &Path, session_id: &str) -> Self {
+        AppHost { db, data_dir: data_dir.to_path_buf(), team_worker: false, session_id: session_id.to_owned() }
+    }
 }
 
 /// Picker labels for `models`. A display name that more than one model shares gets its provider's
@@ -65,12 +77,21 @@ impl Host for AppHost {
     async fn model_client(&self, model_id: &str) -> Result<ModelClient, String> {
         let model_ref = model_ref_from_key(model_id).ok_or_else(|| format!("unknown model {model_id}"))?;
         let mut resolved = providers::resolve(&self.db, model_ref).map_err(|e| format!("{e:#}"))?;
-        providers::ensure_token(&mut resolved).await.map_err(|e| format!("{e:#}"))?;
+        let chatgpt = resolved.auth == providers::Auth::ChatgptLogin;
+        if chatgpt {
+            // Refused here already (point b re-checks on every request in `chatgpt_bearer`).
+            if let Some(why) = crate::chatgpt_fence::refuse(&self.db, &self.data_dir, &self.session_id) {
+                return Err(why.to_owned());
+            }
+        } else {
+            providers::ensure_token(&mut resolved).await.map_err(|e| format!("{e:#}"))?;
+        }
         let prefs = crate::prefs::load(&self.db);
         let engine = prefs.agent_engine;
         // The plan's usage limit (Claude or Grok) only guards a turn while "Stop at plan limit" is on.
         let plan_guarded = matches!(resolved.auth, providers::Auth::ClaudeLogin | providers::Auth::GrokLogin) && prefs.usage_limit.enabled;
-        let mut cfg = providers::llm_config(&resolved);
+        let mut cfg = if chatgpt { providers::chatgpt_config(&resolved) } else { providers::llm_config(&resolved) }
+            .map_err(|e| e.to_string())?;
         cfg.cache_ttl = providers::agent_cache_ttl(&resolved);
         if let Some(n) = engine.request_retries {
             cfg.max_retries = n.min(10);
@@ -78,7 +99,37 @@ impl Host for AppHost {
         if let Some(s) = engine.idle_timeout_secs.filter(|s| *s > 0) {
             cfg.idle_timeout = std::time::Duration::from_secs(s.into());
         }
+        // Unset: never shorter than the idle timeout (it used to cover the first byte too).
+        cfg.first_byte_timeout = match engine.first_byte_timeout_secs.filter(|s| *s > 0) {
+            Some(s) => std::time::Duration::from_secs(s.min(7200).into()),
+            None => cfg.first_byte_timeout.max(cfg.idle_timeout),
+        };
+        let chatgpt = if chatgpt {
+            // shortcut: no 5xx retry on the ChatGPT route; add a 5xx-only retry that never retries 429 if users hit
+            // transient failures. (The client's own retry would loop on a plan-limit 429.)
+            cfg.max_retries = 0;
+            let registry = crate::chatgpt_fence::registry(&self.data_dir);
+            let provider = resolved.provider.id.clone();
+            let client = registry.client(&provider, &cfg)?;
+            let source = Arc::new(crate::chatgpt_fence::FenceSource {
+                registry: registry.clone(),
+                db: self.db.clone(),
+                data_dir: self.data_dir.clone(),
+                session_id: self.session_id.clone(),
+                model_ref: model_ref.to_owned(),
+            });
+            let base = cfg.clone();
+            let with_effort = Arc::new(move |e| {
+                let mut c = base.clone();
+                c.effort = Some(e);
+                registry.client(&provider, &c)
+            });
+            Some(patchbay_agent::Chatgpt { client, source, with_effort })
+        } else {
+            None
+        };
         Ok(ModelClient {
+            chatgpt,
             client: patchbay_llm::Client::new(cfg),
             system_prefix: providers::system_prefix(&resolved),
             context_window: resolved.model.context_window.and_then(|c| u64::try_from(c).ok()),
@@ -116,6 +167,9 @@ impl Host for AppHost {
                 goal_max_rounds: d.goal_max_rounds,
             },
             claude: agent_claude_config(c, self.team_worker),
+            stable_prefix: e.stable_prefix,
+            // Below 2 every repeat would be stopped before the warning could help.
+            repeat_call_limit: e.repeat_call_limit.filter(|n| *n > 0).map(|n| n.clamp(2, 1000) as usize),
         }
     }
 
@@ -158,6 +212,8 @@ pub fn agent_prompt_preview(
     provider_prefix: Vec<String>,
     minify: Option<bool>,
 ) -> serde_json::Value {
+    #[cfg(test)]
+    crate::test_support::isolate_agent_world();
     let home = patchbay_agent::claude::home();
     let cwd = cwd
         .filter(|p| p.is_dir())
@@ -181,6 +237,8 @@ pub fn agent_prompt_preview(
 pub fn claude_overview(prefs: &crate::prefs::Preferences, cwd: Option<&Path>) -> serde_json::Value {
     use patchbay_agent::claude;
     use serde_json::json;
+    #[cfg(test)]
+    crate::test_support::isolate_agent_world();
     let home = claude::home();
     let home = home.as_deref().filter(|h| h.is_dir());
     let c = &prefs.claude_config;
@@ -223,8 +281,81 @@ pub fn claude_overview(prefs: &crate::prefs::Preferences, cwd: Option<&Path>) ->
 mod tests {
     use super::*;
 
+    /// Raw SQL models a row received over mesh sync, bypassing save_model's validation.
+    /// The catalog must keep the model visible, while a native turn refuses the same error.
+    #[tokio::test]
+    async fn synced_invalid_model_params_are_listed_and_refused_at_turn_start() {
+        use crate::db::{AuthMode, ModelParams, Provider, ProviderKind};
+        let root = crate::test_support::TestDir::new("pb", "params-read");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("db.sqlite");
+        let db = Arc::new(Db::open(&path).unwrap());
+        let provider = Provider {
+            id: "params-provider".into(), name: "Params test".into(),
+            kind: ProviderKind::OpenaiResponses, base_url: "http://127.0.0.1:1/v1".into(),
+            has_key: false, auth_mode: AuthMode::ApiKey,
+            claude_config_dir: None, grok_home: None, gemini_home: None,
+        };
+        db.upsert_provider(&provider, None).unwrap();
+        let original = model("params-model", &provider.id, "Synced model");
+        db.upsert_model(&original).unwrap();
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        let host = AppHost { db: db.clone(), data_dir: root.to_path_buf(), team_worker: false, session_id: String::new() };
+        let oversized = serde_json::json!({"extraBody": {"padding": "x".repeat(16_385)}}).to_string();
+        let cases = [
+            ("{", "malformed"),
+            (r#"{"maxConcurrent":"PARAMS_SECRET"}"#, "invalid types"),
+            (r#"{"extraBody":{"instructions":"PARAMS_SECRET"}}"#, "instructions"),
+            // A credential-like key name is refused with its path; the value is never in the text.
+            (r#"{"extraBody":{"api_key":"PARAMS_SECRET"}}"#, "extra body field api_key looks like a credential"),
+            (r#"{"extraBody":{"chat_template_kwargs":{"Authorization":"PARAMS_SECRET"}}}"#, "chat_template_kwargs.Authorization"),
+            (r#"{"extraBody":{"a":[{"accessToken":"PARAMS_SECRET"}]}}"#, "a[0].accessToken"),
+            (oversized.as_str(), "16 KB"),
+            (r#"{"maxConcurrent":0}"#, "concurrent requests"),
+            (r#"{"maxConcurrent":65}"#, "concurrent requests"),
+            (r#"{"reasoningBudget":2147483648}"#, "reasoning budget"),
+            (r#"{"temperature":3}"#, "temperature"),
+        ];
+        for (raw, reason) in cases {
+            writer.execute("UPDATE models SET params_json = ?1 WHERE id = ?2", rusqlite::params![raw, &original.id]).unwrap();
+            let catalog = db.list_models().unwrap();
+            assert_eq!(catalog.len(), 1, "an invalid model must remain visible");
+            let listed = &catalog[0];
+            let error = listed.params_error.as_ref().expect("invalid params must be visibly diagnosed");
+            assert!(error.contains("Synced model") && error.contains(reason), "{error}");
+            assert!(!error.contains("PARAMS_SECRET"));
+            assert_eq!(serde_json::to_value(listed).unwrap()["paramsError"], error.as_str());
+            let refusal = host.model_client(&model_key(&original.id)).await.err().expect("native turn must refuse invalid params");
+            assert_eq!(&refusal, error, "catalog and turn must report the same diagnostic");
+        }
+        let valid = ModelParams {
+            temperature: Some(0.4), max_concurrent: Some(2), reasoning_budget: Some(123),
+            extra_body: Some(serde_json::from_value(serde_json::json!({"top_k": 20})).unwrap()),
+            ..Default::default()
+        };
+        writer.execute("UPDATE models SET params_json = ?1 WHERE id = ?2", rusqlite::params![serde_json::to_string(&valid).unwrap(), &original.id]).unwrap();
+        let listed = db.get_model(&original.id).unwrap().unwrap();
+        assert_eq!(listed.params, valid);
+        assert!(listed.params_error.is_none());
+        let client = host.model_client(&model_key(&original.id)).await.unwrap();
+        assert_eq!(client.client.config.temperature, valid.temperature);
+        assert_eq!(client.client.config.max_concurrent, valid.max_concurrent);
+        assert_eq!(client.client.config.extra_body, valid.extra_body);
+        // NULL is the legacy representation of genuinely absent optional parameters.
+        writer.execute("UPDATE models SET params_json = NULL WHERE id = ?1", [&original.id]).unwrap();
+        let legacy = db.get_model(&original.id).unwrap().unwrap();
+        assert_eq!(legacy.params, ModelParams::default());
+        assert!(legacy.params_error.is_none());
+        drop(client);
+        drop(writer);
+        drop(host);
+        drop(db);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     fn model(id: &str, provider_id: &str, display_name: &str) -> crate::db::Model {
         crate::db::Model {
+            params_error: None,
             id: id.into(),
             provider_id: provider_id.into(),
             model_id: id.into(),

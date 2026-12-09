@@ -525,7 +525,8 @@ function ClaudeSetup({ label }: { label: string }) {
 function EngineSettings() {
   const engine = useStore((s) => s.prefs.agentEngine);
   const update = useStore((s) => s.updatePrefs);
-  const field = (key: keyof AgentEngine, label: string, hint: string, def: number, max: number, blank = String(def)) => (
+  const min = (key: NumberKey) => (key === "requestRetries" ? 0 : key === "repeatCallLimit" ? 2 : 1);
+  const field = (key: NumberKey, label: string, hint: string, def: number | string, max: number, blank = String(def)) => (
     <Row key={key} label={label} hint={`${hint} Blank = ${blank}.`}>
       <Deferred
         value={engine[key] == null ? "" : String(engine[key])}
@@ -536,7 +537,7 @@ function EngineSettings() {
           const t = v.trim();
           if (t && !/^\d+$/.test(t)) return Promise.resolve("Enter a whole number");
           const n = t ? Number(t) : null;
-          if (n != null && (n < (key === "requestRetries" ? 0 : 1) || n > max)) return Promise.resolve(`Between ${key === "requestRetries" ? 0 : 1} and ${max}`);
+          if (n != null && (n < min(key) || n > max)) return Promise.resolve(`Between ${min(key)} and ${max}`);
           return update({ agentEngine: { ...engine, [key]: n } });
         }}
       />
@@ -562,10 +563,37 @@ function EngineSettings() {
       {field("subagentMaxSteps", "Steps per subagent", "Model requests one subagent run may make.", 100, 10000)}
       {field("requestRetries", "Request retries", "Retries of a model request that fails before any output.", 2, 10)}
       {field("idleTimeoutSecs", "Stream timeout (s)", "Give up on a reply that sends nothing for this long.", 180, 3600)}
+      {field(
+        "firstByteTimeoutSecs",
+        "First response timeout (s)",
+        "Give up on a request the server has sent nothing for this long: the time it takes to read the prompt. A local server can need minutes for a long one.",
+        180,
+        7200,
+        "the stream timeout, or 900 for a server on this machine or the local network",
+      )}
       {field("shellTimeoutSecs", "Shell timeout (s)", "Commands stop after this long unless the agent asks for more (up to 600).", 120, 600)}
+      {field(
+        "repeatCallLimit",
+        "Repeated call limit",
+        "Stop a turn after this many identical tool calls in a row (same tool, same input), with a warning one call earlier. Helps small models that loop.",
+        "off",
+        1000,
+      )}
+      <Row
+        label="Stable prompt prefix"
+        hint="Keep the start of every request the same for the whole session, so a local server's prompt cache (llama.cpp, Gufo) keeps matching. The date stays the session's first, and plan mode keeps every tool listed (it still refuses the ones that change things) and is announced in the conversation instead of the system prompt."
+      >
+        <Toggle
+          label="Stable prompt prefix"
+          checked={engine.stablePrefix ?? false}
+          onChange={(stablePrefix) => update({ agentEngine: { ...engine, stablePrefix } })}
+        />
+      </Row>
     </>
   );
 }
+
+type NumberKey = Exclude<keyof AgentEngine, "stablePrefix">;
 
 /** Settings → Coding agents: what applies to every agent, and a summary linking to each agent's page. */
 export function AgentsPage({ list, onOpen }: { list: AgentList; onOpen: (id: AgentId) => void }) {
@@ -716,7 +744,7 @@ export function AgentPage({ id, list }: { id: AgentId; list: AgentList }) {
   const [installError, setInstallError] = useState<string | null>(null);
   useEffect(list.want, []);
   const a = list.agents?.find((x) => x.id === id);
-  const onPlanLogin = providers.some((p) => p.authMode === "claude_login" || p.authMode === "grok_login" || p.authMode === "antigravity_login");
+  const onPlanLogin = providers.some((p) => p.authMode === "claude_login" || p.authMode === "grok_login" || p.authMode === "antigravity_login" || p.authMode === "chatgpt_login");
 
   const setPath = async (path: string) => {
     const agentPaths = { ...prefs.agentPaths };

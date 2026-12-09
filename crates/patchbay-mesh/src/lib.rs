@@ -9,5 +9,9 @@ pub mod handshake;
 pub mod keys;
 pub mod member;
 pub mod remote;
+pub mod scope;
 pub mod wire;
 pub mod ws;
+#[cfg(test)]
+#[path = "../../patchbay-agent/src/test_dir.rs"]
+mod test_dir;

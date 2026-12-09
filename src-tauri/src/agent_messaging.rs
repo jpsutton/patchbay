@@ -564,6 +564,28 @@ struct BridgeRequest {
     arguments: Option<Value>,
 }
 
+/// The bridge actions an unattended scheduled run may use: they reach no other session and grant nothing. It is
+/// an ALLOW list: every other action (send, send_file, share, queued messages, every team tool, create, and
+/// anything added later) is refused while a run is open, until someone classifies it here on purpose.
+pub(crate) const UNATTENDED_ACTIONS: &[&str] = &["list", "list_models"];
+
+/// What a refused action is called on the run.
+fn unattended_what(action: &str) -> &'static str {
+    match action {
+        "create" => "creating a session",
+        "share" => "sharing files",
+        "send" | "send_file" => "messaging",
+        _ => "that action",
+    }
+}
+
+fn unattended_refusal(db: &crate::db::Db, action: &str, source_session_id: &str) -> Option<String> {
+    if UNATTENDED_ACTIONS.contains(&action) {
+        return None;
+    }
+    crate::scheduler::refuse_unattended(db, source_session_id, unattended_what(action))
+}
+
 async fn handle_bridge(
     stream: TcpStream,
     tokens: &std::sync::Mutex<std::collections::HashMap<String, String>>,
@@ -597,6 +619,10 @@ async fn handle_bridge(
         {
             anyhow::bail!("the sending agent session is no longer running here");
         }
+        // An unattended scheduled run may not reach other sessions (it goes on; the refusal is noted on it).
+        if let Some(why) = unattended_refusal(&state.db, &request.action, &request.source_session_id) {
+            anyhow::bail!(why);
+        }
         match request.action.as_str() {
             "list" => crate::list_agent_sessions(&state, &request.source_session_id),
             "list_models" => crate::list_agent_models(&state),
@@ -622,7 +648,12 @@ async fn handle_bridge(
             "create" => {
                 let args = request.arguments.as_ref().ok_or_else(|| anyhow!("arguments are required"))?;
                 let text = |k: &str| args[k].as_str();
-                crate::create_agent_session(
+                // A purpose that is not a string is refused, not read as "none": that would be an ordinary child.
+                let purpose = match args.get("purpose") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_str().ok_or_else(|| anyhow!("purpose must be a string"))?),
+                };
+                crate::create_agent_session_for(
                     &state,
                     &request.source_session_id,
                     text("cwd").ok_or_else(|| anyhow!("cwd is required"))?,
@@ -630,6 +661,7 @@ async fn handle_bridge(
                     text("title"),
                     text("agent"),
                     text("model"),
+                    purpose,
                 )
                 .await
             }
@@ -852,6 +884,32 @@ pub(crate) fn delivery_note(delivery: &str) -> &'static str {
     }
 }
 
+/// The prompt text a peer message is delivered as: the sender's header line, the body, and the
+/// reply footer. THE one builder — `send_agent_message` and the loop-guard tests in
+/// `turn_failure.rs` both use it, so the guard cannot drift from the shape it has to recognise.
+///
+/// Every header field is one line: the receiver finds the body at the first blank line, so a
+/// control character in a session title or a computer name would shift it — and would let a
+/// title forge the header or the reply footer framing. The message body keeps its newlines.
+pub(crate) fn peer_prompt_text(
+    source_title: &str,
+    source_session_id: &str,
+    source_node: &str,
+    from_node: &str,
+    message: &str,
+) -> String {
+    let one_line = |s: &str| -> String { s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect() };
+    format!(
+        "Patchbay agent message from Code session '{}' ({}) on {} ({}):\n\n{}\n\nTo reply, use the Patchbay send_agent_message tool and target session {}. Do not resend just because a prior delivery was queued or steered — that means it was accepted. Only message them when you have new information.",
+        one_line(source_title),
+        one_line(source_session_id),
+        one_line(source_node),
+        one_line(from_node),
+        message,
+        one_line(source_session_id)
+    )
+}
+
 /// Escape a filename for use as a markdown link label.
 fn markdown_label(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
@@ -988,7 +1046,7 @@ fn tools_list_for(can_steer: bool) -> Value {
     ];
     tools.push(json!({
         "name": TOOL_CREATE,
-        "description": "Start a new Patchbay Code session on this computer, in an existing folder, and send it a first prompt (a brief). It appears in Patchbay like any session and has your agent, model and approval mode unless you pass agent or model (find valid models with list_agent_models); it never gets looser approvals than yours. It returns its sessionId: use send_agent_message to follow up, and it can message you back. Limits: at most 5 sessions per creating session, and a session created this way can create only one level deeper. Create a session only when the user asked for one or the work clearly needs a separate session.",
+        "description": "Start a new Patchbay Code session on this computer, in an existing folder, and send it a first prompt (a brief). It appears in Patchbay like any session and has your agent, model and approval mode unless you pass agent or model (find valid models with list_agent_models); it never gets looser approvals than yours. It returns its sessionId: use send_agent_message to follow up, and it can message you back. Limits: at most 5 of the sessions you created may be running at once (archive or stop one to free a slot), and a session created this way can create only one level deeper. Pass purpose \"successor\" to create your own replacement: it does not count toward the 5, but a desk and its successors may have at most 2 unarchived at once (a person archives the earlier desk first), and only a session a person started may name one. Create a session only when the user asked for one or the work clearly needs a separate session.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -996,7 +1054,8 @@ fn tools_list_for(can_steer: bool) -> Value {
                 "prompt": { "type": "string", "description": "The first message: a self-contained brief, as the new session sees nothing of this conversation." },
                 "title": { "type": "string", "description": "Optional session title; defaults to one taken from the prompt." },
                 "agent": { "type": "string", "description": "Optional coding agent id; defaults to your agent." },
-                "model": { "type": "string", "description": "Optional model key or id (pb-<id> or bare), as listed by list_agent_models; defaults to your model. Only applies to the patchbay and grok agents and is refused for any other. The agent defaults to yours, so a session on another agent that passes model must also pass agent." }
+                "model": { "type": "string", "description": "Optional model key or id (pb-<id> or bare), as listed by list_agent_models; defaults to your model. Only applies to the patchbay and grok agents and is refused for any other. The agent defaults to yours, so a session on another agent that passes model must also pass agent." },
+                "purpose": { "type": "string", "enum": ["successor"], "description": "Optional. Omit for an ordinary session. \"successor\" makes your own replacement: it is outside the limit of 5 running sessions; a desk and its successors may have at most 2 unarchived at once." }
             },
             "required": ["cwd", "prompt"],
             "additionalProperties": false
@@ -1484,8 +1543,8 @@ import time
 time.sleep(3600)
 "#;
 
-    fn temp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("pb-supervisor-{tag}-{}", crate::db::new_id()));
+    fn temp(tag: &str) -> crate::test_support::TestDir {
+        let d = crate::test_support::TestDir::new("pb", &format!("supervisor-{tag}"));
         fs::create_dir_all(&d).unwrap();
         d
     }
@@ -1577,8 +1636,8 @@ time.sleep(3600)
         let log = dir.join("logs").join("agent-messaging-mcp.log");
         let (bridge, _listener) = AgentMessagingBridge::bind(Some(log.clone())).unwrap();
         let db = Arc::new(crate::db::Db::open(&dir.join("db.sqlite")).unwrap());
-        let mesh = crate::mesh::Mesh::new(db.clone(), dir.clone(), Arc::new(crate::mesh::keys::MemKeyStore::default())).unwrap();
-        let state = AppState::new(db, dir.clone(), mesh, Arc::new(|_: &str, _: Value| {}));
+        let mesh = crate::mesh::Mesh::new(db.clone(), dir.to_path_buf(), Arc::new(crate::mesh::keys::MemKeyStore::default())).unwrap();
+        let state = AppState::new(db, dir.to_path_buf(), mesh, Arc::new(|_: &str, _: Value| {}));
         let _ = state.agent_message_bridge.set(bridge.clone());
         bridge.log_app_start();
         let (set, pid) = host_stub(&dir, &bridge, "sess-quit").await;
@@ -1867,6 +1926,85 @@ time.sleep(3600)
     }
 
     #[test]
+    fn an_unattended_run_cannot_message_but_goes_on() {
+        let dir = crate::test_support::TestDir::new("pb", "am-run");
+        let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
+        let s = db.create_code_session("/tmp", None, "claude", "default").unwrap();
+        let other = db.create_code_session("/tmp", None, "claude", "default").unwrap();
+        crate::scheduler::test_open_run(&db, &s.id);
+        for action in ["send", "send_file"] {
+            let why = unattended_refusal(&db, action, &s.id).unwrap_or_else(|| panic!("{action} was allowed"));
+            assert!(why.contains("unattended scheduled run"), "{why}");
+        }
+        for action in UNATTENDED_ACTIONS {
+            assert!(unattended_refusal(&db, action, &s.id).is_none(), "{action}");
+        }
+        assert!(unattended_refusal(&db, "send", &other.id).is_none(), "an ordinary session is not affected");
+        assert_eq!(crate::scheduler::test_run_reason(&db, &s.id).as_deref(), Some("blocked: messaging from an unattended run"));
+        assert_eq!(crate::scheduler::test_run_state(&db, &s.id), "running");
+    }
+
+    /// Every action the bridge knows, and whether an unattended scheduled run may use it. A new action must be added
+    /// here on purpose: until it is, this test fails, and at run time it is refused (the list is an allow list).
+    const BRIDGE_ACTIONS: &[(&str, bool)] = &[
+        ("list", true),
+        ("list_models", true),
+        ("send", false),
+        ("create", false),
+        ("share", false),
+        ("send_file", false),
+        ("team_member", false),
+        ("list_queued", false),
+        ("accept_queued", false),
+    ];
+
+    #[test]
+    fn every_bridge_action_is_classified_and_only_the_harmless_ones_reach_an_unattended_run() {
+        // The actions handle_bridge matches, read from its source: a new arm fails here until it is classified.
+        let src = include_str!("agent_messaging.rs");
+        let start = src.find("match request.action.as_str() {").expect("the bridge match");
+        let end = start + src[start..].find("other => Err(anyhow!(\"unknown bridge action").expect("the bridge match's last arm");
+        let arms: Vec<&str> = src[start..end]
+            .lines()
+            .filter_map(|l| l.strip_prefix("            \""))
+            .filter_map(|l| l.split('"').next())
+            .collect();
+        assert!(arms.len() >= BRIDGE_ACTIONS.len(), "{arms:?}");
+        for arm in &arms {
+            assert!(BRIDGE_ACTIONS.iter().any(|(a, _)| a == arm), "bridge action {arm:?} is not classified for unattended runs");
+        }
+        for (action, _) in BRIDGE_ACTIONS {
+            assert!(arms.contains(action), "{action:?} is classified but the bridge no longer has it");
+        }
+        let allowed: Vec<&str> = BRIDGE_ACTIONS.iter().filter(|(_, ok)| *ok).map(|(a, _)| *a).collect();
+        assert_eq!(allowed, UNATTENDED_ACTIONS, "the allow list and its classification must agree");
+
+        let dir = crate::test_support::TestDir::new("pb", "am-allow");
+        let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
+        let run = db.create_code_session("/tmp", None, "claude", "default").unwrap();
+        crate::scheduler::test_open_run(&db, &run.id);
+        let ordinary = db.create_code_session("/tmp", None, "claude", "default").unwrap();
+        // Every classified action, every team tool, and an action nobody has heard of.
+        let mut every: Vec<&str> = BRIDGE_ACTIONS.iter().map(|(a, _)| *a).collect();
+        every.extend(crate::teams::TOOLS_FOR_TESTS.iter().copied());
+        every.push("an_action_added_later");
+        for action in every {
+            let allowed = UNATTENDED_ACTIONS.contains(&action);
+            assert_eq!(unattended_refusal(&db, action, &run.id).is_none(), allowed, "{action} from a run");
+            assert!(unattended_refusal(&db, action, &ordinary.id).is_none(), "{action} from an ordinary session");
+        }
+    }
+
+    #[test]
+    fn no_tool_reaches_scheduled_tasks() {
+        for can_steer in [true, false] {
+            let list = tools_list_for(can_steer);
+            let names: Vec<_> = list["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
+            assert!(names.iter().all(|n| !n.contains("schedul")), "{names:?}");
+        }
+    }
+
+    #[test]
     fn tools_list_offers_create_agent_session_in_both_modes() {
         for can_steer in [true, false] {
             let list = tools_list_for(can_steer);
@@ -1879,7 +2017,7 @@ time.sleep(3600)
             assert_eq!(tool["inputSchema"]["required"], json!(["cwd", "prompt"]));
             assert!(tool["description"].as_str().unwrap().contains("list_agent_models"));
             assert!(list["tools"].as_array().unwrap().iter().any(|t| t["name"] == TOOL_LIST_MODELS), "list_agent_models listed");
-            for k in ["cwd", "prompt", "title", "agent", "model"] {
+            for k in ["cwd", "prompt", "title", "agent", "model", "purpose"] {
                 assert!(tool["inputSchema"]["properties"][k].is_object(), "{k}");
             }
         }
@@ -2057,7 +2195,8 @@ time.sleep(3600)
 
     #[test]
     fn server_definition_includes_log_path_when_configured() {
-        let log = std::env::temp_dir().join(format!("pb-mcp-log-{}.log", std::process::id()));
+        let dir = crate::test_support::TestDir::new("pb", "mcp-log");
+        let log = dir.join("server.log");
         let (bridge, listener) = AgentMessagingBridge::bind(Some(log.clone())).unwrap();
         let sid = format!("nonce-log-{}", crate::db::new_id());
         let def = bridge.server_definition(&sid, "claude", true, false).unwrap();
@@ -2077,7 +2216,7 @@ time.sleep(3600)
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let rodir = std::env::temp_dir().join(format!("pb-mcp-rof-{}-{}", std::process::id(), now_ms()));
+            let rodir = crate::test_support::TestDir::new("pb", "mcp-rof");
             let _ = std::fs::remove_dir_all(&rodir);
             std::fs::create_dir_all(&rodir).unwrap();
             let ro_file = rodir.join("readonly.log");
@@ -2092,7 +2231,7 @@ time.sleep(3600)
         }
 
         // A path whose parent cannot be created as a normal file write target: best-effort.
-        let dir = std::env::temp_dir().join(format!("pb-mcp-logdir-{}", std::process::id()));
+        let dir = crate::test_support::TestDir::new("pb", "mcp-logdir");
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::create_dir_all(dir.join("blocked"));
         let _ = std::fs::write(dir.join("blocked").join("log.txt"), b"x");
@@ -2101,7 +2240,8 @@ time.sleep(3600)
         mcp_log_event(None, "start", &[("pid", "1".into())]); // absent path: no-op
 
         // Successful write: verify content has diagnostics and no secrets. (h/h2) mode 0600 on unix.
-        let ok_path = std::env::temp_dir().join(format!("pb-mcp-log-ok-{}-{}.log", std::process::id(), now_ms()));
+        let ok_dir = crate::test_support::TestDir::new("pb", "mcp-log-ok");
+        let ok_path = ok_dir.join("ok.log");
         let token = "SUPER_SECRET_TOKEN_VALUE";
         let body = "private message body";
         let fields = vec![
@@ -2134,7 +2274,8 @@ time.sleep(3600)
 
     #[test]
     fn mcp_log_is_size_capped() {
-        let path = std::env::temp_dir().join(format!("pb-mcp-log-cap-{}-{}.log", std::process::id(), now_ms()));
+        let cap_dir = crate::test_support::TestDir::new("pb", "mcp-log-cap");
+        let path = cap_dir.join("cap.log");
         let rotated = PathBuf::from(format!("{}.1", path.display()));
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&rotated);
@@ -2179,7 +2320,7 @@ time.sleep(3600)
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let dir = std::env::temp_dir().join(format!("pb-mcp-ro-{}-{}", std::process::id(), now_ms()));
+            let dir = crate::test_support::TestDir::new("pb", "mcp-ro");
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join("log.txt");
@@ -2227,7 +2368,8 @@ time.sleep(3600)
         // catches drops/dupes/merges/partial records. (b) Barrier for tighter contention.
         // White-box deterministic proof is `mcp_log_write_line_single_write_all` (c).
         use std::sync::{Arc, Barrier};
-        let path = std::env::temp_dir().join(format!("pb-mcp-atomic-{}-{}.log", std::process::id(), now_ms()));
+        let atomic_dir = crate::test_support::TestDir::new("pb", "mcp-atomic");
+        let path = atomic_dir.join("atomic.log");
         let _ = std::fs::remove_file(&path);
         let n_threads = 20usize;
         let n_each = 25usize;
@@ -2304,7 +2446,7 @@ time.sleep(3600)
         let r = mcp_log_write_line(&mut w, "ts=1 event=exit cause=stdin_eof");
         assert!(r.is_err(), "write failure must surface as Err, not panic");
         // mcp_log_append swallows errors (best-effort) — must not panic.
-        let bad = std::env::temp_dir().join(format!("pb-mcp-not-a-parent-file-{}", std::process::id()));
+        let bad = crate::test_support::TestDir::new("pb", "mcp-not-a-parent-file");
         let _ = std::fs::write(&bad, b"x");
         let impossible = bad.join("child").join("log.txt");
         mcp_log_append(&impossible, "ts=1 event=start"); // must not panic

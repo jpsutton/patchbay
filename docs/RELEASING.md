@@ -2,7 +2,7 @@
 
 One procedure for cutting release `X.Y.Z`. [DEVELOPMENT.md](DEVELOPMENT.md#branches-and-releases) explains the branches and what each workflow builds; this page is the order to do things in.
 
-Releases are cut on a maintainer's go, not on an agent's own judgement. For work run from the Patchbay triage desk, who may say go and what evidence a release candidate needs are in the desk's own notes, outside this repository: `~/.hub/desks/patchbay/DESK.md` ("Release authority", "ISOLATED LINUX EVIDENCE"), with past candidates under `~/.hub/desks/patchbay/evidence/release-candidate-*/SUMMARY.md`. Those rules are kept there, not here.
+Releases are cut on a maintainer's go, not on an agent's own judgement. Who may say go, and what evidence a release candidate needs, are the maintainers' decision and are not set by this page.
 
 The commands assume a clone of `jpsutton/patchbay` with `gh` signed in, and `X.Y.Z` replaced by the new version.
 
@@ -53,9 +53,22 @@ Repeat the two `gh pr list` / `git tag` checks from step 1: stand down if someon
 ```sh
 git fetch origin
 body=$(mktemp)
-{ echo "Release X.Y.Z."; echo; git log --format='- %s' origin/release..origin/staging; } > "$body"
+{
+  echo "Release X.Y.Z."
+  echo
+  echo "## Release notes"
+  echo
+  echo "<what changed for users, behaviour changes first; replace this line>"
+  echo
+  echo "## Commits"
+  echo
+  git log --format='- %s' origin/release..origin/staging
+} > "$body"
+# Edit "$body" now: write the release notes, drop the placeholder line.
 gh pr create --base release --head staging --title "Release X.Y.Z" --body-file "$body"
 ```
+
+The text under `## Release notes` (up to the next `## ` heading) is published as-is, on top of GitHub's generated "What's Changed" list, by `release.yml`. Write it for users and put behaviour changes first; there is no manual edit of the release afterwards. A body without that section gives generated notes only. Keep `## Commits` below it, since the commit list is not published.
 
 ## 4. Wait for the checks
 
@@ -89,7 +102,7 @@ The merge is a push to `release`, which starts `release.yml`. It does not build 
 1. finds the `build.yml` run of the pull request's head (the second parent), waits for it to finish and requires `linux-packages` and `arch` to have succeeded;
 2. refuses if `vX.Y.Z` is already a tag, or if `release` differs from the merged staging head;
 3. downloads that run's artifacts, signs the phone app's APK, writes and signs `latest.json` (the in-app updater's feed), and signs every file with the release key;
-4. tags `vX.Y.Z` on the merge commit and creates the GitHub Release "Patchbay X.Y.Z" with generated notes;
+4. tags `vX.Y.Z` on the merge commit and creates the GitHub Release "Patchbay X.Y.Z" with the pull request's `## Release notes` section on top and GitHub's generated notes below;
 5. notifies the pacman repository and updates the apt and F-Droid repositories on GitHub Pages.
 
 ```sh

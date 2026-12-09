@@ -405,6 +405,18 @@ impl Store {
         Ok((Self::File(file), root, oauth))
     }
 
+    /// Whether a rotated login can be saved back: checked BEFORE the refresh, because the refresh spends the
+    /// refresh token. A Keychain item too big even for the argv fallback could not be saved, and Claude Code
+    /// would be left holding a dead refresh token.
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    fn can_save(&self, root: &Value) -> bool {
+        match self {
+            Store::File(_) => true,
+            #[cfg(target_os = "macos")]
+            Store::Keychain(service) => keychain::would_fit(service, serde_json::to_string(root).map_or(usize::MAX / 4, |s| s.len())),
+        }
+    }
+
     /// Save a rotated login. `spent_refresh` is the refresh token the rotation used up: the Keychain
     /// write applies only while the item still holds it, merged into the item as it is then.
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
@@ -681,9 +693,9 @@ async fn refresh_http(refresh_token: &str) -> Result<TokenResponse> {
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
-        let clipped: String = body.chars().take(300).collect();
         return Err(anyhow!(
-            "Claude Code token refresh failed ({status}): {clipped}"
+            "Claude Code token refresh failed ({status}){}",
+            patchbay_llm::errbody::detail(&body)
         ));
     }
     resp.json::<TokenResponse>()
@@ -757,6 +769,39 @@ struct Unsaved {
 /// Unsaved rotations by config directory. Lost if Patchbay quits before a retry saves them.
 static UNSAVED: std::sync::Mutex<BTreeMap<PathBuf, Unsaved>> = std::sync::Mutex::new(BTreeMap::new());
 
+/// Held while this process rotates a login. The app and a daemon are two processes with a cache each: both
+/// can find one login stale, and both rotate it, the second one spending a refresh token the first
+/// already replaced (and the second's write is then refused, but the rotation is wasted). One at a time,
+/// and the one that waited looks at the store again before rotating anything.
+struct RefreshFlock(#[allow(dead_code)] Option<std::fs::File>);
+
+#[cfg_attr(not(unix), allow(unused_variables))]
+async fn refresh_flock(dir: &Path) -> RefreshFlock {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // In the login's own folder (not a shared temp folder, where another user could hold it): only that
+        // folder's owner can stall a refresh. No folder (a login in the Keychain only) means no lock.
+        let Ok(file) = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(dir.join(".patchbay-refresh.lock")) else {
+            return RefreshFlock(None);
+        };
+        for _ in 0..600 {
+            // SAFETY: flock on a descriptor this function owns.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return RefreshFlock(Some(file));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+    // shortcut: after 60 s (or on Windows, where there is no flock here) the refresh goes on unserialised; the
+    // write is still refused over a login that moved on, so the cost is one wasted rotation. Upgrade: a Windows lock.
+    RefreshFlock(None)
+}
+
+/// Test hook: runs right after the first read of the store, where another process could rotate the login.
+#[cfg(test)]
+static AFTER_FIRST_READ: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> = std::sync::Mutex::new(None);
+
 async fn token_from(dir: &Path, setting: Option<&str>) -> Result<String> {
     let (store, root, stored) = Store::load(dir, setting).await?;
     let unsaved = UNSAVED.lock().unwrap_or_else(|e| e.into_inner()).remove(dir);
@@ -767,13 +812,37 @@ async fn token_from(dir: &Path, setting: Option<&str>) -> Result<String> {
             save(dir, &store, root.clone(), &u.spent, &u.access, &u.refresh, u.expires_at).await;
             (u.access, u.refresh, u.expires_at)
         }
-        _ => (stored.access_token, stored.refresh_token.clone(), stored.expires_at),
+        _ => (stored.access_token.clone(), stored.refresh_token.clone(), stored.expires_at),
     };
     if expires_at - now_ms() > REFRESH_SKEW_MS {
         cache_set(dir, access.clone(), expires_at);
         return Ok(access);
     }
 
+    #[cfg(test)]
+    if let Some(hook) = AFTER_FIRST_READ.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        hook();
+    }
+    let _one_at_a_time = refresh_flock(dir).await;
+    // Another process may have rotated the login while this one waited: its login stands, nothing is rotated again.
+    let (store, root, stored, refresh) = match Store::load(dir, setting).await {
+        Ok((s, r, now)) if now.refresh_token != stored.refresh_token || now.access_token != stored.access_token => {
+            if now.expires_at - now_ms() > REFRESH_SKEW_MS {
+                cache_set(dir, now.access_token.clone(), now.expires_at);
+                return Ok(now.access_token);
+            }
+            let refresh = now.refresh_token.clone();
+            (s, r, now, refresh)
+        }
+        _ => (store, root, stored, refresh),
+    };
+    if !store.can_save(&root) {
+        // Not refreshed: the server would spend the refresh token and the login could not be written back.
+        if stored.expires_at > now_ms() + 30_000 {
+            return Ok(stored.access_token);
+        }
+        anyhow::bail!("Patchbay couldn't renew your Claude sign-in: it is too big to save back to the macOS Keychain. {SIGNIN_HELP}");
+    }
     let tokens = refresh_http(&refresh).await?;
     let expires_at_ms = now_ms() + tokens.expires_in.saturating_mul(1000);
     let rotated = tokens.refresh_token.unwrap_or(refresh);
@@ -781,6 +850,9 @@ async fn token_from(dir: &Path, setting: Option<&str>) -> Result<String> {
     cache_set(dir, tokens.access_token.clone(), expires_at_ms);
     Ok(tokens.access_token)
 }
+
+/// What to do when Patchbay cannot renew or save the Claude sign-in; ends every such message.
+pub(crate) const SIGNIN_HELP: &str = "Run `claude` in a terminal once to sign in again, or use an Anthropic API key instead.";
 
 /// Write a rotated login back. On failure keep it, so the next refresh uses its refresh token
 /// instead of the spent one in the store, and the next token read retries the save.
@@ -853,7 +925,7 @@ mod tests {
 
     #[test]
     fn preserves_sibling_keys_on_write() {
-        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("credentials.json");
         write_creds(&path, "old-access", "old-refresh", 1);
@@ -1044,14 +1116,14 @@ mod tests {
     async fn account_for_reads_the_tier_from_the_item_the_setting_names() {
         let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _env = ENV_LOCK.lock().await;
-        let base = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let base = crate::test_support::TestDir::new("pb", "claude-auth");
         let dir = base.join(".claudetvg");
         std::fs::create_dir_all(&dir).unwrap();
         let profile = serde_json::json!({ "oauthAccount": {
             "accountUuid": "u1", "organizationUuid": "o1", "userRateLimitTier": "tier-right"
         }});
         std::fs::write(dir.join(".claude.json"), profile.to_string()).unwrap();
-        set_test_env(Some(base.clone()), Some(String::new()));
+        set_test_env(Some(base.to_path_buf()), Some(String::new()));
         let setting = format!("{}/", dir.to_string_lossy());
         let creds = |tier: &str| format!(r#"{{"claudeAiOauth":{{"accessToken":"t","refreshToken":"r","expiresAt":1,"rateLimitTier":"{tier}"}}}}"#);
         *FAKE_KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner()) = BTreeMap::from([
@@ -1095,7 +1167,7 @@ mod tests {
     async fn default_plan_account_reads_the_item_the_ambient_variable_names() {
         let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _env = ENV_LOCK.lock().await;
-        let base = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let base = crate::test_support::TestDir::new("pb", "claude-auth");
         let dir = base.join(".claude");
         std::fs::create_dir_all(&dir).unwrap();
         // The default directory's profile sits beside it, in HOME.
@@ -1104,7 +1176,7 @@ mod tests {
         }});
         std::fs::write(base.join(".claude.json"), profile.to_string()).unwrap();
         let ambient = format!("{}/", dir.to_string_lossy());
-        set_test_env(Some(base.clone()), Some(ambient.clone()));
+        set_test_env(Some(base.to_path_buf()), Some(ambient.clone()));
         let creds = |tier: &str| format!(r#"{{"claudeAiOauth":{{"accessToken":"t","refreshToken":"r","expiresAt":1,"rateLimitTier":"{tier}"}}}}"#);
         *FAKE_KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner()) = BTreeMap::from([
             // What Claude Code reads for CLAUDE_CONFIG_DIR=<dir>/ : the profile's tier.
@@ -1138,7 +1210,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn canonical_dir_terminates_on_symlink_cycles() {
-        let base = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let base = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&base).unwrap();
         let (a, b, me) = (base.join("a"), base.join("b"), base.join("me"));
         std::os::unix::fs::symlink(&b, &a).unwrap();
@@ -1159,7 +1231,7 @@ mod tests {
     #[test]
     fn a_real_claude_account_key_passes_the_sender_gate() {
         let _env = ENV_LOCK.blocking_lock();
-        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&dir).unwrap();
         let profile = serde_json::json!({ "oauthAccount": {
             "accountUuid": "d6f72690-3451-4e35-afa6-d653c2ce62ad",
@@ -1187,7 +1259,7 @@ mod tests {
     #[test]
     fn account_comes_from_claude_json() {
         let _env = ENV_LOCK.blocking_lock();
-        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(account(&dir), (dir.to_string_lossy().into_owned(), None), "no record: the path");
         let v = serde_json::json!({ "oauthAccount": { "accountUuid": "u1", "organizationUuid": "o1", "organizationName": "Team" } });
@@ -1217,7 +1289,7 @@ mod tests {
     #[test]
     fn a_login_the_profile_does_not_describe_stays_unidentified() {
         let _env = ENV_LOCK.blocking_lock();
-        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&dir).unwrap();
         let profile = serde_json::json!({ "oauthAccount": {
             "accountUuid": "u1", "organizationUuid": "o1", "organizationName": "Team",
@@ -1263,7 +1335,7 @@ mod tests {
     #[test]
     fn stale_profile_overwrite_keeps_verified_account() {
         let _env = ENV_LOCK.blocking_lock();
-        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&dir).unwrap();
         let pro_profile = serde_json::json!({ "oauthAccount": {
             "accountUuid": "u1", "organizationUuid": "o-pro", "organizationName": "Personal",
@@ -1300,7 +1372,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_only_credentials_file_is_not_a_claude_login() {
         let _env = ENV_LOCK.lock().await;
-        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join(".credentials.json");
         assert!(!has_file_login(&file));
@@ -1320,7 +1392,7 @@ mod tests {
     #[test]
     fn without_a_readable_login_the_profile_key_stands() {
         let _env = ENV_LOCK.blocking_lock();
-        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&dir).unwrap();
         let profile = serde_json::json!({ "oauthAccount": {
             "accountUuid": "u1", "organizationUuid": "o1", "userRateLimitTier": "default_claude_max_5x"
@@ -1329,7 +1401,7 @@ mod tests {
         assert_eq!(account(&dir).0, "u1:o1");
         // A profile that names no tiers cannot be contradicted.
         let bare = serde_json::json!({ "oauthAccount": { "accountUuid": "u2", "organizationUuid": "o2" } });
-        let dir2 = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let dir2 = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&dir2).unwrap();
         std::fs::write(dir2.join(".claude.json"), bare.to_string()).unwrap();
         std::fs::write(
@@ -1356,7 +1428,7 @@ mod tests {
     async fn caches_each_account_separately() {
         let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_cache();
-        let base = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let base = crate::test_support::TestDir::new("pb", "claude-auth");
         let (a, b) = (base.join("a"), base.join("b"));
         for (d, t) in [(&a, "token-a"), (&b, "token-b")] {
             std::fs::create_dir_all(d).unwrap();
@@ -1371,7 +1443,7 @@ mod tests {
 
     #[test]
     fn read_oauth_requires_login() {
-        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("credentials.json");
         std::fs::write(&path, r#"{"foo":1}"#).unwrap();
@@ -1384,7 +1456,7 @@ mod tests {
     async fn returns_fresh_token_without_http() {
         let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_cache();
-        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".credentials.json");
         write_creds(&path, "fresh-token", "r", now_ms() + 60 * 60 * 1000);
@@ -1466,7 +1538,7 @@ mod tests {
             stream.write_all(resp.as_bytes()).unwrap();
         });
 
-        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".credentials.json");
         write_creds(&path, "stale", "old-refresh", now_ms() - 1000);
@@ -1511,6 +1583,86 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Another process rotated the login between this one's first read and its refresh: that login is used,
+    /// no refresh call goes out and nothing is written.
+    #[tokio::test]
+    async fn a_login_another_process_just_rotated_is_used_not_rotated_again() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_cache();
+        let dir = crate::test_support::TestDir::new("pb", "claude-auth");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".credentials.json");
+        write_creds(&path, "stale", "old-refresh", now_ms() - 1000);
+        let rewrite = path.clone();
+        *AFTER_FIRST_READ.lock().unwrap() = Some(Box::new(move || write_creds(&rewrite, "their-access", "their-refresh", now_ms() + 3_600_000)));
+        // SAFETY: serialised by TEST_LOCK; no refresh may be made, so the endpoint is unreachable on purpose.
+        unsafe { std::env::set_var("PATCHBAY_CLAUDE_TOKEN_URL", "http://127.0.0.1:9/never") };
+        let got = access_token(dir.to_str()).await;
+        unsafe { std::env::remove_var("PATCHBAY_CLAUDE_TOKEN_URL") };
+        *AFTER_FIRST_READ.lock().unwrap() = None;
+        assert_eq!(got.unwrap(), "their-access");
+        let stored: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(stored["claudeAiOauth"]["refreshToken"], "their-refresh", "their login was left as it is");
+        clear_cache();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two refreshes of one login in two processes (two descriptors here) run one at a time.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_second_refresh_of_one_login_waits_for_the_first() {
+        let dir = crate::test_support::TestDir::new("pb", "claude-flock");
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        let first = refresh_flock(&dir).await;
+        assert!(first.0.is_some(), "the lock was taken");
+        let blocked = tokio::time::timeout(std::time::Duration::from_millis(300), refresh_flock(&dir)).await;
+        assert!(blocked.is_err(), "the second waits while the first is held");
+        let other = tokio::time::timeout(std::time::Duration::from_secs(2), refresh_flock(&dir.join("other"))).await;
+        assert!(other.is_ok(), "another login is not held up");
+        drop(first);
+        let second = tokio::time::timeout(std::time::Duration::from_secs(3), refresh_flock(&dir)).await.expect("the second proceeds once the first is released");
+        assert!(second.0.is_some());
+    }
+
+    /// An item too big to be saved in one `security -i` line is NOT refreshed: the server would spend the refresh
+    /// token and the login could not be written back, leaving Claude Code logged out. The token endpoint is never
+    /// reached; a still-valid access token is used, otherwise the error says what to do.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_login_too_big_to_save_is_not_refreshed() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = ENV_LOCK.lock().await;
+        clear_cache();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = crate::test_support::TestDir::new("pb", "claude-auth");
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = keychain_service(dir.to_str());
+        let big = |expires_at: i64| {
+            serde_json::json!({
+                "claudeAiOauth": { "accessToken": "still-here", "refreshToken": "r", "expiresAt": expires_at },
+                "mcpOAuth": { "pad": "x".repeat(300_000) }
+            })
+            .to_string()
+        };
+        // SAFETY: serialised by TEST_LOCK/ENV_LOCK; restored below.
+        unsafe { std::env::set_var("PATCHBAY_CLAUDE_TOKEN_URL", format!("http://{addr}/v1/oauth/token")) };
+        // Expiring inside the refresh skew but not expired: the access token is used.
+        FAKE_KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner()).insert(service.clone(), big(now_ms() + 60_000));
+        assert_eq!(access_token(dir.to_str()).await.unwrap(), "still-here");
+        // Expired: nothing to use, and nothing is refreshed.
+        clear_cache();
+        FAKE_KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner()).insert(service.clone(), big(now_ms() - 1000));
+        let e = access_token(dir.to_str()).await.unwrap_err().to_string();
+        unsafe { std::env::remove_var("PATCHBAY_CLAUDE_TOKEN_URL") };
+        assert_eq!(e, "Patchbay couldn't renew your Claude sign-in: it is too big to save back to the macOS Keychain. Run `claude` in a terminal once to sign in again, or use an Anthropic API key instead.");
+        assert!(matches!(listener.accept(), Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock), "the token endpoint was reached");
+        FAKE_KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner()).remove(&service);
+        clear_cache();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn rotation_is_saved_only_over_the_login_it_spent() {
         let raw = r#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"spent","expiresAt":1,"scopes":["x"]},"mcpOAuth":{"k":1}}"#;
@@ -1545,7 +1697,7 @@ mod tests {
                 stream.write_all(resp.as_bytes()).unwrap();
             }
         });
-        let dir = std::env::temp_dir().join(format!("pb-claude-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "claude-auth");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".credentials.json");
         write_creds(&path, "stale", "old-refresh", now_ms() - 1000);

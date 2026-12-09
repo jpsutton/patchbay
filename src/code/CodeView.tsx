@@ -1,4 +1,5 @@
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { TEXT_TOOL_CALL_RETRY_PROMPT } from "../lib/textToolCall";
 import {
   AGENT_LABELS,
   api,
@@ -11,6 +12,7 @@ import {
   type AgentInfo,
   type Attachment,
   type CodeSession,
+  type LibraryRole,
 } from "../lib/ipc";
 import {
   codeWorking,
@@ -38,7 +40,8 @@ import { UsageBar, fmtTokens } from "../components/UsageBar";
 import { sessionModel, sessionModelRef } from "../components/SessionUsage";
 import { coldCacheExpiredAt, isCacheCommand } from "./coldCache";
 import { modelsByProvider } from "../lib/modelGroups";
-import { agentMessageBody, isAgentOrigin, parseAgentMessageLabel } from "../lib/agentMessage";
+import { agentMessageBody, isAgentOrigin, isScheduledOrigin, parseAgentMessageLabel, scheduledTaskId } from "../lib/agentMessage";
+import { taskName } from "../lib/scheduled";
 import { MobilePlanUsage } from "../components/MobilePlanUsage";
 import { TerminalPane } from "../terminal/TerminalPane";
 import { QuestionCard } from "./QuestionCard";
@@ -65,7 +68,8 @@ import { GoalChip } from "./GoalChip";
 import { PaneContext, useViewAction, ViewActive } from "../lib/shortcuts";
 import { usePaneSession } from "../lib/pane";
 import { useRememberedOpen } from "../lib/rowMemory";
-import { restartTeamMember, useTeamRoles } from "../lib/teamRoles";
+import { restartBlocked } from "../lib/roles";
+import { restartRoleSession, restartTeamMember, useTeamRoles } from "../lib/teamRoles";
 import { enqueueSpeech, speakingNow, stopSpeech } from "../lib/speech";
 import { liveCursorNow, takeLiveProse, takeLiveQuestions, type LiveCursor, type LiveQuestionCursor } from "../lib/spokenText";
 import { HeaderButton } from "../components/HeaderButton";
@@ -111,6 +115,9 @@ export async function newSessionIn(dir: string, agent?: AgentId, host?: string |
   try {
     // Another computer starts its own default agent: this one's may not be installed there.
     const s = await api.createCodeSession(dir, st.defaultModelRef, agent ?? (host ? undefined : st.prefs.defaultAgent), host);
+    // A new session is an explicit start: opening a stopped session starts nothing (pb-20261117-08),
+    // and without a running agent the composer's model and option chips stay empty until a restart.
+    await api.codeStart(s.id).catch((e) => st.setToast(`The session was made but its agent did not start: ${errorText(e)}`));
     await st.refreshCodeSessions();
     st.setMode("code");
     st.selectCodeSession(s.id);
@@ -485,6 +492,7 @@ function UserEntry({
   /** A new session with the conversation before this message, and this message in its composer. */
   onFork?: () => void;
 }) {
+  const scheduledTasks = useStore((s) => s.scheduledTasks);
   if (editing && onEdit) {
     return (
       <div className="flex flex-col">
@@ -502,6 +510,9 @@ function UserEntry({
   }
   const fromAgent = isAgentOrigin(e.origin);
   const agent = fromAgent ? parseAgentMessageLabel(e.text, e.origin) : null;
+  // A scheduled run's prompt keeps the full sent text (banner and prompt): it is the record.
+  const fromScheduled = isScheduledOrigin(e.origin);
+  const scheduledName = fromScheduled ? taskName(scheduledTasks, scheduledTaskId(e.origin) ?? "") : null;
   const body = fromAgent ? agentMessageBody(e.text) : e.text;
   const atts = e.attachments ?? [];
   const images = atts.filter((a) => a.kind === "image");
@@ -528,12 +539,18 @@ function UserEntry({
           <span className="truncate">{agent.label}</span>
         </div>
       )}
+      {fromScheduled && (
+        <div className="flex max-w-[82%] items-center gap-1.5 self-end font-mono text-[10px] uppercase tracking-[0.08em] text-warn" title={e.origin}>
+          <span aria-hidden="true">◷</span>
+          <span className="truncate">Scheduled: {scheduledName}</span>
+        </div>
+      )}
       {body && (
         <div
           className={`max-w-[82%] whitespace-pre-wrap rounded-[16px_16px_4px_16px] border px-3.5 py-2.5 leading-6 ${
-            fromAgent ? "border-accent/35 bg-accent/[0.04]" : "border-line bg-panel-2"
+            fromAgent ? "border-accent/35 bg-accent/[0.04]" : fromScheduled ? "border-warn/35 bg-warn/[0.04]" : "border-line bg-panel-2"
           }`}
-          data-origin={fromAgent ? "agent" : undefined}
+          data-origin={fromAgent ? "agent" : fromScheduled ? "scheduled" : undefined}
         >
           {body}
         </div>
@@ -659,6 +676,8 @@ const EntryView = memo(function EntryView({
   onCancelPending,
   canFork,
   onFork,
+  canRetry,
+  onRetry,
   sessionId,
 }: {
   e: Entry;
@@ -686,6 +705,9 @@ const EntryView = memo(function EntryView({
   /** The agent can fork the session here (`onFork` must be stable). */
   canFork?: boolean;
   onFork?: (i: number) => void;
+  /** The notice for a tool call written as text may offer Retry (it is the last entry, no turn running). */
+  canRetry?: boolean;
+  onRetry?: () => void;
   sessionId: string;
 }) {
   switch (e.kind) {
@@ -730,10 +752,28 @@ const EntryView = memo(function EntryView({
       return <div className="text-center font-mono text-[11px] text-faint">Turn cancelled</div>;
     case "unrecognized":
       return <UnrecognizedEntry text={e.text} raw={e.raw} count={e.count} />;
+    case "textToolCall":
+      return <TextToolCallNotice onRetry={canRetry ? onRetry : undefined} />;
     default:
       return null;
   }
 });
+
+/** Under a reply that ended with a tool call the model wrote as text: it did not run. Retry asks for a real call. */
+function TextToolCallNotice({ onRetry }: { onRetry?: () => void }) {
+  const on = useStore((s) => s.prefs.textToolCallNotice);
+  if (!on) return null;
+  return (
+    <div role="status" className="flex flex-wrap items-center justify-center gap-2 text-[12px] text-faint">
+      <span>The model wrote a tool call as text, so it did not run.</span>
+      {onRetry && (
+        <button type="button" onClick={onRetry} className="rounded border border-line px-2 py-0.5 text-muted hover:text-fg">
+          Retry
+        </button>
+      )}
+    </div>
+  );
+}
 
 /** A dim line for something the agent sent that Patchbay can't show; opens to the raw payload. */
 function UnrecognizedEntry({ text, raw, count }: { text: string; raw: string; count?: number }) {
@@ -1074,6 +1114,17 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
   const session = sessions.find((s) => s.id === activeId) ?? null;
   const teamRoles = useTeamRoles();
   const teamRole = session ? teamRoles[session.id] : undefined;
+  // A deleted role disables the standalone restart, with the reason beside the item.
+  const [libraryRoles, setLibraryRoles] = useState<LibraryRole[] | null>(null);
+  useEffect(() => {
+    if (!session?.roleId) return;
+    let live = true;
+    api.listLibraryRoles().then((r) => live && setLibraryRoles(r), () => {});
+    return () => {
+      live = false;
+    };
+  }, [session?.id, session?.roleId]);
+  const roleRestartBlocked = session?.roleId && libraryRoles ? restartBlocked(session, libraryRoles) : null;
 
   const [showTerm, setShowTerm] = useState(false);
   const [blade, setBlade] = useState<"activity" | "changes" | "files" | null>(null);
@@ -1110,6 +1161,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
   const sticky = useStickyScroll([state?.entries, state?.toolCalls, state?.permissions, state?.auth]);
   // Find in session (Cmd/Ctrl+F): the bar is open for this pane only while it has the focus.
   const [finding, setFinding] = useState(false);
+  /** The text find opens with, and a key that restarts the bar when search across sessions sends a new one. */
+  const [findSeed, setFindSeed] = useState({ text: "", n: 0 });
   const rowsHandle = useRef<{ scrollToRow: (i: number) => void } | null>(null);
   const findRowOf = useCallback((el: Element) => {
     const r = el.closest("[data-find-row]");
@@ -1221,6 +1274,12 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
     [activeId],
   );
 
+  // Retry under a tool call the model wrote as text: one short prompt, only on this click.
+  const sendRef = useRef<typeof send | null>(null);
+  const onRetryTextToolCall = useCallback(() => {
+    void sendRef.current?.(TEXT_TOOL_CALL_RETRY_PROMPT, []);
+  }, []);
+
   // A steered message the agent hasn't read: take it back before it acts on it.
   const onCancelPending = useCallback(
     (promptId: string) => {
@@ -1260,6 +1319,14 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
   useEffect(() => {
     if (!viewActive || !activeId) setFinding(false);
   }, [viewActive, activeId]);
+  // A hit from search across sessions: find opens here, on its text, once this view is the one on screen.
+  const pendingFind = useStore((st) => st.pendingFind);
+  useEffect(() => {
+    if (!pendingFind || pendingFind.sessionId !== activeId || !viewActive) return;
+    setFindSeed((f) => ({ text: pendingFind.query, n: f.n + 1 }));
+    setFinding(true);
+    useStore.getState().setPendingFind(null);
+  }, [pendingFind, activeId, viewActive]);
   // Moving to a session (a click, a new session, back/forward) puts the typing cursor in its
   // composer. A session still starting has the composer disabled, so the focus waits for it to
   // take input, once per session. Not on the phone, where it would raise the keyboard.
@@ -1485,7 +1552,16 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
           ? "Resuming session…"
           : "Starting agent…"
         : null;
-  const acpModels = s?.models;
+  // A catalog agent that never started (its model was removed with its provider) offers no models of its own:
+  // list the catalog, so the session can be pointed at any Patchbay model.
+  const agentOffersModels = !!s?.models?.availableModels.length;
+  const acpModels =
+    agentOffersModels || !usesPatchbayModels(session.agent) || models.length === 0
+      ? s?.models
+      : {
+          currentModelId: session.modelRef && models.some((m) => m.id === session.modelRef) ? `pb-${session.modelRef}` : "",
+          availableModels: models.map((m) => ({ modelId: `pb-${m.id}`, name: m.displayName })),
+        };
   // Models by provider, so the model chip can list providers first. Null: keep one flat list.
   const modelGroups = acpModels
     ? modelsByProvider(usesPatchbayModels(session.agent), acpModels.availableModels, models, providers)
@@ -1534,6 +1610,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
       pushCodeEntry(activeId, { kind: "error", text: errorText(e) });
     }
   };
+  sendRef.current = send;
 
   /**
    * Before a prompt leaves the composer: when the prompt cache has expired and the context is
@@ -1726,6 +1803,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
             onCancelPending={onCancelPending}
             canFork={canFork && e.kind === "user"}
             onFork={onFork}
+            canRetry={e.kind === "textToolCall" && i === s.entries.length - 1 && !s.busy}
+            onRetry={onRetryTextToolCall}
             sessionId={session.id}
           />
         ), s.toolCalls),
@@ -1961,6 +2040,18 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
           },
         ]
       : []),
+    // A standalone role (a team seat keeps the team path above, untouched).
+    ...(!teamRole && session?.roleId && session.archivedAt == null && !remoteHost(session, mesh)
+      ? [
+          {
+            label: "Restart with fresh context",
+            disabled: roleRestartBlocked ?? undefined,
+            onSelect: () => {
+              restartRoleSession(session.id, session.roleId!).catch((e) => setToast(errorText(e)));
+            },
+          },
+        ]
+      : []),
   ];
 
   return (
@@ -2129,6 +2220,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
             <ScrollFade show={!sticky.atTop} />
             {finding && (
               <FindBar
+                key={findSeed.n}
+                initialQuery={findSeed.text}
                 rows={rows.map((r) => r.text ?? "")}
                 reveal={(i) => rowsHandle.current?.scrollToRow(i)}
                 root={sticky.el}
@@ -2326,7 +2419,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
                     twoLevel
                     className="max-w-60"
                     value={acpModels.currentModelId}
-                    disabled={!ready || working}
+                    disabled={(!ready && agentOffersModels) || working}
                     aria-label="Agent model"
                     label="Model"
                     onChange={async (e) => {

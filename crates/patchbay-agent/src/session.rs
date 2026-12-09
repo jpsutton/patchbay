@@ -138,6 +138,11 @@ pub struct Session {
     pub cache: Mutex<crate::cache::CacheState>,
     /// The standing `/goal`, if one is set (see `goal.rs`).
     pub goal: Mutex<Option<crate::goal::Goal>>,
+    /// The date the session started (`YYYY-MM-DD`, UTC). With `Settings::stable_prefix` the
+    /// system prompt shows this one instead of today's, so it does not change at midnight.
+    pub started_on: String,
+    /// With `Settings::stable_prefix`: the conversation was last told plan mode is on.
+    pub plan_noted: AtomicBool,
 }
 
 /// Messages steered into a running turn, waiting for the next step.
@@ -201,6 +206,8 @@ impl Session {
             start_context: Mutex::default(),
             cache: Mutex::default(),
             goal: Mutex::new(None),
+            started_on: crate::prompt::today(),
+            plan_noted: AtomicBool::new(false),
         })
     }
 
@@ -214,6 +221,9 @@ impl Session {
         let mut mc = self.host.model_client(model_id).await?;
         if let Some(e) = *self.effort.lock().unwrap() {
             mc.client.config.effort = Some(e);
+            if let Some(c) = &mut mc.chatgpt {
+                c.client = (c.with_effort)(e)?;
+            }
         }
         Ok(mc)
     }
@@ -354,6 +364,9 @@ impl Session {
             start_context: Mutex::default(),
             cache: Mutex::default(),
             goal: Mutex::new(None),
+            // A fork shares its parent's prompt cache, so it shows the same date.
+            started_on: self.started_on.clone(),
+            plan_noted: AtomicBool::new(false),
         })
     }
 
@@ -611,7 +624,7 @@ mod tests {
     /// still needs permission.
     #[tokio::test]
     async fn may_read_keeps_the_session_readable_and_the_symlink_escape_out() {
-        let base = std::env::temp_dir().join(format!("pb-mayread-{}", uuid::Uuid::new_v4()));
+        let base = crate::test_dir::TestDir::new("mayread");
         let cwd = base.join("work");
         let data = base.join("data");
         let id = "0b91d1a5-9d5e-4a2b-8c3f-1e2d3c4b5a69";
@@ -660,8 +673,8 @@ mod tests {
                 std::fs::remove_dir_all(&self.0).ok();
             }
         }
-        let base = std::env::temp_dir().join(format!("pb-protect-{}", uuid::Uuid::new_v4()));
-        let _cleanup = Cleanup(base.clone());
+        let base = crate::test_dir::TestDir::new("protect");
+        let _cleanup = Cleanup(base.to_path_buf());
         let (cwd, data) = (base.join("work"), base.join("data"));
         let wt = data.join("agent").join("worktrees").join("a-1");
         std::fs::create_dir_all(&cwd).unwrap();
@@ -770,7 +783,7 @@ mod tests {
     /// directory asks first, however the path is spelled.
     #[tokio::test]
     async fn may_read_refuses_what_lies_outside_the_working_directory() {
-        let base = std::env::temp_dir().join(format!("pb-mayread-out-{}", uuid::Uuid::new_v4()));
+        let base = crate::test_dir::TestDir::new("mayread-out");
         let cwd = base.join("work");
         let data = base.join("data");
         let id = "0b91d1a5-9d5e-4a2b-8c3f-1e2d3c4b5a6a";

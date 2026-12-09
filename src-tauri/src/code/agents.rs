@@ -67,6 +67,29 @@ impl AgentKind {
         Self::ALL.into_iter().find(|k| k.id() == id)
     }
 
+    /// Whether a phone limited to a scope (`own`, `read`, `folders`) may start a session with this agent. David's
+    /// decision (row pb-20261202-16, 2026-12-04): Grok, OpenCode, Kilo (they act on nothing without asking) and Patchbay's
+    /// own agent (it reads and searches inside the project unprompted, and says so). Every other agent acts on
+    /// something without asking whatever the approval mode (`ApprovalSetup::gaps`), outside what a limited phone can see.
+    /// David, row pb-20261202-16, 'DAVID DECIDED 2026-12-05 view only': the same list also says which EXISTING sessions
+    /// a limited phone may drive; on any other agent's session it may view, stop and cancel, nothing else.
+    /// Exhaustive on purpose: a new agent does not compile until someone decides.
+    pub(crate) fn allowed_for_limited(self) -> bool {
+        match self {
+            AgentKind::Patchbay | AgentKind::Grok | AgentKind::Opencode | AgentKind::Kilo => true,
+            AgentKind::ClaudeCode | AgentKind::Cursor | AgentKind::Codex | AgentKind::Antigravity => false,
+        }
+    }
+
+    /// The agents a limited phone may start, as a sentence part: "Patchbay, Grok Build, OpenCode or Kilo Code".
+    pub(crate) fn allowed_for_limited_list() -> String {
+        let labels: Vec<&str> = Self::ALL.into_iter().filter(|k| k.allowed_for_limited()).map(Self::label).collect();
+        match labels.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+            _ => labels.join(""),
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             AgentKind::Patchbay => "Patchbay",
@@ -976,7 +999,11 @@ fn probe_opencode_deny_rules(
     .stderr(Stdio::piped())
     .env_remove("OPENCODE_CONFIG_CONTENT");
     #[cfg(test)]
-    crate::test_support::isolate_std(&mut cmd);
+    {
+        let shown: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        crate::test_support::gate_probe(Path::new(program), &shown)?;
+        crate::test_support::isolate_std(&mut cmd);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -1819,11 +1846,21 @@ fn cursor_preload(data_dir: &Path, user_opts: Option<String>) -> Vec<(String, St
     ]
 }
 
+/// A session pinned to a model that was removed after it was chosen does not launch: falling back
+/// to the default would run it on a model nobody picked (pb-20261130-06).
+fn require_model(db: &crate::db::Db, session: &CodeSession) -> Result<()> {
+    match session.model_ref.as_deref() {
+        Some(r) if db.get_model(r)?.is_none() => Err(anyhow!("model was removed")),
+        _ => Ok(()),
+    }
+}
+
 /// Patchbay's own agent: no process, and its models arrive through the host, not a config file.
 fn prepare_patchbay(db: &std::sync::Arc<Db>, data_dir: &Path, session: &CodeSession) -> Result<Launch> {
     if db.list_models()?.is_empty() {
         return Err(anyhow!("add a provider and model in Settings first"));
     }
+    require_model(db, session)?;
     let initial_model = session
         .model_ref
         .as_deref()
@@ -1850,7 +1887,7 @@ fn prepare_patchbay(db: &std::sync::Arc<Db>, data_dir: &Path, session: &CodeSess
         initial_model,
         login_hint: AgentKind::Patchbay.login_hint(),
         approvals: ApprovalSetup::for_agent(AgentKind::Patchbay),
-        native: Some(super::native::launcher(db.clone(), data_dir, scrub.launched_as_worker)),
+        native: Some(super::native::launcher(db.clone(), data_dir, scrub.launched_as_worker, &session.id)),
         scrub_git_env: scrub.scrubbed,
         launched_as_worker: scrub.launched_as_worker,
     })
@@ -1866,6 +1903,7 @@ fn prepare_grok(
     if db.list_models()?.is_empty() {
         return Err(anyhow!("add a provider and model in Settings first"));
     }
+    require_model(db, session)?;
     let grok_home = data_dir.join("grok");
     let rendered = grok_config::render(db, session.model_ref.as_deref())?;
     grok_config::write(&grok_home, &rendered)?;
@@ -1977,7 +2015,7 @@ mod tests {
                 json!({"action":"shell","resource":"rm -rf /tmp/pb*","effect":"deny"}),
             ]),
             || {
-                let dir = std::env::temp_dir().join(format!("pb-opc-p-{}", crate::db::new_id()));
+                let dir = crate::test_support::TestDir::new("pb", "opc-p");
                 std::fs::create_dir_all(&dir).unwrap();
                 let db = std::sync::Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
                 let mut o = AgentPaths::new();
@@ -2039,11 +2077,51 @@ mod tests {
         );
     }
 
+    /// pb-20261130-06: a session whose model was removed fails to launch, on the agents that run on
+    /// Patchbay's models, instead of falling back to the default (or the first model).
+    #[test]
+    fn a_session_whose_model_was_removed_does_not_launch() {
+        use crate::db::{Model, Provider, ProviderKind};
+        let dir = crate::test_support::TestDir::new("pb", "gone-model");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = std::sync::Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
+        db.upsert_provider(
+            &Provider {
+                id: "p".into(), name: "p".into(), kind: ProviderKind::OpenaiResponses, base_url: "http://x/v1".into(),
+                has_key: false, auth_mode: Default::default(), claude_config_dir: None, grok_home: None, gemini_home: None,
+            },
+            None,
+        )
+        .unwrap();
+        let model = |id: &str| Model {
+            params_error: None,
+            id: id.into(), provider_id: "p".into(), model_id: format!("gpt-{id}"), display_name: "X".into(),
+            vision: false, context_window: None, params: Default::default(),
+        };
+        db.upsert_model(&model("kept")).unwrap();
+        db.upsert_model(&model("gone")).unwrap();
+        let mut paths = AgentPaths::new();
+        paths.insert("grok".into(), std::env::current_exe().unwrap().to_string_lossy().into_owned());
+        crate::prefs::save(&db, &crate::prefs::Preferences { agent_paths: paths, ..Default::default() }).unwrap();
+        for agent in ["patchbay", "grok"] {
+            let launch = |model: &str| {
+                let s = db.create_code_session(&dir.to_string_lossy(), Some(model), agent, "default").unwrap();
+                prepare(&db, &dir, &s)
+            };
+            assert!(launch("kept").is_ok(), "{agent}: a live model launches");
+            db.delete_model("gone").unwrap();
+            let err = launch("gone").err().unwrap_or_else(|| panic!("{agent}: launched on a removed model"));
+            assert_eq!(err.to_string(), "model was removed", "{agent}");
+            db.upsert_model(&model("gone")).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// pb-20261107-32 E/B: missing/bad probe => NO allows in prepare() output.
     #[test]
     fn opencode_prepare_output_no_allows_when_probe_fails() {
         with_probe_override(Err("config unreadable".into()), || {
-            let dir = std::env::temp_dir().join(format!("pb-opc-pf-{}", crate::db::new_id()));
+            let dir = crate::test_support::TestDir::new("pb", "opc-pf");
             std::fs::create_dir_all(&dir).unwrap();
             let db = std::sync::Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
             let mut o = AgentPaths::new();
@@ -2091,7 +2169,7 @@ mod tests {
     fn opencode_prepare_output_default_mode_no_allows() {
         let deny = vec![json!({"action":"shell","resource":"git push*","effect":"deny"})];
         with_probe_override(Ok(deny), || {
-            let dir = std::env::temp_dir().join(format!("pb-opc-def-{}", crate::db::new_id()));
+            let dir = crate::test_support::TestDir::new("pb", "opc-def");
             std::fs::create_dir_all(&dir).unwrap();
             let db = std::sync::Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
             let mut o = AgentPaths::new();
@@ -2141,7 +2219,7 @@ mod tests {
     fn opencode_prepare_output_auto_mode_no_allows() {
         let deny = vec![json!({"action":"shell","resource":"git push*","effect":"deny"})];
         with_probe_override(Ok(deny), || {
-            let dir = std::env::temp_dir().join(format!("pb-opc-auto-{}", crate::db::new_id()));
+            let dir = crate::test_support::TestDir::new("pb", "opc-auto");
             std::fs::create_dir_all(&dir).unwrap();
             let db = std::sync::Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
             let mut o = AgentPaths::new();
@@ -2191,7 +2269,7 @@ mod tests {
     fn opencode_prepare_output_always_approve_mode_allows_and_denies_last() {
         let deny = vec![json!({"action":"shell","resource":"git push*","effect":"deny"})];
         with_probe_override(Ok(deny), || {
-            let dir = std::env::temp_dir().join(format!("pb-opc-aa-{}", crate::db::new_id()));
+            let dir = crate::test_support::TestDir::new("pb", "opc-aa");
             std::fs::create_dir_all(&dir).unwrap();
             let db = std::sync::Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
             let mut o = AgentPaths::new();
@@ -2255,7 +2333,7 @@ mod tests {
     /// pb-20261107-32 item 8: probe not spawned for default/auto (mode gate happens before probe).
     #[test]
     fn opencode_probe_not_spawned_for_default_and_auto_modes() {
-        let dir = std::env::temp_dir().join(format!("pb-opc-nsp-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "opc-nsp");
         std::fs::create_dir_all(&dir).unwrap();
         // Ensure override is clear so a real spawn attempt would count (but should not happen).
         OPCODE_DENY_PROBE_OVERRIDE.with(|c| *c.borrow_mut() = None);
@@ -2402,7 +2480,7 @@ mod tests {
     fn opencode_probe_errors_contain_no_config_body_or_credentials_real_probe() {
         with_test_timeout(30, "opencode_probe_errors_contain_no_config_body_or_credentials_real_probe", || {
         OPCODE_DENY_PROBE_OVERRIDE.with(|c| *c.borrow_mut() = None);
-        let dir = std::env::temp_dir().join(format!("pb-opc-sec-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "opc-sec");
         std::fs::create_dir_all(&dir).unwrap();
         let cwd = dir.join("cwd");
         std::fs::create_dir_all(&cwd).unwrap();
@@ -2451,7 +2529,7 @@ while True:
     fn opencode_probe_drains_large_output_real_probe() {
         with_test_timeout(30, "opencode_probe_drains_large_output_real_probe", || {
         OPCODE_DENY_PROBE_OVERRIDE.with(|c| *c.borrow_mut() = None);
-        let dir = std::env::temp_dir().join(format!("pb-opc-drain-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "opc-drain");
         std::fs::create_dir_all(&dir).unwrap();
         let cwd = dir.join("cwd");
         std::fs::create_dir_all(&cwd).unwrap();
@@ -2489,7 +2567,7 @@ while True:
     fn opencode_probe_argv_fresh_session_serve_no_service_real_probe() {
         with_test_timeout(30, "opencode_probe_argv_fresh_session_serve_no_service_real_probe", || {
         OPCODE_DENY_PROBE_OVERRIDE.with(|c| *c.borrow_mut() = None);
-        let dir = std::env::temp_dir().join(format!("pb-opc-argv-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "opc-argv");
         std::fs::create_dir_all(&dir).unwrap();
         let cwd = dir.join("cwd");
         std::fs::create_dir_all(&cwd).unwrap();
@@ -2534,7 +2612,7 @@ while True:
     fn opencode_probe_kills_process_group_no_grandchild_leak() {
         with_test_timeout(30, "opencode_probe_kills_process_group_no_grandchild_leak", || {
         OPCODE_DENY_PROBE_OVERRIDE.with(|c| *c.borrow_mut() = None);
-        let dir = std::env::temp_dir().join(format!("pb-opc-leak-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "opc-leak");
         std::fs::create_dir_all(&dir).unwrap();
         let cwd = dir.join("cwd");
         std::fs::create_dir_all(&cwd).unwrap();
@@ -2599,7 +2677,7 @@ time.sleep(60)
     #[ignore]
     fn opencode_live_probe_reads_session_cwd_config_and_agent_denies() {
         let opencode = std::env::var("OPENCODE_BIN").unwrap_or_else(|_| "opencode".into());
-        let dir = std::env::temp_dir().join(format!("pb-opc-live-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "opc-live");
         let project = dir.join("project");
         std::fs::create_dir_all(&project).unwrap();
         // Project-level deny + agent-level deny (item 2 real shape)
@@ -2677,7 +2755,7 @@ time.sleep(60)
     /// `PB_PRINT_LAUNCH=1` prints the env, for trying it against a real `opencode acp`.
     #[test]
     fn opencode_launch_carries_patchbay_providers_when_chosen() {
-        let dir = std::env::temp_dir().join(format!("pb-ag-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "ag");
         std::fs::create_dir_all(&dir).unwrap();
         let db = std::sync::Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
         let url =
@@ -2694,6 +2772,7 @@ time.sleep(60)
         };
         db.upsert_provider(&p, Some("secret")).unwrap();
         let m = crate::db::Model {
+            params_error: None,
             id: "echo".into(),
             provider_id: "fw".into(),
             model_id: "mock-echo".into(),
@@ -2763,7 +2842,7 @@ time.sleep(60)
     /// through `CODEX_CONFIG` (pb-20261110-15 keeps this pin and names it for what it holds).
     #[test]
     fn codex_launch_under_ask_is_read_only_and_carries_instructions() {
-        let dir = std::env::temp_dir().join(format!("pb-ag-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "ag");
         std::fs::create_dir_all(&dir).unwrap();
         let db = std::sync::Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
         let mut o = AgentPaths::new();
@@ -2815,7 +2894,7 @@ time.sleep(60)
     /// select), anything else => read-only; a resume is just another `prepare` (pb-20261110-15).
     #[test]
     fn codex_launch_follows_the_saved_approval_mode_including_on_resume() {
-        let dir = std::env::temp_dir().join(format!("pb-ag-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "ag");
         std::fs::create_dir_all(&dir).unwrap();
         let db = std::sync::Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
         let mut o = AgentPaths::new();
@@ -2948,6 +3027,21 @@ time.sleep(60)
         }
     }
 
+    /// David's decision (row pb-20261202-16, 2026-12-04; 'DAVID DECIDED 2026-12-05 view only' for existing sessions): a
+    /// phone limited to a scope may start, and drive, Grok, OpenCode, Kilo and Patchbay's own agent. Pinned against `ApprovalSetup::for_agent`: an agent whose gap list changes, or a new agent,
+    /// fails here until the list is decided again.
+    #[test]
+    fn a_limited_phone_may_start_only_the_agents_david_allowed() {
+        let allowed: Vec<AgentKind> = AgentKind::ALL.into_iter().filter(|k| k.allowed_for_limited()).collect();
+        assert_eq!(allowed, [AgentKind::Patchbay, AgentKind::Grok, AgentKind::Opencode, AgentKind::Kilo]);
+        for kind in AgentKind::ALL {
+            let gaps = !ApprovalSetup::for_agent(kind).gaps.is_empty();
+            // Allowed means: no gap at all, or Patchbay's own (its gap is reads inside the project, and the dialog says so).
+            assert_eq!(kind.allowed_for_limited(), !gaps || kind == AgentKind::Patchbay, "{kind:?}: gaps = {gaps}");
+        }
+        assert_eq!(AgentKind::allowed_for_limited_list(), "Patchbay, Grok Build, OpenCode or Kilo Code");
+    }
+
     /// The header says what is true in each state: Ask asks for edits and network; Approve all
     /// writes in the project and the temp folders unasked and approves the rest itself.
     #[test]
@@ -2997,7 +3091,7 @@ time.sleep(60)
     /// item-done stay read-only too. Workspace-write needs a safe linked worktree (see next test).
     #[test]
     fn codex_dispatched_worker_auto_launches_workspace_write() {
-        let dir = std::env::temp_dir().join(format!("pb-ag-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "ag");
         std::fs::create_dir_all(dir.join("proj")).unwrap();
         let db = std::sync::Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
         let mut o = AgentPaths::new();
@@ -3196,7 +3290,7 @@ time.sleep(60)
         let wt_s = wt.to_string_lossy().into_owned();
         assert!(
             patchbay_agent::proc::git_command()
-                .args(["worktree", "add", "-b", branch, "--", &wt_s, "main"])
+                .args(["worktree", "add", "-q", "-b", branch, "--", &wt_s, "main"])
                 .current_dir(repo)
                 .status()
                 .unwrap()
@@ -3223,7 +3317,7 @@ time.sleep(60)
         #[cfg(not(windows))]
         assert!(codex_worker_workspace_write_blocked(&wt).is_none());
 
-        let data = std::env::temp_dir().join(format!("pb-ag-home-{id}"));
+        let data = crate::test_support::TestDir::new("pb", &format!("ag-home-{id}"));
         std::fs::create_dir_all(&data).unwrap();
         let db = std::sync::Arc::new(Db::open(&data.join("db.sqlite")).unwrap());
         let mut o = AgentPaths::new();
@@ -3289,7 +3383,7 @@ time.sleep(60)
     /// F2 gate: temp refuse; main-checkout refuse; linked non-temp allow; edge layouts.
     #[test]
     fn codex_worker_workspace_write_blocked_cases() {
-        let temp = std::env::temp_dir().join(format!("pb-f2-temp-{}", crate::db::new_id()));
+        let temp = crate::test_support::TestDir::new("pb", "f2-temp");
         std::fs::create_dir_all(&temp).unwrap();
         f2_git_init_commit(&temp, "f", "x");
         assert_eq!(
@@ -3368,7 +3462,7 @@ time.sleep(60)
     #[test]
     fn codex_worker_workspace_write_blocked_tmp_case_spelling() {
         let id = crate::db::new_id();
-        let under_tmp = std::env::temp_dir().join(format!("pb-f2-case-{id}"));
+        let under_tmp = crate::test_support::TestDir::new("pb", &format!("f2-case-{id}"));
         let _ = std::fs::remove_dir_all(&under_tmp);
         std::fs::create_dir_all(&under_tmp).unwrap();
         f2_git_init_commit(&under_tmp, "f", "x");
@@ -3510,7 +3604,7 @@ time.sleep(60)
         let wt_s = wt.to_string_lossy().into_owned();
         assert!(
             patchbay_agent::proc::git_command()
-                .args(["worktree", "add", "-b", "w1", "--", &wt_s, "main"])
+                .args(["worktree", "add", "-q", "-b", "w1", "--", &wt_s, "main"])
                 .current_dir(&bare)
                 .status()
                 .unwrap()
@@ -3608,7 +3702,7 @@ time.sleep(60)
     /// no launch for an agent without one (those get a preamble, see `teams::preamble_for`).
     #[test]
     fn team_instructions_ride_the_prompt_hooks() {
-        let dir = std::env::temp_dir().join(format!("pb-ag-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "ag");
         std::fs::create_dir_all(&dir).unwrap();
         let db = std::sync::Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
         let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();

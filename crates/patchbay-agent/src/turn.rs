@@ -222,6 +222,36 @@ pub(crate) fn use_native_search(host: &dyn crate::host::Host, model_id: &str, re
     }
 }
 
+/// The mode the system prompt and the tool list are built for. A stable prefix keeps both as they
+/// are outside plan mode: the conversation says plan mode is on ([`plan_note`]), and `execute`
+/// refuses the tools plan mode does not allow, as it always does.
+pub(crate) fn prompt_mode(settings: &crate::host::Settings, mode: Mode) -> Mode {
+    if settings.stable_prefix { Mode::Default } else { mode }
+}
+
+/// The date the system prompt shows: the session's first under a stable prefix, else today's.
+pub(crate) fn stable_date(settings: &crate::host::Settings, session: &Session) -> Option<String> {
+    settings.stable_prefix.then(|| session.started_on.clone())
+}
+
+/// Under a stable prefix, the note that tells the model plan mode is on, or that it is off again
+/// after the conversation was told it was on. `None` when nothing changed.
+pub(crate) fn plan_note(settings: &crate::host::Settings, session: &Session, mode: Mode) -> Option<Part> {
+    use std::sync::atomic::Ordering;
+    if !settings.stable_prefix {
+        return None;
+    }
+    let p = session.prompts();
+    if mode == Mode::Plan {
+        session.plan_noted.store(true, Ordering::Relaxed);
+        Some(Part::Text(prompt::reminder(&p.msg("plan_mode", &[]))))
+    } else if session.plan_noted.swap(false, Ordering::Relaxed) {
+        Some(Part::Text(prompt::reminder(&p.msg("plan_mode_off", &[]))))
+    } else {
+        None
+    }
+}
+
 /// The tools and the request for the next model call over `messages`. The prompt cache keys on
 /// this exactly, so everything that builds a request for the session's history goes through here:
 /// a refresh of the cache is only a refresh when it matches the real request.
@@ -237,12 +267,13 @@ pub(crate) async fn build_request(
     let registry = registry_for(session).await;
     let mut system = mc.system_prefix.clone();
     let model_name = session.host.models().into_iter().find(|m| m.id == model_id).map(|m| m.name).unwrap_or(model_id.to_owned());
-    let extras = prompt::Extras { claude: settings.claude.clone(), skills: &setup.skills };
-    system.extend(prompt::system_blocks(&session.cwd, &model_name, &settings.instructions, mode, session.prompts(), &extras));
+    let extras = prompt::Extras { claude: settings.claude.clone(), skills: &setup.skills, date: stable_date(&settings, session) };
+    let prompt_mode = prompt_mode(&settings, mode);
+    system.extend(prompt::system_blocks(&session.cwd, &model_name, &settings.instructions, prompt_mode, session.prompts(), &extras));
     let mut request = Request {
         system,
         messages,
-        tools: registry.specs(mode == Mode::Plan, session.prompts()),
+        tools: registry.specs(prompt_mode == Mode::Plan, session.prompts()),
         cache_key: Some(session.id.clone()),
         ..Default::default()
     };
@@ -395,6 +426,7 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
     if let Some(note) = &goal_note {
         parts.push(Part::Text(prompt::reminder(note)));
     }
+    parts.extend(plan_note(&session.host.settings(), &session, mode_now));
     let model_name = {
         let id = session.state.lock().await.model_id.clone();
         session.host.models().into_iter().find(|m| m.id == id).map(|m| m.name).unwrap_or(id)
@@ -427,7 +459,7 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
 
     let mut totals = Totals::default();
     // Times a Stop hook kept this turn going; capped so a hook can't loop forever.
-    let mut stop_rounds = 0;
+    let mut stop_rounds = 0u32;
     // Replies in a row cut off by the output token limit.
     let mut cut_offs = 0;
     // Replies in a row paused by a hosted tool.
@@ -438,6 +470,8 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
     let mut goal_seen = 0u64;
     // Context overflow compact-and-retry at most once per turn; a second overflow fails loud.
     let mut overflow_compacted = false;
+    // The same tool call made over and over, for `Settings::repeat_call_limit`.
+    let mut repeats = RepeatWatch::default();
     'steps: for step in 0usize.. {
         if cancel.is_cancelled() {
             return Ok(TurnResult { stop_reason: "cancelled", usage: totals });
@@ -483,7 +517,6 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
         let mut streamed = String::new();
         let mut timer = ReqTimer::start();
         let result = mc
-            .client
             .complete(&request, &cancel, |ev| {
                 timer.event(&ev);
                 match ev {
@@ -562,7 +595,7 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
         cut_offs = if cut { cut_offs + 1 } else { 0 };
         let paused = is_paused(&response.stop);
         pauses = if paused { pauses + 1 } else { 0 };
-        let calls: Vec<ToolCall> = response.message.tool_calls().cloned().collect();
+        let mut calls: Vec<ToolCall> = response.message.tool_calls().cloned().collect();
         let cut_off = cut_off_call(&calls, &response.stop);
         if !response.message.parts.is_empty() {
             session.store.append(&Entry::Msg { m: response.message.clone() });
@@ -591,68 +624,36 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
                 _ => "end_turn",
             };
             if stop_reason == "end_turn" {
-                // Background subagents and messages steered in: read what has come in, and keep
-                // the prompt open for the rest.
-                loop {
-                    let mut next: Vec<Part> = notes_part(&session.agents.drain_notes(), session.prompts()).into_iter().collect();
-                    next.extend(session.agents.stalled_note(session.prompts()));
-                    next.extend(session.take_steered(false));
-                    if !next.is_empty() {
-                        push_user(&session, next).await;
+                match end_of_turn(&session, &setup, mode, &totals, &mut goal_seen, &mut stop_rounds, &cancel, step).await {
+                    TurnEnd::Again(round) => {
+                        round_start = round.unwrap_or(round_start);
                         continue 'steps;
                     }
-                    if session.agents.pending() > 0 && session.keep_open.load(std::sync::atomic::Ordering::SeqCst) {
-                        tokio::select! {
-                            _ = cancel.cancelled() => {
-                                session.agents.stop_background();
-                                return Ok(TurnResult { stop_reason: "cancelled", usage: totals });
-                            }
-                            _ = session.agents.wait() => {}
-                            _ = session.steered.notified() => {}
-                            // Wake now and then, to look for subagents that have gone quiet.
-                            _ = tokio::time::sleep(AGENT_CHECK_EVERY) => {}
-                        }
-                        continue;
-                    }
-                    // Stop hooks may send the model back to work, a few times at most.
-                    if setup.has_hooks("Stop") && stop_rounds < 3 {
-                        let mut input = session.hook_input(mode);
-                        input["stop_hook_active"] = json!(stop_rounds > 0);
-                        let r = claude::run_hooks(&setup.hooks, "Stop", None, input, &session.cwd).await;
-                        session.hook_notes(&r.notes);
-                        if let Some(reason) = r.block {
-                            stop_rounds += 1;
-                            let note = session.prompts().msg("hook_stop", &[("reason", &reason)]);
-                            push_user(&session, vec![Part::Text(prompt::reminder(&note))]).await;
-                            continue 'steps;
-                        }
-                    }
-                    // A goal is not done because the model stops: an independent check decides.
-                    match goal::round_end(&session, mode, &totals, &mut goal_seen, &cancel).await {
-                        goal::RoundEnd::Done => {}
-                        goal::RoundEnd::Cancelled => return Ok(TurnResult { stop_reason: "cancelled", usage: totals }),
-                        goal::RoundEnd::Continue(directive) => {
-                            push_user(&session, vec![Part::Text(prompt::reminder(&directive))]).await;
-                            round_start = step + 1;
-                            continue 'steps;
-                        }
-                    }
-                    // The last look: from here on a steered message is handed back as a prompt.
-                    let last = session.take_steered(true);
-                    if !last.is_empty() {
-                        push_user(&session, last).await;
-                        continue 'steps;
-                    }
-                    break;
+                    TurnEnd::Cancelled => return Ok(TurnResult { stop_reason: "cancelled", usage: totals }),
+                    TurnEnd::Over => {}
                 }
             }
             return Ok(TurnResult { stop_reason, usage: totals });
         }
 
-        let results = execute(&session, &registry, calls, cut_off, &cancel, "").await;
+        // The call that makes a run of identical calls reach the limit is the last one that runs; the
+        // rest of the batch gets an error result instead (every call needs an answer).
+        let (run, repeat) = repeats.see(&calls, settings.repeat_call_limit);
+        let skipped = calls.split_off(run);
+        let mut results = execute(&session, &registry, calls, cut_off.filter(|k| *k < run), &cancel, "").await;
+        results.extend(skipped.iter().map(|c| ToolResult::text(c, session.prompts().msg("repeat_stopped", &[("name", &c.name)]), true)));
         let mut parts: Vec<Part> = results.into_iter().map(Part::ToolResult).collect();
         if let Some(r) = reminders(&session, &model_name).await {
             parts.push(r);
+        }
+        let mut looping = None;
+        if let (Some(limit), Some((name, n))) = (settings.repeat_call_limit, repeat) {
+            if n >= limit {
+                looping = Some((name, n));
+            } else if n + 1 == limit {
+                let note = session.prompts().msg("repeated_call", &[("name", &name), ("count", &n.to_string())]);
+                parts.push(Part::Text(prompt::reminder(&note)));
+            }
         }
         let context = session.state.lock().await.context_tokens;
         if let Some(n) = context_note(context, mc.context_window, percent, session.prompts()) {
@@ -665,8 +666,133 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
         if cancel.is_cancelled() {
             return Ok(TurnResult { stop_reason: "cancelled", usage: totals });
         }
+        if let Some((name, n)) = looping {
+            // Ending here is still the end of a turn: Stop hooks run and a goal is checked.
+            match end_of_turn(&session, &setup, mode, &totals, &mut goal_seen, &mut stop_rounds, &cancel, step).await {
+                TurnEnd::Again(round) => {
+                    round_start = round.unwrap_or(round_start);
+                    repeats = RepeatWatch::default();
+                    continue 'steps;
+                }
+                TurnEnd::Cancelled => return Ok(TurnResult { stop_reason: "cancelled", usage: totals }),
+                TurnEnd::Over => {}
+            }
+            session.text_chunk(
+                "agent_message_chunk",
+                &format!("\n\nStopped: the model made the same {name} call with the same input {n} times in a row."),
+            );
+            return Ok(TurnResult { stop_reason: "end_turn", usage: totals });
+        }
     }
     unreachable!("the step loop only ends by returning")
+}
+
+/// What the end of a turn leads to.
+enum TurnEnd {
+    /// Go on: a subagent's report, a Stop hook, a steered message or a goal round sent the model back to
+    /// work. `Some(step)` when a new goal round begins at that step.
+    Again(Option<usize>),
+    /// The user cancelled while it waited or checked.
+    Cancelled,
+    /// Nothing more to do: the turn is over.
+    Over,
+}
+
+/// The turn's last look, once the model has nothing more to say, and again when the repeat limit
+/// ends the turn: read what background subagents and steered messages have sent, run the Stop
+/// hooks (they may send the model back to work, a few times at most), and let a goal's independent
+/// check decide whether the work is done. Every way a turn ends goes through here, so none skips them.
+async fn end_of_turn(
+    session: &Arc<Session>,
+    setup: &crate::claude::Setup,
+    mode: Mode,
+    totals: &Totals,
+    goal_seen: &mut u64,
+    stop_rounds: &mut u32,
+    cancel: &CancellationToken,
+    step: usize,
+) -> TurnEnd {
+    loop {
+        let mut next: Vec<Part> = notes_part(&session.agents.drain_notes(), session.prompts()).into_iter().collect();
+        next.extend(session.agents.stalled_note(session.prompts()));
+        next.extend(session.take_steered(false));
+        if !next.is_empty() {
+            push_user(&session, next).await;
+            return TurnEnd::Again(None);
+        }
+        if session.agents.pending() > 0 && session.keep_open.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    session.agents.stop_background();
+                    return TurnEnd::Cancelled;
+                }
+                _ = session.agents.wait() => {}
+                _ = session.steered.notified() => {}
+                // Wake now and then, to look for subagents that have gone quiet.
+                _ = tokio::time::sleep(AGENT_CHECK_EVERY) => {}
+            }
+            continue;
+        }
+        // Stop hooks may send the model back to work, a few times at most.
+        if setup.has_hooks("Stop") && *stop_rounds < 3 {
+            let mut input = session.hook_input(mode);
+            input["stop_hook_active"] = json!(*stop_rounds > 0);
+            let r = claude::run_hooks(&setup.hooks, "Stop", None, input, &session.cwd).await;
+            session.hook_notes(&r.notes);
+            if let Some(reason) = r.block {
+                *stop_rounds += 1;
+                let note = session.prompts().msg("hook_stop", &[("reason", &reason)]);
+                push_user(&session, vec![Part::Text(prompt::reminder(&note))]).await;
+                return TurnEnd::Again(None);
+            }
+        }
+        // A goal is not done because the model stops: an independent check decides.
+        match goal::round_end(session, mode, totals, goal_seen, cancel).await {
+            goal::RoundEnd::Done => {}
+            goal::RoundEnd::Cancelled => return TurnEnd::Cancelled,
+            goal::RoundEnd::Continue(directive) => {
+                push_user(&session, vec![Part::Text(prompt::reminder(&directive))]).await;
+                return TurnEnd::Again(Some(step + 1));
+            }
+        }
+        // The last look: from here on a steered message is handed back as a prompt.
+        let last = session.take_steered(true);
+        if !last.is_empty() {
+            push_user(&session, last).await;
+            return TurnEnd::Again(None);
+        }
+        return TurnEnd::Over;
+    }
+}
+
+/// Counts the same tool call (same tool, same input) made again and again across a turn's steps.
+#[derive(Default)]
+pub(crate) struct RepeatWatch {
+    last: Option<String>,
+    count: usize,
+}
+
+impl RepeatWatch {
+    /// Takes one step's calls, in order. Returns how many of them to run, and the tool and the length
+    /// of the run of identical calls they end on, when that run is longer than one. With a `limit`, the
+    /// call that makes the run reach it is the last to run: the rest of the batch is not counted or run.
+    pub(crate) fn see(&mut self, calls: &[ToolCall], limit: Option<usize>) -> (usize, Option<(String, usize)>) {
+        for (i, c) in calls.iter().enumerate() {
+            let key = format!("{}\u{0}{}", c.name, c.arguments);
+            if self.last.as_deref() == Some(key.as_str()) {
+                self.count += 1;
+            } else {
+                self.last = Some(key);
+                self.count = 1;
+            }
+            // A limit below 2 would stop on the first call: the host clamps it, and it is ignored here.
+            if limit.is_some_and(|l| l >= 2 && self.count >= l) {
+                return (i + 1, Some((c.name.clone(), self.count)));
+            }
+        }
+        let Some(last) = calls.last() else { return (0, None) };
+        (calls.len(), (self.count > 1).then_some((last.name.clone(), self.count)))
+    }
 }
 
 /// Claude subscription usage in the shape claude-agent-acp reports it (`_claude/rateLimit`), so
@@ -691,7 +817,7 @@ async fn push_user(session: &Session, parts: Vec<Part>) {
 fn card(tool: Option<&Arc<dyn Tool>>, call: &ToolCall, session: &Session) -> Value {
     let (title, kind, locations) = match tool {
         Some(t) => (
-            t.title(&call.arguments),
+            t.title_in(&call.arguments, session),
             t.kind(),
             t.locations(&call.arguments, session),
         ),
@@ -979,6 +1105,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repeat_watch_counts_identical_calls_across_steps() {
+        let call = |name: &str, args: Value| ToolCall { id: "x".into(), name: name.into(), arguments: args, signature: None };
+        let mut w = RepeatWatch::default();
+        let see = |w: &mut RepeatWatch, calls: &[ToolCall]| w.see(calls, None).1;
+        assert_eq!(see(&mut w, &[call("Read", json!({"file_path": "a"}))]), None);
+        assert_eq!(see(&mut w, &[call("Read", json!({"file_path": "a"}))]), Some(("Read".into(), 2)));
+        // Two in one step count as two.
+        assert_eq!(see(&mut w, &[call("Read", json!({"file_path": "a"})), call("Read", json!({"file_path": "a"}))]), Some(("Read".into(), 4)));
+        // Other input breaks the run.
+        assert_eq!(see(&mut w, &[call("Read", json!({"file_path": "b"}))]), None);
+        assert_eq!(see(&mut w, &[call("Grep", json!({"pattern": "b"}))]), None);
+        assert_eq!(see(&mut w, &[]), None);
+    }
+
+    /// With a limit the call that reaches it is the last to run, and the calls after it are not counted.
+    #[test]
+    fn repeat_watch_stops_a_batch_at_the_call_that_reaches_the_limit() {
+        let call = |args: &str| ToolCall { id: "x".into(), name: "Write".into(), arguments: json!({ "f": args }), signature: None };
+        let mut w = RepeatWatch::default();
+        // The 2nd of 4 identical calls reaches a limit of 2: two run, two do not.
+        let batch = [call("a"), call("a"), call("a"), call("a")];
+        assert_eq!(w.see(&batch, Some(2)), (2, Some(("Write".into(), 2))));
+        // A run that began in an earlier step counts: one more call reaches the limit at once.
+        let mut w = RepeatWatch::default();
+        assert_eq!(w.see(&[call("a")], Some(3)), (1, None));
+        assert_eq!(w.see(&[call("a"), call("a"), call("b")], Some(3)), (2, Some(("Write".into(), 3))));
+        // Below the limit the whole batch runs and the count is reported as before.
+        let mut w = RepeatWatch::default();
+        assert_eq!(w.see(&[call("a"), call("a")], Some(5)), (2, Some(("Write".into(), 2))));
+        assert_eq!(w.see(&[call("b")], Some(5)), (1, None));
+    }
+
+    #[test]
+    fn a_stable_prefix_builds_plan_mode_like_default_mode() {
+        let mut s = crate::host::Settings::default();
+        assert_eq!(prompt_mode(&s, Mode::Plan), Mode::Plan);
+        s.stable_prefix = true;
+        assert_eq!(prompt_mode(&s, Mode::Plan), Mode::Default);
+        assert_eq!(prompt_mode(&s, Mode::Default), Mode::Default);
+    }
+
+    #[test]
     fn native_worker_protected_names_match_case_insensitively() {
         for name in ["Config.toml", ".GIT", ".Codex", ".MCP.JSON"] {
             assert!(is_protected_component(name), "{name}");
@@ -1044,7 +1212,7 @@ mod tests {
                 }
             }
         });
-        let cwd = std::env::temp_dir().join(format!("pb-worker-policy-{}", uuid::Uuid::new_v4()));
+        let cwd = crate::test_dir::TestDir::new("worker-policy");
         let home = cwd.with_extension("home");
         let outside = cwd.with_extension("outside");
         std::fs::create_dir_all(cwd.join(".git/hooks")).unwrap();
@@ -1053,7 +1221,7 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(home.join(".ssh/id_ed25519"), "secret").unwrap();
         std::fs::write(outside.join("x"), "target").unwrap();
-        let session = Session::new("native-worker-policy-test".into(), cwd.clone(), Arc::new(NativeWorkerHost), peer, "pb-worker-test".into(), Mode::Default);
+        let session = Session::new("native-worker-policy-test".into(), cwd.to_path_buf(), Arc::new(NativeWorkerHost), peer, "pb-worker-test".into(), Mode::Default);
         let registry = Registry::builtin(false, false);
         let mut calls = vec![
             ("Bash", json!({"command":"echo stage10"})),
@@ -1217,13 +1385,13 @@ mod tests {
                 }
             }
         });
-        let cwd = std::env::temp_dir().join(format!("pb-foreign-{}", uuid::Uuid::new_v4()));
-        let outside = std::env::temp_dir().join(format!("pb-foreign-outside-{}", uuid::Uuid::new_v4()));
+        let cwd = crate::test_dir::TestDir::new("foreign");
+        let outside = crate::test_dir::TestDir::new("foreign-outside");
         std::fs::create_dir_all(&cwd).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(cwd.join("in.txt"), "inside").unwrap();
         std::fs::write(outside.join("out.txt"), "outside").unwrap();
-        let session = Session::new("0b91d1a5-9d5e-4a2b-8c3f-1e2d3c4b5a6b".into(), cwd.clone(), Arc::new(NativeSearchHost), peer, "pb-mock".into(), Mode::Default);
+        let session = Session::new("0b91d1a5-9d5e-4a2b-8c3f-1e2d3c4b5a6b".into(), cwd.to_path_buf(), Arc::new(NativeSearchHost), peer, "pb-mock".into(), Mode::Default);
         let registry = Registry::builtin(false, false);
         let read = |id: &str, path: String| ToolCall { id: id.into(), name: "Read".into(), arguments: json!({"file_path": path}), signature: None };
 
@@ -1262,9 +1430,9 @@ mod tests {
         }
         let (a, b) = tokio::io::duplex(1 << 16);
         let (peer, _incoming) = crate::rpc::connect(a, b);
-        let cwd = std::env::temp_dir().join(format!("pb-foreign-run-{}", uuid::Uuid::new_v4()));
+        let cwd = crate::test_dir::TestDir::new("foreign-run");
         std::fs::create_dir_all(&cwd).unwrap();
-        let session = Session::new("0b91d1a5-9d5e-4a2b-8c3f-1e2d3c4b5a6c".into(), cwd.clone(), Arc::new(NativeSearchHost), peer, "pb-mock".into(), Mode::Default);
+        let session = Session::new("0b91d1a5-9d5e-4a2b-8c3f-1e2d3c4b5a6c".into(), cwd.to_path_buf(), Arc::new(NativeSearchHost), peer, "pb-mock".into(), Mode::Default);
         let registry = Registry::builtin(false, false);
         let ctx = ToolCtx { session: session.clone(), call_id: "c".into(), cancel: CancellationToken::new() };
         let started = std::time::Instant::now();
@@ -1287,7 +1455,7 @@ mod tests {
         }
         assert!(started.elapsed() < std::time::Duration::from_secs(1), "refusing took {:?}: a network attempt", started.elapsed());
         // Unchanged: a plain path elsewhere is not refused by this check (it keeps the normal ask).
-        let elsewhere = std::env::temp_dir().join(format!("pb-foreign-else-{}", uuid::Uuid::new_v4()));
+        let elsewhere = crate::test_dir::TestDir::new("foreign-else");
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::fs::write(elsewhere.join("f.txt"), "plain").unwrap();
         let out = registry.get("Read").unwrap().run(json!({"file_path": elsewhere.join("f.txt").display().to_string()}), &ctx).await;
@@ -1357,7 +1525,7 @@ mod tests {
                 system_prefix: Vec::new(),
                 context_window: self.window,
                 auto_compact_percent: None,
-                plan_guarded: false,
+                plan_guarded: false, chatgpt: None,
             })
         }
         fn data_dir(&self) -> std::path::PathBuf {
@@ -1489,7 +1657,7 @@ mod tests {
 
         let (a, b) = tokio::io::duplex(1 << 16);
         let (peer, _incoming) = crate::rpc::connect(a, b);
-        let cwd = std::env::temp_dir().join(format!("pb-overflow-test-{}", uuid::Uuid::new_v4()));
+        let cwd = crate::test_dir::TestDir::new("overflow-test");
         std::fs::create_dir_all(&cwd).unwrap();
 
         let host = Arc::new(MockOverflowHost {
@@ -1498,7 +1666,7 @@ mod tests {
             max_steps: None,
         });
 
-        let session = Session::new("overflow-session-1".into(), cwd.clone(), host, peer, "mock-model".into(), Mode::Default);
+        let session = Session::new("overflow-session-1".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
         // Seed some history
         {
             let mut st = session.state.lock().await;
@@ -1554,7 +1722,7 @@ mod tests {
 
         let (a, b) = tokio::io::duplex(1 << 16);
         let (peer, _incoming) = crate::rpc::connect(a, b);
-        let cwd = std::env::temp_dir().join(format!("pb-overflow-test-2-{}", uuid::Uuid::new_v4()));
+        let cwd = crate::test_dir::TestDir::new("overflow-test-2");
         std::fs::create_dir_all(&cwd).unwrap();
 
         let host = Arc::new(MockOverflowHost {
@@ -1563,11 +1731,12 @@ mod tests {
             max_steps: None,
         });
 
-        let session = Session::new("overflow-session-2".into(), cwd.clone(), host, peer, "mock-model".into(), Mode::Default);
+        let session = Session::new("overflow-session-2".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
         let prompt = json!([{"type": "text", "text": "task prompt"}]);
         let err = run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap_err();
 
-        assert!(err.contains("maximum context length"), "expected overflow error, got: {err}");
+        // The server's words are not kept (pb-20261203-17); the documented code and the status say it.
+        assert!(err.contains("context_length_exceeded") && err.contains("HTTP 400") && !err.contains("maximum context length"), "expected overflow error, got: {err}");
         assert_eq!(request_count.load(Ordering::SeqCst), 3, "must make exactly 3 requests (no loop)");
 
         let _ = server.await;
@@ -1606,7 +1775,7 @@ mod tests {
 
         let (a, b) = tokio::io::duplex(1 << 16);
         let (peer, _incoming) = crate::rpc::connect(a, b);
-        let cwd = std::env::temp_dir().join(format!("pb-overflow-test-3-{}", uuid::Uuid::new_v4()));
+        let cwd = crate::test_dir::TestDir::new("overflow-test-3");
         std::fs::create_dir_all(&cwd).unwrap();
 
         let host = Arc::new(MockOverflowHost {
@@ -1615,7 +1784,7 @@ mod tests {
             max_steps: None,
         });
 
-        let session = Session::new("overflow-session-3".into(), cwd.clone(), host, peer, "mock-model".into(), Mode::Default);
+        let session = Session::new("overflow-session-3".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
         let prompt = json!([{"type": "text", "text": "task prompt"}]);
         let err = run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap_err();
 
@@ -1696,7 +1865,7 @@ mod tests {
             }
         });
 
-        let cwd = std::env::temp_dir().join(format!("pb-overflow-test-4-{}", uuid::Uuid::new_v4()));
+        let cwd = crate::test_dir::TestDir::new("overflow-test-4");
         std::fs::create_dir_all(&cwd).unwrap();
 
         let host = Arc::new(MockOverflowHost {
@@ -1705,7 +1874,7 @@ mod tests {
             max_steps: None,
         });
 
-        let session = Session::new("overflow-session-4".into(), cwd.clone(), host, peer, "mock-model".into(), Mode::Default);
+        let session = Session::new("overflow-session-4".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
         let prompt = json!([{"type": "text", "text": "write the output file"}]);
         let result = run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap();
 
@@ -1748,10 +1917,9 @@ mod tests {
             }
         });
 
-        let cwd = std::env::temp_dir().join(format!("pb-step-budget-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&cwd).unwrap();
+        let cwd = crate::test_dir::TestDir::new("step-budget");
         let host = Arc::new(MockOverflowHost { base_url: format!("http://127.0.0.1:{port}/v1"), window: None, max_steps: Some(cap) });
-        let session = Session::new("step-budget-session".into(), cwd.clone(), host, peer, "mock-model".into(), Mode::Default);
+        let session = Session::new("step-budget-session".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
         let prompt = json!([{"type": "text", "text": "keep working"}]);
         let result = run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap();
         assert_eq!(result.stop_reason, "max_turn_requests");
@@ -1764,6 +1932,172 @@ mod tests {
             assert_eq!(shown, i >= 2, "request {i}: shown = {shown}");
         }
         let _ = server.await;
+    }
+
+    /// A host for the repeat-limit tests: the mock server, with a limit of two identical calls.
+    struct RepeatHost {
+        base_url: String,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::host::Host for RepeatHost {
+        fn models(&self) -> Vec<crate::host::ModelInfo> {
+            vec![crate::host::ModelInfo { id: "mock-model".into(), name: "Mock".into(), effort: None }]
+        }
+        async fn model_client(&self, _model_id: &str) -> Result<crate::host::ModelClient, String> {
+            let mut cfg = patchbay_llm::Config::new(patchbay_llm::WireFormat::ChatCompletions, &self.base_url, "mock-model");
+            cfg.max_retries = 0;
+            Ok(crate::host::ModelClient {
+                client: patchbay_llm::Client::new(cfg),
+                system_prefix: Vec::new(),
+                context_window: None,
+                auto_compact_percent: None,
+                plan_guarded: false, chatgpt: None,
+            })
+        }
+        fn data_dir(&self) -> std::path::PathBuf {
+            std::env::temp_dir()
+        }
+        fn settings(&self) -> crate::host::Settings {
+            crate::host::Settings { repeat_call_limit: Some(2), ..Default::default() }
+        }
+    }
+
+    /// One turn in which the model answers with three identical Write calls in a single reply, then
+    /// plain text to anything else (a goal check). Returns the result, the permission requests (one per
+    /// Write that ran), the requests the server saw, the session and its folder.
+    async fn three_identical_writes(
+        name: &str,
+        prepare: impl FnOnce(&Arc<Session>, &std::path::Path),
+    ) -> (TurnResult, usize, usize, Arc<Session>, crate::test_dir::TestDir) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let (headers, _body) = read_http_request(&mut sock).await;
+                if headers.is_empty() {
+                    continue;
+                }
+                if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let call = |i: usize| {
+                        json!({"index": i, "id": format!("write_{i}"), "type": "function",
+                               "function": {"name": "Write", "arguments": "{\"file_path\":\"out.txt\",\"content\":\"hello\"}"}})
+                    };
+                    let event1 = json!({"choices": [{"delta": {"tool_calls": [call(0), call(1), call(2)]}, "finish_reason": null}]});
+                    let event2 = json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]});
+                    let sse_body = format!("data: {event1}\n\ndata: {event2}\n\ndata: [DONE]\n\n");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse_body}",
+                        sse_body.len()
+                    );
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes()).await;
+                } else {
+                    write_sse_response(&mut sock, "not a verdict").await;
+                }
+            }
+        });
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (peer, mut incoming) = crate::rpc::connect(a, b);
+        let permissions = Arc::new(AtomicUsize::new(0));
+        let perm = permissions.clone();
+        tokio::spawn(async move {
+            while let Some(msg) = incoming.recv().await {
+                if let crate::rpc::Incoming::Request { method, reply, .. } = msg {
+                    if method == "session/request_permission" {
+                        perm.fetch_add(1, Ordering::SeqCst);
+                        reply.send(Ok(json!({"outcome": {"outcome": "selected", "optionId": "allow"}})));
+                    } else {
+                        reply.send(Ok(Value::Null));
+                    }
+                }
+            }
+        });
+        let cwd = crate::test_dir::TestDir::new(&format!("repeat-{name}"));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let host = Arc::new(RepeatHost { base_url: format!("http://127.0.0.1:{port}/v1") });
+        let session = Session::new(format!("repeat-{name}"), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
+        prepare(&session, &cwd);
+        let prompt = json!([{"type": "text", "text": "write the file"}]);
+        let result = run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap();
+        server.abort();
+        (result, permissions.load(Ordering::SeqCst), requests.load(Ordering::SeqCst), session, cwd)
+    }
+
+    /// The limit is checked per call: the second of three identical calls in one reply reaches it, so
+    /// the third never runs, and it still gets an answer.
+    #[tokio::test]
+    async fn a_batch_stops_at_the_call_that_reaches_the_repeat_limit() {
+        let (result, permissions, requests, session, cwd) = three_identical_writes("batch", |_, _| {}).await;
+        assert_eq!(result.stop_reason, "end_turn");
+        assert_eq!(permissions, 2, "the third identical call must not run");
+        assert_eq!(requests, 1, "the turn ended at the limit, no further request");
+        let st = session.state.lock().await;
+        let results: Vec<_> = st
+            .messages
+            .iter()
+            .flat_map(|m| m.parts.iter())
+            .filter_map(|p| if let Part::ToolResult(r) = p { Some(r.clone()) } else { None })
+            .collect();
+        assert_eq!(results.len(), 3, "every call is answered");
+        let said = |i: usize| format!("{:?}", results[i].content);
+        assert!(!said(0).contains("did not run") && !said(1).contains("did not run"), "the first two ran: {} / {}", said(0), said(1));
+        assert_eq!(results[2].call_id, "write_2");
+        assert!(results[2].is_error);
+        let text = format!("{:?}", results[2].content);
+        assert!(text.contains("did not run"), "{text}");
+        drop(st);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// A Stop hook that sends the model back to work after a limit stop keeps the turn going: the model
+    /// is asked again, and the next end of the turn runs the hook once more.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_hook_can_send_the_model_back_after_a_repeat_limit_stop() {
+        let (result, _permissions, requests, _session, cwd) = three_identical_writes("again", |_, cwd| {
+            std::fs::create_dir_all(cwd.join(".claude")).unwrap();
+            let command = "if [ -f blocked-once ]; then echo ran >> stop-marker; else touch blocked-once; echo keep going >&2; exit 2; fi";
+            std::fs::write(
+                cwd.join(".claude/settings.json"),
+                json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": command}]}]}}).to_string(),
+            )
+            .unwrap();
+        })
+        .await;
+        assert_eq!(result.stop_reason, "end_turn");
+        assert_eq!(requests, 2, "the hook sent the model back for one more reply");
+        let marker = std::fs::read_to_string(cwd.join("stop-marker")).unwrap_or_default();
+        assert_eq!(marker.trim(), "ran", "the hook ran again at the next end of the turn");
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// Ending at the repeat limit is still the end of a turn: the Stop hook runs, and a goal gets its
+    /// independent check (it was skipped: the early return bypassed both). Mutation: take the
+    /// `end_of_turn` call out of the limit stop and this fails.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_repeat_limit_stop_runs_stop_hooks_and_the_goal_check() {
+        let (result, _permissions, requests, session, cwd) = three_identical_writes("end", |session, cwd| {
+            // The setup is read from disk at the start of a turn: a project Stop hook, as a user writes one.
+            std::fs::create_dir_all(cwd.join(".claude")).unwrap();
+            std::fs::write(
+                cwd.join(".claude/settings.json"),
+                r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo ran >> stop-marker"}]}]}}"#,
+            )
+            .unwrap();
+            *session.goal.lock().unwrap() = Some(crate::goal::Goal::new("finish the file".into(), None, 5));
+        })
+        .await;
+        assert_eq!(result.stop_reason, "end_turn");
+        let marker = std::fs::read_to_string(cwd.join("stop-marker")).unwrap_or_default();
+        assert_eq!(marker.trim(), "ran", "the Stop hook ran once at the limit stop");
+        let rounds = session.goal.lock().unwrap().as_ref().map_or(0, |g| g.rounds);
+        assert!(rounds >= 1, "the goal's check ran (round_end)");
+        assert!(requests >= 2, "the goal check asked the model: {requests} requests");
         let _ = std::fs::remove_dir_all(&cwd);
     }
 }

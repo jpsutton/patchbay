@@ -9,16 +9,18 @@ import { McpPage } from "./McpPage";
 import { MeshPage } from "./MeshPage";
 import { BrowserAccessPage } from "./BrowserAccessPage";
 import { PromptsPage } from "./PromptsPage";
+import { RolesPage } from "./RolesPage";
 import { TeamsPage } from "./TeamsPage";
 import { UsagePage } from "./UsagePage";
 import { ReadAloudSettings } from "./ReadAloudSettings";
 
-export type PrefSection = "general" | "chat" | "prompts" | "agents" | "agent-prompt" | "mcp" | "terminal" | "mesh" | "browser" | "teams" | "usage" | "diagnostics";
+export type PrefSection = "general" | "chat" | "prompts" | "roles" | "agents" | "agent-prompt" | "mcp" | "terminal" | "mesh" | "browser" | "teams" | "usage" | "diagnostics";
 
 export const PREF_SECTIONS: { id: PrefSection; label: string }[] = [
   { id: "general", label: "General" },
   { id: "chat", label: "Chat" },
   { id: "prompts", label: "Prompts" },
+  { id: "roles", label: "Session roles" },
   { id: "agents", label: "Coding agents" },
   { id: "agent-prompt", label: "Agent prompt" },
   { id: "mcp", label: "MCP servers" },
@@ -220,6 +222,12 @@ export function PreferencesPage({ section }: { section: PrefSection }) {
         <Row label="Group Code sessions by team">
           <Toggle label="Group Code sessions by team" checked={prefs.groupByTeam} onChange={(v) => set("groupByTeam", v)} />
         </Row>
+        <Row
+          label="Notice for tool calls written as text"
+          hint="When a Code reply ends with a tool call the model wrote as plain text, so it never ran, say so under the message and offer Retry."
+        >
+          <Toggle label="Notice for tool calls written as text" checked={prefs.textToolCallNotice} onChange={(v) => set("textToolCallNotice", v)} />
+        </Row>
         <Row label="Open on launch">
           <Choice
             value={prefs.launchTab}
@@ -280,6 +288,7 @@ export function PreferencesPage({ section }: { section: PrefSection }) {
   }
 
   if (section === "prompts") return <PromptsPage />;
+  if (section === "roles") return <RolesPage />;
   if (section === "mcp") return <McpPage />;
   if (section === "mesh") return <MeshPage />;
   if (section === "browser") return <BrowserAccessPage />;

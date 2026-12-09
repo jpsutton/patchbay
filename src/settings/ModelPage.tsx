@@ -6,9 +6,11 @@ import {
   type Model,
   type ModelParams,
   type Provider,
+  type ProviderKind,
   type ReasoningEffort,
   type ReasoningSummary,
 } from "../lib/ipc";
+import { RESERVED_BODY_FIELDS } from "../lib/reservedBodyFields";
 import { useStore } from "../lib/store";
 import { Field, input } from "./ProviderPage";
 
@@ -28,6 +30,11 @@ interface Draft {
   reasoningEffort: ReasoningEffort | "";
   reasoningSummary: ReasoningSummary | "";
   sendReasoning: boolean;
+  reasoningBudget: string;
+  maxConcurrent: string;
+  sendCacheKey: boolean;
+  /** JSON object text; "" = none. */
+  extraBody: string;
   priceInput: string;
   priceCached: string;
   priceCacheWrite: string;
@@ -50,6 +57,10 @@ function toDraft(m: Model): Draft {
     reasoningEffort: p.reasoningEffort ?? "",
     reasoningSummary: p.reasoningSummary ?? "",
     sendReasoning: p.sendReasoning ?? true,
+    reasoningBudget: str(p.reasoningBudget),
+    maxConcurrent: str(p.maxConcurrent),
+    sendCacheKey: p.sendCacheKey ?? true,
+    extraBody: p.extraBody && Object.keys(p.extraBody).length ? JSON.stringify(p.extraBody, null, 2) : "",
     priceInput: str(p.pricing.input),
     priceCached: str(p.pricing.cachedInput),
     priceCacheWrite: str(p.pricing.cacheWrite),
@@ -71,7 +82,25 @@ function num(v: string, label: string, int = false, min = 0, max = Infinity): nu
   return n;
 }
 
-function fromDraft(d: Draft): { model: Partial<Model>; params: ModelParams } {
+/** "" → null; otherwise a JSON object, or throws. */
+function parseExtraBody(text: string, kind: ProviderKind | undefined): Record<string, unknown> | null {
+  const t = text.trim();
+  if (!t) return null;
+  let v: unknown;
+  try {
+    v = JSON.parse(t);
+  } catch (e) {
+    throw new Error(`Extra request body is not valid JSON: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  if (typeof v !== "object" || v === null || Array.isArray(v)) {
+    throw new Error("Extra request body must be a JSON object, like {\"top_k\": 20}");
+  }
+  const reserved = Object.keys(v).find((k) => (kind ? RESERVED_BODY_FIELDS[kind] : []).includes(k));
+  if (reserved) throw new Error(`Extra request body can't set ${reserved}: Patchbay sets it`);
+  return Object.keys(v).length ? (v as Record<string, unknown>) : null;
+}
+
+function fromDraft(d: Draft, kind: ProviderKind | undefined): { model: Partial<Model>; params: ModelParams } {
   return {
     model: {
       displayName: d.displayName.trim(),
@@ -88,6 +117,11 @@ function fromDraft(d: Draft): { model: Partial<Model>; params: ModelParams } {
       autoCompactPercent: num(d.autoCompactPercent, "Auto-compact threshold", true, 10, 99),
       // On is the default, so it's stored as null; only the opt-out is saved.
       sendReasoning: d.sendReasoning ? null : false,
+      reasoningBudget: num(d.reasoningBudget, "Reasoning budget", true, 0, 2_147_483_647),
+      maxConcurrent: num(d.maxConcurrent, "Concurrent requests", true, 1, 64),
+      // On is the default, so only the opt-out is saved.
+      sendCacheKey: d.sendCacheKey ? null : false,
+      extraBody: parseExtraBody(d.extraBody, kind),
       pricing: {
         input: num(d.priceInput, "Input price"),
         cachedInput: num(d.priceCached, "Cached input price"),
@@ -152,7 +186,7 @@ export function ModelPage({
   // A worked example so prices per million are easy to sanity-check.
   const example = useMemo(() => {
     try {
-      const { params } = fromDraft(draft);
+      const { params } = fromDraft(draft, provider?.kind);
       const c = estimateCost(
         { input: 10_000, cachedRead: 0, cacheWrite: 0, output: 1_000, reasoning: 0, costUsd: null, apiMs: 0 },
         params.pricing,
@@ -161,13 +195,13 @@ export function ModelPage({
     } catch {
       return null;
     }
-  }, [draft]);
+  }, [draft, provider?.kind]);
 
   const save = async () => {
     setError(null);
     let parsed;
     try {
-      parsed = fromDraft(draft);
+      parsed = fromDraft(draft, provider?.kind);
     } catch (e) {
       setError(errorText(e));
       return;
@@ -236,6 +270,12 @@ export function ModelPage({
           Delete
         </button>
       </div>
+
+      {model.paramsError && (
+        <div className="break-words text-sm text-danger" role="alert">
+          {model.paramsError} Review these settings and save before using this model.
+        </div>
+      )}
 
       <Section title="General">
         <Field label="Display name">{text("displayName", model.modelId, false)}</Field>
@@ -313,6 +353,55 @@ export function ModelPage({
             </span>
           </label>
         )}
+      </Section>
+
+      <Section
+        title="Server"
+        hint="For local and self-hosted servers (llama.cpp, Gufo, vLLM). Leave blank for none."
+      >
+        {(isChat || isResponses) && (
+          <Field label="Reasoning budget (tokens)" hint="Sent as reasoning_budget_tokens; not to OpenAI">
+            {text("reasoningBudget", "server default")}
+          </Field>
+        )}
+        <Field label="Concurrent requests" hint="Most at once to this server, across sessions and subagents">
+          {text("maxConcurrent", "no limit")}
+        </Field>
+        {(isChat || isResponses) && (
+          <label className="col-span-2 flex flex-col gap-1 text-xs">
+            <span className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={draft.sendCacheKey}
+                onChange={(e) => set("sendCacheKey")(e.target.checked)}
+              />
+              Send the session as <code>prompt_cache_key</code>
+            </span>
+            <span className="text-[12px] text-muted/80">
+              Helps hosted providers route a session to its cache. Turn off if the server rejects unknown fields.
+            </span>
+          </label>
+        )}
+        <label className="col-span-2 flex flex-col gap-1 text-xs">
+          <span>Extra request body (JSON)</span>
+          <textarea
+            className={`${input} h-28 font-mono`}
+            value={draft.extraBody}
+            placeholder={'{"top_k": 20, "min_p": 0, "presence_penalty": 0}'}
+            spellCheck={false}
+            onChange={(e) => set("extraBody")(e.target.value)}
+          />
+          <span className="text-[12px] text-muted/80">
+            Merged into every request, for parameters without a setting here. An object merges into Patchbay's own
+            (<code>chat_template_kwargs</code>, <code>generationConfig</code>); anything else replaces it.
+          </span>
+          <span className="text-[12px] text-warn" data-testid="extra-body-warning">
+            This is saved with the model and synced to your other computers: don't put API keys or tokens here. Use the
+            provider's API key and header fields, which are kept in the keychain. Names that look like keys (
+            <code>api_key</code>, <code>authorization</code>, <code>token</code>, <code>secret</code>, <code>password</code>) are
+            refused.
+          </span>
+        </label>
       </Section>
 
       <Section

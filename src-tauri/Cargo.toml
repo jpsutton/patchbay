@@ -1,6 +1,6 @@
 [package]
 name = "patchbay"
-version = "0.28.3"
+version = "0.31.1"
 # `tauri dev` runs `cargo run`, which can't choose between this and `patchbayd` on its own.
 default-run = "patchbay"
 edition = "2024"
@@ -40,6 +40,7 @@ desktop = [
     "dep:gdkwayland-sys",
     "dep:tray-icon",
     "dep:ashpd",
+    "dep:tao",
 ]
 # Builds patchbayd. A marker so `tauri build` (which enables only `desktop`, see
 # tauri.conf.json) leaves the daemon out of the app's bundles.
@@ -87,6 +88,7 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 sha2 = "0.10"
+ring = "=0.17.14"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["compat", "rt", "io"] }
@@ -106,6 +108,8 @@ tar = "0.4"
 urlencoding = "2"
 # Already in the lockfile via reqwest; direct dep for prUrl format checks (teams items).
 url = "2.5"
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "query"] }
 zip = { version = "9.1.2", default-features = false, features = ["deflate"] }
 # Lists this computer's addresses, so a wildcard listen address binds only private ones (`net_bind`).
@@ -141,12 +145,28 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-security-framework = "3.5"
+# The patched tao (vendor/tao): its sendEvent: catches the NSException AppKit raises instead of
+# aborting. This direct dependency is how the app installs the handler that logs it.
+tao = { version = "0.37", optional = true, default-features = false, features = ["rwh_06"] }
 
 [dev-dependencies]
 # Drive the artifact-share axum Router with in-process HTTP requests (`tower::ServiceExt::oneshot`).
 tower = { version = "0.5", features = ["util"] }
+# ChatGPT fence tests drive the real ChatgptClient against a 127.0.0.1 fixture (pb-20261121-04). Test builds only:
+# never add this feature to [dependencies] (a guard test in chatgpt_fence.rs fails if it appears outside here).
+patchbay-llm = { path = "../crates/patchbay-llm", features = ["test-origin"] }
+
+# The exception test sends an unknown selector, so a real NSException is raised and caught.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2 = "0.6"
 
 [profile.dev.package."*"]
 opt-level = 1
 debug = "line-tables-only"
+
+# vendor/tao is tao 0.37.1 with one change: `sendEvent:` catches the NSException AppKit raises
+# (macOS 27's NSCampoLightweightUIController assertion) instead of letting it abort the whole
+# app, and reports it to the handler installed from `panic_log`. Drop this when tao upstream
+# catches it.
+[patch.crates-io]
+tao = { path = "../vendor/tao" }

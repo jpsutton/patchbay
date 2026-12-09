@@ -7,8 +7,8 @@ that takes notices and dispatches work, an advisor it consults, a lead that revi
 and a pool of workers. The roster, the work items and the decisions live in Patchbay and show in
 its UI. The user picks the agents, models, counts and role wording.
 
-This generalises a pattern that ran by hand for several days: the `issue-triage-desk` skill, with
-its state in `~/.hub/desks/<slug>/` markdown files and its sessions wired together with
+This generalises a pattern that ran by hand for several days: a coordinator session keeping its
+state in markdown files (a ledger, a roster, desk rules) and wiring its sessions together with
 `send_agent_message` and `create_agent_session`. That setup is the reference for the built-in
 "Triage desk" template (below).
 
@@ -31,7 +31,7 @@ its state in `~/.hub/desks/<slug>/` markdown files and its sessions wired togeth
 - Mesh sync of team state. Teams are local to the computer that hosts them until this goes
   upstream; seats on other computers are added by hand and messaged over the mesh as today.
 - The phone app. Desktop and browser (patchbayd web UI) only.
-- Importing an existing Hub desk. A new team starts empty; the old ledger is archived as is.
+- Importing an existing hand-run desk. A new team starts empty; the old ledger is archived as is.
 - Reading the markdown export back in. Export is one-way.
 - Scheduling or running work itself. Agents do the work; Patchbay holds state and starts sessions.
 
@@ -41,9 +41,10 @@ its state in `~/.hub/desks/<slug>/` markdown files and its sessions wired togeth
 |---|---|
 | Role | Named instructions plus capabilities, e.g. Advisor. Reusable across teams. |
 | Template | A list of seats, each naming a role and an agent/model. Reusable. |
-| Seat | One slot in a template: role, agent, model, permission mode, count. |
+| Seat | One slot in a template: role, agent, model, permission mode, count, optional lane. |
 | Team | A template bound to a project folder, with its own project rules. |
 | Member | A Code session filling a seat in a team. |
+| Lane | A slice of the ledger with its own coordinator seat and worker pool; seats without a lane are team-wide. |
 | Item | One unit of work on the team's board (a ledger row today). |
 | Decision | A question routed to the advisor and/or the user, with options and a recommendation. |
 
@@ -56,6 +57,7 @@ A role has:
 - `name`, and a `standing` flag. Standing seats (coordinator, advisor, lead) stay until the user retires
   them. Task seats (workers) are released when their item closes.
 - `instructions`: markdown. The role's job, what it may and may not do, how it reports.
+- `library_role_id` (optional, your own roles only): points at a standalone library role (Settings > Roles). Linking copies the library prompt into `instructions` as the fallback. A member resolves the library's current prompt once, at its first instructions (start or restart), and keeps it until restarted, so a synced library edit never changes a running seat. A deleted library role falls back to the saved text. Only the prompt is used: caps, standing and reports_to stay on the team role, and the library's takeover flag does nothing for a seat.
 - Capabilities, checked by the team tools (not by trusting the instructions):
   - `writes_items`: may create and change items. Default: coordinator only.
   - `dispatches`: may start worker sessions and assign items. Default: coordinator only.
@@ -64,7 +66,7 @@ A role has:
 - `reports_to`: the role its members reply to by default.
 
 Built-in roles, copyable but not editable in place: Coordinator, Advisor, Ship Lead, Worker, Verifier.
-Their default instructions come from the reference desk's protocol and DESK.md rules, without the
+Their default instructions come from the hand-run desk's protocol and rules, without the
 patchbay-specific parts (those are project rules). A role cannot be deleted while a template uses
 it, another role reports to it, or any member (even a released one) has held it; a template
 cannot be deleted while a team, even an archived one, uses it.
@@ -355,6 +357,43 @@ no gate, so a role that can write items can pre-resolve its own question. That i
 nothing acts on a decision; dispatch must not wait on a decision without a host-side check of who
 opened it and what class it took.
 
+## Lanes (tiered desk)
+
+A template may split the project's ledger into lanes. A seat has an optional `lane` (1-32 letters,
+digits, `-`, `_`). Lanes live inside one team, so the advisor, ship lead, board, export and decision
+queue stay shared.
+
+- **Coordinator seat with a lane** owns that lane. `item_add` stamps the item with the lane;
+  `item_set`, `item_note` (as a writer), `decision_open` (with an item), `dispatch_item` and
+  `member_release` refuse items of another lane or no lane, and `item_set` refuses an `assignee`
+  outside the lane. The check is on the host (`Caller::own_item`), not in role text.
+- **Worker seat with a lane** is that lane's pool. Dispatch fills only a worker seat whose lane
+  equals the item's lane (both none counts). A template cannot save a laned worker seat unless a
+  standing seat that `dispatches` shares the lane.
+- **No lane** (advisor, lead, or a single-desk team's coordinator) is team-wide and unfenced.
+- **Reads stay team-wide**: `item_list`, `item_get` and `team_roster` show every lane, so a
+  coordinator can see a dependency in another lane; it just can't change it.
+- **Shared advisor**: `decision_answer` is not laned. The advisor's prompt names the opening
+  coordinator's lane, and the answer returns to whoever opened the decision.
+- **Addressing**: roles are shared across lane coordinators, so `team_send` also takes a lane seat
+  name (`coordinator-b`) when no role has that name. A bare role name with several holders still
+  asks for a session id. A laned caller may not `team_send` another lane's workers (they answer to
+  their coordinator); coordinators, the advisor and the lead are reachable from every lane.
+- **Fails closed**: if a caller's seat is gone from the template (or the template can't be read), the
+  fenced tools refuse (`Caller::lane_ok`) instead of reading "no lane". To keep that from
+  happening by accident, `save_template` refuses to rename, remove or re-lane a seat with live
+  members (detach them first), and refuses a lane on a seat whose role `decides` (the advisor stays
+  team-wide).
+- Items carry `lane` (`items.lane`, migration 11). The export and board show it; the board filters by lane.
+- Built-in template **Tiered desk (3 lanes)**: shared advisor and ship lead, plus per lane a coordinator
+  and a pool of two workers (lanes `a`, `b`, `c`). Copy it to rename lanes or change counts.
+
+Limits, not fixed: the dispatch rate budget (10 per hour, 40 per day) is per team, so one lane can
+use up the others' budget (per-lane counts need a `dispatches.lane` column); items added by the
+user or a team-wide seat have no lane and no lane coordinator can touch them; the plain
+`send_agent_message` tool is not lane-fenced (only `team_send` is); an older build ignores `lane`
+and leaves lane coordinators unfenced.
+
 ## Team tools
 
 Added to the messaging MCP (`agent_messaging.rs`, `tools_list_for`) only for sessions that are
@@ -456,8 +495,8 @@ Members report progress with `item_note`; the coordinator keeps sole ownership o
     before the worktree or session exists; a failed start gives the place back, though the
     attempt still counts toward the rate. Released members stop counting. Manual `attach` takes
     the same lock.
-  - **Cap.** Dispatched workers are exempt from `MAX_CREATED_SESSIONS` (the coordinator's count
-    subtracts them) and a dispatched worker's own `create_agent_session` is refused.
+  - **Cap.** Dispatched workers are exempt from `MAX_CREATED_SESSIONS` (the coordinator's count of
+    live children, which is what the cap counts, subtracts them) and a dispatched worker's own `create_agent_session` is refused.
   - **Worktree.** `git worktree add -b <item id lowercased> -- <worktree_root>/<item id> <pr_base>`,
     from the local or `origin` branch; removed again if the start fails.
   - **Brief.** The item's title and plan go inside an `untrusted-item-content` fence, with forged

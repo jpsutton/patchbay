@@ -11,8 +11,21 @@ use serde_json::{Value, json};
 
 use crate::host::ClaudeConfig;
 
-/// `~/.claude`, or `PATCHBAY_CLAUDE_HOME` (tests point it at a temporary directory).
+static HOME_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Pin [`home`] for this process: a test binary's agents must read a scratch directory, never the
+/// developer's own `~/.claude` and `~/.claude.json` (their MCP servers, hooks, plugins). First one
+/// wins; `false` if one was already set.
+pub fn set_home_override(dir: PathBuf) -> bool {
+    HOME_OVERRIDE.set(dir).is_ok()
+}
+
+/// `~/.claude`, `PATCHBAY_CLAUDE_HOME` (tests point it at a temporary directory), or the process-wide
+/// [`set_home_override`].
 pub fn home() -> Option<PathBuf> {
+    if let Some(h) = HOME_OVERRIDE.get() {
+        return Some(h.clone());
+    }
     if let Some(h) = std::env::var_os("PATCHBAY_CLAUDE_HOME").filter(|h| !h.is_empty()) {
         return Some(PathBuf::from(h));
     }
@@ -850,12 +863,8 @@ async fn run_one<'a>(hook: &'a Hook, stdin: &str, cwd: &Path) -> (&'a Hook, Resu
 mod tests {
     use super::*;
 
-    fn tmp() -> PathBuf {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static N: AtomicU32 = AtomicU32::new(0);
-        let d = std::env::temp_dir().join(format!("pb-claude-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-        std::fs::create_dir_all(&d).unwrap();
-        d.canonicalize().unwrap()
+    fn tmp() -> crate::test_dir::TestDir {
+        crate::test_dir::TestDir::new("claude")
     }
 
     fn put(path: &Path, text: &str) {
@@ -864,7 +873,7 @@ mod tests {
     }
 
     /// A home with a user setup and a plugin, and a repository with a project setup.
-    fn fixture() -> (PathBuf, PathBuf, PathBuf) {
+    fn fixture() -> (crate::test_dir::TestDir, PathBuf, PathBuf) {
         let base = tmp();
         let home = base.join("home/.claude");
         let repo = base.join("repo");
@@ -1099,7 +1108,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn the_plugin_root_reaches_a_cmd_hook() {
-        let dir = std::env::temp_dir().join(format!("pb-plugin-root-{}", uuid::Uuid::new_v4()));
+        let dir = crate::test_dir::TestDir::new("plugin-root");
         std::fs::create_dir_all(&dir).unwrap();
         let root = dir.join("plugin");
         std::fs::create_dir_all(&root).unwrap();

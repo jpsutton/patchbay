@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
   AGENT_LABELS,
   api,
@@ -9,6 +8,7 @@ import {
 } from "../lib/ipc";
 import { isWeb } from "../lib/platform";
 import { useStore } from "../lib/store";
+import { REVEAL_COPIED_NOTICE } from "../lib/revealNotice";
 import { Row } from "./PreferencesPage";
 import { Toggle } from "../components/Toggle";
 
@@ -50,7 +50,7 @@ export function DiagnosticsPage() {
   const save = run(async () => {
     const path = await api.wireLogSave();
     setToast(`Saved to ${path}`);
-    if (!isWeb()) await revealItemInDir(path);
+    if (!isWeb() && (await api.revealLocalPath(path)) === "copied") setToast(REVEAL_COPIED_NOTICE);
   });
 
   if (!status) return null;

@@ -1531,13 +1531,6 @@ pub fn daemon_known_worker_sessions() -> Vec<String> {
     known_worker_sessions().lock().map(|g| g.iter().cloned().collect()).unwrap_or_default()
 }
 
-#[cfg(test)]
-pub fn clear_known_worker_sessions_for_test() {
-    if let Ok(mut g) = known_worker_sessions().lock() {
-        g.clear();
-    }
-}
-
 /// Whether the worker-git floor / always-approve refusal applies to `session` (X1/U1/T1/T2/S1).
 ///
 /// `process_launched_as_worker`: immutable per ACP connection — true when this process was
@@ -2013,8 +2006,8 @@ mod tests {
     }
 
     /// Tiny teams.db + one attached member on `seat` (session id `sid`).
-    fn member_fixture(seat: &str, sid: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("pb-allow-mem-{}", crate::db::new_id()));
+    fn member_fixture(seat: &str, sid: &str) -> crate::test_support::TestDir {
+        let d = crate::test_support::TestDir::new("pb", "allow-mem");
         std::fs::create_dir_all(d.join("proj")).unwrap();
         let t = TeamsDb::open(&d).unwrap();
         let team = t
@@ -2094,7 +2087,7 @@ mod tests {
 
     #[test]
     fn only_live_team_members_get_it_and_only_once() {
-        let d = std::env::temp_dir().join(format!("pb-allow-{}", crate::db::new_id()));
+        let d = crate::test_support::TestDir::new("pb", "allow");
         std::fs::create_dir_all(d.join("proj")).unwrap();
         // Unique id: the injected-name map is process-wide (pb-20261117-18).
         let s1 = &format!("s1-{}", crate::db::new_id());
@@ -3048,7 +3041,7 @@ mod tests {
         assert!(allow_team_tool(&d, "w1", GIT_AGENT, &git_exec(&wt, &commit_f(&hooked)), &options(), &wt).is_none());
 
         // data_dir under temp root → location refuse (separate fixture).
-        let temp_d = std::env::temp_dir().join(format!("pb-allow-temp-{}", crate::db::new_id()));
+        let temp_d = crate::test_support::TestDir::new("pb", "allow-temp");
         std::fs::create_dir_all(temp_d.join("proj/trees")).unwrap();
         let t = TeamsDb::open(&temp_d).unwrap();
         let builtin = t.template("builtin-triage-desk").unwrap();
@@ -3837,6 +3830,35 @@ mod tests {
         assert_eq!(team_hit.0, "once");
     }
 
+    /// A scheduled run gets no standing team approval: the same request a team member's saved approval settles is
+    /// left to the default-mode rules once the session is an unattended run.
+    #[test]
+    fn an_unattended_run_gets_no_standing_team_approval() {
+        if skip_without_clean_git() {
+            return;
+        }
+        let (d, wt, _proj, _item, _safe) = worker_commit_fixture(true);
+        inject("w1");
+        let db = crate::db::Db::open(&d.join("unattended-app.db")).unwrap();
+        db.with_conn(|c| {
+            c.execute(
+                "INSERT INTO code_sessions (id, cwd, title, created_at, updated_at, agent, host_node, epoch, permission_mode)
+                 VALUES ('w1', ?1, 't', 1, 1, 'claude-code', NULL, 0, 'default')",
+                [wt.as_str()],
+            )
+            .unwrap();
+        });
+        let with_once = json!([
+            { "kind": "allow_always", "optionId": "always", "name": "Always" },
+            { "kind": "allow_once", "optionId": "once", "name": "Once" },
+        ]);
+        let team_tc = claude_mcp("team_roster", json!({}));
+        let decide = || crate::code::decide_session_auto_approve(&d, &db, "w1", &wt, &team_tc, &with_once, false);
+        assert_eq!(decide().expect("a team member's tool call is settled by its standing approval").0, "once");
+        crate::scheduler::test_open_run(&db, "w1");
+        assert!(decide().is_none(), "an unattended run is judged by the default-mode rules, which do not settle it");
+    }
+
     #[test]
     fn zsh_lc_wrapped_git_is_never_auto_approved() {
         if skip_without_clean_git() {
@@ -4119,7 +4141,7 @@ mod tests {
 
     #[test]
     fn native_worker_outer_classifier_preserves_prompts_even_with_auto_rules() {
-        let d = std::env::temp_dir().join(format!("pb-native-outer-{}", crate::db::new_id()));
+        let d = crate::test_support::TestDir::new("pb", "native-outer");
         let project = d.join("proj");
         std::fs::create_dir_all(project.join(".claude")).unwrap();
         std::fs::create_dir_all(project.join(".git/hooks")).unwrap();
@@ -4712,7 +4734,6 @@ mod tests {
         if skip_without_clean_git() {
             return;
         }
-        clear_known_worker_sessions_for_test();
         let (d, wt, _proj, _item, safe) = worker_commit_fixture(true);
         let db = crate::db::Db::open(&d.join("pb.sqlite")).unwrap();
         let worker = db.create_code_session(&wt, None, "codex", "auto").unwrap();
@@ -4784,7 +4805,6 @@ mod tests {
         );
 
         // (d) non-worker, no DB ⇒ ordinary.
-        clear_known_worker_sessions_for_test();
         let d2 = allow_non_temp_data_dir("u1-d");
         let cwd2 = d2.to_string_lossy().into_owned();
         let db2 = crate::db::Db::open(&d2.join("pb.sqlite")).unwrap();
@@ -4810,7 +4830,6 @@ mod tests {
             !worker_floor_applies(&d, &outsider.id, false),
             "outsider never under floor"
         );
-        clear_known_worker_sessions_for_test();
     }
 
     /// X1: attach-only worker (daemon memory, no process-launch flag); teams.db replaced by a
@@ -4820,7 +4839,6 @@ mod tests {
         if skip_without_clean_git() {
             return;
         }
-        clear_known_worker_sessions_for_test();
         let (d, wt, _proj, _item, safe) = worker_commit_fixture(true);
         let db = crate::db::Db::open(&d.join("pb.sqlite")).unwrap();
         let worker = db.create_code_session(&wt, None, "codex", "auto").unwrap();
@@ -4857,7 +4875,9 @@ mod tests {
                 .is_none(),
             "X1: decide asks for worker git"
         );
-        clear_known_worker_sessions_for_test();
+        // Only this test's own session: the set is process-wide and tests run in parallel, so a
+        // clear-all here (or at the start) wiped other tests' sessions mid-run (pb-20261203-19).
+        forget_worker_session(&worker.id);
     }
 
     /// G2: agent-supplied patchbayCommand is stripped; host meta wins.

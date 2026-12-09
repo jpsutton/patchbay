@@ -11,6 +11,22 @@ export function isAgentOrigin(origin: string | undefined | null): origin is stri
   return typeof origin === "string" && origin.startsWith(AGENT_ORIGIN_PREFIX);
 }
 
+/**
+ * Scheduled runs send their prompt with an origin of `scheduled:<task_id>:<run_id>`. It is not a
+ * person's prompt and not another agent's: the UI labels it with the task's name.
+ */
+export const SCHEDULED_ORIGIN_PREFIX = "scheduled:";
+
+export function isScheduledOrigin(origin: string | undefined | null): origin is string {
+  return typeof origin === "string" && origin.startsWith(SCHEDULED_ORIGIN_PREFIX);
+}
+
+/** The task id in a scheduled origin, or null if it is not one. */
+export function scheduledTaskId(origin: string | undefined | null): string | null {
+  if (!isScheduledOrigin(origin)) return null;
+  return origin.slice(SCHEDULED_ORIGIN_PREFIX.length).split(":")[0] || null;
+}
+
 export interface AgentMessageLabel {
   /** The sending session's title, or null if it could not be parsed. */
   title: string | null;

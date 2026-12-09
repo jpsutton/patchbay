@@ -68,7 +68,7 @@ impl Run {
                         .and_then(|o| o.iter().find(|x| x["kind"] == "reject_once"))
                         .and_then(|x| x["optionId"].as_str())
                         .map(str::to_owned);
-                    let _ = manager.respond_permission(request_id, reject, None);
+                    let _ = manager.respond_permission(request_id, reject, &env.code_session_id, crate::code::Answerer::Local);
                 }
                 events.lock().unwrap_or_else(|e| e.into_inner()).push(env);
             })
@@ -128,7 +128,7 @@ fn live(kind: AgentKind) {
         eprintln!("skip {}: {e:#}", kind.id());
         return;
     }
-    let root = std::env::temp_dir().join(format!("pb-live-{}-{}", kind.id(), std::process::id()));
+    let root = crate::test_support::TestDir::new("pb", &format!("live-{}", kind.id()));
     let run = Run::new(kind, &root);
     let rt = tokio::runtime::Runtime::new().unwrap();
 
@@ -162,7 +162,7 @@ fn live(kind: AgentKind) {
     // Switch to another model; it should be persisted and reselected after a restart.
     let other = available.iter().find(|m| **m != current).cloned();
     if let Some(other) = &other {
-        rt.block_on(run.manager.set_model(&run.session_id, other.clone())).unwrap();
+        rt.block_on(run.manager.set_model(&run.session_id, other.clone(), false)).unwrap();
         run.db.set_code_session_agent_model(&run.session_id, other).unwrap();
     }
 
@@ -255,7 +255,7 @@ fn agents_live_cursor_background_subagent() {
         eprintln!("skip {}: {e:#}", kind.id());
         return;
     }
-    let root = std::env::temp_dir().join(format!("pb-live-subagent-{}", std::process::id()));
+    let root = crate::test_support::TestDir::new("pb", "live-subagent");
     let run = Run::new(kind, &root);
     run.start();
     run.ready();

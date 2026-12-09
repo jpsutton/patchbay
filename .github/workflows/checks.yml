@@ -9,6 +9,11 @@
 # would not. The jobs still report (as skipped), which satisfies the required
 # checks, so the PR can merge.
 #
+# The exception is `static` (shellcheck, bash -n, the PKGBUILD, versions, actionlint): it
+# is quick, needs no build, and a warning merged into staging otherwise first shows up on
+# the release PR (pb-20261203-21: #578 merged a shellcheck warning). It runs on every
+# source PR into staging too.
+#
 # A pull request that only touches docs skips the heavy jobs too, the same way.
 name: checks
 
@@ -119,14 +124,26 @@ jobs:
 
   static:
     needs: changes
-    # Runs unless changes found docs only; if changes itself failed, this still runs.
-    if: ${{ !cancelled() && needs.changes.outputs.heavy != 'false' }}
+    # Runs unless changes found docs only (on staging PRs too, unlike the heavy jobs below, which
+    # key on `heavy`); if changes itself failed, this still runs.
+    if: ${{ !cancelled() && needs.changes.outputs.source != 'false' }}
     runs-on: ubuntu-latest
     container: archlinux:base-devel
     steps:
       - name: Install tools
         # python: scripts/ci/version.sh runs scripts/release/bump_version.py
-        run: pacman -Syu --noconfirm --needed git shellcheck desktop-file-utils python
+        # shellcheck is pinned (version + sha256): a rolling pacman update once made it
+        # stricter and broke every PR. To bump, see docs/DEVELOPMENT.md.
+        env:
+          SHELLCHECK_VERSION: "0.11.0"
+          SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+        run: |
+          pacman -Syu --noconfirm --needed git desktop-file-utils python
+          curl -fsSL -o /tmp/shellcheck.tar.xz "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          echo "${SHELLCHECK_SHA256}  /tmp/shellcheck.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/shellcheck.tar.xz -C /tmp
+          install -m755 "/tmp/shellcheck-v${SHELLCHECK_VERSION}/shellcheck" /usr/local/bin/shellcheck
+          shellcheck --version
 
       - uses: actions/checkout@v4
 

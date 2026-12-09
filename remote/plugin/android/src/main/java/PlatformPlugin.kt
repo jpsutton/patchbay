@@ -1,5 +1,6 @@
 package dev.patchbay.remote.platform
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.os.Build
@@ -14,6 +15,7 @@ import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.Permission
 import app.tauri.annotation.PermissionCallback
 import app.tauri.annotation.TauriPlugin
+import app.tauri.plugin.Channel
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
@@ -37,6 +39,11 @@ class SpeechArgs {
 }
 
 @InvokeArg
+class DictationArgs {
+    lateinit var channel: Channel
+}
+
+@InvokeArg
 class KeepAliveArgs {
     var on: Boolean = false
     var text: String = ""
@@ -50,9 +57,15 @@ private const val ACCESS_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWOR
 private const val LOCAL_NETWORK_SDK = 37
 
 /** Keystore sealing, the keep-alive service and the local network permission, called from the app's Rust code. */
-@TauriPlugin(permissions = [Permission(strings = [ACCESS_LOCAL_NETWORK], alias = "localNetwork")])
+@TauriPlugin(
+    permissions = [
+        Permission(strings = [ACCESS_LOCAL_NETWORK], alias = "localNetwork"),
+        Permission(strings = [Manifest.permission.RECORD_AUDIO], alias = "microphone"),
+    ]
+)
 class PlatformPlugin(private val activity: Activity) : Plugin(activity) {
     private val speech = AndroidSpeech(activity.applicationContext)
+    private var dictation: AndroidDictation? = null
 
     override fun onResume(activity: AppCompatActivity) {
         speech.refresh()
@@ -88,8 +101,69 @@ class PlatformPlugin(private val activity: Activity) : Plugin(activity) {
         speech.stop { invoke.resolve() }
     }
 
+    /** Push-to-talk dictation (pb-20261106-08). Whether the microphone may be used, asking when it can be asked. */
+    @Command
+    fun dictationPermission(invoke: Invoke) {
+        if (getPermissionState("microphone") == PermissionState.GRANTED) {
+            invoke.resolve(JSObject().put("granted", true).put("available", AndroidDictation.available(activity)))
+        } else {
+            requestPermissionForAlias("microphone", invoke, "microphoneAnswered")
+        }
+    }
+
+    @PermissionCallback
+    private fun microphoneAnswered(invoke: Invoke) {
+        invoke.resolve(
+            JSObject()
+                .put("granted", getPermissionState("microphone") == PermissionState.GRANTED)
+                .put("available", AndroidDictation.available(activity))
+        )
+    }
+
+    /** The button went down: start listening; events (listening, partial, final, failed, telemetry) arrive on the channel. */
+    @Command
+    fun startDictation(invoke: Invoke) {
+        val args = invoke.parseArgs(DictationArgs::class.java)
+        if (getPermissionState("microphone") != PermissionState.GRANTED) {
+            invoke.reject("microphone permission not granted")
+            return
+        }
+        if (!AndroidDictation.available(activity)) {
+            invoke.reject("no speech recognizer on this phone")
+            return
+        }
+        dictation?.destroy()
+        val channel = args.channel
+        val d = AndroidDictation(activity.applicationContext) { kind, text, code, reason, runJson ->
+            val o = JSObject().put("kind", kind)
+            if (text != null) o.put("text", text)
+            if (code != null) o.put("code", code)
+            if (reason != null) o.put("reason", reason)
+            if (runJson != null) o.put("run", runJson)
+            channel.send(o)
+        }
+        dictation = d
+        d.press()
+        invoke.resolve()
+    }
+
+    /** The button came up: finish what was heard. */
+    @Command
+    fun stopDictation(invoke: Invoke) {
+        dictation?.release()
+        invoke.resolve()
+    }
+
+    /** Abandon the run (no final text is produced). */
+    @Command
+    fun cancelDictation(invoke: Invoke) {
+        dictation?.cancel()
+        invoke.resolve()
+    }
+
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun onDestroy() {
+        dictation?.destroy()
         speech.destroy()
     }
 

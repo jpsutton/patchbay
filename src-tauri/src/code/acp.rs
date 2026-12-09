@@ -104,6 +104,13 @@ pub enum CodeEvent {
         tool_call_id: String,
         description: String,
     },
+    /// Patchbay's own: an unattended run (a scheduled task) asked for a person. Nothing was shown or
+    /// kept pending and the request was answered cancelled; the scheduler records the tool and its
+    /// arguments, stops the run and tells the user.
+    Blocked {
+        tool: String,
+        args: Value,
+    },
     /// Something worth showing in the transcript that isn't an error.
     Notice {
         message: String,
@@ -151,8 +158,9 @@ pub enum CodeEvent {
     },
     /// The agent no longer knows this session (it lost its own backend). The app restarts the agent,
     /// which reloads the session, and sends `message` again. Never reaches a window.
-    /// The app is restarting the agent itself: windows set the transcript aside, as the Restart
-    /// button does, so the reloaded session's replay replaces it instead of adding to it.
+    /// The app is (re)starting the agent itself (sent before every start): windows set the
+    /// transcript aside, as the Restart button does, so the reloaded session's replay replaces it
+    /// instead of adding to it.
     Restarting {},
     #[serde(skip)]
     SessionLost {
@@ -247,8 +255,9 @@ pub struct PendingPermission {
     pub session_id: String,
     /// For local worker-restart confirmations, stopping either participant cancels the request.
     pub target_session_id: Option<String>,
-    /// Synthetic restart confirmations are answerable only through the local UI command, which
-    /// supplies the owning session id. The mesh `code.permission` handler refuses them outright.
+    /// Synthetic restart confirmations are answerable only through the local commands (the window, or a
+    /// browser paired with this computer), which supply the owning session id. `respond_permission`
+    /// refuses them for a mesh answer, under its own lock (`Answerer::Mesh`).
     pub local_human_only: bool,
     /// `optionId` values still offered after enrich (C2). Unknown ids are refused and leave this entry.
     pub offered: Vec<String>,
@@ -361,7 +370,7 @@ pub enum AgentCmd {
     CancelTool { tool_call_id: String },
     /// Stop one background shell. Patchbay's own agent only.
     KillShell { shell_id: String },
-    SetModel { model_id: String, reply: oneshot::Sender<Result<()>> },
+    SetModel { model_id: String, exclusive: bool, reply: oneshot::Sender<Result<()>> },
     SetMode { mode_id: String, reply: oneshot::Sender<Result<()>> },
     SetConfigOption { config_id: String, value: String, reply: oneshot::Sender<Result<()>> },
     /// Drop the `ordinal`-th user prompt (0-based, as shown in the transcript) and everything
@@ -521,16 +530,41 @@ fn is_code_token(s: &str) -> bool {
     !s.is_empty() && s.len() <= 48 && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
+/// The code an error field names: a snake_case token (`usage_limit_exceeded`) as is, or the camelCase / PascalCase
+/// spelling Codex's own wire uses (`usageLimitExceeded`) turned into it, or a one-key object naming it (a variant with
+/// details). Prose, anything with a space, and an all-capitals string are not codes.
+fn code_of(v: &Value) -> Option<String> {
+    let raw = match v {
+        Value::String(s) => s.as_str(),
+        Value::Object(m) if m.len() == 1 => m.keys().next()?.as_str(),
+        _ => return None,
+    };
+    if !raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') || !raw.bytes().any(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len() + 4);
+    for (i, c) in raw.chars().enumerate() {
+        if c.is_ascii_uppercase() {
+            if i > 0 && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    is_code_token(&out).then_some(out)
+}
+
 /// What went wrong with a turn, as a structured code, plus when the agent says it may be retried
-/// (epoch seconds or milliseconds, as sent). Reads `data.errorKind`, `data.codex_error_info` and
+/// (epoch seconds or milliseconds, as sent). Reads `data.errorKind`, `data.codex_error_info` / `data.codexErrorInfo` and
 /// `data.error_kind` when they are code tokens (Claude's and Codex's own names, `usage_limit_exceeded`
 /// among them); otherwise the JSON-RPC code. NEVER the message: it can carry account details.
 fn failure_kind(e: &acp::Error) -> (String, Option<u64>) {
     let data = e.data.as_ref();
-    let kind = ["errorKind", "codex_error_info", "error_kind"]
+    let kind = ["errorKind", "codex_error_info", "codexErrorInfo", "error_kind"]
         .iter()
-        .find_map(|k| data.and_then(|d| d[*k].as_str()).filter(|s| is_code_token(s)))
-        .map(str::to_owned)
+        .find_map(|k| data.and_then(|d| code_of(&d[*k])))
         .unwrap_or_else(|| format!("rpc_{}", i32::from(e.code)));
     let resets_at = ["resetsAt", "resets_at", "reset_at"]
         .iter()
@@ -742,6 +776,10 @@ pub type AutoApprove = Arc<dyn Fn(&Value, &Value) -> Option<(String, String)> + 
 /// The session's approval mode as saved now (read fresh); `None` when it can't be read.
 pub type PermissionModeNow = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
+/// Whether nobody is there to answer this session right now (a scheduled run is open). Read at the
+/// moment a request arrives, never cached.
+pub type UnattendedNow = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Builds the ACP `mcpServers` list once the agent's capabilities are known; also returns
 /// names of servers left out because the agent doesn't support their transport.
 pub type McpProvider = Box<dyn FnOnce(&Value) -> (Vec<Value>, Vec<String>) + Send>;
@@ -790,6 +828,7 @@ pub struct SpawnSpec {
     pub on_session: Box<dyn Fn(String) + Send>,
     pub auto_approve: AutoApprove,
     pub permission_mode: PermissionModeNow,
+    pub unattended: UnattendedNow,
     pub mcp: McpProvider,
     pub process_group: std::sync::Arc<std::sync::atomic::AtomicU32>,
     pub group_stop_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -804,6 +843,7 @@ struct UiClient {
     questions: PendingQuestions,
     auto_approve: AutoApprove,
     permission_mode: PermissionModeNow,
+    unattended: UnattendedNow,
     /// Latest known fields per tool call; permission requests may carry only a partial update.
     tool_calls: RefCell<HashMap<String, Value>>,
     /// Which config options stand for model and mode, shared with the command loop.
@@ -1125,7 +1165,7 @@ mod tool_call_tests {
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         use std::time::{Duration, Instant};
 
-        let dir = std::env::temp_dir().join(format!("pb-acp-starting-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "acp-starting");
         std::fs::create_dir_all(&dir).unwrap();
         let pgid = Arc::new(AtomicU32::new(0));
         let group_stop_failed = Arc::new(AtomicBool::new(false));
@@ -1147,14 +1187,15 @@ mod tool_call_tests {
                 scrub_git_env: false,
                 launched_as_worker: false,
             },
-            cwd: dir.clone(),
-            data_dir: dir.clone(),
+            cwd: dir.to_path_buf(),
+            data_dir: dir.to_path_buf(),
             resume: None,
             pending: Arc::default(),
             questions: Arc::default(),
             on_session: Box::new(|_| {}),
             auto_approve: Arc::new(|_, _| None),
             permission_mode: Arc::new(|| None),
+            unattended: Arc::new(|| false),
             mcp: Box::new(|_| (Vec::new(), Vec::new())),
             process_group: pgid.clone(),
             group_stop_failed,
@@ -1188,11 +1229,68 @@ mod tool_call_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// pb-20261204-05: an agent CLI that is not a fixture is refused before it is spawned, so a test can
+    /// never start a developer's real agent. Pins the gate in `run` (deleting it makes this fail).
+    #[cfg(unix)]
+    #[test]
+    fn a_real_agent_cli_is_refused_before_it_is_spawned() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        let program = "/nonexistent-pb-decoy/codex-acp";
+        crate::test_support::expect_refusal(program);
+        let dir = crate::test_support::TestDir::new("pb", "acp-refused");
+        std::fs::create_dir_all(&dir).unwrap();
+        let pgid = Arc::new(AtomicU32::new(0));
+        let errors: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let seen = errors.clone();
+        let (_tx, thread) = super::spawn(SpawnSpec {
+            sink: Arc::new(move |env| {
+                let text = serde_json::to_string(&env).unwrap_or_default();
+                if text.contains("may not start") {
+                    seen.lock().unwrap().push(text);
+                }
+            }),
+            code_session_id: "refused-test".into(),
+            agent: "codex".into(),
+            launch: crate::code::agents::Launch {
+                program: program.into(),
+                args: vec!["--decoy".into()],
+                env: Vec::new(),
+                env_remove: Vec::new(),
+                ext: Default::default(),
+                session_meta: json!({}),
+                initial_model: None,
+                login_hint: "",
+                approvals: Default::default(),
+                native: None,
+                scrub_git_env: false,
+                launched_as_worker: false,
+            },
+            cwd: dir.to_path_buf(),
+            data_dir: dir.to_path_buf(),
+            resume: None,
+            pending: Arc::default(),
+            questions: Arc::default(),
+            on_session: Box::new(|_| {}),
+            auto_approve: Arc::new(|_, _| None),
+            permission_mode: Arc::new(|| None),
+            unattended: Arc::new(|| false),
+            mcp: Box::new(|_| (Vec::new(), Vec::new())),
+            process_group: pgid.clone(),
+            group_stop_failed: Arc::new(AtomicBool::new(false)),
+            stop_requested: Arc::new(AtomicBool::new(false)),
+        });
+        thread.join().unwrap();
+        assert_eq!(crate::test_support::expected_refusals(program), 1, "the launch went through the gate");
+        assert_eq!(pgid.load(Ordering::SeqCst), 0, "nothing was spawned");
+        assert!(!errors.lock().unwrap().is_empty(), "the refusal is reported as the agent's error");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn stop_kills_agent_group_before_restart_gate_can_run() {
         use std::os::unix::process::CommandExt;
-        let dir = std::env::temp_dir().join(format!("pb-acp-group-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "acp-group");
         std::fs::create_dir_all(&dir).unwrap();
         let marker = dir.join("late-marker");
         let mut command = std::process::Command::new("/bin/sh");
@@ -1253,11 +1351,12 @@ mod tool_call_tests {
         let client = UiClient {
             sink: Arc::new(|_| {}),
             code_session_id: "c".into(),
-            data_dir: std::env::temp_dir().join("pb-acp-test-no-teams"),
+            data_dir: std::env::temp_dir().join("acp-test-no-teams"),
             pending: Arc::default(),
             questions: Arc::default(),
             auto_approve: Arc::new(|_, _| None),
             permission_mode: Arc::new(move || mode.lock().unwrap().clone()),
+            unattended: Arc::new(|| false),
             tool_calls: RefCell::default(),
             config_ids: Rc::default(),
             config: Rc::default(),
@@ -1406,11 +1505,12 @@ mod tool_call_tests {
         let client = UiClient {
             sink,
             code_session_id: "c".into(),
-            data_dir: std::env::temp_dir().join("pb-acp-test-no-teams"),
+            data_dir: std::env::temp_dir().join("acp-test-no-teams"),
             pending,
             questions: Arc::default(),
             auto_approve: Arc::new(|_, _| None),
             permission_mode: Arc::new(|| None),
+            unattended: Arc::new(|| false),
             tool_calls: RefCell::default(),
             config_ids: Rc::default(),
             config: Rc::default(),
@@ -1423,7 +1523,7 @@ mod tool_call_tests {
 
     #[test]
     fn native_worker_auto_mode_floor_keeps_protected_edits_and_shell_pending() {
-        let dir = std::env::temp_dir().join(format!("pb-native-auto-floor-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "native-auto-floor");
         std::fs::create_dir_all(&dir).unwrap();
         let cwd = dir.join("worktree");
         std::fs::create_dir_all(cwd.join(".claude")).unwrap();
@@ -1436,7 +1536,7 @@ mod tool_call_tests {
         let pending: PendingPermissions = Arc::default();
         let sink_events = events.clone();
         let sink: Sink = Arc::new(move |env| sink_events.lock().unwrap().push(env.event));
-        let data_dir = dir.clone();
+        let data_dir = dir.to_path_buf();
         let session_id = session.id.clone();
         let session_cwd = cwd.to_string_lossy().into_owned();
         let auto_db = db.clone();
@@ -1449,11 +1549,12 @@ mod tool_call_tests {
         let client = UiClient {
             sink,
             code_session_id: session.id.clone(),
-            data_dir: dir.clone(),
+            data_dir: dir.to_path_buf(),
             pending: pending.clone(),
             questions: Arc::default(),
             auto_approve,
             permission_mode: Arc::new(|| Some("auto".into())),
+            unattended: Arc::new(|| false),
             tool_calls: RefCell::default(),
             config_ids: Rc::default(),
             config: Rc::default(),
@@ -1495,6 +1596,163 @@ mod tool_call_tests {
         assert!(!cwd.join("Config.toml").exists());
         assert!(!events.lock().unwrap().iter().any(|event| matches!(event, CodeEvent::AutoApproved { .. })));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A client for a session that is an unattended run, and what it left behind.
+    struct Unattended {
+        client: UiClient,
+        events: Arc<Mutex<Vec<CodeEvent>>>,
+        pending: PendingPermissions,
+        questions: PendingQuestions,
+        _tx: mpsc::UnboundedSender<AgentCmd>,
+        _dir: crate::test_support::TestDir,
+    }
+
+    fn unattended_client(auto_approve: AutoApprove) -> Unattended {
+        let events: Arc<Mutex<Vec<CodeEvent>>> = Arc::default();
+        let (pending, questions): (PendingPermissions, PendingQuestions) = (Arc::default(), Arc::default());
+        let sink_events = events.clone();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let dir = crate::test_support::TestDir::new("pb", "acp-test-no-teams");
+        let client = UiClient {
+            sink: Arc::new(move |env| sink_events.lock().unwrap().push(env.event)),
+            code_session_id: "run".into(),
+            data_dir: dir.join("no-teams"),
+            pending: pending.clone(),
+            questions: questions.clone(),
+            auto_approve,
+            permission_mode: Arc::new(|| Some("default".into())),
+            unattended: Arc::new(|| true),
+            tool_calls: RefCell::default(),
+            config_ids: Rc::default(),
+            config: Rc::default(),
+            approvals: ApprovalSetup::default(),
+            cmds: tx.downgrade(),
+            acp_session: Rc::default(),
+        };
+        Unattended { client, events, pending, questions, _tx: tx, _dir: dir }
+    }
+
+    /// The only thing an unattended request may leave: one Blocked event naming what was asked for.
+    fn assert_blocked_only(u: &Unattended, tool: &str) -> Value {
+        assert!(u.pending.lock().unwrap().is_empty(), "nothing may be left waiting for a permission");
+        assert!(u.questions.lock().unwrap().is_empty(), "nothing may be left waiting for a question");
+        let events = u.events.lock().unwrap();
+        assert!(
+            !events.iter().any(|e| matches!(e, CodeEvent::Permission { .. } | CodeEvent::Question { .. })),
+            "nothing may be shown to a person: {events:?}"
+        );
+        let blocked: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                CodeEvent::Blocked { tool: t, args } => Some((t.clone(), args.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(blocked.len(), 1, "exactly one Blocked: {events:?}");
+        assert_eq!(blocked[0].0, tool);
+        blocked[0].1.clone()
+    }
+
+    /// Answers within a second or the test fails: a request that waits for a person never answers.
+    fn answer<F: std::future::Future>(f: F) -> F::Output {
+        block_on(async { tokio::time::timeout(std::time::Duration::from_secs(1), f).await.expect("the request waited for a person") })
+    }
+
+    fn shell_options() -> Value {
+        json!([
+            {"optionId":"allow_once","name":"Allow once","kind":"allow_once"},
+            {"optionId":"reject_once","name":"Reject once","kind":"reject_once"}
+        ])
+    }
+
+    #[test]
+    fn unattended_permission_request_is_blocked_with_tool_and_args_and_never_pending() {
+        let u = unattended_client(Arc::new(|_, _| None));
+        let resp = answer(u.client.permission(json!({
+            "toolCall": {"toolCallId": "t1", "title": "Bash", "kind": "execute", "rawInput": {"command": "rm -rf build"}},
+            "options": shell_options()
+        })));
+        assert_eq!(resp["outcome"]["outcome"], "cancelled");
+        assert_eq!(assert_blocked_only(&u, "Bash"), json!({"command": "rm -rf build"}));
+    }
+
+    #[test]
+    fn unattended_choice_menu_is_blocked_and_never_asked() {
+        let u = unattended_client(Arc::new(|_, _| None));
+        let resp = answer(u.client.permission(json!({
+            "toolCall": {"toolCallId": "t2", "title": "Which database?"},
+            "options": [
+                { "optionId": "pg", "name": "Postgres", "kind": "allow_once" },
+                { "optionId": "sqlite", "name": "SQLite", "kind": "allow_once" },
+                { "optionId": "__ask_question_skip__", "name": "Skip", "kind": "allow_once" }
+            ]
+        })));
+        assert_eq!(resp["outcome"]["outcome"], "cancelled");
+        assert_blocked_only(&u, "Which database?");
+    }
+
+    #[test]
+    fn unattended_elicitation_form_is_blocked_and_cancelled() {
+        let u = unattended_client(Arc::new(|_, _| None));
+        let params = json!({
+            "mode": "form",
+            "message": "Opus declined this request. Retry with Sonnet?",
+            "requestedSchema": { "type": "object", "properties": { "choice": { "type": "string", "oneOf": [
+                { "const": "retry_fallback", "title": "Retry with Sonnet" },
+                { "const": "cancelled", "title": "Keep the refusal" } ] } } }
+        });
+        let raw = serde_json::value::to_raw_value(&params).unwrap();
+        let resp = answer(u.client.ext_method(acp::ExtRequest::new("elicitation/create", raw.into()))).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(resp.0.get()).unwrap()["action"], "cancel");
+        assert_blocked_only(&u, "question");
+    }
+
+    #[test]
+    fn unattended_form_that_cannot_be_drawn_is_blocked_and_cancelled() {
+        let u = unattended_client(Arc::new(|_, _| None));
+        let raw = serde_json::value::to_raw_value(&json!({ "mode": "url", "url": "https://example.com", "message": "Sign in" })).unwrap();
+        let resp = answer(u.client.ext_method(acp::ExtRequest::new("elicitation/create", raw.into()))).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(resp.0.get()).unwrap()["action"], "cancel");
+        assert_blocked_only(&u, "elicitation");
+    }
+
+    #[test]
+    fn unattended_permission_the_acp_types_cannot_decode_is_blocked_and_declined() {
+        let u = unattended_client(Arc::new(|_, _| None));
+        let raw = serde_json::value::to_raw_value(&json!({
+            "toolCall": {"toolCallId": "t3", "title": "Odd", "rawInput": {"x": 1}},
+            "options": []
+        })).unwrap();
+        let resp = answer(u.client.ext_method(acp::ExtRequest::new(crate::code::wire::RAW_PERMISSION, raw.into()))).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(resp.0.get()).unwrap()["outcome"]["outcome"], "cancelled");
+        assert_eq!(assert_blocked_only(&u, "Odd"), json!({"x": 1}));
+    }
+
+    #[test]
+    fn unattended_run_still_gets_what_a_saved_rule_allows() {
+        let u = unattended_client(Arc::new(|_, _| Some(("allow_once".into(), "a saved rule".into()))));
+        let resp = answer(u.client.permission(json!({
+            "toolCall": {"toolCallId": "t4", "title": "Read", "kind": "read", "rawInput": {"path": "a"}},
+            "options": shell_options()
+        })));
+        assert_eq!(resp["outcome"]["optionId"], "allow_once");
+        assert!(!u.events.lock().unwrap().iter().any(|e| matches!(e, CodeEvent::Blocked { .. })));
+    }
+
+    #[test]
+    fn an_attended_session_still_waits_for_a_person() {
+        let mut u = unattended_client(Arc::new(|_, _| None));
+        u.client.unattended = Arc::new(|| false);
+        let mut request = Box::pin(u.client.permission(json!({
+            "toolCall": {"toolCallId": "t5", "title": "Bash", "kind": "execute", "rawInput": {"command": "ls"}},
+            "options": shell_options()
+        })));
+        block_on(async {
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(50), &mut request).await.is_err());
+        });
+        assert_eq!(u.pending.lock().unwrap().len(), 1);
+        assert!(!u.events.lock().unwrap().iter().any(|e| matches!(e, CodeEvent::Blocked { .. })));
     }
 
     fn block_on<F: std::future::Future>(f: F) -> F::Output {
@@ -1670,9 +1928,26 @@ fn ext_json(body: &Value) -> acp::Result<acp::ExtResponse> {
     Ok(acp::ExtResponse::new(raw.into()))
 }
 
+/// How a request is named and described when an unattended run is stopped for it.
+fn blocked_call(tool_call: &Value) -> (String, Value) {
+    let tool = ["title", "kind"].iter().find_map(|k| tool_call[*k].as_str().filter(|t| !t.is_empty())).unwrap_or("a tool");
+    (tool.to_owned(), tool_call.get("rawInput").cloned().unwrap_or(Value::Null))
+}
+
 impl UiClient {
-    /// Show the card and wait until the user submits it. `None` when the agent process is gone.
+    /// An unattended run (a scheduled task) has nobody to answer. Say what it asked for; the caller
+    /// answers cancelled and registers nothing, so nothing is ever left waiting.
+    fn block(&self, tool: &str, args: Value) {
+        emit(&self.sink, &self.code_session_id, CodeEvent::Blocked { tool: tool.to_owned(), args });
+    }
+
+    /// Show the card and wait until the user submits it. `None` when the agent process is gone, and
+    /// at once, with nothing shown or kept, when the session is an unattended run.
     async fn ask(&self, form: QuestionForm) -> Option<QuestionReply> {
+        if (self.unattended)() {
+            self.block("question", serde_json::to_value(&form).unwrap_or(Value::Null));
+            return None;
+        }
         let request_id = crate::db::new_id();
         let (tx, rx) = oneshot::channel();
         self.questions
@@ -1720,7 +1995,13 @@ impl UiClient {
             emit(&self.sink, &self.code_session_id, CodeEvent::Update { update });
         }
         raw["toolCall"] = tool_call.clone();
+        let unattended = (self.unattended)();
         if let Some(form) = questions::from_permission(&tool_call, &raw["options"]) {
+            if unattended {
+                let (tool, args) = blocked_call(&tool_call);
+                self.block(&tool, args);
+                return json!({ "outcome": { "outcome": "cancelled" } });
+            }
             let reply = self.ask(form.clone()).await;
             let option_id = reply.as_ref().and_then(|r| questions::permission_option(&form, &r.answers));
             return match option_id {
@@ -1738,6 +2019,13 @@ impl UiClient {
                 },
             );
             return json!({ "outcome": { "outcome": "selected", "optionId": option_id } });
+        }
+        // Nobody is there to answer: what the saved rules and the agent's own allow rules did not
+        // settle ends the run. Nothing is registered, so nothing can wait.
+        if unattended {
+            let (tool, args) = blocked_call(&tool_call);
+            self.block(&tool, args);
+            return json!({ "outcome": { "outcome": "cancelled" } });
         }
         // Worker git that was not auto-approved: host command + hooks warn; strip persistent/unknown options.
         crate::teams::enrich_worker_git_permission(&self.data_dir, &self.code_session_id, &mut raw);
@@ -1927,6 +2215,9 @@ impl acp::Client for UiClient {
             }
             // A form we can't draw (a URL prompt, an empty schema) must not sit forever.
             if method.contains("elicitation") {
+                if (self.unattended)() {
+                    self.block("elicitation", json!({ "method": method }));
+                }
                 return ext_json(&json!({ "action": "cancel" }));
             }
             return Err(acp::Error::method_not_found());
@@ -1942,6 +2233,10 @@ impl acp::Client for UiClient {
         let resp = if usable {
             self.permission(raw).await
         } else {
+            if (self.unattended)() {
+                let (tool, args) = blocked_call(&raw["toolCall"]);
+                self.block(&tool, args);
+            }
             emit(
                 &self.sink,
                 &self.code_session_id,
@@ -2051,6 +2346,7 @@ async fn run(
         on_session,
         auto_approve,
         permission_mode,
+        unattended,
         mcp,
         process_group,
         group_stop_failed,
@@ -2100,6 +2396,11 @@ async fn run(
         }
         None => {
             use patchbay_agent::proc::NoWindow;
+            #[cfg(test)]
+            {
+                crate::test_support::isolate_agent_world();
+                crate::test_support::gate_launch("agent", &program.to_string_lossy(), &args).map_err(|e| anyhow!(e))?;
+            }
             let mut cmd = tokio::process::Command::new(&program);
             cmd.args(&args)
                 .current_dir(&cwd)
@@ -2158,6 +2459,7 @@ async fn run(
         questions: questions.clone(),
         auto_approve,
         permission_mode: permission_mode.clone(),
+        unattended,
         tool_calls: RefCell::default(),
         config_ids: config_ids.clone(),
         config: config.clone(),
@@ -2772,7 +3074,12 @@ async fn run(
                             stop_job(&conn, "patchbay/kill_shell", json!({ "sessionId": session_id, "shellId": shell_id }));
                         }
                     }
-                    AgentCmd::SetModel { model_id, reply } => {
+                    // Checked here, in the loop that owns the turn, the queue and the steers, so no prompt can slip
+                    // in between the check and the switch.
+                    AgentCmd::SetModel { reply, exclusive: true, .. } if running || !queue.is_empty() || !steered_in.is_empty() => {
+                        let _ = reply.send(Err(anyhow!(crate::chatgpt_fence::BUSY)));
+                    }
+                    AgentCmd::SetModel { model_id, reply, .. } => {
                         let ids = config_ids.borrow().clone();
                         let r = set_model(&conn, &session_id, &ids, &model_id).await;
                         let _ = reply.send(r.map(|updated| match updated {
@@ -4073,7 +4380,12 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": "p1", "method": "session/request_permission", "params": {"sessionId": "s1",
                   "toolCall": {"toolCallId": "t1"}, "options": [{"optionId": "a", "name": "Allow", "kind": "allow_for_session"}]}})
             send({"jsonrpc": "2.0", "id": "p2", "method": "session/request_permission", "params": {"sessionId": "s1", "options": []}})
-        if t in ("hold", "brief"):
+        if t == "ask":
+            send({"jsonrpc": "2.0", "id": "pa", "method": "session/request_permission", "params": {"sessionId": "s1",
+                  "toolCall": {"toolCallId": "t9", "title": "Bash", "kind": "execute", "rawInput": {"command": "ls"}},
+                  "options": [{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                              {"optionId": "reject_once", "name": "Reject once", "kind": "reject_once"}]}})
+        if t in ("hold", "brief", "ask"):
             held = i
             if t == "brief":
                 threading.Timer(0.5, finish).start()
@@ -4130,6 +4442,18 @@ for line in sys.stdin:
         ext: crate::code::agents::Extensions,
         approvals: crate::code::agents::ApprovalSetup,
     ) -> Option<Fake> {
+        spawn_fake_agent_run(dir, flags, login_hint, ext, approvals, Arc::new(|| false), Arc::new(std::sync::atomic::AtomicU32::new(0)))
+    }
+
+    fn spawn_fake_agent_run(
+        dir: &std::path::Path,
+        flags: &[&str],
+        login_hint: &'static str,
+        ext: crate::code::agents::Extensions,
+        approvals: crate::code::agents::ApprovalSetup,
+        unattended: crate::code::acp::UnattendedNow,
+        process_group: Arc<std::sync::atomic::AtomicU32>,
+    ) -> Option<Fake> {
         let python = ["python3", "python"].into_iter().find(|p| {
             std::process::Command::new(p).arg("--version").output().is_ok_and(|o| o.status.success())
         })?;
@@ -4166,8 +4490,9 @@ for line in sys.stdin:
             on_session: Box::new(|_| {}),
             auto_approve: Arc::new(|_, _| None),
             permission_mode: Arc::new(|| None),
+            unattended,
             mcp: Box::new(|_| (Vec::new(), Vec::new())),
-            process_group: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            process_group,
             group_stop_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stop_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
@@ -4177,7 +4502,7 @@ for line in sys.stdin:
     #[cfg(unix)]
     fn stop_fake_during_startup(flags: &[&str], approvals: ApprovalSetup) {
         use std::time::{Duration, Instant};
-        let dir = std::env::temp_dir().join(format!("pb-acp-startup-rpc-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "acp-startup-rpc");
         let mut fake_flags = flags.to_vec();
         fake_flags.push("--no-methods");
         let Some((_events, tx, thread)) = spawn_fake_agent_full(&dir, &fake_flags, "", Default::default(), approvals) else {
@@ -4207,6 +4532,69 @@ for line in sys.stdin:
             || agent_group_has_live_members(pgid),
         )).unwrap();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The scheduler's way of stopping a run's agent, here by telling the live ACP loop to shut down.
+    struct ShutdownRunner(tokio::sync::mpsc::UnboundedSender<AgentCmd>);
+    impl crate::scheduler::Runner for ShutdownRunner {
+        fn start(&self, _: &crate::scheduler::Task, _: &str, _: i64) -> Result<String, String> {
+            unreachable!("this test never starts a run")
+        }
+        fn stop(&self, _: &str) {
+            let _ = self.0.send(AgentCmd::Shutdown);
+        }
+    }
+
+    /// A real (fake) ACP agent process under a session with an open run: its first permission request is
+    /// answered cancelled with nothing shown or kept, the run is recorded `blocked` with the tool and its
+    /// arguments, and the agent's whole process group is gone afterwards.
+    #[cfg(unix)]
+    #[test]
+    fn a_live_agent_under_an_open_run_is_stopped_by_its_first_permission_request() {
+        use std::time::{Duration, Instant};
+        let dir = crate::test_support::TestDir::new("pb", "acp-unattended");
+        let db = Arc::new(crate::db::Db::open(&dir.join("app.db")).unwrap());
+        let session = db.create_code_session(&dir.to_string_lossy(), None, "fake", "default").unwrap();
+        crate::scheduler::test_open_run(&db, &session.id);
+        let pgid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let unattended = crate::scheduler::unattended_now(db.clone(), session.id.clone());
+        let Some((events, tx, thread)) =
+            spawn_fake_agent_run(&dir, &["--no-methods"], "", Default::default(), Default::default(), unattended, pgid.clone())
+        else {
+            panic!("Python is required for the fake ACP child test");
+        };
+        tx.send(AgentCmd::prompt("ask")).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        let blocked = loop {
+            let found = events.lock().unwrap().iter().find_map(|e| match e {
+                CodeEvent::Blocked { tool, args } => Some((tool.clone(), args.clone())),
+                _ => None,
+            });
+            if let Some(b) = found {
+                break b;
+            }
+            assert!(Instant::now() < until, "the agent's permission request never ended the run: {:?}", events.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(blocked.0, "Bash");
+        assert!(
+            !events.lock().unwrap().iter().any(|e| matches!(e, CodeEvent::Permission { .. } | CodeEvent::Question { .. })),
+            "nothing may have been shown to a person"
+        );
+        // What the app does with the event: record the run and stop the agent.
+        crate::scheduler::on_blocked(&db, &ShutdownRunner(tx.clone()), &session.id, &blocked.0, &blocked.1.to_string(), 1).unwrap();
+        assert_eq!(crate::scheduler::test_run_state(&db, &session.id), "blocked");
+        assert_eq!(
+            crate::scheduler::test_run_call(&db, &session.id),
+            (Some("Bash".into()), Some(r#"{"command":"ls"}"#.into()))
+        );
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done_tx.send(thread.join()).unwrap());
+        assert!(matches!(done_rx.recv_timeout(Duration::from_secs(10)), Ok(Ok(()))), "the agent loop did not end");
+        let group = pgid.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(group > 1, "the agent's process group was never recorded");
+        test_block_on(wait_for_group_exit_with(tokio::time::Instant::now() + Duration::from_secs(3), || agent_group_has_live_members(group)))
+            .expect("the agent's process group is still alive");
     }
 
     #[cfg(unix)]
@@ -4283,7 +4671,7 @@ for line in sys.stdin:
     #[test]
     fn prompt_then_shutdown_during_initialize_never_reaches_agent() {
         use std::time::Instant;
-        let dir = std::env::temp_dir().join(format!("pb-acp-startup-shutdown-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "acp-startup-shutdown");
         let Some((_events, tx, thread)) = spawn_fake_agent_full(&dir, &["--no-methods", "--startup-init-hang"], "", Default::default(), Default::default()) else {
             panic!("Python is required for the fake ACP child test");
         };
@@ -4362,7 +4750,7 @@ for line in sys.stdin:
 
     #[test]
     fn sign_in_then_start_the_session() {
-        let dir = std::env::temp_dir().join(format!("pb-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "auth");
         let Some((events, tx, thread)) = spawn_fake_agent(&dir) else {
             eprintln!("skipped: no python");
             return;
@@ -4380,7 +4768,7 @@ for line in sys.stdin:
 
         // While it waits, other commands are refused.
         let (reply, rx) = tokio::sync::oneshot::channel();
-        tx.send(AgentCmd::SetModel { model_id: "m".into(), reply }).unwrap();
+        tx.send(AgentCmd::SetModel { model_id: "m".into(), exclusive: false, reply }).unwrap();
         let err = rx.blocking_recv().unwrap().unwrap_err();
         assert!(err.to_string().contains("isn't signed in"), "{err}");
 
@@ -4401,7 +4789,7 @@ for line in sys.stdin:
 
     #[test]
     fn sign_in_again_when_a_prompt_is_refused() {
-        let dir = std::env::temp_dir().join(format!("pb-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "auth");
         let Some((events, tx, thread)) = spawn_fake_agent(&dir) else {
             eprintln!("skipped: no python");
             return;
@@ -4447,7 +4835,7 @@ for line in sys.stdin:
     /// announces the change itself: a window attaching later replays the last config.
     #[test]
     fn a_legacy_model_or_mode_change_is_announced() {
-        let dir = std::env::temp_dir().join(format!("pb-legacy-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "legacy");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--legacy-config"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -4457,7 +4845,7 @@ for line in sys.stdin:
         assert_eq!(configs(&events.lock().unwrap()), 0);
 
         let (reply, rx) = tokio::sync::oneshot::channel();
-        tx.send(AgentCmd::SetModel { model_id: "m2".into(), reply }).unwrap();
+        tx.send(AgentCmd::SetModel { model_id: "m2".into(), exclusive: false, reply }).unwrap();
         rx.blocking_recv().unwrap().unwrap();
         wait_for(&events, "config", |evs| configs(evs) == 1);
 
@@ -4486,7 +4874,7 @@ for line in sys.stdin:
     #[test]
     fn a_config_option_cannot_pick_a_hidden_mode() {
         use crate::code::agents::{AgentKind, ApprovalSetup};
-        let dir = std::env::temp_dir().join(format!("pb-cfgmode-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "cfgmode");
         let approvals = ApprovalSetup::for_agent(AgentKind::ClaudeCode);
         assert!(approvals.hide_modes.contains(&"bypassPermissions"));
         let Some((events, tx, thread)) =
@@ -4513,7 +4901,7 @@ for line in sys.stdin:
 
     #[test]
     fn refused_prompt_without_methods_shows_the_login_hint() {
-        let dir = std::env::temp_dir().join(format!("pb-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "auth");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "Run `fake login`.") else {
             eprintln!("skipped: no python");
             return;
@@ -4541,7 +4929,7 @@ for line in sys.stdin:
     /// succeeds without an error entry once the agent answers.
     #[test]
     fn a_retriable_transport_drop_is_retried() {
-        let dir = std::env::temp_dir().join(format!("pb-retry-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "retry");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -4572,7 +4960,7 @@ for line in sys.stdin:
     /// Exhausted transport retries surface a clear error; the session stays up for a later prompt.
     #[test]
     fn exhausted_transport_retries_keep_the_session() {
-        let dir = std::env::temp_dir().join(format!("pb-retry-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "retry");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -4631,7 +5019,7 @@ for line in sys.stdin:
     /// asks for a sign-in, with the reason minus "Internal error:"; other internal errors don't.
     #[test]
     fn internal_error_with_an_auth_error_kind_asks_for_a_sign_in() {
-        let dir = std::env::temp_dir().join(format!("pb-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "auth");
         let Some((events, tx, thread)) = spawn_fake_agent(&dir) else {
             eprintln!("skipped: no python");
             return;
@@ -4668,7 +5056,7 @@ for line in sys.stdin:
     /// restarted agent starts its session without asking.
     #[test]
     fn terminal_sign_in_then_restart() {
-        let dir = std::env::temp_dir().join(format!("pb-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "auth");
         let Some((events, tx, thread)) = spawn_fake_agent(&dir) else {
             eprintln!("skipped: no python");
             return;
@@ -4701,7 +5089,7 @@ for line in sys.stdin:
 
     #[test]
     fn stopping_while_waiting_for_sign_in_exits_cleanly() {
-        let dir = std::env::temp_dir().join(format!("pb-auth-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "auth");
         let Some((events, tx, thread)) = spawn_fake_agent(&dir) else {
             eprintln!("skipped: no python");
             return;
@@ -4795,7 +5183,7 @@ for line in sys.stdin:
 
     #[test]
     fn steering_joins_the_running_turn() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--steering"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -4827,9 +5215,54 @@ for line in sys.stdin:
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// pb-20261121-04: a switch to a ChatGPT sign-in (`exclusive`) is refused by the loop itself while a turn runs or a
+    /// prompt waits, so nothing admitted under the earlier model goes on under the new one.
+    #[test]
+    fn an_exclusive_model_switch_waits_for_an_idle_session() {
+        let dir = crate::test_support::TestDir::new("pb", "exclusive");
+        let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--legacy-config"], "") else {
+            eprintln!("skipped: no python");
+            return;
+        };
+        ready(&events);
+        let set = |exclusive: bool| {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            tx.send(AgentCmd::SetModel { model_id: "m2".into(), exclusive, reply }).unwrap();
+            rx.blocking_recv().unwrap()
+        };
+        set(true).expect("idle: allowed");
+        assert_eq!(prompt(&tx, "hold"), Delivery::Sent);
+        assert_eq!(set(true).unwrap_err().to_string(), crate::chatgpt_fence::BUSY, "a running turn");
+        assert_eq!(prompt(&tx, "next"), Delivery::Queued);
+        assert_eq!(set(true).unwrap_err().to_string(), crate::chatgpt_fence::BUSY, "a queued prompt");
+        set(false).expect("an ordinary switch is not held up");
+        tx.send(AgentCmd::Shutdown).unwrap();
+        thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The same with a steer waiting for the running turn to take it.
+    #[test]
+    fn an_exclusive_model_switch_is_refused_while_a_steer_waits() {
+        let dir = crate::test_support::TestDir::new("pb", "exclusive-steer");
+        let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--steering", "--legacy-config"], "") else {
+            eprintln!("skipped: no python");
+            return;
+        };
+        ready(&events);
+        assert_eq!(prompt(&tx, "hold"), Delivery::Sent);
+        assert_eq!(prompt(&tx, "also this"), Delivery::Steered);
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        tx.send(AgentCmd::SetModel { model_id: "m2".into(), exclusive: true, reply }).unwrap();
+        assert_eq!(rx.blocking_recv().unwrap().unwrap_err().to_string(), crate::chatgpt_fence::BUSY);
+        tx.send(AgentCmd::Shutdown).unwrap();
+        thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn a_refused_steer_waits_for_the_next_turn() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--steering"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -4856,7 +5289,7 @@ for line in sys.stdin:
 
     #[test]
     fn prompts_mid_turn_wait_without_steering() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -4892,7 +5325,7 @@ for line in sys.stdin:
     /// A non-steering agent can pull a queued peer message mid-turn so it never becomes the next turn.
     #[test]
     fn accept_queued_agent_message_mid_turn() {
-        let dir = std::env::temp_dir().join(format!("pb-accept-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "accept");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -4951,7 +5384,7 @@ for line in sys.stdin:
     /// the composer. Restoring the old drain-on-Cancel turns this red (the List assertion).
     #[test]
     fn stopping_keeps_peer_messages_and_the_next_turns_deliver_them() {
-        let dir = std::env::temp_dir().join(format!("pb-keep-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "keep");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5020,7 +5453,7 @@ for line in sys.stdin:
     /// peers over for pre-stop notices while leaving user prompts alone.
     #[test]
     fn unqueue_and_drain_report_peers_for_notices() {
-        let dir = std::env::temp_dir().join(format!("pb-drain-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "drain");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5068,7 +5501,7 @@ for line in sys.stdin:
 
 #[test]
     fn stopping_hands_back_the_queue() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5140,7 +5573,7 @@ for line in sys.stdin:
     /// to `on_code_event`, which tells its sender.
     #[test]
     fn shutdown_tells_the_queue_before_the_loop_ends() {
-        let dir = std::env::temp_dir().join(format!("pb-shutdown-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "shutdown");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5166,7 +5599,7 @@ for line in sys.stdin:
     /// tells the window and the sender before the loop goes.
     #[test]
     fn a_crash_tells_the_queue_before_the_loop_goes() {
-        let dir = std::env::temp_dir().join(format!("pb-crash-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "crash");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5194,7 +5627,7 @@ for line in sys.stdin:
     /// queue is silent.
     #[test]
     fn a_closed_command_channel_tells_the_queue_too() {
-        let dir = std::env::temp_dir().join(format!("pb-channel-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "channel");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5222,7 +5655,7 @@ for line in sys.stdin:
 
     #[test]
     fn force_send_cancels_the_turn_instead_of_steering() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--steering"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5256,7 +5689,7 @@ for line in sys.stdin:
     /// where `session/cancel` kills it: a forced send steers there and the turn is not cancelled.
     #[test]
     fn force_send_steers_where_that_backgrounds_tools() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let ext = crate::code::agents::Extensions { force_steers: true, ..Default::default() };
         let Some((events, tx, thread)) = spawn_fake_agent_ext(&dir, &["--no-methods", "--steering"], "", ext) else {
             eprintln!("skipped: no python");
@@ -5278,7 +5711,7 @@ for line in sys.stdin:
 
     #[test]
     fn send_now_jumps_the_queue() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5306,7 +5739,7 @@ for line in sys.stdin:
     /// comes back: the steered message went down with the turn, so it goes again.
     #[test]
     fn a_steer_cut_off_by_a_forced_send_goes_again() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--steering"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5350,7 +5783,7 @@ for line in sys.stdin:
     /// message goes next, as a prompt of its own.
     #[test]
     fn send_now_takes_a_steered_message_out_of_the_turn() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--steering"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5384,7 +5817,7 @@ for line in sys.stdin:
     /// turn's tracking and the transcript drops it, without touching the turn.
     #[test]
     fn unqueue_retracts_a_steered_message() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--steering"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5419,7 +5852,7 @@ for line in sys.stdin:
     /// putting the message back in the queue to send again.
     #[test]
     fn a_retracted_message_stays_gone_when_the_agents_late_answer_arrives() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--steering"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5461,7 +5894,7 @@ for line in sys.stdin:
     /// turn ended): the button says so instead of doing nothing.
     #[test]
     fn send_now_says_so_when_the_message_is_no_longer_waiting() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5482,7 +5915,7 @@ for line in sys.stdin:
     /// while a message the agent refused to steer (so it queued) still goes in on Send now.
     #[test]
     fn send_now_says_so_on_a_force_steers_host_that_cannot_take_the_message_out() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let ext = crate::code::agents::Extensions { force_steers: true, ..Default::default() };
         let Some((events, tx, thread)) = spawn_fake_agent_ext(&dir, &["--no-methods", "--steering"], "", ext) else {
             eprintln!("skipped: no python");
@@ -5520,7 +5953,7 @@ for line in sys.stdin:
     /// a plain prompt waits behind the forced one instead of steering into it.
     #[test]
     fn a_prompt_during_a_forced_cancel_waits() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let flags = ["--no-methods", "--steering", "--slow-cancel"];
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &flags, "") else {
             eprintln!("skipped: no python");
@@ -5544,7 +5977,7 @@ for line in sys.stdin:
     /// the turn gets one cancel however many pile up behind it.
     #[test]
     fn forced_sends_keep_their_order() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--slow-cancel"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5573,7 +6006,7 @@ for line in sys.stdin:
     /// once the turn ends.
     #[test]
     fn a_slow_cancel_gets_a_notice_and_the_forced_send_still_goes() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--late-cancel"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5604,7 +6037,7 @@ for line in sys.stdin:
 
     #[test]
     fn grok_interjects_text_and_queues_files() {
-        let dir = std::env::temp_dir().join(format!("pb-steer-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "steer");
         let ext = crate::code::agents::Extensions { interject: true, ..Default::default() };
         let Some((events, tx, thread)) = spawn_fake_agent_ext(&dir, &["--no-methods", "--interject"], "", ext) else {
             eprintln!("skipped: no python");
@@ -5630,7 +6063,7 @@ for line in sys.stdin:
 
     #[test]
     fn subagents_advertised_and_kept_out_of_the_transcript() {
-        let dir = std::env::temp_dir().join(format!("pb-subagent-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "subagent");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5647,7 +6080,7 @@ for line in sys.stdin:
 
     #[test]
     fn undecodable_frames_reach_the_ui() {
-        let dir = std::env::temp_dir().join(format!("pb-odd-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "odd");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
             eprintln!("skipped: no python");
             return;
@@ -5719,7 +6152,7 @@ for line in sys.stdin:
     /// stays in the transcript's error and nowhere else.
     #[test]
     fn a_usage_limit_error_becomes_a_structured_turn_failed_event() {
-        let dir = std::env::temp_dir().join(format!("pb-limit-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "limit");
         let Some((events, tx, thread)) = spawn_fake_agent(&dir) else {
             eprintln!("skipped: no python");
             return;
@@ -5768,6 +6201,49 @@ for line in sys.stdin:
         assert_eq!(failure_kind(&e(json!({ "errorKind": "You hit your limit, try 9:52 PM" }))).0, "rpc_-32603");
         assert_eq!(failure_kind(&super::acp::Error::new(-32000, "x")), ("rpc_-32000".to_owned(), None));
         assert!(!is_code_token("Has Spaces") && !is_code_token("") && !is_code_token(&"a".repeat(49)) && is_code_token("usage_limit_exceeded"));
+    }
+
+    /// The exact payload Codex sent for a usage limit (David, 2026-12-05): camelCase key and value, the reset as clock text
+    /// in `data.message`, and a bare "Internal error" as the JSON-RPC message.
+    #[test]
+    fn failure_kind_classes_the_camel_case_codex_usage_limit() {
+        let e = |data: Value| super::acp::Error::new(-32603, "Internal error").data(data);
+        let payload = json!({
+            "codexErrorInfo": "usageLimitExceeded",
+            "message": "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 1:44 PM."
+        });
+        let now = chrono::Utc::now().timestamp() as u64;
+        let (kind, at) = failure_kind(&e(payload.clone()));
+        assert_eq!(kind, "usage_limit_exceeded");
+        // What the sender is told: the usage-limit kind and the reset, not "rpc_-32603" and "no reset time".
+        let notice = crate::turn_failure::notice_json("m", "t", "Seat", &crate::turn_failure::Failure { kind: kind.clone(), resets_at: at }, None);
+        assert_eq!((notice["errorKind"].as_str(), notice["resetsAt"].as_u64()), (Some("usage_limit_exceeded"), at));
+        assert!(!notice["message"].as_str().unwrap().contains("No reset time was given"), "{notice}");
+        assert!(crate::turn_failure::may_rewake(&crate::turn_failure::Failure { kind: kind.clone(), resets_at: at }, 0), "the existing re-wake applies to a usage limit");
+        let at = at.expect("the clock text is the reset time");
+        assert!(at > now && at <= now + 86_400, "next occurrence of 1:44 PM, within a day: {at} vs {now}");
+        // The reset's minute is the one named (local zone: whole minutes either way).
+        assert_eq!(at % 60, 0);
+        // A structured reset field Codex sends wins over the text.
+        let mut with_field = payload.clone();
+        with_field["resetsAt"] = json!(1_794_449_520u64);
+        assert_eq!(failure_kind(&e(with_field)), ("usage_limit_exceeded".to_owned(), Some(1_794_449_520)));
+        // The same limit without a time: still a usage limit, no reset.
+        let (kind, at) = failure_kind(&e(json!({ "codexErrorInfo": "usageLimitExceeded", "message": "You've hit your usage limit." })));
+        assert_eq!((kind.as_str(), at), ("usage_limit_exceeded", None));
+        // A variant with details, and the other spellings.
+        assert_eq!(failure_kind(&e(json!({ "codexErrorInfo": { "usageLimitExceeded": {} } }))).0, "usage_limit_exceeded");
+        assert_eq!(failure_kind(&e(json!({ "codexErrorInfo": "UsageLimitExceeded" }))).0, "usage_limit_exceeded");
+        // Not a code: prose, all capitals; and a plain rpc error is unchanged.
+        assert_eq!(failure_kind(&e(json!({ "codexErrorInfo": "You hit your limit" }))).0, "rpc_-32603");
+        assert_eq!(failure_kind(&e(json!({ "codexErrorInfo": "ABC" }))).0, "rpc_-32603");
+        assert_eq!(failure_kind(&super::acp::Error::new(-32603, "Internal error")), ("rpc_-32603".to_owned(), None));
+        // A camelCase rate limit is a limit too (the re-wake keys on the snake_case name).
+        let (kind, _) = failure_kind(&e(json!({ "codexErrorInfo": "rateLimitExceeded" })));
+        assert_eq!(kind, "rate_limit_exceeded");
+        assert!(crate::turn_failure::is_limit_kind(&kind));
+        // Other camelCase codes keep their own name.
+        assert_eq!(failure_kind(&e(json!({ "codexErrorInfo": "httpConnectionFailed" }))).0, "http_connection_failed");
     }
 
     /// The real Codex limit carries only clock text; it becomes a future reset, and only for a limit.

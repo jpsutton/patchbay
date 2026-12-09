@@ -2,9 +2,12 @@ pub mod api;
 mod attachments;
 mod chat;
 mod claude_auth;
+mod confine;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use claude_auth::run_keychain_worker;
+mod chatgpt_auth;
+mod chatgpt_fence;
 mod grok_auth;
 mod antigravity_auth;
 mod code;
@@ -14,22 +17,30 @@ mod deep_link;
 mod daemon_link;
 #[cfg(feature = "desktop")]
 mod desktop;
+#[cfg(feature = "desktop")]
+mod folder_scan;
 pub mod fd_limit;
 mod file_transfer;
 mod files;
 mod gateway;
 mod handoff;
 pub mod ipc;
+pub mod owner_file;
 mod mesh;
 pub mod net_bind;
+pub mod panic_log;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 mod portal_shortcuts;
 mod prefs;
 mod providers;
+mod scheduler;
+mod secret_vault;
 pub mod shares;
 mod session_status;
 mod speech;
+mod roles;
 mod teams;
+mod transcript_search;
 mod terminal;
 mod usage;
 mod win_path;
@@ -61,6 +72,7 @@ use crate::db::{
     PermissionRule, Prompt, Provider, SearchHit, SidebarEntry, new_id,
 };
 use crate::mesh::Mesh;
+use crate::roles::{apply_session_role, delete_library_role, list_library_roles, restart_session_with_role, save_library_role, set_session_role};
 use crate::teams::{team_board, team_decision_answer, team_restart_member, delete_role, delete_template, save_role, save_template, team_session_roles, create_team, list_roles, list_team_templates, list_teams, team_archive, team_attach, team_detach, team_detail};
 use crate::terminal::{TermEvent, TerminalManager};
 
@@ -115,6 +127,8 @@ impl AppState {
         emit: mesh::node::UiSink,
     ) -> Self {
         claude_auth::warn_unmodelled_env();
+        #[cfg(test)]
+        test_support::isolate_agent_world();
         // The public base URL for share links is a per-node setting (default loopback). Phase 2
         // can point it at the gateway proxy without changing the share mechanism.
         let base_url = db
@@ -262,6 +276,9 @@ async fn save_provider(state: &AppState, input: ProviderInput) -> CmdResult<Prov
         // Grok's proxy speaks the Responses API.
         (db::ProviderKind::OpenaiResponses, db::AuthMode::GrokLogin) => db::AuthMode::GrokLogin,
         (db::ProviderKind::Gemini, db::AuthMode::AntigravityLogin) => db::AuthMode::AntigravityLogin,
+        // Kept on an edit so a ChatGPT sign-in provider never silently becomes an API-key one. Saving it binds no
+        // registration: that is the sign-in's job (a later PR), so until then it is "not signed in here".
+        (db::ProviderKind::OpenaiResponses, db::AuthMode::ChatgptLogin) => db::AuthMode::ChatgptLogin,
         _ => db::AuthMode::ApiKey,
     };
     let p = Provider {
@@ -299,19 +316,36 @@ async fn save_provider(state: &AppState, input: ProviderInput) -> CmdResult<Prov
     if p.auth_mode == db::AuthMode::AntigravityLogin {
         antigravity_auth::check(p.gemini_home.as_deref()).await?;
     }
-    state.db.upsert_provider(&p, None)?;
-    if matches!(p.auth_mode, db::AuthMode::ClaudeLogin | db::AuthMode::GrokLogin | db::AuthMode::AntigravityLogin) {
-        providers::delete_key(&p.id);
-        state.db.clear_inline_key(&p.id)?;
-    } else {
-        match input.api_key.as_deref() {
-            Some("") => {
-                providers::delete_key(&p.id);
-                state.db.clear_inline_key(&p.id)?;
-            }
-            Some(k) => providers::store_key(&state.db, &p, k.trim())?,
-            None => {}
+    let drop_key = matches!(
+        p.auth_mode,
+        db::AuthMode::ClaudeLogin | db::AuthMode::GrokLogin | db::AuthMode::AntigravityLogin | db::AuthMode::ChatgptLogin
+    )
+        || input.api_key.as_deref() == Some("");
+    // Before the row is saved: a keychain that will not let go fails the save with the old settings intact.
+    if drop_key {
+        // Before the keychain is touched: with an older computer in the mesh the removal cannot propagate.
+        state.mesh.check_secret_removal(&p.id)?;
+    }
+    let old_key = if drop_key { providers::keyring_get(&p.id) } else { None };
+    if drop_key {
+        providers::delete_key(&p.id).into_result()?;
+    }
+    if let Err(e) = state.db.upsert_provider(&p, None) {
+        // The row did not change, so the key it had must not be lost either.
+        if let Some(k) = old_key {
+            let _ = providers::keyring_set(&p.id, &k);
         }
+        return Err(e.into());
+    }
+    if drop_key {
+        // Not swallowed: the key is gone here, so a failed marker would let the next install bring it back
+        // from the stale row. Removing it again retries (the gate passes, the delete finds nothing).
+        state.mesh.secret_removed(&p.id).map_err(|e| {
+            anyhow::anyhow!("The key was removed here, but the other computers could not be told ({e:#}). Remove it again to retry.")
+        })?;
+        state.db.clear_inline_key(&p.id)?;
+    } else if let Some(k) = input.api_key.as_deref() {
+        providers::store_key(&state.db, &p, k.trim())?;
     }
     state.mesh.secrets_changed();
     let saved = providers::list_with_key_flag(&state.db)?
@@ -340,11 +374,31 @@ async fn set_provider_extras(
     Ok(state.db.provider_extra_names(&id)?)
 }
 
-async fn delete_provider(state: &AppState, id: String) -> CmdResult<()> {
-    providers::delete_key(&id);
-    providers::delete_provider_with(&state.db, &providers::Keyring, &id)?;
+/// End a ChatGPT sign-in before its provider row is deleted (A4). The row goes even when the revoke was not
+/// confirmed; the returned text is `SignOut::message` for the user.
+async fn chatgpt_before_provider_delete(state: &AppState, id: &str) -> CmdResult<Option<String>> {
+    let registry = chatgpt_fence::registry(&state.data_dir);
+    Ok(chatgpt_fence::sign_out_provider(&registry, &state.db, &state.data_dir, id).await.map_err(CmdError)?.map(|o| o.message()))
+}
+
+async fn delete_provider(state: &AppState, id: String) -> CmdResult<Option<String>> {
+    // Refused before anything is changed, so a sign-out never runs for a provider that stays.
+    providers::check_no_sessions(&state.db, &id)?;
+    // A ChatGPT sign-in ends on this computer first (marker, revoke, local delete); the row goes after.
+    let sign_out = chatgpt_before_provider_delete(state, &id).await?;
+    // A key that could not be removed keeps its provider, so the user can try again; and a provider kept
+    // because its extras would not go gets its key back, so it still works.
+    let key = providers::keyring_try_get(&id)
+        .map_err(|e| anyhow::anyhow!("could not remove from the keychain: could not read it first: {e}"))?;
+    providers::delete_key(&id).into_result()?;
+    if let Err(e) = providers::delete_provider_with(&state.db, &providers::Keyring, &id) {
+        if let Some(k) = key {
+            let _ = providers::keyring_set(&id, &k);
+        }
+        return Err(e.into());
+    }
     state.mesh.secrets_changed();
-    Ok(())
+    Ok(sign_out)
 }
 
 async fn discover_models(
@@ -359,6 +413,8 @@ async fn discover_models(
         db::AuthMode::ClaudeLogin => providers::Auth::ClaudeLogin,
         db::AuthMode::GrokLogin => providers::Auth::GrokLogin,
         db::AuthMode::AntigravityLogin => providers::Auth::AntigravityLogin,
+        // Listing a ChatGPT plan's models is not bound to a session; it arrives with sign-in (a later PR).
+        db::AuthMode::ChatgptLogin => return Err(CmdError(chatgpt_fence::BACKGROUND.into())),
         db::AuthMode::ApiKey => providers::Auth::Key,
     };
     let mut grok_user = None;
@@ -369,7 +425,7 @@ async fn discover_models(
             grok_user = Some(c.user_id);
             Some(c.token)
         }
-        providers::Auth::AntigravityLogin => None,
+        providers::Auth::AntigravityLogin | providers::Auth::ChatgptLogin => None,
         providers::Auth::Key => providers::load_key(&p.id, inline.as_deref()),
     };
     let extras = providers::required_extras(&state.db, &providers::Keyring, &p.id)?;
@@ -412,14 +468,21 @@ async fn save_model(state: &AppState, input: ModelInput) -> CmdResult<Model> {
                 .find(|m| m.provider_id == input.provider_id && m.model_id == model_id)
         })
         .cloned();
+    let (provider, _) = state.db.get_provider(&input.provider_id)?.ok_or_else(|| CmdError("unknown provider".into()))?;
+    let format = providers::wire_format(&provider.kind);
     let params = match input.params {
-        Some(p) => {
-            p.validate().map_err(CmdError)?;
-            p
+        Some(p) => p,
+        None => {
+            // Omitting params must not silently replace a malformed stored row with defaults.
+            if let Some(model) = &existing {
+                model.validate_params(format).map_err(CmdError::from)?;
+            }
+            existing.as_ref().map(|e| e.params.clone()).unwrap_or_default()
         }
-        None => existing.as_ref().map(|e| e.params.clone()).unwrap_or_default(),
     };
+    params.validate(format).map_err(CmdError)?;
     let m = Model {
+        params_error: None,
         params,
         id: input
             .id
@@ -442,8 +505,14 @@ async fn delete_model(state: &AppState, id: String) -> CmdResult<()> {
     Ok(state.db.delete_model(&id)?)
 }
 
-async fn get_preferences(state: &AppState) -> CmdResult<prefs::Preferences> {
-    Ok(prefs::load(&state.db))
+async fn get_preferences(state: &AppState) -> CmdResult<serde_json::Value> {
+    let mut v = serde_json::to_value(prefs::load(&state.db))?;
+    // Which backend this caller talks to: the app's own, or a patchbayd the window attached to
+    // (browsers and the phone reach the daemon too). The Scheduled page is available only on the
+    // app's own backend, and learns that from this field rather than from a refusal.
+    let backend = if api::caller() == Some(api::Caller::Desktop) { "app" } else { "daemon" };
+    v["backend"] = backend.into();
+    Ok(v)
 }
 
 /// Speech from a speech server, streamed to the screen that asked as the server makes it (see
@@ -626,6 +695,14 @@ async fn search_messages(state: &AppState, query: String, limit: Option<usize>) 
     Ok(state.db.search_messages(&query, limit.unwrap_or(30).min(200))?)
 }
 
+/// Search every Code session's saved transcript (the local database, which holds the sessions
+/// other computers sync here too). Reads the index; a search never scans a transcript.
+async fn search_code_sessions(state: &AppState, query: String, limit: Option<usize>) -> CmdResult<db::CodeSearch> {
+    let db = state.db.clone();
+    let limit = limit.unwrap_or(30).min(100);
+    Ok(tokio::task::spawn_blocking(move || db.search_code_sessions(&query, limit)).await??)
+}
+
 /// Run one chat turn; `local` gets its progress (the asking window, or this window on a phone's
 /// behalf), and every other node gets it live through the mesh.
 fn spawn_chat(
@@ -802,7 +879,9 @@ async fn create_code_session(
     permission_mode: Option<String>,
 ) -> CmdResult<CodeSession> {
     let Some(host) = host.filter(|h| h != state.mesh.node_id()) else {
-        return Ok(create_code_session_local(state, &cwd, model_ref.as_deref(), agent, permission_mode.as_deref())?);
+        // The ChatGPT fence's marker: only this computer's user at the Patchbay window (pb-20261121-04).
+        let local_user = api::caller() == Some(api::Caller::Desktop);
+        return Ok(create_code_session_inner(state, &cwd, model_ref.as_deref(), agent, permission_mode.as_deref(), None, local_user)?);
     };
     let p = serde_json::json!({
         "host": host, "cwd": cwd, "modelRef": model_ref, "agent": agent, "permissionMode": permission_mode
@@ -894,9 +973,9 @@ async fn import_claude_sessions(state: &AppState, ids: Vec<String>, agent: Optio
 #[cfg(test)]
 #[test]
 fn create_code_session_local_applies_explicit_permission_mode() {
-    let dir = std::env::temp_dir().join(format!("pb-seat-mode-{}", db::new_id()));
+    let dir = crate::test_support::TestDir::new("pb", "seat-mode");
     std::fs::create_dir_all(&dir).unwrap();
-    let state = open_state(dir.clone(), std::sync::Arc::new(|_: &str, _: serde_json::Value| {})).unwrap();
+    let state = open_state(dir.to_path_buf(), std::sync::Arc::new(|_: &str, _: serde_json::Value| {})).unwrap();
     let cwd = dir.to_string_lossy();
     let auto = create_code_session_local(&state, &cwd, None, Some("opencode".into()), Some("auto")).unwrap();
     assert_eq!(auto.permission_mode, "auto");
@@ -913,6 +992,20 @@ pub(crate) fn create_code_session_local(
     model_ref: Option<&str>,
     agent: Option<String>,
     permission_mode: Option<&str>,
+) -> anyhow::Result<CodeSession> {
+    create_code_session_inner(state, cwd, model_ref, agent, permission_mode, None, false)
+}
+
+/// With `run_id`, the session is the scheduled run's from its first moment: the row and its place on the run
+/// are written in one transaction, before anything is announced.
+pub(crate) fn create_code_session_inner(
+    state: &AppState,
+    cwd: &str,
+    model_ref: Option<&str>,
+    agent: Option<String>,
+    permission_mode: Option<&str>,
+    run_id: Option<&str>,
+    local_user: bool,
 ) -> anyhow::Result<CodeSession> {
     // Native folder pickers can return a trailing slash (the KDE portal does); `/a/b` and `/a/b/`
     // are one folder, and the same permission rules and recent-folder entry must serve both.
@@ -932,7 +1025,17 @@ pub(crate) fn create_code_session_local(
         Some(m) => anyhow::bail!("unknown permission mode {m:?}"),
         None => prefs.permission_mode.as_str(),
     };
-    let s = state.db.create_code_session(cwd, model_ref, &agent, mode)?;
+    // Point (a) at creation: only a window-started session may begin on a ChatGPT sign-in model.
+    if !local_user && model_ref.is_some_and(|r| chatgpt_fence::model_is_chatgpt(&state.db, r)) {
+        anyhow::bail!(chatgpt_fence::FENCED);
+    }
+    let s = match run_id {
+        Some(run) => state.db.create_code_session_for_run(run, cwd, model_ref, &agent, mode)?,
+        None => {
+            let chatgpt = model_ref.filter(|r| local_user && chatgpt_fence::model_is_chatgpt(&state.db, r));
+            state.db.create_code_session_marked(cwd, model_ref, &agent, mode, local_user, chatgpt)?
+        }
+    };
     state.session_status.notify_changed();
     Ok(s)
 }
@@ -984,8 +1087,21 @@ async fn update_code_session(
     if let Some(t) = &title {
         state.db.set_code_session_title(&id, t, true)?;
     }
-    if let Some(m) = &model_ref {
+    // A running agent's switch to a ChatGPT sign-in goes through the agent's own loop, which refuses it while anything
+    // is queued (a peer message kept after a stopped turn) or steered, not only while a turn runs.
+    if let Some(m) = model_ref.as_ref().filter(|m| chatgpt_fence::model_is_chatgpt(&state.db, m) && state.code.is_running(&id)) {
+        code_set_model_local(state, &id, code::grok_config::model_key(m)).await?;
+    } else if let Some(m) = &model_ref {
+        let _admitted = if chatgpt_fence::model_is_chatgpt(&state.db, m) {
+            Some(chatgpt_fence::try_admission(&id).map_err(|e| CmdError(e.into()))?)
+        } else {
+            None
+        };
+        if let Some(why) = chatgpt_fence::refuse_switch(&state.db, &state.data_dir, &id, m, state.code.is_busy(&id)) {
+            return Err(CmdError(why.into()));
+        }
         state.db.update_code_session(&id, None, None, Some(m))?;
+        chatgpt_fence::record_switch(&state.db, &id, m)?;
     }
     state.session_status.notify_changed();
     Ok(())
@@ -1008,13 +1124,34 @@ async fn delete_code_session(state: &AppState, id: String) -> CmdResult<()> {
 /// Archive or restore a Code session. Archiving ends its agent first, wherever it runs; a host
 /// that's offline has nothing reachable to stop, and the archive still syncs to it.
 pub(crate) async fn archive_code_session(state: &AppState, id: &str, archived: bool) -> anyhow::Result<()> {
+    archive_code_session_for(state, id, archived, None).await
+}
+
+/// [`archive_code_session`] for a phone (`caller`): the stop passed on to the session's host names the
+/// phone and the scope the gateway attested, so the host re-checks it like any other forwarded call (R1).
+pub(crate) async fn archive_code_session_for(state: &AppState, id: &str, archived: bool, caller: Option<&str>) -> anyhow::Result<()> {
     if archived {
         match remote_host(state, id).map_err(|e| anyhow::anyhow!(e.0))? {
             Some(host) if state.mesh.connected(&host) => {
-                state.mesh.rpc(&host, "code.stop", serde_json::json!({ "id": id })).await?;
+                let mut params = serde_json::json!({ "id": id });
+                if let Some(from) = caller {
+                    gateway::stamp(state, from, &host, &mut params)?;
+                }
+                state.mesh.rpc(&host, "code.stop", params).await?;
             }
             Some(_) => {}
             None => stop_with_notices(state, id, "the session was archived").await,
+        }
+    }
+    // Restoring a member of a successor lineage must not leave it with three unarchived desks (checked
+    // under the lineage's lock, as a create is). A session that never was in one has no others.
+    let mut _slot = None;
+    if !archived {
+        let root = state.db.lineage_of(id)?.unwrap_or_else(|| id.to_owned());
+        _slot = Some(creator_slot_lock(&root).await);
+        let others: Vec<String> = state.db.unarchived_in_lineage(&root)?.into_iter().filter(|s| s != id).collect();
+        if others.len() >= MAX_DESKS_PER_LINEAGE as usize {
+            return Err(lineage_full(state, &others[0]));
         }
     }
     state.db.set_code_session_archived(id, archived)?;
@@ -1082,6 +1219,13 @@ fn on_session_lost(state: &AppState, id: String, message: code::acp::UserMessage
         let id = id.clone();
         move |event| sink(code::acp::Envelope { code_session_id: id.clone(), event })
     };
+    // A session made for a scheduled run is never restarted on its own: the run ends failed, and a restart that
+    // came after it was closed would be an ordinary session sending the run's prompt.
+    if scheduler::is_run_session(&state.db, &id) {
+        let _ = scheduler::on_session_lost(&state.db, &scheduler::AppRunner(state.clone()), &id, db::now_ms());
+        say(code::acp::CodeEvent::Notice { message: "The agent lost this session. A scheduled run is not restarted.".into() });
+        return;
+    }
     if !RESENT.lock().unwrap().insert(message.id.clone()) {
         say(code::acp::CodeEvent::Error {
             message: format!("The agent lost this session again. Press Restart to start it over.\n{error}"),
@@ -1188,6 +1332,8 @@ fn outbound_provider_report<L: serde::Serialize>(account_id: &str, limits: &L) -
 
 fn on_code_event(state: &AppState, env: code::acp::Envelope) {
     use code::acp::CodeEvent;
+    // An open scheduled run: a request for a person stops it, a finished turn ends it.
+    scheduler::on_event(state, &env.code_session_id, &env.event);
     // A queue that died with its loop (pb-20261111-74): tell every peer sender its message
     // was dropped, never delivered — here, where the mesh lives. Not a window event (the
     // window hears `Unqueued` from the loop), so it never reaches the delivery log either.
@@ -2038,6 +2184,9 @@ async fn resume_cursor_session(state: &AppState, id: &str) -> anyhow::Result<()>
     if session.archived_at.is_some() || state.code.is_busy(id) || state.code.is_moving(id) {
         return Ok(());
     }
+    // Not capped (pb-20261107-12): this restarts a session that was running when the usage limit hit, so
+    // it is bounded by the earlier live count; it can only exceed a creator's cap by the replacements that
+    // creator made while those children were stopped.
     if !state.code.is_running(id) {
         code_start_local(state, id.to_owned()).await?;
     }
@@ -2140,7 +2289,7 @@ fn provider_plan_account(p: &Provider) -> Option<String> {
     match p.auth_mode {
         db::AuthMode::ClaudeLogin => claude_auth::account_for(p.claude_config_dir.as_deref()).ok().map(|a| a.0),
         db::AuthMode::GrokLogin => grok_auth::resolve_dir(p.grok_home.as_deref()).ok().map(|d| grok_auth::account(&d).0),
-        db::AuthMode::ApiKey | db::AuthMode::AntigravityLogin => None,
+        db::AuthMode::ApiKey | db::AuthMode::AntigravityLogin | db::AuthMode::ChatgptLogin => None,
     }
 }
 
@@ -2202,7 +2351,7 @@ fn plan_account(state: &AppState, prefs: &prefs::Preferences, id: &str) -> Optio
             .and_then(|(p, _)| match p.auth_mode {
                 db::AuthMode::ClaudeLogin => claude_auth::account_for(p.claude_config_dir.as_deref()).ok(),
                 db::AuthMode::GrokLogin => grok_auth::resolve_dir(p.grok_home.as_deref()).ok().map(|d| grok_auth::account(&d)),
-                db::AuthMode::ApiKey | db::AuthMode::AntigravityLogin => None,
+                db::AuthMode::ApiKey | db::AuthMode::AntigravityLogin | db::AuthMode::ChatgptLogin => None,
             }),
         _ => None,
     }
@@ -2386,6 +2535,7 @@ async fn resume_session(state: &AppState, id: &str) -> anyhow::Result<()> {
     if session.archived_at.is_some() || state.code.is_busy(id) || state.code.is_moving(id) {
         return Ok(());
     }
+    // Not capped, for the reason given at the other usage-limit resume above.
     if !state.code.is_running(id) {
         code_start_local(state, id.to_owned()).await?;
     }
@@ -2477,6 +2627,13 @@ async fn code_auto_title(state: &AppState, id: String) -> CmdResult<String> {
 }
 
 async fn code_start_local(state: &AppState, id: String) -> anyhow::Result<()> {
+    code_start_as(state, id, false).await
+}
+
+/// `limited`: a limited phone's start; the agent is re-judged on the row the session is launched from.
+async fn code_start_as(state: &AppState, id: String, limited: bool) -> anyhow::Result<()> {
+    #[cfg(test)]
+    hold_point(state, "start").await;
     ensure_local_host(state, &id)?;
     if state.db.get_code_session(&id)?.is_some_and(|s| s.archived_at.is_some()) {
         anyhow::bail!("this session is archived; restore it first");
@@ -2496,8 +2653,13 @@ async fn code_start_local(state: &AppState, id: String) -> anyhow::Result<()> {
             }
         }
     }
+    // Every start reloads the session, and the agent replays its conversation. Windows already
+    // showing that conversation (a stopped session opened read-only, a phone or another computer
+    // watching) set it aside first, as the Restart button does, so the replay replaces it instead
+    // of adding a second copy below it.
+    sink(code::acp::Envelope { code_session_id: id.clone(), event: code::acp::CodeEvent::Restarting {} });
     // `start` may block briefly while a previous agent for this session shuts down.
-    tokio::task::spawn_blocking(move || code.start(sink, db, &dir, &id, message_bridge)).await??;
+    tokio::task::spawn_blocking(move || code.start_as(sink, db, &dir, &id, message_bridge, limited)).await??;
     Ok(())
 }
 
@@ -2639,7 +2801,7 @@ fn code_attach_catch_up(state: &AppState, id: &str, with_history: bool) -> serde
     // the newest turns, and the ring only has to give the turn still running.
     let native = with_history && native_session(state, id).is_some();
     let has = has_transcript(state, id);
-    let (mut tail, mut covered, mut point) = state.mesh.code_catch_up(id, native || has);
+    let (mut tail, mut covered, mut point, mut through) = state.mesh.code_catch_up(id, native || has, !native);
     let mut history = None;
     if native {
         let in_flight = state.code.is_busy(id) && covered && !tail.is_empty();
@@ -2648,7 +2810,7 @@ fn code_attach_catch_up(state: &AppState, id: &str, with_history: bool) -> serde
             // Nothing the file lacks: whatever the ring holds is in the page already.
             tail.clear();
         } else if history.is_none() {
-            (tail, covered, point) = state.mesh.code_catch_up(id, has);
+            (tail, covered, point, through) = state.mesh.code_catch_up(id, has, true);
         }
     }
     // The attach events already bring the ready state, usage and open requests.
@@ -2662,6 +2824,11 @@ fn code_attach_catch_up(state: &AppState, id: &str, with_history: bool) -> serde
     }
     for env in tail {
         let mut ev = env["event"].clone();
+        // Where the event sits in the session's stream: a window that saves its view while replaying
+        // says how far that view goes (`through`).
+        if let Some(pt) = env.get(mesh::remote::POINT_KEY) {
+            ev[mesh::remote::POINT_KEY] = pt.clone();
+        }
         let kind = ev["type"].as_str().unwrap_or_default();
         if matches!(kind, "sessionReady" | "usage")
             || (kind == "permission" && ev["requestId"].as_str().is_some_and(|r| open.contains(r)))
@@ -2675,6 +2842,8 @@ fn code_attach_catch_up(state: &AppState, id: &str, with_history: bool) -> serde
     }
     answer["events"] = Value::Array(events);
     answer["point"] = json!(point);
+    // The saved transcript's reach these events continue from: the window compares it with the one it loaded.
+    answer["through"] = json!(through);
     answer["partial"] = json!(!covered && has && history.is_none());
     if let Some(h) = history {
         answer["history"] = h;
@@ -2774,7 +2943,34 @@ async fn code_prompt_local(
     prompt_id: Option<String>,
     force: bool,
 ) -> anyhow::Result<code::acp::Delivery> {
+    code_prompt_as(state, id, text, attachment_ids, mentions, origin, prompt_id, force, false).await
+}
+
+/// `limited`: a limited phone's prompt; a start it causes re-judges the agent on the row it launches from.
+#[allow(clippy::too_many_arguments)]
+async fn code_prompt_as(
+    state: &AppState,
+    id: String,
+    text: String,
+    attachment_ids: Vec<String>,
+    mentions: Vec<String>,
+    origin: String,
+    prompt_id: Option<String>,
+    force: bool,
+    limited: bool,
+) -> anyhow::Result<code::acp::Delivery> {
     ensure_local_host(state, &id)?;
+    // Held until the agent has taken this prompt: a switch to a ChatGPT sign-in waits for it (chatgpt_fence::admission).
+    let _admitted = chatgpt_fence::admission(&id).await;
+    // The one check every prompt passes, whoever sends it and however it would be delivered (new turn, steered,
+    // queued): while a scheduled run is open only the scheduler's own prompt for it gets in.
+    if let Some(why) = scheduler::refuse_prompt(&state.db, &id, &origin) {
+        anyhow::bail!(why);
+    }
+    // Point (a) of the ChatGPT fence: new, steered, queued and resumed prompts alike (pb-20261121-04).
+    if let Some(why) = chatgpt_fence::refuse_prompt(&state.db, &state.data_dir, &id, &origin, state.mesh.node_id()) {
+        anyhow::bail!(why);
+    }
     let prefs = prefs::load(&state.db);
     // The session's own account, and no other: a report recorded under a different account's
     // key can never stop this prompt (PlanGuard::hit answers only for the key asked for).
@@ -2800,7 +2996,7 @@ async fn code_prompt_local(
     }
     // An idle session may have no live agent process; start it so the message can run.
     if !state.code.is_running(&id) {
-        code_start_local(state, id.clone()).await?;
+        code_start_as(state, id.clone(), limited).await?;
     }
     // Stage 6d: one prompt boundary for team seats (dispatch brief, team_send → send_agent_message,
     // create brief, seat swap handoff, mesh agent message, human prompts). Agent-origin text is
@@ -2870,6 +3066,13 @@ async fn code_prompt_local(
         origin,
         attachments: serde_json::to_value(&atts)?,
     };
+    // The agent may have been switched since the host's check (a prompt prepared over several awaits): a limited phone's
+    // prompt is judged once more on the stored agent right before delivery, with no await between this and the send.
+    #[cfg(test)]
+    hold_point(state, "prompt").await;
+    if limited {
+        gateway::limited_may_steer(&state.db, &id)?;
+    }
     let delivery = state.code.prompt(&id, msg, force).await?;
     if note.is_some() {
         state.db.with_conn(|c| c.execute("DELETE FROM settings WHERE key = ?1", [&note_key]))?;
@@ -3078,6 +3281,12 @@ async fn deliver_agent_message_local(
     if state.code.is_moving(target_session_id) {
         anyhow::bail!("target session is being moved to another computer");
     }
+    // An unattended scheduled run takes no inbound message, whoever sends it and however it would be delivered
+    // (new turn, steered, queued): it would be a prompt nobody confirmed. Before the duplicate check, so a
+    // repeat is refused too.
+    if let Some(why) = scheduler::refuse_inbound(&state.db, target_session_id, "an inbound message") {
+        anyhow::bail!(why);
+    }
     // Identical retries from overnight ping-pong: accept without waking the agent again.
     if let Some(prior_id) =
         agent_messaging::take_duplicate(source_session_id, target_session_id, message)
@@ -3093,12 +3302,31 @@ async fn deliver_agent_message_local(
     }
     // An idle session may have no live agent process; start it so the message can run.
     if !state.code.is_running(target_session_id) {
+        // Waking a stopped child is a start like creating one: without this check a creator could make
+        // five new children and message its old ones back to life, past the cap. Refused (the sender
+        // is told), not queued: a queued message would start the agent at the next launch just the
+        // same. A user restarting the session is not this path. A team-dispatched worker is that
+        // team's pool, which the cap does not count. A count that fails refuses too.
+        // The creator's lock is held from the check to the running agent, as a create holds it, so two
+        // wakes (or a wake and a create) cannot both pass at four.
+        let mut _slot = None;
+        // A successor is outside the cap (it never counted toward it), so waking it is no sixth child.
+        if let Some(creator) = target.created_by.as_deref()
+            && teams::dispatched_among(state, creator, &[target_session_id.to_owned()]) == 0
+            && !state.db.is_successor(target_session_id)?
+        {
+            _slot = Some(creator_slot_lock(creator).await);
+            ensure_creator_slot(state, creator).map_err(|e| anyhow::anyhow!("not delivered, the target session is stopped and cannot be started: {e}"))?;
+        }
         code_start_local(state, target_session_id.to_owned()).await?;
     }
     let source_node = state.mesh.member_name(from_node);
-    let text = format!(
-        "Patchbay agent message from Code session '{}' ({}) on {} ({}):\n\n{}\n\nTo reply, use the Patchbay send_agent_message tool and target session {}. Do not resend just because a prior delivery was queued or steered — that means it was accepted. Only message them when you have new information.",
-        teams::strip_forged_tags(&source.title), source_session_id, source_node, from_node, message, source_session_id
+    let text = agent_messaging::peer_prompt_text(
+        &teams::strip_forged_tags(&source.title),
+        source_session_id,
+        &source_node,
+        from_node,
+        message,
     );
     let prompt_id = new_id();
     let delivery = code_prompt_local(
@@ -3131,8 +3359,55 @@ async fn deliver_agent_message_local(
     }))
 }
 
-/// Sessions one agent session may create, ever (archived ones count: a loop can't recycle slots).
+/// Created sessions one agent session may have running at once (see `live_created_count`: archived and
+/// stopped ones don't count, pb-20261107-12).
 pub(crate) const MAX_CREATED_SESSIONS: i64 = 5;
+
+/// Unarchived desks one successor lineage may have at once (a desk and the successor running alongside it).
+const MAX_DESKS_PER_LINEAGE: i64 = 2;
+
+/// The refusal for a lineage that is full, naming the desk to archive.
+fn lineage_full(state: &AppState, other: &str) -> anyhow::Error {
+    let title = state.db.get_code_session(other).ok().flatten().map(|s| s.title).unwrap_or_else(|| other.to_owned());
+    anyhow::anyhow!("Archive '{title}' first: a desk can have only one successor running alongside it.")
+}
+
+/// The lock every start that counts toward `creator`'s cap holds from its cap check until the agent is
+/// running (a create, or a message waking a stopped child), so two of them cannot both pass at one short.
+async fn creator_slot_lock(creator: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    static LOCKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        std::sync::LazyLock::new(Default::default);
+    let lock = LOCKS.lock().unwrap().entry(creator.to_owned()).or_default().clone();
+    lock.lock_owned().await
+}
+
+/// Refuses when `creator` already has [`MAX_CREATED_SESSIONS`] live created sessions: the one check both
+/// a new session and the restart of a stopped one (a message to it) go through. An error counting is
+/// an error here, so the caller does not go on (fail closed).
+fn ensure_creator_slot(state: &AppState, creator: &str) -> anyhow::Result<()> {
+    let live = live_created_count(state, creator)?;
+    if live >= MAX_CREATED_SESSIONS {
+        anyhow::bail!(
+            "a session may have at most {MAX_CREATED_SESSIONS} running sessions it created ({live} are running now); archive or stop one of them to free a slot"
+        );
+    }
+    Ok(())
+}
+
+/// How many of `creator`'s created sessions count toward the cap: those that are LIVE, meaning not
+/// archived (a deleted one has no row) and with their agent running now. A stopped child frees its
+/// slot, and counts again once restarted, so the cap still bounds concurrent fan-out. Workers a team
+/// dispatched are that team's pool and never count here, and neither does the creator's successor.
+fn live_created_count(state: &AppState, creator: &str) -> anyhow::Result<i64> {
+    let successors = state.db.unarchived_successors_created_by(creator)?;
+    let live: Vec<String> = state
+        .db
+        .unarchived_created_by(creator)?
+        .into_iter()
+        .filter(|id| !successors.contains(id) && state.code.is_running(id))
+        .collect();
+    Ok(live.len() as i64 - teams::dispatched_among(state, creator, &live))
+}
 /// A person's session is depth 0; a session it creates is 1, and one that creates is 2. Nothing
 /// at depth 2 may create.
 const MAX_CREATE_DEPTH: usize = 2;
@@ -3195,6 +3470,39 @@ pub(crate) async fn create_agent_session(
     agent: Option<&str>,
     model: Option<&str>,
 ) -> anyhow::Result<serde_json::Value> {
+    create_agent_session_for(state, creator_id, cwd, prompt, title, agent, model, None).await
+}
+
+/// [`create_agent_session`] with a `purpose`: `None` is an ordinary child; `"successor"` is a desk's
+/// replacement for itself. A successor does not count toward the creator's cap of
+/// [`MAX_CREATED_SESSIONS`] live children, but a creator may have only ONE unarchived successor
+/// (archiving it frees the limit, whether or not it is running). Everything else is the same: its
+/// `created_by` is the creator, so it sits at depth 1 like any child and the depth rule is unchanged.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn create_agent_session_for(
+    state: &AppState,
+    creator_id: &str,
+    cwd: &str,
+    prompt: &str,
+    title: Option<&str>,
+    agent: Option<&str>,
+    model: Option<&str>,
+    purpose: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    let successor = match purpose {
+        None => false,
+        Some(db::PURPOSE_SUCCESSOR) => true,
+        Some(other) => anyhow::bail!(
+            "unknown purpose {:?}; the only value is \"{}\" (omit purpose for an ordinary session)",
+            other.chars().take(40).collect::<String>(),
+            db::PURPOSE_SUCCESSOR
+        ),
+    };
+    // A scheduled run has no one watching; a child it made would wait for a person at its first prompt.
+    // Defense in depth: the bridge's allow list already refuses `create` from a run before it gets here.
+    if let Some(why) = scheduler::refuse_unattended(&state.db, creator_id, "creating a session") {
+        anyhow::bail!(why);
+    }
     let prompt = prompt.trim();
     if prompt.is_empty() {
         anyhow::bail!("prompt cannot be empty");
@@ -3202,11 +3510,16 @@ pub(crate) async fn create_agent_session(
     if prompt.len() > 16 * 1024 {
         anyhow::bail!("prompt is longer than 16 KiB");
     }
-    // One create at a time per creator, so parallel tool calls can't all pass the cap check.
-    static LOCKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-        std::sync::LazyLock::new(Default::default);
-    let lock = LOCKS.lock().unwrap().entry(creator_id.to_owned()).or_default().clone();
-    let _one_at_a_time = lock.lock().await;
+    // One create at a time per creator, so parallel tool calls can't all pass the cap check. A successor is
+    // also checked against its lineage, so that count and the write sit under ONE lock keyed by the lineage
+    // root (a lineage's desks create from different creators). The root never changes, so it is read first;
+    // the creator's own lock is taken before it (the creator may be the root: then it is one lock).
+    let lineage_root = if successor { Some(state.db.lineage_of(creator_id)?.unwrap_or_else(|| creator_id.to_owned())) } else { None };
+    let _one_at_a_time = creator_slot_lock(creator_id).await;
+    let _lineage = match &lineage_root {
+        Some(r) if r != creator_id => Some(creator_slot_lock(r).await),
+        _ => None,
+    };
     let creator = state
         .db
         .get_code_session(creator_id)?
@@ -3238,18 +3551,42 @@ pub(crate) async fn create_agent_session(
             );
         }
     }
+    // Effective depth: the non-successor hops up the `created_by` chain (a successor adds none, so a desk
+    // and its successors all stay at 0).
     let mut depth = 0;
-    let mut up = creator.created_by.clone();
-    while let Some(id) = up {
-        depth += 1;
-        if depth >= MAX_CREATE_DEPTH {
-            anyhow::bail!("sessions created by agents can't create sessions beyond depth {MAX_CREATE_DEPTH}");
+    let mut cur = creator.clone();
+    while let Some(parent) = cur.created_by.clone() {
+        let successor_link = state.db.is_successor(&cur.id)?;
+        if !successor_link {
+            depth += 1;
+            if depth >= MAX_CREATE_DEPTH {
+                anyhow::bail!("sessions created by agents can't create sessions beyond depth {MAX_CREATE_DEPTH}");
+            }
         }
-        up = state.db.get_code_session(&id)?.and_then(|s| s.created_by);
+        let Some(next) = state.db.get_code_session(&parent)? else {
+            // A deleted creator leaves its children's `created_by` dangling. A successor's predecessor was at
+            // depth 0 (only depth 0 may name one), so the walk ends there with nothing to add. Any other
+            // session's creator could have been at depth 1 or 2: unknown, so fail closed (never read as the root).
+            if !successor_link {
+                anyhow::bail!("this session's creator no longer exists, so its depth can't be checked; it can't create sessions");
+            }
+            break;
+        };
+        cur = next;
     }
-    // Workers a team dispatched are that team's pool, counted there (teams/dispatch.rs).
-    if state.db.count_created_by(creator_id)? - teams::dispatched_by(state, creator_id) >= MAX_CREATED_SESSIONS {
-        anyhow::bail!("a session may create at most {MAX_CREATED_SESSIONS} sessions");
+    // Workers a team dispatched are that team's pool, counted there (teams/dispatch.rs). A successor is
+    // outside the cap but limited by its lineage (checked under the lineage lock, held to the end); only
+    // a desk a person started (effective depth 0) may name one.
+    if let Some(root) = &lineage_root {
+        if depth > 0 {
+            anyhow::bail!("only a desk started by a person can name a successor");
+        }
+        let others: Vec<String> = state.db.unarchived_in_lineage(root)?.into_iter().filter(|s| s != creator_id).collect();
+        if !others.is_empty() {
+            return Err(lineage_full(state, &others[0]));
+        }
+    } else {
+        ensure_creator_slot(state, creator_id)?;
     }
     let agent = agent.map(str::to_owned).unwrap_or_else(|| creator.agent.clone());
     // Callers see models as picker keys (`pb-<id>`); the session stores the bare id. An id the
@@ -3293,6 +3630,9 @@ pub(crate) async fn create_agent_session(
         // Inherit rather than seed from prefs: a restricted creator can't spawn a looser session.
         state.db.set_code_session_permission_mode(&session.id, &creator.permission_mode)?;
         state.db.set_code_session_created_by(&session.id, creator_id)?;
+        if successor {
+            state.db.set_code_session_successor(&session.id, lineage_root.as_deref().unwrap_or(creator_id))?;
+        }
         if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
             let t = teams::strip_forged_tags(t);
             state.db.set_code_session_title(&session.id, &t, true)?;
@@ -3328,13 +3668,17 @@ pub(crate) async fn create_agent_session(
     }
     let created = state.db.get_code_session(&session.id)?.unwrap_or(session);
     (state.emit)("mesh://changed", serde_json::json!({ "tables": ["code_sessions"] }));
-    Ok(serde_json::json!({
+    let mut out = serde_json::json!({
         "sessionId": created.id,
         "title": created.title,
         "agent": created.agent,
         "permissionMode": created.permission_mode,
         "note": "Created and started; the brief was sent. Use send_agent_message with this sessionId to follow up.",
-    }))
+    });
+    if successor {
+        out["purpose"] = serde_json::json!(db::PURPOSE_SUCCESSOR);
+    }
+    Ok(out)
 }
 
 /// The fixed continue prompt the relaunch picker sends for a checked session (pb-20261111-22):
@@ -3484,8 +3828,24 @@ async fn tell_senders_of_dropped(
     for m in dropped {
         let Some(sender) = m.origin.strip_prefix("agent:") else { continue };
         let Some((_, session)) = sender.split_once(':') else { continue };
-        if session.is_empty() || session == target_id {
+        // A dropped message that was itself a notice is not answered with another: by the id it was
+        // sent under, and by its text for one whose id this node never saw (the preview is the
+        // start of the wrapped prompt).
+        if session.is_empty()
+            || session == target_id
+            || state.turn_notices.was_notice(&m.message_id)
+            || turn_failure::is_notice_text(&m.preview)
+        {
             continue;
+        }
+        // The same budget per (session, sender) pair as the turn-failure notices.
+        match state.turn_notices.admit_notice(target_id, session, now_secs()) {
+            turn_failure::Admit::Send => {}
+            turn_failure::Admit::Silent => continue,
+            turn_failure::Admit::Suppress { remaining_secs } => {
+                send_suppression_line(state, target_id, &target_title, session, remaining_secs).await;
+                continue;
+            }
         }
         let text = format!(
             "Patchbay dropped your queued message {} to session '{}' ({}): {}. It was never delivered.",
@@ -3493,6 +3853,7 @@ async fn tell_senders_of_dropped(
         );
         // from_node is THIS node (the queue's host runs the notice); the target may be remote.
         let sent = send_agent_message(state, state.mesh.node_id(), target_id, session, &text).await;
+        mark_notice_sent(&state.turn_notices, &sent);
         note_notice_failure(state, session, target_id, sent);
     }
 }
@@ -3543,11 +3904,27 @@ async fn notify_turn_failure(state: &AppState, ended: turn_failure::TurnEnded) {
     for m in ended.messages {
         let Some(sender) = m.origin.strip_prefix("agent:") else { continue };
         let Some((sender_node, sender_session)) = sender.split_once(':') else { continue };
-        if sender_session.is_empty() || sender_session == target_id || turn_failure::is_notice_text(&m.text) {
+        // A notice that lands in a turn that then fails bounces nothing back: recognised by the
+        // id it was sent under (its text reaches the agent wrapped, so the text alone can miss
+        // it) and by its text for one that arrived unwrapped.
+        if sender_session.is_empty()
+            || sender_session == target_id
+            || state.turn_notices.was_notice(&m.id)
+            || turn_failure::is_notice_text(&m.text)
+        {
             continue;
         }
         if !state.turn_notices.first_notice(&m.id) {
             continue;
+        }
+        // The backstop that needs neither the text nor the id: a few notices per pair per window.
+        match state.turn_notices.admit_notice(target_id, sender_session, now_secs()) {
+            turn_failure::Admit::Send => {}
+            turn_failure::Admit::Silent => continue,
+            turn_failure::Admit::Suppress { remaining_secs } => {
+                send_suppression_line(state, target_id, &title, sender_session, remaining_secs).await;
+                continue;
+            }
         }
         let rewake_at = match failure.resets_at.map(turn_failure::reset_seconds) {
             Some(at) if may_rewake && !m.text.is_empty() && state.turn_notices.first_rewake(&m.id, target_id, &m.text) => {
@@ -3560,7 +3937,32 @@ async fn notify_turn_failure(state: &AppState, ended: turn_failure::TurnEnded) {
         let notice = turn_failure::notice_json(&m.id, target_id, &title, &failure, rewake_at);
         let text = format!("{} {notice}", turn_failure::NOTICE_TAG);
         let sent = send_agent_message(state, state.mesh.node_id(), target_id, sender_session, &text).await;
+        // Marked only once send returns: a local turn that fails before then has no id to guard
+        // on, and the text guard is what covers that window.
+        mark_notice_sent(&state.turn_notices, &sent);
         note_notice_failure(state, sender_session, target_id, sent);
+    }
+}
+
+/// The one line a sender gets when notices from `target_id` to it pass the cap (turn-failure and
+/// drop notices share one budget per pair).
+async fn send_suppression_line(state: &AppState, target_id: &str, title: &str, sender_session: &str, remaining_secs: u64) {
+    let notice = turn_failure::suppressed_json(target_id, title, remaining_secs);
+    let text = format!("{} {notice}", turn_failure::NOTICE_TAG);
+    let sent = send_agent_message(state, state.mesh.node_id(), target_id, sender_session, &text).await;
+    mark_notice_sent(&state.turn_notices, &sent);
+    note_notice_failure(state, sender_session, target_id, sent);
+}
+
+/// Remember the prompt id a notice went out under, so the loop guard recognises the message it
+/// later starts. A duplicate collapsed onto an earlier delivery reports THAT id, which is not a
+/// notice of ours and must stay bouncable.
+fn mark_notice_sent(book: &turn_failure::NoticeBook, sent: &anyhow::Result<serde_json::Value>) {
+    if let Ok(v) = sent
+        && v["delivery"] != "duplicate"
+        && let Some(id) = v["messageId"].as_str()
+    {
+        book.mark_notice(id);
     }
 }
 
@@ -3703,15 +4105,34 @@ async fn code_kill_shell(state: &AppState, id: String, shell_id: String) -> CmdR
 
 async fn code_set_model_local(state: &AppState, id: &str, model_id: String) -> anyhow::Result<()> {
     ensure_local_host(state, id)?;
-    state.code.set_model(id, model_id.clone()).await?;
+    let to_chatgpt = code::grok_config::model_ref_from_key(&model_id).is_some_and(|r| chatgpt_fence::model_is_chatgpt(&state.db, r));
+    // Under the prompt admission lock: no prompt is half-admitted while the busy check and the switch run.
+    let _admitted = if to_chatgpt { Some(chatgpt_fence::try_admission(id).map_err(|e| anyhow::anyhow!(e))?) } else { None };
+    if let Some(why) = code::grok_config::model_ref_from_key(&model_id)
+        .and_then(|r| chatgpt_fence::refuse_switch(&state.db, &state.data_dir, id, r, state.code.is_busy(id)))
+    {
+        anyhow::bail!(why);
+    }
     let session = state.db.get_code_session(id)?;
     let patchbay_models = session
         .as_ref()
         .and_then(|s| code::agents::AgentKind::parse(&s.agent))
         .is_some_and(|k| k.uses_patchbay_models());
+    // A session whose model is gone (its provider was removed) never launches, so there is no agent to ask:
+    // the catalog model is saved and the next launch uses it.
+    if patchbay_models && !state.code.is_running(id) {
+        let r = code::grok_config::model_ref_from_key(&model_id).filter(|r| state.db.get_model(r).ok().flatten().is_some());
+        let r = r.ok_or_else(|| anyhow::anyhow!("unknown model {model_id}"))?;
+        state.db.update_code_session(id, None, None, Some(r))?;
+        chatgpt_fence::record_switch(&state.db, id, r)?;
+        return Ok(());
+    }
+    // `exclusive`: the agent's own loop refuses it while a turn runs or anything is queued or steered.
+    state.code.set_model(id, model_id.clone(), to_chatgpt).await?;
     if patchbay_models {
         if let Some(r) = code::grok_config::model_ref_from_key(&model_id) {
             state.db.update_code_session(id, None, None, Some(r))?;
+            chatgpt_fence::record_switch(&state.db, id, r)?;
         }
     } else {
         // Remembered so the next agent process for this session reselects it.
@@ -3765,6 +4186,14 @@ async fn code_set_agent_local(state: &AppState, id: &str, agent: &str, model_ref
     let kind = code::agents::AgentKind::parse(agent).ok_or_else(|| anyhow::anyhow!("unknown coding agent {agent}"))?;
     let session = state.db.get_code_session(id)?.ok_or_else(|| anyhow::anyhow!("code session not found"))?;
     teams::validate_worker_agent_change(&state.data_dir, id, agent, model_ref)?;
+    let _admitted = if model_ref.is_some_and(|r| chatgpt_fence::model_is_chatgpt(&state.db, r)) {
+        Some(chatgpt_fence::try_admission(id).map_err(|e| anyhow::anyhow!(e))?)
+    } else {
+        None
+    };
+    if let Some(why) = model_ref.and_then(|r| chatgpt_fence::refuse_switch(&state.db, &state.data_dir, id, r, state.code.is_busy(id))) {
+        anyhow::bail!(why);
+    }
     if session.agent == agent {
         return Ok(());
     }
@@ -3789,6 +4218,7 @@ async fn code_set_agent_local(state: &AppState, id: &str, agent: &str, model_ref
         && let Some(m) = model_ref
     {
         state.db.update_code_session(id, None, None, Some(m))?;
+        chatgpt_fence::record_switch(&state.db, id, m)?;
     }
     Ok(())
 }
@@ -3854,6 +4284,9 @@ async fn code_set_permission_mode(state: &AppState, id: String, mode: String) ->
 /// previous mode is put back. A failed switch to Ask therefore never leaves Codex writing under
 /// an Ask session.
 async fn set_permission_mode_local(state: &AppState, id: &str, mode: &str) -> anyhow::Result<()> {
+    if scheduler::is_unattended(&state.db, id) {
+        anyhow::bail!("this session is running a scheduled task; change its mode after the run ends");
+    }
     // G1: always-approve is refused for every worker-seat member (running or not). A session
     // that is already always-approve when it would become a worker is refused at attach/dispatch
     // (membership refused — not downgraded).
@@ -3941,13 +4374,79 @@ async fn code_fork(state: &AppState, id: String, ordinal: Option<usize>, preview
         let new_id = made["id"].as_str().ok_or_else(|| CmdError("the host returned no session".into()))?;
         return wait_for_session_row(state, new_id, &host).await;
     }
-    Ok(code_fork_local(state, &id, ordinal, preview).await?)
+    Ok(code_fork_local(state, &id, ordinal, preview, false).await?)
 }
 
-async fn code_fork_local(state: &AppState, id: &str, ordinal: Option<usize>, preview: String) -> anyhow::Result<CodeSession> {
+/// Data dirs whose forks a test answers itself (no agent runs in tests to copy a conversation). Keyed by the state's
+/// own data dir, never process-wide: tests run in parallel threads in one process.
+#[cfg(test)]
+static FAKE_FORK_DIRS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// While held, a fork in the state whose data dir is `data_dir` succeeds with a stand-in agent session id.
+#[cfg(test)]
+#[must_use = "the stand-in ends when this is dropped"]
+pub(crate) struct FakeFork(std::path::PathBuf);
+
+#[cfg(test)]
+pub(crate) fn fake_fork_in(data_dir: &std::path::Path) -> FakeFork {
+    FAKE_FORK_DIRS.lock().unwrap_or_else(|e| e.into_inner()).push(data_dir.to_path_buf());
+    FakeFork(data_dir.to_path_buf())
+}
+
+#[cfg(test)]
+impl Drop for FakeFork {
+    fn drop(&mut self) {
+        let mut dirs = FAKE_FORK_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = dirs.iter().position(|d| *d == self.0) {
+            dirs.remove(i);
+        }
+    }
+}
+
+/// Data dirs whose next `code.start` (or prompt delivery) waits for a test between the host's check and the act (tests):
+/// `(point, data dir, reached, release)`.
+#[cfg(test)]
+type Hold = (&'static str, std::path::PathBuf, std::sync::Arc<tokio::sync::Notify>, std::sync::Arc<tokio::sync::Notify>);
+#[cfg(test)]
+static HOLDS: std::sync::Mutex<Vec<Hold>> = std::sync::Mutex::new(Vec::new());
+
+/// Hold the next start (`"start"`) or prompt delivery (`"prompt"`) in `data_dir`'s state; returns `(reached, release)`.
+#[cfg(test)]
+pub(crate) fn hold_next_in(point: &'static str, data_dir: &std::path::Path) -> (std::sync::Arc<tokio::sync::Notify>, std::sync::Arc<tokio::sync::Notify>) {
+    let pair = (std::sync::Arc::new(tokio::sync::Notify::new()), std::sync::Arc::new(tokio::sync::Notify::new()));
+    HOLDS.lock().unwrap_or_else(|e| e.into_inner()).push((point, data_dir.to_path_buf(), pair.0.clone(), pair.1.clone()));
+    pair
+}
+
+#[cfg(test)]
+async fn hold_point(state: &AppState, point: &'static str) {
+    let hold = {
+        let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        holds.iter().position(|h| h.0 == point && h.1 == state.data_dir).map(|i| holds.remove(i))
+    };
+    if let Some((_, _, reached, release)) = hold {
+        reached.notify_one();
+        release.notified().await;
+    }
+}
+
+async fn fork_agent_session(state: &AppState, id: &str, ordinal: Option<usize>, preview: String) -> anyhow::Result<String> {
+    #[cfg(test)]
+    if FAKE_FORK_DIRS.lock().unwrap_or_else(|e| e.into_inner()).contains(&state.data_dir) {
+        return Ok("fake-forked-agent-session".to_owned());
+    }
+    state.code.fork(id, ordinal, preview).await
+}
+
+/// `limited`: the fork is for a phone limited to a scope. The agent it may fork is judged on the very row the new
+/// session is created from (one snapshot), so an agent switched meanwhile can't be forked into.
+async fn code_fork_local(state: &AppState, id: &str, ordinal: Option<usize>, preview: String, limited: bool) -> anyhow::Result<CodeSession> {
     ensure_local_host(state, id)?;
     let src = state.db.get_code_session(id)?.ok_or_else(|| anyhow::anyhow!("no session {id}"))?;
-    let agent_session = state.code.fork(id, ordinal, preview).await?;
+    if limited {
+        gateway::limited_agent_allowed(&state.db, Some(&src.agent))?;
+    }
+    let agent_session = fork_agent_session(state, id, ordinal, preview).await?;
     let s = state.db.create_code_session(&src.cwd, src.model_ref.as_deref(), &src.agent, &src.permission_mode)?;
     state.db.update_code_session(&s.id, Some(&agent_session), None, None)?;
     if let Some(m) = &src.agent_model {
@@ -3962,51 +4461,48 @@ async fn code_usage(state: &AppState, id: String) -> CmdResult<usage::UsageView>
     Ok(state.db.code_usage(&id)?.view())
 }
 
-/// Answer a permission request; `id` (the session) routes it to the node running the agent.
+/// Answer a permission request; `id` (the session) routes it to the node running the agent and must
+/// own the request. It is required: leaving it out would skip the binding the mesh answer has
+/// (pb-20261202-19), so the window and a browser both name their session.
 async fn code_permission_respond(
     state: &AppState,
     request_id: String,
     option_id: Option<String>,
     id: Option<String>,
 ) -> CmdResult<()> {
-    if state.code.is_local_human_confirmation(&request_id)
-        && let Some(sid) = id.as_deref()
-        && remote_host(state, sid)?.is_some()
-    {
+    let id = id.ok_or_else(|| CmdError("an answer must name its session".into()))?;
+    let sid = id.as_str();
+    if state.code.is_local_human_confirmation(&request_id) && remote_host(state, sid)?.is_some() {
         return Err(CmdError(
             "this confirmation must be answered on its local host".into(),
         ));
     }
-    if let Some(ref sid) = id
-        && let Some(host) = remote_host(state, sid)?
-    {
+    if let Some(host) = remote_host(state, sid)? {
         // The host checks the session owns the request.
         let params = serde_json::json!({ "id": sid, "requestId": request_id, "optionId": option_id });
         state.mesh.rpc(&host, "code.permission", params).await?;
         return Ok(());
     }
-    state
-        .code
-        .respond_permission(&request_id, option_id, id.as_deref())?;
+    state.code.respond_permission(&request_id, option_id, sid, code::Answerer::Local)?;
     Ok(())
 }
 
-/// Answer a question card. The card stays up until this arrives.
+/// Answer a question card. The card stays up until this arrives. `id` (the session) is required and
+/// must own the card, as for `code_permission_respond`.
 async fn code_question_respond(
     state: &AppState,
     request_id: String,
     answers: serde_json::Value,
     id: Option<String>,
 ) -> CmdResult<()> {
-    if let Some(ref id) = id
-        && let Some(host) = remote_host(state, id)?
-    {
+    let id = id.ok_or_else(|| CmdError("an answer must name its session".into()))?;
+    if let Some(host) = remote_host(state, &id)? {
         // The host checks the session owns the card.
         let params = serde_json::json!({ "id": id, "requestId": request_id, "answers": answers });
         state.mesh.rpc(&host, "code.question", params).await?;
         return Ok(());
     }
-    state.code.respond_question(&request_id, answers, id.as_deref())?;
+    state.code.respond_question(&request_id, answers, &id)?;
     Ok(())
 }
 
@@ -4034,6 +4530,11 @@ fn local_commits(cwd: &str) -> Vec<String> {
 /// Host side: package a session for another node (`kind` = handoff).
 async fn package_local(state: &AppState, id: &str, kind: &str, have: Vec<String>) -> anyhow::Result<serde_json::Value> {
     ensure_local_host(state, id)?;
+    // The host is the only computer that knows about the run (scheduled runs are never synced), so a peer's
+    // move of an open run is refused here, before anything is stopped or copied.
+    if scheduler::is_unattended(&state.db, id) {
+        anyhow::bail!("this session is running a scheduled task; move it after the run ends");
+    }
     teams::refuse_worker_handoff(state, id)?;
     // Older computers asked for `checkpoint` packages after every turn; the workspace is only copied on a move.
     if kind != "handoff" {
@@ -4171,6 +4672,9 @@ fn finish_takeover(state: &AppState, s: &CodeSession, cwd: &str, agent_restored:
 
 /// Move a session to `target` (any node, this one included), into folder `cwd` there.
 async fn code_move(state: &AppState, id: String, target: String, cwd: String) -> CmdResult<Option<String>> {
+    if scheduler::is_unattended(&state.db, &id) {
+        return Err(CmdError("this session is running a scheduled task; move it after the run ends".into()));
+    }
     let cwd = cwd.trim().to_owned();
     if cwd.is_empty() {
         return Err(CmdError("choose a folder on the target computer".into()));
@@ -4223,12 +4727,31 @@ fn param<'a>(p: &'a serde_json::Value, k: &str) -> anyhow::Result<&'a str> {
 
 #[async_trait::async_trait]
 impl mesh::RpcHandler for MeshRpc {
-    async fn call(&self, from: String, method: String, p: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    async fn call(&self, from: String, method: String, mut p: serde_json::Value) -> anyhow::Result<serde_json::Value> {
         use serde_json::{Value, json};
         let state = &self.state;
+        // The scheduler's origin (`scheduled:<task>:<run>`) is its own and exists only inside this process. A call from
+        // another computer that carries it, in `origin` or as its own name, is refused here, before anything reads that
+        // origin (the prompt arm would pass it on as the sender's, and a prompt under it with a run's real ids would
+        // pass for the scheduler's while that run is open). Noted on the session's open run.
+        if p["origin"].as_str().is_some_and(|o| o.starts_with("scheduled:")) || from.starts_with("scheduled:") {
+            if let Some(id) = p["id"].as_str() {
+                scheduler::note_forged_origin(&state.db, id);
+            }
+            anyhow::bail!("a scheduled run's origin cannot come from another computer");
+        }
+        // A call a gateway passed on for a scoped phone is re-checked here, against both the scope the
+        // gateway attested and the phone's own trusted record (R1). Calls with no phone origin pass. A
+        // folder-making call goes on with the real folder the check resolved, not the text it named.
+        if method.starts_with("code.") || matches!(method.as_str(), "host.info" | "fs.dirs") {
+            gateway::host_gate_canonical(&state.db, &method, &mut p)?;
+        }
         let id = || param(&p, "id").map(str::to_owned);
         match method.as_str() {
-            "code.start" => code_start_local(state, id()?).await.map(|_| Value::Null),
+            "code.start" => {
+                let limited = gateway::origin_is_limited(&state.db, &p)?;
+                code_start_as(state, id()?, limited).await.map(|_| Value::Null)
+            }
             "code.is_running" => Ok(json!(state.code.is_running(&id()?))),
             "code.attach" if p["catchUp"] == true => Ok(code_attach_catch_up(state, &id()?, p["history"] == true)),
             "code.history" => {
@@ -4267,7 +4790,8 @@ impl mesh::RpcHandler for MeshRpc {
                 let origin = p["origin"].as_str().map(str::to_owned).unwrap_or(from);
                 let prompt_id = p["promptId"].as_str().map(str::to_owned);
                 let force = p["force"].as_bool().unwrap_or(false);
-                code_prompt_local(state, id()?, text, atts, mentions, origin, prompt_id, force)
+                let limited = gateway::origin_is_limited(&state.db, &p)?;
+                code_prompt_as(state, id()?, text, atts, mentions, origin, prompt_id, force, limited)
                     .await
                     .map(|_| Value::Null)
             }
@@ -4354,24 +4878,28 @@ impl mesh::RpcHandler for MeshRpc {
             "code.fork" => {
                 let ordinal = p["ordinal"].as_u64().map(|o| o as usize);
                 let preview = p["preview"].as_str().unwrap_or_default().to_owned();
-                code_fork_local(state, &id()?, ordinal, preview).await.map(|s| json!(s))
+                // A fork keeps the source's agent, so a limited phone may fork only what it could start.
+                let limited = gateway::origin_is_limited(&state.db, &p)?;
+                let forked = code_fork_local(state, &id()?, ordinal, preview, limited).await?;
+                // A fork a phone asked for is the phone's (`own` drives only what it owns).
+                if let Some(origin) = p["origin"].as_str() {
+                    state.db.set_code_session_owner(&forked.id, &gateway::owner_key(origin))?;
+                }
+                Ok(json!(forked))
             }
             "code.permission" => {
                 // The answer names its session and must match the request's (mismatch or no id:
                 // error, the request stays pending). A session id is no proof of being the local
-                // human, so those confirmations stay unanswerable from here.
-                let request_id = param(&p, "requestId")?;
-                if state.code.is_local_human_confirmation(request_id) {
-                    anyhow::bail!("this confirmation must be answered on its local host");
-                }
+                // human, so `respond_permission` refuses those confirmations for a mesh answer, under
+                // its own lock.
                 let opt = p["optionId"].as_str().map(str::to_owned);
-                state.code.respond_permission(request_id, opt, Some(&id()?))?;
+                state.code.respond_permission(param(&p, "requestId")?, opt, &id()?, code::Answerer::Mesh)?;
                 Ok(Value::Null)
             }
             "code.question" => {
                 // The answer names its session and must match the card's (mismatch or no id:
                 // error, the card stays).
-                state.code.respond_question(param(&p, "requestId")?, p["answers"].clone(), Some(&id()?))?;
+                state.code.respond_question(param(&p, "requestId")?, p["answers"].clone(), &id()?)?;
                 Ok(Value::Null)
             }
             "code.auto_title" => Ok(json!(code_auto_title_local(state, &id()?).await?)),
@@ -4390,6 +4918,10 @@ impl mesh::RpcHandler for MeshRpc {
                 Ok(json!(url))
             }
             "chat.cancel" => {
+                // Passed on for a phone: the host re-checks it like the turn it cancels.
+                if p["origin"].is_string() {
+                    gateway::host_gate(&state.db, "remote.chat_cancel", &p)?;
+                }
                 state.chat.cancel(param(&p, "conversationId")?);
                 Ok(Value::Null)
             }
@@ -4463,17 +4995,24 @@ impl mesh::RpcHandler for MeshRpc {
                 Ok(json!(note))
             }
             // Starting a session here for a phone, through its gateway.
-            "code.new_options" => gateway::new_session_options_local(state).await,
+            "code.new_options" => {
+                let roots = gateway::host_root_sets(&state.db, &p)?;
+                gateway::new_session_options_local(state, &roots).await
+            }
             "host.info" => Ok(gateway::host_info_local()),
             // A gateway whose link to this node was down: what the list shows for our sessions.
             "code.live" => gateway::live_hosted_here(state),
             // A gateway building `remote.session_status`: the status records of our sessions.
             "session.status" => session_status::hosted_records(state),
             "code.create" => gateway::create_local(state, &p).map(|s| json!(s)),
-            "fs.dirs" => gateway::list_dirs_local(p["path"].as_str()),
+            "fs.dirs" => gateway::list_dirs_local(p["path"].as_str(), &gateway::host_root_sets(&state.db, &p)?),
             // Phase 2: a gateway relays a share fetch HERE (the owning node). Only the opaque
             // token is accepted; expiry/revocation are enforced on this node, never the gateway.
-            "share.get" => Ok(json!(shares::fetch_local(&state.shares, param(&p, "token")?).await)),
+            "share.get" => {
+                // Relayed for a phone: this computer judges whether that phone may be given a share (the gateway named it).
+                gateway::host_gate(&state.db, "remote.share_get", &p)?;
+                Ok(json!(shares::fetch_local(&state.shares, param(&p, "token")?).await))
+            }
             m if m.starts_with("remote.") => gateway::call(state, &from, m, &p).await,
             other => anyhow::bail!("unknown request {other}"),
         }
@@ -4799,8 +5338,8 @@ fn only_the_overlay_identifier_is_scoped_away_from_the_live_folder() {
 #[cfg(test)]
 #[test]
 fn opening_a_state_on_a_non_default_folder_sets_the_keychain_scope() {
-    let dir = std::env::temp_dir().join(format!("pb-scope-open-{}", db::new_id()));
-    let state = open_state(dir.clone(), std::sync::Arc::new(|_: &str, _: serde_json::Value| {})).unwrap();
+    let dir = crate::test_support::TestDir::new("pb", "scope-open");
+    let state = open_state(dir.to_path_buf(), std::sync::Arc::new(|_: &str, _: serde_json::Value| {})).unwrap();
     assert!(matches!(providers::keyring_scope_for_tests(), Some(Some(_))), "{:?}", providers::keyring_scope_for_tests());
     drop(state);
     let _ = std::fs::remove_dir_all(dir);
@@ -5098,8 +5637,9 @@ pub fn open_state(data_dir: PathBuf, emit: mesh::node::UiSink) -> anyhow::Result
 /// patchbayd) holds it; a desktop app then attaches to a daemon that holds it (see ipc.rs).
 pub fn lock_data_dir(data_dir: &std::path::Path) -> anyhow::Result<bool> {
     use anyhow::Context as _;
-    std::fs::create_dir_all(data_dir)?;
-    let lock = std::fs::File::create(data_dir.join("instance.lock"))?;
+    // 0700: the socket and the tokens in it are for this user (pb-20261201-04 F1).
+    owner_file::private_dir(data_dir)?;
+    let lock = owner_file::open_lock(&data_dir.join("instance.lock"))?;
     match lock.try_lock() {
         Ok(()) => {
             std::mem::forget(lock);
@@ -5119,9 +5659,12 @@ pub fn data_dir_busy(data_dir: &std::path::Path) -> String {
 pub fn open_locked_state(data_dir: PathBuf, emit: mesh::node::UiSink) -> anyhow::Result<AppState> {
     let db = Arc::new(Db::open(&data_dir.join("patchbay.sqlite"))?);
     providers::set_keyring_scope(mesh::keys::data_dir_scope(&data_dir))?;
-    // Tests open many states against the real keychain; the copy has its own tests with a fake one.
+    // The migration and the copy have their own tests with a fake keychain.
     #[cfg(not(test))]
-    providers::copy_unscoped_keys(&db);
+    {
+        providers::migrate_to_vault(&db);
+        providers::copy_unscoped_keys(&db);
+    }
     let keys = Arc::new(mesh::keys::OsKeyStore::new(&data_dir));
     let mesh = Mesh::new(db.clone(), data_dir.clone(), keys)?;
     let mcp_log_path = data_dir.join("logs").join("agent-messaging-mcp.log");
@@ -5141,6 +5684,9 @@ pub fn open_locked_state(data_dir: PathBuf, emit: mesh::node::UiSink) -> anyhow:
     if mesh.is_member() {
         api::spawn(async move { mesh.start() });
     }
+    // Not in tests: they open many states, and the indexer has its own.
+    #[cfg(not(test))]
+    transcript_search::spawn(state.db.clone());
     let sweeper = state.clone();
     api::spawn(async move {
         loop {
@@ -5215,6 +5761,9 @@ impl AppState {
 }
 
 pub fn init_tracing() {
+    // A panic leaves a record in `<data dir>/logs/panic.log` even when the process aborts
+    // from it (see `panic_log`); each entry point sets the data dir once it knows it.
+    panic_log::install();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("PATCHBAY_LOG").unwrap_or_else(|_| "info".into()),

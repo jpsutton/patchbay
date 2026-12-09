@@ -186,7 +186,11 @@ returned and you must call WebFetch again with it."
         for (i, b) in mc.system_prefix.iter().enumerate() {
             req.system.insert(i, b.clone());
         }
-        match mc.client.complete_text(&req, &ctx.cancel).await {
+        let client = match mc.background() {
+            Ok(c) => c,
+            Err(e) => return ToolOutput::error(e),
+        };
+        match client.complete_text(&req, &ctx.cancel).await {
             Ok(answer) => {
                 let mut out = ToolOutput::text(answer);
                 out.raw = raw;
@@ -348,14 +352,11 @@ pub async fn brave_search(key: &str, input: &Value, cancel: &CancellationToken, 
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
-        let detail = serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|v| v["error"]["detail"].as_str().or(v["error"]["message"].as_str()).map(str::to_owned))
-            .unwrap_or_else(|| text.chars().take(200).collect());
+        let detail = patchbay_llm::errbody::detail(&text);
         return Err(match status.as_u16() {
-            401 | 403 | 422 => format!("Brave Search refused the API key ({status}). Check it in Settings. {detail}"),
-            429 => format!("Brave Search rate limit reached. Wait a moment, or check your plan. {detail}"),
-            _ => format!("Brave Search failed ({status}). {detail}"),
+            401 | 403 | 422 => format!("Brave Search refused the API key ({status}). Check it in Settings.{detail}"),
+            429 => format!("Brave Search rate limit reached. Wait a moment, or check your plan.{detail}"),
+            _ => format!("Brave Search failed ({status}).{detail}"),
         });
     }
     match resp.json::<Value>().await {

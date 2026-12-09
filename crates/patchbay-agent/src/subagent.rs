@@ -397,6 +397,7 @@ pub async fn run(parent: &Arc<Session>, agent: &Arc<SubAgent>, cancel: &Cancella
             (st.model_id.clone(), st.messages.clone())
         };
         let mc = parent.model_client(&model_id).await?;
+        let client = mc.background()?;
         let mut system = mc.system_prefix.clone();
         system.extend(agent.system.clone());
         let mut request = Request {
@@ -409,7 +410,7 @@ pub async fn run(parent: &Arc<Session>, agent: &Arc<SubAgent>, cancel: &Cancella
         turn::use_native_search(parent.host.as_ref(), &model_id, &agent.registry, &mut request);
         live.step();
         live.set("waiting for the model");
-        let response = match mc.client.complete(&request, cancel, |_| live.touch()).await {
+        let response = match client.complete(&request, cancel, |_| live.touch()).await {
             Ok(r) => r,
             Err(e) if e.cancelled => return Err("stopped".into()),
             Err(e) => return Err(format!("the subagent failed: {e}")),
@@ -609,7 +610,8 @@ mod tests {
         assert!(a.report(None).is_none() && a.report(Some("agent_1")).is_none());
         assert!(a.stalled_note(Prompts::new(false)).is_none());
         assert!(!a.stop("agent_1") && a.status().is_empty());
-        let path = std::env::temp_dir().join(format!("pb-status-{}", uuid::Uuid::new_v4())).join("status.json");
+        let dir = crate::test_dir::TestDir::new("status");
+        let path = dir.join("status.json");
         a.write_status(&path);
         assert!(!path.exists(), "no agents, no file");
     }
@@ -634,7 +636,7 @@ mod tests {
 
     #[test]
     fn worktrees_isolate_edits_and_clean_up() {
-        let base = std::env::temp_dir().join(format!("pb-wt-{}", uuid::Uuid::new_v4()));
+        let base = crate::test_dir::TestDir::new("wt");
         let repo = base.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let run = |args: &[&str]| git(&repo, args).unwrap();

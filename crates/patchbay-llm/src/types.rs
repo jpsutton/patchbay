@@ -1,5 +1,6 @@
 //! The neutral conversation model shared by every wire format.
 
+use crate::errbody;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -394,54 +395,122 @@ pub struct Error {
     pub cancelled: bool,
     /// The server's `Retry-After`, in seconds: it knows when the limit resets, a backoff only guesses.
     pub retry_after: Option<u64>,
+    /// What the server's own text said that a caller acts on, read before the words were dropped.
+    pub hints: Hints,
+}
+
+/// The recoveries the text of a server's error asks for (read from the raw text in
+/// [`Error::from_response`]). Independent: one text can say both, and each caller takes its own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Hints {
+    /// Cloud Code wants a project id: look it up and ask again.
+    pub project_required: bool,
+    /// The model cannot do adaptive thinking: ask again with a token budget.
+    pub adaptive_refused: bool,
+}
+
+/// The `code` an error carries once its HTTP status and text say the prompt did not fit.
+pub const CONTEXT_OVERFLOW_CODE: &str = "context_length_exceeded";
+
+const GROK_HINT: &str = " (the plan's usage is used up, or this account has no Grok subscription)";
+
+/// Grok's proxy answers a spent plan, or an account without one, with a bare 403.
+fn grok_hint(status: u16, raw: &str) -> &'static str {
+    if status == 403 && raw.contains("active Grok subscription") { GROK_HINT } else { "" }
+}
+
+/// The recovery an error's own text asks for (a stream error has no status: only the status-free one applies).
+pub(crate) fn hints(status: Option<u16>, raw: &str) -> Hints {
+    let lower = raw.to_ascii_lowercase();
+    Hints {
+        project_required: matches!(status, Some(400 | 403))
+            && lower.contains("project")
+            && ["required", "missing", "provide"].iter().any(|w| lower.contains(w)),
+        adaptive_refused: crate::wire::anthropic::refuses_adaptive(raw),
+    }
+}
+
+/// Whether a 400/413 answer says the prompt did not fit: the provider's phrases, read from its own text.
+fn says_overflow(status: u16, raw: &str) -> bool {
+    if status != 400 && status != 413 {
+        return false;
+    }
+    let lower = raw.to_ascii_lowercase();
+    const PHRASES: &[&str] = &[
+        "context_length_exceeded",
+        "prompt is too long",
+        "maximum context length",
+        "context length exceeded",
+        "context window exceeded",
+        "input is too long",
+        "exceeds context length",
+        // llama.cpp's server: "the request exceeds the available context size, try increasing it".
+        "exceeds the available context size",
+        "exceed_context_size_error",
+        // Gufo and other local servers answer an oversized prompt with a 413.
+        "prompt too large",
+        "prompt is too large",
+    ];
+    PHRASES.iter().any(|p| lower.contains(p))
 }
 
 impl Error {
     pub fn new(message: impl Into<String>) -> Self {
-        Error { message: message.into(), status: None, code: None, retryable: false, cancelled: false, retry_after: None }
+        Error { message: message.into(), status: None, code: None, retryable: false, cancelled: false, retry_after: None, hints: Hints::default() }
     }
 
     pub fn cancelled() -> Self {
-        Error { message: "cancelled".into(), status: None, code: None, retryable: false, cancelled: true, retry_after: None }
+        Error { message: "cancelled".into(), status: None, code: None, retryable: false, cancelled: true, retry_after: None, hints: Hints::default() }
     }
 
+    /// An HTTP error whose `message` is our own text or a provider's, taken as it is. What a server
+    /// answered goes through [`Error::from_response`], which never keeps its words.
     pub fn http(status: u16, message: impl Into<String>) -> Self {
         let mut message: String = message.into();
-        // Grok's proxy answers a spent plan, or an account without one, with a bare 403.
-        if status == 403 && message.contains("active Grok subscription") {
-            message.push_str(" (the plan's usage is used up, or this account has no Grok subscription)");
-        }
+        let code = says_overflow(status, &message).then(|| CONTEXT_OVERFLOW_CODE.to_owned());
+        message.push_str(grok_hint(status, &message));
         Error {
             message,
             status: Some(status),
-            code: None,
+            code,
             retryable: matches!(status, 408 | 409 | 425 | 429) || status >= 500,
             cancelled: false,
-            retry_after: None,
+            retry_after: None, hints: Hints::default(),
         }
     }
 
-    /// Whether an API error indicates provider context overflow / prompt-too-long.
-    /// Strictly gates on HTTP 400 or 413 and specific provider phrases / error code.
+    /// The error for a server's answer `status` with `body` (`raw` is the human text it carries, and
+    /// `server_code` the code it named), classified here from the RAW text and then reduced: the
+    /// message keeps only what [`errbody`] allows (the status, and a documented code or type), so a
+    /// credential the server echoed reaches no chat error, request log or synced row. Overflow (a
+    /// `code`), the Grok hint and `retryable` are read before the words are dropped; the caller reads
+    /// `Retry-After` and the retry phrases from the same raw text. `PATCHBAY_DEBUG_ERROR_BODIES=1`
+    /// keeps the raw (clipped) body in the message.
+    pub fn from_response(status: u16, server_code: Option<&str>, raw: &str, body: &str) -> Self {
+        Self::from_response_with(status, server_code, raw, body, errbody::debug())
+    }
+
+    /// [`Error::from_response`] with the debug flag given (it is read once per process, so tests pass it).
+    pub fn from_response_with(status: u16, server_code: Option<&str>, raw: &str, body: &str, debug: bool) -> Self {
+        let mut e = Error::http(status, raw);
+        // llama.cpp names the overflow in the error's `type`, not its message or code.
+        if e.code.is_none() && status == 400 && body.contains("exceed_context_size_error") {
+            e.code = Some(CONTEXT_OVERFLOW_CODE.to_owned());
+        }
+        e.hints = hints(Some(status), raw);
+        // Overflow read from the provider's words (it named no code) is still said, in our own words.
+        let overflow = if e.is_context_overflow() { " (the prompt did not fit the model's context window)" } else { "" };
+        e.message = format!("error response{}{overflow}{}", errbody::detail_with(body, debug), grok_hint(status, raw));
+        if e.code.is_none() {
+            e.code = server_code.and_then(errbody::known_code);
+        }
+        e
+    }
+
+    /// Whether an API error says the prompt did not fit (provider context overflow). Gates on HTTP 400
+    /// or 413 and a code set at construction, from the provider's code or its phrases.
     pub fn is_context_overflow(&self) -> bool {
-        let Some(status) = self.status else { return false };
-        if status != 400 && status != 413 {
-            return false;
-        }
-        if self.code.as_deref() == Some("context_length_exceeded") {
-            return true;
-        }
-        let lower = self.message.to_ascii_lowercase();
-        const PHRASES: &[&str] = &[
-            "context_length_exceeded",
-            "prompt is too long",
-            "maximum context length",
-            "context length exceeded",
-            "context window exceeded",
-            "input is too long",
-            "exceeds context length",
-        ];
-        PHRASES.iter().any(|p| lower.contains(p))
+        matches!(self.status, Some(400 | 413)) && self.code.as_deref() == Some(CONTEXT_OVERFLOW_CODE)
     }
 }
 
@@ -459,6 +528,50 @@ mod tests {
         assert_eq!(Error::http(403, "forbidden").message, "forbidden");
     }
 
+    /// pb-20261203-17: a server's answer keeps its status and a documented code or type, never its words;
+    /// what the words said (overflow, the Grok hint) is read before they are dropped.
+    #[test]
+    fn a_response_keeps_its_status_and_a_known_code_never_its_words() {
+        let raw = "bad key sk-ant-ECHOED; prompt is too long";
+        let echo = r#"{"error":{"message":"bad key sk-ant-ECHOED; prompt is too long","code":"violet_river","type":"invalid_request_error"}}"#;
+        let e = Error::from_response_with(400, Some("violet_river"), raw, echo, false);
+        assert_eq!(e.to_string(), "error response (type invalid_request_error) (the prompt did not fit the model's context window) (HTTP 400)");
+        assert!(!format!("{e:?}").contains("ECHOED") && !format!("{e:?}").contains("violet_river"), "{e:?}");
+        assert!(e.is_context_overflow(), "read from the phrase before the words were dropped");
+        assert_eq!(e.code.as_deref(), Some(CONTEXT_OVERFLOW_CODE));
+
+        // The server's own documented code is kept, and says overflow too.
+        let by_code = r#"{"error":{"message":"ECHOED","code":"context_length_exceeded"}}"#;
+        let e = Error::from_response_with(400, Some("context_length_exceeded"), "ECHOED", by_code, false);
+        assert!(e.is_context_overflow() && !e.to_string().contains("ECHOED"), "{e}");
+        // A code that is not documented is dropped, and then there is no overflow to read.
+        let e = Error::from_response_with(400, Some("violet_river"), "ECHOED", r#"{"error":{"code":"violet_river"}}"#, false);
+        assert_eq!((e.code.clone(), e.is_context_overflow()), (None, false));
+        // Not a 400/413: never overflow, whatever it says.
+        assert!(!Error::from_response_with(429, None, raw, echo, false).is_context_overflow());
+        // The recoveries the text asks for are read before it is dropped.
+        let p = Error::from_response_with(403, None, "Cloud Code: a project is required KSECRET", "{}", false);
+        assert_eq!((p.hints, p.message.contains("KSECRET")), (Hints { project_required: true, adaptive_refused: false }, false));
+        let a = Error::from_response_with(400, None, "adaptive thinking is not supported on this model KSECRET", "{}", false);
+        assert_eq!((a.hints, a.message.contains("KSECRET")), (Hints { project_required: false, adaptive_refused: true }, false));
+        assert_eq!(Error::from_response_with(401, None, "a project is required", "{}", false).hints, Hints::default(), "only on 400/403");
+        assert_eq!(Error::from_response_with(400, None, "nothing special", "{}", false).hints, Hints::default());
+        // One text can say both: each recovery is judged on its own.
+        let both = Error::from_response_with(400, None, "the project field is required; adaptive thinking is not supported", "{}", false);
+        assert_eq!(both.hints, Hints { project_required: true, adaptive_refused: true });
+        // An overflow the provider only worded (no code) is still named in the message, in our words.
+        let worded = Error::from_response_with(400, None, "KSECRET: prompt is too long", r#"{"error":{"message":"KSECRET: prompt is too long"}}"#, false);
+        assert!(worded.is_context_overflow() && worded.to_string().contains("did not fit") && !worded.to_string().contains("KSECRET"), "{worded}");
+        // The Grok hint is ours, added after the words are dropped.
+        let g = Error::from_response_with(403, None, "no active Grok subscription ECHOED", "no active Grok subscription ECHOED", false);
+        assert!(g.message.contains("usage is used up") && !g.message.contains("ECHOED"), "{}", g.message);
+        // Retryable is read from the status as before.
+        assert!(Error::from_response_with(429, None, "x", "{}", false).retryable);
+        // Only the debug flag brings the body back.
+        let d = Error::from_response_with(401, None, "ECHOED", r#"{"error":{"message":"ECHOED"}}"#, true);
+        assert!(d.message.contains("ECHOED"), "{}", d.message);
+    }
+
     #[test]
     fn context_overflow_error_classification() {
         // Positives: HTTP 400 or 413 + code context_length_exceeded or specific phrases.
@@ -474,6 +587,8 @@ mod tests {
             "context window exceeded",
             "Input is too long for this model",
             "message exceeds context length",
+            "the request exceeds the available context size, try increasing it",
+            "Request or prompt too large",
         ] {
             assert!(Error::http(400, phrase).is_context_overflow(), "{phrase}");
             assert!(Error::http(413, phrase).is_context_overflow(), "{phrase} (413)");
@@ -498,6 +613,11 @@ mod tests {
         assert!(!Error::http(404, "context_length_exceeded").is_context_overflow());
         assert!(!Error::http(500, "context window exceeded").is_context_overflow());
         assert!(!Error::new("prompt is too long").is_context_overflow()); // status: None
+
+        // llama.cpp names the overflow only in the error's type.
+        let llama = r#"{"error":{"code":400,"message":"ECHOED","type":"exceed_context_size_error","n_prompt_tokens":300000,"n_ctx":262144}}"#;
+        assert!(Error::from_response_with(400, None, "ECHOED", llama, false).is_context_overflow());
+        assert!(!Error::from_response_with(500, None, "ECHOED", llama, false).is_context_overflow());
     }
 
     #[test]

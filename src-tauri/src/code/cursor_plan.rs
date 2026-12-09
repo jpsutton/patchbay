@@ -544,7 +544,11 @@ fn agent_status(cursor_agent: Option<&Path>) -> Option<Value> {
     let mut cmd = Command::new(program);
     cmd.args(["status", "--format", "json"]).no_window();
     #[cfg(test)]
-    crate::test_support::isolate_std(&mut cmd);
+    {
+        let shown: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        crate::test_support::gate_probe(cmd.get_program().as_ref(), &shown).ok()?;
+        crate::test_support::isolate_std(&mut cmd);
+    }
     let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
@@ -596,7 +600,11 @@ async fn dashboard_post(client: &reqwest::Client, auth: &CursorAuth, url: &str) 
     let status = resp.status();
     let body: Value = resp.json().await?;
     if !status.is_success() {
-        return Err(anyhow!("Cursor dashboard HTTP {status} ({url}): {body}"));
+        return Err(anyhow!(
+            "Cursor dashboard HTTP {status} ({}){}",
+            crate::providers::url_for_errors(url),
+            patchbay_llm::errbody::detail(&body.to_string())
+        ));
     }
     Ok(body)
 }
@@ -653,6 +661,21 @@ mod tests {
         }
     }
 
+    /// The dashboard error names the status and the short code, not the body (pb-20261202-21), and
+    /// not the raw URL either; the debug flag puts the body back.
+    #[tokio::test]
+    async fn the_dashboard_error_hides_the_body_unless_the_debug_flag_is_on() {
+        let auth = CursorAuth { access_token: "TSECRET".into(), account_id: "a".into(), email: None };
+        let base = crate::test_support::error_server(401, r#"{"code":"unauthenticated","message":"token TSECRET-ECHOED"}"#).await;
+        let e = format!("{:#}", dashboard_post(&dashboard_client().unwrap(), &auth, &format!("{base}/usage")).await.unwrap_err());
+        if crate::test_support::error_bodies_debug_on() {
+            assert!(e.contains("TSECRET-ECHOED"), "flag on: {e}");
+        } else {
+            assert!(e.contains("401") && e.contains("code unauthenticated") && !e.contains("ECHOED"), "{e}");
+            crate::test_support::with_error_bodies_debug("code::cursor_plan::tests::the_dashboard_error_hides_the_body_unless_the_debug_flag_is_on");
+        }
+    }
+
     /// Every account-id form `identity` can produce without running `cursor-agent` passes the sender gate
     /// (the `userId` form comes from `cursor-agent status` and is covered by the id table in the mesh
     /// tests): JWT `sub`, JWT email, the email hint, and the last-resort token fingerprint.
@@ -660,6 +683,8 @@ mod tests {
     fn every_identity_form_passes_the_sender_gate() {
         use base64::Engine as _;
         let gone = Path::new("/nonexistent/cursor-agent");
+        // `cursor-agent status` is a launch the test gate refuses (it is no fixture): the identity falls back as intended.
+        crate::test_support::expect_refusal("/nonexistent/cursor-agent");
         let jwt = |claims: &str| format!("h.{}.s", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims));
         let forms = [
             identity(Some(gone), &jwt(r#"{"sub":"user_01HXYZ","email":"a@b.c"}"#), None).0,
@@ -698,7 +723,7 @@ mod tests {
         if !crate::test_support::real_home_requested() {
             return;
         }
-        let dir = std::env::temp_dir().join(format!("pb-cursor-hatch-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "cursor-hatch");
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("cursor-agent");
         std::fs::write(&script, "#!/bin/sh\nprintf '%s' \"$HOME\" > \"$(dirname \"$0\")/home.txt\"\necho '{}'\n").unwrap();
@@ -717,7 +742,7 @@ mod tests {
         if crate::test_support::real_home_requested() {
             return;
         }
-        let dir = std::env::temp_dir().join(format!("pb-cursor-status-{}", crate::db::new_id()));
+        let dir = crate::test_support::TestDir::new("pb", "cursor-status");
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("cursor-agent");
         std::fs::write(&script, "#!/bin/sh\nprintf '%s' \"$HOME\" > \"$(dirname \"$0\")/home.txt\"\necho '{}'\n").unwrap();

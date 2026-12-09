@@ -11,6 +11,9 @@ import { ChipRows } from "./ChipSelect";
 import { ComposerFooterRow, footerItems } from "./ComposerFooter";
 import { focusables, trapTarget } from "../lib/focusTrap";
 import { isRemoteApp, isWeb } from "../lib/platform";
+import { dictationSupported } from "../lib/dictation";
+import { appendTranscript } from "../lib/dictationLog";
+import { DictationButton } from "./DictationButton";
 
 const MAX_ATTACHMENTS = 10;
 /** How long fetched slash commands are reused, and how soon an empty answer is asked again. */
@@ -637,6 +640,31 @@ export function Composer({
     ref.current?.focus();
   };
 
+  // Dictation (Android phone app): the transcript goes after what was typed before the press.
+  const textNow = useRef(text);
+  textNow.current = text;
+  const dictBase = useRef<string | null>(null);
+  const dictAutoSend = useStore((s) => s.prefs.dictationAutoSend);
+  const [sendTick, setSendTick] = useState(0);
+  const onTranscript = (heard: string, final: boolean, cancelled = false) => {
+    if (dictBase.current === null) dictBase.current = textNow.current;
+    if (cancelled) {
+      setText(dictBase.current);
+      dictBase.current = null;
+      return;
+    }
+    if (heard) setText(appendTranscript(dictBase.current, heard));
+    if (final) {
+      dictBase.current = null;
+      if (heard.trim() && dictAutoSend) setSendTick((n) => n + 1);
+      else ref.current?.focus();
+    }
+  };
+  useEffect(() => {
+    if (sendTick > 0) void submit();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sendTick]);
+
   const hasImage = atts.some((a) => a.kind === "image");
   const hasContent = !!text.trim() || atts.length > 0;
 
@@ -789,6 +817,7 @@ export function Composer({
         >
           <PaperclipIcon size={16} />
         </button>
+        {dictationSupported() && <DictationButton disabled={disabled} onTranscript={onTranscript} />}
         {(isRemoteApp() || isWeb()) && (
           <input
             ref={filesRef}

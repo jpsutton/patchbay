@@ -146,13 +146,14 @@ pub async fn keep_warm(session: &Arc<Session>, cancel: &CancellationToken) -> Re
         return Err("Nothing is cached yet.".into());
     }
     let mc = session.model_client(&model_id).await?;
+    let client = mc.background()?;
     let Some(ttl_secs) = mc.client.config.cache_ttl_secs() else {
         return Err("The prompt cache can only be refreshed on Anthropic models.".into());
     };
     messages.push(Message::user(ASK));
     let (_, request) = crate::turn::build_request(session, &mc, &model_id, mode, messages).await;
     let mut timer = ReqTimer::start();
-    let result = mc.client.complete(&request, cancel, |ev| timer.event(&ev)).await;
+    let result = client.complete(&request, cancel, |ev| timer.event(&ev)).await;
     session.store.append(&Entry::Req(timer.finish(&mc.client.config, Some("keepwarm"), &result)));
     let response = result.map_err(|e| if e.cancelled { "Cancelled.".to_owned() } else { format!("The refresh failed: {e}") })?;
     let usage = response.usage.unwrap_or_default();
