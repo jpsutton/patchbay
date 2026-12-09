@@ -1,0 +1,23 @@
+Architectures: arm64
+Codename: stable
+Components: main
+Date: Wed, 09 Dec 2026 03:05:52 +0000
+Label: Patchbay
+Origin: Patchbay
+Suite: stable
+MD5Sum:
+ 09411241eb8123e20740a53c9b90f6e0             4461 main/binary-arm64/Packages
+ 688be7542a1b2df8893935f4849cd5af             1643 main/binary-arm64/Packages.gz
+ b36877de06fc725cc34c82e75786df95             1632 main/binary-arm64/Packages.xz
+SHA1:
+ 3395bcbe9306515928c80eccc827ff81987dc522             4461 main/binary-arm64/Packages
+ f0b149c5fdea738c4f199580d399bbf875c899da             1643 main/binary-arm64/Packages.gz
+ 02158b3f74991a0216d2b563b9c64c8e7801698d             1632 main/binary-arm64/Packages.xz
+SHA256:
+ 80e669029bb79a416cb1b39cf6ae20234090107d2f8234e221f26b71c5329839             4461 main/binary-arm64/Packages
+ 66112bb993dc1f905755f9d48e10a3ab4db7d93eb608bfd1e83a1ae3de469c01             1643 main/binary-arm64/Packages.gz
+ 8188ab64b6ad4bffc4a2f0d49cf33a7bb819336c32dbb5658f6f72e9f0a1a900             1632 main/binary-arm64/Packages.xz
+SHA512:
+ 454b77fda5c9449f234c38178c66dbb659fc062c8b3a39d1d48564a84bef2cfc45893a38537dffb1a5e93d750d558b0e99320091d9b6a730f2545a188c443895             4461 main/binary-arm64/Packages
+ 217c48bdc892dd9a60c847e7df712853141befa82b576516e2c79db4f4d0d741a3ac511aeaeea73fbd4abc73a32870d4c254374032616b783e0c149b875acd81             1643 main/binary-arm64/Packages.gz
+ 6c468a1b3b0be1d9bfb5833bcd19eb3fb697eaccd41cf6f10ac6d0e10841d6bc0452229c9fa92fe1a0fa29ec431e07b728baf081e08a4b214ca5a8b70fc2a312             1632 main/binary-arm64/Packages.xz
