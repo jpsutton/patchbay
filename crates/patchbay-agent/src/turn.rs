@@ -29,6 +29,8 @@ pub(crate) const MAX_CUT_OFF_CONTINUES: usize = 3;
 /// Replies in a row that a hosted tool paused (Anthropic's `pause_turn`) that a turn picks up again
 /// before it stops. Each pause is one more stretch of server-side searching.
 pub(crate) const MAX_PAUSE_CONTINUES: usize = 5;
+/// Steps left in a turn when the model is first told how many remain.
+const STEP_WARNING: usize = 10;
 
 /// Whether the provider paused a reply to run a hosted tool longer (Anthropic's `pause_turn`). The
 /// reply is not an answer: the next request sends it back as it is, with no new user message, and
@@ -448,7 +450,9 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
         let mc = session.model_client(&model_id).await?;
         // Checked at the top so every way of going on (tool results, a cut-off reply, a Stop hook)
         // counts. The cap follows the model in use: a plan-guarded one has none unless set.
-        if step - round_start >= settings.limits.steps(mc.plan_guarded) {
+        let cap = settings.limits.steps(mc.plan_guarded);
+        let used = step - round_start;
+        if used >= cap {
             return Ok(TurnResult { stop_reason: "max_turn_requests", usage: totals });
         }
         let percent = mc
@@ -464,7 +468,16 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
             }
             session.text_chunk("agent_thought_chunk", &format!("Could not compact the conversation: {e}\n"));
         }
-        let messages = session.state.lock().await.messages.clone();
+        let mut messages = session.state.lock().await.messages.clone();
+        // Near the cap, say how much is left so the model can finish inside it. Not stored: it
+        // describes this turn only.
+        let left = cap.saturating_sub(used);
+        if left <= STEP_WARNING {
+            let note = session
+                .prompts()
+                .msg("step_budget_low", &[("remaining", &left.to_string()), ("steps", &cap.to_string())]);
+            messages.push(Message::user(prompt::reminder(&note)));
+        }
         let (registry, request) = build_request(&session, &mc, &model_id, mode, messages).await;
 
         let mut streamed = String::new();
