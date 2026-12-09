@@ -34,6 +34,8 @@ import {
   type Preferences,
   type MeshStatus,
   type MeshChatEvent,
+  type ScheduledRun,
+  type ScheduledTask,
   defaultPreferences,
   ResumeCandidate,
   ResumeResult,
@@ -41,6 +43,7 @@ import {
 
 import { setIconSize } from "./iconSize";
 import { notifyInBackground } from "./notify";
+import { endedRunsForNotice, runStateLabel, seedRunStates, taskName } from "./scheduled";
 import { activityOf, strongest, type Activity } from "./activity";
 import { isRemoteApp } from "./platform";
 import { applyUnqueued, handBack } from "./queueMirror";
@@ -459,6 +462,14 @@ interface Store {
   startAgent: (id: string) => Promise<void>;
   restartStaleAgents: () => void;
   settingsOpen: boolean;
+  /** The Scheduled page overlay (desktop app on its own backend only). */
+  scheduledOpen: boolean;
+  scheduledTasks: ScheduledTask[];
+  scheduledRuns: ScheduledRun[];
+  /** Last seen state per run id, for the notification filter. */
+  scheduledRunStates: Record<string, string>;
+  /** False until the first refresh seeded `scheduledRunStates`. */
+  scheduledSeeded: boolean;
   settingsDirty: boolean;
   setSettingsDirty: (dirty: boolean) => void;
   sidebarCollapsed: boolean;
@@ -534,6 +545,9 @@ interface Store {
   truncateCode: (id: string, entryIndex: number) => void;
   setMode: (m: Mode) => void;
   setSettingsOpen: (o: boolean) => void;
+  setScheduledOpen: (o: boolean) => void;
+  /** Reload tasks and runs; notify for runs that newly ended needing a person or broke. */
+  refreshScheduled: () => Promise<void>;
   setSidebarCollapsed: (c: boolean) => void;
   setShortcutsOpen: (o: boolean) => void;
   setNewSessionOpen: (o: boolean) => void;
@@ -1278,6 +1292,11 @@ export const useStore = create<Store>((set, get) => ({
     }
   },
   settingsOpen: false,
+  scheduledOpen: false,
+  scheduledTasks: [],
+  scheduledRuns: [],
+  scheduledRunStates: {},
+  scheduledSeeded: false,
   sidebarCollapsed: loadSidebarCollapsed(),
   shortcutsOpen: false,
   newSessionOpen: false,
@@ -1384,6 +1403,18 @@ export const useStore = create<Store>((set, get) => ({
 
   setMode: (mode) => set({ mode }),
   setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
+  setScheduledOpen: (scheduledOpen) => set({ scheduledOpen }),
+  refreshScheduled: async () => {
+    const snap = await api.scheduledTasks();
+    const st = get();
+    const prev = st.scheduledSeeded ? st.scheduledRunStates : null;
+    const ended = endedRunsForNotice(prev, snap.runs);
+    set({ scheduledTasks: snap.tasks, scheduledRuns: snap.runs, scheduledRunStates: seedRunStates(snap.runs), scheduledSeeded: true });
+    for (const r of ended) {
+      // Task name and ended state only: no reason, tool or arguments leave the page.
+      await notifyInBackground("Scheduled task stopped", `${taskName(snap.tasks, r.taskId)}: ${runStateLabel(r.state)}`, r.sessionId ? { kind: "code", id: r.sessionId } : undefined);
+    }
+  },
   settingsDirty: false,
   setSettingsDirty: (settingsDirty) => set({ settingsDirty }),
   setSidebarCollapsed: (sidebarCollapsed) => {

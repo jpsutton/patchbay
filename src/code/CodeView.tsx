@@ -40,7 +40,8 @@ import { UsageBar, fmtTokens } from "../components/UsageBar";
 import { sessionModel, sessionModelRef } from "../components/SessionUsage";
 import { coldCacheExpiredAt, isCacheCommand } from "./coldCache";
 import { modelsByProvider } from "../lib/modelGroups";
-import { agentMessageBody, isAgentOrigin, parseAgentMessageLabel } from "../lib/agentMessage";
+import { agentMessageBody, isAgentOrigin, isScheduledOrigin, parseAgentMessageLabel, scheduledTaskId } from "../lib/agentMessage";
+import { taskName } from "../lib/scheduled";
 import { MobilePlanUsage } from "../components/MobilePlanUsage";
 import { TerminalPane } from "../terminal/TerminalPane";
 import { QuestionCard } from "./QuestionCard";
@@ -491,6 +492,7 @@ function UserEntry({
   /** A new session with the conversation before this message, and this message in its composer. */
   onFork?: () => void;
 }) {
+  const scheduledTasks = useStore((s) => s.scheduledTasks);
   if (editing && onEdit) {
     return (
       <div className="flex flex-col">
@@ -508,6 +510,9 @@ function UserEntry({
   }
   const fromAgent = isAgentOrigin(e.origin);
   const agent = fromAgent ? parseAgentMessageLabel(e.text, e.origin) : null;
+  // A scheduled run's prompt keeps the full sent text (banner and prompt): it is the record.
+  const fromScheduled = isScheduledOrigin(e.origin);
+  const scheduledName = fromScheduled ? taskName(scheduledTasks, scheduledTaskId(e.origin) ?? "") : null;
   const body = fromAgent ? agentMessageBody(e.text) : e.text;
   const atts = e.attachments ?? [];
   const images = atts.filter((a) => a.kind === "image");
@@ -534,12 +539,18 @@ function UserEntry({
           <span className="truncate">{agent.label}</span>
         </div>
       )}
+      {fromScheduled && (
+        <div className="flex max-w-[82%] items-center gap-1.5 self-end font-mono text-[10px] uppercase tracking-[0.08em] text-warn" title={e.origin}>
+          <span aria-hidden="true">◷</span>
+          <span className="truncate">Scheduled: {scheduledName}</span>
+        </div>
+      )}
       {body && (
         <div
           className={`max-w-[82%] whitespace-pre-wrap rounded-[16px_16px_4px_16px] border px-3.5 py-2.5 leading-6 ${
-            fromAgent ? "border-accent/35 bg-accent/[0.04]" : "border-line bg-panel-2"
+            fromAgent ? "border-accent/35 bg-accent/[0.04]" : fromScheduled ? "border-warn/35 bg-warn/[0.04]" : "border-line bg-panel-2"
           }`}
-          data-origin={fromAgent ? "agent" : undefined}
+          data-origin={fromAgent ? "agent" : fromScheduled ? "scheduled" : undefined}
         >
           {body}
         </div>

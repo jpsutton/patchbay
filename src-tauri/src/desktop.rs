@@ -17,6 +17,8 @@ pub const QUICK: &str = "quick";
 /// Main window events: `tray://new-chat`, `quick://prompt` (payload: the text),
 /// `notification://open` (payload: the `open` extra of the clicked notification).
 pub const EV_NEW_CHAT: &str = "tray://new-chat";
+/// Opens the Scheduled page in the local window (tray item; see `scheduler::EV_CHANGED`).
+pub const EV_SCHEDULED_OPEN: &str = "scheduled://open";
 pub const EV_QUICK_PROMPT: &str = "quick://prompt";
 pub const EV_NOTIFICATION_OPEN: &str = "notification://open";
 pub const EV_DEEP_LINK_SESSION: &str = "deep-link://session";
@@ -305,10 +307,11 @@ pub fn build_tray(app: &AppHandle) -> Result<()> {
     let show = MenuItem::with_id(app, "show", "Show Patchbay", true, None::<&str>)?;
     let new_win = MenuItem::with_id(app, "new-window", "New window", true, None::<&str>)?;
     let new_chat = MenuItem::with_id(app, "new-chat", "New chat", true, None::<&str>)?;
+    let scheduled = MenuItem::with_id(app, "scheduled", "Scheduled tasks…", true, None::<&str>)?;
     let quick = MenuItem::with_id(app, "quick", "Quick entry…", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&show, &new_win, &new_chat, &quick, &sep, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &new_win, &new_chat, &scheduled, &quick, &sep, &quit])?;
     let mut builder = TrayIconBuilder::with_id("main")
         .tooltip("Patchbay")
         .menu(&menu)
@@ -325,6 +328,12 @@ pub fn build_tray(app: &AppHandle) -> Result<()> {
                 show_main(app);
                 if let Some(target) = active_normal_window(app) {
                     let _ = app.emit_to(target.label(), EV_NEW_CHAT, ());
+                }
+            }
+            "scheduled" => {
+                show_main(app);
+                if let Some(target) = active_normal_window(app) {
+                    let _ = app.emit_to(target.label(), EV_SCHEDULED_OPEN, ());
                 }
             }
             "quick" => toggle_quick(app),
@@ -2395,6 +2404,8 @@ mod owned_socket_tests {
             assert!(crate::api::COMMANDS.contains(c), "{c}");
         }
         assert!(!crate::ipc::server::APP_SOCKET_COMMANDS.contains(&"mesh_approve"));
+        // A scheduled task is a standing unattended grant: never reachable from the socket.
+        assert!(crate::ipc::server::APP_SOCKET_COMMANDS.iter().all(|c| !c.starts_with("scheduled_")));
     }
 
     /// Every other command is refused before it reaches `api::call`: nothing it would do happens.

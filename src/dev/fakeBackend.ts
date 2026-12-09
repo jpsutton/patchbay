@@ -33,6 +33,9 @@ import type {
   SessionRole,
   WireFrame,
   WireLogStatus,
+  ScheduledRun,
+  ScheduledTask,
+  ScheduledTaskDraft,
 } from "../lib/ipc";
 
 /** The fake plan windows' anchor, so history samples keep matching them across calls. */
@@ -144,6 +147,7 @@ const db = {
   prompts: [] as Prompt[],
   libraryRoles: [] as LibraryRole[],
   transcripts: {} as Record<string, string>,
+  scheduled: { tasks: [] as ScheduledTask[], runs: [] as ScheduledRun[] },
 };
 
 type StoredMessage = Omit<Message, "siblingIds">;
@@ -1196,6 +1200,23 @@ export function install() {
   db.providers.push(p);
   db.models.push({ id: "m1", providerId: "p1", modelId: "demo-model", displayName: "Demo model", vision: true, contextWindow: 128000, params: { ...emptyParams(), pricing: { input: 3, cachedInput: 0.3, cacheWrite: 3.75, output: 15 } } });
   db.models.push({ id: "m2", providerId: "p1", modelId: "demo-mini", displayName: "Demo mini", vision: false, contextWindow: 32000, params: emptyParams() });
+  const schedTask = (name: string, enabled: boolean): ScheduledTask => {
+    const draft: ScheduledTaskDraft = {
+      name,
+      prompt: "Review the open pull requests and summarize what needs attention.",
+      agent: "patchbay",
+      modelRef: "m1",
+      cwd: "/home/demo/Projects/nulamp",
+      cadence: { kind: "daily", hour: 9, minute: 0 },
+    };
+    return { id: id(), draft, enabled, nextRunAt: now() + 3_600_000, confirmedDigest: JSON.stringify(draft) };
+  };
+  db.scheduled.tasks.push(schedTask("Morning PR review", true), schedTask("Weekly dependency check", false));
+  db.scheduled.runs.push(
+    { id: id(), taskId: db.scheduled.tasks[0]!.id, scheduledFor: now() - 86_400_000, startedAt: now() - 86_400_000, endedAt: now() - 86_300_000, state: "done", reason: null, sessionId: db.code[0]?.id ?? null, tool: null, argsJson: null, missedLast: null, missedCount: null },
+    { id: id(), taskId: db.scheduled.tasks[0]!.id, scheduledFor: now() - 3_600_000, startedAt: now() - 3_600_000, endedAt: null, state: "running", reason: null, sessionId: db.code[0]?.id ?? null, tool: null, argsJson: null, missedLast: null, missedCount: null },
+    { id: id(), taskId: db.scheduled.tasks[1]!.id, scheduledFor: now() - 7_200_000, startedAt: now() - 7_200_000, endedAt: now() - 7_000_000, state: "blocked", reason: "blocked on a permission request or question", sessionId: db.code[1]?.id ?? null, tool: "Bash", argsJson: "{\"command\":\"pnpm outdated\"}", missedLast: null, missedCount: null },
+  );
   const seed = (
     cwd: string,
     title: string,
@@ -1375,7 +1396,7 @@ export function install() {
           return m;
         }
         case "delete_model": db.models = db.models.filter((m) => m.id !== a.id); return null;
-        case "get_preferences": return JSON.parse(db.settings.preferences ?? "{}");
+        case "get_preferences": return { ...JSON.parse(db.settings.preferences ?? "{}"), backend: "app" };
         case "set_preferences": {
           const p = a.prefs as {
             terminalShell?: string;
@@ -2337,6 +2358,55 @@ export function install() {
             mesh.members.push({ nodeId: p.nodeId, name: p.name, state: "direct", via: null, viaName: null, rttMs: 31, url: null, admittedAt: now(), approver: ME });
           }
           return null;
+        }
+        case "scheduled_tasks":
+          return { tasks: db.scheduled.tasks, runs: [...db.scheduled.runs].sort((x, y) => y.scheduledFor - x.scheduledFor).slice(0, 200) };
+        case "scheduled_task_preview": {
+          const d = a.draft as ScheduledTaskDraft;
+          const digest = JSON.stringify(d);
+          const card = `Task: ${d.name}\nAgent: ${d.agent}${d.modelRef ? ` (${d.modelRef})` : ""}\nFolder: ${d.cwd}\nRuns: ${d.cadence.kind}\n\nPrompt, exactly as it will be sent:\n${d.prompt}\n\nPermissions: each run asks before it acts, in the strictest prompting mode.\nRuns only while Patchbay is running, on this computer only.`;
+          return { card, digest };
+        }
+        case "scheduled_task_save": {
+          const d = a.draft as ScheduledTaskDraft;
+          const taskId = (a.id as string | null) ?? id();
+          const existing = db.scheduled.tasks.find((t) => t.id === taskId);
+          const task: ScheduledTask = { id: taskId, draft: d, enabled: existing?.enabled ?? true, nextRunAt: now() + 3_600_000, confirmedDigest: a.digest as string };
+          db.scheduled.tasks = existing ? db.scheduled.tasks.map((t) => (t.id === taskId ? task : t)) : [...db.scheduled.tasks, task];
+          void emit("scheduled://changed", { runIds: [] });
+          return taskId;
+        }
+        case "scheduled_task_set_enabled": {
+          const t = db.scheduled.tasks.find((x) => x.id === a.id);
+          if (t) t.enabled = a.enabled as boolean;
+          void emit("scheduled://changed", { runIds: [] });
+          return null;
+        }
+        case "scheduled_task_delete": {
+          const t = db.scheduled.tasks.find((x) => x.id === a.id);
+          if (t && db.scheduled.runs.some((r) => r.taskId === t.id && (r.state === "starting" || r.state === "running"))) throw "a run of this task is in progress; stop it first";
+          db.scheduled.tasks = db.scheduled.tasks.filter((x) => x.id !== a.id);
+          void emit("scheduled://changed", { runIds: [] });
+          return null;
+        }
+        case "scheduled_run_now": {
+          const t = db.scheduled.tasks.find((x) => x.id === a.id);
+          if (!t) throw "no such task";
+          if (!t.enabled) throw "this task is turned off; turn it on before running it now";
+          const runId = id();
+          db.scheduled.runs.push({ id: runId, taskId: t.id, scheduledFor: now(), startedAt: now(), endedAt: null, state: "running", reason: null, sessionId: db.code[0]?.id ?? null, tool: null, argsJson: null, missedLast: null, missedCount: null });
+          void emit("scheduled://changed", { runIds: [runId] });
+          return runId;
+        }
+        case "scheduled_take_over": {
+          const r = db.scheduled.runs.find((x) => x.id === a.runId);
+          if (!r) throw "no such run";
+          if (r.state !== "starting" && r.state !== "running") throw "that run has already ended";
+          r.state = "interrupted";
+          r.endedAt = now();
+          r.reason = r.reason ? `${r.reason}; taken over by you` : "taken over by you";
+          void emit("scheduled://changed", { runIds: [r.id] });
+          return r.sessionId;
         }
         case "browser_access_status":
         case "browser_access_set":
