@@ -1,17 +1,20 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { api, errorText, type AuthMode, type DiscoveredModel, type Provider, type ProviderKind } from "../lib/ipc";
+import { api, errorText, type AuthMode, type ChatGptStatus, type DiscoveredModel, type Provider, type ProviderKind } from "../lib/ipc";
 import { canSaveExtras, extraEntries, type ExtraRow, type ExtrasLoad } from "../lib/providerExtras";
+import { openExternal } from "../lib/external";
 import { useStore } from "../lib/store";
+import { CHATGPT_BADGE, CHATGPT_SCOPE, CHATGPT_USAGE_URL, chatgptSignInLabel, chatgptStateText } from "./chatgptLogin";
 
 /** Where Grok Build's own sign-in is served from; a Grok login provider points here. */
 const GROK_PROXY_URL = "https://cli-chat-proxy.grok.com/v1";
 const ANTIGRAVITY_URL = "https://daily-cloudcode-pa.googleapis.com";
+const OPENAI_URL = "https://api.openai.com/v1";
 
-/** The subscription login each API type can use, when it has one. */
-const LOGIN_MODE: Partial<Record<ProviderKind, AuthMode>> = {
-  anthropic: "claude_login",
-  openai_responses: "grok_login",
-  gemini: "antigravity_login",
+/** The subscription logins each API type can use (more than one for OpenAI's Responses API). */
+const LOGIN_MODES: Partial<Record<ProviderKind, AuthMode[]>> = {
+  anthropic: ["claude_login"],
+  openai_responses: ["grok_login", "chatgpt_login"],
+  gemini: ["antigravity_login"],
 };
 
 const PRESETS: { label: string; kind: ProviderKind; baseUrl: string; authMode?: AuthMode }[] = [
@@ -57,6 +60,98 @@ export function Field({
   );
 }
 
+/** Sign-in, status, sign-out and the plan's scope for a ChatGPT subscription provider. */
+function ChatGptLoginSection({ provider, onSaved }: { provider: Provider | null; onSaved: (p: Provider) => void }) {
+  const [status, setStatus] = useState<ChatGptStatus | null>(null);
+  const [waiting, setWaiting] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState("");
+  const setToast = useStore((s) => s.setToast);
+  const id = provider?.id;
+
+  useEffect(() => {
+    let live = true;
+    setStatus(null);
+    setNote("");
+    setWaiting(false);
+    if (id) {
+      api.chatgptStatus(id).then(
+        (s) => live && setStatus(s),
+        (e) => live && setNote(errorText(e)),
+      );
+    }
+    return () => {
+      live = false;
+    };
+  }, [id]);
+
+  if (!provider) {
+    return <p className="text-xs text-muted">Save this provider, then sign in to ChatGPT.</p>;
+  }
+  const refresh = async () => setStatus(await api.chatgptStatus(provider.id));
+  const signIn = async () => {
+    setBusy(true);
+    setNote("");
+    try {
+      setStatus(await api.chatgptSignInBegin(provider.id));
+      setWaiting(true);
+      setStatus(await api.chatgptSignInWait(provider.id));
+    } catch (e) {
+      setNote(errorText(e));
+    } finally {
+      setWaiting(false);
+      setBusy(false);
+    }
+  };
+  const signOut = async () => {
+    try {
+      setToast(await api.chatgptSignOut(provider.id));
+      await refresh();
+    } catch (e) {
+      setNote(errorText(e));
+    }
+  };
+  const otherAccount = async () => {
+    try {
+      onSaved(await api.chatgptUseOtherAccount(provider.id));
+    } catch (e) {
+      setNote(errorText(e));
+    }
+  };
+  const button = "rounded-md border border-border px-3 py-1.5 text-xs hover:border-accent disabled:opacity-50";
+  return (
+    <div className="flex flex-col gap-2 rounded-md border border-border p-3">
+      <div className="flex items-center gap-2 text-xs">
+        <span className="rounded-full border border-border px-2 py-0.5 font-medium">{CHATGPT_BADGE}</span>
+        <span className="text-muted">{chatgptStateText(status, !!note)}</span>
+      </div>
+      <p className="text-xs text-muted">{CHATGPT_SCOPE}</p>
+      {waiting && <p className="text-xs text-muted">Waiting for the browser sign-in. Cancel to stop.</p>}
+      <div className="flex flex-wrap gap-2">
+        {waiting ? (
+          <button className={button} onClick={() => api.chatgptSignInCancel()}>
+            Cancel
+          </button>
+        ) : (
+          <button className={button} disabled={busy} onClick={signIn}>
+            {chatgptSignInLabel(status)}
+          </button>
+        )}
+        <button className={button} onClick={signOut}>
+          Sign out
+        </button>
+        <button className={button} onClick={otherAccount}>
+          Use a different ChatGPT account
+        </button>
+        <button className={button} onClick={() => openExternal(CHATGPT_USAGE_URL)}>
+          Manage usage
+        </button>
+      </div>
+      {note && <p className="text-xs text-danger">{note}</p>}
+    </div>
+  );
+}
+
 function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSaved: (p: Provider) => void }) {
   const [name, setName] = useState(provider?.name ?? "");
   const [kind, setKind] = useState<ProviderKind>(provider?.kind ?? "openai_chat");
@@ -70,8 +165,9 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
   const setToast = useStore((s) => s.setToast);
   const useClaudeLogin = kind === "anthropic" && authMode === "claude_login";
   const useGrokLogin = kind === "openai_responses" && authMode === "grok_login";
+  const useChatgptLogin = kind === "openai_responses" && authMode === "chatgpt_login";
   const useAntigravityLogin = kind === "gemini" && authMode === "antigravity_login";
-  const useLogin = useClaudeLogin || useGrokLogin || useAntigravityLogin;
+  const useLogin = useClaudeLogin || useGrokLogin || useChatgptLogin || useAntigravityLogin;
 
   useEffect(() => {
     setName(provider?.name ?? "");
@@ -116,7 +212,7 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
           onChange={(e) => {
             const next = e.target.value as ProviderKind;
             setKind(next);
-            if (LOGIN_MODE[next] !== authMode) setAuthMode("api_key");
+            if (!LOGIN_MODES[next]?.includes(authMode)) setAuthMode("api_key");
           }}
         >
           {(Object.keys(KIND_LABEL) as ProviderKind[]).map((k) => (
@@ -152,24 +248,43 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
         </label>
       )}
       {kind === "openai_responses" && (
-        <label className="flex items-start gap-2 text-xs text-muted">
-          <input
-            type="checkbox"
-            className="mt-0.5"
-            checked={useGrokLogin}
-            onChange={(e) => {
-              setAuthMode(e.target.checked ? "grok_login" : "api_key");
-              if (e.target.checked && !baseUrl.trim()) setBaseUrl(GROK_PROXY_URL);
-            }}
-          />
-          <span>
-            Use Grok login (subscription)
-            <span className="mt-0.5 block text-muted">
-              Reuses the login from grok on this machine. Uses your SuperGrok, X Premium or Grok Team usage, not
-              an API key. Use Grok's own base URL, {GROK_PROXY_URL}.
+        <>
+          <label className="flex items-start gap-2 text-xs text-muted">
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={useGrokLogin}
+              onChange={(e) => {
+                setAuthMode(e.target.checked ? "grok_login" : "api_key");
+                if (e.target.checked && !baseUrl.trim()) setBaseUrl(GROK_PROXY_URL);
+              }}
+            />
+            <span>
+              Use Grok login (subscription)
+              <span className="mt-0.5 block text-muted">
+                Reuses the login from grok on this machine. Uses your SuperGrok, X Premium or Grok Team usage, not
+                an API key. Use Grok's own base URL, {GROK_PROXY_URL}.
+              </span>
             </span>
-          </span>
-        </label>
+          </label>
+          <label className="flex items-start gap-2 text-xs text-muted">
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={useChatgptLogin}
+              onChange={(e) => {
+                setAuthMode(e.target.checked ? "chatgpt_login" : "api_key");
+                if (e.target.checked && !baseUrl.trim()) setBaseUrl(OPENAI_URL);
+              }}
+            />
+            <span>
+              Use ChatGPT subscription
+              <span className="mt-0.5 block text-muted">
+                Signs in to your ChatGPT plan for Patchbay's own agent, not an API key. Use {OPENAI_URL}.
+              </span>
+            </span>
+          </label>
+        </>
       )}
       {kind === "gemini" && (
         <label className="flex items-start gap-2 text-xs text-muted">
@@ -210,6 +325,7 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
           <p className="text-xs text-ok">Signed in via grok on this machine — no API key stored.</p>
         </>
       )}
+      {useChatgptLogin && <ChatGptLoginSection provider={provider} onSaved={onSaved} />}
       {useAntigravityLogin ? (
         <>
           <label className="flex flex-col gap-1 text-xs text-muted">
@@ -224,7 +340,7 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
           </label>
           <p className="text-xs text-ok">Signed in via Antigravity on this machine — no API key stored.</p>
         </>
-      ) : useGrokLogin ? null : useClaudeLogin ? (
+      ) : useGrokLogin || useChatgptLogin ? null : useClaudeLogin ? (
         <>
           <label className="flex flex-col gap-1 text-xs text-muted">
             Claude config directory
@@ -497,7 +613,7 @@ function AddModels({ provider, onAdded }: { provider: Provider; onAdded: (modelR
           onClick={async () => {
             setLoading(true);
             try {
-              setFound(await api.discoverModels(provider.id));
+              setFound(await (provider.authMode === "chatgpt_login" ? api.chatgptDiscoverModels(provider.id) : api.discoverModels(provider.id)));
             } catch (e) {
               setToast(errorText(e));
             } finally {

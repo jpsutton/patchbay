@@ -20,11 +20,24 @@ class BumpVersion(unittest.TestCase):
             shutil.copy(bv.ROOT / file, self.root / file)
 
     def test_file_list_covers_every_manifest_and_lockfile(self):
+        tracked = bv.tracked_manifests(bv.ROOT)
+        self.assertEqual(sorted(tracked), sorted(f for f in bv.FILES if "Cargo." in f))
+
+    def test_vendored_manifests_are_never_bump_targets(self):
         tracked = subprocess.run(
             ["git", "ls-files", "*Cargo.toml", "*Cargo.lock"],
             cwd=bv.ROOT, check=True, capture_output=True, text=True,
         ).stdout.split()
-        self.assertEqual(sorted(tracked), sorted(f for f in bv.FILES if "Cargo." in f))
+        vendored = [f for f in tracked if f.startswith("vendor/")]
+        self.assertTrue(vendored, "no vendored manifest is tracked: the exclusion is untested")
+        for f in vendored:
+            self.assertNotIn(f, bv.FILES)
+            self.assertNotIn(f, bv.tracked_manifests(bv.ROOT))
+
+    def test_a_vendored_crate_in_the_lockfile_is_not_a_bump_target(self):
+        text = (bv.ROOT / "src-tauri/Cargo.lock").read_text()
+        self.assertIn('name = "tao"\nversion = "0.37.1"', text)
+        self.assertNotIn("0.37.1", bv.versions("src-tauri/Cargo.lock", text))
 
     def test_rewrite_changes_only_the_version_lines(self):
         old = bv.current(self.root)
