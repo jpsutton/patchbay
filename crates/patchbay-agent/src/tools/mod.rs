@@ -79,6 +79,10 @@ pub trait Tool: Send + Sync {
     fn title_in(&self, input: &Value, _session: &Session) -> String {
         self.title(input)
     }
+    /// Extra card `_meta` for a call that names an earlier one by id: what that one is.
+    fn meta_in(&self, _input: &Value, _session: &Session) -> Option<Value> {
+        None
+    }
     fn locations(&self, _input: &Value, _session: &Session) -> Vec<String> {
         Vec::new()
     }
@@ -128,6 +132,9 @@ impl Tool for Refused {
     }
     fn title_in(&self, input: &Value, session: &Session) -> String {
         self.0.title_in(input, session)
+    }
+    fn meta_in(&self, input: &Value, session: &Session) -> Option<Value> {
+        self.0.meta_in(input, session)
     }
     fn allowed_in_plan(&self) -> bool {
         self.0.allowed_in_plan()

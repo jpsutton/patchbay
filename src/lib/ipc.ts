@@ -916,6 +916,11 @@ export interface AcpToolCall {
    */
   shell?: { id: string; done: boolean; exitCode?: number | null };
   /**
+   * Patchbay's own, from `_meta.background_job`: the background command a BashOutput or KillShell
+   * call is about, so its card shows the command and not only the id. Display only.
+   */
+  job?: { id: string; title: string | null; command: string | null };
+  /**
    * Patchbay's own: the text a shell command's permission request carried, which says why the
    * agent asked (Cursor: "Not in allowlist: gh, sleep"). Kept apart from `content`, the output.
    */

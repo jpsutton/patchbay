@@ -54,11 +54,20 @@ struct Background {
     read: Mutex<usize>,
 }
 
+/// What a background command is, as a card that names only its id (`bash_1`) shows it.
+#[derive(Clone, Debug, PartialEq)]
+struct JobInfo {
+    /// The card title of the Bash call that started it: its description, or the command itself.
+    title: String,
+    /// The command line it runs.
+    command: String,
+}
+
 #[derive(Default)]
 pub struct Registry {
     shells: Mutex<HashMap<String, Arc<Background>>>,
-    /// What each background command is, by id: the card title of the Bash call that started it.
-    titles: Mutex<HashMap<String, String>>,
+    /// What each background command is, by id.
+    jobs: Mutex<HashMap<String, JobInfo>>,
     next: AtomicU64,
     /// Where commands run next: a `cd` in one command carries to the next.
     cwd: Mutex<Option<PathBuf>>,
@@ -71,9 +80,9 @@ impl Registry {
         self.cwd.lock().unwrap().clone().filter(|p| p.is_dir()).unwrap_or_else(|| fallback.to_path_buf())
     }
 
-    /// The card title of the Bash call that started this background command.
-    fn title_of(&self, id: &str) -> Option<String> {
-        self.titles.lock().unwrap().get(id).cloned()
+    /// What the background command with this id is, when this session started it.
+    fn job_of(&self, id: &str) -> Option<JobInfo> {
+        self.jobs.lock().unwrap().get(id).cloned()
     }
 
     /// Stop one background command; false when there is none with this id.
@@ -480,7 +489,7 @@ itself; a pattern that does is refused."
                 let _ = std::fs::remove_file(&cwd_file);
                 // What it printed so far goes to the model now, so BashOutput starts after it.
                 let so_far = run.output();
-                let id = adopt(session, &ctx.call_id, self.title(&input), run, so_far.len());
+                let id = adopt(session, &ctx.call_id, self.title(&input), command, run, so_far.len());
                 let mut text = clip_middle(so_far.trim_end(), MODEL_OUTPUT_CHARS);
                 if !text.is_empty() {
                     text.push('\n');
@@ -533,7 +542,7 @@ itself; a pattern that does is refused."
 
 /// Register a running command as a background one: the client hears when it ends, on the card
 /// of the call that started it. Returns its id.
-fn adopt(session: &Arc<Session>, call_id: &str, title: String, run: Running, read: usize) -> String {
+fn adopt(session: &Arc<Session>, call_id: &str, title: String, command: &str, run: Running, read: usize) -> String {
     let id = format!("bash_{}", session.shells.next.fetch_add(1, Ordering::Relaxed) + 1);
     let done = run.done.clone();
     let (watcher, card, job) = (session.clone(), call_id.to_owned(), id.clone());
@@ -545,7 +554,7 @@ fn adopt(session: &Arc<Session>, call_id: &str, title: String, run: Running, rea
             "_meta": {"background_shell": {"id": job, "done": true, "exit_code": code}},
         }));
     });
-    session.shells.titles.lock().unwrap().insert(id.clone(), title);
+    session.shells.jobs.lock().unwrap().insert(id.clone(), JobInfo { title, command: command.to_owned() });
     session
         .shells
         .shells
@@ -560,7 +569,7 @@ fn start_background(session: &Arc<Session>, call_id: &str, title: String, comman
         Ok(r) => r,
         Err(e) => return ToolOutput::error(e),
     };
-    let id = adopt(session, call_id, title, run, 0);
+    let id = adopt(session, call_id, title, command, run, 0);
     let mut out = ToolOutput::text(format!(
         "Command running in background with ID: {id}. Read its output with BashOutput, stop it with KillShell."
     ));
@@ -568,13 +577,28 @@ fn start_background(session: &Arc<Session>, call_id: &str, title: String, comman
     out
 }
 
+/// Longest command the card of a BashOutput or KillShell call carries.
+const JOB_COMMAND_CHARS: usize = 2_000;
+
 /// `title` followed by what the background command in `input[key]` is, so a card that names only
 /// an id (`bash_1`) also says which command it means.
 fn with_command(title: String, input: &Value, key: &str, session: &Session) -> String {
-    match str_arg(input, key).and_then(|id| session.shells.title_of(id)) {
-        Some(what) => format!("{title}: {what}"),
+    match str_arg(input, key).and_then(|id| session.shells.job_of(id)) {
+        Some(job) => format!("{title}: {}", job.title),
         None => title,
     }
+}
+
+/// The card `_meta` that says which background command the call in `input[key]` is about: its id,
+/// title and command line. The client shows it instead of the bare arguments. Display only.
+fn job_meta(input: &Value, key: &str, session: &Session) -> Option<Value> {
+    let id = str_arg(input, key)?;
+    let job = session.shells.job_of(id)?;
+    Some(json!({"background_job": {
+        "id": id,
+        "title": job.title,
+        "command": clip_middle(&job.command, JOB_COMMAND_CHARS),
+    }}))
 }
 
 // --- BashOutput ---
@@ -617,6 +641,10 @@ to end before reading, instead of sleeping."
 
     fn title_in(&self, input: &Value, session: &Session) -> String {
         with_command(self.title(input), input, "bash_id", session)
+    }
+
+    fn meta_in(&self, input: &Value, session: &Session) -> Option<Value> {
+        job_meta(input, "bash_id", session)
     }
 
     async fn run(&self, input: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -692,6 +720,10 @@ impl Tool for KillShell {
         with_command(self.title(input), input, "shell_id", session)
     }
 
+    fn meta_in(&self, input: &Value, session: &Session) -> Option<Value> {
+        job_meta(input, "shell_id", session)
+    }
+
     fn needs_permission(&self, _: &Value, _: &Session) -> bool { true }
 
     async fn run(&self, input: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -729,11 +761,12 @@ mod tests {
     }
 
     #[test]
-    fn registry_names_a_job_by_its_card_title() {
+    fn registry_names_a_job_by_its_card_title_and_command() {
         let reg = Registry::default();
-        reg.titles.lock().unwrap().insert("bash_1".into(), "Run the tests".into());
-        assert_eq!(reg.title_of("bash_1").as_deref(), Some("Run the tests"));
-        assert_eq!(reg.title_of("bash_2"), None);
+        let job = JobInfo { title: "Run the tests".into(), command: "cargo test".into() };
+        reg.jobs.lock().unwrap().insert("bash_1".into(), job.clone());
+        assert_eq!(reg.job_of("bash_1"), Some(job));
+        assert_eq!(reg.job_of("bash_2"), None);
     }
 
     #[tokio::test]
