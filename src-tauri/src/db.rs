@@ -382,6 +382,12 @@ CREATE INDEX scheduled_runs_session ON scheduled_runs(session_id);
     // The ChatGPT sign-in model this computer's window chose for the session (its create, or a switch that passed
     // the fence); NULL after any switch away. Local, not mesh-synced: a model_ref written by a peer never sets it.
     "ALTER TABLE code_sessions ADD COLUMN chatgpt_model_ref TEXT;",
+    // Grok Bot conversations (docs/design/grok-bot.md): a chat whose messages come from a remote Grok Bot
+    // thread instead of a provider. `kind` and `gbot_target` sync, so every node shows the conversation
+    // correctly; `gbot_cursor` (the last thread entry this node read) stays local, like providers' local paths.
+    "ALTER TABLE conversations ADD COLUMN kind TEXT NOT NULL DEFAULT 'llm';
+     ALTER TABLE conversations ADD COLUMN gbot_target TEXT;
+     ALTER TABLE conversations ADD COLUMN gbot_cursor TEXT;",
 ];
 
 pub fn now_ms() -> i64 {
@@ -768,6 +774,14 @@ pub struct Conversation {
     pub updated_at: i64,
     /// When it was archived (unix ms); archived chats stay out of the lists until restored.
     pub archived_at: Option<i64>,
+    /// `"llm"` (a provider's model) or `"gbot"` (a Grok Bot thread; docs/design/grok-bot.md).
+    pub kind: String,
+    /// For a `"gbot"` conversation: the bot or group its messages come from.
+    pub gbot_target: Option<String>,
+    /// The last thread entry this node has read, as `gbot thread --after` returned it. The
+    /// delta cursor: node-local like a provider's path, so it never syncs.
+    #[serde(skip)]
+    pub gbot_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1185,7 +1199,8 @@ impl Db {
     pub fn list_conversations(&self) -> Result<Vec<Conversation>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, title, model_ref, system_prompt, created_at, updated_at, pinned, archived_at
+            "SELECT id, title, model_ref, system_prompt, created_at, updated_at, pinned, archived_at,
+                    kind, gbot_target, gbot_cursor
              FROM conversations ORDER BY updated_at DESC",
         )?;
         let rows = stmt.query_map([], map_conversation)?;
@@ -1196,7 +1211,8 @@ impl Db {
         Ok(self
             .conn()
             .query_row(
-                "SELECT id, title, model_ref, system_prompt, created_at, updated_at, pinned, archived_at
+                "SELECT id, title, model_ref, system_prompt, created_at, updated_at, pinned, archived_at,
+                        kind, gbot_target, gbot_cursor
                  FROM conversations WHERE id = ?1",
                 [id],
                 map_conversation,
@@ -1321,6 +1337,9 @@ impl Db {
             created_at: now,
             updated_at: now,
             archived_at: None,
+            kind: "llm".into(),
+            gbot_target: None,
+            gbot_cursor: None,
         };
         self.conn().execute(
             "INSERT INTO conversations (id, title, model_ref, system_prompt, created_at, updated_at)
@@ -1328,6 +1347,40 @@ impl Db {
             params![c.id, c.title, c.model_ref, now],
         )?;
         Ok(c)
+    }
+
+    /// A conversation whose messages come from a Grok Bot thread instead of a provider
+    /// (docs/design/grok-bot.md). No model: there is no inference here to bill or pick.
+    /// `target` is what `gbot` addresses it by (a roster id, or a typed name); `title` is how
+    /// the sidebar shows it (the roster's name), falling back to the target itself.
+    pub fn create_gbot_conversation(&self, target: &str, title: Option<&str>) -> Result<Conversation> {
+        let now = now_ms();
+        let c = Conversation {
+            id: new_id(),
+            title: title.filter(|t| !t.trim().is_empty()).unwrap_or(target).to_owned(),
+            model_ref: None,
+            system_prompt: None,
+            pinned: false,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            kind: "gbot".into(),
+            gbot_target: Some(target.to_owned()),
+            gbot_cursor: None,
+        };
+        self.conn().execute(
+            "INSERT INTO conversations (id, title, model_ref, system_prompt, created_at, updated_at, kind, gbot_target)
+             VALUES (?1, ?2, NULL, NULL, ?3, ?3, 'gbot', ?4)",
+            params![c.id, c.title, now, c.gbot_target],
+        )?;
+        Ok(c)
+    }
+
+    /// Where this node has read the conversation's Grok Bot thread up to. Local: never synced.
+    pub fn set_gbot_cursor(&self, id: &str, cursor: &str) -> Result<()> {
+        self.conn()
+            .execute("UPDATE conversations SET gbot_cursor = ?1 WHERE id = ?2", params![cursor, id])?;
+        Ok(())
     }
 
     pub fn update_conversation(
@@ -2537,6 +2590,9 @@ fn map_conversation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
         updated_at: r.get(5)?,
         pinned: r.get(6)?,
         archived_at: r.get(7)?,
+        kind: r.get(8)?,
+        gbot_target: r.get(9)?,
+        gbot_cursor: r.get(10)?,
     })
 }
 
@@ -2843,6 +2899,38 @@ mod tests {
         assert_eq!(got.permission_mode, "always-approve");
         assert_eq!(got.updated_at, s.updated_at);
         assert!(db.set_code_session_permission_mode(&s.id, "yolo").is_err());
+    }
+
+    /// A Grok Bot conversation: no model, the target addressed by `gbot` under a readable
+    /// title, and a cursor that stays local to this node (docs/design/grok-bot.md).
+    #[test]
+    fn a_gbot_conversation_keeps_its_target_title_and_local_cursor() {
+        let (db, _dir) = temp_db();
+        let c = db.create_gbot_conversation("bot-123", Some("Researcher")).unwrap();
+        assert_eq!(c.kind, "gbot");
+        assert_eq!(c.gbot_target.as_deref(), Some("bot-123"));
+        assert_eq!(c.title, "Researcher");
+        assert_eq!(c.model_ref, None);
+        assert_eq!(c.gbot_cursor, None);
+
+        // No title given: the target itself is the title.
+        let t = db.create_gbot_conversation("Launch", None).unwrap();
+        assert_eq!(t.title, "Launch");
+
+        // The cursor round-trips through both reads and never leaves the struct's local half.
+        db.set_gbot_cursor(&c.id, "entry-9").unwrap();
+        let got = db.get_conversation(&c.id).unwrap().unwrap();
+        assert_eq!(got.gbot_cursor.as_deref(), Some("entry-9"));
+        assert!(db
+            .list_conversations()
+            .unwrap()
+            .iter()
+            .any(|x| x.id == c.id && x.kind == "gbot" && x.gbot_cursor.as_deref() == Some("entry-9")));
+
+        // An ordinary conversation is `llm` by default, so every existing reader keeps working.
+        let plain = db.create_conversation(None).unwrap();
+        assert_eq!(plain.kind, "llm");
+        assert_eq!(plain.gbot_target, None);
     }
 
     #[test]

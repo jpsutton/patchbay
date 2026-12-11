@@ -83,6 +83,7 @@ function newThing() {
   const st = useStore.getState();
   if (st.mode === "chat") {
     st.selectConversation(null);
+    st.setGbotPickerOpen(false);
     focusComposer();
     return;
   }
@@ -460,9 +461,20 @@ function AppMenu() {
             onClick={run(() => {
               st.setMode("chat");
               st.selectConversation(null);
+              st.setGbotPickerOpen(false);
               focusComposer();
             })}
           />
+          {!isRemoteApp() && !isWeb() && (
+            <MenuItem
+              label="New Grok Bot chat…"
+              onClick={run(() => {
+                st.setMode("chat");
+                st.selectConversation(null);
+                st.setGbotPickerOpen(true);
+              })}
+            />
+          )}
           {!isRemoteApp() && (
             <MenuItem
               label="New window"

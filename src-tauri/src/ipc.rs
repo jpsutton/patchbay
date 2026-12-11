@@ -299,6 +299,10 @@ pub mod server {
                     conversation: s("conversationId")?,
                     chan: chan(args)?,
                 }),
+                "send_gbot_message" => Some(Turn::Chat {
+                    conversation: s("conversationId")?,
+                    chan: chan(args)?,
+                }),
                 "term_open" => Some(Turn::Term { id: s("id")?, chan: chan(args)? }),
                 _ => None,
             }

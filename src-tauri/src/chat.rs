@@ -78,6 +78,28 @@ impl ChatManager {
         }
     }
 
+    /// Register a turn's stop handle and hand it back, so the turn can select on it. The same
+    /// lifecycle `chat::send` performs inline: a stop asked for while the turn was spawned but
+    /// not yet registered cancels it the moment it appears.
+    pub fn register(&self, conversation_id: &str) -> CancellationToken {
+        let token = CancellationToken::new();
+        self.running.lock().unwrap().insert(conversation_id.to_owned(), token.clone());
+        if self.spawned.lock().unwrap().get(conversation_id) == Some(&true) {
+            token.cancel();
+        }
+        token
+    }
+
+    /// The turn is over: forget its stop handle (as `chat::send` does when it finishes).
+    pub fn finished(&self, conversation_id: &str) {
+        self.running.lock().unwrap().remove(conversation_id);
+    }
+
+    /// A reply is streaming (or spawned and about to) — a second one must not start.
+    pub fn is_running(&self, conversation_id: &str) -> bool {
+        self.running.lock().unwrap().contains_key(conversation_id)
+    }
+
     pub fn begin(&self, conversation_id: &str) {
         self.spawned.lock().unwrap().insert(conversation_id.to_owned(), false);
     }
