@@ -154,11 +154,13 @@ pub(crate) fn stream_error(v: &Value) -> Option<Error> {
     let kind = e.get("type").and_then(Value::as_str).unwrap_or("");
     // What the text asks for is read before it is dropped (an adaptive-thinking refusal can arrive as a stream event).
     let raw = e.get("message").and_then(Value::as_str).or_else(|| e.as_str()).unwrap_or("");
+    // A plan limit has a code but no words of its own worth showing: say what it means instead.
+    let meaning = code.as_deref().and_then(crate::errbody::meaning);
     Some(Error {
-        message,
+        message: meaning.map(str::to_owned).unwrap_or(message),
         status: None,
         code,
-        retryable: matches!(kind, "overloaded_error" | "api_error" | "server_error"),
+        retryable: meaning.is_none() && matches!(kind, "overloaded_error" | "api_error" | "server_error"),
         cancelled: false,
         retry_after: None, hints: crate::types::hints(None, raw),
     })
@@ -401,5 +403,23 @@ mod tests {
         let bare = serde_json::json!({"error": "bad key ECHOED"});
         assert!(!stream_error(&bare).unwrap().message.contains("ECHOED"));
         assert!(stream_error(&serde_json::json!({"error": null})).is_none());
+        // The plan-limit event nests its error object; the flat documented shape keeps code and message
+        // at the top. Both keep the code, and neither shows the server's words (pb-20261211-03).
+        use crate::{Config, WireFormat};
+        let cfg = Config::new(WireFormat::Responses, "http://127.0.0.1:1/v1", "m");
+        let nested = serde_json::json!({
+            "type": "error",
+            "error": {"code": "subscription_sharing_usage_limit_exceeded", "type": "invalid_request_error", "message": "ECHOED"},
+            "sequence_number": 3,
+        });
+        let mut p = parser(&cfg);
+        let e = p.event(None, &nested.to_string(), &mut Vec::new()).unwrap_err();
+        assert_eq!(e.code.as_deref(), Some("subscription_sharing_usage_limit_exceeded"));
+        assert_eq!(e.message, "ChatGPT subscription usage limit reached; try again after it resets");
+        assert!(!e.retryable);
+        let flat = serde_json::json!({"type": "error", "code": "rate_limit_exceeded", "message": "ECHOED", "sequence_number": 4});
+        let e = p.event(None, &flat.to_string(), &mut Vec::new()).unwrap_err();
+        assert_eq!((e.message.as_str(), e.code.as_deref()), ("provider error (code rate_limit_exceeded)", Some("rate_limit_exceeded")));
+        assert!(!e.message.contains("ECHOED"));
     }
 }
