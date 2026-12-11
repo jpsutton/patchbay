@@ -95,9 +95,7 @@ fn check_body(b: &Value) -> Result<()> {
 
 pub(crate) fn body(cfg: &Config, req: &Request) -> Result<Value> {
     validate(cfg, req)?;
-    let mut cfg = cfg.clone();
-    cfg.send_cache_key = false;
-    let mut b = wire::responses::body(&cfg, req);
+    let mut b = wire::responses::body(cfg, req);
     if let Some(tools) = b.get("tools").and_then(Value::as_array).filter(|t| !t.is_empty()) {
         b["tools"] = json!([{"type": "namespace", "name": NAMESPACE, "description": "Patchbay's local tools", "tools": tools}]);
     }
@@ -272,7 +270,7 @@ impl ChatgptClient {
         c.concurrency_scope = cfg.concurrency_scope.clone();
         c.max_concurrent = cfg.max_concurrent;
         c.cache_ttl = cfg.cache_ttl;
-        c.send_cache_key = false;
+        c.send_cache_key = cfg.send_cache_key;
         let mut client = Client::new(c);
         client.profile = Some(Profile { origin: origin.to_owned() });
         Ok(ChatgptClient { client })
@@ -454,7 +452,10 @@ mod tests {
         for k in FORBIDDEN {
             assert!(b.get(*k).is_none(), "{k}");
         }
-        assert!(b.get("prompt_cache_key").is_none());
+        assert_eq!(b["prompt_cache_key"], "k");
+        c.send_cache_key = false;
+        assert!(body(&c, &req).unwrap().get("prompt_cache_key").is_none());
+        assert!(!ChatgptClient::new(&c).unwrap().client.config.send_cache_key);
         assert_eq!(b["tools"][0]["type"], "namespace");
         assert_eq!(b["tools"][0]["tools"][0]["name"], "ls");
         assert_eq!(b["input"][1]["call_id"], "call_1");
