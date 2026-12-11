@@ -884,4 +884,37 @@ mod tests {
         let e = check_send(false, "", "stderr reason").unwrap_err().to_string();
         assert!(e.contains("stderr reason"), "{e}");
     }
+
+    /// The status and roster the web/socket callers may read carry flags and names only: no
+    /// token, no credentialed gateway URL, no auth-source secret, even when `gbot` prints them.
+    #[test]
+    fn status_and_roster_carry_no_credentials() {
+        const SENTINEL: &str = "pb-sentinel-7f3a9c";
+        let doctor = format!(
+            r#"{{"gatewayAuthPresent":true,"gatewayUrl":"https://user:{SENTINEL}@cursor.sh","token":"{SENTINEL}",
+                "authSource":"{SENTINEL}","grokBotAppSession":{{"present":true,"usable":true}},"note":null}}"#
+        );
+        let status = Status {
+            available: true,
+            program: "gbot".into(),
+            source: "path",
+            doctor: Some(serde_json::from_str(&doctor).unwrap()),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(!json.contains(SENTINEL), "status leaked a credential: {json}");
+
+        let roster = parse_targets(
+            &format!(
+                r#"[{{"id":"b1","name":"Researcher","token":"{SENTINEL}",
+                    "gatewayUrl":"https://user:{SENTINEL}@cursor.sh","authSource":"{SENTINEL}"}}]"#
+            ),
+            true,
+            "",
+            "bot",
+        )
+        .unwrap();
+        let json = serde_json::to_string(&roster).unwrap();
+        assert!(!json.contains(SENTINEL), "roster leaked a credential: {json}");
+    }
 }

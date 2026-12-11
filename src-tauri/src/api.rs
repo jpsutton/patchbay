@@ -43,9 +43,24 @@ pub async fn as_caller<T>(caller: Caller, f: impl std::future::Future<Output = T
 /// Why `caller` may not run `cmd`, or `None`. Browser access (pairing, devices, listener) is the
 /// desktop window's alone: a paired browser must not mint devices, read the pairing secret or
 /// rebind the listener.
+/// The gbot commands a non-Desktop caller may run: read-only status and roster, both flags only.
+const GBOT_READS: &[&str] = &["gbot_status", "gbot_roster"];
+
+/// Every command in the Grok Bot family: the `gbot_` prefix plus the two conversation commands.
+fn is_gbot_command(cmd: &str) -> bool {
+    cmd.starts_with("gbot_") || cmd == "create_gbot_conversation" || cmd == "send_gbot_message"
+}
+
 pub fn refusal(caller: Caller, cmd: &str) -> Option<String> {
     if cmd.starts_with("browser_") && caller != Caller::Desktop {
         return Some("Browser access is managed only in the Patchbay app".to_owned());
+    }
+    // Grok Bot drives a desktop CLI and its MCP preset writes local files. Only the two read-only
+    // status commands are open to a browser or the IPC socket; a new gbot command is Desktop-only
+    // until it is added to GBOT_READS. Agents reach `gbot_send` through the injected MCP server,
+    // not through these commands.
+    if is_gbot_command(cmd) && caller != Caller::Desktop && !GBOT_READS.contains(&cmd) {
+        return Some("Grok Bot is managed only in the Patchbay app".to_owned());
     }
     // A scheduled task is a standing unattended grant: only a person at this computer's window may
     // make, change, run or even read one. No agent, mesh peer, phone, browser or CLI path exists.
@@ -505,6 +520,49 @@ mod tests {
             }
         }
         assert!(refusal(Caller::Web, "list_providers").is_none());
+    }
+
+    /// The 4 gbot commands that send, write files or persist a thread are Desktop-only; the 2
+    /// reads are open. Pinned by name so a rename cannot quietly move one side of the line.
+    const GBOT_MUTATING: &[&str] =
+        &["gbot_setup_mcp", "create_gbot_conversation", "send_gbot_message", "gbot_refresh"];
+
+    #[test]
+    fn gbot_commands_are_desktop_only_except_the_two_reads() {
+        for cmd in GBOT_READS {
+            assert!(COMMANDS.contains(cmd), "{cmd} is not served");
+            for caller in [Caller::Socket, Caller::Web] {
+                assert!(refusal(caller, cmd).is_none(), "{cmd} for {caller:?}");
+            }
+        }
+        for cmd in GBOT_MUTATING {
+            assert!(COMMANDS.contains(cmd), "{cmd} is not served");
+            for caller in [Caller::Socket, Caller::Web] {
+                assert!(refusal(caller, cmd).is_some(), "{cmd} for {caller:?}");
+            }
+        }
+        for cmd in GBOT_MUTATING {
+            assert!(refusal(Caller::Desktop, cmd).is_none(), "{cmd} for Desktop");
+        }
+    }
+
+    /// Every gbot-related name in `commands!` must be gated or in the read allowlist: a new
+    /// command is Desktop-only by default, never silently open.
+    #[test]
+    fn every_gbot_command_is_gated_or_allowlisted() {
+        let gbot: Vec<&str> = COMMANDS.iter().copied().filter(|c| is_gbot_command(c)).collect();
+        assert!(gbot.len() >= 6, "the gbot family went missing: {gbot:?}");
+        for cmd in gbot {
+            if GBOT_READS.contains(&cmd) {
+                continue;
+            }
+            for caller in [Caller::Socket, Caller::Web] {
+                assert!(
+                    refusal(caller, cmd).is_some(),
+                    "{cmd} is neither gated nor in GBOT_READS for {caller:?}"
+                );
+            }
+        }
     }
 
     #[test]

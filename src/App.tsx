@@ -465,7 +465,7 @@ function AppMenu() {
               focusComposer();
             })}
           />
-          {!isRemoteApp() && (
+          {!isRemoteApp() && !isWeb() && (
             <MenuItem
               label="New Grok Bot chat…"
               onClick={run(() => {

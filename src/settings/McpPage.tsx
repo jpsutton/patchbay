@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, errorText, type GbotStatus, type KeyValue, type McpConfig, type McpServer } from "../lib/ipc";
 import { gbotDisplay } from "../lib/grokBot";
+import { isWeb } from "../lib/platform";
 import { useStore } from "../lib/store";
 import { input } from "./ProviderPage";
 import { Toggle } from "../components/Toggle";
@@ -110,10 +111,12 @@ export function McpPage() {
   };
   useEffect(() => {
     reload().catch((e) => setToast(errorText(e)));
-    api
-      .gbotStatus()
-      .then(setGbot)
-      .catch((e) => setGbot({ available: false, program: "", source: "missing", error: errorText(e) }));
+    // Grok Bot drives a desktop CLI: a browser gets no preset row and asks for no status.
+    if (!isWeb())
+      api
+        .gbotStatus()
+        .then(setGbot)
+        .catch((e) => setGbot({ available: false, program: "", source: "missing", error: errorText(e) }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useEffect(() => {
@@ -175,7 +178,9 @@ export function McpPage() {
         >
           + Add server
         </button>
-        <GrokBotPreset status={gbot} busy={gbotBusy} installed={servers.some((s) => s.name === "Grok Bot")} onClick={addGrokBot} />
+        {!isWeb() && (
+          <GrokBotPreset status={gbot} busy={gbotBusy} installed={servers.some((s) => s.name === "Grok Bot")} onClick={addGrokBot} />
+        )}
       </div>
       <div className="min-w-0 flex-1">
         {!sel ? (
