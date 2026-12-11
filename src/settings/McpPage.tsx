@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { api, errorText, type KeyValue, type McpConfig, type McpServer } from "../lib/ipc";
+import { api, errorText, type GbotStatus, type KeyValue, type McpConfig, type McpServer } from "../lib/ipc";
+import { gbotDisplay } from "../lib/grokBot";
 import { useStore } from "../lib/store";
 import { input } from "./ProviderPage";
 import { Toggle } from "../components/Toggle";
@@ -54,6 +55,40 @@ function Pairs({
   );
 }
 
+/**
+ * The Grok Bot preset row: what `gbot doctor` says, and the one click that installs the
+ * managed `grok-bot-cli` copy and saves the server (re-clicking refreshes it).
+ */
+function GrokBotPreset({
+  status,
+  busy,
+  installed,
+  onClick,
+}: {
+  status: GbotStatus | null;
+  busy: boolean;
+  installed: boolean;
+  onClick: () => void;
+}) {
+  const d = gbotDisplay(status);
+  return (
+    <div className="mt-3 rounded-md border border-border px-2 py-2">
+      <div className="flex items-center gap-1.5 text-xs">
+        <Dot size={6} hollow={status ? undefined : 1} className={d.dot} />
+        <span className="font-medium">Grok Bot</span>
+      </div>
+      <p className="mt-1 text-[11px] leading-snug text-muted">{d.text}</p>
+      <button
+        className="mt-1.5 w-full rounded-md border border-border px-2 py-1 text-xs text-muted hover:border-accent hover:text-fg disabled:opacity-50"
+        disabled={busy}
+        onClick={onClick}
+      >
+        {busy ? "Installing…" : installed ? "Reinstall Grok Bot server" : "+ Add Grok Bot server"}
+      </button>
+    </div>
+  );
+}
+
 /** MCP servers handed to every Code session through ACP (`mcpServers`). */
 export function McpPage() {
   const setToast = useStore((s) => s.setToast);
@@ -65,6 +100,9 @@ export function McpPage() {
   const [enabled, setEnabled] = useState(true);
   const [cfg, setCfg] = useState<McpConfig>(blank());
   const [argsText, setArgsText] = useState("");
+  // Null while `gbot doctor` runs — it can take a few seconds through npx.
+  const [gbot, setGbot] = useState<GbotStatus | null>(null);
+  const [gbotBusy, setGbotBusy] = useState(false);
 
   const reload = async (select?: string) => {
     setServers(await api.listMcpServers());
@@ -72,6 +110,10 @@ export function McpPage() {
   };
   useEffect(() => {
     reload().catch((e) => setToast(errorText(e)));
+    api
+      .gbotStatus()
+      .then(setGbot)
+      .catch((e) => setGbot({ available: false, program: "", source: "missing", error: errorText(e) }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useEffect(() => {
@@ -97,6 +139,21 @@ export function McpPage() {
     }
   };
 
+  /** Install the managed grok-bot-cli copy and save/refresh the preset row. */
+  const addGrokBot = async () => {
+    setGbotBusy(true);
+    try {
+      const s = await api.gbotSetupMcp();
+      await reload(s.id);
+      bump();
+      setToast("Grok Bot server added. Idle Code sessions restart to pick it up.");
+    } catch (e) {
+      setToast(errorText(e));
+    } finally {
+      setGbotBusy(false);
+    }
+  };
+
   return (
     <div className="flex max-w-3xl gap-4 pb-4">
       <div className="flex w-48 shrink-0 flex-col gap-0.5">
@@ -118,6 +175,7 @@ export function McpPage() {
         >
           + Add server
         </button>
+        <GrokBotPreset status={gbot} busy={gbotBusy} installed={servers.some((s) => s.name === "Grok Bot")} onClick={addGrokBot} />
       </div>
       <div className="min-w-0 flex-1">
         {!sel ? (

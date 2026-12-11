@@ -562,6 +562,44 @@ function fakeReadmeReplay(csid: string) {
   say("agent_message_chunk", "Fixed. Upgrades now install into whatever folder you picked the first time.\n\n- **Change:** one `InstallDirRegKey` line in `nulamp.nsi`, reading the key the installer already writes.\n- **Checked:** `makensis` builds the setup with no warnings.\n\nFresh installs still default to `Program Files\\nulamp`.");
 }
 
+/** A canned Grok Bot turn for the dev backend: no model, no usage, an echo for a reply. */
+async function fakeGbotChat(a: Record<string, unknown>) {
+  const convId = a.conversationId as string;
+  const ch = a.onEvent;
+  const conv = db.conversations.find((c) => c.id === convId)!;
+  const parentId = a.parentId === undefined ? (db.leaf[convId] ?? null) : (a.parentId as string) || null;
+  const user: StoredMessage = {
+    id: id(), conversationId: convId, role: "user", content: a.text as string, reasoning: null,
+    modelRef: null, error: null, createdAt: tick(), attachments: [], usage: null, parentId,
+  };
+  db.messages.push(user);
+  const asst: StoredMessage = {
+    id: id(), conversationId: convId, role: "assistant", content: "", reasoning: null,
+    modelRef: null, error: null, createdAt: tick(), attachments: [], usage: null, parentId: user.id,
+  };
+  db.messages.push(asst);
+  db.leaf[convId] = asst.id;
+  conv.updatedAt = now();
+  send<ChatEvent>(ch, { type: "started", userMessageId: user.id, assistantMessageId: asst.id });
+  send<ChatEvent>(ch, { type: "status", message: `Waiting for ${conv.gbotTarget ?? "Grok Bot"}…` });
+  await sleep(300);
+  if (String(a.text).includes("fail")) {
+    send<ChatEvent>(ch, { type: "error", message: "Grok Bot has not replied yet — try again later." });
+    return;
+  }
+  const reply = `**Grok Bot replies:** ${a.text}`;
+  for (const w of reply.split(/(?<=\s)/)) {
+    if (cancelled.has(convId)) {
+      send<ChatEvent>(ch, { type: "done", stopReason: "cancelled", usage: null });
+      return;
+    }
+    asst.content += w;
+    send<ChatEvent>(ch, { type: "text", text: w });
+    await sleep(20);
+  }
+  send<ChatEvent>(ch, { type: "done", stopReason: null, usage: null });
+}
+
 async function fakeChat(a: Record<string, unknown>, regenerate?: string) {
   const convId = a.conversationId as string;
   const ch = a.onEvent;
@@ -1524,6 +1562,14 @@ export function install() {
           db.conversations.push(c);
           return c;
         }
+        case "create_gbot_conversation": {
+          const c: Conversation = {
+            id: id(), title: ((a.title as string) || "").trim() || (a.target as string), modelRef: null, systemPrompt: null,
+            pinned: false, createdAt: now(), updatedAt: now(), kind: "gbot", gbotTarget: a.target as string,
+          };
+          db.conversations.push(c);
+          return c;
+        }
         case "update_conversation": {
           const c = db.conversations.find((x) => x.id === a.id)!;
           if (a.title != null) c.title = a.title as string;
@@ -1574,6 +1620,25 @@ export function install() {
         case "send_chat_message": fakeChat(a); return null;
         case "regenerate_reply": fakeChat(a, a.userMessageId as string); return null;
         case "cancel_chat": cancelled.add(a.conversationId as string); return null;
+        case "gbot_roster": return [
+          { kind: "bot", name: "Researcher", id: "bot-1" },
+          { kind: "bot", name: "Writer", id: "bot-2" },
+          { kind: "group", name: "Launch", id: "grp-1" },
+        ];
+        case "send_gbot_message": fakeGbotChat(a); return null;
+        case "gbot_refresh": return 0;
+        case "gbot_status": return {
+          available: true, program: "/usr/local/bin/gbot", source: "path", version: "0.12.5",
+          doctor: { gatewayAuthPresent: true, grokBotAppSession: { present: true, usable: true } },
+        };
+        case "gbot_setup_mcp": {
+          const sv: McpServer = {
+            id: id(), name: "Grok Bot", enabled: true,
+            config: { transport: "stdio", command: "node", args: ["/mock/grok-bot/dist/mcp/mcp-grok-bot-x.mjs"], env: [], url: "", headers: [] },
+          };
+          db.mcp = [...db.mcp.filter((m) => m.name !== "Grok Bot"), sv];
+          return sv;
+        }
 
         case "add_attachment_path":
         case "add_attachment_bytes": {

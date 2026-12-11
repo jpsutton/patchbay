@@ -282,6 +282,10 @@ export interface Conversation {
   updatedAt: number;
   /** When it was archived (unix ms): out of the lists until restored. */
   archivedAt?: number | null;
+  /** `"llm"` (a provider's model) or `"gbot"` (a Grok Bot thread). Missing = `"llm"`. */
+  kind?: string;
+  /** For a `"gbot"` conversation: the bot or group its messages come from. */
+  gbotTarget?: string | null;
 }
 
 export interface Attachment {
@@ -386,6 +390,27 @@ export interface McpServer {
   name: string;
   enabled: boolean;
   config: McpConfig;
+}
+
+/** A Grok Bot target (a bot or a group) as the target picker lists it. */
+export interface GbotTarget {
+  kind: "bot" | "group";
+  name: string;
+  id: string;
+}
+
+/** `gbot doctor --json`: whether the Grok Bot desktop app's session is usable here. */
+export interface GbotStatus {
+  available: boolean;
+  program: string;
+  source: "override" | "path" | "npx" | "missing";
+  version?: string;
+  error?: string;
+  doctor?: {
+    gatewayAuthPresent: boolean;
+    grokBotAppSession: { present: boolean; usable: boolean };
+    note?: string | null;
+  };
 }
 
 export interface PermissionRule {
@@ -1515,6 +1540,29 @@ export const api = {
       onEvent: ch,
     });
   },
+  /** The Grok Bot roster (bots and groups) behind the target picker. */
+  gbotRoster: () => invoke<GbotTarget[]>("gbot_roster"),
+  /** A conversation whose messages come from a Grok Bot thread instead of a provider. */
+  createGbotConversation: (target: string, title?: string) =>
+    invoke<Conversation>("create_gbot_conversation", { target, title }),
+  /** Send into a Grok Bot conversation and stream what comes back, like `sendChatMessage`. */
+  sendGbotMessage: (
+    conversationId: string,
+    text: string,
+    opts: { parentId?: string },
+    onEvent: (e: ChatEvent) => void,
+  ) => {
+    const ch = new Channel<ChatEvent>();
+    ch.onmessage = onEvent;
+    return invoke<void>("send_gbot_message", {
+      conversationId,
+      text,
+      parentId: opts.parentId,
+      onEvent: ch,
+    });
+  },
+  /** Read whatever the Grok Bot thread gained since this node last looked; returns how many messages. */
+  gbotRefresh: (conversationId: string) => invoke<number>("gbot_refresh", { conversationId }),
   regenerateReply: (
     conversationId: string,
     modelRef: string,
@@ -1626,6 +1674,10 @@ export const api = {
   saveMcpServer: (input: { id?: string; name: string; enabled: boolean; config: McpConfig }) =>
     invoke<McpServer>("save_mcp_server", { input }),
   deleteMcpServer: (id: string) => invoke<void>("delete_mcp_server", { id }),
+  /** Grok Bot's status row: whether `gbot` runs here and what `gbot doctor` says. */
+  gbotStatus: () => invoke<GbotStatus>("gbot_status"),
+  /** Install the managed grok-bot-cli copy and save/refresh the "Grok Bot" MCP server. */
+  gbotSetupMcp: () => invoke<McpServer>("gbot_setup_mcp"),
   listPermissionRules: () => invoke<PermissionRule[]>("list_permission_rules"),
   addPermissionRule: (cwd: string, toolKind: string, pattern: string) =>
     invoke<PermissionRule>("add_permission_rule", { cwd, toolKind, pattern }),

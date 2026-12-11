@@ -9,6 +9,7 @@ pub use claude_auth::run_keychain_worker;
 mod chatgpt_auth;
 mod chatgpt_fence;
 mod grok_auth;
+mod grok_bot;
 mod antigravity_auth;
 mod code;
 mod db;
@@ -789,6 +790,124 @@ async fn cancel_chat(state: &AppState, conversation_id: String) -> CmdResult<()>
         None => state.chat.cancel(&conversation_id),
     }
     Ok(())
+}
+
+// ---------------- grok bot (docs/design/grok-bot.md) ----------------
+
+/// The bot and group roster behind the target picker.
+async fn gbot_roster(state: &AppState) -> CmdResult<Vec<grok_bot::Target>> {
+    let paths = prefs::load(&state.db).agent_paths;
+    Ok(grok_bot::roster(&paths).await?)
+}
+
+/// A conversation whose messages come from a Grok Bot thread instead of a provider.
+async fn create_gbot_conversation(
+    state: &AppState,
+    target: String,
+    title: Option<String>,
+) -> CmdResult<Conversation> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err(CmdError("a Grok Bot target is required".into()));
+    }
+    Ok(state.db.create_gbot_conversation(target, title.as_deref())?)
+}
+
+/// Run one Grok Bot turn; `local` gets its progress (the asking window), and every other node
+/// gets it live through the mesh — the shape of `spawn_chat`.
+fn spawn_gbot_turn(
+    state: &AppState,
+    conversation_id: String,
+    target: String,
+    start_cursor: Option<String>,
+    text: String,
+    parent_id: Option<String>,
+    local: chat::ChatSink,
+) {
+    let db = state.db.clone();
+    let chat = state.chat.clone();
+    let mesh = state.mesh.clone();
+    let paths = prefs::load(&state.db).agent_paths;
+    let sink: chat::ChatSink = {
+        let mesh = mesh.clone();
+        let conv = conversation_id.clone();
+        Arc::new(move |ev: ChatEvent| {
+            mesh.chat_event(&conv, serde_json::to_value(&ev).unwrap_or_default());
+            local(ev);
+        })
+    };
+    let emit = chat::Emit(sink);
+    let err_emit = emit.clone();
+    chat.begin(&conversation_id);
+    api::spawn(async move {
+        let cancel = chat.register(&conversation_id);
+        let turn = grok_bot::turn(
+            &db,
+            &paths,
+            &conversation_id,
+            &target,
+            start_cursor.as_deref(),
+            &text,
+            parent_id.as_deref(),
+            &emit,
+            cancel,
+        )
+        .await;
+        if let Err(e) = turn {
+            let _ = err_emit.send(ChatEvent::Error { message: format!("{e:#}") });
+        }
+        chat.finished(&conversation_id);
+        chat.end(&conversation_id);
+    });
+}
+
+/// Send into a Grok Bot conversation and stream what comes back, like `send_chat_message`.
+/// `parent_id`: omitted = continue the visible branch; `""` = new first message.
+async fn send_gbot_message(
+    state: &AppState,
+    conversation_id: String,
+    text: String,
+    parent_id: Option<String>,
+    on_event: Chan<ChatEvent>,
+) -> CmdResult<()> {
+    let conv = state
+        .db
+        .get_conversation(&conversation_id)?
+        .ok_or_else(|| CmdError("no such conversation".into()))?;
+    if conv.kind != "gbot" {
+        return Err(CmdError("not a Grok Bot conversation".into()));
+    }
+    let target = conv.gbot_target.ok_or_else(|| CmdError("conversation has no Grok Bot target".into()))?;
+    if text.trim().is_empty() {
+        return Err(CmdError("the message is empty".into()));
+    }
+    if state.chat.is_running(&conversation_id) {
+        return Err(CmdError("a reply is already coming in".into()));
+    }
+    let parent = match parent_id.map(|p| Some(p).filter(|p| !p.is_empty())).flatten() {
+        None => state.db.active_leaf(&conversation_id)?,
+        Some(p) => Some(p),
+    };
+    spawn_gbot_turn(
+        state,
+        conversation_id,
+        target,
+        conv.gbot_cursor,
+        text,
+        parent,
+        channel_sink(on_event),
+    );
+    Ok(())
+}
+
+/// Read whatever the Grok Bot thread has gained since this node last looked (opening a
+/// conversation). Returns how many messages were persisted; a turn already streaming skips.
+async fn gbot_refresh(state: &AppState, conversation_id: String) -> CmdResult<usize> {
+    if state.chat.is_running(&conversation_id) {
+        return Ok(0);
+    }
+    let paths = prefs::load(&state.db).agent_paths;
+    Ok(grok_bot::refresh(&state.db, &paths, &conversation_id).await?)
 }
 
 // ---------------- attachments ----------------
@@ -5517,6 +5636,28 @@ async fn delete_mcp_server(state: &AppState, id: String) -> CmdResult<()> {
     code::mcp::delete(&state.db, &id)?;
     state.mesh.secrets_changed();
     Ok(())
+}
+
+/// Grok Bot's status row: whether `gbot` runs here and what its own preflight says.
+async fn gbot_status(state: &AppState) -> CmdResult<grok_bot::Status> {
+    let paths = prefs::load(&state.db).agent_paths;
+    Ok(grok_bot::status(paths).await)
+}
+
+/// Add (or refresh) the "Grok Bot" MCP preset: a managed npm install under the data dir, then
+/// a stdio server pointing into it. Repeated clicks update the same row.
+async fn gbot_setup_mcp(state: &AppState) -> CmdResult<McpServer> {
+    let root = grok_bot::install(&state.data_dir).await?;
+    let cfg = grok_bot::mcp_config(&root)?;
+    let id = state
+        .db
+        .list_mcp_servers()?
+        .into_iter()
+        .find(|s| s.name == "Grok Bot")
+        .map(|s| s.id);
+    let saved = code::mcp::save(&state.db, id, "Grok Bot", true, cfg)?;
+    state.mesh.secrets_changed();
+    Ok(saved)
 }
 
 async fn list_permission_rules(state: &AppState) -> CmdResult<Vec<PermissionRule>> {

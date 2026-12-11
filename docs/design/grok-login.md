@@ -46,7 +46,8 @@ Grok attaches no session credential to a custom model's provider: a proxy-backed
 
 ## Not covered
 
-- Grok Bot (Cursor's cloud agent) and its separate pool.
+- Grok Bot's separate pool: Grok Bot is not an inference endpoint, so it is not a
+  provider. Messaging with it goes through `grok-bot-cli`; see [grok-bot.md](grok-bot.md).
 - Grok's server-side tools (`web_search`, `x_search`, image and video); Patchbay keeps its own web search.
 - Importing Grok Build sessions.
 - Refreshing the token of a running Grok Build session.

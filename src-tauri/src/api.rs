@@ -269,6 +269,12 @@ commands! {
     list_mcp_servers();
     save_mcp_server(input);
     delete_mcp_server(id);
+    gbot_status();
+    gbot_setup_mcp();
+    gbot_roster();
+    create_gbot_conversation(target, title);
+    send_gbot_message(conversation_id, text, parent_id, on_event);
+    gbot_refresh(conversation_id);
     list_permission_rules();
     add_permission_rule(cwd, tool_kind, pattern);
     delete_permission_rule(id);

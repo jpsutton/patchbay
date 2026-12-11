@@ -37,7 +37,8 @@ pub const TABLES: &[Table] = &[
     Table {
         name: "conversations",
         pk: &["id"],
-        cols: &["title", "model_ref", "system_prompt", "created_at", "updated_at", "pinned", "active_leaf_id", "archived_at", "owner_member"],
+        // `gbot_cursor` is local (the last thread entry this node read), like providers' local paths.
+        cols: &["title", "model_ref", "system_prompt", "created_at", "updated_at", "pinned", "active_leaf_id", "archived_at", "owner_member", "kind", "gbot_target"],
     },
     Table {
         name: "messages",
