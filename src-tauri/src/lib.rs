@@ -10,6 +10,7 @@ mod chatgpt_auth;
 mod chatgpt_fence;
 mod grok_auth;
 mod antigravity_auth;
+mod anthropic_profile;
 mod code;
 mod db;
 mod deep_link;
@@ -264,6 +265,11 @@ struct ProviderInput {
     /// For Antigravity login: another Gemini home (`GEMINI_HOME`) to sign in with.
     #[serde(default)]
     gemini_home: Option<String>,
+    /// For an Anthropic profile: its config directory (`ANTHROPIC_CONFIG_DIR`) and profile name.
+    #[serde(default)]
+    anthropic_config_dir: Option<String>,
+    #[serde(default)]
+    anthropic_profile: Option<String>,
 }
 
 async fn list_providers(state: &AppState) -> CmdResult<Vec<Provider>> {
@@ -276,6 +282,7 @@ async fn save_provider(state: &AppState, input: ProviderInput) -> CmdResult<Prov
         // Grok's proxy speaks the Responses API.
         (db::ProviderKind::OpenaiResponses, db::AuthMode::GrokLogin) => db::AuthMode::GrokLogin,
         (db::ProviderKind::Gemini, db::AuthMode::AntigravityLogin) => db::AuthMode::AntigravityLogin,
+        (db::ProviderKind::Anthropic, db::AuthMode::AnthropicProfile) => db::AuthMode::AnthropicProfile,
         // Kept on an edit so a ChatGPT sign-in provider never silently becomes an API-key one. Saving it binds no
         // registration: that is the sign-in's job (a later PR), so until then it is "not signed in here".
         (db::ProviderKind::OpenaiResponses, db::AuthMode::ChatgptLogin) => db::AuthMode::ChatgptLogin,
@@ -299,6 +306,14 @@ async fn save_provider(state: &AppState, input: ProviderInput) -> CmdResult<Prov
             .gemini_home
             .map(|d| d.trim().to_owned())
             .filter(|d| !d.is_empty() && auth_mode == db::AuthMode::AntigravityLogin),
+        anthropic_config_dir: input
+            .anthropic_config_dir
+            .map(|d| d.trim().to_owned())
+            .filter(|d| !d.is_empty() && auth_mode == db::AuthMode::AnthropicProfile),
+        anthropic_profile: input
+            .anthropic_profile
+            .map(|d| d.trim().to_owned())
+            .filter(|d| !d.is_empty() && auth_mode == db::AuthMode::AnthropicProfile),
         auth_mode,
     };
     if p.name.is_empty() || p.base_url.is_empty() {
@@ -316,9 +331,20 @@ async fn save_provider(state: &AppState, input: ProviderInput) -> CmdResult<Prov
     if p.auth_mode == db::AuthMode::AntigravityLogin {
         antigravity_auth::check(p.gemini_home.as_deref()).await?;
     }
+    if p.auth_mode == db::AuthMode::AnthropicProfile {
+        // Only the name and the host are checked (again at every use): the provider may be saved before its first
+        // sign-in. An unset profile is refused: it would follow `ant profile activate`.
+        anthropic_profile::profile_name(p.anthropic_profile.as_deref())?;
+        anthropic_profile::config_dir(p.anthropic_config_dir.as_deref())?;
+        anthropic_profile::check_host(&p.base_url)?;
+    }
     let drop_key = matches!(
         p.auth_mode,
-        db::AuthMode::ClaudeLogin | db::AuthMode::GrokLogin | db::AuthMode::AntigravityLogin | db::AuthMode::ChatgptLogin
+        db::AuthMode::ClaudeLogin
+            | db::AuthMode::GrokLogin
+            | db::AuthMode::AntigravityLogin
+            | db::AuthMode::AnthropicProfile
+            | db::AuthMode::ChatgptLogin
     )
         || input.api_key.as_deref() == Some("");
     // Before the row is saved: a keychain that will not let go fails the save with the old settings intact.
@@ -413,6 +439,7 @@ async fn discover_models(
         db::AuthMode::ClaudeLogin => providers::Auth::ClaudeLogin,
         db::AuthMode::GrokLogin => providers::Auth::GrokLogin,
         db::AuthMode::AntigravityLogin => providers::Auth::AntigravityLogin,
+        db::AuthMode::AnthropicProfile => providers::Auth::AnthropicProfile,
         // Listing a ChatGPT plan's models is not bound to a session; it arrives with sign-in (a later PR).
         db::AuthMode::ChatgptLogin => return Err(CmdError(chatgpt_fence::BACKGROUND.into())),
         db::AuthMode::ApiKey => providers::Auth::Key,
@@ -424,6 +451,9 @@ async fn discover_models(
             let c = grok_auth::credentials(p.grok_home.as_deref()).await?;
             grok_user = Some(c.user_id);
             Some(c.token)
+        }
+        providers::Auth::AnthropicProfile => {
+            Some(anthropic_profile::access_token(&p.base_url, p.anthropic_config_dir.as_deref(), p.anthropic_profile.as_deref()).await?)
         }
         providers::Auth::AntigravityLogin | providers::Auth::ChatgptLogin => None,
         providers::Auth::Key => providers::load_key(&p.id, inline.as_deref()),
@@ -2289,7 +2319,7 @@ fn provider_plan_account(p: &Provider) -> Option<String> {
     match p.auth_mode {
         db::AuthMode::ClaudeLogin => claude_auth::account_for(p.claude_config_dir.as_deref()).ok().map(|a| a.0),
         db::AuthMode::GrokLogin => grok_auth::resolve_dir(p.grok_home.as_deref()).ok().map(|d| grok_auth::account(&d).0),
-        db::AuthMode::ApiKey | db::AuthMode::AntigravityLogin | db::AuthMode::ChatgptLogin => None,
+        db::AuthMode::ApiKey | db::AuthMode::AntigravityLogin | db::AuthMode::AnthropicProfile | db::AuthMode::ChatgptLogin => None,
     }
 }
 
@@ -2351,7 +2381,7 @@ fn plan_account(state: &AppState, prefs: &prefs::Preferences, id: &str) -> Optio
             .and_then(|(p, _)| match p.auth_mode {
                 db::AuthMode::ClaudeLogin => claude_auth::account_for(p.claude_config_dir.as_deref()).ok(),
                 db::AuthMode::GrokLogin => grok_auth::resolve_dir(p.grok_home.as_deref()).ok().map(|d| grok_auth::account(&d)),
-                db::AuthMode::ApiKey | db::AuthMode::AntigravityLogin | db::AuthMode::ChatgptLogin => None,
+                db::AuthMode::ApiKey | db::AuthMode::AntigravityLogin | db::AuthMode::AnthropicProfile | db::AuthMode::ChatgptLogin => None,
             }),
         _ => None,
     }
@@ -5226,13 +5256,102 @@ async fn mesh_chat_streams(state: &AppState) -> CmdResult<Vec<mesh::node::Stream
     Ok(state.mesh.remote_streams())
 }
 
+// ---------------- provider sign-in ----------------
+//
+// A provider that signs in through another tool's login (Claude Code's, or the ant CLI's Anthropic profile) can
+// run that tool's sign-in in a terminal from Settings, then read back what it wrote.
+
+/// The sign-in terminal and its status are for this computer's user at the Patchbay window: not for Browser access,
+/// the phone, the CLI socket or the mesh (the terminal streams the authorize link and the code prompt).
+fn desktop_only() -> CmdResult<()> {
+    if api::caller() == Some(api::Caller::Desktop) {
+        Ok(())
+    } else {
+        Err(CmdError("Provider sign-in runs only in the Patchbay desktop window.".into()))
+    }
+}
+
+/// Sign-in terminals are named `login-<provider id>` (TerminalPane). A terminal is addressed by id alone, so the id
+/// is guarded as well: a browser must not type into, resize, close or replace the desktop's sign-in.
+const LOGIN_TERM_PREFIX: &str = "login-";
+
+fn guard_login_term(id: &str) -> CmdResult<()> {
+    if id.starts_with(LOGIN_TERM_PREFIX) { desktop_only() } else { Ok(()) }
+}
+
+/// The command that signs a provider on this computer in: the fixed login of its auth mode, built here from the
+/// stored provider (the window names only the provider), with the provider's own directory.
+fn provider_login_program(
+    state: &AppState,
+    provider_id: &str,
+) -> anyhow::Result<(terminal::Program, Option<anthropic_profile::LoginLease>)> {
+    let (p, _) = state.db.get_provider(provider_id)?.ok_or_else(|| anyhow::anyhow!("provider not found"))?;
+    match p.auth_mode {
+        db::AuthMode::AnthropicProfile => {
+            let (dir, profile) = (p.anthropic_config_dir.as_deref(), p.anthropic_profile.as_deref());
+            // The profile is ours until the terminal ends: no renewal runs meanwhile (and none runs now).
+            let lease = anthropic_profile::begin_login(dir, profile)?;
+            Ok((anthropic_profile::login_program(dir, profile)?, Some(lease)))
+        }
+        db::AuthMode::ClaudeLogin => {
+            let claude = code::agents::which("claude")
+                .ok_or_else(|| anyhow::anyhow!("Claude Code (`claude`) is not installed on this computer"))?;
+            let mut env = Vec::new();
+            if p.claude_config_dir.is_some() {
+                let dir = claude_auth::resolve_dir(p.claude_config_dir.as_deref())?;
+                env.push(("CLAUDE_CONFIG_DIR".to_owned(), dir.to_string_lossy().into_owned()));
+            }
+            Ok((terminal::Program {
+                program: claude.to_string_lossy().into_owned(),
+                args: vec!["auth".into(), "login".into(), "--claudeai".into()],
+                env,
+                // Any of these would sign Claude Code in instead of the login this makes.
+                env_remove: vec![
+                    "ANTHROPIC_API_KEY".into(),
+                    "ANTHROPIC_AUTH_TOKEN".into(),
+                    "CLAUDE_CODE_OAUTH_TOKEN".into(),
+                    "ANTHROPIC_PROFILE".into(),
+                ],
+            }, None))
+        }
+        _ => anyhow::bail!("{} has no sign-in to run", p.name),
+    }
+}
+
+/// What a sign-in provider's login looks like now (read after its sign-in terminal ends, and when Settings opens).
+/// Never a token. Any token cached for the provider is dropped first, so a new sign-in is used at once.
+async fn provider_sign_in_status(state: &AppState, id: String) -> CmdResult<serde_json::Value> {
+    desktop_only()?;
+    let (p, _) = state.db.get_provider(&id)?.ok_or_else(|| CmdError("provider not found".into()))?;
+    Ok(match p.auth_mode {
+        db::AuthMode::AnthropicProfile => {
+            let (dir, profile) = (p.anthropic_config_dir.as_deref(), p.anthropic_profile.as_deref());
+            serde_json::to_value(anthropic_profile::status(&p.base_url, dir, profile).await)?
+        }
+        db::AuthMode::ClaudeLogin => {
+            let dir = p.claude_config_dir.as_deref();
+            claude_auth::forget(dir);
+            match claude_auth::access_token(dir).await {
+                Ok(_) => {
+                    let account = claude_auth::account_for(dir).ok().and_then(|a| a.1);
+                    serde_json::json!({ "signedIn": true, "accountEmail": account })
+                }
+                Err(e) => serde_json::json!({ "signedIn": false, "error": format!("{e:#}") }),
+            }
+        }
+        _ => return Err(CmdError(format!("{} has no sign-in", p.name))),
+    })
+}
+
 // ---------------- terminal ----------------
 //
 // With `session_id`, the terminal runs on the node hosting that session: output arrives as
 // `mesh://term` events, and input goes there in order through a per-terminal queue. With
 // `auth_method` too, it runs that session's agent's terminal sign-in command, which the agent
-// thread builds from what the agent advertised, instead of the user's shell.
+// thread builds from what the agent advertised, instead of the user's shell. With `login_provider`
+// (and no session), it runs the sign-in command of a provider on this computer (`provider_login_program`).
 
+#[allow(clippy::too_many_arguments)]
 async fn term_open(
     state: &AppState,
     id: String,
@@ -5242,7 +5361,30 @@ async fn term_open(
     on_event: Chan<TermEvent>,
     session_id: Option<String>,
     auth_method: Option<String>,
+    login_provider: Option<String>,
 ) -> CmdResult<()> {
+    guard_login_term(&id)?;
+    if let Some(provider_id) = login_provider {
+        desktop_only()?;
+        if !id.starts_with(LOGIN_TERM_PREFIX) {
+            return Err(CmdError("a provider sign-in terminal is named login-<provider>".into()));
+        }
+        if session_id.is_some() || auth_method.is_some() {
+            return Err(CmdError("a provider sign-in terminal takes no session".into()));
+        }
+        let (program, lease) = provider_login_program(state, &provider_id)?;
+        // Not tied to a project: it runs in the home folder, whatever the window sent.
+        let cwd = code::agents::home_dir().map(|h| h.to_string_lossy().into_owned()).unwrap_or(cwd);
+        // The profile stays claimed until the sign-in process exits (its Exit event), not only until the tab closes.
+        let hold = anthropic_profile::LoginHold::new(lease);
+        let sink: terminal::TermSink = Arc::new(move |ev| {
+            if matches!(ev, terminal::TermEvent::Exit { .. }) {
+                hold.release();
+            }
+            on_event.send(ev)
+        });
+        return Ok(state.terminals.open_program(&id, &cwd, &program, cols, rows, sink)?);
+    }
     if let Some(sid) = &session_id
         && let Some(host) = remote_host(state, sid)?
     {
@@ -5409,6 +5551,7 @@ fn remote_term(state: &AppState, id: &str, method: &str, params: serde_json::Val
 }
 
 async fn term_write(state: &AppState, id: String, data: String) -> CmdResult<()> {
+    guard_login_term(&id)?;
     if remote_term(state, &id, "term.write", serde_json::json!({ "termId": id, "data": data })) {
         return Ok(());
     }
@@ -5416,6 +5559,7 @@ async fn term_write(state: &AppState, id: String, data: String) -> CmdResult<()>
 }
 
 async fn term_resize(state: &AppState, id: String, cols: u16, rows: u16) -> CmdResult<()> {
+    guard_login_term(&id)?;
     if remote_term(state, &id, "term.resize", serde_json::json!({ "termId": id, "cols": cols, "rows": rows })) {
         return Ok(());
     }
@@ -5423,6 +5567,7 @@ async fn term_resize(state: &AppState, id: String, cols: u16, rows: u16) -> CmdR
 }
 
 async fn term_close(state: &AppState, id: String) -> CmdResult<()> {
+    guard_login_term(&id)?;
     if remote_term(state, &id, "term.close", serde_json::json!({ "termId": id })) {
         state.remote_terms.lock().unwrap().remove(&id);
         return Ok(());
@@ -5775,3 +5920,19 @@ pub fn init_tracing() {
 pub use desktop::run;
 
 pub use mesh::node::UiSink;
+
+#[cfg(test)]
+mod provider_sign_in_guard_tests {
+    use super::*;
+
+    /// The sign-in terminal streams the authorize link and the code prompt, and the status names the workspace:
+    /// only the desktop window may use them, not Browser access, the CLI socket, or code off a command (mesh RPC).
+    #[tokio::test]
+    async fn provider_sign_in_is_for_the_desktop_window_only() {
+        assert!(api::as_caller(api::Caller::Desktop, async { desktop_only() }).await.is_ok());
+        for c in [api::Caller::Web, api::Caller::Socket] {
+            assert!(api::as_caller(c, async { desktop_only() }).await.is_err(), "{c:?}");
+        }
+        assert!(desktop_only().is_err(), "off a command (mesh, scheduler)");
+    }
+}

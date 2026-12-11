@@ -3968,6 +3968,8 @@ mod chatgpt_delete_wiring {
             claude_config_dir: None,
             grok_home: None,
             gemini_home: None,
+            anthropic_config_dir: None,
+            anthropic_profile: None,
         };
         a.upsert_provider(&p, None).unwrap();
         // B first receives the row, and signs in to it locally (the registration never syncs).

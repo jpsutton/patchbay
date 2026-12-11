@@ -130,7 +130,7 @@ async fn join_sync_relay_and_rpc() {
         base_url: "http://example".into(),
         has_key: false,
             auth_mode: Default::default(),
-            claude_config_dir: None, grok_home: None, gemini_home: None,
+            claude_config_dir: None, grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
         };
     a.db.upsert_provider(&p, None).unwrap();
     a.keys.set("prov-a", "sk-alpha");
@@ -430,7 +430,7 @@ fn provider_row(db: &Db, id: &str) {
         base_url: "http://x".into(),
         has_key: false,
         auth_mode: Default::default(),
-        claude_config_dir: None, grok_home: None, gemini_home: None,
+        claude_config_dir: None, grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
     };
     db.upsert_provider(&p, None).unwrap();
 }

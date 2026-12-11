@@ -259,7 +259,8 @@ commands! {
     browser_pair_finish(name);
     browser_device_remove(id);
     browser_rotate_all();
-    term_open(id, cwd, cols, rows, on_event, session_id, auth_method);
+    term_open(id, cwd, cols, rows, on_event, session_id, auth_method, login_provider);
+    provider_sign_in_status(id);
     term_write(id, data);
     term_resize(id, cols, rows);
     term_close(id);

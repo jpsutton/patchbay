@@ -1232,6 +1232,8 @@ fn chatgpt_other_account(db: &crate::db::Db, provider_id: &str) -> Result<crate:
         claude_config_dir: None,
         grok_home: None,
         gemini_home: None,
+        anthropic_config_dir: None,
+        anthropic_profile: None,
     };
     db.upsert_provider(&p, None).map_err(|e| e.to_string())?;
     db.set_chatgpt_registration(&id, Some(&registration)).map_err(|e| e.to_string())?;
@@ -2578,6 +2580,8 @@ mod chatgpt_login_tests {
                 claude_config_dir: None,
                 grok_home: None,
                 gemini_home: None,
+                anthropic_config_dir: None,
+                anthropic_profile: None,
             };
             state.db.upsert_provider(&p, None).unwrap();
         }

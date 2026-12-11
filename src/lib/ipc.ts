@@ -6,7 +6,13 @@ import { isDesktopApp, isRemoteApp } from "./platform";
 import type { CodeLive } from "./sessionLive";
 
 export type ProviderKind = "openai_chat" | "openai_responses" | "anthropic" | "gemini";
-export type AuthMode = "api_key" | "claude_login" | "grok_login" | "antigravity_login" | "chatgpt_login";
+export type AuthMode =
+  | "api_key"
+  | "claude_login"
+  | "grok_login"
+  | "antigravity_login"
+  | "chatgpt_login"
+  | "anthropic_profile";
 
 /** Names of a provider's extra headers and query parameters. Values never leave the backend. */
 export interface ProviderExtraNames {
@@ -33,6 +39,20 @@ export interface Provider {
   grokHome?: string | null;
   /** For Antigravity login: the Gemini home whose login to use (null: $GEMINI_HOME, else ~/.gemini). */
   geminiHome?: string | null;
+  /** For an Anthropic profile: its config directory (null: $ANTHROPIC_CONFIG_DIR, else ~/.config/anthropic). */
+  anthropicConfigDir?: string | null;
+  /** For an Anthropic profile: the profile name (null: the directory's active profile). */
+  anthropicProfile?: string | null;
+}
+
+/** A sign-in provider's login as read from disk. Never a token. */
+export interface ProviderSignIn {
+  signedIn: boolean;
+  profile?: string | null;
+  /** A Claude login's account only; an Anthropic profile never sends one. */
+  accountEmail?: string | null;
+  workspaceName?: string | null;
+  error?: string | null;
 }
 
 export interface ChatGptStatus {
@@ -1405,7 +1425,10 @@ export const api = {
     claudeConfigDir?: string;
     grokHome?: string;
     geminiHome?: string;
+    anthropicConfigDir?: string;
+    anthropicProfile?: string;
   }) => invoke<Provider>("save_provider", { input }),
+  providerSignInStatus: (id: string) => invoke<ProviderSignIn>("provider_sign_in_status", { id }),
   /** Returns the ChatGPT sign-out text when the provider had one, else null. */
   deleteProvider: (id: string) => invoke<string | null>("delete_provider", { id }),
   providerExtras: (id: string) => invoke<ProviderExtraNames>("provider_extras", { id }),
@@ -1767,6 +1790,7 @@ export const api = {
 
   /** With `sessionId`, the shell runs on the computer hosting that session. */
   /** With `authMethod`, the terminal runs the session's agent's sign-in command for that method. */
+  /** With `loginProvider` (and no session), it runs that provider's sign-in command on this computer. */
   termOpen: (
     id: string,
     cwd: string,
@@ -1775,10 +1799,20 @@ export const api = {
     onEvent: (e: TermEvent) => void,
     sessionId?: string,
     authMethod?: string,
+    loginProvider?: string,
   ) => {
     const ch = new Channel<TermEvent>();
     ch.onmessage = onEvent;
-    return invoke<void>("term_open", { id, cwd, cols, rows, onEvent: ch, sessionId, authMethod: authMethod ?? null });
+    return invoke<void>("term_open", {
+      id,
+      cwd,
+      cols,
+      rows,
+      onEvent: ch,
+      sessionId,
+      authMethod: authMethod ?? null,
+      loginProvider: loginProvider ?? null,
+    });
   },
   termWrite: (id: string, data: string) => invoke<void>("term_write", { id, data }),
   termResize: (id: string, cols: number, rows: number) => invoke<void>("term_resize", { id, cols, rows }),
