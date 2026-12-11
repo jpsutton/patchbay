@@ -75,7 +75,7 @@ pub fn body(cfg: &Config, req: &Request) -> Value {
 fn input_part(p: &Part) -> Option<Value> {
     match p {
         Part::Text(t) if !t.is_empty() => Some(json!({"type": "input_text", "text": t})),
-        Part::Image { mime, data } => Some(json!({"type": "input_image", "image_url": data_uri(mime, data)})),
+        Part::Image { mime, data } => Some(json!({"type": "input_image", "image_url": data_uri(image_media_type(mime, data), data)})),
         Part::Document { mime, name, data } => {
             Some(json!({"type": "input_file", "filename": name, "file_data": data_uri(mime, data)}))
         }

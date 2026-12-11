@@ -129,7 +129,10 @@ fn thinking(model: &str, e: Effort) -> Value {
 fn data_part(p: &Part) -> Option<Value> {
     match p {
         Part::Text(t) if !t.is_empty() => Some(json!({"text": t})),
-        Part::Image { mime, data } | Part::Document { mime, data, .. } => {
+        Part::Image { mime, data } => {
+            Some(json!({"inlineData": {"mimeType": image_media_type(mime, data), "data": data}}))
+        }
+        Part::Document { mime, data, .. } => {
             Some(json!({"inlineData": {"mimeType": mime, "data": data}}))
         }
         _ => None,
