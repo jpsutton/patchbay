@@ -46,9 +46,10 @@ pub async fn as_caller<T>(caller: Caller, f: impl std::future::Future<Output = T
 /// The gbot commands a non-Desktop caller may run: read-only status and roster, both flags only.
 const GBOT_READS: &[&str] = &["gbot_status", "gbot_roster"];
 
-/// Every command in the Grok Bot family: the `gbot_` prefix plus the two conversation commands.
+/// Every command in the Grok Bot family. A substring, not a prefix plus known names, so a future
+/// `rename_gbot_conversation` or `delete_gbot_conversation` is gated without being listed here.
 fn is_gbot_command(cmd: &str) -> bool {
-    cmd.starts_with("gbot_") || cmd == "create_gbot_conversation" || cmd == "send_gbot_message"
+    cmd.contains("gbot")
 }
 
 pub fn refusal(caller: Caller, cmd: &str) -> Option<String> {
@@ -563,6 +564,8 @@ mod tests {
                 );
             }
         }
+        // A name that is not served yet is gated by the substring, so the guard is not circular.
+        assert!(refusal(Caller::Web, "delete_gbot_conversation").is_some());
     }
 
     #[test]
