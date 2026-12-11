@@ -29,6 +29,7 @@ import {
 } from "../lib/store";
 import { HostBadge, MoveDialog, OfflineHostBanner } from "./HostControls";
 import { CodeErrorEntry } from "./CodeErrorEntry";
+import { isRepeatedError, rewindTarget } from "../lib/repair";
 import { Composer, seedDraft } from "../components/Composer";
 import { loadWidth, ResizeHandle, saveWidth } from "../components/ResizeHandle";
 import { MessageTime } from "../components/MessageTime";
@@ -678,6 +679,8 @@ const EntryView = memo(function EntryView({
   onFork,
   canRetry,
   onRetry,
+  onCompact,
+  onRewind,
   sessionId,
 }: {
   e: Entry;
@@ -708,6 +711,9 @@ const EntryView = memo(function EntryView({
   /** The notice for a tool call written as text may offer Retry (it is the last entry, no turn running). */
   canRetry?: boolean;
   onRetry?: () => void;
+  /** The same error keeps coming back: offers that repair the history (see `repair.ts`). */
+  onCompact?: () => void;
+  onRewind?: () => void;
   sessionId: string;
 }) {
   switch (e.kind) {
@@ -743,7 +749,7 @@ const EntryView = memo(function EntryView({
       return tc ? <ToolCallCard tc={tc} autoApproved={autoApproved} /> : null;
     }
     case "error":
-      return <CodeErrorEntry text={e.text} />;
+      return <CodeErrorEntry text={e.text} onCompact={onCompact} onRewind={onRewind} />;
     case "info":
       return <div className="text-center text-[12px] text-faint">{e.text}</div>;
     case "harness":
@@ -1680,6 +1686,44 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
 
   editRef.current = editAndResend;
 
+  /** A repeated request error will not clear on its own: compacting replaces the rejected history with a summary. */
+  const compactForRepair = async () => {
+    if (!activeId) return;
+    const { ok } = await askConfirm({
+      title: "Compact and retry?",
+      body:
+        "The conversation is summarized, which replaces the content the model keeps rejecting with a short summary. " +
+        "Then send your message again. Nothing else in the session changes.",
+      confirmLabel: "Compact",
+    });
+    if (!ok) return;
+    await send("/compact", []);
+  };
+
+  /** Rewind to the prompt that began the turn whose results are being rejected. */
+  const rewindForRepair = async (entryIndex: number) => {
+    if (!activeId || !s) return;
+    const target = rewindTarget(s.entries, entryIndex);
+    const entry = target == null ? undefined : s.entries[target];
+    if (target == null || entry?.kind !== "user") return;
+    const ordinal = s.promptBase + s.entries.slice(0, target).filter((x) => x.kind === "user").length;
+    const { ok } = await askConfirm({
+      title: "Rewind to this message?",
+      body: `Everything after "${entry.text.slice(0, 120)}" is removed from the agent's history. This can't be undone.`,
+      confirmLabel: "Rewind",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await api.codeRewind(activeId, ordinal, entry.text, false);
+    } catch (e) {
+      setToast(`Could not rewind: ${errorText(e)}`);
+      return;
+    }
+    truncateCode(activeId, target);
+    setToast("Rewound. Edit the message and send again.");
+  };
+
   /**
    * Fork into a new session: at a user message (the conversation before it, with the message in
    * the new session's composer to edit and send) or, with null, the whole conversation. The source
@@ -1779,6 +1823,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
     const canFork = ready && !working && !!s.extensions.fork;
     // Only the last prompt can be put back in the composer, and only when the agent can't rewind.
     const lastUser = s.entries.findLastIndex((x) => x.kind === "user");
+    // Repair offers go on the newest error only, so they do not repeat down the transcript.
+    const lastError = s.entries.findLastIndex((x) => x.kind === "error");
     const canReuse = remote && ready && !working && !s.extensions.rewind;
     for (const r of entryRuns) {
       rows.push(
@@ -1805,6 +1851,12 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
             onFork={onFork}
             canRetry={e.kind === "textToolCall" && i === s.entries.length - 1 && !s.busy}
             onRetry={onRetryTextToolCall}
+            onCompact={!working && i === lastError && isRepeatedError(s.entries, i) ? compactForRepair : undefined}
+            onRewind={
+              !working && s.extensions.rewind && i === lastError && isRepeatedError(s.entries, i)
+                ? () => rewindForRepair(i)
+                : undefined
+            }
             sessionId={session.id}
           />
         ), s.toolCalls),
