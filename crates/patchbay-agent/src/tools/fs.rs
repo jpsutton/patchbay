@@ -24,6 +24,22 @@ fn image_mime(path: &Path) -> Option<&'static str> {
     }
 }
 
+/// The image type the bytes actually are. The extension can lie (a PNG saved as .jpg) and the
+/// model APIs reject a media type that disagrees with the data.
+fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
 fn diff_item(path: &Path, old: Option<&str>, new: &str) -> Value {
     json!({"type": "diff", "path": path.to_string_lossy(), "oldText": old, "newText": new})
 }
@@ -113,12 +129,18 @@ come back as cells. Give an absolute path. For a large file read only the part y
         if meta.is_dir() {
             return ToolOutput::error(format!("{} is a directory. Use Glob or Bash `ls` to list it.", path.display()));
         }
-        if let Some(mime) = image_mime(&path) {
+        if image_mime(&path).is_some() {
             if meta.len() > MAX_IMAGE_BYTES {
                 return ToolOutput::error("Image is larger than 8 MB.");
             }
             return match std::fs::read(&path) {
                 Ok(bytes) => {
+                    let Some(mime) = sniff_image_mime(&bytes) else {
+                        return ToolOutput::error(format!(
+                            "{} is not a PNG, JPEG, GIF or WebP image.",
+                            path.display()
+                        ));
+                    };
                     // A too-large image would make every later request on this session fail.
                     let (mime, data) = match session.host.prepare_image(&bytes, mime) {
                         Ok(v) => v,
@@ -451,6 +473,15 @@ mod tests {
         assert!(part.contains("2 more lines; read on with offset 4"), "{part}");
         assert!(number_lines("", None, None).contains("empty"));
         assert!(number_lines("a\nb", Some(9), None).contains("shorter than the offset"));
+    }
+
+    #[test]
+    fn sniffs_the_image_behind_a_lying_extension() {
+        assert_eq!(sniff_image_mime(b"\x89PNG\r\n\x1a\nrest"), Some("image/png"));
+        assert_eq!(sniff_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(sniff_image_mime(b"GIF89a..."), Some("image/gif"));
+        assert_eq!(sniff_image_mime(b"RIFF\x00\x00\x00\x00WEBPVP8 "), Some("image/webp"));
+        assert_eq!(sniff_image_mime(b"not an image"), None);
     }
 
     #[test]

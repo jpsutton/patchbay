@@ -168,6 +168,23 @@ pub(crate) fn data_uri(mime: &str, b64: &str) -> String {
     format!("data:{mime};base64,{b64}")
 }
 
+/// The media type an image's encoded bytes actually are: a file name can label a PNG as
+/// `image/jpeg`, and the providers reject the disagreement. Bytes of no known type keep the
+/// declared one, so an unusual but valid image is not turned into an error.
+pub(crate) fn image_media_type<'a>(declared: &'a str, b64: &str) -> &'a str {
+    if b64.starts_with("iVBORw0KGgo") {
+        "image/png"
+    } else if b64.starts_with("/9j/") {
+        "image/jpeg"
+    } else if b64.starts_with("R0lGOD") {
+        "image/gif"
+    } else if b64.starts_with("UklGR") {
+        "image/webp"
+    } else {
+        declared
+    }
+}
+
 pub(crate) fn u64_at(v: &Value, path: &[&str]) -> u64 {
     let mut cur = v;
     for k in path {
@@ -273,6 +290,15 @@ pub(crate) fn json_parse(data: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_image_is_labelled_by_its_bytes() {
+        assert_eq!(image_media_type("image/jpeg", "iVBORw0KGgoAAAA"), "image/png");
+        assert_eq!(image_media_type("image/png", "/9j/AAAA"), "image/jpeg");
+        assert_eq!(image_media_type("image/png", "R0lGODlh"), "image/gif");
+        assert_eq!(image_media_type("image/png", "UklGRgAAAABXRUJQ"), "image/webp");
+        assert_eq!(image_media_type("image/png", "unknown-bytes"), "image/png");
+    }
 
     #[test]
     fn tool_arguments_small_models_garble_are_repaired_only_when_certain() {
