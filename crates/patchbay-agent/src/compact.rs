@@ -14,8 +14,6 @@ use crate::store::Entry;
 pub const SUMMARY_MARK: &str = "<conversation-summary>";
 /// Compact at this share of the window when neither the model nor the settings say otherwise.
 pub const DEFAULT_PERCENT: u8 = 85;
-/// Longest tool result text sent to the summarizer during normal compaction.
-const RESULT_CHARS: usize = 4000;
 /// Longest tool result text sent to the summarizer during overflow compaction.
 const OVERFLOW_RESULT_CHARS: usize = 400;
 /// Total character budget for messages sent to the summarizer on overflow.
@@ -26,31 +24,14 @@ pub fn needs(context_tokens: u64, window: Option<u64>, percent: u8) -> bool {
     window.is_some_and(|w| w > 0 && percent > 0 && context_tokens.saturating_mul(100) >= w.saturating_mul(percent as u64))
 }
 
-/// The history as the summarizer sees it: no images, shorter tool output, no reasoning.
-fn shrink(messages: &[Message]) -> Vec<Message> {
-    messages
-        .iter()
-        .map(|m| Message {
-            role: m.role,
-            parts: m
-                .parts
-                .iter()
-                .filter_map(|p| match p {
-                    Part::Text(t) => Some(Part::Text(t.clone())),
-                    Part::Image { .. } => Some(Part::Text("[image]".into())),
-                    Part::Document { name, .. } => Some(Part::Text(format!("[document {name}]"))),
-                    Part::Reasoning { .. } => None,
-                    Part::ToolCall(c) => Some(Part::ToolCall(c.clone())),
-                    Part::ToolResult(r) => {
-                        let mut r = r.clone();
-                        r.content = vec![Part::Text(crate::tools::clip_middle(&r.joined_text(), RESULT_CHARS))];
-                        Some(Part::ToolResult(r))
-                    }
-                })
-                .collect(),
-        })
-        .filter(|m| !m.parts.is_empty())
-        .collect()
+/// The request compaction sends: the session's own request shape, with the ask as the last
+/// message, so the provider reads the cached prefix instead of writing the whole context again.
+async fn request(session: &Arc<Session>, mc: &ModelClient, messages: Vec<Message>) -> Request {
+    let (model_id, mode) = {
+        let st = session.state.lock().await;
+        (st.model_id.clone(), st.mode)
+    };
+    crate::turn::build_request(session, mc, &model_id, mode, messages).await.1
 }
 
 /// The history as the summarizer sees it on overflow: aggressively trims tool outputs and caps total history size.
@@ -135,17 +116,17 @@ pub async fn compact(
     if history.is_empty() {
         return Err("there is nothing to compact yet".into());
     }
-    let mut messages = shrink(&history);
     let p = session.prompts();
-    let mut ask = p.compact().trim().to_owned();
+    // The summarizer's instruction rides in the ask, not the system prompt: an extra system
+    // block would change the cached prefix.
+    let mut ask = format!("{}\n\n{}", p.msg("compact_system", &[]), p.compact().trim());
     if let Some(f) = focus.map(str::trim).filter(|f| !f.is_empty()) {
         ask.push_str("\n\n");
         ask.push_str(&p.msg("compact_focus", &[("focus", f)]));
     }
+    let mut messages = history;
     messages.push(Message::user(ask));
-    let mut system = mc.system_prefix.clone();
-    system.push(SystemBlock::new(p.msg("compact_system", &[])));
-    let request = Request { system, messages, ..Default::default() };
+    let request = request(session, mc, messages).await;
     let mut timer = ReqTimer::start();
     let result = mc.complete(&request, cancel, |ev| timer.event(&ev)).await;
     session.store.append(&Entry::Req(timer.finish(&mc.client.config, Some("compact"), &result)));
@@ -257,24 +238,43 @@ mod tests {
         assert!(!needs(10_000, Some(1000), 0));
     }
 
-    #[test]
-    fn shrinks_for_the_summarizer() {
-        let call = ToolCall { id: "1".into(), name: "Read".into(), arguments: serde_json::json!({}), signature: None };
-        let history = vec![
-            Message::with_parts(Role::User, vec![Part::Image { mime: "image/png".into(), data: "AAAA".into() }, Part::Text("look".into())]),
-            Message::with_parts(
-                Role::Assistant,
-                vec![Part::Reasoning { text: "hm".into(), signature: None, opaque: None }, Part::ToolCall(call.clone())],
-            ),
-            Message::with_parts(Role::User, vec![Part::ToolResult(ToolResult::text(&call, "x".repeat(20_000), false))]),
-        ];
-        let s = shrink(&history);
-        assert_eq!(s[0].parts[0], Part::Text("[image]".into()));
-        assert_eq!(s[1].parts.len(), 1);
-        match &s[2].parts[0] {
-            Part::ToolResult(r) => assert!(r.joined_text().len() < 5000),
-            other => panic!("{other:?}"),
+    struct CacheHost;
+
+    #[async_trait::async_trait]
+    impl crate::host::Host for CacheHost {
+        fn models(&self) -> Vec<crate::host::ModelInfo> {
+            vec![crate::host::ModelInfo { id: "mock".into(), name: "Mock".into(), effort: None }]
         }
+        async fn model_client(&self, _: &str) -> Result<crate::host::ModelClient, String> {
+            Err("not used".into())
+        }
+        fn data_dir(&self) -> std::path::PathBuf {
+            std::env::temp_dir()
+        }
+    }
+
+    /// Compaction must reuse the prompt cache: its request is a normal turn's request with the
+    /// ask appended, so every system block, tool and message before the ask is byte-identical.
+    #[tokio::test]
+    async fn the_compaction_request_reuses_the_turn_prefix() {
+        let (a, b) = tokio::io::duplex(1024);
+        let (peer, _incoming) = crate::rpc::connect(a, b);
+        let session = Session::new("compact-cache-test".into(), std::env::temp_dir(), Arc::new(CacheHost), peer, "mock".into(), crate::session::Mode::Default);
+        let mut cfg = patchbay_llm::Config::new(patchbay_llm::WireFormat::Anthropic, "http://localhost", "mock");
+        cfg.key = Some("test-key".into());
+        let mc = ModelClient { client: patchbay_llm::Client::new(cfg), system_prefix: Vec::new(), context_window: None, auto_compact_percent: None, plan_guarded: false, chatgpt: None };
+        let history = vec![Message::user("first"), Message::assistant("reply"), Message::user("second")];
+        let turn = request(&session, &mc, history.clone()).await;
+        let mut asked = history.clone();
+        asked.push(Message::user("summarize"));
+        let compaction = request(&session, &mc, asked).await;
+        assert_eq!(compaction.system, turn.system);
+        assert_eq!(compaction.tools, turn.tools);
+        assert_eq!(compaction.cache_key, turn.cache_key);
+        assert_eq!(compaction.messages[..history.len()], history[..]);
+        assert_eq!(compaction.messages.len(), history.len() + 1);
+        // The cached system block still carries the provider's cache breakpoint.
+        assert_eq!(compaction.system[0].cache, patchbay_llm::Cache::Breakpoint);
     }
 
     #[test]
