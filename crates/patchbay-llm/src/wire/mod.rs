@@ -421,5 +421,14 @@ mod tests {
         let e = p.event(None, &flat.to_string(), &mut Vec::new()).unwrap_err();
         assert_eq!((e.message.as_str(), e.code.as_deref()), ("provider error (code rate_limit_exceeded)", Some("rate_limit_exceeded")));
         assert!(!e.message.contains("ECHOED"));
+        // A nested code that is not known is dropped, and its message with it.
+        let unknown = serde_json::json!({
+            "type": "error",
+            "error": {"code": "violet_river", "type": "invalid_request_error", "message": "ECHOED"},
+            "sequence_number": 5,
+        });
+        let e = p.event(None, &unknown.to_string(), &mut Vec::new()).unwrap_err();
+        assert!(e.code.is_none());
+        assert!(!e.message.contains("ECHOED"));
     }
 }
