@@ -1434,7 +1434,7 @@ export function install() {
           return m;
         }
         case "delete_model": db.models = db.models.filter((m) => m.id !== a.id); return null;
-        case "get_preferences": return { ...JSON.parse(db.settings.preferences ?? "{}"), backend: "app" };
+        case "get_preferences": return { ...(isRemoteApp() ? { defaultSystemPrompt: "" } : {}), ...JSON.parse(db.settings.preferences ?? "{}"), backend: "app" };
         case "set_preferences": {
           const p = a.prefs as {
             terminalShell?: string;
@@ -1454,13 +1454,15 @@ export function install() {
           if (p.autoCompactCap != null && p.autoCompactCap !== 0 && (p.autoCompactCap < 1000 || p.autoCompactCap > 100000000)) throw "auto-compact cap must be between 1000 and 100000000 tokens, or 0 for no cap";
           if (p.usageLimit && (p.usageLimit.percent < 1 || p.usageLimit.percent > 100)) throw "usage limit must be between 1 and 100%";
           if (p.autoArchiveDays != null && (p.autoArchiveDays < 1 || p.autoArchiveDays > 3650)) throw "auto-archive age must be between 1 and 3650 days";
-          if (p.stallNoticeMinutes != null && (p.stallNoticeMinutes < 0 || p.stallNoticeMinutes > 1440)) throw "stalled-turn notice must be between 1 and 1440 minutes, or 0 for off";
+          if ("stallNoticeMinutes" in p && (p.stallNoticeMinutes == null || !Number.isInteger(p.stallNoticeMinutes) || p.stallNoticeMinutes < 0 || p.stallNoticeMinutes > 1440)) throw "stalled-turn notice must be between 1 and 1440 minutes, or 0 for off";
           if (p.readAloudEngine && !["auto", "system", "builtin", "server"].includes(p.readAloudEngine)) throw "read aloud engine must be one of auto, system, builtin, server";
           if (p.readAloudRate && !["slower", "normal", "faster"].includes(p.readAloudRate)) throw "read aloud speed must be one of slower, normal, faster";
           const speechUrl = p.readAloudServerUrl?.trim() ?? "";
           if (speechUrl && !speechUrl.startsWith("http://") && !speechUrl.startsWith("https://")) throw "speech server URL must be an http or https URL";
           if (p.readAloudServerSampleRate != null && (p.readAloudServerSampleRate < 8000 || p.readAloudServerSampleRate > 96000)) throw "speech server sample rate must be between 8000 and 96000 Hz";
-          db.settings.preferences = JSON.stringify(a.prefs);
+          const saved = isRemoteApp() ? { ...JSON.parse(db.settings.preferences ?? "{}"), ...p } : p;
+          if (isRemoteApp() && saved.defaultSystemPrompt === null) delete saved.defaultSystemPrompt;
+          db.settings.preferences = JSON.stringify(saved);
           return null;
         }
         case "list_native_voices": return [];

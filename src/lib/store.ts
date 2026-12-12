@@ -46,6 +46,7 @@ import { notifyInBackground } from "./notify";
 import { endedRunsForNotice, runStateLabel, seedRunStates, taskName } from "./scheduled";
 import { activityOf, strongest, type Activity } from "./activity";
 import { isRemoteApp } from "./platform";
+import { preferenceWriter } from "./preferenceWriter";
 import { applyUnqueued, handBack } from "./queueMirror";
 import type { CodeLive } from "./sessionLive";
 import { loadStringList, saveStringList } from "./manualOrder";
@@ -534,6 +535,7 @@ interface Store {
   prefsSaved: (saved: Preferences) => void;
   /** Persist a change; resolves to an error message when the backend rejects it. */
   updatePrefs: (patch: Partial<Preferences>) => Promise<string | null>;
+  restoreGatewayPrompt: () => Promise<string | null>;
   confirm: (ConfirmRequest & { resolve: (r: ConfirmResult) => void }) | null;
   /** The relaunch resume picker (pb-20261111-22): candidates with still-set active-turn flags. */
   resumePicker: { candidates: ResumeCandidate[]; results: ResumeResult[] | null; busy: boolean } | null;
@@ -1227,6 +1229,12 @@ function syncPanes(list: CodeSession[]) {
 /** Monotonic id so two inserts in the same millisecond still look like different requests. */
 let nextComposerInsertId = 0;
 
+const writePrefs = preferenceWriter<Preferences>(
+  (): Preferences => useStore.getState().prefs,
+  (next, patch) => api.setPreferences(next, patch),
+  setPrefs,
+);
+
 export const useStore = create<Store>((set, get) => ({
   mode: "chat",
   paletteOpen: false,
@@ -1342,17 +1350,11 @@ export const useStore = create<Store>((set, get) => ({
     applyUiPrefs(prefs);
   },
   prefsSaved: (saved) => setPrefs(withDefaults(saved)),
-  updatePrefs: async (patch) => {
-    const next = { ...get().prefs, ...patch };
-    try {
-      await api.setPreferences(next);
-    } catch (e) {
-      return String(e);
-    }
-    // The backend's `prefs://changed` may have arrived first and applied them already.
-    setPrefs(next);
-    return null;
-  },
+  updatePrefs: writePrefs,
+  restoreGatewayPrompt: () => writePrefs(async () => {
+    await api.restoreGatewayPrompt();
+    return withDefaults(await api.getPreferences());
+  }),
 
   askConfirm: (req) =>
     new Promise<ConfirmResult>((resolve) =>

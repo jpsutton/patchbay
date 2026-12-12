@@ -224,18 +224,34 @@ export function AppearanceSettings() {
 }
 
 export function DefaultPromptSetting() {
+  const restore = useStore((s) => s.restoreGatewayPrompt);
+  const setToast = useStore((s) => s.setToast);
+  const [resetCount, setResetCount] = useState(0);
   const { prefs, update } = usePreferenceControls();
   return (
     <RowLabel.Provider value="Default system prompt">
       <div className="pt-3 text-sm">Default system prompt</div>
       <div className="mt-0.5 text-xs text-muted">
-        {isRemoteApp() ? "Used for new chats you start on this phone. Leave blank for no prompt." : "Copied into each new conversation. You can still change it per conversation."}
+        {isRemoteApp() ? "New chats use the computer’s prompt until you save your own on this phone. Clear the text to use no prompt." : "Copied into each new conversation. You can still change it per conversation."}
       </div>
       <LongText
+        key={resetCount}
         value={prefs.defaultSystemPrompt ?? ""}
         placeholder="e.g. You are a concise assistant. Prefer short answers with code examples."
         onCommit={(v) => update({ defaultSystemPrompt: v })}
       />
+      {isRemoteApp() && (
+        <button
+          className="mb-3 min-h-11 rounded-md border border-border px-3 text-sm"
+          onClick={async () => {
+            const error = await restore();
+            if (!error) setResetCount((count) => count + 1);
+            setToast(error ?? "Phone override removed. New chats use the computer’s prompt when available.");
+          }}
+        >
+          Use computer’s prompt
+        </button>
+      )}
     </RowLabel.Provider>
   );
 }

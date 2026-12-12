@@ -1469,7 +1469,13 @@ export const api = {
   }) => invoke<Model>("save_model", { input }),
   deleteModel: (id: string) => invoke<void>("delete_model", { id }),
   getPreferences: () => invoke<Preferences>("get_preferences"),
-  setPreferences: (prefs: Preferences) => invoke<void>("set_preferences", { prefs }),
+  restoreGatewayPrompt: async () => {
+    if (!isRemoteApp()) throw new Error("Only a phone can inherit the computer’s prompt");
+    await invoke<void>("set_preferences", { prefs: { defaultSystemPrompt: null } });
+  },
+  // Remote inherits missing values from its gateway. Only explicit edits belong on the phone.
+  setPreferences: (prefs: Preferences, patch: Partial<Preferences>) =>
+    invoke<void>("set_preferences", { prefs: isRemoteApp() ? patch : prefs }),
   webSearchStatus: () =>
     invoke<{ configured: boolean; source: "env" | "keychain" | "database" | null }>("web_search_status"),
   claudeOverview: (cwd: string | null) => invoke<ClaudeOverview>("claude_overview", { cwd }),

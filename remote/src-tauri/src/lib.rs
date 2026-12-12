@@ -84,8 +84,20 @@ impl Remote {
     }
 
     fn save_local(&self) {
-        let s = serde_json::to_string_pretty(&*self.local.lock().unwrap()).unwrap_or_default();
-        let _ = std::fs::write(self.dir.join("local.json"), s);
+        let local = self.local.lock().unwrap();
+        if let Err(err) = self.write_local(&local) {
+            tracing::warn!("Could not save phone settings: {err:?}");
+        }
+    }
+
+    // Callers hold the local mutex through replacement so an older write cannot win.
+    fn write_local(&self, local: &serde_json::Map<String, Value>) -> CmdResult<()> {
+        let temp = self.dir.join("local.json.tmp");
+        let file = std::fs::File::create(&temp)?;
+        serde_json::to_writer_pretty(&file, local)?;
+        file.sync_all()?;
+        std::fs::rename(temp, self.dir.join("local.json"))?;
+        Ok(())
     }
 
     /// The computer picked to run a chat's turns (`key`: its id, or "new" before it exists).
@@ -572,18 +584,61 @@ fn set_setting(r: Shared<'_>, key: String, value: String) {
 #[tauri::command]
 async fn get_preferences(r: Shared<'_>) -> CmdResult<Value> {
     let mut p = r.local.lock().unwrap().get("prefs").cloned().unwrap_or_else(|| json!({}));
-    if p.get("defaultSystemPrompt").is_none()
-        && let Ok(c) = r.catalog().await
-    {
-        p["defaultSystemPrompt"] = c["defaultSystemPrompt"].clone();
+    if p["defaultSystemPrompt"].as_str().is_none() {
+        // Older gateways can omit this field. Never pass a null prompt to ChatView.
+        let catalog = r.catalog().await.ok();
+        p["defaultSystemPrompt"] = json!(catalog.as_ref().and_then(|c| c["defaultSystemPrompt"].as_str()).unwrap_or(""));
     }
     Ok(p)
 }
 
+// Keep gateway defaults out of local.json. An explicit empty string is a local override.
+fn merge_preferences(mut saved: Value, patch: Value) -> CmdResult<Value> {
+    let fields = patch.as_object().ok_or_else(|| CmdError("Expected preference fields".into()))?;
+    if let Some(minutes) = fields.get("stallNoticeMinutes")
+        && !matches!(minutes.as_u64(), Some(0..=1440))
+    {
+        return Err(CmdError("Enter a whole number from 0 to 1440".into()));
+    }
+    let prefs = saved.as_object_mut().ok_or_else(|| CmdError("Invalid stored preferences".into()))?;
+    prefs.extend(fields.clone());
+    // Null removes only the prompt override. Empty text explicitly opts out.
+    if prefs.get("defaultSystemPrompt").is_some_and(Value::is_null) {
+        prefs.remove("defaultSystemPrompt");
+    }
+    Ok(saved)
+}
+
 #[tauri::command]
-fn set_preferences(r: Shared<'_>, prefs: Value) {
-    r.local.lock().unwrap().insert("prefs".into(), prefs);
-    r.save_local();
+fn set_preferences(r: Shared<'_>, prefs: Value) -> CmdResult<()> {
+    let mut local = r.local.lock().unwrap();
+    let mut next = local.clone();
+    let saved = next.remove("prefs").unwrap_or_else(|| json!({}));
+    next.insert("prefs".into(), merge_preferences(saved, prefs)?);
+    r.write_local(&next)?;
+    *local = next;
+    Ok(())
+}
+
+#[cfg(test)]
+mod preference_tests {
+    use super::*;
+
+    #[test]
+    fn unrelated_edits_preserve_absence_and_explicit_empty_prompts() {
+        let saved = merge_preferences(json!({}), json!({"theme": "dark"})).unwrap();
+        assert!(saved.get("defaultSystemPrompt").is_none());
+        let saved = merge_preferences(saved, json!({"defaultSystemPrompt": ""})).unwrap();
+        let saved = merge_preferences(saved, json!({"stallNoticeMinutes": 0})).unwrap();
+        assert_eq!(saved["defaultSystemPrompt"], "");
+        assert_eq!(saved["theme"], "dark");
+        let saved = merge_preferences(saved, json!({"defaultSystemPrompt": null})).unwrap();
+        assert!(saved.get("defaultSystemPrompt").is_none());
+        assert_eq!(saved["theme"], "dark");
+        for invalid in [json!(1441), json!(-1), json!(1.5), Value::Null] {
+            assert!(merge_preferences(saved.clone(), json!({"stallNoticeMinutes": invalid})).is_err());
+        }
+    }
 }
 
 #[tauri::command]
