@@ -204,7 +204,9 @@ impl Parser for ResponsesParser {
                 return Err(Error { message, status: None, code, retryable: false, cancelled: false, retry_after: None, hints: Hints::default() });
             }
             "error" => {
-                return Err(stream_error(&json!({"error": v.clone()}))
+                // ChatGPT nests the error object inside the event; the flat documented shape has it at the top.
+                let e = v.get("error").filter(|e| e.is_object()).unwrap_or(&v);
+                return Err(stream_error(&json!({"error": e}))
                     .unwrap_or_else(|| Error::new("provider error")));
             }
             _ => {}
