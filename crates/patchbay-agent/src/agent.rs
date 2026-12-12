@@ -95,11 +95,15 @@ pub async fn serve(
 ) -> anyhow::Result<()> {
     let (peer, mut incoming) = rpc::connect(reader, writer);
     let agent = Arc::new(Agent { host, peer, sessions: Sessions::default(), subagents_cap: Default::default() });
+    // Every request handler, so the end of the connection can abort and await them: a detached
+    // handler would keep its `Arc<Session>` (and with it the session's MCP child set) alive.
+    let mut handlers = tokio::task::JoinSet::new();
     while let Some(msg) = incoming.recv().await {
+        while handlers.try_join_next().is_some() {}
         match msg {
             Incoming::Request { method, params, reply } => {
                 let agent = agent.clone();
-                tokio::spawn(async move { reply.send(agent.handle(&method, params).await) });
+                handlers.spawn(async move { reply.send(agent.handle(&method, params).await) });
             }
             Incoming::Notification { method, params } => {
                 if method == "session/cancel"
@@ -108,6 +112,9 @@ pub async fn serve(
                     if let Some(t) = s.cancel.lock().unwrap().as_ref() {
                         t.cancel();
                     }
+                    // Cancellation is cooperative; a turn stuck in a tool or subagent ignores
+                    // it and would hold the session past the stop. Its saved state is on disk.
+                    s.abort_turn();
                     let stop_result = s.shells.kill_all().await;
                     s.agents.stop_background();
                     stop_result?;
@@ -122,11 +129,14 @@ pub async fn serve(
         if let Some(t) = s.cancel.lock().unwrap().as_ref() {
             t.cancel();
         }
+        s.abort_turn();
         if let Err(error) = s.shells.kill_all().await {
             if first_stop_error.is_none() { first_stop_error = Some(error); }
         }
         s.agents.stop_background();
     }
+    handlers.abort_all();
+    while handlers.join_next().await.is_some() {}
     if let Some(error) = first_stop_error { return Err(error); }
     Ok(())
 }
@@ -492,7 +502,20 @@ impl Agent {
         let token = CancellationToken::new();
         *s.cancel.lock().unwrap() = Some(token.clone());
         s.steer.lock().unwrap().open = true;
-        let result = turn::run_turn(s.clone(), &params["prompt"], token).await;
+        // The turn is its own task so a stop can abort it even when it ignores cancellation.
+        let prompt = params["prompt"].clone();
+        let turn = tokio::spawn({
+            let s = s.clone();
+            async move { turn::run_turn(s, &prompt, token).await }
+        });
+        *s.turn.lock().unwrap() = Some(turn.abort_handle());
+        let result = match turn.await {
+            Ok(r) => r,
+            // Aborted by a stop: report it as the cancellation the client expects.
+            Err(e) if e.is_cancelled() => Ok(turn::TurnResult { stop_reason: "cancelled", usage: session::Totals::default() }),
+            Err(e) => Err(format!("the turn ended without a result: {e}")),
+        };
+        *s.turn.lock().unwrap() = None;
         // A message steered in after the turn's last step (it stopped early, failed or was
         // cancelled) still goes into the history, so the next turn sees what the user saw sent.
         let left = s.take_steered(true);
@@ -566,6 +589,69 @@ mod tests {
         let id = "0b91d1a5-9d5e-4a2b-8c3f-1e2d3c4b5a69";
         let err = agent.load_session(&json!({"sessionId": id})).await.unwrap_err();
         assert!(err.message.contains("no stored session"), "{err}");
+        keep.abort();
+    }
+
+    fn test_session(data: &crate::test_dir::TestDir) -> (Arc<Session>, tokio::task::JoinHandle<()>) {
+        let (agent, keep) = test_agent(data.to_path_buf());
+        let s = Session::new(
+            "0b91d1a5-9d5e-4a2b-8c3f-1e2d3c4b5a69".into(),
+            data.to_path_buf(),
+            agent.host.clone(),
+            agent.peer.clone(),
+            "mock-model".into(),
+            Mode::Default,
+        );
+        (s, keep)
+    }
+
+    /// A stop must abort a turn that ignores its cancel token (a stuck tool or subagent):
+    /// otherwise the task keeps its `Arc<Session>`, and the session's MCP children with it.
+    #[tokio::test]
+    async fn stop_aborts_a_turn_that_ignores_cancellation() {
+        let data = crate::test_dir::TestDir::new("abort-turn");
+        let (s, keep) = test_session(&data);
+        let weak = Arc::downgrade(&s);
+        let turn = tokio::spawn({
+            let s = s.clone();
+            async move {
+                std::future::pending::<()>().await;
+                drop(s);
+            }
+        });
+        *s.turn.lock().unwrap() = Some(turn.abort_handle());
+        s.abort_turn();
+        let joined = tokio::time::timeout(std::time::Duration::from_secs(5), turn).await.expect("the turn must end");
+        assert!(joined.unwrap_err().is_cancelled());
+        assert_eq!(weak.strong_count(), 1, "the aborted turn must release its Session");
+        drop(s);
+        assert!(weak.upgrade().is_none());
+        keep.abort();
+    }
+
+    /// An abort lands at an await point, and each store entry is written whole before that:
+    /// what the turn already saved survives.
+    #[tokio::test]
+    async fn an_aborted_turn_keeps_what_was_already_saved() {
+        let data = crate::test_dir::TestDir::new("abort-keeps-state");
+        let (s, keep) = test_session(&data);
+        let kept = patchbay_llm::Message::user("kept");
+        let turn = tokio::spawn({
+            let (s, kept) = (s.clone(), kept.clone());
+            async move {
+                s.store.append(&crate::store::Entry::Msg { m: kept });
+                std::future::pending::<()>().await;
+            }
+        });
+        *s.turn.lock().unwrap() = Some(turn.abort_handle());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while s.store.load().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("the turn must save its entry");
+        s.abort_turn();
+        let _ = turn.await;
+        assert!(matches!(s.store.load().as_slice(), [crate::store::Entry::Msg { m }] if m == &kept));
         keep.abort();
     }
 }

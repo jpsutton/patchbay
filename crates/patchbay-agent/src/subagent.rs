@@ -182,6 +182,8 @@ pub struct SubAgent {
     pub cancel: Mutex<CancellationToken>,
     pub worktree: Mutex<Option<Worktree>>,
     pub background: AtomicBool,
+    /// A background run's task, so a stop can abort one that ignores its cancel token.
+    pub run: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 impl SubAgent {
@@ -342,10 +344,15 @@ impl Agents {
     }
 
     /// Stop every running background subagent.
+    /// Stop every running background subagent. A run that ignores its cancel token is
+    /// aborted: it holds its parent session, and with it the parent's MCP child set.
     pub fn stop_background(&self) {
         for a in self.list.lock().unwrap().iter() {
             if a.background.load(Ordering::SeqCst) && *a.status.lock().unwrap() == Status::Running {
                 a.cancel.lock().unwrap().cancel();
+                if let Some(run) = a.run.lock().unwrap().take() {
+                    run.abort();
+                }
             }
         }
     }

@@ -97,6 +97,8 @@ pub struct Session {
     pub state: tokio::sync::Mutex<State>,
     /// Cancels the running turn.
     pub cancel: Mutex<Option<CancellationToken>>,
+    /// The running turn's task, so a stop can abort it even if it ignores cancellation.
+    pub turn: Mutex<Option<tokio::task::AbortHandle>>,
     /// Cancels one running tool call, by tool call id, without ending the turn.
     pub calls: Mutex<HashMap<String, CancellationToken>>,
     pub busy: AtomicBool,
@@ -184,6 +186,7 @@ impl Session {
                 since_todo_write: 0,
             }),
             cancel: Mutex::new(None),
+            turn: Mutex::new(None),
             calls: Mutex::default(),
             busy: AtomicBool::new(false),
             files: Mutex::default(),
@@ -226,6 +229,16 @@ impl Session {
             }
         }
         Ok(mc)
+    }
+
+    /// Stop the running turn for good, even one that ignores its cancel token. The goal is
+    /// paused first (that is state the turn would otherwise never write), and every entry the
+    /// turn already made is on disk: `Store::append` writes a whole line before the turn can
+    /// reach its next await, so an abort cannot lose or half-write one.
+    pub fn abort_turn(&self) {
+        let Some(turn) = self.turn.lock().unwrap().take() else { return };
+        crate::goal::interrupted(self, "cancelled");
+        turn.abort();
     }
 
     /// Take the messages steered in so far, as parts for the next user message: each behind a
@@ -341,6 +354,7 @@ impl Session {
                 since_todo_write: 0,
             }),
             cancel: Mutex::new(None),
+            turn: Mutex::new(None),
             calls: Mutex::default(),
             busy: AtomicBool::new(false),
             files: Mutex::default(),
