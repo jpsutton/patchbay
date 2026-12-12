@@ -12,6 +12,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { adb, attach, clickButton, until } from "./phone.mjs";
+import { settingsScenarios } from "./settings.mjs";
 import { connect } from "./daemon.mjs";
 
 const APP = "dev.patchbay.remote";
@@ -300,10 +301,7 @@ const scenarios = [
       // The order stays on the phone: stop the app, start it again, look again. The WebView writes its
       // storage a moment after the drag, so a kill in the same second would lose the order, as it would for a user.
       await sleep(4_000);
-      ctx.release();
-      adb("shell", "am", "force-stop", APP);
-      adb("shell", "am", "start", "-n", `${APP}/.MainActivity`);
-      ctx.page = await ctx.reattach();
+      await ctx.restart();
       await until("the Code tab", 30_000, () => ctx.page.evalJs(clickButton("Code", false)));
       await until("the groups again", 20_000, async () => (await labels(ctx.page)).length === after.length);
       const kept = await labels(ctx.page);
@@ -326,6 +324,7 @@ const scenarios = [
       await awayAndBack(ctx, "E2E away and back, saved", true);
     },
   },
+  ...settingsScenarios,
 ];
 
 async function run() {
@@ -344,11 +343,16 @@ async function run() {
     get page() {
       return page;
     },
-    set page(p) {
-      page = p;
+    seedFile: args.seed,
+    daemon: () => daemon(ctx),
+    send: (text) => send(ctx, text),
+    async restart() {
+      page.done();
+      adb("shell", "am", "force-stop", APP);
+      adb("shell", "am", "start", "-n", `${APP}/.MainActivity`);
+      page = await attach();
+      await main(page);
     },
-    release: () => page.done(),
-    reattach: async () => main(await attach()),
   };
   const results = [];
   try {
