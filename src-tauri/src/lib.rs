@@ -3208,6 +3208,7 @@ pub(crate) fn list_agent_sessions(state: &AppState, source_session_id: &str) -> 
     if source.host_node.as_deref() != Some(state.mesh.node_id()) || !state.code.is_running(source_session_id) {
         anyhow::bail!("the sending agent session is no longer running on this mesh member");
     }
+    let fills = state.db.code_context_fills()?;
     let sessions: Vec<serde_json::Value> = state
         .db
         .list_code_sessions()?
@@ -3222,7 +3223,10 @@ pub(crate) fn list_agent_sessions(state: &AppState, source_session_id: &str) -> 
             } else {
                 (serde_json::Value::Null, serde_json::Value::Null)
             };
-            serde_json::json!({
+            // Context fill comes from the session's own saved usage_json (synced), so it is
+            // reported for remote sessions too; never reported stays null, never 0.
+            let fill = fills.get(&session.id).cloned().unwrap_or_default();
+            let mut row = serde_json::json!({
                 "sessionId": session.id,
                 "title": session.title,
                 "agent": session.agent,
@@ -3231,7 +3235,9 @@ pub(crate) fn list_agent_sessions(state: &AppState, source_session_id: &str) -> 
                 "online": here || state.mesh.connected(&host),
                 "activity": activity,
                 "lastActivityAt": last_activity_at,
-            })
+            });
+            fill.insert_into(row.as_object_mut().expect("row is an object"));
+            row
         })
         .collect();
     Ok(serde_json::json!(sessions))

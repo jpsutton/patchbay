@@ -2295,6 +2295,25 @@ mod tests {
         assert_eq!(b.get_code_session(&s).unwrap().unwrap().role_id.as_deref(), Some(r.id.as_str()));
     }
 
+    /// The context fill reported for a remote session must be that computer's own value, so
+    /// check it survives sync BEFORE the status surfaces claim it.
+    #[test]
+    fn a_sessions_context_fill_syncs_with_its_row() {
+        let (a, b) = (temp_db(), temp_db());
+        let s = a.create_code_session("/w", None, "patchbay", "default").unwrap().id;
+        let mut u = crate::usage::CodeUsageState::default();
+        u.apply_context(&serde_json::json!({ "used": 1200, "size": 200000, "_meta": { "autoCompactPercent": 85 } }));
+        a.set_code_usage(&s, &u).unwrap();
+        sync(&a, &b);
+        let got = b.code_usage(&s).unwrap();
+        assert_eq!(got.context_fill(), u.context_fill(), "another computer's context fill arrives whole");
+        assert_eq!(
+            (got.context_tokens, got.context_window, got.auto_compact_percent),
+            (Some(1200), Some(200000), Some(85))
+        );
+        assert!(got.context_at.is_some(), "the as-of time syncs too");
+    }
+
     /// Advisor S1a: role text becomes a first prompt on a full agent, so a library row written by a node whose
     /// record has a role (a phone, an observer) is dropped; a computer's is applied.
     #[test]
