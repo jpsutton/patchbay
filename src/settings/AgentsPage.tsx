@@ -261,6 +261,19 @@ function PatchbayModelSettings() {
           }}
         />
       </Row>
+      <Row label="Auto-compact cap (tokens)" hint="Never wait past this many tokens on a large window. Blank = 200000; 0 = no cap.">
+        <Deferred
+          value={prefs.autoCompactCap == null ? "" : String(prefs.autoCompactCap)}
+          placeholder="200000"
+          mono
+          width="w-24"
+          onCommit={(v) => {
+            const t = v.trim();
+            if (t && !/^\d+$/.test(t)) return Promise.resolve("Enter a whole number");
+            return update({ autoCompactCap: t ? Number(t) : null });
+          }}
+        />
+      </Row>
     </>
   );
 }

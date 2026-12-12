@@ -1439,6 +1439,7 @@ export function install() {
           const p = a.prefs as {
             terminalShell?: string;
             autoCompactPercent?: number | null;
+            autoCompactCap?: number | null;
             usageLimit?: { percent: number };
             cursorUsageLimit?: { percent: number };
             autoArchiveDays?: number | null;
@@ -1450,6 +1451,7 @@ export function install() {
           };
           if (p.terminalShell && !p.terminalShell.startsWith("/")) throw `terminal shell ${p.terminalShell} does not exist`;
           if (p.autoCompactPercent != null && (p.autoCompactPercent < 10 || p.autoCompactPercent > 99)) throw "auto-compact threshold must be between 10 and 99%";
+          if (p.autoCompactCap != null && p.autoCompactCap !== 0 && (p.autoCompactCap < 1000 || p.autoCompactCap > 100000000)) throw "auto-compact cap must be between 1000 and 100000000 tokens, or 0 for no cap";
           if (p.usageLimit && (p.usageLimit.percent < 1 || p.usageLimit.percent > 100)) throw "usage limit must be between 1 and 100%";
           if (p.autoArchiveDays != null && (p.autoArchiveDays < 1 || p.autoArchiveDays > 3650)) throw "auto-archive age must be between 1 and 3650 days";
           if (p.stallNoticeMinutes != null && (p.stallNoticeMinutes < 0 || p.stallNoticeMinutes > 1440)) throw "stalled-turn notice must be between 1 and 1440 minutes, or 0 for off";
@@ -2085,7 +2087,7 @@ export function install() {
         }
         case "list_library_roles": return [...db.libraryRoles].sort((x, y) => x.name.localeCompare(y.name));
         case "save_library_role": {
-          const r: LibraryRole = { id: (a.id as string | null) ?? id(), name: (a.name as string).trim(), prompt: a.prompt as string, takeover: !!a.takeover, updatedAt: now() };
+          const r: LibraryRole = { id: (a.id as string | null) ?? id(), name: (a.name as string).trim(), prompt: a.prompt as string, takeover: !!a.takeover, agent: (a.agent as LibraryRole["agent"]) ?? null, modelRef: (a.modelRef as string | null) ?? null, updatedAt: now() };
           if (!r.name) throw new Error("name is required");
           db.libraryRoles = [...db.libraryRoles.filter((x) => x.id !== r.id), r];
           return r;

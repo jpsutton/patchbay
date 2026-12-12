@@ -14,14 +14,35 @@ use crate::store::Entry;
 pub const SUMMARY_MARK: &str = "<conversation-summary>";
 /// Compact at this share of the window when neither the model nor the settings say otherwise.
 pub const DEFAULT_PERCENT: u8 = 85;
+/// Never wait past this many context tokens, however large the window, unless the cap is overridden.
+pub const DEFAULT_CAP_TOKENS: u64 = 200_000;
 /// Longest tool result text sent to the summarizer during overflow compaction.
 const OVERFLOW_RESULT_CHARS: usize = 400;
 /// Total character budget for messages sent to the summarizer on overflow.
 const OVERFLOW_HISTORY_BUDGET_CHARS: usize = 30_000;
 
-/// Whether `context_tokens` has reached `percent` of `window`.
-pub fn needs(context_tokens: u64, window: Option<u64>, percent: u8) -> bool {
-    window.is_some_and(|w| w > 0 && percent > 0 && context_tokens.saturating_mul(100) >= w.saturating_mul(percent as u64))
+/// The context size compaction triggers at: `percent` of the window, never past `cap` tokens
+/// (`cap` 0 = no absolute cap). `None` when nothing compacts (no window, or `percent` 0).
+pub fn threshold(window: Option<u64>, percent: u8, cap: u64) -> Option<u64> {
+    let window = window.filter(|w| *w > 0)?;
+    if percent == 0 {
+        return None;
+    }
+    // Round up: the old comparison was `context * 100 >= window * percent`.
+    let by_percent = window.saturating_mul(percent as u64).div_ceil(100);
+    Some(if cap > 0 { by_percent.min(cap) } else { by_percent })
+}
+
+/// Whether `context_tokens` has reached the compaction threshold.
+pub fn needs(context_tokens: u64, window: Option<u64>, percent: u8, cap: u64) -> bool {
+    threshold(window, percent, cap).is_some_and(|t| context_tokens >= t)
+}
+
+/// The share of the window the threshold is, for showing where compaction will happen.
+pub fn effective_percent(window: Option<u64>, percent: u8, cap: u64) -> Option<u8> {
+    let t = threshold(window, percent, cap)?;
+    let w = window.filter(|w| *w > 0)?;
+    u8::try_from(t.saturating_mul(100).div_ceil(w)).ok()
 }
 
 /// The request compaction sends: the session's own request shape, with the ask as the last
@@ -251,11 +272,41 @@ mod tests {
     use patchbay_llm::{Role, ToolCall, ToolResult};
 
     #[test]
-    fn threshold() {
-        assert!(!needs(849, Some(1000), 85));
-        assert!(needs(850, Some(1000), 85));
-        assert!(!needs(10_000, None, 85));
-        assert!(!needs(10_000, Some(1000), 0));
+    fn percent_threshold() {
+        assert!(!needs(849, Some(1000), 85, 0));
+        assert!(needs(850, Some(1000), 85, 0));
+        assert!(!needs(10_000, None, 85, 0));
+        assert!(!needs(10_000, Some(1000), 0, 0));
+    }
+
+    #[test]
+    fn a_large_window_is_capped() {
+        // 85% of 1M is 850k, but the default cap compacts near 200k.
+        assert_eq!(threshold(Some(1_000_000), 85, DEFAULT_CAP_TOKENS), Some(200_000));
+        assert!(!needs(199_999, Some(1_000_000), 85, DEFAULT_CAP_TOKENS));
+        assert!(needs(200_000, Some(1_000_000), 85, DEFAULT_CAP_TOKENS));
+        assert_eq!(effective_percent(Some(1_000_000), 85, DEFAULT_CAP_TOKENS), Some(20));
+    }
+
+    #[test]
+    fn a_small_window_keeps_the_percent() {
+        // 85% of 200k is 170k: below the cap, so unchanged.
+        assert_eq!(threshold(Some(200_000), 85, DEFAULT_CAP_TOKENS), Some(170_000));
+        assert!(!needs(169_999, Some(200_000), 85, DEFAULT_CAP_TOKENS));
+        assert!(needs(170_000, Some(200_000), 85, DEFAULT_CAP_TOKENS));
+    }
+
+    #[test]
+    fn the_cap_can_be_raised_lowered_or_removed() {
+        assert_eq!(threshold(Some(1_000_000), 85, 400_000), Some(400_000));
+        assert_eq!(threshold(Some(1_000_000), 85, 100_000), Some(100_000));
+        // 0 = no absolute cap: the percent alone.
+        assert_eq!(threshold(Some(1_000_000), 85, 0), Some(850_000));
+        // 0 percent still means never, whatever the cap.
+        assert_eq!(threshold(Some(1_000_000), 0, 100_000), None);
+        assert!(!needs(999_999, Some(1_000_000), 0, 100_000));
+        // No window: no threshold, so no cap either.
+        assert_eq!(threshold(None, 85, 100_000), None);
     }
 
     struct CacheHost;
@@ -279,7 +330,7 @@ mod tests {
     fn cache_client() -> ModelClient {
         let mut cfg = patchbay_llm::Config::new(patchbay_llm::WireFormat::Anthropic, "http://localhost", "mock");
         cfg.key = Some("test-key".into());
-        ModelClient { client: patchbay_llm::Client::new(cfg), system_prefix: Vec::new(), context_window: None, auto_compact_percent: None, plan_guarded: false, chatgpt: None }
+        ModelClient { client: patchbay_llm::Client::new(cfg), system_prefix: Vec::new(), context_window: None, auto_compact_percent: None, auto_compact_cap: None, plan_guarded: false, chatgpt: None }
     }
 
     fn cache_session(mode: crate::session::Mode) -> Arc<Session> {

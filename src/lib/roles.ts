@@ -1,4 +1,4 @@
-import type { CodeSession, LibraryRole } from "./ipc";
+import type { AgentId, CodeSession, LibraryRole, Model } from "./ipc";
 
 /** Sessions a takeover role may replace: the user's own, running (not archived), never the new session itself. */
 export function takeoverCandidates(sessions: CodeSession[], selfId?: string): CodeSession[] {
@@ -18,4 +18,38 @@ export function restartBlocked(session: Pick<CodeSession, "roleId">, roles: Libr
 /** The confirm dialog's body: states that the role's CURRENT text is used, not the text this session started with. */
 export function restartBody(role: LibraryRole): string {
   return `Start a new session in this folder with a fresh context window. It starts from the CURRENT text of the role "${role.name}" in your role library, which may differ from the text this session started with. This session will be archived.`;
+}
+
+/**
+ * New Session's agent (pb-20261117-05): an explicit choice made here always wins; otherwise the role's
+ * default when that agent is usable on this computer; otherwise the host default.
+ */
+export function effectiveAgent(
+  touched: boolean,
+  chosen: AgentId | null,
+  role: LibraryRole | undefined,
+  usable: AgentId[],
+  fallback: AgentId | null,
+): AgentId | null {
+  if (touched) return chosen;
+  return role?.agent && usable.includes(role.agent) ? role.agent : fallback;
+}
+
+/**
+ * New Session's model: an explicit choice wins, else the role's saved model. A stale saved id is returned
+ * as-is so it can be shown as unavailable -- never swapped for a different model.
+ */
+export function effectiveModel(
+  touched: boolean,
+  chosen: string | null,
+  role: LibraryRole | undefined,
+  fallback: string | null,
+): string | null {
+  if (touched) return chosen;
+  return role?.modelRef ?? fallback;
+}
+
+/** A saved model id that no longer exists: it stays visible and cannot be started. */
+export function staleModelRef(modelRef: string | null, models: Pick<Model, "id">[]): boolean {
+  return !!modelRef && !models.some((m) => m.id === modelRef);
 }

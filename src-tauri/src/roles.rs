@@ -25,6 +25,8 @@ pub(crate) async fn save_library_role(
     name: String,
     prompt: String,
     takeover: bool,
+    agent: Option<String>,
+    model_ref: Option<String>,
 ) -> CmdResult<LibraryRole> {
     if name.trim().is_empty() {
         return Err(CmdError("name is required".into()));
@@ -32,7 +34,14 @@ pub(crate) async fn save_library_role(
     if prompt.trim().is_empty() {
         return Err(CmdError("prompt is required".into()));
     }
-    Ok(state.db.save_library_role(id.as_deref(), name.trim(), &prompt, takeover)?)
+    let agent = agent.filter(|a| !a.trim().is_empty());
+    if let Some(a) = &agent {
+        if crate::code::agents::AgentKind::parse(a).is_none() {
+            return Err(CmdError(format!("unknown coding agent {a}")));
+        }
+    }
+    let model_ref = model_ref.filter(|m| !m.trim().is_empty());
+    Ok(state.db.save_library_role(id.as_deref(), name.trim(), &prompt, takeover, agent.as_deref(), model_ref.as_deref())?)
 }
 
 pub(crate) async fn delete_library_role(state: &AppState, id: String) -> CmdResult<()> {
@@ -232,7 +241,7 @@ mod tests {
     /// Advisor C1: a synced title or computer name cannot break out of the block's one quoted line.
     #[test]
     fn the_takeover_block_quotes_a_hostile_title_on_one_line() {
-        let role = LibraryRole { id: "r".into(), name: "n".into(), prompt: "role text".into(), takeover: true, updated_at: 0 };
+        let role = LibraryRole { id: "r".into(), name: "n".into(), prompt: "role text".into(), takeover: true, agent: None, model_ref: None, updated_at: 0 };
         let hostile = format!("a\nb\rc\td\u{1b}[31me\u{85}f\u{2028}g\u{2029}h \"quoted\" {}", "x".repeat(500));
         let pred = Predecessor { id: "s1".into(), title: hostile.clone(), computer: "mac\n\"two\"".into(), archived: false };
         let text = first_prompt(&role, Some(&pred));

@@ -1,4 +1,3 @@
-import { useEffect, useRef, useState } from "react";
 import {
   CHAT_WIDTH_MAX,
   CHAT_WIDTH_MIN,
@@ -7,32 +6,13 @@ import {
   setChatWidth,
   useChatWidth,
 } from "../lib/chatWidth";
-import { HeaderButton } from "./HeaderButton";
+import { HeaderButton, useHeaderMenu } from "./HeaderButton";
 import { WidthIcon } from "./icons";
 
 /** Header button with a slider for the width of the conversation column. */
 export function WidthMenu() {
   const width = useChatWidth();
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const close = (e: MouseEvent) => {
-      if (!ref.current?.contains(e.target as Node)) setOpen(false);
-    };
-    const esc = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setOpen(false);
-      }
-    };
-    window.addEventListener("mousedown", close);
-    window.addEventListener("keydown", esc, true);
-    return () => {
-      window.removeEventListener("mousedown", close);
-      window.removeEventListener("keydown", esc, true);
-    };
-  }, [open]);
+  const { open, setOpen, ref } = useHeaderMenu();
   return (
     <div ref={ref} className="relative">
       <HeaderButton label="Conversation width" active={open} onClick={() => setOpen(!open)} aria-haspopup="menu" aria-expanded={open}>

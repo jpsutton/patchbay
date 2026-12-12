@@ -24,6 +24,7 @@ interface Draft {
   vision: boolean;
   contextWindow: string;
   autoCompactPercent: string;
+  autoCompactCap: string;
   maxOutputTokens: string;
   temperature: string;
   topP: string;
@@ -51,6 +52,7 @@ function toDraft(m: Model): Draft {
     vision: m.vision,
     contextWindow: str(m.contextWindow),
     autoCompactPercent: str(p.autoCompactPercent),
+    autoCompactCap: str(p.autoCompactCap),
     maxOutputTokens: str(p.maxOutputTokens),
     temperature: str(p.temperature),
     topP: str(p.topP),
@@ -115,6 +117,7 @@ function fromDraft(d: Draft, kind: ProviderKind | undefined): { model: Partial<M
       reasoningEffort: d.reasoningEffort || null,
       reasoningSummary: d.reasoningSummary || null,
       autoCompactPercent: num(d.autoCompactPercent, "Auto-compact threshold", true, 10, 99),
+      autoCompactCap: num(d.autoCompactCap, "Auto-compact cap", true, 0, 100_000_000),
       // On is the default, so it's stored as null; only the opt-out is saved.
       sendReasoning: d.sendReasoning ? null : false,
       reasoningBudget: num(d.reasoningBudget, "Reasoning budget", true, 0, 2_147_483_647),
@@ -294,6 +297,9 @@ export function ModelPage({
         </Field>
         <Field label="Auto-compact at (%)" hint="Code agents on Patchbay models (Patchbay, Grok Build). Default 85">
           {text("autoCompactPercent", "85")}
+        </Field>
+        <Field label="Auto-compact cap (tokens)" hint="Never wait past this many tokens. Blank = 200000; 0 = no cap">
+          {text("autoCompactCap", "200000")}
         </Field>
       </Section>
 

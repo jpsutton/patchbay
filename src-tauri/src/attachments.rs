@@ -102,7 +102,7 @@ pub fn ingest(db: &Db, data_dir: &Path, name: &str, bytes: &[u8]) -> Result<Atta
         );
     }
     let (kind, mime) = classify(name, bytes)?;
-    let sha = hex(&Sha256::digest(bytes));
+    let sha = hex::encode(Sha256::digest(bytes));
     std::fs::create_dir_all(attachments_dir(data_dir))?;
     let file = stored_path(data_dir, &sha, name);
     if !file.exists() {
@@ -409,10 +409,6 @@ pub fn image_data_url(data_dir: &Path, att: &Attachment) -> Result<String> {
         Some(Prepared::Image { mime, b64 }) => Ok(format!("data:{mime};base64,{b64}")),
         _ => bail!("image could not be prepared"),
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]

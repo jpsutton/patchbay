@@ -134,6 +134,7 @@ impl Host for AppHost {
             system_prefix: providers::system_prefix(&resolved),
             context_window: resolved.model.context_window.and_then(|c| u64::try_from(c).ok()),
             auto_compact_percent: resolved.model.params.auto_compact_percent,
+            auto_compact_cap: resolved.model.params.auto_compact_cap,
             plan_guarded,
         })
     }
@@ -159,6 +160,7 @@ impl Host for AppHost {
             web_fetch: prefs.web_fetch,
             minify_prompts: prefs.minify_prompts,
             auto_compact_percent: prefs.auto_compact_percent.unwrap_or(0),
+            auto_compact_cap: prefs.auto_compact_cap,
             instructions: prefs.agent_instructions,
             limits: Limits {
                 max_steps: e.max_steps.map(|n| n.clamp(1, 10_000) as usize),

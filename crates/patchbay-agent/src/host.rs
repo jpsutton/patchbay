@@ -25,6 +25,8 @@ pub struct ModelClient {
     pub context_window: Option<u64>,
     /// Compact when the context reaches this percentage of the window; `None` = the host default.
     pub auto_compact_percent: Option<u8>,
+    /// Never compact past this many context tokens; `None` = the host default. 0 = no cap.
+    pub auto_compact_cap: Option<u64>,
     /// A Claude plan's usage limit stops runaway turns on this model, so a prompt needs no step cap
     /// of its own unless the user sets one.
     pub plan_guarded: bool,
@@ -108,6 +110,8 @@ pub struct Settings {
     pub web_fetch: bool,
     /// Compact the conversation when the context reaches this percentage (0 = never).
     pub auto_compact_percent: u8,
+    /// Never compact past this many context tokens; `None` = the default cap. 0 = no cap.
+    pub auto_compact_cap: Option<u64>,
     /// The user's own instructions, appended to the system prompt.
     pub instructions: String,
     /// Send the agent's own prompts in their minified form (fewer input tokens). A session can
@@ -131,6 +135,7 @@ impl Default for Settings {
         Settings {
             web_fetch: true,
             auto_compact_percent: 0,
+            auto_compact_cap: None,
             instructions: String::new(),
             minify_prompts: false,
             limits: Limits::default(),

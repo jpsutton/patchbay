@@ -55,6 +55,9 @@ pub struct Preferences {
     /// Code: under a reply that ended with tool-call markup the model wrote as text (so it never
     /// ran), show a notice with a Retry action. On by default.
     pub text_tool_call_notice: bool,
+    /// Mesh: relay computer node ids to prefer, earliest first, when reaching another member
+    /// indirectly. Empty = shortest latency. Local to this computer.
+    pub preferred_relays: Vec<String>,
 
     // ---- Chat ----
     /// Copied into each new conversation; editable per conversation afterwards.
@@ -127,6 +130,8 @@ pub struct Preferences {
     pub minify_prompts: bool,
     /// Default auto-compact threshold; a model's own setting wins.
     pub auto_compact_percent: Option<u8>,
+    /// Never auto-compact past this many context tokens; a model's own setting wins. 0 = no cap.
+    pub auto_compact_cap: Option<u64>,
     /// Extra model calls for session titles and recaps.
     pub background_summaries: bool,
     /// What the agent may pick up from your Claude Code setup (`~/.claude`, project `.claude/`).
@@ -250,6 +255,7 @@ impl Default for Preferences {
             group_by_project: false,
             group_by_team: false,
             text_tool_call_notice: true,
+            preferred_relays: Vec::new(),
             default_system_prompt: String::new(),
             expand_reasoning: false,
             generate_titles: true,
@@ -278,6 +284,7 @@ impl Default for Preferences {
             web_fetch: false,
             minify_prompts: false,
             auto_compact_percent: None,
+            auto_compact_cap: None,
             background_summaries: true,
             claude_config: ClaudeConfig::default(),
             agent_engine: AgentEngine::default(),
@@ -353,6 +360,12 @@ impl Preferences {
         {
             return Err("auto-compact threshold must be between 10 and 99%".into());
         }
+        if let Some(c) = self.auto_compact_cap
+            && c != 0
+            && !(1_000..=100_000_000).contains(&c)
+        {
+            return Err("auto-compact cap must be between 1000 and 100000000 tokens, or 0 for no cap".into());
+        }
         if !(1..=100).contains(&self.usage_limit.percent) {
             return Err("usage limit must be between 1 and 100%".into());
         }
@@ -364,6 +377,12 @@ impl Preferences {
         }
         if self.stall_notice_minutes > 1440 {
             return Err("stalled-turn notice must be between 1 and 1440 minutes, or 0 for off".into());
+        }
+        if self.preferred_relays.len() > 32 {
+            return Err("at most 32 preferred relay computers".into());
+        }
+        for id in &self.preferred_relays {
+            short_setting("preferred relay", id, 64)?;
         }
         let shell = self.terminal_shell.trim();
         if !shell.is_empty() && !std::path::Path::new(shell).is_file() {
@@ -487,6 +506,10 @@ mod tests {
         assert!(bad(|p| p.stall_notice_minutes = 1441));
         assert!(!bad(|p| p.stall_notice_minutes = 0), "0 turns it off");
         assert!(bad(|p| p.auto_compact_percent = Some(100)));
+        assert!(bad(|p| p.auto_compact_cap = Some(999)));
+        assert!(bad(|p| p.auto_compact_cap = Some(100_000_001)));
+        assert!(!bad(|p| p.auto_compact_cap = Some(0)), "0 = no cap");
+        assert!(!bad(|p| p.auto_compact_cap = Some(200_000)));
         assert!(bad(|p| p.terminal_font_size = 4));
         assert!(bad(|p| p.auto_archive_days = Some(0)));
         assert!(bad(|p| p.auto_archive_days = Some(3651)));

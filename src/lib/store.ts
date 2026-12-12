@@ -266,6 +266,7 @@ const AGENT_PREF_KEYS: (keyof Preferences)[] = [
   "agentInstructions",
   "webFetch",
   "autoCompactPercent",
+  "autoCompactCap",
   "backgroundSummaries",
   "claudeConfig",
   "agentPaths",
@@ -2102,11 +2103,4 @@ export function needsExplicitNewline(
 /** Insert `\n` at the textarea caret and return the new value + caret. */
 export function insertNewlineAtCaret(value: string, start: number, end: number): { value: string; caret: number } {
   return { value: value.slice(0, start) + "\n" + value.slice(end), caret: start + 1 };
-}
-
-export function modelLabel(models: Model[], providers: Provider[], ref: string | null): string {
-  const m = models.find((x) => x.id === ref);
-  if (!m) return "Select model";
-  const p = providers.find((x) => x.id === m.providerId);
-  return p ? `${m.displayName} · ${p.name}` : m.displayName;
 }

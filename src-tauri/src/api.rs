@@ -313,7 +313,7 @@ commands! {
     team_board(team_id);
     team_decision_answer(team_id, decision_id, answer);
     list_library_roles();
-    save_library_role(id, name, prompt, takeover);
+    save_library_role(id, name, prompt, takeover, agent, model_ref);
     delete_library_role(id);
     set_session_role(id, role_id);
     apply_session_role(id, role_id, takes_over);

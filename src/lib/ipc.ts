@@ -60,6 +60,8 @@ export interface ModelParams {
   reasoningEffort: ReasoningEffort | null;
   reasoningSummary: ReasoningSummary | null;
   autoCompactPercent: number | null;
+  /** Never auto-compact past this many context tokens. 0 = no cap; null = the default cap. */
+  autoCompactCap: number | null;
   /** Chat Completions only: send earlier reasoning back as `reasoning_content`. null = on. */
   sendReasoning: boolean | null;
   /** Cap on thinking tokens, sent as `reasoning_budget_tokens` (Chat Completions, Responses; not OpenAI). */
@@ -92,6 +94,7 @@ export const emptyParams = (): ModelParams => ({
   reasoningEffort: null,
   reasoningSummary: null,
   autoCompactPercent: null,
+  autoCompactCap: null,
   sendReasoning: null,
   reasoningBudget: null,
   extraBody: null,
@@ -504,6 +507,9 @@ export interface LibraryRole {
   prompt: string;
   /** New Session also asks which running session this one takes over from. */
   takeover: boolean;
+  /** Optional agent and model defaults for a session started from this role; null = no default. */
+  agent: AgentId | null;
+  modelRef: string | null;
   updatedAt: number;
 }
 
@@ -562,6 +568,8 @@ export interface MeshMember {
   via: string | null;
   viaName: string | null;
   rttMs: number | null;
+  /** For "relay": round-trip to the computer relaying, when it is a direct session. */
+  relayRttMs?: number | null;
   url: string | null;
   admittedAt: number;
   approver: string;
@@ -1241,6 +1249,8 @@ export interface Preferences {
   groupByTeam: boolean;
   /** Code: show a notice under a reply that ended with a tool call the model wrote as text. */
   textToolCallNotice: boolean;
+  /** Mesh: relay computer node ids to prefer, earliest first, when reaching a member indirectly. */
+  preferredRelays: string[];
   defaultSystemPrompt: string;
   expandReasoning: boolean;
   generateTitles: boolean;
@@ -1266,6 +1276,8 @@ export interface Preferences {
   webFetch: boolean;
   minifyPrompts: boolean;
   autoCompactPercent: number | null;
+  /** Never auto-compact past this many context tokens. 0 = no cap; null = the default cap. */
+  autoCompactCap: number | null;
   backgroundSummaries: boolean;
   claudeConfig: ClaudeConfig;
   agentEngine: AgentEngine;
@@ -1308,6 +1320,7 @@ export const defaultPreferences: Preferences = {
   groupByProject: false,
   groupByTeam: false,
   textToolCallNotice: true,
+  preferredRelays: [],
   defaultSystemPrompt: "",
   expandReasoning: false,
   generateTitles: true,
@@ -1325,6 +1338,7 @@ export const defaultPreferences: Preferences = {
   webFetch: false,
   minifyPrompts: false,
   autoCompactPercent: null,
+  autoCompactCap: null,
   backgroundSummaries: true,
   claudeConfig: {
     skills: true,
@@ -1590,7 +1604,6 @@ export const api = {
 
   /** Explicitly share one generated file. `cwd` resolves relative paths (the session's folder). */
   createShare: (path: string, cwd: string | null) => invoke<ShareInfo>("create_share", { path, cwd }),
-  listShares: () => invoke<ShareInfo[]>("list_shares"),
   revokeShare: (token: string) => invoke<void>("revoke_share", { token }),
   /** Phone only: fetch a share through the gateway / owning node for the in-app viewer. */
   shareFetch: (nodeId: string, token: string) =>
@@ -1706,10 +1719,9 @@ export const api = {
   teamArchive: (teamId: string) => invoke<void>("team_archive", { teamId }),
 
   listLibraryRoles: () => invoke<LibraryRole[]>("list_library_roles"),
-  saveLibraryRole: (input: { id?: string; name: string; prompt: string; takeover: boolean }) =>
+  saveLibraryRole: (input: { id?: string; name: string; prompt: string; takeover: boolean; agent: AgentId | null; modelRef: string | null }) =>
     invoke<LibraryRole>("save_library_role", { ...input, id: input.id ?? null }),
   deleteLibraryRole: (id: string) => invoke<void>("delete_library_role", { id }),
-  setSessionRole: (id: string, roleId: string | null) => invoke<void>("set_session_role", { id, roleId }),
   /** Label a new session with `roleId` and send the role's text as its first message. */
   applySessionRole: (id: string, roleId: string, takesOver?: string | null) =>
     invoke<void>("apply_session_role", { id, roleId, takesOver: takesOver ?? null }),
