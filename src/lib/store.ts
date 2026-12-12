@@ -266,6 +266,7 @@ const AGENT_PREF_KEYS: (keyof Preferences)[] = [
   "agentInstructions",
   "webFetch",
   "autoCompactPercent",
+  "autoCompactCap",
   "backgroundSummaries",
   "claudeConfig",
   "agentPaths",
