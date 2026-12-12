@@ -70,6 +70,8 @@ assert(w.kind === "stalled" && w.quiet && w.tool === running, "tool quiet past T
 w = workingStatus({ ...base, toolCalls: { t1: running }, lastForegroundAt: now - 60_000, turnStartedAt: now - 70_000, toolStallMs: 60_000 }, now);
 assert(w.kind === "stalled" && w.quiet && w.tool === running, "tool quiet past custom toolStallMs is stalled");
 // Background tools don't count as foreground work.
+w = workingStatus({ ...base, toolCalls: { t1: running }, lastForegroundAt: now - TOOL_STALL_MS, turnStartedAt: now - TOOL_STALL_MS - 10_000, toolStallMs: 0 }, now);
+assert(w.kind === "tool" && !w.quiet, "zero disables the local tool stall warning");
 w = workingStatus({ ...base, toolCalls: { t2: bg }, lastForegroundAt: now - 10_000, turnStartedAt: now - 20_000 }, now);
 assert(w.kind === "waiting" && w.tool === null, "background tool is not the status");
 

@@ -16,6 +16,7 @@ import { ChatNodePicker } from "./ChatNodePicker";
 import { ArchivedRow, CodeSessionList, liveNeedsYou, type Live } from "./CodeSessionList";
 import { fmtShort } from "../lib/format";
 import { Dot } from "../components/Dot";
+import { AppearanceSettings, DefaultPromptSetting, QuietTurnSetting } from "../settings/PreferencesPage";
 import { ReadAloudSettings } from "../settings/ReadAloudSettings";
 import { DictationSettings } from "../settings/DictationSettings";
 import { dictationSupported } from "../lib/dictation";
@@ -834,44 +835,52 @@ function Toggle({ label, sub, on, onChange }: { label: string; sub: string; on: 
   return (
     <label className="flex items-center gap-3 py-2">
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <span className="text-[15px]">{label}</span>
-        <span className="text-[12.5px] text-muted">{sub}</span>
+        <span className="text-[0.9375rem]">{label}</span>
+        <span className="text-[0.8125rem] text-muted">{sub}</span>
       </span>
       <input type="checkbox" className="h-5 w-5 accent-[var(--color-accent)]" checked={on} onChange={(e) => onChange(e.target.checked)} />
     </label>
   );
 }
 
-/** The icon-size preference, kept on this phone like the rest of its preferences. */
-function IconSizeRow() {
-  const size = useStore((s) => s.prefs.iconSize);
+function SettingsGroup({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <details className="mt-2 rounded-xl border border-line bg-panel px-4">
+      <summary className="cursor-pointer py-3 text-base font-medium">{title}</summary>
+      <div className="border-t border-line">{children}</div>
+    </details>
+  );
+}
+
+function ConversationSettings() {
+  const prefs = useStore((s) => s.prefs);
   const update = useStore((s) => s.updatePrefs);
   const setToast = useStore((s) => s.setToast);
-  const options = [
-    { value: "small", label: "Small" },
-    { value: "medium", label: "Medium" },
-    { value: "large", label: "Large" },
-  ] as const;
+  const save = async (patch: Parameters<typeof update>[0]) => {
+    const error = await update(patch);
+    if (error) setToast(error);
+  };
   return (
-    <div className="flex items-center gap-3 py-2">
-      <span className="min-w-0 flex-1 text-[15px]">Icon size</span>
-      <div role="radiogroup" aria-label="Icon size" className="flex rounded-lg border border-line p-0.5">
-        {options.map((o) => (
-          <button
-            key={o.value}
-            role="radio"
-            aria-checked={size === o.value}
-            className={`h-8 rounded-md px-3 text-[13px] ${size === o.value ? "bg-panel-2 text-fg" : "text-muted active:bg-panel-2"}`}
-            onClick={async () => {
-              const err = await update({ iconSize: o.value });
-              if (err) setToast(err);
-            }}
-          >
-            {o.label}
-          </button>
-        ))}
-      </div>
-    </div>
+    <>
+      <SettingsGroup title="Chat and replies">
+        <Toggle
+          label="Expand reasoning by default"
+          sub="Show reasoning in Chat and Code without tapping to expand it."
+          on={prefs.expandReasoning}
+          onChange={(expandReasoning) => save({ expandReasoning })}
+        />
+        <DefaultPromptSetting />
+      </SettingsGroup>
+      <SettingsGroup title="Code notices">
+        <Toggle
+          label="Notice for tool calls written as text"
+          sub="Show when an agent wrote a tool call as text and it never ran."
+          on={prefs.textToolCallNotice}
+          onChange={(textToolCallNotice) => save({ textToolCallNotice })}
+        />
+        <QuietTurnSetting />
+      </SettingsGroup>
+    </>
   );
 }
 
@@ -987,19 +996,19 @@ function SettingsSheet({
             on={onlineHostsOnly}
             onChange={onOnlineHostsOnly}
           />
-          <IconSizeRow />
         </div>
-        <div className="mt-6 font-mono text-[11px] uppercase tracking-[0.06em] text-faint">Reading</div>
-        <div className="mt-2 rounded-xl border border-line bg-panel px-4">
+        <h2 className="mb-2 mt-5 text-sm font-medium text-muted">Preferences on this phone</h2>
+        <SettingsGroup title="Appearance">
+          <AppearanceSettings />
+        </SettingsGroup>
+        <ConversationSettings />
+        <SettingsGroup title="Read aloud">
           <ReadAloudSettings />
-        </div>
+        </SettingsGroup>
         {dictationSupported() && (
-          <>
-            <div className="mt-6 font-mono text-[11px] uppercase tracking-[0.06em] text-faint">Dictation</div>
-            <div className="mt-2 rounded-xl border border-line bg-panel px-4">
-              <DictationSettings />
-            </div>
-          </>
+          <SettingsGroup title="Dictation">
+            <DictationSettings />
+          </SettingsGroup>
         )}
         <div className="mt-6 font-mono text-[11px] uppercase tracking-[0.06em] text-faint">Computers</div>
         <div className="mt-2 flex flex-col">

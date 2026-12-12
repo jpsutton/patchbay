@@ -35,7 +35,7 @@ export function Settings() {
     if (agent && agent in AGENT_LABELS) return { kind: "agent", id: agent };
     return { kind: "section", id: "general" };
   });
-  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
   // A link from inside Settings (a page that points at another) asks for a section while open.
   const wantedSection = useStore((s) => s.settingsSection);
   useEffect(() => {
@@ -69,7 +69,7 @@ export function Settings() {
   }, [sel, selProvider, selModel, providers]);
 
   const toggle = (id: string) =>
-    setCollapsed((prev) => {
+    setExpanded((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
@@ -98,20 +98,23 @@ export function Settings() {
       >
         <aside className="flex max-h-[34%] w-full shrink-0 flex-col border-b border-border bg-panel sm:max-h-none sm:w-60 sm:border-b-0 sm:border-r">
           <nav className="flex-1 overflow-y-auto pb-2" aria-label="Settings sections">
-            <div className="px-4 pb-1.5 pt-4 font-mono text-[11px] uppercase tracking-[0.06em] text-faint">
-              Preferences
-            </div>
-            {PREF_SECTIONS.filter((x) => x.id !== "browser" || !isWeb()).map((x) => (
+            {PREF_SECTIONS.filter((x) => x.id !== "browser" || !isWeb()).map((x, index, sections) => (
               <div key={x.id}>
+                {sections[index - 1]?.group !== x.group && (
+                  <h2 className="px-4 pb-1.5 pt-4 font-mono text-[11px] uppercase tracking-[0.06em] text-muted">
+                    {x.group}
+                  </h2>
+                )}
                 <button
                   className={`mx-2 flex w-[calc(100%-1rem)] items-center rounded-md px-3 py-1.5 text-left text-xs ${
                     sel.kind === "section" && sel.id === x.id ? "bg-panel-2 text-fg" : "text-fg/85 hover:bg-panel-2/60"
                   }`}
+                  aria-current={sel.kind === "section" && sel.id === x.id ? "page" : undefined}
                   onClick={() => setSel({ kind: "section", id: x.id })}
                 >
                   {x.label}
                 </button>
-                {x.id === "agents" &&
+                {x.id === "agents" && (sel.kind === "agent" || (sel.kind === "section" && sel.id === "agents")) &&
                   (agentList.agents?.map((a) => a.id) ?? (Object.keys(AGENT_LABELS) as AgentId[])).map((id) => (
                     <button
                       key={id}
@@ -130,7 +133,7 @@ export function Settings() {
             </div>
             {providers.map((p) => {
               const ms = models.filter((m) => m.providerId === p.id);
-              const open = !collapsed.has(p.id);
+              const open = expanded.has(p.id);
               const active = sel.kind === "provider" && sel.id === p.id;
               return (
                 <div key={p.id} className="mb-1">
@@ -138,7 +141,7 @@ export function Settings() {
                     className={`mx-2 flex items-center gap-1 rounded-md pr-1 ${active ? "bg-panel-2" : "hover:bg-panel-2/60"}`}
                   >
                     <button
-                      className="flex h-6 w-5 shrink-0 items-center justify-center text-[11px] text-muted hover:text-fg"
+                      className="flex h-7 w-7 shrink-0 items-center justify-center text-[11px] text-muted hover:text-fg"
                       onClick={() => toggle(p.id)}
                       aria-label={open ? `Collapse ${p.name}` : `Expand ${p.name}`}
                       aria-expanded={open}
@@ -147,7 +150,10 @@ export function Settings() {
                     </button>
                     <button
                       className="flex min-w-0 flex-1 flex-col py-1.5 text-left"
-                      onClick={() => setSel({ kind: "provider", id: p.id })}
+                      onClick={() => {
+                        setExpanded((prev) => new Set(prev).add(p.id));
+                        setSel({ kind: "provider", id: p.id });
+                      }}
                     >
                       <span className="truncate text-xs font-medium text-fg">{p.name}</span>
                       <span className="truncate text-[11px] text-muted">
@@ -230,7 +236,7 @@ export function Settings() {
               </button>
             </div>
           </div>
-          <div className="flex-1 overflow-y-auto px-5 pt-4">
+          <div key={sel.kind === "new" ? "new" : `${sel.kind}:${sel.id}`} className="flex-1 overflow-y-auto px-5 pt-4">
             {sel.kind === "section" && sel.id === "agents" ? (
               <div className="pb-4">
                 <AgentsPage list={agentList} onOpen={(id) => setSel({ kind: "agent", id })} />
@@ -259,7 +265,10 @@ export function Settings() {
                     await refreshCatalog();
                     setSel({ kind: "provider", id: p.id });
                   }}
-                  onOpenModel={(id) => setSel({ kind: "model", id })}
+                  onOpenModel={(id) => {
+                    if (selProvider) setExpanded((prev) => new Set(prev).add(selProvider.id));
+                    setSel({ kind: "model", id });
+                  }}
                 />
               </div>
             )}

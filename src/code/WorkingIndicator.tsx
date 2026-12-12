@@ -43,8 +43,8 @@ export function WorkingIndicator({ s, onStop }: { s: Source; onStop: () => void 
   }, []);
 
   const stallNoticeMinutes = useStore((st) => st.prefs.stallNoticeMinutes);
-  const toolStallMs = stallNoticeMinutes && stallNoticeMinutes > 0 ? stallNoticeMinutes * 60 * 1000 : undefined;
-  const w = workingStatus(toolStallMs ? { ...s, toolStallMs } : s);
+  const toolStallMs = stallNoticeMinutes * 60_000;
+  const w = workingStatus({ ...s, toolStallMs });
   const stalled = w.kind === "stalled";
   // Under the stall threshold the label already says "Waiting"; the counter adds the how long.
   const showIdle = w.quiet && !stalled && w.idleMs != null;

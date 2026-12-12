@@ -80,10 +80,10 @@ export function workingStatus(
   const idleMs = ref > 0 ? Math.max(0, now - ref) : null;
   const turnMs = s.turnStartedAt != null ? Math.max(0, now - s.turnStartedAt) : null;
   const tokens = Math.round(s.turnChars / CHARS_PER_TOKEN);
-  const toolLimit = s.toolStallMs && s.toolStallMs > 0 ? s.toolStallMs : TOOL_STALL_MS;
+  const toolLimit = s.toolStallMs ?? TOOL_STALL_MS;
 
   let kind: StatusKind;
-  if (tool && idleMs != null && idleMs >= toolLimit) {
+  if (tool && toolLimit > 0 && idleMs != null && idleMs >= toolLimit) {
     kind = "stalled";
   } else if (tool) {
     kind = "tool";

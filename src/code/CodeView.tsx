@@ -1865,8 +1865,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
   }
 
   const needsYou = (s?.permissions.length ?? 0) > 0 || (s?.questions.length ?? 0) > 0 || !!s?.auth;
-  const toolStallMs = stallNoticeMinutes && stallNoticeMinutes > 0 ? stallNoticeMinutes * 60 * 1000 : undefined;
-  const stalled = working && (s?.stalled != null || (s && workingStatus(toolStallMs ? { ...s, toolStallMs } : s).kind === "stalled"));
+  const toolStallMs = stallNoticeMinutes * 60_000;
+  const stalled = working && (s?.stalled != null || (s && workingStatus({ ...s, toolStallMs }).kind === "stalled"));
   // The status light: amber = needs you, warn = stalled, blue = working, green = ready, red = stopped.
   const dot = needsYou
     ? { className: "text-accent signal-pulse", halo: 3 }

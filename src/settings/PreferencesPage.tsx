@@ -1,7 +1,7 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useId, useState, type ReactNode } from "react";
 import type { Preferences } from "../lib/ipc";
 import { useStore } from "../lib/store";
-import { isWeb } from "../lib/platform";
+import { isRemoteApp, isWeb } from "../lib/platform";
 import { Toggle } from "../components/Toggle";
 import { input } from "./ProviderPage";
 import { DiagnosticsPage } from "./DiagnosticsPage";
@@ -16,21 +16,23 @@ import { ReadAloudSettings } from "./ReadAloudSettings";
 
 export type PrefSection = "general" | "chat" | "prompts" | "roles" | "agents" | "agent-prompt" | "mcp" | "terminal" | "mesh" | "browser" | "teams" | "usage" | "diagnostics";
 
-export const PREF_SECTIONS: { id: PrefSection; label: string }[] = [
-  { id: "general", label: "General" },
-  { id: "chat", label: "Chat" },
-  { id: "prompts", label: "Prompts" },
-  { id: "roles", label: "Session roles" },
-  { id: "agents", label: "Coding agents" },
-  { id: "agent-prompt", label: "Agent prompt" },
-  { id: "mcp", label: "MCP servers" },
-  { id: "terminal", label: "Terminal" },
-  { id: "mesh", label: "Mesh" },
-  { id: "browser", label: "Browser access" },
-  { id: "teams", label: "Teams" },
-  { id: "usage", label: "Usage" },
-  { id: "diagnostics", label: "Diagnostics" },
+export const PREF_SECTIONS: { id: PrefSection; label: string; group: string }[] = [
+  { id: "general", label: "General", group: "Preferences" },
+  { id: "chat", label: "Chat", group: "Preferences" },
+  { id: "prompts", label: "Prompts", group: "Preferences" },
+  { id: "terminal", label: "Terminal", group: "Preferences" },
+  { id: "agents", label: "Coding agents", group: "Code" },
+  { id: "agent-prompt", label: "Agent prompt", group: "Code" },
+  { id: "roles", label: "Session roles", group: "Code" },
+  { id: "teams", label: "Teams", group: "Code" },
+  { id: "mcp", label: "MCP servers", group: "Code" },
+  { id: "mesh", label: "Mesh", group: "Connections" },
+  { id: "browser", label: "Browser access", group: "Connections" },
+  { id: "usage", label: "Usage", group: "Activity" },
+  { id: "diagnostics", label: "Diagnostics", group: "Activity" },
 ];
+
+const RowLabel = createContext<string | undefined>(undefined);
 
 export function Row({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {
   return (
@@ -39,7 +41,9 @@ export function Row({ label, hint, children }: { label: string; hint?: ReactNode
         <div className="text-sm">{label}</div>
         {hint && <div className="mt-0.5 text-xs text-muted">{hint}</div>}
       </div>
-      <div className="min-w-0 sm:shrink-0">{children}</div>
+      <div className="min-w-0 sm:shrink-0">
+        <RowLabel.Provider value={label}>{children}</RowLabel.Provider>
+      </div>
     </div>
   );
 }
@@ -53,18 +57,25 @@ export function Choice<T extends string>({
   options: { value: T; label: string }[];
   onChange: (v: T) => void;
 }) {
+  const name = useId();
+  const label = useContext(RowLabel);
   return (
-    <div className="flex rounded-md border border-border bg-panel p-0.5 text-xs" role="radiogroup">
+    <div className="flex flex-wrap rounded-md border border-border bg-panel p-0.5 text-xs" role="radiogroup" aria-label={label}>
       {options.map((o) => (
-        <button
+        <label
           key={o.value}
-          role="radio"
-          aria-checked={value === o.value}
-          className={`rounded px-2.5 py-1 ${value === o.value ? "bg-bg text-fg shadow-sm" : "text-muted hover:text-fg"}`}
-          onClick={() => onChange(o.value)}
+          className={`relative flex min-h-10 flex-auto cursor-pointer items-center justify-center rounded px-2.5 py-1 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-accent sm:min-h-6 ${value === o.value ? "bg-bg text-fg shadow-sm" : "text-muted hover:text-fg"}`}
         >
+          <input
+            className="sr-only"
+            type="radio"
+            name={name}
+            value={o.value}
+            checked={value === o.value}
+            onChange={() => onChange(o.value)}
+          />
           {o.label}
-        </button>
+        </label>
       ))}
     </div>
   );
@@ -84,6 +95,7 @@ export function Deferred({
   mono?: boolean;
   width?: string;
 }) {
+  const rowLabel = useContext(RowLabel);
   const [draft, setDraft] = useState(value);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => setDraft(value), [value]);
@@ -97,6 +109,7 @@ export function Deferred({
     <div className="flex flex-col items-end gap-1">
       <input
         className={`${input} ${width} ${mono ? "font-mono" : ""}`}
+        aria-label={rowLabel}
         value={draft}
         placeholder={placeholder}
         onChange={(e) => setDraft(e.target.value)}
@@ -121,6 +134,7 @@ export function LongText({
   onCommit: (v: string) => Promise<string | null>;
   placeholder: string;
 }) {
+  const rowLabel = useContext(RowLabel);
   const [draft, setDraft] = useState(value);
   const [state, setState] = useState<"idle" | "saved" | string>("idle");
   useEffect(() => setDraft(value), [value]);
@@ -128,6 +142,7 @@ export function LongText({
     <div className="flex flex-col gap-1 py-3">
       <textarea
         className={`${input} h-32 resize-y font-mono text-xs`}
+        aria-label={rowLabel}
         value={draft}
         placeholder={placeholder}
         onChange={(e) => {
@@ -146,7 +161,7 @@ export function LongText({
         ) : state !== "idle" ? (
           <span className="text-danger">{state}</span>
         ) : (
-          <span className="text-muted">Saved when you click away.</span>
+          <span className="text-muted">Saves when you leave this field.</span>
         )}
       </div>
     </div>
@@ -155,7 +170,7 @@ export function LongText({
 
 const MOD = navigator.platform.toLowerCase().includes("mac") ? "⌘" : "Ctrl";
 
-export function PreferencesPage({ section }: { section: PrefSection }) {
+function usePreferenceControls() {
   const prefs = useStore((s) => s.prefs);
   const update = useStore((s) => s.updatePrefs);
   const setToast = useStore((s) => s.setToast);
@@ -164,45 +179,102 @@ export function PreferencesPage({ section }: { section: PrefSection }) {
     if (err) setToast(err);
   };
 
+  return { prefs, update, set };
+}
+
+export function AppearanceSettings() {
+  const { prefs, set } = usePreferenceControls();
+  return (
+    <>
+      <Row label="Theme">
+        <Choice
+          value={prefs.theme}
+          onChange={(v) => set("theme", v)}
+          options={[
+            { value: "system", label: "System" },
+            { value: "light", label: "Light" },
+            { value: "dark", label: "Dark" },
+          ]}
+        />
+      </Row>
+      <Row label="Text size">
+        <Choice
+          value={prefs.textSize}
+          onChange={(v) => set("textSize", v)}
+          options={[
+            { value: "small", label: "Small" },
+            { value: "default", label: "Default" },
+            { value: "large", label: "Large" },
+          ]}
+        />
+      </Row>
+      <Row label="Icon size">
+        <Choice
+          value={prefs.iconSize}
+          onChange={(v) => set("iconSize", v)}
+          options={[
+            { value: "small", label: "Small" },
+            { value: "medium", label: "Medium" },
+            { value: "large", label: "Large" },
+          ]}
+        />
+      </Row>
+    </>
+  );
+}
+
+export function DefaultPromptSetting() {
+  const { prefs, update } = usePreferenceControls();
+  return (
+    <RowLabel.Provider value="Default system prompt">
+      <div className="pt-3 text-sm">Default system prompt</div>
+      <div className="mt-0.5 text-xs text-muted">
+        {isRemoteApp() ? "Used for new chats you start on this phone. Leave blank for no prompt." : "Copied into each new conversation. You can still change it per conversation."}
+      </div>
+      <LongText
+        value={prefs.defaultSystemPrompt ?? ""}
+        placeholder="e.g. You are a concise assistant. Prefer short answers with code examples."
+        onCommit={(v) => update({ defaultSystemPrompt: v })}
+      />
+    </RowLabel.Provider>
+  );
+}
+
+export function QuietTurnSetting() {
+  const { prefs, update } = usePreferenceControls();
+  return (
+    <Row
+      label={isRemoteApp() ? "Flag quiet tools after (minutes)" : "Flag quiet turns after (minutes)"}
+      hint={isRemoteApp()
+        ? "Flag a running tool after this much silence. Set to 0 to disable the phone timer. The computer can still report a stalled turn."
+        : "Flag a quiet agent turn without stopping it. Set to 0 to disable this timer."}
+    >
+      <Deferred
+        value={String(prefs.stallNoticeMinutes)}
+        placeholder="10"
+        mono
+        width="w-24"
+        onCommit={(v) => {
+          const t = v.trim();
+          if (!/^\d+$/.test(t) || Number(t) > 1440) return Promise.resolve("Enter a whole number from 0 to 1440");
+          return update({ stallNoticeMinutes: Number(t) });
+        }}
+      />
+    </Row>
+  );
+}
+
+export function PreferencesPage({ section }: { section: PrefSection }) {
+  const { prefs, update, set } = usePreferenceControls();
   if (section === "general") {
     return (
       <div className="flex max-w-xl flex-col">
-        <Row label="Theme">
-          <Choice
-            value={prefs.theme}
-            onChange={(v) => set("theme", v)}
-            options={[
-              { value: "system", label: "System" },
-              { value: "light", label: "Light" },
-              { value: "dark", label: "Dark" },
-            ]}
-          />
-        </Row>
-        <Row label="Text size">
-          <Choice
-            value={prefs.textSize}
-            onChange={(v) => set("textSize", v)}
-            options={[
-              { value: "small", label: "Small" },
-              { value: "default", label: "Default" },
-              { value: "large", label: "Large" },
-            ]}
-          />
-        </Row>
-        <Row label="Icon size">
-          <Choice
-            value={prefs.iconSize}
-            onChange={(v) => set("iconSize", v)}
-            options={[
-              { value: "small", label: "Small" },
-              { value: "medium", label: "Medium" },
-              { value: "large", label: "Large" },
-            ]}
-          />
-        </Row>
+        <h3 className="text-sm font-semibold">Appearance</h3>
+        <AppearanceSettings />
+        <h3 className="mt-4 text-sm font-semibold">App behavior</h3>
         <Row
           label="Send messages with"
-          hint={`Shift+Enter inserts a new line, and so does Enter when ${MOD}+Enter sends. While a Code agent works, ${MOD}+Enter (${MOD}+Shift+Enter when ${MOD}+Enter sends) stops its turn and sends now. On the phone app, Enter always inserts a line — send with the button.`}
+          hint={`Shift+Enter adds a line. To interrupt a running Code turn and send now, press ${prefs.sendKey === "enter" ? MOD : MOD + "+Shift"}+Enter.`}
         >
           <Choice
             value={prefs.sendKey}
@@ -212,21 +284,6 @@ export function PreferencesPage({ section }: { section: PrefSection }) {
               { value: "mod-enter", label: `${MOD}+Enter` },
             ]}
           />
-        </Row>
-        <Row
-          label="Group Code sessions by project name"
-          hint="Sessions in same-named folders share one group, whichever computer hosts them. Sessions on another computer get a cloud icon naming it."
-        >
-          <Toggle label="Group Code sessions by project name" checked={prefs.groupByProject} onChange={(v) => set("groupByProject", v)} />
-        </Row>
-        <Row label="Group Code sessions by team">
-          <Toggle label="Group Code sessions by team" checked={prefs.groupByTeam} onChange={(v) => set("groupByTeam", v)} />
-        </Row>
-        <Row
-          label="Notice for tool calls written as text"
-          hint="When a Code reply ends with a tool call the model wrote as plain text, so it never ran, say so under the message and offer Retry."
-        >
-          <Toggle label="Notice for tool calls written as text" checked={prefs.textToolCallNotice} onChange={(v) => set("textToolCallNotice", v)} />
         </Row>
         <Row label="Open on launch">
           <Choice
@@ -283,6 +340,22 @@ export function PreferencesPage({ section }: { section: PrefSection }) {
           />
         </Row>
         )}
+        <h3 className="mt-4 text-sm font-semibold">Code sessions</h3>
+        <Row
+          label="Group Code sessions by project name"
+          hint="Sessions in same-named folders share one group, whichever computer hosts them. Sessions on another computer get a cloud icon naming it."
+        >
+          <Toggle label="Group Code sessions by project name" checked={prefs.groupByProject} onChange={(v) => set("groupByProject", v)} />
+        </Row>
+        <Row label="Group Code sessions by team">
+          <Toggle label="Group Code sessions by team" checked={prefs.groupByTeam} onChange={(v) => set("groupByTeam", v)} />
+        </Row>
+        <Row
+          label="Notice for tool calls written as text"
+          hint="When a Code reply ends with a tool call the model wrote as plain text, so it never ran, say so under the message and offer Retry."
+        >
+          <Toggle label="Notice for tool calls written as text" checked={prefs.textToolCallNotice} onChange={(v) => set("textToolCallNotice", v)} />
+        </Row>
       </div>
     );
   }
@@ -315,17 +388,7 @@ export function PreferencesPage({ section }: { section: PrefSection }) {
           <Toggle label="Web search" checked={prefs.chatWebSearch} onChange={(v) => set("chatWebSearch", v)} />
         </Row>
         <ReadAloudSettings />
-        <div className="pt-3">
-          <div className="text-sm">Default system prompt</div>
-          <div className="mt-0.5 text-xs text-muted">
-            Copied into each new conversation. You can still change it per conversation.
-          </div>
-          <LongText
-            value={prefs.defaultSystemPrompt}
-            placeholder="e.g. You are a concise assistant. Prefer short answers with code examples."
-            onCommit={(v) => update({ defaultSystemPrompt: v })}
-          />
-        </div>
+        <DefaultPromptSetting />
       </div>
     );
   }
