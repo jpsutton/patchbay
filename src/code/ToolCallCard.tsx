@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { AcpPermissionRequest, AcpToolCall, AcpToolCallContent } from "../lib/ipc";
 import { api, errorText } from "../lib/ipc";
 import { mergeToolCall, useStore } from "../lib/store";
@@ -6,7 +6,8 @@ import { usePaneSession } from "../lib/pane";
 import { useRememberedOpen } from "../lib/rowMemory";
 import { DiffView, diffStats } from "./DiffView";
 import { hunkStarts } from "./hunkStarts";
-import { toolDescription } from "./toolLabel";
+import { shellCommandOf, toolDescription } from "./toolLabel";
+import { findStarter, jobArgs, jobIdOf, jobOf, labelWithJob, type BackgroundJob } from "./backgroundJob";
 import { readImagePath } from "./readImage";
 import { permissionCardView } from "./permissionCardView";
 import { Markdown } from "../components/Markdown";
@@ -200,7 +201,40 @@ function CommandBlock({ cmd }: { cmd: string }) {
   );
 }
 
+/**
+ * The background command a BashOutput or KillShell call is about, so its card says which command
+ * that is instead of showing the bare `bash_1`. Null for any other call, or when it can't be found.
+ */
+function useBackgroundJob(tc: AcpToolCall): BackgroundJob | null {
+  const sessionId = usePaneSession();
+  const id = tc.job ? null : jobIdOf(tc);
+  // The selector returns the call itself (a stable reference), so a store update that leaves it alone doesn't redraw the card.
+  const starter = useStore((s) => {
+    const st = id && sessionId ? s.code[sessionId] : null;
+    if (!id || !st) return null;
+    return findStarter(id, [st.toolCalls, st.history?.toolCalls, st.earlier?.toolCalls, ...st.older.map((o) => o.toolCalls)]);
+  });
+  return useMemo(() => jobOf(tc, starter), [tc, starter]);
+}
+
+/** The background command a call reads or stops, in full, with what the call asked for besides its id. */
+function JobBlock({ id, job, args }: { id: string; job: BackgroundJob | null; args: string[] }) {
+  return (
+    <div className="flex flex-col gap-1.5">
+      <div className="break-words text-[12px] text-faint">
+        Background command <span className="font-mono">{id}</span>
+        {job?.title && job.title !== job.command ? ` · ${job.title}` : ""}
+        {!job && " · started in an earlier part of this conversation"}
+      </div>
+      {job?.command && <CommandBlock cmd={job.command} />}
+      {args.length > 0 && <div className="text-[12px] text-faint">{args.join(" · ")}</div>}
+    </div>
+  );
+}
+
 export function ToolCallBody({ tc, withImages = true }: { tc: AcpToolCall; withImages?: boolean }) {
+  const job = useBackgroundJob(tc);
+  const jobId = job?.id ?? jobIdOf(tc);
   const content = tc.content ?? [];
   const cmd = tc.kind === "execute" ? commandOf(tc) : null;
   // The row shows the agent's plain-English line, so the raw title (usually the call itself) moves here.
@@ -218,6 +252,7 @@ export function ToolCallBody({ tc, withImages = true }: { tc: AcpToolCall; withI
   return (
     <div className="flex flex-col gap-2">
       {cmd && <CommandBlock cmd={cmd} />}
+      {jobId && <JobBlock id={jobId} job={job} args={jobArgs(tc)} />}
       {askReason && <AskReason text={askReason} />}
       {rawTitle && <div className="break-words font-mono text-[12px] text-faint">{rawTitle}</div>}
       {withImages && images.length > 0 && <ToolImages images={images} label={tc.title || "Tool output"} />}
@@ -249,7 +284,7 @@ export function ToolCallBody({ tc, withImages = true }: { tc: AcpToolCall; withI
           {texts.length > 0 ? texts.join("\n") : output}
         </pre>
       )}
-      {!cmd && diffs.length === 0 && texts.length === 0 && images.length === 0 && terminals.length === 0 && !output && tc.rawInput != null && (
+      {!cmd && !jobId && diffs.length === 0 && texts.length === 0 && images.length === 0 && terminals.length === 0 && !output && tc.rawInput != null && (
         <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded-lg border border-line bg-bg px-3 py-2 font-mono text-[12.5px] leading-5 text-muted">
           {JSON.stringify(tc.rawInput, null, 2)}
         </pre>
@@ -272,8 +307,11 @@ export function ToolCallCard({ tc, autoApproved }: { tc: AcpToolCall; autoApprov
     if (hasDiff && !userToggled.current) setOpen(true);
   }, [hasDiff]);
   const description = toolDescription(tc);
+  const job = useBackgroundJob(tc);
   // Without a description from the agent, fall back to the call itself: its title and main input.
   const summary = description ? null : inputSummary(tc.rawInput);
+  // A call that names a background command by id says which command it is.
+  const label = description ?? ((job ? labelWithJob(tc.title ?? "", job) : "") || tc.title || tc.kind || "Tool call");
   const Icon = KIND_ICON[tc.kind ?? "other"] ?? DotIcon;
   // Images show without opening the row: they're usually what the agent wanted you to see.
   const images = imagesOf(tc);
@@ -299,7 +337,7 @@ export function ToolCallCard({ tc, autoApproved }: { tc: AcpToolCall; autoApprov
           <Icon size={15} />
         </span>
         <span className="min-w-0 flex-1 truncate">
-          <span className="text-fg/85">{description ?? (tc.title || tc.kind || "Tool call")}</span>
+          <span className="text-fg/85">{label}</span>
           {summary && tc.title !== summary && (
             <span className="ml-2 font-mono text-[12px] text-faint" title={summary}>
               {summary}
@@ -403,13 +441,7 @@ const KIND_NOUN: Record<string, string> = {
 };
 
 function commandOf(tc: AcpToolCall): string | null {
-  const raw = (tc.rawInput ?? {}) as Record<string, unknown>;
-  for (const k of ["command", "cmd"]) {
-    const v = raw[k];
-    if (typeof v === "string" && v.trim()) return v.trim();
-    if (Array.isArray(v) && v.length) return v.filter((x) => typeof x === "string").join(" ");
-  }
-  return null;
+  return shellCommandOf(tc.rawInput);
 }
 
 /** The "always allow" rule this request suggests; mirrors the backend's matching rules. */

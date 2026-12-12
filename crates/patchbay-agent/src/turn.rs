@@ -826,14 +826,18 @@ fn card(tool: Option<&Arc<dyn Tool>>, call: &ToolCall, session: &Session) -> Val
         ),
         None => (call.name.clone(), "other", Vec::new()),
     };
-    json!({
+    let mut card = json!({
         "toolCallId": format!("{}{}", session.card_prefix, call.id),
         "title": title,
         "kind": kind,
         "status": "pending",
         "rawInput": call.arguments,
         "locations": locations.iter().map(|p| json!({"path": p})).collect::<Vec<_>>(),
-    })
+    });
+    if let Some(meta) = tool.and_then(|t| t.meta_in(&call.arguments, session)) {
+        card["_meta"] = meta;
+    }
+    card
 }
 
 /// Run a step's tool calls. `cut_off` is the call the output token limit cut short (see

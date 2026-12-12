@@ -673,6 +673,8 @@ type TerminalMeta = {
   terminal_exit?: { exit_code?: number | null };
   /** Patchbay's own agent: a call started a background job; `done` when it ended. */
   background_shell?: { id?: string; done?: boolean; exit_code?: number | null };
+  /** Patchbay's own agent: the background job a BashOutput or KillShell call is about. */
+  background_job?: { id?: unknown; title?: unknown; command?: unknown };
   /** Teams worker-git permission enrich (C2). */
   patchbay?: { workerGitPrompt?: boolean; command?: string; cwd?: string };
 };
@@ -719,6 +721,14 @@ export function mergeToolCall(prev: AcpToolCall | undefined, upd: AcpToolCall): 
       const done = !!job.done || (out.shell?.id === job.id && out.shell.done);
       out.shell = { id: job.id, done, exitCode: job.exit_code ?? out.shell?.exitCode };
       out.background = !done;
+    }
+    const about = meta.background_job;
+    if (typeof about?.id === "string" && about.id) {
+      out.job = {
+        id: about.id,
+        title: typeof about.title === "string" && about.title ? about.title : null,
+        command: typeof about.command === "string" && about.command ? about.command : null,
+      };
     }
     // Do not copy meta.patchbay into display fields — host enrich is request-only (S2).
   }
