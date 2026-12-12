@@ -1559,7 +1559,7 @@ fn publish_session_team_state(state: &AppState) -> Result<()> {
         Default::default()
     };
     let rows: Vec<(String, crate::db::SessionTeamState)> = roles.into_iter().map(|(id, r)| (id, team_state_of(r))).collect();
-    state.db.replace_session_team_state(&rows)
+    state.db.replace_session_team_state(state.mesh.node_id(), &rows)
 }
 
 /// Per-session Teams state for the sessions API: the synced rows, with this computer's live teams.db

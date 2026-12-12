@@ -2261,11 +2261,16 @@ impl Db {
         Ok(out)
     }
 
-    /// Replace the synced per-session Teams state with `rows` (session id -> state).
-    pub fn replace_session_team_state(&self, rows: &[(String, SessionTeamState)]) -> Result<()> {
+    /// Replace this host's per-session Teams state rows with `rows` (session id -> state). Rows for
+    /// sessions hosted elsewhere are left alone: they belong to the peer that synced them.
+    pub fn replace_session_team_state(&self, node_id: &str, rows: &[(String, SessionTeamState)]) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM session_team_state", [])?;
+        tx.execute(
+            "DELETE FROM session_team_state WHERE session_id IN \
+             (SELECT id FROM code_sessions WHERE host_node IS NULL OR host_node = ?1)",
+            [node_id],
+        )?;
         {
             let mut st = tx.prepare(
                 "INSERT INTO session_team_state(session_id, team_id, team_name, seat, role, updated_at) \

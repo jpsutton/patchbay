@@ -2085,6 +2085,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&db);
     }
 
+    #[tokio::test]
+    async fn a_local_membership_change_keeps_a_peers_synced_teams_row() {
+        let (a, da) = state_named("sessions-api-c");
+        let (b, db) = state_named("sessions-api-d");
+        let proj_a = da.join("proj");
+        let proj_b = db.join("proj");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        let sa = a.db.create_code_session(proj_a.to_str().unwrap(), None, "patchbay", "default").unwrap();
+        let team_a = attach_team(&a, &proj_a, "alpha", &sa.id, "coordinator").await;
+
+        // A's row reaches B, which hosts nothing of A's.
+        sync_db(&a.db, &b.db);
+        // B is a team host too: its own membership change must not wipe A's synced row.
+        let sb = b.db.create_code_session(proj_b.to_str().unwrap(), None, "patchbay", "default").unwrap();
+        let team_b = attach_team(&b, &proj_b, "beta", &sb.id, "advisor").await;
+        // A peer's already-recorded ops are not resent, so the row must have survived locally.
+        sync_db(&a.db, &b.db);
+
+        let env = envelope(&b, APP).unwrap();
+        let rec = |id: &str| env["sessions"].as_array().unwrap().iter().find(|r| r["id"] == id).cloned().unwrap();
+        assert_eq!(rec(&sa.id)["teams"]["team_id"], json!(team_a), "A's synced row survived B's local publish");
+        assert_eq!(rec(&sa.id)["teams"]["seat"], json!("coordinator"));
+        assert_eq!(rec(&sb.id)["teams"]["team_id"], json!(team_b), "B's own row is reported");
+        a.db.release_files();
+        b.db.release_files();
+        let _ = std::fs::remove_dir_all(&da);
+        let _ = std::fs::remove_dir_all(&db);
+    }
+
     // ---- golden fixture shape (acceptance input 2) ----
 
     #[tokio::test]
