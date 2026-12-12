@@ -2312,6 +2312,67 @@ mod tests {
         assert_teams_schema(&db.0);
     }
 
+    /// pb-20261116-07: the standing guard for every future `MIGRATIONS` change. A teams.db at the
+    /// version one migration behind current (the previous schema, replayed exactly from the list)
+    /// must upgrade through the real [`TeamsDb::open`] path with its rows intact and the dispatch
+    /// queries still working. If a migration drops or renames a column old rows need, reading those
+    /// rows or the dispatch base fails here, not on a user's machine.
+    #[test]
+    fn upgrading_from_the_previous_schema_keeps_rows_and_dispatch_queries_working() {
+        let d = dir();
+        let previous = MIGRATIONS.len() - 1;
+        assert!(previous >= 2, "need a previous schema to upgrade from");
+        {
+            let conn = Connection::open(d.join("teams.db")).unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            for (index, sql) in MIGRATIONS[..previous].iter().enumerate() {
+                conn.execute_batch(sql).unwrap();
+                migration_side_effect(&conn, index).unwrap();
+            }
+            conn.pragma_update(None, "user_version", previous as i64).unwrap();
+            // Synthetic rows: one per table an upgrade must carry (team, item, dispatch, seat, decision).
+            conn.execute_batch(
+                r#"
+INSERT INTO templates(id, name, seats_json, routing_json, updated_at) VALUES ('tpl-1', 'Old template', '[]', '[]', 1);
+INSERT INTO roles(id, name, standing, instructions, caps_json, builtin, updated_at) VALUES ('role-1', 'Old worker', 0, 'old text', '{}', 0, 1);
+INSERT INTO teams(id, slug, template_id, cwd, id_prefix, pr_base, worktree_root, project_rules, export_dir, created_at) VALUES ('team-1', 'old-team', 'tpl-1', '/tmp/pb-old-team', 'PB', 'staging', '', '', '', 1);
+INSERT INTO items(team_id, id, title, type, severity, status, plan, created_at, updated_at) VALUES ('team-1', 'PB-1', 'Old item', 'bug', 'normal', 'open', 'old plan', 1, 2);
+INSERT INTO members(team_id, session_id, seat, role_id, status, item_id, joined_at) VALUES ('team-1', 'sess-worker', 'workers', 'role-1', 'active', 'PB-1', 1);
+INSERT INTO dispatches(team_id, item_id, seat, desk_session, session_id, base_commit, at) VALUES ('team-1', 'PB-1', 'workers', 'sess-desk', 'sess-worker', 'deadbeef', 1);
+INSERT INTO decisions(team_id, id, item_id, question, options_json, class, status, created_at) VALUES ('team-1', 'D1', 'PB-1', 'Old question', '["yes","no"]', 'coordinator', 'resolved', 1);
+"#,
+            )
+            .unwrap();
+        }
+
+        let db = TeamsDb::open(&d).unwrap();
+
+        let user_version: i64 = db.0.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(user_version, MIGRATIONS.len() as i64, "the migration ran and advanced user_version");
+        assert_teams_schema(&db.0);
+
+        let team = db.team("team-1").unwrap();
+        assert_eq!((team.slug.as_str(), team.id_prefix.as_str(), team.pr_base.as_str(), team.created_at), ("old-team", "PB", "staging", 1));
+        let item = db.item("team-1", "PB-1").unwrap();
+        assert_eq!((item.title.as_str(), item.kind.as_str(), item.status.as_str(), item.plan.as_str()), ("Old item", "bug", "open", "old plan"));
+        let members = db.members("team-1").unwrap();
+        assert_eq!(members.len(), 1);
+        let member = &members[0];
+        assert_eq!(
+            (member.session_id.as_str(), member.seat.as_str(), member.role_id.as_str(), member.item_id.as_deref()),
+            ("sess-worker", "workers", "role-1", Some("PB-1"))
+        );
+        let decision = db.decision("team-1", "D1").unwrap();
+        assert_eq!(
+            (decision.question.as_str(), decision.class.as_str(), decision.status.as_str(), decision.options.len()),
+            ("Old question", "coordinator", "resolved", 2)
+        );
+
+        // The dispatch path that broke on 2026-11-16: base_commit must still be readable for the row.
+        assert_eq!(db.dispatch_base_for_session("team-1", "sess-worker").unwrap(), "deadbeef");
+        assert!(db.active_dispatched_worker("sess-worker").unwrap(), "a dispatched worker from the old schema is still recognised");
+    }
+
     /// Migration 11 (items.lane): a database from the build before lanes keeps its items and its
     /// laneless templates, gains a NULL lane, and reopens idempotently.
     #[test]

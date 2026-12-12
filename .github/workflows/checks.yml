@@ -197,6 +197,20 @@ jobs:
       - name: Unit tests
         working-directory: src-tauri
         run: cargo test --lib --locked --features ipc-test
+      # pb-20261116-07: a teams.db at the PREVIOUS schema must upgrade without losing rows or
+      # breaking dispatch queries. Required before any future change to teams.rs MIGRATIONS.
+      # The grep guards fail the step if the test did not run (zero-test trap).
+      - name: teams.db upgrade from the previous schema (pb-20261116-07)
+        working-directory: src-tauri
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo test --lib --locked --features ipc-test \
+            teams::tests::upgrading_from_the_previous_schema_keeps_rows_and_dispatch_queries_working \
+            -- --exact 2>&1 | tee "$log"
+          grep -q 'running 1 test' "$log"
+          grep -q 'test result: ok. 1 passed; 0 failed' "$log"
+          grep -q 'upgrading_from_the_previous_schema_keeps_rows_and_dispatch_queries_working' "$log"
       - name: Unit tests of the headless build (patchbayd, no Tauri)
         working-directory: src-tauri
         run: cargo test --lib --locked --no-default-features --features web
