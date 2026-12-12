@@ -127,6 +127,8 @@ pub struct Preferences {
     pub minify_prompts: bool,
     /// Default auto-compact threshold; a model's own setting wins.
     pub auto_compact_percent: Option<u8>,
+    /// Never auto-compact past this many context tokens; a model's own setting wins. 0 = no cap.
+    pub auto_compact_cap: Option<u64>,
     /// Extra model calls for session titles and recaps.
     pub background_summaries: bool,
     /// What the agent may pick up from your Claude Code setup (`~/.claude`, project `.claude/`).
@@ -278,6 +280,7 @@ impl Default for Preferences {
             web_fetch: false,
             minify_prompts: false,
             auto_compact_percent: None,
+            auto_compact_cap: None,
             background_summaries: true,
             claude_config: ClaudeConfig::default(),
             agent_engine: AgentEngine::default(),
@@ -352,6 +355,12 @@ impl Preferences {
             && !(10..=99).contains(&p)
         {
             return Err("auto-compact threshold must be between 10 and 99%".into());
+        }
+        if let Some(c) = self.auto_compact_cap
+            && c != 0
+            && !(1_000..=100_000_000).contains(&c)
+        {
+            return Err("auto-compact cap must be between 1000 and 100000000 tokens, or 0 for no cap".into());
         }
         if !(1..=100).contains(&self.usage_limit.percent) {
             return Err("usage limit must be between 1 and 100%".into());
@@ -487,6 +496,10 @@ mod tests {
         assert!(bad(|p| p.stall_notice_minutes = 1441));
         assert!(!bad(|p| p.stall_notice_minutes = 0), "0 turns it off");
         assert!(bad(|p| p.auto_compact_percent = Some(100)));
+        assert!(bad(|p| p.auto_compact_cap = Some(999)));
+        assert!(bad(|p| p.auto_compact_cap = Some(100_000_001)));
+        assert!(!bad(|p| p.auto_compact_cap = Some(0)), "0 = no cap");
+        assert!(!bad(|p| p.auto_compact_cap = Some(200_000)));
         assert!(bad(|p| p.terminal_font_size = 4));
         assert!(bad(|p| p.auto_archive_days = Some(0)));
         assert!(bad(|p| p.auto_archive_days = Some(3651)));

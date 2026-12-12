@@ -493,8 +493,11 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
             .auto_compact_percent
             .or((settings.auto_compact_percent > 0).then_some(settings.auto_compact_percent))
             .unwrap_or(compact::DEFAULT_PERCENT);
+        let compact_cap = mc.auto_compact_cap.or(settings.auto_compact_cap).unwrap_or(compact::DEFAULT_CAP_TOKENS);
+        // Where the threshold really falls, so a capped large window shows its true tick.
+        let shown_percent = compact::effective_percent(mc.context_window, percent, compact_cap).or((percent > 0).then_some(percent));
         let context = session.state.lock().await.context_tokens;
-        if compact::needs(context, mc.context_window, percent)
+        if compact::needs(context, mc.context_window, percent, compact_cap)
             && let Err(e) = compact::compact(&session, &mc, None, &cancel).await
         {
             if e == "cancelled" {
@@ -576,7 +579,7 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
                 "sessionUpdate": "usage_update",
                 "used": u.input + u.output,
                 "size": mc.context_window.unwrap_or(0),
-                "_meta": {"autoCompactPercent": mc.auto_compact_percent.or((settings.auto_compact_percent > 0).then_some(settings.auto_compact_percent))},
+                "_meta": {"autoCompactPercent": shown_percent},
             });
             // Only an endpoint that reports cost (OpenRouter, say) has one; otherwise the host
             // prices the tokens from the model's settings.
@@ -1525,6 +1528,7 @@ mod tests {
                 system_prefix: Vec::new(),
                 context_window: self.window,
                 auto_compact_percent: None,
+                auto_compact_cap: None,
                 plan_guarded: false, chatgpt: None,
             })
         }
@@ -1952,6 +1956,7 @@ mod tests {
                 system_prefix: Vec::new(),
                 context_window: None,
                 auto_compact_percent: None,
+                auto_compact_cap: None,
                 plan_guarded: false, chatgpt: None,
             })
         }

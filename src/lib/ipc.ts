@@ -60,6 +60,8 @@ export interface ModelParams {
   reasoningEffort: ReasoningEffort | null;
   reasoningSummary: ReasoningSummary | null;
   autoCompactPercent: number | null;
+  /** Never auto-compact past this many context tokens. 0 = no cap; null = the default cap. */
+  autoCompactCap: number | null;
   /** Chat Completions only: send earlier reasoning back as `reasoning_content`. null = on. */
   sendReasoning: boolean | null;
   /** Cap on thinking tokens, sent as `reasoning_budget_tokens` (Chat Completions, Responses; not OpenAI). */
@@ -92,6 +94,7 @@ export const emptyParams = (): ModelParams => ({
   reasoningEffort: null,
   reasoningSummary: null,
   autoCompactPercent: null,
+  autoCompactCap: null,
   sendReasoning: null,
   reasoningBudget: null,
   extraBody: null,
@@ -1266,6 +1269,8 @@ export interface Preferences {
   webFetch: boolean;
   minifyPrompts: boolean;
   autoCompactPercent: number | null;
+  /** Never auto-compact past this many context tokens. 0 = no cap; null = the default cap. */
+  autoCompactCap: number | null;
   backgroundSummaries: boolean;
   claudeConfig: ClaudeConfig;
   agentEngine: AgentEngine;
@@ -1325,6 +1330,7 @@ export const defaultPreferences: Preferences = {
   webFetch: false,
   minifyPrompts: false,
   autoCompactPercent: null,
+  autoCompactCap: null,
   backgroundSummaries: true,
   claudeConfig: {
     skills: true,

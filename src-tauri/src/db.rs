@@ -592,6 +592,8 @@ pub struct ModelParams {
     pub reasoning_summary: Option<String>,
     /// Code agent: compact the conversation when context reaches this percentage.
     pub auto_compact_percent: Option<u8>,
+    /// Code agent: never compact past this many context tokens. 0 = no cap.
+    pub auto_compact_cap: Option<u64>,
     /// Chat Completions only: send earlier reasoning back as `reasoning_content`. `None` = on;
     /// turn it off for a server that rejects the field.
     pub send_reasoning: Option<bool>,
@@ -743,6 +745,12 @@ impl ModelParams {
             && !(10..=99).contains(&p)
         {
             return Err("auto-compact threshold must be between 10 and 99%".into());
+        }
+        if let Some(c) = self.auto_compact_cap
+            && c != 0
+            && !(1_000..=100_000_000).contains(&c)
+        {
+            return Err("auto-compact cap must be between 1000 and 100000000 tokens, or 0 for no cap".into());
         }
         if self.reasoning_effort.is_some() && self.reasoning_effort().is_none() {
             return Err("unknown reasoning effort".into());
