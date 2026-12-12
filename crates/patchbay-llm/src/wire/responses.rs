@@ -417,6 +417,19 @@ mod tests {
     }
 
     #[test]
+    fn parses_cache_write_tokens_and_defaults_to_zero_when_absent() {
+        let cache_write = |details: Value| {
+            let event = json!({"type": "response.completed", "response": {"status": "completed", "usage": {"input_tokens": 10, "output_tokens": 2, "input_tokens_details": details}}});
+            let mut p: Box<dyn Parser> = Box::new(ResponsesParser::default());
+            p.event(None, &event.to_string(), &mut Vec::new()).unwrap();
+            p.finish().unwrap().usage.unwrap().cache_write
+        };
+        assert_eq!(cache_write(json!({"cache_write_tokens": 7})), 7);
+        assert_eq!(cache_write(json!({"cached_tokens": 3})), 0);
+        assert_eq!(cache_write(json!({})), 0);
+    }
+
+    #[test]
     fn offers_hosted_search_and_reports_its_queries() {
         let cfg = Config::new(WireFormat::Responses, "https://api.openai.com/v1", "gpt");
         let mut req = Request::simple("sys", "news?");
