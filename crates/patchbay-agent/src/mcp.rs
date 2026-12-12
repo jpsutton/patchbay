@@ -69,6 +69,27 @@ pub type SpawnGate = Box<dyn Fn(&str, &[String]) -> Result<(), String> + Send + 
 
 static SPAWN_GATE: OnceLock<SpawnGate> = OnceLock::new();
 
+/// Point the stdio-child pid registry at the app data dir (see [`sweep_child_registry`]).
+#[cfg(unix)]
+pub fn set_child_registry(dir: std::path::PathBuf) -> bool {
+    crate::mcp_children::set_child_registry(dir)
+}
+
+/// Sweep stdio MCP children a dead instance left behind. Call once at startup, before any server
+/// is started.
+#[cfg(unix)]
+pub fn sweep_child_registry(dir: &std::path::Path) {
+    crate::mcp_children::sweep_child_registry(dir)
+}
+
+#[cfg(not(unix))]
+pub fn set_child_registry(_: std::path::PathBuf) -> bool {
+    false
+}
+
+#[cfg(not(unix))]
+pub fn sweep_child_registry(_: &std::path::Path) {}
+
 /// Register the process-wide gate checked before every stdio MCP server starts. First one wins;
 /// `false` if one was already set.
 pub fn set_spawn_gate(gate: SpawnGate) -> bool {
@@ -256,18 +277,22 @@ async fn connect_one(cfg: &Value, observer: Option<McpObserver>) -> Result<McpSe
         "sse" => return Err("the legacy SSE transport is not supported; use streamable HTTP".into()),
         _ => {
             let program = cfg["command"].as_str().ok_or("no command")?;
+            let args: Vec<String> = cfg["args"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
             if let Some(gate) = SPAWN_GATE.get() {
-                let args: Vec<String> = cfg["args"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
                 gate(program, &args).map_err(|e| format!("cannot start {program}: {e}"))?;
             }
             use crate::proc::NoWindow;
             let mut cmd = tokio::process::Command::new(program);
-            cmd.args(cfg["args"].as_array().into_iter().flatten().filter_map(Value::as_str))
+            cmd.args(&args)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .kill_on_drop(true)
                 .no_window();
+            // Its own group, so the wrapper's grandchildren (uvx -> python, npm exec -> node) can be
+            // killed with it; a plain pid kill reparents them and they run on.
+            #[cfg(unix)]
+            cmd.process_group(0);
             // The PATH the agents get (a desktop launch's bare one finds no `npx` or `uvx`), set
             // before the server's own env so a PATH there still wins. Command::new looks the
             // program up on this PATH too.
@@ -281,12 +306,24 @@ async fn connect_one(cfg: &Value, observer: Option<McpObserver>) -> Result<McpSe
                 cmd.current_dir(dir);
             }
             let mut child = cmd.spawn().map_err(|e| format!("cannot start {program}: {e}"))?;
+            let pid = child.id();
+            // Written as soon as the pid is known (it is only known after the spawn), before the
+            // handshake. A crash in the few milliseconds between the spawn and this line can
+            // still leak this one child - there is no pid to sweep for it; from here on a crash
+            // leaves a sweepable entry.
+            #[cfg(unix)]
+            let registry_entry = pid.and_then(|pid| {
+                let command = std::iter::once(program).chain(args.iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
+                crate::mcp_children::record_child(pid, &command)
+            });
+            #[cfg(not(unix))]
+            let registry_entry: Option<std::path::PathBuf> = None;
             let (stdin, stdout) = (child.stdin.take().ok_or("no stdin")?, child.stdout.take().ok_or("no stdout")?);
             let env = pairs(&cfg["env"]);
             let env_of = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
             let info = McpChildInfo {
                 server: name.clone(),
-                pid: child.id().unwrap_or(0),
+                pid: pid.unwrap_or(0),
                 session: env_of(ENV_SESSION),
                 host_agent: env_of(ENV_HOST_AGENT),
             };
@@ -313,10 +350,19 @@ async fn connect_one(cfg: &Value, observer: Option<McpObserver>) -> Result<McpSe
                 let (status, by_supervisor) = tokio::select! {
                     status = child.wait() => (status, false),
                     _ = kill_rx => {
+                        // The group first (wrapper grandchildren included), then the leader. An
+                        // already-dead group is not an error.
+                        #[cfg(unix)]
+                        if let Some(pid) = pid {
+                            crate::mcp_children::kill_group(pid);
+                        }
                         let _ = child.start_kill();
                         (child.wait().await, true)
                     }
                 };
+                if let Some(path) = registry_entry {
+                    crate::mcp_children::forget_child(&path);
+                }
                 if let Some(observer) = observer {
                     let (code, signal) = status_parts(&status);
                     observer(McpChildEvent::Exited {

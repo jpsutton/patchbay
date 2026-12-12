@@ -5796,6 +5796,16 @@ pub fn data_dir_busy(data_dir: &std::path::Path) -> String {
     format!("another Patchbay (the app or patchbayd) is already using {}", data_dir.display())
 }
 
+/// Point the stdio MCP child registry at `data_dir` and sweep what a previous instance left
+/// behind. Returns the registry folder.
+#[doc(hidden)]
+pub fn open_mcp_registry(data_dir: &std::path::Path) -> PathBuf {
+    let dir = data_dir.join("mcp-children");
+    let _ = patchbay_agent::set_child_registry(dir.clone());
+    patchbay_agent::sweep_child_registry(&dir);
+    dir
+}
+
 /// `open_state` for a caller that already holds the folder's lock (`lock_data_dir`).
 pub fn open_locked_state(data_dir: PathBuf, emit: mesh::node::UiSink) -> anyhow::Result<AppState> {
     let db = Arc::new(Db::open(&data_dir.join("patchbay.sqlite"))?);
@@ -5809,6 +5819,9 @@ pub fn open_locked_state(data_dir: PathBuf, emit: mesh::node::UiSink) -> anyhow:
     let keys = Arc::new(mesh::keys::OsKeyStore::new(&data_dir));
     let mesh = Mesh::new(db.clone(), data_dir.clone(), keys)?;
     let mcp_log_path = data_dir.join("logs").join("agent-messaging-mcp.log");
+    // Sweep stdio MCP children a previous instance left behind when it died hard, before this one
+    // starts any of its own. Entries carry pid + start time + command, so a reused pid is never killed.
+    open_mcp_registry(&data_dir);
     let state = AppState::new(db, data_dir, mesh.clone(), emit);
     // A desktop app (or a daemon built without `web`) owns the data folder itself, so it must
     // serve artifact shares from its own loopback HTTP server. A `web`-enabled daemon serves
