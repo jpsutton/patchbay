@@ -91,7 +91,7 @@ pub const TABLES: &[Table] = &[
     Table { name: "permission_rules", pk: &["id"], cols: &["cwd", "tool_kind", "pattern", "created_at"] },
     // Standalone role library (pb-20261117-04). Role text becomes a first prompt on a full agent, so `apply_batch`
     // keeps only rows written by a full computer (a phone or observer origin is dropped).
-    Table { name: "role_library", pk: &["id"], cols: &["name", "prompt", "takeover", "updated_at"] },
+    Table { name: "role_library", pk: &["id"], cols: &["name", "prompt", "takeover", "agent", "model_ref", "updated_at"] },
     Table { name: "prompts", pk: &["id"], cols: &["name", "content", "created_at", "updated_at"] },
     Table { name: "sidebar_layout", pk: &["id"], cols: &["kind", "name", "parent", "pos"] },
     Table { name: "ui_prefs", pk: &["key"], cols: &["value"] },
@@ -2281,12 +2281,13 @@ mod tests {
     #[test]
     fn the_role_library_and_a_sessions_role_sync() {
         let (a, b) = (temp_db(), temp_db());
-        let r = a.save_library_role(None, "Desk", "do desk things", true).unwrap();
+        let r = a.save_library_role(None, "Desk", "do desk things", true, Some("grok"), Some("pb-m1")).unwrap();
         let s = a.create_code_session("/w", None, "grok", "default").unwrap().id;
         a.set_code_session_role(&s, Some(&r.id)).unwrap();
         sync(&a, &b);
         let got = b.get_library_role(&r.id).unwrap().expect("role arrived");
         assert_eq!((got.name.as_str(), got.prompt.as_str(), got.takeover), ("Desk", "do desk things", true));
+        assert_eq!((got.agent.as_deref(), got.model_ref.as_deref()), (Some("grok"), Some("pb-m1")), "the role's defaults sync");
         assert_eq!(b.get_code_session(&s).unwrap().unwrap().role_id.as_deref(), Some(r.id.as_str()));
         a.delete_library_role(&r.id).unwrap();
         sync(&a, &b);

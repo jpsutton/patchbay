@@ -388,6 +388,11 @@ CREATE INDEX scheduled_runs_session ON scheduled_runs(session_id);
     "ALTER TABLE conversations ADD COLUMN kind TEXT NOT NULL DEFAULT 'llm';
      ALTER TABLE conversations ADD COLUMN gbot_target TEXT;
      ALTER TABLE conversations ADD COLUMN gbot_cursor TEXT;",
+    // Optional per-role session defaults (pb-20261117-05). Additive: an existing role keeps NULL (= no
+    // default), so nothing is invented for it. `agent` is an AgentKind id and `model_ref` a model id; a
+    // stale model id is kept as saved and surfaced, never swapped for another model.
+    "ALTER TABLE role_library ADD COLUMN agent TEXT;
+     ALTER TABLE role_library ADD COLUMN model_ref TEXT;",
 ];
 
 pub fn now_ms() -> i64 {
@@ -980,6 +985,9 @@ pub struct LibraryRole {
     pub prompt: String,
     /// A takeover role: New Session also asks which running session this one replaces.
     pub takeover: bool,
+    /// Optional defaults for a session started from this role: an agent id and a model id. NULL = no default.
+    pub agent: Option<String>,
+    pub model_ref: Option<String>,
     pub updated_at: i64,
 }
 
@@ -2430,7 +2438,7 @@ impl Db {
     pub fn list_library_roles(&self) -> Result<Vec<LibraryRole>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, name, prompt, takeover, updated_at FROM role_library ORDER BY name COLLATE NOCASE",
+            "SELECT id, name, prompt, takeover, agent, model_ref, updated_at FROM role_library ORDER BY name COLLATE NOCASE",
         )?;
         let rows = stmt.query_map([], map_library_role)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -2439,16 +2447,24 @@ impl Db {
     pub fn get_library_role(&self, id: &str) -> Result<Option<LibraryRole>> {
         Ok(self
             .conn()
-            .query_row("SELECT id, name, prompt, takeover, updated_at FROM role_library WHERE id = ?1", [id], map_library_role)
+            .query_row("SELECT id, name, prompt, takeover, agent, model_ref, updated_at FROM role_library WHERE id = ?1", [id], map_library_role)
             .optional()?)
     }
 
-    pub fn save_library_role(&self, id: Option<&str>, name: &str, prompt: &str, takeover: bool) -> Result<LibraryRole> {
+    pub fn save_library_role(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        prompt: &str,
+        takeover: bool,
+        agent: Option<&str>,
+        model_ref: Option<&str>,
+    ) -> Result<LibraryRole> {
         let id = id.map(str::to_owned).unwrap_or_else(new_id);
         self.conn().execute(
-            "INSERT INTO role_library (id, name, prompt, takeover, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(id) DO UPDATE SET name = ?2, prompt = ?3, takeover = ?4, updated_at = ?5",
-            params![id, name, prompt, takeover, now_ms()],
+            "INSERT INTO role_library (id, name, prompt, takeover, agent, model_ref, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET name = ?2, prompt = ?3, takeover = ?4, agent = ?5, model_ref = ?6, updated_at = ?7",
+            params![id, name, prompt, takeover, agent, model_ref, now_ms()],
         )?;
         Ok(self.get_library_role(&id)?.expect("just saved"))
     }
@@ -2617,7 +2633,7 @@ fn map_attachment(r: &rusqlite::Row<'_>) -> rusqlite::Result<Attachment> {
 }
 
 fn map_library_role(r: &rusqlite::Row<'_>) -> rusqlite::Result<LibraryRole> {
-    Ok(LibraryRole { id: r.get(0)?, name: r.get(1)?, prompt: r.get(2)?, takeover: r.get(3)?, updated_at: r.get(4)? })
+    Ok(LibraryRole { id: r.get(0)?, name: r.get(1)?, prompt: r.get(2)?, takeover: r.get(3)?, agent: r.get(4)?, model_ref: r.get(5)?, updated_at: r.get(6)? })
 }
 
 fn map_code_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<CodeSession> {
@@ -2771,9 +2787,11 @@ mod tests {
     fn the_role_library_round_trips_and_survives_a_reopen() {
         let (db, dir) = temp_db();
         let path = dir.join("db.sqlite");
-        let r = db.save_library_role(None, "Desk", "text", true).unwrap();
-        let again = db.save_library_role(Some(&r.id), "Desk 2", "text 2", false).unwrap();
+        let r = db.save_library_role(None, "Desk", "text", true, Some("grok"), Some("pb-m1")).unwrap();
+        assert_eq!((r.agent.as_deref(), r.model_ref.as_deref()), (Some("grok"), Some("pb-m1")));
+        let again = db.save_library_role(Some(&r.id), "Desk 2", "text 2", false, None, None).unwrap();
         assert_eq!((again.id.as_str(), again.name.as_str(), again.prompt.as_str(), again.takeover), (r.id.as_str(), "Desk 2", "text 2", false));
+        assert_eq!((again.agent.as_deref(), again.model_ref.as_deref()), (None, None), "cleared defaults stay cleared");
         let s = db.create_code_session("/w", None, "grok", "default").unwrap();
         assert!(s.role_id.is_none());
         db.set_code_session_role(&s.id, Some(&r.id)).unwrap();

@@ -5,7 +5,7 @@
  * restart is blocked (with a reason) once the role is deleted, and the confirm text says the CURRENT
  * role text is used. Also scans the shipped example roles for references to one user's local setup.
  */
-import { restartBlocked, restartBody, takeoverCandidates } from "./roles.ts";
+import { effectiveAgent, effectiveModel, restartBlocked, restartBody, staleModelRef, takeoverCandidates } from "./roles.ts";
 import { ROLE_TEMPLATES } from "./roleTemplates.ts";
 import type { CodeSession, LibraryRole } from "./ipc.ts";
 
@@ -18,11 +18,23 @@ const s = (id: string, updatedAt: number, archivedAt: number | null = null) =>
 const picked = takeoverCandidates([s("a", 1), s("b", 3), s("c", 2, 99), s("self", 9)], "self").map((x) => x.id);
 assert(picked.join() === "b,a", `picker keeps live sessions, newest first, minus the new one: ${picked}`);
 
-const role: LibraryRole = { id: "r1", name: "Desk", prompt: "p", takeover: true, updatedAt: 1 };
+const role: LibraryRole = { id: "r1", name: "Desk", prompt: "p", takeover: true, agent: null, modelRef: null, updatedAt: 1 };
 assert(restartBlocked({ roleId: "r1" }, [role]) === null, "restart allowed while the role exists");
 assert(!!restartBlocked({ roleId: "gone" }, [role]), "restart blocked once the role is deleted, with a reason");
 assert(!!restartBlocked({ roleId: null }, [role]), "restart blocked with no role");
 assert(restartBody(role).includes("CURRENT text") && restartBody(role).includes("Desk"), "dialog says the current text is used");
+
+// pb-20261117-05: a role's defaults prefill New Session, an explicit choice wins, and a stale model is shown, not swapped.
+const defaults: LibraryRole = { ...role, agent: "grok", modelRef: "pb-m1" };
+assert(effectiveAgent(false, null, defaults, ["grok", "patchbay"], "patchbay") === "grok", "a role's usable agent prefills");
+assert(effectiveAgent(false, null, defaults, ["patchbay"], "patchbay") === "patchbay", "an agent not installed here falls back");
+assert(effectiveAgent(true, "cursor", defaults, ["grok", "cursor"], "patchbay") === "cursor", "an explicit agent choice wins");
+assert(effectiveModel(false, null, defaults, "pb-default") === "pb-m1", "a role's model prefills");
+assert(effectiveModel(true, "pb-chosen", defaults, "pb-default") === "pb-chosen", "an explicit model choice wins");
+assert(effectiveAgent(false, null, role, ["grok"], "grok") === "grok", "a role without defaults behaves as before");
+assert(effectiveModel(false, null, role, "pb-default") === "pb-default", "a role without a model keeps the default");
+assert(staleModelRef("pb-gone", [{ id: "pb-m1" }]), "a stale saved model is detected");
+assert(!staleModelRef("pb-m1", [{ id: "pb-m1" }]) && !staleModelRef(null, []), "a known or absent model is not stale");
 
 // Source: David's rule (2026-12-05): shipped role text names only Patchbay features and generic tools. The classes
 // (home paths, skills dirs, skill files, numbered standards, local command wrappers) are the Rust scan's in
