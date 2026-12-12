@@ -8,7 +8,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use super::keys::{KeyStore, MemKeyStore};
-use super::node::{choose_hop, default_hop};
+use super::node::{choose_hop, hop_with_preference};
 use super::wire::LinkReport;
 use super::{Mesh, RpcHandler};
 use crate::db::{Db, new_id};
@@ -780,11 +780,27 @@ fn empty_preference_keeps_the_previous_shortest_rtt_choice() {
     let d = direct(&[("a", 10), ("b", 10)]);
     let l = links(vec![report("a", &[("target", 5)]), report("b", &[("target", 5)])]);
     for _ in 0..20 {
-        assert_eq!(default_hop("me", "target", &d, &l), reference_shortest("me", "target", &d, &l));
+        assert_eq!(
+            hop_with_preference("me", "target", &d, &l, &[]),
+            reference_shortest("me", "target", &d, &l)
+        );
     }
+    // Legacy queue order and deterministic node-id order disagree here: b comes first in the
+    // queue, a is the smaller id. An empty preference must keep the legacy answer, b.
+    let d = direct(&[("b", 10), ("a", 10)]);
+    assert_eq!(hop_with_preference("me", "target", &d, &l, &[]).as_deref(), Some("b"));
     // Unique shortest path: the low-RTT hop, as before.
     let d = direct(&[("a", 10), ("b", 20)]);
-    assert_eq!(default_hop("me", "target", &d, &l).as_deref(), Some("a"));
+    assert_eq!(hop_with_preference("me", "target", &d, &l, &[]).as_deref(), Some("a"));
+}
+
+#[test]
+fn a_configured_preference_reaches_choose_hop() {
+    let d = direct(&[("a", 5), ("b", 10)]);
+    let l = links(vec![report("a", &[("target", 5)]), report("b", &[("target", 5)])]);
+    // Empty: the legacy shortest-RTT hop. Non-empty: the preferred hop wins despite its cost.
+    assert_eq!(hop_with_preference("me", "target", &d, &l, &[]).as_deref(), Some("a"));
+    assert_eq!(hop_with_preference("me", "target", &d, &l, &["b".into()]).as_deref(), Some("b"));
 }
 
 #[test]

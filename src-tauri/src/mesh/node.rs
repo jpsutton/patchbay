@@ -321,6 +321,21 @@ pub(super) fn choose_hop(
     shortest_hop(me, target, direct, links, true)
 }
 
+/// The hop choice with the client's relay preference: the legacy shortest-RTT path, unchanged,
+/// when nothing is preferred; otherwise [`choose_hop`].
+pub(super) fn hop_with_preference(
+    me: &str,
+    target: &str,
+    direct: &[(String, u64)],
+    links: &HashMap<String, LinkReport>,
+    preferred: &[String],
+) -> Option<String> {
+    if preferred.is_empty() {
+        return default_hop(me, target, direct, links);
+    }
+    choose_hop(me, target, direct, links, preferred)
+}
+
 /// The original choice, unchanged, for when no relay is preferred.
 pub(super) fn default_hop(
     me: &str,
@@ -3157,11 +3172,7 @@ impl Inner {
             .filter(|(_, s)| s.via.is_none())
             .map(|(n, s)| (n.clone(), s.rtt.unwrap_or(50) as u64))
             .collect();
-        if preferred.is_empty() {
-            return default_hop(&self.me, target, &direct, &st.links);
-        }
-        choose_hop(&self.me, target, &direct, &st.links, &preferred)
-    }
+        hop_with_preference(&self.me, target, &direct, &st.links, &preferred)    }
 
     /// A connection to `target` tunnelled through other nodes.
     fn circuit_link(self: Arc<Self>, circuit: u64, target: String) -> Link {
