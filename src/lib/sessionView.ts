@@ -58,6 +58,24 @@ interface Viewable {
 
 export const folderName = (cwd: string): string => cwd.split(/[\\/]/).filter(Boolean).pop() ?? cwd;
 
+/** A session's folder. `/a/b` and `/a/b/` are one folder. */
+export function dirOf(s: { cwd: string }): string {
+  return s.cwd.length > 1 ? s.cwd.replace(/[\\/]+$/, "") || s.cwd : s.cwd;
+}
+
+/** A session's folder's key in the synced layout. It names the computer, so it is the same on every one. */
+export function folderLayoutKey(s: { cwd: string; hostNode: string | null }): string {
+  return s.hostNode ? `${s.hostNode}:${dirOf(s)}` : dirOf(s);
+}
+
+/** Parent path with the user's home directory shortened to ~. */
+export function parentLabel(p: string): string {
+  const parts = p.split(/[\\/]/).filter(Boolean);
+  parts.pop();
+  const home = parts.length >= 2 && parts[0] === "home" ? 2 : parts[0] === "Users" ? 2 : 0;
+  return (home ? "~/" : "/") + parts.slice(home).join("/");
+}
+
 const rank = (s: SessionStatus) => STATUSES.indexOf(s);
 
 export function matchesView<T extends Viewable & { id: string }>(s: T, v: SessionView, status: (s: T) => SessionStatus): boolean {

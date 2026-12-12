@@ -1266,10 +1266,6 @@ pub struct NewTeam {
     pub export_dir: Option<String>,
 }
 
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
-}
-
 // ---------------- instructions ----------------
 
 /// Agents that take instructions through a system-prompt hook (`code::agents::session_meta`,

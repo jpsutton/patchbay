@@ -3,7 +3,6 @@
 // (App's SessionPlanUsageButton picks one of the two). Nothing new is fetched: the gauge reads the
 // session's own `UsageView`, the same store entry the composer's UsageBar draws, priced by the same
 // model resolution CodeView uses.
-import { useEffect } from "react";
 import {
   AGENT_LABELS,
   estimateCost,
@@ -13,6 +12,7 @@ import {
 } from "../lib/ipc";
 import { contextPct, hasUsage, usageToneClass } from "../lib/sessionUsage";
 import { useStore } from "../lib/store";
+import { useUsageEscape } from "./PlanUsage";
 import { GaugeIcon } from "./icons";
 import { ContextRing, UsageBar, fmtTokens, usageCost, usageDetailRows, useCacheNote } from "./UsageBar";
 
@@ -121,18 +121,7 @@ export function SessionUsageBlade() {
   const contextTokens = usage?.contextTokens ?? null;
   // The cache clock only counts down while the pane is open; a closed pane has nothing to tick.
   const cacheNote = useCacheNote(open ? (usage?.cache ?? null) : null, contextTokens);
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        setOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, setOpen]);
+  useUsageEscape(open, setOpen);
   if (!open || mode !== "code" || !session || !usage || !hasUsage(totals, contextTokens)) return null;
 
   const contextWindow = usage.contextWindow ?? model?.contextWindow ?? null;

@@ -1599,7 +1599,6 @@ export const api = {
 
   /** Explicitly share one generated file. `cwd` resolves relative paths (the session's folder). */
   createShare: (path: string, cwd: string | null) => invoke<ShareInfo>("create_share", { path, cwd }),
-  listShares: () => invoke<ShareInfo[]>("list_shares"),
   revokeShare: (token: string) => invoke<void>("revoke_share", { token }),
   /** Phone only: fetch a share through the gateway / owning node for the in-app viewer. */
   shareFetch: (nodeId: string, token: string) =>
@@ -1718,7 +1717,6 @@ export const api = {
   saveLibraryRole: (input: { id?: string; name: string; prompt: string; takeover: boolean; agent: AgentId | null; modelRef: string | null }) =>
     invoke<LibraryRole>("save_library_role", { ...input, id: input.id ?? null }),
   deleteLibraryRole: (id: string) => invoke<void>("delete_library_role", { id }),
-  setSessionRole: (id: string, roleId: string | null) => invoke<void>("set_session_role", { id, roleId }),
   /** Label a new session with `roleId` and send the role's text as its first message. */
   applySessionRole: (id: string, roleId: string, takesOver?: string | null) =>
     invoke<void>("apply_session_role", { id, roleId, takesOver: takesOver ?? null }),

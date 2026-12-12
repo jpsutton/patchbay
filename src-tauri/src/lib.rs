@@ -162,7 +162,7 @@ impl AppState {
         let _ = std::fs::remove_dir_all(handoff::inbox(&state.data_dir));
         state.code.plan.set_accounts(load_plan_accounts(&state.db));
         if let Some(r) = state.db.get_setting(PLAN_RESUME_KEY).ok().flatten().and_then(|j| serde_json::from_str(&j).ok()) {
-            state.code.plan.set_resumes(r);
+            state.code.plan.sessions.set_resumes(r);
         }
         if let Some(l) = state
             .db
@@ -180,7 +180,7 @@ impl AppState {
             .flatten()
             .and_then(|j| serde_json::from_str(&j).ok())
         {
-            state.code.cursor_plan.set_resumes(r);
+            state.code.cursor_plan.sessions.set_resumes(r);
         }
         if let Some(l) = state
             .db
@@ -1539,8 +1539,8 @@ fn on_code_event(state: &AppState, env: code::acp::Envelope) {
             if !state.shutting_down.load(std::sync::atomic::Ordering::Relaxed) {
                 let _ = state.db.set_code_session_active_turn(&env.code_session_id, None);
             }
-            state.code.plan.turn_ended(&env.code_session_id);
-            state.code.cursor_plan.turn_ended(&env.code_session_id);
+            state.code.plan.sessions.turn_ended(&env.code_session_id);
+            state.code.cursor_plan.sessions.turn_ended(&env.code_session_id);
         }
         if matches!(env.event, CodeEvent::UserPrompt { delivery: code::acp::Delivery::Sent, .. }) {
             state.code.set_busy(&env.code_session_id, true);
@@ -1549,8 +1549,8 @@ fn on_code_event(state: &AppState, env: code::acp::Envelope) {
             // A new turn is in flight: the last turn's outcome no longer says anything about
             // this session, and a fixed error must stop reading as `stuck` (pb-20261110-04).
             state.code.clear_turn_end(&env.code_session_id);
-            let _ = state.code.cursor_plan.cancel_resume(&env.code_session_id);
-            if state.code.plan.cancel_resume(&env.code_session_id) {
+            let _ = state.code.cursor_plan.sessions.cancel_resume(&env.code_session_id);
+            if state.code.plan.sessions.cancel_resume(&env.code_session_id) {
                 save_resumes(state);
             }
         }
@@ -1784,7 +1784,7 @@ fn fold_live_plan_accounts(state: &AppState) -> std::collections::BTreeMap<Strin
 const PLAN_RESUME_KEY: &str = "claude.planResume";
 
 fn save_resumes(state: &AppState) {
-    let _ = state.db.set_setting(PLAN_RESUME_KEY, &serde_json::to_string(&state.code.plan.resumes()).unwrap_or_default());
+    let _ = state.db.set_setting(PLAN_RESUME_KEY, &serde_json::to_string(&state.code.plan.sessions.resumes()).unwrap_or_default());
 }
 
 fn load_plan_accounts(db: &Db) -> std::collections::BTreeMap<String, code::plan_limits::Account> {
@@ -1996,7 +1996,7 @@ fn save_antigravity_plan(state: &AppState) {
 fn save_cursor_resumes(state: &AppState) {
     let _ = state
         .db
-        .set_setting(CURSOR_PLAN_RESUME_KEY, &serde_json::to_string(&state.code.cursor_plan.resumes()).unwrap_or_default());
+        .set_setting(CURSOR_PLAN_RESUME_KEY, &serde_json::to_string(&state.code.cursor_plan.sessions.resumes()).unwrap_or_default());
 }
 
 /// Take a Cursor plan report seen here, or a newer one from another member for the same account.
@@ -2243,18 +2243,18 @@ fn enforce_cursor_plan_limit(state: &AppState) {
         return;
     };
     for id in state.code.busy_sessions() {
-        if !on_cursor_session(state, &id) || !state.code.cursor_plan.start_stopping(&id) {
+        if !on_cursor_session(state, &id) || !state.code.cursor_plan.sessions.start_stopping(&id) {
             continue;
         }
         tracing::info!("cursor usage limit: stopping {id}");
         log_guard_stop(state, "cursor", "cursor", None, &id);
         if state.code.cancel_for_limit(&id, &hit.reason(now), u64::try_from(hit.resets_at).ok()).is_err() {
-            state.code.cursor_plan.turn_ended(&id);
+            state.code.cursor_plan.sessions.turn_ended(&id);
             continue;
         }
         let mut message = format!("Stopped. {}", hit.message(now));
         if prefs.cursor_usage_limit.auto_resume {
-            state.code.cursor_plan.schedule_resume(&id, hit.resets_at);
+            state.code.cursor_plan.sessions.schedule_resume(&id, hit.resets_at);
             save_cursor_resumes(state);
             message.push_str(" Patchbay will tell the agent to continue once the cycle resets.");
         }
@@ -2271,19 +2271,19 @@ const CURSOR_RESUME_PROMPT: &str =
 async fn resume_after_cursor_limit(state: &AppState) {
     let prefs = prefs::load(&state.db);
     if !prefs.cursor_usage_limit.enabled || !prefs.cursor_usage_limit.auto_resume {
-        if state.code.cursor_plan.clear_resumes() {
+        if state.code.cursor_plan.sessions.clear_resumes() {
             save_cursor_resumes(state);
         }
         return;
     }
     let now = code::cursor_plan::now();
-    let mut due = state.code.cursor_plan.take_due(now - RESUME_GRACE_SECS);
+    let mut due = state.code.cursor_plan.sessions.take_due(now - RESUME_GRACE_SECS);
     if due.is_empty() {
         return;
     }
     due.retain(|id| {
         let hit = state.code.cursor_plan.hit(&prefs.cursor_usage_limit, now);
-        hit.inspect(|h| state.code.cursor_plan.schedule_resume(id, h.resets_at)).is_none()
+        hit.inspect(|h| state.code.cursor_plan.sessions.schedule_resume(id, h.resets_at)).is_none()
     });
     save_cursor_resumes(state);
     for id in due {
@@ -2521,19 +2521,19 @@ fn enforce_plan_limit(state: &AppState) {
         let Some(hit) = state.code.plan.hit(&account, &prefs.usage_limit, now) else {
             continue;
         };
-        if !state.code.plan.start_stopping(&id) {
+        if !state.code.plan.sessions.start_stopping(&id) {
             continue;
         }
         tracing::info!("usage limit: stopping {id} ({} at {}%)", hit.what, hit.percent);
         log_guard_stop(state, "claude", &account, Some(hit.percent), &id);
         if state.code.cancel_for_limit(&id, &hit.reason(now), u64::try_from(hit.resets_at).ok()).is_err() {
-            state.code.plan.turn_ended(&id);
+            state.code.plan.sessions.turn_ended(&id);
             continue;
         }
         let label = plan_account_label(state, &account);
         let mut message = format!("Stopped. {}", hit.message(prefs.usage_limit.percent, now, &label));
         if prefs.usage_limit.auto_resume {
-            state.code.plan.schedule_resume(&id, hit.resets_at);
+            state.code.plan.sessions.schedule_resume(&id, hit.resets_at);
             save_resumes(state);
             message.push_str(" Patchbay will tell the agent to continue once the limit resets.");
         }
@@ -2624,20 +2624,20 @@ const RESUME_PROMPT: &str = "Patchbay stopped your last turn at the Claude plan'
 async fn resume_after_limit(state: &AppState) {
     let prefs = prefs::load(&state.db);
     if !prefs.usage_limit.enabled || !prefs.usage_limit.auto_resume {
-        if state.code.plan.clear_resumes() {
+        if state.code.plan.sessions.clear_resumes() {
             save_resumes(state);
         }
         return;
     }
     let now = code::plan_limits::now();
-    let mut due = state.code.plan.take_due(now - RESUME_GRACE_SECS);
+    let mut due = state.code.plan.sessions.take_due(now - RESUME_GRACE_SECS);
     if due.is_empty() {
         return;
     }
     // A session waits on its own account: another of its windows may still hold.
     due.retain(|id| {
         let hit = plan_account(state, &prefs, id).and_then(|(a, _)| state.code.plan.hit(&a, &prefs.usage_limit, now));
-        hit.inspect(|h| state.code.plan.schedule_resume(id, h.resets_at)).is_none()
+        hit.inspect(|h| state.code.plan.sessions.schedule_resume(id, h.resets_at)).is_none()
     });
     save_resumes(state);
     for id in due {

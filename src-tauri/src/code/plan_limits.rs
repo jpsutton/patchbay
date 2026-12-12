@@ -170,7 +170,7 @@ impl Hit {
     }
 }
 
-fn fmt_wait(secs: i64) -> String {
+pub(super) fn fmt_wait(secs: i64) -> String {
     let m = (secs.max(60) + 59) / 60;
     match (m / 1440, m / 60 % 24, m % 60) {
         (0, 0, m) => format!("{m}m"),
@@ -229,6 +229,12 @@ impl Account {
 #[derive(Default)]
 pub struct PlanGuard {
     accounts: Mutex<BTreeMap<String, Account>>,
+    pub sessions: PlanSessions,
+}
+
+/// Each provider owns a separate set of stopped turns and pending resumes.
+#[derive(Default)]
+pub struct PlanSessions {
     /// Sessions cancelled for the limit whose turn hasn't ended yet.
     stopping: Mutex<HashSet<String>>,
     /// Sessions the guard stopped, to prompt again once the limit lifts: id -> when it resets.
@@ -266,7 +272,9 @@ impl PlanGuard {
         }
         self.accounts.lock().unwrap().get(account)?.latest.as_ref()?.hit(limit.percent, now)
     }
+}
 
+impl PlanSessions {
     /// True the first time; the guard stops a turn once.
     pub fn start_stopping(&self, code_session_id: &str) -> bool {
         self.stopping.lock().unwrap().insert(code_session_id.to_owned())
@@ -424,26 +432,26 @@ mod tests {
         assert!(g.hit("/a", &on, 1000).is_some());
         assert!(g.hit("/b", &on, 1000).is_none(), "another account's usage doesn't count");
         assert!(g.hit("/a", &UsageLimit { enabled: false, ..on }, 1000).is_none());
-        assert!(g.start_stopping("s1"));
-        assert!(!g.start_stopping("s1"));
-        g.turn_ended("s1");
-        assert!(g.start_stopping("s1"));
+        assert!(g.sessions.start_stopping("s1"));
+        assert!(!g.sessions.start_stopping("s1"));
+        g.sessions.turn_ended("s1");
+        assert!(g.sessions.start_stopping("s1"));
     }
 
     #[test]
     fn resumes_come_due_at_their_reset() {
-        let g = PlanGuard::default();
-        g.schedule_resume("a", 1000);
-        g.schedule_resume("b", 2000);
-        g.schedule_resume("c", 3000);
-        assert!(g.take_due(999).is_empty());
-        assert_eq!(g.take_due(2000), ["a", "b"]);
-        assert!(g.take_due(2500).is_empty(), "taken once");
-        assert!(g.cancel_resume("c"));
-        assert!(!g.cancel_resume("c"));
-        g.schedule_resume("d", 4000);
-        assert!(g.clear_resumes());
-        assert!(g.resumes().is_empty());
+        let sessions = PlanSessions::default();
+        sessions.schedule_resume("a", 1000);
+        sessions.schedule_resume("b", 2000);
+        sessions.schedule_resume("c", 3000);
+        assert!(sessions.take_due(999).is_empty());
+        assert_eq!(sessions.take_due(2000), ["a", "b"]);
+        assert!(sessions.take_due(2500).is_empty(), "taken once");
+        assert!(sessions.cancel_resume("c"));
+        assert!(!sessions.cancel_resume("c"));
+        sessions.schedule_resume("d", 4000);
+        assert!(sessions.clear_resumes());
+        assert!(sessions.resumes().is_empty());
     }
 
     #[test]

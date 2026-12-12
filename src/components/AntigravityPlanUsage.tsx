@@ -1,30 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import type { AntigravityPlanBucket, AntigravityPlanLimits } from "../lib/ipc";
 import { api } from "../lib/ipc";
 import { useStore } from "../lib/store";
 import { GaugeIcon } from "./icons";
-import { fmtSpan } from "./PlanUsage";
-
-const nowSecs = () => Math.floor(Date.now() / 1000);
-
-function useNow(active: boolean) {
-  const [now, setNow] = useState(nowSecs);
-  useEffect(() => {
-    if (!active) return;
-    setNow(nowSecs());
-    const t = setInterval(() => setNow(nowSecs()), 30_000);
-    return () => clearInterval(t);
-  }, [active]);
-  return now;
-}
-
-function tone(pct: number) {
-  if (pct >= 100) return "danger";
-  if (pct >= 85) return "warn";
-  return "ok";
-}
-
-const barClass = (t: ReturnType<typeof tone>) => (t === "danger" ? "bg-danger" : t === "warn" ? "bg-warn" : "bg-ok");
+import { barClass, fmtSpan, tone, useNow, useUsageEscape } from "./PlanUsage";
 
 function liveBuckets(limits: AntigravityPlanLimits | null, now: number): AntigravityPlanBucket[] {
   if (!limits || limits.unavailable) return [];
@@ -82,7 +61,7 @@ export function AntigravityPlanUsageButton() {
     pct: Math.round((1 - b.remainingFraction) * 100),
   }));
   const pct = peakUsed(live);
-  const t = pct == null ? null : tone(pct);
+  const t = pct == null ? null : tone(pct, 100);
   const unavailable = limits?.unavailable;
   const title = unavailable
     ? `Antigravity plan: ${unavailable}`
@@ -110,7 +89,7 @@ export function AntigravityPlanUsageButton() {
               <span className="w-5 text-faint @max-[300px]/footer:hidden">{r.label}</span>
               <span className="h-1 w-[30px] overflow-hidden rounded-full bg-border">
                 <span
-                  className={`block h-full rounded-full ${barClass(tone(r.pct))}`}
+                  className={`block h-full rounded-full ${barClass(tone(r.pct, 100))}`}
                   style={{ width: `${Math.min(100, r.pct)}%` }}
                 />
               </span>
@@ -130,7 +109,7 @@ export function AntigravityPlanUsageButton() {
 function PoolRow({ bucket, now }: { bucket: AntigravityPlanBucket; now: number }) {
   const used = Math.round((1 - bucket.remainingFraction) * 100);
   const left = Math.round(bucket.remainingFraction * 100);
-  const t = tone(used);
+  const t = tone(used, 100);
   const reset = bucket.resetsAt;
   return (
     <div className="px-3 py-1.5">
@@ -160,18 +139,7 @@ export function AntigravityPlanUsageBlade({ className }: { className?: string })
   useEffect(() => {
     api.antigravityPlanWatching(open).catch(() => {});
   }, [open]);
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        setOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, setOpen]);
+  useUsageEscape(open, setOpen);
   if (!open) return null;
   const buckets = liveBuckets(limits, now);
   const empty = !limits?.unavailable && buckets.length === 0;

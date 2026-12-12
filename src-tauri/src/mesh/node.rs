@@ -3671,7 +3671,6 @@ impl Inner {
         // it and is sent nothing by this event, and one limited to folders is sent only what is
         // affirmatively checked below: absence from a list of the refused is never permission.
         struct To {
-            node: String,
             tx: mpsc::UnboundedSender<Msg>,
             topic: bool,
             index: bool,
@@ -3679,9 +3678,8 @@ impl Inner {
         }
         let to: Vec<To> = st
             .remotes
-            .iter()
-            .map(|(n, r)| To {
-                node: n.clone(),
+            .values()
+            .map(|r| To {
                 tx: r.tx.clone(),
                 topic: r.subs.contains(&topic),
                 index: live.is_some() && r.subs.contains(rmt::TOPIC_INDEX),
