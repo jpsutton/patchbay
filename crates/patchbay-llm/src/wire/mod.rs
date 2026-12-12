@@ -100,7 +100,7 @@ pub fn max_output_tokens(cfg: &Config) -> Option<u32> {
 pub(crate) fn parser(cfg: &Config) -> Box<dyn Parser> {
     match cfg.format {
         WireFormat::ChatCompletions => Box::new(chat::ChatParser::default()),
-        WireFormat::Responses => Box::new(responses::ResponsesParser::default()),
+        WireFormat::Responses => Box::new(responses::ResponsesParser::with_log(responses::UsageLog::counters_only())),
         WireFormat::Anthropic => Box::new(anthropic::AnthropicParser::default()),
         WireFormat::Gemini => Box::new(gemini::GeminiParser::default()),
     }

@@ -140,6 +140,13 @@ pub struct ResponsesParser {
     incomplete: Option<String>,
     model: Option<String>,
     got_any: bool,
+    log: UsageLog,
+}
+
+impl ResponsesParser {
+    pub(crate) fn with_log(log: UsageLog) -> Self {
+        Self { log, ..Self::default() }
+    }
 }
 
 impl Parser for ResponsesParser {
@@ -181,7 +188,7 @@ impl Parser for ResponsesParser {
                     .map(str::to_owned);
                 self.model = r.get("model").and_then(Value::as_str).map(str::to_owned);
                 if let Some(u) = r.get("usage").filter(|u| u.is_object()) {
-                    if let Some(line) = usage_log_line(u, debug_usage()) {
+                    if let Some(line) = usage_log_line(u, &self.log) {
                         eprintln!("{line}");
                     }
                     self.usage = Some(Usage {
@@ -298,19 +305,93 @@ impl ResponsesParser {
     }
 }
 
-/// The switch that prints raw usage counters (`PATCHBAY_DEBUG_USAGE=1`) for a live cache diagnosis.
+/// The switch that prints raw usage counters and cache hashes (`PATCHBAY_DEBUG_USAGE=1`) for a live
+/// cache diagnosis.
 fn debug_usage() -> bool {
-    std::env::var("PATCHBAY_DEBUG_USAGE").is_ok_and(|v| matches!(v.trim(), "1" | "true"))
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PATCHBAY_DEBUG_USAGE").is_ok_and(|v| matches!(v.trim(), "1" | "true")))
+}
+
+/// What the usage log line may say about the request that produced it: hashes only, never the raw
+/// prompt cache key. `enabled` is false unless `PATCHBAY_DEBUG_USAGE` is on, so the off path hashes
+/// nothing.
+#[derive(Default)]
+pub(crate) struct UsageLog {
+    enabled: bool,
+    key: Option<String>,
+    prefix: Option<String>,
+}
+
+impl UsageLog {
+    /// Counters only, for a parser with no request body at hand.
+    pub(crate) fn counters_only() -> Self {
+        Self { enabled: debug_usage(), ..Default::default() }
+    }
+
+    /// Hashes of the cache key and of the reusable prefix, or nothing when the switch is off.
+    pub(crate) fn from_body(body: &Value) -> Self {
+        if !debug_usage() {
+            return Self::default();
+        }
+        Self::hashed(body)
+    }
+
+    fn hashed(body: &Value) -> Self {
+        Self {
+            enabled: true,
+            key: body.get("prompt_cache_key").and_then(Value::as_str).map(hash12),
+            prefix: Some(hash12(&prefix_material(body))),
+        }
+    }
+}
+
+/// 12 hex characters of a stable 64-bit hash. The input is a session id, never a credential, and the
+/// raw value never reaches the log.
+fn hash12(s: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    format!("{:016x}", h.finish())[..12].to_owned()
+}
+
+/// What the server can reuse across calls: model, instructions, tools and the input items before the
+/// newest user message. Growing after that message (tool results) does not change it.
+fn prefix_material(body: &Value) -> String {
+    let mut s = String::new();
+    for k in ["model", "instructions"] {
+        if let Some(v) = body.get(k) {
+            s.push_str(&format!("{k}={v}\n"));
+        }
+    }
+    if let Some(t) = body.get("tools") {
+        s.push_str(&format!("tools={t}\n"));
+    }
+    if let Some(items) = body.get("input").and_then(Value::as_array) {
+        let cut = items.iter().rposition(|i| i.get("role").and_then(Value::as_str) == Some("user")).unwrap_or(items.len());
+        for i in &items[..cut] {
+            s.push_str(&i.to_string());
+            s.push('\n');
+        }
+    }
+    s
+}
+
+/// A request sequence number for this process, so a live log can be ordered.
+fn next_seq() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
 fn counter(v: Option<&Value>) -> String {
     v.and_then(Value::as_u64).map_or_else(|| "absent".to_owned(), |n| n.to_string())
 }
 
-/// Usage counters as one log line, or `None` when the switch is off. Only counters are printed, and
-/// a missing `input_tokens_details` says `absent`, so it can never read as a present-but-zero cache.
-pub(crate) fn usage_log_line(u: &Value, debug: bool) -> Option<String> {
-    if !debug {
+/// Usage counters (plus cache-key and prefix hashes) as one log line, or `None` when the switch is
+/// off. Only counters and hashes are printed, and a missing `input_tokens_details` says `absent`, so
+/// it can never read as a present-but-zero cache.
+pub(crate) fn usage_log_line(u: &Value, log: &UsageLog) -> Option<String> {
+    if !log.enabled {
         return None;
     }
     let details = match u.get("input_tokens_details") {
@@ -322,7 +403,10 @@ pub(crate) fn usage_log_line(u: &Value, debug: bool) -> Option<String> {
         ),
     };
     Some(format!(
-        "usage: input_tokens={} output_tokens={} total_tokens={} {details}",
+        "usage: seq={} prompt_cache_key_hash={} prefix_hash={} input_tokens={} output_tokens={} total_tokens={} {details}",
+        next_seq(),
+        log.key.as_deref().unwrap_or("absent"),
+        log.prefix.as_deref().unwrap_or("absent"),
         counter(u.get("input_tokens")),
         counter(u.get("output_tokens")),
         counter(u.get("total_tokens")),
@@ -399,21 +483,57 @@ mod tests {
     }
     #[test]
     fn raw_usage_log_is_guarded_and_never_confuses_absent_with_zero() {
+        let log = UsageLog::hashed(&json!({"prompt_cache_key": "k"}));
         let present = json!({"input_tokens": 100, "output_tokens": 5, "total_tokens": 105, "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 7}});
-        let line = usage_log_line(&present, true).unwrap();
+        let line = usage_log_line(&present, &log).unwrap();
         assert!(line.contains("cached_tokens=0") && line.contains("cache_write_tokens=7"), "{line}");
         assert!(!line.contains("input_tokens_details=absent"), "{line}");
 
         let absent = json!({"input_tokens": 100});
-        let line = usage_log_line(&absent, true).unwrap();
+        let line = usage_log_line(&absent, &log).unwrap();
         assert!(line.contains("input_tokens_details=absent"), "{line}");
         assert!(!line.contains("cached_tokens=0"), "{line}");
 
         let empty = json!({"input_tokens_details": {}});
-        let line = usage_log_line(&empty, true).unwrap();
+        let line = usage_log_line(&empty, &log).unwrap();
         assert!(line.contains("input_tokens_details:") && line.contains("cached_tokens=absent"), "{line}");
 
-        assert!(usage_log_line(&present, false).is_none(), "the log must be off unless the switch is on");
+        assert!(usage_log_line(&present, &UsageLog::default()).is_none(), "the log must be off unless the switch is on");
+    }
+
+    fn request_body(instructions: &str, tools: Value, last_user: &str) -> Value {
+        json!({
+            "model": "gpt",
+            "instructions": instructions,
+            "tools": tools,
+            "prompt_cache_key": "raw-session-key-do-not-log",
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "first"}]},
+                {"role": "assistant", "content": [{"type": "output_text", "text": "answer"}]},
+                {"role": "user", "content": [{"type": "input_text", "text": last_user}]},
+                {"type": "function_call", "call_id": "c1", "name": "ls", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "out"},
+            ]
+        })
+    }
+
+    #[test]
+    fn the_cache_key_is_logged_only_as_a_hash() {
+        let body = request_body("sys", json!([]), "hi");
+        let line = usage_log_line(&json!({"input_tokens": 1}), &UsageLog::hashed(&body)).unwrap();
+        assert!(!line.contains("raw-session-key-do-not-log"), "{line}");
+        assert!(line.contains("prompt_cache_key_hash=") && !line.contains("prompt_cache_key_hash=absent"), "{line}");
+        assert!(line.contains("seq="), "{line}");
+    }
+
+    #[test]
+    fn the_prefix_hash_ignores_the_trailing_user_message_and_tracks_instructions_and_tools() {
+        let tools = json!([{"type": "function", "name": "ls"}]);
+        let base = request_body("sys", tools.clone(), "hi");
+        let same_prefix = request_body("sys", tools.clone(), "a totally different last message");
+        assert_eq!(UsageLog::hashed(&base).prefix, UsageLog::hashed(&same_prefix).prefix, "the trailing message is not prefix");
+        assert_ne!(UsageLog::hashed(&base).prefix, UsageLog::hashed(&request_body("other system", tools.clone(), "hi")).prefix);
+        assert_ne!(UsageLog::hashed(&base).prefix, UsageLog::hashed(&request_body("sys", json!([{"type": "function", "name": "cat"}]), "hi")).prefix);
     }
 
     #[test]
