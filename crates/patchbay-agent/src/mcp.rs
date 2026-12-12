@@ -307,8 +307,10 @@ async fn connect_one(cfg: &Value, observer: Option<McpObserver>) -> Result<McpSe
             }
             let mut child = cmd.spawn().map_err(|e| format!("cannot start {program}: {e}"))?;
             let pid = child.id();
-            // Written before the handshake, so a crash at any point after the spawn leaves a
-            // sweepable entry (the startup sweep removes it).
+            // Written as soon as the pid is known (it is only known after the spawn), before the
+            // handshake. A crash in the few milliseconds between the spawn and this line can
+            // still leak this one child - there is no pid to sweep for it; from here on a crash
+            // leaves a sweepable entry.
             #[cfg(unix)]
             let registry_entry = pid.and_then(|pid| {
                 let command = std::iter::once(program).chain(args.iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
