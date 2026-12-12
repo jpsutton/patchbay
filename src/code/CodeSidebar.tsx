@@ -33,6 +33,10 @@ import {
   SORT_LABELS,
   STATUSES,
   STATUS_LABELS,
+  dirOf,
+  folderLayoutKey,
+  folderName,
+  parentLabel,
   groupByAgent,
   isDefaultView,
   loadView,
@@ -61,34 +65,13 @@ function saveCollapsed(s: Set<string>) {
   saveStringList(COLLAPSED_KEY, [...s]);
 }
 
-function basename(p: string): string {
-  return p.split(/[\\/]/).filter(Boolean).pop() ?? p;
-}
-
-/** A session's folder. `/a/b` and `/a/b/` are one folder. */
-function dirOf(s: CodeSession): string {
-  return s.cwd.length > 1 ? s.cwd.replace(/[\\/]+$/, "") || s.cwd : s.cwd;
-}
-
-/** A session's folder's key in the synced layout. It names the computer, so it is the same on every one. */
-function folderLayoutKey(s: CodeSession): string {
-  return s.hostNode ? `${s.hostNode}:${dirOf(s)}` : dirOf(s);
-}
-
 /** A session's project's key. The prefix keeps it apart from a folder's. */
 function projectLayoutKey(s: CodeSession): string {
-  return `project:${basename(dirOf(s))}`;
+  return `project:${folderName(dirOf(s))}`;
 }
 
 /** Set once this computer has moved projects back to their folders' places (`planProjectsToFolders`). */
 const PROJECTS_PLACED_KEY = "patchbay.codeSidebar.projectsPlaced";
-
-function parentLabel(p: string): string {
-  const parts = p.split(/[\\/]/).filter(Boolean);
-  parts.pop();
-  const home = parts.length >= 2 && parts[0] === "home" ? 2 : parts[0] === "Users" ? 2 : 0;
-  return (home ? "~/" : "/") + parts.slice(home).join("/");
-}
 
 interface Group {
   /** `cwd`, or for a folder on another computer `host:cwd`. */
@@ -209,7 +192,7 @@ export function CodeSidebar() {
           inherit: prefs.groupByProject ? [...new Set(sorted.map(folderLayoutKey))] : [projectLayoutKey(top)],
           cwd,
           host,
-          label: basename(cwd),
+          label: folderName(cwd),
           // Same folder name in two places: show where each one lives. A project has no one place.
           where: prefs.groupByProject ? "" : host ? `${memberName(mesh, host)}:${parentLabel(cwd)}` : parentLabel(cwd),
           places: [...new Set(sorted.map((s) => {
@@ -545,7 +528,7 @@ export function CodeSidebar() {
         teamRole={teamRoles[s.id]?.role}
         indent={!inPinned}
         title={s.title}
-        subtitle={inPinned ? basename(s.cwd) : undefined}
+        subtitle={inPinned ? folderName(s.cwd) : undefined}
         active={s.id === activeId || panes.includes(s.id)}
         selected={picked.has(s.id) && s.archivedAt == null}
         busy={row.busy}

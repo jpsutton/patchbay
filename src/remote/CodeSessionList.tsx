@@ -6,6 +6,7 @@ import { fmtShort } from "../lib/format";
 import { api, errorText, type CodeSession } from "../lib/ipc";
 import { promptRename, sessionActions } from "../lib/itemActions";
 import { loadStringList, saveStringList } from "../lib/manualOrder";
+import { dirOf, folderLayoutKey, folderName, parentLabel } from "../lib/sessionView";
 import { memberName, memberOnline, useStore } from "../lib/store";
 
 /** What a gateway knows a Code session is doing. */
@@ -25,30 +26,6 @@ export const liveNeedsYou = (l?: Live) => (l?.permissions.length ?? 0) > 0 || (l
 
 const PROJECT_COLLAPSED_KEY = "patchbay.remote.codeProjectCollapsed";
 const HOST_COLLAPSED_KEY = "patchbay.remote.codeHostCollapsed";
-
-function basename(p: string): string {
-  return p.split(/[\\/]/).filter(Boolean).pop() ?? p;
-}
-
-/** Parent of `p`, with `/home/name` and `/Users/name` shortened to `~`. */
-function parentLabel(p: string): string {
-  const parts = p.split(/[\\/]/).filter(Boolean);
-  parts.pop();
-  const home = parts.length >= 2 && parts[0] === "home" ? 2 : parts[0] === "Users" ? 2 : 0;
-  return (home ? "~/" : "/") + parts.slice(home).join("/");
-}
-
-/** `/a/b` and `/a/b/` are one folder. */
-function dirOf(s: CodeSession): string {
-  return s.cwd.length > 1 ? s.cwd.replace(/[\\/]+$/, "") || s.cwd : s.cwd;
-}
-
-/**
- * The folder's key on this phone: host + cwd, so the same path on two computers stays two projects.
- */
-function projectKey(s: CodeSession): string {
-  return s.hostNode ? `${s.hostNode}:${dirOf(s)}` : dirOf(s);
-}
 
 interface Project {
   key: string;
@@ -122,7 +99,7 @@ export function CodeSessionList({
   const projects = useMemo(() => {
     const by = new Map<string, CodeSession[]>();
     for (const s of active) {
-      const k = projectKey(s);
+      const k = folderLayoutKey(s);
       const list = by.get(k);
       if (list) list.push(s);
       else by.set(k, [s]);
@@ -137,7 +114,7 @@ export function CodeSessionList({
         key,
         host,
         cwd,
-        label: basename(cwd),
+        label: folderName(cwd),
         where: parentLabel(cwd),
         sessions: newest.filter((s) => !s.pinned),
         latest: top.updatedAt,
@@ -194,7 +171,7 @@ export function CodeSessionList({
       <Row
         key={s.id}
         title={s.title}
-        sub={indent ? fmtShort(s.updatedAt) : `${basename(s.cwd)} · ${fmtShort(s.updatedAt)}`}
+        sub={indent ? fmtShort(s.updatedAt) : `${folderName(s.cwd)} · ${fmtShort(s.updatedAt)}`}
         indent={indent}
         here={s.id === activeId}
         leading={s.pinned ? <StarIcon size={13} /> : null}

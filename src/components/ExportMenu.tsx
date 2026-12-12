@@ -1,29 +1,9 @@
-import { useEffect, useRef, useState } from "react";
 import type { ExportFormat } from "../lib/export";
-import { HeaderButton } from "./HeaderButton";
+import { HeaderButton, useHeaderMenu } from "./HeaderButton";
 import { DownloadIcon } from "./icons";
 
 export function ExportMenu({ disabled, onExport }: { disabled?: boolean; onExport: (f: ExportFormat) => void }) {
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const close = (e: MouseEvent) => {
-      if (!ref.current?.contains(e.target as Node)) setOpen(false);
-    };
-    const esc = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setOpen(false);
-      }
-    };
-    window.addEventListener("mousedown", close);
-    window.addEventListener("keydown", esc, true);
-    return () => {
-      window.removeEventListener("mousedown", close);
-      window.removeEventListener("keydown", esc, true);
-    };
-  }, [open]);
+  const { open, setOpen, ref } = useHeaderMenu();
   return (
     <div ref={ref} className="relative">
       <HeaderButton

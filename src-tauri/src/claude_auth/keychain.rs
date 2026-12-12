@@ -123,15 +123,8 @@ fn quotable<'a>(what: &str, value: &'a str) -> Result<&'a str> {
     Ok(value)
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn unhex(text: &str) -> Option<Vec<u8>> {
-    if text.is_empty() || text.len() % 2 != 0 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok()).collect()
+    hex::decode(text).ok().filter(|bytes| !bytes.is_empty())
 }
 
 /// The first line of what `security` said on stderr: it names the failure. A tool that echoed the command it
@@ -233,7 +226,7 @@ fn security_read(bin: &Path, service: &str, account: &str, wait: Duration) -> Re
 /// same command as argv, as Claude Code does; over `ARGV_LIMIT` it is an error. The argv is never
 /// logged or put in an error: `first_line` redacts any hex `security` echoes.
 fn security_write(bin: &Path, service: &str, account: &str, secret: &str, wait: Duration) -> Result<()> {
-    let hex_secret = hex(secret.as_bytes());
+    let hex_secret = hex::encode(secret.as_bytes());
     let line = command_line(quotable("account", account)?, quotable("service", service)?, &hex_secret);
     ensure!(
         fits_argv(line.len()),
@@ -687,7 +680,7 @@ mod tests {
     #[test]
     fn a_secret_security_printed_in_hex_is_decoded() {
         let json = login("OLD-REFRESH");
-        let fake = FakeSecurity::new(Some(&format!("{}\n", hex(json.as_bytes()))), 0, true, "");
+        let fake = FakeSecurity::new(Some(&format!("{}\n", hex::encode(json.as_bytes()))), 0, true, "");
         assert_eq!(security_read(&fake.bin, FAKE_ITEM, "alice", Duration::from_secs(5)).unwrap().as_deref(), Some(json.as_str()));
         let plain = FakeSecurity::new(Some(&format!("{json}\n")), 0, true, "");
         assert_eq!(security_read(&plain.bin, FAKE_ITEM, "alice", Duration::from_secs(5)).unwrap().as_deref(), Some(json.as_str()), "a trailing newline is dropped");
@@ -738,7 +731,7 @@ mod tests {
         let fake = FakeSecurity::new(Some(&big_login("OLD-REFRESH")), 1, false, "boom");
         let e = security_update(&fake.bin, FAKE_ITEM, "alice", "OLD-REFRESH", "NEW-ACCESS", "NEW-REFRESH", 99).unwrap_err();
         let text = format!("{e:#}");
-        assert!(text.contains("<hex>") && !text.contains(&hex(b"NEW-ACCESS")[..20]), "{text}");
+        assert!(text.contains("<hex>") && !text.contains(&hex::encode(b"NEW-ACCESS")[..20]), "{text}");
         assert!(text.len() < 300, "{text}");
     }
 
@@ -780,6 +773,7 @@ mod tests {
         }
         assert!(fake.file("writes").is_none(), "security was not started");
         assert_eq!(unhex("0a1B"), Some(vec![0x0a, 0x1b]));
+        assert_eq!(unhex(""), None);
         assert_eq!(unhex("abc"), None);
         assert_eq!(unhex("zz"), None);
     }
@@ -812,7 +806,7 @@ mod tests {
     /// A `security` that echoes the command it refused must not put the secret (hex) in the error.
     #[test]
     fn an_echoed_command_is_redacted_from_the_error() {
-        let secret_hex = hex(b"{\"claudeAiOauth\":{\"accessToken\":\"ECHOED-SECRET\"}}");
+        let secret_hex = hex::encode(b"{\"claudeAiOauth\":{\"accessToken\":\"ECHOED-SECRET\"}}");
         let fake = FakeSecurity::new(Some(&login("OLD-REFRESH")), 1, false, &format!("bad line: add-generic-password -U -X \"{secret_hex}\""));
         let e = security_update(&fake.bin, FAKE_ITEM, "alice", "OLD-REFRESH", "NEW-ACCESS", "NEW-REFRESH", 99).unwrap_err();
         let text = format!("{e:#}");
@@ -851,7 +845,7 @@ mod tests {
         // Create WITHOUT -U: it fails if the item appeared since the check, and cleanup is armed only on success.
         let seed = serde_json::json!({ "claudeAiOauth": { "accessToken": "SCRATCH-OLD", "refreshToken": "SCRATCH-SPENT", "expiresAt": 1 } }).to_string();
         let created = std::process::Command::new(SECURITY)
-            .args(["add-generic-password", "-a", &account, "-s", SERVICE, "-X", &hex(seed.as_bytes())])
+            .args(["add-generic-password", "-a", &account, "-s", SERVICE, "-X", &hex::encode(seed.as_bytes())])
             .output()
             .unwrap();
         assert!(created.status.success(), "could not create the scratch item (it may exist): {}", first_line(&created.stderr));

@@ -1,30 +1,9 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, type ReactNode } from "react";
 import type { CursorPlanLimits } from "../lib/ipc";
 import { api } from "../lib/ipc";
 import { useStore } from "../lib/store";
 import { GaugeIcon } from "./icons";
-import { fmtSpan } from "./PlanUsage";
-
-const nowSecs = () => Math.floor(Date.now() / 1000);
-
-function useNow(active: boolean) {
-  const [now, setNow] = useState(nowSecs);
-  useEffect(() => {
-    if (!active) return;
-    setNow(nowSecs());
-    const t = setInterval(() => setNow(nowSecs()), 30_000);
-    return () => clearInterval(t);
-  }, [active]);
-  return now;
-}
-
-function tone(pct: number, limit: number | null) {
-  if (limit != null && pct >= limit) return "danger";
-  if (pct >= (limit ?? 100) - 15) return "warn";
-  return "ok";
-}
-
-const barClass = (t: ReturnType<typeof tone>) => (t === "danger" ? "bg-danger" : t === "warn" ? "bg-warn" : "bg-ok");
+import { barClass, fmtSpan, tone, useNow, useUsageEscape } from "./PlanUsage";
 
 function livePct(limits: CursorPlanLimits | null, now: number): { label: string; pct: number }[] {
   if (!limits) return [];
@@ -182,18 +161,7 @@ export function CursorPlanUsageBlade({ className }: { className?: string }) {
   useEffect(() => {
     api.cursorPlanWatching(open).catch(() => {});
   }, [open]);
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        setOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, setOpen]);
+  useUsageEscape(open, setOpen);
   if (!open) return null;
   const rows = livePct(limits, now);
   const reset = limits?.resetsAt ?? null;

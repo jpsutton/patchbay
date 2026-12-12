@@ -2,11 +2,18 @@
  * Checks for the sidebar's filter, group and sort. One section per row, so one row's check cannot close another's.
  * Run: node --experimental-strip-types src/lib/sessionView.selftest.ts
  */
-import { DEFAULT_VIEW, groupByAgent, isDefaultView, matchesView, sortFolders, sortSessions, statusOf, type SessionStatus } from "./sessionView.ts";
+import { DEFAULT_VIEW, dirOf, folderLayoutKey, folderName, parentLabel, groupByAgent, isDefaultView, matchesView, sortFolders, sortSessions, statusOf, type SessionStatus } from "./sessionView.ts";
 
 function assert(ok: boolean, what: string) {
   if (!ok) throw new Error(`sessionView selftest failed: ${what}`);
 }
+
+const folder = { cwd: "/home/alex/src/app/", hostNode: null };
+assert(folderLayoutKey(folder) === "/home/alex/src/app", "local folder drops trailing slash");
+assert(folderLayoutKey({ ...folder, hostNode: "peer" }) === "peer:/home/alex/src/app", "host distinguishes folders");
+assert(dirOf({ cwd: "/" }) === "/" && folderName("/") === "/", "root keeps its label");
+assert(folderName("C:\\src\\app\\") === "app", "Windows folder label");
+assert(parentLabel(folder.cwd) === "~/src" && parentLabel("/Users/alex/app") === "~/", "short home paths");
 
 interface S {
   id: string;

@@ -2104,10 +2104,3 @@ export function needsExplicitNewline(
 export function insertNewlineAtCaret(value: string, start: number, end: number): { value: string; caret: number } {
   return { value: value.slice(0, start) + "\n" + value.slice(end), caret: start + 1 };
 }
-
-export function modelLabel(models: Model[], providers: Provider[], ref: string | null): string {
-  const m = models.find((x) => x.id === ref);
-  if (!m) return "Select model";
-  const p = providers.find((x) => x.id === m.providerId);
-  return p ? `${m.displayName} · ${p.name}` : m.displayName;
-}
