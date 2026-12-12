@@ -63,6 +63,8 @@ pub const MESH: Surface = Surface { provider: "patchbay-mesh", source: "patchbay
 pub const MAX_TOOL_LABEL_CHARS: usize = 96;
 pub const MAX_SNIPPET_CHARS: usize = 220;
 pub const MAX_RECENT_ITEMS: usize = 5;
+/// Context fill a host may relay: each field is null or a non-negative number.
+const CONTEXT_FIELDS: [&str; 5] = ["contextUsed", "contextSize", "contextPercent", "autoCompactPercent", "contextAsOf"];
 const MAX_TRACKED_TOOL_CALLS: usize = 256;
 const MAX_STREAMING_RAW_CHARS: usize = 2048;
 
@@ -240,8 +242,9 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 pub fn envelope(state: &AppState, surface: Surface) -> anyhow::Result<Value> {
     let observed_at = crate::db::now_ms();
     let rows = state.db.list_code_sessions()?;
+    let fills = state.db.code_context_fills()?;
     let live = state.mesh.live();
-    let sessions: Vec<Value> = rows.iter().map(|s| record(state, &live, s, surface, observed_at)).collect();
+    let sessions: Vec<Value> = rows.iter().map(|s| record(state, &live, s, surface, observed_at, &fills)).collect();
     Ok(json!({ "observed_at": observed_at, "provider": surface.provider, "sessions": sessions }))
 }
 
@@ -255,12 +258,13 @@ fn hosted_here(state: &AppState, s: &CodeSession) -> bool {
 pub fn hosted_records(state: &AppState) -> anyhow::Result<Value> {
     let observed_at = crate::db::now_ms();
     let live = state.mesh.live();
+    let fills = state.db.code_context_fills()?;
     let sessions: Vec<Value> = state
         .db
         .list_code_sessions()?
         .iter()
         .filter(|s| hosted_here(state, s))
-        .map(|s| record(state, &live, s, MESH, observed_at))
+        .map(|s| record(state, &live, s, MESH, observed_at, &fills))
         .collect();
     let mut out = json!({ "sessions": sessions });
     strip_previews_over_cap(&mut out, MESH_PREVIEW_ENVELOPE_CAP_BYTES);
@@ -458,6 +462,7 @@ pub(crate) const HOST_WAIT: std::time::Duration = std::time::Duration::from_secs
 /// to know `session.status`) leaves its sessions `unknown` with no question.
 pub async fn mesh_envelope(state: &AppState) -> anyhow::Result<Value> {
     let rows = state.db.list_code_sessions()?;
+    let fills = state.db.code_context_fills()?;
     let mut by_host: HashMap<&str, Vec<&str>> = HashMap::new();
     for s in rows.iter().filter(|s| !hosted_here(state, s)) {
         by_host.entry(s.host_node.as_deref().unwrap_or_default()).or_default().push(&s.id);
@@ -480,7 +485,7 @@ pub async fn mesh_envelope(state: &AppState) -> anyhow::Result<Value> {
     let sessions: Vec<Value> = rows
         .iter()
         .map(|s| {
-            let rec = record(state, &live, s, MESH, observed_at);
+            let rec = record(state, &live, s, MESH, observed_at, &fills);
             match from_host.get(&s.id) {
                 _ if hosted_here(state, s) => rec,
                 Some(host) => with_host_evidence(rec, host),
@@ -534,6 +539,13 @@ fn with_host_evidence(rec: Value, host: &Value) -> Value {
     let known = [NeedsYou, Stuck, Running, Done, Unknown];
     let Some(state) = host["state"].as_str().filter(|s| known.iter().any(|w| w.as_str() == *s)) else { return rec };
     rec["state"] = json!(state);
+    // The host's own context report wins; an older host that sends none keeps the synced row's
+    // value. A field that is neither null nor a non-negative number is not evidence: null it.
+    for k in CONTEXT_FIELDS {
+        if let Some(v) = host.get(k) {
+            rec[k] = if v.is_null() || v.is_u64() { v.clone() } else { Value::Null };
+        }
+    }
     if state == "stuck" {
         rec["stuck_reason"] = json!(host["stuck_reason"].as_str().map(sanitize_reason));
     }
@@ -579,7 +591,14 @@ fn with_host_evidence(rec: Value, host: &Value) -> Value {
 }
 
 /// One session's record, from affirmative evidence only (contract §3, §6).
-fn record(state: &AppState, live: &HashMap<String, Live>, s: &CodeSession, surface: Surface, observed_at: i64) -> Value {
+fn record(
+    state: &AppState,
+    live: &HashMap<String, Live>,
+    s: &CodeSession,
+    surface: Surface,
+    observed_at: i64,
+    fills: &HashMap<String, crate::usage::ContextFill>,
+) -> Value {
     let ev = evidence(state, live, s);
     let (wire, stuck_reason) = state_of(&ev);
     let question = ev.question.as_ref().map(question_json);
@@ -615,6 +634,13 @@ fn record(state: &AppState, live: &HashMap<String, Live>, s: &CodeSession, surfa
         "capabilities": { "can_focus": can_focus, "can_answer": false, "answer_type": "none" },
         "teams": null,
     });
+    // Context fill is durable (saved usage_json, synced), so it is reported for every row;
+    // a session the agent never reported for carries nulls, never zeros.
+    fills
+        .get(&s.id)
+        .cloned()
+        .unwrap_or_default()
+        .insert_into(rec.as_object_mut().expect("record is an object"));
     if let Some(preview) = state.session_status.preview_for(&s.id, wire)
         && let Ok(val) = serde_json::to_value(preview)
         && let Some(obj) = rec.as_object_mut()
@@ -1969,9 +1995,14 @@ mod tests {
     async fn the_response_matches_the_golden_fixture_shape() {
         let (s, dir) = state();
         // A real row, so per-record shape is exercised.
-        s.db
+        let row = s.db
             .create_code_session(std::env::temp_dir().to_str().unwrap(), None, "patchbay", "default")
             .expect("session row");
+        // With a reported context fill, so the fixture's number shapes are checked too.
+        let mut u = crate::usage::CodeUsageState::default();
+        u.apply_context(&json!({ "used": 1200, "size": 200000, "_meta": { "autoCompactPercent": 85 } }));
+        u.context_at = Some(1731278695000);
+        s.db.set_code_usage(&row.id, &u).unwrap();
         let token = crate::web_token::load_token(&dir, false).unwrap();
         let res = router(s.clone(), token.clone(), DAEMON)
             .oneshot(get(Some(&token), "/api/v1/sessions"))
@@ -2167,6 +2198,73 @@ mod tests {
             let r = with_host_evidence(base(), &bad);
             assert_eq!((&r["state"], &r["question"]), (&json!("unknown"), &Value::Null), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn context_fill_is_reported_per_session_and_unknown_stays_null() {
+        let (s, dir) = state();
+        let reported = s.db.create_code_session("/tmp/a", None, "grok", "default").unwrap();
+        let mut u = crate::usage::CodeUsageState::default();
+        u.apply_context(&json!({ "used": 250, "size": 1000, "_meta": { "autoCompactPercent": 85 } }));
+        s.db.set_code_usage(&reported.id, &u).unwrap();
+        // Cursor emits no usage_update: nothing was ever reported.
+        let quiet = s.db.create_code_session("/tmp/b", None, "cursor", "default").unwrap();
+        let zero = s.db.create_code_session("/tmp/c", None, "grok", "default").unwrap();
+        s.db.set_code_usage(
+            &zero.id,
+            &crate::usage::CodeUsageState { context_tokens: Some(0), context_window: Some(1000), ..Default::default() },
+        )
+        .unwrap();
+
+        let token = crate::web_token::load_token(&dir, false).unwrap();
+        let res = router(s.clone(), token.clone(), DAEMON).oneshot(get(Some(&token), "/api/v1/sessions")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        let by = |id: &str| body["sessions"].as_array().unwrap().iter().find(|r| r["id"] == id).cloned().unwrap();
+
+        let r = by(&reported.id);
+        assert_eq!(
+            (r["contextUsed"].clone(), r["contextSize"].clone(), r["contextPercent"].clone(), r["autoCompactPercent"].clone()),
+            (json!(250), json!(1000), json!(25), json!(85)),
+            "{r}"
+        );
+        assert!(r["contextAsOf"].is_u64(), "the last report's time: {r}");
+
+        let r = by(&quiet.id);
+        for k in ["contextUsed", "contextSize", "contextPercent", "autoCompactPercent", "contextAsOf"] {
+            assert!(r[k].is_null(), "{k} must be null, not 0, when never reported: {r}");
+        }
+
+        let r = by(&zero.id);
+        assert_eq!((r["contextUsed"].clone(), r["contextPercent"].clone()), (json!(0), json!(0)), "a reported zero is 0, not null");
+        s.db.release_files();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hosts_context_fill_wins_and_junk_is_not_evidence() {
+        let base = || json!({
+            "id": "s1", "title": "mine", "source": "patchbay_mesh_gateway", "state": "done", "question": null,
+            "stuck_reason": null, "last_activity_at": 5, "navigation_target_uri": null,
+            "observation_freshness": { "basis": "sqlite_poll", "observed_at": 1 },
+            "field_provenance": { "state": "unknown" },
+            "capabilities": { "can_focus": false, "can_answer": false, "answer_type": "none" },
+            "contextUsed": 10, "contextSize": 100, "contextPercent": 10, "autoCompactPercent": 85, "contextAsOf": 5
+        });
+        // The host's own, newer report wins.
+        let host = json!({
+            "state": "running", "contextUsed": 90, "contextSize": 100, "contextPercent": 90,
+            "autoCompactPercent": null, "contextAsOf": 9
+        });
+        let r = with_host_evidence(base(), &host);
+        assert_eq!((r["contextUsed"].clone(), r["contextPercent"].clone(), r["contextAsOf"].clone()), (json!(90), json!(90), json!(9)));
+        assert!(r["autoCompactPercent"].is_null(), "an explicit null from the host clears the synced value");
+        // An older host sends none: the synced row's own value stands.
+        let r = with_host_evidence(base(), &json!({ "state": "running" }));
+        assert_eq!(r["contextUsed"], 10);
+        // A nonsense answer is not evidence.
+        let r = with_host_evidence(base(), &json!({ "state": "running", "contextUsed": "lots", "contextSize": -1 }));
+        assert!(r["contextUsed"].is_null() && r["contextSize"].is_null(), "{r}");
     }
 
     /// Size report for the observer reply cap (scratch fixtures only): the wire size of

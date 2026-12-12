@@ -2224,6 +2224,22 @@ impl Db {
         Ok(())
     }
 
+    /// Context fill per session, for the read-only status surfaces. One query for the whole
+    /// list; a session the agent never reported for is absent (the caller fills nulls).
+    pub fn code_context_fills(&self) -> Result<std::collections::HashMap<String, crate::usage::ContextFill>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT id, usage_json FROM code_sessions WHERE usage_json IS NOT NULL")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (id, raw) = row?;
+            if let Ok(u) = serde_json::from_str::<crate::usage::CodeUsageState>(&raw) {
+                out.insert(id, u.context_fill());
+            }
+        }
+        Ok(out)
+    }
+
     pub fn delete_code_session(&self, id: &str) -> Result<()> {
         self.conn()
             .execute("DELETE FROM code_sessions WHERE id = ?1", [id])?;

@@ -45,7 +45,12 @@
         "answer_type": "none"
       },
       "user_message_origins": { "person": 0, "agent": 0, "unstamped": 0 },
-      "teams": null
+      "teams": null,
+      "contextUsed": 1200,
+      "contextSize": 200000,
+      "contextPercent": 1,
+      "autoCompactPercent": 85,
+      "contextAsOf": 1731278695000
     },
     {
       "id": "e2a1b3c4-5d6e-7f8a-9b0c-1d2e3f4a5b6c",
@@ -90,7 +95,12 @@
         "answer_type": "none"
       },
       "user_message_origins": { "person": 0, "agent": 0, "unstamped": 0 },
-      "teams": null
+      "teams": null,
+      "contextUsed": 1200,
+      "contextSize": 200000,
+      "contextPercent": 1,
+      "autoCompactPercent": 85,
+      "contextAsOf": 1731278695000
     },
     {
       "id": "00000000-0000-4000-8000-000000000002",
@@ -125,7 +135,12 @@
         "answer_type": "none"
       },
       "user_message_origins": { "person": 0, "agent": 0, "unstamped": 0 },
-      "teams": null
+      "teams": null,
+      "contextUsed": 1200,
+      "contextSize": 200000,
+      "contextPercent": 1,
+      "autoCompactPercent": 85,
+      "contextAsOf": 1731278695000
     },
     {
       "id": "78901234-abcd-ef01-2345-6789abcdef01",
@@ -160,7 +175,12 @@
         "answer_type": "none"
       },
       "user_message_origins": { "person": 0, "agent": 0, "unstamped": 0 },
-      "teams": null
+      "teams": null,
+      "contextUsed": 1200,
+      "contextSize": 200000,
+      "contextPercent": 1,
+      "autoCompactPercent": 85,
+      "contextAsOf": 1731278695000
     }
   ]
 }

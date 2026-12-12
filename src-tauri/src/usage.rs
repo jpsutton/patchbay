@@ -69,11 +69,35 @@ pub struct CodeUsageState {
     pub context_tokens: Option<u64>,
     pub context_window: Option<u64>,
     pub auto_compact_percent: Option<u64>,
+    /// Unix ms of the last report that changed the context fill. Unknown stays `None`.
+    pub context_at: Option<u64>,
     pub cache: Option<CacheClock>,
     /// This process reports totals through Grok's status line, so per-turn usage would double
     /// count.
     #[serde(skip)]
     pub status_line: bool,
+}
+
+/// Read-only context fill for the status surfaces (`list_agent_sessions`,
+/// `GET /api/v1/sessions`). A field the agent never reported is `None` (JSON null), never 0:
+/// 0 means it reported zero.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ContextFill {
+    pub context_used: Option<u64>,
+    pub context_size: Option<u64>,
+    pub context_percent: Option<u64>,
+    pub auto_compact_percent: Option<u64>,
+    pub context_as_of: Option<u64>,
+}
+
+impl ContextFill {
+    /// Merge the fields into a JSON record: the one shape both surfaces carry.
+    pub fn insert_into(&self, obj: &mut serde_json::Map<String, Value>) {
+        if let Ok(Value::Object(o)) = serde_json::to_value(self) {
+            obj.extend(o);
+        }
+    }
 }
 
 /// What the UI renders below the composer.
@@ -98,6 +122,31 @@ impl CodeUsageState {
         }
     }
 
+    /// The read-only context fill both status surfaces report.
+    pub fn context_fill(&self) -> ContextFill {
+        ContextFill {
+            context_used: self.context_tokens,
+            context_size: self.context_window,
+            // Same percent the app's ring shows: rounded, capped at 100.
+            context_percent: match (self.context_tokens, self.context_window) {
+                (Some(used), Some(size)) if size > 0 => {
+                    Some((used as f64 / size as f64 * 100.0).round().min(100.0) as u64)
+                }
+                _ => None,
+            },
+            auto_compact_percent: self.auto_compact_percent,
+            context_as_of: self.context_at,
+        }
+    }
+
+    /// Stamp `context_at` only when this report changed the fill, so the time never claims
+    /// freshness for numbers the agent has not resent.
+    fn stamp_context(&mut self, before: (Option<u64>, Option<u64>)) {
+        if (self.context_tokens, self.context_window) != before {
+            self.context_at = u64::try_from(crate::db::now_ms()).ok();
+        }
+    }
+
     /// A new agent process starts its own ledger at zero.
     pub fn roll_over(&mut self) {
         self.baseline = self.baseline.add(&self.current);
@@ -115,12 +164,14 @@ impl CodeUsageState {
         if self.status_line {
             return;
         }
+        let before = (self.context_tokens, self.context_window);
         if let Some(t) = update["used"].as_u64() {
             self.context_tokens = Some(t);
         }
         if let Some(w) = update["size"].as_u64().filter(|w| *w > 0) {
             self.context_window = Some(w);
         }
+        self.stamp_context(before);
         // Patchbay's own agent says where it compacts; Grok reports that in its status line.
         if let Some(p) = update["_meta"]["autoCompactPercent"].as_u64() {
             self.auto_compact_percent = Some(p);
@@ -171,6 +222,7 @@ impl CodeUsageState {
     /// Fold in Grok Build's `session_status` update (its status-line payload).
     pub fn apply_status(&mut self, status: &Value) {
         self.status_line = true;
+        let before = (self.context_tokens, self.context_window);
         let cw = &status["context_window"];
         let u = &cw["session_usage"];
         let n = |v: &Value| v.as_u64().unwrap_or(0);
@@ -197,6 +249,7 @@ impl CodeUsageState {
         if let Some(p) = cw["auto_compact_threshold_percent"].as_u64() {
             self.auto_compact_percent = Some(p);
         }
+        self.stamp_context(before);
     }
 }
 
@@ -278,6 +331,37 @@ mod tests {
         assert_eq!(v.context_tokens, Some(520));
         assert_eq!(v.context_window, Some(32000));
         assert_eq!(v.auto_compact_percent, Some(85));
+    }
+
+    #[test]
+    fn context_fill_is_null_until_reported_and_zero_when_reported_zero() {
+        let mut s = CodeUsageState::default();
+        assert_eq!(s.context_fill(), ContextFill::default(), "never reported is null, never 0");
+
+        s.apply_context(&serde_json::json!({ "used": 0, "size": 1000 }));
+        let f = s.context_fill();
+        assert_eq!((f.context_used, f.context_size, f.context_percent), (Some(0), Some(1000), Some(0)), "a reported zero stays 0");
+        assert!(f.context_as_of.is_some(), "a report is stamped");
+
+        s.apply_context(&serde_json::json!({ "used": 250, "size": 1000, "_meta": { "autoCompactPercent": 85 } }));
+        let f = s.context_fill();
+        assert_eq!(
+            (f.context_used, f.context_size, f.context_percent, f.auto_compact_percent),
+            (Some(250), Some(1000), Some(25), Some(85))
+        );
+
+        // A cache-only update carries no context numbers, so it must not refresh the time.
+        let at = s.context_fill().context_as_of;
+        s.apply_context(&serde_json::json!({ "_meta": { "cache": { "ttlSecs": 60 } } }));
+        assert_eq!(s.context_fill().context_as_of, at, "no new numbers, no new time");
+
+        // Percent is capped like the app's ring.
+        s.apply_context(&serde_json::json!({ "used": 5000, "size": 1000 }));
+        assert_eq!(s.context_fill().context_percent, Some(100));
+
+        // A state saved before contextAt existed still loads.
+        let old: CodeUsageState = serde_json::from_str(r#"{"contextTokens": 5}"#).unwrap();
+        assert_eq!(old.context_at, None);
     }
 
     #[test]
