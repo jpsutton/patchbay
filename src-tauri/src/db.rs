@@ -2262,19 +2262,22 @@ impl Db {
     }
 
     /// Replace this host's per-session Teams state rows with `rows` (session id -> state). Rows for
-    /// sessions hosted elsewhere are left alone: they belong to the peer that synced them.
+    /// sessions hosted elsewhere are left alone: they belong to the peer that synced them. A row
+    /// that cannot be attributed (host_node NULL) is never deleted.
     pub fn replace_session_team_state(&self, node_id: &str, rows: &[(String, SessionTeamState)]) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         tx.execute(
             "DELETE FROM session_team_state WHERE session_id IN \
-             (SELECT id FROM code_sessions WHERE host_node IS NULL OR host_node = ?1)",
+             (SELECT id FROM code_sessions WHERE host_node = ?1)",
             [node_id],
         )?;
         {
+            // A membership can outlive the move of its session to another host: that host now owns
+            // the row, so never overwrite it.
             let mut st = tx.prepare(
                 "INSERT INTO session_team_state(session_id, team_id, team_name, seat, role, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(session_id) DO NOTHING",
             )?;
             let now = now_ms();
             for (session_id, s) in rows {

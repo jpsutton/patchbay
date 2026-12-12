@@ -2115,6 +2115,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&db);
     }
 
+    #[tokio::test]
+    async fn a_moved_membership_never_blocks_the_next_local_publish() {
+        let (s, dir) = state_named("sessions-api-e");
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let moved = s.db.create_code_session(proj.to_str().unwrap(), None, "patchbay", "default").unwrap();
+        let moved_team = attach_team(&s, &proj, "alpha", &moved.id, "coordinator").await;
+        // The session moves to another host; its teams.db membership stays here (nothing detaches it).
+        s.db.set_code_session_host(&moved.id, "another-node", proj.to_str().unwrap(), None).unwrap();
+        let other = s.db.create_code_session(proj.to_str().unwrap(), None, "patchbay", "default").unwrap();
+        let other_team = attach_team(&s, &proj, "beta", &other.id, "advisor").await;
+        let rows = s.db.session_team_states().unwrap();
+        assert_eq!(rows.get(&moved.id).map(|t| t.team_id.as_str()), Some(moved_team.as_str()), "the new host's row is not overwritten");
+        assert_eq!(rows.get(&other.id).map(|t| t.team_id.as_str()), Some(other_team.as_str()));
+        s.db.release_files();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_unattributable_teams_row_survives_a_local_publish() {
+        let (s, dir) = state_named("sessions-api-f");
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let orphan = s.db.create_code_session(proj.to_str().unwrap(), None, "patchbay", "default").unwrap();
+        let orphan_team = attach_team(&s, &proj, "alpha", &orphan.id, "coordinator").await;
+        s.db.with_conn(|c| c.execute("UPDATE code_sessions SET host_node = NULL WHERE id = ?1", [&orphan.id]).unwrap());
+        let other = s.db.create_code_session(proj.to_str().unwrap(), None, "patchbay", "default").unwrap();
+        attach_team(&s, &proj, "beta", &other.id, "advisor").await;
+        let rows = s.db.session_team_states().unwrap();
+        assert_eq!(rows.get(&orphan.id).map(|t| t.team_id.as_str()), Some(orphan_team.as_str()), "a row that cannot be attributed is never deleted");
+        s.db.release_files();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // ---- golden fixture shape (acceptance input 2) ----
 
     #[tokio::test]
