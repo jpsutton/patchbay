@@ -9296,12 +9296,12 @@ fn role_prompt_for(id: &str) -> Option<String> {
 async fn restart_with_role_uses_the_current_role_text() {
     let a = node("alpha-role-restart");
     let cwd = a.dir.to_string_lossy().into_owned();
-    let role = a.state.db.save_library_role(None, "Reviewer", "first wording", false).unwrap();
+    let role = a.state.db.save_library_role(None, "Reviewer", "first wording", false, None, None).unwrap();
     let old = a.state.db.create_code_session(&cwd, None, "grok", "auto").unwrap();
     a.state.db.set_code_session_role(&old.id, Some(&role.id)).unwrap();
     a.state.db.set_code_session_title(&old.id, "my reviewer", true).unwrap();
 
-    a.state.db.save_library_role(Some(&role.id), "Reviewer", "second wording", false).unwrap();
+    a.state.db.save_library_role(Some(&role.id), "Reviewer", "second wording", false, None, None).unwrap();
     let new = roles_restart(&a, &old.id).await.unwrap();
     assert_ne!(new.id, old.id);
     assert_eq!(role_prompt_for(&new.id).as_deref(), Some("second wording"), "the CURRENT library text, not the text at creation");
@@ -9311,7 +9311,7 @@ async fn restart_with_role_uses_the_current_role_text() {
     assert!(new.created_by.is_none(), "no authority is written");
 
     // And again, after another edit.
-    a.state.db.save_library_role(Some(&role.id), "Reviewer", "third wording", false).unwrap();
+    a.state.db.save_library_role(Some(&role.id), "Reviewer", "third wording", false, None, None).unwrap();
     let again = roles_restart(&a, &new.id).await.unwrap();
     assert_eq!(role_prompt_for(&again.id).as_deref(), Some("third wording"));
 }
@@ -9324,7 +9324,7 @@ async fn roles_restart(a: &Node, id: &str) -> Result<CodeSession, String> {
 async fn restart_with_role_refuses_what_it_must_and_rolls_back() {
     let a = node("alpha-role-refuse");
     let cwd = a.dir.to_string_lossy().into_owned();
-    let role = a.state.db.save_library_role(None, "R", "text", false).unwrap();
+    let role = a.state.db.save_library_role(None, "R", "text", false, None, None).unwrap();
     let mk = |role: Option<&str>| {
         let s = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
         a.state.db.set_code_session_role(&s.id, role).unwrap();
@@ -9368,7 +9368,7 @@ async fn restart_with_role_routes_a_team_member_to_the_team_path() {
     repo(&p);
     let cwd = p.to_string_lossy().into_owned();
     let coord = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
-    let role = a.state.db.save_library_role(None, "R", "text", false).unwrap();
+    let role = a.state.db.save_library_role(None, "R", "text", false, None, None).unwrap();
     a.state.db.set_code_session_role(&coord.id, Some(&role.id)).unwrap();
     let team = teams::create_team(
         &a.state,
@@ -9392,8 +9392,8 @@ async fn restart_with_role_routes_a_team_member_to_the_team_path() {
 async fn apply_session_role_sends_the_role_and_a_text_only_takeover_block() {
     let a = node("alpha-role-apply");
     let cwd = a.dir.to_string_lossy().into_owned();
-    let plain = a.state.db.save_library_role(None, "Plain", "plain text", false).unwrap();
-    let desk = a.state.db.save_library_role(None, "Desk", "desk text", true).unwrap();
+    let plain = a.state.db.save_library_role(None, "Plain", "plain text", false, None, None).unwrap();
+    let desk = a.state.db.save_library_role(None, "Desk", "desk text", true, None, None).unwrap();
     let pred = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
     a.state.db.set_code_session_title(&pred.id, "old desk\nwith a newline", true).unwrap();
     let mk = || a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap().id;

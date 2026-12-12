@@ -504,6 +504,9 @@ export interface LibraryRole {
   prompt: string;
   /** New Session also asks which running session this one takes over from. */
   takeover: boolean;
+  /** Optional agent and model defaults for a session started from this role; null = no default. */
+  agent: AgentId | null;
+  modelRef: string | null;
   updatedAt: number;
 }
 
@@ -1706,7 +1709,7 @@ export const api = {
   teamArchive: (teamId: string) => invoke<void>("team_archive", { teamId }),
 
   listLibraryRoles: () => invoke<LibraryRole[]>("list_library_roles"),
-  saveLibraryRole: (input: { id?: string; name: string; prompt: string; takeover: boolean }) =>
+  saveLibraryRole: (input: { id?: string; name: string; prompt: string; takeover: boolean; agent: AgentId | null; modelRef: string | null }) =>
     invoke<LibraryRole>("save_library_role", { ...input, id: input.id ?? null }),
   deleteLibraryRole: (id: string) => invoke<void>("delete_library_role", { id }),
   setSessionRole: (id: string, roleId: string | null) => invoke<void>("set_session_role", { id, roleId }),

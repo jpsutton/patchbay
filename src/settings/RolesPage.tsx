@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import { api, errorText, type LibraryRole } from "../lib/ipc";
+import { AGENT_LABELS, api, errorText, type AgentId, type LibraryRole } from "../lib/ipc";
 import { ROLE_TEMPLATES } from "../lib/roleTemplates";
 import { useStore } from "../lib/store";
+import { ModelOptions } from "../components/ModelOptions";
 import { input } from "./ProviderPage";
 
 /** Session roles: named first prompts for New Session, synced across your computers. Not the Teams roles. */
@@ -10,7 +11,13 @@ export function RolesPage() {
   const askConfirm = useStore((s) => s.askConfirm);
   const [roles, setRoles] = useState<LibraryRole[]>([]);
   const [sel, setSel] = useState<string | "new" | null>(null);
-  const [draft, setDraft] = useState({ name: "", prompt: "", takeover: false });
+  const [draft, setDraft] = useState<{ name: string; prompt: string; takeover: boolean; agent: AgentId | null; modelRef: string | null }>({
+    name: "",
+    prompt: "",
+    takeover: false,
+    agent: null,
+    modelRef: null,
+  });
 
   const reload = async (select?: string) => {
     setRoles(await api.listLibraryRoles());
@@ -22,13 +29,22 @@ export function RolesPage() {
   }, []);
   useEffect(() => {
     const r = roles.find((x) => x.id === sel);
-    setDraft(r ? { name: r.name, prompt: r.prompt, takeover: r.takeover } : { name: "", prompt: "", takeover: false });
+    setDraft(
+      r
+        ? { name: r.name, prompt: r.prompt, takeover: r.takeover, agent: r.agent, modelRef: r.modelRef }
+        : { name: "", prompt: "", takeover: false, agent: null, modelRef: null },
+    );
   }, [sel, roles]);
 
   const current = roles.find((x) => x.id === sel);
   const dirty =
     sel === "new" ||
-    (current && (current.name !== draft.name || current.prompt !== draft.prompt || current.takeover !== draft.takeover));
+    (current &&
+      (current.name !== draft.name ||
+        current.prompt !== draft.prompt ||
+        current.takeover !== draft.takeover ||
+        current.agent !== draft.agent ||
+        current.modelRef !== draft.modelRef));
   const unused = ROLE_TEMPLATES.filter((t) => !roles.some((r) => r.name === t.name));
 
   return (
@@ -58,7 +74,7 @@ export function RolesPage() {
             className="truncate rounded-md px-2 py-1.5 text-left text-xs text-muted hover:bg-panel-2/60 hover:text-fg"
             onClick={async () => {
               try {
-                const r = await api.saveLibraryRole({ name: t.name, prompt: t.prompt, takeover: t.takeover });
+                const r = await api.saveLibraryRole({ name: t.name, prompt: t.prompt, takeover: t.takeover, agent: null, modelRef: null });
                 await reload(r.id);
               } catch (e) {
                 setToast(errorText(e));
@@ -91,6 +107,32 @@ export function RolesPage() {
                 onChange={(e) => setDraft({ ...draft, takeover: e.target.checked })}
               />
               Takes over a running session (New Session asks which one)
+            </label>
+            <label className="flex items-center gap-2 text-xs">
+              <span className="w-28 shrink-0 text-muted">Agent default</span>
+              <select
+                className={`${input} h-8 flex-1 text-xs`}
+                value={draft.agent ?? ""}
+                onChange={(e) => setDraft({ ...draft, agent: (e.target.value || null) as AgentId | null })}
+              >
+                <option value="">No default</option>
+                {(Object.keys(AGENT_LABELS) as AgentId[]).map((id) => (
+                  <option key={id} value={id}>
+                    {AGENT_LABELS[id]}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="flex items-center gap-2 text-xs">
+              <span className="w-28 shrink-0 text-muted">Model default</span>
+              <select
+                className={`${input} h-8 flex-1 text-xs`}
+                value={draft.modelRef ?? ""}
+                onChange={(e) => setDraft({ ...draft, modelRef: e.target.value || null })}
+              >
+                <option value="">No default</option>
+                <ModelOptions value={draft.modelRef ?? ""} />
+              </select>
             </label>
             <div className="flex items-center gap-2">
               <button

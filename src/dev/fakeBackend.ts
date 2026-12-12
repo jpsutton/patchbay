@@ -2085,7 +2085,7 @@ export function install() {
         }
         case "list_library_roles": return [...db.libraryRoles].sort((x, y) => x.name.localeCompare(y.name));
         case "save_library_role": {
-          const r: LibraryRole = { id: (a.id as string | null) ?? id(), name: (a.name as string).trim(), prompt: a.prompt as string, takeover: !!a.takeover, updatedAt: now() };
+          const r: LibraryRole = { id: (a.id as string | null) ?? id(), name: (a.name as string).trim(), prompt: a.prompt as string, takeover: !!a.takeover, agent: (a.agent as LibraryRole["agent"]) ?? null, modelRef: (a.modelRef as string | null) ?? null, updatedAt: now() };
           if (!r.name) throw new Error("name is required");
           db.libraryRoles = [...db.libraryRoles.filter((x) => x.id !== r.id), r];
           return r;

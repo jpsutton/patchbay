@@ -2230,7 +2230,7 @@ mod tests {
             count += 1;
         }
         // The text the backend builds around a role: the takeover block, for a live and for an archived predecessor.
-        let role = crate::db::LibraryRole { id: "r".into(), name: "n".into(), prompt: "p".into(), takeover: true, updated_at: 0 };
+        let role = crate::db::LibraryRole { id: "r".into(), name: "n".into(), prompt: "p".into(), takeover: true, agent: None, model_ref: None, updated_at: 0 };
         for archived in [false, true] {
             let pred = crate::roles::Predecessor { id: "s1".into(), title: "t".into(), computer: "c".into(), archived };
             assert_portable_shipped_text("takeover block", &crate::roles::first_prompt(&role, Some(&pred)));
@@ -2505,7 +2505,7 @@ mod tests {
         let s = db.create_code_session(&d.to_string_lossy(), None, "opencode", "default").unwrap();
         let t = TeamsDb::open(d).unwrap();
         let team = t.create_team(new_team("demo", &proj(d), &d.join("out"))).unwrap();
-        let lib = db.save_library_role(None, "Desk", lib_prompt, true).unwrap();
+        let lib = db.save_library_role(None, "Desk", lib_prompt, true, None, None).unwrap();
         let caps = Caps { dispatches: true, ..Caps::default() };
         let role = t.save_role(RoleInput { id: None, name: "Mine".into(), standing: true, instructions: "saved text".into(), caps: caps.clone(), reports_to: None, library_role_id: Some(lib.id.clone()) }).unwrap();
         t.attach(&team.id, &s.id, "coordinator").unwrap();
@@ -2523,7 +2523,7 @@ mod tests {
         // takeover flag is set on the library role; a team seat never gets the takeover block.
         assert!(!first.contains("taking over") && !first.contains("stand down"));
         // A synced edit does not reach the running seat...
-        db.save_library_role(Some(&lib), "Desk", "library v2", true).unwrap();
+        db.save_library_role(Some(&lib), "Desk", "library v2", true, None, None).unwrap();
         assert!(instructions_for(&d, &db, &sid).unwrap().starts_with("library v1"));
         // ...but a restart (a new member row) reads the current text.
         let s2 = db.create_code_session(&d.to_string_lossy(), None, "opencode", "default").unwrap();
