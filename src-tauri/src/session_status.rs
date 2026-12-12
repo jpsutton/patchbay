@@ -2121,13 +2121,23 @@ mod tests {
         let proj = dir.join("proj");
         std::fs::create_dir_all(&proj).unwrap();
         let moved = s.db.create_code_session(proj.to_str().unwrap(), None, "patchbay", "default").unwrap();
-        let moved_team = attach_team(&s, &proj, "alpha", &moved.id, "coordinator").await;
+        attach_team(&s, &proj, "alpha", &moved.id, "coordinator").await;
         // The session moves to another host; its teams.db membership stays here (nothing detaches it).
         s.db.set_code_session_host(&moved.id, "another-node", proj.to_str().unwrap(), None).unwrap();
+        // What the new host published for it.
+        s.db.with_conn(|c| {
+            c.execute(
+                "UPDATE session_team_state SET team_id = 'new-host-team', team_name = 'gamma', seat = 'advisor', role = 'Advisor' \
+                 WHERE session_id = ?1",
+                [&moved.id],
+            )
+            .unwrap()
+        });
         let other = s.db.create_code_session(proj.to_str().unwrap(), None, "patchbay", "default").unwrap();
         let other_team = attach_team(&s, &proj, "beta", &other.id, "advisor").await;
         let rows = s.db.session_team_states().unwrap();
-        assert_eq!(rows.get(&moved.id).map(|t| t.team_id.as_str()), Some(moved_team.as_str()), "the new host's row is not overwritten");
+        let m = rows.get(&moved.id).unwrap();
+        assert_eq!((m.team_id.as_str(), m.seat.as_str()), ("new-host-team", "advisor"), "the new host's row is not overwritten");
         assert_eq!(rows.get(&other.id).map(|t| t.team_id.as_str()), Some(other_team.as_str()));
         s.db.release_files();
         let _ = std::fs::remove_dir_all(&dir);
@@ -2139,12 +2149,20 @@ mod tests {
         let proj = dir.join("proj");
         std::fs::create_dir_all(&proj).unwrap();
         let orphan = s.db.create_code_session(proj.to_str().unwrap(), None, "patchbay", "default").unwrap();
-        let orphan_team = attach_team(&s, &proj, "alpha", &orphan.id, "coordinator").await;
-        s.db.with_conn(|c| c.execute("UPDATE code_sessions SET host_node = NULL WHERE id = ?1", [&orphan.id]).unwrap());
+        // A row with no host and no local teams.db membership: only the DELETE could remove it.
+        s.db.with_conn(|c| {
+            c.execute("UPDATE code_sessions SET host_node = NULL WHERE id = ?1", [&orphan.id]).unwrap();
+            c.execute(
+                "INSERT INTO session_team_state(session_id, team_id, team_name, seat, role, updated_at) \
+                 VALUES (?1, 'remote-team', 'gamma', 'advisor', 'Advisor', 0)",
+                [&orphan.id],
+            )
+            .unwrap()
+        });
         let other = s.db.create_code_session(proj.to_str().unwrap(), None, "patchbay", "default").unwrap();
         attach_team(&s, &proj, "beta", &other.id, "advisor").await;
         let rows = s.db.session_team_states().unwrap();
-        assert_eq!(rows.get(&orphan.id).map(|t| t.team_id.as_str()), Some(orphan_team.as_str()), "a row that cannot be attributed is never deleted");
+        assert_eq!(rows.get(&orphan.id).map(|t| t.team_id.as_str()), Some("remote-team"), "a row that cannot be attributed is never deleted");
         s.db.release_files();
         let _ = std::fs::remove_dir_all(&dir);
     }
