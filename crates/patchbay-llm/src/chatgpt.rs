@@ -117,8 +117,8 @@ struct Strict {
     bearer: String,
 }
 
-pub(crate) fn parser(bearer: &str) -> Box<dyn Parser> {
-    Box::new(Strict { inner: ResponsesParser::default(), completed: false, bearer: bearer.to_owned() })
+pub(crate) fn parser(bearer: &str, log: wire::responses::UsageLog) -> Box<dyn Parser> {
+    Box::new(Strict { inner: ResponsesParser::with_log(log), completed: false, bearer: bearer.to_owned() })
 }
 
 fn redact_value(v: &mut Value, bearer: &str) {
@@ -583,7 +583,7 @@ mod tests {
             let failed = format!(r#"{{"type":"response.failed","response":{{"error":{{"code":"x","message":"bad {echo}"}}}}}}"#);
             let error = format!(r#"{{"type":"error","error":{{"code":"x","message":"bad {echo}"}}}}"#);
             for ev in [failed, error] {
-                let mut p = parser(TOKEN);
+                let mut p = parser(TOKEN, wire::responses::UsageLog::default());
                 let e = p.event(None, &ev, &mut Vec::new()).unwrap_err();
                 assert!(!format!("{e} {e:?}").contains(TOKEN), "{e:?}");
             }
