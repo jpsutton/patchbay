@@ -568,6 +568,8 @@ export interface MeshMember {
   via: string | null;
   viaName: string | null;
   rttMs: number | null;
+  /** For "relay": round-trip to the computer relaying, when it is a direct session. */
+  relayRttMs?: number | null;
   url: string | null;
   admittedAt: number;
   approver: string;
@@ -1247,6 +1249,8 @@ export interface Preferences {
   groupByTeam: boolean;
   /** Code: show a notice under a reply that ended with a tool call the model wrote as text. */
   textToolCallNotice: boolean;
+  /** Mesh: relay computer node ids to prefer, earliest first, when reaching a member indirectly. */
+  preferredRelays: string[];
   defaultSystemPrompt: string;
   expandReasoning: boolean;
   generateTitles: boolean;
@@ -1316,6 +1320,7 @@ export const defaultPreferences: Preferences = {
   groupByProject: false,
   groupByTeam: false,
   textToolCallNotice: true,
+  preferredRelays: [],
   defaultSystemPrompt: "",
   expandReasoning: false,
   generateTitles: true,

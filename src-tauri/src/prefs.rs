@@ -55,6 +55,9 @@ pub struct Preferences {
     /// Code: under a reply that ended with tool-call markup the model wrote as text (so it never
     /// ran), show a notice with a Retry action. On by default.
     pub text_tool_call_notice: bool,
+    /// Mesh: relay computer node ids to prefer, earliest first, when reaching another member
+    /// indirectly. Empty = shortest latency. Local to this computer.
+    pub preferred_relays: Vec<String>,
 
     // ---- Chat ----
     /// Copied into each new conversation; editable per conversation afterwards.
@@ -252,6 +255,7 @@ impl Default for Preferences {
             group_by_project: false,
             group_by_team: false,
             text_tool_call_notice: true,
+            preferred_relays: Vec::new(),
             default_system_prompt: String::new(),
             expand_reasoning: false,
             generate_titles: true,
@@ -373,6 +377,12 @@ impl Preferences {
         }
         if self.stall_notice_minutes > 1440 {
             return Err("stalled-turn notice must be between 1 and 1440 minutes, or 0 for off".into());
+        }
+        if self.preferred_relays.len() > 32 {
+            return Err("at most 32 preferred relay computers".into());
+        }
+        for id in &self.preferred_relays {
+            short_setting("preferred relay", id, 64)?;
         }
         let shell = self.terminal_shell.trim();
         if !shell.is_empty() && !std::path::Path::new(shell).is_file() {
