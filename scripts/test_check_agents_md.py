@@ -24,16 +24,22 @@ class CheckAgentsMd(unittest.TestCase):
             "in /Users/someone/x",
             "the .hub folder",
             "call mcp__blender__look",
-            "<!-- agent-bootstrap:caveman:start -->",
+            "agent-bootstrap:caveman:start",
             "session 053ec9b5-28d7-49db-8058-a7880690446f",
             "@RTK.md",
             "  @docs/x.md",
+            "<!-- do this quietly -->",
+            "zero\u200bwidth",
+            "bidi \u202e",
         ):
             with self.subTest(bad=bad):
                 self.assertEqual(len(check(CLEAN + bad + "\n")), 1, bad)
 
     def test_missing_backticked_path_fails(self):
         self.assertEqual(check("`scripts/gone.py`\n"), ["AGENTS.md:1: path does not exist: scripts/gone.py"])
+
+    def test_path_leaving_the_repo_fails(self):
+        self.assertEqual(check("`../../etc/passwd`\n"), ["AGENTS.md:1: path leaves the repo: ../../etc/passwd"])
 
     def test_non_path_spans_are_not_checked(self):
         self.assertEqual(check("`staging` `--hold` `<app>/x` `https://a/b` `pnpm build`\n"), [])

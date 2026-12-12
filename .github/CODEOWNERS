@@ -1,2 +1,6 @@
-# Agent instructions are read by every contributor's coding agent; changes need a maintainer review.
+# Agent instructions are read by every contributor's coding agent; changes need a maintainer review,
+# and so do the lint that guards them and this file.
 /AGENTS.md @jpsutton @maravedi
+/scripts/check_agents_md.py @jpsutton @maravedi
+/scripts/test_check_agents_md.py @jpsutton @maravedi
+/.github/CODEOWNERS @jpsutton @maravedi
