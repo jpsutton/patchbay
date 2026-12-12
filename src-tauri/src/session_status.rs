@@ -243,8 +243,9 @@ pub fn envelope(state: &AppState, surface: Surface) -> anyhow::Result<Value> {
     let observed_at = crate::db::now_ms();
     let rows = state.db.list_code_sessions()?;
     let fills = state.db.code_context_fills()?;
+    let team_states = crate::teams::session_team_states(state)?;
     let live = state.mesh.live();
-    let sessions: Vec<Value> = rows.iter().map(|s| record(state, &live, s, surface, observed_at, &fills)).collect();
+    let sessions: Vec<Value> = rows.iter().map(|s| record(state, &live, s, surface, observed_at, &fills, &team_states)).collect();
     Ok(json!({ "observed_at": observed_at, "provider": surface.provider, "sessions": sessions }))
 }
 
@@ -259,12 +260,13 @@ pub fn hosted_records(state: &AppState) -> anyhow::Result<Value> {
     let observed_at = crate::db::now_ms();
     let live = state.mesh.live();
     let fills = state.db.code_context_fills()?;
+    let team_states = crate::teams::session_team_states(state)?;
     let sessions: Vec<Value> = state
         .db
         .list_code_sessions()?
         .iter()
         .filter(|s| hosted_here(state, s))
-        .map(|s| record(state, &live, s, MESH, observed_at, &fills))
+        .map(|s| record(state, &live, s, MESH, observed_at, &fills, &team_states))
         .collect();
     let mut out = json!({ "sessions": sessions });
     strip_previews_over_cap(&mut out, MESH_PREVIEW_ENVELOPE_CAP_BYTES);
@@ -482,10 +484,11 @@ pub async fn mesh_envelope(state: &AppState) -> anyhow::Result<Value> {
     }
     let observed_at = crate::db::now_ms();
     let live = state.mesh.live();
+    let team_states = crate::teams::session_team_states(state)?;
     let sessions: Vec<Value> = rows
         .iter()
         .map(|s| {
-            let rec = record(state, &live, s, MESH, observed_at, &fills);
+            let rec = record(state, &live, s, MESH, observed_at, &fills, &team_states);
             match from_host.get(&s.id) {
                 _ if hosted_here(state, s) => rec,
                 Some(host) => with_host_evidence(rec, host),
@@ -598,10 +601,14 @@ fn record(
     surface: Surface,
     observed_at: i64,
     fills: &HashMap<String, crate::usage::ContextFill>,
+    team_states: &HashMap<String, crate::db::SessionTeamState>,
 ) -> Value {
     let ev = evidence(state, live, s);
     let (wire, stuck_reason) = state_of(&ev);
     let question = ev.question.as_ref().map(question_json);
+    let teams = team_states.get(&s.id).map(|t| {
+        json!({ "team_id": t.team_id, "team_name": t.team_name, "seat": t.seat, "role": t.role })
+    });
     let navigation_target_uri = if surface.can_focus { crate::deep_link::session_uri(&s.id) } else { None };
     let can_focus = navigation_target_uri.is_some();
     let mut rec = json!({
@@ -632,7 +639,7 @@ fn record(
         "navigation_target_id": s.id,
         "navigation_target_uri": navigation_target_uri.as_deref(),
         "capabilities": { "can_focus": can_focus, "can_answer": false, "answer_type": "none" },
-        "teams": null,
+        "teams": teams,
     });
     // Context fill is durable (saved usage_json, synced), so it is reported for every row;
     // a session the agent never reported for carries nulls, never zeros.
@@ -1600,7 +1607,11 @@ mod tests {
     const FIXTURE: &str = include_str!("../tests/fixtures/daemon_sessions_golden_synthetic.json");
 
     fn state() -> (AppState, crate::test_support::TestDir) {
-        let dir = crate::test_support::short_dir("sessions-api");
+        state_named("sessions-api")
+    }
+
+    fn state_named(name: &str) -> (AppState, crate::test_support::TestDir) {
+        let dir = crate::test_support::short_dir(name);
         std::fs::create_dir_all(&dir).unwrap();
         let db = Arc::new(crate::db::Db::open(&dir.join("db.sqlite")).unwrap());
         let mesh = crate::mesh::Mesh::new(db.clone(), dir.to_path_buf(), Arc::new(crate::mesh::keys::MemKeyStore::default())).unwrap();
@@ -1987,6 +1998,173 @@ mod tests {
         assert!(bin.contains("\"127.0.0.1:4420\""), "patchbayd's --listen default must stay 4420 for the note to hold");
         let docs = include_str!("../../docs/headless.md");
         assert!(docs.contains("double-booked by design"), "the port conflict must stay documented");
+    }
+
+    // ---- per-session Teams state (pb-20261110-19) ----
+
+    /// Send everything `from` has that `to` lacks (the mesh sync test loop, via the public API).
+    fn sync_db(from: &crate::db::Db, to: &crate::db::Db) {
+        use crate::mesh::sync::{apply, merge, ops_since, record_upto, version_vector};
+        let mut vv = to.with_conn(|c| version_vector(c)).unwrap();
+        loop {
+            let b = from.with_conn(|c| ops_since(c, &vv, 12)).unwrap();
+            merge(&mut vv, &b.upto);
+            to.with_conn(|c| apply(c, &b.ops, &())).unwrap();
+            to.with_conn(|c| record_upto(c, &b.upto)).unwrap();
+            if !b.more {
+                break;
+            }
+        }
+    }
+
+    async fn attach_team(s: &AppState, proj: &std::path::Path, slug: &str, session_id: &str, seat: &str) -> String {
+        let team = crate::teams::create_team(
+            s,
+            serde_json::from_value(json!({
+                "templateId": "builtin-triage-desk", "slug": slug, "cwd": proj.to_string_lossy(),
+                "exportDir": proj.parent().unwrap().join("out").to_string_lossy(),
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        crate::teams::team_attach(s, team.id.clone(), session_id.to_owned(), seat.into()).await.unwrap();
+        team.id
+    }
+
+    #[tokio::test]
+    async fn a_sessions_teams_field_is_its_own_team_and_seat() {
+        let (s, dir) = state();
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let a = s.db.create_code_session(proj.to_str().unwrap(), None, "patchbay", "default").unwrap();
+        let b = s.db.create_code_session(proj.to_str().unwrap(), None, "patchbay", "default").unwrap();
+        let plain = s.db.create_code_session(proj.to_str().unwrap(), None, "patchbay", "default").unwrap();
+        let alpha = attach_team(&s, &proj, "alpha", &a.id, "coordinator").await;
+        let beta = attach_team(&s, &proj, "beta", &b.id, "advisor").await;
+
+        let env = envelope(&s, APP).unwrap();
+        let rec = |id: &str| env["sessions"].as_array().unwrap().iter().find(|r| r["id"] == id).cloned().unwrap();
+        assert_eq!(
+            rec(&a.id)["teams"],
+            json!({ "team_id": alpha, "team_name": "alpha", "seat": "coordinator", "role": "Coordinator" })
+        );
+        assert_eq!(
+            rec(&b.id)["teams"],
+            json!({ "team_id": beta, "team_name": "beta", "seat": "advisor", "role": "Advisor" })
+        );
+        assert_ne!(rec(&a.id)["teams"], rec(&b.id)["teams"], "two sessions on different teams report differently");
+        assert!(rec(&plain.id)["teams"].is_null(), "a non-team session reports null, never a made-up value");
+        s.db.release_files();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_remote_sessions_teams_state_comes_from_the_synced_row_and_never_fabricates() {
+        let (a, da) = state_named("sessions-api-a");
+        let (b, db) = state_named("sessions-api-b");
+        let proj = da.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let session = a.db.create_code_session(proj.to_str().unwrap(), None, "patchbay", "default").unwrap();
+        let team = attach_team(&a, &proj, "alpha", &session.id, "coordinator").await;
+
+        sync_db(&a.db, &b.db);
+        assert!(!b.data_dir.join("teams.db").exists(), "B knows nothing from a local teams.db");
+        let env = envelope(&b, APP).unwrap();
+        let r = env["sessions"].as_array().unwrap().iter().find(|r| r["id"] == session.id).cloned().unwrap();
+        assert_eq!(r["teams"], json!({ "team_id": team, "team_name": "alpha", "seat": "coordinator", "role": "Coordinator" }));
+
+        // An older host sends no such row: null, not a made-up value.
+        b.db.with_conn(|c| c.execute("DELETE FROM session_team_state", []).unwrap());
+        let env = envelope(&b, APP).unwrap();
+        let r = env["sessions"].as_array().unwrap().iter().find(|r| r["id"] == session.id).cloned().unwrap();
+        assert!(r["teams"].is_null());
+        a.db.release_files();
+        b.db.release_files();
+        let _ = std::fs::remove_dir_all(&da);
+        let _ = std::fs::remove_dir_all(&db);
+    }
+
+    #[tokio::test]
+    async fn a_local_membership_change_keeps_a_peers_synced_teams_row() {
+        let (a, da) = state_named("sessions-api-c");
+        let (b, db) = state_named("sessions-api-d");
+        let proj_a = da.join("proj");
+        let proj_b = db.join("proj");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        let sa = a.db.create_code_session(proj_a.to_str().unwrap(), None, "patchbay", "default").unwrap();
+        let team_a = attach_team(&a, &proj_a, "alpha", &sa.id, "coordinator").await;
+
+        // A's row reaches B, which hosts nothing of A's.
+        sync_db(&a.db, &b.db);
+        // B is a team host too: its own membership change must not wipe A's synced row.
+        let sb = b.db.create_code_session(proj_b.to_str().unwrap(), None, "patchbay", "default").unwrap();
+        let team_b = attach_team(&b, &proj_b, "beta", &sb.id, "advisor").await;
+        // A peer's already-recorded ops are not resent, so the row must have survived locally.
+        sync_db(&a.db, &b.db);
+
+        let env = envelope(&b, APP).unwrap();
+        let rec = |id: &str| env["sessions"].as_array().unwrap().iter().find(|r| r["id"] == id).cloned().unwrap();
+        assert_eq!(rec(&sa.id)["teams"]["team_id"], json!(team_a), "A's synced row survived B's local publish");
+        assert_eq!(rec(&sa.id)["teams"]["seat"], json!("coordinator"));
+        assert_eq!(rec(&sb.id)["teams"]["team_id"], json!(team_b), "B's own row is reported");
+        a.db.release_files();
+        b.db.release_files();
+        let _ = std::fs::remove_dir_all(&da);
+        let _ = std::fs::remove_dir_all(&db);
+    }
+
+    #[tokio::test]
+    async fn a_moved_membership_never_blocks_the_next_local_publish() {
+        let (s, dir) = state_named("sessions-api-e");
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let moved = s.db.create_code_session(proj.to_str().unwrap(), None, "patchbay", "default").unwrap();
+        attach_team(&s, &proj, "alpha", &moved.id, "coordinator").await;
+        // The session moves to another host; its teams.db membership stays here (nothing detaches it).
+        s.db.set_code_session_host(&moved.id, "another-node", proj.to_str().unwrap(), None).unwrap();
+        // What the new host published for it.
+        s.db.with_conn(|c| {
+            c.execute(
+                "UPDATE session_team_state SET team_id = 'new-host-team', team_name = 'gamma', seat = 'advisor', role = 'Advisor' \
+                 WHERE session_id = ?1",
+                [&moved.id],
+            )
+            .unwrap()
+        });
+        let other = s.db.create_code_session(proj.to_str().unwrap(), None, "patchbay", "default").unwrap();
+        let other_team = attach_team(&s, &proj, "beta", &other.id, "advisor").await;
+        let rows = s.db.session_team_states().unwrap();
+        let m = rows.get(&moved.id).unwrap();
+        assert_eq!((m.team_id.as_str(), m.seat.as_str()), ("new-host-team", "advisor"), "the new host's row is not overwritten");
+        assert_eq!(rows.get(&other.id).map(|t| t.team_id.as_str()), Some(other_team.as_str()));
+        s.db.release_files();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_unattributable_teams_row_survives_a_local_publish() {
+        let (s, dir) = state_named("sessions-api-f");
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let orphan = s.db.create_code_session(proj.to_str().unwrap(), None, "patchbay", "default").unwrap();
+        // A row with no host and no local teams.db membership: only the DELETE could remove it.
+        s.db.with_conn(|c| {
+            c.execute("UPDATE code_sessions SET host_node = NULL WHERE id = ?1", [&orphan.id]).unwrap();
+            c.execute(
+                "INSERT INTO session_team_state(session_id, team_id, team_name, seat, role, updated_at) \
+                 VALUES (?1, 'remote-team', 'gamma', 'advisor', 'Advisor', 0)",
+                [&orphan.id],
+            )
+            .unwrap()
+        });
+        let other = s.db.create_code_session(proj.to_str().unwrap(), None, "patchbay", "default").unwrap();
+        attach_team(&s, &proj, "beta", &other.id, "advisor").await;
+        let rows = s.db.session_team_states().unwrap();
+        assert_eq!(rows.get(&orphan.id).map(|t| t.team_id.as_str()), Some("remote-team"), "a row that cannot be attributed is never deleted");
+        s.db.release_files();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ---- golden fixture shape (acceptance input 2) ----

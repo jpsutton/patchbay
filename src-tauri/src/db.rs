@@ -393,6 +393,18 @@ CREATE INDEX scheduled_runs_session ON scheduled_runs(session_id);
     // stale model id is kept as saved and surfaced, never swapped for another model.
     "ALTER TABLE role_library ADD COLUMN agent TEXT;
      ALTER TABLE role_library ADD COLUMN model_ref TEXT;",
+    // Per-session Teams state (pb-20261110-19) for the sessions API `teams` field. Written from
+    // teams.db when membership changes, and mesh-synced so a peer can report a remote session's team.
+    r#"
+CREATE TABLE IF NOT EXISTS session_team_state (
+    session_id TEXT PRIMARY KEY REFERENCES code_sessions(id) ON DELETE CASCADE,
+    team_id TEXT NOT NULL,
+    team_name TEXT NOT NULL,
+    seat TEXT NOT NULL,
+    role TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+"#,
 ];
 
 pub fn now_ms() -> i64 {
@@ -926,6 +938,15 @@ pub struct ChatUsageRow {
     pub model_ref: Option<String>,
     pub replies: i64,
     pub usage: crate::usage::Tokens,
+}
+
+/// One session's Teams state (`session_team_state`): the team it fills a seat on, and that seat's role.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SessionTeamState {
+    pub team_id: String,
+    pub team_name: String,
+    pub seat: String,
+    pub role: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2238,6 +2259,46 @@ impl Db {
             }
         }
         Ok(out)
+    }
+
+    /// Replace this host's per-session Teams state rows with `rows` (session id -> state). Rows for
+    /// sessions hosted elsewhere are left alone: they belong to the peer that synced them. A row
+    /// that cannot be attributed (host_node NULL) is never deleted.
+    pub fn replace_session_team_state(&self, node_id: &str, rows: &[(String, SessionTeamState)]) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM session_team_state WHERE session_id IN \
+             (SELECT id FROM code_sessions WHERE host_node = ?1)",
+            [node_id],
+        )?;
+        {
+            // A membership can outlive the move of its session to another host: that host now owns
+            // the row, so never overwrite it.
+            let mut st = tx.prepare(
+                "INSERT INTO session_team_state(session_id, team_id, team_name, seat, role, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(session_id) DO NOTHING",
+            )?;
+            let now = now_ms();
+            for (session_id, s) in rows {
+                st.execute(params![session_id, s.team_id, s.team_name, s.seat, s.role, now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Per-session Teams state, one query for the whole sessions list.
+    pub fn session_team_states(&self) -> Result<std::collections::HashMap<String, SessionTeamState>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT session_id, team_id, team_name, seat, role FROM session_team_state")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                SessionTeamState { team_id: r.get(1)?, team_name: r.get(2)?, seat: r.get(3)?, role: r.get(4)? },
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn delete_code_session(&self, id: &str) -> Result<()> {

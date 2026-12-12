@@ -401,6 +401,7 @@ pub struct SessionRole {
     pub role: String,
     pub team_id: String,
     pub team_name: String,
+    pub seat: String,
     pub seat_order: usize,
     pub joined_at: i64,
 }
@@ -1214,6 +1215,7 @@ impl TeamsDb {
                     role,
                     team_id,
                     team_name,
+                    seat,
                     seat_order,
                     joined_at,
                 },
@@ -1545,6 +1547,33 @@ fn open(state: &AppState) -> CmdResult<TeamsDb> {
     Ok(TeamsDb::open(&state.data_dir)?)
 }
 
+fn team_state_of(r: SessionRole) -> crate::db::SessionTeamState {
+    crate::db::SessionTeamState { team_id: r.team_id, team_name: r.team_name, seat: r.seat, role: r.role }
+}
+
+/// Republish the synced per-session Teams state from teams.db after a membership change.
+fn publish_session_team_state(state: &AppState) -> Result<()> {
+    let roles = if state.data_dir.join("teams.db").is_file() {
+        TeamsDb::open(&state.data_dir)?.session_roles()?
+    } else {
+        Default::default()
+    };
+    let rows: Vec<(String, crate::db::SessionTeamState)> = roles.into_iter().map(|(id, r)| (id, team_state_of(r))).collect();
+    state.db.replace_session_team_state(state.mesh.node_id(), &rows)
+}
+
+/// Per-session Teams state for the sessions API: the synced rows, with this computer's live teams.db
+/// overlaid (it is the authority for the sessions it knows).
+pub(crate) fn session_team_states(state: &AppState) -> Result<std::collections::HashMap<String, crate::db::SessionTeamState>> {
+    let mut out = state.db.session_team_states()?;
+    if state.data_dir.join("teams.db").is_file() {
+        for (id, r) in TeamsDb::open(&state.data_dir)?.session_roles()? {
+            out.insert(id, team_state_of(r));
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn validate_worker_agent_change(data_dir: &Path, session_id: &str, agent: &str, model: Option<&str>) -> Result<()> {
     let tdb = TeamsDb::open(data_dir)?;
     let Some((team, member)) = tdb.membership(session_id)? else { return Ok(()) };
@@ -1636,6 +1665,7 @@ pub(crate) async fn team_attach(state: &AppState, team_id: String, session_id: S
         remember_worker_session(&session_id);
     }
     export(&tdb, &state.db, &team_id, &format!("session {session_id} joined seat {seat}"));
+    publish_session_team_state(state)?;
     Ok(m)
 }
 
@@ -1643,6 +1673,7 @@ pub(crate) async fn team_detach(state: &AppState, team_id: String, session_id: S
     let tdb = open(state)?;
     tdb.detach(&team_id, &session_id)?;
     export(&tdb, &state.db, &team_id, &format!("session {session_id} left"));
+    publish_session_team_state(state)?;
     Ok(())
 }
 
@@ -1650,6 +1681,7 @@ pub(crate) async fn team_archive(state: &AppState, team_id: String) -> CmdResult
     let tdb = open(state)?;
     tdb.archive(&team_id)?;
     export(&tdb, &state.db, &team_id, "team archived");
+    publish_session_team_state(state)?;
     Ok(())
 }
 
@@ -1796,9 +1828,11 @@ pub(crate) async fn team_restart_member(
     team_id: String,
     session_id: String,
 ) -> CmdResult<Member> {
-    restart_member_inner(state, &team_id, &session_id)
+    let m = restart_member_inner(state, &team_id, &session_id)
         .await
-        .map_err(|e| CmdError(format!("{e:#}")))
+        .map_err(|e| CmdError(format!("{e:#}")))?;
+    publish_session_team_state(state)?;
+    Ok(m)
 }
 
 async fn restart_member_inner(

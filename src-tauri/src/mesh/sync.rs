@@ -87,6 +87,9 @@ pub const TABLES: &[Table] = &[
     // `classify_worker`; written only by computers (`apply_batch` drops a phone's or observer's op). The local
     // `created_by` / `created_purpose` / `lineage` and `worker_spawn_provenance.claimed` stay out of sync.
     Table { name: "worker_provenance_synced", pk: &["session_id"], cols: &["recorded_at"] },
+    // Per-session Teams state (pb-20261110-19): a session's team and seat, so a peer reports it for a
+    // session whose teams.db is elsewhere. teams.db itself stays local; this is the synced summary.
+    Table { name: "session_team_state", pk: &["session_id"], cols: &["team_id", "team_name", "seat", "role", "updated_at"] },
     Table { name: "mcp_servers", pk: &["id"], cols: &["name", "config_json", "enabled", "created_at"] },
     Table { name: "permission_rules", pk: &["id"], cols: &["cwd", "tool_kind", "pattern", "created_at"] },
     // Standalone role library (pb-20261117-04). Role text becomes a first prompt on a full agent, so `apply_batch`
