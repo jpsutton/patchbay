@@ -1665,9 +1665,7 @@ pub fn run() {
                     }
                 }
                 if remaining == 0 {
-                    // Not a direct exit: a turn may still be running (a window destroyed
-                    // without CloseRequested), so the gate decides and tells senders first.
-                    begin_quit(w.app_handle(), QuitAfter::Exit);
+                    w.app_handle().exit(0);
                 }
             }
             if w.label() != QUICK
@@ -2376,6 +2374,22 @@ fn the_appkit_terminate_hook_reaches_the_quit_gate_and_cancels() {
     let reached = std::cell::Cell::new(false);
     assert_eq!(terminate_reply(|| reached.set(true)), TERMINATE_CANCEL);
     assert!(reached.get(), "terminate: must reach the quit gate before AppKit is cancelled");
+}
+
+/// The hook's wiring lives in `run`'s setup, which a headless test cannot execute (NSApplication
+/// needs a GUI main-thread session), so this guard fails if the install call or the AppKit
+/// selector is removed. The needles are built with `concat!` so this test's own text cannot
+/// satisfy them.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn setup_wires_the_appkit_terminate_hook() {
+    let src = include_str!("desktop.rs");
+    assert!(src.contains(concat!("install_terminate_hook(&", "handle);")), "setup must install the terminate hook");
+    assert!(
+        src.contains(concat!("Sel::register(c\"applicationShould", "Terminate:\")")),
+        "the hook must be AppKit's applicationShouldTerminate: selector"
+    );
+    assert!(src.contains(concat!("objc2::ffi::class_", "addMethod(")), "the hook must be added to the delegate class");
 }
 
 /// The app's own backend serves the local socket, as patchbayd does (`open_owned`).
