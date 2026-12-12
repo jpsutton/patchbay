@@ -291,6 +291,98 @@ impl LocalDefaults for Defaults {
     }
 }
 
+/// First hop toward `target` from `me` with a relay preference configured: the earliest
+/// preferred relay that is a direct session with a path to the target, else the start of the
+/// lowest-latency path, ties by node id so the same topology always picks the same hop.
+pub(super) fn choose_hop(
+    me: &str,
+    target: &str,
+    direct: &[(String, u64)],
+    links: &HashMap<String, LinkReport>,
+    preferred: &[String],
+) -> Option<String> {
+    // Every node that can reach the target, walking the reported links backwards from it.
+    let mut reachable: HashSet<String> = HashSet::from([target.to_owned()]);
+    let mut stack = vec![target.to_owned()];
+    while let Some(node) = stack.pop() {
+        for (from, r) in links {
+            // Never route a preferred hop back through this computer.
+            if from != me && !reachable.contains(from) && r.links.iter().any(|(peer, _)| peer == &node) {
+                reachable.insert(from.clone());
+                stack.push(from.clone());
+            }
+        }
+    }
+    for p in preferred {
+        if p != me && reachable.contains(p) && direct.iter().any(|(n, _)| n == p) {
+            return Some(p.clone());
+        }
+    }
+    shortest_hop(me, target, direct, links, true)
+}
+
+/// The hop choice with the client's relay preference: the legacy shortest-RTT path, unchanged,
+/// when nothing is preferred; otherwise [`choose_hop`].
+pub(super) fn hop_with_preference(
+    me: &str,
+    target: &str,
+    direct: &[(String, u64)],
+    links: &HashMap<String, LinkReport>,
+    preferred: &[String],
+) -> Option<String> {
+    if preferred.is_empty() {
+        return default_hop(me, target, direct, links);
+    }
+    choose_hop(me, target, direct, links, preferred)
+}
+
+/// The original choice, unchanged, for when no relay is preferred.
+pub(super) fn default_hop(
+    me: &str,
+    target: &str,
+    direct: &[(String, u64)],
+    links: &HashMap<String, LinkReport>,
+) -> Option<String> {
+    shortest_hop(me, target, direct, links, false)
+}
+
+/// Dijkstra over a handful of nodes. `deterministic` breaks equal-cost ties by node id; without
+/// it the queue order decides, as it always has.
+fn shortest_hop(
+    me: &str,
+    target: &str,
+    direct: &[(String, u64)],
+    links: &HashMap<String, LinkReport>,
+    deterministic: bool,
+) -> Option<String> {
+    let mut dist: HashMap<String, (u64, String)> = HashMap::new();
+    let mut queue: Vec<(u64, String, String)> =
+        direct.iter().map(|(n, rtt)| (*rtt, n.clone(), n.clone())).collect();
+    loop {
+        let i = if deterministic {
+            queue.iter().enumerate().min_by_key(|(_, q)| (q.0, q.1.clone(), q.2.clone())).map(|(i, _)| i)
+        } else {
+            queue.iter().enumerate().min_by_key(|(_, q)| q.0).map(|(i, _)| i)
+        };
+        let Some(i) = i else { return None };
+        let (d, node, first) = queue.swap_remove(i);
+        if dist.contains_key(&node) || node == me {
+            continue;
+        }
+        dist.insert(node.clone(), (d, first.clone()));
+        if node == target {
+            return Some(first);
+        }
+        if let Some(r) = links.get(&node) {
+            for (peer, rtt) in &r.links {
+                if !dist.contains_key(peer) {
+                    queue.push((d + *rtt as u64, peer.clone(), first.clone()));
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 impl Mesh {
     /// An admission of the node waiting here, signed by `signer` as `signer_id`.
@@ -1239,6 +1331,7 @@ impl Inner {
                     "nodeId": m.node_id,
                     "name": m.name,
                     "state": state,
+                    "relayRttMs": via.as_ref().and_then(|v| st.sessions.get(v)).and_then(|s| s.rtt),
                     "via": via,
                     "viaName": via.as_ref().map(|v| mems.iter().find(|x| &x.node_id == v).map(|x| x.name.clone()).unwrap_or_default()),
                     "rttMs": sess.and_then(|s| s.rtt),
@@ -3065,40 +3158,21 @@ impl Inner {
         self.broadcast(Msg::Links(report));
     }
 
-    /// First hop toward `target`: itself when directly connected, else the start of the
-    /// lowest-latency path through the nodes' reported links.
+    /// First hop toward `target`: itself when directly connected, else a preferred relay when
+    /// one is reachable, else the start of the lowest-latency path through the nodes' links.
     fn next_hop(&self, target: &str) -> Option<String> {
+        let preferred = crate::prefs::load(&self.db).preferred_relays;
         let st = self.st.lock().unwrap();
         if st.sessions.get(target).is_some_and(|s| s.via.is_none()) {
             return Some(target.to_owned());
         }
-        // Dijkstra over a handful of nodes.
-        let mut dist: HashMap<String, (u64, String)> = HashMap::new();
-        let mut queue: Vec<(u64, String, String)> = st
+        let direct: Vec<(String, u64)> = st
             .sessions
             .iter()
             .filter(|(_, s)| s.via.is_none())
-            .map(|(n, s)| (s.rtt.unwrap_or(50) as u64, n.clone(), n.clone()))
+            .map(|(n, s)| (n.clone(), s.rtt.unwrap_or(50) as u64))
             .collect();
-        while let Some(i) = queue.iter().enumerate().min_by_key(|(_, q)| q.0).map(|(i, _)| i) {
-            let (d, node, first) = queue.swap_remove(i);
-            if dist.contains_key(&node) || node == self.me {
-                continue;
-            }
-            dist.insert(node.clone(), (d, first.clone()));
-            if node == target {
-                return Some(first);
-            }
-            if let Some(r) = st.links.get(&node) {
-                for (peer, rtt) in &r.links {
-                    if !dist.contains_key(peer) {
-                        queue.push((d + *rtt as u64, peer.clone(), first.clone()));
-                    }
-                }
-            }
-        }
-        None
-    }
+        hop_with_preference(&self.me, target, &direct, &st.links, &preferred)    }
 
     /// A connection to `target` tunnelled through other nodes.
     fn circuit_link(self: Arc<Self>, circuit: u64, target: String) -> Link {
