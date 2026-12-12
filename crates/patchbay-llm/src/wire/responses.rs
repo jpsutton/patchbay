@@ -181,10 +181,13 @@ impl Parser for ResponsesParser {
                     .map(str::to_owned);
                 self.model = r.get("model").and_then(Value::as_str).map(str::to_owned);
                 if let Some(u) = r.get("usage").filter(|u| u.is_object()) {
+                    if let Some(line) = usage_log_line(u, debug_usage()) {
+                        eprintln!("{line}");
+                    }
                     self.usage = Some(Usage {
                         input: u64_at(u, &["input_tokens"]),
                         cached_read: u64_at(u, &["input_tokens_details", "cached_tokens"]),
-                        cache_write: 0,
+                        cache_write: u64_at(u, &["input_tokens_details", "cache_write_tokens"]),
                         output: u64_at(u, &["output_tokens"]),
                         reasoning: u64_at(u, &["output_tokens_details", "reasoning_tokens"]),
                         // xAI reports the price of the call in ten-billionths of a dollar.
@@ -295,6 +298,37 @@ impl ResponsesParser {
     }
 }
 
+/// The switch that prints raw usage counters (`PATCHBAY_DEBUG_USAGE=1`) for a live cache diagnosis.
+fn debug_usage() -> bool {
+    std::env::var("PATCHBAY_DEBUG_USAGE").is_ok_and(|v| matches!(v.trim(), "1" | "true"))
+}
+
+fn counter(v: Option<&Value>) -> String {
+    v.and_then(Value::as_u64).map_or_else(|| "absent".to_owned(), |n| n.to_string())
+}
+
+/// Usage counters as one log line, or `None` when the switch is off. Only counters are printed, and
+/// a missing `input_tokens_details` says `absent`, so it can never read as a present-but-zero cache.
+pub(crate) fn usage_log_line(u: &Value, debug: bool) -> Option<String> {
+    if !debug {
+        return None;
+    }
+    let details = match u.get("input_tokens_details") {
+        None => "input_tokens_details=absent".to_owned(),
+        Some(d) => format!(
+            "input_tokens_details: cached_tokens={} cache_write_tokens={}",
+            counter(d.get("cached_tokens")),
+            counter(d.get("cache_write_tokens")),
+        ),
+    };
+    Some(format!(
+        "usage: input_tokens={} output_tokens={} total_tokens={} {details}",
+        counter(u.get("input_tokens")),
+        counter(u.get("output_tokens")),
+        counter(u.get("total_tokens")),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,6 +397,38 @@ mod tests {
         assert_eq!(r.stop, StopReason::ToolUse);
         assert_eq!(r.usage.unwrap().cached_read, 2);
     }
+    #[test]
+    fn raw_usage_log_is_guarded_and_never_confuses_absent_with_zero() {
+        let present = json!({"input_tokens": 100, "output_tokens": 5, "total_tokens": 105, "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 7}});
+        let line = usage_log_line(&present, true).unwrap();
+        assert!(line.contains("cached_tokens=0") && line.contains("cache_write_tokens=7"), "{line}");
+        assert!(!line.contains("input_tokens_details=absent"), "{line}");
+
+        let absent = json!({"input_tokens": 100});
+        let line = usage_log_line(&absent, true).unwrap();
+        assert!(line.contains("input_tokens_details=absent"), "{line}");
+        assert!(!line.contains("cached_tokens=0"), "{line}");
+
+        let empty = json!({"input_tokens_details": {}});
+        let line = usage_log_line(&empty, true).unwrap();
+        assert!(line.contains("input_tokens_details:") && line.contains("cached_tokens=absent"), "{line}");
+
+        assert!(usage_log_line(&present, false).is_none(), "the log must be off unless the switch is on");
+    }
+
+    #[test]
+    fn parses_cache_write_tokens_and_defaults_to_zero_when_absent() {
+        let cache_write = |details: Value| {
+            let event = json!({"type": "response.completed", "response": {"status": "completed", "usage": {"input_tokens": 10, "output_tokens": 2, "input_tokens_details": details}}});
+            let mut p: Box<dyn Parser> = Box::new(ResponsesParser::default());
+            p.event(None, &event.to_string(), &mut Vec::new()).unwrap();
+            p.finish().unwrap().usage.unwrap().cache_write
+        };
+        assert_eq!(cache_write(json!({"cache_write_tokens": 7})), 7);
+        assert_eq!(cache_write(json!({"cached_tokens": 3})), 0);
+        assert_eq!(cache_write(json!({})), 0);
+    }
+
     #[test]
     fn offers_hosted_search_and_reports_its_queries() {
         let cfg = Config::new(WireFormat::Responses, "https://api.openai.com/v1", "gpt");
