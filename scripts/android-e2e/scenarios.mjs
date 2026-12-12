@@ -144,6 +144,32 @@ async function awayAndBack(ctx, title, saved) {
   }
 }
 
+// Older phones stored drag order locally. Current phones retain which project
+// groups are collapsed. Check the supported behavior on each checkout.
+const localReorder = source("src/remote/CodeSessionList.tsx", "Reorder ");
+
+async function checkProjectCollapse(ctx) {
+  const alpha = `[...document.querySelectorAll('button[aria-expanded]')].find(b => b.querySelector('span')?.textContent === 'alpha-app')`;
+  const expectGroup = (expanded) => until("alpha-app " + (expanded ? "expanded" : "collapsed"), 20000, async () => {
+    const state = await ctx.page.evalJs(`(${alpha})?.getAttribute("aria-expanded")`);
+    const text = await ctx.page.text();
+    return state === String(expanded) && text.includes("Beta one") &&
+      ["Alpha one", "Alpha two"].every((title) => text.includes(title) === expanded);
+  });
+  // Start expanded even when repeating the check on a running stack.
+  await until("alpha-app project", 20000, () => ctx.page.evalJs(`!!(${alpha})`));
+  await ctx.page.evalJs(`(${alpha})?.closest('[aria-expanded="false"]')?.click()`);
+  await expectGroup(true);
+  await ctx.page.evalJs(`(${alpha}).click()`);
+  await expectGroup(false);
+  await sleep(4000); // Android WebView flushes local storage asynchronously.
+  await ctx.restart();
+  await until("the Code tab", 30000, () => ctx.page.evalJs(clickButton("Code", false)));
+  await expectGroup(false);
+  await ctx.page.evalJs(`(${alpha}).click()`);
+  await expectGroup(true);
+}
+
 // ---- the scenarios, in the order they build on each other ----
 
 const scenarios = [
@@ -272,9 +298,11 @@ const scenarios = [
     },
   },
   {
-    name: "group-and-reorder",
-    needs: () => source("src/remote/CodeSessionList.tsx", "Reorder"),
-    note: "sessions group by project, a group drags to a new place, and the order survives a restart",
+    name: localReorder ? "group-and-reorder" : "group-and-collapse",
+    needs: () => source("src/remote/CodeSessionList.tsx"),
+    note: localReorder
+      ? "sessions group by project, a group drags to a new place, and the order survives a restart"
+      : "project grouping and a collapsed folder survive restart, and expanding restores its sessions",
     async run(ctx) {
       const { page } = ctx;
       for (let i = 0; i < 4 && (await page.evalJs(`!!document.querySelector('[aria-label="Back"]')`)); i++) {
@@ -287,6 +315,7 @@ const scenarios = [
       );
       await until("Close", 5_000, () => click(page, '[aria-label="Close"]'));
       await until("the Code tab", 10_000, () => page.evalJs(clickButton("Code", false)));
+      if (!localReorder) return checkProjectCollapse(ctx);
       await until("three or more project groups", 20_000, async () => (await labels(page)).length >= 3);
       const before = await labels(page);
       const last = before[before.length - 1];
