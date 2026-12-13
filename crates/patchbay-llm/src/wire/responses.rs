@@ -320,6 +320,7 @@ pub(crate) struct UsageLog {
     enabled: bool,
     key: Option<String>,
     prefix: Option<String>,
+    full: Option<String>,
 }
 
 impl UsageLog {
@@ -341,6 +342,7 @@ impl UsageLog {
             enabled: true,
             key: body.get("prompt_cache_key").and_then(Value::as_str).map(hash12),
             prefix: Some(hash12(&prefix_material(body))),
+            full: Some(hash12(&full_material(body))),
         }
     }
 }
@@ -357,6 +359,20 @@ fn hash12(s: &str) -> String {
 /// What the server can reuse across calls: model, instructions, tools and the input items before the
 /// newest user message. Growing after that message (tool results) does not change it.
 fn prefix_material(body: &Value) -> String {
+    let cut = body
+        .get("input")
+        .and_then(Value::as_array)
+        .and_then(|items| items.iter().rposition(|i| i.get("role").and_then(Value::as_str) == Some("user")))
+        .unwrap_or(usize::MAX);
+    material(body, cut)
+}
+
+/// The whole request prefix: the same material with every input item, newest user message included.
+fn full_material(body: &Value) -> String {
+    material(body, usize::MAX)
+}
+
+fn material(body: &Value, cut: usize) -> String {
     let mut s = String::new();
     for k in ["model", "instructions"] {
         if let Some(v) = body.get(k) {
@@ -367,8 +383,7 @@ fn prefix_material(body: &Value) -> String {
         s.push_str(&format!("tools={t}\n"));
     }
     if let Some(items) = body.get("input").and_then(Value::as_array) {
-        let cut = items.iter().rposition(|i| i.get("role").and_then(Value::as_str) == Some("user")).unwrap_or(items.len());
-        for i in &items[..cut] {
+        for i in items.iter().take(cut) {
             s.push_str(&i.to_string());
             s.push('\n');
         }
@@ -387,9 +402,9 @@ fn counter(v: Option<&Value>) -> String {
     v.and_then(Value::as_u64).map_or_else(|| "absent".to_owned(), |n| n.to_string())
 }
 
-/// Usage counters (plus cache-key and prefix hashes) as one log line, or `None` when the switch is
-/// off. Only counters and hashes are printed, and a missing `input_tokens_details` says `absent`, so
-/// it can never read as a present-but-zero cache.
+/// Usage counters (plus cache-key, prefix and full hashes) as one log line, or `None` when the
+/// switch is off. Only counters and hashes are printed, and a missing `input_tokens_details` says
+/// `absent`, so it can never read as a present-but-zero cache.
 pub(crate) fn usage_log_line(u: &Value, log: &UsageLog) -> Option<String> {
     if !log.enabled {
         return None;
@@ -403,10 +418,11 @@ pub(crate) fn usage_log_line(u: &Value, log: &UsageLog) -> Option<String> {
         ),
     };
     Some(format!(
-        "usage: seq={} prompt_cache_key_hash={} prefix_hash={} input_tokens={} output_tokens={} total_tokens={} {details}",
+        "usage: seq={} prompt_cache_key_hash={} prefix_hash={} full_hash={} input_tokens={} output_tokens={} total_tokens={} {details}",
         next_seq(),
         log.key.as_deref().unwrap_or("absent"),
         log.prefix.as_deref().unwrap_or("absent"),
+        log.full.as_deref().unwrap_or("absent"),
         counter(u.get("input_tokens")),
         counter(u.get("output_tokens")),
         counter(u.get("total_tokens")),
@@ -534,6 +550,31 @@ mod tests {
         assert_eq!(UsageLog::hashed(&base).prefix, UsageLog::hashed(&same_prefix).prefix, "the trailing message is not prefix");
         assert_ne!(UsageLog::hashed(&base).prefix, UsageLog::hashed(&request_body("other system", tools.clone(), "hi")).prefix);
         assert_ne!(UsageLog::hashed(&base).prefix, UsageLog::hashed(&request_body("sys", json!([{"type": "function", "name": "cat"}]), "hi")).prefix);
+    }
+
+    #[test]
+    fn an_append_only_sequence_links_the_prefix_to_the_previous_full_request() {
+        let body = |instructions: &str, tools: Value, items: Value| {
+            json!({"model": "gpt", "instructions": instructions, "tools": tools, "prompt_cache_key": "k", "input": items})
+        };
+        let tools = json!([{"type": "function", "name": "ls"}]);
+        let one = json!([{"role": "user", "content": [{"type": "input_text", "text": "one"}]}]);
+        let two = json!([
+            {"role": "user", "content": [{"type": "input_text", "text": "one"}]},
+            {"role": "user", "content": [{"type": "input_text", "text": "two"}]}
+        ]);
+        let first = UsageLog::hashed(&body("sys", tools.clone(), one));
+        let second = UsageLog::hashed(&body("sys", tools.clone(), two.clone()));
+        assert_eq!(second.prefix, first.full, "an append-only turn must start from the previous full request");
+        assert_ne!(second.prefix, second.full, "prefix must not include the trailing message");
+
+        let rewritten = json!([
+            {"role": "user", "content": [{"type": "input_text", "text": "ONE CHANGED"}]},
+            {"role": "user", "content": [{"type": "input_text", "text": "two"}]}
+        ]);
+        assert_ne!(UsageLog::hashed(&body("sys", tools.clone(), rewritten)).prefix, first.full, "a rewritten earlier item breaks the link");
+        assert_ne!(UsageLog::hashed(&body("other system", tools.clone(), two.clone())).prefix, first.full, "instructions changed");
+        assert_ne!(UsageLog::hashed(&body("sys", json!([{"type": "function", "name": "cat"}]), two)).prefix, first.full, "tools changed");
     }
 
     #[test]

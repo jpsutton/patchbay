@@ -63,6 +63,8 @@ pub const MESH: Surface = Surface { provider: "patchbay-mesh", source: "patchbay
 pub const MAX_TOOL_LABEL_CHARS: usize = 96;
 pub const MAX_SNIPPET_CHARS: usize = 220;
 pub const MAX_RECENT_ITEMS: usize = 5;
+/// Context fill a host may relay: each field is null or a non-negative number.
+const CONTEXT_FIELDS: [&str; 5] = ["contextUsed", "contextSize", "contextPercent", "autoCompactPercent", "contextAsOf"];
 const MAX_TRACKED_TOOL_CALLS: usize = 256;
 const MAX_STREAMING_RAW_CHARS: usize = 2048;
 
@@ -240,8 +242,10 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 pub fn envelope(state: &AppState, surface: Surface) -> anyhow::Result<Value> {
     let observed_at = crate::db::now_ms();
     let rows = state.db.list_code_sessions()?;
+    let fills = state.db.code_context_fills()?;
+    let team_states = crate::teams::session_team_states(state)?;
     let live = state.mesh.live();
-    let sessions: Vec<Value> = rows.iter().map(|s| record(state, &live, s, surface, observed_at)).collect();
+    let sessions: Vec<Value> = rows.iter().map(|s| record(state, &live, s, surface, observed_at, &fills, &team_states)).collect();
     Ok(json!({ "observed_at": observed_at, "provider": surface.provider, "sessions": sessions }))
 }
 
@@ -255,12 +259,14 @@ fn hosted_here(state: &AppState, s: &CodeSession) -> bool {
 pub fn hosted_records(state: &AppState) -> anyhow::Result<Value> {
     let observed_at = crate::db::now_ms();
     let live = state.mesh.live();
+    let fills = state.db.code_context_fills()?;
+    let team_states = crate::teams::session_team_states(state)?;
     let sessions: Vec<Value> = state
         .db
         .list_code_sessions()?
         .iter()
         .filter(|s| hosted_here(state, s))
-        .map(|s| record(state, &live, s, MESH, observed_at))
+        .map(|s| record(state, &live, s, MESH, observed_at, &fills, &team_states))
         .collect();
     let mut out = json!({ "sessions": sessions });
     strip_previews_over_cap(&mut out, MESH_PREVIEW_ENVELOPE_CAP_BYTES);
@@ -458,6 +464,7 @@ pub(crate) const HOST_WAIT: std::time::Duration = std::time::Duration::from_secs
 /// to know `session.status`) leaves its sessions `unknown` with no question.
 pub async fn mesh_envelope(state: &AppState) -> anyhow::Result<Value> {
     let rows = state.db.list_code_sessions()?;
+    let fills = state.db.code_context_fills()?;
     let mut by_host: HashMap<&str, Vec<&str>> = HashMap::new();
     for s in rows.iter().filter(|s| !hosted_here(state, s)) {
         by_host.entry(s.host_node.as_deref().unwrap_or_default()).or_default().push(&s.id);
@@ -477,10 +484,11 @@ pub async fn mesh_envelope(state: &AppState) -> anyhow::Result<Value> {
     }
     let observed_at = crate::db::now_ms();
     let live = state.mesh.live();
+    let team_states = crate::teams::session_team_states(state)?;
     let sessions: Vec<Value> = rows
         .iter()
         .map(|s| {
-            let rec = record(state, &live, s, MESH, observed_at);
+            let rec = record(state, &live, s, MESH, observed_at, &fills, &team_states);
             match from_host.get(&s.id) {
                 _ if hosted_here(state, s) => rec,
                 Some(host) => with_host_evidence(rec, host),
@@ -534,6 +542,13 @@ fn with_host_evidence(rec: Value, host: &Value) -> Value {
     let known = [NeedsYou, Stuck, Running, Done, Unknown];
     let Some(state) = host["state"].as_str().filter(|s| known.iter().any(|w| w.as_str() == *s)) else { return rec };
     rec["state"] = json!(state);
+    // The host's own context report wins; an older host that sends none keeps the synced row's
+    // value. A field that is neither null nor a non-negative number is not evidence: null it.
+    for k in CONTEXT_FIELDS {
+        if let Some(v) = host.get(k) {
+            rec[k] = if v.is_null() || v.is_u64() { v.clone() } else { Value::Null };
+        }
+    }
     if state == "stuck" {
         rec["stuck_reason"] = json!(host["stuck_reason"].as_str().map(sanitize_reason));
     }
@@ -579,10 +594,21 @@ fn with_host_evidence(rec: Value, host: &Value) -> Value {
 }
 
 /// One session's record, from affirmative evidence only (contract §3, §6).
-fn record(state: &AppState, live: &HashMap<String, Live>, s: &CodeSession, surface: Surface, observed_at: i64) -> Value {
+fn record(
+    state: &AppState,
+    live: &HashMap<String, Live>,
+    s: &CodeSession,
+    surface: Surface,
+    observed_at: i64,
+    fills: &HashMap<String, crate::usage::ContextFill>,
+    team_states: &HashMap<String, crate::db::SessionTeamState>,
+) -> Value {
     let ev = evidence(state, live, s);
     let (wire, stuck_reason) = state_of(&ev);
     let question = ev.question.as_ref().map(question_json);
+    let teams = team_states.get(&s.id).map(|t| {
+        json!({ "team_id": t.team_id, "team_name": t.team_name, "seat": t.seat, "role": t.role })
+    });
     let navigation_target_uri = if surface.can_focus { crate::deep_link::session_uri(&s.id) } else { None };
     let can_focus = navigation_target_uri.is_some();
     let mut rec = json!({
@@ -613,8 +639,15 @@ fn record(state: &AppState, live: &HashMap<String, Live>, s: &CodeSession, surfa
         "navigation_target_id": s.id,
         "navigation_target_uri": navigation_target_uri.as_deref(),
         "capabilities": { "can_focus": can_focus, "can_answer": false, "answer_type": "none" },
-        "teams": null,
+        "teams": teams,
     });
+    // Context fill is durable (saved usage_json, synced), so it is reported for every row;
+    // a session the agent never reported for carries nulls, never zeros.
+    fills
+        .get(&s.id)
+        .cloned()
+        .unwrap_or_default()
+        .insert_into(rec.as_object_mut().expect("record is an object"));
     if let Some(preview) = state.session_status.preview_for(&s.id, wire)
         && let Ok(val) = serde_json::to_value(preview)
         && let Some(obj) = rec.as_object_mut()
@@ -1574,7 +1607,11 @@ mod tests {
     const FIXTURE: &str = include_str!("../tests/fixtures/daemon_sessions_golden_synthetic.json");
 
     fn state() -> (AppState, crate::test_support::TestDir) {
-        let dir = crate::test_support::short_dir("sessions-api");
+        state_named("sessions-api")
+    }
+
+    fn state_named(name: &str) -> (AppState, crate::test_support::TestDir) {
+        let dir = crate::test_support::short_dir(name);
         std::fs::create_dir_all(&dir).unwrap();
         let db = Arc::new(crate::db::Db::open(&dir.join("db.sqlite")).unwrap());
         let mesh = crate::mesh::Mesh::new(db.clone(), dir.to_path_buf(), Arc::new(crate::mesh::keys::MemKeyStore::default())).unwrap();
@@ -1963,15 +2000,187 @@ mod tests {
         assert!(docs.contains("double-booked by design"), "the port conflict must stay documented");
     }
 
+    // ---- per-session Teams state (pb-20261110-19) ----
+
+    /// Send everything `from` has that `to` lacks (the mesh sync test loop, via the public API).
+    fn sync_db(from: &crate::db::Db, to: &crate::db::Db) {
+        use crate::mesh::sync::{apply, merge, ops_since, record_upto, version_vector};
+        let mut vv = to.with_conn(|c| version_vector(c)).unwrap();
+        loop {
+            let b = from.with_conn(|c| ops_since(c, &vv, 12)).unwrap();
+            merge(&mut vv, &b.upto);
+            to.with_conn(|c| apply(c, &b.ops, &())).unwrap();
+            to.with_conn(|c| record_upto(c, &b.upto)).unwrap();
+            if !b.more {
+                break;
+            }
+        }
+    }
+
+    async fn attach_team(s: &AppState, proj: &std::path::Path, slug: &str, session_id: &str, seat: &str) -> String {
+        let team = crate::teams::create_team(
+            s,
+            serde_json::from_value(json!({
+                "templateId": "builtin-triage-desk", "slug": slug, "cwd": proj.to_string_lossy(),
+                "exportDir": proj.parent().unwrap().join("out").to_string_lossy(),
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        crate::teams::team_attach(s, team.id.clone(), session_id.to_owned(), seat.into()).await.unwrap();
+        team.id
+    }
+
+    #[tokio::test]
+    async fn a_sessions_teams_field_is_its_own_team_and_seat() {
+        let (s, dir) = state();
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let a = s.db.create_code_session(proj.to_str().unwrap(), None, "patchbay", "default").unwrap();
+        let b = s.db.create_code_session(proj.to_str().unwrap(), None, "patchbay", "default").unwrap();
+        let plain = s.db.create_code_session(proj.to_str().unwrap(), None, "patchbay", "default").unwrap();
+        let alpha = attach_team(&s, &proj, "alpha", &a.id, "coordinator").await;
+        let beta = attach_team(&s, &proj, "beta", &b.id, "advisor").await;
+
+        let env = envelope(&s, APP).unwrap();
+        let rec = |id: &str| env["sessions"].as_array().unwrap().iter().find(|r| r["id"] == id).cloned().unwrap();
+        assert_eq!(
+            rec(&a.id)["teams"],
+            json!({ "team_id": alpha, "team_name": "alpha", "seat": "coordinator", "role": "Coordinator" })
+        );
+        assert_eq!(
+            rec(&b.id)["teams"],
+            json!({ "team_id": beta, "team_name": "beta", "seat": "advisor", "role": "Advisor" })
+        );
+        assert_ne!(rec(&a.id)["teams"], rec(&b.id)["teams"], "two sessions on different teams report differently");
+        assert!(rec(&plain.id)["teams"].is_null(), "a non-team session reports null, never a made-up value");
+        s.db.release_files();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_remote_sessions_teams_state_comes_from_the_synced_row_and_never_fabricates() {
+        let (a, da) = state_named("sessions-api-a");
+        let (b, db) = state_named("sessions-api-b");
+        let proj = da.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let session = a.db.create_code_session(proj.to_str().unwrap(), None, "patchbay", "default").unwrap();
+        let team = attach_team(&a, &proj, "alpha", &session.id, "coordinator").await;
+
+        sync_db(&a.db, &b.db);
+        assert!(!b.data_dir.join("teams.db").exists(), "B knows nothing from a local teams.db");
+        let env = envelope(&b, APP).unwrap();
+        let r = env["sessions"].as_array().unwrap().iter().find(|r| r["id"] == session.id).cloned().unwrap();
+        assert_eq!(r["teams"], json!({ "team_id": team, "team_name": "alpha", "seat": "coordinator", "role": "Coordinator" }));
+
+        // An older host sends no such row: null, not a made-up value.
+        b.db.with_conn(|c| c.execute("DELETE FROM session_team_state", []).unwrap());
+        let env = envelope(&b, APP).unwrap();
+        let r = env["sessions"].as_array().unwrap().iter().find(|r| r["id"] == session.id).cloned().unwrap();
+        assert!(r["teams"].is_null());
+        a.db.release_files();
+        b.db.release_files();
+        let _ = std::fs::remove_dir_all(&da);
+        let _ = std::fs::remove_dir_all(&db);
+    }
+
+    #[tokio::test]
+    async fn a_local_membership_change_keeps_a_peers_synced_teams_row() {
+        let (a, da) = state_named("sessions-api-c");
+        let (b, db) = state_named("sessions-api-d");
+        let proj_a = da.join("proj");
+        let proj_b = db.join("proj");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        let sa = a.db.create_code_session(proj_a.to_str().unwrap(), None, "patchbay", "default").unwrap();
+        let team_a = attach_team(&a, &proj_a, "alpha", &sa.id, "coordinator").await;
+
+        // A's row reaches B, which hosts nothing of A's.
+        sync_db(&a.db, &b.db);
+        // B is a team host too: its own membership change must not wipe A's synced row.
+        let sb = b.db.create_code_session(proj_b.to_str().unwrap(), None, "patchbay", "default").unwrap();
+        let team_b = attach_team(&b, &proj_b, "beta", &sb.id, "advisor").await;
+        // A peer's already-recorded ops are not resent, so the row must have survived locally.
+        sync_db(&a.db, &b.db);
+
+        let env = envelope(&b, APP).unwrap();
+        let rec = |id: &str| env["sessions"].as_array().unwrap().iter().find(|r| r["id"] == id).cloned().unwrap();
+        assert_eq!(rec(&sa.id)["teams"]["team_id"], json!(team_a), "A's synced row survived B's local publish");
+        assert_eq!(rec(&sa.id)["teams"]["seat"], json!("coordinator"));
+        assert_eq!(rec(&sb.id)["teams"]["team_id"], json!(team_b), "B's own row is reported");
+        a.db.release_files();
+        b.db.release_files();
+        let _ = std::fs::remove_dir_all(&da);
+        let _ = std::fs::remove_dir_all(&db);
+    }
+
+    #[tokio::test]
+    async fn a_moved_membership_never_blocks_the_next_local_publish() {
+        let (s, dir) = state_named("sessions-api-e");
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let moved = s.db.create_code_session(proj.to_str().unwrap(), None, "patchbay", "default").unwrap();
+        attach_team(&s, &proj, "alpha", &moved.id, "coordinator").await;
+        // The session moves to another host; its teams.db membership stays here (nothing detaches it).
+        s.db.set_code_session_host(&moved.id, "another-node", proj.to_str().unwrap(), None).unwrap();
+        // What the new host published for it.
+        s.db.with_conn(|c| {
+            c.execute(
+                "UPDATE session_team_state SET team_id = 'new-host-team', team_name = 'gamma', seat = 'advisor', role = 'Advisor' \
+                 WHERE session_id = ?1",
+                [&moved.id],
+            )
+            .unwrap()
+        });
+        let other = s.db.create_code_session(proj.to_str().unwrap(), None, "patchbay", "default").unwrap();
+        let other_team = attach_team(&s, &proj, "beta", &other.id, "advisor").await;
+        let rows = s.db.session_team_states().unwrap();
+        let m = rows.get(&moved.id).unwrap();
+        assert_eq!((m.team_id.as_str(), m.seat.as_str()), ("new-host-team", "advisor"), "the new host's row is not overwritten");
+        assert_eq!(rows.get(&other.id).map(|t| t.team_id.as_str()), Some(other_team.as_str()));
+        s.db.release_files();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_unattributable_teams_row_survives_a_local_publish() {
+        let (s, dir) = state_named("sessions-api-f");
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let orphan = s.db.create_code_session(proj.to_str().unwrap(), None, "patchbay", "default").unwrap();
+        // A row with no host and no local teams.db membership: only the DELETE could remove it.
+        s.db.with_conn(|c| {
+            c.execute("UPDATE code_sessions SET host_node = NULL WHERE id = ?1", [&orphan.id]).unwrap();
+            c.execute(
+                "INSERT INTO session_team_state(session_id, team_id, team_name, seat, role, updated_at) \
+                 VALUES (?1, 'remote-team', 'gamma', 'advisor', 'Advisor', 0)",
+                [&orphan.id],
+            )
+            .unwrap()
+        });
+        let other = s.db.create_code_session(proj.to_str().unwrap(), None, "patchbay", "default").unwrap();
+        attach_team(&s, &proj, "beta", &other.id, "advisor").await;
+        let rows = s.db.session_team_states().unwrap();
+        assert_eq!(rows.get(&orphan.id).map(|t| t.team_id.as_str()), Some("remote-team"), "a row that cannot be attributed is never deleted");
+        s.db.release_files();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // ---- golden fixture shape (acceptance input 2) ----
 
     #[tokio::test]
     async fn the_response_matches_the_golden_fixture_shape() {
         let (s, dir) = state();
         // A real row, so per-record shape is exercised.
-        s.db
+        let row = s.db
             .create_code_session(std::env::temp_dir().to_str().unwrap(), None, "patchbay", "default")
             .expect("session row");
+        // With a reported context fill, so the fixture's number shapes are checked too.
+        let mut u = crate::usage::CodeUsageState::default();
+        u.apply_context(&json!({ "used": 1200, "size": 200000, "_meta": { "autoCompactPercent": 85 } }));
+        u.context_at = Some(1731278695000);
+        s.db.set_code_usage(&row.id, &u).unwrap();
         let token = crate::web_token::load_token(&dir, false).unwrap();
         let res = router(s.clone(), token.clone(), DAEMON)
             .oneshot(get(Some(&token), "/api/v1/sessions"))
@@ -2167,6 +2376,73 @@ mod tests {
             let r = with_host_evidence(base(), &bad);
             assert_eq!((&r["state"], &r["question"]), (&json!("unknown"), &Value::Null), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn context_fill_is_reported_per_session_and_unknown_stays_null() {
+        let (s, dir) = state();
+        let reported = s.db.create_code_session("/tmp/a", None, "grok", "default").unwrap();
+        let mut u = crate::usage::CodeUsageState::default();
+        u.apply_context(&json!({ "used": 250, "size": 1000, "_meta": { "autoCompactPercent": 85 } }));
+        s.db.set_code_usage(&reported.id, &u).unwrap();
+        // Cursor emits no usage_update: nothing was ever reported.
+        let quiet = s.db.create_code_session("/tmp/b", None, "cursor", "default").unwrap();
+        let zero = s.db.create_code_session("/tmp/c", None, "grok", "default").unwrap();
+        s.db.set_code_usage(
+            &zero.id,
+            &crate::usage::CodeUsageState { context_tokens: Some(0), context_window: Some(1000), ..Default::default() },
+        )
+        .unwrap();
+
+        let token = crate::web_token::load_token(&dir, false).unwrap();
+        let res = router(s.clone(), token.clone(), DAEMON).oneshot(get(Some(&token), "/api/v1/sessions")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        let by = |id: &str| body["sessions"].as_array().unwrap().iter().find(|r| r["id"] == id).cloned().unwrap();
+
+        let r = by(&reported.id);
+        assert_eq!(
+            (r["contextUsed"].clone(), r["contextSize"].clone(), r["contextPercent"].clone(), r["autoCompactPercent"].clone()),
+            (json!(250), json!(1000), json!(25), json!(85)),
+            "{r}"
+        );
+        assert!(r["contextAsOf"].is_u64(), "the last report's time: {r}");
+
+        let r = by(&quiet.id);
+        for k in ["contextUsed", "contextSize", "contextPercent", "autoCompactPercent", "contextAsOf"] {
+            assert!(r[k].is_null(), "{k} must be null, not 0, when never reported: {r}");
+        }
+
+        let r = by(&zero.id);
+        assert_eq!((r["contextUsed"].clone(), r["contextPercent"].clone()), (json!(0), json!(0)), "a reported zero is 0, not null");
+        s.db.release_files();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hosts_context_fill_wins_and_junk_is_not_evidence() {
+        let base = || json!({
+            "id": "s1", "title": "mine", "source": "patchbay_mesh_gateway", "state": "done", "question": null,
+            "stuck_reason": null, "last_activity_at": 5, "navigation_target_uri": null,
+            "observation_freshness": { "basis": "sqlite_poll", "observed_at": 1 },
+            "field_provenance": { "state": "unknown" },
+            "capabilities": { "can_focus": false, "can_answer": false, "answer_type": "none" },
+            "contextUsed": 10, "contextSize": 100, "contextPercent": 10, "autoCompactPercent": 85, "contextAsOf": 5
+        });
+        // The host's own, newer report wins.
+        let host = json!({
+            "state": "running", "contextUsed": 90, "contextSize": 100, "contextPercent": 90,
+            "autoCompactPercent": null, "contextAsOf": 9
+        });
+        let r = with_host_evidence(base(), &host);
+        assert_eq!((r["contextUsed"].clone(), r["contextPercent"].clone(), r["contextAsOf"].clone()), (json!(90), json!(90), json!(9)));
+        assert!(r["autoCompactPercent"].is_null(), "an explicit null from the host clears the synced value");
+        // An older host sends none: the synced row's own value stands.
+        let r = with_host_evidence(base(), &json!({ "state": "running" }));
+        assert_eq!(r["contextUsed"], 10);
+        // A nonsense answer is not evidence.
+        let r = with_host_evidence(base(), &json!({ "state": "running", "contextUsed": "lots", "contextSize": -1 }));
+        assert!(r["contextUsed"].is_null() && r["contextSize"].is_null(), "{r}");
     }
 
     /// Size report for the observer reply cap (scratch fixtures only): the wire size of

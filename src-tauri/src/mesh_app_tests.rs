@@ -4708,6 +4708,44 @@ async fn an_agent_creates_a_session_within_its_limits() {
     assert!(err.to_string().contains("at most"), "{err}");
 }
 
+/// pb-20261111-69: list_agent_sessions reports each session's own context fill; a session
+/// that never reported carries nulls, never zeros.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_agent_sessions_reports_each_sessions_own_context_fill() {
+    let a = node("alpha-context-fill");
+    let source = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "grok", "default").unwrap();
+    let _rx = a.state.code.attach_test_agent(&source.id);
+    let mut u = crate::usage::CodeUsageState::default();
+    u.apply_context(&json!({ "used": 250, "size": 1000, "_meta": { "autoCompactPercent": 85 } }));
+    a.state.db.set_code_usage(&source.id, &u).unwrap();
+
+    // Hosted on another computer: the value is the one saved from there (synced here), not ours.
+    let remote = a.state.db.create_code_session("/elsewhere", None, "grok", "default").unwrap();
+    a.state.db.set_code_session_host(&remote.id, "other-node", "/elsewhere", None).unwrap();
+    let mut ru = crate::usage::CodeUsageState::default();
+    ru.apply_context(&json!({ "used": 900, "size": 1000 }));
+    a.state.db.set_code_usage(&remote.id, &ru).unwrap();
+
+    // Cursor emits no usage_update: never reported.
+    let quiet = a.state.db.create_code_session("/quiet", None, "cursor", "default").unwrap();
+
+    let listed = list_agent_sessions(&a.state, &source.id).unwrap();
+    let by = |id: &str| listed.as_array().unwrap().iter().find(|s| s["sessionId"] == id).cloned().unwrap();
+    let me = by(&source.id);
+    assert_eq!(
+        (me["contextUsed"].clone(), me["contextSize"].clone(), me["contextPercent"].clone(), me["autoCompactPercent"].clone()),
+        (json!(250), json!(1000), json!(25), json!(85))
+    );
+    assert!(me["contextAsOf"].is_u64(), "the last report's time");
+    let r = by(&remote.id);
+    assert_eq!((r["contextUsed"].clone(), r["contextPercent"].clone()), (json!(900), json!(90)), "the remote session's own value");
+    assert!(r["activity"].is_null(), "activity stays host-only");
+    let q = by(&quiet.id);
+    for k in ["contextUsed", "contextSize", "contextPercent", "autoCompactPercent", "contextAsOf"] {
+        assert!(q[k].is_null(), "{k} must be null, not 0, when never reported: {q}");
+    }
+}
+
 /// pb-20261107-12: only LIVE children count toward the creator's cap: not archived, not deleted, agent
 /// running. A stopped child frees its slot and counts again when it is restarted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
