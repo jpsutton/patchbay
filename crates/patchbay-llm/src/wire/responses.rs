@@ -321,6 +321,8 @@ pub(crate) struct UsageLog {
     key: Option<String>,
     prefix: Option<String>,
     full: Option<String>,
+    items: Option<usize>,
+    item_hashes: Option<String>,
 }
 
 impl UsageLog {
@@ -338,13 +340,28 @@ impl UsageLog {
     }
 
     fn hashed(body: &Value) -> Self {
+        let input = body.get("input").and_then(Value::as_array);
         Self {
             enabled: true,
             key: body.get("prompt_cache_key").and_then(Value::as_str).map(hash12),
             prefix: Some(hash12(&prefix_material(body))),
             full: Some(hash12(&full_material(body))),
+            items: input.map(Vec::len),
+            item_hashes: input.map(|items| item_hashes(items)),
         }
     }
+}
+
+/// Most input items whose hash one line carries; the rest is elided.
+const ITEM_HASH_CAP: usize = 64;
+
+/// One 12-hex hash per input item, in order, capped so a huge conversation cannot bloat the line.
+fn item_hashes(items: &[Value]) -> String {
+    let mut out: Vec<String> = items.iter().take(ITEM_HASH_CAP).map(|i| hash12(&i.to_string())).collect();
+    if items.len() > ITEM_HASH_CAP {
+        out.push("...".to_owned());
+    }
+    out.join(",")
 }
 
 /// 12 hex characters of a stable 64-bit hash. The input is a session id, never a credential, and the
@@ -418,11 +435,13 @@ pub(crate) fn usage_log_line(u: &Value, log: &UsageLog) -> Option<String> {
         ),
     };
     Some(format!(
-        "usage: seq={} prompt_cache_key_hash={} prefix_hash={} full_hash={} input_tokens={} output_tokens={} total_tokens={} {details}",
+        "usage: seq={} prompt_cache_key_hash={} prefix_hash={} full_hash={} items={} item_hashes={} input_tokens={} output_tokens={} total_tokens={} {details}",
         next_seq(),
         log.key.as_deref().unwrap_or("absent"),
         log.prefix.as_deref().unwrap_or("absent"),
         log.full.as_deref().unwrap_or("absent"),
+        log.items.map_or_else(|| "absent".to_owned(), |n| n.to_string()),
+        log.item_hashes.as_deref().unwrap_or("absent"),
         counter(u.get("input_tokens")),
         counter(u.get("output_tokens")),
         counter(u.get("total_tokens")),
@@ -575,6 +594,38 @@ mod tests {
         assert_ne!(UsageLog::hashed(&body("sys", tools.clone(), rewritten)).prefix, first.full, "a rewritten earlier item breaks the link");
         assert_ne!(UsageLog::hashed(&body("other system", tools.clone(), two.clone())).prefix, first.full, "instructions changed");
         assert_ne!(UsageLog::hashed(&body("sys", json!([{"type": "function", "name": "cat"}]), two)).prefix, first.full, "tools changed");
+    }
+
+    #[test]
+    fn item_hashes_are_per_item_and_survive_appends() {
+        let body = |items: Value| json!({"model": "gpt", "instructions": "s", "tools": [], "input": items});
+        let a = json!({"role": "user", "content": [{"type": "input_text", "text": "SUPER-SECRET-ITEM-TEXT"}]});
+        let b = json!({"role": "assistant", "content": [{"type": "output_text", "text": "answer"}]});
+        let c = json!({"role": "user", "content": [{"type": "input_text", "text": "next"}]});
+        let hashes = |l: &UsageLog| l.item_hashes.clone().unwrap().split(',').map(str::to_owned).collect::<Vec<_>>();
+
+        let one = UsageLog::hashed(&body(json!([a.clone(), b.clone()])));
+        let two = UsageLog::hashed(&body(json!([a, b.clone(), c])));
+        assert_eq!(hashes(&one), hashes(&two)[..2], "appending leaves earlier hashes identical");
+        assert_eq!((one.items, two.items), (Some(2), Some(3)));
+
+        let changed = json!({"role": "user", "content": [{"type": "input_text", "text": "CHANGED"}]});
+        let rewritten = UsageLog::hashed(&body(json!([changed, b])));
+        assert_ne!(hashes(&rewritten)[0], hashes(&one)[0], "a changed item changes its hash");
+        assert_eq!(hashes(&rewritten)[1], hashes(&one)[1], "and only its own");
+
+        let line = usage_log_line(&json!({"input_tokens": 1}), &one).unwrap();
+        assert!(!line.contains("SUPER-SECRET-ITEM-TEXT"), "{line}");
+    }
+
+    #[test]
+    fn item_hashes_are_capped() {
+        let items: Vec<Value> = (0..ITEM_HASH_CAP + 5).map(|i| json!({"role": "user", "content": i})).collect();
+        let log = UsageLog::hashed(&json!({"model": "m", "input": items}));
+        assert_eq!(log.items, Some(ITEM_HASH_CAP + 5));
+        let hashes = log.item_hashes.unwrap();
+        assert!(hashes.ends_with(",..."), "{hashes}");
+        assert_eq!(hashes.split(',').filter(|h| *h != "...").count(), ITEM_HASH_CAP);
     }
 
     #[test]
