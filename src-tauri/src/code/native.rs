@@ -188,12 +188,12 @@ impl Host for AppHost {
     }
 }
 
-/// The preferences' Claude Code switches in the form the agent takes.
 /// Minutes idle before parking: unset = the agent's default, capped at a week; 0 = never.
 fn park_minutes(pref: Option<u32>) -> u32 {
     pref.map_or(Settings::default().mcp_park_minutes, |n| n.min(10_080))
 }
 
+/// The preferences' Claude Code switches in the form the agent takes.
 fn agent_claude_config(c: crate::prefs::ClaudeConfig, team_worker: bool) -> ClaudeConfig {
     ClaudeConfig {
         skills: c.skills && !team_worker,
