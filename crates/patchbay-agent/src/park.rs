@@ -51,8 +51,12 @@ pub(crate) fn should_park(busy: bool, subagents: usize, shells: bool, parked: bo
 
 /// Park now if `should_park`. Returns whether it did.
 pub(crate) async fn try_park(s: &Session) -> bool {
+    let limit = s.host.settings().mcp_park_minutes;
+    if limit == 0 {
+        return false;
+    }
     let mut set = s.mcp.lock().await;
-    // Checked under the lock: a turn sets `busy` before it asks `unpark` for this lock.
+    // Checked under the lock: a turn sets `busy` before its task asks `unpark` for this lock.
     let idle = s.idle_since.lock().unwrap().elapsed();
     let ok = should_park(
         s.busy.load(Ordering::SeqCst),
@@ -61,10 +65,12 @@ pub(crate) async fn try_park(s: &Session) -> bool {
         s.mcp_parked.load(Ordering::SeqCst),
         s.mcp_cfg.lock().unwrap().is_some(),
         idle,
-        s.host.settings().mcp_park_minutes,
+        limit,
     );
     if ok {
-        *set = Arc::new(McpSet::default());
+        // A finished subagent still holds this set (its session and tool list), so dropping our
+        // reference would not stop the servers.
+        std::mem::replace(&mut *set, Arc::new(McpSet::default())).shutdown();
         s.mcp_parked.store(true, Ordering::SeqCst);
         tracing::info!(session = %s.id, idle_secs = idle.as_secs(), "parked idle MCP servers");
     }
@@ -154,6 +160,8 @@ for line in sys.stdin:
         let alive = |p: i32| unsafe { libc::kill(p, 0) == 0 };
         assert!(alive(pid));
 
+        // A finished subagent keeps a reference to the set; parking must still stop the servers.
+        let _child = s.child(dir.to_path_buf(), "c:".into(), Vec::new(), crate::session::Mode::Default).await;
         let old = std::time::Instant::now() - Duration::from_secs(16 * 60);
         *s.idle_since.lock().unwrap() = old;
         s.busy.store(true, Ordering::SeqCst);

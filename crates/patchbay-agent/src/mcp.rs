@@ -116,8 +116,8 @@ fn status_parts(status: &std::io::Result<std::process::ExitStatus>) -> (Option<i
 }
 
 enum Conn {
-    /// `_kill`: dropping the server drops this sender, which tells the reaper task to kill the child.
-    Stdio { peer: Peer, _kill: tokio::sync::oneshot::Sender<()> },
+    /// `kill`: dropping the server (or `McpServer::stop`) drops this sender, which tells the reaper task to kill the child.
+    Stdio { peer: Peer, kill: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>> },
     Http { http: reqwest::Client, url: String, headers: Vec<(String, String)>, session: Mutex<Option<String>> },
 }
 
@@ -143,6 +143,14 @@ fn pairs(v: &Value) -> Vec<(String, String)> {
 }
 
 impl McpServer {
+    /// Kill a stdio child now, even while something still holds this server (a finished
+    /// subagent's tool list). Later calls through it fail.
+    fn stop(&self) {
+        if let Conn::Stdio { kill, .. } = &self.conn {
+            kill.lock().unwrap().take();
+        }
+    }
+
     async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
         match &self.conn {
             Conn::Stdio { peer, .. } => peer.request(method, params).await.map_err(|e| e.to_string()),
@@ -374,7 +382,7 @@ async fn connect_one(cfg: &Value, observer: Option<McpObserver>) -> Result<McpSe
                     });
                 }
             });
-            Conn::Stdio { peer, _kill: kill_tx }
+            Conn::Stdio { peer, kill: std::sync::Mutex::new(Some(kill_tx)) }
         }
     };
     let server = McpServer { name, conn };
@@ -416,6 +424,11 @@ impl McpSet {
             }
         }
         set
+    }
+
+    /// Stop every stdio server in the set, whoever still holds a reference to it.
+    pub fn shutdown(&self) {
+        self.servers.iter().for_each(|s| s.stop());
     }
 
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {

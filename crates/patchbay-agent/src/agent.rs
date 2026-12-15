@@ -499,12 +499,16 @@ impl Agent {
         let token = CancellationToken::new();
         *s.cancel.lock().unwrap() = Some(token.clone());
         s.steer.lock().unwrap().open = true;
-        crate::park::unpark(&s).await;
         // The turn is its own task so a stop can abort it even when it ignores cancellation.
         let prompt = params["prompt"].clone();
         let turn = tokio::spawn({
             let s = s.clone();
-            async move { turn::run_turn(s, &prompt, token).await }
+            // Inside the task so a stop can abort a restart of the servers, and `busy` still
+            // clears through the normal path below.
+            async move {
+                crate::park::unpark(&s).await;
+                turn::run_turn(s, &prompt, token).await
+            }
         });
         *s.turn.lock().unwrap() = Some(turn.abort_handle());
         let result = match turn.await {
