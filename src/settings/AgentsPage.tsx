@@ -538,7 +538,7 @@ function ClaudeSetup({ label }: { label: string }) {
 function EngineSettings() {
   const engine = useStore((s) => s.prefs.agentEngine);
   const update = useStore((s) => s.updatePrefs);
-  const min = (key: NumberKey) => (key === "requestRetries" ? 0 : key === "repeatCallLimit" ? 2 : 1);
+  const min = (key: NumberKey) => (key === "requestRetries" ? 0 : key === "repeatCallLimit" ? 2 : key === "mcpParkMinutes" ? 0 : 1);
   const field = (key: NumberKey, label: string, hint: string, def: number | string, max: number, blank = String(def)) => (
     <Row key={key} label={label} hint={`${hint} Blank = ${blank}.`}>
       <Deferred
@@ -591,6 +591,13 @@ function EngineSettings() {
         "Stop a turn after this many identical tool calls in a row (same tool, same input), with a warning one call earlier. Helps small models that loop.",
         "off",
         1000,
+      )}
+      {field(
+        "mcpParkMinutes",
+        "Park idle MCP servers (min)",
+        "Stop a session's MCP servers after it has been idle this long; the next turn starts them again (a few seconds). Each session holds about 11 processes and 22 pipes. 0 = never.",
+        15,
+        10080,
       )}
       <Row
         label="Stable prompt prefix"

@@ -245,6 +245,7 @@ commands! {
     antigravity_plan_limits();
     antigravity_plan_watching(open);
     session_plan_usage(id);
+    pipe_pressure();
     wire_log_status();
     wire_log_set(on);
     wire_log_frames(session, last);

@@ -128,6 +128,9 @@ pub struct Settings {
     /// End a turn whose model makes the same tool call (same tool, same input) this many times in
     /// a row, after a warning one call earlier. `None` = never.
     pub repeat_call_limit: Option<usize>,
+    /// Drop a session's MCP servers after this many idle minutes (rebuilt by its next turn).
+    /// 0 = never. Each set holds ~11 processes and ~22 pipes.
+    pub mcp_park_minutes: u32,
 }
 
 impl Default for Settings {
@@ -142,6 +145,7 @@ impl Default for Settings {
             claude: ClaudeConfig::default(),
             stable_prefix: false,
             repeat_call_limit: None,
+            mcp_park_minutes: 15,
         }
     }
 }

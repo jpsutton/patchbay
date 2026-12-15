@@ -2307,6 +2307,8 @@ export function install() {
           return fakeWireStatus();
         case "wire_log_frames":
           return fakeWire.frames.slice(-((a.last as number | null) ?? fakeWire.frames.length));
+        case "pipe_pressure":
+          return { appPipes: 992, probeBytes: 512, warning: "Pipe memory is running low: Patchbay holds 992 pipes (warning at 600); a new pipe holds only 512 bytes (normal: 16-64 KB). Child processes may block; stop idle sessions." };
         case "wire_log_clear":
           fakeWire.frames = [];
           return fakeWireStatus();

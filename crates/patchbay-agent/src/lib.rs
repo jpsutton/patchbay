@@ -13,6 +13,7 @@ mod goal;
 mod history;
 mod host;
 mod mcp;
+mod park;
 pub use mcp::{McpChildEvent, McpChildInfo, McpObserver, McpSet, RETRY_AFTER_META, SpawnGate, set_child_registry, set_observer, set_spawn_gate, sweep_child_registry};
 #[cfg(unix)]
 mod mcp_children;
