@@ -34,12 +34,14 @@ pub(crate) async fn unpark(s: &Session) {
         return;
     }
     let cfg = s.mcp_cfg.lock().unwrap().clone().unwrap_or(Value::Null);
+    let started = std::time::Instant::now();
     let fresh = McpSet::connect(&cfg).await;
     for p in &fresh.problems {
         s.text_chunk("agent_thought_chunk", &format!("MCP server unavailable: {p}\n"));
     }
     *set = Arc::new(fresh);
     s.mcp_parked.store(false, Ordering::SeqCst);
+    tracing::info!(session = %s.id, ms = started.elapsed().as_millis() as u64, "MCP servers restarted for a new turn");
 }
 
 /// Idle long enough and nothing running that uses the servers.
@@ -64,6 +66,7 @@ pub(crate) async fn try_park(s: &Session) -> bool {
     if ok {
         *set = Arc::new(McpSet::default());
         s.mcp_parked.store(true, Ordering::SeqCst);
+        tracing::info!(session = %s.id, idle_secs = idle.as_secs(), "parked idle MCP servers");
     }
     ok
 }
