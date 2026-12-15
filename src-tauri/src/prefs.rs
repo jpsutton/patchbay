@@ -193,6 +193,8 @@ pub struct AgentEngine {
     /// Stop a turn whose model repeats the same tool call (same tool, same input) this many times
     /// in a row; it gets a warning one call earlier. `None` = off.
     pub repeat_call_limit: Option<u32>,
+    /// Drop an idle session's MCP servers after this many minutes (default 15, 0 = never).
+    pub mcp_park_minutes: Option<u32>,
     /// Keep the start of every request the same for the whole session, so a local server's prompt
     /// cache keeps matching: the date stays the session's first, and plan mode keeps every tool
     /// listed (refusing the ones that change things) and says so in the conversation instead of

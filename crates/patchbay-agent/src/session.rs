@@ -110,6 +110,12 @@ pub struct Session {
     pub extra_usage: Mutex<Totals>,
     pub shells: shell::Registry,
     pub mcp: tokio::sync::Mutex<Arc<McpSet>>,
+    /// The `mcpServers` list `mcp` was built from, so a parked set can be rebuilt. `None` = no servers.
+    pub mcp_cfg: Mutex<Option<Value>>,
+    /// `mcp` was dropped for idleness and is rebuilt by the next turn.
+    pub mcp_parked: AtomicBool,
+    /// When the last turn ended (or the session started): the idle clock for parking.
+    pub idle_since: Mutex<std::time::Instant>,
     pub store: Store,
     /// Subagents this session started.
     pub agents: crate::subagent::Agents,
@@ -195,6 +201,9 @@ impl Session {
             extra_usage: Mutex::default(),
             shells: shell::Registry::default(),
             mcp: tokio::sync::Mutex::new(Arc::new(McpSet::default())),
+            mcp_cfg: Mutex::new(None),
+            mcp_parked: AtomicBool::new(false),
+            idle_since: Mutex::new(std::time::Instant::now()),
             store,
             agents: Default::default(),
             live: Default::default(),
@@ -363,6 +372,9 @@ impl Session {
             extra_usage: Mutex::default(),
             shells: shell::Registry::default(),
             mcp: tokio::sync::Mutex::new(self.mcp.lock().await.clone()),
+            mcp_cfg: Mutex::new(None),
+            mcp_parked: AtomicBool::new(false),
+            idle_since: Mutex::new(std::time::Instant::now()),
             store: Store::at(crate::store::subagents_dir(&self.host.data_dir(), &self.id).join(format!("{}.jsonl", prefix.trim_end_matches(':')))),
             agents: Default::default(),
             live: Default::default(),

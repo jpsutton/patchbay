@@ -11,7 +11,6 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
 
 use crate::host::Host;
-use crate::mcp::McpSet;
 use crate::rpc::{self, Incoming, Peer, RpcError};
 use crate::session::{self, Mode, Session};
 use crate::turn;
@@ -412,7 +411,7 @@ impl Agent {
 
     /// Connect the MCP servers the client passed and the ones in the user's Claude Code setup
     /// (the client's win on a name clash). Call after `start_claude`.
-    async fn attach_mcp(&self, s: &Session, params: &Value) {
+    async fn attach_mcp(&self, s: &Arc<Session>, params: &Value) {
         let mut servers: Vec<Value> = params["mcpServers"].as_array().cloned().unwrap_or_default();
         for e in &s.claude().mcp {
             if !servers.iter().any(|v| v["name"] == e.name.as_str()) {
@@ -422,11 +421,9 @@ impl Agent {
         if servers.is_empty() {
             return;
         }
-        let set = McpSet::connect(&Value::Array(servers)).await;
-        for p in &set.problems {
-            s.text_chunk("agent_thought_chunk", &format!("MCP server unavailable: {p}\n"));
-        }
-        *s.mcp.lock().await = Arc::new(set);
+        *s.mcp_cfg.lock().unwrap() = Some(Value::Array(servers));
+        crate::park::connect(s).await;
+        crate::park::spawn_parker(s);
     }
 
     async fn new_session(&self, params: &Value) -> Result<Value, RpcError> {
@@ -502,6 +499,7 @@ impl Agent {
         let token = CancellationToken::new();
         *s.cancel.lock().unwrap() = Some(token.clone());
         s.steer.lock().unwrap().open = true;
+        crate::park::unpark(&s).await;
         // The turn is its own task so a stop can abort it even when it ignores cancellation.
         let prompt = params["prompt"].clone();
         let turn = tokio::spawn({
@@ -526,6 +524,7 @@ impl Agent {
             s.state.lock().await.messages.push(msg);
         }
         *s.cancel.lock().unwrap() = None;
+        *s.idle_since.lock().unwrap() = std::time::Instant::now();
         s.busy.store(false, Ordering::SeqCst);
         match result {
             Ok(r) => Ok(json!({

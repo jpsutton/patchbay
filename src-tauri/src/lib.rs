@@ -32,6 +32,7 @@ pub mod net_bind;
 pub mod panic_log;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 mod portal_shortcuts;
+mod pipes;
 mod prefs;
 mod providers;
 mod scheduler;
@@ -2415,6 +2416,10 @@ fn provider_plan_account(p: &Provider) -> Option<String> {
 /// Providers whose usage counts against a subscription plan (Claude or Grok login).
 fn is_login_provider(p: &Provider) -> bool {
     matches!(p.auth_mode, db::AuthMode::ClaudeLogin | db::AuthMode::GrokLogin)
+}
+
+async fn pipe_pressure(_state: &AppState) -> CmdResult<pipes::PipePressure> {
+    Ok(pipes::check())
 }
 
 // The ACP wire log (Settings > Diagnostics): this computer's agents only, kept in memory.

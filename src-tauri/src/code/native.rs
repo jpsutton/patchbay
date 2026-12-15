@@ -172,6 +172,7 @@ impl Host for AppHost {
             stable_prefix: e.stable_prefix,
             // Below 2 every repeat would be stopped before the warning could help.
             repeat_call_limit: e.repeat_call_limit.filter(|n| *n > 0).map(|n| n.clamp(2, 1000) as usize),
+            mcp_park_minutes: e.mcp_park_minutes.map_or(Settings::default().mcp_park_minutes, |n| n.min(10_080)),
         }
     }
 

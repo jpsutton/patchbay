@@ -3,6 +3,7 @@ import {
   AGENT_LABELS,
   api,
   errorText,
+  type PipePressure,
   type WireFrame,
   type WireLogStatus,
 } from "../lib/ipc";
@@ -21,6 +22,15 @@ export function DiagnosticsPage() {
   const [status, setStatus] = useState<WireLogStatus | null>(null);
   const [frames, setFrames] = useState<WireFrame[]>([]);
   const seen = useRef("");
+  const [pipes, setPipes] = useState<PipePressure | null>(null);
+
+  // Cheap, but not per turn: once on open, then every 30 s.
+  useEffect(() => {
+    const load = () => api.pipePressure().then(setPipes).catch(() => {});
+    load();
+    const t = setInterval(load, 30_000);
+    return () => clearInterval(t);
+  }, []);
 
   // Polled while open; the frames are fetched again only when the log changed.
   const reload = async () => {
@@ -57,6 +67,12 @@ export function DiagnosticsPage() {
   const minutes = Math.ceil(status.remainingSecs / 60);
   return (
     <div className="max-w-2xl">
+      {pipes?.warning && (
+        <div role="alert" className="mb-3 rounded border border-amber-500/50 bg-amber-500/10 p-3 text-sm">
+          {pipes.warning} ({pipes.appPipes} app pipes
+          {pipes.probeBytes != null && `, fresh pipe ${pipes.probeBytes} bytes`})
+        </div>
+      )}
       <Row
         label="Record the ACP wire log"
         hint={

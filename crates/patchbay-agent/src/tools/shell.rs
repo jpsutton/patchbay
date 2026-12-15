@@ -87,6 +87,11 @@ impl Registry {
         }
     }
 
+    /// A background command is still running.
+    pub fn any_running(&self) -> bool {
+        self.shells.lock().unwrap().values().any(|b| b.run.done.borrow().is_none())
+    }
+
     /// Ask every foreground Bash call that is running to move its command to the background.
     pub fn background_foreground(&self) {
         self.to_background.notify_waiters();

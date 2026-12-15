@@ -255,6 +255,13 @@ export type SessionPlanUsage =
   | { kind: "cursor"; limits: CursorPlanLimits | null }
   | { kind: "antigravity"; limits: AntigravityPlanLimits | null };
 
+/** Pipe memory check: the app's pipe fds and what a fresh pipe holds; `warning` is set when low. */
+export interface PipePressure {
+  appPipes: number;
+  probeBytes: number | null;
+  warning: string | null;
+}
+
 /** The ACP wire log's state (see `code/wire.rs`). */
 export interface WireLogStatus {
   on: boolean;
@@ -1172,6 +1179,8 @@ export interface AgentEngine {
   shellTimeoutSecs: number | null;
   /** Stop a turn after this many identical tool calls in a row. null = off. */
   repeatCallLimit?: number | null;
+  /** Minutes idle before a session's MCP servers are dropped (default 15, 0 = never). */
+  mcpParkMinutes?: number | null;
   /** Keep every request's prefix the same all session, for local prompt caches. */
   stablePrefix?: boolean;
 }
@@ -1360,6 +1369,7 @@ export const defaultPreferences: Preferences = {
     firstByteTimeoutSecs: null,
     shellTimeoutSecs: null,
     repeatCallLimit: null,
+    mcpParkMinutes: null,
     stablePrefix: false,
   },
   terminalShell: "",
@@ -1765,6 +1775,7 @@ export const api = {
   antigravityPlanWatching: (open: boolean) => invoke<void>("antigravity_plan_watching", { open }),
   /** Claude, Cursor, or Antigravity plan for this Code session; null when none apply. */
   sessionPlanUsage: (id: string) => invoke<SessionPlanUsage | null>("session_plan_usage", { id }),
+  pipePressure: () => invoke<PipePressure>("pipe_pressure"),
   wireLogStatus: () => invoke<WireLogStatus>("wire_log_status"),
   /** Turn the wire log on (for 30 minutes) or off. */
   wireLogSet: (on: boolean) => invoke<WireLogStatus>("wire_log_set", { on }),
