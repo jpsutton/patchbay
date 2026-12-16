@@ -51,11 +51,14 @@ fn count_pipes() -> usize {
     let Ok(dir) = std::fs::read_dir("/dev/fd") else { return 0 };
     dir.flatten()
         .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
-        .filter(|fd| {
-            let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            unsafe { libc::fstat(*fd, &mut st) == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFIFO }
-        })
+        .filter(|fd| is_pipe(*fd))
         .count()
+}
+
+#[cfg(unix)]
+fn is_pipe(fd: i32) -> bool {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    unsafe { libc::fstat(fd, &mut st) == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFIFO }
 }
 
 /// Write to a fresh non-blocking pipe until it is full (capped at 256 KB).
@@ -100,7 +103,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn counts_held_pipes_and_probes_a_real_pipe() {
-        let before = count_pipes();
         let held: Vec<[i32; 2]> = (0..5)
             .map(|_| {
                 let mut f = [0; 2];
@@ -108,7 +110,9 @@ mod tests {
                 f
             })
             .collect();
-        assert!(count_pipes() >= before + 10, "5 pipes = 10 fds");
+        // Process-wide deltas race with parallel tests closing pipes; check the fds we own.
+        assert!(held.iter().flatten().all(|fd| is_pipe(*fd)), "5 pipes = 10 pipe fds");
+        assert!(count_pipes() >= 10);
         assert!(probe().unwrap() >= 512);
         for f in held {
             unsafe {
