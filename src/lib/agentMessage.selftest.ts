@@ -4,7 +4,7 @@
  * Proves agent-mesh origin detection and label/body parsing. A non-agent (human)
  * prompt must be unaffected; an agent prompt must be recognized and labeled.
  */
-import { agentMessageBody, isAgentOrigin, parseAgentMessageLabel } from "./agentMessage.ts";
+import { agentMessageBody, isAgentOrigin, isScheduledOrigin, parseAgentMessageLabel, scheduledTaskId } from "./agentMessage.ts";
 
 function assert(cond: boolean, what: string) {
   if (!cond) throw new Error(`agentMessage selftest failed: ${what}`);
@@ -21,6 +21,12 @@ assert(!isAgentOrigin("user:123"), "other prefix is human");
 // Agent origin.
 assert(isAgentOrigin("agent:node-a:session-b"), "agent origin recognized");
 assert(isAgentOrigin("agent:"), "bare agent prefix recognized");
+
+// Scheduled origins are their own kind, with the task id hoisted.
+assert(!isScheduledOrigin(undefined) && !isScheduledOrigin("agent:node:s") && !isScheduledOrigin("user"), "only scheduled: is scheduled");
+assert(isScheduledOrigin("scheduled:t1:r1"), "scheduled origin recognized");
+assert(scheduledTaskId("scheduled:t1:r1") === "t1", "task id parsed");
+assert(scheduledTaskId("scheduled:") === null && scheduledTaskId("agent:n:s") === null, "no task id otherwise");
 
 // Label/body parsing from the real backend format.
 const origin = "agent:node-x:4e16019e-c89c-4d2d-a302-6e899cafa78b";

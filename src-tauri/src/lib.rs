@@ -9,6 +9,7 @@ pub use claude_auth::run_keychain_worker;
 mod chatgpt_auth;
 mod chatgpt_fence;
 mod grok_auth;
+mod grok_bot;
 mod antigravity_auth;
 mod code;
 mod db;
@@ -31,6 +32,7 @@ pub mod net_bind;
 pub mod panic_log;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 mod portal_shortcuts;
+mod pipes;
 mod prefs;
 mod providers;
 mod scheduler;
@@ -161,7 +163,7 @@ impl AppState {
         let _ = std::fs::remove_dir_all(handoff::inbox(&state.data_dir));
         state.code.plan.set_accounts(load_plan_accounts(&state.db));
         if let Some(r) = state.db.get_setting(PLAN_RESUME_KEY).ok().flatten().and_then(|j| serde_json::from_str(&j).ok()) {
-            state.code.plan.set_resumes(r);
+            state.code.plan.sessions.set_resumes(r);
         }
         if let Some(l) = state
             .db
@@ -179,7 +181,7 @@ impl AppState {
             .flatten()
             .and_then(|j| serde_json::from_str(&j).ok())
         {
-            state.code.cursor_plan.set_resumes(r);
+            state.code.cursor_plan.sessions.set_resumes(r);
         }
         if let Some(l) = state
             .db
@@ -505,8 +507,14 @@ async fn delete_model(state: &AppState, id: String) -> CmdResult<()> {
     Ok(state.db.delete_model(&id)?)
 }
 
-async fn get_preferences(state: &AppState) -> CmdResult<prefs::Preferences> {
-    Ok(prefs::load(&state.db))
+async fn get_preferences(state: &AppState) -> CmdResult<serde_json::Value> {
+    let mut v = serde_json::to_value(prefs::load(&state.db))?;
+    // Which backend this caller talks to: the app's own, or a patchbayd the window attached to
+    // (browsers and the phone reach the daemon too). The Scheduled page is available only on the
+    // app's own backend, and learns that from this field rather than from a refusal.
+    let backend = if api::caller() == Some(api::Caller::Desktop) { "app" } else { "daemon" };
+    v["backend"] = backend.into();
+    Ok(v)
 }
 
 /// Speech from a speech server, streamed to the screen that asked as the server makes it (see
@@ -783,6 +791,124 @@ async fn cancel_chat(state: &AppState, conversation_id: String) -> CmdResult<()>
         None => state.chat.cancel(&conversation_id),
     }
     Ok(())
+}
+
+// ---------------- grok bot (docs/design/grok-bot.md) ----------------
+
+/// The bot and group roster behind the target picker.
+async fn gbot_roster(state: &AppState) -> CmdResult<Vec<grok_bot::Target>> {
+    let paths = prefs::load(&state.db).agent_paths;
+    Ok(grok_bot::roster(&paths).await?)
+}
+
+/// A conversation whose messages come from a Grok Bot thread instead of a provider.
+async fn create_gbot_conversation(
+    state: &AppState,
+    target: String,
+    title: Option<String>,
+) -> CmdResult<Conversation> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err(CmdError("a Grok Bot target is required".into()));
+    }
+    Ok(state.db.create_gbot_conversation(target, title.as_deref())?)
+}
+
+/// Run one Grok Bot turn; `local` gets its progress (the asking window), and every other node
+/// gets it live through the mesh — the shape of `spawn_chat`.
+fn spawn_gbot_turn(
+    state: &AppState,
+    conversation_id: String,
+    target: String,
+    start_cursor: Option<String>,
+    text: String,
+    parent_id: Option<String>,
+    local: chat::ChatSink,
+) {
+    let db = state.db.clone();
+    let chat = state.chat.clone();
+    let mesh = state.mesh.clone();
+    let paths = prefs::load(&state.db).agent_paths;
+    let sink: chat::ChatSink = {
+        let mesh = mesh.clone();
+        let conv = conversation_id.clone();
+        Arc::new(move |ev: ChatEvent| {
+            mesh.chat_event(&conv, serde_json::to_value(&ev).unwrap_or_default());
+            local(ev);
+        })
+    };
+    let emit = chat::Emit(sink);
+    let err_emit = emit.clone();
+    chat.begin(&conversation_id);
+    api::spawn(async move {
+        let cancel = chat.register(&conversation_id);
+        let turn = grok_bot::turn(
+            &db,
+            &paths,
+            &conversation_id,
+            &target,
+            start_cursor.as_deref(),
+            &text,
+            parent_id.as_deref(),
+            &emit,
+            cancel,
+        )
+        .await;
+        if let Err(e) = turn {
+            let _ = err_emit.send(ChatEvent::Error { message: format!("{e:#}") });
+        }
+        chat.finished(&conversation_id);
+        chat.end(&conversation_id);
+    });
+}
+
+/// Send into a Grok Bot conversation and stream what comes back, like `send_chat_message`.
+/// `parent_id`: omitted = continue the visible branch; `""` = new first message.
+async fn send_gbot_message(
+    state: &AppState,
+    conversation_id: String,
+    text: String,
+    parent_id: Option<String>,
+    on_event: Chan<ChatEvent>,
+) -> CmdResult<()> {
+    let conv = state
+        .db
+        .get_conversation(&conversation_id)?
+        .ok_or_else(|| CmdError("no such conversation".into()))?;
+    if conv.kind != "gbot" {
+        return Err(CmdError("not a Grok Bot conversation".into()));
+    }
+    let target = conv.gbot_target.ok_or_else(|| CmdError("conversation has no Grok Bot target".into()))?;
+    if text.trim().is_empty() {
+        return Err(CmdError("the message is empty".into()));
+    }
+    if state.chat.is_running(&conversation_id) {
+        return Err(CmdError("a reply is already coming in".into()));
+    }
+    let parent = match parent_id.map(|p| Some(p).filter(|p| !p.is_empty())).flatten() {
+        None => state.db.active_leaf(&conversation_id)?,
+        Some(p) => Some(p),
+    };
+    spawn_gbot_turn(
+        state,
+        conversation_id,
+        target,
+        conv.gbot_cursor,
+        text,
+        parent,
+        channel_sink(on_event),
+    );
+    Ok(())
+}
+
+/// Read whatever the Grok Bot thread has gained since this node last looked (opening a
+/// conversation). Returns how many messages were persisted; a turn already streaming skips.
+async fn gbot_refresh(state: &AppState, conversation_id: String) -> CmdResult<usize> {
+    if state.chat.is_running(&conversation_id) {
+        return Ok(0);
+    }
+    let paths = prefs::load(&state.db).agent_paths;
+    Ok(grok_bot::refresh(&state.db, &paths, &conversation_id).await?)
 }
 
 // ---------------- attachments ----------------
@@ -1414,8 +1540,8 @@ fn on_code_event(state: &AppState, env: code::acp::Envelope) {
             if !state.shutting_down.load(std::sync::atomic::Ordering::Relaxed) {
                 let _ = state.db.set_code_session_active_turn(&env.code_session_id, None);
             }
-            state.code.plan.turn_ended(&env.code_session_id);
-            state.code.cursor_plan.turn_ended(&env.code_session_id);
+            state.code.plan.sessions.turn_ended(&env.code_session_id);
+            state.code.cursor_plan.sessions.turn_ended(&env.code_session_id);
         }
         if matches!(env.event, CodeEvent::UserPrompt { delivery: code::acp::Delivery::Sent, .. }) {
             state.code.set_busy(&env.code_session_id, true);
@@ -1424,8 +1550,8 @@ fn on_code_event(state: &AppState, env: code::acp::Envelope) {
             // A new turn is in flight: the last turn's outcome no longer says anything about
             // this session, and a fixed error must stop reading as `stuck` (pb-20261110-04).
             state.code.clear_turn_end(&env.code_session_id);
-            let _ = state.code.cursor_plan.cancel_resume(&env.code_session_id);
-            if state.code.plan.cancel_resume(&env.code_session_id) {
+            let _ = state.code.cursor_plan.sessions.cancel_resume(&env.code_session_id);
+            if state.code.plan.sessions.cancel_resume(&env.code_session_id) {
                 save_resumes(state);
             }
         }
@@ -1659,7 +1785,7 @@ fn fold_live_plan_accounts(state: &AppState) -> std::collections::BTreeMap<Strin
 const PLAN_RESUME_KEY: &str = "claude.planResume";
 
 fn save_resumes(state: &AppState) {
-    let _ = state.db.set_setting(PLAN_RESUME_KEY, &serde_json::to_string(&state.code.plan.resumes()).unwrap_or_default());
+    let _ = state.db.set_setting(PLAN_RESUME_KEY, &serde_json::to_string(&state.code.plan.sessions.resumes()).unwrap_or_default());
 }
 
 fn load_plan_accounts(db: &Db) -> std::collections::BTreeMap<String, code::plan_limits::Account> {
@@ -1871,7 +1997,7 @@ fn save_antigravity_plan(state: &AppState) {
 fn save_cursor_resumes(state: &AppState) {
     let _ = state
         .db
-        .set_setting(CURSOR_PLAN_RESUME_KEY, &serde_json::to_string(&state.code.cursor_plan.resumes()).unwrap_or_default());
+        .set_setting(CURSOR_PLAN_RESUME_KEY, &serde_json::to_string(&state.code.cursor_plan.sessions.resumes()).unwrap_or_default());
 }
 
 /// Take a Cursor plan report seen here, or a newer one from another member for the same account.
@@ -2118,18 +2244,18 @@ fn enforce_cursor_plan_limit(state: &AppState) {
         return;
     };
     for id in state.code.busy_sessions() {
-        if !on_cursor_session(state, &id) || !state.code.cursor_plan.start_stopping(&id) {
+        if !on_cursor_session(state, &id) || !state.code.cursor_plan.sessions.start_stopping(&id) {
             continue;
         }
         tracing::info!("cursor usage limit: stopping {id}");
         log_guard_stop(state, "cursor", "cursor", None, &id);
         if state.code.cancel_for_limit(&id, &hit.reason(now), u64::try_from(hit.resets_at).ok()).is_err() {
-            state.code.cursor_plan.turn_ended(&id);
+            state.code.cursor_plan.sessions.turn_ended(&id);
             continue;
         }
         let mut message = format!("Stopped. {}", hit.message(now));
         if prefs.cursor_usage_limit.auto_resume {
-            state.code.cursor_plan.schedule_resume(&id, hit.resets_at);
+            state.code.cursor_plan.sessions.schedule_resume(&id, hit.resets_at);
             save_cursor_resumes(state);
             message.push_str(" Patchbay will tell the agent to continue once the cycle resets.");
         }
@@ -2146,19 +2272,19 @@ const CURSOR_RESUME_PROMPT: &str =
 async fn resume_after_cursor_limit(state: &AppState) {
     let prefs = prefs::load(&state.db);
     if !prefs.cursor_usage_limit.enabled || !prefs.cursor_usage_limit.auto_resume {
-        if state.code.cursor_plan.clear_resumes() {
+        if state.code.cursor_plan.sessions.clear_resumes() {
             save_cursor_resumes(state);
         }
         return;
     }
     let now = code::cursor_plan::now();
-    let mut due = state.code.cursor_plan.take_due(now - RESUME_GRACE_SECS);
+    let mut due = state.code.cursor_plan.sessions.take_due(now - RESUME_GRACE_SECS);
     if due.is_empty() {
         return;
     }
     due.retain(|id| {
         let hit = state.code.cursor_plan.hit(&prefs.cursor_usage_limit, now);
-        hit.inspect(|h| state.code.cursor_plan.schedule_resume(id, h.resets_at)).is_none()
+        hit.inspect(|h| state.code.cursor_plan.sessions.schedule_resume(id, h.resets_at)).is_none()
     });
     save_cursor_resumes(state);
     for id in due {
@@ -2292,6 +2418,10 @@ fn is_login_provider(p: &Provider) -> bool {
     matches!(p.auth_mode, db::AuthMode::ClaudeLogin | db::AuthMode::GrokLogin)
 }
 
+async fn pipe_pressure(_state: &AppState) -> CmdResult<pipes::PipePressure> {
+    Ok(pipes::check())
+}
+
 // The ACP wire log (Settings > Diagnostics): this computer's agents only, kept in memory.
 
 async fn wire_log_status(_state: &AppState) -> CmdResult<code::wire::Status> {
@@ -2396,19 +2526,19 @@ fn enforce_plan_limit(state: &AppState) {
         let Some(hit) = state.code.plan.hit(&account, &prefs.usage_limit, now) else {
             continue;
         };
-        if !state.code.plan.start_stopping(&id) {
+        if !state.code.plan.sessions.start_stopping(&id) {
             continue;
         }
         tracing::info!("usage limit: stopping {id} ({} at {}%)", hit.what, hit.percent);
         log_guard_stop(state, "claude", &account, Some(hit.percent), &id);
         if state.code.cancel_for_limit(&id, &hit.reason(now), u64::try_from(hit.resets_at).ok()).is_err() {
-            state.code.plan.turn_ended(&id);
+            state.code.plan.sessions.turn_ended(&id);
             continue;
         }
         let label = plan_account_label(state, &account);
         let mut message = format!("Stopped. {}", hit.message(prefs.usage_limit.percent, now, &label));
         if prefs.usage_limit.auto_resume {
-            state.code.plan.schedule_resume(&id, hit.resets_at);
+            state.code.plan.sessions.schedule_resume(&id, hit.resets_at);
             save_resumes(state);
             message.push_str(" Patchbay will tell the agent to continue once the limit resets.");
         }
@@ -2499,20 +2629,20 @@ const RESUME_PROMPT: &str = "Patchbay stopped your last turn at the Claude plan'
 async fn resume_after_limit(state: &AppState) {
     let prefs = prefs::load(&state.db);
     if !prefs.usage_limit.enabled || !prefs.usage_limit.auto_resume {
-        if state.code.plan.clear_resumes() {
+        if state.code.plan.sessions.clear_resumes() {
             save_resumes(state);
         }
         return;
     }
     let now = code::plan_limits::now();
-    let mut due = state.code.plan.take_due(now - RESUME_GRACE_SECS);
+    let mut due = state.code.plan.sessions.take_due(now - RESUME_GRACE_SECS);
     if due.is_empty() {
         return;
     }
     // A session waits on its own account: another of its windows may still hold.
     due.retain(|id| {
         let hit = plan_account(state, &prefs, id).and_then(|(a, _)| state.code.plan.hit(&a, &prefs.usage_limit, now));
-        hit.inspect(|h| state.code.plan.schedule_resume(id, h.resets_at)).is_none()
+        hit.inspect(|h| state.code.plan.sessions.schedule_resume(id, h.resets_at)).is_none()
     });
     save_resumes(state);
     for id in due {
@@ -3083,6 +3213,7 @@ pub(crate) fn list_agent_sessions(state: &AppState, source_session_id: &str) -> 
     if source.host_node.as_deref() != Some(state.mesh.node_id()) || !state.code.is_running(source_session_id) {
         anyhow::bail!("the sending agent session is no longer running on this mesh member");
     }
+    let fills = state.db.code_context_fills()?;
     let sessions: Vec<serde_json::Value> = state
         .db
         .list_code_sessions()?
@@ -3097,7 +3228,10 @@ pub(crate) fn list_agent_sessions(state: &AppState, source_session_id: &str) -> 
             } else {
                 (serde_json::Value::Null, serde_json::Value::Null)
             };
-            serde_json::json!({
+            // Context fill comes from the session's own saved usage_json (synced), so it is
+            // reported for remote sessions too; never reported stays null, never 0.
+            let fill = fills.get(&session.id).cloned().unwrap_or_default();
+            let mut row = serde_json::json!({
                 "sessionId": session.id,
                 "title": session.title,
                 "agent": session.agent,
@@ -3106,7 +3240,9 @@ pub(crate) fn list_agent_sessions(state: &AppState, source_session_id: &str) -> 
                 "online": here || state.mesh.connected(&host),
                 "activity": activity,
                 "lastActivityAt": last_activity_at,
-            })
+            });
+            fill.insert_into(row.as_object_mut().expect("row is an object"));
+            row
         })
         .collect();
     Ok(serde_json::json!(sessions))
@@ -5513,6 +5649,28 @@ async fn delete_mcp_server(state: &AppState, id: String) -> CmdResult<()> {
     Ok(())
 }
 
+/// Grok Bot's status row: whether `gbot` runs here and what its own preflight says.
+async fn gbot_status(state: &AppState) -> CmdResult<grok_bot::Status> {
+    let paths = prefs::load(&state.db).agent_paths;
+    Ok(grok_bot::status(paths).await)
+}
+
+/// Add (or refresh) the "Grok Bot" MCP preset: a managed npm install under the data dir, then
+/// a stdio server pointing into it. Repeated clicks update the same row.
+async fn gbot_setup_mcp(state: &AppState) -> CmdResult<McpServer> {
+    let root = grok_bot::install(&state.data_dir).await?;
+    let cfg = grok_bot::mcp_config(&root)?;
+    let id = state
+        .db
+        .list_mcp_servers()?
+        .into_iter()
+        .find(|s| s.name == "Grok Bot")
+        .map(|s| s.id);
+    let saved = code::mcp::save(&state.db, id, "Grok Bot", true, cfg)?;
+    state.mesh.secrets_changed();
+    Ok(saved)
+}
+
 async fn list_permission_rules(state: &AppState) -> CmdResult<Vec<PermissionRule>> {
     Ok(state.db.list_permission_rules()?)
 }
@@ -5649,6 +5807,16 @@ pub fn data_dir_busy(data_dir: &std::path::Path) -> String {
     format!("another Patchbay (the app or patchbayd) is already using {}", data_dir.display())
 }
 
+/// Point the stdio MCP child registry at `data_dir` and sweep what a previous instance left
+/// behind. Returns the registry folder.
+#[doc(hidden)]
+pub fn open_mcp_registry(data_dir: &std::path::Path) -> PathBuf {
+    let dir = data_dir.join("mcp-children");
+    let _ = patchbay_agent::set_child_registry(dir.clone());
+    patchbay_agent::sweep_child_registry(&dir);
+    dir
+}
+
 /// `open_state` for a caller that already holds the folder's lock (`lock_data_dir`).
 pub fn open_locked_state(data_dir: PathBuf, emit: mesh::node::UiSink) -> anyhow::Result<AppState> {
     let db = Arc::new(Db::open(&data_dir.join("patchbay.sqlite"))?);
@@ -5662,6 +5830,9 @@ pub fn open_locked_state(data_dir: PathBuf, emit: mesh::node::UiSink) -> anyhow:
     let keys = Arc::new(mesh::keys::OsKeyStore::new(&data_dir));
     let mesh = Mesh::new(db.clone(), data_dir.clone(), keys)?;
     let mcp_log_path = data_dir.join("logs").join("agent-messaging-mcp.log");
+    // Sweep stdio MCP children a previous instance left behind when it died hard, before this one
+    // starts any of its own. Entries carry pid + start time + command, so a reused pid is never killed.
+    open_mcp_registry(&data_dir);
     let state = AppState::new(db, data_dir, mesh.clone(), emit);
     // A desktop app (or a daemon built without `web`) owns the data folder itself, so it must
     // serve artifact shares from its own loopback HTTP server. A `web`-enabled daemon serves

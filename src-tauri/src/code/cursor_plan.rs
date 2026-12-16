@@ -11,17 +11,18 @@
 //! Reports are tagged with the Cursor account id and fan out over the mesh so peers on the same
 //! account can skip re-polling. A peer on a different account ignores the report.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use super::plan_limits::now;
+use super::plan_limits::{PlanSessions, fmt_wait};
 use crate::prefs::UsageLimit;
 
 /// How long a report stays fresh enough that this node (or a peer on the same account) need not poll.
@@ -269,15 +270,6 @@ impl Hit {
     }
 }
 
-fn fmt_wait(secs: i64) -> String {
-    let m = (secs.max(60) + 59) / 60;
-    match (m / 1440, m / 60 % 24, m % 60) {
-        (0, 0, m) => format!("{m}m"),
-        (0, h, m) => format!("{h}h {m}m"),
-        (d, h, _) => format!("{d}d {h}h"),
-    }
-}
-
 fn ms_to_secs(v: Option<&Value>) -> Option<i64> {
     let n = match v? {
         Value::String(s) => s.parse::<i64>().ok()?,
@@ -295,16 +287,11 @@ fn json_cents(v: Option<&Value>) -> Option<i64> {
     })
 }
 
-pub fn now() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
-}
-
 /// Latest Cursor plan report on this node, plus who is watching the blade and which sessions are stopping.
 #[derive(Default)]
 pub struct CursorPlanGuard {
     latest: Mutex<Option<CursorPlanLimits>>,
-    stopping: Mutex<HashSet<String>>,
-    resume: Mutex<std::collections::BTreeMap<String, i64>>,
+    pub sessions: PlanSessions,
     /// The Cursor plan blade is open in some window on this node.
     blade_open: AtomicBool,
 }
@@ -344,46 +331,6 @@ impl CursorPlanGuard {
         }
         *slot = Some(limits);
         true
-    }
-
-    pub fn start_stopping(&self, code_session_id: &str) -> bool {
-        self.stopping.lock().unwrap().insert(code_session_id.to_owned())
-    }
-
-    pub fn turn_ended(&self, code_session_id: &str) {
-        self.stopping.lock().unwrap().remove(code_session_id);
-    }
-
-    pub fn schedule_resume(&self, code_session_id: &str, resets_at: i64) {
-        self.resume.lock().unwrap().insert(code_session_id.to_owned(), resets_at);
-    }
-
-    pub fn cancel_resume(&self, code_session_id: &str) -> bool {
-        self.resume.lock().unwrap().remove(code_session_id).is_some()
-    }
-
-    pub fn clear_resumes(&self) -> bool {
-        let mut r = self.resume.lock().unwrap();
-        let any = !r.is_empty();
-        r.clear();
-        any
-    }
-
-    pub fn take_due(&self, now: i64) -> Vec<String> {
-        let mut r = self.resume.lock().unwrap();
-        let due: Vec<String> = r.iter().filter(|(_, at)| **at <= now).map(|(id, _)| id.clone()).collect();
-        for id in &due {
-            r.remove(id);
-        }
-        due
-    }
-
-    pub fn resumes(&self) -> std::collections::BTreeMap<String, i64> {
-        self.resume.lock().unwrap().clone()
-    }
-
-    pub fn set_resumes(&self, resumes: std::collections::BTreeMap<String, i64>) {
-        *self.resume.lock().unwrap() = resumes;
     }
 }
 
@@ -891,10 +838,10 @@ mod tests {
         let on = UsageLimit { enabled: true, percent: 95, auto_resume: false };
         assert!(g.hit(&on, 1000).is_some());
         assert!(g.hit(&UsageLimit { enabled: false, ..on }, 1000).is_none());
-        assert!(g.start_stopping("s1"));
-        assert!(!g.start_stopping("s1"));
-        g.turn_ended("s1");
-        assert!(g.start_stopping("s1"));
+        assert!(g.sessions.start_stopping("s1"));
+        assert!(!g.sessions.start_stopping("s1"));
+        g.sessions.turn_ended("s1");
+        assert!(g.sessions.start_stopping("s1"));
     }
 
     #[test]

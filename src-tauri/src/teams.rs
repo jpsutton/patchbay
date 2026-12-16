@@ -401,6 +401,7 @@ pub struct SessionRole {
     pub role: String,
     pub team_id: String,
     pub team_name: String,
+    pub seat: String,
     pub seat_order: usize,
     pub joined_at: i64,
 }
@@ -1214,6 +1215,7 @@ impl TeamsDb {
                     role,
                     team_id,
                     team_name,
+                    seat,
                     seat_order,
                     joined_at,
                 },
@@ -1264,10 +1266,6 @@ pub struct NewTeam {
     pub worktree_root: Option<String>,
     pub project_rules: Option<String>,
     pub export_dir: Option<String>,
-}
-
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
 }
 
 // ---------------- instructions ----------------
@@ -1549,6 +1547,33 @@ fn open(state: &AppState) -> CmdResult<TeamsDb> {
     Ok(TeamsDb::open(&state.data_dir)?)
 }
 
+fn team_state_of(r: SessionRole) -> crate::db::SessionTeamState {
+    crate::db::SessionTeamState { team_id: r.team_id, team_name: r.team_name, seat: r.seat, role: r.role }
+}
+
+/// Republish the synced per-session Teams state from teams.db after a membership change.
+fn publish_session_team_state(state: &AppState) -> Result<()> {
+    let roles = if state.data_dir.join("teams.db").is_file() {
+        TeamsDb::open(&state.data_dir)?.session_roles()?
+    } else {
+        Default::default()
+    };
+    let rows: Vec<(String, crate::db::SessionTeamState)> = roles.into_iter().map(|(id, r)| (id, team_state_of(r))).collect();
+    state.db.replace_session_team_state(state.mesh.node_id(), &rows)
+}
+
+/// Per-session Teams state for the sessions API: the synced rows, with this computer's live teams.db
+/// overlaid (it is the authority for the sessions it knows).
+pub(crate) fn session_team_states(state: &AppState) -> Result<std::collections::HashMap<String, crate::db::SessionTeamState>> {
+    let mut out = state.db.session_team_states()?;
+    if state.data_dir.join("teams.db").is_file() {
+        for (id, r) in TeamsDb::open(&state.data_dir)?.session_roles()? {
+            out.insert(id, team_state_of(r));
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn validate_worker_agent_change(data_dir: &Path, session_id: &str, agent: &str, model: Option<&str>) -> Result<()> {
     let tdb = TeamsDb::open(data_dir)?;
     let Some((team, member)) = tdb.membership(session_id)? else { return Ok(()) };
@@ -1640,6 +1665,7 @@ pub(crate) async fn team_attach(state: &AppState, team_id: String, session_id: S
         remember_worker_session(&session_id);
     }
     export(&tdb, &state.db, &team_id, &format!("session {session_id} joined seat {seat}"));
+    publish_session_team_state(state)?;
     Ok(m)
 }
 
@@ -1647,6 +1673,7 @@ pub(crate) async fn team_detach(state: &AppState, team_id: String, session_id: S
     let tdb = open(state)?;
     tdb.detach(&team_id, &session_id)?;
     export(&tdb, &state.db, &team_id, &format!("session {session_id} left"));
+    publish_session_team_state(state)?;
     Ok(())
 }
 
@@ -1654,6 +1681,7 @@ pub(crate) async fn team_archive(state: &AppState, team_id: String) -> CmdResult
     let tdb = open(state)?;
     tdb.archive(&team_id)?;
     export(&tdb, &state.db, &team_id, "team archived");
+    publish_session_team_state(state)?;
     Ok(())
 }
 
@@ -1800,9 +1828,11 @@ pub(crate) async fn team_restart_member(
     team_id: String,
     session_id: String,
 ) -> CmdResult<Member> {
-    restart_member_inner(state, &team_id, &session_id)
+    let m = restart_member_inner(state, &team_id, &session_id)
         .await
-        .map_err(|e| CmdError(format!("{e:#}")))
+        .map_err(|e| CmdError(format!("{e:#}")))?;
+    publish_session_team_state(state)?;
+    Ok(m)
 }
 
 async fn restart_member_inner(
@@ -2230,7 +2260,7 @@ mod tests {
             count += 1;
         }
         // The text the backend builds around a role: the takeover block, for a live and for an archived predecessor.
-        let role = crate::db::LibraryRole { id: "r".into(), name: "n".into(), prompt: "p".into(), takeover: true, updated_at: 0 };
+        let role = crate::db::LibraryRole { id: "r".into(), name: "n".into(), prompt: "p".into(), takeover: true, agent: None, model_ref: None, updated_at: 0 };
         for archived in [false, true] {
             let pred = crate::roles::Predecessor { id: "s1".into(), title: "t".into(), computer: "c".into(), archived };
             assert_portable_shipped_text("takeover block", &crate::roles::first_prompt(&role, Some(&pred)));
@@ -2314,6 +2344,67 @@ mod tests {
         ).unwrap();
         assert_eq!(base, "deadbeef");
         assert_teams_schema(&db.0);
+    }
+
+    /// pb-20261116-07: the standing guard for every future `MIGRATIONS` change. A teams.db at the
+    /// version one migration behind current (the previous schema, replayed exactly from the list)
+    /// must upgrade through the real [`TeamsDb::open`] path with its rows intact and the dispatch
+    /// queries still working. If a migration drops or renames a column old rows need, reading those
+    /// rows or the dispatch base fails here, not on a user's machine.
+    #[test]
+    fn upgrading_from_the_previous_schema_keeps_rows_and_dispatch_queries_working() {
+        let d = dir();
+        let previous = MIGRATIONS.len() - 1;
+        assert!(previous >= 2, "need a previous schema to upgrade from");
+        {
+            let conn = Connection::open(d.join("teams.db")).unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            for (index, sql) in MIGRATIONS[..previous].iter().enumerate() {
+                conn.execute_batch(sql).unwrap();
+                migration_side_effect(&conn, index).unwrap();
+            }
+            conn.pragma_update(None, "user_version", previous as i64).unwrap();
+            // Synthetic rows: one per table an upgrade must carry (team, item, dispatch, seat, decision).
+            conn.execute_batch(
+                r#"
+INSERT INTO templates(id, name, seats_json, routing_json, updated_at) VALUES ('tpl-1', 'Old template', '[]', '[]', 1);
+INSERT INTO roles(id, name, standing, instructions, caps_json, builtin, updated_at) VALUES ('role-1', 'Old worker', 0, 'old text', '{}', 0, 1);
+INSERT INTO teams(id, slug, template_id, cwd, id_prefix, pr_base, worktree_root, project_rules, export_dir, created_at) VALUES ('team-1', 'old-team', 'tpl-1', '/tmp/pb-old-team', 'PB', 'staging', '', '', '', 1);
+INSERT INTO items(team_id, id, title, type, severity, status, plan, created_at, updated_at) VALUES ('team-1', 'PB-1', 'Old item', 'bug', 'normal', 'open', 'old plan', 1, 2);
+INSERT INTO members(team_id, session_id, seat, role_id, status, item_id, joined_at) VALUES ('team-1', 'sess-worker', 'workers', 'role-1', 'active', 'PB-1', 1);
+INSERT INTO dispatches(team_id, item_id, seat, desk_session, session_id, base_commit, at) VALUES ('team-1', 'PB-1', 'workers', 'sess-desk', 'sess-worker', 'deadbeef', 1);
+INSERT INTO decisions(team_id, id, item_id, question, options_json, class, status, created_at) VALUES ('team-1', 'D1', 'PB-1', 'Old question', '["yes","no"]', 'coordinator', 'resolved', 1);
+"#,
+            )
+            .unwrap();
+        }
+
+        let db = TeamsDb::open(&d).unwrap();
+
+        let user_version: i64 = db.0.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(user_version, MIGRATIONS.len() as i64, "the migration ran and advanced user_version");
+        assert_teams_schema(&db.0);
+
+        let team = db.team("team-1").unwrap();
+        assert_eq!((team.slug.as_str(), team.id_prefix.as_str(), team.pr_base.as_str(), team.created_at), ("old-team", "PB", "staging", 1));
+        let item = db.item("team-1", "PB-1").unwrap();
+        assert_eq!((item.title.as_str(), item.kind.as_str(), item.status.as_str(), item.plan.as_str()), ("Old item", "bug", "open", "old plan"));
+        let members = db.members("team-1").unwrap();
+        assert_eq!(members.len(), 1);
+        let member = &members[0];
+        assert_eq!(
+            (member.session_id.as_str(), member.seat.as_str(), member.role_id.as_str(), member.item_id.as_deref()),
+            ("sess-worker", "workers", "role-1", Some("PB-1"))
+        );
+        let decision = db.decision("team-1", "D1").unwrap();
+        assert_eq!(
+            (decision.question.as_str(), decision.class.as_str(), decision.status.as_str(), decision.options.len()),
+            ("Old question", "coordinator", "resolved", 2)
+        );
+
+        // The dispatch path that broke on 2026-11-16: base_commit must still be readable for the row.
+        assert_eq!(db.dispatch_base_for_session("team-1", "sess-worker").unwrap(), "deadbeef");
+        assert!(db.active_dispatched_worker("sess-worker").unwrap(), "a dispatched worker from the old schema is still recognised");
     }
 
     /// Migration 11 (items.lane): a database from the build before lanes keeps its items and its
@@ -2505,7 +2596,7 @@ mod tests {
         let s = db.create_code_session(&d.to_string_lossy(), None, "opencode", "default").unwrap();
         let t = TeamsDb::open(d).unwrap();
         let team = t.create_team(new_team("demo", &proj(d), &d.join("out"))).unwrap();
-        let lib = db.save_library_role(None, "Desk", lib_prompt, true).unwrap();
+        let lib = db.save_library_role(None, "Desk", lib_prompt, true, None, None).unwrap();
         let caps = Caps { dispatches: true, ..Caps::default() };
         let role = t.save_role(RoleInput { id: None, name: "Mine".into(), standing: true, instructions: "saved text".into(), caps: caps.clone(), reports_to: None, library_role_id: Some(lib.id.clone()) }).unwrap();
         t.attach(&team.id, &s.id, "coordinator").unwrap();
@@ -2523,7 +2614,7 @@ mod tests {
         // takeover flag is set on the library role; a team seat never gets the takeover block.
         assert!(!first.contains("taking over") && !first.contains("stand down"));
         // A synced edit does not reach the running seat...
-        db.save_library_role(Some(&lib), "Desk", "library v2", true).unwrap();
+        db.save_library_role(Some(&lib), "Desk", "library v2", true, None, None).unwrap();
         assert!(instructions_for(&d, &db, &sid).unwrap().starts_with("library v1"));
         // ...but a restart (a new member row) reads the current text.
         let s2 = db.create_code_session(&d.to_string_lossy(), None, "opencode", "default").unwrap();

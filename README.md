@@ -19,6 +19,7 @@ Patchbay is a desktop app in the style of Claude Desktop. Bring your own provide
 - Attach images, PDFs and text files.
 - Edit a message or regenerate a reply, then flip between versions with ‹ ›.
 - Custom system prompts per conversation, with a library of saved prompts.
+- Chat with a **Grok Bot**: Menu → *New Grok Bot chat…* picks a bot or group, and replies arrive from its thread.
 - See the model's reasoning, and dial its thinking effort up or down per message.
 - Export any conversation as Markdown or JSON.
 
@@ -28,7 +29,7 @@ Patchbay is a desktop app in the style of Claude Desktop. Bring your own provide
 - Approve or deny each action inline, or tell it "always allow" for that folder.
 - Review every changed file as a diff, and use the built-in terminal.
 - Type `/` for the agent's commands and `@` to mention files.
-- Add MCP servers in Settings to give the agent more tools.
+- Add MCP servers in Settings to give the agent more tools, including a Grok Bot preset that lets your agent hand work to a Grok Bot and read the reply.
 - Work in two sessions side by side: **Alt+click** a session (**Option-click** on macOS), drag it beside the open one, or pick *Open in split view* from its menu. **Ctrl+]** and **Ctrl+[** move between the panes on every OS, and **Ctrl+Alt+W** (**⌃⌘W** on macOS) closes the focused one.
 
 ### Everywhere

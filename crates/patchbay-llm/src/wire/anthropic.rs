@@ -180,7 +180,7 @@ pub fn downgrade_thinking(body: &mut Value) -> bool {
 fn block(p: &Part) -> Option<Value> {
     match p {
         Part::Text(t) if !t.trim().is_empty() => Some(json!({"type": "text", "text": t})),
-        Part::Image { mime, data } => Some(json!({"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}})),
+        Part::Image { mime, data } => Some(json!({"type": "image", "source": {"type": "base64", "media_type": image_media_type(mime, data), "data": data}})),
         Part::Document { mime, data, .. } => {
             Some(json!({"type": "document", "source": {"type": "base64", "media_type": mime, "data": data}}))
         }

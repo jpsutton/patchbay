@@ -331,7 +331,24 @@ pub fn reminder(session: &Session) -> Option<String> {
         return None;
     }
     g.since_note = 0;
-    Some(session.prompts().msg("goal_reminder", &[("objective", &g.objective), ("round", &(g.rounds + 1).to_string())]))
+    Some(session.prompts().msg(
+        "goal_reminder",
+        &[("objective", &g.objective), ("round", &(g.rounds + 1).to_string()), ("resources", &resources(g))],
+    ))
+}
+
+/// The limits a goal runs under, so the model can pace itself instead of meeting them blind.
+fn resources(g: &Goal) -> String {
+    let used = g.tokens_used.saturating_sub(g.tokens_base);
+    let rounds = if g.max_rounds == 0 {
+        format!("Round {} this stretch, no round cap", g.stretch_rounds + 1)
+    } else {
+        format!("Round {} of {} this stretch", g.stretch_rounds + 1, g.max_rounds)
+    };
+    match g.token_budget {
+        Some(b) => format!("{rounds}; {used} of {b} tokens used"),
+        None => format!("{rounds}; {used} tokens used"),
+    }
 }
 
 /// What a round's end leads to.
@@ -696,6 +713,18 @@ mod tests {
         assert_eq!(g.status, GoalStatus::Active);
         assert_eq!(g.tokens_base, 6000);
         assert!(matches!(apply_verdict(&mut g, verdict(Decision::Continue, "c")), Next::Continue(_)));
+    }
+
+    #[test]
+    fn the_reminder_names_the_rounds_and_tokens() {
+        let mut g = Goal::new("x".into(), Some(1000), 20);
+        g.tokens_base = 500;
+        g.tokens_used = 700;
+        g.stretch_rounds = 3;
+        assert_eq!(resources(&g), "Round 4 of 20 this stretch; 200 of 1000 tokens used");
+        g.token_budget = None;
+        g.max_rounds = 0;
+        assert_eq!(resources(&g), "Round 4 this stretch, no round cap; 200 tokens used");
     }
 
     #[test]

@@ -1134,16 +1134,21 @@ mod tool_call_tests {
     }
 
     #[test]
-    fn native_agent_task_that_never_stops_returns_error_by_deadline() {
+    fn native_agent_task_that_never_stops_is_aborted_by_deadline() {
         let outer = std::time::Duration::from_millis(150);
         let started = tokio::time::Instant::now();
-        let result = block_on(async {
-            tokio::time::timeout(
+        let (result, task) = block_on(async {
+            let mut task = tokio::spawn(async { std::future::pending::<Result<()>>().await });
+            let result = tokio::time::timeout(
                 outer,
-                wait_agent_native_task_with(std::future::pending::<Result<()>>(), std::time::Duration::from_millis(25)),
-            ).await
-        }).expect("native task wait must be bounded");
+                wait_agent_native_task_with(&mut task, std::time::Duration::from_millis(25)),
+            ).await;
+            (result, task)
+        });
+        let result = result.expect("native task wait must be bounded");
         assert!(result.unwrap_err().to_string().contains("did not stop before the deadline"));
+        // Dropping the handle would leave the task (and its sessions) running detached.
+        assert!(task.is_finished(), "the native task must be aborted, not detached");
         assert!(started.elapsed() < outer);
     }
 
@@ -3339,7 +3344,7 @@ async fn close(
             // Native sessions close their ACP pipes above; serve() handles that by cancelling the
             // session and killing every registered Bash process group before it reports done.
             wait_agent_native_task_with(
-                async { task.await.context("join Patchbay-native agent session")??; Ok(()) },
+                task,
                 std::time::Duration::from_millis(AGENT_CLOSE_BUDGET_MS - AGENT_GRACEFUL_CLOSE_MS),
             ).await?;
         }
@@ -3347,13 +3352,20 @@ async fn close(
     Ok(())
 }
 
-async fn wait_agent_native_task_with<F>(future: F, timeout: std::time::Duration) -> Result<()>
-where
-    F: std::future::Future<Output = Result<()>>,
-{
-    tokio::time::timeout(timeout, future)
-        .await
-        .context("Patchbay-native agent did not stop before the deadline")?
+async fn wait_agent_native_task_with(
+    task: &mut tokio::task::JoinHandle<anyhow::Result<()>>,
+    timeout: std::time::Duration,
+) -> Result<()> {
+    match tokio::time::timeout(timeout, &mut *task).await {
+        Ok(joined) => joined.context("join Patchbay-native agent session")?,
+        Err(_) => {
+            // Dropping the handle would detach the task, and it would keep its sessions (and
+            // their MCP child sets) alive for good. Abort it and wait for the abort to drop them.
+            task.abort();
+            let _ = task.await;
+            anyhow::bail!("Patchbay-native agent did not stop before the deadline")
+        }
+    }
 }
 
 async fn wait_agent_child_exit_with<F, T>(

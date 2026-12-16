@@ -33,7 +33,7 @@ function MemberRow({ m, onRemove }: { m: MeshMember; onRemove?: () => void }) {
   const label = m.authFailed ? "Passphrase doesn't match" : phone && m.state === "relay" ? "Relayed" : STATE_LABEL[m.state];
   const detail =
     m.state === "relay"
-      ? `through ${m.viaName || "another computer"}`
+      ? `through ${m.viaName || "another computer"}${m.relayRttMs != null ? ` · ${m.relayRttMs} ms` : ""}`
       : m.state === "direct" && m.rttMs != null
         ? `${m.rttMs} ms`
         : null;
@@ -340,6 +340,79 @@ function ProblemBox() {
   );
 }
 
+function RelayPreference() {
+  const mesh = useStore((s) => s.mesh)!;
+  const prefs = useStore((s) => s.prefs);
+  const update = useStore((s) => s.updatePrefs);
+  const [error, setError] = useState<string | null>(null);
+  // Phones never relay for others, so only computers are offered.
+  const known = mesh.members.filter(
+    (m) => m.state !== "self" && m.state !== "removed" && m.role !== "remote" && m.role !== "observer",
+  );
+  const name = (id: string) => known.find((m) => m.nodeId === id)?.name ?? id;
+  const list = prefs.preferredRelays.filter((id) => known.some((m) => m.nodeId === id));
+  const save = async (next: string[]) => setError(await update({ preferredRelays: next }));
+  const move = (i: number, d: number) => {
+    const next = [...list];
+    const [x] = next.splice(i, 1);
+    next.splice(i + d, 0, x);
+    save(next);
+  };
+  const unused = known.filter((m) => !list.includes(m.nodeId));
+  return (
+    <section aria-label="Relay preference">
+      <div className="mb-1 font-mono text-[11px] uppercase tracking-[0.06em] text-faint">Relay preference</div>
+      <p className="pb-2 text-[12px] leading-5 text-muted">
+        Optional: when this computer reaches another through a relay, prefer these computers, in order. Offline or
+        unreachable ones are skipped, and the lowest-latency relay is used when none is available.
+      </p>
+      {list.map((id, i) => (
+        <div key={id} className="flex items-center gap-2 border-b border-border py-2 last:border-b-0">
+          <span className="min-w-0 flex-1 truncate text-sm">{name(id)}</span>
+          <button
+            className="text-xs text-muted hover:text-fg disabled:opacity-30"
+            disabled={i === 0}
+            onClick={() => move(i, -1)}
+          >
+            Up
+          </button>
+          <button
+            className="text-xs text-muted hover:text-fg disabled:opacity-30"
+            disabled={i === list.length - 1}
+            onClick={() => move(i, 1)}
+          >
+            Down
+          </button>
+          <button className="text-xs text-muted hover:text-danger" onClick={() => save(list.filter((x) => x !== id))}>
+            Remove
+          </button>
+        </div>
+      ))}
+      {list.length === 0 && <p className="py-2 text-xs text-muted">No preference: the lowest-latency relay is used.</p>}
+      {unused.length > 0 && (
+        <select
+          className={`${input} mt-2 w-56`}
+          value=""
+          aria-label="Add a preferred relay"
+          onChange={(e) => e.target.value && save([...list, e.target.value])}
+        >
+          <option value="">Add a computer…</option>
+          {unused.map((m) => (
+            <option key={m.nodeId} value={m.nodeId}>
+              {m.name}
+            </option>
+          ))}
+        </select>
+      )}
+      {error && (
+        <div className="pt-1 text-xs text-danger" role="alert">
+          {error}
+        </div>
+      )}
+    </section>
+  );
+}
+
 function Member() {
   const mesh = useStore((s) => s.mesh)!;
   const refreshMesh = useStore((s) => s.refreshMesh);
@@ -431,6 +504,8 @@ function Member() {
           <p className="pt-2 text-[12px] text-faint">Removed: {removed.map((m) => m.name).join(", ")}</p>
         )}
       </section>
+
+      <RelayPreference />
 
       <section aria-label="This computer">
         <div className="mb-1 font-mono text-[11px] uppercase tracking-[0.06em] text-faint">This computer</div>

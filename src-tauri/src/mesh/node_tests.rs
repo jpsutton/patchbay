@@ -1,5 +1,6 @@
 //! End-to-end mesh tests: real nodes talking WebSocket on localhost.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -7,6 +8,8 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use super::keys::{KeyStore, MemKeyStore};
+use super::node::{choose_hop, hop_with_preference};
+use super::wire::LinkReport;
 use super::{Mesh, RpcHandler};
 use crate::db::{Db, new_id};
 
@@ -714,4 +717,125 @@ async fn a_keychain_that_will_not_remove_a_deleted_providers_key_raises_a_key_er
     assert!(msg.contains("p1: locked") && msg.contains("your system's password store (Keychain, Credential Manager or keyring)"), "{msg}");
     assert!(!msg.contains("sk-bravo-secret"), "no secret in the message");
     assert_eq!(stuck.get("p1").as_deref(), Some("sk-bravo-secret"), "still there, as the message says");
+}
+
+// ---- relay preference (pure hop choice) ----
+
+fn report(origin: &str, links: &[(&str, u32)]) -> LinkReport {
+    LinkReport {
+        origin: origin.to_owned(),
+        ver: 1,
+        links: links.iter().map(|(p, r)| ((*p).to_owned(), *r)).collect(),
+        addrs: Vec::new(),
+        peers: Vec::new(),
+        remotes: Vec::new(),
+        app_version: None,
+        remote_versions: Default::default(),
+        observer_role: true,
+        scopes: true,
+        os: None,
+    }
+}
+
+fn direct(links: &[(&str, u64)]) -> Vec<(String, u64)> {
+    links.iter().map(|(n, r)| ((*n).to_owned(), *r)).collect()
+}
+
+fn links(reports: Vec<LinkReport>) -> HashMap<String, LinkReport> {
+    reports.into_iter().map(|r| (r.origin.clone(), r)).collect()
+}
+
+/// The hop choice exactly as it was before relay preference existed.
+fn reference_shortest(
+    me: &str,
+    target: &str,
+    direct: &[(String, u64)],
+    links: &HashMap<String, LinkReport>,
+) -> Option<String> {
+    let mut dist: HashMap<String, (u64, String)> = HashMap::new();
+    let mut queue: Vec<(u64, String, String)> =
+        direct.iter().map(|(n, rtt)| (*rtt, n.clone(), n.clone())).collect();
+    while let Some(i) = queue.iter().enumerate().min_by_key(|(_, q)| q.0).map(|(i, _)| i) {
+        let (d, node, first) = queue.swap_remove(i);
+        if dist.contains_key(&node) || node == me {
+            continue;
+        }
+        dist.insert(node.clone(), (d, first.clone()));
+        if node == target {
+            return Some(first);
+        }
+        if let Some(r) = links.get(&node) {
+            for (peer, rtt) in &r.links {
+                if !dist.contains_key(peer) {
+                    queue.push((d + *rtt as u64, peer.clone(), first.clone()));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn empty_preference_keeps_the_previous_shortest_rtt_choice() {
+    let d = direct(&[("a", 10), ("b", 10)]);
+    let l = links(vec![report("a", &[("target", 5)]), report("b", &[("target", 5)])]);
+    for _ in 0..20 {
+        assert_eq!(
+            hop_with_preference("me", "target", &d, &l, &[]),
+            reference_shortest("me", "target", &d, &l)
+        );
+    }
+    // Legacy queue order and deterministic node-id order disagree here: b comes first in the
+    // queue, a is the smaller id. An empty preference must keep the legacy answer, b.
+    let d = direct(&[("b", 10), ("a", 10)]);
+    assert_eq!(hop_with_preference("me", "target", &d, &l, &[]).as_deref(), Some("b"));
+    // Unique shortest path: the low-RTT hop, as before.
+    let d = direct(&[("a", 10), ("b", 20)]);
+    assert_eq!(hop_with_preference("me", "target", &d, &l, &[]).as_deref(), Some("a"));
+}
+
+#[test]
+fn a_configured_preference_reaches_choose_hop() {
+    let d = direct(&[("a", 5), ("b", 10)]);
+    let l = links(vec![report("a", &[("target", 5)]), report("b", &[("target", 5)])]);
+    // Empty: the legacy shortest-RTT hop. Non-empty: the preferred hop wins despite its cost.
+    assert_eq!(hop_with_preference("me", "target", &d, &l, &[]).as_deref(), Some("a"));
+    assert_eq!(hop_with_preference("me", "target", &d, &l, &["b".into()]).as_deref(), Some("b"));
+}
+
+#[test]
+fn preferred_hop_wins_among_equal_cost_hops() {
+    let d = direct(&[("a", 10), ("b", 10)]);
+    let l = links(vec![report("a", &[("target", 5)]), report("b", &[("target", 5)])]);
+    assert_eq!(choose_hop("me", "target", &d, &l, &["b".into()]).as_deref(), Some("b"));
+    assert_eq!(choose_hop("me", "target", &d, &l, &["a".into()]).as_deref(), Some("a"));
+}
+
+#[test]
+fn preferred_hop_wins_over_a_slightly_cheaper_non_preferred_one() {
+    let d = direct(&[("a", 5), ("b", 10)]);
+    let l = links(vec![report("a", &[("target", 5)]), report("b", &[("target", 5)])]);
+    assert_eq!(choose_hop("me", "target", &d, &l, &["b".into()]).as_deref(), Some("b"));
+}
+
+#[test]
+fn unreachable_or_unknown_preferred_hops_are_skipped() {
+    let d = direct(&[("a", 5), ("b", 10), ("c", 1)]);
+    let l = links(vec![report("a", &[("target", 5)]), report("b", &[("target", 5)])]);
+    // c is a direct session but has no path to the target; z is not connected at all.
+    for preferred in [vec!["c".to_string()], vec!["z".to_string()]] {
+        assert_eq!(choose_hop("me", "target", &d, &l, &preferred).as_deref(), Some("a"));
+    }
+}
+
+#[test]
+fn configured_preference_breaks_ties_deterministically() {
+    let d = direct(&[("b", 10), ("a", 10)]);
+    let l = links(vec![report("b", &[("target", 5)]), report("a", &[("target", 5)])]);
+    // A configured preference that cannot be used still picks one hop, the same one every time.
+    let chosen = choose_hop("me", "target", &d, &l, &["z".into()]);
+    assert_eq!(chosen.as_deref(), Some("a"), "equal cost breaks by node id");
+    for _ in 0..20 {
+        assert_eq!(choose_hop("me", "target", &d, &l, &["z".into()]), chosen);
+    }
 }

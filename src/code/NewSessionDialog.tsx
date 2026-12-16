@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { api, errorText, usesPatchbayModels, type AgentId, type DirListing, type LibraryRole, type NewSessionOptions } from "../lib/ipc";
-import { takeoverCandidates } from "../lib/roles";
+import { AGENT_LABELS, api, errorText, usesPatchbayModels, type AgentId, type DirListing, type LibraryRole, type NewSessionOptions } from "../lib/ipc";
+import { takeoverCandidates, effectiveAgent, effectiveModel, staleModelRef } from "../lib/roles";
 import { memberOnline, remoteHost, useStore } from "../lib/store";
 import { isWeb } from "../lib/platform";
 import { ChevronLeftIcon, ChevronRightIcon, FolderPlusIcon, MonitorIcon, XIcon } from "../components/icons";
@@ -49,6 +49,9 @@ function Dialog() {
   // For agents on Patchbay's models: the default unless another is picked here.
   const models = useStore((s) => s.models);
   const [modelRef, setModelRef] = useState<string | null>(() => useStore.getState().defaultModelRef);
+  /** The person changed this field here: a role's default must not override it. */
+  const [agentTouched, setAgentTouched] = useState(false);
+  const [modelTouched, setModelTouched] = useState(false);
   const [folder, setFolder] = useState<string | null>(null);
   const [browse, setBrowse] = useState<DirListing | null>(null);
   const [busy, setBusy] = useState(false);
@@ -85,6 +88,17 @@ function Dialog() {
     };
   }, [host]);
 
+  // A role's saved defaults prefill the form; an explicit choice made here always wins.
+  useEffect(() => {
+    if (!opts) return;
+    const usable = opts.agents.filter((a) => a.available);
+    const fallback = usable.some((a) => a.id === opts.defaultAgent) ? opts.defaultAgent : (usable[0]?.id ?? null);
+    setAgent(effectiveAgent(agentTouched, agent, role, usable.map((a) => a.id), fallback));
+  }, [role, opts, agentTouched, agent]);
+  useEffect(() => {
+    setModelRef(effectiveModel(modelTouched, modelRef, role, useStore.getState().defaultModelRef));
+  }, [role, modelTouched, modelRef]);
+
   const listDirs = async (path: string | null) => {
     try {
       setBrowse(await api.listDirs(path, host));
@@ -102,7 +116,9 @@ function Dialog() {
   };
 
   const pickModel = !!agent && usesPatchbayModels(agent) && models.length > 0;
-  const ready = !!agent && !!folder && !busy && (!pickModel || !!modelRef);
+  // A saved model id that no longer exists stays visible and cannot be started: never silently swap it.
+  const staleModel = pickModel && staleModelRef(modelRef, models);
+  const ready = !!agent && !!folder && !busy && (!pickModel || (!!modelRef && !staleModel));
   const start = async () => {
     if (!agent || !folder) return;
     setBusy(true);
@@ -228,7 +244,10 @@ function Dialog() {
                       className="h-9 w-full rounded-lg border border-border bg-panel px-2.5 text-sm text-fg outline-none focus:border-accent/60"
                       value={agent ?? ""}
                       aria-label="Coding agent"
-                      onChange={(e) => setAgent(e.target.value as AgentId)}
+                      onChange={(e) => {
+                        setAgent(e.target.value as AgentId);
+                        setAgentTouched(true);
+                      }}
                     >
                       {agents.map((a) => (
                         <option key={a.id} value={a.id}>
@@ -237,6 +256,9 @@ function Dialog() {
                         </option>
                       ))}
                     </select>
+                  )}
+                  {role?.agent && opts && !opts.agents.some((a) => a.id === role.agent && a.available) && (
+                    <p className="pt-1 text-xs text-muted">This role's agent ({AGENT_LABELS[role.agent]}) isn't installed on {where}.</p>
                   )}
                 </div>
 
@@ -248,10 +270,17 @@ function Dialog() {
                         className="h-9 w-full rounded-lg border border-border bg-panel px-2.5 text-sm text-fg outline-none focus:border-accent/60"
                         value={modelRef ?? ""}
                         aria-label="Model"
-                        onChange={(e) => setModelRef(e.target.value)}
+                        onChange={(e) => {
+                          setModelRef(e.target.value);
+                          setModelTouched(true);
+                        }}
                       >
+                        {staleModel && <option value={modelRef ?? ""}>Unavailable ({modelRef})</option>}
                         <ModelOptions value={modelRef} />
                       </select>
+                      {staleModel && (
+                        <p className="pt-1 text-xs text-danger">This role's model is no longer available. Pick a model.</p>
+                      )}
                     </div>
                   </>
                 )}

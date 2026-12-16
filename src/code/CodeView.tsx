@@ -29,6 +29,7 @@ import {
 } from "../lib/store";
 import { HostBadge, MoveDialog, OfflineHostBanner } from "./HostControls";
 import { CodeErrorEntry } from "./CodeErrorEntry";
+import { isRepeatedError, rewindTarget } from "../lib/repair";
 import { Composer, seedDraft } from "../components/Composer";
 import { loadWidth, ResizeHandle, saveWidth } from "../components/ResizeHandle";
 import { MessageTime } from "../components/MessageTime";
@@ -40,7 +41,8 @@ import { UsageBar, fmtTokens } from "../components/UsageBar";
 import { sessionModel, sessionModelRef } from "../components/SessionUsage";
 import { coldCacheExpiredAt, isCacheCommand } from "./coldCache";
 import { modelsByProvider } from "../lib/modelGroups";
-import { agentMessageBody, isAgentOrigin, parseAgentMessageLabel } from "../lib/agentMessage";
+import { agentMessageBody, isAgentOrigin, isScheduledOrigin, parseAgentMessageLabel, scheduledTaskId } from "../lib/agentMessage";
+import { taskName } from "../lib/scheduled";
 import { MobilePlanUsage } from "../components/MobilePlanUsage";
 import { TerminalPane } from "../terminal/TerminalPane";
 import { QuestionCard } from "./QuestionCard";
@@ -491,6 +493,7 @@ function UserEntry({
   /** A new session with the conversation before this message, and this message in its composer. */
   onFork?: () => void;
 }) {
+  const scheduledTasks = useStore((s) => s.scheduledTasks);
   if (editing && onEdit) {
     return (
       <div className="flex flex-col">
@@ -508,6 +511,9 @@ function UserEntry({
   }
   const fromAgent = isAgentOrigin(e.origin);
   const agent = fromAgent ? parseAgentMessageLabel(e.text, e.origin) : null;
+  // A scheduled run's prompt keeps the full sent text (banner and prompt): it is the record.
+  const fromScheduled = isScheduledOrigin(e.origin);
+  const scheduledName = fromScheduled ? taskName(scheduledTasks, scheduledTaskId(e.origin) ?? "") : null;
   const body = fromAgent ? agentMessageBody(e.text) : e.text;
   const atts = e.attachments ?? [];
   const images = atts.filter((a) => a.kind === "image");
@@ -534,12 +540,18 @@ function UserEntry({
           <span className="truncate">{agent.label}</span>
         </div>
       )}
+      {fromScheduled && (
+        <div className="flex max-w-[82%] items-center gap-1.5 self-end font-mono text-[10px] uppercase tracking-[0.08em] text-warn" title={e.origin}>
+          <span aria-hidden="true">◷</span>
+          <span className="truncate">Scheduled: {scheduledName}</span>
+        </div>
+      )}
       {body && (
         <div
           className={`max-w-[82%] whitespace-pre-wrap rounded-[16px_16px_4px_16px] border px-3.5 py-2.5 leading-6 ${
-            fromAgent ? "border-accent/35 bg-accent/[0.04]" : "border-line bg-panel-2"
+            fromAgent ? "border-accent/35 bg-accent/[0.04]" : fromScheduled ? "border-warn/35 bg-warn/[0.04]" : "border-line bg-panel-2"
           }`}
-          data-origin={fromAgent ? "agent" : undefined}
+          data-origin={fromAgent ? "agent" : fromScheduled ? "scheduled" : undefined}
         >
           {body}
         </div>
@@ -667,6 +679,8 @@ const EntryView = memo(function EntryView({
   onFork,
   canRetry,
   onRetry,
+  onCompact,
+  onRewind,
   sessionId,
 }: {
   e: Entry;
@@ -697,6 +711,9 @@ const EntryView = memo(function EntryView({
   /** The notice for a tool call written as text may offer Retry (it is the last entry, no turn running). */
   canRetry?: boolean;
   onRetry?: () => void;
+  /** The same error keeps coming back: offers that repair the history (see `repair.ts`). */
+  onCompact?: () => void;
+  onRewind?: () => void;
   sessionId: string;
 }) {
   switch (e.kind) {
@@ -732,7 +749,7 @@ const EntryView = memo(function EntryView({
       return tc ? <ToolCallCard tc={tc} autoApproved={autoApproved} /> : null;
     }
     case "error":
-      return <CodeErrorEntry text={e.text} />;
+      return <CodeErrorEntry text={e.text} onCompact={onCompact} onRewind={onRewind} />;
     case "info":
       return <div className="text-center text-[12px] text-faint">{e.text}</div>;
     case "harness":
@@ -1669,6 +1686,44 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
 
   editRef.current = editAndResend;
 
+  /** A repeated request error will not clear on its own: compacting replaces the rejected history with a summary. */
+  const compactForRepair = async () => {
+    if (!activeId) return;
+    const { ok } = await askConfirm({
+      title: "Compact and retry?",
+      body:
+        "The conversation is summarized, which replaces the content the model keeps rejecting with a short summary. " +
+        "Then send your message again. Nothing else in the session changes.",
+      confirmLabel: "Compact",
+    });
+    if (!ok) return;
+    await send("/compact", []);
+  };
+
+  /** Rewind to the prompt that began the turn whose results are being rejected. */
+  const rewindForRepair = async (entryIndex: number) => {
+    if (!activeId || !s) return;
+    const target = rewindTarget(s.entries, entryIndex);
+    const entry = target == null ? undefined : s.entries[target];
+    if (target == null || entry?.kind !== "user") return;
+    const ordinal = s.promptBase + s.entries.slice(0, target).filter((x) => x.kind === "user").length;
+    const { ok } = await askConfirm({
+      title: "Rewind to this message?",
+      body: `Everything after "${entry.text.slice(0, 120)}" is removed from the agent's history. This can't be undone.`,
+      confirmLabel: "Rewind",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await api.codeRewind(activeId, ordinal, entry.text, false);
+    } catch (e) {
+      setToast(`Could not rewind: ${errorText(e)}`);
+      return;
+    }
+    truncateCode(activeId, target);
+    setToast("Rewound. Edit the message and send again.");
+  };
+
   /**
    * Fork into a new session: at a user message (the conversation before it, with the message in
    * the new session's composer to edit and send) or, with null, the whole conversation. The source
@@ -1768,6 +1823,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
     const canFork = ready && !working && !!s.extensions.fork;
     // Only the last prompt can be put back in the composer, and only when the agent can't rewind.
     const lastUser = s.entries.findLastIndex((x) => x.kind === "user");
+    // Repair offers go on the newest error only, so they do not repeat down the transcript.
+    const lastError = s.entries.findLastIndex((x) => x.kind === "error");
     const canReuse = remote && ready && !working && !s.extensions.rewind;
     for (const r of entryRuns) {
       rows.push(
@@ -1794,6 +1851,12 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
             onFork={onFork}
             canRetry={e.kind === "textToolCall" && i === s.entries.length - 1 && !s.busy}
             onRetry={onRetryTextToolCall}
+            onCompact={!working && i === lastError && isRepeatedError(s.entries, i) ? compactForRepair : undefined}
+            onRewind={
+              !working && s.extensions.rewind && i === lastError && isRepeatedError(s.entries, i)
+                ? () => rewindForRepair(i)
+                : undefined
+            }
             sessionId={session.id}
           />
         ), s.toolCalls),

@@ -34,6 +34,7 @@ import { ListenButton, ReadAloudButton, useSpeakingId, useStopSpeechWhenHidden }
 import { speakingNow, stopSpeech, speakText } from "../lib/speech";
 import { EffortPicker } from "../components/EffortPicker";
 import { SystemPromptPanel } from "./SystemPromptPanel";
+import { GbotTargetPicker } from "./GbotTargetPicker";
 import { notifyInBackground } from "../lib/notify";
 import { isRemoteApp } from "../lib/platform";
 import { Dot } from "../components/Dot";
@@ -287,6 +288,10 @@ export function ChatView({ leading, controls }: { leading?: ReactNode; controls?
   const viewMode = useStore((s) => s.mode);
 
   const conv = conversations.find((c) => c.id === activeId) ?? null;
+  // A Grok Bot conversation: messages come from a remote thread, not a provider's model.
+  const isGbot = conv?.kind === "gbot";
+  const gbotPickerOpen = useStore((s) => s.gbotPickerOpen);
+  const setGbotPickerOpen = useStore((s) => s.setGbotPickerOpen);
   const [messages, setMessages] = useState<Message[]>([]);
   // A share-link action anywhere in the transcript asks to append markdown to this composer's
   // draft (pb-20261105-18). Take it atomically so a split Code view can't insert it twice.
@@ -323,8 +328,23 @@ export function ChatView({ leading, controls }: { leading?: ReactNode; controls?
     if (jump && jump.conversationId === activeId) return; // the jump effect loads
     load(activeId);
     sticky.pin();
+    // A Grok Bot thread may have moved while this conversation was closed: catch up.
+    if (activeId && useStore.getState().conversations.find((c) => c.id === activeId)?.kind === "gbot") {
+      api
+        .gbotRefresh(activeId)
+        .then((n) => {
+          if (n > 0 && useStore.getState().activeConversationId === activeId) load(activeId);
+        })
+        .catch(() => {});
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeId, load]);
+
+  // Picking a conversation (any conversation) closes the Grok Bot target picker.
+  useEffect(() => {
+    if (activeId && gbotPickerOpen) setGbotPickerOpen(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeId]);
 
   // Another computer's changes landed (a new message, a finished reply): show them.
   useEffect(() => {
@@ -428,6 +448,15 @@ export function ChatView({ leading, controls }: { leading?: ReactNode; controls?
 
   /** `parentId`: omitted = continue the visible branch; see `api.sendChatMessage`. */
   const send = async (text: string, atts: Attachment[], parentId?: string) => {
+    if (conv?.kind === "gbot") {
+      if (atts.length) {
+        setToast("Grok Bot chats don't take attachments");
+        return;
+      }
+      const convId = conv.id;
+      await runTurn(convId, (onEvent) => api.sendGbotMessage(convId, text, { parentId }, onEvent));
+      return;
+    }
     if (!modelRef) {
       setToast("Pick a model first (Settings → Providers)");
       return;
@@ -460,7 +489,7 @@ export function ChatView({ leading, controls }: { leading?: ReactNode; controls?
 
   /** Another version of the reply to this user message. */
   const regenerate = async (userMessageId: string) => {
-    if (!conv || !modelRef) return;
+    if (!conv || conv.kind === "gbot" || !modelRef) return;
     const convId = conv.id;
     await runTurn(convId, (onEvent) => api.regenerateReply(convId, modelRef, userMessageId, effortArg, onEvent));
   };
@@ -645,13 +674,24 @@ export function ChatView({ leading, controls }: { leading?: ReactNode; controls?
           <div
             className={`mx-auto flex max-w-[var(--chat-width)] flex-col gap-7 px-6 py-8 ${empty ? "h-full justify-end pb-8" : ""}`}
           >
-            {empty && (
-              <div className="flex flex-col items-center gap-2.5 text-center">
-                <div className="font-mono text-[11px] uppercase tracking-[0.08em] text-faint">New chat</div>
-                <div className="text-[32px] font-medium leading-tight tracking-[-0.02em]">What should we patch in?</div>
-                <div className="text-muted">Any OpenAI- or Anthropic-compatible model. Attach images, PDFs or text files.</div>
-              </div>
-            )}
+            {empty &&
+              (gbotPickerOpen && !activeId ? (
+                <GbotTargetPicker />
+              ) : (
+                <div className="flex flex-col items-center gap-2.5 text-center">
+                  <div className="font-mono text-[11px] uppercase tracking-[0.08em] text-faint">
+                    {isGbot ? "Grok Bot" : "New chat"}
+                  </div>
+                  <div className="text-[32px] font-medium leading-tight tracking-[-0.02em]">
+                    {isGbot ? `Say something to ${conv?.title ?? "your Grok Bot"}.` : "What should we patch in?"}
+                  </div>
+                  <div className="text-muted">
+                    {isGbot
+                      ? "Replies come from the Grok Bot thread as they arrive."
+                      : "Any OpenAI- or Anthropic-compatible model. Attach images, PDFs or text files."}
+                  </div>
+                </div>
+              ))}
             {messages.map((m, i) => (
               <MessageRow
                 key={m.id}
@@ -661,7 +701,9 @@ export function ChatView({ leading, controls }: { leading?: ReactNode; controls?
                 streamReasoning={stream?.reasoning}
                 editing={editingId === m.id}
                 setEditing={(on) => setEditingId(on ? m.id : null)}
-                onRetry={m.role === "assistant" && m.parentId && !running ? () => regenerate(m.parentId!) : undefined}
+                onRetry={
+                  !isGbot && m.role === "assistant" && m.parentId && !running ? () => regenerate(m.parentId!) : undefined
+                }
                 onEdit={m.role === "user" && !running ? (t, a) => editAndResend(i, t, a) : undefined}
                 onSwitch={switchBranch}
                 highlight={highlightId === m.id}
@@ -692,37 +734,49 @@ export function ChatView({ leading, controls }: { leading?: ReactNode; controls?
             if (activeId) api.cancelChat(activeId);
           }}
           onSend={(t, a) => send(t, a)}
-          placeholder={model ? `Message ${model.displayName}` : "Add a model in Settings to start"}
-          warnNoVision={model ? !model.vision : false}
+          placeholder={
+            isGbot
+              ? `Message ${conv?.title ?? "Grok Bot"}`
+              : model
+                ? `Message ${model.displayName}`
+                : "Add a model in Settings to start"
+          }
+          warnNoVision={!isGbot && (model ? !model.vision : false)}
           footer={
             <>
-              <ModelPicker
-                value={modelRef}
-                onChange={async (ref) => {
-                  await setDefaultModel(ref);
-                  if (conv) {
-                    await api.updateConversation(conv.id, { modelRef: ref });
-                    refreshConversations();
-                  }
-                }}
-              />
-              <EffortPicker
-                value={effort}
-                modelDefault={model?.params.reasoningEffort ?? null}
-                onChange={(v) => setChatEffort(activeId ?? "new", v)}
-              />
+              {!isGbot && (
+                <>
+                  <ModelPicker
+                    value={modelRef}
+                    onChange={async (ref) => {
+                      await setDefaultModel(ref);
+                      if (conv) {
+                        await api.updateConversation(conv.id, { modelRef: ref });
+                        refreshConversations();
+                      }
+                    }}
+                  />
+                  <EffortPicker
+                    value={effort}
+                    modelDefault={model?.params.reasoningEffort ?? null}
+                    onChange={(v) => setChatEffort(activeId ?? "new", v)}
+                  />
+                </>
+              )}
               <ListenButton />
               {controls}
             </>
           }
         />
-        <UsageBar
-          totals={withUsage.length ? totals : null}
-          contextTokens={lastUsage ? lastUsage.input + lastUsage.output : null}
-          contextWindow={model?.contextWindow ?? null}
-          estimatedCostUsd={estimated}
-          onConfigureWindow={() => useStore.getState().setSettingsOpen(true)}
-        />
+        {!isGbot && (
+          <UsageBar
+            totals={withUsage.length ? totals : null}
+            contextTokens={lastUsage ? lastUsage.input + lastUsage.output : null}
+            contextWindow={model?.contextWindow ?? null}
+            estimatedCostUsd={estimated}
+            onConfigureWindow={() => useStore.getState().setSettingsOpen(true)}
+          />
+        )}
       </div>
       {empty && <div className="flex-[1.2]" />}
     </div>

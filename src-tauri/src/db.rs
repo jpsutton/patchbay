@@ -382,6 +382,29 @@ CREATE INDEX scheduled_runs_session ON scheduled_runs(session_id);
     // The ChatGPT sign-in model this computer's window chose for the session (its create, or a switch that passed
     // the fence); NULL after any switch away. Local, not mesh-synced: a model_ref written by a peer never sets it.
     "ALTER TABLE code_sessions ADD COLUMN chatgpt_model_ref TEXT;",
+    // Grok Bot conversations (docs/design/grok-bot.md): a chat whose messages come from a remote Grok Bot
+    // thread instead of a provider. `kind` and `gbot_target` sync, so every node shows the conversation
+    // correctly; `gbot_cursor` (the last thread entry this node read) stays local, like providers' local paths.
+    "ALTER TABLE conversations ADD COLUMN kind TEXT NOT NULL DEFAULT 'llm';
+     ALTER TABLE conversations ADD COLUMN gbot_target TEXT;
+     ALTER TABLE conversations ADD COLUMN gbot_cursor TEXT;",
+    // Optional per-role session defaults (pb-20261117-05). Additive: an existing role keeps NULL (= no
+    // default), so nothing is invented for it. `agent` is an AgentKind id and `model_ref` a model id; a
+    // stale model id is kept as saved and surfaced, never swapped for another model.
+    "ALTER TABLE role_library ADD COLUMN agent TEXT;
+     ALTER TABLE role_library ADD COLUMN model_ref TEXT;",
+    // Per-session Teams state (pb-20261110-19) for the sessions API `teams` field. Written from
+    // teams.db when membership changes, and mesh-synced so a peer can report a remote session's team.
+    r#"
+CREATE TABLE IF NOT EXISTS session_team_state (
+    session_id TEXT PRIMARY KEY REFERENCES code_sessions(id) ON DELETE CASCADE,
+    team_id TEXT NOT NULL,
+    team_name TEXT NOT NULL,
+    seat TEXT NOT NULL,
+    role TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+"#,
 ];
 
 pub fn now_ms() -> i64 {
@@ -586,6 +609,8 @@ pub struct ModelParams {
     pub reasoning_summary: Option<String>,
     /// Code agent: compact the conversation when context reaches this percentage.
     pub auto_compact_percent: Option<u8>,
+    /// Code agent: never compact past this many context tokens. 0 = no cap.
+    pub auto_compact_cap: Option<u64>,
     /// Chat Completions only: send earlier reasoning back as `reasoning_content`. `None` = on;
     /// turn it off for a server that rejects the field.
     pub send_reasoning: Option<bool>,
@@ -738,6 +763,12 @@ impl ModelParams {
         {
             return Err("auto-compact threshold must be between 10 and 99%".into());
         }
+        if let Some(c) = self.auto_compact_cap
+            && c != 0
+            && !(1_000..=100_000_000).contains(&c)
+        {
+            return Err("auto-compact cap must be between 1000 and 100000000 tokens, or 0 for no cap".into());
+        }
         if self.reasoning_effort.is_some() && self.reasoning_effort().is_none() {
             return Err("unknown reasoning effort".into());
         }
@@ -768,6 +799,14 @@ pub struct Conversation {
     pub updated_at: i64,
     /// When it was archived (unix ms); archived chats stay out of the lists until restored.
     pub archived_at: Option<i64>,
+    /// `"llm"` (a provider's model) or `"gbot"` (a Grok Bot thread; docs/design/grok-bot.md).
+    pub kind: String,
+    /// For a `"gbot"` conversation: the bot or group its messages come from.
+    pub gbot_target: Option<String>,
+    /// The last thread entry this node has read, as `gbot thread --after` returned it. The
+    /// delta cursor: node-local like a provider's path, so it never syncs.
+    #[serde(skip)]
+    pub gbot_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -901,6 +940,15 @@ pub struct ChatUsageRow {
     pub usage: crate::usage::Tokens,
 }
 
+/// One session's Teams state (`session_team_state`): the team it fills a seat on, and that seat's role.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SessionTeamState {
+    pub team_id: String,
+    pub team_name: String,
+    pub seat: String,
+    pub role: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodeUsageRow {
@@ -958,6 +1006,9 @@ pub struct LibraryRole {
     pub prompt: String,
     /// A takeover role: New Session also asks which running session this one replaces.
     pub takeover: bool,
+    /// Optional defaults for a session started from this role: an agent id and a model id. NULL = no default.
+    pub agent: Option<String>,
+    pub model_ref: Option<String>,
     pub updated_at: i64,
 }
 
@@ -1185,7 +1236,8 @@ impl Db {
     pub fn list_conversations(&self) -> Result<Vec<Conversation>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, title, model_ref, system_prompt, created_at, updated_at, pinned, archived_at
+            "SELECT id, title, model_ref, system_prompt, created_at, updated_at, pinned, archived_at,
+                    kind, gbot_target, gbot_cursor
              FROM conversations ORDER BY updated_at DESC",
         )?;
         let rows = stmt.query_map([], map_conversation)?;
@@ -1196,7 +1248,8 @@ impl Db {
         Ok(self
             .conn()
             .query_row(
-                "SELECT id, title, model_ref, system_prompt, created_at, updated_at, pinned, archived_at
+                "SELECT id, title, model_ref, system_prompt, created_at, updated_at, pinned, archived_at,
+                        kind, gbot_target, gbot_cursor
                  FROM conversations WHERE id = ?1",
                 [id],
                 map_conversation,
@@ -1321,6 +1374,9 @@ impl Db {
             created_at: now,
             updated_at: now,
             archived_at: None,
+            kind: "llm".into(),
+            gbot_target: None,
+            gbot_cursor: None,
         };
         self.conn().execute(
             "INSERT INTO conversations (id, title, model_ref, system_prompt, created_at, updated_at)
@@ -1328,6 +1384,40 @@ impl Db {
             params![c.id, c.title, c.model_ref, now],
         )?;
         Ok(c)
+    }
+
+    /// A conversation whose messages come from a Grok Bot thread instead of a provider
+    /// (docs/design/grok-bot.md). No model: there is no inference here to bill or pick.
+    /// `target` is what `gbot` addresses it by (a roster id, or a typed name); `title` is how
+    /// the sidebar shows it (the roster's name), falling back to the target itself.
+    pub fn create_gbot_conversation(&self, target: &str, title: Option<&str>) -> Result<Conversation> {
+        let now = now_ms();
+        let c = Conversation {
+            id: new_id(),
+            title: title.filter(|t| !t.trim().is_empty()).unwrap_or(target).to_owned(),
+            model_ref: None,
+            system_prompt: None,
+            pinned: false,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            kind: "gbot".into(),
+            gbot_target: Some(target.to_owned()),
+            gbot_cursor: None,
+        };
+        self.conn().execute(
+            "INSERT INTO conversations (id, title, model_ref, system_prompt, created_at, updated_at, kind, gbot_target)
+             VALUES (?1, ?2, NULL, NULL, ?3, ?3, 'gbot', ?4)",
+            params![c.id, c.title, now, c.gbot_target],
+        )?;
+        Ok(c)
+    }
+
+    /// Where this node has read the conversation's Grok Bot thread up to. Local: never synced.
+    pub fn set_gbot_cursor(&self, id: &str, cursor: &str) -> Result<()> {
+        self.conn()
+            .execute("UPDATE conversations SET gbot_cursor = ?1 WHERE id = ?2", params![cursor, id])?;
+        Ok(())
     }
 
     pub fn update_conversation(
@@ -2155,6 +2245,62 @@ impl Db {
         Ok(())
     }
 
+    /// Context fill per session, for the read-only status surfaces. One query for the whole
+    /// list; a session the agent never reported for is absent (the caller fills nulls).
+    pub fn code_context_fills(&self) -> Result<std::collections::HashMap<String, crate::usage::ContextFill>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT id, usage_json FROM code_sessions WHERE usage_json IS NOT NULL")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (id, raw) = row?;
+            if let Ok(u) = serde_json::from_str::<crate::usage::CodeUsageState>(&raw) {
+                out.insert(id, u.context_fill());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Replace this host's per-session Teams state rows with `rows` (session id -> state). Rows for
+    /// sessions hosted elsewhere are left alone: they belong to the peer that synced them. A row
+    /// that cannot be attributed (host_node NULL) is never deleted.
+    pub fn replace_session_team_state(&self, node_id: &str, rows: &[(String, SessionTeamState)]) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM session_team_state WHERE session_id IN \
+             (SELECT id FROM code_sessions WHERE host_node = ?1)",
+            [node_id],
+        )?;
+        {
+            // A membership can outlive the move of its session to another host: that host now owns
+            // the row, so never overwrite it.
+            let mut st = tx.prepare(
+                "INSERT INTO session_team_state(session_id, team_id, team_name, seat, role, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(session_id) DO NOTHING",
+            )?;
+            let now = now_ms();
+            for (session_id, s) in rows {
+                st.execute(params![session_id, s.team_id, s.team_name, s.seat, s.role, now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Per-session Teams state, one query for the whole sessions list.
+    pub fn session_team_states(&self) -> Result<std::collections::HashMap<String, SessionTeamState>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT session_id, team_id, team_name, seat, role FROM session_team_state")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                SessionTeamState { team_id: r.get(1)?, team_name: r.get(2)?, seat: r.get(3)?, role: r.get(4)? },
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn delete_code_session(&self, id: &str) -> Result<()> {
         self.conn()
             .execute("DELETE FROM code_sessions WHERE id = ?1", [id])?;
@@ -2369,7 +2515,7 @@ impl Db {
     pub fn list_library_roles(&self) -> Result<Vec<LibraryRole>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, name, prompt, takeover, updated_at FROM role_library ORDER BY name COLLATE NOCASE",
+            "SELECT id, name, prompt, takeover, agent, model_ref, updated_at FROM role_library ORDER BY name COLLATE NOCASE",
         )?;
         let rows = stmt.query_map([], map_library_role)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -2378,16 +2524,24 @@ impl Db {
     pub fn get_library_role(&self, id: &str) -> Result<Option<LibraryRole>> {
         Ok(self
             .conn()
-            .query_row("SELECT id, name, prompt, takeover, updated_at FROM role_library WHERE id = ?1", [id], map_library_role)
+            .query_row("SELECT id, name, prompt, takeover, agent, model_ref, updated_at FROM role_library WHERE id = ?1", [id], map_library_role)
             .optional()?)
     }
 
-    pub fn save_library_role(&self, id: Option<&str>, name: &str, prompt: &str, takeover: bool) -> Result<LibraryRole> {
+    pub fn save_library_role(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        prompt: &str,
+        takeover: bool,
+        agent: Option<&str>,
+        model_ref: Option<&str>,
+    ) -> Result<LibraryRole> {
         let id = id.map(str::to_owned).unwrap_or_else(new_id);
         self.conn().execute(
-            "INSERT INTO role_library (id, name, prompt, takeover, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(id) DO UPDATE SET name = ?2, prompt = ?3, takeover = ?4, updated_at = ?5",
-            params![id, name, prompt, takeover, now_ms()],
+            "INSERT INTO role_library (id, name, prompt, takeover, agent, model_ref, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET name = ?2, prompt = ?3, takeover = ?4, agent = ?5, model_ref = ?6, updated_at = ?7",
+            params![id, name, prompt, takeover, agent, model_ref, now_ms()],
         )?;
         Ok(self.get_library_role(&id)?.expect("just saved"))
     }
@@ -2537,6 +2691,9 @@ fn map_conversation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
         updated_at: r.get(5)?,
         pinned: r.get(6)?,
         archived_at: r.get(7)?,
+        kind: r.get(8)?,
+        gbot_target: r.get(9)?,
+        gbot_cursor: r.get(10)?,
     })
 }
 
@@ -2553,7 +2710,7 @@ fn map_attachment(r: &rusqlite::Row<'_>) -> rusqlite::Result<Attachment> {
 }
 
 fn map_library_role(r: &rusqlite::Row<'_>) -> rusqlite::Result<LibraryRole> {
-    Ok(LibraryRole { id: r.get(0)?, name: r.get(1)?, prompt: r.get(2)?, takeover: r.get(3)?, updated_at: r.get(4)? })
+    Ok(LibraryRole { id: r.get(0)?, name: r.get(1)?, prompt: r.get(2)?, takeover: r.get(3)?, agent: r.get(4)?, model_ref: r.get(5)?, updated_at: r.get(6)? })
 }
 
 fn map_code_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<CodeSession> {
@@ -2707,9 +2864,11 @@ mod tests {
     fn the_role_library_round_trips_and_survives_a_reopen() {
         let (db, dir) = temp_db();
         let path = dir.join("db.sqlite");
-        let r = db.save_library_role(None, "Desk", "text", true).unwrap();
-        let again = db.save_library_role(Some(&r.id), "Desk 2", "text 2", false).unwrap();
+        let r = db.save_library_role(None, "Desk", "text", true, Some("grok"), Some("pb-m1")).unwrap();
+        assert_eq!((r.agent.as_deref(), r.model_ref.as_deref()), (Some("grok"), Some("pb-m1")));
+        let again = db.save_library_role(Some(&r.id), "Desk 2", "text 2", false, None, None).unwrap();
         assert_eq!((again.id.as_str(), again.name.as_str(), again.prompt.as_str(), again.takeover), (r.id.as_str(), "Desk 2", "text 2", false));
+        assert_eq!((again.agent.as_deref(), again.model_ref.as_deref()), (None, None), "cleared defaults stay cleared");
         let s = db.create_code_session("/w", None, "grok", "default").unwrap();
         assert!(s.role_id.is_none());
         db.set_code_session_role(&s.id, Some(&r.id)).unwrap();
@@ -2843,6 +3002,38 @@ mod tests {
         assert_eq!(got.permission_mode, "always-approve");
         assert_eq!(got.updated_at, s.updated_at);
         assert!(db.set_code_session_permission_mode(&s.id, "yolo").is_err());
+    }
+
+    /// A Grok Bot conversation: no model, the target addressed by `gbot` under a readable
+    /// title, and a cursor that stays local to this node (docs/design/grok-bot.md).
+    #[test]
+    fn a_gbot_conversation_keeps_its_target_title_and_local_cursor() {
+        let (db, _dir) = temp_db();
+        let c = db.create_gbot_conversation("bot-123", Some("Researcher")).unwrap();
+        assert_eq!(c.kind, "gbot");
+        assert_eq!(c.gbot_target.as_deref(), Some("bot-123"));
+        assert_eq!(c.title, "Researcher");
+        assert_eq!(c.model_ref, None);
+        assert_eq!(c.gbot_cursor, None);
+
+        // No title given: the target itself is the title.
+        let t = db.create_gbot_conversation("Launch", None).unwrap();
+        assert_eq!(t.title, "Launch");
+
+        // The cursor round-trips through both reads and never leaves the struct's local half.
+        db.set_gbot_cursor(&c.id, "entry-9").unwrap();
+        let got = db.get_conversation(&c.id).unwrap().unwrap();
+        assert_eq!(got.gbot_cursor.as_deref(), Some("entry-9"));
+        assert!(db
+            .list_conversations()
+            .unwrap()
+            .iter()
+            .any(|x| x.id == c.id && x.kind == "gbot" && x.gbot_cursor.as_deref() == Some("entry-9")));
+
+        // An ordinary conversation is `llm` by default, so every existing reader keeps working.
+        let plain = db.create_conversation(None).unwrap();
+        assert_eq!(plain.kind, "llm");
+        assert_eq!(plain.gbot_target, None);
     }
 
     #[test]

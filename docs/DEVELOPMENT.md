@@ -85,6 +85,8 @@ To see the raw bytes too, start Patchbay with `PATCHBAY_LLM_DEBUG=1`. Every repl
 
 Error text from a provider, the chat client (`patchbay-llm`: the chat error, the session request log and the synced `messages.error`), speech, Grok, Cursor, Claude Code login, Brave Search or MCP server shows the HTTP status and the short error code or type the response names, never its body: a server that echoes a credential would put it in your errors and logs. To see the raw (clipped) body while diagnosing locally, start Patchbay with `PATCHBAY_DEBUG_ERROR_BODIES=1`. It logs a warning the first time a body is shown, and the bodies can expose secrets, so leave it off otherwise. The chat client reads context overflow, `Retry-After` hints and the Grok subscription hint from the body before dropping it, and keeps them as typed fields on the error. Error rows stored before this change are not rewritten.
 
+To see the raw token counters of an OpenAI Responses reply (for a prompt-cache diagnosis), start Patchbay with `PATCHBAY_DEBUG_USAGE=1`. Each `response.completed` usage object prints one line with `input_tokens`, `output_tokens`, `total_tokens` and `input_tokens_details`; a missing details object prints as `input_tokens_details=absent`, so it cannot be mistaken for a present object with `cached_tokens=0`. Only counters are printed, never message text. It is off unless set to `1` or `true`.
+
 ## Layout
 
 ```

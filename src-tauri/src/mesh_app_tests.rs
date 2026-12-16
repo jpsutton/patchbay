@@ -4708,6 +4708,44 @@ async fn an_agent_creates_a_session_within_its_limits() {
     assert!(err.to_string().contains("at most"), "{err}");
 }
 
+/// pb-20261111-69: list_agent_sessions reports each session's own context fill; a session
+/// that never reported carries nulls, never zeros.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_agent_sessions_reports_each_sessions_own_context_fill() {
+    let a = node("alpha-context-fill");
+    let source = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "grok", "default").unwrap();
+    let _rx = a.state.code.attach_test_agent(&source.id);
+    let mut u = crate::usage::CodeUsageState::default();
+    u.apply_context(&json!({ "used": 250, "size": 1000, "_meta": { "autoCompactPercent": 85 } }));
+    a.state.db.set_code_usage(&source.id, &u).unwrap();
+
+    // Hosted on another computer: the value is the one saved from there (synced here), not ours.
+    let remote = a.state.db.create_code_session("/elsewhere", None, "grok", "default").unwrap();
+    a.state.db.set_code_session_host(&remote.id, "other-node", "/elsewhere", None).unwrap();
+    let mut ru = crate::usage::CodeUsageState::default();
+    ru.apply_context(&json!({ "used": 900, "size": 1000 }));
+    a.state.db.set_code_usage(&remote.id, &ru).unwrap();
+
+    // Cursor emits no usage_update: never reported.
+    let quiet = a.state.db.create_code_session("/quiet", None, "cursor", "default").unwrap();
+
+    let listed = list_agent_sessions(&a.state, &source.id).unwrap();
+    let by = |id: &str| listed.as_array().unwrap().iter().find(|s| s["sessionId"] == id).cloned().unwrap();
+    let me = by(&source.id);
+    assert_eq!(
+        (me["contextUsed"].clone(), me["contextSize"].clone(), me["contextPercent"].clone(), me["autoCompactPercent"].clone()),
+        (json!(250), json!(1000), json!(25), json!(85))
+    );
+    assert!(me["contextAsOf"].is_u64(), "the last report's time");
+    let r = by(&remote.id);
+    assert_eq!((r["contextUsed"].clone(), r["contextPercent"].clone()), (json!(900), json!(90)), "the remote session's own value");
+    assert!(r["activity"].is_null(), "activity stays host-only");
+    let q = by(&quiet.id);
+    for k in ["contextUsed", "contextSize", "contextPercent", "autoCompactPercent", "contextAsOf"] {
+        assert!(q[k].is_null(), "{k} must be null, not 0, when never reported: {q}");
+    }
+}
+
 /// pb-20261107-12: only LIVE children count toward the creator's cap: not archived, not deleted, agent
 /// running. A stopped child frees its slot and counts again when it is restarted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -9296,12 +9334,12 @@ fn role_prompt_for(id: &str) -> Option<String> {
 async fn restart_with_role_uses_the_current_role_text() {
     let a = node("alpha-role-restart");
     let cwd = a.dir.to_string_lossy().into_owned();
-    let role = a.state.db.save_library_role(None, "Reviewer", "first wording", false).unwrap();
+    let role = a.state.db.save_library_role(None, "Reviewer", "first wording", false, None, None).unwrap();
     let old = a.state.db.create_code_session(&cwd, None, "grok", "auto").unwrap();
     a.state.db.set_code_session_role(&old.id, Some(&role.id)).unwrap();
     a.state.db.set_code_session_title(&old.id, "my reviewer", true).unwrap();
 
-    a.state.db.save_library_role(Some(&role.id), "Reviewer", "second wording", false).unwrap();
+    a.state.db.save_library_role(Some(&role.id), "Reviewer", "second wording", false, None, None).unwrap();
     let new = roles_restart(&a, &old.id).await.unwrap();
     assert_ne!(new.id, old.id);
     assert_eq!(role_prompt_for(&new.id).as_deref(), Some("second wording"), "the CURRENT library text, not the text at creation");
@@ -9311,7 +9349,7 @@ async fn restart_with_role_uses_the_current_role_text() {
     assert!(new.created_by.is_none(), "no authority is written");
 
     // And again, after another edit.
-    a.state.db.save_library_role(Some(&role.id), "Reviewer", "third wording", false).unwrap();
+    a.state.db.save_library_role(Some(&role.id), "Reviewer", "third wording", false, None, None).unwrap();
     let again = roles_restart(&a, &new.id).await.unwrap();
     assert_eq!(role_prompt_for(&again.id).as_deref(), Some("third wording"));
 }
@@ -9324,7 +9362,7 @@ async fn roles_restart(a: &Node, id: &str) -> Result<CodeSession, String> {
 async fn restart_with_role_refuses_what_it_must_and_rolls_back() {
     let a = node("alpha-role-refuse");
     let cwd = a.dir.to_string_lossy().into_owned();
-    let role = a.state.db.save_library_role(None, "R", "text", false).unwrap();
+    let role = a.state.db.save_library_role(None, "R", "text", false, None, None).unwrap();
     let mk = |role: Option<&str>| {
         let s = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
         a.state.db.set_code_session_role(&s.id, role).unwrap();
@@ -9368,7 +9406,7 @@ async fn restart_with_role_routes_a_team_member_to_the_team_path() {
     repo(&p);
     let cwd = p.to_string_lossy().into_owned();
     let coord = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
-    let role = a.state.db.save_library_role(None, "R", "text", false).unwrap();
+    let role = a.state.db.save_library_role(None, "R", "text", false, None, None).unwrap();
     a.state.db.set_code_session_role(&coord.id, Some(&role.id)).unwrap();
     let team = teams::create_team(
         &a.state,
@@ -9392,8 +9430,8 @@ async fn restart_with_role_routes_a_team_member_to_the_team_path() {
 async fn apply_session_role_sends_the_role_and_a_text_only_takeover_block() {
     let a = node("alpha-role-apply");
     let cwd = a.dir.to_string_lossy().into_owned();
-    let plain = a.state.db.save_library_role(None, "Plain", "plain text", false).unwrap();
-    let desk = a.state.db.save_library_role(None, "Desk", "desk text", true).unwrap();
+    let plain = a.state.db.save_library_role(None, "Plain", "plain text", false, None, None).unwrap();
+    let desk = a.state.db.save_library_role(None, "Desk", "desk text", true, None, None).unwrap();
     let pred = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
     a.state.db.set_code_session_title(&pred.id, "old desk\nwith a newline", true).unwrap();
     let mk = || a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap().id;
@@ -9841,6 +9879,66 @@ async fn a_lost_run_session_is_not_restarted_and_a_late_launch_starts_nothing() 
     assert!(!a.state.code.is_running(&late.id), "nothing was started");
     assert!(started.try_recv().is_err());
     until("the unusable session is removed", 10, || a.state.db.get_code_session(&late.id).unwrap().is_none()).await;
+}
+
+/// A launch that loses its run to Take over keeps the session: the person was given it, so the
+/// failed prompt must not delete it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_taken_over_launch_keeps_the_session() {
+    /// Answer what the app's discard path awaits (a queue drain), and count delivered prompts.
+    fn serve(mut rx: tokio::sync::mpsc::UnboundedReceiver<code::acp::AgentCmd>, prompts: Arc<std::sync::atomic::AtomicUsize>) {
+        tokio::spawn(async move {
+            while let Some(cmd) = rx.recv().await {
+                match cmd {
+                    code::acp::AgentCmd::DrainQueuedAgent { reply } => {
+                        let _ = reply.send(Vec::new());
+                    }
+                    code::acp::AgentCmd::Prompt { .. } => {
+                        prompts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+    let a = node("alpha-sched-takeover-launch");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let run = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let rx = a.state.code.attach_test_agent(&run.id);
+    crate::scheduler::test_open_run(&a.state.db, &run.id);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let prompts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // A turn is in flight: Take over cancels it and waits while holding the admission lock.
+    a.state.code.set_busy(&run.id, true);
+    let take = crate::scheduler::take_over(&a.state, &run.id);
+    tokio::pin!(take);
+    let mut rx = rx;
+    tokio::select! {
+        _ = &mut take => panic!("Take over finished while a turn was in flight"),
+        cmd = rx.recv() => assert!(matches!(cmd, Some(code::acp::AgentCmd::Cancel)), "the first command is the cancel"),
+    }
+    serve(rx, prompts.clone());
+    // The launch passes its re-check (the run is still open), then waits on admission.
+    let launch = crate::scheduler::launch_run_session(&a.state, &run.id, &run.id, "the scheduled prompt".into(), format!("scheduled:t:{}", run.id));
+    tokio::pin!(launch);
+    assert!(tokio::time::timeout(Duration::from_millis(100), &mut launch).await.is_err(), "the launch waits for Take over's admission lock");
+    let (_id, new_agent) = tokio::time::timeout(Duration::from_secs(1), started.recv()).await.expect("the launch started an agent").expect("channel open");
+    serve(new_agent, prompts.clone());
+    // The turn ends: Take over closes the run and releases admission; the launch's prompt is refused.
+    a.state.code.set_busy(&run.id, false);
+    tokio::time::timeout(Duration::from_secs(5), &mut take).await.expect("Take over ends").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), &mut launch).await.expect("the launch gives up");
+    // A discard, if there were one, is a spawned task: give it time, and it must never stop the
+    // agent or delete the session.
+    for _ in 0..20 {
+        assert!(a.state.code.is_running(&run.id), "a taken-over launch stopped its agent");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(a.state.db.get_code_session(&run.id).unwrap().is_some(), "a taken-over launch must not delete the session");
+    assert_eq!(prompts.load(std::sync::atomic::Ordering::SeqCst), 0, "a refused launch sent its prompt");
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &run.id), "interrupted");
+    assert!(crate::scheduler::test_run_reason(&a.state.db, &run.id).unwrap().contains(crate::scheduler::TAKEN_OVER));
 }
 
 /// A peer cannot pass for the scheduler: a `code.prompt` from another computer that carries the run's exact own

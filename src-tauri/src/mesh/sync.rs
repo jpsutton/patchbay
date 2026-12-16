@@ -37,7 +37,8 @@ pub const TABLES: &[Table] = &[
     Table {
         name: "conversations",
         pk: &["id"],
-        cols: &["title", "model_ref", "system_prompt", "created_at", "updated_at", "pinned", "active_leaf_id", "archived_at", "owner_member"],
+        // `gbot_cursor` is local (the last thread entry this node read), like providers' local paths.
+        cols: &["title", "model_ref", "system_prompt", "created_at", "updated_at", "pinned", "active_leaf_id", "archived_at", "owner_member", "kind", "gbot_target"],
     },
     Table {
         name: "messages",
@@ -86,11 +87,14 @@ pub const TABLES: &[Table] = &[
     // `classify_worker`; written only by computers (`apply_batch` drops a phone's or observer's op). The local
     // `created_by` / `created_purpose` / `lineage` and `worker_spawn_provenance.claimed` stay out of sync.
     Table { name: "worker_provenance_synced", pk: &["session_id"], cols: &["recorded_at"] },
+    // Per-session Teams state (pb-20261110-19): a session's team and seat, so a peer reports it for a
+    // session whose teams.db is elsewhere. teams.db itself stays local; this is the synced summary.
+    Table { name: "session_team_state", pk: &["session_id"], cols: &["team_id", "team_name", "seat", "role", "updated_at"] },
     Table { name: "mcp_servers", pk: &["id"], cols: &["name", "config_json", "enabled", "created_at"] },
     Table { name: "permission_rules", pk: &["id"], cols: &["cwd", "tool_kind", "pattern", "created_at"] },
     // Standalone role library (pb-20261117-04). Role text becomes a first prompt on a full agent, so `apply_batch`
     // keeps only rows written by a full computer (a phone or observer origin is dropped).
-    Table { name: "role_library", pk: &["id"], cols: &["name", "prompt", "takeover", "updated_at"] },
+    Table { name: "role_library", pk: &["id"], cols: &["name", "prompt", "takeover", "agent", "model_ref", "updated_at"] },
     Table { name: "prompts", pk: &["id"], cols: &["name", "content", "created_at", "updated_at"] },
     Table { name: "sidebar_layout", pk: &["id"], cols: &["kind", "name", "parent", "pos"] },
     Table { name: "ui_prefs", pk: &["key"], cols: &["value"] },
@@ -2280,17 +2284,37 @@ mod tests {
     #[test]
     fn the_role_library_and_a_sessions_role_sync() {
         let (a, b) = (temp_db(), temp_db());
-        let r = a.save_library_role(None, "Desk", "do desk things", true).unwrap();
+        let r = a.save_library_role(None, "Desk", "do desk things", true, Some("grok"), Some("pb-m1")).unwrap();
         let s = a.create_code_session("/w", None, "grok", "default").unwrap().id;
         a.set_code_session_role(&s, Some(&r.id)).unwrap();
         sync(&a, &b);
         let got = b.get_library_role(&r.id).unwrap().expect("role arrived");
         assert_eq!((got.name.as_str(), got.prompt.as_str(), got.takeover), ("Desk", "do desk things", true));
+        assert_eq!((got.agent.as_deref(), got.model_ref.as_deref()), (Some("grok"), Some("pb-m1")), "the role's defaults sync");
         assert_eq!(b.get_code_session(&s).unwrap().unwrap().role_id.as_deref(), Some(r.id.as_str()));
         a.delete_library_role(&r.id).unwrap();
         sync(&a, &b);
         assert!(b.get_library_role(&r.id).unwrap().is_none(), "a delete syncs; the session keeps its dangling label");
         assert_eq!(b.get_code_session(&s).unwrap().unwrap().role_id.as_deref(), Some(r.id.as_str()));
+    }
+
+    /// The context fill reported for a remote session must be that computer's own value, so
+    /// check it survives sync BEFORE the status surfaces claim it.
+    #[test]
+    fn a_sessions_context_fill_syncs_with_its_row() {
+        let (a, b) = (temp_db(), temp_db());
+        let s = a.create_code_session("/w", None, "patchbay", "default").unwrap().id;
+        let mut u = crate::usage::CodeUsageState::default();
+        u.apply_context(&serde_json::json!({ "used": 1200, "size": 200000, "_meta": { "autoCompactPercent": 85 } }));
+        a.set_code_usage(&s, &u).unwrap();
+        sync(&a, &b);
+        let got = b.code_usage(&s).unwrap();
+        assert_eq!(got.context_fill(), u.context_fill(), "another computer's context fill arrives whole");
+        assert_eq!(
+            (got.context_tokens, got.context_window, got.auto_compact_percent),
+            (Some(1200), Some(200000), Some(85))
+        );
+        assert!(got.context_at.is_some(), "the as-of time syncs too");
     }
 
     /// Advisor S1a: role text becomes a first prompt on a full agent, so a library row written by a node whose

@@ -7,6 +7,10 @@
 //! person. This module is the store and the clock. Starting an agent is behind [`Runner`], and
 //! only the desktop window may reach any of it (`api::refusal`).
 
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration as Wait;
+
 use anyhow::{Result, bail};
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike};
 use rusqlite::{OptionalExtension, params};
@@ -31,6 +35,20 @@ pub const MAX_NAME_CHARS: usize = 80;
 /// shortcut: counts at most this many missed slots, then says "at least"; upgrade if a task ever
 /// runs more often than every 15 minutes.
 const MISSED_COUNT_CAP: u32 = 10_000;
+
+/// The reason a run taken over carries. One constant: the check after a launch reads the same text.
+pub const TAKEN_OVER: &str = "taken over by you";
+
+/// Told to the local windows when tasks or runs changed, so the page can refresh. It carries no
+/// task content: at most the ids of the runs that changed.
+pub const EV_CHANGED: &str = "scheduled://changed";
+
+/// Announce a change to the local windows. The scheduler runs only in the desktop app's own
+/// backend, and `ipc::server::ui_sink` keeps `scheduled://` events off the socket, so this never
+/// reaches a browser under Browser access or the phone.
+pub fn announce(state: &crate::AppState, run_ids: &[&str]) {
+    (state.emit)(EV_CHANGED, serde_json::json!({ "runIds": run_ids }));
+}
 
 /// What the agent is told first, ahead of the stored prompt. Changing it is a security review.
 pub fn banner(name: &str, started_local: &str) -> String {
@@ -135,6 +153,7 @@ fn times_on(cadence: &Cadence, day: NaiveDate) -> Vec<(u32, u32)> {
 
 /// What a person confirms. Everything that decides what runs is in it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TaskDraft {
     pub name: String,
     pub prompt: String,
@@ -185,14 +204,18 @@ impl TaskDraft {
             self.prompt,
         );
         if self.prompt.trim_start().starts_with('/') {
-            card.push_str("This prompt starts with \"/\", so it will run as a slash command.\n\n");
+            card.push_str(
+                "This prompt starts with \"/\": the prompt is sent as text after the banner; slash commands do not run.\n\n",
+            );
         }
         card.push_str(
             "Permissions: each run asks before it acts, in the strictest prompting mode. Nothing is approved \
              automatically, and a permission request or a question stops the run and is recorded. Your saved \
              permission rules and the agent's own allow rules still apply.\n\
+             Scheduled runs don't get the MCP servers from Settings. MCP servers in the agent's own \
+             configuration (outside Patchbay) still load and are governed by that agent's permission rules.\n\
              Runs only while Patchbay is running, on this computer only. A run missed while Patchbay was \
-             closed or asleep is not started late.\n\n",
+             closed or asleep is recorded as missed and is never started late.\n\n",
         );
         card.push_str("The agent is first told:\n");
         card.push_str(&banner(self.name.trim(), "<date and time of the run>"));
@@ -206,7 +229,8 @@ pub struct Preview {
     pub digest: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Task {
     pub id: String,
     pub draft: TaskDraft,
@@ -215,7 +239,8 @@ pub struct Task {
     pub confirmed_digest: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Run {
     pub id: String,
     pub task_id: String,
@@ -381,6 +406,22 @@ pub fn list_runs(db: &Db, task_id: &str) -> Result<Vec<Run>> {
     })
 }
 
+/// The most recent runs of every task, newest first, capped in SQL: history grows without bound and
+/// the page only shows a window of it.
+pub fn recent_runs(db: &Db, limit: i64) -> Result<Vec<Run>> {
+    db.with_conn(|c| {
+        let mut stmt =
+            c.prepare(&format!("SELECT {RUN_COLS} FROM scheduled_runs ORDER BY scheduled_for DESC, rowid DESC LIMIT ?1"))?;
+        Ok(stmt.query_map([limit], run_from)?.collect::<rusqlite::Result<_>>()?)
+    })
+}
+
+pub fn find_run(db: &Db, id: &str) -> Result<Option<Run>> {
+    db.with_conn(|c| {
+        Ok(c.query_row(&format!("SELECT {RUN_COLS} FROM scheduled_runs WHERE id = ?1"), [id], run_from).optional()?)
+    })
+}
+
 /// Sessions of runs still open: what counts as active at quit, and as unattended to the permission gate.
 pub fn open_run_sessions(db: &Db) -> Result<Vec<String>> {
     db.with_conn(|c| {
@@ -487,7 +528,11 @@ pub fn startup(db: &Db, now_ms: i64) -> Result<Vec<String>> {
 }
 
 /// A run ended: `end_turn` is done, anything else failed. Only an open run changes.
-pub fn on_prompt_done(db: &Db, runner: &dyn Runner, session_id: &str, stop_reason: &str, now_ms: i64) -> Result<()> {
+pub fn on_prompt_done(db: &Db, runner: &dyn Runner, session_id: &str, stop_reason: &str, now_ms: i64) -> Result<bool> {
+    // Take over cancelled this turn and owns the run's end: it stays open, and the agent is kept.
+    if taking_over(session_id) {
+        return Ok(false);
+    }
     let (state, reason) = if stop_reason == "end_turn" {
         ("done", None)
     } else {
@@ -497,20 +542,20 @@ pub fn on_prompt_done(db: &Db, runner: &dyn Runner, session_id: &str, stop_reaso
     // no moment when the run is over but the process is still going and its requests would be shown.
     if run_open(db, session_id) {
         runner.stop(session_id);
-        close_open(db, session_id, state, reason.as_deref(), None, now_ms)?;
+        return close_open(db, session_id, state, reason.as_deref(), None, now_ms);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// The run asked for a person (a permission or a question). It is recorded with the tool and its
 /// arguments and stopped. Never parked.
-pub fn on_blocked(db: &Db, runner: &dyn Runner, session_id: &str, tool: &str, args_json: &str, now_ms: i64) -> Result<()> {
+pub fn on_blocked(db: &Db, runner: &dyn Runner, session_id: &str, tool: &str, args_json: &str, now_ms: i64) -> Result<bool> {
     let args_json: String = args_json.chars().take(ARGS_KEPT).collect();
     if run_open(db, session_id) {
         runner.stop(session_id);
-        close_open(db, session_id, "blocked", Some("blocked on a permission request or question"), Some((tool, &args_json)), now_ms)?;
+        return close_open(db, session_id, "blocked", Some("blocked on a permission request or question"), Some((tool, &args_json)), now_ms);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Messaging or creating sessions from a run is refused; the run goes on and the refusal is noted.
@@ -549,6 +594,128 @@ pub fn note_stop_failed(db: &Db, session_id: &str) -> Result<()> {
         )?;
         Ok(())
     })
+}
+
+/// Sessions whose turn a Take over has cancelled and whose run end it owns until it finishes.
+/// The prompt's own end must not close the run or stop the agent while it is here.
+static TAKING_OVER: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+fn taking_over(session_id: &str) -> bool {
+    TAKING_OVER.lock().unwrap_or_else(|e| e.into_inner()).contains(session_id)
+}
+
+/// The session operations Take over needs, behind a trait so a test can drive the turn's end.
+pub trait TakeOverHost {
+    /// Ask the in-flight turn to stop, as the Stop button does: the agent and the session stay.
+    fn cancel_turn(&self, session_id: &str);
+    /// Whether a turn is still in flight for the session.
+    fn turn_running(&self, session_id: &str) -> bool;
+}
+
+impl TakeOverHost for crate::AppState {
+    fn cancel_turn(&self, session_id: &str) {
+        if let Err(e) = self.code.send(session_id, crate::code::acp::AgentCmd::Cancel) {
+            tracing::warn!("take over: could not cancel the run's turn: {e:#}");
+        }
+    }
+    fn turn_running(&self, session_id: &str) -> bool {
+        self.code.is_busy(session_id)
+    }
+}
+
+/// How long Take over waits for the cancelled turn to end, and how often it looks.
+pub const TAKE_OVER_BOUND: Wait = Wait::from_secs(10);
+pub const TAKE_OVER_POLL: Wait = Wait::from_millis(100);
+
+/// End an open run and hand its session to the person. The in-flight turn is cancelled first (the
+/// Stop button's cancel, not a stop), and only once it has ended is the run closed as taken over,
+/// in one conditional write under the stopping marker's lock. If the turn does not end in time the
+/// run is left open and untouched.
+pub async fn take_over(state: &crate::AppState, run_id: &str) -> Result<Option<String>> {
+    take_over_with(&state.db, state, run_id, crate::db::now_ms(), TAKE_OVER_BOUND, TAKE_OVER_POLL).await
+}
+
+pub async fn take_over_with<H: TakeOverHost + ?Sized>(
+    db: &Db,
+    host: &H,
+    run_id: &str,
+    now_ms: i64,
+    bound: Wait,
+    poll: Wait,
+) -> Result<Option<String>> {
+    let run = find_run(db, run_id)?.ok_or_else(|| anyhow::anyhow!("no such run"))?;
+    if !matches!(run.state.as_str(), "starting" | "running") {
+        bail!("that run has already ended");
+    }
+    let Some(session_id) = run.session_id.clone() else {
+        return close_taken_over(db, run_id, None, now_ms);
+    };
+    {
+        let mut taking = TAKING_OVER.lock().unwrap_or_else(|e| e.into_inner());
+        if !taking.insert(session_id.clone()) {
+            bail!("this run is already being taken over");
+        }
+    }
+    let deadline = tokio::time::Instant::now() + bound;
+    // The prompt boundary holds the same per-session admission lock from its refusal check until the
+    // agent has taken the prompt. Waiting for it here means no prompt is between those two points
+    // when the turn is cancelled: either it is already the turn we cancel, or it is refused later.
+    let _admitted = match tokio::time::timeout_at(deadline, crate::chatgpt_fence::admission(&session_id)).await {
+        Ok(guard) => guard,
+        Err(_) => {
+            TAKING_OVER.lock().unwrap_or_else(|e| e.into_inner()).remove(&session_id);
+            bail!("The run is still working and didn't stop its current step. Try again, or stop the session.");
+        }
+    };
+    host.cancel_turn(&session_id);
+    while host.turn_running(&session_id) {
+        if tokio::time::Instant::now() >= deadline {
+            TAKING_OVER.lock().unwrap_or_else(|e| e.into_inner()).remove(&session_id);
+            bail!("The run is still working and didn't stop its current step. Try again, or stop the session.");
+        }
+        tokio::time::sleep(poll).await;
+    }
+    let closed = close_taken_over(db, run_id, Some(&session_id), now_ms);
+    TAKING_OVER.lock().unwrap_or_else(|e| e.into_inner()).remove(&session_id);
+    closed
+}
+
+/// Whether the run was taken over: closed as interrupted with the Take over reason. Such a run's
+/// session is the person's now, so a launch that loses it keeps the session instead of discarding it.
+pub fn was_taken_over(db: &Db, run_id: &str) -> bool {
+    find_run(db, run_id).ok().flatten().is_some_and(|r| {
+        r.state == "interrupted" && r.reason.is_some_and(|why| why.contains(TAKEN_OVER))
+    })
+}
+
+/// The write half of Take over: one conditional UPDATE under the stopping marker's lock, then the
+/// marker is removed. No await is held across the lock.
+fn close_taken_over(db: &Db, run_id: &str, session_id: Option<&str>, now_ms: i64) -> Result<Option<String>> {
+    let marker = stopping();
+    // A marker means a stop is in flight: that stop owns the agent's end, and Take over never
+    // removes a marker it does not own. It refuses, fail closed, until the stop is confirmed.
+    if let Some(sid) = session_id
+        && marker.contains_key(sid)
+    {
+        bail!("This run is already ending on its own. Open its session once it has stopped.");
+    }
+    let changed = db.with_conn(|c| {
+        c.execute(
+            &format!(
+                "UPDATE scheduled_runs SET state = 'interrupted', ended_at = ?2,
+                     reason = CASE WHEN reason IS NULL THEN '{TAKEN_OVER}'
+                                   WHEN instr(reason, '{TAKEN_OVER}') > 0 THEN reason
+                                   ELSE reason || '; {TAKEN_OVER}' END
+                 WHERE id = ?1 AND {OPEN}"
+            ),
+            params![run_id, now_ms],
+        )
+    })?;
+    if changed == 0 {
+        bail!("that run has already ended");
+    }
+    drop(marker);
+    Ok(session_id.map(str::to_owned))
 }
 
 /// The closure an agent connection reads at each request: is this session an open scheduled run?
@@ -862,6 +1029,61 @@ fn claim(db: &Db, task: &Task, now_ms: i64, tz: &dyn LocalTime) -> Result<Claim>
     })
 }
 
+/// Start one run of a task now, through the same claim path as the clock: the row is committed
+/// before anything starts, one run per task and `MAX_OPEN_RUNS` hold, the session starts in the
+/// strictest mode with the banner, and `next_run_at` is not moved (the next slot still runs).
+/// Needs the task's confirmed digest: only what a person confirmed can run.
+pub fn run_now(db: &Db, runner: &dyn Runner, task_id: &str, digest: &str, now_ms: i64, _tz: &dyn LocalTime) -> Result<String> {
+    let task = get_task(db, task_id)?.ok_or_else(|| anyhow::anyhow!("no such task"))?;
+    if !task.enabled {
+        bail!("this task is turned off; turn it on before running it now");
+    }
+    if task.draft.digest() != digest || task.confirmed_digest != digest {
+        bail!("this task is not what was confirmed; review it again");
+    }
+    let run_id = new_id();
+    db.with_conn(|c| {
+        let tx = c.transaction()?;
+        let open: i64 = tx.query_row(
+            &format!("SELECT COUNT(*) FROM scheduled_runs WHERE task_id = ?1 AND {OPEN}"),
+            [task_id],
+            |r| r.get(0),
+        )?;
+        if open > 0 {
+            bail!("a run of this task is already in progress");
+        }
+        let all_open: i64 = tx.query_row(&format!("SELECT COUNT(*) FROM scheduled_runs WHERE {OPEN}"), [], |r| r.get(0))?;
+        if all_open >= MAX_OPEN_RUNS {
+            bail!("{MAX_OPEN_RUNS} scheduled runs are already active");
+        }
+        tx.execute(
+            "INSERT INTO scheduled_runs (id, task_id, scheduled_for, started_at, state) VALUES (?1, ?2, ?3, ?3, 'starting')",
+            params![run_id, task_id, now_ms],
+        )?;
+        tx.commit()?;
+        anyhow::Ok(())
+    })?;
+    match runner.start(&task, &run_id, now_ms) {
+        Ok(session_id) => {
+            db.with_conn(|c| {
+                c.execute(
+                    "UPDATE scheduled_runs SET state = 'running', session_id = ?2 WHERE id = ?1 AND state = 'starting'",
+                    params![run_id, session_id],
+                )
+            })?;
+        }
+        Err(why) => {
+            db.with_conn(|c| {
+                c.execute(
+                    "UPDATE scheduled_runs SET state = 'failed', reason = ?2, ended_at = ?3 WHERE id = ?1 AND state = 'starting'",
+                    params![run_id, why, now_ms],
+                )
+            })?;
+        }
+    }
+    Ok(run_id)
+}
+
 /// Starts a run's session in the strictest prompting mode and stops it by killing its process group.
 pub struct AppRunner(pub crate::AppState);
 
@@ -924,6 +1146,11 @@ fn when_label(now_ms: i64) -> String {
 pub(crate) async fn launch_run_session(st: &crate::AppState, sid: &str, run_id: &str, text: String, origin: String) {
     let runner = AppRunner(st.clone());
     if !run_open_for_session(&st.db, run_id, sid) {
+        // Taken over: the session and its agent are the person's now, not ours to discard.
+        if was_taken_over(&st.db, run_id) {
+            tracing::info!("scheduled run {run_id}: taken over before the launch; keeping session {sid}");
+            return;
+        }
         discard(st, sid);
         return;
     }
@@ -939,6 +1166,12 @@ pub(crate) async fn launch_run_session(st: &crate::AppState, sid: &str, run_id: 
     }
     .await;
     if let Err(e) = sent {
+        // The same when the failure is a Take over (a start that lost the run, or a prompt refused
+        // because the run closed first): the session stays.
+        if was_taken_over(&st.db, run_id) {
+            tracing::info!("scheduled run {run_id}: taken over while starting; keeping session {sid}: {e:#}");
+            return;
+        }
         let _ = on_start_failed(&st.db, &runner, sid, &format!("{e:#}"), crate::db::now_ms());
         discard(st, sid);
     }
@@ -964,8 +1197,10 @@ pub fn on_event(state: &crate::AppState, session_id: &str, event: &crate::code::
         }
         _ => return,
     };
-    if let Err(e) = res {
-        tracing::error!("scheduled run {session_id}: {e:#}");
+    match res {
+        Ok(true) => announce(state, &[]),
+        Ok(false) => {}
+        Err(e) => tracing::error!("scheduled run {session_id}: {e:#}"),
     }
 }
 
@@ -974,16 +1209,21 @@ pub fn on_event(state: &crate::AppState, session_id: &str, event: &crate::code::
 pub fn spawn_loop(state: crate::AppState) {
     let _ = startup(&state.db, crate::db::now_ms()).map(|sessions| {
         // An unattended run is never offered for "continue" at the next launch.
-        for id in sessions {
-            let _ = state.db.set_code_session_active_turn(&id, None);
+        for id in &sessions {
+            let _ = state.db.set_code_session_active_turn(id, None);
+        }
+        if !sessions.is_empty() {
+            announce(&state, &[]);
         }
     });
     crate::api::spawn(async move {
         let mut ticker = Ticker::default();
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(TICK_MS as u64)).await;
-            if let Err(e) = ticker.tick(&state.db, &AppRunner(state.clone()), crate::db::now_ms(), &SystemLocal) {
-                tracing::error!("scheduler tick: {e:#}");
+            match ticker.tick(&state.db, &AppRunner(state.clone()), crate::db::now_ms(), &SystemLocal) {
+                Ok(report) if report != TickReport::default() => announce(&state, &[]),
+                Ok(_) => {}
+                Err(e) => tracing::error!("scheduler tick: {e:#}"),
             }
         }
     });
@@ -1079,6 +1319,13 @@ mod tests {
         (Arc::new(Db::open(&dir.join("db.sqlite")).unwrap()), dir)
     }
 
+    /// A session id no other test uses: the stop markers are process-wide.
+    fn unique_session(db: &Db, task_id: &str) -> String {
+        let sid = format!("takeover-{}", new_id());
+        db.with_conn(|c| c.execute("UPDATE scheduled_runs SET session_id = ?2 WHERE task_id = ?1", params![task_id, sid])).unwrap();
+        sid
+    }
+
     fn make(db: &Db, d: &TaskDraft, now: i64) -> String {
         create_task(db, d, &d.digest(), now, &UTC).unwrap()
     }
@@ -1165,7 +1412,7 @@ mod tests {
     fn card_shows_everything_that_runs_and_the_digest_binds_it() {
         let d = draft(Cadence::Daily { hour: 9, minute: 0 });
         let p = d.preview().unwrap();
-        for need in ["Nightly check", "claude", "/work/project", "every day at 09:00", "Summarize the open issues.", "Runs only while Patchbay is running", "not started late", "strictest prompting mode", "[Scheduled task] Patchbay sent this message"] {
+        for need in ["Nightly check", "claude", "/work/project", "every day at 09:00", "Summarize the open issues.", "Runs only while Patchbay is running", "never started late", "strictest prompting mode", "MCP servers from Settings", "[Scheduled task] Patchbay sent this message"] {
             assert!(p.card.contains(need), "card lacks {need:?}:\n{}", p.card);
         }
         assert!(!p.card.contains("slash command"));
@@ -1184,7 +1431,9 @@ mod tests {
     fn a_prompt_starting_with_slash_is_flagged_on_the_card() {
         let mut d = draft(Cadence::Daily { hour: 9, minute: 0 });
         d.prompt = "/compact now".into();
-        assert!(d.preview().unwrap().card.contains("run as a slash command"));
+        let card = d.preview().unwrap().card;
+        assert!(card.contains("sent as text after the banner; slash commands do not run"), "{card}");
+        assert!(!card.contains("run as a slash command"), "{card}");
     }
 
     #[test]
@@ -1643,8 +1892,8 @@ mod tests {
             assert_eq!(r.started.len(), 1, "{end}");
             let sid = format!("session-{i}");
             match end {
-                "blocked" => on_blocked(&db, &probe, &sid, "Bash", "{}", now + 1).unwrap(),
-                "done" => on_prompt_done(&db, &probe, &sid, "end_turn", now + 1).unwrap(),
+                "blocked" => assert!(on_blocked(&db, &probe, &sid, "Bash", "{}", now + 1).unwrap()),
+                "done" => assert!(on_prompt_done(&db, &probe, &sid, "end_turn", now + 1).unwrap()),
                 "start" => on_start_failed(&db, &probe, &sid, "no", now + 1).unwrap(),
                 _ => assert_eq!(expire(&db, &probe, now + RUN_CAP_MS).unwrap(), 1),
             }
@@ -1711,6 +1960,318 @@ mod tests {
         for (name, src) in [("lib.rs", include_str!("lib.rs")), ("web.rs", include_str!("web.rs")), ("bin/patchbayd.rs", include_str!("bin/patchbayd.rs"))] {
             assert!(!started_by(src), "{name} must not start the scheduler");
         }
+    }
+
+    // ---- run now ----
+
+    #[test]
+    fn run_now_starts_the_confirmed_task_without_moving_its_next_slot() {
+        let (db, _dir) = db();
+        let d = draft(Cadence::Daily { hour: 9, minute: 0 });
+        let id = make(&db, &d, at("2026-12-02 08:00"));
+        let next = get_task(&db, &id).unwrap().unwrap().next_run_at;
+        let fake = Fake::new(&db);
+        let run_id = run_now(&db, &fake, &id, &d.digest(), at("2026-12-02 08:30"), &UTC).unwrap();
+        assert_eq!(*fake.at_start.borrow(), [("starting".to_owned(), next)], "the row is committed before the start, the next slot untouched");
+        let r = find_run(&db, &run_id).unwrap().unwrap();
+        assert_eq!((r.state.as_str(), r.session_id.as_deref()), ("running", Some("session-0")));
+        assert_eq!(get_task(&db, &id).unwrap().unwrap().next_run_at, next);
+    }
+
+    #[test]
+    fn run_now_refuses_a_disabled_task_a_stale_digest_an_open_run_and_a_full_scheduler() {
+        let (db, _dir) = db();
+        let d = draft(Cadence::Daily { hour: 9, minute: 0 });
+        let id = make(&db, &d, at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        let now = at("2026-12-02 08:30");
+        assert!(run_now(&db, &fake, &id, "not-the-digest", now, &UTC).is_err(), "a digest that was not confirmed");
+        set_enabled(&db, &id, false, now, &UTC).unwrap();
+        assert!(run_now(&db, &fake, &id, &d.digest(), now, &UTC).is_err(), "a disabled task");
+        set_enabled(&db, &id, true, now, &UTC).unwrap();
+        run_now(&db, &fake, &id, &d.digest(), now, &UTC).unwrap();
+        assert!(run_now(&db, &fake, &id, &d.digest(), now, &UTC).is_err(), "one open run per task");
+        // Two runs open elsewhere fill MAX_OPEN_RUNS.
+        let mut other = d.clone();
+        other.name = "other".into();
+        let id2 = make(&db, &other, now);
+        run_now(&db, &fake, &id2, &other.digest(), now, &UTC).unwrap();
+        let mut third = d.clone();
+        third.name = "third".into();
+        let id3 = make(&db, &third, now);
+        let before = list_runs(&db, &id3).unwrap().len();
+        assert!(run_now(&db, &fake, &id3, &third.digest(), now, &UTC).is_err(), "MAX_OPEN_RUNS holds");
+        assert_eq!(list_runs(&db, &id3).unwrap().len(), before, "a refused run writes no row");
+    }
+
+    #[test]
+    fn run_now_records_a_failed_start_and_frees_the_slot() {
+        let (db, _dir) = db();
+        let d = draft(Cadence::Daily { hour: 9, minute: 0 });
+        let id = make(&db, &d, at("2026-12-02 08:00"));
+        let mut fake = Fake::new(&db);
+        fake.fail = true;
+        let run_id = run_now(&db, &fake, &id, &d.digest(), at("2026-12-02 08:30"), &UTC).unwrap();
+        assert_eq!(find_run(&db, &run_id).unwrap().unwrap().state, "failed");
+        assert!(open_run_sessions(&db).unwrap().is_empty());
+    }
+
+    // ---- take over ----
+
+    struct Host<'a> {
+        db: &'a Db,
+        run_id: &'a str,
+        turn: std::cell::Cell<bool>,
+        cancels: std::cell::Cell<usize>,
+        state_at_cancel: RefCell<Option<String>>,
+        unattended_at_poll: std::cell::Cell<Option<bool>>,
+        on_poll: RefCell<Option<Box<dyn FnMut() + 'a>>>,
+    }
+
+    impl<'a> Host<'a> {
+        fn new(db: &'a Db, run_id: &'a str) -> Self {
+            Host {
+                db,
+                run_id,
+                turn: true.into(),
+                cancels: 0.into(),
+                state_at_cancel: RefCell::new(None),
+                unattended_at_poll: std::cell::Cell::new(None),
+                on_poll: RefCell::new(None),
+            }
+        }
+        fn with_turn_ending(self, f: impl FnMut() + 'a) -> Self {
+            *self.on_poll.borrow_mut() = Some(Box::new(f));
+            self
+        }
+        /// No turn in flight: the cancel has already taken effect.
+        fn idle(self) -> Self {
+            self.turn.set(false);
+            self
+        }
+    }
+
+    impl TakeOverHost for Host<'_> {
+        fn cancel_turn(&self, _session_id: &str) {
+            self.cancels.set(self.cancels.get() + 1);
+            *self.state_at_cancel.borrow_mut() = find_run(self.db, self.run_id).unwrap().map(|r| r.state);
+        }
+        fn turn_running(&self, session_id: &str) -> bool {
+            // The turn's last step must still be judged unattended (the bridge then allows only
+            // UNATTENDED_ACTIONS) until the run is closed.
+            self.unattended_at_poll.set(Some(is_unattended(self.db, session_id)));
+            if let Some(mut f) = self.on_poll.borrow_mut().take() {
+                f();
+                self.turn.set(false);
+            }
+            self.turn.get()
+        }
+    }
+
+    #[tokio::test]
+    async fn take_over_cancels_first_then_ends_the_run_and_keeps_the_agent() {
+        let (db, _dir) = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
+        let run_id = list_runs(&db, &id).unwrap()[0].id.clone();
+        let sid = unique_session(&db, &id);
+        let next = get_task(&db, &id).unwrap().unwrap().next_run_at;
+        let host = Host::new(&db, &run_id).with_turn_ending(|| {});
+        let out = take_over_with(&db, &host, &run_id, at("2026-12-02 09:01"), Wait::from_secs(1), Wait::from_millis(1)).await.unwrap();
+        assert_eq!(out.as_deref(), Some(sid.as_str()));
+        assert_eq!(host.cancels.get(), 1, "the in-flight turn was cancelled");
+        assert_eq!(host.state_at_cancel.borrow().as_deref(), Some("running"), "cancelled before the run was closed");
+        assert_eq!(host.unattended_at_poll.get(), Some(true), "the finishing turn was still judged unattended (only UNATTENDED_ACTIONS)");
+        let r = find_run(&db, &run_id).unwrap().unwrap();
+        assert_eq!(r.state, "interrupted");
+        assert_eq!(r.reason.as_deref(), Some("taken over by you"));
+        assert!(r.ended_at.is_some());
+        assert!(!stopping().contains_key(&sid), "no marker was present and none is created");
+        assert!(!is_unattended(&db, &sid), "it is an ordinary session now");
+        assert!(refuse_prompt(&db, &sid, "user").is_none());
+        assert_eq!(get_task(&db, &id).unwrap().unwrap().next_run_at, next);
+        assert!(fake.stopped.borrow().is_empty(), "the agent is kept, not stopped");
+        assert!(take_over_with(&db, &host, &run_id, at("2026-12-02 09:02"), Wait::from_millis(20), Wait::from_millis(1)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_turn_ending_during_take_over_neither_stops_the_agent_nor_ends_the_run_twice() {
+        let (db, _dir) = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
+        let run_id = list_runs(&db, &id).unwrap()[0].id.clone();
+        let sid = unique_session(&db, &id);
+        let host = Host::new(&db, &run_id).with_turn_ending(|| {
+            on_prompt_done(&db, &fake, &sid, "cancelled", at("2026-12-02 09:01")).unwrap();
+        });
+        let out = take_over_with(&db, &host, &run_id, at("2026-12-02 09:01"), Wait::from_secs(1), Wait::from_millis(1)).await.unwrap();
+        assert_eq!(out.as_deref(), Some(sid.as_str()));
+        assert!(fake.stopped.borrow().is_empty(), "the prompt's end did not stop the agent");
+        let r = find_run(&db, &run_id).unwrap().unwrap();
+        assert_eq!((r.state.as_str(), r.reason.as_deref()), ("interrupted", Some("taken over by you")), "one final state, not the turn's");
+        assert!(r.ended_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn the_conditional_close_never_rewrites_an_ended_run() {
+        let (db, _dir) = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
+        let run_id = list_runs(&db, &id).unwrap()[0].id.clone();
+        on_prompt_done(&db, &fake, "session-0", "end_turn", at("2026-12-02 09:01")).unwrap();
+        let ended = find_run(&db, &run_id).unwrap().unwrap().ended_at;
+        assert!(close_taken_over(&db, &run_id, Some("session-0"), 9999).is_err());
+        let r = find_run(&db, &run_id).unwrap().unwrap();
+        assert_eq!((r.state.as_str(), r.ended_at), ("done", ended), "an ended run is not rewritten or re-stamped");
+    }
+
+    #[tokio::test]
+    async fn a_run_that_ends_first_makes_take_over_refuse() {
+        let (db, _dir) = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
+        let run_id = list_runs(&db, &id).unwrap()[0].id.clone();
+        on_prompt_done(&db, &fake, "session-0", "end_turn", at("2026-12-02 09:01")).unwrap();
+        let host = Host::new(&db, &run_id);
+        assert!(take_over_with(&db, &host, &run_id, at("2026-12-02 09:02"), Wait::from_millis(20), Wait::from_millis(1)).await.is_err());
+        assert_eq!(host.cancels.get(), 0, "an ended run is not touched");
+    }
+
+    #[tokio::test]
+    async fn take_over_gives_up_after_the_bound_and_leaves_the_run_open() {
+        let (db, _dir) = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
+        let run_id = list_runs(&db, &id).unwrap()[0].id.clone();
+        let sid = unique_session(&db, &id);
+        let host = Host::new(&db, &run_id);
+        let err = take_over_with(&db, &host, &run_id, at("2026-12-02 09:01"), Wait::from_millis(20), Wait::from_millis(1)).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "The run is still working and didn't stop its current step. Try again, or stop the session."
+        );
+        let r = find_run(&db, &run_id).unwrap().unwrap();
+        assert_eq!((r.state.as_str(), r.ended_at, r.reason.as_deref()), ("running", None, None), "the run is unchanged");
+        assert!(!taking_over(&sid), "TAKING_OVER is cleared, so a retry is not refused as already in progress");
+        assert!(is_unattended(&db, &sid), "still unattended");
+        // The retry proceeds: the run is closed here.
+        let retry = Host::new(&db, &run_id).idle();
+        assert_eq!(take_over_with(&db, &retry, &run_id, at("2026-12-02 09:02"), Wait::from_secs(1), Wait::from_millis(1)).await.unwrap().as_deref(), Some(sid.as_str()));
+
+        // With a stop in flight the marker stays, and a retry is refused by it (H2), not by TAKING_OVER.
+        let id2 = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
+        let run2 = list_runs(&db, &id2).unwrap()[0].id.clone();
+        let sid2 = unique_session(&db, &id2);
+        let token = hold_for_stop(&sid2);
+        let host2 = Host::new(&db, &run2).idle();
+        take_over_with(&db, &host2, &run2, at("2026-12-02 09:01"), Wait::from_millis(20), Wait::from_millis(1)).await.unwrap_err();
+        assert!(stopping().contains_key(&sid2), "the marker is untouched");
+        assert_eq!(find_run(&db, &run2).unwrap().unwrap().state, "running");
+        let err = take_over_with(&db, &host2, &run2, at("2026-12-02 09:02"), Wait::from_millis(20), Wait::from_millis(1)).await.unwrap_err();
+        assert_eq!(err.to_string(), "This run is already ending on its own. Open its session once it has stopped.");
+        release_stop(&sid2, token);
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_keeps_the_marker_so_the_session_stays_unattended() {
+        let (db, _dir) = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
+        let run_id = list_runs(&db, &id).unwrap()[0].id.clone();
+        let sid = unique_session(&db, &id);
+        db.with_conn(|c| c.execute_batch("CREATE TRIGGER no_close BEFORE UPDATE ON scheduled_runs BEGIN SELECT RAISE(ABORT, 'boom'); END;"))
+            .unwrap();
+        let host = Host::new(&db, &run_id).idle();
+        assert!(take_over_with(&db, &host, &run_id, at("2026-12-02 09:01"), Wait::from_secs(1), Wait::from_millis(1)).await.is_err());
+        assert_eq!(find_run(&db, &run_id).unwrap().unwrap().state, "running", "a failed write leaves the run open");
+        assert!(is_unattended(&db, &sid), "and unattended");
+        assert!(!stopping().contains_key(&sid), "no marker was created");
+    }
+
+    #[tokio::test]
+    async fn take_over_waits_for_a_prompt_being_admitted_and_a_late_scheduled_prompt_is_refused() {
+        let (db, _dir) = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
+        let run_id = list_runs(&db, &id).unwrap()[0].id.clone();
+        let sid = unique_session(&db, &id);
+        let origin = format!("scheduled:{id}:{run_id}");
+        // A prompt is between its refusal check and the agent taking it: it holds the admission lock.
+        let admitted = crate::chatgpt_fence::admission(&sid).await;
+        let host = Host::new(&db, &run_id).with_turn_ending(|| {});
+        let fut = take_over_with(&db, &host, &run_id, at("2026-12-02 09:01"), Wait::from_secs(1), Wait::from_millis(1));
+        tokio::pin!(fut);
+        assert!(tokio::time::timeout(Wait::from_millis(30), &mut fut).await.is_err(), "Take over waits for the admitted prompt");
+        assert_eq!(host.cancels.get(), 0, "nothing is cancelled while a prompt is being admitted");
+        drop(admitted);
+        let out = tokio::time::timeout(Wait::from_secs(2), fut).await.unwrap().unwrap();
+        assert_eq!(out.as_deref(), Some(sid.as_str()));
+        // A scheduled prompt arriving after the close is refused by the shared prompt boundary.
+        assert_eq!(refuse_prompt(&db, &sid, &origin).as_deref(), Some(PROMPT_REFUSAL));
+    }
+
+    #[tokio::test]
+    async fn take_over_refuses_a_run_whose_stop_is_already_in_flight() {
+        let (db, _dir) = db();
+        let id = make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        Ticker::default().tick(&db, &fake, at("2026-12-02 09:00"), &UTC).unwrap();
+        let run_id = list_runs(&db, &id).unwrap()[0].id.clone();
+        let sid = unique_session(&db, &id);
+        let token = hold_for_stop(&sid);
+        let host = Host::new(&db, &run_id).idle();
+        let err = take_over_with(&db, &host, &run_id, at("2026-12-02 09:01"), Wait::from_secs(1), Wait::from_millis(1)).await.unwrap_err();
+        assert_eq!(err.to_string(), "This run is already ending on its own. Open its session once it has stopped.");
+        assert_eq!(find_run(&db, &run_id).unwrap().unwrap().state, "running", "nothing was written");
+        assert!(stopping().contains_key(&sid), "the stop's marker is kept");
+        release_stop(&sid, token);
+    }
+
+    #[test]
+    fn tasks_and_runs_serialize_in_camel_case() {
+        let (db, _dir) = db();
+        make(&db, &draft(Cadence::Daily { hour: 9, minute: 0 }), 0);
+        let v = serde_json::to_value(&list_tasks(&db).unwrap()[0]).unwrap();
+        assert!(v.get("next_run_at").is_none() && v.get("nextRunAt").is_some(), "{v}");
+        assert!(v["draft"].get("modelRef").is_some(), "{v}");
+        let d: TaskDraft = serde_json::from_value(serde_json::json!({
+            "name": "n", "prompt": "p", "agent": "claude", "modelRef": null, "cwd": "/", "cadence": { "kind": "hourly", "minute": 5 }
+        }))
+        .unwrap();
+        assert_eq!(d.cadence, Cadence::Hourly { minute: 5 });
+        assert_eq!(d.model_ref, None);
+    }
+
+    #[test]
+    fn recent_runs_are_capped_newest_first() {
+        let (db, _dir) = db();
+        let id = make(&db, &draft(Cadence::EveryMinutes { minutes: 15 }), at("2026-12-02 08:00"));
+        let fake = Fake::new(&db);
+        let mut t = Ticker::default();
+        for m in [15, 30, 45] {
+            t.tick(&db, &fake, at(&format!("2026-12-02 08:{m}")), &UTC).unwrap();
+        }
+        let runs = recent_runs(&db, 2).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].scheduled_for, at("2026-12-02 08:45"));
+        assert_eq!(list_runs(&db, &id).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn no_mesh_method_reaches_a_scheduled_task() {
+        // The direct mesh RPC handler has no scheduled_ arm. (Its origin fence mentions
+        // `scheduled:`, which is the origin, not a method.)
+        let rpc = include_str!("lib.rs").split("impl mesh::RpcHandler for MeshRpc").nth(1).unwrap();
+        let rpc = rpc.split("fn event").next().unwrap();
+        assert!(!rpc.contains("\"scheduled_"), "a mesh RPC method would let a peer reach a scheduled task");
     }
 
     // ---- storage and doors ----

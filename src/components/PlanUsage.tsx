@@ -6,7 +6,7 @@ import { GaugeIcon } from "./icons";
 const nowSecs = () => Math.floor(Date.now() / 1000);
 
 /** Re-render every 30 s so "resets in" and "updated … ago" stay current. */
-function useNow(active: boolean) {
+export function useNow(active: boolean) {
   const [now, setNow] = useState(nowSecs);
   useEffect(() => {
     if (!active) return;
@@ -15,6 +15,21 @@ function useNow(active: boolean) {
     return () => clearInterval(t);
   }, [active]);
   return now;
+}
+
+export function useUsageEscape(open: boolean, setOpen: (open: boolean) => void) {
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [open, setOpen]);
 }
 
 /** `1h 12m`, `3d 2h`, `4m`. */
@@ -36,7 +51,7 @@ function peak(l: PlanLimits | null, now: number) {
   return ws.length ? Math.round(Math.max(...ws.map((w) => w.utilization)) * 100) : null;
 }
 
-function tone(pct: number, limit: number | null) {
+export function tone(pct: number, limit: number | null) {
   if (limit != null && pct >= limit) return "danger";
   if (pct >= (limit ?? 100) - 15) return "warn";
   return "ok";
@@ -156,7 +171,7 @@ const ofFamily = (accounts: PlanAccount[], family: PlanFamily) => accounts.filte
 const busiest = (accounts: PlanAccount[], now: number) =>
   accounts.reduce<PlanAccount | null>((best, a) => (best && (peak(best.latest, now) ?? -1) >= (peak(a.latest, now) ?? -1) ? best : a), null);
 
-const barClass = (t: ReturnType<typeof tone>) => (t === "danger" ? "bg-danger" : t === "warn" ? "bg-warn" : "bg-ok");
+export const barClass = (t: ReturnType<typeof tone>) => (t === "danger" ? "bg-danger" : t === "warn" ? "bg-warn" : "bg-ok");
 
 /** The sidebar footer's toggle for the plan usage blade (one backend's seats, Claude or Grok): one mini bar per window of its busiest account. */
 export function PlanUsageButton({ family }: { family: PlanFamily }) {
@@ -329,18 +344,7 @@ export function PlanUsageBlade({ family, className }: { family: PlanFamily; clas
   const openSettingsAt = useStore((s) => s.openSettingsAt);
   const defaultAgent = useStore((s) => s.prefs.defaultAgent);
   const now = useNow(open);
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        setOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, setOpen]);
+  useUsageEscape(open, setOpen);
   if (!open) return null;
   const limit = guard.enabled ? guard.percent : null;
   const accounts = all.filter((a) => reported(a, now));
