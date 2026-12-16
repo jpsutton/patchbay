@@ -8819,6 +8819,23 @@ async fn a_limited_phone_forks_only_what_it_owns_and_owns_the_fork() {
     assert_eq!(owner_of(by_full["id"].as_str().unwrap()).as_deref(), Some(format!("phone:{fid}").as_str()), "owner is the caller, not the origin it sent");
 }
 
+/// pb-20261216-16: a fork keeps the source session's role label (the copied conversation already holds the role's text).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_keeps_the_source_sessions_role() {
+    let a = node("alpha-fork-role");
+    let _fork = crate::fake_fork_in(&a.dir);
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let src = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let plain = crate::code_fork_local(&a.state, &src.id, None, String::new(), false).await.unwrap();
+    assert_eq!(plain.role_id, None, "no role in, none out");
+    a.state.db.set_code_session_role(&src.id, Some("role-1")).unwrap();
+    let forked = crate::code_fork_local(&a.state, &src.id, None, String::new(), false).await.unwrap();
+    assert_eq!(forked.role_id.as_deref(), Some("role-1"));
+    assert_eq!(a.state.db.get_code_session(&forked.id).unwrap().unwrap().role_id.as_deref(), Some("role-1"), "persisted");
+}
+
 /// A fork keeps the source session's agent, so a limited phone forks a session only when it could start that agent
 /// (Codex round 2: forking was a way round the agent restriction). Decided on the host, whatever the gateway said.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
