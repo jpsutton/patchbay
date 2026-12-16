@@ -295,7 +295,7 @@ export function ModelPage({
         <Field label="Context window (tokens)" hint="Drives the context meter and agent compaction">
           {text("contextWindow", "e.g. 128000")}
         </Field>
-        <Field label="Auto-compact at (%)" hint="Code agents on Patchbay models (Patchbay, Grok Build). Default 85">
+        <Field label="Auto-compact at (%)" hint="Code agents on Patchbay models (Patchbay, Grok Build). Default 85; the cap below applies as well, whichever is lower">
           {text("autoCompactPercent", "85")}
         </Field>
         <Field label="Auto-compact cap (tokens)" hint="Never wait past this many tokens. Blank = 200000; 0 = no cap">

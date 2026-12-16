@@ -15,6 +15,8 @@ pub const SUMMARY_MARK: &str = "<conversation-summary>";
 /// Compact at this share of the window when neither the model nor the settings say otherwise.
 pub const DEFAULT_PERCENT: u8 = 85;
 /// Never wait past this many context tokens, however large the window, unless the cap is overridden.
+/// A cost default, not a quality finding: it came from a spend bucket in the 2026-12-09 session
+/// audit (PR #720), and replayed costs are flat from 170k to 250k. See docs/design/auto-compaction.md.
 pub const DEFAULT_CAP_TOKENS: u64 = 200_000;
 /// Longest tool result text sent to the summarizer during overflow compaction.
 const OVERFLOW_RESULT_CHARS: usize = 400;
