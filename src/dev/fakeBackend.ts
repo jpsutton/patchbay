@@ -2103,6 +2103,7 @@ export function install() {
         case "restart_session_with_role": {
           const old = db.code.find((c) => c.id === a.sessionId)!;
           if (!db.libraryRoles.some((r) => r.id === old.roleId)) throw new Error("its role was deleted, so there is nothing to restart from");
+          // `a.summary` (optional text for the restarted session) is accepted and not modelled here.
           const fresh: CodeSession = { ...old, id: id(), acpSessionId: null, createdAt: now(), updatedAt: now(), archivedAt: null };
           old.archivedAt = now();
           db.code.push(fresh);

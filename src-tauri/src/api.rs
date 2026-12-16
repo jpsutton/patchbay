@@ -318,7 +318,7 @@ commands! {
     delete_library_role(id);
     set_session_role(id, role_id);
     apply_session_role(id, role_id, takes_over);
-    restart_session_with_role(session_id);
+    restart_session_with_role(session_id, summary);
     list_prompts();
     save_prompt(id, name, content);
     delete_prompt(id);
