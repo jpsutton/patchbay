@@ -61,3 +61,10 @@ assert(roleChangeMode({ entries: [{ kind: "agent" }, { kind: "info" }] }) === "a
 assert(roleChangeMode({ entries: [{ kind: "user" }] }) === "label", "a user turn is label-only");
 assert(roleChangeMode({ entries: [], history: { entries: [] } }) === "label", "collapsed earlier history is label-only");
 assert(/not re-applied/.test(LABEL_ONLY_WARNING), "warning says the text is not re-applied");
+assert(roleChangeMode({ entries: [], earlier: { entries: [] } }) === "label", "earlier agent's turns count as history");
+assert(roleChangeMode({ entries: [], busy: true }) === "label", "busy is label-only");
+assert(roleChangeMode({ entries: [], queued: [{}] }) === "label", "queued prompt is label-only");
+assert(roleChangeMode({ entries: [], status: "starting" }) === "label", "starting is label-only");
+assert(roleChangeMode({ entries: [], busy: false, queued: [], status: "ready", earlier: null }) === "apply", "idle empty session applies");
+assert(roleChangeMode({ entries: [{ kind: "image", from: "user" }] }) === "label", "replayed user image is a turn");
+assert(roleChangeMode({ entries: [{ kind: "image" }] }) === "apply", "agent image is not a turn");

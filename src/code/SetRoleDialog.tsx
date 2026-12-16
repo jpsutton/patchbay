@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, type LibraryRole } from "../lib/ipc";
+import { AGENT_LABELS, api, type LibraryRole } from "../lib/ipc";
 import { useStore } from "../lib/store";
 import { LABEL_ONLY_WARNING, roleChangeMode } from "../lib/roles";
 import { XIcon } from "../components/icons";
@@ -39,15 +39,27 @@ export function SetRoleDialog() {
   const mode = roleChangeMode(state);
   const clearing = pick === "";
   const unchanged = pick === (session.roleId ?? "");
+  // A takeover role needs a predecessor block that this dialog cannot supply, so it is not offered
+  // when the role text would be sent. Label-only, and the current role, stay visible.
+  const offered = roles.filter((r) => mode === "label" || !r.takeover || r.id === session.roleId);
+  const picked = roles.find((r) => r.id === pick);
+  const otherAgent = mode === "apply" && picked?.agent && picked.agent !== session.agent ? picked.agent : null;
 
   const save = async () => {
-    setBusy(true);
     const st = useStore.getState();
+    // Decided now, not at render: a turn may have started since the dialog opened.
+    const now = roleChangeMode(st.code[id]);
+    const role = roles.find((r) => r.id === pick);
+    if (!clearing && now === "apply" && role?.takeover) {
+      st.setToast("A takeover role cannot be applied here. Start a new session with it instead.");
+      return;
+    }
+    setBusy(true);
     try {
-      if (clearing || mode === "label") await api.setSessionRole(id, clearing ? null : pick);
+      if (clearing || now === "label") await api.setSessionRole(id, clearing ? null : pick);
       else await api.applySessionRole(id, pick, null);
       await st.refreshCodeSessions();
-      st.setToast(clearing ? "Role cleared" : mode === "label" ? "Role label changed. Nothing was sent." : "Role applied");
+      st.setToast(clearing ? "Role cleared" : now === "label" ? "Role label changed. Nothing was sent." : "Role applied");
       close();
     } catch (e) {
       st.setToast(`Could not set the role: ${e instanceof Error ? e.message : String(e)}`);
@@ -83,7 +95,7 @@ export function SetRoleDialog() {
           aria-label="Role"
         >
           <option value="">No role</option>
-          {roles.map((r) => (
+          {offered.map((r) => (
             <option key={r.id} value={r.id}>
               {r.name}
             </option>
@@ -95,6 +107,11 @@ export function SetRoleDialog() {
           </div>
         ) : (
           <div className="text-xs text-muted">This session has no messages yet. The role's text is sent as its first message.</div>
+        )}
+        {otherAgent && (
+          <div role="note" className="text-xs text-muted">
+            This role prefers {AGENT_LABELS[otherAgent] ?? otherAgent}, but this session runs on {AGENT_LABELS[session.agent] ?? session.agent}. It stays on its own agent.
+          </div>
         )}
         <div className="flex justify-end gap-2">
           <button className="rounded-md px-3 py-1.5 text-sm text-muted hover:bg-panel-2 hover:text-fg" onClick={close}>

@@ -23,4 +23,15 @@ calls.length = 0;
 menu(true).slice(2).forEach((a) => a.onSelect());
 assert(calls[0][0] === undefined && calls[1][0] === "grok", "remote: the host's own default unless the role's agent is installed there");
 assert(menu(false, []).length === 2, "no roles, no role items");
+
+
+// A quote, unicode and a 60+ character name pass through verbatim; the menu truncates visually (ItemMenu), never in the label.
+const longName = `He said "go" – Ünïcödé 日本語 ${"x".repeat(60)}`;
+const odd = menu(false, [{ ...role("r9"), name: longName } as LibraryRole]);
+assert(odd[2].label === `New session with role: ${longName}`, "odd role name kept whole");
+calls.length = 0;
+odd[2].onSelect();
+assert(calls[0][1] === "r9", "odd-named role starts that role");
+// All roles on all agents (David, pb-20261216-17): no native-only filter.
+assert(menu(false, [role("a", "claude"), role("b", "grok")]).length === 4, "every role is offered");
 console.log("folderActions selftest ok");
