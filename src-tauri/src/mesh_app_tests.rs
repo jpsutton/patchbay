@@ -9390,12 +9390,20 @@ async fn restart_with_role_appends_the_summary_for_the_native_agent_only() {
 
     // Native: role kept, summary follows the role text in one text-only block.
     let native = mk("patchbay");
-    let new = restart(&native, Some("  We chose option B.\nOpen: wire the toast.\u{1b}[31m  ")).await.unwrap();
+    // Line and paragraph separators, zero-width and bidi format characters are in it too: none may survive.
+    let hostile = "\u{2028}\u{2029}\u{200b}\u{200c}\u{200d}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}\u{feff}";
+    let input = format!("  We chose{hostile}option B.\nOpen: wire the toast.\u{1b}[31m  ");
+    let new = restart(&native, Some(&input)).await.unwrap();
     assert_eq!(new.role_id.as_deref(), Some(role.id.as_str()), "role preserved");
     let sent = role_prompt_for(&new.id).unwrap();
     assert!(sent.starts_with("role text\n\n---\nContext from the previous session"), "{sent}");
-    assert!(sent.ends_with("We chose option B.\nOpen: wire the toast. [31m"), "trimmed, control characters flattened: {sent:?}");
+    assert!(sent.contains("We chose") && sent.contains("option B."), "{sent:?}");
+    assert!(sent.ends_with("option B.\nOpen: wire the toast. [31m"), "trimmed, control characters flattened: {sent:?}");
     assert!(!sent.contains('\u{1b}'));
+    for c in hostile.chars() {
+        assert!(!sent.contains(c), "U+{:04X} survived: {sent:?}", c as u32);
+    }
+    assert_eq!(sent.lines().count(), 6, "only the role text's and block's own line breaks: {sent:?}");
     assert!(!sent.contains(&native), "no session id or link in the block");
     assert!(new.created_by.is_none(), "no authority is written");
 
