@@ -77,6 +77,7 @@ import { HeaderButton } from "../components/HeaderButton";
 import { useDragRegion, WindowControls } from "../components/WindowControls";
 import { isRemoteApp, uuid } from "../lib/platform";
 import { promptRename, sessionActions } from "../lib/itemActions";
+import { headerMenuParams } from "../lib/sessionMenuParams";
 import {
   ActivityIcon,
   AgentBadgeIcon,
@@ -2296,11 +2297,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
                 })
                 .catch((e) => setToast(errorText(e)));
             },
-            desktop: !isRemoteApp(),
-            running: status === "ready" || status === "starting",
-            local: !host,
-            teamRole: teamRole?.role,
-            teamId: teamRole?.teamId,
+            ...headerMenuParams({ remote: isRemoteApp(), host, status, busy: !!s?.busy, teamRole }),
           })}
           onClose={() => setTitleMenu(null)}
         />
