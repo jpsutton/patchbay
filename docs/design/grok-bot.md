@@ -17,7 +17,7 @@ observed behavior of a non-public API, like the Grok login notes in
   ships an MCP server. Reimplementing any of that in Rust would duplicate a
   moving target we do not own.
 - **Dependency resolution: Settings override → `gbot` on `PATH` →
-  `npx -y --package=grok-bot-cli`** — the same shape as `code/agents.rs::resolve`
+  `npx -y --package=grok-bot-cli@^0.12`** — the same shape as `code/agents.rs::resolve`
   and the Claude/Codex ACP adapters. Node ≥ 22.19 is required (the package's
   `engines` floor).
 - **The MCP preset uses a managed npm install** under Patchbay's data dir

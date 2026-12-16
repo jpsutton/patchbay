@@ -88,7 +88,8 @@ pub fn resolve(paths: &AgentPaths) -> Result<Resolved> {
     if let Some(npx) = which("npx") {
         return Ok(Resolved {
             program: npx,
-            args: vec!["-y".into(), format!("--package={PACKAGE}"), "gbot".into()],
+            // Pinned like the managed install: `gbot_status` runs this for non-Desktop read callers.
+            args: vec!["-y".into(), format!("--package={PACKAGE_SPEC}"), "gbot".into()],
             source: Source::Npx,
         });
     }
