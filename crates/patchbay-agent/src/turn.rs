@@ -1693,6 +1693,7 @@ mod tests {
 
     #[tokio::test]
     async fn second_context_overflow_after_compaction_fails_loud() {
+        let _flag = patchbay_llm::errbody::testing::debug_flag(false);
         use std::sync::atomic::{AtomicUsize, Ordering};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();

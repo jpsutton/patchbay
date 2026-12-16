@@ -9,6 +9,8 @@ description = "Patchbay's provider-agnostic LLM client: one conversation model o
 # Tests of other crates only: `ChatgptClient::new_at_test_origin` (a 127.0.0.1 fixture server). Enabled only from a
 # [dev-dependencies] table; a guard test in src-tauri fails if it appears anywhere else.
 test-origin = []
+# Tests of other crates only: `errbody::testing::debug_flag`, to pin the debug flag. Enable only from a [dev-dependencies] table.
+test-debug = []
 
 [dependencies]
 futures = "0.3"
