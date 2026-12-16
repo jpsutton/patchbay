@@ -22,12 +22,15 @@ const OVERFLOW_RESULT_CHARS: usize = 400;
 const OVERFLOW_HISTORY_BUDGET_CHARS: usize = 30_000;
 
 /// The context size compaction triggers at: `percent` of the window, never past `cap` tokens
-/// (`cap` 0 = no absolute cap). `None` when nothing compacts (no window, or `percent` 0).
+/// (`cap` 0 = no absolute cap). With no known window the trigger is the absolute cap alone
+/// (`DEFAULT_CAP_TOKENS` when `cap` is 0). `None` only when `percent` is 0.
 pub fn threshold(window: Option<u64>, percent: u8, cap: u64) -> Option<u64> {
-    let window = window.filter(|w| *w > 0)?;
     if percent == 0 {
         return None;
     }
+    let Some(window) = window.filter(|w| *w > 0) else {
+        return Some(if cap > 0 { cap } else { DEFAULT_CAP_TOKENS });
+    };
     // Round up: the old comparison was `context * 100 >= window * percent`.
     let by_percent = window.saturating_mul(percent as u64).div_ceil(100);
     Some(if cap > 0 { by_percent.min(cap) } else { by_percent })
@@ -277,6 +280,7 @@ mod tests {
         assert!(needs(850, Some(1000), 85, 0));
         assert!(!needs(10_000, None, 85, 0));
         assert!(!needs(10_000, Some(1000), 0, 0));
+        assert!(!needs(DEFAULT_CAP_TOKENS - 1, None, 85, 0));
     }
 
     #[test]
@@ -305,8 +309,22 @@ mod tests {
         // 0 percent still means never, whatever the cap.
         assert_eq!(threshold(Some(1_000_000), 0, 100_000), None);
         assert!(!needs(999_999, Some(1_000_000), 0, 100_000));
-        // No window: no threshold, so no cap either.
-        assert_eq!(threshold(None, 85, 100_000), None);
+    }
+
+    #[test]
+    fn an_unknown_window_falls_back_to_the_absolute_cap() {
+        assert_eq!(threshold(None, 85, DEFAULT_CAP_TOKENS), Some(200_000));
+        // No cap set: still the default, never "no threshold".
+        assert_eq!(threshold(None, 85, 0), Some(DEFAULT_CAP_TOKENS));
+        // An explicit cap wins over the default.
+        assert_eq!(threshold(None, 85, 100_000), Some(100_000));
+        // A zero window counts as unknown.
+        assert_eq!(threshold(Some(0), 85, 0), Some(DEFAULT_CAP_TOKENS));
+        // 0 percent still means never.
+        assert_eq!(threshold(None, 0, 100_000), None);
+        assert!(needs(DEFAULT_CAP_TOKENS, None, 85, 0));
+        // No window, so no share to report.
+        assert_eq!(effective_percent(None, 85, 0), None);
     }
 
     struct CacheHost;
