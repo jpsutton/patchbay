@@ -25,6 +25,10 @@ pub fn debug() -> bool {
 }
 
 fn debug_on() -> bool {
+    #[cfg(any(test, feature = "test-debug"))]
+    if let Some(on) = testing::forced() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var(ENV).is_ok_and(|v| matches!(v.trim(), "1" | "true"));
@@ -33,6 +37,42 @@ fn debug_on() -> bool {
         }
         on
     })
+}
+
+/// Tests of the flag. The real flag is read once per process from the environment, and the Patchbay
+/// app exports it to its shells, so a test of the default text must not depend on it: hold
+/// [`testing::debug_flag`] for the test's length. The guard serialises the tests that hold it and
+/// restores the real flag when dropped, panic included.
+#[cfg(any(test, feature = "test-debug"))]
+pub mod testing {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::{Mutex, MutexGuard};
+
+    static LOCK: Mutex<()> = Mutex::new(());
+    /// 0 = follow the environment, 1 = forced off, 2 = forced on.
+    static FORCED: AtomicU8 = AtomicU8::new(0);
+
+    pub(super) fn forced() -> Option<bool> {
+        match FORCED.load(Ordering::SeqCst) {
+            0 => None,
+            v => Some(v == 2),
+        }
+    }
+
+    pub struct DebugFlag(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+    /// Force the debug flag on or off until the guard drops.
+    pub fn debug_flag(on: bool) -> DebugFlag {
+        let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        FORCED.store(if on { 2 } else { 1 }, Ordering::SeqCst);
+        DebugFlag(g)
+    }
+
+    impl Drop for DebugFlag {
+        fn drop(&mut self) {
+            FORCED.store(0, Ordering::SeqCst);
+        }
+    }
 }
 
 /// The error codes, types and statuses the providers and OAuth servers document. Only these show:
@@ -145,6 +185,7 @@ mod tests {
 
     #[test]
     fn by_default_only_a_short_code_or_type_shows() {
+        let _flag = super::testing::debug_flag(false);
         let echo = r#"{"error":{"message":"bad key sk-ant-ECHOEDSECRET1234567890","code":"invalid_api_key","type":"invalid_request_error"}}"#;
         let d = detail(echo);
         assert_eq!(d, " (code invalid_api_key, type invalid_request_error)");
