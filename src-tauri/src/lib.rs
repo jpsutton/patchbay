@@ -1543,6 +1543,10 @@ fn on_code_event(state: &AppState, env: code::acp::Envelope) {
             state.code.plan.sessions.turn_ended(&env.code_session_id);
             state.code.cursor_plan.sessions.turn_ended(&env.code_session_id);
         }
+        // Any delivery (sent, steered, queued) is a user message the session now has: "Set role..." reads this.
+        if matches!(env.event, CodeEvent::UserPrompt { .. }) {
+            let _ = state.db.mark_code_session_prompted(&env.code_session_id);
+        }
         if matches!(env.event, CodeEvent::UserPrompt { delivery: code::acp::Delivery::Sent, .. }) {
             state.code.set_busy(&env.code_session_id, true);
             // pb-20261111-22: a turn is in flight — mark the continuous active set.
@@ -2905,7 +2909,7 @@ async fn code_history(
     Ok(tokio::task::spawn_blocking(move || native_history(&st, &id, before, prompts, false)).await?)
 }
 
-fn has_transcript(state: &AppState, id: &str) -> bool {
+pub(crate) fn has_transcript(state: &AppState, id: &str) -> bool {
     state.db.code_transcript(id).ok().flatten().is_some_and(|t| !t.is_empty())
 }
 

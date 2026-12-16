@@ -405,6 +405,15 @@ CREATE TABLE IF NOT EXISTS session_team_state (
     updated_at INTEGER NOT NULL
 );
 "#,
+    // A session has been given a user message (pb-20261216-25). Local, not synced: written where the
+    // prompt is delivered, so "Set role..." can refuse a session that already has history without
+    // reading its transcript. A session prompted before this table existed has no row.
+    r#"
+CREATE TABLE IF NOT EXISTS session_prompted (
+    session_id TEXT PRIMARY KEY REFERENCES code_sessions(id) ON DELETE CASCADE,
+    at INTEGER NOT NULL
+);
+"#,
 ];
 
 pub fn now_ms() -> i64 {
@@ -2189,6 +2198,22 @@ impl Db {
     pub fn record_session_launched(&self, id: &str) -> Result<()> {
         self.conn().execute("INSERT INTO session_launch_history(session_id, launched) VALUES (?1, 1) ON CONFLICT(session_id) DO UPDATE SET launched=1", [id])?;
         Ok(())
+    }
+
+    /// Record that a user message reached this session (any delivery). The first one wins.
+    pub fn mark_code_session_prompted(&self, id: &str) -> Result<()> {
+        self.conn().execute(
+            "INSERT OR IGNORE INTO session_prompted(session_id, at) SELECT id, ?2 FROM code_sessions WHERE id = ?1",
+            params![id, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Whether `mark_code_session_prompted` ever ran for this session.
+    pub fn code_session_prompted(&self, id: &str) -> Result<bool> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT 1 FROM session_prompted WHERE session_id = ?1")?;
+        Ok(stmt.exists([id])?)
     }
 
     /// Archiving doesn't count as activity, so `updated_at` is left alone.
