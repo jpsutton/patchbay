@@ -369,7 +369,10 @@ async fn connect_one(cfg: &Value, observer: Option<McpObserver>) -> Result<McpSe
                     }
                 };
                 if let Some(path) = registry_entry {
+                    #[cfg(unix)]
                     crate::mcp_children::forget_child(&path);
+                    #[cfg(not(unix))]
+                    let _ = path;
                 }
                 if let Some(observer) = observer {
                     let (code, signal) = status_parts(&status);
