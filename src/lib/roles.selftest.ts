@@ -5,7 +5,7 @@
  * restart is blocked (with a reason) once the role is deleted, and the confirm text says the CURRENT
  * role text is used. Also scans the shipped example roles for references to one user's local setup.
  */
-import { effectiveAgent, effectiveModel, restartBlocked, restartBody, staleModelRef, takeoverCandidates } from "./roles.ts";
+import { effectiveAgent, effectiveModel, restartBlocked, restartBody, staleModelRef, takeoverCandidates, takeoverLabel } from "./roles.ts";
 import { ROLE_TEMPLATES } from "./roleTemplates.ts";
 import type { CodeSession, LibraryRole } from "./ipc.ts";
 
@@ -45,3 +45,11 @@ for (const t of ROLE_TEMPLATES) {
   for (const re of banned) assert(!re.test(`${t.name}\n${t.blurb}\n${t.prompt}`), `${t.id} matches ${re}`);
 }
 console.log("roles selftest ok");
+
+// pb-20261216-15: the takeover option text separates same-titled sessions by folder, age and (remote) computer.
+const lab = (cwd: string, host?: string | null) => takeoverLabel({ title: "Fix bug", cwd }, "5 minutes ago", host);
+assert(lab("/Users/x/patchbay") === "Fix bug · patchbay · 5 minutes ago", `basename and age: ${lab("/Users/x/patchbay")}`);
+assert(lab("/Users/x/other/") !== lab("/Users/x/patchbay"), "same title, different folder differs");
+assert(lab("C:\\work\\app") === "Fix bug · app · 5 minutes ago", "windows path basename");
+assert(lab("/", null) === "Fix bug · / · 5 minutes ago", "root folder falls back to the path");
+assert(lab("/a/b", "Mac Studio").endsWith("· on Mac Studio"), "remote computer named");
