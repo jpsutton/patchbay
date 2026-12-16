@@ -76,6 +76,8 @@ import { liveCursorNow, takeLiveProse, takeLiveQuestions, type LiveCursor, type 
 import { HeaderButton } from "../components/HeaderButton";
 import { useDragRegion, WindowControls } from "../components/WindowControls";
 import { isRemoteApp, uuid } from "../lib/platform";
+import { promptRename, sessionActions } from "../lib/itemActions";
+import { headerMenuParams } from "../lib/sessionMenuParams";
 import {
   ActivityIcon,
   AgentBadgeIcon,
@@ -1158,6 +1160,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
   const [moving, setMoving] = useState<"move" | "takeOver" | null>(null);
   /** The header's "more" menu in a narrow pane: where it opens, when it's open. */
   const [more, setMore] = useState<{ x: number; y: number } | null>(null);
+  // Right-click on the title: the left-pane row's menu (sessionActions), at the pointer.
+  const [titleMenu, setTitleMenu] = useState<{ x: number; y: number } | null>(null);
   const moreRef = useRef<HTMLDivElement>(null);
   const headerRef = useRef<HTMLElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -2138,6 +2142,10 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
           {...drag}
           className="mx-2.5 flex min-w-0 flex-1 items-baseline gap-2.5"
           style={split && level < 3 ? { minWidth: "10rem" } : undefined}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setTitleMenu({ x: e.clientX, y: e.clientY });
+          }}
         >
           <h1 {...drag} className="shrink truncate text-[15px] font-medium" style={{ minWidth: "4rem" }} title={level >= 2 ? `${session.title}\n${session.cwd}` : undefined}>
             {session.title}
@@ -2274,6 +2282,26 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
         </div>
       )}
       {more && <ContextMenu x={more.x} y={more.y} title="More" actions={moreActions} onClose={() => setMore(null)} />}
+      {titleMenu && (
+        <ContextMenu
+          x={titleMenu.x}
+          y={titleMenu.y}
+          title={session.title}
+          actions={sessionActions(session, {
+            rename: () => {
+              promptRename(session.title)
+                .then(async (t) => {
+                  if (!t) return;
+                  await api.updateCodeSession(session.id, { title: t });
+                  await refreshCodeSessions();
+                })
+                .catch((e) => setToast(errorText(e)));
+            },
+            ...headerMenuParams({ remote: isRemoteApp(), host, status, busy: !!s?.busy, teamRole }),
+          })}
+          onClose={() => setTitleMenu(null)}
+        />
+      )}
 
       <div className="relative flex min-h-0 flex-1">
         <div className="flex min-w-0 flex-1 flex-col">
