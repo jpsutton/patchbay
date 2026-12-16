@@ -92,6 +92,40 @@ try {
     sleeper.kill();
     rmSync(lockDir, { recursive: true, force: true });
 
+    // Takeover race: between reading the dead owner and renaming the lock, another run took it over and now holds a LIVE
+    // lock. The rename moved that live lock away; it must be put back, not deleted, and the loser must wait for it.
+    const live = spawn("sleep", ["30"]);
+    const g2 = checkout("g2");
+    mkdirSync(lockDir, { recursive: true });
+    writeFileSync(join(lockDir, "pid"), `${dead}\n`);
+    const raced = await bash(
+      g2,
+      `HOOK="${home}/raced.once"; mv() { if [ "\${1##*/}" = alloc.lock ] && [ ! -e "$HOOK" ]; then : >"$HOOK"; command rm -rf "$1"; command mkdir "$1"; echo ${live.pid} >"$1/pid"; fi; command mv "$@"; }; isolate_init up`,
+      { PATCHBAY_E2E_ISOLATE: "1", PATCHBAY_E2E_ALLOC_WAIT: "2" },
+    );
+    check(
+      raced.code !== 0 && /held by pid/.test(raced.out) && existsSync(lockDir) && readFileSync(join(lockDir, "pid"), "utf8").trim() === String(live.pid),
+      `a takeover that moved a live lock puts it back and waits (${raced.out.split("\n").pop()})`,
+    );
+    live.kill();
+    rmSync(lockDir, { recursive: true, force: true });
+
+    // Stale lock, four checkouts racing for it: every port set is distinct.
+    mkdirSync(lockDir, { recursive: true });
+    writeFileSync(join(lockDir, "pid"), `${dead}\n`);
+    const racers = await Promise.all(["r1", "r2", "r3", "r4"].map((n) => bash(checkout(n), show, { PATCHBAY_E2E_ISOLATE: "1", PATCHBAY_E2E_ALLOC_WAIT: "20" })));
+    const rports = racers.flatMap((r) => r.out.split("|").slice(2));
+    check(racers.every((r) => r.code === 0) && new Set(rports).size === 16 && !existsSync(lockDir), `four runs racing for one stale lock get 16 distinct ports (${rports.length} ports, ${new Set(rports).size} distinct)`);
+
+    // Two commands for the SAME checkout (build + up) at once: one reservation, both see it.
+    const same = checkout("same");
+    const twins = await Promise.all([1, 2, 3, 4, 5, 6].map(() => bash(same, show, { PATCHBAY_E2E_ISOLATE: "1", PATCHBAY_E2E_ALLOC_WAIT: "20" })));
+    const sets = new Set(twins.map((t) => t.out));
+    const regDir = join(home, ".cache/patchbay-android-e2e/reserved");
+    const regEntry = readFileSync(join(regDir, twins[0].out.split("|")[0].split("/").pop()), "utf8");
+    check(twins.every((t) => t.code === 0) && sets.size === 1, `six concurrent inits for one checkout share one port set (${sets.size} distinct)`);
+    check(regEntry.includes(`web=${twins[0].out.split("|")[2]}`), "the registry entry matches the ports the runs use");
+
     // AVD marker: release deletes only an AVD this run marked; the marker is written before creation starts.
     const g = checkout("g");
     mkdirSync(join(home2, "bin"));

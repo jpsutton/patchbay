@@ -979,8 +979,11 @@ isolate_init() { # command
         until mkdir "$lk" 2>/dev/null; do
             holder=$(cat "$lk/pid" 2>/dev/null || true)
             if { [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; } || { [ -z "$holder" ] && [ "$i" -ge 10 ]; }; then
-                rm -rf "$lk.stale.$$"
-                mv "$lk" "$lk.stale.$$" 2>/dev/null && rm -rf "$lk.stale.$$"
+                # Same put-back as take_lock: if a live run took the lock between our read and the rename, we moved
+                # ITS lock; give it back instead of deleting it.
+                if mv "$lk" "$lk.stale.$$" 2>/dev/null; then
+                    if [ "$(cat "$lk.stale.$$/pid" 2>/dev/null || true)" = "$holder" ]; then rm -rf "$lk.stale.$$"; else mv "$lk.stale.$$" "$lk" 2>/dev/null || rm -rf "$lk.stale.$$"; fi
+                fi
                 continue
             fi
             i=$((i + 1))
@@ -988,13 +991,16 @@ isolate_init() { # command
             sleep 1
         done
         printf '%s\n' "$$" >"$lk/pid"
-        w=$(pick_port); printf 'web=%s\n' "$w" >"$f.new"
-        m=$(pick_port); while [ "$m" = "$w" ]; do m=$(pick_port); done
-        mp=$(pick_port); while [ "$mp" = "$w" ] || [ "$mp" = "$m" ]; do mp=$(pick_port); done
-        e=$(pick_emu_port)
-        printf 'mesh=%s\nmock=%s\nemu=%s\n' "$m" "$mp" "$e" >>"$f.new"
-        cp "$f.new" "$E2E_ROOT/reserved/$RUN_ID"
-        mv "$f.new" "$f"
+        # Another command for this checkout (build + up) may have reserved while we waited for the lock: keep its ports.
+        if [ ! -s "$f" ]; then
+            w=$(pick_port); printf 'web=%s\n' "$w" >"$f.new"
+            m=$(pick_port); while [ "$m" = "$w" ]; do m=$(pick_port); done
+            mp=$(pick_port); while [ "$mp" = "$w" ] || [ "$mp" = "$m" ]; do mp=$(pick_port); done
+            e=$(pick_emu_port)
+            printf 'mesh=%s\nmock=%s\nemu=%s\n' "$m" "$mp" "$e" >>"$f.new"
+            cp "$f.new" "$E2E_ROOT/reserved/$RUN_ID"
+            mv "$f.new" "$f"
+        fi
         rm -rf "$lk"
     fi
     cp "$f" "$E2E_ROOT/reserved/$RUN_ID"
@@ -1025,7 +1031,7 @@ isolate_release() {
         if [ -d "$avd_home/$AVD.avd" ]; then
             avdmanager delete avd --name "$AVD" >/dev/null 2>&1 || rm -rf "$avd_home/$AVD.avd" "$avd_home/$AVD.ini"
         fi
-        [ -d "$avd_home/$AVD.avd" ] && warn "could not delete AVD $AVD" || rm -f "$E2E_DIR/avd.owned"
+        if [ -d "$avd_home/$AVD.avd" ]; then warn "could not delete AVD $AVD"; else rm -f "$E2E_DIR/avd.owned"; fi
     fi
     # The node's keychain items are scoped to its data dir (mesh::keys); without them that dir is unusable, so both go.
     if [ "$os" = mac ] && [ -d "$E2E_DIR/node" ]; then
