@@ -979,10 +979,21 @@ isolate_init() { # command
         until mkdir "$lk" 2>/dev/null; do
             holder=$(cat "$lk/pid" 2>/dev/null || true)
             if { [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; } || { [ -z "$holder" ] && [ "$i" -ge 10 ]; }; then
-                # Same put-back as take_lock: if a live run took the lock between our read and the rename, we moved
-                # ITS lock; give it back instead of deleting it.
-                if mv "$lk" "$lk.stale.$$" 2>/dev/null; then
-                    if [ "$(cat "$lk.stale.$$/pid" 2>/dev/null || true)" = "$holder" ]; then rm -rf "$lk.stale.$$"; else mv "$lk.stale.$$" "$lk" 2>/dev/null || rm -rf "$lk.stale.$$"; fi
+                # Only one reaper at a time (a second mkdir lock), and the owner is read again under it: a lock that a live
+                # run took in the meantime is left alone. Renaming it away and back, as take_lock does, leaves a gap in which
+                # a third run takes the lock and the live run's lock is lost.
+                if mkdir "$lk.reap" 2>/dev/null; then
+                    printf '%s\n' "$$" >"$lk.reap/pid"
+                    w=$(cat "$lk/pid" 2>/dev/null || true)
+                    if [ "$w" = "$holder" ]; then rm -rf "$lk"; fi
+                    rm -rf "$lk.reap"
+                else
+                    # a reaper killed mid-way leaves its lock behind: clear it once its owner is gone
+                    w=$(cat "$lk.reap/pid" 2>/dev/null || true)
+                    if [ -n "$w" ] && ! kill -0 "$w" 2>/dev/null; then rm -rf "$lk.reap"; fi
+                    reap_waits=$((${reap_waits:-0} + 1))
+                    [ "$reap_waits" -lt 300 ] || die "cannot clear $lk.reap (a run reaping the stale lock is stuck)"
+                    sleep 0.2
                 fi
                 continue
             fi

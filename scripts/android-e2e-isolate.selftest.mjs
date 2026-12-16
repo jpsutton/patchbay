@@ -92,21 +92,22 @@ try {
     sleeper.kill();
     rmSync(lockDir, { recursive: true, force: true });
 
-    // Takeover race: between reading the dead owner and renaming the lock, another run took it over and now holds a LIVE
-    // lock. The rename moved that live lock away; it must be put back, not deleted, and the loser must wait for it.
+    // Takeover race: between reading the dead owner and clearing the lock, another run took it over and now holds a LIVE
+    // lock. The reaper reads the owner again under its own mutex and must leave that lock alone and wait for it.
     const live = spawn("sleep", ["30"]);
     const g2 = checkout("g2");
     mkdirSync(lockDir, { recursive: true });
     writeFileSync(join(lockDir, "pid"), `${dead}\n`);
     const raced = await bash(
       g2,
-      `HOOK="${home}/raced.once"; mv() { if [ "\${1##*/}" = alloc.lock ] && [ ! -e "$HOOK" ]; then : >"$HOOK"; command rm -rf "$1"; command mkdir "$1"; echo ${live.pid} >"$1/pid"; fi; command mv "$@"; }; isolate_init up`,
+      `HOOK="${home}/raced.once"; mkdir() { if [ "\${1##*/}" = alloc.lock.reap ] && [ ! -e "$HOOK" ]; then : >"$HOOK"; command rm -rf "\${1%.reap}"; command mkdir "\${1%.reap}"; echo ${live.pid} >"\${1%.reap}/pid"; fi; command mkdir "$@"; }; isolate_init up`,
       { PATCHBAY_E2E_ISOLATE: "1", PATCHBAY_E2E_ALLOC_WAIT: "2" },
     );
     check(
       raced.code !== 0 && /held by pid/.test(raced.out) && existsSync(lockDir) && readFileSync(join(lockDir, "pid"), "utf8").trim() === String(live.pid),
-      `a takeover that moved a live lock puts it back and waits (${raced.out.split("\n").pop()})`,
+      `a takeover that finds a live lock under the reap mutex leaves it alone and waits (${raced.out.split("\n").pop()})`,
     );
+    check(!existsSync(`${lockDir}.reap`), "the reap mutex is released");
     live.kill();
     rmSync(lockDir, { recursive: true, force: true });
 
@@ -115,7 +116,7 @@ try {
     writeFileSync(join(lockDir, "pid"), `${dead}\n`);
     const racers = await Promise.all(["r1", "r2", "r3", "r4"].map((n) => bash(checkout(n), show, { PATCHBAY_E2E_ISOLATE: "1", PATCHBAY_E2E_ALLOC_WAIT: "20" })));
     const rports = racers.flatMap((r) => r.out.split("|").slice(2));
-    check(racers.every((r) => r.code === 0) && new Set(rports).size === 16 && !existsSync(lockDir), `four runs racing for one stale lock get 16 distinct ports (${rports.length} ports, ${new Set(rports).size} distinct)`);
+    check(racers.every((r) => r.code === 0) && new Set(rports).size === 16 && !existsSync(lockDir), `four runs racing for one stale lock get 16 distinct ports (${rports.length} ports, ${new Set(rports).size} distinct; ${racers.map((r) => `${r.code}:${r.out.split("\\n").pop().slice(-90)}`).join(" / ")})`);
 
     // Two commands for the SAME checkout (build + up) at once: one reservation, both see it.
     const same = checkout("same");
