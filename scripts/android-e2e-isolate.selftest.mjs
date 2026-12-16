@@ -7,7 +7,7 @@
  * emulator, no keychain (the release step only touches the keychain when a node data dir exists, and none does).
  */
 import { spawn, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -64,6 +64,99 @@ try {
   check(shared.out === `${home}/.cache/patchbay-android-e2e|patchbay-e2e|[]|[]`, `shared mode is unchanged (${shared.out})`);
   const off = await bash(a, 'echo "[$ISOLATE]"', { PATCHBAY_E2E_ISOLATE: "0" });
   check(off.out === "[]", "ISOLATE=0 is shared mode");
+
+  // --- review follow-ups: custom dir, locks, AVD marker, ownership, refused ports, status/down with nothing reserved ---
+  const home2 = realpathSync(mkdtempSync(join(tmpdir(), "e2e-iso2-")));
+  try {
+    const c = checkout("c"), d = checkout("d");
+    const cust = (n) => ({ PATCHBAY_E2E_ISOLATE: "1", PATCHBAY_E2E_DIR: join(home, "custom", n) });
+    const [rc, rd] = await Promise.all([bash(c, show, cust("c")), bash(d, show, cust("d"))]);
+    check(rc.code === 0 && rd.code === 0, `custom PATCHBAY_E2E_DIR: both inits succeed (${rc.out.split("|").slice(2)} / ${rd.out.split("|").slice(2)})`);
+    check(new Set([...rc.out.split("|").slice(2), ...rd.out.split("|").slice(2)]).size === 8, "custom-dir runs see each other's ports through the registry");
+
+    const lockDir = join(home, ".cache/patchbay-android-e2e/alloc.lock");
+    const dead = spawnSync("true").pid; // exited, so its pid is not alive
+    const e = checkout("e");
+    mkdirSync(lockDir, { recursive: true });
+    writeFileSync(join(lockDir, "pid"), `${dead}\n`);
+    const stale = await bash(e, show, { PATCHBAY_E2E_ISOLATE: "1", PATCHBAY_E2E_ALLOC_WAIT: "5" });
+    check(stale.code === 0 && !existsSync(lockDir), "a stale alloc lock (dead owner) is taken over and released");
+
+    const sleeper = spawn("sleep", ["30"]);
+    const f = checkout("f");
+    mkdirSync(lockDir, { recursive: true });
+    writeFileSync(join(lockDir, "pid"), `${sleeper.pid}\n`);
+    const t0 = Date.now();
+    const held = await bash(f, show, { PATCHBAY_E2E_ISOLATE: "1", PATCHBAY_E2E_ALLOC_WAIT: "2" });
+    check(held.code !== 0 && /held by pid/.test(held.out) && existsSync(lockDir), `a lock held by a live owner is not taken over (${Date.now() - t0} ms)`);
+    sleeper.kill();
+    rmSync(lockDir, { recursive: true, force: true });
+
+    // AVD marker: release deletes only an AVD this run marked; the marker is written before creation starts.
+    const g = checkout("g");
+    mkdirSync(join(home2, "bin"));
+    writeFileSync(
+      join(home2, "bin/avdmanager"),
+      `#!/bin/sh\necho "$@" >>"${home2}/avd.log"\nrm -rf "$HOME/.android/avd/$4.avd"\n`,
+      { mode: 0o755 },
+    );
+    const gEnv = { PATCHBAY_E2E_ISOLATE: "1", PATH: `${home2}/bin:${process.env.PATH}` };
+    const avdInit = `isolate_init up; mkdir -p "$avd_home/$AVD.avd"; `;
+    await bash(g, avdInit + "isolate_release", gEnv);
+    check(!existsSync(join(home2, "avd.log")), "release without the marker does not delete the AVD");
+    await bash(g, avdInit + 'touch "$E2E_DIR/avd.owned"; isolate_release', gEnv);
+    check(/delete avd --name patchbay-e2e-/.test(readFileSync(join(home2, "avd.log"), "utf8")), "release with the marker deletes it");
+    const half = await bash(g, 'isolate_init up; rm -f "$E2E_DIR/avd.owned"; setup_avd() { test -f "$E2E_DIR/avd.owned" && echo marker-first; return 1; }; rm -rf "$avd_home/$AVD.avd"; isolate_avd || true', gEnv);
+    check(/marker-first/.test(half.out), "the marker exists before AVD creation starts, so an interrupted creation is cleaned up");
+
+    // Ownership: a process that is not ours is neither seen as ours nor stopped.
+    const stand = (argv0) => {
+      const p = spawn("bash", ["-c", `exec -a '${argv0}' sleep 30`], { stdio: "ignore", detached: true });
+      return p;
+    };
+    const h = checkout("h");
+    const mine = stand("patchbayd --data-dir /x/node --listen 127.0.0.1:1");
+    const theirs = stand("patchbayd --data-dir /y/node --listen 127.0.0.1:1");
+    await new Promise((r) => setTimeout(r, 300));
+    const own1 = await bash(
+      h,
+      `D=$(mktemp -d); E2E_DIR=$D; echo ${mine.pid} >$E2E_DIR/node.pid; ps -p ${mine.pid} -o command=; node_running && echo mine-running || echo mine-not-ours`,
+      { PATCHBAY_E2E_ISOLATE: "1" },
+    );
+    check(/mine-not-ours/.test(own1.out), "node_running: a node with another --data-dir is not this run's");
+    // The command line of a shared-mode node as the script starts it: `... patchbayd --data-dir <E2E_DIR>/node --listen ...`.
+    const sharedDir = join(home2, "shared");
+    mkdirSync(sharedDir);
+    const sharedNode = stand(`patchbayd --data-dir ${sharedDir}/node --listen 127.0.0.1:1`);
+    await new Promise((r) => setTimeout(r, 300));
+    for (const [label, extra] of [["shared mode", {}], ["isolated mode", { PATCHBAY_E2E_ISOLATE: "1" }]]) {
+      const r = await bash(h, `E2E_DIR=${sharedDir}; echo ${sharedNode.pid} >$E2E_DIR/node.pid; node_running && echo running`, extra);
+      check(/running/.test(r.out), `node_running matches a node started by the script (${label})`);
+    }
+    const stop = await bash(h, `E2E_DIR=${sharedDir}; echo ${theirs.pid} >$E2E_DIR/node.pid; node_stop; kill -0 ${theirs.pid} && echo still-alive`, {});
+    check(/still-alive/.test(stop.out) && /leaving it alone/.test(stop.out), "node_stop leaves a process with another data dir alone");
+
+    const emu = stand("emulator -avd patchbay-e2e-1234 -port 5554 -no-window");
+    await new Promise((r) => setTimeout(r, 300));
+    const ea = (avd, iso) => bash(h, `AVD=${avd}; emulator_alive ${emu.pid} && echo alive || echo not-alive`, iso ? { PATCHBAY_E2E_ISOLATE: "1" } : {});
+    check(/^alive/m.test((await ea("patchbay-e2e-1234", true)).out), "emulator_alive: matching AVD");
+    check(/not-alive/.test((await ea("patchbay-e2e", true)).out), "emulator_alive: an AVD whose name is a prefix is not ours");
+    check(/^alive/m.test((await ea("patchbay-e2e", false)).out), "emulator_alive: shared mode keeps its old match");
+    for (const p of [mine, theirs, sharedNode, emu]) p.kill();
+
+    // Refused ports, and nothing reserved yet.
+    const j = checkout("j");
+    const bad = await bash(j, show, { PATCHBAY_E2E_ISOLATE: "1", PATCHBAY_E2E_WEB_PORT: "4420" });
+    check(bad.code !== 0 && /never use port 4420/.test(bad.out), "PATCHBAY_E2E_WEB_PORT=4420 is refused");
+    const k = checkout("k");
+    const kEnv = { PATCHBAY_E2E_ISOLATE: "1", PATCHBAY_E2E_WEB_PORT: "4431" };
+    const down = spawnSync("bash", ["scripts/android-e2e.sh", "down"], { cwd: k, env: env(kEnv), encoding: "utf8" });
+    check(down.status === 0 && /nothing to do/.test(down.stderr), `down with no isolated run does nothing (${down.stderr.trim()})`);
+    const status = spawnSync("bash", ["scripts/android-e2e.sh", "status"], { cwd: k, env: env({ PATCHBAY_E2E_ISOLATE: "1" }), encoding: "utf8" });
+    check(/none started yet/.test(status.stdout) && !/Node +(running|stopped)/.test(status.stdout), "status with no isolated run says so and reports no shared node");
+  } finally {
+    rmSync(home2, { recursive: true, force: true });
+  }
 } finally {
   rmSync(home, { recursive: true, force: true });
 }

@@ -74,6 +74,7 @@ else
     AVD=${PATCHBAY_E2E_AVD:-patchbay-e2e}
 fi
 EMU_PORT=
+ISOLATE_NONE=
 WEB_PORT=${PATCHBAY_E2E_WEB_PORT:-4431}
 MESH_PORT=${PATCHBAY_E2E_MESH_PORT:-41895}
 MOCK_PORT=${PATCHBAY_E2E_MOCK_PORT:-$(cat "$E2E_DIR/mock.port" 2>/dev/null || echo 8766)}
@@ -859,6 +860,7 @@ cmd_status() {
     local serial token apk_id node_id installed
     ensure_state
     printf 'Checkout     %s (%s)\n' "$top" "$(source_id)"
+    if [ -n "${ISOLATE_NONE:-}" ]; then printf 'Isolated run %s: none started yet (state %s)\n' "$RUN_ID" "$E2E_DIR"; return 0; fi
     [ -z "$ISOLATE" ] || printf 'Isolated run %s: state %s, AVD %s, web %s, mesh %s, mock %s, emulator %s\n' "$RUN_ID" "$E2E_DIR" "$AVD" "$WEB_PORT" "$MESH_PORT" "$MOCK_PORT" "${EMU_PORT:-unreserved}"
     apk_id=$(stamp_get apk id)
     node_id=$(stamp_get node id)
@@ -940,7 +942,8 @@ take_lock() {
 # ---- isolated runs (PATCHBAY_E2E_ISOLATE=1) ----
 
 # The ports other isolated runs have reserved, one per line.
-reserved_ports() { cat "$E2E_ROOT"/runs/*/ports 2>/dev/null | sed -n 's/^[a-z]*=//p'; }
+# Each run mirrors its ports file into $E2E_ROOT/reserved/<id>, so a run with a custom PATCHBAY_E2E_DIR is seen too.
+reserved_ports() { cat "$E2E_ROOT"/reserved/* 2>/dev/null | sed -n 's/^[a-z]*=//p'; }
 port_taken() { # port: reserved by another run, or listening now
     grep -qx "$1" < <(reserved_ports) || [ -n "$(listening_pid "$1")" ]
 }
@@ -963,54 +966,73 @@ pick_emu_port() { # even console port; the emulator also takes +1 for adb
 # Reserve this run's ports once (under a short global lock so two runs never pick the same one), then reload them
 # on every later command, so status and down address the same run. An explicit PATCHBAY_E2E_*_PORT wins.
 isolate_init() { # command
-    local f=$E2E_DIR/ports lk=$E2E_ROOT/alloc.lock i=0 w m mp e
-    mkdir -p "$E2E_DIR"
+    local f=$E2E_DIR/ports lk=$E2E_ROOT/alloc.lock i=0 holder w m mp e wait=${PATCHBAY_E2E_ALLOC_WAIT:-60} p
+    mkdir -p "$E2E_ROOT/reserved"
     if [ -s "$E2E_DIR/identity" ] && [ "$(sed -n 's/^checkout=//p' "$E2E_DIR/identity")" != "$top" ]; then
         die "state $E2E_DIR belongs to $(sed -n 's/^checkout=//p' "$E2E_DIR/identity"), not $top; refusing to share it"
     fi
     if [ ! -s "$f" ]; then
-        case "$1" in status | logs) return 0 ;; esac
+        # Nothing reserved yet: these commands must not reserve, and must not fall back to the shared ports.
+        case "$1" in status | logs | down) ISOLATE_NONE=1; return 0 ;; esac
+        mkdir -p "$E2E_DIR"
+        # The lock records its owner; one whose owner is gone (killed or died while picking) is taken over.
         until mkdir "$lk" 2>/dev/null; do
+            holder=$(cat "$lk/pid" 2>/dev/null || true)
+            if { [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; } || { [ -z "$holder" ] && [ "$i" -ge 10 ]; }; then
+                rm -rf "$lk.stale.$$"
+                mv "$lk" "$lk.stale.$$" 2>/dev/null && rm -rf "$lk.stale.$$"
+                continue
+            fi
             i=$((i + 1))
-            [ "$i" -lt 60 ] || die "cannot take $lk (held by another run reserving ports); remove it if no android-e2e run is starting"
+            [ "$i" -lt "$wait" ] || die "cannot take $lk (held by pid ${holder:-unknown}, another run reserving ports)"
             sleep 1
         done
+        printf '%s\n' "$$" >"$lk/pid"
         w=$(pick_port); printf 'web=%s\n' "$w" >"$f.new"
         m=$(pick_port); while [ "$m" = "$w" ]; do m=$(pick_port); done
         mp=$(pick_port); while [ "$mp" = "$w" ] || [ "$mp" = "$m" ]; do mp=$(pick_port); done
         e=$(pick_emu_port)
         printf 'mesh=%s\nmock=%s\nemu=%s\n' "$m" "$mp" "$e" >>"$f.new"
+        cp "$f.new" "$E2E_ROOT/reserved/$RUN_ID"
         mv "$f.new" "$f"
-        rmdir "$lk"
+        rm -rf "$lk"
     fi
+    cp "$f" "$E2E_ROOT/reserved/$RUN_ID"
     printf 'checkout=%s\navd=%s\nid=%s\n' "$top" "$AVD" "$RUN_ID" >"$E2E_DIR/identity"
     [ -n "${PATCHBAY_E2E_WEB_PORT:-}" ] || WEB_PORT=$(sed -n 's/^web=//p' "$f")
     [ -n "${PATCHBAY_E2E_MESH_PORT:-}" ] || MESH_PORT=$(sed -n 's/^mesh=//p' "$f")
     [ -n "${PATCHBAY_E2E_MOCK_PORT:-}" ] || [ -s "$E2E_DIR/mock.port" ] || MOCK_PORT=$(sed -n 's/^mock=//p' "$f")
     EMU_PORT=$(sed -n 's/^emu=//p' "$f")
+    # The ports the live app and the scratch rig own (4420, 8765, 41890) are never this run's, even when asked for.
+    for p in "$WEB_PORT" "$MESH_PORT" "$MOCK_PORT"; do
+        case "$p" in 4420 | 8765 | 41890) die "isolated runs never use port $p (the live app's); choose another PATCHBAY_E2E_*_PORT" ;; esac
+    done
 }
 
 # The per-run AVD, made on demand; the marker says it is ours to delete.
 isolate_avd() {
     [ -n "$ISOLATE" ] || return 0
     [ -d "$avd_home/$AVD.avd" ] && return 0
-    setup_avd
+    # Marker first: an interrupted creation leaves a half AVD that teardown then deletes (release checks the marker).
     : >"$E2E_DIR/avd.owned"
+    setup_avd
 }
 
 # Full teardown of an isolated run, after its processes are stopped: only what it owns.
 isolate_release() {
     [ -n "$ISOLATE" ] || return 0
-    if [ -f "$E2E_DIR/avd.owned" ] && [ -d "$avd_home/$AVD.avd" ]; then
-        avdmanager delete avd --name "$AVD" >/dev/null 2>&1 || warn "could not delete AVD $AVD"
-        [ -d "$avd_home/$AVD.avd" ] || rm -f "$E2E_DIR/avd.owned"
+    if [ -f "$E2E_DIR/avd.owned" ]; then
+        if [ -d "$avd_home/$AVD.avd" ]; then
+            avdmanager delete avd --name "$AVD" >/dev/null 2>&1 || rm -rf "$avd_home/$AVD.avd" "$avd_home/$AVD.ini"
+        fi
+        [ -d "$avd_home/$AVD.avd" ] && warn "could not delete AVD $AVD" || rm -f "$E2E_DIR/avd.owned"
     fi
     # The node's keychain items are scoped to its data dir (mesh::keys); without them that dir is unusable, so both go.
     if [ "$os" = mac ] && [ -d "$E2E_DIR/node" ]; then
         python3 -c 'import sys;sys.path.insert(0,sys.argv[1]);import scratch_rig as r;print("keychain released:",r.delete_scoped_keychain(r.scope_tag(sys.argv[2])))' "$top/scripts" "$E2E_DIR/node" ||
             warn "could not release the scoped keychain item for $E2E_DIR/node"
     fi
-    rm -rf "$E2E_DIR/node" "$E2E_DIR/ports" "$E2E_DIR/mock.port" "$E2E_DIR/identity"
+    rm -rf "$E2E_DIR/node" "$E2E_DIR/ports" "$E2E_DIR/mock.port" "$E2E_DIR/identity" "$E2E_ROOT/reserved/$RUN_ID"
 }
 
 # Sourced (scripts/android-e2e-teardown.selftest.sh), not run: stop after the function definitions.
@@ -1019,6 +1041,7 @@ cmd=${1:-help}
 [ $# -gt 0 ] && shift
 
 [ -z "$ISOLATE" ] || case "$cmd" in doctor | help | -h | --help) ;; *) isolate_init "$cmd" ;; esac
+if [ -n "${ISOLATE_NONE:-}" ]; then case "$cmd" in down | logs) say "no isolated run for $top yet; nothing to do"; exit 0 ;; esac; fi
 case "$cmd" in doctor | status | logs | help | -h | --help) ;; *) take_lock "$@" ;; esac
 case "$cmd" in
     doctor) cmd_doctor ;;
