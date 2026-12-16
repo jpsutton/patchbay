@@ -7,6 +7,12 @@ export function takeoverCandidates(sessions: CodeSession[], selfId?: string): Co
     .sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
+/** One line that tells similar titles apart: title · folder basename · age, plus the computer when the session runs elsewhere. */
+export function takeoverLabel(s: Pick<CodeSession, "title" | "cwd">, age: string, host?: string | null): string {
+  const folder = s.cwd.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || s.cwd;
+  return [s.title, folder, age, host ? `on ${host}` : null].filter(Boolean).join(" · ");
+}
+
 /** Why "Restart with fresh context" cannot run for `session`, or null when it can. A deleted role is the only case. */
 export function restartBlocked(session: Pick<CodeSession, "roleId">, roles: LibraryRole[]): string | null {
   if (!session.roleId) return "This session has no role.";
