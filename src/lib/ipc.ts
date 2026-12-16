@@ -1738,7 +1738,8 @@ export const api = {
   /** Change only the session's role label (null clears it). Sends nothing. */
   setSessionRole: (id: string, roleId: string | null) => invoke<void>("set_session_role", { id, roleId }),
   /** A new session from the role's CURRENT text; archives this one. Returns the new session. */
-  restartSessionWithRole: (sessionId: string) => invoke<CodeSession>("restart_session_with_role", { sessionId }),
+  restartSessionWithRole: (sessionId: string, summary?: string | null) =>
+    invoke<CodeSession>("restart_session_with_role", { sessionId, summary: summary ?? null }),
   listPrompts: () => invoke<Prompt[]>("list_prompts"),
   savePrompt: (input: { id?: string; name: string; content: string }) => invoke<Prompt>("save_prompt", input),
   deletePrompt: (id: string) => invoke<void>("delete_prompt", { id }),
