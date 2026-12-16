@@ -349,9 +349,24 @@ source_id() {
     fi
 }
 
-stamp_write() { # name version
+stamp_write() { # name version [apk-file]: the APK's path and SHA-256 are the intended bytes (pb-20261212-19)
     ensure_state
     printf 'id=%s\nrepo=%s\nversion=%s\nat=%s\n' "$(source_id)" "$top" "$2" "$(date -u +%FT%TZ)" >"$E2E_DIR/stamp/$1"
+    if [ -n "${3:-}" ]; then printf 'apk=%s\nsha256=%s\n' "$3" "$(sha256_of "$3")" >>"$E2E_DIR/stamp/$1"; fi
+}
+sha256_of() { shasum -a 256 "$1" | cut -d' ' -f1; }
+
+# The APK this checkout's last build made, checked against the stamp: right checkout, file still the
+# built bytes. Sets APK_PATH and APK_SHA; dies when the output is stale or from another checkout.
+intended_apk() {
+    local stamped_repo
+    stamped_repo=$(stamp_get apk repo)
+    APK_PATH=$(stamp_get apk apk)
+    APK_SHA=$(stamp_get apk sha256)
+    [ -n "$APK_SHA" ] && [ -n "$APK_PATH" ] || die "no recorded APK digest; run: scripts/android-e2e.sh build apk"
+    [ "$stamped_repo" = "$top" ] || die "the APK was built from $stamped_repo, not this checkout ($top); run: scripts/android-e2e.sh build apk"
+    [ -f "$APK_PATH" ] || die "the built APK $APK_PATH is gone; run: scripts/android-e2e.sh build apk"
+    [ "$(sha256_of "$APK_PATH")" = "$APK_SHA" ] || die "$APK_PATH changed since it was built (stale output); run: scripts/android-e2e.sh build apk"
 }
 stamp_get() { sed -n "s/^$2=//p" "$E2E_DIR/stamp/$1" 2>/dev/null | head -n1 || true; }
 
@@ -400,7 +415,7 @@ build_apk() {
         (cd remote && ../node_modules/.bin/tauri android build --apk --debug --target "$tauri_target" --ci \
             --config '{"build":{"beforeBuildCommand":""}}')
     fi
-    stamp_write apk "$(node -p "require('./remote/src-tauri/tauri.conf.json').version")"
+    stamp_write apk "$(node -p "require('./remote/src-tauri/tauri.conf.json').version")" "$top/$(find_apk)"
 }
 
 build_node() {
@@ -700,14 +715,34 @@ cmd_emulator() {
 
 # ---- the phone ----
 
+# Do the installed bytes equal the intended APK ($APK_SHA)? Reads the selected serial only. Prints one of
+# match | differs | missing | unreadable; an adb or pull failure is unreadable, never a match.
+apk_state() {
+    local out path tmp rc=0
+    out=$(adb_bounded 30 shell pm path "$APP_ID" 2>/dev/null) || rc=$?
+    [ "$rc" = 0 ] || { echo unreadable; return; }
+    path=$(printf '%s\n' "$out" | tr -d '\r' | sed -n 's/^package://p' | head -n1)
+    [ -n "$path" ] || { echo missing; return; }
+    tmp=$(mktemp "${TMPDIR:-/tmp}/pb-e2e-installed.XXXXXX")
+    if adb_bounded 120 pull "$path" "$tmp" >/dev/null 2>&1 && [ -s "$tmp" ]; then
+        if [ "$(sha256_of "$tmp")" = "$APK_SHA" ]; then echo match; else echo differs; fi
+    else
+        echo unreadable
+    fi
+    rm -f "$tmp"
+}
+
 cmd_install() {
     local fresh=${1:-}
-    local apk
+    local apk state
     use_env
     use_serial
-    apk=$(find_apk) || die "no debug APK; run: scripts/android-e2e.sh build apk"
-    say "installing $apk (built from $(stamp_get apk id))"
+    intended_apk
+    apk=$APK_PATH
+    say "installing $apk (built from $(stamp_get apk id), sha256 $APK_SHA)"
     adb install -r -d -g "$apk" >/dev/null || die "install failed; if the signature differs from a build made elsewhere, run: adb uninstall $APP_ID"
+    state=$(apk_state)
+    [ "$state" = match ] || die "installed APK is $state after install (expected sha256 $APK_SHA)"
     adb shell am force-stop "$APP_ID"
     if [ "$fresh" = --fresh ]; then adb shell pm clear "$APP_ID" >/dev/null; fi
 }
@@ -803,10 +838,13 @@ cmd_up() {
     node_seed
     isolate_avd
     emulator_start "$headless" "$cold"
-    if [ "$build" = 1 ] || ! grep -q "$APP_ID" < <(adb shell pm list packages "$APP_ID"); then
+    # Package presence proves nothing (pb-20261212-19): compare the installed bytes with the built APK.
+    intended_apk
+    if [ "$build" = 1 ] || [ "$(apk_state)" != match ]; then
         if [ "$fresh" = 1 ]; then cmd_install --fresh; else cmd_install; fi
-    elif [ "$fresh" = 1 ]; then
-        adb shell pm clear "$APP_ID" >/dev/null
+    else
+        say "installed APK already matches sha256 $APK_SHA; reusing it"
+        if [ "$fresh" = 1 ]; then adb shell pm clear "$APP_ID" >/dev/null; fi
     fi
     cmd_join
     cmd_verify
@@ -883,6 +921,10 @@ cmd_status() {
         if serial=$(emulator_serial 2>/dev/null); then
             installed=$(adb -s "$serial" shell dumpsys package "$APP_ID" 2>/dev/null | sed -n 's/.*versionName=//p' | head -n1 | tr -d '\r' || true)
             printf 'Emulator     %s running as %s, app %s\n' "$AVD" "$serial" "${installed:-not installed}"
+            if [ -n "$(stamp_get apk sha256)" ]; then
+                APK_SHA=$(stamp_get apk sha256)
+                printf 'Installed    %s (APK digest %s; read-only check)\n' "$(ANDROID_SERIAL=$serial apk_state)" "$APK_SHA"
+            fi
         else
             printf 'Emulator     %s not running\n' "$AVD"
         fi
