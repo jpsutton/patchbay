@@ -4583,6 +4583,10 @@ async fn code_fork_local(state: &AppState, id: &str, ordinal: Option<usize>, pre
         state.db.set_code_session_agent_model(&s.id, m)?;
     }
     state.db.set_code_session_title(&s.id, &format!("{} (fork)", src.title), true)?;
+    // The role is a label (roles.rs): the copied conversation already holds its text, so the fork keeps the label too.
+    if let Some(role_id) = src.role_id.as_deref() {
+        state.db.set_code_session_role(&s.id, Some(role_id))?;
+    }
     state.session_status.notify_changed();
     Ok(state.db.get_code_session(&s.id)?.unwrap_or(s))
 }
