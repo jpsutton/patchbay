@@ -895,7 +895,8 @@ cmd_down() {
         emulator_stop
         isolate_release
     fi
-    say "stopped. The mesh, chat and session are kept in $E2E_DIR/node; up --fresh starts over."
+    if [ -n "$ISOLATE" ] && [ "${1:-}" = --emulator ]; then say "stopped; this isolated run's AVD, node data and scoped keychain item are released."
+    else say "stopped. The mesh, chat and session are kept in $E2E_DIR/node; up --fresh starts over."; fi
 }
 
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
