@@ -21,6 +21,37 @@ export function restartBlocked(session: Pick<CodeSession, "roleId">, roles: Libr
     : "Its role was deleted, so there is nothing to restart from. Add the role again or start a new session.";
 }
 
+/**
+ * What "Set role…" can do for a session. "apply" only when the transcript is loaded and holds no
+ * user message yet: then the role's text is sent as the first prompt. Anything else, including a
+ * transcript not loaded (unknown), is "label": the label changes and nothing is sent. Wrong in the
+ * unknown case is safe, because a label never sends anything.
+ */
+export function roleChangeMode(
+  state:
+    | {
+        entries: { kind: string; from?: string }[];
+        history?: unknown;
+        /** Turns of a prior agent: shown, not replayed, so `entries` can be empty with real history behind it. */
+        earlier?: unknown;
+        busy?: boolean;
+        queued?: unknown[];
+        status?: string;
+      }
+    | null
+    | undefined,
+): "apply" | "label" {
+  if (!state || state.history || state.earlier) return "label";
+  // A turn from another window, device or computer may not have echoed its user entry yet.
+  if (state.busy || (state.queued?.length ?? 0) > 0 || state.status === "starting") return "label";
+  // A replayed image the user sent is a turn too.
+  return state.entries.some((e) => e.kind === "user" || (e.kind === "image" && e.from === "user")) ? "label" : "apply";
+}
+
+/** Shown in the Set role dialog whenever the change is label-only. */
+export const LABEL_ONLY_WARNING =
+  "This session already has messages, or is in the middle of a turn. Changing the role only changes its label. The role's text is not re-applied to the existing history, so the agent will not behave differently. For a clean start from the role's text, use \"Restart with fresh context\".";
+
 /** The confirm dialog's body: states that the role's CURRENT text is used, not the text this session started with. */
 export function restartBody(role: LibraryRole): string {
   return `Start a new session in this folder with a fresh context window. It starts from the CURRENT text of the role "${role.name}" in your role library, which may differ from the text this session started with. This session will be archived.`;

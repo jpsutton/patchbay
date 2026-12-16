@@ -482,6 +482,8 @@ interface Store {
   importClaudeOpen: boolean;
   /** The Code session whose details dialog is open (see `code/SessionInfoDialog.tsx`). */
   sessionInfoId: string | null;
+  /** The Code session whose "Set role…" dialog is open (see `code/SetRoleDialog.tsx`). */
+  roleSessionId: string | null;
   /** Phase 2: the artifact share URL open in the phone's embedded viewer (see ShareViewer.tsx). */
   shareUrl: string | null;
   /**
@@ -557,6 +559,7 @@ interface Store {
   setGbotPickerOpen: (o: boolean) => void;
   setImportClaudeOpen: (o: boolean) => void;
   setSessionInfoId: (id: string | null) => void;
+  setRoleSessionId: (id: string | null) => void;
   setShareUrl: (url: string | null) => void;
   /** Ask the active composer to append `text` to its draft. `mentions` registers @-mentioned files alongside the text. */
   insertIntoComposer: (text: string, mentions?: string[]) => void;
@@ -1307,6 +1310,7 @@ export const useStore = create<Store>((set, get) => ({
   gbotPickerOpen: false,
   importClaudeOpen: false,
   sessionInfoId: null,
+  roleSessionId: null,
   shareUrl: null,
   composerInsert: null,
   sidebarQuery: "",
@@ -1435,6 +1439,7 @@ export const useStore = create<Store>((set, get) => ({
   setGbotPickerOpen: (gbotPickerOpen) => set({ gbotPickerOpen }),
   setImportClaudeOpen: (importClaudeOpen) => set({ importClaudeOpen }),
   setSessionInfoId: (sessionInfoId) => set({ sessionInfoId }),
+  setRoleSessionId: (roleSessionId) => set({ roleSessionId }),
   setShareUrl: (shareUrl) => set({ shareUrl }),
   insertIntoComposer: (text, mentions) =>
     set({ composerInsert: { id: ++nextComposerInsertId, text, mentions } }),

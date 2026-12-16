@@ -1,10 +1,11 @@
 import type { ItemAction } from "../components/ItemMenu";
 import type { AgentId, AgentInfo, LibraryRole } from "./ipc";
+import { effectiveAgent } from "./roles.ts";
 
 /**
  * The right-click menu of a folder's "+": one item per installed agent, then one per library role
  * (started on the role's own agent when it is installed there, else the default). Defined once so the
- * sidebar and any other place that offers "new session here" list the same things.
+ * sidebar's menu is built in one place.
  */
 export function folderActions({
   agents,
@@ -20,13 +21,16 @@ export function folderActions({
   start: (agent?: AgentId, role?: LibraryRole) => void;
 }): ItemAction[] {
   const usable = agents.filter((a) => a.available);
+  const usableIds = usable.map((a) => a.id);
   return [
     ...usable.map((a) => ({
       label: `New ${a.label} session${a.id === defaultAgent ? " (default)" : ""}`,
       onSelect: () => start(a.id),
     })),
     ...roles.map((r) => {
-      const agent = r.agent && usable.some((a) => a.id === r.agent) ? r.agent : isRemote ? undefined : defaultAgent;
+      // The same rule as New Session: the role's agent when usable here, else the default
+      // (none when remote, so that computer picks its own).
+      const agent = effectiveAgent(false, null, r, usableIds, isRemote ? null : defaultAgent) ?? undefined;
       return { label: `New session with role: ${r.name}`, onSelect: () => start(agent, r) };
     }),
   ];
