@@ -1735,6 +1735,8 @@ export const api = {
   /** Label a new session with `roleId` and send the role's text as its first message. */
   applySessionRole: (id: string, roleId: string, takesOver?: string | null) =>
     invoke<void>("apply_session_role", { id, roleId, takesOver: takesOver ?? null }),
+  /** Change only the session's role label (null clears it). Sends nothing. */
+  setSessionRole: (id: string, roleId: string | null) => invoke<void>("set_session_role", { id, roleId }),
   /** A new session from the role's CURRENT text; archives this one. Returns the new session. */
   restartSessionWithRole: (sessionId: string) => invoke<CodeSession>("restart_session_with_role", { sessionId }),
   listPrompts: () => invoke<Prompt[]>("list_prompts"),

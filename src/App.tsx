@@ -35,6 +35,7 @@ import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ResumePickerDialog } from "./components/ResumePickerDialog";
 import { QuitWaitDialog } from "./components/QuitWaitDialog";
 import { SessionInfoDialog } from "./code/SessionInfoDialog";
+import { SetRoleDialog } from "./code/SetRoleDialog";
 import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { CommandPalette } from "./components/CommandPalette";
 import { ArchivedToggle, SectionLabel, SidebarItem } from "./components/SidebarItem";
@@ -966,6 +967,7 @@ export default function App() {
       <ResumePickerDialog />
       <QuitWaitDialog />
       <SessionInfoDialog />
+      <SetRoleDialog />
       <ShortcutsDialog />
       <NewSessionDialog />
       <ImportClaudeDialog />

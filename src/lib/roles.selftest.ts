@@ -5,7 +5,7 @@
  * restart is blocked (with a reason) once the role is deleted, and the confirm text says the CURRENT
  * role text is used. Also scans the shipped example roles for references to one user's local setup.
  */
-import { effectiveAgent, effectiveModel, restartBlocked, restartBody, staleModelRef, takeoverCandidates, takeoverLabel } from "./roles.ts";
+import { LABEL_ONLY_WARNING, effectiveAgent, effectiveModel, restartBlocked, roleChangeMode, restartBody, staleModelRef, takeoverCandidates, takeoverLabel } from "./roles.ts";
 import { ROLE_TEMPLATES } from "./roleTemplates.ts";
 import type { CodeSession, LibraryRole } from "./ipc.ts";
 
@@ -53,3 +53,11 @@ assert(lab("/Users/x/other/") !== lab("/Users/x/patchbay"), "same title, differe
 assert(lab("C:\\work\\app") === "Fix bug · app · 5 minutes ago", "windows path basename");
 assert(lab("/", null) === "Fix bug · / · 5 minutes ago", "root folder falls back to the path");
 assert(lab("/a/b", "Mac Studio").endsWith("· on Mac Studio"), "remote computer named");
+
+// pb-20261216-18: Set role… applies only to a loaded transcript with no user message; unknown is label-only.
+assert(roleChangeMode(undefined) === "label", "transcript not loaded is label-only");
+assert(roleChangeMode({ entries: [] }) === "apply", "empty loaded transcript applies");
+assert(roleChangeMode({ entries: [{ kind: "agent" }, { kind: "info" }] }) === "apply", "no user entry applies");
+assert(roleChangeMode({ entries: [{ kind: "user" }] }) === "label", "a user turn is label-only");
+assert(roleChangeMode({ entries: [], history: { entries: [] } }) === "label", "collapsed earlier history is label-only");
+assert(/not re-applied/.test(LABEL_ONLY_WARNING), "warning says the text is not re-applied");
