@@ -9441,6 +9441,66 @@ async fn restart_with_role_routes_a_team_member_to_the_team_path() {
     assert!(a.state.db.get_code_session(&coord.id).unwrap().unwrap().archived_at.is_none());
 }
 
+/// pb-20261216-25: "Set role..." (apply_session_role) refuses a session that is mid-turn or already has a user
+/// message, so the role text can't be steered into a running turn or land in the middle of a history. A fresh idle
+/// session still applies, and the label-only path (set_session_role) is not guarded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn apply_session_role_refuses_a_mid_turn_or_already_prompted_session() {
+    let a = node("alpha-role-apply-guard");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let plain = a.state.db.save_library_role(None, "Plain", "plain text", false, None, None).unwrap();
+    let mk = || a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap().id;
+    let apply = |id: String| {
+        let (state, rid) = (a.state.clone(), plain.id.clone());
+        async move {
+            crate::teams::start_agent(&state, &id).await.unwrap();
+            crate::roles::apply_session_role(&state, id, rid, None).await.map_err(|e| e.0)
+        }
+    };
+
+    // Mid-turn: refused, and nothing was labelled or sent.
+    let busy = mk();
+    crate::teams::start_agent(&a.state, &busy).await.unwrap();
+    a.state.code.set_busy(&busy, true);
+    let err = apply(busy.clone()).await.unwrap_err();
+    assert!(err.contains("mid-turn"), "{err}");
+    assert!(a.state.db.get_code_session(&busy).unwrap().unwrap().role_id.is_none(), "refused before the label was written");
+    assert!(role_prompt_for(&busy).is_none(), "nothing was sent");
+    a.state.code.set_busy(&busy, false);
+
+    // Already has a user message (recorded where a prompt is delivered): refused. The label can still change.
+    let talked = mk();
+    a.state.db.mark_code_session_prompted(&talked).unwrap();
+    let err = apply(talked.clone()).await.unwrap_err();
+    assert!(err.contains("already has messages"), "{err}");
+    assert!(role_prompt_for(&talked).is_none(), "nothing was sent");
+    crate::roles::set_session_role(&a.state, talked.clone(), Some(plain.id.clone())).await.map_err(|e| e.0).unwrap();
+    assert_eq!(a.state.db.get_code_session(&talked).unwrap().unwrap().role_id.as_deref(), Some(plain.id.as_str()), "label-only is unguarded");
+
+    // A saved transcript counts too (a session from before the marker existed).
+    let saved = mk();
+    a.state.db.set_code_transcript(&saved, r#"{"entries":[{"kind":"user","text":"hi"}]}"#).unwrap();
+    assert!(apply(saved.clone()).await.unwrap_err().contains("already has messages"));
+
+    // Fresh and idle: applies. Its own prompt then makes a second apply refuse (the real delivery path marks it).
+    let fresh = mk();
+    apply(fresh.clone()).await.unwrap();
+    assert_eq!(role_prompt_for(&fresh).as_deref(), Some("plain text"));
+    // Tests capture the role prompt instead of sending it, so feed the delivery event through the real sink.
+    assert!(!a.state.db.code_session_prompted(&fresh).unwrap());
+    emit(&a, &fresh, code::acp::CodeEvent::UserPrompt {
+        prompt_id: "p1".into(),
+        text: "plain text".into(),
+        origin: "user".into(),
+        attachments: json!([]),
+        delivery: code::acp::Delivery::Sent,
+    });
+    assert!(a.state.db.code_session_prompted(&fresh).unwrap(), "a delivered prompt is recorded as a user message");
+    // A Sent prompt also marks the turn busy; once it ends, the marker alone must still refuse.
+    a.state.code.set_busy(&fresh, false);
+    assert!(apply(fresh.clone()).await.unwrap_err().contains("already has messages"));
+}
+
 /// New Session: the role text is the first message; a takeover role adds a Patchbay-only block naming the
 /// predecessor, writes no link or authority, and is refused for anything but a live session of the user's own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

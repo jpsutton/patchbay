@@ -134,8 +134,12 @@ pub(crate) async fn apply_role(state: &AppState, id: &str, role: &LibraryRole, t
 #[cfg(test)]
 pub(crate) static ROLE_PROMPTS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
 
-/// New Session: label the fresh session with the role and send its first prompt. A failure to send leaves
-/// the session in place with its role; the caller tells the person.
+/// Label a session with the role and send its first prompt. Used by New Session (a fresh session) and by
+/// "Set role..." on a session with no messages. Refused for a session that is mid-turn or already has a user
+/// message: `code_prompt` would steer or queue the role text into the running turn, or put it in the middle of a
+/// history, while the label said "applied". `apply_role` itself is not guarded (restart and teams use it on
+/// sessions they just created). A failure to send leaves the session in place with its role; the caller tells
+/// the person.
 pub(crate) async fn apply_session_role(
     state: &AppState,
     id: String,
@@ -143,6 +147,14 @@ pub(crate) async fn apply_session_role(
     takes_over: Option<String>,
 ) -> CmdResult<()> {
     let role = state.db.get_library_role(&role_id)?.ok_or_else(|| CmdError("that role no longer exists".into()))?;
+    if mid_turn(state, &id) {
+        return Err(CmdError("refused: session is currently mid-turn".into()));
+    }
+    if state.db.code_session_prompted(&id)? || crate::has_transcript(state, &id) {
+        return Err(CmdError(
+            "refused: this session already has messages, so the role text is not applied. Change the role label instead, or restart with fresh context".into(),
+        ));
+    }
     apply_role(state, &id, &role, takes_over.as_deref()).await.map_err(err)
 }
 
