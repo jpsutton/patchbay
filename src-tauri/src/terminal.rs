@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use anyhow::{Result, anyhow};
@@ -38,7 +38,8 @@ struct Term {
     writer: Box<dyn Write + Send>,
     killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
     /// The pty child leads its own session and process group: close kills the whole group.
-    pid: Option<u32>,
+    /// Shell pid for the group kill; 0 once the shell is reaped (the pid may then be reused).
+    pid: Arc<AtomicU32>,
     /// False once the terminal was closed on purpose (a respawn or the user closing it). Such a
     /// death is our own doing, so its exit is never reported: the shell we killed reports code 1
     /// (it died to a signal), and a remote UI can't tell that exit from its new shell's — it would
@@ -105,7 +106,8 @@ impl TerminalManager {
         let mut child = pty.slave.spawn_command(cmd)?;
         drop(pty.slave);
         let killer = child.clone_killer();
-        let pid = child.process_id();
+        let pid = Arc::new(AtomicU32::new(child.process_id().unwrap_or(0)));
+        let reaped_pid = pid.clone();
         let mut reader = pty.master.try_clone_reader()?;
         let writer = pty.master.take_writer()?;
         let wanted = Arc::new(AtomicBool::new(true));
@@ -126,6 +128,7 @@ impl TerminalManager {
                 }
             }
             let code = child.wait().ok().map(|s| s.exit_code());
+            reaped_pid.store(0, Ordering::Release);
             if report_exit.load(Ordering::Acquire) {
                 sink(TermEvent::Exit { code });
             }
@@ -185,9 +188,12 @@ impl Term {
     fn kill(&mut self) {
         let _ = self.killer.kill();
         #[cfg(unix)]
-        if let Some(pid) = self.pid.filter(|p| *p > 1) {
-            // SAFETY: plain syscall on the group the pty child leads (portable-pty setsid()s it).
-            unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+        {
+            let pid = self.pid.load(Ordering::Acquire);
+            if pid > 1 {
+                // SAFETY: plain syscall on the group the pty child leads (portable-pty setsid()s it).
+                unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+            }
         }
     }
 }
@@ -238,8 +244,8 @@ mod tests {
     }
 
     /// Closing a terminal kills what the shell started in its group, not only the shell
-    /// (pb-20261212-06). Job control is off so the background job stays in the shell's group; nohup
-    /// makes it ignore the SIGHUP that bash would otherwise forward, so only the group kill ends it.
+    /// (pb-20261212-06). Job control is off so the background job stays in the shell's group; the job
+    /// traps HUP, so only the group kill ends it.
     #[cfg(unix)]
     #[test]
     fn close_kills_the_shells_background_children() {
@@ -249,15 +255,17 @@ mod tests {
         let cwd = cwd.to_str().unwrap();
         let (s, rx) = sink();
         terms.open("t", cwd, Some("/bin/sh"), 80, 24, s).unwrap();
-        terms.write("t", "set +m +H\nnohup sleep 300 >/dev/null 2>&1 &\necho bg-pid-$!-end\n").unwrap();
-        // The pty echoes the typed line first (`bg-pid-$!-end`); the shell's output has digits.
+        // The job ignores HUP before it reports its pid, so it outlives the shell's SIGHUP and the
+        // pty hangup: only the group kill ends it (no nohup: that races the close).
+        terms.write("t", "set +m +H\nsh -c 'trap \"\" HUP; echo bg-pid-$$-end; exec sleep 300' &\n").unwrap();
+        // The pty echoes the typed line first (`bg-pid-$$-end`); the shell's output has digits.
         let mut out = String::new();
         let pid: i32 = loop {
             let (more, exited) = read_until(&rx, Some("-end"));
             out.push_str(&more);
             let found = out
                 .lines()
-                .filter_map(|l| l.trim().strip_prefix("bg-pid-")?.strip_suffix("-end")?.parse().ok())
+                .filter_map(|l| l.trim().rsplit("bg-pid-").next()?.strip_suffix("-end")?.parse().ok())
                 .next();
             match found {
                 Some(pid) => break pid,
@@ -276,6 +284,23 @@ mod tests {
         }
         unsafe { libc::kill(pid, libc::SIGKILL) };
         panic!("background child {pid} survived the terminal close");
+    }
+
+    /// Once the shell is reaped its pid is cleared, so a later close cannot killpg a reused pid.
+    #[cfg(unix)]
+    #[test]
+    fn a_reaped_shell_is_not_group_killed() {
+        crate::test_support::raise_fd_limit();
+        let terms = TerminalManager::default();
+        let cwd = std::env::temp_dir();
+        let (s, rx) = sink();
+        terms.open("t", cwd.to_str().unwrap(), Some("/bin/sh"), 80, 24, s).unwrap();
+        let pid = terms.terms.lock().unwrap().get("t").unwrap().pid.clone();
+        assert!(pid.load(Ordering::Acquire) > 1, "a live shell has a pid to kill");
+        terms.write("t", "exit\n").unwrap();
+        assert!(read_until(&rx, None).1, "the shell should exit");
+        assert_eq!(pid.load(Ordering::Acquire), 0, "the pid must be cleared before Exit is reported");
+        terms.close("t");
     }
 
     /// Respawning over a live shell kills it, and the shell we killed dies to a signal, which

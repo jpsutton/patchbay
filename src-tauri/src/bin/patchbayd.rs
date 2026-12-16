@@ -425,6 +425,8 @@ async fn run(args: Args, data_dir: PathBuf, listen: String) -> Result<()> {
     result
 }
 
+/// Waits for SIGINT, SIGTERM or SIGHUP. Installing a handler replaces an inherited SIG_IGN, so a
+/// `nohup patchbayd &` now shuts down on HUP instead of ignoring it.
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
