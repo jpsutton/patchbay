@@ -407,8 +407,10 @@ pub fn clean_model_id(m: &str) -> Option<String> {
     (!m.is_empty() && m.len() <= 100 && m.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/@".contains(c))).then(|| m.to_owned())
 }
 
-/// The model id without a provider prefix and a trailing snapshot marker (`-20251001`,
-/// `-2025-04-16`, `@20251001`, `-001`, `-latest`).
+/// The model id without a provider prefix and a trailing snapshot marker: `-20251001`,
+/// `-2025-04-16`, `@20251001`, `-0613` (MMDD), Gemini `-preview-05-20` / `-preview-09-2025`,
+/// `-latest`, and a 3-digit revision (`-001`) only after a word such as `flash` or `pro`, so a
+/// number that is part of a name (`llama-3-405`) is never dropped.
 fn model_family(m: &str) -> String {
     let m = m.trim().to_ascii_lowercase();
     let m = m.rsplit('/').next().unwrap_or(&m);
@@ -417,9 +419,14 @@ fn model_family(m: &str) -> String {
     let mut parts: Vec<&str> = m.split('-').collect();
     loop {
         let n = parts.len();
-        if n >= 4 && digits(parts[n - 1], 2) && digits(parts[n - 2], 2) && digits(parts[n - 3], 4) {
+        let last = if n >= 2 { parts[n - 1] } else { "" };
+        if n >= 4 && parts[n - 3] == "preview" && digits(parts[n - 2], 2) && (digits(last, 2) || digits(last, 4)) {
             parts.truncate(n - 3);
-        } else if n >= 2 && (digits(parts[n - 1], 8) || digits(parts[n - 1], 3) || parts[n - 1] == "latest") {
+        } else if n >= 4 && digits(last, 2) && digits(parts[n - 2], 2) && digits(parts[n - 3], 4) {
+            parts.truncate(n - 3);
+        } else if n >= 2 && (digits(last, 8) || digits(last, 4) || last == "latest") {
+            parts.truncate(n - 1);
+        } else if n >= 3 && digits(last, 3) && parts[n - 2].bytes().all(|b| b.is_ascii_alphabetic()) {
             parts.truncate(n - 1);
         } else {
             break;
@@ -656,6 +663,9 @@ mod tests {
             ("claude-haiku-4-5@20251001", "claude-haiku-4-5"),
             ("anthropic/claude-opus-5-5", "claude-opus-5-5-20261001"),
             ("gpt-5-latest", "gpt-5"),
+            ("gpt-4", "gpt-4-0613"),
+            ("gemini-2.5-flash", "gemini-2.5-flash-preview-05-20"),
+            ("gemini-2.5-flash", "gemini-2.5-flash-preview-09-2025"),
         ] {
             assert!(!model_routed(a, b), "{a} vs {b}");
         }
@@ -664,6 +674,11 @@ mod tests {
             ("claude-opus-5-5", "claude-sonnet-5-5-20261001"),
             ("gpt-5", "gpt-5-mini-2026-08-07"),
             ("gemini-2.5-pro", "gemini-2.5-flash"),
+            ("gpt-4", "gpt-4-turbo-2024-04-09"),
+            ("gpt-4", "gpt-4o-0513"),
+            ("llama-3-405", "llama-3"),
+            ("gemini-2.5-flash", "gemini-2.5-flash-lite-preview-06-17"),
+            ("gpt-5", "gpt-5-mini"),
         ] {
             assert!(model_routed(a, b), "{a} vs {b}");
         }

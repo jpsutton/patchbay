@@ -622,7 +622,7 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
         };
 
         let served = response.served_model(&mc.client.config.model);
-                note_routing(&session, &mc.client.config.model, served.as_deref(), response.fallback.as_ref()).await;
+        note_routing(&session, &mc.client.config.model, served.as_deref(), response.fallback.as_ref()).await;
         if let Some(u) = response.usage {
             totals.input += u.input;
             totals.cached_read += u.cached_read;
@@ -2175,7 +2175,7 @@ mod tests {
                 }
                 let m = served[n.fetch_add(1, std::sync::atomic::Ordering::SeqCst).min(served.len() - 1)];
                 let e1 = json!({"model": m, "choices":[{"delta":{"content": "hi"},"finish_reason":null}]});
-                let e2 = json!({"model": m, "choices":[{"delta":{},"finish_reason":"stop"}]});
+                let e2 = json!({"model": m, "choices":[{"delta":{},"finish_reason":"stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}});
                 let body = format!("data: {e1}\n\ndata: {e2}\n\ndata: [DONE]\n\n");
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -2186,10 +2186,18 @@ mod tests {
         });
         let (a, b) = tokio::io::duplex(1 << 16);
         let (peer, mut incoming) = crate::rpc::connect(a, b);
+        let metas = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let seen = metas.clone();
         tokio::spawn(async move {
             while let Some(msg) = incoming.recv().await {
-                if let crate::rpc::Incoming::Request { reply, .. } = msg {
-                    reply.send(Ok(Value::Null));
+                match msg {
+                    crate::rpc::Incoming::Request { reply, .. } => reply.send(Ok(Value::Null)),
+                    crate::rpc::Incoming::Notification { params, .. } => {
+                        let u = &params["update"];
+                        if u["sessionUpdate"] == "usage_update" {
+                            seen.lock().unwrap().push(u["_meta"].clone());
+                        }
+                    }
                 }
             }
         });
@@ -2203,6 +2211,11 @@ mod tests {
             run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap();
         }
         server.abort();
+        let metas = metas.lock().unwrap().clone();
+        assert_eq!(metas.len(), 4, "{metas:?}");
+        let shown: Vec<Option<&str>> = metas.iter().map(|m| m["servedModel"].as_str()).collect();
+        assert_eq!(shown, [None, Some("other-model"), Some("other-model"), None], "{metas:?}");
+        assert!(metas[3]["servedModel"].is_null() && metas[3].get("servedModel").is_some(), "a return sends an explicit null");
         let entries = session.store.load();
         let notices: Vec<(String, String)> = entries
             .iter()

@@ -39,6 +39,9 @@ import { notifyInBackground } from "../lib/notify";
 import { isRemoteApp } from "../lib/platform";
 import { Dot } from "../components/Dot";
 
+/** The model the provider last served per conversation, so the routing toast fires on a change only. */
+const lastServed = new Map<string, string>();
+
 function BranchNav({ m, onSwitch }: { m: Message; onSwitch: (id: string) => void }) {
   const n = m.siblingIds.length;
   if (n < 2) return null;
@@ -426,7 +429,12 @@ export function ChatView({ leading, controls }: { leading?: ReactNode; controls?
               break;
             case "done":
               patchChatStream(convId, { running: false });
-              if (e.servedModel) setToast(`The provider served this reply with ${e.servedModel}, not the selected model.`);
+              // Toast once per change, not on every reply of a conversation that stays routed.
+              if (e.servedModel !== lastServed.get(convId)) {
+                if (e.servedModel) setToast(`The provider served this reply with ${e.servedModel}, not the selected model.`);
+                if (e.servedModel) lastServed.set(convId, e.servedModel);
+                else lastServed.delete(convId);
+              }
               if (e.stopReason !== "cancelled" && e.stopReason !== "resynced") {
                 const title = useStore.getState().conversations.find((c) => c.id === convId)?.title ?? "Chat";
                 notifyInBackground("Reply ready", title, { kind: "chat", id: convId });
