@@ -253,6 +253,7 @@ impl Parser for ResponsesParser {
             stop,
             stop_details,
             model: self.model,
+            fallback: None,
             plan: None,
         })
     }

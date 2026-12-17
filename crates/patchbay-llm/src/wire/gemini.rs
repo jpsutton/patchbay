@@ -289,6 +289,7 @@ impl Parser for GeminiParser {
             stop,
             stop_details,
             model: self.model,
+            fallback: None,
             plan: None,
         })
     }

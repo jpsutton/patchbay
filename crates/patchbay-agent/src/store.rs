@@ -90,6 +90,12 @@ pub struct ReqRec {
     /// Why the provider refused, when it did and said why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_details: Option<StopDetails>,
+    /// The model that served the call, when it was not the one asked for (a provider fallback or
+    /// reroute; a dated snapshot of the same model is not logged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<patchbay_llm::FallbackInfo>,
 }
 
 fn is_zero_usize(n: &usize) -> bool {
@@ -394,6 +400,8 @@ mod tests {
             error: Some(error.into()),
             status: None,
             stop_details: None,
+            served_model: None,
+            fallback: None,
         }
     }
 

@@ -426,6 +426,7 @@ export function ChatView({ leading, controls }: { leading?: ReactNode; controls?
               break;
             case "done":
               patchChatStream(convId, { running: false });
+              if (e.servedModel) setToast(`The provider served this reply with ${e.servedModel}, not the selected model.`);
               if (e.stopReason !== "cancelled" && e.stopReason !== "resynced") {
                 const title = useStore.getState().conversations.find((c) => c.id === convId)?.title ?? "Chat";
                 notifyInBackground("Reply ready", title, { kind: "chat", id: convId });

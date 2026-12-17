@@ -85,6 +85,34 @@ async fn refused(
     TurnResult { stop_reason: "refusal", usage, stop_details: details }
 }
 
+/// Tell the user once when the provider starts serving another model than the one asked for, and
+/// once when it is back; a run of replies from the same other model says nothing more. The notice
+/// is logged (a reload shows it) and sent live, and never reaches the model's history.
+async fn note_routing(session: &Arc<Session>, requested: &str, served: Option<&str>, fallback: Option<&patchbay_llm::FallbackInfo>) {
+    {
+        let mut st = session.state.lock().await;
+        if st.last_served.as_deref() == served {
+            return;
+        }
+        st.last_served = served.map(str::to_owned);
+    }
+    let (text, details) = match served {
+        Some(s) => {
+            let why = fallback.and_then(|f| f.trigger_category.as_deref()).map(|c| format!(" ({c})")).unwrap_or_default();
+            (
+                format!("The provider served this reply with {s} instead of {requested}{why}."),
+                json!({"requested": requested, "served": s, "fallback": fallback}),
+            )
+        }
+        None => (format!("Back on {requested}."), json!({"requested": requested, "returned": true})),
+    };
+    let entry = Entry::Notice { kind: "model_routing".into(), text, details: Some(details), rollback: 0 };
+    session.store.append(&entry);
+    for u in crate::session::entry_updates(&entry) {
+        session.update(u);
+    }
+}
+
 /// ACP prompt content blocks as message parts.
 pub fn blocks_to_parts(blocks: &Value) -> Vec<Part> {
     let mut parts = Vec::new();
@@ -593,6 +621,8 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
             Err(e) => return Err(e.to_string()),
         };
 
+        let served = response.served_model(&mc.client.config.model);
+                note_routing(&session, &mc.client.config.model, served.as_deref(), response.fallback.as_ref()).await;
         if let Some(u) = response.usage {
             totals.input += u.input;
             totals.cached_read += u.cached_read;
@@ -616,6 +646,11 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
             }
             if let Some(plan) = &response.plan {
                 update["_meta"]["_claude/rateLimit"] = plan_meta(plan);
+            }
+            // Null clears the host's badge when the provider is back on the model asked for.
+            update["_meta"]["servedModel"] = json!(served);
+            if let Some(f) = response.fallback.as_ref().filter(|_| served.is_some()) {
+                update["_meta"]["fallback"] = json!(f);
             }
             // No clock (a model with no known cache lifetime): say so with null, so the host drops
             // a clock it kept from an earlier process or model.
@@ -2120,6 +2155,68 @@ mod tests {
             .collect();
         assert_eq!(kinds, ["user_message_chunk", "notice", "user_message_chunk", "notice"], "{kinds:?}");
         assert!(entries.iter().any(|e| matches!(e, Entry::Req(r) if r.stop_details.is_some())));
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// A provider that serves another model says so once, stays quiet while it keeps doing so, says so
+    /// once when it is back, and never mistakes a dated snapshot of the asked-for model for a reroute.
+    #[tokio::test]
+    async fn a_reroute_is_noticed_once_each_way_and_a_snapshot_is_not() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let served = ["mock-model-2026-08-01", "other-model", "other-model", "mock-model"];
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let (headers, _body) = read_http_request(&mut sock).await;
+                if headers.is_empty() {
+                    continue;
+                }
+                let m = served[n.fetch_add(1, std::sync::atomic::Ordering::SeqCst).min(served.len() - 1)];
+                let e1 = json!({"model": m, "choices":[{"delta":{"content": "hi"},"finish_reason":null}]});
+                let e2 = json!({"model": m, "choices":[{"delta":{},"finish_reason":"stop"}]});
+                let body = format!("data: {e1}\n\ndata: {e2}\n\ndata: [DONE]\n\n");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes()).await;
+            }
+        });
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (peer, mut incoming) = crate::rpc::connect(a, b);
+        tokio::spawn(async move {
+            while let Some(msg) = incoming.recv().await {
+                if let crate::rpc::Incoming::Request { reply, .. } = msg {
+                    reply.send(Ok(Value::Null));
+                }
+            }
+        });
+        let id = format!("reroute-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+        let cwd = crate::test_dir::TestDir::new("reroute");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let host = Arc::new(RepeatHost { base_url: format!("http://127.0.0.1:{port}/v1") });
+        let session = Session::new(id, cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
+        for p in ["a", "b", "c", "d"] {
+            let prompt = json!([{"type": "text", "text": p}]);
+            run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap();
+        }
+        server.abort();
+        let entries = session.store.load();
+        let notices: Vec<(String, String)> = entries
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Notice { kind, text, .. } => Some((kind.clone(), text.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(notices.iter().all(|(k, _)| k == "model_routing"));
+        assert!(notices[0].1.contains("other-model") && notices[1].1.contains("Back on mock-model"), "{notices:?}");
+        let served: Vec<Option<String>> = entries.iter().filter_map(|e| if let Entry::Req(r) = e { Some(r.served_model.clone()) } else { None }).collect();
+        assert_eq!(served, [None, Some("other-model".into()), Some("other-model".into()), None]);
+        assert!(crate::session::restore(&entries).messages.len() == 8, "notices stay out of the model's history");
         let _ = std::fs::remove_dir_all(&cwd);
     }
 

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { servedRowText } from "../lib/routing";
 import { createPortal } from "react-dom";
 import type { CacheClock, Tokens } from "../lib/ipc";
 import { contextPct, hasUsage, usageToneClass } from "../lib/sessionUsage";
@@ -42,6 +43,7 @@ export function UsageBar({
   contextTokens,
   contextWindow,
   autoCompactPercent,
+  servedModel,
   estimatedCostUsd,
   cache,
   onConfigureWindow,
@@ -50,6 +52,8 @@ export function UsageBar({
   contextTokens: number | null;
   contextWindow: number | null;
   autoCompactPercent?: number | null;
+  /** The model that served the last reply when it is not the selected one. */
+  servedModel?: string | null;
   /** From the model's configured prices; shown when the provider reports no cost. */
   estimatedCostUsd?: number | null;
   /** The agent's prompt cache clock; shown as a countdown while the cache is warm. */
@@ -93,6 +97,7 @@ export function UsageBar({
         ? `${contextTokens.toLocaleString()} of ${contextWindow.toLocaleString()} tokens in context (${Math.round(pct ?? 0)}%)` +
           (autoCompactPercent ? `\nAuto-compacts at ${autoCompactPercent}%` : "")
         : `${contextTokens.toLocaleString()} tokens in context. Set this model's context window in Settings to see a meter.`,
+    servedModel ? `Served by ${servedModel}. ${servedRowText(servedModel).split(". ").slice(1).join(". ")}` : null,
     cacheNote,
   ]
     .filter(Boolean)
@@ -109,6 +114,7 @@ export function UsageBar({
     pct,
     autoCompactPercent,
     cacheNote,
+    servedModel,
   });
 
   const openSheet = () => setSheetOpen(true);
@@ -191,6 +197,7 @@ export function usageDetailRows({
   pct,
   autoCompactPercent,
   cacheNote,
+  servedModel,
 }: {
   totals: Tokens | null;
   hasTotals: boolean;
@@ -202,8 +209,10 @@ export function usageDetailRows({
   pct: number | null;
   autoCompactPercent?: number | null;
   cacheNote: string | null;
+  servedModel?: string | null;
 }): DetailRow[] {
   const rows: DetailRow[] = [];
+  if (servedModel) rows.push({ label: "Served by", value: servedRowText(servedModel) });
   if (hasTotals && totals) {
     rows.push({ label: "Input", value: `${totals.input.toLocaleString()} tokens` });
     rows.push({ label: "Fresh", value: fresh.toLocaleString() });

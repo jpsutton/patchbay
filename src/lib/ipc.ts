@@ -152,6 +152,9 @@ export interface UsageView {
   autoCompactPercent: number | null;
   /** Absent for agents that report no cache clock, and from older hosts. */
   cache?: CacheClock | null;
+  /** The model the provider served the last reply with, when it is not the one selected. */
+  servedModel?: string | null;
+  fallback?: { from_model?: string; to_model?: string; trigger_category?: string; sticky?: boolean } | null;
 }
 
 /** One plan usage window (Claude, or a Grok seat's weekly pool): the fraction used (0 to 1) and when it resets (unix seconds). */
@@ -808,7 +811,7 @@ export type ChatEvent =
   | { type: "text"; text: string }
   | { type: "reasoning"; text: string }
   | { type: "status"; message: string }
-  | { type: "done"; stopReason: string | null; usage: Tokens | null }
+  | { type: "done"; stopReason: string | null; usage: Tokens | null; servedModel?: string }
   | { type: "error"; message: string }
   | { type: "title"; title: string };
 

@@ -69,6 +69,8 @@ pub struct State {
     pub context_tokens: u64,
     /// The model the last request used, to tell the model when it changes.
     pub last_model: Option<String>,
+    /// The model the provider served the last reply with when it was not the one asked for.
+    pub last_served: Option<String>,
     /// Model requests since TodoWrite was last used.
     pub since_todo_write: usize,
 }
@@ -189,6 +191,7 @@ impl Session {
                 todos: Vec::new(),
                 context_tokens: 0,
                 last_model: None,
+                last_served: None,
                 since_todo_write: 0,
             }),
             cancel: Mutex::new(None),
@@ -360,6 +363,7 @@ impl Session {
                 todos: Vec::new(),
                 context_tokens: 0,
                 last_model: None,
+                last_served: None,
                 since_todo_write: 0,
             }),
             cancel: Mutex::new(None),
