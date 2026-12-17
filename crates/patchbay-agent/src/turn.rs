@@ -55,6 +55,34 @@ pub(crate) fn cut_off_call(calls: &[ToolCall], stop: &StopReason) -> Option<usiz
 pub struct TurnResult {
     pub stop_reason: &'static str,
     pub usage: Totals,
+    /// Sanitized refusal details, for the `session/prompt` result's `_meta`.
+    pub stop_details: Option<patchbay_llm::StopDetails>,
+}
+
+/// The reply was a refusal. Take the whole turn out of the model's history (what was refused would
+/// make the next prompt refuse too; a rewind would otherwise be the only way out), and leave a
+/// notice in the log so a reload shows what happened between the user's messages.
+async fn refused(
+    session: &Arc<Session>,
+    turn_start: usize,
+    details: Option<patchbay_llm::StopDetails>,
+    usage: Totals,
+) -> TurnResult {
+    let removed = {
+        let mut st = session.state.lock().await;
+        let n = st.messages.len().saturating_sub(turn_start);
+        st.messages.truncate(turn_start);
+        n
+    };
+    session.prompts.lock().unwrap().retain(|p| p.msg_index < turn_start);
+    let text = patchbay_llm::refusal_text(details.as_ref());
+    session.store.append(&Entry::Notice {
+        kind: "refusal".into(),
+        text,
+        details: details.as_ref().and_then(|d| serde_json::to_value(d).ok()),
+        rollback: removed,
+    });
+    TurnResult { stop_reason: "refusal", usage, stop_details: details }
 }
 
 /// ACP prompt content blocks as message parts.
@@ -311,7 +339,7 @@ fn keepwarm_command(parts: &[Part]) -> Option<String> {
 /// Answer `/keepwarm`: flip auto mode, or refresh the cache now.
 async fn keepwarm(session: &Arc<Session>, args: &str, cancel: &CancellationToken) -> TurnResult {
     let say = |text: &str| session.text_chunk("agent_message_chunk", text);
-    let done = |stop_reason| TurnResult { stop_reason, usage: Totals::default() };
+    let done = |stop_reason| TurnResult { stop_reason, usage: Totals::default(), stop_details: None };
     if args == "auto" {
         let on = {
             let mut c = session.cache.lock().unwrap();
@@ -372,11 +400,11 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
         let model_id = session.state.lock().await.model_id.clone();
         let mc = session.model_client(&model_id).await?;
         return match compact::compact(&session, &mc, Some(&focus), &cancel).await {
-            Ok(()) => Ok(TurnResult { stop_reason: "end_turn", usage: Totals::default() }),
-            Err(e) if e == "cancelled" => Ok(TurnResult { stop_reason: "cancelled", usage: Totals::default() }),
+            Ok(()) => Ok(TurnResult { stop_reason: "end_turn", usage: Totals::default(), stop_details: None }),
+            Err(e) if e == "cancelled" => Ok(TurnResult { stop_reason: "cancelled", usage: Totals::default(), stop_details: None }),
             Err(e) => {
                 session.text_chunk("agent_message_chunk", &format!("Could not compact the conversation: {e}"));
-                Ok(TurnResult { stop_reason: "end_turn", usage: Totals::default() })
+                Ok(TurnResult { stop_reason: "end_turn", usage: Totals::default(), stop_details: None })
             }
         };
     }
@@ -389,7 +417,7 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
         match goal::command(&session, cmd, mode) {
             goal::Outcome::Reply(text) => {
                 session.text_chunk("agent_message_chunk", &text);
-                return Ok(TurnResult { stop_reason: "end_turn", usage: Totals::default() });
+                return Ok(TurnResult { stop_reason: "end_turn", usage: Totals::default(), stop_details: None });
             }
             goal::Outcome::Start(note) => goal_note = Some(note),
         }
@@ -409,7 +437,7 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
         session.hook_notes(&r.notes);
         if let Some(reason) = r.block.or(r.stop) {
             session.text_chunk("agent_message_chunk", &format!("A hook blocked this prompt: {reason}"));
-            return Ok(TurnResult { stop_reason: "end_turn", usage: Totals::default() });
+            return Ok(TurnResult { stop_reason: "end_turn", usage: Totals::default(), stop_details: None });
         }
         context.extend(r.context);
     }
@@ -474,7 +502,7 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
     let mut repeats = RepeatWatch::default();
     'steps: for step in 0usize.. {
         if cancel.is_cancelled() {
-            return Ok(TurnResult { stop_reason: "cancelled", usage: totals });
+            return Ok(TurnResult { stop_reason: "cancelled", usage: totals, stop_details: None });
         }
         let (model_id, mode) = {
             let st = session.state.lock().await;
@@ -487,7 +515,7 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
         let cap = settings.limits.steps(mc.plan_guarded);
         let used = step - round_start;
         if used >= cap {
-            return Ok(TurnResult { stop_reason: "max_turn_requests", usage: totals });
+            return Ok(TurnResult { stop_reason: "max_turn_requests", usage: totals, stop_details: None });
         }
         let percent = mc
             .auto_compact_percent
@@ -501,7 +529,7 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
             && let Err(e) = compact::compact(&session, &mc, None, &cancel).await
         {
             if e == "cancelled" {
-                return Ok(TurnResult { stop_reason: "cancelled", usage: totals });
+                return Ok(TurnResult { stop_reason: "cancelled", usage: totals, stop_details: None });
             }
             session.text_chunk("agent_thought_chunk", &format!("Could not compact the conversation: {e}\n"));
         }
@@ -546,7 +574,7 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
                     session.store.append(&Entry::Msg { m: m.clone() });
                     session.state.lock().await.messages.push(m);
                 }
-                return Ok(TurnResult { stop_reason: "cancelled", usage: totals });
+                return Ok(TurnResult { stop_reason: "cancelled", usage: totals, stop_details: None });
             }
             Err(e) if e.is_context_overflow() && !overflow_compacted => {
                 overflow_compacted = true;
@@ -556,7 +584,7 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
                 );
                 if let Err(compact_err) = compact::compact_overflow(&session, &mc, turn_start, &cancel).await {
                     if compact_err == "cancelled" {
-                        return Ok(TurnResult { stop_reason: "cancelled", usage: totals });
+                        return Ok(TurnResult { stop_reason: "cancelled", usage: totals, stop_details: None });
                     }
                     return Err(format!("Context overflow occurred and compaction failed: {compact_err} (original error: {e})"));
                 }
@@ -593,6 +621,9 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
             // a clock it kept from an earlier process or model.
             update["_meta"]["cache"] = session.cache.lock().unwrap().meta().unwrap_or(Value::Null);
             session.update(update);
+        }
+        if response.stop == StopReason::Refusal {
+            return Ok(refused(&session, turn_start, response.stop_details, totals).await);
         }
         let cut = response.stop == StopReason::MaxTokens;
         cut_offs = if cut { cut_offs + 1 } else { 0 };
@@ -632,11 +663,11 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
                         round_start = round.unwrap_or(round_start);
                         continue 'steps;
                     }
-                    TurnEnd::Cancelled => return Ok(TurnResult { stop_reason: "cancelled", usage: totals }),
+                    TurnEnd::Cancelled => return Ok(TurnResult { stop_reason: "cancelled", usage: totals, stop_details: None }),
                     TurnEnd::Over => {}
                 }
             }
-            return Ok(TurnResult { stop_reason, usage: totals });
+            return Ok(TurnResult { stop_reason, usage: totals, stop_details: None });
         }
 
         // The call that makes a run of identical calls reach the limit is the last one that runs; the
@@ -667,7 +698,7 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
         parts.extend(session.take_steered(false));
         push_user(&session, parts).await;
         if cancel.is_cancelled() {
-            return Ok(TurnResult { stop_reason: "cancelled", usage: totals });
+            return Ok(TurnResult { stop_reason: "cancelled", usage: totals, stop_details: None });
         }
         if let Some((name, n)) = looping {
             // Ending here is still the end of a turn: Stop hooks run and a goal is checked.
@@ -677,14 +708,14 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
                     repeats = RepeatWatch::default();
                     continue 'steps;
                 }
-                TurnEnd::Cancelled => return Ok(TurnResult { stop_reason: "cancelled", usage: totals }),
+                TurnEnd::Cancelled => return Ok(TurnResult { stop_reason: "cancelled", usage: totals, stop_details: None }),
                 TurnEnd::Over => {}
             }
             session.text_chunk(
                 "agent_message_chunk",
                 &format!("\n\nStopped: the model made the same {name} call with the same input {n} times in a row."),
             );
-            return Ok(TurnResult { stop_reason: "end_turn", usage: totals });
+            return Ok(TurnResult { stop_reason: "end_turn", usage: totals, stop_details: None });
         }
     }
     unreachable!("the step loop only ends by returning")
@@ -2031,6 +2062,65 @@ mod tests {
         let result = run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap();
         server.abort();
         (result, permissions.load(Ordering::SeqCst), requests.load(Ordering::SeqCst), session, cwd)
+    }
+
+    /// A provider refusal ends the turn with `refusal`, leaves nothing of the refused turn in the
+    /// model's history, and a reload replays both user prompts with the notices between them.
+    #[tokio::test]
+    async fn a_refusal_is_noticed_kept_out_of_history_and_replayed_between_prompts() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let (headers, _body) = read_http_request(&mut sock).await;
+                if headers.is_empty() {
+                    continue;
+                }
+                let e1 = json!({"choices":[{"delta":{"reasoning_content": "hm"},"finish_reason":null}]});
+                let e2 = json!({"choices":[{"delta":{},"finish_reason":"content_filter"}]});
+                let body = format!("data: {e1}\n\ndata: {e2}\n\ndata: [DONE]\n\n");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes()).await;
+            }
+        });
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (peer, mut incoming) = crate::rpc::connect(a, b);
+        tokio::spawn(async move {
+            while let Some(msg) = incoming.recv().await {
+                if let crate::rpc::Incoming::Request { reply, .. } = msg {
+                    reply.send(Ok(Value::Null));
+                }
+            }
+        });
+        // The store lives in the shared temp dir: a fresh id keeps an earlier run's log out.
+        let id = format!("refusal-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+        let cwd = crate::test_dir::TestDir::new("refusal");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let host = Arc::new(RepeatHost { base_url: format!("http://127.0.0.1:{port}/v1") });
+        let session = Session::new(id, cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
+        for p in ["first", "second"] {
+            let prompt = json!([{"type": "text", "text": p}]);
+            let r = run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap();
+            assert_eq!(r.stop_reason, "refusal");
+            assert_eq!(r.stop_details.unwrap().category.as_deref(), Some("content_filter"));
+            assert!(session.state.lock().await.messages.is_empty(), "the refused turn stays out of the history");
+        }
+        server.abort();
+        let entries = session.store.load();
+        let restored = crate::session::restore(&entries);
+        assert!(restored.messages.is_empty());
+        let kinds: Vec<String> = crate::store::effective(&entries)
+            .iter()
+            .flat_map(crate::session::entry_updates)
+            .map(|u| u["sessionUpdate"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(kinds, ["user_message_chunk", "notice", "user_message_chunk", "notice"], "{kinds:?}");
+        assert!(entries.iter().any(|e| matches!(e, Entry::Req(r) if r.stop_details.is_some())));
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 
     /// The limit is checked per call: the second of three identical calls in one reply reaches it, so

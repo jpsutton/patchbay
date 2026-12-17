@@ -229,7 +229,7 @@ async fn move_take_over_and_orphaned_work_body() {
     std::fs::write(proj_b.join("app.txt"), "v3 from bravo\n").unwrap();
     code_sink(&b.state)(code::acp::Envelope {
         code_session_id: s.id.clone(),
-        event: code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn") },
+        event: code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn"), stop_details: None },
     });
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(!a.dir.join("mesh").join("mirrors").exists());
@@ -2186,7 +2186,7 @@ async fn phone_joins_follows_resumes_and_switches_gateway() {
     a.state.mesh.drop_remote(&pid);
     emit(&a, &s.id, chunk(" wor"));
     emit(&a, &s.id, chunk("ld"));
-    emit(&a, &s.id, code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn") });
+    emit(&a, &s.id, code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn"), stop_details: None });
     until("phone back online", 15, || p.client.status()["phase"] == "online" && p.client.status()["gateway"].is_string()).await;
     until("missed events caught up", 10, || p.count(|n, e| n == code::acp::EVENT && e["event"]["type"] == "promptDone") == 1).await;
     // Resumed with its ticket, and the missed chunks came merged, with no snapshot needed.
@@ -3275,7 +3275,7 @@ async fn usage_limit_stops_claude_turns() {
     let usable = a.state.code.plan.hit("/tmp/pb-other-claude", &prefs::load(&a.state.db).usage_limit, code::plan_limits::now());
     assert!(usable.is_none());
 
-    emit(&a, &claude.id, CodeEvent::PromptDone { stop_reason: json!("cancelled") });
+    emit(&a, &claude.id, CodeEvent::PromptDone { stop_reason: json!("cancelled"), stop_details: None });
     // Bounded: a guard that lets the prompt through leaves it awaiting an agent reply that never
     // comes (the test agent is a bare channel), so fail fast instead of hanging the binary.
     let sent = tokio::time::timeout(std::time::Duration::from_secs(10), prompt(claude.id.clone()))
@@ -5351,7 +5351,7 @@ async fn a_stale_saved_transcript_gets_the_turns_after_its_reach() {
     let turn = |n: &str| {
         ev(user_prompt(&format!("p-{n}"), "me", code::acp::Delivery::Sent));
         ev(code::acp::CodeEvent::Update { update: json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": format!("reply-{n}") } }) });
-        ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn") });
+        ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn"), stop_details: None });
     };
     ev(code::acp::CodeEvent::Status { state: "starting".into(), message: None });
     turn("one");
@@ -6180,17 +6180,17 @@ async fn active_turn_flag_follows_the_turn_lifecycle() {
     ev(start());
     assert!(flag().is_some(), "flag set when the turn starts");
     // Ends normally.
-    ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn") });
+    ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn"), stop_details: None });
     assert_eq!(flag(), None, "cleared on a normal end");
     // Ends in error.
     ev(start());
     assert!(flag().is_some());
-    ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("error") });
+    ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("error"), stop_details: None });
     assert_eq!(flag(), None, "cleared on error");
     // User Stop.
     ev(start());
     assert!(flag().is_some());
-    ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("cancelled") });
+    ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("cancelled"), stop_details: None });
     assert_eq!(flag(), None, "cleared on user Stop");
     // The app dies mid-turn: no PromptDone ever arrives, the flag stays for the picker.
     ev(start());
@@ -6204,7 +6204,7 @@ async fn active_turn_flag_follows_the_turn_lifecycle() {
     assert_eq!(a.state.db.code_sessions_with_active_turn().unwrap(), vec![s.id.clone()]);
     // The guard itself: turn-end events arriving AFTER shutdown (stop_all's death throes)
     // must not clear the flag — the plant "shutdown never sets the guard" turns this red.
-    ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("cancelled") });
+    ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("cancelled"), stop_details: None });
     ev(code::acp::CodeEvent::Status { state: "exited".into(), message: None });
     assert!(flag().is_some(), "shutdown guard: events after shutdown must not clear the flag");
 }
@@ -6654,7 +6654,7 @@ async fn a_failed_peer_message_turn_logs_msg_turn_failed_with_a_code() {
     let after_failed = n.events.lock().unwrap().clone(); // one lock: a failure message must not lock again
     assert_eq!(after_failed.len(), before, "TurnFailed reached the sink: {after_failed:?}");
     // The sink does see ordinary events, so "no new event" above means something.
-    on_code_event(&n.state, envelope("session-tgt", code::acp::CodeEvent::PromptDone { stop_reason: json!("error") }));
+    on_code_event(&n.state, envelope("session-tgt", code::acp::CodeEvent::PromptDone { stop_reason: json!("error"), stop_details: None }));
     let seen = n.events.lock().unwrap().clone();
     assert_eq!(seen.len(), before + 1, "{seen:?}");
     let (name, payload) = seen.last().unwrap();
@@ -9672,13 +9672,13 @@ async fn a_blocked_scheduled_run_is_recorded_and_its_agent_stopped() {
     let s3 = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
     let mut rx3 = a.state.code.attach_test_agent(&s3.id);
     crate::scheduler::test_open_run(&a.state.db, &s3.id);
-    crate::scheduler::on_event(&a.state, &s3.id, &CodeEvent::PromptDone { stop_reason: serde_json::json!("end_turn") });
+    crate::scheduler::on_event(&a.state, &s3.id, &CodeEvent::PromptDone { stop_reason: serde_json::json!("end_turn"), stop_details: None });
     assert_eq!(crate::scheduler::test_run_state(&a.state.db, &s3.id), "done");
     shutdown(&mut rx3);
     let s4 = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
     let _rx4 = a.state.code.attach_test_agent(&s4.id);
     crate::scheduler::test_open_run(&a.state.db, &s4.id);
-    crate::scheduler::on_event(&a.state, &s4.id, &CodeEvent::PromptDone { stop_reason: serde_json::json!("cancelled") });
+    crate::scheduler::on_event(&a.state, &s4.id, &CodeEvent::PromptDone { stop_reason: serde_json::json!("cancelled"), stop_details: None });
     assert_eq!(crate::scheduler::test_run_state(&a.state.db, &s4.id), "failed");
 }
 

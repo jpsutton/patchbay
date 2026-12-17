@@ -763,6 +763,8 @@ const EntryView = memo(function EntryView({
       return <CodeErrorEntry text={e.text} onCompact={onCompact} onRewind={onRewind} />;
     case "info":
       return <div className="text-center text-[12px] text-faint">{e.text}</div>;
+    case "notice":
+      return <NoticeEntry kind={e.noticeKind} text={e.text} recommendedModel={e.recommendedModel} />;
     case "harness":
       return <HarnessEntry text={e.text} />;
     case "cancelled":
@@ -775,6 +777,22 @@ const EntryView = memo(function EntryView({
       return null;
   }
 });
+
+/** A notice from the agent (a provider refusal, say). The text is server-influenced: plain text only. */
+function NoticeEntry({ kind, text, recommendedModel }: { kind: string; text: string; recommendedModel?: string }) {
+  const refusal = kind === "refusal";
+  return (
+    <div role="status" className={`mx-auto max-w-[44rem] rounded border px-3 py-2 text-[12px] ${refusal ? "border-warn text-fg" : "border-line text-faint"}`}>
+      <div>{text}</div>
+      {refusal && (
+        <div className="mt-1 text-faint">
+          {recommendedModel ? `The provider suggests ${recommendedModel}. ` : ""}
+          Your request was not added to the conversation. Edit it and send again, or switch model in the header first.
+        </div>
+      )}
+    </div>
+  );
+}
 
 /** Under a reply that ended with a tool call the model wrote as text: it did not run. Retry asks for a real call. */
 function TextToolCallNotice({ onRetry }: { onRetry?: () => void }) {

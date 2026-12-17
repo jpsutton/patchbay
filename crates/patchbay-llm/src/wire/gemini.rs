@@ -279,10 +279,15 @@ impl Parser for GeminiParser {
             Some("STOP") | None => StopReason::EndTurn,
             Some(o) => StopReason::Other(o.to_owned()),
         };
+        let stop_details = match (&stop, self.finish.as_deref()) {
+            (StopReason::Refusal, Some(f)) => StopDetails::sanitize(Some(f), None, None),
+            _ => None,
+        };
         Ok(Response {
             message: Message { role: Role::Assistant, parts: self.parts },
             usage: self.usage,
             stop,
+            stop_details,
             model: self.model,
             plan: None,
         })

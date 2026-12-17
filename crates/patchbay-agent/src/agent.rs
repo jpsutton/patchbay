@@ -514,7 +514,7 @@ impl Agent {
         let result = match turn.await {
             Ok(r) => r,
             // Aborted by a stop: report it as the cancellation the client expects.
-            Err(e) if e.is_cancelled() => Ok(turn::TurnResult { stop_reason: "cancelled", usage: session::Totals::default() }),
+            Err(e) if e.is_cancelled() => Ok(turn::TurnResult { stop_reason: "cancelled", usage: session::Totals::default(), stop_details: None }),
             Err(e) => Err(format!("the turn ended without a result: {e}")),
         };
         *s.turn.lock().unwrap() = None;
@@ -533,6 +533,7 @@ impl Agent {
         match result {
             Ok(r) => Ok(json!({
                 "stopReason": r.stop_reason,
+                "_meta": r.stop_details.as_ref().map(|d| json!({"stopDetails": d})),
                 "usage": {
                     "inputTokens": r.usage.input,
                     "outputTokens": r.usage.output,

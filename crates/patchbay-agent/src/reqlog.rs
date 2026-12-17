@@ -47,10 +47,12 @@ impl ReqTimer {
             retries: self.retries,
             error: None,
             status: None,
+            stop_details: None,
         };
         match result {
             Ok(r) => {
                 rec.stop = Some(r.stop.clone());
+                rec.stop_details = r.stop_details.clone();
                 rec.usage = r.usage;
             }
             Err(e) if e.cancelled => rec.outcome = ReqOutcome::Cancelled,
@@ -83,6 +85,7 @@ mod tests {
             message: Message::assistant("hi"),
             usage: Some(usage),
             stop: StopReason::MaxTokens,
+            stop_details: None,
             model: None,
             plan: None,
         });
