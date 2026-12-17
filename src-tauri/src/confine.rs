@@ -159,17 +159,21 @@ mod tests {
     /// The 8.3 short form of `p` as Windows reports it (`for %~s`). Panics when it cannot be had, so a volume
     /// that keeps no short names (or a quoting slip) fails the test instead of passing it having checked nothing.
     /// The command line is passed raw: Rust's own quoting would mangle the quotes `for` needs around a path with spaces.
+    /// `tmp()` canonicalizes, so `p` is verbatim (`\\?\C:\...`); `for` prints nothing for that form, so it gets the plain one.
     #[cfg(windows)]
     fn short_name(p: &Path) -> PathBuf {
         use std::os::windows::process::CommandExt;
+        let shown = p.display().to_string();
+        let plain = shown.strip_prefix(r"\\?\").unwrap_or(&shown).to_owned();
         let out = std::process::Command::new("cmd")
             .arg("/C")
-            .raw_arg(format!("for %I in (\"{}\") do @echo %~sI", p.display()))
+            .raw_arg(format!("for %I in (\"{plain}\") do @echo %~sI"))
             .output()
             .expect("cmd runs");
         let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         let short = PathBuf::from(&s);
-        assert!(short.exists() && short != p, "no 8.3 short name for {} (got {s:?}; stderr {:?}): is 8.3 creation switched off on this volume (`fsutil 8dot3name query`)?", p.display(), String::from_utf8_lossy(&out.stderr));
+        // Without a short name `%~sI` echoes the long path back unchanged.
+        assert!(short.exists() && short != Path::new(&plain), "no 8.3 short name for {} (got {s:?}; stderr {:?}): is 8.3 creation switched off on this volume (`fsutil 8dot3name query`)?", p.display(), String::from_utf8_lossy(&out.stderr));
         short
     }
 
@@ -187,6 +191,9 @@ mod tests {
             std::fs::create_dir_all(d).unwrap();
         }
         let (short_inside, short_outside, short_root) = (short_name(&inside), short_name(&outside), short_name(&root));
+        // The short spellings really are the folders they claim to be, so the refusals below test confine, not a typo.
+        assert_eq!(short_outside.canonicalize().unwrap(), outside.canonicalize().unwrap());
+        assert_eq!(short_inside.canonicalize().unwrap(), inside.canonicalize().unwrap());
         let r = roots(&root);
         assert!(confine_to_roots(&r, &short_inside).is_ok(), "a short spelling of a folder inside the root");
         assert!(confine_to_roots(&r, &short_outside).is_err(), "a short spelling of a folder outside the root must be refused");
