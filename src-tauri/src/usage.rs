@@ -72,6 +72,9 @@ pub struct CodeUsageState {
     /// Unix ms of the last report that changed the context fill. Unknown stays `None`.
     pub context_at: Option<u64>,
     pub cache: Option<CacheClock>,
+    /// The model the provider served the last reply with, when not the one asked for.
+    pub served_model: Option<String>,
+    pub fallback: Option<patchbay_llm::FallbackInfo>,
     /// This process reports totals through Grok's status line, so per-turn usage would double
     /// count.
     #[serde(skip)]
@@ -109,6 +112,8 @@ pub struct UsageView {
     pub context_window: Option<u64>,
     pub auto_compact_percent: Option<u64>,
     pub cache: Option<CacheClock>,
+    pub served_model: Option<String>,
+    pub fallback: Option<patchbay_llm::FallbackInfo>,
 }
 
 impl CodeUsageState {
@@ -119,6 +124,8 @@ impl CodeUsageState {
             context_window: self.context_window,
             auto_compact_percent: self.auto_compact_percent,
             cache: self.cache,
+            served_model: self.served_model.clone(),
+            fallback: self.fallback.clone(),
         }
     }
 
@@ -175,6 +182,15 @@ impl CodeUsageState {
         // Patchbay's own agent says where it compacts; Grok reports that in its status line.
         if let Some(p) = update["_meta"]["autoCompactPercent"].as_u64() {
             self.auto_compact_percent = Some(p);
+        }
+        // The agent names the model that served the reply when it is not the one asked for, and
+        // sends null once it is back. The text is the provider's, so it is cleaned again here.
+        if let Some(m) = update["_meta"].get("servedModel") {
+            self.served_model = m.as_str().and_then(patchbay_llm::clean_model_id);
+            let f = &update["_meta"]["fallback"];
+            let s = |k: &str| f.get(k).and_then(Value::as_str);
+            self.fallback = (self.served_model.is_some() && f.is_object())
+                .then(|| patchbay_llm::FallbackInfo::sanitize(s("from_model"), s("to_model"), s("trigger_category"), f["sticky"].as_bool().unwrap_or(false)));
         }
         // An explicit null: the agent's model has no cache clock, so a saved one is stale.
         if update["_meta"].get("cache").is_some_and(Value::is_null) {
@@ -331,6 +347,26 @@ mod tests {
         assert_eq!(v.context_tokens, Some(520));
         assert_eq!(v.context_window, Some(32000));
         assert_eq!(v.auto_compact_percent, Some(85));
+    }
+
+    #[test]
+    fn a_rerouted_reply_sets_the_served_model_and_a_null_clears_it() {
+        let mut s = CodeUsageState::default();
+        s.apply_context(&serde_json::json!({ "used": 1, "size": 10, "_meta": {
+            "servedModel": "claude-opus-4-8",
+            "fallback": {"from_model": "claude-opus-5-5", "to_model": "claude-opus-4-8", "trigger_category": "cyber<x>", "sticky": true}
+        } }));
+        let v = s.view();
+        assert_eq!(v.served_model.as_deref(), Some("claude-opus-4-8"));
+        let f = v.fallback.unwrap();
+        assert_eq!((f.trigger_category.as_deref(), f.sticky), (Some("other"), true));
+        s.apply_context(&serde_json::json!({ "used": 2, "size": 10 }));
+        assert!(s.view().served_model.is_some(), "an update that says nothing leaves it");
+        s.apply_context(&serde_json::json!({ "used": 3, "size": 10, "_meta": { "servedModel": null } }));
+        let v = s.view();
+        assert_eq!((v.served_model, v.fallback), (None, None));
+        s.apply_context(&serde_json::json!({ "_meta": { "servedModel": "a b;rm" } }));
+        assert_eq!(s.view().served_model, None);
     }
 
     #[test]

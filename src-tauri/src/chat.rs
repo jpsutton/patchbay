@@ -35,6 +35,9 @@ pub enum ChatEvent {
     Done {
         stop_reason: Option<String>,
         usage: Option<Tokens>,
+        /// The model that served the reply when the provider routed away from the one asked for.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        served_model: Option<String>,
     },
     Error {
         message: String,
@@ -388,7 +391,7 @@ pub async fn send(
                     }
                     if token.is_cancelled() {
                         cancelled = true;
-                        let _ = channel.send(ChatEvent::Done { stop_reason: Some("cancelled".into()), usage: None });
+                        let _ = channel.send(ChatEvent::Done { stop_reason: Some("cancelled".into()), usage: None, served_model: None });
                         break;
                     }
                     request.messages.push(response.message);
@@ -404,11 +407,12 @@ pub async fn send(
                 let _ = channel.send(ChatEvent::Done {
                     stop_reason: Some(response.stop.label().to_owned()),
                     usage,
+                    served_model: response.served_model(&client.config.model),
                 });
             }
             Err(e) if e.cancelled => {
                 cancelled = true;
-                let _ = channel.send(ChatEvent::Done { stop_reason: Some("cancelled".into()), usage: None });
+                let _ = channel.send(ChatEvent::Done { stop_reason: Some("cancelled".into()), usage: None, served_model: None });
             }
             Err(e) => error = Some(e.to_string()),
         }

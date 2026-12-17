@@ -257,6 +257,7 @@ impl Parser for ChatParser {
             stop,
             stop_details,
             model: self.model,
+            fallback: None,
             plan: None,
         })
     }

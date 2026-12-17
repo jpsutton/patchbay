@@ -373,6 +373,74 @@ pub fn refusal_text(details: Option<&StopDetails>) -> String {
     text
 }
 
+/// A provider that served a call with a different model than the one asked for (Anthropic
+/// server-side fallback). Parsed from untrusted server text, so every field is sanitized.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FallbackInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_model: Option<String>,
+    /// An allowlisted code, as in [`StopDetails`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_category: Option<String>,
+    /// The turn was routed by an earlier fallback (`usage.iterations` says `fallback_message`),
+    /// not by a `fallback` block in this reply.
+    #[serde(default)]
+    pub sticky: bool,
+}
+
+impl FallbackInfo {
+    pub fn sanitize(from: Option<&str>, to: Option<&str>, category: Option<&str>, sticky: bool) -> Self {
+        FallbackInfo {
+            from_model: from.and_then(clean_model_id),
+            to_model: to.and_then(clean_model_id),
+            trigger_category: StopDetails::sanitize(category, None, None).and_then(|d| d.category),
+            sticky,
+        }
+    }
+}
+
+/// A model id from a server, kept only if it is short and made of id characters.
+pub fn clean_model_id(m: &str) -> Option<String> {
+    let m = m.trim();
+    (!m.is_empty() && m.len() <= 100 && m.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/@".contains(c))).then(|| m.to_owned())
+}
+
+/// The model id without a provider prefix and a trailing snapshot marker: `-20251001`,
+/// `-2025-04-16`, `@20251001`, `-0613` (MMDD), Gemini `-preview-05-20` / `-preview-09-2025`,
+/// `-latest`, and a 3-digit revision (`-001`) only after a word such as `flash` or `pro`, so a
+/// number that is part of a name (`llama-3-405`) is never dropped.
+fn model_family(m: &str) -> String {
+    let m = m.trim().to_ascii_lowercase();
+    let m = m.rsplit('/').next().unwrap_or(&m);
+    let m = m.split('@').next().unwrap_or(m);
+    let digits = |p: &str, n: usize| p.len() == n && p.bytes().all(|b| b.is_ascii_digit());
+    let mut parts: Vec<&str> = m.split('-').collect();
+    loop {
+        let n = parts.len();
+        let last = if n >= 2 { parts[n - 1] } else { "" };
+        if n >= 4 && parts[n - 3] == "preview" && digits(parts[n - 2], 2) && (digits(last, 2) || digits(last, 4)) {
+            parts.truncate(n - 3);
+        } else if n >= 4 && digits(last, 2) && digits(parts[n - 2], 2) && digits(parts[n - 3], 4) {
+            parts.truncate(n - 3);
+        } else if n >= 2 && (digits(last, 8) || digits(last, 4) || last == "latest") {
+            parts.truncate(n - 1);
+        } else if n >= 3 && digits(last, 3) && parts[n - 2].bytes().all(|b| b.is_ascii_alphabetic()) {
+            parts.truncate(n - 1);
+        } else {
+            break;
+        }
+    }
+    parts.join("-")
+}
+
+/// Whether `served` is a different model than `requested`, not just the same one under a dated
+/// snapshot id. Unknown or empty ids are never "routed".
+pub fn model_routed(requested: &str, served: &str) -> bool {
+    !requested.trim().is_empty() && !served.trim().is_empty() && model_family(requested) != model_family(served)
+}
+
 /// The final result of a call.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Response {
@@ -382,8 +450,20 @@ pub struct Response {
     /// Why the provider refused, when `stop` is `Refusal` and it said.
     pub stop_details: Option<StopDetails>,
     pub model: Option<String>,
+    /// Set when the provider routed this call to another model.
+    pub fallback: Option<FallbackInfo>,
     /// Claude subscription usage, from the response headers of a Claude login.
     pub plan: Option<PlanUsage>,
+}
+
+impl Response {
+    /// The model that served this reply when it is not the one asked for: the fallback's target,
+    /// else the reported model if it is a different model (not just a dated snapshot of the same one).
+    pub fn served_model(&self, requested: &str) -> Option<String> {
+        let served = self.fallback.as_ref().and_then(|f| f.to_model.as_deref()).or(self.model.as_deref())?;
+        let served = clean_model_id(served)?;
+        model_routed(requested, &served).then_some(served)
+    }
 }
 
 /// One Claude subscription window: the fraction used (0 to 1) and when it resets (unix seconds).
@@ -573,6 +653,37 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_ids_are_not_routing_but_other_models_are() {
+        for (a, b) in [
+            ("claude-opus-5-5", "claude-opus-5-5-20261001"),
+            ("gpt-5", "gpt-5-2026-08-07"),
+            ("gemini-2.5-flash", "gemini-2.5-flash-001"),
+            ("claude-haiku-4-5@20251001", "claude-haiku-4-5"),
+            ("anthropic/claude-opus-5-5", "claude-opus-5-5-20261001"),
+            ("gpt-5-latest", "gpt-5"),
+            ("gpt-4", "gpt-4-0613"),
+            ("gemini-2.5-flash", "gemini-2.5-flash-preview-05-20"),
+            ("gemini-2.5-flash", "gemini-2.5-flash-preview-09-2025"),
+        ] {
+            assert!(!model_routed(a, b), "{a} vs {b}");
+        }
+        for (a, b) in [
+            ("claude-opus-5-5", "claude-opus-4-8"),
+            ("claude-opus-5-5", "claude-sonnet-5-5-20261001"),
+            ("gpt-5", "gpt-5-mini-2026-08-07"),
+            ("gemini-2.5-pro", "gemini-2.5-flash"),
+            ("gpt-4", "gpt-4-turbo-2024-04-09"),
+            ("gpt-4", "gpt-4o-0513"),
+            ("llama-3-405", "llama-3"),
+            ("gemini-2.5-flash", "gemini-2.5-flash-lite-preview-06-17"),
+            ("gpt-5", "gpt-5-mini"),
+        ] {
+            assert!(model_routed(a, b), "{a} vs {b}");
+        }
+        assert!(!model_routed("gpt-5", "") && !model_routed("", "gpt-5"));
+    }
 
     #[test]
     fn a_grok_403_says_what_it_means() {

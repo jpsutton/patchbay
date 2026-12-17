@@ -39,6 +39,7 @@ import { FileLinkContext } from "../components/FileLink";
 import { EditMessage } from "../components/EditMessage";
 import { UsageBar, fmtTokens } from "../components/UsageBar";
 import { sessionModel, sessionModelRef } from "../components/SessionUsage";
+import { servedChipTitle } from "../lib/routing";
 import { coldCacheExpiredAt, isCacheCommand } from "./coldCache";
 import { modelsByProvider } from "../lib/modelGroups";
 import { agentMessageBody, isAgentOrigin, isScheduledOrigin, parseAgentMessageLabel, scheduledTaskId } from "../lib/agentMessage";
@@ -2566,6 +2567,14 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
                     </ChipText>
                   )
                 )}
+                {s?.usage?.servedModel && (
+                  <span
+                    className="max-w-48 truncate font-mono text-[11px] text-warn"
+                    title={servedChipTitle(s.usage.servedModel, s.usage.fallback)}
+                  >
+                    → {s.usage.servedModel}
+                  </span>
+                )}
                 {configOptions
                   .filter((o) => o.category === "thought_level")
                   .map((o) => (
@@ -2599,6 +2608,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
               contextTokens={s?.usage?.contextTokens ?? null}
               contextWindow={s?.usage?.contextWindow ?? model?.contextWindow ?? null}
               autoCompactPercent={s?.usage?.autoCompactPercent ?? null}
+              servedModel={s?.usage?.servedModel}
               estimatedCostUsd={s?.usage ? estimateCost(s.usage.totals, model?.params.pricing) : null}
               cache={s?.usage?.cache ?? null}
               onConfigureWindow={() => useStore.getState().setSettingsOpen(true)}
