@@ -391,14 +391,13 @@ fn parse_scope_arg(scope: Option<&str>) -> Result<Option<String>> {
     }
 }
 
-/// Whether `new` gives a phone strictly less than `old` (a record that can't be read counts as nothing known:
-/// never narrower). `own` and `folders` are not comparable, so a move between them counts as a widening.
+/// Whether `new` gives an already-limited phone strictly less than `old`: `own` or `folders` to `read`. A move
+/// from `all` is NOT one, even to `read`: the first limit is only as good as the computers that enforce it, so
+/// it is held to the same support check as a widening (an old computer would go on serving the phone in full
+/// while the members list showed a limit). `own` and `folders` are not comparable, so a move between them counts
+/// as a widening; a record that can't be read counts as nothing known, never narrower.
 fn scope_narrows(old: Option<&str>, new: Option<&str>) -> bool {
-    match (Scope::from_record(old), Scope::from_record(new)) {
-        (Ok(Scope::All), Ok(Scope::Own | Scope::Read | Scope::Folders(_))) => true,
-        (Ok(Scope::Own | Scope::Folders(_)), Ok(Scope::Read)) => true,
-        _ => false,
-    }
+    matches!((Scope::from_record(old), Scope::from_record(new)), (Ok(Scope::Own | Scope::Folders(_)), Ok(Scope::Read)))
 }
 
 #[cfg(test)]
@@ -416,12 +415,12 @@ mod scope_arg_tests {
     }
 
     #[test]
-    fn only_a_strict_reduction_counts_as_narrowing() {
+    fn only_a_move_between_limits_that_loses_access_counts_as_narrowing() {
         let f = Some("folders:/tmp");
         for (old, new, narrows) in [
-            (None, Some("own"), true),
-            (None, Some("read"), true),
-            (None, f, true),
+            (None, Some("own"), false),
+            (None, Some("read"), false),
+            (None, f, false),
             (Some("own"), Some("read"), true),
             (f, Some("read"), true),
             (Some("own"), None, false),
@@ -694,8 +693,9 @@ impl Mesh {
     /// Change the access of a phone already in the mesh (`own`, `read`, `folders:<roots>` or `all`): the
     /// record is signed again by this computer and reaches the others by sync, and the phone's live
     /// session ends so it comes back under the new one. Only a computer that is a member may.
-    /// Giving MORE access than the phone has (the first limit included) needs every computer and the
-    /// phone itself to have announced that they enforce scopes.
+    /// Every change needs every computer and the phone itself to have announced that they enforce scopes (so
+    /// the first limit, from `all`, is held to it too), except a narrowing between limits (`own` or
+    /// `folders` to `read`), which an old computer cannot make worse.
     pub fn set_scope(&self, node_id: &str, scope: &str) -> Result<()> {
         self.0.set_scope(node_id, parse_scope_arg(Some(scope))?)
     }

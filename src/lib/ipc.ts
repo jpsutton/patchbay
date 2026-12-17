@@ -1,4 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { accessRefusalText } from "../settings/meshScope";
 import type { Activity } from "./activity";
 import type { UpdateInfo } from "./update";
 import type { SidebarEntry } from "./sidebarLayout";
@@ -1894,7 +1895,7 @@ export const api = {
 };
 
 export function errorText(e: unknown): string {
-  if (typeof e === "string") return e;
-  if (e instanceof Error) return e.message;
+  if (typeof e === "string") return accessRefusalText(e);
+  if (e instanceof Error) return accessRefusalText(e.message);
   return JSON.stringify(e);
 }

@@ -82,3 +82,8 @@ export const NOT_ALLOWED = "not allowed for this device's access";
 export function isAccessRefusal(message: string): boolean {
   return message.startsWith(NOT_ALLOWED);
 }
+
+/** Text for a refusal by access, so it reads as "not allowed" and not as an unreachable computer; other text unchanged. */
+export function accessRefusalText(message: string): string {
+  return isAccessRefusal(message) ? "Not allowed for this device's access" + message.slice(NOT_ALLOWED.length) : message;
+}

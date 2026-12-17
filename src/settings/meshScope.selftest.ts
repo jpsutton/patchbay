@@ -2,7 +2,7 @@
  * The access wording for a phone is the wording David chose (pb-20261202-16): pinned literally.
  * Run: node --experimental-strip-types src/settings/meshScope.selftest.ts
  */
-import { DEFAULT_SCOPE_KIND, isAccessRefusal, SCOPE_KINDS, foldersTextOf, scopeArg, scopeBadge, scopeKindOf, scopeLines } from "./meshScope.ts";
+import { DEFAULT_SCOPE_KIND, accessRefusalText, isAccessRefusal, SCOPE_KINDS, foldersTextOf, scopeArg, scopeBadge, scopeKindOf, scopeLines } from "./meshScope.ts";
 
 function assert(ok: unknown, msg: string): asserts ok {
   if (!ok) throw new Error(`meshScope selftest failed: ${msg}`);
@@ -35,4 +35,5 @@ assert(scopeKindOf("future-scope") === "unknown", "an unknown scope never reads 
 assert(scopeBadge("folders:/a;/b") === "Specific folders (2)" && scopeBadge(undefined) === "Everything", "badge");
 assert(foldersTextOf("folders:/a;/b") === "/a\n/b" && foldersTextOf("own") === "", "folders text round-trips");
 assert(isAccessRefusal("not allowed for this device's access: remote.x isn't available") && !isAccessRefusal("Mac is offline"), "typed refusal");
+assert(accessRefusalText("not allowed for this device's access: x") === "Not allowed for this device's access: x" && accessRefusalText("Mac is offline") === "Mac is offline", "typed refusal text");
 console.log("meshScope selftest ok");

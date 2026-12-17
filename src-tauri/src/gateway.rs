@@ -270,7 +270,7 @@ fn session_in_roots(db: &crate::db::Db, scope: &Scope, id: &str) -> Result<()> {
 /// their scope from the trusted record and are held to it.
 pub(crate) fn scope_gate(db: &crate::db::Db, from: &str, method: &str, params: &Value) -> Result<()> {
     let scope = scope_of(db, from)?;
-    scope_allows(db, from, &scope, method, params).map_err(|e| anyhow!("{NOT_ALLOWED}: {e:#}"))
+    scope_allows(db, from, &scope, method, params).map_err(not_allowed)
 }
 
 /// The start of every refusal a phone gets because of its access, so the phone app can tell it from a computer
@@ -313,6 +313,16 @@ pub(crate) fn host_gate(db: &crate::db::Db, method: &str, params: &Value) -> Res
 /// the real one `confine_to_roots` resolved, so what is created is what was checked (a link swapped in
 /// between the check and the create cannot move it). Only the folder-making calls carry one.
 pub(crate) fn host_gate_canonical(db: &crate::db::Db, method: &str, params: &mut Value) -> Result<()> {
+    host_gate_inner(db, method, params).map_err(not_allowed)
+}
+
+/// `e` as a refusal by access: starts with [`NOT_ALLOWED`] (once), so the phone app can tell it from a
+/// computer being unreachable whichever computer, gateway or host, refused.
+fn not_allowed(e: anyhow::Error) -> anyhow::Error {
+    if format!("{e:#}").starts_with(NOT_ALLOWED) { e } else { anyhow!("{NOT_ALLOWED}: {e:#}") }
+}
+
+fn host_gate_inner(db: &crate::db::Db, method: &str, params: &mut Value) -> Result<()> {
     // Every scope judges the folder as it was named; only then is it replaced (a second scope's text check
     // would otherwise be run against the real path, which spells the roots differently).
     let mut real = None;

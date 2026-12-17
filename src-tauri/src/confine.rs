@@ -156,14 +156,21 @@ mod tests {
         assert!(confine_to_roots(&roots(&Path::new(r"\\server\share\x").to_path_buf()), &root).is_err(), "a root on a share");
     }
 
-    /// The 8.3 short form of `p` as Windows reports it (`for %~s`), or `None` when the volume keeps none
-    /// (8.3 creation can be switched off, then there is nothing to test).
+    /// The 8.3 short form of `p` as Windows reports it (`for %~s`). Panics when it cannot be had, so a volume
+    /// that keeps no short names (or a quoting slip) fails the test instead of passing it having checked nothing.
+    /// The command line is passed raw: Rust's own quoting would mangle the quotes `for` needs around a path with spaces.
     #[cfg(windows)]
-    fn short_name(p: &Path) -> Option<PathBuf> {
-        let out = std::process::Command::new("cmd").args(["/C", "for", "%I", "in"]).arg(format!("(\"{}\")", p.display())).args(["do", "@echo", "%~sI"]).output().ok()?;
+    fn short_name(p: &Path) -> PathBuf {
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new("cmd")
+            .arg("/C")
+            .raw_arg(format!("for %I in (\"{}\") do @echo %~sI", p.display()))
+            .output()
+            .expect("cmd runs");
         let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        let short = PathBuf::from(s);
-        (short.exists() && short != p).then_some(short)
+        let short = PathBuf::from(&s);
+        assert!(short.exists() && short != p, "no 8.3 short name for {} (got {s:?}; stderr {:?}): is 8.3 creation switched off on this volume (`fsutil 8dot3name query`)?", p.display(), String::from_utf8_lossy(&out.stderr));
+        short
     }
 
     /// LT01 matrix, 8.3 short names (written on macOS, to be run on Windows): a short spelling of a folder is
@@ -179,10 +186,7 @@ mod tests {
         for d in [&inside, &outside] {
             std::fs::create_dir_all(d).unwrap();
         }
-        let (Some(short_inside), Some(short_outside), Some(short_root)) = (short_name(&inside), short_name(&outside), short_name(&root)) else {
-            eprintln!("8.3 names are off on this volume: nothing to check");
-            return;
-        };
+        let (short_inside, short_outside, short_root) = (short_name(&inside), short_name(&outside), short_name(&root));
         let r = roots(&root);
         assert!(confine_to_roots(&r, &short_inside).is_ok(), "a short spelling of a folder inside the root");
         assert!(confine_to_roots(&r, &short_outside).is_err(), "a short spelling of a folder outside the root must be refused");

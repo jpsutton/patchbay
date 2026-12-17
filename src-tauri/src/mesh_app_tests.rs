@@ -10216,6 +10216,27 @@ async fn widening_a_phones_scope_drops_its_live_session() {
     until("narrowed session replaced", 15, || a.state.mesh.phone_session_id_for_test(&pid).is_none_or(|id| id != second)).await;
 }
 
+/// A phone whose saved record is still the unscoped one speaks protocol v1 when it comes back after being limited
+/// (it has not seen the new record). The gateway takes the version it expects from the record it holds, so that
+/// phone is let in and held to the limit: it reads, and every drive call is refused as not allowed by its access.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_v1_phone_limited_meanwhile_is_served_only_what_its_scope_allows() {
+    let a = node("alpha-4b-v1");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let p = phone();
+    let pid = join_remote(&a, &p, "v1").await;
+    approve_as(&a, &pid, None).await;
+    until("phone online", 10, || p.client.status()["phase"] == "online" && a.state.mesh.phone_session_id_for_test(&pid).is_some()).await;
+    let first = a.state.mesh.phone_session_id_for_test(&pid).unwrap();
+    assert_eq!(p.client.status()["scope"], Value::Null, "the phone holds an unscoped record, so it speaks v1");
+    a.state.mesh.set_scope(&pid, "read").unwrap();
+    until("it is back under the new record", 20, || p.client.status()["phase"] == "online" && a.state.mesh.phone_session_id_for_test(&pid).is_some_and(|id| id != first)).await;
+    p.client.rpc("remote.index", Value::Null).await.expect("a read-only phone may read");
+    let e = format!("{:#}", p.client.rpc("remote.create_code_session", json!({ "host": a.state.mesh.node_id(), "cwd": "/tmp" })).await.expect_err("a drive call"));
+    assert!(e.starts_with(crate::gateway::NOT_ALLOWED), "{e}");
+}
+
 /// The widening is made on ANOTHER computer and reaches the one the phone is connected to by sync: that
 /// computer ends the phone's live session when the unscoped record lands (the sync path of the same revoke).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -10235,8 +10256,9 @@ async fn a_widening_made_on_another_computer_drops_the_live_session_through_sync
     until("A ends the live session", 15, || a.state.mesh.phone_session_id_for_test(&pid).is_none_or(|id| id != first)).await;
 }
 
-/// Widening needs the phone's own last Hello to carry the scope bits and every computer's too; narrowing
-/// does not (a lost phone must be limitable while a computer is still old).
+/// Widening, and the first limit (from `all`), need the phone's own last Hello to carry the scope bits and every
+/// computer's too; narrowing between limits does not. Open question for David: should a lost phone be limitable
+/// from `all` while a computer is still old? As built it is not (removal is the tool for a lost phone).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn widening_needs_scope_support_everywhere_but_narrowing_does_not() {
     let (a, b) = (node("alpha-4b-gate"), node("bravo-4b-gate"));
@@ -10253,8 +10275,18 @@ async fn widening_needs_scope_support_everywhere_but_narrowing_does_not() {
     assert!(e.contains("must be updated"), "{e}");
     a.state.mesh.record_hello_for_test(&pid, &SCOPE_FEATURES);
 
-    // A computer that predates scopes: no widening, but narrowing still works.
+    // An unlimited phone, to see the first limit held to the same check.
+    let q = phone();
+    let qid = join_remote(&a, &q, "gate-all").await;
+    approve_as(&a, &qid, None).await;
+
+    // A computer that predates scopes: no widening and no first limit, but narrowing between limits works.
     a.state.mesh.pretend_legacy(&bn);
+    for to in ["own", "read", "folders:/tmp"] {
+        let e = format!("{:#}", a.state.mesh.set_scope(&qid, to).unwrap_err());
+        assert!(e.contains("Update b "), "all to {to} is the first limit and needs every computer: {e}");
+    }
+    assert_eq!(member_scope(&a, &qid), None, "still unlimited");
     let e = format!("{:#}", a.state.mesh.set_scope(&pid, "all").unwrap_err());
     assert!(e.contains("Update b "), "{e}");
     let e = format!("{:#}", a.state.mesh.set_scope(&pid, "folders:/tmp").unwrap_err());
