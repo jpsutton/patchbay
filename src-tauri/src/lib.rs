@@ -1658,7 +1658,7 @@ fn on_code_event(state: &AppState, env: code::acp::Envelope) {
                 }
                 // How the turn ended is the evidence `session_status` serves `done` and
                 // `stuck` from: affirmative, never inferred from the agent going quiet.
-                CodeEvent::PromptDone { stop_reason } => {
+                CodeEvent::PromptDone { stop_reason, .. } => {
                     let end = if stop_reason.as_str() == Some("error") {
                         code::TurnEnd::Error("the turn ended with an error".into())
                     } else {
@@ -2694,7 +2694,7 @@ fn track_titles(state: &AppState, env: &code::acp::Envelope) {
             }
             _ => {}
         },
-        CodeEvent::PromptDone { stop_reason } => {
+        CodeEvent::PromptDone { stop_reason, .. } => {
             let completed = !matches!(stop_reason.as_str(), Some("cancelled" | "error" | "refusal"));
             if let Some(convo) = state.code.titles.on_turn_end(id, completed)
                 && prefs::load(&state.db).generate_titles

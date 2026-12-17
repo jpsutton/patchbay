@@ -321,12 +321,66 @@ impl StopReason {
     }
 }
 
+/// Why a provider declined a request, parsed from untrusted server text: the category is an
+/// allowlisted code, the explanation is bounded, the model id is charset-limited.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_model: Option<String>,
+}
+
+impl StopDetails {
+    pub const MAX_EXPLANATION: usize = 500;
+    const CATEGORIES: [&'static str; 12] = [
+        "cyber", "bio", "chem", "csam", "violence", "self_harm", "safety", "recitation", "blocklist",
+        "prohibited_content", "spii", "image_safety",
+    ];
+
+    /// Clean raw server fields; `None` when nothing usable remains. Unknown categories become `other`.
+    pub fn sanitize(category: Option<&str>, explanation: Option<&str>, recommended_model: Option<&str>) -> Option<Self> {
+        let category = category.map(str::trim).filter(|c| !c.is_empty()).map(|c| {
+            let c = c.to_ascii_lowercase();
+            if Self::CATEGORIES.contains(&c.as_str()) { c } else { "other".to_owned() }
+        });
+        let explanation = explanation
+            .map(|e| e.chars().filter(|c| !c.is_control() || *c == '\n').collect::<String>())
+            .map(|e| e.trim().chars().take(Self::MAX_EXPLANATION).collect::<String>())
+            .filter(|e| !e.is_empty());
+        let recommended_model = recommended_model
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && m.len() <= 100 && m.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/@".contains(c)))
+            .map(str::to_owned);
+        let d = StopDetails { category, explanation, recommended_model };
+        (d != StopDetails::default()).then_some(d)
+    }
+}
+
+/// The user-facing line for a refusal. Plain text only: the explanation is the server's.
+pub fn refusal_text(details: Option<&StopDetails>) -> String {
+    let mut text = "The model declined this request.".to_owned();
+    if let Some(d) = details {
+        if let Some(c) = &d.category {
+            text = format!("The model declined this request ({c}).");
+        }
+        if let Some(e) = &d.explanation {
+            text = format!("{text} {e}");
+        }
+    }
+    text
+}
+
 /// The final result of a call.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Response {
     pub message: Message,
     pub usage: Option<Usage>,
     pub stop: StopReason,
+    /// Why the provider refused, when `stop` is `Refusal` and it said.
+    pub stop_details: Option<StopDetails>,
     pub model: Option<String>,
     /// Claude subscription usage, from the response headers of a Claude login.
     pub plan: Option<PlanUsage>,

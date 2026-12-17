@@ -850,7 +850,7 @@ export type CodeEvent =
   | { type: "permissionResolved"; requestId: string }
   | { type: "question"; requestId: string; form: AgentQuestionForm }
   | { type: "questionResolved"; requestId: string }
-  | { type: "promptDone"; stopReason: string }
+  | { type: "promptDone"; stopReason: string; stopDetails?: { category?: string; explanation?: string; recommended_model?: string } }
   | { type: "error"; message: string }
   | { type: "usage"; usage: UsageView }
   /**

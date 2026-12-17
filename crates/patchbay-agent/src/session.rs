@@ -480,6 +480,16 @@ pub(crate) fn entry_updates(e: &Entry) -> Vec<Value> {
         )],
         // The goal reaches a client through `goal::announce`, not as history: an old state in an
         // older page of history must not replace the current one.
+        Entry::Notice { kind, text, details, .. } => {
+            let mut u = text_update("agent_message_chunk", "");
+            u["sessionUpdate"] = json!("notice");
+            u["kind"] = json!(kind);
+            u["content"]["text"] = json!(text);
+            if let Some(d) = details {
+                u["details"] = d.clone();
+            }
+            vec![u]
+        }
         Entry::Meta { .. } | Entry::Truncate { .. } | Entry::Req(_) | Entry::Goal { .. } => Vec::new(),
     }
 }
@@ -547,6 +557,7 @@ pub fn restore(entries: &[Entry]) -> Restored {
                 r.messages = vec![summary.clone()];
             }
             Entry::Goal { goal } => r.goal = goal.clone(),
+            Entry::Notice { rollback, .. } => r.messages.truncate(r.messages.len().saturating_sub(*rollback)),
             Entry::Tool { .. } | Entry::Truncate { .. } | Entry::Req(_) => {}
         }
     }

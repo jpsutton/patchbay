@@ -1016,7 +1016,7 @@ impl SessionActivity {
                 }
                 _ => false,
             },
-            CodeEvent::PromptDone { stop_reason } => {
+            CodeEvent::PromptDone { stop_reason, .. } => {
                 self.close_streaming();
                 let is_error = stop_reason.as_str() == Some("error");
                 let is_fail = is_error || matches!(stop_reason.as_str(), Some("cancelled" | "canceled"));
@@ -2728,7 +2728,7 @@ mod tests {
         // Finish turn cleanly: state becomes done, no active_tool/tool_running, preview preserved.
         crate::on_code_event(
             &s,
-            Envelope { code_session_id: sess.id.clone(), event: CodeEvent::PromptDone { stop_reason: json!("end_turn") } },
+            Envelope { code_session_id: sess.id.clone(), event: CodeEvent::PromptDone { stop_reason: json!("end_turn"), stop_details: None } },
         );
         let env = envelope(&s, DAEMON).unwrap();
         assert_eq!(env["sessions"][0]["state"], "done");

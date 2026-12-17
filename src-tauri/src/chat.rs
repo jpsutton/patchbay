@@ -364,6 +364,11 @@ pub async fn send(
                     (Some(a), Some(b)) => Some(a.add(&b)),
                     (a, b) => a.or(b),
                 };
+                // A refusal is an error on the message, not a blank reply with a "Reply ready".
+                if response.stop == patchbay_llm::StopReason::Refusal {
+                    error = Some(patchbay_llm::refusal_text(response.stop_details.as_ref()));
+                    break;
+                }
                 let calls: Vec<_> = response.message.tool_calls().cloned().collect();
                 if let (Some(key), false, true) = (&brave_key, calls.is_empty(), round < MAX_SEARCH_ROUNDS) {
                     let mut results = Vec::new();

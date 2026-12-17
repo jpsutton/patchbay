@@ -248,6 +248,7 @@ pub struct AnthropicParser {
     usage: Usage,
     saw_usage: bool,
     stop: Option<String>,
+    stop_details: Option<StopDetails>,
     model: Option<String>,
     done: bool,
 }
@@ -325,6 +326,11 @@ impl Parser for AnthropicParser {
             "message_delta" => {
                 if let Some(s) = v["delta"].get("stop_reason").and_then(Value::as_str) {
                     self.stop = Some(s.to_owned());
+                }
+                let d = &v["delta"]["stop_details"];
+                if d.is_object() {
+                    let f = |k: &str| d.get(k).and_then(Value::as_str);
+                    self.stop_details = StopDetails::sanitize(f("category"), f("explanation"), f("recommended_model"));
                 }
                 self.take_usage(&v["usage"]);
             }
@@ -411,6 +417,7 @@ impl Parser for AnthropicParser {
             message: Message { role: Role::Assistant, parts },
             usage: self.saw_usage.then_some(self.usage),
             stop,
+            stop_details: self.stop_details,
             model: self.model,
             plan: None,
         })
@@ -572,6 +579,58 @@ mod tests {
         assert_eq!(r.stop, StopReason::ToolUse);
         let u = r.usage.unwrap();
         assert_eq!((u.input, u.cached_read, u.cache_write, u.output), (17, 10, 2, 9));
+    }
+
+    fn run(events: &[&str]) -> Response {
+        let mut p: Box<dyn Parser> = Box::new(AnthropicParser::default());
+        let mut out = Vec::new();
+        for e in events {
+            p.event(None, e, &mut out).unwrap();
+        }
+        p.finish().unwrap()
+    }
+
+    const START: &str = r#"{"type":"message_start","message":{"model":"claude","usage":{"input_tokens":5,"output_tokens":0}}}"#;
+
+    #[test]
+    fn a_refusal_keeps_its_sanitized_stop_details() {
+        let long = "x".repeat(2000);
+        let delta = format!(
+            r#"{{"type":"message_delta","delta":{{"stop_reason":"refusal","stop_details":{{"type":"refusal","category":"cyber","explanation":"{long}\u0007","recommended_model":"claude-sonnet-4-5"}}}},"usage":{{"output_tokens":0}}}}"#
+        );
+        let r = run(&[START, &delta, r#"{"type":"message_stop"}"#]);
+        assert_eq!(r.stop, StopReason::Refusal);
+        let d = r.stop_details.unwrap();
+        assert_eq!(d.category.as_deref(), Some("cyber"));
+        assert_eq!(d.explanation.unwrap().chars().count(), StopDetails::MAX_EXPLANATION);
+        assert_eq!(d.recommended_model.as_deref(), Some("claude-sonnet-4-5"));
+    }
+
+    #[test]
+    fn a_refusal_without_details_or_with_null_or_unknown_ones_is_still_a_refusal() {
+        let none = run(&[START, r#"{"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":0}}"#]);
+        assert_eq!((none.stop, none.stop_details), (StopReason::Refusal, None));
+        let null = run(&[START, r#"{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":null},"usage":{"output_tokens":0}}"#]);
+        assert_eq!(null.stop_details, None);
+        let odd = run(&[
+            START,
+            r#"{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"category":"<b>weird</b>","explanation":null,"recommended_model":"a b;rm -rf"}},"usage":{"output_tokens":0}}"#,
+        ]);
+        assert_eq!(odd.stop_details, Some(StopDetails { category: Some("other".into()), ..Default::default() }));
+    }
+
+    #[test]
+    fn a_refusal_after_thinking_keeps_the_thinking_and_the_details() {
+        let r = run(&[
+            START,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hm"}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"category":"bio"}},"usage":{"output_tokens":148}}"#,
+            r#"{"type":"message_stop"}"#,
+        ]);
+        assert_eq!(r.stop, StopReason::Refusal);
+        assert_eq!(r.message.parts.len(), 1);
+        assert_eq!(r.stop_details.unwrap().category.as_deref(), Some("bio"));
     }
 
     #[test]

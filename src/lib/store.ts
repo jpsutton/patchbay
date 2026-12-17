@@ -63,6 +63,7 @@ import { planUpdateOf } from "./todoPlan";
 import { applyChange, type LayoutChange, type SidebarEntry } from "./sidebarLayout";
 import { applySpawned, applyState, stampFailed } from "./subagents";
 import { turnWroteToolCallAsText } from "./textToolCall";
+import { noticeEntry, refusalEntry } from "./refusal";
 
 export { codeWorking, FOREGROUND_IDLE_MS, hasActiveForegroundTools } from "./codeWorking";
 export { harnessTags } from "./harness";
@@ -83,6 +84,9 @@ export type Entry =
   | { kind: "tool"; id: string }
   | { kind: "error"; text: string }
   | { kind: "info"; text: string }
+  /** Something the agent logged for the user that is not part of the model's conversation (a
+   *  provider refusal, say). `text` is server-influenced: render as text only. */
+  | { kind: "notice"; noticeKind: string; text: string; recommendedModel?: string }
   /** A replayed user-role message the agent's harness wrote (a reminder, a slash command's output). */
   | { kind: "harness"; text: string }
   /** A replayed marker that the user stopped the turn. */
@@ -784,6 +788,8 @@ function reduceUpdate(s: CodeState, u: AcpUpdate, agent: AgentId | undefined): C
       }
       return stamp({ ...s, entries: appendText(s.entries, "agent", textOf(c), s.status === "ready" ? Date.now() : undefined) });
     }
+    case "notice":
+      return { ...s, entries: [...s.entries, noticeEntry(u as unknown as Parameters<typeof noticeEntry>[0])] };
     case "agent_thought_chunk":
       return stamp({
         ...s,
@@ -1025,10 +1031,13 @@ function stepCodeEvent(id: string, s: CodeState, e: Exclude<CodeEvent, { type: "
               : null;
       // The turn is over: a steered message was read, or went out as a prompt of its own.
       const entries = noPending(s.entries);
+      const refused = e.stopReason === "refusal";
       next = {
         ...s,
         busy: false,
-        entries: note
+        entries: refused
+          ? [...entries, refusalEntry(e.stopDetails)]
+          : note
           ? [...entries, { kind: "info", text: note }]
           : turnWroteToolCallAsText(entries, e.stopReason)
             ? [...entries, { kind: "textToolCall" }]
@@ -1041,7 +1050,8 @@ function stepCodeEvent(id: string, s: CodeState, e: Exclude<CodeEvent, { type: "
         const calls = [...Object.values(next.history?.toolCalls ?? {}), ...Object.values(next.toolCalls)];
         queueMicrotask(() => recordActivity(id, activityOf(calls)));
       }
-      if (e.stopReason !== "cancelled") notifyCode(id, "finished");
+      if (refused) notifyCode(id, "was declined by the model");
+      else if (e.stopReason !== "cancelled") notifyCode(id, "finished");
       break;
     }
     case "error":
