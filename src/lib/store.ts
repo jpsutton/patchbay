@@ -1050,7 +1050,7 @@ function stepCodeEvent(id: string, s: CodeState, e: Exclude<CodeEvent, { type: "
         const calls = [...Object.values(next.history?.toolCalls ?? {}), ...Object.values(next.toolCalls)];
         queueMicrotask(() => recordActivity(id, activityOf(calls)));
       }
-      if (refused) notifyCode(id, "was declined by the model");
+      if (refused) notifyCode(id, "request was declined by the model");
       else if (e.stopReason !== "cancelled") notifyCode(id, "finished");
       break;
     }
