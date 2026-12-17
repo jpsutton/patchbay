@@ -1184,22 +1184,13 @@ async fn a_scoped_record_ends_the_phones_existing_full_session() {
     until("phone online", 10, || p.client.status()["phase"] == "online").await;
     p.client.rpc("remote.index", Value::Null).await.unwrap();
 
+    let first = a.state.mesh.phone_session_id_for_test(&pid).expect("a live session");
     // A scoped record for this device arrives by sync (signed by this computer for the test).
     a.state.mesh.sync_in_scoped_record_for_test(&pid, "read");
-    // The revocation is handed to the session task, so the first request can still be served: wait for
-    // the session to end, then check it stays refused and cannot get another.
-    let t0 = std::time::Instant::now();
-    loop {
-        let r = tokio::time::timeout(Duration::from_secs(5), p.client.rpc("remote.index", Value::Null)).await;
-        if !matches!(r, Ok(Ok(_))) {
-            break;
-        }
-        assert!(t0.elapsed() < Duration::from_secs(30), "the full session outlived the scoped record");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    // The full session ends. The phone may come back, but only as a new session held to the record.
+    until("the full session is ended", 30, || a.state.mesh.phone_session_id_for_test(&pid).is_none_or(|id| id != first)).await;
     for _ in 0..12 {
-        let r = tokio::time::timeout(Duration::from_secs(5), p.client.rpc("remote.index", Value::Null)).await;
-        assert!(!matches!(r, Ok(Ok(_))), "the full session outlived the scoped record");
+        assert!(a.state.mesh.phone_session_id_for_test(&pid).is_none_or(|id| id != first), "the full session outlived the scoped record");
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
@@ -9296,6 +9287,8 @@ async fn a_limited_phone_starts_only_the_agents_it_may() {
     // The gateway's own check, alone: a named agent a limited phone may not start is turned away before any host is asked.
     let e = crate::gateway::scope_gate(&a.state.db, &pid, "remote.create_code_session", &mk(Some("claude-code"))).expect_err("gateway pre-check");
     assert!(format!("{e:#}").contains("can't be used from a limited phone"), "{e:#}");
+    // A refusal by access starts with the stable text the phone app keys on (not "unreachable").
+    assert!(format!("{e:#}").starts_with(crate::gateway::NOT_ALLOWED), "{e:#}");
     crate::gateway::scope_gate(&a.state.db, &pid, "remote.create_code_session", &mk(Some("grok"))).unwrap();
     // The options offered say which agents a limited phone may pick.
     let o = gw(&a, &pid, "remote.new_session_options", json!({ "host": an })).await.unwrap();
@@ -10115,4 +10108,176 @@ async fn a_peer_cannot_use_the_schedulers_origin() {
     );
     r.unwrap();
     assert_eq!(got.origin, own);
+}
+
+// ---- pb-20261202-16 PR 4b: the commands that mint and change a phone's access ----
+
+const SCOPE_FEATURES: [&str; 4] = ["remote-gateway", "member-scopes", "scope-hops", "scope-strict"];
+
+/// Approve the waiting phone `pid` with `scope` through the real command, retrying while the other
+/// computers' Hello evidence is still arriving.
+async fn approve_as(a: &Node, pid: &str, scope: Option<&str>) {
+    let mut last = String::new();
+    for _ in 0..100 {
+        match a.state.mesh.approve_with_scope(pid, scope).await {
+            Ok(()) => return,
+            Err(e) => last = format!("{e:#}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the phone was never approved: {last}");
+}
+
+fn member_scope(n: &Node, pid: &str) -> Option<String> {
+    members::get(&n.state.db, pid).unwrap().and_then(|m| m.scope)
+}
+
+/// Approving as `own` signs a scoped record through the real command, the phone comes online under it,
+/// and the members list the app shows carries the scope for its badge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approving_with_a_scope_signs_a_scoped_record_the_members_list_shows() {
+    let (a, b) = (node("alpha-4b-appr"), node("bravo-4b-appr"));
+    link(&a, &b).await;
+    let p = phone();
+    let pid = join_remote(&a, &p, "own-phone").await;
+    approve_as(&a, &pid, Some("own")).await;
+    until("phone online", 10, || p.client.status()["phase"] == "online").await;
+    assert_eq!(member_scope(&a, &pid).as_deref(), Some("own"));
+    until("B holds the scoped record", 10, || member_scope(&b, &pid).as_deref() == Some("own")).await;
+    let row = a.state.mesh.status()["members"].as_array().unwrap().iter().find(|m| m["nodeId"] == pid.as_str()).cloned().unwrap();
+    assert_eq!(row["scope"], "own");
+    // "all" is the absence of a scope, not text in the record.
+    let q = phone();
+    let qid = join_remote(&a, &q, "all-phone").await;
+    approve_as(&a, &qid, Some("all")).await;
+    assert_eq!(member_scope(&a, &qid), None);
+}
+
+/// A scope is refused for a computer or an observer, for text it can't read, and for a roots list that isn't absolute.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approving_with_a_bad_scope_is_refused_and_leaves_the_request() {
+    let a = node("alpha-4b-bad");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let p = phone();
+    let pid = join_remote(&a, &p, "bad").await;
+    for bad in ["everything", "folders:relative/path", "folders:", "OWN"] {
+        let e = a.state.mesh.approve_with_scope(&pid, Some(bad)).await.expect_err(bad);
+        assert!(!format!("{e:#}").is_empty(), "{bad}");
+    }
+    assert!(members::get(&a.state.db, &pid).unwrap().is_none(), "a refused approval left a record");
+    assert!(a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid.as_str()), "the request is still waiting");
+}
+
+/// A mesh with a computer that predates scopes refuses to mint, and names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn minting_with_the_real_command_is_refused_while_a_computer_predates_scopes() {
+    let (a, b) = (node("alpha-4b-old"), node("bravo-4b-old"));
+    link(&a, &b).await;
+    a.state.mesh.pretend_legacy(b.state.mesh.node_id());
+    let p = phone();
+    let pid = join_remote(&a, &p, "limited").await;
+    let e = format!("{:#}", a.state.mesh.approve_with_scope(&pid, Some("own")).await.unwrap_err());
+    assert!(e.contains("Update b "), "{e}");
+    assert!(members::get(&a.state.db, &pid).unwrap().is_none());
+}
+
+/// A computer whose last Hello has `scope-strict` and `member-scopes` but not `scope-hops` can't hold a scoped phone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn minting_is_refused_when_a_computers_last_hello_lacks_scope_hops() {
+    let (a, b) = (node("alpha-4b-hops"), node("bravo-4b-hops"));
+    link(&a, &b).await;
+    let p = phone();
+    let pid = join_remote(&a, &p, "limited").await;
+    a.state.mesh.record_hello_for_test(b.state.mesh.node_id(), &["remote-gateway", "member-scopes", "scope-strict"]);
+    let e = format!("{:#}", a.state.mesh.approve_with_scope(&pid, Some("read")).await.unwrap_err());
+    assert!(e.contains("Update b "), "{e}");
+}
+
+/// Widening a phone's access ends its live session; it comes back under the new record (red first: the
+/// session survived a widening to `all`, which only a scoped record used to end).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn widening_a_phones_scope_drops_its_live_session() {
+    let a = node("alpha-4b-widen");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let p = phone();
+    let pid = join_remote(&a, &p, "widen").await;
+    approve_as(&a, &pid, Some("own")).await;
+    until("phone online", 10, || p.client.status()["phase"] == "online" && a.state.mesh.phone_session_id_for_test(&pid).is_some()).await;
+    let first = a.state.mesh.phone_session_id_for_test(&pid).unwrap();
+    a.state.mesh.set_scope(&pid, "all").unwrap();
+    assert_eq!(member_scope(&a, &pid), None, "the record is unscoped again");
+    until("its session is replaced", 15, || a.state.mesh.phone_session_id_for_test(&pid).is_none_or(|id| id != first)).await;
+    until("it is back", 20, || p.client.status()["phase"] == "online" && a.state.mesh.phone_session_id_for_test(&pid).is_some_and(|id| id != first)).await;
+    // And the other way: narrowing ends that session too.
+    let second = a.state.mesh.phone_session_id_for_test(&pid).unwrap();
+    a.state.mesh.set_scope(&pid, "read").unwrap();
+    until("narrowed session replaced", 15, || a.state.mesh.phone_session_id_for_test(&pid).is_none_or(|id| id != second)).await;
+}
+
+/// The widening is made on ANOTHER computer and reaches the one the phone is connected to by sync: that
+/// computer ends the phone's live session when the unscoped record lands (the sync path of the same revoke).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_widening_made_on_another_computer_drops_the_live_session_through_sync() {
+    let (a, b) = (node("alpha-4b-wsync"), node("bravo-4b-wsync"));
+    link(&a, &b).await;
+    let p = phone();
+    let pid = join_remote(&a, &p, "widen-sync").await;
+    approve_as(&a, &pid, Some("own")).await;
+    until("phone online on A", 10, || p.client.status()["phase"] == "online" && a.state.mesh.phone_session_id_for_test(&pid).is_some()).await;
+    until("B holds the scoped record", 10, || member_scope(&b, &pid).as_deref() == Some("own")).await;
+    let first = a.state.mesh.phone_session_id_for_test(&pid).unwrap();
+    // B has not seen the phone connect: stand in for the Hello a phone gives its own gateway.
+    b.state.mesh.record_hello_for_test(&pid, &SCOPE_FEATURES);
+    b.state.mesh.set_scope(&pid, "all").unwrap();
+    until("A holds the unscoped record", 10, || member_scope(&a, &pid).is_none()).await;
+    until("A ends the live session", 15, || a.state.mesh.phone_session_id_for_test(&pid).is_none_or(|id| id != first)).await;
+}
+
+/// Widening needs the phone's own last Hello to carry the scope bits and every computer's too; narrowing
+/// does not (a lost phone must be limitable while a computer is still old).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn widening_needs_scope_support_everywhere_but_narrowing_does_not() {
+    let (a, b) = (node("alpha-4b-gate"), node("bravo-4b-gate"));
+    link(&a, &b).await;
+    let p = phone();
+    let pid = join_remote(&a, &p, "gate").await;
+    approve_as(&a, &pid, Some("own")).await;
+    until("phone online", 10, || p.client.status()["phase"] == "online").await;
+    let bn = b.state.mesh.node_id().to_owned();
+
+    // The phone itself reported an old app: no widening.
+    a.state.mesh.record_hello_for_test(&pid, &["remote-gateway"]);
+    let e = format!("{:#}", a.state.mesh.set_scope(&pid, "all").unwrap_err());
+    assert!(e.contains("must be updated"), "{e}");
+    a.state.mesh.record_hello_for_test(&pid, &SCOPE_FEATURES);
+
+    // A computer that predates scopes: no widening, but narrowing still works.
+    a.state.mesh.pretend_legacy(&bn);
+    let e = format!("{:#}", a.state.mesh.set_scope(&pid, "all").unwrap_err());
+    assert!(e.contains("Update b "), "{e}");
+    let e = format!("{:#}", a.state.mesh.set_scope(&pid, "folders:/tmp").unwrap_err());
+    assert!(e.contains("Update b "), "own to folders is a widening of a different kind: {e}");
+    a.state.mesh.set_scope(&pid, "read").unwrap();
+    assert_eq!(member_scope(&a, &pid).as_deref(), Some("read"));
+    // Back from read to own is a widening.
+    assert!(a.state.mesh.set_scope(&pid, "own").is_err());
+}
+
+/// Only a computer's own members list can change a phone: an unknown node, a computer and an observer are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn set_scope_refuses_anything_that_is_not_a_phone_of_this_mesh() {
+    let (a, b) = (node("alpha-4b-who"), node("bravo-4b-who"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    for target in [bn.as_str(), "nobody"] {
+        let e = format!("{:#}", a.state.mesh.set_scope(target, "read").unwrap_err());
+        assert!(e.contains("isn't a phone"), "{target}: {e}");
+    }
+    let p = phone();
+    let pid = join_remote(&a, &p, "who").await;
+    approve_as(&a, &pid, None).await;
+    assert!(a.state.mesh.set_scope(&pid, "bogus").is_err());
+    assert!(a.state.mesh.set_scope(&pid, "folders:relative").is_err());
 }

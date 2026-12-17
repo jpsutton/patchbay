@@ -471,6 +471,8 @@ impl Inner {
             "joining": joining,
             "members": members,
             "pending": pending,
+            // What this device may do, from its own saved record (None: everything).
+            "scope": s.members.iter().find(|m| m.node_id == s.node_id && !m.is_removed()).and_then(|m| m.scope.clone()),
             "running": true,
         })
     }

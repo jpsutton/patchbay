@@ -588,6 +588,8 @@ export interface MeshMember {
   appVersion?: string | null;
   /** Its OS as it last reported it ("macos", "windows", "linux"); absent for older versions and phones. */
   os?: string | null;
+  /** A phone's access: "own", "read", "folders:<roots>"; absent or null is everything. */
+  scope?: string | null;
 }
 
 /** Something wrong with this computer's mesh that the user has to fix. */
@@ -1834,7 +1836,10 @@ export const api = {
   meshCreate: (passphrase: string, name: string) => invoke<void>("mesh_create", { passphrase, name }),
   meshJoin: (url: string, passphrase: string, name: string) => invoke<void>("mesh_join", { url, passphrase, name }),
   meshCancelJoin: () => invoke<void>("mesh_cancel_join"),
-  meshApprove: (nodeId: string) => invoke<void>("mesh_approve", { nodeId }),
+  /** `scope`: "own", "read", "folders:<root>[;<root>...]" or "all"/omitted (unscoped). Only a phone can be given one. */
+  meshApprove: (nodeId: string, scope?: string) => invoke<void>("mesh_approve", { nodeId, scope: scope ?? null }),
+  /** Change what a phone may do. Desktop app only; ends the phone's live session. */
+  meshSetScope: (nodeId: string, scope: string) => invoke<void>("mesh_set_scope", { nodeId, scope }),
   meshReject: (nodeId: string) => invoke<void>("mesh_reject", { nodeId }),
   meshRemove: (nodeId: string) => invoke<void>("mesh_remove", { nodeId }),
   meshLeave: () => invoke<void>("mesh_leave"),

@@ -270,8 +270,12 @@ fn session_in_roots(db: &crate::db::Db, scope: &Scope, id: &str) -> Result<()> {
 /// their scope from the trusted record and are held to it.
 pub(crate) fn scope_gate(db: &crate::db::Db, from: &str, method: &str, params: &Value) -> Result<()> {
     let scope = scope_of(db, from)?;
-    scope_allows(db, from, &scope, method, params)
+    scope_allows(db, from, &scope, method, params).map_err(|e| anyhow!("{NOT_ALLOWED}: {e:#}"))
 }
+
+/// The start of every refusal a phone gets because of its access, so the phone app can tell it from a computer
+/// being unreachable. A stable string, not a code: it crosses the wire as the error text of an rpc.
+pub const NOT_ALLOWED: &str = "not allowed for this device's access";
 
 /// The scopes a host holds a forwarded call to: the phone's own trusted record AND the scope the
 /// gateway attested; the more restrictive wins, so each must permit the call (for `folders`, a path

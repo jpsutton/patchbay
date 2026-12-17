@@ -155,4 +155,78 @@ mod tests {
         assert!(confine_to_roots(&r, Path::new(&lower)).is_ok(), "case does not matter on Windows");
         assert!(confine_to_roots(&roots(&Path::new(r"\\server\share\x").to_path_buf()), &root).is_err(), "a root on a share");
     }
+
+    /// The 8.3 short form of `p` as Windows reports it (`for %~s`), or `None` when the volume keeps none
+    /// (8.3 creation can be switched off, then there is nothing to test).
+    #[cfg(windows)]
+    fn short_name(p: &Path) -> Option<PathBuf> {
+        let out = std::process::Command::new("cmd").args(["/C", "for", "%I", "in"]).arg(format!("(\"{}\")", p.display())).args(["do", "@echo", "%~sI"]).output().ok()?;
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let short = PathBuf::from(s);
+        (short.exists() && short != p).then_some(short)
+    }
+
+    /// LT01 matrix, 8.3 short names (written on macOS, to be run on Windows): a short spelling of a folder is
+    /// judged where it points, so it is allowed inside a root and refused outside it, and a root written
+    /// in its short form grants the same folder as its long form. Never returns a path outside the root.
+    #[cfg(windows)]
+    #[test]
+    fn windows_8_3_short_names_are_judged_by_where_they_point() {
+        let t = tmp("w83");
+        let root = t.join("Workspace Projects");
+        let inside = root.join("Inside Folder Long");
+        let outside = t.join("Outside Folder Long");
+        for d in [&inside, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let (Some(short_inside), Some(short_outside), Some(short_root)) = (short_name(&inside), short_name(&outside), short_name(&root)) else {
+            eprintln!("8.3 names are off on this volume: nothing to check");
+            return;
+        };
+        let r = roots(&root);
+        assert!(confine_to_roots(&r, &short_inside).is_ok(), "a short spelling of a folder inside the root");
+        assert!(confine_to_roots(&r, &short_outside).is_err(), "a short spelling of a folder outside the root must be refused");
+        assert!(confine_to_roots(&roots(&short_root), &inside).is_ok(), "a root in its short form grants the same folder");
+        assert!(confine_to_roots(&roots(&short_root), &outside).is_err());
+        // A short spelling that climbs out: `<root>\..\<short outside name>`.
+        let climb = root.join("..").join(short_outside.file_name().unwrap());
+        assert!(confine_to_roots(&r, &climb).is_err(), "{}", climb.display());
+        // Whatever it returns for an inside path, it is inside the root as Windows resolves it.
+        let got = confine_to_roots(&r, &short_inside).unwrap();
+        assert!(got.starts_with(root.canonicalize().unwrap()), "{}", got.display());
+    }
+
+    /// LT01 matrix, NTFS alternate data streams (written on macOS, to be run on Windows): a stream suffix
+    /// never makes a path outside the roots count as inside, and never gets a path back that points outside.
+    #[cfg(windows)]
+    #[test]
+    fn windows_alternate_data_stream_names_never_reach_outside_the_roots() {
+        let t = tmp("wads");
+        let root = t.join("Work");
+        let outside = t.join("Elsewhere");
+        for d in [&root.join("a"), &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let r = roots(&root);
+        let root_canon = root.canonicalize().unwrap();
+        for text in [
+            format!("{}::$DATA", outside.display()),
+            format!("{}:stream", outside.display()),
+            format!("{}:stream:$DATA", outside.display()),
+            format!("{}\\..\\Elsewhere::$DATA", root.join("a").display()),
+            format!("{}\\a:..\\..\\Elsewhere", root.display()),
+        ] {
+            let got = confine_to_roots(&r, Path::new(&text));
+            assert!(got.is_err(), "{text} -> {got:?}");
+        }
+        // Inside the root a stream suffix on a folder either fails or still resolves inside: never outside.
+        for text in [format!("{}::$DATA", root.join("a").display()), format!("{}:stream", root.join("a").display())] {
+            if let Ok(p) = confine_to_roots(&r, Path::new(&text)) {
+                assert!(p.starts_with(&root_canon), "{text} -> {}", p.display());
+            }
+        }
+        // A root written with a stream suffix grants nothing it did not already grant.
+        let odd = vec![format!("{}::$DATA", outside.display())];
+        assert!(confine_to_roots(&odd, &root.join("a")).is_err());
+    }
 }

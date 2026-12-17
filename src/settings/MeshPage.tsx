@@ -4,6 +4,7 @@ import { useStore } from "../lib/store";
 import { input } from "./ProviderPage";
 import { Deferred, Row } from "./PreferencesPage";
 import { Dot } from "../components/Dot";
+import { DEFAULT_SCOPE_KIND, SCOPE_KINDS, SCOPE_LABEL, foldersTextOf, scopeArg, scopeBadge, scopeKindOf, scopeLines, type ScopeKind } from "./meshScope";
 
 const primary = "rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-accent-fg disabled:opacity-40";
 const secondary = "rounded-md border border-border px-3 py-1.5 text-xs hover:bg-panel-2 disabled:opacity-40";
@@ -28,7 +29,86 @@ const STATE_DOT: Record<MeshMember["state"], string> = {
   removed: "text-danger",
 };
 
-function MemberRow({ m, onRemove }: { m: MeshMember; onRemove?: () => void }) {
+/** The choice of what a phone may do, with the words that go with each choice. */
+function ScopePicker({ kind, setKind, folders, setFolders, name }: { kind: ScopeKind; setKind: (k: ScopeKind) => void; folders: string; setFolders: (t: string) => void; name: string }) {
+  return (
+    <fieldset className="mt-2 flex flex-col gap-1.5" aria-label="Approve as">
+      <legend className="mb-1 text-[12px] font-medium">Approve as</legend>
+      <div className="flex flex-wrap gap-x-4 gap-y-1">
+        {SCOPE_KINDS.map((k) => (
+          <label key={k} className="flex items-center gap-1.5 text-xs">
+            <input type="radio" name={`scope-${name}`} checked={kind === k} onChange={() => setKind(k)} />
+            {SCOPE_LABEL[k]}
+          </label>
+        ))}
+      </div>
+      {kind === "folders" && (
+        <textarea
+          className={`${input} h-16 font-mono text-[12px]`}
+          placeholder={"One absolute folder per line\n/Users/you/code/project"}
+          value={folders}
+          onChange={(e) => setFolders(e.target.value)}
+          aria-label="Allowed folders"
+        />
+      )}
+      <div className="flex flex-col gap-1 text-[12px] leading-5 text-muted">
+        {scopeLines(kind).map((l) => (
+          <p key={l}>{l}</p>
+        ))}
+      </div>
+    </fieldset>
+  );
+}
+
+/** A join request from a phone: Approve takes the chosen access. */
+function PhoneApprove({ onApprove, onError, name }: { onApprove: (scope: string) => void; onError: (t: string) => void; name: string }) {
+  const [kind, setKind] = useState<ScopeKind>(DEFAULT_SCOPE_KIND);
+  const [folders, setFolders] = useState("");
+  return (
+    <>
+      <ScopePicker kind={kind} setKind={setKind} folders={folders} setFolders={setFolders} name={`join-${name}`} />
+      <button
+        className={`${primary} mt-2 self-start`}
+        onClick={() => {
+          const r = scopeArg(kind, folders);
+          if ("error" in r) onError(r.error);
+          else onApprove(r.arg);
+        }}
+      >
+        Approve as {SCOPE_LABEL[kind]}
+      </button>
+    </>
+  );
+}
+
+/** Change a phone's access: saving ends its live session, and it reconnects under the new access. */
+function ChangeAccess({ m, onSave, onClose, onError }: { m: MeshMember; onSave: (scope: string) => void; onClose: () => void; onError: (t: string) => void }) {
+  const current = scopeKindOf(m.scope);
+  const [kind, setKind] = useState<ScopeKind>(current === "unknown" ? DEFAULT_SCOPE_KIND : current);
+  const [folders, setFolders] = useState(foldersTextOf(m.scope));
+  return (
+    <div className="mb-2 ml-6 rounded-lg border border-border p-3">
+      <ScopePicker kind={kind} setKind={setKind} folders={folders} setFolders={setFolders} name={m.nodeId} />
+      <div className="mt-2 flex gap-2">
+        <button className={secondary} onClick={onClose}>
+          Cancel
+        </button>
+        <button
+          className={primary}
+          onClick={() => {
+            const r = scopeArg(kind, folders);
+            if ("error" in r) onError(r.error);
+            else onSave(r.arg);
+          }}
+        >
+          Save
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function MemberRow({ m, onRemove, onChangeAccess }: { m: MeshMember; onRemove?: () => void; onChangeAccess?: () => void }) {
   const phone = m.role === "remote" || m.role === "observer";
   const label = m.authFailed ? "Passphrase doesn't match" : phone && m.state === "relay" ? "Relayed" : STATE_LABEL[m.state];
   const detail =
@@ -44,10 +124,16 @@ function MemberRow({ m, onRemove }: { m: MeshMember; onRemove?: () => void }) {
         <div className="truncate text-sm">{m.name}</div>
         <div className="text-[12px] text-muted">
           {phone && <span className="text-faint">Phone · </span>}
+          {m.role === "remote" && <span className="text-faint" title="What this phone may do">{scopeBadge(m.scope)} · </span>}
           {label}
           {detail && <span className="text-faint"> · {detail}</span>}
         </div>
       </div>
+      {onChangeAccess && m.role === "remote" && m.state !== "removed" && (
+        <button className="text-xs text-muted hover:text-fg" onClick={onChangeAccess}>
+          Change access
+        </button>
+      )}
       {onRemove && m.state !== "removed" && (
         <button className="text-xs text-muted hover:text-danger" onClick={onRemove}>
           Remove
@@ -419,6 +505,7 @@ function Member() {
   const askConfirm = useStore((s) => s.askConfirm);
   const setToast = useStore((s) => s.setToast);
   const [seed, setSeed] = useState("");
+  const [editing, setEditing] = useState<string | null>(null);
   const others = mesh.members.filter((m) => m.state !== "self" && m.state !== "removed");
   const removed = mesh.members.filter((m) => m.state === "removed");
   const me = mesh.members.find((m) => m.state === "self");
@@ -438,7 +525,7 @@ function Member() {
       {mesh.pending.map((p) => (
         <section
           key={p.nodeId}
-          className="flex items-center gap-4 rounded-xl border border-accent/50 bg-accent/5 p-4"
+          className="flex items-start gap-4 rounded-xl border border-accent/50 bg-accent/5 p-4"
           aria-label={`Join request from ${p.name}`}
         >
           <div className="min-w-0 flex-1">
@@ -449,21 +536,24 @@ function Member() {
               {p.role === "observer"
                 ? `Approve only if ${p.name} shows the same code. It can read the session list and statuses. It cannot send messages, run commands, start sessions or approve others, and gets no API keys.`
                 : p.role === "remote"
-                ? `Approve only if ${p.name} shows the same code. It can read every chat and session and run commands through their agents, but gets no API keys.`
+                ? `Approve only if ${p.name} shows the same code. It gets no API keys.`
                 : `Approve only if ${p.name} shows the same code. It will get all chats, sessions and API keys.`}
               {p.host && p.host !== mesh.nodeId && p.hostName && (
                 <span className="text-faint"> It is connected to {p.hostName}; approving here works too.</span>
               )}
             </div>
+            {p.role === "remote" && <PhoneApprove name={p.nodeId} onError={setToast} onApprove={(scope) => act(() => api.meshApprove(p.nodeId, scope))} />}
           </div>
           <Code code={p.code} />
           <div className="flex shrink-0 gap-2">
             <button className={secondary} onClick={() => act(() => api.meshReject(p.nodeId))}>
               Decline
             </button>
-            <button className={primary} onClick={() => act(() => api.meshApprove(p.nodeId))}>
-              Approve
-            </button>
+            {p.role !== "remote" && (
+              <button className={primary} onClick={() => act(() => api.meshApprove(p.nodeId))}>
+                Approve
+              </button>
+            )}
           </div>
         </section>
       ))}
@@ -472,9 +562,10 @@ function Member() {
         <div className="mb-1 font-mono text-[11px] uppercase tracking-[0.06em] text-faint">Computers</div>
         {me && <MemberRow m={me} />}
         {others.map((m) => (
+          <div key={m.nodeId}>
           <MemberRow
-            key={m.nodeId}
             m={m}
+            onChangeAccess={() => setEditing(editing === m.nodeId ? null : m.nodeId)}
             onRemove={async () => {
               const { ok } = await askConfirm({
                 title: `Remove ${m.name}?`,
@@ -493,6 +584,18 @@ function Member() {
               if (ok) act(() => api.meshRemove(m.nodeId));
             }}
           />
+          {editing === m.nodeId && (
+            <ChangeAccess
+              m={m}
+              onClose={() => setEditing(null)}
+              onError={setToast}
+              onSave={(scope) => {
+                setEditing(null);
+                act(() => api.meshSetScope(m.nodeId, scope));
+              }}
+            />
+          )}
+          </div>
         ))}
         {others.length === 0 && (
           <p className="py-2 text-xs text-muted">

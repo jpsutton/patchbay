@@ -56,6 +56,10 @@ pub fn refusal(caller: Caller, cmd: &str) -> Option<String> {
     if cmd.starts_with("browser_") && caller != Caller::Desktop {
         return Some("Browser access is managed only in the Patchbay app".to_owned());
     }
+    // Giving a phone more access than it has is the app's decision at this computer, never a browser's or a CLI's.
+    if cmd == "mesh_set_scope" && caller != Caller::Desktop {
+        return Some("A device's access is changed only in the Patchbay app".to_owned());
+    }
     // Grok Bot drives a desktop CLI and its MCP preset writes local files. Only the two read-only
     // status commands are open to a browser or the IPC socket; a new gbot command is Desktop-only
     // until it is added to GBOT_READS. Agents reach `gbot_send` through the injected MCP server,
@@ -261,7 +265,8 @@ commands! {
     mesh_create(passphrase, name);
     mesh_join(url, passphrase, name);
     mesh_cancel_join();
-    mesh_approve(node_id);
+    mesh_approve(node_id, scope);
+    mesh_set_scope(node_id, scope);
     mesh_reject(node_id);
     mesh_remove(node_id);
     mesh_leave();
@@ -522,6 +527,15 @@ mod tests {
             }
         }
         assert!(refusal(Caller::Web, "list_providers").is_none());
+    }
+
+    #[test]
+    fn changing_a_devices_access_is_the_desktop_window_alone() {
+        assert!(COMMANDS.contains(&"mesh_set_scope"));
+        assert!(refusal(Caller::Desktop, "mesh_set_scope").is_none());
+        for caller in [Caller::Socket, Caller::Web] {
+            assert!(refusal(caller, "mesh_set_scope").is_some(), "{caller:?}");
+        }
     }
 
     /// The 4 gbot commands that send, write files or persist a thread are Desktop-only; the 2

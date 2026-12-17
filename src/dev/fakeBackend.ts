@@ -2425,8 +2425,14 @@ export function install() {
           const p = mesh.pending.find((x) => x.nodeId === a.nodeId);
           mesh.pending = mesh.pending.filter((x) => x.nodeId !== a.nodeId);
           if (p && cmd === "mesh_approve") {
-            mesh.members.push({ nodeId: p.nodeId, name: p.name, state: "direct", via: null, viaName: null, rttMs: 31, url: null, admittedAt: now(), approver: ME });
+            mesh.members.push({ nodeId: p.nodeId, name: p.name, state: "direct", via: null, viaName: null, rttMs: 31, url: null, admittedAt: now(), approver: ME, role: p.role, scope: a.scope && a.scope !== "all" ? (a.scope as string) : null });
           }
+          return null;
+        }
+        case "mesh_set_scope": {
+          const m = mesh.members.find((x) => x.nodeId === a.nodeId);
+          if (!m || m.role !== "remote") throw "that isn't a phone in this mesh";
+          m.scope = a.scope === "all" ? null : (a.scope as string);
           return null;
         }
         case "scheduled_tasks":
