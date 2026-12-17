@@ -10257,7 +10257,7 @@ async fn a_widening_made_on_another_computer_drops_the_live_session_through_sync
 }
 
 /// Widening, and the first limit (from `all`), need the phone's own last Hello to carry the scope bits and every
-/// computer's too; narrowing between limits does not. Open question for David: should a lost phone be limitable
+/// computer's too; own to read does not. Open question for David: should a lost phone be limitable
 /// from `all` while a computer is still old? As built it is not (removal is the tool for a lost phone).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn widening_needs_scope_support_everywhere_but_narrowing_does_not() {
@@ -10279,14 +10279,21 @@ async fn widening_needs_scope_support_everywhere_but_narrowing_does_not() {
     let q = phone();
     let qid = join_remote(&a, &q, "gate-all").await;
     approve_as(&a, &qid, None).await;
+    // A phone limited to folders: read may read every session, so folders to read widens reads.
+    let r = phone();
+    let rid = join_remote(&a, &r, "gate-folders").await;
+    approve_as(&a, &rid, Some("folders:/tmp")).await;
 
-    // A computer that predates scopes: no widening and no first limit, but narrowing between limits works.
+    // A computer that predates scopes: no widening and no first limit, but own to read works.
     a.state.mesh.pretend_legacy(&bn);
     for to in ["own", "read", "folders:/tmp"] {
         let e = format!("{:#}", a.state.mesh.set_scope(&qid, to).unwrap_err());
         assert!(e.contains("Update b "), "all to {to} is the first limit and needs every computer: {e}");
     }
     assert_eq!(member_scope(&a, &qid), None, "still unlimited");
+    let e = format!("{:#}", a.state.mesh.set_scope(&rid, "read").unwrap_err());
+    assert!(e.contains("Update b "), "folders to read widens reads and needs every computer: {e}");
+    assert_eq!(member_scope(&a, &rid).as_deref(), Some("folders:/tmp"));
     let e = format!("{:#}", a.state.mesh.set_scope(&pid, "all").unwrap_err());
     assert!(e.contains("Update b "), "{e}");
     let e = format!("{:#}", a.state.mesh.set_scope(&pid, "folders:/tmp").unwrap_err());
