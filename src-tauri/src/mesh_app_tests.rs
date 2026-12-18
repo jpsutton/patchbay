@@ -2029,6 +2029,12 @@ async fn an_observer_record_is_never_synced_to_a_downgraded_member_over_an_open_
     until("join request", 10, || !a.state.mesh.status()["pending"].as_array().unwrap().is_empty()).await;
     a.state.mesh.approve(&cn).await.unwrap();
     until("C is a member", 10, || c.state.mesh.is_member()).await;
+    // B and C must learn each other's address before the restart below. A direct session teaches it to both
+    // sides, and learned addresses outlive a restart. Restarting right after C joined could beat A's link report
+    // (which carries B's and C's addresses), and the Hellos sent while the restarted listeners still waited for
+    // their old ports carried no port. B and C then met only through A, and once A stopped neither could dial the
+    // other, so "C accepts the downgraded B" timed out.
+    until("B and C link directly", 30, || b.state.mesh.connected_directly(&cn) && c.state.mesh.connected_directly(&bn)).await;
     // B and C come back on the ports the others already know.
     for n in [&a, &b, &c] {
         let port = n.state.mesh.bound_port().unwrap();

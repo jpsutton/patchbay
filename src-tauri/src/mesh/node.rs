@@ -949,6 +949,12 @@ impl Mesh {
         self.0.st.lock().unwrap().sessions.contains_key(node)
     }
 
+    /// Whether this node has a session with `node` over a direct link, not relayed through another member (tests).
+    #[cfg(test)]
+    pub fn connected_directly(&self, node: &str) -> bool {
+        self.0.st.lock().unwrap().sessions.get(node).is_some_and(|s| s.via.is_none())
+    }
+
     /// Whether `node` is connected now and has reported that it enforces member scopes. A call that
     /// carries a phone's scope is never sent to a host that has not.
     pub fn scopes_supported(&self, node: &str) -> bool {
