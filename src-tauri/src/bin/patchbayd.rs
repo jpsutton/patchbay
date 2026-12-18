@@ -425,14 +425,18 @@ async fn run(args: Args, data_dir: PathBuf, listen: String) -> Result<()> {
     result
 }
 
+/// Waits for SIGINT, SIGTERM or SIGHUP. Installing a handler replaces an inherited SIG_IGN, so a
+/// `nohup patchbayd &` now shuts down on HUP instead of ignoring it.
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+        let mut hup = signal(SignalKind::hangup()).expect("SIGHUP handler");
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = term.recv() => {}
+            _ = hup.recv() => {}
         }
     }
     #[cfg(not(unix))]

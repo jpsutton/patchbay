@@ -5,7 +5,7 @@
  * restart is blocked (with a reason) once the role is deleted, and the confirm text says the CURRENT
  * role text is used. Also scans the shipped example roles for references to one user's local setup.
  */
-import { effectiveAgent, effectiveModel, restartBlocked, restartBody, staleModelRef, takeoverCandidates } from "./roles.ts";
+import { LABEL_ONLY_WARNING, effectiveAgent, effectiveModel, restartBlocked, roleChangeMode, restartBody, staleModelRef, takeoverCandidates, takeoverLabel } from "./roles.ts";
 import { ROLE_TEMPLATES } from "./roleTemplates.ts";
 import type { CodeSession, LibraryRole } from "./ipc.ts";
 
@@ -45,3 +45,26 @@ for (const t of ROLE_TEMPLATES) {
   for (const re of banned) assert(!re.test(`${t.name}\n${t.blurb}\n${t.prompt}`), `${t.id} matches ${re}`);
 }
 console.log("roles selftest ok");
+
+// pb-20261216-15: the takeover option text separates same-titled sessions by folder, age and (remote) computer.
+const lab = (cwd: string, host?: string | null) => takeoverLabel({ title: "Fix bug", cwd }, "5 minutes ago", host);
+assert(lab("/Users/x/patchbay") === "Fix bug · patchbay · 5 minutes ago", `basename and age: ${lab("/Users/x/patchbay")}`);
+assert(lab("/Users/x/other/") !== lab("/Users/x/patchbay"), "same title, different folder differs");
+assert(lab("C:\\work\\app") === "Fix bug · app · 5 minutes ago", "windows path basename");
+assert(lab("/", null) === "Fix bug · / · 5 minutes ago", "root folder falls back to the path");
+assert(lab("/a/b", "Mac Studio").endsWith("· on Mac Studio"), "remote computer named");
+
+// pb-20261216-18: Set role… applies only to a loaded transcript with no user message; unknown is label-only.
+assert(roleChangeMode(undefined) === "label", "transcript not loaded is label-only");
+assert(roleChangeMode({ entries: [] }) === "apply", "empty loaded transcript applies");
+assert(roleChangeMode({ entries: [{ kind: "agent" }, { kind: "info" }] }) === "apply", "no user entry applies");
+assert(roleChangeMode({ entries: [{ kind: "user" }] }) === "label", "a user turn is label-only");
+assert(roleChangeMode({ entries: [], history: { entries: [] } }) === "label", "collapsed earlier history is label-only");
+assert(/not re-applied/.test(LABEL_ONLY_WARNING), "warning says the text is not re-applied");
+assert(roleChangeMode({ entries: [], earlier: { entries: [] } }) === "label", "earlier agent's turns count as history");
+assert(roleChangeMode({ entries: [], busy: true }) === "label", "busy is label-only");
+assert(roleChangeMode({ entries: [], queued: [{}] }) === "label", "queued prompt is label-only");
+assert(roleChangeMode({ entries: [], status: "starting" }) === "label", "starting is label-only");
+assert(roleChangeMode({ entries: [], busy: false, queued: [], status: "ready", earlier: null }) === "apply", "idle empty session applies");
+assert(roleChangeMode({ entries: [{ kind: "image", from: "user" }] }) === "label", "replayed user image is a turn");
+assert(roleChangeMode({ entries: [{ kind: "image" }] }) === "apply", "agent image is not a turn");

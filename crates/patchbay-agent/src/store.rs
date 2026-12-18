@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use patchbay_llm::{Message, StopReason, Usage};
+use patchbay_llm::{Message, StopDetails, StopReason, Usage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -36,6 +36,21 @@ pub enum Entry {
     /// The session's `/goal`; the last one wins, and `None` is a goal that was cleared. A build
     /// that predates it skips the line.
     Goal { goal: Option<crate::goal::Goal> },
+    /// Something the user should see that is not part of the conversation with the model (a
+    /// provider refusal, say). Replay shows it; `restore` never sends it to the model. A build that
+    /// predates it skips the line.
+    Notice {
+        /// What it is, e.g. `refusal`; a client picks the card from it.
+        kind: String,
+        text: String,
+        /// Structured extras for the card; untrusted text, shown as text only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<Value>,
+        /// How many of the latest messages this takes out of the model's history. They stay in the
+        /// log and in the replay, so the user still sees what was asked.
+        #[serde(default, skip_serializing_if = "is_zero_usize")]
+        rollback: usize,
+    },
 }
 
 /// What happened to one model call, written when it ends, whichever way. A call that never ends
@@ -72,6 +87,19 @@ pub struct ReqRec {
     /// The HTTP status of the failure, when it had one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
+    /// Why the provider refused, when it did and said why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_details: Option<StopDetails>,
+    /// The model that served the call, when it was not the one asked for (a provider fallback or
+    /// reroute; a dated snapshot of the same model is not logged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<patchbay_llm::FallbackInfo>,
+}
+
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -105,6 +133,11 @@ pub fn effective(entries: &[Entry]) -> Vec<Entry> {
             Entry::Compacted { .. } => {
                 positions.clear();
                 positions.push(out.len());
+                out.push(e.clone());
+            }
+            Entry::Notice { rollback, .. } => {
+                // The messages stay in `out` for the replay, but no longer count as history.
+                positions.truncate(positions.len().saturating_sub(*rollback));
                 out.push(e.clone());
             }
             Entry::Truncate { len } => {
@@ -366,7 +399,33 @@ mod tests {
             retries: 0,
             error: Some(error.into()),
             status: None,
+            stop_details: None,
+            served_model: None,
+            fallback: None,
         }
+    }
+
+    #[test]
+    fn a_notice_rolls_back_the_model_history_but_stays_in_the_replay() {
+        let msg = |t: &str| Entry::Msg { m: Message::user(t) };
+        let notice = |rollback| Entry::Notice { kind: "refusal".into(), text: "no".into(), details: None, rollback };
+        let entries = vec![msg("a"), notice(1), msg("b"), notice(1), msg("c")];
+        let r = crate::session::restore(&entries);
+        assert_eq!(r.messages.iter().map(|m| m.text()).collect::<Vec<_>>(), ["c"]);
+        let shown: Vec<_> = effective(&entries).iter().flat_map(crate::session::entry_updates).map(|u| u["sessionUpdate"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(shown, ["user_message_chunk", "notice", "user_message_chunk", "notice", "user_message_chunk"]);
+        // A rewind to 0 after the rollbacks still counts only the live message.
+        let mut e = entries.clone();
+        e.push(Entry::Truncate { len: 0 });
+        assert!(crate::session::restore(&e).messages.is_empty());
+    }
+
+    #[test]
+    fn lines_without_the_new_fields_still_load() {
+        let old = r#"{"t":"req","at":1,"model":"m","outcome":"ok","stop":"refusal","total_ms":5}"#;
+        assert!(matches!(serde_json::from_str::<Entry>(old).unwrap(), Entry::Req(r) if r.stop_details.is_none()));
+        let n = r#"{"t":"notice","kind":"x","text":"y"}"#;
+        assert!(matches!(serde_json::from_str::<Entry>(n).unwrap(), Entry::Notice { rollback: 0, details: None, .. }));
     }
 
     #[test]

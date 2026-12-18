@@ -37,7 +37,17 @@
 # PATCHBAY_E2E_GRADLE_JVM_PROCESSORS (-XX:ActiveProcessorCount for gradle/kotlin JVMs via
 #   JAVA_TOOL_OPTIONS; unset = JVM default; forces a non-daemon Gradle invocation because a
 #   reused daemon started unthrottled ignores JAVA_TOOL_OPTIONS).
+# PATCHBAY_E2E_CARGO: the cargo to build the node with (cargo-slot.sh for the shared build slots; default cargo).
 # Throttle knobs are opt-in: leaving them unset keeps current behavior.
+#
+# Isolated mode (PATCHBAY_E2E_ISOLATE=1, pb-20261212-20): so checkouts/worktrees can run at the same time. Everything
+# is keyed by the checkout path: state in ~/.cache/patchbay-android-e2e/runs/<id> (unless PATCHBAY_E2E_DIR), an AVD
+# patchbay-e2e-<id> created on demand, loopback ports for the web UI, mesh, mock model and emulator console reserved
+# once (runs/*/ports; PATCHBAY_E2E_*_PORT still wins), the lock inside that state dir, and the node on the real HOME with a
+# private --data-dir (its keychain entries are scoped to that dir). adb is pinned to emulator-<console port>. status and
+# down find the same identity from the checkout. `down --emulator` and `test` (unless --keep) release only what this run
+# owns: its processes, its AVD, its ports file and its scoped keychain item; the node's data goes with that item.
+# Unset, nothing changes: one shared state dir, AVD and port set.
 set -euo pipefail
 # Run from a git hook (the local CI gate runs this at pre-push), git exports GIT_DIR and friends. Left
 # set, the git commands below that make the sample project would act on the hook's repository instead.
@@ -51,8 +61,20 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 top=$(pwd -P)
 helpers=$top/scripts/android-e2e
 
-E2E_DIR=${PATCHBAY_E2E_DIR:-$HOME/.cache/patchbay-android-e2e}
-AVD=${PATCHBAY_E2E_AVD:-patchbay-e2e}
+ISOLATE=${PATCHBAY_E2E_ISOLATE:-}
+[ "$ISOLATE" != 0 ] || ISOLATE=
+E2E_ROOT=$HOME/.cache/patchbay-android-e2e
+RUN_ID=
+if [ -n "$ISOLATE" ]; then
+    RUN_ID=$(printf '%s' "$top" | shasum -a 256 | cut -c1-8)
+    E2E_DIR=${PATCHBAY_E2E_DIR:-$E2E_ROOT/runs/$RUN_ID}
+    AVD=${PATCHBAY_E2E_AVD:-patchbay-e2e-$RUN_ID}
+else
+    E2E_DIR=${PATCHBAY_E2E_DIR:-$E2E_ROOT}
+    AVD=${PATCHBAY_E2E_AVD:-patchbay-e2e}
+fi
+EMU_PORT=
+ISOLATE_NONE=
 WEB_PORT=${PATCHBAY_E2E_WEB_PORT:-4431}
 MESH_PORT=${PATCHBAY_E2E_MESH_PORT:-41895}
 MOCK_PORT=${PATCHBAY_E2E_MOCK_PORT:-$(cat "$E2E_DIR/mock.port" 2>/dev/null || echo 8766)}
@@ -201,6 +223,8 @@ checks() {
         if ! grep -q "android-$EMU_API/$EMU_FLAVOR/$abi" "$avd_home/$AVD.avd/config.ini" 2>/dev/null; then
             note "AVD $AVD does not use $image_pkg; it may not match what this script tests"
         fi
+    elif [ -n "$ISOLATE" ]; then
+        note "AVD $AVD does not exist yet; this run creates it and deletes it at teardown"
     else
         miss "AVD $AVD: run setup --only avd"
     fi
@@ -325,9 +349,24 @@ source_id() {
     fi
 }
 
-stamp_write() { # name version
+stamp_write() { # name version [apk-file]: the APK's path and SHA-256 are the intended bytes (pb-20261212-19)
     ensure_state
     printf 'id=%s\nrepo=%s\nversion=%s\nat=%s\n' "$(source_id)" "$top" "$2" "$(date -u +%FT%TZ)" >"$E2E_DIR/stamp/$1"
+    if [ -n "${3:-}" ]; then printf 'apk=%s\nsha256=%s\n' "$3" "$(sha256_of "$3")" >>"$E2E_DIR/stamp/$1"; fi
+}
+sha256_of() { shasum -a 256 "$1" | cut -d' ' -f1; }
+
+# The APK this checkout's last build made, checked against the stamp: right checkout, file still the
+# built bytes. Sets APK_PATH and APK_SHA; dies when the output is stale or from another checkout.
+intended_apk() {
+    local stamped_repo
+    stamped_repo=$(stamp_get apk repo)
+    APK_PATH=$(stamp_get apk apk)
+    APK_SHA=$(stamp_get apk sha256)
+    [ -n "$APK_SHA" ] && [ -n "$APK_PATH" ] || die "no recorded APK digest; run: scripts/android-e2e.sh build apk"
+    [ "$stamped_repo" = "$top" ] || die "the APK was built from $stamped_repo, not this checkout ($top); run: scripts/android-e2e.sh build apk"
+    [ -f "$APK_PATH" ] || die "the built APK $APK_PATH is gone; run: scripts/android-e2e.sh build apk"
+    [ "$(sha256_of "$APK_PATH")" = "$APK_SHA" ] || die "$APK_PATH changed since it was built (stale output); run: scripts/android-e2e.sh build apk"
 }
 stamp_get() { sed -n "s/^$2=//p" "$E2E_DIR/stamp/$1" 2>/dev/null | head -n1 || true; }
 
@@ -376,12 +415,12 @@ build_apk() {
         (cd remote && ../node_modules/.bin/tauri android build --apk --debug --target "$tauri_target" --ci \
             --config '{"build":{"beforeBuildCommand":""}}')
     fi
-    stamp_write apk "$(node -p "require('./remote/src-tauri/tauri.conf.json').version")"
+    stamp_write apk "$(node -p "require('./remote/src-tauri/tauri.conf.json').version")" "$top/$(find_apk)"
 }
 
 build_node() {
     use_env
-    (cd src-tauri && cargo build --bin patchbayd --no-default-features --features web)
+    (cd src-tauri && ${PATCHBAY_E2E_CARGO:-cargo} build --bin patchbayd --no-default-features --features web)
     # The desktop UI the node serves; the same frontend as the desktop app.
     pnpm build
     stamp_write node "$(node -p "require('./package.json').version")"
@@ -485,7 +524,7 @@ mock_stop() {
 node_running() {
     local pid
     pid=$(cat "$E2E_DIR/node.pid" 2>/dev/null || true)
-    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && grep -q patchbayd < <(ps -p "$pid" -o command=)
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && grep -qF -- "--data-dir $E2E_DIR/node " < <(ps -p "$pid" -o command=)
 }
 
 node_start() {
@@ -507,14 +546,16 @@ node_start() {
     # A HOME with no login keychain: on macOS the node then cannot reach the user's keychain, so it
     # keeps its mesh secrets in its data folder instead of asking for a keychain login on every
     # run (a fresh debug build is a new app to the keychain, so "Always Allow" never sticks).
-    mkdir -p "$E2E_DIR/home"
-    detach "$E2E_DIR/logs/node.log" env HOME="$E2E_DIR/home" PATCHBAY_LOG="${PATCHBAY_LOG:-info}" \
+    # Isolated mode keeps the real HOME instead: the private --data-dir scopes its keychain entries, which teardown deletes.
+    local -a home_env=()
+    if [ -z "$ISOLATE" ]; then mkdir -p "$E2E_DIR/home"; home_env=(HOME="$E2E_DIR/home"); fi
+    detach "$E2E_DIR/logs/node.log" env ${home_env[@]+"${home_env[@]}"} PATCHBAY_LOG="${PATCHBAY_LOG:-info}" \
         "$bin" --data-dir "$E2E_DIR/node" --listen "127.0.0.1:$WEB_PORT" --ui-dir "$top/dist"
     echo $! >"$E2E_DIR/node.pid"
     wait_port "$WEB_PORT" 60 || { tail -n 20 "$E2E_DIR/logs/node.log" >&2; die "the node did not start"; }
 }
 node_stop() {
-    stop_pid "$(cat "$E2E_DIR/node.pid" 2>/dev/null || true)" patchbayd
+    stop_pid "$(cat "$E2E_DIR/node.pid" 2>/dev/null || true)" "--data-dir $E2E_DIR/node "
     rm -f "$E2E_DIR/node.pid"
 }
 
@@ -572,6 +613,7 @@ emulator_serials() { adb_bounded 30 devices | awk '/^emulator-[0-9]+[[:space:]]+
 emulator_serial() {
     local s
     for s in $(emulator_serials); do
+        [ -z "$EMU_PORT" ] || [ "$s" = "emulator-$EMU_PORT" ] || continue
         if [ "$(adb_bounded 30 -s "$s" emu avd name 2>/dev/null | head -n1 | tr -d '\r')" = "$AVD" ]; then printf '%s\n' "$s"; return 0; fi
     done
     return 1
@@ -585,7 +627,7 @@ emulator_start() { # headless cold
         [ -x "$sdk/emulator/emulator" ] || die "no emulator; run setup --only sdk"
         [ -d "$avd_home/$AVD.avd" ] || die "no AVD $AVD; run setup --only avd"
         ensure_state
-        args=(-avd "$AVD" -netdelay none -netspeed full -no-boot-anim)
+        args=(-avd "$AVD" ${EMU_PORT:+-port "$EMU_PORT"} -netdelay none -netspeed full -no-boot-anim)
         if [ -n "$EMULATOR_CORES" ]; then args+=(-cores "$EMULATOR_CORES"); fi
         # Headless runs are throwaway: saving a snapshot at exit costs ~12 s of qemu, which overlapped the next run's start.
         if [ "$1" = 1 ]; then args+=(-no-window -no-audio -gpu swiftshader_indirect -no-snapshot-save); fi
@@ -621,7 +663,8 @@ emulator_start() { # headless cold
 }
 # Is `pid` still the emulator we started (never a process that merely reuses the pid)?
 emulator_alive() { # pid
-    [ -n "$1" ] && kill -0 "$1" 2>/dev/null && grep -qE 'emulator|qemu' < <(ps -p "$1" -o command= 2>/dev/null)
+    [ -n "$1" ] && kill -0 "$1" 2>/dev/null && grep -qE 'emulator|qemu' < <(ps -p "$1" -o command= 2>/dev/null) &&
+        { [ -z "$ISOLATE" ] || grep -qE -- " -avd $AVD( |\$)" < <(ps -p "$1" -o command= 2>/dev/null); }
 }
 # pb-20261204-08: adb drops the serial well before qemu has exited (and written its snapshot), and a start right
 # after then raced the dying one under load. So also wait for the process itself, up to PATCHBAY_E2E_EMULATOR_EXIT_WAIT
@@ -664,7 +707,7 @@ cmd_emulator() {
     done
     use_env
     case "$act" in
-        start) emulator_start "$headless" "$cold" ;;
+        start) isolate_avd; emulator_start "$headless" "$cold" ;;
         stop) emulator_stop ;;
         *) die "emulator: start or stop" ;;
     esac
@@ -672,14 +715,34 @@ cmd_emulator() {
 
 # ---- the phone ----
 
+# Do the installed bytes equal the intended APK ($APK_SHA)? Reads the selected serial only. Prints one of
+# match | differs | missing | unreadable; an adb or pull failure is unreadable, never a match.
+apk_state() {
+    local out path tmp rc=0
+    out=$(adb_bounded 30 shell pm path "$APP_ID" 2>/dev/null) || rc=$?
+    [ "$rc" = 0 ] || { echo unreadable; return; }
+    path=$(printf '%s\n' "$out" | tr -d '\r' | sed -n 's/^package://p' | head -n1)
+    [ -n "$path" ] || { echo missing; return; }
+    tmp=$(mktemp "${TMPDIR:-/tmp}/pb-e2e-installed.XXXXXX")
+    if adb_bounded 120 pull "$path" "$tmp" >/dev/null 2>&1 && [ -s "$tmp" ]; then
+        if [ "$(sha256_of "$tmp")" = "$APK_SHA" ]; then echo match; else echo differs; fi
+    else
+        echo unreadable
+    fi
+    rm -f "$tmp"
+}
+
 cmd_install() {
     local fresh=${1:-}
-    local apk
+    local apk state
     use_env
     use_serial
-    apk=$(find_apk) || die "no debug APK; run: scripts/android-e2e.sh build apk"
-    say "installing $apk (built from $(stamp_get apk id))"
+    intended_apk
+    apk=$APK_PATH
+    say "installing $apk (built from $(stamp_get apk id), sha256 $APK_SHA)"
     adb install -r -d -g "$apk" >/dev/null || die "install failed; if the signature differs from a build made elsewhere, run: adb uninstall $APP_ID"
+    state=$(apk_state)
+    [ "$state" = match ] || die "installed APK is $state after install (expected sha256 $APK_SHA)"
     adb shell am force-stop "$APP_ID"
     if [ "$fresh" = --fresh ]; then adb shell pm clear "$APP_ID" >/dev/null; fi
 }
@@ -773,11 +836,15 @@ cmd_up() {
     mock_start
     node_start
     node_seed
+    isolate_avd
     emulator_start "$headless" "$cold"
-    if [ "$build" = 1 ] || ! grep -q "$APP_ID" < <(adb shell pm list packages "$APP_ID"); then
+    # Package presence proves nothing (pb-20261212-19): compare the installed bytes with the built APK.
+    intended_apk
+    if [ "$build" = 1 ] || [ "$(apk_state)" != match ]; then
         if [ "$fresh" = 1 ]; then cmd_install --fresh; else cmd_install; fi
-    elif [ "$fresh" = 1 ]; then
-        adb shell pm clear "$APP_ID" >/dev/null
+    else
+        say "installed APK already matches sha256 $APK_SHA; reusing it"
+        if [ "$fresh" = 1 ]; then adb shell pm clear "$APP_ID" >/dev/null; fi
     fi
     cmd_join
     cmd_verify
@@ -831,6 +898,8 @@ cmd_status() {
     local serial token apk_id node_id installed
     ensure_state
     printf 'Checkout     %s (%s)\n' "$top" "$(source_id)"
+    if [ -n "${ISOLATE_NONE:-}" ]; then printf 'Isolated run %s: none started yet (state %s)\n' "$RUN_ID" "$E2E_DIR"; return 0; fi
+    [ -z "$ISOLATE" ] || printf 'Isolated run %s: state %s, AVD %s, web %s, mesh %s, mock %s, emulator %s\n' "$RUN_ID" "$E2E_DIR" "$AVD" "$WEB_PORT" "$MESH_PORT" "$MOCK_PORT" "${EMU_PORT:-unreserved}"
     apk_id=$(stamp_get apk id)
     node_id=$(stamp_get node id)
     printf 'APK built    %s\n' "${apk_id:-never}${apk_id:+ at $(stamp_get apk at)}"
@@ -852,6 +921,10 @@ cmd_status() {
         if serial=$(emulator_serial 2>/dev/null); then
             installed=$(adb -s "$serial" shell dumpsys package "$APP_ID" 2>/dev/null | sed -n 's/.*versionName=//p' | head -n1 | tr -d '\r' || true)
             printf 'Emulator     %s running as %s, app %s\n' "$AVD" "$serial" "${installed:-not installed}"
+            if [ -n "$(stamp_get apk sha256)" ]; then
+                APK_SHA=$(stamp_get apk sha256)
+                printf 'Installed    %s (APK digest %s; read-only check)\n' "$(ANDROID_SERIAL=$serial apk_state)" "$APK_SHA"
+            fi
         else
             printf 'Emulator     %s not running\n' "$AVD"
         fi
@@ -864,25 +937,32 @@ cmd_down() {
     if [ "${1:-}" = --emulator ]; then
         use_env
         emulator_stop
+        isolate_release
     fi
-    say "stopped. The mesh, chat and session are kept in $E2E_DIR/node; up --fresh starts over."
+    if [ -n "$ISOLATE" ] && [ "${1:-}" = --emulator ]; then say "stopped; this isolated run's AVD, node data and scoped keychain item are released."
+    else say "stopped. The mesh, chat and session are kept in $E2E_DIR/node; up --fresh starts over."; fi
 }
 
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
 
 # One run at a time: every command that touches $E2E_DIR state or the emulator takes this lock, because two
-# runs wipe each other's seed.json (pb-20261107-24) and the e2e is load-sensitive anyway. mkdir is atomic and
+# runs wipe each other's seed.json (pb-20261107-24) and the e2e is load-sensitive anyway. mkdir(2) is atomic and
 # portable (macOS has no flock). Interactive runs fail fast; from the pre-push gate (a git hook) or with
 # PATCHBAY_E2E_LOCK_WAIT=<seconds> the run queues, naming the holder once and then every 60s, and dies at the deadline.
 # A lock whose pid is dead is stale: it is renamed away (one contender wins the rename) before the retry.
-E2E_LOCK=$E2E_DIR/lock # script-level so the EXIT trap can still see it
+E2E_LOCK=$E2E_DIR/lock
+# Create a directory as a lock: succeeds only for the caller whose mkdir(2) made it. Not mkdir(1): uutils mkdir
+# 0.10.0 (/usr/bin/mkdir on Ubuntu 26.04, the GitHub runner image) reports success to a racer that lost to another
+# mkdir of the same path (fixed in uutils 0.11.0), so two runs held the alloc lock at once and reserved the same
+# ports in CI. perl's mkdir is the system call itself, and perl is already required.
+mkdir_excl() { perl -e 'mkdir(shift) or exit 1' "$1"; } # script-level so the EXIT trap can still see it
 take_lock() {
     local holder lock=$E2E_LOCK wait=${PATCHBAY_E2E_LOCK_WAIT:-${from_hook:+1800}} deadline next=0 stale
     wait=${wait:-0}
     [[ $wait =~ ^[0-9]+$ ]] || die "PATCHBAY_E2E_LOCK_WAIT must be whole seconds, got: $wait"
     deadline=$((SECONDS + wait))
     mkdir -p "$E2E_DIR"
-    until mkdir "$lock" 2>/dev/null; do
+    until mkdir_excl "$lock" 2>/dev/null; do
         holder=$(cat "$lock/pid" 2>/dev/null || true)
         if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
             stale=$lock.stale.$$
@@ -906,11 +986,148 @@ take_lock() {
     trap 'rm -rf "$E2E_LOCK"' EXIT
 }
 
+# ---- isolated runs (PATCHBAY_E2E_ISOLATE=1) ----
+
+# The ports other isolated runs have reserved, one per line.
+# Each run mirrors its ports file into $E2E_ROOT/reserved/<id>, so a run with a custom PATCHBAY_E2E_DIR is seen too.
+reserved_ports() { cat "$E2E_ROOT"/reserved/* 2>/dev/null | sed -n 's/^[a-z]*=//p'; }
+port_taken() { # port: reserved by another run, or listening now
+    grep -qx "$1" < <(reserved_ports) || [ -n "$(listening_pid "$1")" ]
+}
+pick_port() { # loopback port the OS says is free, not reserved, not a well-known Patchbay port
+    local p
+    while :; do
+        p=$(perl -MIO::Socket::INET -e 'print IO::Socket::INET->new(Listen => 1, LocalAddr => "127.0.0.1", LocalPort => 0)->sockport') || die "no free port"
+        case "$p" in 4420 | 8765 | 41890 | 55[5-9][0-9] | 56[0-8][0-9]) continue ;; esac
+        port_taken "$p" || { printf '%s\n' "$p"; return; }
+    done
+}
+pick_emu_port() { # even console port; the emulator also takes +1 for adb
+    local p
+    for ((p = 5554; p <= 5680; p += 2)); do
+        port_taken "$p" || port_taken $((p + 1)) || { printf '%s\n' "$p"; return; }
+    done
+    die "no free emulator console port in 5554-5680"
+}
+
+# Mirror a ports file into the registry. Atomically (copy to a dot file, which reserved_ports' glob skips, then
+# rename): cp truncates the entry in place, and a run reserving at that moment read it empty and took the same
+# emulator console port (the only port picked deterministically, so the one that collided in CI).
+register_ports() { # ports file
+    local t=$E2E_ROOT/reserved/.$RUN_ID.$$
+    cp "$1" "$t" && mv -f "$t" "$E2E_ROOT/reserved/$RUN_ID"
+}
+
+# Reserve this run's ports once (under a short global lock so two runs never pick the same one), then reload them
+# on every later command, so status and down address the same run. An explicit PATCHBAY_E2E_*_PORT wins.
+isolate_init() { # command
+    local f=$E2E_DIR/ports lk=$E2E_ROOT/alloc.lock i=0 holder w m mp e wait=${PATCHBAY_E2E_ALLOC_WAIT:-60} p
+    mkdir -p "$E2E_ROOT/reserved"
+    if [ -s "$E2E_DIR/identity" ] && [ "$(sed -n 's/^checkout=//p' "$E2E_DIR/identity")" != "$top" ]; then
+        die "state $E2E_DIR belongs to $(sed -n 's/^checkout=//p' "$E2E_DIR/identity"), not $top; refusing to share it"
+    fi
+    if [ ! -s "$f" ]; then
+        # Nothing reserved yet: these commands must not reserve, and must not fall back to the shared ports.
+        case "$1" in status | logs | down) ISOLATE_NONE=1; return 0 ;; esac
+        mkdir -p "$E2E_DIR"
+        # The lock records its owner; one whose owner is gone (killed or died while picking) is taken over.
+        until mkdir_excl "$lk" 2>/dev/null; do
+            holder=$(cat "$lk/pid" 2>/dev/null || true)
+            # A lock whose pid file is still empty may belong to a run that just took it and has not
+            # written its pid yet, so reap it only once it is old: the wait counter cannot say that,
+            # it counts every wait of this process, and after a long wait it would delete a fresh
+            # owner's lock and let two runs reserve ports at once (seen as duplicate ports in CI).
+            # -1 once the lock is gone (its owner released it since mkdir failed): retry at once. Read as an age, a
+            # missing lock looked decades old and was "reaped", deleting a lock another run had just taken.
+            age=$(perl -e 'my @s = stat($ARGV[0]); print @s ? time - $s[9] : -1' "$lk" 2>/dev/null || echo 0)
+            [ "$age" -ge 0 ] || continue
+            if { [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; } || { [ -z "$holder" ] && [ "$age" -ge 10 ]; }; then
+                # Only one reaper at a time (a second mkdir lock), and the owner is read again under it: a lock that a live
+                # run took in the meantime is left alone. Renaming it away and back, as take_lock does, leaves a gap in which
+                # a third run takes the lock and the live run's lock is lost.
+                if mkdir_excl "$lk.reap" 2>/dev/null; then
+                    printf '%s\n' "$$" >"$lk.reap/pid"
+                    w=$(cat "$lk/pid" 2>/dev/null || true)
+                    # An empty owner is checked for age again: the old lock may have gone and a fresh one, not yet
+                    # stamped with its pid, taken its place.
+                    if [ -z "$holder" ]; then
+                        age=$(perl -e 'my @s = stat($ARGV[0]); print @s ? time - $s[9] : -1' "$lk" 2>/dev/null || echo 0)
+                        [ "$age" -ge 10 ] || w=-
+                    fi
+                    if [ "$w" = "$holder" ]; then rm -rf "$lk"; fi
+                    rm -rf "$lk.reap"
+                else
+                    # a reaper killed mid-way leaves its lock behind: clear it once its owner is gone
+                    w=$(cat "$lk.reap/pid" 2>/dev/null || true)
+                    if [ -n "$w" ] && ! kill -0 "$w" 2>/dev/null; then rm -rf "$lk.reap"; fi
+                    reap_waits=$((${reap_waits:-0} + 1))
+                    [ "$reap_waits" -lt 300 ] || die "cannot clear $lk.reap (a run reaping the stale lock is stuck)"
+                    sleep 0.2
+                fi
+                continue
+            fi
+            i=$((i + 1))
+            [ "$i" -lt "$wait" ] || die "cannot take $lk (held by pid ${holder:-unknown}, another run reserving ports)"
+            sleep 1
+        done
+        printf '%s\n' "$$" >"$lk/pid"
+        # Another command for this checkout (build + up) may have reserved while we waited for the lock: keep its ports.
+        if [ ! -s "$f" ]; then
+            w=$(pick_port); printf 'web=%s\n' "$w" >"$f.new"
+            m=$(pick_port); while [ "$m" = "$w" ]; do m=$(pick_port); done
+            mp=$(pick_port); while [ "$mp" = "$w" ] || [ "$mp" = "$m" ]; do mp=$(pick_port); done
+            e=$(pick_emu_port)
+            printf 'mesh=%s\nmock=%s\nemu=%s\n' "$m" "$mp" "$e" >>"$f.new"
+            register_ports "$f.new"
+            mv "$f.new" "$f"
+        fi
+        rm -rf "$lk"
+    fi
+    register_ports "$f"
+    printf 'checkout=%s\navd=%s\nid=%s\n' "$top" "$AVD" "$RUN_ID" >"$E2E_DIR/identity"
+    [ -n "${PATCHBAY_E2E_WEB_PORT:-}" ] || WEB_PORT=$(sed -n 's/^web=//p' "$f")
+    [ -n "${PATCHBAY_E2E_MESH_PORT:-}" ] || MESH_PORT=$(sed -n 's/^mesh=//p' "$f")
+    [ -n "${PATCHBAY_E2E_MOCK_PORT:-}" ] || [ -s "$E2E_DIR/mock.port" ] || MOCK_PORT=$(sed -n 's/^mock=//p' "$f")
+    EMU_PORT=$(sed -n 's/^emu=//p' "$f")
+    # The ports the live app and the scratch rig own (4420, 8765, 41890) are never this run's, even when asked for.
+    for p in "$WEB_PORT" "$MESH_PORT" "$MOCK_PORT"; do
+        case "$p" in 4420 | 8765 | 41890) die "isolated runs never use port $p (the live app's); choose another PATCHBAY_E2E_*_PORT" ;; esac
+    done
+}
+
+# The per-run AVD, made on demand; the marker says it is ours to delete.
+isolate_avd() {
+    [ -n "$ISOLATE" ] || return 0
+    [ -d "$avd_home/$AVD.avd" ] && return 0
+    # Marker first: an interrupted creation leaves a half AVD that teardown then deletes (release checks the marker).
+    : >"$E2E_DIR/avd.owned"
+    setup_avd
+}
+
+# Full teardown of an isolated run, after its processes are stopped: only what it owns.
+isolate_release() {
+    [ -n "$ISOLATE" ] || return 0
+    if [ -f "$E2E_DIR/avd.owned" ]; then
+        if [ -d "$avd_home/$AVD.avd" ]; then
+            avdmanager delete avd --name "$AVD" >/dev/null 2>&1 || rm -rf "$avd_home/$AVD.avd" "$avd_home/$AVD.ini"
+        fi
+        if [ -d "$avd_home/$AVD.avd" ]; then warn "could not delete AVD $AVD"; else rm -f "$E2E_DIR/avd.owned"; fi
+    fi
+    # The node's keychain items are scoped to its data dir (mesh::keys); without them that dir is unusable, so both go.
+    if [ "$os" = mac ] && [ -d "$E2E_DIR/node" ]; then
+        python3 -c 'import sys;sys.path.insert(0,sys.argv[1]);import scratch_rig as r;print("keychain released:",r.delete_scoped_keychain(r.scope_tag(sys.argv[2])))' "$top/scripts" "$E2E_DIR/node" ||
+            warn "could not release the scoped keychain item for $E2E_DIR/node"
+    fi
+    rm -rf "$E2E_DIR/node" "$E2E_DIR/ports" "$E2E_DIR/mock.port" "$E2E_DIR/identity" "$E2E_ROOT/reserved/$RUN_ID"
+}
+
 # Sourced (scripts/android-e2e-teardown.selftest.sh), not run: stop after the function definitions.
 if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 cmd=${1:-help}
 [ $# -gt 0 ] && shift
 
+[ -z "$ISOLATE" ] || case "$cmd" in doctor | help | -h | --help) ;; *) isolate_init "$cmd" ;; esac
+if [ -n "${ISOLATE_NONE:-}" ]; then case "$cmd" in down | logs) say "no isolated run for $top yet; nothing to do"; exit 0 ;; esac; fi
 case "$cmd" in doctor | status | logs | help | -h | --help) ;; *) take_lock "$@" ;; esac
 case "$cmd" in
     doctor) cmd_doctor ;;

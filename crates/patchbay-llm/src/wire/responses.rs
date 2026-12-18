@@ -246,11 +246,14 @@ impl Parser for ResponsesParser {
                 None => StopReason::EndTurn,
             }
         };
+        let stop_details = (stop == StopReason::Refusal).then(|| StopDetails { category: Some("content_filter".into()), ..Default::default() });
         Ok(Response {
             message: Message { role: Role::Assistant, parts: self.parts },
             usage: self.usage,
             stop,
+            stop_details,
             model: self.model,
+            fallback: None,
             plan: None,
         })
     }

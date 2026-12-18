@@ -1016,9 +1016,9 @@ impl SessionActivity {
                 }
                 _ => false,
             },
-            CodeEvent::PromptDone { stop_reason } => {
+            CodeEvent::PromptDone { stop_reason, .. } => {
                 self.close_streaming();
-                let is_error = stop_reason.as_str() == Some("error");
+                let is_error = matches!(stop_reason.as_str(), Some("error" | "refusal"));
                 let is_fail = is_error || matches!(stop_reason.as_str(), Some("cancelled" | "canceled"));
                 let tool_kind = if is_fail { ActivityKind::ToolFailed } else { ActivityKind::ToolDone };
                 let mut changed = self.finish_active_tools(tool_kind, now_ms);
@@ -2728,7 +2728,7 @@ mod tests {
         // Finish turn cleanly: state becomes done, no active_tool/tool_running, preview preserved.
         crate::on_code_event(
             &s,
-            Envelope { code_session_id: sess.id.clone(), event: CodeEvent::PromptDone { stop_reason: json!("end_turn") } },
+            Envelope { code_session_id: sess.id.clone(), event: CodeEvent::PromptDone { stop_reason: json!("end_turn"), stop_details: None } },
         );
         let env = envelope(&s, DAEMON).unwrap();
         assert_eq!(env["sessions"][0]["state"], "done");
@@ -2736,6 +2736,46 @@ mod tests {
         assert!(p.get("active_tool").is_none());
         assert_eq!(p["last_tool"], "cargo test");
         assert_eq!(p["last_message_text"], "Added SSE streaming!");
+
+        s.db.release_files();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refused_turn_is_not_done_and_fails_its_active_tool() {
+        use crate::code::acp::{CodeEvent, Delivery, Envelope};
+        let (s, dir) = state();
+        let sess = s
+            .db
+            .create_code_session(std::env::temp_dir().to_str().unwrap(), None, "claude", "default")
+            .unwrap();
+        let _agent_rx = s.code.attach_test_agent(&sess.id);
+        let send = |event| crate::on_code_event(&s, Envelope { code_session_id: sess.id.clone(), event });
+        send(CodeEvent::UserPrompt {
+            prompt_id: "p1".into(),
+            text: "Do it".into(),
+            origin: "human".into(),
+            attachments: Value::Null,
+            delivery: Delivery::Sent,
+        });
+        send(CodeEvent::Update {
+            update: json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc1",
+                "title": "cargo test",
+                "kind": "execute",
+                "status": "in_progress"
+            }),
+        });
+        send(CodeEvent::PromptDone { stop_reason: json!("refusal"), stop_details: None });
+        let env = envelope(&s, DAEMON).unwrap();
+        let st = &env["sessions"][0];
+        assert_ne!(st["state"], "done", "a refusal must not read as a clean finish");
+        let p = &st["activity_preview"];
+        assert!(p.get("active_tool").is_none());
+        let recent = p["recent"].as_array().unwrap();
+        assert!(recent.iter().any(|r| r["kind"] == "error"), "an error activity is recorded");
+        assert!(recent.iter().all(|r| r["kind"] != "tool_running"));
 
         s.db.release_files();
         let _ = std::fs::remove_dir_all(&dir);

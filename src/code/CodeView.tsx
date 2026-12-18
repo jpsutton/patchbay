@@ -39,6 +39,7 @@ import { FileLinkContext } from "../components/FileLink";
 import { EditMessage } from "../components/EditMessage";
 import { UsageBar, fmtTokens } from "../components/UsageBar";
 import { sessionModel, sessionModelRef } from "../components/SessionUsage";
+import { servedChipTitle } from "../lib/routing";
 import { coldCacheExpiredAt, isCacheCommand } from "./coldCache";
 import { modelsByProvider } from "../lib/modelGroups";
 import { agentMessageBody, isAgentOrigin, isScheduledOrigin, parseAgentMessageLabel, scheduledTaskId } from "../lib/agentMessage";
@@ -76,6 +77,8 @@ import { liveCursorNow, takeLiveProse, takeLiveQuestions, type LiveCursor, type 
 import { HeaderButton } from "../components/HeaderButton";
 import { useDragRegion, WindowControls } from "../components/WindowControls";
 import { isRemoteApp, uuid } from "../lib/platform";
+import { promptRename, sessionActions } from "../lib/itemActions";
+import { headerMenuParams } from "../lib/sessionMenuParams";
 import {
   ActivityIcon,
   AgentBadgeIcon,
@@ -109,16 +112,25 @@ import { Dot } from "../components/Dot";
 
 /**
  * Start a Code session in `dir` with `agent`, or the default agent from Settings; with `host`,
- * in that computer's folder `dir`.
+ * in that computer's folder `dir`. With `role`, label it and send the role's text as its first message
+ * (the role's own model applies on agents that use Patchbay's models).
  */
-export async function newSessionIn(dir: string, agent?: AgentId, host?: string | null) {
+export async function newSessionIn(dir: string, agent?: AgentId, host?: string | null, role?: LibraryRole) {
   const st = useStore.getState();
   try {
     // Another computer starts its own default agent: this one's may not be installed there.
-    const s = await api.createCodeSession(dir, st.defaultModelRef, agent ?? (host ? undefined : st.prefs.defaultAgent), host);
+    const useAgent = agent ?? (host ? undefined : st.prefs.defaultAgent);
+    const model = role?.modelRef && useAgent && usesPatchbayModels(useAgent) ? role.modelRef : st.defaultModelRef;
+    const s = await api.createCodeSession(dir, model, useAgent, host);
     // A new session is an explicit start: opening a stopped session starts nothing (pb-20261117-08),
     // and without a running agent the composer's model and option chips stay empty until a restart.
     await api.codeStart(s.id).catch((e) => st.setToast(`The session was made but its agent did not start: ${errorText(e)}`));
+    // The session exists either way; a failed first message leaves it with its role.
+    if (role) {
+      await api
+        .applySessionRole(s.id, role.id, null)
+        .catch((e) => st.setToast(`The session was made but its role's first message was not sent: ${errorText(e)}`));
+    }
     await st.refreshCodeSessions();
     st.setMode("code");
     st.selectCodeSession(s.id);
@@ -752,6 +764,8 @@ const EntryView = memo(function EntryView({
       return <CodeErrorEntry text={e.text} onCompact={onCompact} onRewind={onRewind} />;
     case "info":
       return <div className="text-center text-[12px] text-faint">{e.text}</div>;
+    case "notice":
+      return <NoticeEntry kind={e.noticeKind} text={e.text} recommendedModel={e.recommendedModel} />;
     case "harness":
       return <HarnessEntry text={e.text} />;
     case "cancelled":
@@ -764,6 +778,22 @@ const EntryView = memo(function EntryView({
       return null;
   }
 });
+
+/** A notice from the agent (a provider refusal, say). The text is server-influenced: plain text only. */
+function NoticeEntry({ kind, text, recommendedModel }: { kind: string; text: string; recommendedModel?: string }) {
+  const refusal = kind === "refusal";
+  return (
+    <div role="status" className={`mx-auto max-w-[44rem] rounded border px-3 py-2 text-[12px] ${refusal ? "border-warn text-fg" : "border-line text-faint"}`}>
+      <div>{text}</div>
+      {refusal && (
+        <div className="mt-1 text-faint">
+          {recommendedModel ? `The provider suggests ${recommendedModel}. ` : ""}
+          Your request was not added to the conversation. Edit it and send again, or switch model in the header first.
+        </div>
+      )}
+    </div>
+  );
+}
 
 /** Under a reply that ended with a tool call the model wrote as text: it did not run. Retry asks for a real call. */
 function TextToolCallNotice({ onRetry }: { onRetry?: () => void }) {
@@ -1149,6 +1179,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
   const [moving, setMoving] = useState<"move" | "takeOver" | null>(null);
   /** The header's "more" menu in a narrow pane: where it opens, when it's open. */
   const [more, setMore] = useState<{ x: number; y: number } | null>(null);
+  // Right-click on the title: the left-pane row's menu (sessionActions), at the pointer.
+  const [titleMenu, setTitleMenu] = useState<{ x: number; y: number } | null>(null);
   const moreRef = useRef<HTMLDivElement>(null);
   const headerRef = useRef<HTMLElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -1185,7 +1217,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
     sticky.pin();
     if (!activeId) return;
     const cur = useStore.getState().code[activeId];
-    if (cur && cur.status !== "idle") return;
+    // A placeholder holds only the live events this window heard: attach for the whole view.
+    if (cur && cur.status !== "idle" && !cur.placeholder) return;
     const sess = useStore.getState().codeSessions.find((x) => x.id === activeId);
     // Until the mesh state is known, a session might be running on another computer.
     if (sess?.hostNode && !meshLoaded && !remote) return;
@@ -1206,7 +1239,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
       // composer disabled until the user restarted the agent. Attach rather than start: it
       // replays `ready` and what the turn has done so far, and a start would end the turn.
       const now = useStore.getState().code[activeId];
-      if (!now || now.status === "idle") attach(activeId);
+      if (!now || now.status === "idle" || now.placeholder) attach(activeId);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeId, meshLoaded]);
@@ -2129,6 +2162,10 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
           {...drag}
           className="mx-2.5 flex min-w-0 flex-1 items-baseline gap-2.5"
           style={split && level < 3 ? { minWidth: "10rem" } : undefined}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setTitleMenu({ x: e.clientX, y: e.clientY });
+          }}
         >
           <h1 {...drag} className="shrink truncate text-[15px] font-medium" style={{ minWidth: "4rem" }} title={level >= 2 ? `${session.title}\n${session.cwd}` : undefined}>
             {session.title}
@@ -2265,6 +2302,26 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
         </div>
       )}
       {more && <ContextMenu x={more.x} y={more.y} title="More" actions={moreActions} onClose={() => setMore(null)} />}
+      {titleMenu && (
+        <ContextMenu
+          x={titleMenu.x}
+          y={titleMenu.y}
+          title={session.title}
+          actions={sessionActions(session, {
+            rename: () => {
+              promptRename(session.title)
+                .then(async (t) => {
+                  if (!t) return;
+                  await api.updateCodeSession(session.id, { title: t });
+                  await refreshCodeSessions();
+                })
+                .catch((e) => setToast(errorText(e)));
+            },
+            ...headerMenuParams({ remote: isRemoteApp(), host, status, busy: !!s?.busy, teamRole }),
+          })}
+          onClose={() => setTitleMenu(null)}
+        />
+      )}
 
       <div className="relative flex min-h-0 flex-1">
         <div className="flex min-w-0 flex-1 flex-col">
@@ -2511,6 +2568,14 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
                     </ChipText>
                   )
                 )}
+                {s?.usage?.servedModel && (
+                  <span
+                    className="max-w-48 truncate font-mono text-[11px] text-warn"
+                    title={servedChipTitle(s.usage.servedModel, s.usage.fallback)}
+                  >
+                    → {s.usage.servedModel}
+                  </span>
+                )}
                 {configOptions
                   .filter((o) => o.category === "thought_level")
                   .map((o) => (
@@ -2544,6 +2609,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
               contextTokens={s?.usage?.contextTokens ?? null}
               contextWindow={s?.usage?.contextWindow ?? model?.contextWindow ?? null}
               autoCompactPercent={s?.usage?.autoCompactPercent ?? null}
+              servedModel={s?.usage?.servedModel}
               estimatedCostUsd={s?.usage ? estimateCost(s.usage.totals, model?.params.pricing) : null}
               cache={s?.usage?.cache ?? null}
               onConfigureWindow={() => useStore.getState().setSettingsOpen(true)}

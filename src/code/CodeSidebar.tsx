@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { AGENT_LABELS, api, type AgentInfo, type CodeSession } from "../lib/ipc";
+import { AGENT_LABELS, api, type AgentInfo, type CodeSession, type LibraryRole } from "../lib/ipc";
 import { memberName, remoteHost, useStore } from "../lib/store";
 import { ArchivedToggle, SectionLabel, SidebarItem } from "../components/SidebarItem";
 import { archiveSessions, sessionActions, toggleSessionArchive } from "../lib/itemActions";
+import { folderActions } from "../lib/folderActions";
 import { fmtShort, matchesQuery } from "../lib/format";
 import { isRemoteApp, isWeb } from "../lib/platform";
 import { ChevronRightIcon, GripVerticalIcon, PlusIcon } from "../components/icons";
@@ -129,6 +130,7 @@ export function CodeSidebar() {
     y: number;
     group: Group;
     agents: AgentInfo[];
+    roles: LibraryRole[];
   } | null>(null);
   /** Right-click on a folder or group header: what to do with it. `key` is its layout key. */
   const [menu, setMenu] = useState<{ x: number; y: number; key: string } | null>(null);
@@ -671,8 +673,8 @@ export function CodeSidebar() {
               e.preventDefault();
               e.stopPropagation();
               const at = { x: e.clientX, y: e.clientY, group: g };
-              installedAgents(g.host).then((agents) =>
-                setAgentMenu({ ...at, agents: agents.filter((a) => a.available) }),
+              Promise.all([installedAgents(g.host), api.listLibraryRoles().catch(() => [] as LibraryRole[])]).then(
+                ([agents, roles]) => setAgentMenu({ ...at, agents: agents.filter((a) => a.available), roles }),
               );
             }}
             title={
@@ -912,13 +914,16 @@ export function CodeSidebar() {
           x={agentMenu.x}
           y={agentMenu.y}
           title={`New session in ${agentMenu.group.cwd}`}
-          actions={agentMenu.agents.map((a) => ({
-            label: `New ${a.label} session${a.id === prefs.defaultAgent ? " (default)" : ""}`,
-            onSelect: () => {
+          actions={folderActions({
+            agents: agentMenu.agents,
+            roles: agentMenu.roles,
+            defaultAgent: prefs.defaultAgent,
+            isRemote: !!agentMenu.group.host,
+            start: (agent, role) => {
               if (collapsed.has(agentMenu.group.key)) toggle(agentMenu.group.key);
-              newSessionIn(agentMenu.group.cwd, a.id, agentMenu.group.host);
+              newSessionIn(agentMenu.group.cwd, agent, agentMenu.group.host, role);
             },
-          }))}
+          })}
           onClose={() => setAgentMenu(null)}
         />
       )}

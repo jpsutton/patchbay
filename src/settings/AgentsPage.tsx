@@ -248,7 +248,7 @@ function PatchbayModelSettings() {
           )}
         </div>
       </Row>
-      <Row label="Auto-compact at (%)" hint="Default for models without their own setting. Blank = 85.">
+      <Row label="Auto-compact at (%)" hint="Default for models without their own setting. Blank = 85. The cap below applies as well, whichever is lower.">
         <Deferred
           value={prefs.autoCompactPercent == null ? "" : String(prefs.autoCompactPercent)}
           placeholder="85"

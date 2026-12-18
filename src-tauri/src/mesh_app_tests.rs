@@ -229,7 +229,7 @@ async fn move_take_over_and_orphaned_work_body() {
     std::fs::write(proj_b.join("app.txt"), "v3 from bravo\n").unwrap();
     code_sink(&b.state)(code::acp::Envelope {
         code_session_id: s.id.clone(),
-        event: code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn") },
+        event: code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn"), stop_details: None },
     });
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(!a.dir.join("mesh").join("mirrors").exists());
@@ -2029,13 +2029,26 @@ async fn an_observer_record_is_never_synced_to_a_downgraded_member_over_an_open_
     until("join request", 10, || !a.state.mesh.status()["pending"].as_array().unwrap().is_empty()).await;
     a.state.mesh.approve(&cn).await.unwrap();
     until("C is a member", 10, || c.state.mesh.is_member()).await;
-    // B and C come back on the ports the others already know.
+    // B and C come back on the ports the others already know. B and C learn each other's address only now, from
+    // A's link report, which names a peer's address only if its Hello to A carried its listening port. Restarted
+    // with `set_config` alone, a node dialed A while its old listener still held the port (EADDRINUSE for about
+    // 250 ms in CI), so its Hello had no port: B and C then met only through A, and once A stopped neither could
+    // dial the other ("C accepts the downgraded B" timed out). So each node starts again only once its port is free.
     for n in [&a, &b, &c] {
         let port = n.state.mesh.bound_port().unwrap();
+        n.state.mesh.stop();
+        let t0 = std::time::Instant::now();
+        while std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+            assert!(t0.elapsed() < Duration::from_secs(10), "port {port} was never released");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         n.state.mesh.set_config(None, Some(&format!("127.0.0.1:{port}")), None).unwrap();
+        n.state.mesh.start();
+        until("the listener is back on its port", 10, || n.state.mesh.bound_port() == Some(port)).await;
     }
     until("A sees B and C", 30, || a.state.mesh.connected(&bn) && a.state.mesh.connected(&cn)).await;
-    until("B and C see each other", 30, || b.state.mesh.connected(&cn)).await;
+    // Directly, not only through A: B and C must hold each other's address before A goes offline below.
+    until("B and C see each other directly", 30, || b.state.mesh.connected_directly(&cn) && c.state.mesh.connected_directly(&bn)).await;
     // B and C go offline; A admits an observer (both reported support while they were connected).
     c.state.mesh.stop();
     b.state.mesh.stop();
@@ -2186,7 +2199,7 @@ async fn phone_joins_follows_resumes_and_switches_gateway() {
     a.state.mesh.drop_remote(&pid);
     emit(&a, &s.id, chunk(" wor"));
     emit(&a, &s.id, chunk("ld"));
-    emit(&a, &s.id, code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn") });
+    emit(&a, &s.id, code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn"), stop_details: None });
     until("phone back online", 15, || p.client.status()["phase"] == "online" && p.client.status()["gateway"].is_string()).await;
     until("missed events caught up", 10, || p.count(|n, e| n == code::acp::EVENT && e["event"]["type"] == "promptDone") == 1).await;
     // Resumed with its ticket, and the missed chunks came merged, with no snapshot needed.
@@ -2332,6 +2345,66 @@ async fn snapshot_takes_the_hosts_record_when_the_gateway_missed_the_turn() {
         .any(|e| e["update"]["content"]["text"] == "before B");
     assert!(has, "{snap}");
     assert_eq!(snap["point"]["n"], 2, "{snap}");
+}
+
+/// A phone opening a Patchbay-agent session through another computer gets the host's session file,
+/// not the transcript cache: the cache held only the first turn (no window kept it up to date), and
+/// the phone showed that turn as the newest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phone_snapshot_carries_the_hosts_session_file() {
+    let (a, b) = (node("alpha-file"), node("bravo-file"));
+    link(&a, &b).await;
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let s = a.state.db.create_code_session(&proj.to_string_lossy(), None, "patchbay", "default").unwrap();
+    let sid = "0b7e2a5c-1d3f-4a6b-8c9d-0e1f2a3b4c5d";
+    a.state.db.update_code_session(&s.id, Some(sid), None, None).unwrap();
+    let dir = patchbay_agent::sessions_dir(&a.state.data_dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut file = json!({ "t": "meta", "cwd": proj.to_string_lossy(), "model": "m", "mode": "default" }).to_string() + "\n";
+    for n in ["one", "two", "three"] {
+        for (role, text) in [("user", format!("p-{n}")), ("assistant", format!("reply-{n}"))] {
+            file += &(json!({ "t": "msg", "m": { "role": role, "parts": [{ "type": "text", "data": text }] } }).to_string() + "\n");
+        }
+    }
+    std::fs::write(dir.join(format!("{sid}.jsonl")), file).unwrap();
+    // The cache a window saved after the first turn, with no reach.
+    let stale = r#"{"v":1,"entries":[{"kind":"user","text":"p-one"},{"kind":"agent","text":"reply-one"}],"toolCalls":{}}"#;
+    save_code_transcript(&a.state, s.id.clone(), stale.into()).await.unwrap();
+    until("session reaches B", 10, || {
+        b.state.db.get_code_session(&s.id).unwrap().is_some_and(|x| x.acp_session_id.as_deref() == Some(sid))
+    })
+    .await;
+
+    let p = phone();
+    let url = format!("127.0.0.1:{}", b.state.mesh.bound_port().unwrap());
+    p.client.join(&url, PASS, "pocket").unwrap();
+    let pid = p.client.node_id();
+    until_join("phone's join request", &p, || {
+        b.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid)
+    })
+    .await;
+    b.state.mesh.approve(&pid).await.unwrap();
+    until("phone online", 10, || p.client.status()["phase"] == "online").await;
+
+    let topic = format!("session:{}", s.id);
+    let snap = p.client.subscribe_with(&topic, true, true).await.unwrap();
+    assert_eq!(snap["mode"], "snapshot", "{snap}");
+    assert_eq!(snap["snapshot"]["caughtUp"], true, "the host answered: {snap}");
+    let text = snap["snapshot"]["attach"]["history"]["updates"].to_string();
+    assert!(text.contains("reply-one") && text.contains("reply-three"), "the whole conversation, from the file: {snap}");
+
+    // Pages read from the host on scroll, through the gateway.
+    let code = |params: Value| p.client.rpc("remote.code", json!({ "method": "code.history", "params": params }));
+    let newest = code(json!({ "id": s.id, "prompts": 1 })).await.unwrap();
+    assert!(newest["updates"].to_string().contains("reply-three"), "{newest}");
+    let older = code(json!({ "id": s.id, "before": newest["start"], "prompts": 1 })).await.unwrap();
+    let older_text = older["updates"].to_string();
+    assert!(older_text.contains("reply-two") && !older_text.contains("reply-three"), "{older}");
+
+    // A phone that doesn't ask (an older app) is answered as before.
+    let snap = p.client.subscribe(&topic, true).await.unwrap();
+    assert!(snap["snapshot"]["attach"]["history"].is_null(), "{snap}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2746,7 +2819,7 @@ async fn phone_chat_runs_on_the_picked_computer() {
         base_url: "http://127.0.0.1:9/v1".into(),
         has_key: true,
             auth_mode: Default::default(),
-            claude_config_dir: None, grok_home: None, gemini_home: None,
+            claude_config_dir: None, grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
         };
     db.upsert_provider(&prov, Some("k")).unwrap();
     let model = db::Model {
@@ -2821,7 +2894,7 @@ async fn manual_phone_gateway() {
         base_url: std::env::var("PATCHBAY_MOCK_URL").unwrap_or_else(|_| "http://127.0.0.1:8765/v1".into()),
         has_key: true,
             auth_mode: Default::default(),
-            claude_config_dir: None, grok_home: None, gemini_home: None,
+            claude_config_dir: None, grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
         };
     db.upsert_provider(&p, Some("mock-key")).unwrap();
     for (id, model) in [("m-echo", "mock-echo"), ("m-agent", "mock-agent")] {
@@ -3246,7 +3319,7 @@ async fn usage_limit_stops_claude_turns() {
         has_key: false,
         auth_mode: db::AuthMode::ClaudeLogin,
         claude_config_dir: Some("/tmp/pb-other-claude".into()),
-        grok_home: None, gemini_home: None,
+        grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
     };
     a.state.db.upsert_provider(&teams, None).unwrap();
     let model = db::Model {
@@ -3275,7 +3348,7 @@ async fn usage_limit_stops_claude_turns() {
     let usable = a.state.code.plan.hit("/tmp/pb-other-claude", &prefs::load(&a.state.db).usage_limit, code::plan_limits::now());
     assert!(usable.is_none());
 
-    emit(&a, &claude.id, CodeEvent::PromptDone { stop_reason: json!("cancelled") });
+    emit(&a, &claude.id, CodeEvent::PromptDone { stop_reason: json!("cancelled"), stop_details: None });
     // Bounded: a guard that lets the prompt through leaves it awaiting an agent reply that never
     // comes (the test agent is a bare channel), so fail fast instead of hanging the binary.
     let sent = tokio::time::timeout(std::time::Duration::from_secs(10), prompt(claude.id.clone()))
@@ -3363,7 +3436,7 @@ async fn a_session_is_gated_only_by_its_own_accounts_report() {
                     has_key: false,
                     auth_mode: db::AuthMode::ClaudeLogin,
                     claude_config_dir: Some(dir.to_string_lossy().into_owned()),
-                    grok_home: None, gemini_home: None,
+                    grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
                 },
                 None,
             )
@@ -3452,7 +3525,7 @@ async fn a_grok_seat_gates_its_own_sessions() {
                     auth_mode: mode,
                     claude_config_dir: None,
                     grok_home,
-                    gemini_home: None,
+                    gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
                 },
                 None,
             )
@@ -4963,6 +5036,8 @@ async fn list_agent_models_hides_secrets_and_unknown_model_suggests() {
         claude_config_dir: Some("/SECRET-CLAUDE-DIR".into()),
         grok_home: Some("/SECRET-GROK-HOME".into()),
         gemini_home: Some("/SECRET-GEMINI-HOME".into()),
+        anthropic_config_dir: Some("/SECRET-ANTHROPIC-DIR".into()),
+        anthropic_profile: Some("SECRET-ANTHROPIC-PROFILE".into()),
     };
     a.state.db.upsert_provider(&prov, Some("SECRET-INLINE-KEY")).unwrap();
     for (id, model_id, name) in [("1f6733df-aaaa", "claude-sonnet-5-5", "Claude Sonnet 5.5"), ("zzz", "other", "Other")] {
@@ -5036,7 +5111,7 @@ async fn create_agent_session_model_is_stored_launched_or_refused() {
         has_key: true,
         auth_mode: Default::default(),
         claude_config_dir: None,
-        grok_home: None, gemini_home: None,
+        grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
     };
     a.state.db.upsert_provider(&prov, Some("mock-key")).unwrap();
     for id in ["m-one", "m-two", "m-three", "pb-m-three"] {
@@ -5351,7 +5426,7 @@ async fn a_stale_saved_transcript_gets_the_turns_after_its_reach() {
     let turn = |n: &str| {
         ev(user_prompt(&format!("p-{n}"), "me", code::acp::Delivery::Sent));
         ev(code::acp::CodeEvent::Update { update: json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": format!("reply-{n}") } }) });
-        ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn") });
+        ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn"), stop_details: None });
     };
     ev(code::acp::CodeEvent::Status { state: "starting".into(), message: None });
     turn("one");
@@ -5464,7 +5539,7 @@ async fn resume_apply_unchecked_clears_the_flag_without_any_prompt() {
         has_key: true,
         auth_mode: Default::default(),
         claude_config_dir: None,
-        grok_home: None, gemini_home: None,
+        grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
     };
     a.state.db.upsert_provider(&prov, Some("mock-key")).unwrap();
     a.state
@@ -5524,7 +5599,7 @@ async fn resume_guards_skip_live_sessions_and_send_each_checked_once() {
         has_key: true,
         auth_mode: Default::default(),
         claude_config_dir: None,
-        grok_home: None, gemini_home: None,
+        grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
     };
     a.state.db.upsert_provider(&prov, Some("mock-key")).unwrap();
     a.state
@@ -5624,7 +5699,7 @@ async fn resume_apply_checked_sends_exactly_one_fixed_continue_prompt() {
         has_key: true,
         auth_mode: Default::default(),
         claude_config_dir: None,
-        grok_home: None, gemini_home: None,
+        grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
     };
     a.state.db.upsert_provider(&prov, Some("mock-key")).unwrap();
     a.state
@@ -5686,7 +5761,7 @@ async fn dropped_peer_messages_notify_each_sender_with_id_and_reason() {
         has_key: true,
         auth_mode: Default::default(),
         claude_config_dir: None,
-        grok_home: None, gemini_home: None,
+        grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
     };
     n.state.db.upsert_provider(&prov, Some("mock-key")).unwrap();
     n.state
@@ -5764,7 +5839,7 @@ fn seed_mock_model(n: &Node) {
         has_key: true,
         auth_mode: Default::default(),
         claude_config_dir: None,
-        grok_home: None, gemini_home: None,
+        grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
     };
     n.state.db.upsert_provider(&prov, Some("mock-key")).unwrap();
     n.state
@@ -6180,17 +6255,17 @@ async fn active_turn_flag_follows_the_turn_lifecycle() {
     ev(start());
     assert!(flag().is_some(), "flag set when the turn starts");
     // Ends normally.
-    ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn") });
+    ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn"), stop_details: None });
     assert_eq!(flag(), None, "cleared on a normal end");
     // Ends in error.
     ev(start());
     assert!(flag().is_some());
-    ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("error") });
+    ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("error"), stop_details: None });
     assert_eq!(flag(), None, "cleared on error");
     // User Stop.
     ev(start());
     assert!(flag().is_some());
-    ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("cancelled") });
+    ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("cancelled"), stop_details: None });
     assert_eq!(flag(), None, "cleared on user Stop");
     // The app dies mid-turn: no PromptDone ever arrives, the flag stays for the picker.
     ev(start());
@@ -6204,7 +6279,7 @@ async fn active_turn_flag_follows_the_turn_lifecycle() {
     assert_eq!(a.state.db.code_sessions_with_active_turn().unwrap(), vec![s.id.clone()]);
     // The guard itself: turn-end events arriving AFTER shutdown (stop_all's death throes)
     // must not clear the flag — the plant "shutdown never sets the guard" turns this red.
-    ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("cancelled") });
+    ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("cancelled"), stop_details: None });
     ev(code::acp::CodeEvent::Status { state: "exited".into(), message: None });
     assert!(flag().is_some(), "shutdown guard: events after shutdown must not clear the flag");
 }
@@ -6654,7 +6729,7 @@ async fn a_failed_peer_message_turn_logs_msg_turn_failed_with_a_code() {
     let after_failed = n.events.lock().unwrap().clone(); // one lock: a failure message must not lock again
     assert_eq!(after_failed.len(), before, "TurnFailed reached the sink: {after_failed:?}");
     // The sink does see ordinary events, so "no new event" above means something.
-    on_code_event(&n.state, envelope("session-tgt", code::acp::CodeEvent::PromptDone { stop_reason: json!("error") }));
+    on_code_event(&n.state, envelope("session-tgt", code::acp::CodeEvent::PromptDone { stop_reason: json!("error"), stop_details: None }));
     let seen = n.events.lock().unwrap().clone();
     assert_eq!(seen.len(), before + 1, "{seen:?}");
     let (name, payload) = seen.last().unwrap();
@@ -8208,7 +8283,7 @@ async fn a_provider_in_use_stays_and_a_session_with_a_missing_model_can_pick_ano
             auth_mode: Default::default(),
             claude_config_dir: None,
             grok_home: None,
-            gemini_home: None,
+            gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
         };
         save_provider(&a.state, input).await.unwrap();
     }
@@ -8246,7 +8321,7 @@ async fn provider_commands_fail_cleanly_when_the_keychain_will_not_let_go_of_a_k
         auth_mode: Default::default(),
         claude_config_dir: None,
         grok_home: None,
-        gemini_home: None,
+        gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
     };
     save_provider(&a.state, input("first", Some("sk-kc-key"))).await.unwrap();
     assert_eq!(crate::providers::load_key("prov-kc", None).as_deref(), Some("sk-kc-key"));
@@ -8819,6 +8894,23 @@ async fn a_limited_phone_forks_only_what_it_owns_and_owns_the_fork() {
     assert_eq!(owner_of(by_full["id"].as_str().unwrap()).as_deref(), Some(format!("phone:{fid}").as_str()), "owner is the caller, not the origin it sent");
 }
 
+/// pb-20261216-16: a fork keeps the source session's role label (the copied conversation already holds the role's text).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_keeps_the_source_sessions_role() {
+    let a = node("alpha-fork-role");
+    let _fork = crate::fake_fork_in(&a.dir);
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let src = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let plain = crate::code_fork_local(&a.state, &src.id, None, String::new(), false).await.unwrap();
+    assert_eq!(plain.role_id, None, "no role in, none out");
+    a.state.db.set_code_session_role(&src.id, Some("role-1")).unwrap();
+    let forked = crate::code_fork_local(&a.state, &src.id, None, String::new(), false).await.unwrap();
+    assert_eq!(forked.role_id.as_deref(), Some("role-1"));
+    assert_eq!(a.state.db.get_code_session(&forked.id).unwrap().unwrap().role_id.as_deref(), Some("role-1"), "persisted");
+}
+
 /// A fork keeps the source session's agent, so a limited phone forks a session only when it could start that agent
 /// (Codex round 2: forking was a way round the agent restriction). Decided on the host, whatever the gateway said.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -9354,8 +9446,62 @@ async fn restart_with_role_uses_the_current_role_text() {
     assert_eq!(role_prompt_for(&again.id).as_deref(), Some("third wording"));
 }
 
+/// pb-20261216-19: restart with a summary keeps the role and sends the summary as a text-only block after the
+/// role text; native agent only; blank summary changes nothing; an over-long one is refused before anything stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_with_role_appends_the_summary_for_the_native_agent_only() {
+    let a = node("alpha-role-restart-summary");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let role = a.state.db.save_library_role(None, "Reviewer", "role text", false, None, None).unwrap();
+    let restart = |id: &str, summary: Option<&str>| {
+        let (state, id, summary) = (a.state.clone(), id.to_owned(), summary.map(str::to_owned));
+        async move { crate::roles::restart_session_with_role(&state, id, summary).await.map_err(|e| e.0) }
+    };
+    let mk = |agent: &str| {
+        let s = a.state.db.create_code_session(&cwd, None, agent, "auto").unwrap();
+        a.state.db.set_code_session_role(&s.id, Some(&role.id)).unwrap();
+        s.id
+    };
+
+    // Native: role kept, summary follows the role text in one text-only block.
+    let native = mk("patchbay");
+    // Line and paragraph separators, zero-width and bidi format characters are in it too: none may survive.
+    let hostile = "\u{2028}\u{2029}\u{200b}\u{200c}\u{200d}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}\u{feff}";
+    let input = format!("  We chose{hostile}option B.\nOpen: wire the toast.\u{1b}[31m  ");
+    let new = restart(&native, Some(&input)).await.unwrap();
+    assert_eq!(new.role_id.as_deref(), Some(role.id.as_str()), "role preserved");
+    let sent = role_prompt_for(&new.id).unwrap();
+    assert!(sent.starts_with("role text\n\n---\nContext from the previous session"), "{sent}");
+    assert!(sent.contains("We chose") && sent.contains("option B."), "{sent:?}");
+    assert!(sent.ends_with("option B.\nOpen: wire the toast. [31m"), "trimmed, control characters flattened: {sent:?}");
+    assert!(!sent.contains('\u{1b}'));
+    for c in hostile.chars() {
+        assert!(!sent.contains(c), "U+{:04X} survived: {sent:?}", c as u32);
+    }
+    assert_eq!(sent.lines().count(), 6, "only the role text's and block's own line breaks: {sent:?}");
+    assert!(!sent.contains(&native), "no session id or link in the block");
+    assert!(new.created_by.is_none(), "no authority is written");
+
+    // A blank summary is the plain restart.
+    let blank = restart(&new.id, Some("  \n ")).await.unwrap();
+    assert_eq!(role_prompt_for(&blank.id).as_deref(), Some("role text"));
+
+    // Too long: refused up front, the old session untouched.
+    let long = "x".repeat(crate::roles::SUMMARY_CAP + 1);
+    let err = restart(&blank.id, Some(&long)).await.unwrap_err();
+    assert!(err.contains("shorten"), "{err}");
+    assert!(a.state.db.get_code_session(&blank.id).unwrap().unwrap().archived_at.is_none());
+
+    // Not the native agent: refused up front, nothing archived, and no summary still restarts.
+    let other = mk("grok");
+    let err = restart(&other, Some("a summary")).await.unwrap_err();
+    assert!(err.contains("native agent"), "{err}");
+    assert!(a.state.db.get_code_session(&other).unwrap().unwrap().archived_at.is_none());
+    assert!(restart(&other, None).await.is_ok());
+}
+
 async fn roles_restart(a: &Node, id: &str) -> Result<CodeSession, String> {
-    crate::roles::restart_session_with_role(&a.state, id.to_owned()).await.map_err(|e| e.0)
+    crate::roles::restart_session_with_role(&a.state, id.to_owned(), None).await.map_err(|e| e.0)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -9422,6 +9568,66 @@ async fn restart_with_role_routes_a_team_member_to_the_team_path() {
     let err = roles_restart(&a, &coord.id).await.unwrap_err();
     assert!(err.contains("team seat"), "{err}");
     assert!(a.state.db.get_code_session(&coord.id).unwrap().unwrap().archived_at.is_none());
+}
+
+/// pb-20261216-25: "Set role..." (apply_session_role) refuses a session that is mid-turn or already has a user
+/// message, so the role text can't be steered into a running turn or land in the middle of a history. A fresh idle
+/// session still applies, and the label-only path (set_session_role) is not guarded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn apply_session_role_refuses_a_mid_turn_or_already_prompted_session() {
+    let a = node("alpha-role-apply-guard");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let plain = a.state.db.save_library_role(None, "Plain", "plain text", false, None, None).unwrap();
+    let mk = || a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap().id;
+    let apply = |id: String| {
+        let (state, rid) = (a.state.clone(), plain.id.clone());
+        async move {
+            crate::teams::start_agent(&state, &id).await.unwrap();
+            crate::roles::apply_session_role(&state, id, rid, None).await.map_err(|e| e.0)
+        }
+    };
+
+    // Mid-turn: refused, and nothing was labelled or sent.
+    let busy = mk();
+    crate::teams::start_agent(&a.state, &busy).await.unwrap();
+    a.state.code.set_busy(&busy, true);
+    let err = apply(busy.clone()).await.unwrap_err();
+    assert!(err.contains("mid-turn"), "{err}");
+    assert!(a.state.db.get_code_session(&busy).unwrap().unwrap().role_id.is_none(), "refused before the label was written");
+    assert!(role_prompt_for(&busy).is_none(), "nothing was sent");
+    a.state.code.set_busy(&busy, false);
+
+    // Already has a user message (recorded where a prompt is delivered): refused. The label can still change.
+    let talked = mk();
+    a.state.db.mark_code_session_prompted(&talked).unwrap();
+    let err = apply(talked.clone()).await.unwrap_err();
+    assert!(err.contains("already has messages"), "{err}");
+    assert!(role_prompt_for(&talked).is_none(), "nothing was sent");
+    crate::roles::set_session_role(&a.state, talked.clone(), Some(plain.id.clone())).await.map_err(|e| e.0).unwrap();
+    assert_eq!(a.state.db.get_code_session(&talked).unwrap().unwrap().role_id.as_deref(), Some(plain.id.as_str()), "label-only is unguarded");
+
+    // A saved transcript counts too (a session from before the marker existed).
+    let saved = mk();
+    a.state.db.set_code_transcript(&saved, r#"{"entries":[{"kind":"user","text":"hi"}]}"#).unwrap();
+    assert!(apply(saved.clone()).await.unwrap_err().contains("already has messages"));
+
+    // Fresh and idle: applies. Its own prompt then makes a second apply refuse (the real delivery path marks it).
+    let fresh = mk();
+    apply(fresh.clone()).await.unwrap();
+    assert_eq!(role_prompt_for(&fresh).as_deref(), Some("plain text"));
+    // Tests capture the role prompt instead of sending it, so feed the delivery event through the real sink.
+    assert!(!a.state.db.code_session_prompted(&fresh).unwrap());
+    emit(&a, &fresh, code::acp::CodeEvent::UserPrompt {
+        prompt_id: "p1".into(),
+        text: "plain text".into(),
+        origin: "user".into(),
+        attachments: json!([]),
+        delivery: code::acp::Delivery::Sent,
+    });
+    assert!(a.state.db.code_session_prompted(&fresh).unwrap(), "a delivered prompt is recorded as a user message");
+    // A Sent prompt also marks the turn busy; once it ends, the marker alone must still refuse.
+    a.state.code.set_busy(&fresh, false);
+    assert!(apply(fresh.clone()).await.unwrap_err().contains("already has messages"));
 }
 
 /// New Session: the role text is the first message; a takeover role adds a Patchbay-only block naming the
@@ -9541,13 +9747,13 @@ async fn a_blocked_scheduled_run_is_recorded_and_its_agent_stopped() {
     let s3 = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
     let mut rx3 = a.state.code.attach_test_agent(&s3.id);
     crate::scheduler::test_open_run(&a.state.db, &s3.id);
-    crate::scheduler::on_event(&a.state, &s3.id, &CodeEvent::PromptDone { stop_reason: serde_json::json!("end_turn") });
+    crate::scheduler::on_event(&a.state, &s3.id, &CodeEvent::PromptDone { stop_reason: serde_json::json!("end_turn"), stop_details: None });
     assert_eq!(crate::scheduler::test_run_state(&a.state.db, &s3.id), "done");
     shutdown(&mut rx3);
     let s4 = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
     let _rx4 = a.state.code.attach_test_agent(&s4.id);
     crate::scheduler::test_open_run(&a.state.db, &s4.id);
-    crate::scheduler::on_event(&a.state, &s4.id, &CodeEvent::PromptDone { stop_reason: serde_json::json!("cancelled") });
+    crate::scheduler::on_event(&a.state, &s4.id, &CodeEvent::PromptDone { stop_reason: serde_json::json!("cancelled"), stop_details: None });
     assert_eq!(crate::scheduler::test_run_state(&a.state.db, &s4.id), "failed");
 }
 
@@ -9984,4 +10190,82 @@ async fn a_peer_cannot_use_the_schedulers_origin() {
     );
     r.unwrap();
     assert_eq!(got.origin, own);
+}
+
+/// The provider sign-in terminal and status are served to the desktop window only: a paired browser, the CLI
+/// socket and the phone are refused before the provider is even looked up (the terminal streams the authorize
+/// link and the code prompt; the status names a workspace).
+#[tokio::test]
+async fn provider_sign_in_commands_refuse_every_caller_but_the_desktop_window() {
+    use crate::api::{self, Caller};
+    let a = node("alpha-sign-in-guard");
+    let chans: api::ChanFactory = Arc::new(|_| Some(Arc::new(|_: Value| true)));
+    let status = serde_json::json!({ "id": "nope" });
+    let term = serde_json::json!({ "id": "login-nope", "cwd": "/", "cols": 80, "rows": 24, "onEvent": "__CHANNEL__:1", "loginProvider": "nope" });
+    for (cmd, args) in [("provider_sign_in_status", status), ("term_open", term)] {
+        for caller in [Caller::Web, Caller::Socket] {
+            let e = api::call(&a.state, caller, cmd, args.clone(), &chans).await.unwrap_err().0;
+            assert!(e.contains("desktop window"), "{cmd} {caller:?}: {e}");
+        }
+        // Control: the desktop window gets past the guard (and then finds no such provider).
+        let e = api::call(&a.state, Caller::Desktop, cmd, args, &chans).await.unwrap_err().0;
+        assert!(e.contains("provider not found"), "{cmd} desktop: {e}");
+    }
+    // The terminal is addressed by id alone: a browser or the socket cannot type into, resize, close or replace
+    // the desktop's sign-in terminal either.
+    for (cmd, args) in [
+        ("term_write", serde_json::json!({ "id": "login-p1", "data": "x" })),
+        ("term_resize", serde_json::json!({ "id": "login-p1", "cols": 80, "rows": 24 })),
+        ("term_close", serde_json::json!({ "id": "login-p1" })),
+        ("term_open", serde_json::json!({ "id": "login-p1", "cwd": "/", "cols": 80, "rows": 24, "onEvent": "__CHANNEL__:1" })),
+    ] {
+        for caller in [Caller::Web, Caller::Socket] {
+            let e = api::call(&a.state, caller, cmd, args.clone(), &chans).await.unwrap_err().0;
+            assert!(e.contains("desktop window"), "{cmd} {caller:?}: {e}");
+        }
+        // Control: an id that is not a sign-in terminal is not refused for being one.
+        let other = args.to_string().replace("login-p1", "term-1");
+        let other: Value = serde_json::from_str(&other).unwrap();
+        let r = api::call(&a.state, Caller::Web, cmd, other, &chans).await;
+        assert!(!r.err().map(|e| e.0.contains("desktop window")).unwrap_or(false), "{cmd}: an ordinary terminal id must not hit the sign-in guard");
+    }
+}
+
+/// Saving an Anthropic profile provider refuses an unset or unsafe profile, a relative config directory and any
+/// base URL but https://api.anthropic.com (use-time checks repeat them; these are the save-time refusals).
+#[tokio::test]
+async fn saving_an_anthropic_profile_provider_refuses_bad_profile_dir_and_host() {
+    let a = node("alpha-save-profile");
+    let input = |profile: Option<&str>, dir: Option<&str>, url: &str| ProviderInput {
+        id: None,
+        name: "Defense".into(),
+        kind: db::ProviderKind::Anthropic,
+        base_url: url.into(),
+        api_key: None,
+        auth_mode: db::AuthMode::AnthropicProfile,
+        claude_config_dir: None,
+        grok_home: None,
+        gemini_home: None,
+        anthropic_config_dir: dir.map(str::to_owned),
+        anthropic_profile: profile.map(str::to_owned),
+    };
+    let ok_url = "https://api.anthropic.com/v1";
+    for (what, i) in [
+        ("no profile", input(None, None, ok_url)),
+        ("blank profile", input(Some("  "), None, ok_url)),
+        ("leading dash", input(Some("--admin"), None, ok_url)),
+        ("slash in profile", input(Some("a/b"), None, ok_url)),
+        ("relative config dir", input(Some("defense"), Some("cfg/ant"), ok_url)),
+        ("tilde config dir", input(Some("defense"), Some("~/ant"), ok_url)),
+        ("dotdot config dir", input(Some("defense"), Some("/a/../b"), ok_url)),
+        ("proxy host", input(Some("defense"), None, "https://proxy.example/v1")),
+        ("http", input(Some("defense"), None, "http://api.anthropic.com/v1")),
+        ("lookalike host", input(Some("defense"), None, "https://api.anthropic.com.evil.example/v1")),
+    ] {
+        assert!(save_provider(&a.state, i).await.is_err(), "{what} must be refused");
+        assert!(a.state.db.list_providers().unwrap().is_empty(), "{what}: nothing saved");
+    }
+    let dir = if cfg!(windows) { "C:\\ant" } else { "/ant" };
+    let saved = save_provider(&a.state, input(Some("defense"), Some(dir), ok_url)).await.unwrap();
+    assert_eq!(saved.anthropic_profile.as_deref(), Some("defense"));
 }

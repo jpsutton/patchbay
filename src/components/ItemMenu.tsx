@@ -77,7 +77,7 @@ export function ContextMenu({
       ref={ref}
       role="menu"
       aria-label={title}
-      className="fixed z-50 min-w-44 rounded-xl border border-border bg-raised p-1 text-[13px] shadow-float"
+      className="fixed z-50 max-h-[70vh] min-w-44 max-w-[min(360px,90vw)] overflow-y-auto rounded-xl border border-border bg-raised p-1 text-[13px] shadow-float"
       style={pos}
       // Rendered inside the row: keep its clicks from reaching the row's own handlers.
       onClick={(e) => e.stopPropagation()}
@@ -103,7 +103,7 @@ export function ContextMenu({
             onClose();
           }}
         >
-          {a.label}
+          <span className="min-w-0 truncate" title={a.label}>{a.label}</span>
           {a.disabled && <span className="ml-2 truncate text-xs text-muted">{a.disabled}</span>}
         </button>
       ))}

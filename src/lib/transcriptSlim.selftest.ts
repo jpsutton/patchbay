@@ -100,6 +100,24 @@ const kept = (c: any) => c.content != null || c.rawInput != null || c.rawOutput 
   assert(r2.dropped.images === 0 && r2.dropped.toolOutputs === 0, "stripped calls are not recounted");
 }
 
+// Output that came through the terminal channel (`terminalOutput`) is dropped like any other payload.
+{
+  const toolCalls: Record<string, any> = {};
+  const entries: any[] = [];
+  for (let i = 0; i < 10; i++) {
+    toolCalls[`t${i}`] = { toolCallId: `t${i}`, title: `call ${i}`, content: null, rawInput: null, rawOutput: null, terminal: true, terminalOutput: blob(10_000) };
+    entries.push({ kind: "tool", id: `t${i}` });
+  }
+  const r = slimTranscript(entries, toolCalls, undefined, 60_000);
+  const out = parse(r.json);
+  assert(r.json.length <= 60_000, `terminal output is slimmed to fit: ${r.json.length}`);
+  assert(out.toolCalls.t0.terminalOutput === undefined, "the oldest lost its terminal output");
+  assert(out.toolCalls.t9.terminalOutput === blob(10_000), "the newest keeps its terminal output");
+  assert(r.dropped.toolOutputs > 0 && r.dropped.toolOutputs < 10, "drops counted");
+  const again = slimTranscript(out.entries, out.toolCalls, undefined, 60_000);
+  assert(again.dropped.toolOutputs === 0, "stripped terminal calls are not recounted");
+}
+
 // The backend cap is bytes: multibyte text over it is tooBig though its length is under.
 {
   const r = slimTranscript([{ kind: "agent", text: "é".repeat(2_200_000) }], {}, undefined, 1000);

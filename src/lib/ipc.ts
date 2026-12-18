@@ -6,7 +6,13 @@ import { isDesktopApp, isRemoteApp } from "./platform";
 import type { CodeLive } from "./sessionLive";
 
 export type ProviderKind = "openai_chat" | "openai_responses" | "anthropic" | "gemini";
-export type AuthMode = "api_key" | "claude_login" | "grok_login" | "antigravity_login" | "chatgpt_login";
+export type AuthMode =
+  | "api_key"
+  | "claude_login"
+  | "grok_login"
+  | "antigravity_login"
+  | "chatgpt_login"
+  | "anthropic_profile";
 
 /** Names of a provider's extra headers and query parameters. Values never leave the backend. */
 export interface ProviderExtraNames {
@@ -33,6 +39,20 @@ export interface Provider {
   grokHome?: string | null;
   /** For Antigravity login: the Gemini home whose login to use (null: $GEMINI_HOME, else ~/.gemini). */
   geminiHome?: string | null;
+  /** For an Anthropic profile: its config directory (null: $ANTHROPIC_CONFIG_DIR, else ~/.config/anthropic). */
+  anthropicConfigDir?: string | null;
+  /** For an Anthropic profile: the profile name (null: the directory's active profile). */
+  anthropicProfile?: string | null;
+}
+
+/** A sign-in provider's login as read from disk. Never a token. */
+export interface ProviderSignIn {
+  signedIn: boolean;
+  profile?: string | null;
+  /** A Claude login's account only; an Anthropic profile never sends one. */
+  accountEmail?: string | null;
+  workspaceName?: string | null;
+  error?: string | null;
 }
 
 export interface ChatGptStatus {
@@ -152,6 +172,9 @@ export interface UsageView {
   autoCompactPercent: number | null;
   /** Absent for agents that report no cache clock, and from older hosts. */
   cache?: CacheClock | null;
+  /** The model the provider served the last reply with, when it is not the one selected. */
+  servedModel?: string | null;
+  fallback?: { from_model?: string; to_model?: string; trigger_category?: string; sticky?: boolean } | null;
 }
 
 /** One plan usage window (Claude, or a Grok seat's weekly pool): the fraction used (0 to 1) and when it resets (unix seconds). */
@@ -808,7 +831,7 @@ export type ChatEvent =
   | { type: "text"; text: string }
   | { type: "reasoning"; text: string }
   | { type: "status"; message: string }
-  | { type: "done"; stopReason: string | null; usage: Tokens | null }
+  | { type: "done"; stopReason: string | null; usage: Tokens | null; servedModel?: string }
   | { type: "error"; message: string }
   | { type: "title"; title: string };
 
@@ -850,7 +873,7 @@ export type CodeEvent =
   | { type: "permissionResolved"; requestId: string }
   | { type: "question"; requestId: string; form: AgentQuestionForm }
   | { type: "questionResolved"; requestId: string }
-  | { type: "promptDone"; stopReason: string }
+  | { type: "promptDone"; stopReason: string; stopDetails?: { category?: string; explanation?: string; recommended_model?: string } }
   | { type: "error"; message: string }
   | { type: "usage"; usage: UsageView }
   /**
@@ -955,6 +978,11 @@ export interface AcpToolCall {
    * `done` once it ended; `exitCode` is -1 when it was stopped.
    */
   shell?: { id: string; done: boolean; exitCode?: number | null };
+  /**
+   * Patchbay's own, from `_meta.background_job`: the background command a BashOutput or KillShell
+   * call is about, so its card shows the command and not only the id. Display only.
+   */
+  job?: { id: string; title: string | null; command: string | null };
   /**
    * Patchbay's own: the text a shell command's permission request carried, which says why the
    * agent asked (Cursor: "Not in allowlist: gh, sleep"). Kept apart from `content`, the output.
@@ -1454,7 +1482,10 @@ export const api = {
     claudeConfigDir?: string;
     grokHome?: string;
     geminiHome?: string;
+    anthropicConfigDir?: string;
+    anthropicProfile?: string;
   }) => invoke<Provider>("save_provider", { input }),
+  providerSignInStatus: (id: string) => invoke<ProviderSignIn>("provider_sign_in_status", { id }),
   /** Returns the ChatGPT sign-out text when the provider had one, else null. */
   deleteProvider: (id: string) => invoke<string | null>("delete_provider", { id }),
   providerExtras: (id: string) => invoke<ProviderExtraNames>("provider_extras", { id }),
@@ -1735,8 +1766,11 @@ export const api = {
   /** Label a new session with `roleId` and send the role's text as its first message. */
   applySessionRole: (id: string, roleId: string, takesOver?: string | null) =>
     invoke<void>("apply_session_role", { id, roleId, takesOver: takesOver ?? null }),
+  /** Change only the session's role label (null clears it). Sends nothing. */
+  setSessionRole: (id: string, roleId: string | null) => invoke<void>("set_session_role", { id, roleId }),
   /** A new session from the role's CURRENT text; archives this one. Returns the new session. */
-  restartSessionWithRole: (sessionId: string) => invoke<CodeSession>("restart_session_with_role", { sessionId }),
+  restartSessionWithRole: (sessionId: string, summary?: string | null) =>
+    invoke<CodeSession>("restart_session_with_role", { sessionId, summary: summary ?? null }),
   listPrompts: () => invoke<Prompt[]>("list_prompts"),
   savePrompt: (input: { id?: string; name: string; content: string }) => invoke<Prompt>("save_prompt", input),
   deletePrompt: (id: string) => invoke<void>("delete_prompt", { id }),
@@ -1842,6 +1876,7 @@ export const api = {
 
   /** With `sessionId`, the shell runs on the computer hosting that session. */
   /** With `authMethod`, the terminal runs the session's agent's sign-in command for that method. */
+  /** With `loginProvider` (and no session), it runs that provider's sign-in command on this computer. */
   termOpen: (
     id: string,
     cwd: string,
@@ -1850,10 +1885,20 @@ export const api = {
     onEvent: (e: TermEvent) => void,
     sessionId?: string,
     authMethod?: string,
+    loginProvider?: string,
   ) => {
     const ch = new Channel<TermEvent>();
     ch.onmessage = onEvent;
-    return invoke<void>("term_open", { id, cwd, cols, rows, onEvent: ch, sessionId, authMethod: authMethod ?? null });
+    return invoke<void>("term_open", {
+      id,
+      cwd,
+      cols,
+      rows,
+      onEvent: ch,
+      sessionId,
+      authMethod: authMethod ?? null,
+      loginProvider: loginProvider ?? null,
+    });
   },
   termWrite: (id: string, data: string) => invoke<void>("term_write", { id, data }),
   termResize: (id: string, cols: number, rows: number) => invoke<void>("term_resize", { id, cols, rows }),

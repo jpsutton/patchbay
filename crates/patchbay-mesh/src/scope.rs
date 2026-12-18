@@ -228,7 +228,7 @@ pub fn class_of(method: &str) -> Option<Class> {
 pub fn code_class(method: &str) -> Option<Class> {
     use Class::*;
     Some(match method {
-        "code.attach" | "code.is_running" | "code.files" | "code.commands" | "code.image" => ReadSession,
+        "code.attach" | "code.history" | "code.is_running" | "code.files" | "code.commands" | "code.image" => ReadSession,
         "code.start" | "code.stop" | "code.prompt" | "code.cancel" | "code.cancel_tool" | "code.kill_shell"
         | "code.unqueue" | "code.send_now" | "code.set_model" | "code.rewind" | "code.fork" | "code.permission"
         | "code.question" | "code.auto_title" => DriveSession,

@@ -87,7 +87,7 @@ pub fn body(cfg: &Config, req: &Request) -> Value {
     }
     if let Some(last) = messages.last_mut()
         && let Some(block) = last["content"].as_array_mut().and_then(|c| c.last_mut())
-        && !matches!(block["type"].as_str(), Some("thinking" | "redacted_thinking" | "server_tool_use" | "web_search_tool_result"))
+        && !matches!(block["type"].as_str(), Some("thinking" | "redacted_thinking" | "fallback" | "server_tool_use" | "web_search_tool_result"))
     {
         block["cache_control"] = ephemeral(cfg);
     }
@@ -248,7 +248,9 @@ pub struct AnthropicParser {
     usage: Usage,
     saw_usage: bool,
     stop: Option<String>,
+    stop_details: Option<StopDetails>,
     model: Option<String>,
+    fallback: Option<FallbackInfo>,
     done: bool,
 }
 
@@ -285,6 +287,12 @@ impl Parser for AnthropicParser {
                         json: String::new(),
                     },
                     Some("redacted_thinking") => Blk::Opaque(b.clone()),
+                    // The API wants this block back as it came, so the thinking signatures around it still check.
+                    Some("fallback") => {
+                        let f = |a: &str, k: &str| b.get(a).and_then(|o| o.get(k)).and_then(Value::as_str);
+                        self.fallback = Some(FallbackInfo::sanitize(f("from", "model"), f("to", "model"), f("trigger", "category"), false));
+                        Blk::Opaque(b.clone())
+                    }
                     _ => return Ok(()),
                 };
                 self.blocks.insert(index, blk);
@@ -325,6 +333,11 @@ impl Parser for AnthropicParser {
             "message_delta" => {
                 if let Some(s) = v["delta"].get("stop_reason").and_then(Value::as_str) {
                     self.stop = Some(s.to_owned());
+                }
+                let d = &v["delta"]["stop_details"];
+                if d.is_object() {
+                    let f = |k: &str| d.get(k).and_then(Value::as_str);
+                    self.stop_details = StopDetails::sanitize(f("category"), f("explanation"), f("recommended_model"));
                 }
                 self.take_usage(&v["usage"]);
             }
@@ -411,7 +424,9 @@ impl Parser for AnthropicParser {
             message: Message { role: Role::Assistant, parts },
             usage: self.saw_usage.then_some(self.usage),
             stop,
+            stop_details: self.stop_details,
             model: self.model,
+            fallback: self.fallback,
             plan: None,
         })
     }
@@ -431,6 +446,13 @@ impl AnthropicParser {
             self.usage.input = total;
             self.usage.cached_read = read;
             self.usage.cache_write = write;
+        }
+        // A call routed by an earlier fallback has no block of its own, only this iteration type.
+        if self.fallback.is_none()
+            && let Some(it) = u.get("iterations").and_then(Value::as_array).and_then(|a| a.iter().find(|i| i.get("type").and_then(Value::as_str) == Some("fallback_message")))
+        {
+            let to = it.get("model").and_then(Value::as_str).or(self.model.as_deref());
+            self.fallback = Some(FallbackInfo::sanitize(None, to, None, true));
         }
         let out = u64_at(u, &["output_tokens"]);
         if out > 0 {
@@ -572,6 +594,116 @@ mod tests {
         assert_eq!(r.stop, StopReason::ToolUse);
         let u = r.usage.unwrap();
         assert_eq!((u.input, u.cached_read, u.cache_write, u.output), (17, 10, 2, 9));
+    }
+
+    fn run(events: &[&str]) -> Response {
+        let mut p: Box<dyn Parser> = Box::new(AnthropicParser::default());
+        let mut out = Vec::new();
+        for e in events {
+            p.event(None, e, &mut out).unwrap();
+        }
+        p.finish().unwrap()
+    }
+
+    const START: &str = r#"{"type":"message_start","message":{"model":"claude","usage":{"input_tokens":5,"output_tokens":0}}}"#;
+
+    const FALLBACK: &str = r#"{"type":"content_block_start","index":1,"content_block":{"type":"fallback","from":{"model":"claude-opus-5-5"},"to":{"model":"claude-opus-4-8"},"trigger":{"type":"refusal","category":"cyber"}}}"#;
+
+    #[test]
+    fn a_fallback_block_is_kept_in_place_and_echoed_back() {
+        let r = run(&[
+            START,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"SIG"}}"#,
+            FALLBACK,
+            r#"{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"ok"}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}"#,
+            r#"{"type":"message_stop"}"#,
+        ]);
+        let f = r.fallback.clone().unwrap();
+        assert_eq!(
+            (f.from_model.as_deref(), f.to_model.as_deref(), f.trigger_category.as_deref(), f.sticky),
+            (Some("claude-opus-5-5"), Some("claude-opus-4-8"), Some("cyber"), false)
+        );
+        let blocks = assistant_blocks(&r.message);
+        let kinds: Vec<&str> = blocks.iter().map(|b| b["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["thinking", "fallback", "text"]);
+        assert_eq!(blocks[1]["to"]["model"], "claude-opus-4-8");
+    }
+
+    #[test]
+    fn a_fallback_block_never_takes_the_cache_breakpoint() {
+        let r = run(&[START, FALLBACK, r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}"#]);
+        let req = Request { messages: vec![Message::user("hi"), r.message], ..Default::default() };
+        let b = body(&cfg(), &req);
+        assert!(b["messages"][1]["content"][0].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn a_sticky_routed_turn_is_found_in_usage_iterations() {
+        let r = run(&[
+            r#"{"type":"message_start","message":{"model":"claude-opus-4-8","usage":{"input_tokens":5,"output_tokens":0}}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3,"iterations":[{"type":"fallback_message","model":"claude-opus-4-8","input_tokens":5,"output_tokens":3}]}}"#,
+            r#"{"type":"message_stop"}"#,
+        ]);
+        let f = r.fallback.unwrap();
+        assert!(f.sticky);
+        assert_eq!(f.to_model.as_deref(), Some("claude-opus-4-8"));
+        assert_eq!(r.usage.unwrap().output, 3);
+        // A plain reply, and a hostile iteration list, carry none.
+        assert!(run(&[START, r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1,"iterations":[{"type":"message"}, 7, null]}}"#]).fallback.is_none());
+    }
+
+    #[test]
+    fn hostile_fallback_fields_are_sanitized() {
+        let r = run(&[
+            START,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"fallback","from":{"model":"a b;rm"},"to":{"model":"claude-x"},"trigger":{"category":"<b>x</b>"}}}"#,
+        ]);
+        let f = r.fallback.unwrap();
+        assert_eq!((f.from_model, f.trigger_category.as_deref()), (None, Some("other")));
+    }
+
+    #[test]
+    fn a_refusal_keeps_its_sanitized_stop_details() {
+        let long = "x".repeat(2000);
+        let delta = format!(
+            r#"{{"type":"message_delta","delta":{{"stop_reason":"refusal","stop_details":{{"type":"refusal","category":"cyber","explanation":"{long}\u0007","recommended_model":"claude-sonnet-4-5"}}}},"usage":{{"output_tokens":0}}}}"#
+        );
+        let r = run(&[START, &delta, r#"{"type":"message_stop"}"#]);
+        assert_eq!(r.stop, StopReason::Refusal);
+        let d = r.stop_details.unwrap();
+        assert_eq!(d.category.as_deref(), Some("cyber"));
+        assert_eq!(d.explanation.unwrap().chars().count(), StopDetails::MAX_EXPLANATION);
+        assert_eq!(d.recommended_model.as_deref(), Some("claude-sonnet-4-5"));
+    }
+
+    #[test]
+    fn a_refusal_without_details_or_with_null_or_unknown_ones_is_still_a_refusal() {
+        let none = run(&[START, r#"{"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":0}}"#]);
+        assert_eq!((none.stop, none.stop_details), (StopReason::Refusal, None));
+        let null = run(&[START, r#"{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":null},"usage":{"output_tokens":0}}"#]);
+        assert_eq!(null.stop_details, None);
+        let odd = run(&[
+            START,
+            r#"{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"category":"<b>weird</b>","explanation":null,"recommended_model":"a b;rm -rf"}},"usage":{"output_tokens":0}}"#,
+        ]);
+        assert_eq!(odd.stop_details, Some(StopDetails { category: Some("other".into()), ..Default::default() }));
+    }
+
+    #[test]
+    fn a_refusal_after_thinking_keeps_the_thinking_and_the_details() {
+        let r = run(&[
+            START,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hm"}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"category":"bio"}},"usage":{"output_tokens":148}}"#,
+            r#"{"type":"message_stop"}"#,
+        ]);
+        assert_eq!(r.stop, StopReason::Refusal);
+        assert_eq!(r.message.parts.len(), 1);
+        assert_eq!(r.stop_details.unwrap().category.as_deref(), Some("bio"));
     }
 
     #[test]

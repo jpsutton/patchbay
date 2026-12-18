@@ -2088,7 +2088,7 @@ mod tests {
         db.upsert_provider(
             &Provider {
                 id: "p".into(), name: "p".into(), kind: ProviderKind::OpenaiResponses, base_url: "http://x/v1".into(),
-                has_key: false, auth_mode: Default::default(), claude_config_dir: None, grok_home: None, gemini_home: None,
+                has_key: false, auth_mode: Default::default(), claude_config_dir: None, grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
             },
             None,
         )
@@ -2768,7 +2768,7 @@ time.sleep(60)
             has_key: true,
             auth_mode: Default::default(),
             claude_config_dir: None,
-            grok_home: None, gemini_home: None,
+            grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
         };
         db.upsert_provider(&p, Some("secret")).unwrap();
         let m = crate::db::Model {

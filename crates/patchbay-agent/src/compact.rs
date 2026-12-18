@@ -15,6 +15,8 @@ pub const SUMMARY_MARK: &str = "<conversation-summary>";
 /// Compact at this share of the window when neither the model nor the settings say otherwise.
 pub const DEFAULT_PERCENT: u8 = 85;
 /// Never wait past this many context tokens, however large the window, unless the cap is overridden.
+/// A cost default, not a quality finding: it came from a spend bucket in the 2026-12-09 session
+/// audit (PR #720), and replayed costs are flat from 170k to 250k. See docs/design/auto-compaction.md.
 pub const DEFAULT_CAP_TOKENS: u64 = 200_000;
 /// Longest tool result text sent to the summarizer during overflow compaction.
 const OVERFLOW_RESULT_CHARS: usize = 400;
@@ -22,12 +24,15 @@ const OVERFLOW_RESULT_CHARS: usize = 400;
 const OVERFLOW_HISTORY_BUDGET_CHARS: usize = 30_000;
 
 /// The context size compaction triggers at: `percent` of the window, never past `cap` tokens
-/// (`cap` 0 = no absolute cap). `None` when nothing compacts (no window, or `percent` 0).
+/// (`cap` 0 = no absolute cap). With no known window the trigger is the absolute cap alone
+/// (`DEFAULT_CAP_TOKENS` when `cap` is 0). `None` only when `percent` is 0.
 pub fn threshold(window: Option<u64>, percent: u8, cap: u64) -> Option<u64> {
-    let window = window.filter(|w| *w > 0)?;
     if percent == 0 {
         return None;
     }
+    let Some(window) = window.filter(|w| *w > 0) else {
+        return Some(if cap > 0 { cap } else { DEFAULT_CAP_TOKENS });
+    };
     // Round up: the old comparison was `context * 100 >= window * percent`.
     let by_percent = window.saturating_mul(percent as u64).div_ceil(100);
     Some(if cap > 0 { by_percent.min(cap) } else { by_percent })
@@ -277,6 +282,7 @@ mod tests {
         assert!(needs(850, Some(1000), 85, 0));
         assert!(!needs(10_000, None, 85, 0));
         assert!(!needs(10_000, Some(1000), 0, 0));
+        assert!(!needs(DEFAULT_CAP_TOKENS - 1, None, 85, 0));
     }
 
     #[test]
@@ -305,8 +311,22 @@ mod tests {
         // 0 percent still means never, whatever the cap.
         assert_eq!(threshold(Some(1_000_000), 0, 100_000), None);
         assert!(!needs(999_999, Some(1_000_000), 0, 100_000));
-        // No window: no threshold, so no cap either.
-        assert_eq!(threshold(None, 85, 100_000), None);
+    }
+
+    #[test]
+    fn an_unknown_window_falls_back_to_the_absolute_cap() {
+        assert_eq!(threshold(None, 85, DEFAULT_CAP_TOKENS), Some(200_000));
+        // No cap set: still the default, never "no threshold".
+        assert_eq!(threshold(None, 85, 0), Some(DEFAULT_CAP_TOKENS));
+        // An explicit cap wins over the default.
+        assert_eq!(threshold(None, 85, 100_000), Some(100_000));
+        // A zero window counts as unknown.
+        assert_eq!(threshold(Some(0), 85, 0), Some(DEFAULT_CAP_TOKENS));
+        // 0 percent still means never.
+        assert_eq!(threshold(None, 0, 100_000), None);
+        assert!(needs(DEFAULT_CAP_TOKENS, None, 85, 0));
+        // No window, so no share to report.
+        assert_eq!(effective_percent(None, 85, 0), None);
     }
 
     struct CacheHost;
@@ -330,7 +350,7 @@ mod tests {
     fn cache_client() -> ModelClient {
         let mut cfg = patchbay_llm::Config::new(patchbay_llm::WireFormat::Anthropic, "http://localhost", "mock");
         cfg.key = Some("test-key".into());
-        ModelClient { client: patchbay_llm::Client::new(cfg), system_prefix: Vec::new(), context_window: None, auto_compact_percent: None, auto_compact_cap: None, plan_guarded: false, chatgpt: None }
+        ModelClient { client: patchbay_llm::Client::new(cfg), system_prefix: Vec::new(), context_window: None, auto_compact_percent: None, auto_compact_cap: None, plan_guarded: false, chatgpt: None, on_unauthorized: None }
     }
 
     fn cache_session(mode: crate::session::Mode) -> Arc<Session> {

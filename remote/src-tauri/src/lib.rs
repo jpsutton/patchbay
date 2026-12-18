@@ -847,9 +847,12 @@ async fn get_code_transcript(r: Shared<'_>, id: String) -> CmdResult<Value> {
 fn save_code_transcript() {}
 
 /// Follow the session and catch up: the host's replay plus what happened since its last turn.
+/// The phone asks for the host's own record (`history`): a Patchbay-agent session's newest turns
+/// come from its session file on the host, which holds every turn, so the view never rests on a
+/// transcript cache a window may have left out of date.
 #[tauri::command]
 async fn code_attach(r: Shared<'_>, id: String) -> CmdResult<Value> {
-    let res = r.client.subscribe(&rmt::session_topic(&id), true).await?;
+    let res = r.client.subscribe_with(&rmt::session_topic(&id), true, true).await?;
     let attach = &res["snapshot"]["attach"];
     let mut events: Vec<Value> = attach["events"].as_array().cloned().unwrap_or_default();
     let tail = res["tail"].as_array().cloned().unwrap_or_default();
@@ -878,7 +881,15 @@ async fn code_attach(r: Shared<'_>, id: String) -> CmdResult<Value> {
         "point": res["point"],
         // The reach of the saved transcript these events continue from, to compare with the one loaded.
         "through": res["through"],
+        // The newest page of the session file, when the host read one: it replaces the saved transcript.
+        "history": attach["history"],
     }))
+}
+
+/// An older page of a Patchbay-agent session's history, read from its session file on the host.
+#[tauri::command]
+async fn code_history(r: Shared<'_>, id: String, before: Option<u64>, prompts: Option<u64>) -> CmdResult<Value> {
+    r.code("code.history", json!({ "id": id, "before": before, "prompts": prompts })).await
 }
 
 #[tauri::command]
@@ -932,6 +943,24 @@ async fn code_unqueue(r: Shared<'_>, id: String, prompt_id: String) -> CmdResult
 #[tauri::command]
 async fn code_cancel(r: Shared<'_>, id: String) -> CmdResult<()> {
     r.code("code.cancel", json!({ "id": id })).await?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn code_cancel_tool(r: Shared<'_>, id: String, tool_call_id: String) -> CmdResult<()> {
+    r.code("code.cancel_tool", json!({ "id": id, "toolCallId": tool_call_id })).await?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn code_kill_shell(r: Shared<'_>, id: String, shell_id: String) -> CmdResult<()> {
+    r.code("code.kill_shell", json!({ "id": id, "shellId": shell_id })).await?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn code_send_now(r: Shared<'_>, id: String, prompt_id: String) -> CmdResult<()> {
+    r.code("code.send_now", json!({ "id": id, "promptId": prompt_id })).await?;
     Ok(())
 }
 
@@ -1201,6 +1230,7 @@ pub fn run() {
             host_info,
             get_code_transcript,
             save_code_transcript,
+            code_history,
             code_attach,
             code_start,
             code_is_running,
@@ -1209,6 +1239,9 @@ pub fn run() {
             code_prompt,
             code_unqueue,
             code_cancel,
+            code_cancel_tool,
+            code_kill_shell,
+            code_send_now,
             code_set_model,
             code_set_mode,
             code_set_permission_mode,

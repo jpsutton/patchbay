@@ -250,11 +250,14 @@ impl Parser for ChatParser {
             Some("stop") | None => StopReason::EndTurn,
             Some(o) => StopReason::Other(o.to_owned()),
         };
+        let stop_details = (stop == StopReason::Refusal).then(|| StopDetails { category: Some("content_filter".into()), ..Default::default() });
         Ok(Response {
             message: Message { role: Role::Assistant, parts },
             usage: self.usage,
             stop,
+            stop_details,
             model: self.model,
+            fallback: None,
             plan: None,
         })
     }

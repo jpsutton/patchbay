@@ -347,6 +347,8 @@ pub enum Auth {
     ClaudeLogin,
     GrokLogin,
     AntigravityLogin,
+    /// An Anthropic profile's Console OAuth token (`anthropic_profile`), scoped to the profile's workspace.
+    AnthropicProfile,
     /// Patchbay's own Sign in with ChatGPT. Never yields a key here: only `chatgpt_fence::chatgpt_bearer` reaches
     /// the token, per request, for a fenced session's own turn.
     ChatgptLogin,
@@ -586,11 +588,12 @@ pub fn resolve(db: &Db, model_ref: &str) -> Result<Resolved> {
         AuthMode::ClaudeLogin => Auth::ClaudeLogin,
         AuthMode::GrokLogin => Auth::GrokLogin,
         AuthMode::AntigravityLogin => Auth::AntigravityLogin,
+        AuthMode::AnthropicProfile => Auth::AnthropicProfile,
         AuthMode::ChatgptLogin => Auth::ChatgptLogin,
         AuthMode::ApiKey => Auth::Key,
     };
     let key = match auth {
-        Auth::ClaudeLogin | Auth::GrokLogin | Auth::AntigravityLogin | Auth::ChatgptLogin => None,
+        Auth::ClaudeLogin | Auth::GrokLogin | Auth::AntigravityLogin | Auth::AnthropicProfile | Auth::ChatgptLogin => None,
         Auth::Key => load_key(&provider.id, inline.as_deref()),
     };
     // Only a provider that has extras touches the keyring for them.
@@ -625,12 +628,26 @@ pub async fn ensure_token(resolved: &mut Resolved) -> Result<()> {
             resolved.key = Some(auth.access_token.clone());
             resolved.antigravity = Some(auth);
         }
+        Auth::AnthropicProfile => {
+            // Host pin first: the token is not even asked for unless the URL is api.anthropic.com.
+            let p = &resolved.provider;
+            resolved.key = Some(crate::anthropic_profile::access_token(&p.base_url, p.anthropic_config_dir.as_deref(), p.anthropic_profile.as_deref()).await?);
+        }
         // No key, ever, and no fallback: background and generic callers (titles, speech, chat, discovery,
         // other agents) stop here. The native agent's own turn goes through `chatgpt_fence::chatgpt_bearer`.
         Auth::ChatgptLogin => return Err(anyhow!(crate::chatgpt_fence::BACKGROUND)),
         Auth::Key => {}
     }
     Ok(())
+}
+
+/// What to do when the server refuses this provider's login token (a 401 on the user's own turn): for an Anthropic
+/// profile, forget the remembered ant token so the next request asks ant again. Nothing for other providers.
+pub fn unauthorized_hook(r: &Resolved) -> Option<std::sync::Arc<dyn Fn() + Send + Sync>> {
+    (r.auth == Auth::AnthropicProfile).then(|| {
+        let (dir, profile) = (r.provider.anthropic_config_dir.clone(), r.provider.anthropic_profile.clone());
+        std::sync::Arc::new(move || crate::anthropic_profile::invalidate(dir.as_deref(), profile.as_deref())) as std::sync::Arc<dyn Fn() + Send + Sync>
+    })
 }
 
 /// Grok Build's version as the proxy sees it (`x-grok-client-version`): what the installed
@@ -752,6 +769,12 @@ fn llm_config_any(r: &Resolved) -> Result<patchbay_llm::Config> {
             Auth::ClaudeLogin => {
                 cfg.auth = AuthScheme::Bearer;
                 cfg.extra_headers.push(("anthropic-beta".into(), ANTHROPIC_OAUTH_BETA.into()));
+            }
+            // An ant token is a plain Console bearer: no oauth beta (docs show only Bearer + anthropic-version).
+            // Checked again here, where the bearer is attached, whatever `ensure_token` saw.
+            Auth::AnthropicProfile => {
+                crate::anthropic_profile::check_host(&r.provider.base_url)?;
+                cfg.auth = AuthScheme::Bearer;
             }
             Auth::Key => cfg.auth = AuthScheme::XApiKey,
             // A Claude login on an Anthropic provider only; a Grok login never reaches here.
@@ -907,8 +930,15 @@ pub async fn discover_models_for(
                 .header("anthropic-version", ANTHROPIC_VERSION)
                 .header("anthropic-beta", ANTHROPIC_OAUTH_BETA);
         }
+        (ProviderKind::Anthropic, Auth::AnthropicProfile, Some(k)) => {
+            crate::anthropic_profile::check_host(base_url)?;
+            req = req.bearer_auth(k).header("anthropic-version", ANTHROPIC_VERSION);
+        }
         (ProviderKind::Anthropic, Auth::ClaudeLogin, None) => {
             return Err(anyhow!("Claude Code login required to discover models"));
+        }
+        (ProviderKind::Anthropic, Auth::AnthropicProfile, None) => {
+            return Err(anyhow!("Anthropic profile sign-in required to discover models"));
         }
         (ProviderKind::Anthropic, Auth::Key, Some(k)) => {
             req = req
@@ -1073,7 +1103,7 @@ mod tests {
             provider: Provider {
                 id: "p".into(), name: "Antigravity".into(), kind: ProviderKind::Gemini,
                 base_url: "https://daily-cloudcode-pa.googleapis.com".into(), has_key: false,
-                auth_mode: AuthMode::AntigravityLogin, claude_config_dir: None, grok_home: None, gemini_home: None,
+                auth_mode: AuthMode::AntigravityLogin, claude_config_dir: None, grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
             },
             model: Model { params_error: None, id: "m".into(), provider_id: "p".into(), model_id: "models/gemini-3".into(), display_name: "Gemini 3".into(), vision: false, context_window: None, params: Default::default() },
             key: Some("fixture-access-token".into()), extras: Extras::default(), auth: Auth::AntigravityLogin,
@@ -1102,7 +1132,7 @@ mod tests {
             let mut r = Resolved {
                 provider: Provider {
                     id: "p".into(), name: "Antigravity".into(), kind: ProviderKind::Gemini, base_url: base.into(), has_key: false,
-                    auth_mode: AuthMode::AntigravityLogin, claude_config_dir: None, grok_home: None, gemini_home: None,
+                    auth_mode: AuthMode::AntigravityLogin, claude_config_dir: None, grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
                 },
                 model: Model { params_error: None, id: "m".into(), provider_id: "p".into(), model_id: "models/gemini-3".into(), display_name: "Gemini 3".into(), vision: false, context_window: None, params: Default::default() },
                 key: None, extras: Extras::default(), auth: Auth::AntigravityLogin, server_max_concurrent: None, grok_user: None, antigravity: None,
@@ -1292,7 +1322,7 @@ mod tests {
                 has_key: false,
                 auth_mode: AuthMode::GrokLogin,
                 claude_config_dir: None,
-                grok_home: None, gemini_home: None,
+                grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
             },
             model: Model {
                 params_error: None,
@@ -1367,7 +1397,7 @@ mod tests {
                 base_url: "https://api.anthropic.com/v1".into(),
                 has_key: false,
                 auth_mode: AuthMode::ClaudeLogin,
-                claude_config_dir: None, grok_home: None, gemini_home: None,
+                claude_config_dir: None, grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
             },
             model: Model {
                 params_error: None,
@@ -1408,7 +1438,7 @@ mod tests {
         use super::*;
         let on = |kind, url: &str, auth| Resolved {
             extras: Extras::default(),
-            provider: Provider { id: "p".into(), name: "n".into(), kind, base_url: url.into(), has_key: false, auth_mode: Default::default(), claude_config_dir: None, grok_home: None, gemini_home: None },
+            provider: Provider { id: "p".into(), name: "n".into(), kind, base_url: url.into(), has_key: false, auth_mode: Default::default(), claude_config_dir: None, grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None },
             model: Model {
                 params_error: None,
                 id: "m".into(),
@@ -1453,7 +1483,7 @@ mod tests {
             has_key: false,
             auth_mode: AuthMode::ApiKey,
             claude_config_dir: None,
-            grok_home: None, gemini_home: None,
+            grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
         };
         db.upsert_provider(&p, None).unwrap();
         (db, dir)
@@ -1600,7 +1630,7 @@ mod tests {
                 has_key: true,
                 auth_mode: AuthMode::ApiKey,
                 claude_config_dir: None,
-                grok_home: None, gemini_home: None,
+                grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
             },
             model: Model {
                 params_error: None,
@@ -1785,7 +1815,7 @@ mod tests {
                 has_key: false,
                 auth_mode: AuthMode::ApiKey,
                 claude_config_dir: None,
-                grok_home: None, gemini_home: None,
+                grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
             };
             db.upsert_provider(&p, None).unwrap();
         }
@@ -1856,7 +1886,7 @@ mod tests {
                 has_key: true,
                 auth_mode: AuthMode::ApiKey,
                 claude_config_dir: None,
-                grok_home: None, gemini_home: None,
+                grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
             },
             model: Model {
                 params_error: None,
@@ -1905,7 +1935,7 @@ mod tests {
             let provider = Provider {
                 id: id.into(), name: id.into(), kind: ProviderKind::OpenaiChat,
                 base_url: base.into(), has_key: false, auth_mode: AuthMode::ApiKey,
-                claude_config_dir: None, grok_home: None, gemini_home: None,
+                claude_config_dir: None, grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
             };
             db.upsert_provider(&provider, None).unwrap();
             db.upsert_model(&Model {
@@ -1942,7 +1972,7 @@ mod tests {
             db.upsert_provider(&Provider {
                 id: id.into(), name: id.into(), kind: ProviderKind::OpenaiChat,
                 base_url: "https://cloud-catalog.test/v1".into(), has_key: false,
-                auth_mode: AuthMode::ApiKey, claude_config_dir: None, grok_home: None, gemini_home: None,
+                auth_mode: AuthMode::ApiKey, claude_config_dir: None, grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
             }, None).unwrap();
         }
         for (id, provider, limit) in [("strict", "cloud-a", Some(1)), ("unlimited", "cloud-a", None), ("other", "cloud-b", Some(2))] {
@@ -2122,7 +2152,7 @@ mod tests {
             has_key: false,
             auth_mode: Default::default(),
             claude_config_dir: None,
-            grok_home: None, gemini_home: None,
+            grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
         };
         db.upsert_provider(&p, None).unwrap();
         (db, dir)
@@ -2299,5 +2329,102 @@ mod tests {
         assert!(!kc.map.borrow().contains_key("mcp:srv-1:env:PLAIN#s1"), "a non-secret value is not a keychain account");
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(dir2);
+    }
+}
+
+#[cfg(test)]
+mod anthropic_profile_tests {
+    use super::*;
+
+    const SENTINEL: &str = "sk-ant-oat01-SENTINEL-DO-NOT-LEAK";
+
+    fn resolved(base_url: &str, key: Option<&str>) -> Resolved {
+        Resolved {
+            extras: Extras::default(),
+            provider: Provider {
+                id: "p".into(), name: "Defense".into(), kind: ProviderKind::Anthropic, base_url: base_url.into(), has_key: false,
+                auth_mode: AuthMode::AnthropicProfile, claude_config_dir: None, grok_home: None, gemini_home: None,
+                anthropic_config_dir: None, anthropic_profile: Some("defense".into()),
+            },
+            model: Model { params_error: None, id: "m".into(), provider_id: "p".into(), model_id: "claude-x".into(), display_name: "x".into(), vision: false, context_window: None, params: Default::default() },
+            key: key.map(str::to_owned),
+            auth: Auth::AnthropicProfile,
+            server_max_concurrent: None,
+            grok_user: None,
+            antigravity: None,
+        }
+    }
+
+    #[test]
+    fn an_ant_token_is_a_plain_bearer_with_no_oauth_beta_and_no_workspace_header() {
+        let cfg = llm_config(&resolved("https://api.anthropic.com/v1", Some(SENTINEL))).unwrap();
+        assert!(matches!(cfg.auth, AuthScheme::Bearer));
+        assert!(!cfg.extra_headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("anthropic-beta") || n.eq_ignore_ascii_case("anthropic-workspace-id")), "{:?}", cfg.extra_headers);
+    }
+
+    #[test]
+    fn the_bearer_is_never_attached_for_another_host_even_if_the_token_is_already_set() {
+        // A base URL changed after save (edit, mesh sync) is caught where the bearer is attached.
+        for bad in ["http://api.anthropic.com/v1", "https://proxy.example/v1", "https://api.anthropic.com.evil.example/v1"] {
+            let e = llm_config(&resolved(bad, Some(SENTINEL))).unwrap_err().to_string();
+            assert!(e.contains("https://api.anthropic.com"), "{bad}: {e}");
+            assert!(!e.contains(SENTINEL));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_token_is_not_asked_for_when_the_base_url_was_changed_after_save() {
+        let mut r = resolved("https://proxy.example/v1", None);
+        let e = ensure_token(&mut r).await.unwrap_err().to_string();
+        assert!(e.contains("https://api.anthropic.com"), "{e}");
+        assert!(r.key.is_none(), "no token may be read for a refused host");
+    }
+
+    #[tokio::test]
+    async fn discovery_refuses_the_bearer_for_another_host() {
+        let e = discover_models_for(&ProviderKind::Anthropic, "https://proxy.example/v1", Some(SENTINEL), Auth::AnthropicProfile, None, &Extras::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("https://api.anthropic.com") && !e.contains(SENTINEL), "{e}");
+    }
+
+    #[test]
+    fn a_stored_key_is_never_used_for_an_anthropic_profile() {
+        let (db, _dir) = {
+            let d = crate::test_support::TestDir::new("pb", "apkey");
+            std::fs::create_dir_all(&d).unwrap();
+            (crate::db::Db::open(&d.join("db.sqlite")).unwrap(), d)
+        };
+        let r = resolved("https://api.anthropic.com/v1", None);
+        db.upsert_provider(&r.provider, Some("stored-api-key")).unwrap();
+        db.upsert_model(&r.model).unwrap();
+        let got = resolve(&db, "m").unwrap();
+        assert!(got.key.is_none(), "no key fallback");
+        assert_eq!(got.auth, Auth::AnthropicProfile);
+    }
+
+    #[test]
+    fn a_401_drops_the_remembered_ant_token_for_that_profile_only() {
+        let mut r = resolved("https://api.anthropic.com/v1", None);
+        r.provider.anthropic_profile = Some("hook-p".into());
+        crate::anthropic_profile::test_seed(None, "hook-p");
+        crate::anthropic_profile::test_seed(None, "hook-other");
+        let hook = unauthorized_hook(&r).expect("an Anthropic profile gets the hook");
+        assert!(crate::anthropic_profile::test_remembered(None, "hook-p"));
+        hook();
+        assert!(!crate::anthropic_profile::test_remembered(None, "hook-p"), "the refused token must be dropped");
+        assert!(crate::anthropic_profile::test_remembered(None, "hook-other"), "another profile's token stays");
+        r.auth = Auth::Key;
+        assert!(unauthorized_hook(&r).is_none());
+    }
+
+    #[test]
+    fn the_token_does_not_show_in_debug_output() {
+        let r = resolved("https://api.anthropic.com/v1", Some(SENTINEL));
+        let cfg = llm_config(&r).unwrap();
+        for shown in [format!("{cfg:?}"), format!("{:?}", r.provider), format!("{:?}", r.extras)] {
+            assert!(!shown.contains(SENTINEL), "{shown}");
+        }
     }
 }

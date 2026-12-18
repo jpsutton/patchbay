@@ -88,7 +88,8 @@ pub fn resolve(paths: &AgentPaths) -> Result<Resolved> {
     if let Some(npx) = which("npx") {
         return Ok(Resolved {
             program: npx,
-            args: vec!["-y".into(), format!("--package={PACKAGE}"), "gbot".into()],
+            // Pinned like the managed install: `gbot_status` runs this for non-Desktop read callers.
+            args: vec!["-y".into(), format!("--package={PACKAGE_SPEC}"), "gbot".into()],
             source: Source::Npx,
         });
     }
@@ -604,7 +605,7 @@ pub async fn turn(
     if let Some(e) = &error {
         let _ = emit.send(ChatEvent::Error { message: e.clone() });
     } else {
-        let _ = emit.send(ChatEvent::Done { stop_reason: None, usage: None });
+        let _ = emit.send(ChatEvent::Done { stop_reason: None, usage: None, served_model: None });
     }
     db.finish_message(&assistant_id, &content, None, error.as_deref(), None)?;
     db.touch_conversation(conversation_id)?;

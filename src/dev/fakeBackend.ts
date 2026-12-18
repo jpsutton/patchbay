@@ -200,6 +200,8 @@ const FAKE_AUTH: Partial<Record<AgentId, AuthChoice[]>> = {
 };
 /** Fake agents signed in during this page load. The prompt `/logout` signs one out again. */
 const fakeSignedIn = new Set<string>();
+/** Providers whose sign-in ran in the demo (`term_open` with `loginProvider`). */
+const fakeProviderSignIns = new Set<string>();
 /** Sessions whose fake agent has its session up. */
 const fakeLive = new Set<string>();
 const fakeLabel = (agent: string) => FAKE_AGENTS.find((x) => x.id === agent)?.label ?? agent;
@@ -786,6 +788,10 @@ async function fakeAgentTurn(csid: string, text: string, mentions: string[] = []
       fakeJobs.set(shellId, { csid, toolId: jobId });
       codeEmit(csid, { type: "update", update: { sessionUpdate: "tool_call", toolCallId: jobId, title: `Start ${name}`, kind: "execute", status: "in_progress", rawInput: { command: cmd, run_in_background: true } } });
       codeEmit(csid, { type: "update", update: { sessionUpdate: "tool_call_update", toolCallId: jobId, status: "completed", content: [{ type: "content", content: { type: "text", text: `Command running in background with ID: ${shellId}.` } }], _meta: { background_shell: { id: shellId } } } });
+      // A read of the job: the card names it by id only, and the transcript says which command that is.
+      const readId = id();
+      codeEmit(csid, { type: "update", update: { sessionUpdate: "tool_call", toolCallId: readId, title: `Read output of ${shellId}`, kind: "read", status: "pending", rawInput: { bash_id: shellId, wait_seconds: 120 } } });
+      codeEmit(csid, { type: "update", update: { sessionUpdate: "tool_call_update", toolCallId: readId, status: "completed", content: [{ type: "content", content: { type: "text", text: "<status>running</status>\nready in 312 ms" } }] } });
     }
     const slowId = id();
     fakeSlowCalls.set(slowId, csid);
@@ -1362,6 +1368,8 @@ export function install() {
             claudeConfigDir?: string;
             grokHome?: string;
             geminiHome?: string;
+            anthropicConfigDir?: string;
+            anthropicProfile?: string;
           };
           let x = db.providers.find((q) => q.id === i.id);
           if (!x) {
@@ -1377,14 +1385,40 @@ export function install() {
                   ? "chatgpt_login"
                   : i.kind === "gemini" && i.authMode === "antigravity_login"
                     ? "antigravity_login"
+                    : i.kind === "anthropic" && i.authMode === "anthropic_profile"
+                      ? "anthropic_profile"
                     : "api_key";
           const claudeConfigDir = authMode === "claude_login" ? i.claudeConfigDir?.trim() || null : null;
           const grokHome = authMode === "grok_login" ? i.grokHome?.trim() || null : null;
           const geminiHome = authMode === "antigravity_login" ? i.geminiHome?.trim() || null : null;
-          Object.assign(x, { name: i.name, kind: i.kind, baseUrl: i.baseUrl, authMode, claudeConfigDir, grokHome, geminiHome });
-          if (authMode === "claude_login" || authMode === "grok_login" || authMode === "antigravity_login" || authMode === "chatgpt_login") x.hasKey = false;
+          const anthropicConfigDir = authMode === "anthropic_profile" ? i.anthropicConfigDir?.trim() || null : null;
+          const anthropicProfile = authMode === "anthropic_profile" ? i.anthropicProfile?.trim() || null : null;
+          Object.assign(x, {
+            name: i.name,
+            kind: i.kind,
+            baseUrl: i.baseUrl,
+            authMode,
+            claudeConfigDir,
+            grokHome,
+            geminiHome,
+            anthropicConfigDir,
+            anthropicProfile,
+          });
+          if (authMode !== "api_key") x.hasKey = false;
           else if (i.apiKey !== undefined) x.hasKey = i.apiKey !== "";
           return { ...x };
+        }
+        case "provider_sign_in_status": {
+          const p = db.providers.find((q) => q.id === a.id);
+          if (!p || (p.authMode !== "claude_login" && p.authMode !== "anthropic_profile")) throw "this provider has no sign-in";
+          if (!fakeProviderSignIns.has(p.id)) {
+            return p.authMode === "anthropic_profile"
+              ? { signedIn: false, dir: p.anthropicConfigDir ?? "~/.config/anthropic", profile: p.anthropicProfile ?? "default", error: `Anthropic profile "${p.anthropicProfile ?? "default"}" is not signed in.` }
+              : { signedIn: false, error: "Claude Code is not signed in on this computer." };
+          }
+          return p.authMode === "anthropic_profile"
+            ? { signedIn: true, profile: p.anthropicProfile ?? "defense", workspaceName: "Defense Access" }
+            : { signedIn: true, accountEmail: "demo@example.com" };
         }
         case "provider_extras":
           return db.providerExtras[a.id as string] ?? { headers: [], query: [] };
@@ -2103,6 +2137,7 @@ export function install() {
         case "restart_session_with_role": {
           const old = db.code.find((c) => c.id === a.sessionId)!;
           if (!db.libraryRoles.some((r) => r.id === old.roleId)) throw new Error("its role was deleted, so there is nothing to restart from");
+          // `a.summary` (optional text for the restarted session) is accepted and not modelled here.
           const fresh: CodeSession = { ...old, id: id(), acpSessionId: null, createdAt: now(), updatedAt: now(), archivedAt: null };
           old.archivedAt = now();
           db.code.push(fresh);
@@ -2323,6 +2358,20 @@ export function install() {
         case "code_question_respond": return null;
 
         case "term_open": {
+          if (a.loginProvider) {
+            // A provider's sign-in: its login command prints a little and exits 0.
+            const p = db.providers.find((q) => q.id === a.loginProvider);
+            if (!p) throw "provider not found";
+            const out = (t: string, ms: number) => setTimeout(() => send<TermEvent>(a.onEvent, { type: "data", data: btoa(t) }), ms);
+            out("Opening browser to sign in...\r\n", 100);
+            out("Waiting for the browser... ", 600);
+            out("\x1b[32mLogin successful.\x1b[0m\r\n", 2600);
+            setTimeout(() => {
+              fakeProviderSignIns.add(p.id);
+              send<TermEvent>(a.onEvent, { type: "exit", code: 0 });
+            }, 3000);
+            return null;
+          }
           if (a.authMethod) {
             // A terminal sign-in: the agent's login command prints a little and exits 0.
             const s = db.code.find((x) => x.id === a.sessionId);

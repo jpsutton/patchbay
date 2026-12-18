@@ -80,10 +80,16 @@ fn set_mode(path: &Path, mode: u32) {
 /// Record `pid` (a freshly spawned MCP server) in the registry. `None` when no registry is set or
 /// the child's identity cannot be read - an entry that could never be verified is not written.
 pub(crate) fn record_child(pid: u32, command: &str) -> Option<PathBuf> {
-    let dir = registry_dir()?;
+    record_in(&registry_dir()?, pid, command)
+}
+
+fn record_in(dir: &Path, pid: u32, command: &str) -> Option<PathBuf> {
     let start = process_start(pid)?;
+    // As `ps` renders it, which is what the sweep compares: a shebang script runs as
+    // `node ./script args`, not as the `./script args` it was spawned with.
+    let command = process_command(pid).unwrap_or_else(|| command.to_owned());
     let (owner_pid, owner_start) = owner();
-    write_entry(&dir, &Entry { pid, start, command: command.to_owned(), owner_pid, owner_start })
+    write_entry(dir, &Entry { pid, start, command, owner_pid, owner_start })
 }
 
 fn write_entry(dir: &Path, entry: &Entry) -> Option<PathBuf> {
@@ -260,6 +266,32 @@ mod tests {
         let status = child.wait().unwrap();
         assert_eq!(status.signal(), Some(libc::SIGTERM), "the group was killed");
         assert!(!dir.join(format!("{pid}.json")).exists());
+    }
+
+    /// A shebang script runs as `/bin/sh ./script` in `ps`, not as the `./script` it was spawned with:
+    /// recording the spawn argv left the sweep unable to match it, so it never killed such a server.
+    #[test]
+    fn a_shebang_script_is_recorded_as_ps_renders_it_and_swept() {
+        use std::os::unix::process::ExitStatusExt;
+        let dir = TestDir::new("mcp-shebang");
+        let registry = TestDir::new("mcp-shebang-registry");
+        let script = dir.join("server.sh");
+        // No `exec`: the shell stays, so `ps` keeps the interpreter-plus-script form.
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = spawn_group(script.to_str().unwrap(), &[]);
+        let pid = child.id();
+        let path = record_in(&registry, pid, script.to_str().unwrap()).expect("an entry is written");
+        let mut entry: Entry = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(entry.command.contains("sh"), "recorded as ps renders it: {}", entry.command);
+        // The owner is gone, as after a hard death.
+        entry.owner_pid = 0;
+        entry.owner_start = String::new();
+        write_entry(&registry, &entry).unwrap();
+        sweep_child_registry(&registry);
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "the shebang server's group was killed");
+        assert!(!path.exists());
     }
 
     #[test]

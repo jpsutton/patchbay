@@ -983,6 +983,27 @@ unsafe extern "C-unwind" fn application_should_terminate(
     .unwrap_or(TERMINATE_CANCEL)
 }
 
+/// SIGTERM / SIGHUP (kill, logout, a closed launching terminal) used to end the app with no
+/// shutdown, leaking every agent and MCP child (pb-20261212-06). They now run the same quit as the
+/// menu, without the wait dialog: a signal is not a question. SIGKILL cannot be caught; the next
+/// start's registry sweep covers it.
+#[cfg(unix)]
+fn install_signal_quit(app: &AppHandle) {
+    use tokio::signal::unix::{SignalKind, signal};
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let (Ok(mut term), Ok(mut hup)) = (signal(SignalKind::terminate()), signal(SignalKind::hangup())) else {
+            tracing::warn!("cannot install SIGTERM/SIGHUP handlers");
+            return;
+        };
+        tokio::select! { _ = term.recv() => {}, _ = hup.recv() => {} }
+        tracing::info!("termination signal: quitting");
+        perform_quit(&app, QuitAfter::Exit);
+    });
+}
+#[cfg(not(unix))]
+fn install_signal_quit(_: &AppHandle) {}
+
 /// Install the terminate hook on the running NSApplication's delegate class (macOS only, once,
 /// from setup): every terminate: path then funnels into `begin_quit`.
 #[cfg(target_os = "macos")]
@@ -1300,6 +1321,8 @@ fn chatgpt_other_account(db: &crate::db::Db, provider_id: &str) -> Result<crate:
         claude_config_dir: None,
         grok_home: None,
         gemini_home: None,
+        anthropic_config_dir: None,
+        anthropic_profile: None,
     };
     db.upsert_provider(&p, None).map_err(|e| e.to_string())?;
     db.set_chatgpt_registration(&id, Some(&registration)).map_err(|e| e.to_string())?;
@@ -1578,6 +1601,7 @@ pub fn run() {
             // route through ExitRequested; this hook sends them to the quit gate too.
             #[cfg(target_os = "macos")]
             install_terminate_hook(&handle);
+            install_signal_quit(&handle);
             // A click on one of our notifications raises the window and opens what it was about.
             {
                 use tauri_plugin_notification::NotificationExt;
@@ -2681,6 +2705,8 @@ mod chatgpt_login_tests {
                 claude_config_dir: None,
                 grok_home: None,
                 gemini_home: None,
+                anthropic_config_dir: None,
+                anthropic_profile: None,
             };
             state.db.upsert_provider(&p, None).unwrap();
         }

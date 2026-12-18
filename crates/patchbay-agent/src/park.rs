@@ -124,6 +124,7 @@ mod tests {
 
     /// A real stdio server: parked after the idle limit (process gone), never during a turn,
     /// rebuilt with its tools on the next turn.
+    #[cfg(unix)] // probes the server's pid with libc::kill, which Windows does not link
     #[tokio::test]
     async fn an_idle_session_parks_its_server_and_the_next_turn_brings_it_back() {
         if std::process::Command::new("python3").arg("--version").output().is_err() {

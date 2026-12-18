@@ -949,6 +949,12 @@ impl Mesh {
         self.0.st.lock().unwrap().sessions.contains_key(node)
     }
 
+    /// Whether this node has a session with `node` over a direct link, not relayed through another member (tests).
+    #[cfg(test)]
+    pub fn connected_directly(&self, node: &str) -> bool {
+        self.0.st.lock().unwrap().sessions.get(node).is_some_and(|s| s.via.is_none())
+    }
+
     /// Whether `node` is connected now and has reported that it enforces member scopes. A call that
     /// carries a phone's scope is never sent to a host that has not.
     pub fn scopes_supported(&self, node: &str) -> bool {
@@ -3577,6 +3583,7 @@ impl Inner {
                     full: None,
                     point: last.or(point),
                     through: None,
+                    history: false,
                 });
                 continue;
             }
@@ -3600,7 +3607,9 @@ impl Inner {
                 None if topic.starts_with("session:") => (Vec::new(), false, None),
                 _ => (Vec::new(), true, None),
             };
-            plans.push(Plan { topic, delta: None, tail, covered, full, point: last, through: used });
+            // The phone asks for the session's own record of its turns (`history`, see `Client::subscribe_with`).
+            let history = r["history"] == true;
+            plans.push(Plan { topic, delta: None, tail, covered, full, point: last, through: used, history });
         }
         plans
     }
@@ -3637,8 +3646,10 @@ impl Inner {
                 let h = self.handler.read().unwrap().clone();
                 if let Some(h) = h {
                     // This node's events for the session have a hole (or none): the host's own
-                    // record of the turn replaces them.
-                    let req = json!({ "id": id, "catchUp": !covered });
+                    // record of the turn replaces them. A phone that asks for `history` always gets
+                    // the host's record: the newest turns from the session file, read on the host, and
+                    // the host's events after them, so nothing rests on a transcript a window saved.
+                    let req = json!({ "id": id, "catchUp": !covered || p.history, "history": p.history });
                     snapshot = h.call(from.to_owned(), "remote.snapshot".into(), req).await.unwrap_or(Value::Null);
                 }
                 let caught_up = snapshot["caughtUp"] == true;
@@ -3911,6 +3922,8 @@ struct Plan {
     point: Option<rmt::Point>,
     /// The reach of the saved transcript the tail continues from, when it does.
     through: Option<rmt::Point>,
+    /// The phone asked for the host's record of the session, its session file included.
+    history: bool,
 }
 
 fn hostname() -> Option<String> {
@@ -4040,6 +4053,8 @@ mod chatgpt_delete_wiring {
             claude_config_dir: None,
             grok_home: None,
             gemini_home: None,
+            anthropic_config_dir: None,
+            anthropic_profile: None,
         };
         a.upsert_provider(&p, None).unwrap();
         // B first receives the row, and signs in to it locally (the registration never syncs).

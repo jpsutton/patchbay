@@ -1,8 +1,18 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { api, errorText, type AuthMode, type ChatGptStatus, type DiscoveredModel, type Provider, type ProviderKind } from "../lib/ipc";
+import {
+  api,
+  errorText,
+  type AuthMode,
+  type ChatGptStatus,
+  type DiscoveredModel,
+  type Provider,
+  type ProviderKind,
+  type ProviderSignIn,
+} from "../lib/ipc";
 import { canSaveExtras, extraEntries, type ExtraRow, type ExtrasLoad } from "../lib/providerExtras";
 import { openExternal } from "../lib/external";
 import { useStore } from "../lib/store";
+import { TerminalPane } from "../terminal/TerminalPane";
 import { CHATGPT_BADGE, CHATGPT_SCOPE, CHATGPT_USAGE_URL, chatgptSignInLabel, chatgptStateText } from "./chatgptLogin";
 
 /** Where Grok Build's own sign-in is served from; a Grok login provider points here. */
@@ -10,9 +20,9 @@ const GROK_PROXY_URL = "https://cli-chat-proxy.grok.com/v1";
 const ANTIGRAVITY_URL = "https://daily-cloudcode-pa.googleapis.com";
 const OPENAI_URL = "https://api.openai.com/v1";
 
-/** The subscription logins each API type can use (more than one for OpenAI's Responses API). */
+/** The subscription logins each API type can use (more than one for some). */
 const LOGIN_MODES: Partial<Record<ProviderKind, AuthMode[]>> = {
-  anthropic: ["claude_login"],
+  anthropic: ["claude_login", "anthropic_profile"],
   openai_responses: ["grok_login", "chatgpt_login"],
   gemini: ["antigravity_login"],
 };
@@ -20,6 +30,12 @@ const LOGIN_MODES: Partial<Record<ProviderKind, AuthMode[]>> = {
 const PRESETS: { label: string; kind: ProviderKind; baseUrl: string; authMode?: AuthMode }[] = [
   { label: "OpenAI", kind: "openai_chat", baseUrl: "https://api.openai.com/v1" },
   { label: "Anthropic", kind: "anthropic", baseUrl: "https://api.anthropic.com/v1" },
+  {
+    label: "Anthropic (Console sign-in)",
+    kind: "anthropic",
+    baseUrl: "https://api.anthropic.com/v1",
+    authMode: "anthropic_profile",
+  },
   { label: "Grok (subscription)", kind: "openai_responses", baseUrl: GROK_PROXY_URL, authMode: "grok_login" },
   { label: "Antigravity (subscription)", kind: "gemini", baseUrl: ANTIGRAVITY_URL, authMode: "antigravity_login" },
   { label: "Google Gemini", kind: "gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta" },
@@ -161,13 +177,19 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
   const [claudeDir, setClaudeDir] = useState(provider?.claudeConfigDir ?? "");
   const [grokHome, setGrokHome] = useState(provider?.grokHome ?? "");
   const [geminiHome, setGeminiHome] = useState(provider?.geminiHome ?? "");
+  const [anthropicDir, setAnthropicDir] = useState(provider?.anthropicConfigDir ?? "");
+  const [anthropicProfile, setAnthropicProfile] = useState(provider?.anthropicProfile ?? "");
   const [busy, setBusy] = useState(false);
   const setToast = useStore((s) => s.setToast);
   const useClaudeLogin = kind === "anthropic" && authMode === "claude_login";
   const useGrokLogin = kind === "openai_responses" && authMode === "grok_login";
   const useChatgptLogin = kind === "openai_responses" && authMode === "chatgpt_login";
   const useAntigravityLogin = kind === "gemini" && authMode === "antigravity_login";
-  const useLogin = useClaudeLogin || useGrokLogin || useChatgptLogin || useAntigravityLogin;
+  const useAnthropicProfile = kind === "anthropic" && authMode === "anthropic_profile";
+  const useLogin = useClaudeLogin || useGrokLogin || useChatgptLogin || useAntigravityLogin || useAnthropicProfile;
+  // The sign-in can run once the provider is saved with this sign-in (it runs with the stored settings).
+  const savedSignIn =
+    provider && provider.authMode === authMode && (useClaudeLogin || useAnthropicProfile) ? provider : null;
 
   useEffect(() => {
     setName(provider?.name ?? "");
@@ -177,6 +199,8 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
     setClaudeDir(provider?.claudeConfigDir ?? "");
     setGrokHome(provider?.grokHome ?? "");
     setGeminiHome(provider?.geminiHome ?? "");
+    setAnthropicDir(provider?.anthropicConfigDir ?? "");
+    setAnthropicProfile(provider?.anthropicProfile ?? "");
     setKey("");
   }, [provider?.id]);
 
@@ -243,6 +267,24 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
             Use Claude Code login (subscription)
             <span className="mt-0.5 block text-muted">
               Reuses the login from claude on this machine. Uses your Max/Pro usage, not an API key.
+            </span>
+          </span>
+        </label>
+      )}
+      {kind === "anthropic" && (
+        <label className="flex items-start gap-2 text-xs text-muted">
+          <input
+            type="checkbox"
+            className="mt-0.5"
+            checked={useAnthropicProfile}
+            onChange={(e) => setAuthMode(e.target.checked ? "anthropic_profile" : "api_key")}
+          />
+          <span>
+            Use Anthropic Console sign-in (ant profile)
+            <span className="mt-0.5 block text-muted">
+              Signs in to one Console workspace with a short-lived token that renews itself, instead of an API key.
+              For workspaces that allow no keys, such as a Cyber Verification Program grant. Billed to the Console
+              organization.
             </span>
           </span>
         </label>
@@ -340,6 +382,39 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
           </label>
           <p className="text-xs text-ok">Signed in via Antigravity on this machine — no API key stored.</p>
         </>
+      ) : useAnthropicProfile ? (
+        <>
+          <label className="flex flex-col gap-1 text-xs text-muted">
+            Anthropic config directory
+            <input
+              className={`${input} font-mono`}
+              value={anthropicDir}
+              onChange={(e) => setAnthropicDir(e.target.value)}
+              placeholder="empty: the ant CLI's default directory"
+            />
+            <span>
+              Optional. An absolute path (no ~ and no ..), passed to ant as ANTHROPIC_CONFIG_DIR. Stays on this computer.
+            </span>
+          </label>
+          <label className="flex flex-col gap-1 text-xs text-muted">
+            ant profile
+            <input
+              className={`${input} font-mono`}
+              value={anthropicProfile}
+              onChange={(e) => setAnthropicProfile(e.target.value)}
+              placeholder="defense"
+            />
+            <span>
+              Required: the profile you signed in under, one per workspace (`ant auth login --profile NAME`). Only
+              https://api.anthropic.com is used with it.
+            </span>
+          </label>
+          {savedSignIn ? (
+            <SignInPanel provider={savedSignIn} tool="ant auth login" />
+          ) : (
+            <p className="text-xs text-muted">Save the provider, then sign in here (needs the ant CLI).</p>
+          )}
+        </>
       ) : useGrokLogin || useChatgptLogin ? null : useClaudeLogin ? (
         <>
           <label className="flex flex-col gap-1 text-xs text-muted">
@@ -359,7 +434,11 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
               environment is used instead of the login. It is never renewed.
             </span>
           </label>
-          <p className="text-xs text-ok">Signed in via Claude Code on this machine — no API key stored.</p>
+          {savedSignIn ? (
+            <SignInPanel provider={savedSignIn} tool="claude auth login" />
+          ) : (
+            <p className="text-xs text-ok">Signed in via Claude Code on this machine — no API key stored.</p>
+          )}
         </>
       ) : (
         <label className="flex flex-col gap-1 text-xs text-muted">
@@ -377,7 +456,7 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
       <div className="flex gap-2">
         <button
           className="rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-accent-fg disabled:opacity-50"
-          disabled={busy || !name.trim() || !baseUrl.trim()}
+          disabled={busy || !name.trim() || !baseUrl.trim() || (useAnthropicProfile && !anthropicProfile.trim())}
           onClick={async () => {
             setBusy(true);
             try {
@@ -390,6 +469,8 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
                 claudeConfigDir: useClaudeLogin ? claudeDir : undefined,
                 grokHome: useGrokLogin ? grokHome : undefined,
                 geminiHome: useAntigravityLogin ? geminiHome : undefined,
+                anthropicConfigDir: useAnthropicProfile ? anthropicDir : undefined,
+                anthropicProfile: useAnthropicProfile ? anthropicProfile : undefined,
                 apiKey: useLogin ? "" : key ? key : undefined,
               });
               setKey("");
@@ -422,6 +503,95 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
           </button>
         )}
       </div>
+    </div>
+  );
+}
+
+/**
+ * A sign-in provider's login on this computer, and a button that runs its sign-in (`claude auth login`, or
+ * `ant auth login` for an Anthropic profile) in a terminal here, then reads back what it wrote.
+ */
+function SignInPanel({ provider, tool }: { provider: Provider; tool: string }) {
+  const [status, setStatus] = useState<ProviderSignIn | null>(null);
+  const [terminal, setTerminal] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  // Settings the stored provider runs with: a change means its sign-in is another one.
+  const settings = `${provider.id}|${provider.claudeConfigDir ?? ""}|${provider.anthropicConfigDir ?? ""}|${provider.anthropicProfile ?? ""}`;
+  const refresh = () =>
+    api
+      .providerSignInStatus(provider.id)
+      .then(setStatus)
+      .catch((e) => setStatus({ signedIn: false, error: errorText(e) }));
+  useEffect(() => {
+    setStatus(null);
+    setTerminal(false);
+    setNote(null);
+    refresh();
+  }, [settings]);
+
+  // A Claude login shows its account; an Anthropic profile shows only its profile and workspace names.
+  const who = status?.accountEmail;
+  const where = status?.workspaceName;
+  return (
+    <div className="flex flex-col gap-2 rounded-md border border-border p-2 text-xs">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className={`min-w-0 flex-1 ${status?.signedIn ? "text-ok" : "text-muted"}`}>
+          {status == null
+            ? "Checking the sign-in…"
+            : status.signedIn
+              ? [
+                  "Signed in",
+                  who && `as ${who}`,
+                  where && `· workspace ${where}`,
+                  status.profile && `· profile ${status.profile}`,
+                ]
+                  .filter(Boolean)
+                  .join(" ")
+              : "Not signed in on this computer."}
+        </span>
+        {!terminal && (
+          <button
+            className="rounded-md border border-border px-2 py-1 hover:border-accent"
+            onClick={() => {
+              setNote(null);
+              setTerminal(true);
+            }}
+          >
+            {status?.signedIn ? "Sign in again" : "Sign in"}
+          </button>
+        )}
+      </div>
+      {status && !status.signedIn && status.error && <div className="text-muted">{status.error}</div>}
+      {terminal && (
+        <>
+          <div className="h-56 overflow-hidden rounded-md border border-border">
+            <TerminalPane
+              id={provider.id}
+              cwd=""
+              visible
+              loginProvider={provider.id}
+              onExit={(code) => {
+                setNote(
+                  code === 0
+                    ? null
+                    : `The sign-in ${code == null ? "didn't start" : `exited with code ${code}`}.`,
+                );
+                if (code === 0) setTerminal(false);
+                refresh();
+              }}
+            />
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="min-w-0 flex-1 text-muted">
+              Finish signing in ({tool}) in the terminal: it opens your browser, or prints a link and asks for the code.
+            </span>
+            <button className="rounded-md px-2 py-1 text-muted hover:text-fg" onClick={() => setTerminal(false)}>
+              Close
+            </button>
+          </div>
+        </>
+      )}
+      {note && <div className="text-danger">{note}</div>}
     </div>
   );
 }

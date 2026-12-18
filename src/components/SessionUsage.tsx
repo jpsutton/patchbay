@@ -139,6 +139,7 @@ export function SessionUsageBlade() {
     pct,
     autoCompactPercent: usage.autoCompactPercent,
     cacheNote,
+    servedModel: usage.servedModel,
   });
   return (
     <div
@@ -155,6 +156,7 @@ export function SessionUsageBlade() {
         contextTokens={usage.contextTokens}
         contextWindow={contextWindow}
         autoCompactPercent={usage.autoCompactPercent}
+        servedModel={usage.servedModel}
         estimatedCostUsd={estimateCost(usage.totals, model?.params.pricing)}
         cache={usage.cache ?? null}
         onConfigureWindow={() => useStore.getState().setSettingsOpen(true)}

@@ -405,6 +405,19 @@ CREATE TABLE IF NOT EXISTS session_team_state (
     updated_at INTEGER NOT NULL
 );
 "#,
+    // A session has been given a user message (pb-20261216-25). Local, not synced: written where the
+    // prompt is delivered, so "Set role..." can refuse a session that already has history without
+    // reading its transcript. A session prompted before this table existed has no row.
+    r#"
+CREATE TABLE IF NOT EXISTS session_prompted (
+    session_id TEXT PRIMARY KEY REFERENCES code_sessions(id) ON DELETE CASCADE,
+    at INTEGER NOT NULL
+);
+"#,
+    // Which Anthropic profile (`ant auth login`, or Claude Code's keyless Console sign-in) an anthropic_profile
+    // provider uses: its config directory (`ANTHROPIC_CONFIG_DIR`, NULL for the default) and profile name (NULL
+    // for the directory's active profile). Local, not mesh-synced: a path on one node means nothing on another.
+    "ALTER TABLE providers ADD COLUMN anthropic_config_dir TEXT; ALTER TABLE providers ADD COLUMN anthropic_profile TEXT;",
 ];
 
 pub fn now_ms() -> i64 {
@@ -462,6 +475,10 @@ pub enum AuthMode {
     GrokLogin,
     /// Reuse Antigravity's subscription OAuth token from its Gemini home.
     AntigravityLogin,
+    /// An Anthropic profile's short-lived Console OAuth token (`ant auth login`, or Claude Code's keyless Console
+    /// sign-in), from `<ANTHROPIC_CONFIG_DIR>/credentials/<profile>.json`. For workspaces that allow no API keys,
+    /// such as a Cyber Verification Program grant.
+    AnthropicProfile,
     /// Patchbay's own Sign in with ChatGPT (`chatgpt_auth`), on an OpenAI Responses provider. The row holds only
     /// this mode; the registration id is a local-only column.
     ChatgptLogin,
@@ -474,6 +491,7 @@ impl AuthMode {
             Self::ClaudeLogin => "claude_login",
             Self::GrokLogin => "grok_login",
             Self::AntigravityLogin => "antigravity_login",
+            Self::AnthropicProfile => "anthropic_profile",
             Self::ChatgptLogin => "chatgpt_login",
         }
     }
@@ -483,6 +501,7 @@ impl AuthMode {
             "claude_login" => Self::ClaudeLogin,
             "grok_login" => Self::GrokLogin,
             "antigravity_login" => Self::AntigravityLogin,
+            "anthropic_profile" => Self::AnthropicProfile,
             "chatgpt_login" => Self::ChatgptLogin,
             _ => Self::ApiKey,
         }
@@ -525,6 +544,12 @@ pub struct Provider {
     /// For `AntigravityLogin`: the Gemini home whose login to use (`None`: `$GEMINI_HOME`, else `~/.gemini`).
     #[serde(default)]
     pub gemini_home: Option<String>,
+    /// For `AnthropicProfile`: the Anthropic config directory (`None`: `$ANTHROPIC_CONFIG_DIR`, else the default).
+    #[serde(default)]
+    pub anthropic_config_dir: Option<String>,
+    /// For `AnthropicProfile`: the profile name (`None`: the directory's active profile).
+    #[serde(default)]
+    pub anthropic_profile: Option<String>,
 }
 
 impl std::fmt::Debug for Provider {
@@ -539,6 +564,8 @@ impl std::fmt::Debug for Provider {
             .field("claude_config_dir", &self.claude_config_dir)
             .field("grok_home", &self.grok_home)
             .field("gemini_home", &self.gemini_home)
+            .field("anthropic_config_dir", &self.anthropic_config_dir)
+            .field("anthropic_profile", &self.anthropic_profile)
             .finish()
     }
 }
@@ -553,7 +580,7 @@ mod provider_debug_tests {
         let provider = Provider {
             id: "provider".into(), name: "Provider".into(), kind: ProviderKind::OpenaiChat,
             base_url: base.into(), has_key: true, auth_mode: AuthMode::ApiKey,
-            claude_config_dir: None, grok_home: None, gemini_home: None,
+            claude_config_dir: None, grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
         };
         for shown in [format!("{provider:?}"), format!("{provider:#?}")] {
             for secret in ["USERSECRET", "PASSSECRET", "QUERYSECRET", "FRAGMENTSECRET"] {
@@ -1078,7 +1105,8 @@ impl Db {
     pub fn list_providers(&self) -> Result<Vec<(Provider, Option<String>)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, name, kind, base_url, inline_key, auth_mode, claude_config_dir, grok_home, gemini_home FROM providers ORDER BY created_at",
+            "SELECT id, name, kind, base_url, inline_key, auth_mode, claude_config_dir, grok_home, gemini_home, anthropic_config_dir, anthropic_profile
+             FROM providers ORDER BY created_at",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -1092,6 +1120,8 @@ impl Db {
                     claude_config_dir: r.get(6)?,
                     grok_home: r.get(7)?,
                     gemini_home: r.get(8)?,
+                    anthropic_config_dir: r.get(9)?,
+                    anthropic_profile: r.get(10)?,
                 },
                 r.get::<_, Option<String>>(4)?,
             ))
@@ -1105,10 +1135,12 @@ impl Db {
 
     pub fn upsert_provider(&self, p: &Provider, inline_key: Option<&str>) -> Result<()> {
         self.conn().execute(
-            "INSERT INTO providers (id, name, kind, base_url, inline_key, created_at, auth_mode, claude_config_dir, grok_home, gemini_home)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO providers (id, name, kind, base_url, inline_key, created_at, auth_mode, claude_config_dir, grok_home, gemini_home,
+               anthropic_config_dir, anthropic_profile)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET name = ?2, kind = ?3, base_url = ?4,
-               inline_key = COALESCE(?5, inline_key), auth_mode = ?7, claude_config_dir = ?8, grok_home = ?9, gemini_home = ?10",
+               inline_key = COALESCE(?5, inline_key), auth_mode = ?7, claude_config_dir = ?8, grok_home = ?9, gemini_home = ?10,
+               anthropic_config_dir = ?11, anthropic_profile = ?12",
             params![
                 p.id,
                 p.name,
@@ -1119,7 +1151,9 @@ impl Db {
                 p.auth_mode.as_str(),
                 p.claude_config_dir,
                 p.grok_home,
-                p.gemini_home
+                p.gemini_home,
+                p.anthropic_config_dir,
+                p.anthropic_profile
             ],
         )?;
         Ok(())
@@ -2189,6 +2223,22 @@ impl Db {
     pub fn record_session_launched(&self, id: &str) -> Result<()> {
         self.conn().execute("INSERT INTO session_launch_history(session_id, launched) VALUES (?1, 1) ON CONFLICT(session_id) DO UPDATE SET launched=1", [id])?;
         Ok(())
+    }
+
+    /// Record that a user message reached this session (any delivery). The first one wins.
+    pub fn mark_code_session_prompted(&self, id: &str) -> Result<()> {
+        self.conn().execute(
+            "INSERT OR IGNORE INTO session_prompted(session_id, at) SELECT id, ?2 FROM code_sessions WHERE id = ?1",
+            params![id, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Whether `mark_code_session_prompted` ever ran for this session.
+    pub fn code_session_prompted(&self, id: &str) -> Result<bool> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT 1 FROM session_prompted WHERE session_id = ?1")?;
+        Ok(stmt.exists([id])?)
     }
 
     /// Archiving doesn't count as activity, so `updated_at` is left alone.
