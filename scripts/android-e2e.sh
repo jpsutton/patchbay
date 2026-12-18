@@ -1005,6 +1005,14 @@ pick_emu_port() { # even console port; the emulator also takes +1 for adb
     die "no free emulator console port in 5554-5680"
 }
 
+# Mirror a ports file into the registry. Atomically (copy to a dot file, which reserved_ports' glob skips, then
+# rename): cp truncates the entry in place, and a run reserving at that moment read it empty and took the same
+# emulator console port (the only port picked deterministically, so the one that collided in CI).
+register_ports() { # ports file
+    local t=$E2E_ROOT/reserved/.$RUN_ID.$$
+    cp "$1" "$t" && mv -f "$t" "$E2E_ROOT/reserved/$RUN_ID"
+}
+
 # Reserve this run's ports once (under a short global lock so two runs never pick the same one), then reload them
 # on every later command, so status and down address the same run. An explicit PATCHBAY_E2E_*_PORT wins.
 isolate_init() { # command
@@ -1024,7 +1032,10 @@ isolate_init() { # command
             # written its pid yet, so reap it only once it is old: the wait counter cannot say that,
             # it counts every wait of this process, and after a long wait it would delete a fresh
             # owner's lock and let two runs reserve ports at once (seen as duplicate ports in CI).
-            age=$(perl -e 'print time - (stat($ARGV[0]))[9]' "$lk" 2>/dev/null || echo 0)
+            # -1 once the lock is gone (its owner released it since mkdir failed): retry at once. Read as an age, a
+            # missing lock looked decades old and was "reaped", deleting a lock another run had just taken.
+            age=$(perl -e 'my @s = stat($ARGV[0]); print @s ? time - $s[9] : -1' "$lk" 2>/dev/null || echo 0)
+            [ "$age" -ge 0 ] || continue
             if { [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; } || { [ -z "$holder" ] && [ "$age" -ge 10 ]; }; then
                 # Only one reaper at a time (a second mkdir lock), and the owner is read again under it: a lock that a live
                 # run took in the meantime is left alone. Renaming it away and back, as take_lock does, leaves a gap in which
@@ -1032,6 +1043,12 @@ isolate_init() { # command
                 if mkdir "$lk.reap" 2>/dev/null; then
                     printf '%s\n' "$$" >"$lk.reap/pid"
                     w=$(cat "$lk/pid" 2>/dev/null || true)
+                    # An empty owner is checked for age again: the old lock may have gone and a fresh one, not yet
+                    # stamped with its pid, taken its place.
+                    if [ -z "$holder" ]; then
+                        age=$(perl -e 'my @s = stat($ARGV[0]); print @s ? time - $s[9] : -1' "$lk" 2>/dev/null || echo 0)
+                        [ "$age" -ge 10 ] || w=-
+                    fi
                     if [ "$w" = "$holder" ]; then rm -rf "$lk"; fi
                     rm -rf "$lk.reap"
                 else
@@ -1056,12 +1073,12 @@ isolate_init() { # command
             mp=$(pick_port); while [ "$mp" = "$w" ] || [ "$mp" = "$m" ]; do mp=$(pick_port); done
             e=$(pick_emu_port)
             printf 'mesh=%s\nmock=%s\nemu=%s\n' "$m" "$mp" "$e" >>"$f.new"
-            cp "$f.new" "$E2E_ROOT/reserved/$RUN_ID"
+            register_ports "$f.new"
             mv "$f.new" "$f"
         fi
         rm -rf "$lk"
     fi
-    cp "$f" "$E2E_ROOT/reserved/$RUN_ID"
+    register_ports "$f"
     printf 'checkout=%s\navd=%s\nid=%s\n' "$top" "$AVD" "$RUN_ID" >"$E2E_DIR/identity"
     [ -n "${PATCHBAY_E2E_WEB_PORT:-}" ] || WEB_PORT=$(sed -n 's/^web=//p' "$f")
     [ -n "${PATCHBAY_E2E_MESH_PORT:-}" ] || MESH_PORT=$(sed -n 's/^mesh=//p' "$f")
