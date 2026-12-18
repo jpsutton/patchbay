@@ -33,6 +33,9 @@ import type {
   SessionRole,
   WireFrame,
   WireLogStatus,
+  ScheduledRun,
+  ScheduledTask,
+  ScheduledTaskDraft,
 } from "../lib/ipc";
 
 /** The fake plan windows' anchor, so history samples keep matching them across calls. */
@@ -144,6 +147,7 @@ const db = {
   prompts: [] as Prompt[],
   libraryRoles: [] as LibraryRole[],
   transcripts: {} as Record<string, string>,
+  scheduled: { tasks: [] as ScheduledTask[], runs: [] as ScheduledRun[] },
 };
 
 type StoredMessage = Omit<Message, "siblingIds">;
@@ -560,6 +564,44 @@ function fakeReadmeReplay(csid: string) {
   say("agent_message_chunk", "Fixed. Upgrades now install into whatever folder you picked the first time.\n\n- **Change:** one `InstallDirRegKey` line in `nulamp.nsi`, reading the key the installer already writes.\n- **Checked:** `makensis` builds the setup with no warnings.\n\nFresh installs still default to `Program Files\\nulamp`.");
 }
 
+/** A canned Grok Bot turn for the dev backend: no model, no usage, an echo for a reply. */
+async function fakeGbotChat(a: Record<string, unknown>) {
+  const convId = a.conversationId as string;
+  const ch = a.onEvent;
+  const conv = db.conversations.find((c) => c.id === convId)!;
+  const parentId = a.parentId === undefined ? (db.leaf[convId] ?? null) : (a.parentId as string) || null;
+  const user: StoredMessage = {
+    id: id(), conversationId: convId, role: "user", content: a.text as string, reasoning: null,
+    modelRef: null, error: null, createdAt: tick(), attachments: [], usage: null, parentId,
+  };
+  db.messages.push(user);
+  const asst: StoredMessage = {
+    id: id(), conversationId: convId, role: "assistant", content: "", reasoning: null,
+    modelRef: null, error: null, createdAt: tick(), attachments: [], usage: null, parentId: user.id,
+  };
+  db.messages.push(asst);
+  db.leaf[convId] = asst.id;
+  conv.updatedAt = now();
+  send<ChatEvent>(ch, { type: "started", userMessageId: user.id, assistantMessageId: asst.id });
+  send<ChatEvent>(ch, { type: "status", message: `Waiting for ${conv.gbotTarget ?? "Grok Bot"}…` });
+  await sleep(300);
+  if (String(a.text).includes("fail")) {
+    send<ChatEvent>(ch, { type: "error", message: "Grok Bot has not replied yet — try again later." });
+    return;
+  }
+  const reply = `**Grok Bot replies:** ${a.text}`;
+  for (const w of reply.split(/(?<=\s)/)) {
+    if (cancelled.has(convId)) {
+      send<ChatEvent>(ch, { type: "done", stopReason: "cancelled", usage: null });
+      return;
+    }
+    asst.content += w;
+    send<ChatEvent>(ch, { type: "text", text: w });
+    await sleep(20);
+  }
+  send<ChatEvent>(ch, { type: "done", stopReason: null, usage: null });
+}
+
 async function fakeChat(a: Record<string, unknown>, regenerate?: string) {
   const convId = a.conversationId as string;
   const ch = a.onEvent;
@@ -746,6 +788,10 @@ async function fakeAgentTurn(csid: string, text: string, mentions: string[] = []
       fakeJobs.set(shellId, { csid, toolId: jobId });
       codeEmit(csid, { type: "update", update: { sessionUpdate: "tool_call", toolCallId: jobId, title: `Start ${name}`, kind: "execute", status: "in_progress", rawInput: { command: cmd, run_in_background: true } } });
       codeEmit(csid, { type: "update", update: { sessionUpdate: "tool_call_update", toolCallId: jobId, status: "completed", content: [{ type: "content", content: { type: "text", text: `Command running in background with ID: ${shellId}.` } }], _meta: { background_shell: { id: shellId } } } });
+      // A read of the job: the card names it by id only, and the transcript says which command that is.
+      const readId = id();
+      codeEmit(csid, { type: "update", update: { sessionUpdate: "tool_call", toolCallId: readId, title: `Read output of ${shellId}`, kind: "read", status: "pending", rawInput: { bash_id: shellId, wait_seconds: 120 } } });
+      codeEmit(csid, { type: "update", update: { sessionUpdate: "tool_call_update", toolCallId: readId, status: "completed", content: [{ type: "content", content: { type: "text", text: "<status>running</status>\nready in 312 ms" } }] } });
     }
     const slowId = id();
     fakeSlowCalls.set(slowId, csid);
@@ -1198,6 +1244,23 @@ export function install() {
   db.providers.push(p);
   db.models.push({ id: "m1", providerId: "p1", modelId: "demo-model", displayName: "Demo model", vision: true, contextWindow: 128000, params: { ...emptyParams(), pricing: { input: 3, cachedInput: 0.3, cacheWrite: 3.75, output: 15 } } });
   db.models.push({ id: "m2", providerId: "p1", modelId: "demo-mini", displayName: "Demo mini", vision: false, contextWindow: 32000, params: emptyParams() });
+  const schedTask = (name: string, enabled: boolean): ScheduledTask => {
+    const draft: ScheduledTaskDraft = {
+      name,
+      prompt: "Review the open pull requests and summarize what needs attention.",
+      agent: "patchbay",
+      modelRef: "m1",
+      cwd: "/home/demo/Projects/nulamp",
+      cadence: { kind: "daily", hour: 9, minute: 0 },
+    };
+    return { id: id(), draft, enabled, nextRunAt: now() + 3_600_000, confirmedDigest: JSON.stringify(draft) };
+  };
+  db.scheduled.tasks.push(schedTask("Morning PR review", true), schedTask("Weekly dependency check", false));
+  db.scheduled.runs.push(
+    { id: id(), taskId: db.scheduled.tasks[0]!.id, scheduledFor: now() - 86_400_000, startedAt: now() - 86_400_000, endedAt: now() - 86_300_000, state: "done", reason: null, sessionId: db.code[0]?.id ?? null, tool: null, argsJson: null, missedLast: null, missedCount: null },
+    { id: id(), taskId: db.scheduled.tasks[0]!.id, scheduledFor: now() - 3_600_000, startedAt: now() - 3_600_000, endedAt: null, state: "running", reason: null, sessionId: db.code[0]?.id ?? null, tool: null, argsJson: null, missedLast: null, missedCount: null },
+    { id: id(), taskId: db.scheduled.tasks[1]!.id, scheduledFor: now() - 7_200_000, startedAt: now() - 7_200_000, endedAt: now() - 7_000_000, state: "blocked", reason: "blocked on a permission request or question", sessionId: db.code[1]?.id ?? null, tool: "Bash", argsJson: "{\"command\":\"pnpm outdated\"}", missedLast: null, missedCount: null },
+  );
   const seed = (
     cwd: string,
     title: string,
@@ -1405,11 +1468,12 @@ export function install() {
           return m;
         }
         case "delete_model": db.models = db.models.filter((m) => m.id !== a.id); return null;
-        case "get_preferences": return JSON.parse(db.settings.preferences ?? "{}");
+        case "get_preferences": return { ...JSON.parse(db.settings.preferences ?? "{}"), backend: "app" };
         case "set_preferences": {
           const p = a.prefs as {
             terminalShell?: string;
             autoCompactPercent?: number | null;
+            autoCompactCap?: number | null;
             usageLimit?: { percent: number };
             cursorUsageLimit?: { percent: number };
             autoArchiveDays?: number | null;
@@ -1421,6 +1485,7 @@ export function install() {
           };
           if (p.terminalShell && !p.terminalShell.startsWith("/")) throw `terminal shell ${p.terminalShell} does not exist`;
           if (p.autoCompactPercent != null && (p.autoCompactPercent < 10 || p.autoCompactPercent > 99)) throw "auto-compact threshold must be between 10 and 99%";
+          if (p.autoCompactCap != null && p.autoCompactCap !== 0 && (p.autoCompactCap < 1000 || p.autoCompactCap > 100000000)) throw "auto-compact cap must be between 1000 and 100000000 tokens, or 0 for no cap";
           if (p.usageLimit && (p.usageLimit.percent < 1 || p.usageLimit.percent > 100)) throw "usage limit must be between 1 and 100%";
           if (p.autoArchiveDays != null && (p.autoArchiveDays < 1 || p.autoArchiveDays > 3650)) throw "auto-archive age must be between 1 and 3650 days";
           if (p.stallNoticeMinutes != null && (p.stallNoticeMinutes < 0 || p.stallNoticeMinutes > 1440)) throw "stalled-turn notice must be between 1 and 1440 minutes, or 0 for off";
@@ -1533,6 +1598,14 @@ export function install() {
           db.conversations.push(c);
           return c;
         }
+        case "create_gbot_conversation": {
+          const c: Conversation = {
+            id: id(), title: ((a.title as string) || "").trim() || (a.target as string), modelRef: null, systemPrompt: null,
+            pinned: false, createdAt: now(), updatedAt: now(), kind: "gbot", gbotTarget: a.target as string,
+          };
+          db.conversations.push(c);
+          return c;
+        }
         case "update_conversation": {
           const c = db.conversations.find((x) => x.id === a.id)!;
           if (a.title != null) c.title = a.title as string;
@@ -1583,6 +1656,25 @@ export function install() {
         case "send_chat_message": fakeChat(a); return null;
         case "regenerate_reply": fakeChat(a, a.userMessageId as string); return null;
         case "cancel_chat": cancelled.add(a.conversationId as string); return null;
+        case "gbot_roster": return [
+          { kind: "bot", name: "Researcher", id: "bot-1" },
+          { kind: "bot", name: "Writer", id: "bot-2" },
+          { kind: "group", name: "Launch", id: "grp-1" },
+        ];
+        case "send_gbot_message": fakeGbotChat(a); return null;
+        case "gbot_refresh": return 0;
+        case "gbot_status": return {
+          available: true, program: "/usr/local/bin/gbot", source: "path", version: "0.12.5",
+          doctor: { gatewayAuthPresent: true, grokBotAppSession: { present: true, usable: true } },
+        };
+        case "gbot_setup_mcp": {
+          const sv: McpServer = {
+            id: id(), name: "Grok Bot", enabled: true,
+            config: { transport: "stdio", command: "node", args: ["/mock/grok-bot/dist/mcp/mcp-grok-bot-x.mjs"], env: [], url: "", headers: [] },
+          };
+          db.mcp = [...db.mcp.filter((m) => m.name !== "Grok Bot"), sv];
+          return sv;
+        }
 
         case "add_attachment_path":
         case "add_attachment_bytes": {
@@ -2029,7 +2121,7 @@ export function install() {
         }
         case "list_library_roles": return [...db.libraryRoles].sort((x, y) => x.name.localeCompare(y.name));
         case "save_library_role": {
-          const r: LibraryRole = { id: (a.id as string | null) ?? id(), name: (a.name as string).trim(), prompt: a.prompt as string, takeover: !!a.takeover, updatedAt: now() };
+          const r: LibraryRole = { id: (a.id as string | null) ?? id(), name: (a.name as string).trim(), prompt: a.prompt as string, takeover: !!a.takeover, agent: (a.agent as LibraryRole["agent"]) ?? null, modelRef: (a.modelRef as string | null) ?? null, updatedAt: now() };
           if (!r.name) throw new Error("name is required");
           db.libraryRoles = [...db.libraryRoles.filter((x) => x.id !== r.id), r];
           return r;
@@ -2045,6 +2137,7 @@ export function install() {
         case "restart_session_with_role": {
           const old = db.code.find((c) => c.id === a.sessionId)!;
           if (!db.libraryRoles.some((r) => r.id === old.roleId)) throw new Error("its role was deleted, so there is nothing to restart from");
+          // `a.summary` (optional text for the restarted session) is accepted and not modelled here.
           const fresh: CodeSession = { ...old, id: id(), acpSessionId: null, createdAt: now(), updatedAt: now(), archivedAt: null };
           old.archivedAt = now();
           db.code.push(fresh);
@@ -2249,6 +2342,8 @@ export function install() {
           return fakeWireStatus();
         case "wire_log_frames":
           return fakeWire.frames.slice(-((a.last as number | null) ?? fakeWire.frames.length));
+        case "pipe_pressure":
+          return { appPipes: 992, probeBytes: 512, warning: "Pipe memory is running low: Patchbay holds 992 pipes (warning at 600); a new pipe holds only 512 bytes (normal: 16-64 KB). Child processes may block; stop idle sessions." };
         case "wire_log_clear":
           fakeWire.frames = [];
           return fakeWireStatus();
@@ -2381,6 +2476,55 @@ export function install() {
             mesh.members.push({ nodeId: p.nodeId, name: p.name, state: "direct", via: null, viaName: null, rttMs: 31, url: null, admittedAt: now(), approver: ME });
           }
           return null;
+        }
+        case "scheduled_tasks":
+          return { tasks: db.scheduled.tasks, runs: [...db.scheduled.runs].sort((x, y) => y.scheduledFor - x.scheduledFor).slice(0, 200) };
+        case "scheduled_task_preview": {
+          const d = a.draft as ScheduledTaskDraft;
+          const digest = JSON.stringify(d);
+          const card = `Task: ${d.name}\nAgent: ${d.agent}${d.modelRef ? ` (${d.modelRef})` : ""}\nFolder: ${d.cwd}\nRuns: ${d.cadence.kind}\n\nPrompt, exactly as it will be sent:\n${d.prompt}\n\nPermissions: each run asks before it acts, in the strictest prompting mode.\nRuns only while Patchbay is running, on this computer only.`;
+          return { card, digest };
+        }
+        case "scheduled_task_save": {
+          const d = a.draft as ScheduledTaskDraft;
+          const taskId = (a.id as string | null) ?? id();
+          const existing = db.scheduled.tasks.find((t) => t.id === taskId);
+          const task: ScheduledTask = { id: taskId, draft: d, enabled: existing?.enabled ?? true, nextRunAt: now() + 3_600_000, confirmedDigest: a.digest as string };
+          db.scheduled.tasks = existing ? db.scheduled.tasks.map((t) => (t.id === taskId ? task : t)) : [...db.scheduled.tasks, task];
+          void emit("scheduled://changed", { runIds: [] });
+          return taskId;
+        }
+        case "scheduled_task_set_enabled": {
+          const t = db.scheduled.tasks.find((x) => x.id === a.id);
+          if (t) t.enabled = a.enabled as boolean;
+          void emit("scheduled://changed", { runIds: [] });
+          return null;
+        }
+        case "scheduled_task_delete": {
+          const t = db.scheduled.tasks.find((x) => x.id === a.id);
+          if (t && db.scheduled.runs.some((r) => r.taskId === t.id && (r.state === "starting" || r.state === "running"))) throw "a run of this task is in progress; stop it first";
+          db.scheduled.tasks = db.scheduled.tasks.filter((x) => x.id !== a.id);
+          void emit("scheduled://changed", { runIds: [] });
+          return null;
+        }
+        case "scheduled_run_now": {
+          const t = db.scheduled.tasks.find((x) => x.id === a.id);
+          if (!t) throw "no such task";
+          if (!t.enabled) throw "this task is turned off; turn it on before running it now";
+          const runId = id();
+          db.scheduled.runs.push({ id: runId, taskId: t.id, scheduledFor: now(), startedAt: now(), endedAt: null, state: "running", reason: null, sessionId: db.code[0]?.id ?? null, tool: null, argsJson: null, missedLast: null, missedCount: null });
+          void emit("scheduled://changed", { runIds: [runId] });
+          return runId;
+        }
+        case "scheduled_take_over": {
+          const r = db.scheduled.runs.find((x) => x.id === a.runId);
+          if (!r) throw "no such run";
+          if (r.state !== "starting" && r.state !== "running") throw "that run has already ended";
+          r.state = "interrupted";
+          r.endedAt = now();
+          r.reason = r.reason ? `${r.reason}; taken over by you` : "taken over by you";
+          void emit("scheduled://changed", { runIds: [r.id] });
+          return r.sessionId;
         }
         case "browser_access_status":
         case "browser_access_set":

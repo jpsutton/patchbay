@@ -170,6 +170,10 @@ export function sessionActions(
   }
   actions.push({ label: archived ? "Restore from archive" : "Archive", onSelect: toggleSessionArchive(s) });
   actions.push({ label: "Session info…", onSelect: () => st().setSessionInfoId(s.id) });
+  // Desktop only, local sessions, not team seats (their role is the seat's) and not archived.
+  if (desktop && local && !teamRole && !archived) {
+    actions.push({ label: "Set role…", onSelect: () => st().setRoleSessionId(s.id) });
+  }
   actions.push({
     label: "Copy session ID",
     // The Patchbay id, not the agent's: `send_agent_message` and `list_agent_sessions` use it.

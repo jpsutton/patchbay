@@ -100,7 +100,7 @@ pub fn max_output_tokens(cfg: &Config) -> Option<u32> {
 pub(crate) fn parser(cfg: &Config) -> Box<dyn Parser> {
     match cfg.format {
         WireFormat::ChatCompletions => Box::new(chat::ChatParser::default()),
-        WireFormat::Responses => Box::new(responses::ResponsesParser::default()),
+        WireFormat::Responses => Box::new(responses::ResponsesParser::with_log(responses::UsageLog::counters_only())),
         WireFormat::Anthropic => Box::new(anthropic::AnthropicParser::default()),
         WireFormat::Gemini => Box::new(gemini::GeminiParser::default()),
     }
@@ -154,11 +154,13 @@ pub(crate) fn stream_error(v: &Value) -> Option<Error> {
     let kind = e.get("type").and_then(Value::as_str).unwrap_or("");
     // What the text asks for is read before it is dropped (an adaptive-thinking refusal can arrive as a stream event).
     let raw = e.get("message").and_then(Value::as_str).or_else(|| e.as_str()).unwrap_or("");
+    // A plan limit has a code but no words of its own worth showing: say what it means instead.
+    let meaning = code.as_deref().and_then(crate::errbody::meaning);
     Some(Error {
-        message,
+        message: meaning.map(str::to_owned).unwrap_or(message),
         status: None,
         code,
-        retryable: matches!(kind, "overloaded_error" | "api_error" | "server_error"),
+        retryable: meaning.is_none() && matches!(kind, "overloaded_error" | "api_error" | "server_error"),
         cancelled: false,
         retry_after: None, hints: crate::types::hints(None, raw),
     })
@@ -166,6 +168,23 @@ pub(crate) fn stream_error(v: &Value) -> Option<Error> {
 
 pub(crate) fn data_uri(mime: &str, b64: &str) -> String {
     format!("data:{mime};base64,{b64}")
+}
+
+/// The media type an image's encoded bytes actually are: a file name can label a PNG as
+/// `image/jpeg`, and the providers reject the disagreement. Bytes of no known type keep the
+/// declared one, so an unusual but valid image is not turned into an error.
+pub(crate) fn image_media_type<'a>(declared: &'a str, b64: &str) -> &'a str {
+    if b64.starts_with("iVBORw0KGgo") {
+        "image/png"
+    } else if b64.starts_with("/9j/") {
+        "image/jpeg"
+    } else if b64.starts_with("R0lGOD") {
+        "image/gif"
+    } else if b64.starts_with("UklGR") {
+        "image/webp"
+    } else {
+        declared
+    }
 }
 
 pub(crate) fn u64_at(v: &Value, path: &[&str]) -> u64 {
@@ -275,6 +294,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_image_is_labelled_by_its_bytes() {
+        assert_eq!(image_media_type("image/jpeg", "iVBORw0KGgoAAAA"), "image/png");
+        assert_eq!(image_media_type("image/png", "/9j/AAAA"), "image/jpeg");
+        assert_eq!(image_media_type("image/png", "R0lGODlh"), "image/gif");
+        assert_eq!(image_media_type("image/png", "UklGRgAAAABXRUJQ"), "image/webp");
+        assert_eq!(image_media_type("image/png", "unknown-bytes"), "image/png");
+    }
+
+    #[test]
     fn tool_arguments_small_models_garble_are_repaired_only_when_certain() {
         use serde_json::json;
         assert_eq!(parse_args(r#"{"a": 1}"#), json!({"a": 1}));
@@ -349,6 +377,7 @@ mod tests {
     /// A Gemini block reason is shown only when Google documents it (pb-20261203-17).
     #[test]
     fn a_gemini_block_reason_shows_only_a_documented_value() {
+        let _flag = crate::errbody::testing::debug_flag(false);
         use crate::{Config, WireFormat};
         let cfg = Config::new(WireFormat::Gemini, "http://127.0.0.1:1/v1", "m");
         let blocked = |reason: &str| {
@@ -364,6 +393,7 @@ mod tests {
     /// A server's error event in a stream keeps no words of its own (pb-20261203-17).
     #[test]
     fn a_stream_error_keeps_only_a_known_code_and_type() {
+        let _flag = crate::errbody::testing::debug_flag(false);
         let ev = serde_json::json!({"error": {"message": "bad key sk-ant-ECHOED", "type": "overloaded_error", "code": "violet_river"}});
         let e = stream_error(&ev).unwrap();
         assert_eq!(e.message, "provider error (type overloaded_error)");
@@ -375,5 +405,32 @@ mod tests {
         let bare = serde_json::json!({"error": "bad key ECHOED"});
         assert!(!stream_error(&bare).unwrap().message.contains("ECHOED"));
         assert!(stream_error(&serde_json::json!({"error": null})).is_none());
+        // The plan-limit event nests its error object; the flat documented shape keeps code and message
+        // at the top. Both keep the code, and neither shows the server's words (pb-20261211-03).
+        use crate::{Config, WireFormat};
+        let cfg = Config::new(WireFormat::Responses, "http://127.0.0.1:1/v1", "m");
+        let nested = serde_json::json!({
+            "type": "error",
+            "error": {"code": "subscription_sharing_usage_limit_exceeded", "type": "invalid_request_error", "message": "ECHOED"},
+            "sequence_number": 3,
+        });
+        let mut p = parser(&cfg);
+        let e = p.event(None, &nested.to_string(), &mut Vec::new()).unwrap_err();
+        assert_eq!(e.code.as_deref(), Some("subscription_sharing_usage_limit_exceeded"));
+        assert_eq!(e.message, "ChatGPT subscription usage limit reached; try again after it resets");
+        assert!(!e.retryable);
+        let flat = serde_json::json!({"type": "error", "code": "rate_limit_exceeded", "message": "ECHOED", "sequence_number": 4});
+        let e = p.event(None, &flat.to_string(), &mut Vec::new()).unwrap_err();
+        assert_eq!((e.message.as_str(), e.code.as_deref()), ("provider error (code rate_limit_exceeded)", Some("rate_limit_exceeded")));
+        assert!(!e.message.contains("ECHOED"));
+        // A nested code that is not known is dropped, and its message with it.
+        let unknown = serde_json::json!({
+            "type": "error",
+            "error": {"code": "violet_river", "type": "invalid_request_error", "message": "ECHOED"},
+            "sequence_number": 5,
+        });
+        let e = p.event(None, &unknown.to_string(), &mut Vec::new()).unwrap_err();
+        assert!(e.code.is_none());
+        assert!(!e.message.contains("ECHOED"));
     }
 }

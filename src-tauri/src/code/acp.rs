@@ -136,6 +136,9 @@ pub enum CodeEvent {
     #[serde(rename_all = "camelCase")]
     PromptDone {
         stop_reason: Value,
+        /// The sanitized refusal details the agent attached (`_meta.stopDetails`), if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_details: Option<Value>,
     },
     Error {
         message: String,
@@ -612,7 +615,7 @@ fn start_turn(ctx: &TurnCtx, msg: UserMessage) -> Result<Delivery> {
                 Err(e) => {
                     emit(sink, csid, CodeEvent::Error { message: format!("{e:#}") });
                     emit(sink, csid, turn_failed(&msg, "bad_request", None));
-                    emit(sink, csid, CodeEvent::PromptDone { stop_reason: json!("error") });
+                    emit(sink, csid, CodeEvent::PromptDone { stop_reason: json!("error"), stop_details: None });
                     break false;
                 }
             };
@@ -623,7 +626,10 @@ fn start_turn(ctx: &TurnCtx, msg: UserMessage) -> Result<Delivery> {
                         emit(sink, csid, CodeEvent::TurnUsage { usage: v["usage"].clone() });
                     }
                     let go_on = v["stopReason"] != "cancelled";
-                    emit(sink, csid, CodeEvent::PromptDone { stop_reason: v["stopReason"].clone() });
+                    emit(sink, csid, CodeEvent::PromptDone {
+                            stop_reason: v["stopReason"].clone(),
+                            stop_details: Some(v["_meta"]["stopDetails"].clone()).filter(Value::is_object),
+                        });
                     break go_on;
                 }
                 // Signed out mid-session (a logout, an expired token): offer a sign-in when there is
@@ -637,7 +643,7 @@ fn start_turn(ctx: &TurnCtx, msg: UserMessage) -> Result<Delivery> {
                         emit(sink, csid, CodeEvent::AuthRequired { message, methods: ctx.auth_methods.clone() });
                     }
                     emit(sink, csid, turn_failed(&msg, "auth_required", None));
-                    emit(sink, csid, CodeEvent::PromptDone { stop_reason: json!("error") });
+                    emit(sink, csid, CodeEvent::PromptDone { stop_reason: json!("error"), stop_details: None });
                     break false;
                 }
                 Err(e) if is_retriable_transport(&e) && attempt < TRANSPORT_RETRIES => {
@@ -656,7 +662,7 @@ fn start_turn(ctx: &TurnCtx, msg: UserMessage) -> Result<Delivery> {
                 Err(e) if is_session_lost(&e) => {
                     emit(sink, csid, CodeEvent::SessionLost { message: msg.clone(), error: e.to_string() });
                     emit(sink, csid, turn_failed(&msg, "session_lost", None));
-                    emit(sink, csid, CodeEvent::PromptDone { stop_reason: json!("error") });
+                    emit(sink, csid, CodeEvent::PromptDone { stop_reason: json!("error"), stop_details: None });
                     break false;
                 }
                 Err(e) => {
@@ -671,7 +677,7 @@ fn start_turn(ctx: &TurnCtx, msg: UserMessage) -> Result<Delivery> {
                     emit(sink, csid, CodeEvent::Error { message });
                     let (kind, resets_at) = failure_kind(&e);
                     emit(sink, csid, turn_failed(&msg, &kind, resets_at));
-                    emit(sink, csid, CodeEvent::PromptDone { stop_reason: json!("error") });
+                    emit(sink, csid, CodeEvent::PromptDone { stop_reason: json!("error"), stop_details: None });
                     break false;
                 }
             }
@@ -1134,16 +1140,21 @@ mod tool_call_tests {
     }
 
     #[test]
-    fn native_agent_task_that_never_stops_returns_error_by_deadline() {
+    fn native_agent_task_that_never_stops_is_aborted_by_deadline() {
         let outer = std::time::Duration::from_millis(150);
         let started = tokio::time::Instant::now();
-        let result = block_on(async {
-            tokio::time::timeout(
+        let (result, task) = block_on(async {
+            let mut task = tokio::spawn(async { std::future::pending::<Result<()>>().await });
+            let result = tokio::time::timeout(
                 outer,
-                wait_agent_native_task_with(std::future::pending::<Result<()>>(), std::time::Duration::from_millis(25)),
-            ).await
-        }).expect("native task wait must be bounded");
+                wait_agent_native_task_with(&mut task, std::time::Duration::from_millis(25)),
+            ).await;
+            (result, task)
+        });
+        let result = result.expect("native task wait must be bounded");
         assert!(result.unwrap_err().to_string().contains("did not stop before the deadline"));
+        // Dropping the handle would leave the task (and its sessions) running detached.
+        assert!(task.is_finished(), "the native task must be aborted, not detached");
         assert!(started.elapsed() < outer);
     }
 
@@ -3339,7 +3350,7 @@ async fn close(
             // Native sessions close their ACP pipes above; serve() handles that by cancelling the
             // session and killing every registered Bash process group before it reports done.
             wait_agent_native_task_with(
-                async { task.await.context("join Patchbay-native agent session")??; Ok(()) },
+                task,
                 std::time::Duration::from_millis(AGENT_CLOSE_BUDGET_MS - AGENT_GRACEFUL_CLOSE_MS),
             ).await?;
         }
@@ -3347,13 +3358,20 @@ async fn close(
     Ok(())
 }
 
-async fn wait_agent_native_task_with<F>(future: F, timeout: std::time::Duration) -> Result<()>
-where
-    F: std::future::Future<Output = Result<()>>,
-{
-    tokio::time::timeout(timeout, future)
-        .await
-        .context("Patchbay-native agent did not stop before the deadline")?
+async fn wait_agent_native_task_with(
+    task: &mut tokio::task::JoinHandle<anyhow::Result<()>>,
+    timeout: std::time::Duration,
+) -> Result<()> {
+    match tokio::time::timeout(timeout, &mut *task).await {
+        Ok(joined) => joined.context("join Patchbay-native agent session")?,
+        Err(_) => {
+            // Dropping the handle would detach the task, and it would keep its sessions (and
+            // their MCP child sets) alive for good. Abort it and wait for the abort to drop them.
+            task.abort();
+            let _ = task.await;
+            anyhow::bail!("Patchbay-native agent did not stop before the deadline")
+        }
+    }
 }
 
 async fn wait_agent_child_exit_with<F, T>(
@@ -4806,7 +4824,7 @@ for line in sys.stdin:
         assert!(message.starts_with("Fake Agent needs you to sign in again."), "{message}");
         assert_eq!(methods.len(), 3);
         assert_eq!(count(&events, |e| matches!(e, CodeEvent::Error { .. })), 0);
-        assert!(matches!(events.lock().unwrap().last(), Some(CodeEvent::PromptDone { stop_reason }) if stop_reason == "error"));
+        assert!(matches!(events.lock().unwrap().last(), Some(CodeEvent::PromptDone { stop_reason, .. }) if stop_reason == "error"));
 
         // The sign-in runs in the main loop: a refused one leaves the card up.
         let err = authenticate(&tx, "api-key", Some("wrong")).unwrap_err();
@@ -4825,7 +4843,7 @@ for line in sys.stdin:
         wait_for(&events, "promptDone", |evs| evs.iter().filter(|e| prompt_done(e)).count() == 2);
         // The agent's text for the turn may land after its end: notifications run as tasks.
         let last_done = events.lock().unwrap().iter().rev().find(|e| prompt_done(e)).cloned();
-        assert!(matches!(last_done, Some(CodeEvent::PromptDone { stop_reason }) if stop_reason == "end_turn"));
+        assert!(matches!(last_done, Some(CodeEvent::PromptDone { stop_reason, .. }) if stop_reason == "end_turn"));
         tx.send(AgentCmd::Shutdown).unwrap();
         thread.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
@@ -5369,7 +5387,7 @@ for line in sys.stdin:
         // Stopping the hold drops the remaining user queue; the accepted peer never starts a turn.
         tx.send(AgentCmd::Cancel).unwrap();
         wait_for(&events, "cancelled", |evs| {
-            evs.iter().any(|e| matches!(e, CodeEvent::PromptDone { stop_reason } if stop_reason == "cancelled"))
+            evs.iter().any(|e| matches!(e, CodeEvent::PromptDone { stop_reason, .. } if stop_reason == "cancelled"))
         });
         assert_eq!(agent_heard(&events, 1), ["prompt:hold"]);
         assert!(!deliveries(&events).iter().any(|(id, d)| id == "peer-1" && *d == Delivery::Sent));
@@ -5412,7 +5430,7 @@ for line in sys.stdin:
         };
         tx.send(AgentCmd::Cancel).unwrap();
         wait_for(&events, "cancelled", |evs| {
-            evs.iter().any(|e| matches!(e, CodeEvent::PromptDone { stop_reason } if stop_reason == "cancelled"))
+            evs.iter().any(|e| matches!(e, CodeEvent::PromptDone { stop_reason, .. } if stop_reason == "cancelled"))
         });
         wait_for(&events, "own prompt handed back", |evs| evs.iter().any(handed_back));
         assert_eq!(count(&events, handed_back), 1, "only the own prompt goes back to the composer");
@@ -5647,7 +5665,7 @@ for line in sys.stdin:
         let evs = events.lock().unwrap();
         evs.iter()
             .filter_map(|e| match e {
-                CodeEvent::PromptDone { stop_reason } => Some(stop_reason.clone()),
+                CodeEvent::PromptDone { stop_reason, .. } => Some(stop_reason.clone()),
                 _ => None,
             })
             .collect()
@@ -6183,7 +6201,7 @@ for line in sys.stdin:
         let shown = format!("{:?}", evs[at]);
         assert!(!shown.contains("ACCOUNT-DETAIL-SECRET") && !shown.contains("9:52"), "{shown}");
         assert!(
-            evs[at..].iter().any(|e| matches!(e, CodeEvent::PromptDone { stop_reason } if stop_reason == "error")),
+            evs[at..].iter().any(|e| matches!(e, CodeEvent::PromptDone { stop_reason, .. } if stop_reason == "error")),
             "the failure is reported before the turn is marked done"
         );
         drop(evs);

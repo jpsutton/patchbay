@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { AGENT_LABELS, api, type AgentInfo, type CodeSession } from "../lib/ipc";
+import { AGENT_LABELS, api, type AgentInfo, type CodeSession, type LibraryRole } from "../lib/ipc";
 import { memberName, remoteHost, useStore } from "../lib/store";
 import { ArchivedToggle, SectionLabel, SidebarItem } from "../components/SidebarItem";
 import { archiveSessions, sessionActions, toggleSessionArchive } from "../lib/itemActions";
+import { folderActions } from "../lib/folderActions";
 import { fmtShort, matchesQuery } from "../lib/format";
+import { isRemoteApp, isWeb } from "../lib/platform";
 import { ChevronRightIcon, GripVerticalIcon, PlusIcon } from "../components/icons";
 import { activityOf, strongest } from "../lib/activity";
 import { installedAgents, newSessionIn } from "./CodeView";
@@ -32,6 +34,10 @@ import {
   SORT_LABELS,
   STATUSES,
   STATUS_LABELS,
+  dirOf,
+  folderLayoutKey,
+  folderName,
+  parentLabel,
   groupByAgent,
   isDefaultView,
   loadView,
@@ -60,34 +66,13 @@ function saveCollapsed(s: Set<string>) {
   saveStringList(COLLAPSED_KEY, [...s]);
 }
 
-function basename(p: string): string {
-  return p.split(/[\\/]/).filter(Boolean).pop() ?? p;
-}
-
-/** A session's folder. `/a/b` and `/a/b/` are one folder. */
-function dirOf(s: CodeSession): string {
-  return s.cwd.length > 1 ? s.cwd.replace(/[\\/]+$/, "") || s.cwd : s.cwd;
-}
-
-/** A session's folder's key in the synced layout. It names the computer, so it is the same on every one. */
-function folderLayoutKey(s: CodeSession): string {
-  return s.hostNode ? `${s.hostNode}:${dirOf(s)}` : dirOf(s);
-}
-
 /** A session's project's key. The prefix keeps it apart from a folder's. */
 function projectLayoutKey(s: CodeSession): string {
-  return `project:${basename(dirOf(s))}`;
+  return `project:${folderName(dirOf(s))}`;
 }
 
 /** Set once this computer has moved projects back to their folders' places (`planProjectsToFolders`). */
 const PROJECTS_PLACED_KEY = "patchbay.codeSidebar.projectsPlaced";
-
-function parentLabel(p: string): string {
-  const parts = p.split(/[\\/]/).filter(Boolean);
-  parts.pop();
-  const home = parts.length >= 2 && parts[0] === "home" ? 2 : parts[0] === "Users" ? 2 : 0;
-  return (home ? "~/" : "/") + parts.slice(home).join("/");
-}
 
 interface Group {
   /** `cwd`, or for a folder on another computer `host:cwd`. */
@@ -124,6 +109,8 @@ export function CodeSidebar() {
   const askConfirm = useStore((s) => s.askConfirm);
   const query = useStore((s) => s.sidebarQuery);
   const prefs = useStore((s) => s.prefs);
+  const scheduledTasks = useStore((s) => s.scheduledTasks);
+  const setScheduledOpen = useStore((s) => s.setScheduledOpen);
   const mesh = useStore((s) => s.mesh);
   const teamRoles = useTeamRoles();
   const [collapsed, setCollapsed] = useState(loadCollapsed);
@@ -143,6 +130,7 @@ export function CodeSidebar() {
     y: number;
     group: Group;
     agents: AgentInfo[];
+    roles: LibraryRole[];
   } | null>(null);
   /** Right-click on a folder or group header: what to do with it. `key` is its layout key. */
   const [menu, setMenu] = useState<{ x: number; y: number; key: string } | null>(null);
@@ -206,7 +194,7 @@ export function CodeSidebar() {
           inherit: prefs.groupByProject ? [...new Set(sorted.map(folderLayoutKey))] : [projectLayoutKey(top)],
           cwd,
           host,
-          label: basename(cwd),
+          label: folderName(cwd),
           // Same folder name in two places: show where each one lives. A project has no one place.
           where: prefs.groupByProject ? "" : host ? `${memberName(mesh, host)}:${parentLabel(cwd)}` : parentLabel(cwd),
           places: [...new Set(sorted.map((s) => {
@@ -480,8 +468,26 @@ export function CodeSidebar() {
     else if (siblings.length > 0) line = { key: siblings[siblings.length - 1], edge: "bottom" };
   }
 
+  // The Scheduled page has no browser or phone form (its commands are the desktop window's alone).
+  const enabledTasks = scheduledTasks.filter((t) => t.enabled).length;
+  const scheduledRow = isWeb() || isRemoteApp() ? null : (
+    <button
+      className="mx-2 mb-1 flex w-[calc(100%-1rem)] items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-fg/85 hover:bg-panel-2/60"
+      onClick={() => setScheduledOpen(true)}
+      data-testid="scheduled-entry"
+    >
+      <span className="w-4 shrink-0 text-center font-mono" aria-hidden="true">◷</span>
+      <span className="min-w-0 flex-1 truncate">Scheduled tasks</span>
+      <span className="shrink-0 text-[11px] text-muted">{enabledTasks > 0 ? `${enabledTasks} on` : "none on"}</span>
+    </button>
+  );
   if (sessions.length === 0) {
-    return <div className="px-4 py-2 text-xs text-muted">No code sessions yet</div>;
+    return (
+      <>
+        {scheduledRow}
+        <div className="px-4 py-2 text-xs text-muted">No code sessions yet</div>
+      </>
+    );
   }
   const viewBar = (
     <ViewBar view={view} agentIds={agentIds} onChange={changeView} />
@@ -524,7 +530,7 @@ export function CodeSidebar() {
         teamRole={teamRoles[s.id]?.role}
         indent={!inPinned}
         title={s.title}
-        subtitle={inPinned ? basename(s.cwd) : undefined}
+        subtitle={inPinned ? folderName(s.cwd) : undefined}
         active={s.id === activeId || panes.includes(s.id)}
         selected={picked.has(s.id) && s.archivedAt == null}
         busy={row.busy}
@@ -667,8 +673,8 @@ export function CodeSidebar() {
               e.preventDefault();
               e.stopPropagation();
               const at = { x: e.clientX, y: e.clientY, group: g };
-              installedAgents(g.host).then((agents) =>
-                setAgentMenu({ ...at, agents: agents.filter((a) => a.available) }),
+              Promise.all([installedAgents(g.host), api.listLibraryRoles().catch(() => [] as LibraryRole[])]).then(
+                ([agents, roles]) => setAgentMenu({ ...at, agents: agents.filter((a) => a.available), roles }),
               );
             }}
             title={
@@ -868,6 +874,7 @@ export function CodeSidebar() {
   return (
     <>
       {viewBar}
+      {scheduledRow}
       {chosen.length > 0 && (
         <div className="sticky top-0 z-10 mx-2 mb-1 flex items-center gap-1 rounded-lg border border-line bg-panel px-2 py-1 text-[13px]">
           <span className="min-w-0 flex-1 truncate text-fg/90">{chosen.length} selected</span>
@@ -907,13 +914,16 @@ export function CodeSidebar() {
           x={agentMenu.x}
           y={agentMenu.y}
           title={`New session in ${agentMenu.group.cwd}`}
-          actions={agentMenu.agents.map((a) => ({
-            label: `New ${a.label} session${a.id === prefs.defaultAgent ? " (default)" : ""}`,
-            onSelect: () => {
+          actions={folderActions({
+            agents: agentMenu.agents,
+            roles: agentMenu.roles,
+            defaultAgent: prefs.defaultAgent,
+            isRemote: !!agentMenu.group.host,
+            start: (agent, role) => {
               if (collapsed.has(agentMenu.group.key)) toggle(agentMenu.group.key);
-              newSessionIn(agentMenu.group.cwd, a.id, agentMenu.group.host);
+              newSessionIn(agentMenu.group.cwd, agent, agentMenu.group.host, role);
             },
-          }))}
+          })}
           onClose={() => setAgentMenu(null)}
         />
       )}

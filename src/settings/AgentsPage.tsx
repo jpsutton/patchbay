@@ -248,7 +248,7 @@ function PatchbayModelSettings() {
           )}
         </div>
       </Row>
-      <Row label="Auto-compact at (%)" hint="Default for models without their own setting. Blank = 85.">
+      <Row label="Auto-compact at (%)" hint="Default for models without their own setting. Blank = 85. The cap below applies as well, whichever is lower.">
         <Deferred
           value={prefs.autoCompactPercent == null ? "" : String(prefs.autoCompactPercent)}
           placeholder="85"
@@ -258,6 +258,19 @@ function PatchbayModelSettings() {
             const t = v.trim();
             if (t && !/^\d+$/.test(t)) return Promise.resolve("Enter a whole number");
             return update({ autoCompactPercent: t ? Number(t) : null });
+          }}
+        />
+      </Row>
+      <Row label="Auto-compact cap (tokens)" hint="Never wait past this many tokens on a large window. Blank = 200000; 0 = no cap.">
+        <Deferred
+          value={prefs.autoCompactCap == null ? "" : String(prefs.autoCompactCap)}
+          placeholder="200000"
+          mono
+          width="w-24"
+          onCommit={(v) => {
+            const t = v.trim();
+            if (t && !/^\d+$/.test(t)) return Promise.resolve("Enter a whole number");
+            return update({ autoCompactCap: t ? Number(t) : null });
           }}
         />
       </Row>
@@ -525,7 +538,7 @@ function ClaudeSetup({ label }: { label: string }) {
 function EngineSettings() {
   const engine = useStore((s) => s.prefs.agentEngine);
   const update = useStore((s) => s.updatePrefs);
-  const min = (key: NumberKey) => (key === "requestRetries" ? 0 : key === "repeatCallLimit" ? 2 : 1);
+  const min = (key: NumberKey) => (key === "requestRetries" ? 0 : key === "repeatCallLimit" ? 2 : key === "mcpParkMinutes" ? 0 : 1);
   const field = (key: NumberKey, label: string, hint: string, def: number | string, max: number, blank = String(def)) => (
     <Row key={key} label={label} hint={`${hint} Blank = ${blank}.`}>
       <Deferred
@@ -578,6 +591,13 @@ function EngineSettings() {
         "Stop a turn after this many identical tool calls in a row (same tool, same input), with a warning one call earlier. Helps small models that loop.",
         "off",
         1000,
+      )}
+      {field(
+        "mcpParkMinutes",
+        "Park idle MCP servers (min)",
+        "Stop a session's MCP servers after it has been idle this long; the next turn starts them again (a few seconds). Each session holds about 11 processes and 22 pipes. 0 = never.",
+        15,
+        10080,
       )}
       <Row
         label="Stable prompt prefix"

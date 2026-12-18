@@ -21,14 +21,16 @@ const hasImage = (tc: AcpToolCall) => !!tc.content?.some((c) => c.type === "cont
 const IMAGE_NOTE = "Image not kept: the saved transcript was too large.";
 // A call an earlier slimming already stripped (only our note left) has no payload to drop again.
 const onlyNote = (tc: AcpToolCall) => tc.content?.length === 1 && tc.content[0].type === "content" && tc.content[0].content.type === "text" && tc.content[0].content.text === IMAGE_NOTE;
-const hasPayload = (tc: AcpToolCall) => (!!tc.content?.length && !onlyNote(tc)) || tc.rawInput != null || tc.rawOutput != null;
+const hasPayload = (tc: AcpToolCall) =>
+  (!!tc.content?.length && !onlyNote(tc)) || tc.rawInput != null || tc.rawOutput != null || !!tc.terminalOutput;
 
 /** `tc` without its payload; a dropped image inside it leaves a visible note. */
 function stripCall(tc: AcpToolCall): AcpToolCall {
   const content: AcpToolCall["content"] = hasImage(tc)
     ? [{ type: "content", content: { type: "text", text: IMAGE_NOTE } }]
     : null;
-  return { ...tc, content, rawInput: null, rawOutput: null };
+  // Output that arrived on the terminal channel (as Codex sends it) is payload too.
+  return { ...tc, content, rawInput: null, rawOutput: null, terminalOutput: undefined };
 }
 
 const noImage = (): any => ({ kind: "info", text: IMAGE_NOTE });

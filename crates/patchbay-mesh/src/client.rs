@@ -327,6 +327,14 @@ impl RemoteClient {
     /// Subscribe to a topic. `fresh` asks for a snapshot even if a point is known. The result
     /// includes events that arrived while the call was in flight.
     pub async fn subscribe(&self, topic: &str, fresh: bool) -> Result<Value> {
+        self.subscribe_with(topic, fresh, false).await
+    }
+
+    /// [`Client::subscribe`], and for a session topic `history`: a snapshot carries the newest turns
+    /// of a Patchbay-agent session read from its session file on the host, which holds every turn,
+    /// instead of leaving the transcript to the cache a window saves. A gateway from before this
+    /// ignores the field.
+    pub async fn subscribe_with(&self, topic: &str, fresh: bool, history: bool) -> Result<Value> {
         let point = {
             let mut st = self.0.st.lock().unwrap();
             let p = st.subs.get(topic).cloned().flatten().filter(|_| !fresh);
@@ -334,7 +342,11 @@ impl RemoteClient {
             st.pending.insert(topic.to_owned(), Vec::new());
             p
         };
-        let r = self.rpc("remote.subscribe", json!({ "topics": [{ "topic": topic, "point": point }] })).await;
+        let mut req = json!({ "topic": topic, "point": point });
+        if history {
+            req["history"] = Value::Bool(true);
+        }
+        let r = self.rpc("remote.subscribe", json!({ "topics": [req] })).await;
         let r = match r {
             Ok(v) => v,
             Err(e) => {

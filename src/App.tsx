@@ -18,7 +18,7 @@ import {
 } from "./lib/ipc";
 import { codeEventArrived, remoteHost, resyncRemoteCode, useStore, type Mode } from "./lib/store";
 import { goBack, goForward, resetHistory, useHistory } from "./lib/history";
-import { isRemoteApp } from "./lib/platform";
+import { isRemoteApp, isWeb } from "./lib/platform";
 import { hasUsage } from "./lib/sessionUsage";
 import { liveNeedsYou } from "./lib/sessionLive";
 import { initZoom, zoomIn, zoomOut, zoomReset } from "./lib/zoom";
@@ -28,11 +28,14 @@ import { PaneHost } from "./code/PaneHost";
 import { NewSessionDialog } from "./code/NewSessionDialog";
 import { ImportClaudeDialog } from "./code/ImportClaudeDialog";
 import { Settings } from "./settings/Settings";
+import { ScheduledPage } from "./scheduled/ScheduledPage";
+import { scheduledAvailable } from "./lib/scheduled";
 import { CodeSidebar } from "./code/CodeSidebar";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ResumePickerDialog } from "./components/ResumePickerDialog";
 import { QuitWaitDialog } from "./components/QuitWaitDialog";
 import { SessionInfoDialog } from "./code/SessionInfoDialog";
+import { SetRoleDialog } from "./code/SetRoleDialog";
 import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { CommandPalette } from "./components/CommandPalette";
 import { ArchivedToggle, SectionLabel, SidebarItem } from "./components/SidebarItem";
@@ -81,6 +84,7 @@ function newThing() {
   const st = useStore.getState();
   if (st.mode === "chat") {
     st.selectConversation(null);
+    st.setGbotPickerOpen(false);
     focusComposer();
     return;
   }
@@ -94,7 +98,7 @@ function useGlobalShortcuts() {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing) return;
       const st = useStore.getState();
-      const modal = st.settingsOpen || !!st.confirm || st.shortcutsOpen || st.paletteOpen || st.newSessionOpen;
+      const modal = st.settingsOpen || st.scheduledOpen || !!st.confirm || st.shortcutsOpen || st.paletteOpen || st.newSessionOpen;
       // Back/forward: ⌘[ and ⌘] on macOS (Option+arrows move by word there), Alt+arrows elsewhere.
       const navBack = isMac ? isMod(e) && e.key === "[" : e.altKey && !e.ctrlKey && !e.metaKey && e.key === "ArrowLeft";
       const navFwd = isMac ? isMod(e) && e.key === "]" : e.altKey && !e.ctrlKey && !e.metaKey && e.key === "ArrowRight";
@@ -458,9 +462,20 @@ function AppMenu() {
             onClick={run(() => {
               st.setMode("chat");
               st.selectConversation(null);
+              st.setGbotPickerOpen(false);
               focusComposer();
             })}
           />
+          {!isRemoteApp() && !isWeb() && (
+            <MenuItem
+              label="New Grok Bot chat…"
+              onClick={run(() => {
+                st.setMode("chat");
+                st.selectConversation(null);
+                st.setGbotPickerOpen(true);
+              })}
+            />
+          )}
           {!isRemoteApp() && (
             <MenuItem
               label="New window"
@@ -701,6 +716,7 @@ export default function App() {
     mode,
     setMode,
     settingsOpen,
+    scheduledOpen,
     setSettingsOpen,
     setShortcutsOpen,
     sidebarCollapsed,
@@ -735,6 +751,9 @@ export default function App() {
         const tab = prefs.launchTab === "last" ? last : prefs.launchTab;
         if (!hasDeepLinkNavigated() && (tab === "chat" || tab === "code")) setMode(tab);
         resetHistory();
+        // Seed the run states silently, so the first scheduled://changed can notify.
+        const now = useStore.getState();
+        if (scheduledAvailable(now.prefs.backend, isWeb(), isRemoteApp())) now.refreshScheduled().catch(() => {});
       })
       .catch(() => {});
     Promise.all([refreshCatalog(), refreshConversations(), refreshCodeSessions()])
@@ -797,6 +816,11 @@ export default function App() {
         s.setMode("chat");
         s.selectConversation(null);
         focusComposer();
+      }),
+      listenWindow("scheduled://open", () => useStore.getState().setScheduledOpen(true)),
+      listenWindow("scheduled://changed", () => {
+        const s = useStore.getState();
+        if (scheduledAvailable(s.prefs.backend, isWeb(), isRemoteApp())) s.refreshScheduled().catch(() => {});
       }),
       listenWindow<NotifyTarget>("notification://open", (ev) => openNotified(ev.payload)),
       listenWindow<string>("quick://prompt", (ev) => {
@@ -938,10 +962,12 @@ export default function App() {
         </ViewPane>
       </main>
       {settingsOpen && <Settings />}
+      {scheduledOpen && !isWeb() && !isRemoteApp() && <ScheduledPage />}
       <ConfirmDialog />
       <ResumePickerDialog />
       <QuitWaitDialog />
       <SessionInfoDialog />
+      <SetRoleDialog />
       <ShortcutsDialog />
       <NewSessionDialog />
       <ImportClaudeDialog />

@@ -35,6 +35,9 @@ pub enum ChatEvent {
     Done {
         stop_reason: Option<String>,
         usage: Option<Tokens>,
+        /// The model that served the reply when the provider routed away from the one asked for.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        served_model: Option<String>,
     },
     Error {
         message: String,
@@ -76,6 +79,28 @@ impl ChatManager {
         if let Some(t) = self.running.lock().unwrap().remove(conversation_id) {
             t.cancel();
         }
+    }
+
+    /// Register a turn's stop handle and hand it back, so the turn can select on it. The same
+    /// lifecycle `chat::send` performs inline: a stop asked for while the turn was spawned but
+    /// not yet registered cancels it the moment it appears.
+    pub fn register(&self, conversation_id: &str) -> CancellationToken {
+        let token = CancellationToken::new();
+        self.running.lock().unwrap().insert(conversation_id.to_owned(), token.clone());
+        if self.spawned.lock().unwrap().get(conversation_id) == Some(&true) {
+            token.cancel();
+        }
+        token
+    }
+
+    /// The turn is over: forget its stop handle (as `chat::send` does when it finishes).
+    pub fn finished(&self, conversation_id: &str) {
+        self.running.lock().unwrap().remove(conversation_id);
+    }
+
+    /// A reply is streaming (or spawned and about to) — a second one must not start.
+    pub fn is_running(&self, conversation_id: &str) -> bool {
+        self.running.lock().unwrap().contains_key(conversation_id)
     }
 
     pub fn begin(&self, conversation_id: &str) {
@@ -342,6 +367,11 @@ pub async fn send(
                     (Some(a), Some(b)) => Some(a.add(&b)),
                     (a, b) => a.or(b),
                 };
+                // A refusal is an error on the message, not a blank reply with a "Reply ready".
+                if response.stop == patchbay_llm::StopReason::Refusal {
+                    error = Some(patchbay_llm::refusal_text(response.stop_details.as_ref()));
+                    break;
+                }
                 let calls: Vec<_> = response.message.tool_calls().cloned().collect();
                 if let (Some(key), false, true) = (&brave_key, calls.is_empty(), round < MAX_SEARCH_ROUNDS) {
                     let mut results = Vec::new();
@@ -361,7 +391,7 @@ pub async fn send(
                     }
                     if token.is_cancelled() {
                         cancelled = true;
-                        let _ = channel.send(ChatEvent::Done { stop_reason: Some("cancelled".into()), usage: None });
+                        let _ = channel.send(ChatEvent::Done { stop_reason: Some("cancelled".into()), usage: None, served_model: None });
                         break;
                     }
                     request.messages.push(response.message);
@@ -377,11 +407,12 @@ pub async fn send(
                 let _ = channel.send(ChatEvent::Done {
                     stop_reason: Some(response.stop.label().to_owned()),
                     usage,
+                    served_model: response.served_model(&client.config.model),
                 });
             }
             Err(e) if e.cancelled => {
                 cancelled = true;
-                let _ = channel.send(ChatEvent::Done { stop_reason: Some("cancelled".into()), usage: None });
+                let _ = channel.send(ChatEvent::Done { stop_reason: Some("cancelled".into()), usage: None, served_model: None });
             }
             Err(e) => error = Some(e.to_string()),
         }

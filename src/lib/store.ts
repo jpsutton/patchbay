@@ -34,6 +34,8 @@ import {
   type Preferences,
   type MeshStatus,
   type MeshChatEvent,
+  type ScheduledRun,
+  type ScheduledTask,
   defaultPreferences,
   ResumeCandidate,
   ResumeResult,
@@ -41,6 +43,7 @@ import {
 
 import { setIconSize } from "./iconSize";
 import { notifyInBackground } from "./notify";
+import { endedRunsForNotice, runStateLabel, seedRunStates, taskName } from "./scheduled";
 import { activityOf, strongest, type Activity } from "./activity";
 import { isRemoteApp } from "./platform";
 import { applyUnqueued, handBack } from "./queueMirror";
@@ -60,6 +63,7 @@ import { planUpdateOf } from "./todoPlan";
 import { applyChange, type LayoutChange, type SidebarEntry } from "./sidebarLayout";
 import { applySpawned, applyState, stampFailed } from "./subagents";
 import { turnWroteToolCallAsText } from "./textToolCall";
+import { noticeEntry, refusalEntry } from "./refusal";
 
 export { codeWorking, FOREGROUND_IDLE_MS, hasActiveForegroundTools } from "./codeWorking";
 export { harnessTags } from "./harness";
@@ -80,6 +84,9 @@ export type Entry =
   | { kind: "tool"; id: string }
   | { kind: "error"; text: string }
   | { kind: "info"; text: string }
+  /** Something the agent logged for the user that is not part of the model's conversation (a
+   *  provider refusal, say). `text` is server-influenced: render as text only. */
+  | { kind: "notice"; noticeKind: string; text: string; recommendedModel?: string }
   /** A replayed user-role message the agent's harness wrote (a reminder, a slash command's output). */
   | { kind: "harness"; text: string }
   /** A replayed marker that the user stopped the turn. */
@@ -125,6 +132,14 @@ export interface CodeState {
    * transcript exists: saving the view would replace a fuller one, so it doesn't.
    */
   partial: boolean;
+  /**
+   * Built only from live events: this window never opened the session (every window gets every
+   * session's events), so it holds just the turns seen since. Never saved, since that would replace
+   * the whole saved transcript with those turns, and opening the session attaches for a whole view.
+   * An attach, a start or a `restarting` event (sent before every agent start, ahead of the replay)
+   * clears it.
+   */
+  placeholder: boolean;
   entries: Entry[];
   toolCalls: Record<string, AcpToolCall>;
   plan: AcpPlanEntry[] | null;
@@ -211,6 +226,7 @@ export const emptyCode = (): CodeState => ({
   status: "idle",
   busy: false,
   partial: false,
+  placeholder: false,
   entries: [],
   toolCalls: {},
   plan: null,
@@ -263,6 +279,7 @@ const AGENT_PREF_KEYS: (keyof Preferences)[] = [
   "agentInstructions",
   "webFetch",
   "autoCompactPercent",
+  "autoCompactCap",
   "backgroundSummaries",
   "claudeConfig",
   "agentPaths",
@@ -320,7 +337,7 @@ let stepPoint: EventPoint | undefined;
 function saveTranscript(id: string, s: CodeState) {
   // A view with a gap in it (events missed, the catch-up not in yet) is not saved: it would replace the
   // last whole transcript, and its reach, with one that lacks those events.
-  if (s.entries.length === 0 || s.partial || s.windowed || gapped.has(id)) return;
+  if (s.entries.length === 0 || s.partial || s.placeholder || s.windowed || gapped.has(id)) return;
   const { json, tooBig } = slimTranscript(s.entries, s.toolCalls, s.earlier ?? undefined, undefined, stepPoint);
   if (tooBig) return saveFailed(id, "transcript still over the size limit after dropping every payload");
   writeTranscript(id, json);
@@ -459,15 +476,27 @@ interface Store {
   startAgent: (id: string) => Promise<void>;
   restartStaleAgents: () => void;
   settingsOpen: boolean;
+  /** The Scheduled page overlay (desktop app on its own backend only). */
+  scheduledOpen: boolean;
+  scheduledTasks: ScheduledTask[];
+  scheduledRuns: ScheduledRun[];
+  /** Last seen state per run id, for the notification filter. */
+  scheduledRunStates: Record<string, string>;
+  /** False until the first refresh seeded `scheduledRunStates`. */
+  scheduledSeeded: boolean;
   settingsDirty: boolean;
   setSettingsDirty: (dirty: boolean) => void;
   sidebarCollapsed: boolean;
   shortcutsOpen: boolean;
   /** The New session dialog (Code). */
   newSessionOpen: boolean;
+  /** The Grok Bot target picker (Chat): pick a bot or group to start a conversation with. */
+  gbotPickerOpen: boolean;
   importClaudeOpen: boolean;
   /** The Code session whose details dialog is open (see `code/SessionInfoDialog.tsx`). */
   sessionInfoId: string | null;
+  /** The Code session whose "Set role…" dialog is open (see `code/SetRoleDialog.tsx`). */
+  roleSessionId: string | null;
   /** Phase 2: the artifact share URL open in the phone's embedded viewer (see ShareViewer.tsx). */
   shareUrl: string | null;
   /**
@@ -534,11 +563,16 @@ interface Store {
   truncateCode: (id: string, entryIndex: number) => void;
   setMode: (m: Mode) => void;
   setSettingsOpen: (o: boolean) => void;
+  setScheduledOpen: (o: boolean) => void;
+  /** Reload tasks and runs; notify for runs that newly ended needing a person or broke. */
+  refreshScheduled: () => Promise<void>;
   setSidebarCollapsed: (c: boolean) => void;
   setShortcutsOpen: (o: boolean) => void;
   setNewSessionOpen: (o: boolean) => void;
+  setGbotPickerOpen: (o: boolean) => void;
   setImportClaudeOpen: (o: boolean) => void;
   setSessionInfoId: (id: string | null) => void;
+  setRoleSessionId: (id: string | null) => void;
   setShareUrl: (url: string | null) => void;
   /** Ask the active composer to append `text` to its draft. `mentions` registers @-mentioned files alongside the text. */
   insertIntoComposer: (text: string, mentions?: string[]) => void;
@@ -655,6 +689,8 @@ type TerminalMeta = {
   terminal_exit?: { exit_code?: number | null };
   /** Patchbay's own agent: a call started a background job; `done` when it ended. */
   background_shell?: { id?: string; done?: boolean; exit_code?: number | null };
+  /** Patchbay's own agent: the background job a BashOutput or KillShell call is about. */
+  background_job?: { id?: unknown; title?: unknown; command?: unknown };
   /** Teams worker-git permission enrich (C2). */
   patchbay?: { workerGitPrompt?: boolean; command?: string; cwd?: string };
 };
@@ -701,6 +737,14 @@ export function mergeToolCall(prev: AcpToolCall | undefined, upd: AcpToolCall): 
       const done = !!job.done || (out.shell?.id === job.id && out.shell.done);
       out.shell = { id: job.id, done, exitCode: job.exit_code ?? out.shell?.exitCode };
       out.background = !done;
+    }
+    const about = meta.background_job;
+    if (typeof about?.id === "string" && about.id) {
+      out.job = {
+        id: about.id,
+        title: typeof about.title === "string" && about.title ? about.title : null,
+        command: typeof about.command === "string" && about.command ? about.command : null,
+      };
     }
     // Do not copy meta.patchbay into display fields — host enrich is request-only (S2).
   }
@@ -763,6 +807,8 @@ function reduceUpdate(s: CodeState, u: AcpUpdate, agent: AgentId | undefined): C
       }
       return stamp({ ...s, entries: appendText(s.entries, "agent", textOf(c), s.status === "ready" ? Date.now() : undefined) });
     }
+    case "notice":
+      return { ...s, entries: [...s.entries, noticeEntry(u as unknown as Parameters<typeof noticeEntry>[0])] };
     case "agent_thought_chunk":
       return stamp({
         ...s,
@@ -840,12 +886,13 @@ function stepCodeEvent(id: string, s: CodeState, e: Exclude<CodeEvent, { type: "
       };
       break;
     case "restarting":
-      // What startAgent does for the Restart button: what's on screen waits for the reload.
+      // What startAgent does for the Restart button: what's on screen waits for the reload. A
+      // placeholder's turns are not the conversation: the replay alone rebuilds it.
       next = {
         ...emptyCode(),
         configRev: s.configRev,
         catalogRev: s.catalogRev,
-        history: s.entries.length ? { entries: s.entries, toolCalls: endBackground(s.toolCalls) } : s.history,
+        history: s.entries.length && !s.placeholder ? { entries: s.entries, toolCalls: endBackground(s.toolCalls) } : s.history,
         earlier: s.earlier,
       };
       break;
@@ -1004,10 +1051,13 @@ function stepCodeEvent(id: string, s: CodeState, e: Exclude<CodeEvent, { type: "
               : null;
       // The turn is over: a steered message was read, or went out as a prompt of its own.
       const entries = noPending(s.entries);
+      const refused = e.stopReason === "refusal";
       next = {
         ...s,
         busy: false,
-        entries: note
+        entries: refused
+          ? [...entries, refusalEntry(e.stopDetails)]
+          : note
           ? [...entries, { kind: "info", text: note }]
           : turnWroteToolCallAsText(entries, e.stopReason)
             ? [...entries, { kind: "textToolCall" }]
@@ -1020,7 +1070,8 @@ function stepCodeEvent(id: string, s: CodeState, e: Exclude<CodeEvent, { type: "
         const calls = [...Object.values(next.history?.toolCalls ?? {}), ...Object.values(next.toolCalls)];
         queueMicrotask(() => recordActivity(id, activityOf(calls)));
       }
-      if (e.stopReason !== "cancelled") notifyCode(id, "finished");
+      if (refused) notifyCode(id, "request was declined by the model");
+      else if (e.stopReason !== "cancelled") notifyCode(id, "finished");
       break;
     }
     case "error":
@@ -1278,11 +1329,18 @@ export const useStore = create<Store>((set, get) => ({
     }
   },
   settingsOpen: false,
+  scheduledOpen: false,
+  scheduledTasks: [],
+  scheduledRuns: [],
+  scheduledRunStates: {},
+  scheduledSeeded: false,
   sidebarCollapsed: loadSidebarCollapsed(),
   shortcutsOpen: false,
   newSessionOpen: false,
+  gbotPickerOpen: false,
   importClaudeOpen: false,
   sessionInfoId: null,
+  roleSessionId: null,
   shareUrl: null,
   composerInsert: null,
   sidebarQuery: "",
@@ -1384,6 +1442,18 @@ export const useStore = create<Store>((set, get) => ({
 
   setMode: (mode) => set({ mode }),
   setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
+  setScheduledOpen: (scheduledOpen) => set({ scheduledOpen }),
+  refreshScheduled: async () => {
+    const snap = await api.scheduledTasks();
+    const st = get();
+    const prev = st.scheduledSeeded ? st.scheduledRunStates : null;
+    const ended = endedRunsForNotice(prev, snap.runs);
+    set({ scheduledTasks: snap.tasks, scheduledRuns: snap.runs, scheduledRunStates: seedRunStates(snap.runs), scheduledSeeded: true });
+    for (const r of ended) {
+      // Task name and ended state only: no reason, tool or arguments leave the page.
+      await notifyInBackground("Scheduled task stopped", `${taskName(snap.tasks, r.taskId)}: ${runStateLabel(r.state)}`, r.sessionId ? { kind: "code", id: r.sessionId } : undefined);
+    }
+  },
   settingsDirty: false,
   setSettingsDirty: (settingsDirty) => set({ settingsDirty }),
   setSidebarCollapsed: (sidebarCollapsed) => {
@@ -1396,8 +1466,10 @@ export const useStore = create<Store>((set, get) => ({
   },
   setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
   setNewSessionOpen: (newSessionOpen) => set({ newSessionOpen }),
+  setGbotPickerOpen: (gbotPickerOpen) => set({ gbotPickerOpen }),
   setImportClaudeOpen: (importClaudeOpen) => set({ importClaudeOpen }),
   setSessionInfoId: (sessionInfoId) => set({ sessionInfoId }),
+  setRoleSessionId: (roleSessionId) => set({ roleSessionId }),
   setShareUrl: (shareUrl) => set({ shareUrl }),
   insertIntoComposer: (text, mentions) =>
     set({ composerInsert: { id: ++nextComposerInsertId, text, mentions } }),
@@ -1592,7 +1664,7 @@ export const useStore = create<Store>((set, get) => ({
   applyCodeEvents: (id, events, points) => {
     flushCodeEvents(id);
     const start = get().code[id];
-    let s = start ?? emptyCode();
+    let s = start ?? { ...emptyCode(), placeholder: true };
     let title: string | null = null;
     let restart = false;
     for (const [i, e] of events.entries()) {
@@ -1750,7 +1822,7 @@ export const useStore = create<Store>((set, get) => ({
     // own backend does that on its own.
     // `history`: a Patchbay-agent session's turns come from its session file on the host, which
     // holds turns that finished while no window was open, unlike the transcript a window saves.
-    // The phone app keeps to the saved transcript.
+    // The phone app's backend always asks for it.
     const attached = api.codeAttach(id, isRemoteApp() ? undefined : true, isRemoteApp() ? undefined : true);
     attached.catch(() => {});
     const { history, earlier, through } = await loadTranscript(id);
@@ -1763,14 +1835,30 @@ export const useStore = create<Store>((set, get) => ({
       finish();
       return;
     }
+    // The host sent the newest turns itself: they are this agent's conversation, shown as live
+    // entries (not as a cached copy to be replayed over or moved to `earlier`), and what is above
+    // them is read on request. The saved transcript is only a cache a window writes, and can lag
+    // the session file or hold just the turns one window saw.
+    const page = info.history;
+    const paged = page ? partFromUpdates(id, page.updates) : null;
+    const pagedView = page && paged
+      ? {
+          entries: paged.entries,
+          toolCalls: endBackground(paged.toolCalls),
+          pagedFrom: page.start,
+          promptBase: page.promptsBefore,
+          windowed: page.start > 0,
+        }
+      : null;
     if (!info.running) {
       finish(info.point);
       if (info.offline) {
         set((st) => ({ code: { ...st.code, [id]: { ...emptyCode(), history, earlier, status: "exited" } } }));
         return;
       }
-      // Browsing is read-only but not empty: the saved conversation shows as entries, as it does once
-      // an agent is running, and no process is started (pb-20261117-08).
+      // Browsing is read-only but not empty: the conversation shows as entries, as it does once an
+      // agent is running, and no process is started (pb-20261117-08). The session file's turns when
+      // the host read them, else the saved transcript.
       set((st) => ({
         code: {
           ...st.code,
@@ -1779,6 +1867,7 @@ export const useStore = create<Store>((set, get) => ({
             history: null,
             entries: history?.entries ?? [],
             toolCalls: history ? endBackground(history.toolCalls) : {},
+            ...(pagedView ?? {}),
             earlier,
             status: "idle",
           },
@@ -1788,11 +1877,6 @@ export const useStore = create<Store>((set, get) => ({
     }
     const rev = get().agentConfigRev;
     const catalogRev = get().catalogRev;
-    // The host sent the newest turns itself: they are this agent's conversation, shown as live
-    // entries (not as a cached copy to be replayed over or moved to `earlier`), and what is above
-    // them is read on request.
-    const page = isRemoteApp() ? undefined : info.history;
-    const paged = page ? partFromUpdates(id, page.updates) : null;
     set((st) => ({
       code: {
         ...st.code,
@@ -1800,17 +1884,9 @@ export const useStore = create<Store>((set, get) => ({
           ...emptyCode(),
           configRev: rev,
           catalogRev,
-          history: paged ? null : history,
+          history: pagedView ? null : history,
           earlier,
-          ...(page && paged
-            ? {
-                entries: paged.entries,
-                toolCalls: paged.toolCalls,
-                pagedFrom: page.start,
-                promptBase: page.promptsBefore,
-                windowed: page.start > 0,
-              }
-            : {}),
+          ...(pagedView ? { ...pagedView, toolCalls: paged!.toolCalls } : {}),
           status: "ready",
           busy: info.busy,
           // The host's events continue from a saved transcript's reach: if the transcript loaded here is
@@ -2066,11 +2142,4 @@ export function needsExplicitNewline(
 /** Insert `\n` at the textarea caret and return the new value + caret. */
 export function insertNewlineAtCaret(value: string, start: number, end: number): { value: string; caret: number } {
   return { value: value.slice(0, start) + "\n" + value.slice(end), caret: start + 1 };
-}
-
-export function modelLabel(models: Model[], providers: Provider[], ref: string | null): string {
-  const m = models.find((x) => x.id === ref);
-  if (!m) return "Select model";
-  const p = providers.find((x) => x.id === m.providerId);
-  return p ? `${m.displayName} · ${p.name}` : m.displayName;
 }

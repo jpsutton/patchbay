@@ -80,6 +80,8 @@ export interface ModelParams {
   reasoningEffort: ReasoningEffort | null;
   reasoningSummary: ReasoningSummary | null;
   autoCompactPercent: number | null;
+  /** Never auto-compact past this many context tokens. 0 = no cap; null = the default cap. */
+  autoCompactCap: number | null;
   /** Chat Completions only: send earlier reasoning back as `reasoning_content`. null = on. */
   sendReasoning: boolean | null;
   /** Cap on thinking tokens, sent as `reasoning_budget_tokens` (Chat Completions, Responses; not OpenAI). */
@@ -112,6 +114,7 @@ export const emptyParams = (): ModelParams => ({
   reasoningEffort: null,
   reasoningSummary: null,
   autoCompactPercent: null,
+  autoCompactCap: null,
   sendReasoning: null,
   reasoningBudget: null,
   extraBody: null,
@@ -169,6 +172,9 @@ export interface UsageView {
   autoCompactPercent: number | null;
   /** Absent for agents that report no cache clock, and from older hosts. */
   cache?: CacheClock | null;
+  /** The model the provider served the last reply with, when it is not the one selected. */
+  servedModel?: string | null;
+  fallback?: { from_model?: string; to_model?: string; trigger_category?: string; sticky?: boolean } | null;
 }
 
 /** One plan usage window (Claude, or a Grok seat's weekly pool): the fraction used (0 to 1) and when it resets (unix seconds). */
@@ -272,6 +278,13 @@ export type SessionPlanUsage =
   | { kind: "cursor"; limits: CursorPlanLimits | null }
   | { kind: "antigravity"; limits: AntigravityPlanLimits | null };
 
+/** Pipe memory check: the app's pipe fds and what a fresh pipe holds; `warning` is set when low. */
+export interface PipePressure {
+  appPipes: number;
+  probeBytes: number | null;
+  warning: string | null;
+}
+
 /** The ACP wire log's state (see `code/wire.rs`). */
 export interface WireLogStatus {
   on: boolean;
@@ -302,6 +315,10 @@ export interface Conversation {
   updatedAt: number;
   /** When it was archived (unix ms): out of the lists until restored. */
   archivedAt?: number | null;
+  /** `"llm"` (a provider's model) or `"gbot"` (a Grok Bot thread). Missing = `"llm"`. */
+  kind?: string;
+  /** For a `"gbot"` conversation: the bot or group its messages come from. */
+  gbotTarget?: string | null;
 }
 
 export interface Attachment {
@@ -408,6 +425,27 @@ export interface McpServer {
   config: McpConfig;
 }
 
+/** A Grok Bot target (a bot or a group) as the target picker lists it. */
+export interface GbotTarget {
+  kind: "bot" | "group";
+  name: string;
+  id: string;
+}
+
+/** `gbot doctor --json`: whether the Grok Bot desktop app's session is usable here. */
+export interface GbotStatus {
+  available: boolean;
+  program: string;
+  source: "override" | "path" | "npx" | "missing";
+  version?: string;
+  error?: string;
+  doctor?: {
+    gatewayAuthPresent: boolean;
+    grokBotAppSession: { present: boolean; usable: boolean };
+    note?: string | null;
+  };
+}
+
 export interface PermissionRule {
   id: string;
   /** `*` = every folder. */
@@ -499,6 +537,9 @@ export interface LibraryRole {
   prompt: string;
   /** New Session also asks which running session this one takes over from. */
   takeover: boolean;
+  /** Optional agent and model defaults for a session started from this role; null = no default. */
+  agent: AgentId | null;
+  modelRef: string | null;
   updatedAt: number;
 }
 
@@ -557,6 +598,8 @@ export interface MeshMember {
   via: string | null;
   viaName: string | null;
   rttMs: number | null;
+  /** For "relay": round-trip to the computer relaying, when it is a direct session. */
+  relayRttMs?: number | null;
   url: string | null;
   admittedAt: number;
   approver: string;
@@ -788,7 +831,7 @@ export type ChatEvent =
   | { type: "text"; text: string }
   | { type: "reasoning"; text: string }
   | { type: "status"; message: string }
-  | { type: "done"; stopReason: string | null; usage: Tokens | null }
+  | { type: "done"; stopReason: string | null; usage: Tokens | null; servedModel?: string }
   | { type: "error"; message: string }
   | { type: "title"; title: string };
 
@@ -830,7 +873,7 @@ export type CodeEvent =
   | { type: "permissionResolved"; requestId: string }
   | { type: "question"; requestId: string; form: AgentQuestionForm }
   | { type: "questionResolved"; requestId: string }
-  | { type: "promptDone"; stopReason: string }
+  | { type: "promptDone"; stopReason: string; stopDetails?: { category?: string; explanation?: string; recommended_model?: string } }
   | { type: "error"; message: string }
   | { type: "usage"; usage: UsageView }
   /**
@@ -935,6 +978,11 @@ export interface AcpToolCall {
    * `done` once it ended; `exitCode` is -1 when it was stopped.
    */
   shell?: { id: string; done: boolean; exitCode?: number | null };
+  /**
+   * Patchbay's own, from `_meta.background_job`: the background command a BashOutput or KillShell
+   * call is about, so its card shows the command and not only the id. Display only.
+   */
+  job?: { id: string; title: string | null; command: string | null };
   /**
    * Patchbay's own: the text a shell command's permission request carried, which says why the
    * agent asked (Cursor: "Not in allowlist: gh, sleep"). Kept apart from `content`, the output.
@@ -1159,6 +1207,8 @@ export interface AgentEngine {
   shellTimeoutSecs: number | null;
   /** Stop a turn after this many identical tool calls in a row. null = off. */
   repeatCallLimit?: number | null;
+  /** Minutes idle before a session's MCP servers are dropped (default 15, 0 = never). */
+  mcpParkMinutes?: number | null;
   /** Keep every request's prefix the same all session, for local prompt caches. */
   stablePrefix?: boolean;
 }
@@ -1168,6 +1218,58 @@ export interface AgentEngine {
  * every node of the mesh: group by project, send key, launch tab, reasoning, titles, chat web
  * search, default agent and auto-archive.
  */
+/** A scheduled task's cadence; the tag values mirror `scheduler::Cadence`. */
+export type Cadence =
+  | { kind: "every_minutes"; minutes: number }
+  | { kind: "hourly"; minute: number }
+  | { kind: "daily"; hour: number; minute: number }
+  | { kind: "weekdays"; hour: number; minute: number }
+  | { kind: "weekly"; weekday: number; hour: number; minute: number };
+
+/** What a person confirms before a task is saved or run. */
+export interface ScheduledTaskDraft {
+  name: string;
+  prompt: string;
+  agent: string;
+  modelRef: string | null;
+  cwd: string;
+  cadence: Cadence;
+}
+
+export interface ScheduledTask {
+  id: string;
+  draft: ScheduledTaskDraft;
+  enabled: boolean;
+  nextRunAt: number;
+  confirmedDigest: string;
+}
+
+export interface ScheduledRun {
+  id: string;
+  taskId: string;
+  scheduledFor: number;
+  startedAt: number | null;
+  endedAt: number | null;
+  state: string;
+  reason: string | null;
+  sessionId: string | null;
+  tool: string | null;
+  argsJson: string | null;
+  missedLast: number | null;
+  missedCount: number | null;
+}
+
+export interface ScheduledPreview {
+  card: string;
+  digest: string;
+}
+
+/** The Scheduled page's snapshot: every task and the newest runs. */
+export interface ScheduledSnapshot {
+  tasks: ScheduledTask[];
+  runs: ScheduledRun[];
+}
+
 export interface Preferences {
   theme: "system" | "light" | "dark";
   textSize: "small" | "default" | "large";
@@ -1184,6 +1286,8 @@ export interface Preferences {
   groupByTeam: boolean;
   /** Code: show a notice under a reply that ended with a tool call the model wrote as text. */
   textToolCallNotice: boolean;
+  /** Mesh: relay computer node ids to prefer, earliest first, when reaching a member indirectly. */
+  preferredRelays: string[];
   defaultSystemPrompt: string;
   expandReasoning: boolean;
   generateTitles: boolean;
@@ -1209,6 +1313,8 @@ export interface Preferences {
   webFetch: boolean;
   minifyPrompts: boolean;
   autoCompactPercent: number | null;
+  /** Never auto-compact past this many context tokens. 0 = no cap; null = the default cap. */
+  autoCompactCap: number | null;
   backgroundSummaries: boolean;
   claudeConfig: ClaudeConfig;
   agentEngine: AgentEngine;
@@ -1235,6 +1341,8 @@ export interface Preferences {
   readAloudServerSampleRate: number;
   /** Model ref that rewrites a reply for the ear before it is spoken. Empty means off. */
   readAloudRewriteModel: string;
+  /** Which backend answered: the app's own, or a patchbayd it attached to. Read-only, set by get_preferences. */
+  backend?: "app" | "daemon";
 }
 
 export const defaultPreferences: Preferences = {
@@ -1249,6 +1357,7 @@ export const defaultPreferences: Preferences = {
   groupByProject: false,
   groupByTeam: false,
   textToolCallNotice: true,
+  preferredRelays: [],
   defaultSystemPrompt: "",
   expandReasoning: false,
   generateTitles: true,
@@ -1266,6 +1375,7 @@ export const defaultPreferences: Preferences = {
   webFetch: false,
   minifyPrompts: false,
   autoCompactPercent: null,
+  autoCompactCap: null,
   backgroundSummaries: true,
   claudeConfig: {
     skills: true,
@@ -1287,6 +1397,7 @@ export const defaultPreferences: Preferences = {
     firstByteTimeoutSecs: null,
     shellTimeoutSecs: null,
     repeatCallLimit: null,
+    mcpParkMinutes: null,
     stablePrefix: false,
   },
   terminalShell: "",
@@ -1484,6 +1595,29 @@ export const api = {
       onEvent: ch,
     });
   },
+  /** The Grok Bot roster (bots and groups) behind the target picker. */
+  gbotRoster: () => invoke<GbotTarget[]>("gbot_roster"),
+  /** A conversation whose messages come from a Grok Bot thread instead of a provider. */
+  createGbotConversation: (target: string, title?: string) =>
+    invoke<Conversation>("create_gbot_conversation", { target, title }),
+  /** Send into a Grok Bot conversation and stream what comes back, like `sendChatMessage`. */
+  sendGbotMessage: (
+    conversationId: string,
+    text: string,
+    opts: { parentId?: string },
+    onEvent: (e: ChatEvent) => void,
+  ) => {
+    const ch = new Channel<ChatEvent>();
+    ch.onmessage = onEvent;
+    return invoke<void>("send_gbot_message", {
+      conversationId,
+      text,
+      parentId: opts.parentId,
+      onEvent: ch,
+    });
+  },
+  /** Read whatever the Grok Bot thread gained since this node last looked; returns how many messages. */
+  gbotRefresh: (conversationId: string) => invoke<number>("gbot_refresh", { conversationId }),
   regenerateReply: (
     conversationId: string,
     modelRef: string,
@@ -1511,7 +1645,6 @@ export const api = {
 
   /** Explicitly share one generated file. `cwd` resolves relative paths (the session's folder). */
   createShare: (path: string, cwd: string | null) => invoke<ShareInfo>("create_share", { path, cwd }),
-  listShares: () => invoke<ShareInfo[]>("list_shares"),
   revokeShare: (token: string) => invoke<void>("revoke_share", { token }),
   /** Phone only: fetch a share through the gateway / owning node for the in-app viewer. */
   shareFetch: (nodeId: string, token: string) =>
@@ -1595,6 +1728,10 @@ export const api = {
   saveMcpServer: (input: { id?: string; name: string; enabled: boolean; config: McpConfig }) =>
     invoke<McpServer>("save_mcp_server", { input }),
   deleteMcpServer: (id: string) => invoke<void>("delete_mcp_server", { id }),
+  /** Grok Bot's status row: whether `gbot` runs here and what `gbot doctor` says. */
+  gbotStatus: () => invoke<GbotStatus>("gbot_status"),
+  /** Install the managed grok-bot-cli copy and save/refresh the "Grok Bot" MCP server. */
+  gbotSetupMcp: () => invoke<McpServer>("gbot_setup_mcp"),
   listPermissionRules: () => invoke<PermissionRule[]>("list_permission_rules"),
   addPermissionRule: (cwd: string, toolKind: string, pattern: string) =>
     invoke<PermissionRule>("add_permission_rule", { cwd, toolKind, pattern }),
@@ -1623,15 +1760,17 @@ export const api = {
   teamArchive: (teamId: string) => invoke<void>("team_archive", { teamId }),
 
   listLibraryRoles: () => invoke<LibraryRole[]>("list_library_roles"),
-  saveLibraryRole: (input: { id?: string; name: string; prompt: string; takeover: boolean }) =>
+  saveLibraryRole: (input: { id?: string; name: string; prompt: string; takeover: boolean; agent: AgentId | null; modelRef: string | null }) =>
     invoke<LibraryRole>("save_library_role", { ...input, id: input.id ?? null }),
   deleteLibraryRole: (id: string) => invoke<void>("delete_library_role", { id }),
-  setSessionRole: (id: string, roleId: string | null) => invoke<void>("set_session_role", { id, roleId }),
   /** Label a new session with `roleId` and send the role's text as its first message. */
   applySessionRole: (id: string, roleId: string, takesOver?: string | null) =>
     invoke<void>("apply_session_role", { id, roleId, takesOver: takesOver ?? null }),
+  /** Change only the session's role label (null clears it). Sends nothing. */
+  setSessionRole: (id: string, roleId: string | null) => invoke<void>("set_session_role", { id, roleId }),
   /** A new session from the role's CURRENT text; archives this one. Returns the new session. */
-  restartSessionWithRole: (sessionId: string) => invoke<CodeSession>("restart_session_with_role", { sessionId }),
+  restartSessionWithRole: (sessionId: string, summary?: string | null) =>
+    invoke<CodeSession>("restart_session_with_role", { sessionId, summary: summary ?? null }),
   listPrompts: () => invoke<Prompt[]>("list_prompts"),
   savePrompt: (input: { id?: string; name: string; content: string }) => invoke<Prompt>("save_prompt", input),
   deletePrompt: (id: string) => invoke<void>("delete_prompt", { id }),
@@ -1670,6 +1809,7 @@ export const api = {
   antigravityPlanWatching: (open: boolean) => invoke<void>("antigravity_plan_watching", { open }),
   /** Claude, Cursor, or Antigravity plan for this Code session; null when none apply. */
   sessionPlanUsage: (id: string) => invoke<SessionPlanUsage | null>("session_plan_usage", { id }),
+  pipePressure: () => invoke<PipePressure>("pipe_pressure"),
   wireLogStatus: () => invoke<WireLogStatus>("wire_log_status"),
   /** Turn the wire log on (for 30 minutes) or off. */
   wireLogSet: (on: boolean) => invoke<WireLogStatus>("wire_log_set", { on }),
@@ -1706,6 +1846,14 @@ export const api = {
   codeTakeOver: (id: string, cwd: string) => invoke<string | null>("code_take_over", { id, cwd }),
 
   browserAccessStatus: () => invoke<BrowserAccessStatus>("browser_access_status"),
+  scheduledTasks: () => invoke<ScheduledSnapshot>("scheduled_tasks"),
+  scheduledTaskPreview: (draft: ScheduledTaskDraft) => invoke<ScheduledPreview>("scheduled_task_preview", { draft }),
+  scheduledTaskSave: (id: string | null, draft: ScheduledTaskDraft, digest: string) =>
+    invoke<string>("scheduled_task_save", { id, draft, digest }),
+  scheduledTaskSetEnabled: (id: string, enabled: boolean) => invoke<void>("scheduled_task_set_enabled", { id, enabled }),
+  scheduledTaskDelete: (id: string) => invoke<void>("scheduled_task_delete", { id }),
+  scheduledRunNow: (id: string, digest: string) => invoke<string>("scheduled_run_now", { id, digest }),
+  scheduledTakeOver: (runId: string) => invoke<string | null>("scheduled_take_over", { runId }),
   browserAccessSet: (cfg: { enabled?: boolean; listen?: string }) => invoke<BrowserAccessStatus>("browser_access_set", cfg),
   browserPairStart: () => invoke<BrowserAccessStatus>("browser_pair_start"),
   browserPairCancel: () => invoke<BrowserAccessStatus>("browser_pair_cancel"),

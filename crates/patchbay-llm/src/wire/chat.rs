@@ -74,7 +74,7 @@ fn content_part(p: &Part) -> Option<Value> {
     match p {
         Part::Text(t) if !t.is_empty() => Some(json!({"type": "text", "text": t})),
         Part::Image { mime, data } => {
-            Some(json!({"type": "image_url", "image_url": {"url": data_uri(mime, data)}}))
+            Some(json!({"type": "image_url", "image_url": {"url": data_uri(image_media_type(mime, data), data)}}))
         }
         Part::Document { mime, name, data } => Some(
             json!({"type": "file", "file": {"filename": name, "file_data": data_uri(mime, data)}}),
@@ -250,11 +250,14 @@ impl Parser for ChatParser {
             Some("stop") | None => StopReason::EndTurn,
             Some(o) => StopReason::Other(o.to_owned()),
         };
+        let stop_details = (stop == StopReason::Refusal).then(|| StopDetails { category: Some("content_filter".into()), ..Default::default() });
         Ok(Response {
             message: Message { role: Role::Assistant, parts },
             usage: self.usage,
             stop,
+            stop_details,
             model: self.model,
+            fallback: None,
             plan: None,
         })
     }

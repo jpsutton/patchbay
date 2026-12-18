@@ -17,6 +17,8 @@ pub const QUICK: &str = "quick";
 /// Main window events: `tray://new-chat`, `quick://prompt` (payload: the text),
 /// `notification://open` (payload: the `open` extra of the clicked notification).
 pub const EV_NEW_CHAT: &str = "tray://new-chat";
+/// Opens the Scheduled page in the local window (tray item; see `scheduler::EV_CHANGED`).
+pub const EV_SCHEDULED_OPEN: &str = "scheduled://open";
 pub const EV_QUICK_PROMPT: &str = "quick://prompt";
 pub const EV_NOTIFICATION_OPEN: &str = "notification://open";
 pub const EV_DEEP_LINK_SESSION: &str = "deep-link://session";
@@ -305,10 +307,11 @@ pub fn build_tray(app: &AppHandle) -> Result<()> {
     let show = MenuItem::with_id(app, "show", "Show Patchbay", true, None::<&str>)?;
     let new_win = MenuItem::with_id(app, "new-window", "New window", true, None::<&str>)?;
     let new_chat = MenuItem::with_id(app, "new-chat", "New chat", true, None::<&str>)?;
+    let scheduled = MenuItem::with_id(app, "scheduled", "Scheduled tasks…", true, None::<&str>)?;
     let quick = MenuItem::with_id(app, "quick", "Quick entry…", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&show, &new_win, &new_chat, &quick, &sep, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &new_win, &new_chat, &scheduled, &quick, &sep, &quit])?;
     let mut builder = TrayIconBuilder::with_id("main")
         .tooltip("Patchbay")
         .menu(&menu)
@@ -325,6 +328,12 @@ pub fn build_tray(app: &AppHandle) -> Result<()> {
                 show_main(app);
                 if let Some(target) = active_normal_window(app) {
                     let _ = app.emit_to(target.label(), EV_NEW_CHAT, ());
+                }
+            }
+            "scheduled" => {
+                show_main(app);
+                if let Some(target) = active_normal_window(app) {
+                    let _ = app.emit_to(target.label(), EV_SCHEDULED_OPEN, ());
                 }
             }
             "quick" => toggle_quick(app),
@@ -865,8 +874,9 @@ fn quit_status_pending(showing: bool, after: Option<QuitAfter>) -> bool {
     showing && after.is_some()
 }
 
-/// Every quit path calls this: tray Quit, the last window's close, Cmd-Q / the app menu
-/// (ExitRequested), and the updater's restart (gated before `request_restart`).
+/// Every quit path calls this: tray Quit, the last window's close, macOS's terminate hook
+/// (Cmd-Q, the app menu's Quit, the Dock's Quit, logout), ExitRequested (other platforms, and
+/// our own exit/restart), and the updater's restart (gated before `request_restart`).
 fn begin_quit(app: &AppHandle, after: QuitAfter) {
     let state = app.try_state::<crate::AppState>();
     let active = state.as_ref().map(|s| crate::scheduler::cut_off_by_quit(s).len()).unwrap_or(0);
@@ -934,6 +944,94 @@ fn perform_quit(app: &AppHandle, after: QuitAfter) {
     tauri::async_runtime::spawn(async move {
         crate::tell_queued_senders_then(&state, move || finish_quit(&app, after)).await;
     });
+}
+
+/// The one AppHandle for the AppKit terminate hook: an Objective-C method gets no context
+/// argument, so the handle is kept here from installation on (main thread only).
+#[cfg(target_os = "macos")]
+static TERMINATE_APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
+
+/// NSApplicationTerminateReply (NSUInteger) values from AppKit.
+#[cfg(target_os = "macos")]
+const TERMINATE_CANCEL: usize = 0;
+
+/// The terminate hook's decision, split out so a test can prove it runs the quit gate and then
+/// cancels AppKit's own termination. Cancel is always right: `begin_quit` either shows the wait
+/// dialog or exits through `app.exit`, so AppKit must never terminate behind its back.
+#[cfg(target_os = "macos")]
+fn terminate_reply(quit: impl FnOnce()) -> usize {
+    quit();
+    TERMINATE_CANCEL
+}
+
+/// NSApplication's terminate: asks its delegate this before quitting. tao implements no
+/// `applicationShouldTerminate:`, so without this hook Cmd-Q ended the process directly and
+/// never reached `begin_quit` (pb-20261114-01).
+#[cfg(target_os = "macos")]
+unsafe extern "C-unwind" fn application_should_terminate(
+    _: *mut objc2::runtime::AnyObject,
+    _: objc2::runtime::Sel,
+    _: *mut objc2::runtime::AnyObject,
+) -> usize {
+    std::panic::catch_unwind(|| {
+        terminate_reply(|| {
+            if let Some(app) = TERMINATE_APP.get() {
+                begin_quit(app, QuitAfter::Exit);
+            }
+        })
+    })
+    .unwrap_or(TERMINATE_CANCEL)
+}
+
+/// SIGTERM / SIGHUP (kill, logout, a closed launching terminal) used to end the app with no
+/// shutdown, leaking every agent and MCP child (pb-20261212-06). They now run the same quit as the
+/// menu, without the wait dialog: a signal is not a question. SIGKILL cannot be caught; the next
+/// start's registry sweep covers it.
+#[cfg(unix)]
+fn install_signal_quit(app: &AppHandle) {
+    use tokio::signal::unix::{SignalKind, signal};
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let (Ok(mut term), Ok(mut hup)) = (signal(SignalKind::terminate()), signal(SignalKind::hangup())) else {
+            tracing::warn!("cannot install SIGTERM/SIGHUP handlers");
+            return;
+        };
+        tokio::select! { _ = term.recv() => {}, _ = hup.recv() => {} }
+        tracing::info!("termination signal: quitting");
+        perform_quit(&app, QuitAfter::Exit);
+    });
+}
+#[cfg(not(unix))]
+fn install_signal_quit(_: &AppHandle) {}
+
+/// Install the terminate hook on the running NSApplication's delegate class (macOS only, once,
+/// from setup): every terminate: path then funnels into `begin_quit`.
+#[cfg(target_os = "macos")]
+fn install_terminate_hook(app: &AppHandle) {
+    use objc2::runtime::{AnyObject, Sel};
+    let _ = TERMINATE_APP.set(app.clone());
+    unsafe {
+        let nsapp: *mut AnyObject = objc2::msg_send![objc2::class!(NSApplication), sharedApplication];
+        let delegate: *mut AnyObject =
+            if nsapp.is_null() { std::ptr::null_mut() } else { objc2::msg_send![nsapp, delegate] };
+        if delegate.is_null() {
+            tracing::warn!("terminate hook: NSApplication has no delegate; Cmd-Q bypasses the quit wait");
+            return;
+        }
+        let imp = std::mem::transmute::<
+            unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize,
+            objc2::runtime::Imp,
+        >(application_should_terminate);
+        let added = objc2::ffi::class_addMethod(
+            (*delegate).class() as *const _ as *mut _,
+            Sel::register(c"applicationShouldTerminate:"),
+            imp,
+            c"Q@:@".as_ptr(),
+        );
+        if added.is_false() {
+            tracing::warn!("terminate hook: applicationShouldTerminate: is already implemented");
+        }
+    }
 }
 
 /// The wait dialog's "Quit now" (and its auto-quit when the list empties): carry out the
@@ -1499,6 +1597,11 @@ pub fn run() {
                 Err(_) => tracing::warn!("tray icon unavailable"),
                 Ok(Ok(())) => {}
             }
+            // Cmd-Q and the app menu's Quit end in AppKit's terminate:, which tao does not
+            // route through ExitRequested; this hook sends them to the quit gate too.
+            #[cfg(target_os = "macos")]
+            install_terminate_hook(&handle);
+            install_signal_quit(&handle);
             // A click on one of our notifications raises the window and opens what it was about.
             {
                 use tauri_plugin_notification::NotificationExt;
@@ -1604,7 +1707,9 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Patchbay")
         .run(|app, event| match event {
-            // Cmd-Q, the app menu's Quit, and our own exit/restart all pass through here.
+            // Our own exit/restart, and on non-macOS the platform's quit request, pass through
+            // here. On macOS Cmd-Q and the app menu's Quit never arrive: AppKit terminate: goes
+            // through the applicationShouldTerminate: hook instead (install_terminate_hook).
             // Attached (no AppState): let it quit — the daemon keeps working, nothing to wait
             // for. Standalone: offer the wait dialog first (pb-20261111-22). Our own performed
             // quit/restart passes straight through (the latch above).
@@ -2282,6 +2387,35 @@ fn quit_gate_decides_wait_vs_go_now() {
     assert!(!quit_status_pending(false, Some(QuitAfter::Exit)));
 }
 
+/// pb-20261114-01: the AppKit terminate hook runs the same quit gate and never lets AppKit
+/// terminate on its own, so a running turn can never be bypassed. The entry points it covers
+/// are Cmd-Q, the app menu's Quit, the Dock's Quit and logout (all end in terminate:); window
+/// close and the tray/menu-bar Quit already call `begin_quit` directly. terminate: cannot be
+/// driven headless, so this proves the hook's body; the wiring is the class_addMethod install.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn the_appkit_terminate_hook_reaches_the_quit_gate_and_cancels() {
+    let reached = std::cell::Cell::new(false);
+    assert_eq!(terminate_reply(|| reached.set(true)), TERMINATE_CANCEL);
+    assert!(reached.get(), "terminate: must reach the quit gate before AppKit is cancelled");
+}
+
+/// The hook's wiring lives in `run`'s setup, which a headless test cannot execute (NSApplication
+/// needs a GUI main-thread session), so this guard fails if the install call or the AppKit
+/// selector is removed. The needles are built with `concat!` so this test's own text cannot
+/// satisfy them.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn setup_wires_the_appkit_terminate_hook() {
+    let src = include_str!("desktop.rs");
+    assert!(src.contains(concat!("install_terminate_hook(&", "handle);")), "setup must install the terminate hook");
+    assert!(
+        src.contains(concat!("Sel::register(c\"applicationShould", "Terminate:\")")),
+        "the hook must be AppKit's applicationShouldTerminate: selector"
+    );
+    assert!(src.contains(concat!("objc2::ffi::class_", "addMethod(")), "the hook must be added to the delegate class");
+}
+
 /// The app's own backend serves the local socket, as patchbayd does (`open_owned`).
 #[cfg(all(test, unix))]
 mod owned_socket_tests {
@@ -2397,6 +2531,8 @@ mod owned_socket_tests {
             assert!(crate::api::COMMANDS.contains(c), "{c}");
         }
         assert!(!crate::ipc::server::APP_SOCKET_COMMANDS.contains(&"mesh_approve"));
+        // A scheduled task is a standing unattended grant: never reachable from the socket.
+        assert!(crate::ipc::server::APP_SOCKET_COMMANDS.iter().all(|c| !c.starts_with("scheduled_")));
     }
 
     /// Every other command is refused before it reaches `api::call`: nothing it would do happens.

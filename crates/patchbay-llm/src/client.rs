@@ -733,7 +733,11 @@ impl Client {
         }
 
         let plan = PlanUsage::from_headers(|name| resp.headers().get(name).and_then(|v| v.to_str().ok()));
-        let mut parser: Box<dyn wire::Parser> = if self.profile.is_some() { crate::chatgpt::parser(key.unwrap_or("")) } else { wire::parser(cfg) };
+        let mut parser: Box<dyn wire::Parser> = if self.profile.is_some() {
+            crate::chatgpt::parser(key.unwrap_or(""), crate::wire::responses::UsageLog::from_body(body))
+        } else {
+            wire::parser(cfg)
+        };
         let mut sse = Sse::default();
         let mut watch = if self.profile.is_some() { diag::Stream::inert() } else { diag::Stream::new(url, &resp) };
         let mut stream = resp.bytes_stream();
@@ -1185,6 +1189,7 @@ mod tests {
     /// style hints are still read from it first.
     #[tokio::test]
     async fn an_error_body_never_reaches_the_error_text_but_overflow_and_retry_hints_still_work() {
+        let _flag = crate::errbody::testing::debug_flag(false);
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         async fn answer(status: u16, body: &'static str) -> Error {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1223,6 +1228,7 @@ mod tests {
     /// with a budget, and its text kept out of the error.
     #[tokio::test]
     async fn a_streamed_adaptive_thinking_refusal_is_still_retried_with_a_budget() {
+        let _flag = crate::errbody::testing::debug_flag(false);
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1300,6 +1306,7 @@ mod tests {
     /// it: the error names how far the stream got, never the event's text (pb-20261203-17).
     #[tokio::test]
     async fn a_broken_stream_error_does_not_quote_the_unfinished_event() {
+        let _flag = crate::errbody::testing::debug_flag(false);
         use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();

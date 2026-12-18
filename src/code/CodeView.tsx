@@ -29,6 +29,7 @@ import {
 } from "../lib/store";
 import { HostBadge, MoveDialog, OfflineHostBanner } from "./HostControls";
 import { CodeErrorEntry } from "./CodeErrorEntry";
+import { isRepeatedError, rewindTarget } from "../lib/repair";
 import { Composer, seedDraft } from "../components/Composer";
 import { loadWidth, ResizeHandle, saveWidth } from "../components/ResizeHandle";
 import { MessageTime } from "../components/MessageTime";
@@ -38,9 +39,11 @@ import { FileLinkContext } from "../components/FileLink";
 import { EditMessage } from "../components/EditMessage";
 import { UsageBar, fmtTokens } from "../components/UsageBar";
 import { sessionModel, sessionModelRef } from "../components/SessionUsage";
+import { servedChipTitle } from "../lib/routing";
 import { coldCacheExpiredAt, isCacheCommand } from "./coldCache";
 import { modelsByProvider } from "../lib/modelGroups";
-import { agentMessageBody, isAgentOrigin, parseAgentMessageLabel } from "../lib/agentMessage";
+import { agentMessageBody, isAgentOrigin, isScheduledOrigin, parseAgentMessageLabel, scheduledTaskId } from "../lib/agentMessage";
+import { taskName } from "../lib/scheduled";
 import { MobilePlanUsage } from "../components/MobilePlanUsage";
 import { TerminalPane } from "../terminal/TerminalPane";
 import { QuestionCard } from "./QuestionCard";
@@ -74,6 +77,8 @@ import { liveCursorNow, takeLiveProse, takeLiveQuestions, type LiveCursor, type 
 import { HeaderButton } from "../components/HeaderButton";
 import { useDragRegion, WindowControls } from "../components/WindowControls";
 import { isRemoteApp, uuid } from "../lib/platform";
+import { promptRename, sessionActions } from "../lib/itemActions";
+import { headerMenuParams } from "../lib/sessionMenuParams";
 import {
   ActivityIcon,
   AgentBadgeIcon,
@@ -107,16 +112,25 @@ import { Dot } from "../components/Dot";
 
 /**
  * Start a Code session in `dir` with `agent`, or the default agent from Settings; with `host`,
- * in that computer's folder `dir`.
+ * in that computer's folder `dir`. With `role`, label it and send the role's text as its first message
+ * (the role's own model applies on agents that use Patchbay's models).
  */
-export async function newSessionIn(dir: string, agent?: AgentId, host?: string | null) {
+export async function newSessionIn(dir: string, agent?: AgentId, host?: string | null, role?: LibraryRole) {
   const st = useStore.getState();
   try {
     // Another computer starts its own default agent: this one's may not be installed there.
-    const s = await api.createCodeSession(dir, st.defaultModelRef, agent ?? (host ? undefined : st.prefs.defaultAgent), host);
+    const useAgent = agent ?? (host ? undefined : st.prefs.defaultAgent);
+    const model = role?.modelRef && useAgent && usesPatchbayModels(useAgent) ? role.modelRef : st.defaultModelRef;
+    const s = await api.createCodeSession(dir, model, useAgent, host);
     // A new session is an explicit start: opening a stopped session starts nothing (pb-20261117-08),
     // and without a running agent the composer's model and option chips stay empty until a restart.
     await api.codeStart(s.id).catch((e) => st.setToast(`The session was made but its agent did not start: ${errorText(e)}`));
+    // The session exists either way; a failed first message leaves it with its role.
+    if (role) {
+      await api
+        .applySessionRole(s.id, role.id, null)
+        .catch((e) => st.setToast(`The session was made but its role's first message was not sent: ${errorText(e)}`));
+    }
     await st.refreshCodeSessions();
     st.setMode("code");
     st.selectCodeSession(s.id);
@@ -491,6 +505,7 @@ function UserEntry({
   /** A new session with the conversation before this message, and this message in its composer. */
   onFork?: () => void;
 }) {
+  const scheduledTasks = useStore((s) => s.scheduledTasks);
   if (editing && onEdit) {
     return (
       <div className="flex flex-col">
@@ -508,6 +523,9 @@ function UserEntry({
   }
   const fromAgent = isAgentOrigin(e.origin);
   const agent = fromAgent ? parseAgentMessageLabel(e.text, e.origin) : null;
+  // A scheduled run's prompt keeps the full sent text (banner and prompt): it is the record.
+  const fromScheduled = isScheduledOrigin(e.origin);
+  const scheduledName = fromScheduled ? taskName(scheduledTasks, scheduledTaskId(e.origin) ?? "") : null;
   const body = fromAgent ? agentMessageBody(e.text) : e.text;
   const atts = e.attachments ?? [];
   const images = atts.filter((a) => a.kind === "image");
@@ -534,12 +552,18 @@ function UserEntry({
           <span className="truncate">{agent.label}</span>
         </div>
       )}
+      {fromScheduled && (
+        <div className="flex max-w-[82%] items-center gap-1.5 self-end font-mono text-[10px] uppercase tracking-[0.08em] text-warn" title={e.origin}>
+          <span aria-hidden="true">◷</span>
+          <span className="truncate">Scheduled: {scheduledName}</span>
+        </div>
+      )}
       {body && (
         <div
           className={`max-w-[82%] whitespace-pre-wrap rounded-[16px_16px_4px_16px] border px-3.5 py-2.5 leading-6 ${
-            fromAgent ? "border-accent/35 bg-accent/[0.04]" : "border-line bg-panel-2"
+            fromAgent ? "border-accent/35 bg-accent/[0.04]" : fromScheduled ? "border-warn/35 bg-warn/[0.04]" : "border-line bg-panel-2"
           }`}
-          data-origin={fromAgent ? "agent" : undefined}
+          data-origin={fromAgent ? "agent" : fromScheduled ? "scheduled" : undefined}
         >
           {body}
         </div>
@@ -667,6 +691,8 @@ const EntryView = memo(function EntryView({
   onFork,
   canRetry,
   onRetry,
+  onCompact,
+  onRewind,
   sessionId,
 }: {
   e: Entry;
@@ -697,6 +723,9 @@ const EntryView = memo(function EntryView({
   /** The notice for a tool call written as text may offer Retry (it is the last entry, no turn running). */
   canRetry?: boolean;
   onRetry?: () => void;
+  /** The same error keeps coming back: offers that repair the history (see `repair.ts`). */
+  onCompact?: () => void;
+  onRewind?: () => void;
   sessionId: string;
 }) {
   switch (e.kind) {
@@ -732,9 +761,11 @@ const EntryView = memo(function EntryView({
       return tc ? <ToolCallCard tc={tc} autoApproved={autoApproved} /> : null;
     }
     case "error":
-      return <CodeErrorEntry text={e.text} />;
+      return <CodeErrorEntry text={e.text} onCompact={onCompact} onRewind={onRewind} />;
     case "info":
       return <div className="text-center text-[12px] text-faint">{e.text}</div>;
+    case "notice":
+      return <NoticeEntry kind={e.noticeKind} text={e.text} recommendedModel={e.recommendedModel} />;
     case "harness":
       return <HarnessEntry text={e.text} />;
     case "cancelled":
@@ -747,6 +778,22 @@ const EntryView = memo(function EntryView({
       return null;
   }
 });
+
+/** A notice from the agent (a provider refusal, say). The text is server-influenced: plain text only. */
+function NoticeEntry({ kind, text, recommendedModel }: { kind: string; text: string; recommendedModel?: string }) {
+  const refusal = kind === "refusal";
+  return (
+    <div role="status" className={`mx-auto max-w-[44rem] rounded border px-3 py-2 text-[12px] ${refusal ? "border-warn text-fg" : "border-line text-faint"}`}>
+      <div>{text}</div>
+      {refusal && (
+        <div className="mt-1 text-faint">
+          {recommendedModel ? `The provider suggests ${recommendedModel}. ` : ""}
+          Your request was not added to the conversation. Edit it and send again, or switch model in the header first.
+        </div>
+      )}
+    </div>
+  );
+}
 
 /** Under a reply that ended with a tool call the model wrote as text: it did not run. Retry asks for a real call. */
 function TextToolCallNotice({ onRetry }: { onRetry?: () => void }) {
@@ -1132,6 +1179,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
   const [moving, setMoving] = useState<"move" | "takeOver" | null>(null);
   /** The header's "more" menu in a narrow pane: where it opens, when it's open. */
   const [more, setMore] = useState<{ x: number; y: number } | null>(null);
+  // Right-click on the title: the left-pane row's menu (sessionActions), at the pointer.
+  const [titleMenu, setTitleMenu] = useState<{ x: number; y: number } | null>(null);
   const moreRef = useRef<HTMLDivElement>(null);
   const headerRef = useRef<HTMLElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -1168,7 +1217,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
     sticky.pin();
     if (!activeId) return;
     const cur = useStore.getState().code[activeId];
-    if (cur && cur.status !== "idle") return;
+    // A placeholder holds only the live events this window heard: attach for the whole view.
+    if (cur && cur.status !== "idle" && !cur.placeholder) return;
     const sess = useStore.getState().codeSessions.find((x) => x.id === activeId);
     // Until the mesh state is known, a session might be running on another computer.
     if (sess?.hostNode && !meshLoaded && !remote) return;
@@ -1189,7 +1239,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
       // composer disabled until the user restarted the agent. Attach rather than start: it
       // replays `ready` and what the turn has done so far, and a start would end the turn.
       const now = useStore.getState().code[activeId];
-      if (!now || now.status === "idle") attach(activeId);
+      if (!now || now.status === "idle" || now.placeholder) attach(activeId);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeId, meshLoaded]);
@@ -1669,6 +1719,44 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
 
   editRef.current = editAndResend;
 
+  /** A repeated request error will not clear on its own: compacting replaces the rejected history with a summary. */
+  const compactForRepair = async () => {
+    if (!activeId) return;
+    const { ok } = await askConfirm({
+      title: "Compact and retry?",
+      body:
+        "The conversation is summarized, which replaces the content the model keeps rejecting with a short summary. " +
+        "Then send your message again. Nothing else in the session changes.",
+      confirmLabel: "Compact",
+    });
+    if (!ok) return;
+    await send("/compact", []);
+  };
+
+  /** Rewind to the prompt that began the turn whose results are being rejected. */
+  const rewindForRepair = async (entryIndex: number) => {
+    if (!activeId || !s) return;
+    const target = rewindTarget(s.entries, entryIndex);
+    const entry = target == null ? undefined : s.entries[target];
+    if (target == null || entry?.kind !== "user") return;
+    const ordinal = s.promptBase + s.entries.slice(0, target).filter((x) => x.kind === "user").length;
+    const { ok } = await askConfirm({
+      title: "Rewind to this message?",
+      body: `Everything after "${entry.text.slice(0, 120)}" is removed from the agent's history. This can't be undone.`,
+      confirmLabel: "Rewind",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await api.codeRewind(activeId, ordinal, entry.text, false);
+    } catch (e) {
+      setToast(`Could not rewind: ${errorText(e)}`);
+      return;
+    }
+    truncateCode(activeId, target);
+    setToast("Rewound. Edit the message and send again.");
+  };
+
   /**
    * Fork into a new session: at a user message (the conversation before it, with the message in
    * the new session's composer to edit and send) or, with null, the whole conversation. The source
@@ -1768,6 +1856,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
     const canFork = ready && !working && !!s.extensions.fork;
     // Only the last prompt can be put back in the composer, and only when the agent can't rewind.
     const lastUser = s.entries.findLastIndex((x) => x.kind === "user");
+    // Repair offers go on the newest error only, so they do not repeat down the transcript.
+    const lastError = s.entries.findLastIndex((x) => x.kind === "error");
     const canReuse = remote && ready && !working && !s.extensions.rewind;
     for (const r of entryRuns) {
       rows.push(
@@ -1794,6 +1884,12 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
             onFork={onFork}
             canRetry={e.kind === "textToolCall" && i === s.entries.length - 1 && !s.busy}
             onRetry={onRetryTextToolCall}
+            onCompact={!working && i === lastError && isRepeatedError(s.entries, i) ? compactForRepair : undefined}
+            onRewind={
+              !working && s.extensions.rewind && i === lastError && isRepeatedError(s.entries, i)
+                ? () => rewindForRepair(i)
+                : undefined
+            }
             sessionId={session.id}
           />
         ), s.toolCalls),
@@ -2066,6 +2162,10 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
           {...drag}
           className="mx-2.5 flex min-w-0 flex-1 items-baseline gap-2.5"
           style={split && level < 3 ? { minWidth: "10rem" } : undefined}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setTitleMenu({ x: e.clientX, y: e.clientY });
+          }}
         >
           <h1 {...drag} className="shrink truncate text-[15px] font-medium" style={{ minWidth: "4rem" }} title={level >= 2 ? `${session.title}\n${session.cwd}` : undefined}>
             {session.title}
@@ -2202,6 +2302,26 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
         </div>
       )}
       {more && <ContextMenu x={more.x} y={more.y} title="More" actions={moreActions} onClose={() => setMore(null)} />}
+      {titleMenu && (
+        <ContextMenu
+          x={titleMenu.x}
+          y={titleMenu.y}
+          title={session.title}
+          actions={sessionActions(session, {
+            rename: () => {
+              promptRename(session.title)
+                .then(async (t) => {
+                  if (!t) return;
+                  await api.updateCodeSession(session.id, { title: t });
+                  await refreshCodeSessions();
+                })
+                .catch((e) => setToast(errorText(e)));
+            },
+            ...headerMenuParams({ remote: isRemoteApp(), host, status, busy: !!s?.busy, teamRole }),
+          })}
+          onClose={() => setTitleMenu(null)}
+        />
+      )}
 
       <div className="relative flex min-h-0 flex-1">
         <div className="flex min-w-0 flex-1 flex-col">
@@ -2448,6 +2568,14 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
                     </ChipText>
                   )
                 )}
+                {s?.usage?.servedModel && (
+                  <span
+                    className="max-w-48 truncate font-mono text-[11px] text-warn"
+                    title={servedChipTitle(s.usage.servedModel, s.usage.fallback)}
+                  >
+                    → {s.usage.servedModel}
+                  </span>
+                )}
                 {configOptions
                   .filter((o) => o.category === "thought_level")
                   .map((o) => (
@@ -2481,6 +2609,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
               contextTokens={s?.usage?.contextTokens ?? null}
               contextWindow={s?.usage?.contextWindow ?? model?.contextWindow ?? null}
               autoCompactPercent={s?.usage?.autoCompactPercent ?? null}
+              servedModel={s?.usage?.servedModel}
               estimatedCostUsd={s?.usage ? estimateCost(s.usage.totals, model?.params.pricing) : null}
               cache={s?.usage?.cache ?? null}
               onConfigureWindow={() => useStore.getState().setSettingsOpen(true)}

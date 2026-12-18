@@ -134,6 +134,7 @@ impl Host for AppHost {
             system_prefix: providers::system_prefix(&resolved),
             context_window: resolved.model.context_window.and_then(|c| u64::try_from(c).ok()),
             auto_compact_percent: resolved.model.params.auto_compact_percent,
+            auto_compact_cap: resolved.model.params.auto_compact_cap,
             plan_guarded,
             on_unauthorized: providers::unauthorized_hook(&resolved),
         })
@@ -160,6 +161,7 @@ impl Host for AppHost {
             web_fetch: prefs.web_fetch,
             minify_prompts: prefs.minify_prompts,
             auto_compact_percent: prefs.auto_compact_percent.unwrap_or(0),
+            auto_compact_cap: prefs.auto_compact_cap,
             instructions: prefs.agent_instructions,
             limits: Limits {
                 max_steps: e.max_steps.map(|n| n.clamp(1, 10_000) as usize),
@@ -171,6 +173,7 @@ impl Host for AppHost {
             stable_prefix: e.stable_prefix,
             // Below 2 every repeat would be stopped before the warning could help.
             repeat_call_limit: e.repeat_call_limit.filter(|n| *n > 0).map(|n| n.clamp(2, 1000) as usize),
+            mcp_park_minutes: park_minutes(e.mcp_park_minutes),
         }
     }
 
@@ -184,6 +187,11 @@ impl Host for AppHost {
             crate::attachments::Prepared::Text { .. } => Err("not an image".into()),
         }
     }
+}
+
+/// Minutes idle before parking: unset = the agent's default, capped at a week; 0 = never.
+fn park_minutes(pref: Option<u32>) -> u32 {
+    pref.map_or(Settings::default().mcp_park_minutes, |n| n.min(10_080))
 }
 
 /// The preferences' Claude Code switches in the form the agent takes.
@@ -280,6 +288,14 @@ pub fn claude_overview(prefs: &crate::prefs::Preferences, cwd: Option<&Path>) ->
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn park_minutes_defaults_to_15_caps_at_a_week_and_keeps_zero() {
+        assert_eq!(super::park_minutes(None), 15);
+        assert_eq!(super::park_minutes(Some(0)), 0);
+        assert_eq!(super::park_minutes(Some(5)), 5);
+        assert_eq!(super::park_minutes(Some(99_999)), 10_080);
+    }
+
     use super::*;
 
     /// Raw SQL models a row received over mesh sync, bypassing save_model's validation.

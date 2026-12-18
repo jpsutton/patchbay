@@ -21,6 +21,7 @@ const CODE_METHODS: &[&str] = &[
     "code.start",
     "code.is_running",
     "code.attach",
+    "code.history",
     "code.stop",
     "code.prompt",
     "code.cancel",
@@ -527,7 +528,8 @@ pub(crate) async fn call(state: &AppState, from: &str, method: &str, p: &Value) 
             let has = db.code_transcript(&id)?.is_some_and(|t| !t.is_empty());
             // `catchUp`: this gateway's own record of the turn has holes, so the session's host
             // adds what happened since its last finished turn (`caughtUp` when it did).
-            let (attach, caught_up) = attach_any(state, from, &id, p["catchUp"] == true).await?;
+            // `history`: the phone wants a Patchbay-agent session's newest turns from its session file.
+            let (attach, caught_up) = attach_any(state, from, &id, p["catchUp"] == true, p["history"] == true).await?;
             json!({ "attach": attach, "hasTranscript": has, "caughtUp": caught_up })
         }
         "remote.code" => forward_code(state, from, p).await?,
@@ -846,6 +848,7 @@ pub(crate) fn effective_limited_agent(db: &crate::db::Db, agent: Option<&str>) -
 pub(crate) const VIEW_ONLY_CODE_METHODS: &[&str] = &[
     "code.is_running",
     "code.attach",
+    "code.history",
     "code.stop",
     "code.cancel",
     "code.cancel_tool",
@@ -988,16 +991,23 @@ fn show_here(state: &AppState, phone: &str, conv: &str) -> chat::ChatSink {
     })
 }
 
-/// What a window opening the session needs, from wherever it runs.
-async fn attach_any(state: &AppState, from: &str, id: &str, catch_up: bool) -> Result<(Value, bool)> {
+/// What a window opening the session needs, from wherever it runs. `history`: with `catch_up`, a
+/// Patchbay-agent session's newest turns come from its session file, read where the session runs.
+async fn attach_any(state: &AppState, from: &str, id: &str, catch_up: bool, history: bool) -> Result<(Value, bool)> {
     let offline = json!({ "running": false, "busy": false, "events": [], "offline": true });
     Ok(match remote_host(state, id) {
+        // Hosted here: the same catch-up the host gives a gateway, so a phone gets the session file's
+        // turns whichever computer it goes through.
+        Ok(None) if catch_up => {
+            let (st, id) = (state.clone(), id.to_owned());
+            (tokio::task::spawn_blocking(move || crate::code_attach_catch_up(&st, &id, history)).await?, true)
+        }
         Ok(None) => (code_attach_local(state, id), false),
         Ok(Some(host)) if state.mesh.connected(&host) => {
             // The host's own event ring holds its turn whole, which this gateway's may not (its
             // link to the host dropped, or it started after the turn did). The answer then
             // carries the events since the last finished turn, and the host's point to continue from.
-            let mut p = json!({ "id": id, "catchUp": catch_up, "history": false });
+            let mut p = json!({ "id": id, "catchUp": catch_up, "history": catch_up && history });
             // On the phone's behalf: the host judges it like a direct `remote.code` attach (R1).
             stamp(state, from, &host, &mut p)?;
             match state.mesh.rpc(&host, "code.attach", p).await {
@@ -1013,11 +1023,17 @@ async fn attach_any(state: &AppState, from: &str, id: &str, catch_up: bool) -> R
     })
 }
 
+/// Why a phone may not send Code `method`, or `None`. The allowlist is the one place a phone's
+/// reach into Code is decided.
+fn phone_code_method(method: &str) -> Option<String> {
+    (!CODE_METHODS.contains(&method)).then(|| format!("{method} isn't available to a phone"))
+}
+
 /// Run a Code command here when this node hosts the session, else pass it to the host.
 async fn forward_code(state: &AppState, from: &str, p: &Value) -> Result<Value> {
     let method = p["method"].as_str().ok_or_else(|| anyhow!("missing method"))?;
-    if !CODE_METHODS.contains(&method) {
-        bail!("{method} isn't available to a phone");
+    if let Some(why) = phone_code_method(method) {
+        bail!("{why}");
     }
     let mut params = p["params"].clone();
     let id = params["id"].as_str().ok_or_else(|| anyhow!("missing id"))?.to_owned();
@@ -1081,6 +1097,10 @@ mod tests {
     #[test]
     fn no_phone_method_reaches_scheduled_tasks() {
         assert!(super::CODE_METHODS.iter().all(|m| !m.contains("schedul")));
+        assert_eq!(
+            super::phone_code_method("scheduled_take_over").as_deref(),
+            Some("scheduled_take_over isn't available to a phone")
+        );
     }
 
     use super::*;
@@ -1190,6 +1210,7 @@ mod observer_tests {
             ("code.start", Refused),
             ("code.is_running", View),
             ("code.attach", View),
+            ("code.history", View),
             ("code.stop", View),
             ("code.prompt", Refused),
             ("code.cancel", View),

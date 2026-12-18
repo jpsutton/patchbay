@@ -129,7 +129,10 @@ fn thinking(model: &str, e: Effort) -> Value {
 fn data_part(p: &Part) -> Option<Value> {
     match p {
         Part::Text(t) if !t.is_empty() => Some(json!({"text": t})),
-        Part::Image { mime, data } | Part::Document { mime, data, .. } => {
+        Part::Image { mime, data } => {
+            Some(json!({"inlineData": {"mimeType": image_media_type(mime, data), "data": data}}))
+        }
+        Part::Document { mime, data, .. } => {
             Some(json!({"inlineData": {"mimeType": mime, "data": data}}))
         }
         _ => None,
@@ -276,11 +279,17 @@ impl Parser for GeminiParser {
             Some("STOP") | None => StopReason::EndTurn,
             Some(o) => StopReason::Other(o.to_owned()),
         };
+        let stop_details = match (&stop, self.finish.as_deref()) {
+            (StopReason::Refusal, Some(f)) => StopDetails::sanitize(Some(f), None, None),
+            _ => None,
+        };
         Ok(Response {
             message: Message { role: Role::Assistant, parts: self.parts },
             usage: self.usage,
             stop,
+            stop_details,
             model: self.model,
+            fallback: None,
             plan: None,
         })
     }

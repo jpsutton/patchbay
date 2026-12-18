@@ -102,7 +102,7 @@ pub fn ingest(db: &Db, data_dir: &Path, name: &str, bytes: &[u8]) -> Result<Atta
         );
     }
     let (kind, mime) = classify(name, bytes)?;
-    let sha = hex(&Sha256::digest(bytes));
+    let sha = hex::encode(Sha256::digest(bytes));
     std::fs::create_dir_all(attachments_dir(data_dir))?;
     let file = stored_path(data_dir, &sha, name);
     if !file.exists() {
@@ -190,14 +190,21 @@ fn rename_text(parts: Vec<Prepared>, att: &Attachment) -> Vec<Prepared> {
 
 pub fn prepare_image(bytes: &[u8], mime: &str) -> Result<Prepared> {
     let passthrough = matches!(mime, "image/png" | "image/jpeg" | "image/gif" | "image/webp");
-    let dims = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()?
-        .into_dimensions()
-        .ok();
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    // The caller's mime comes from a file name and can disagree with the bytes; the model APIs
+    // reject that, so a passthrough image is labelled by what it actually is.
+    let sniffed = reader.format().and_then(|f| match f {
+        image::ImageFormat::Png => Some("image/png"),
+        image::ImageFormat::Jpeg => Some("image/jpeg"),
+        image::ImageFormat::Gif => Some("image/gif"),
+        image::ImageFormat::WebP => Some("image/webp"),
+        _ => None,
+    });
+    let dims = reader.into_dimensions().ok();
     let too_big = dims.is_some_and(|(w, h)| w.max(h) > MAX_IMAGE_EDGE);
     if passthrough && !too_big {
         return Ok(Prepared::Image {
-            mime: mime.into(),
+            mime: sniffed.unwrap_or(mime).into(),
             b64: B64.encode(bytes),
         });
     }
@@ -404,10 +411,6 @@ pub fn image_data_url(data_dir: &Path, att: &Attachment) -> Result<String> {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,6 +431,18 @@ mod tests {
             .unwrap();
         assert_eq!(classify("x.png", &png).unwrap(), ("image", "image/png".into()));
         assert_eq!(classify("doc.pdf", b"%PDF-1.4\n").unwrap().0, "pdf");
+    }
+
+    #[test]
+    fn labels_a_misnamed_image_by_its_bytes() {
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgb8(4, 4)
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let Prepared::Image { mime, .. } = prepare_image(&png, "image/jpeg").unwrap() else {
+            panic!("expected image")
+        };
+        assert_eq!(mime, "image/png");
     }
 
     #[test]

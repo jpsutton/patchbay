@@ -82,11 +82,14 @@ fn spawn_background(parent: Arc<Session>, agent: Arc<SubAgent>) {
             let (parent, agent) = (parent.clone(), agent.clone());
             async move { subagent::run(&parent, &agent, &token).await }
         });
+        *agent.run.lock().unwrap() = Some(run.abort_handle());
         let result = match run.await {
             Ok(r) => r,
             Err(e) if e.is_panic() => Err(format!("the subagent crashed: {}", panic_text(e))),
+            Err(e) if e.is_cancelled() => Err("stopped".into()),
             Err(e) => Err(format!("the subagent's task ended without a report: {e}")),
         };
+        *agent.run.lock().unwrap() = None;
         let (status, text) = conclude(&parent, &agent, result).await;
         tracing::info!(agent = %agent.id, status = status.label(), "subagent finished");
         ticker.abort();
@@ -300,6 +303,7 @@ do with one Grep or Read."
             cancel: std::sync::Mutex::new(CancellationToken::new()),
             worktree: std::sync::Mutex::new(worktree),
             background: Default::default(),
+            run: Default::default(),
         });
         parent.agents.add(agent.clone());
         let handle = name.as_deref().map(|n| format!("{id} \"{n}\"")).unwrap_or_else(|| id.clone());
