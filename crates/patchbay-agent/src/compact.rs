@@ -350,7 +350,7 @@ mod tests {
     fn cache_client() -> ModelClient {
         let mut cfg = patchbay_llm::Config::new(patchbay_llm::WireFormat::Anthropic, "http://localhost", "mock");
         cfg.key = Some("test-key".into());
-        ModelClient { client: patchbay_llm::Client::new(cfg), system_prefix: Vec::new(), context_window: None, auto_compact_percent: None, auto_compact_cap: None, plan_guarded: false, chatgpt: None }
+        ModelClient { client: patchbay_llm::Client::new(cfg), system_prefix: Vec::new(), context_window: None, auto_compact_percent: None, auto_compact_cap: None, plan_guarded: false, chatgpt: None, on_unauthorized: None }
     }
 
     fn cache_session(mode: crate::session::Mode) -> Arc<Session> {
