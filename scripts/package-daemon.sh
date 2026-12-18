@@ -2,7 +2,7 @@
 # Build patchbayd (headless Patchbay with its browser UI) and pack it.
 #   package-daemon.sh [tar] [deb] [rpm] [zip]
 # Default formats: tar, deb and rpm on Linux; tar on macOS; zip on Windows.
-# Output: src-tauri/target/release/bundle/daemon/
+# Output: src-tauri/target/release/bundle/daemon/ (under target/<triple>/ when CARGO_BUILD_TARGET is set)
 #
 # The daemon finds the web UI next to its own binary, so each format keeps the two together:
 #   tar/zip   patchbayd-<version>-<os>-<arch>/  bin/patchbayd, share/patchbay/web/
@@ -16,7 +16,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' src-tauri/Cargo.toml | head -n 1)"
-triple="$(rustc -vV | sed -n 's/^host: //p')"
+triple="${CARGO_BUILD_TARGET:-$(rustc -vV | sed -n 's/^host: //p')}"
 arch="${triple%%-*}"
 ext=""
 case "$triple" in
@@ -33,9 +33,11 @@ description="patchbayd runs Patchbay without a window, for a server or any compu
 [[ -f dist/index.html ]] || { echo "dist/ is missing; run pnpm build first" >&2; exit 1; }
 
 (cd src-tauri && cargo build --release --locked --bin patchbayd --no-default-features --features web)
-daemon="src-tauri/target/release/patchbayd$ext"
+target_dir="src-tauri/target"
+[[ -z "${CARGO_BUILD_TARGET:-}" ]] || target_dir+="/$CARGO_BUILD_TARGET"
+daemon="$target_dir/release/patchbayd$ext"
 
-out="src-tauri/target/release/bundle/daemon"
+out="$target_dir/release/bundle/daemon"
 mkdir -p "$out"
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
