@@ -786,6 +786,10 @@ async function fakeAgentTurn(csid: string, text: string, mentions: string[] = []
       fakeJobs.set(shellId, { csid, toolId: jobId });
       codeEmit(csid, { type: "update", update: { sessionUpdate: "tool_call", toolCallId: jobId, title: `Start ${name}`, kind: "execute", status: "in_progress", rawInput: { command: cmd, run_in_background: true } } });
       codeEmit(csid, { type: "update", update: { sessionUpdate: "tool_call_update", toolCallId: jobId, status: "completed", content: [{ type: "content", content: { type: "text", text: `Command running in background with ID: ${shellId}.` } }], _meta: { background_shell: { id: shellId } } } });
+      // A read of the job: the card names it by id only, and the transcript says which command that is.
+      const readId = id();
+      codeEmit(csid, { type: "update", update: { sessionUpdate: "tool_call", toolCallId: readId, title: `Read output of ${shellId}`, kind: "read", status: "pending", rawInput: { bash_id: shellId, wait_seconds: 120 } } });
+      codeEmit(csid, { type: "update", update: { sessionUpdate: "tool_call_update", toolCallId: readId, status: "completed", content: [{ type: "content", content: { type: "text", text: "<status>running</status>\nready in 312 ms" } }] } });
     }
     const slowId = id();
     fakeSlowCalls.set(slowId, csid);
