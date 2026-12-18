@@ -183,18 +183,21 @@ impl TerminalManager {
 }
 
 impl Term {
-    /// The shell (SIGHUP, as before), then its whole process group, so a background job it started
-    /// does not outlive the terminal.
+    /// The shell's whole process group first, so a background job it started does not outlive the
+    /// terminal, then the shell itself.
     fn kill(&mut self) {
-        let _ = self.killer.kill();
         #[cfg(unix)]
         {
+            // Read the pid before killing the shell: its death is reaped on the reader thread,
+            // which clears the pid, and a pid read after that would skip the group kill and leave
+            // the shell's background jobs running.
             let pid = self.pid.load(Ordering::Acquire);
             if pid > 1 {
                 // SAFETY: plain syscall on the group the pty child leads (portable-pty setsid()s it).
                 unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
             }
         }
+        let _ = self.killer.kill();
     }
 }
 
