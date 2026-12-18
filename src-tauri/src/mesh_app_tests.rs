@@ -10269,3 +10269,82 @@ async fn saving_an_anthropic_profile_provider_refuses_bad_profile_dir_and_host()
     let saved = save_provider(&a.state, input(Some("defense"), Some(dir), ok_url)).await.unwrap();
     assert_eq!(saved.anthropic_profile.as_deref(), Some("defense"));
 }
+
+/// An agent may archive any idle, unpinned session but itself; a dry run changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_archives_any_idle_unpinned_session_but_itself() {
+    let a = node("alpha-archive-tool");
+    let db = &a.state.db;
+    let mk = |by: Option<&str>| {
+        let s = db.create_code_session("/tmp", None, "claude", "default").unwrap();
+        if let Some(by) = by {
+            db.set_code_session_created_by(&s.id, by).unwrap();
+        }
+        s.id
+    };
+    let caller = mk(None);
+    let (mine, grandchild, pinned, busy, other, archived) =
+        (mk(Some(&caller)), mk(None), mk(Some(&caller)), mk(Some(&caller)), mk(None), mk(Some(&caller)));
+    db.set_code_session_created_by(&grandchild, &mine).unwrap();
+    db.set_code_session_pinned(&pinned, true).unwrap();
+    let _rx = a.state.code.attach_test_agent(&busy);
+    a.state.code.set_busy(&busy, true);
+    db.set_code_session_archived(&archived, true).unwrap();
+
+    let call = |ids: &[&str], dry: Option<bool>, archive: bool| {
+        let mut args = serde_json::json!({ "ids": ids });
+        if let Some(d) = dry {
+            args["dry_run"] = d.into();
+        }
+        let state = a.state.clone();
+        let caller = caller.clone();
+        async move { archive_agent_sessions(&state, &caller, &args, archive).await }
+    };
+    let status = |v: &Value, i: usize| (v["results"][i]["status"].as_str().unwrap().to_owned(), v["results"][i]["reason"].as_str().unwrap_or("").to_owned());
+    let all = [mine.as_str(), grandchild.as_str(), pinned.as_str(), busy.as_str(), other.as_str(), caller.as_str(), "no-such", archived.as_str()];
+
+    // Dry run (the default, also for a non-boolean dry_run): reports, changes nothing.
+    for dry in [None, Some(true)] {
+        let v = call(&all, dry, true).await.unwrap();
+        assert_eq!(v["dryRun"], true);
+        assert_eq!(status(&v, 0).0, "would_archive");
+        assert_eq!(status(&v, 1).0, "would_archive", "a session made by a session it made");
+        assert_eq!(status(&v, 2), ("skipped".into(), "pinned".into()));
+        assert!(status(&v, 3).1.contains("mid-turn"));
+        assert_eq!(status(&v, 4).0, "would_archive", "not created by the caller: still reachable");
+        assert!(status(&v, 5).1.contains("itself"));
+        assert_eq!(status(&v, 6).1, "unknown session");
+        assert_eq!(status(&v, 7).1, "already archived");
+        for id in [&mine, &grandchild, &other] {
+            assert!(db.get_code_session(id).unwrap().unwrap().archived_at.is_none(), "dry run changed {id}");
+        }
+    }
+    let v = call(&all, Some(true), true).await.unwrap();
+    assert_eq!(v["results"].as_array().unwrap().len(), all.len(), "one result per id");
+    assert!(call(&["x"; 51], Some(false), true).await.is_err() && call(&[], Some(false), true).await.is_err());
+
+    // Applied: every eligible one changes, the pinned, mid-turn and own session do not.
+    let v = call(&all, Some(false), true).await.unwrap();
+    assert_eq!((status(&v, 0).0.as_str(), status(&v, 4).0.as_str()), ("archived", "archived"));
+    let archived_now = |id: &str| db.get_code_session(id).unwrap().unwrap().archived_at.is_some();
+    assert!(archived_now(&mine) && archived_now(&grandchild) && archived_now(&other));
+    assert!(!archived_now(&pinned) && !archived_now(&busy) && !archived_now(&caller));
+
+    // Unarchive: same reach; dry run changes nothing.
+    let v = call(&[&mine, &other, &pinned], Some(true), false).await.unwrap();
+    assert_eq!(status(&v, 0).0, "would_unarchive");
+    assert_eq!(status(&v, 1).0, "would_unarchive");
+    assert_eq!(status(&v, 2).1, "not archived");
+    assert!(archived_now(&mine));
+    call(&[&mine], Some(false), false).await.unwrap();
+    assert!(!archived_now(&mine));
+
+    // An open scheduled run is not an idle session; a scheduled run itself cannot call the tool.
+    let run = mk(None);
+    crate::scheduler::test_open_run(db, &run);
+    let v = call(&[&run], Some(false), true).await.unwrap();
+    assert!(status(&v, 0).1.contains("unattended"), "{v}");
+    assert!(!archived_now(&run));
+    crate::scheduler::test_open_run(db, &caller);
+    assert!(call(&[&mine], Some(false), true).await.unwrap_err().to_string().contains("unattended scheduled run"));
+}
