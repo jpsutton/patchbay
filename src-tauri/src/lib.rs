@@ -1543,6 +1543,10 @@ fn on_code_event(state: &AppState, env: code::acp::Envelope) {
             state.code.plan.sessions.turn_ended(&env.code_session_id);
             state.code.cursor_plan.sessions.turn_ended(&env.code_session_id);
         }
+        // Any delivery (sent, steered, queued) is a user message the session now has: "Set role..." reads this.
+        if matches!(env.event, CodeEvent::UserPrompt { .. }) {
+            let _ = state.db.mark_code_session_prompted(&env.code_session_id);
+        }
         if matches!(env.event, CodeEvent::UserPrompt { delivery: code::acp::Delivery::Sent, .. }) {
             state.code.set_busy(&env.code_session_id, true);
             // pb-20261111-22: a turn is in flight — mark the continuous active set.
@@ -1654,11 +1658,11 @@ fn on_code_event(state: &AppState, env: code::acp::Envelope) {
                 }
                 // How the turn ended is the evidence `session_status` serves `done` and
                 // `stuck` from: affirmative, never inferred from the agent going quiet.
-                CodeEvent::PromptDone { stop_reason } => {
-                    let end = if stop_reason.as_str() == Some("error") {
-                        code::TurnEnd::Error("the turn ended with an error".into())
-                    } else {
-                        code::TurnEnd::Clean
+                CodeEvent::PromptDone { stop_reason, .. } => {
+                    let end = match stop_reason.as_str() {
+                        Some("error") => code::TurnEnd::Error("the turn ended with an error".into()),
+                        Some("refusal") => code::TurnEnd::Error("the model declined the request".into()),
+                        _ => code::TurnEnd::Clean,
                     };
                     state.code.note_turn_end(&id, end);
                 }
@@ -2690,7 +2694,7 @@ fn track_titles(state: &AppState, env: &code::acp::Envelope) {
             }
             _ => {}
         },
-        CodeEvent::PromptDone { stop_reason } => {
+        CodeEvent::PromptDone { stop_reason, .. } => {
             let completed = !matches!(stop_reason.as_str(), Some("cancelled" | "error" | "refusal"));
             if let Some(convo) = state.code.titles.on_turn_end(id, completed)
                 && prefs::load(&state.db).generate_titles
@@ -2905,7 +2909,7 @@ async fn code_history(
     Ok(tokio::task::spawn_blocking(move || native_history(&st, &id, before, prompts, false)).await?)
 }
 
-fn has_transcript(state: &AppState, id: &str) -> bool {
+pub(crate) fn has_transcript(state: &AppState, id: &str) -> bool {
     state.db.code_transcript(id).ok().flatten().is_some_and(|t| !t.is_empty())
 }
 
@@ -4583,6 +4587,10 @@ async fn code_fork_local(state: &AppState, id: &str, ordinal: Option<usize>, pre
         state.db.set_code_session_agent_model(&s.id, m)?;
     }
     state.db.set_code_session_title(&s.id, &format!("{} (fork)", src.title), true)?;
+    // The role is a label (roles.rs): the copied conversation already holds its text, so the fork keeps the label too.
+    if let Some(role_id) = src.role_id.as_deref() {
+        state.db.set_code_session_role(&s.id, Some(role_id))?;
+    }
     state.session_status.notify_changed();
     Ok(state.db.get_code_session(&s.id)?.unwrap_or(s))
 }

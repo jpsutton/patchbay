@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { AGENT_LABELS, api, errorText, usesPatchbayModels, type AgentId, type DirListing, type LibraryRole, type NewSessionOptions } from "../lib/ipc";
-import { takeoverCandidates, effectiveAgent, effectiveModel, staleModelRef } from "../lib/roles";
-import { memberOnline, remoteHost, useStore } from "../lib/store";
+import { takeoverCandidates, takeoverLabel, effectiveAgent, effectiveModel, staleModelRef } from "../lib/roles";
+import { memberName, memberOnline, remoteHost, useStore } from "../lib/store";
+import { fmtAgo } from "../lib/format";
 import { isWeb } from "../lib/platform";
 import { ChevronLeftIcon, ChevronRightIcon, FolderPlusIcon, MonitorIcon, XIcon } from "../components/icons";
 import { Dot } from "../components/Dot";
@@ -321,7 +322,7 @@ function Dialog() {
                         <option value="">Nobody</option>
                         {takeoverCandidates(codeSessions).map((c) => (
                           <option key={c.id} value={c.id}>
-                            {c.title}
+                            {takeoverLabel(c, fmtAgo(c.updatedAt), remoteHost(c, mesh) && memberName(mesh, remoteHost(c, mesh)))}
                           </option>
                         ))}
                       </select>

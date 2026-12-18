@@ -35,7 +35,8 @@ env:
 
 jobs:
   # Whether the pull request changes anything besides docs. Docs are Markdown
-  # (except THIRD_PARTY_NOTICES.md, which frontend checks), docs/, LICENSE and
+  # (except THIRD_PARTY_NOTICES.md, which frontend checks, and AGENTS.md and any
+  # CLAUDE.md, which static lints), docs/, LICENSE and
   # NOTICE. Anything else, a manual run, or a PR too big to list counts as source.
   #
   # `heavy` is `source` and a release PR (or a manual run): staging PRs run no
@@ -68,9 +69,13 @@ jobs:
               exit 1
             fi
             # Renames list both names, so moving a source file into docs/ counts.
+            # Case-insensitive: a claude.md loads on macOS and Windows file systems too.
+            shopt -s nocasematch
             while IFS= read -r f; do
               case $f in
                 THIRD_PARTY_NOTICES.md) source=true ;;
+                # Agent instructions are linted in static, so they count as source.
+                *AGENTS.md|*CLAUDE.md|*CLAUDE.local.md) source=true ;;
                 docs/*|*.md|LICENSE|NOTICE) ;;
                 *) source=true ;;
               esac
@@ -153,6 +158,11 @@ jobs:
           useradd -m builder
           chown -R builder: "$GITHUB_WORKSPACE"
           su builder -c 'git config --global --add safe.directory "*" && scripts/ci/check.sh'
+
+      - name: AGENTS.md lint
+        run: |
+          python3 scripts/check_agents_md.py
+          python3 -m unittest scripts/test_check_agents_md.py
 
       - name: actionlint
         uses: docker://rhysd/actionlint:latest

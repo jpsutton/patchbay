@@ -162,16 +162,19 @@ impl TurnTracker {
                     }
                 }
             }
-            CodeEvent::PromptDone { stop_reason } => {
+            CodeEvent::PromptDone { stop_reason, .. } => {
                 if let Some(t) = open.remove(session) {
-                    let outcome = if t.failure.is_some() {
+                    // A provider refusal is a failed turn: the sender's request was not answered.
+                    let refusal = (t.failure.is_none() && stop_reason == "refusal")
+                        .then(|| Failure { kind: "refusal".into(), resets_at: None });
+                    let outcome = if t.failure.is_some() || refusal.is_some() {
                         "error"
                     } else if stop_reason == "cancelled" {
                         "cancelled"
                     } else {
                         "ok"
                     };
-                    out.ended = Some(ended(session, t, outcome, None));
+                    out.ended = Some(ended(session, t, outcome, refusal));
                 }
             }
             CodeEvent::Status { state, .. } if state == "exited" => {
@@ -438,7 +441,7 @@ mod tests {
     }
 
     fn done(reason: &str) -> CodeEvent {
-        CodeEvent::PromptDone { stop_reason: json!(reason) }
+        CodeEvent::PromptDone { stop_reason: json!(reason), stop_details: None }
     }
 
     fn ends(t: &TurnTracker, events: Vec<CodeEvent>) -> Vec<TurnEnded> {
@@ -463,6 +466,15 @@ mod tests {
         assert!(aborted[0].failure.is_none(), "a Stop or quit kills the agent without anyone failing");
         // Nothing open: nothing ends.
         assert!(ends(&t, vec![done("end_turn")]).is_empty());
+    }
+
+    /// A provider refusal arrives as `stopReason: "refusal"`; the sender must hear it failed.
+    #[test]
+    fn a_refusal_is_an_error_with_kind_refusal() {
+        let t = TurnTracker::default();
+        let e = ends(&t, vec![prompt("m1", ORIGIN, Delivery::Sent), done("refusal")]);
+        assert_eq!(e[0].outcome, "error");
+        assert_eq!(e[0].failure, Some(Failure { kind: "refusal".into(), resets_at: None }));
     }
 
     /// A message steered into a running turn is correlated with it, and the turn's end covers it.

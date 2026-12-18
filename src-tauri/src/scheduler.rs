@@ -1192,7 +1192,7 @@ pub fn on_event(state: &crate::AppState, session_id: &str, event: &crate::code::
     let runner = AppRunner(state.clone());
     let res = match event {
         CodeEvent::Blocked { tool, args } => on_blocked(&state.db, &runner, session_id, tool, &args.to_string(), now),
-        CodeEvent::PromptDone { stop_reason } => {
+        CodeEvent::PromptDone { stop_reason, .. } => {
             on_prompt_done(&state.db, &runner, session_id, stop_reason.as_str().unwrap_or("end_turn"), now)
         }
         _ => return,

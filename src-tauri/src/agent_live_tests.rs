@@ -174,7 +174,7 @@ fn live(kind: AgentKind) {
             )
             .unwrap();
         let stop = run.wait_for("promptDone", 180, |e| match e {
-            CodeEvent::PromptDone { stop_reason } => Some(stop_reason.clone()),
+            CodeEvent::PromptDone { stop_reason, .. } => Some(stop_reason.clone()),
             _ => None,
         });
         let text: String = run
@@ -265,7 +265,7 @@ fn agents_live_cursor_background_subagent() {
         GOT: followed by what it returned.";
     run.manager.send(&run.session_id, AgentCmd::prompt(prompt)).unwrap();
     let stop = run.wait_for("promptDone", 300, |e| match e {
-        CodeEvent::PromptDone { stop_reason } => Some(stop_reason.clone()),
+        CodeEvent::PromptDone { stop_reason, .. } => Some(stop_reason.clone()),
         _ => None,
     });
     let text: String = run

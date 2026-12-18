@@ -814,6 +814,19 @@ fn expand_plugin_root(command: &str, root: Option<&Path>) -> String {
     }
 }
 
+/// Kills the hook's process group when dropped still armed (timeout, cancelled future, error).
+struct GroupGuard(Option<u32>);
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.0.filter(|p| *p > 1) {
+            // SAFETY: plain syscall; the group id is the pid of a child we made its own leader.
+            unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+        }
+    }
+}
+
 /// Run one hook: exit code (`None` if killed), stdout, stderr.
 async fn run_one<'a>(hook: &'a Hook, stdin: &str, cwd: &Path) -> (&'a Hook, Result<(Option<i32>, String, String), String>) {
     use tokio::io::AsyncWriteExt;
@@ -840,11 +853,15 @@ async fn run_one<'a>(hook: &'a Hook, stdin: &str, cwd: &Path) -> (&'a Hook, Resu
         cmd.env("PATH", path);
     }
     crate::proc::NoWindow::no_window(&mut cmd);
+    // Own process group, so a timeout or cancel kills what the hook started, not only `sh`.
+    #[cfg(unix)]
+    cmd.process_group(0);
     if let Some(root) = &hook.plugin_root {
         cmd.env("CLAUDE_PLUGIN_ROOT", root);
     }
     let r = async {
         let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+        let mut group = GroupGuard(child.id());
         if let Some(mut si) = child.stdin.take() {
             // A hook that doesn't read its input may close stdin early; that's fine.
             let _ = si.write_all(stdin.as_bytes()).await;
@@ -853,6 +870,7 @@ async fn run_one<'a>(hook: &'a Hook, stdin: &str, cwd: &Path) -> (&'a Hook, Resu
             .await
             .map_err(|_| format!("timed out after {}s", hook.timeout_secs))?
             .map_err(|e| e.to_string())?;
+        group.0 = None; // finished on its own: leave whatever it deliberately detached
         Ok((out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned()))
     }
     .await;
@@ -1043,6 +1061,38 @@ mod tests {
         assert_eq!(stop.notes.len(), 1, "{:?}", stop.notes);
         let slow = vec![Hook { timeout_secs: 1, ..hook("Stop", "sleep 5") }];
         assert!(run_hooks(&slow, "Stop", None, json!({}), &dir).await.notes[0].contains("timed out"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A timed-out hook's own children die with it, not only `sh` (pb-20261212-06).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timed_out_hook_leaves_no_child_behind() {
+        let dir = tmp();
+        let pidfile = dir.join("child.pid");
+        let command = format!("sleep 300 & echo $! > {}; wait", pidfile.display());
+        let hook = Hook {
+            event: "Stop".into(),
+            matcher: String::new(),
+            command,
+            timeout_secs: 1,
+            plugin_root: None,
+            source: Source::User,
+        };
+        let r = run_hooks(&[hook], "Stop", None, json!({}), &dir).await;
+        assert!(r.notes[0].contains("timed out"), "{:?}", r.notes);
+        let pid: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+        let alive = |pid: i32| unsafe { libc::kill(pid, 0) == 0 };
+        for _ in 0..50 {
+            if !alive(pid) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        if alive(pid) {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            panic!("hook child {pid} survived the timeout");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

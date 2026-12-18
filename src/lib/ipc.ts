@@ -152,6 +152,9 @@ export interface UsageView {
   autoCompactPercent: number | null;
   /** Absent for agents that report no cache clock, and from older hosts. */
   cache?: CacheClock | null;
+  /** The model the provider served the last reply with, when it is not the one selected. */
+  servedModel?: string | null;
+  fallback?: { from_model?: string; to_model?: string; trigger_category?: string; sticky?: boolean } | null;
 }
 
 /** One plan usage window (Claude, or a Grok seat's weekly pool): the fraction used (0 to 1) and when it resets (unix seconds). */
@@ -808,7 +811,7 @@ export type ChatEvent =
   | { type: "text"; text: string }
   | { type: "reasoning"; text: string }
   | { type: "status"; message: string }
-  | { type: "done"; stopReason: string | null; usage: Tokens | null }
+  | { type: "done"; stopReason: string | null; usage: Tokens | null; servedModel?: string }
   | { type: "error"; message: string }
   | { type: "title"; title: string };
 
@@ -850,7 +853,7 @@ export type CodeEvent =
   | { type: "permissionResolved"; requestId: string }
   | { type: "question"; requestId: string; form: AgentQuestionForm }
   | { type: "questionResolved"; requestId: string }
-  | { type: "promptDone"; stopReason: string }
+  | { type: "promptDone"; stopReason: string; stopDetails?: { category?: string; explanation?: string; recommended_model?: string } }
   | { type: "error"; message: string }
   | { type: "usage"; usage: UsageView }
   /**
@@ -1735,8 +1738,11 @@ export const api = {
   /** Label a new session with `roleId` and send the role's text as its first message. */
   applySessionRole: (id: string, roleId: string, takesOver?: string | null) =>
     invoke<void>("apply_session_role", { id, roleId, takesOver: takesOver ?? null }),
+  /** Change only the session's role label (null clears it). Sends nothing. */
+  setSessionRole: (id: string, roleId: string | null) => invoke<void>("set_session_role", { id, roleId }),
   /** A new session from the role's CURRENT text; archives this one. Returns the new session. */
-  restartSessionWithRole: (sessionId: string) => invoke<CodeSession>("restart_session_with_role", { sessionId }),
+  restartSessionWithRole: (sessionId: string, summary?: string | null) =>
+    invoke<CodeSession>("restart_session_with_role", { sessionId, summary: summary ?? null }),
   listPrompts: () => invoke<Prompt[]>("list_prompts"),
   savePrompt: (input: { id?: string; name: string; content: string }) => invoke<Prompt>("save_prompt", input),
   deletePrompt: (id: string) => invoke<void>("delete_prompt", { id }),

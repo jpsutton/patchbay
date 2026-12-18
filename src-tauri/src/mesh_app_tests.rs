@@ -229,7 +229,7 @@ async fn move_take_over_and_orphaned_work_body() {
     std::fs::write(proj_b.join("app.txt"), "v3 from bravo\n").unwrap();
     code_sink(&b.state)(code::acp::Envelope {
         code_session_id: s.id.clone(),
-        event: code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn") },
+        event: code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn"), stop_details: None },
     });
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(!a.dir.join("mesh").join("mirrors").exists());
@@ -2186,7 +2186,7 @@ async fn phone_joins_follows_resumes_and_switches_gateway() {
     a.state.mesh.drop_remote(&pid);
     emit(&a, &s.id, chunk(" wor"));
     emit(&a, &s.id, chunk("ld"));
-    emit(&a, &s.id, code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn") });
+    emit(&a, &s.id, code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn"), stop_details: None });
     until("phone back online", 15, || p.client.status()["phase"] == "online" && p.client.status()["gateway"].is_string()).await;
     until("missed events caught up", 10, || p.count(|n, e| n == code::acp::EVENT && e["event"]["type"] == "promptDone") == 1).await;
     // Resumed with its ticket, and the missed chunks came merged, with no snapshot needed.
@@ -3275,7 +3275,7 @@ async fn usage_limit_stops_claude_turns() {
     let usable = a.state.code.plan.hit("/tmp/pb-other-claude", &prefs::load(&a.state.db).usage_limit, code::plan_limits::now());
     assert!(usable.is_none());
 
-    emit(&a, &claude.id, CodeEvent::PromptDone { stop_reason: json!("cancelled") });
+    emit(&a, &claude.id, CodeEvent::PromptDone { stop_reason: json!("cancelled"), stop_details: None });
     // Bounded: a guard that lets the prompt through leaves it awaiting an agent reply that never
     // comes (the test agent is a bare channel), so fail fast instead of hanging the binary.
     let sent = tokio::time::timeout(std::time::Duration::from_secs(10), prompt(claude.id.clone()))
@@ -5351,7 +5351,7 @@ async fn a_stale_saved_transcript_gets_the_turns_after_its_reach() {
     let turn = |n: &str| {
         ev(user_prompt(&format!("p-{n}"), "me", code::acp::Delivery::Sent));
         ev(code::acp::CodeEvent::Update { update: json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": format!("reply-{n}") } }) });
-        ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn") });
+        ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn"), stop_details: None });
     };
     ev(code::acp::CodeEvent::Status { state: "starting".into(), message: None });
     turn("one");
@@ -6180,17 +6180,17 @@ async fn active_turn_flag_follows_the_turn_lifecycle() {
     ev(start());
     assert!(flag().is_some(), "flag set when the turn starts");
     // Ends normally.
-    ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn") });
+    ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("end_turn"), stop_details: None });
     assert_eq!(flag(), None, "cleared on a normal end");
     // Ends in error.
     ev(start());
     assert!(flag().is_some());
-    ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("error") });
+    ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("error"), stop_details: None });
     assert_eq!(flag(), None, "cleared on error");
     // User Stop.
     ev(start());
     assert!(flag().is_some());
-    ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("cancelled") });
+    ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("cancelled"), stop_details: None });
     assert_eq!(flag(), None, "cleared on user Stop");
     // The app dies mid-turn: no PromptDone ever arrives, the flag stays for the picker.
     ev(start());
@@ -6204,7 +6204,7 @@ async fn active_turn_flag_follows_the_turn_lifecycle() {
     assert_eq!(a.state.db.code_sessions_with_active_turn().unwrap(), vec![s.id.clone()]);
     // The guard itself: turn-end events arriving AFTER shutdown (stop_all's death throes)
     // must not clear the flag — the plant "shutdown never sets the guard" turns this red.
-    ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("cancelled") });
+    ev(code::acp::CodeEvent::PromptDone { stop_reason: json!("cancelled"), stop_details: None });
     ev(code::acp::CodeEvent::Status { state: "exited".into(), message: None });
     assert!(flag().is_some(), "shutdown guard: events after shutdown must not clear the flag");
 }
@@ -6654,7 +6654,7 @@ async fn a_failed_peer_message_turn_logs_msg_turn_failed_with_a_code() {
     let after_failed = n.events.lock().unwrap().clone(); // one lock: a failure message must not lock again
     assert_eq!(after_failed.len(), before, "TurnFailed reached the sink: {after_failed:?}");
     // The sink does see ordinary events, so "no new event" above means something.
-    on_code_event(&n.state, envelope("session-tgt", code::acp::CodeEvent::PromptDone { stop_reason: json!("error") }));
+    on_code_event(&n.state, envelope("session-tgt", code::acp::CodeEvent::PromptDone { stop_reason: json!("error"), stop_details: None }));
     let seen = n.events.lock().unwrap().clone();
     assert_eq!(seen.len(), before + 1, "{seen:?}");
     let (name, payload) = seen.last().unwrap();
@@ -8819,6 +8819,23 @@ async fn a_limited_phone_forks_only_what_it_owns_and_owns_the_fork() {
     assert_eq!(owner_of(by_full["id"].as_str().unwrap()).as_deref(), Some(format!("phone:{fid}").as_str()), "owner is the caller, not the origin it sent");
 }
 
+/// pb-20261216-16: a fork keeps the source session's role label (the copied conversation already holds the role's text).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_keeps_the_source_sessions_role() {
+    let a = node("alpha-fork-role");
+    let _fork = crate::fake_fork_in(&a.dir);
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let src = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+    let plain = crate::code_fork_local(&a.state, &src.id, None, String::new(), false).await.unwrap();
+    assert_eq!(plain.role_id, None, "no role in, none out");
+    a.state.db.set_code_session_role(&src.id, Some("role-1")).unwrap();
+    let forked = crate::code_fork_local(&a.state, &src.id, None, String::new(), false).await.unwrap();
+    assert_eq!(forked.role_id.as_deref(), Some("role-1"));
+    assert_eq!(a.state.db.get_code_session(&forked.id).unwrap().unwrap().role_id.as_deref(), Some("role-1"), "persisted");
+}
+
 /// A fork keeps the source session's agent, so a limited phone forks a session only when it could start that agent
 /// (Codex round 2: forking was a way round the agent restriction). Decided on the host, whatever the gateway said.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -9354,8 +9371,62 @@ async fn restart_with_role_uses_the_current_role_text() {
     assert_eq!(role_prompt_for(&again.id).as_deref(), Some("third wording"));
 }
 
+/// pb-20261216-19: restart with a summary keeps the role and sends the summary as a text-only block after the
+/// role text; native agent only; blank summary changes nothing; an over-long one is refused before anything stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_with_role_appends_the_summary_for_the_native_agent_only() {
+    let a = node("alpha-role-restart-summary");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let role = a.state.db.save_library_role(None, "Reviewer", "role text", false, None, None).unwrap();
+    let restart = |id: &str, summary: Option<&str>| {
+        let (state, id, summary) = (a.state.clone(), id.to_owned(), summary.map(str::to_owned));
+        async move { crate::roles::restart_session_with_role(&state, id, summary).await.map_err(|e| e.0) }
+    };
+    let mk = |agent: &str| {
+        let s = a.state.db.create_code_session(&cwd, None, agent, "auto").unwrap();
+        a.state.db.set_code_session_role(&s.id, Some(&role.id)).unwrap();
+        s.id
+    };
+
+    // Native: role kept, summary follows the role text in one text-only block.
+    let native = mk("patchbay");
+    // Line and paragraph separators, zero-width and bidi format characters are in it too: none may survive.
+    let hostile = "\u{2028}\u{2029}\u{200b}\u{200c}\u{200d}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}\u{feff}";
+    let input = format!("  We chose{hostile}option B.\nOpen: wire the toast.\u{1b}[31m  ");
+    let new = restart(&native, Some(&input)).await.unwrap();
+    assert_eq!(new.role_id.as_deref(), Some(role.id.as_str()), "role preserved");
+    let sent = role_prompt_for(&new.id).unwrap();
+    assert!(sent.starts_with("role text\n\n---\nContext from the previous session"), "{sent}");
+    assert!(sent.contains("We chose") && sent.contains("option B."), "{sent:?}");
+    assert!(sent.ends_with("option B.\nOpen: wire the toast. [31m"), "trimmed, control characters flattened: {sent:?}");
+    assert!(!sent.contains('\u{1b}'));
+    for c in hostile.chars() {
+        assert!(!sent.contains(c), "U+{:04X} survived: {sent:?}", c as u32);
+    }
+    assert_eq!(sent.lines().count(), 6, "only the role text's and block's own line breaks: {sent:?}");
+    assert!(!sent.contains(&native), "no session id or link in the block");
+    assert!(new.created_by.is_none(), "no authority is written");
+
+    // A blank summary is the plain restart.
+    let blank = restart(&new.id, Some("  \n ")).await.unwrap();
+    assert_eq!(role_prompt_for(&blank.id).as_deref(), Some("role text"));
+
+    // Too long: refused up front, the old session untouched.
+    let long = "x".repeat(crate::roles::SUMMARY_CAP + 1);
+    let err = restart(&blank.id, Some(&long)).await.unwrap_err();
+    assert!(err.contains("shorten"), "{err}");
+    assert!(a.state.db.get_code_session(&blank.id).unwrap().unwrap().archived_at.is_none());
+
+    // Not the native agent: refused up front, nothing archived, and no summary still restarts.
+    let other = mk("grok");
+    let err = restart(&other, Some("a summary")).await.unwrap_err();
+    assert!(err.contains("native agent"), "{err}");
+    assert!(a.state.db.get_code_session(&other).unwrap().unwrap().archived_at.is_none());
+    assert!(restart(&other, None).await.is_ok());
+}
+
 async fn roles_restart(a: &Node, id: &str) -> Result<CodeSession, String> {
-    crate::roles::restart_session_with_role(&a.state, id.to_owned()).await.map_err(|e| e.0)
+    crate::roles::restart_session_with_role(&a.state, id.to_owned(), None).await.map_err(|e| e.0)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -9422,6 +9493,66 @@ async fn restart_with_role_routes_a_team_member_to_the_team_path() {
     let err = roles_restart(&a, &coord.id).await.unwrap_err();
     assert!(err.contains("team seat"), "{err}");
     assert!(a.state.db.get_code_session(&coord.id).unwrap().unwrap().archived_at.is_none());
+}
+
+/// pb-20261216-25: "Set role..." (apply_session_role) refuses a session that is mid-turn or already has a user
+/// message, so the role text can't be steered into a running turn or land in the middle of a history. A fresh idle
+/// session still applies, and the label-only path (set_session_role) is not guarded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn apply_session_role_refuses_a_mid_turn_or_already_prompted_session() {
+    let a = node("alpha-role-apply-guard");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let plain = a.state.db.save_library_role(None, "Plain", "plain text", false, None, None).unwrap();
+    let mk = || a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap().id;
+    let apply = |id: String| {
+        let (state, rid) = (a.state.clone(), plain.id.clone());
+        async move {
+            crate::teams::start_agent(&state, &id).await.unwrap();
+            crate::roles::apply_session_role(&state, id, rid, None).await.map_err(|e| e.0)
+        }
+    };
+
+    // Mid-turn: refused, and nothing was labelled or sent.
+    let busy = mk();
+    crate::teams::start_agent(&a.state, &busy).await.unwrap();
+    a.state.code.set_busy(&busy, true);
+    let err = apply(busy.clone()).await.unwrap_err();
+    assert!(err.contains("mid-turn"), "{err}");
+    assert!(a.state.db.get_code_session(&busy).unwrap().unwrap().role_id.is_none(), "refused before the label was written");
+    assert!(role_prompt_for(&busy).is_none(), "nothing was sent");
+    a.state.code.set_busy(&busy, false);
+
+    // Already has a user message (recorded where a prompt is delivered): refused. The label can still change.
+    let talked = mk();
+    a.state.db.mark_code_session_prompted(&talked).unwrap();
+    let err = apply(talked.clone()).await.unwrap_err();
+    assert!(err.contains("already has messages"), "{err}");
+    assert!(role_prompt_for(&talked).is_none(), "nothing was sent");
+    crate::roles::set_session_role(&a.state, talked.clone(), Some(plain.id.clone())).await.map_err(|e| e.0).unwrap();
+    assert_eq!(a.state.db.get_code_session(&talked).unwrap().unwrap().role_id.as_deref(), Some(plain.id.as_str()), "label-only is unguarded");
+
+    // A saved transcript counts too (a session from before the marker existed).
+    let saved = mk();
+    a.state.db.set_code_transcript(&saved, r#"{"entries":[{"kind":"user","text":"hi"}]}"#).unwrap();
+    assert!(apply(saved.clone()).await.unwrap_err().contains("already has messages"));
+
+    // Fresh and idle: applies. Its own prompt then makes a second apply refuse (the real delivery path marks it).
+    let fresh = mk();
+    apply(fresh.clone()).await.unwrap();
+    assert_eq!(role_prompt_for(&fresh).as_deref(), Some("plain text"));
+    // Tests capture the role prompt instead of sending it, so feed the delivery event through the real sink.
+    assert!(!a.state.db.code_session_prompted(&fresh).unwrap());
+    emit(&a, &fresh, code::acp::CodeEvent::UserPrompt {
+        prompt_id: "p1".into(),
+        text: "plain text".into(),
+        origin: "user".into(),
+        attachments: json!([]),
+        delivery: code::acp::Delivery::Sent,
+    });
+    assert!(a.state.db.code_session_prompted(&fresh).unwrap(), "a delivered prompt is recorded as a user message");
+    // A Sent prompt also marks the turn busy; once it ends, the marker alone must still refuse.
+    a.state.code.set_busy(&fresh, false);
+    assert!(apply(fresh.clone()).await.unwrap_err().contains("already has messages"));
 }
 
 /// New Session: the role text is the first message; a takeover role adds a Patchbay-only block naming the
@@ -9541,13 +9672,13 @@ async fn a_blocked_scheduled_run_is_recorded_and_its_agent_stopped() {
     let s3 = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
     let mut rx3 = a.state.code.attach_test_agent(&s3.id);
     crate::scheduler::test_open_run(&a.state.db, &s3.id);
-    crate::scheduler::on_event(&a.state, &s3.id, &CodeEvent::PromptDone { stop_reason: serde_json::json!("end_turn") });
+    crate::scheduler::on_event(&a.state, &s3.id, &CodeEvent::PromptDone { stop_reason: serde_json::json!("end_turn"), stop_details: None });
     assert_eq!(crate::scheduler::test_run_state(&a.state.db, &s3.id), "done");
     shutdown(&mut rx3);
     let s4 = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
     let _rx4 = a.state.code.attach_test_agent(&s4.id);
     crate::scheduler::test_open_run(&a.state.db, &s4.id);
-    crate::scheduler::on_event(&a.state, &s4.id, &CodeEvent::PromptDone { stop_reason: serde_json::json!("cancelled") });
+    crate::scheduler::on_event(&a.state, &s4.id, &CodeEvent::PromptDone { stop_reason: serde_json::json!("cancelled"), stop_details: None });
     assert_eq!(crate::scheduler::test_run_state(&a.state.db, &s4.id), "failed");
 }
 

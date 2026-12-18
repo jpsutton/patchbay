@@ -34,6 +34,8 @@ pnpm tauri dev
 
 For a release bundle, run `pnpm tauri build`.
 
+To test a build beside the Patchbay you use (macOS), see [scratch-build.md](scratch-build.md).
+
 Open **Settings** to add a provider. Presets are available for OpenAI, Anthropic, OpenRouter, Ollama and LM Studio. Then fetch or type model ids, and pick a default model.
 
 ### The headless daemon

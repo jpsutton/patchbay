@@ -377,6 +377,7 @@ mod tests {
     /// A Gemini block reason is shown only when Google documents it (pb-20261203-17).
     #[test]
     fn a_gemini_block_reason_shows_only_a_documented_value() {
+        let _flag = crate::errbody::testing::debug_flag(false);
         use crate::{Config, WireFormat};
         let cfg = Config::new(WireFormat::Gemini, "http://127.0.0.1:1/v1", "m");
         let blocked = |reason: &str| {
@@ -392,6 +393,7 @@ mod tests {
     /// A server's error event in a stream keeps no words of its own (pb-20261203-17).
     #[test]
     fn a_stream_error_keeps_only_a_known_code_and_type() {
+        let _flag = crate::errbody::testing::debug_flag(false);
         let ev = serde_json::json!({"error": {"message": "bad key sk-ant-ECHOED", "type": "overloaded_error", "code": "violet_river"}});
         let e = stream_error(&ev).unwrap();
         assert_eq!(e.message, "provider error (type overloaded_error)");
