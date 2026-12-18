@@ -2334,6 +2334,66 @@ async fn snapshot_takes_the_hosts_record_when_the_gateway_missed_the_turn() {
     assert_eq!(snap["point"]["n"], 2, "{snap}");
 }
 
+/// A phone opening a Patchbay-agent session through another computer gets the host's session file,
+/// not the transcript cache: the cache held only the first turn (no window kept it up to date), and
+/// the phone showed that turn as the newest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phone_snapshot_carries_the_hosts_session_file() {
+    let (a, b) = (node("alpha-file"), node("bravo-file"));
+    link(&a, &b).await;
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let s = a.state.db.create_code_session(&proj.to_string_lossy(), None, "patchbay", "default").unwrap();
+    let sid = "0b7e2a5c-1d3f-4a6b-8c9d-0e1f2a3b4c5d";
+    a.state.db.update_code_session(&s.id, Some(sid), None, None).unwrap();
+    let dir = patchbay_agent::sessions_dir(&a.state.data_dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut file = json!({ "t": "meta", "cwd": proj.to_string_lossy(), "model": "m", "mode": "default" }).to_string() + "\n";
+    for n in ["one", "two", "three"] {
+        for (role, text) in [("user", format!("p-{n}")), ("assistant", format!("reply-{n}"))] {
+            file += &(json!({ "t": "msg", "m": { "role": role, "parts": [{ "type": "text", "data": text }] } }).to_string() + "\n");
+        }
+    }
+    std::fs::write(dir.join(format!("{sid}.jsonl")), file).unwrap();
+    // The cache a window saved after the first turn, with no reach.
+    let stale = r#"{"v":1,"entries":[{"kind":"user","text":"p-one"},{"kind":"agent","text":"reply-one"}],"toolCalls":{}}"#;
+    save_code_transcript(&a.state, s.id.clone(), stale.into()).await.unwrap();
+    until("session reaches B", 10, || {
+        b.state.db.get_code_session(&s.id).unwrap().is_some_and(|x| x.acp_session_id.as_deref() == Some(sid))
+    })
+    .await;
+
+    let p = phone();
+    let url = format!("127.0.0.1:{}", b.state.mesh.bound_port().unwrap());
+    p.client.join(&url, PASS, "pocket").unwrap();
+    let pid = p.client.node_id();
+    until_join("phone's join request", &p, || {
+        b.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == pid)
+    })
+    .await;
+    b.state.mesh.approve(&pid).await.unwrap();
+    until("phone online", 10, || p.client.status()["phase"] == "online").await;
+
+    let topic = format!("session:{}", s.id);
+    let snap = p.client.subscribe_with(&topic, true, true).await.unwrap();
+    assert_eq!(snap["mode"], "snapshot", "{snap}");
+    assert_eq!(snap["snapshot"]["caughtUp"], true, "the host answered: {snap}");
+    let text = snap["snapshot"]["attach"]["history"]["updates"].to_string();
+    assert!(text.contains("reply-one") && text.contains("reply-three"), "the whole conversation, from the file: {snap}");
+
+    // Pages read from the host on scroll, through the gateway.
+    let code = |params: Value| p.client.rpc("remote.code", json!({ "method": "code.history", "params": params }));
+    let newest = code(json!({ "id": s.id, "prompts": 1 })).await.unwrap();
+    assert!(newest["updates"].to_string().contains("reply-three"), "{newest}");
+    let older = code(json!({ "id": s.id, "before": newest["start"], "prompts": 1 })).await.unwrap();
+    let older_text = older["updates"].to_string();
+    assert!(older_text.contains("reply-two") && !older_text.contains("reply-three"), "{older}");
+
+    // A phone that doesn't ask (an older app) is answered as before.
+    let snap = p.client.subscribe(&topic, true).await.unwrap();
+    assert!(snap["snapshot"]["attach"]["history"].is_null(), "{snap}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phone_starts_a_session_on_another_computer() {
     let (a, b) = (node("alpha4"), node("bravo4"));

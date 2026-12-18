@@ -1802,7 +1802,7 @@ export const useStore = create<Store>((set, get) => ({
     // own backend does that on its own.
     // `history`: a Patchbay-agent session's turns come from its session file on the host, which
     // holds turns that finished while no window was open, unlike the transcript a window saves.
-    // The phone app keeps to the saved transcript.
+    // The phone app's backend always asks for it.
     const attached = api.codeAttach(id, isRemoteApp() ? undefined : true, isRemoteApp() ? undefined : true);
     attached.catch(() => {});
     const { history, earlier, through } = await loadTranscript(id);
@@ -1815,14 +1815,30 @@ export const useStore = create<Store>((set, get) => ({
       finish();
       return;
     }
+    // The host sent the newest turns itself: they are this agent's conversation, shown as live
+    // entries (not as a cached copy to be replayed over or moved to `earlier`), and what is above
+    // them is read on request. The saved transcript is only a cache a window writes, and can lag
+    // the session file or hold just the turns one window saw.
+    const page = info.history;
+    const paged = page ? partFromUpdates(id, page.updates) : null;
+    const pagedView = page && paged
+      ? {
+          entries: paged.entries,
+          toolCalls: endBackground(paged.toolCalls),
+          pagedFrom: page.start,
+          promptBase: page.promptsBefore,
+          windowed: page.start > 0,
+        }
+      : null;
     if (!info.running) {
       finish(info.point);
       if (info.offline) {
         set((st) => ({ code: { ...st.code, [id]: { ...emptyCode(), history, earlier, status: "exited" } } }));
         return;
       }
-      // Browsing is read-only but not empty: the saved conversation shows as entries, as it does once
-      // an agent is running, and no process is started (pb-20261117-08).
+      // Browsing is read-only but not empty: the conversation shows as entries, as it does once an
+      // agent is running, and no process is started (pb-20261117-08). The session file's turns when
+      // the host read them, else the saved transcript.
       set((st) => ({
         code: {
           ...st.code,
@@ -1831,6 +1847,7 @@ export const useStore = create<Store>((set, get) => ({
             history: null,
             entries: history?.entries ?? [],
             toolCalls: history ? endBackground(history.toolCalls) : {},
+            ...(pagedView ?? {}),
             earlier,
             status: "idle",
           },
@@ -1840,11 +1857,6 @@ export const useStore = create<Store>((set, get) => ({
     }
     const rev = get().agentConfigRev;
     const catalogRev = get().catalogRev;
-    // The host sent the newest turns itself: they are this agent's conversation, shown as live
-    // entries (not as a cached copy to be replayed over or moved to `earlier`), and what is above
-    // them is read on request.
-    const page = isRemoteApp() ? undefined : info.history;
-    const paged = page ? partFromUpdates(id, page.updates) : null;
     set((st) => ({
       code: {
         ...st.code,
@@ -1852,17 +1864,9 @@ export const useStore = create<Store>((set, get) => ({
           ...emptyCode(),
           configRev: rev,
           catalogRev,
-          history: paged ? null : history,
+          history: pagedView ? null : history,
           earlier,
-          ...(page && paged
-            ? {
-                entries: paged.entries,
-                toolCalls: paged.toolCalls,
-                pagedFrom: page.start,
-                promptBase: page.promptsBefore,
-                windowed: page.start > 0,
-              }
-            : {}),
+          ...(pagedView ? { ...pagedView, toolCalls: paged!.toolCalls } : {}),
           status: "ready",
           busy: info.busy,
           // The host's events continue from a saved transcript's reach: if the transcript loaded here is
