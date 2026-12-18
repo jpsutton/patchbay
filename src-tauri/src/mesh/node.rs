@@ -383,6 +383,61 @@ fn shortest_hop(
     }
 }
 
+/// The record text for an access chosen in the UI: `all` is no scope; anything else must parse.
+fn parse_scope_arg(scope: Option<&str>) -> Result<Option<String>> {
+    match scope {
+        None | Some("all") => Ok(None),
+        Some(t) => Ok(Scope::parse(t).map_err(|e| anyhow!(e))?.to_record()),
+    }
+}
+
+/// Whether `new` gives an already-limited phone strictly less than `old`: `own` to `read`. `folders` to `read` is
+/// NOT one: `read` may read every session, `folders` only those inside its roots, so it widens reads. A move
+/// from `all` is NOT one, even to `read`: the first limit is only as good as the computers that enforce it, so
+/// it is held to the same support check as a widening (an old computer would go on serving the phone in full
+/// while the members list showed a limit). `own` and `folders` are not comparable, so a move between them counts
+/// as a widening; a record that can't be read counts as nothing known, never narrower.
+fn scope_narrows(old: Option<&str>, new: Option<&str>) -> bool {
+    matches!((Scope::from_record(old), Scope::from_record(new)), (Ok(Scope::Own), Ok(Scope::Read)))
+}
+
+#[cfg(test)]
+mod scope_arg_tests {
+    use super::*;
+
+    #[test]
+    fn the_scope_argument_means_an_unscoped_record_only_for_all() {
+        assert_eq!(parse_scope_arg(None).unwrap(), None);
+        assert_eq!(parse_scope_arg(Some("all")).unwrap(), None);
+        assert_eq!(parse_scope_arg(Some("own")).unwrap().as_deref(), Some("own"));
+        assert_eq!(parse_scope_arg(Some("read")).unwrap().as_deref(), Some("read"));
+        assert!(parse_scope_arg(Some("everything")).is_err());
+        assert!(parse_scope_arg(Some("")).is_err());
+    }
+
+    #[test]
+    fn only_own_to_read_counts_as_narrowing() {
+        let f = Some("folders:/tmp");
+        for (old, new, narrows) in [
+            (None, Some("own"), false),
+            (None, Some("read"), false),
+            (None, f, false),
+            (Some("own"), Some("read"), true),
+            (f, Some("read"), false),
+            (Some("own"), None, false),
+            (Some("read"), Some("own"), false),
+            (Some("read"), None, false),
+            (Some("own"), f, false),
+            (f, Some("own"), false),
+            (None, None, false),
+            (Some("own"), Some("own"), false),
+            (Some("garbage"), Some("read"), false),
+        ] {
+            assert_eq!(scope_narrows(old, new), narrows, "{old:?} -> {new:?}");
+        }
+    }
+}
+
 #[cfg(test)]
 impl Mesh {
     /// An admission of the node waiting here, signed by `signer` as `signer_id`.
@@ -628,7 +683,22 @@ impl Mesh {
     /// Admit a node waiting to join. Any member may: the one the node is connected to signs and
     /// admits it directly; any other signs and sends the admission to the one it waits on.
     pub async fn approve(&self, node_id: &str) -> Result<()> {
-        self.0.approve(node_id).await
+        self.0.approve(node_id, None).await
+    }
+
+    /// [`Self::approve`] for a phone, with the access it gets: `own`, `read`, `folders:<roots>` or `all`.
+    pub async fn approve_with_scope(&self, node_id: &str, scope: Option<&str>) -> Result<()> {
+        self.0.approve(node_id, parse_scope_arg(scope)?).await
+    }
+
+    /// Change the access of a phone already in the mesh (`own`, `read`, `folders:<roots>` or `all`): the
+    /// record is signed again by this computer and reaches the others by sync, and the phone's live
+    /// session ends so it comes back under the new one. Only a computer that is a member may.
+    /// Every change needs every computer and the phone itself to have announced that they enforce scopes (so
+    /// the first limit, from `all`, is held to it too), except `own` to `read`, which an old
+    /// computer cannot make worse (`folders` to `read` widens reads, so it is gated).
+    pub fn set_scope(&self, node_id: &str, scope: &str) -> Result<()> {
+        self.0.set_scope(node_id, parse_scope_arg(Some(scope))?)
     }
 
     /// Turn a waiting node away, from any member.
@@ -890,6 +960,12 @@ impl Mesh {
     #[cfg(test)]
     pub fn pretend_legacy(&self, node: &str) {
         self.0.st.lock().unwrap().legacy_peers.insert(node.to_owned());
+    }
+
+    /// The id of phone `node`'s live session on this node: it changes when that session is replaced.
+    #[cfg(test)]
+    pub(crate) fn phone_session_id_for_test(&self, node: &str) -> Option<u64> {
+        self.0.st.lock().unwrap().remotes.get(node).map(|r| r.id)
     }
 
     /// How many phone sessions this node has started (tests).
@@ -1339,6 +1415,7 @@ impl Inner {
                     "admittedAt": m.admitted_at,
                     "approver": m.approver,
                     "role": m.role,
+                    "scope": m.scope,
                     "authFailed": st.auth_failed.contains_key(&m.node_id),
                     // Last version it reported; kept while it is offline.
                     "appVersion": if m.node_id == self.me {
@@ -1821,7 +1898,18 @@ impl Inner {
         // that with `pretend_legacy` on the node itself.
         #[cfg(test)]
         let expected = if self.st.lock().unwrap().legacy_peers.contains(&self.me) { PROTOCOL_VERSION } else { expected };
-        if theirs.version != expected {
+        // A known phone whose access just changed still holds its old record, so it speaks the old version until its
+        // first session refreshes it. Enforcement never reads the version (it comes from the record we hold), so accept
+        // either phone version here; a build that predates scopes still refuses the scoped one.
+        let known_phone = theirs.role.as_deref() == Some(ROLE_REMOTE)
+            && match self.mesh_id() {
+                Some(mesh_id) => members::get(&self.db, &theirs.node_id)?.is_some_and(|m| m.mesh_id == mesh_id && !m.is_removed() && m.is_remote()),
+                None => false,
+            };
+        #[cfg(test)]
+        let known_phone = known_phone && !self.st.lock().unwrap().legacy_peers.contains(&self.me);
+        let other_phone_version = known_phone && theirs.version == super::wire::expected_version_scoped(theirs.role.as_deref(), !scoped);
+        if theirs.version != expected && !other_phone_version {
             #[cfg(test)]
             if self.st.lock().unwrap().legacy_peers.contains(&self.me) {
                 self.st.lock().unwrap().legacy_refusals += 1;
@@ -2003,7 +2091,7 @@ impl Inner {
         #[cfg(test)]
         let folders_ok = self.st.lock().unwrap().serve_folders;
         #[cfg(not(test))]
-        let folders_ok = false;
+        let folders_ok = true;
         match members::trusted_get(&self.db, node, &self.me) {
             Ok(Some(m)) => match Scope::from_record(m.scope.as_deref()) {
                 Ok(Scope::All | Scope::Own | Scope::Read) => false,
@@ -2015,6 +2103,35 @@ impl Inner {
         }
     }
 
+    fn set_scope(&self, node_id: &str, scope: Option<String>) -> Result<()> {
+        let _one_at_a_time = self.admit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mesh_id = self.mesh_id().ok_or_else(|| anyhow!("not in a mesh"))?;
+        members::get(&self.db, &self.me)?
+            .filter(|m| m.mesh_id == mesh_id && !m.is_removed() && !m.is_phone())
+            .ok_or_else(|| anyhow!("only a computer in the mesh can change a device's access"))?;
+        let old = members::trusted_get(&self.db, node_id, &self.me)?
+            .filter(|m| m.mesh_id == mesh_id && !m.is_removed() && m.is_remote())
+            .ok_or_else(|| anyhow!("that isn't a phone in this mesh"))?;
+        if old.scope == scope {
+            return Ok(());
+        }
+        if !scope_narrows(old.scope.as_deref(), scope.as_deref()) {
+            self.require_scope_support(&mesh_id)?;
+            let f = self.last_hello_features(node_id).unwrap_or_default();
+            if !enforces_scopes(&f) || !f.iter().any(|x| x == FEATURE_SCOPE_HOPS) {
+                bail!("{} must be updated before its access can be changed", old.name);
+            }
+        }
+        let rec = Member::admit_scoped(&self.me, &self.ident, &mesh_id, node_id, &old.name, &old.sign_pub, &old.noise_pub, Some(ROLE_REMOTE), scope.as_deref())
+            .admitted_after(&self.ident, old.admitted_at)?;
+        members::admit_checked(&self.db, &rec, &self.me)?;
+        self.revoke_scoped_remote(node_id);
+        self.drop_unsupporting_sessions();
+        self.changed.send_modify(|v| *v += 1);
+        self.emit_status();
+        Ok(())
+    }
+
     /// A member record just became scoped: end any session it already has here, since that one was
     /// opened as a full phone. It can't reconnect (`remote_session` refuses a scoped record).
     fn revoke_scoped_remote(&self, node: &str) {
@@ -2024,7 +2141,7 @@ impl Inner {
             st.remotes.get(node).map(|r| (r.tx.clone(), r.kill.clone()))
         };
         if let Some((tx, kill)) = phone {
-            let _ = tx.send(Msg::Rejected { reason: "this device's limit changed; update Patchbay".into() });
+            let _ = tx.send(Msg::Rejected { reason: "this device's access changed; reconnect".into() });
             kill.cancel();
         }
     }
@@ -2296,7 +2413,7 @@ impl Inner {
         self.ui(EV_JOIN_RESOLVED, payload);
     }
 
-    async fn approve(&self, node_id: &str) -> Result<()> {
+    async fn approve(&self, node_id: &str, scope: Option<String>) -> Result<()> {
         let mesh_id = self.mesh_id().ok_or_else(|| anyhow!("not in a mesh"))?;
         let local = self.st.lock().unwrap().pending.get(node_id).map(|p| JoinRequest {
             node_id: node_id.to_owned(),
@@ -2311,7 +2428,10 @@ impl Inner {
             Some(r) => r,
             None => self.st.lock().unwrap().foreign.get(node_id).cloned().ok_or_else(|| anyhow!("that request is gone"))?,
         };
-        let rec = Member::admit(
+        if scope.is_some() && req.role.as_deref() != Some(ROLE_REMOTE) {
+            bail!("only a phone can be given a limit");
+        }
+        let rec = Member::admit_scoped(
             &self.me,
             &self.ident,
             &mesh_id,
@@ -2320,6 +2440,7 @@ impl Inner {
             &req.sign_pub,
             &req.noise_pub,
             req.role.as_deref(),
+            scope.as_deref(),
         );
         // A rejoin must be newer than the removed record, even if this clock is behind.
         let rec = match members::trusted_admitted_at(&self.db, node_id, &self.me)? {
@@ -2388,7 +2509,8 @@ impl Inner {
     fn require_scope_support(&self, mesh_id: &str) -> Result<()> {
         let mems = members::list(&self.db)?;
         for m in mems.iter().filter(|m| m.mesh_id == mesh_id && m.node_id != self.me && !m.is_removed() && !m.is_phone()) {
-            if !self.session_enforces_scopes(&m.node_id) {
+            let hops = self.last_hello_features(&m.node_id).is_some_and(|f| f.iter().any(|x| x == FEATURE_SCOPE_HOPS));
+            if !hops || !self.session_enforces_scopes(&m.node_id) {
                 bail!("Update {} to this Patchbay version (or newer) before limiting a phone; it hasn't reported support for scopes", m.name);
             }
         }
@@ -2449,7 +2571,7 @@ impl Inner {
         if rec.is_scoped() {
             // A phone that can't enforce its own limit, or a computer that can't enforce it for
             // it, must not be handed a record it would read as full access.
-            if !scopes_ok {
+            if !scopes_ok || !hello_features.iter().any(|f| f == FEATURE_SCOPE_HOPS) {
                 bail!("the phone must be updated before it can be given a limit");
             }
             self.require_scope_support(&mesh_id)?;
@@ -2490,8 +2612,9 @@ impl Inner {
         };
         if role.is_none() {
             self.note_secret_removal_support(&rec.node_id, secret_removal_ok);
-            self.note_hello_features(&rec.node_id, &hello_features);
         }
+        // A phone's announced features too: a later change of its access is judged against them.
+        self.note_hello_features(&rec.node_id, &hello_features);
         if rec.is_scoped() {
             self.revoke_scoped_remote(&rec.node_id);
         }
@@ -2815,7 +2938,8 @@ impl Inner {
                     }
                     if m.is_removed() {
                         drop_nodes.push(m.node_id.clone());
-                    } else if m.is_scoped() {
+                    } else if m.is_remote() {
+                        // Any change to a phone's record, a widening included, ends its session here.
                         self.revoke_scoped_remote(&m.node_id);
                     }
                 }
@@ -3313,6 +3437,8 @@ impl Inner {
                 None => bail!("{} is not a member of this mesh", theirs.name),
             }
         }
+        // What the phone announced is what a later scope change is judged against.
+        self.note_hello_features(&theirs.node_id, &theirs.features);
         self.remote_session(sec, link, theirs.node_id, theirs.name, theirs.app_version, token).await
     }
 
@@ -3370,7 +3496,7 @@ impl Inner {
             old.kill.cancel();
         }
         if self.phone_unserviceable(&node) {
-            let _ = send(&mut sec, &link, &Msg::Rejected { reason: "this device's limit changed; update Patchbay".into() });
+            let _ = send(&mut sec, &link, &Msg::Rejected { reason: "this device's access changed; reconnect".into() });
             self.st.lock().unwrap().remotes.retain(|_, r| r.id != id);
             bail!("{name} has a scope this build can't enforce yet");
         }
@@ -3406,7 +3532,7 @@ impl Inner {
                         last_seen = Instant::now();
                         match m {
                             Msg::Rpc { .. } if self.phone_unserviceable(&node) => {
-                                let _ = send(&mut sec, &link, &Msg::Rejected { reason: "this device's limit changed; update Patchbay".into() });
+                                let _ = send(&mut sec, &link, &Msg::Rejected { reason: "this device's access changed; reconnect".into() });
                                 bail!("{name} has a scope this build can't enforce yet");
                             }
                             Msg::Rpc { id, method, params } => self.clone().remote_rpc(&node, id, method, params, tx.clone()),

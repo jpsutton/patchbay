@@ -5326,8 +5326,13 @@ async fn mesh_cancel_join(state: &AppState) -> CmdResult<()> {
     Ok(())
 }
 
-async fn mesh_approve(state: &AppState, node_id: String) -> CmdResult<()> {
-    Ok(state.mesh.approve(&node_id).await?)
+async fn mesh_approve(state: &AppState, node_id: String, scope: Option<String>) -> CmdResult<()> {
+    Ok(state.mesh.approve_with_scope(&node_id, scope.as_deref()).await?)
+}
+
+/// Change a phone's access: `own`, `read`, `folders:<roots>` or `all`. The desktop app's alone (`api::refusal`).
+async fn mesh_set_scope(state: &AppState, node_id: String, scope: String) -> CmdResult<()> {
+    Ok(state.mesh.set_scope(&node_id, &scope)?)
 }
 
 async fn mesh_reject(state: &AppState, node_id: String) -> CmdResult<()> {

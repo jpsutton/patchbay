@@ -16,6 +16,7 @@ import { ChatNodePicker } from "./ChatNodePicker";
 import { ArchivedRow, CodeSessionList, liveNeedsYou, type Live } from "./CodeSessionList";
 import { fmtShort } from "../lib/format";
 import { Dot } from "../components/Dot";
+import { scopeBadge } from "../settings/meshScope";
 import { ReadAloudSettings } from "../settings/ReadAloudSettings";
 import { DictationSettings } from "../settings/DictationSettings";
 import { dictationSupported } from "../lib/dictation";
@@ -38,6 +39,8 @@ export interface RemoteStatus {
   members: MeshMember[];
   /** Nodes waiting to join, on any computer; this phone may decide them. */
   pending: MeshStatus["pending"];
+  /** What this phone may do: "own", "read", "folders:<roots>"; null is everything. */
+  scope?: string | null;
 }
 
 /** What the user chose on a join request's notification (see remote/src-tauri, `on_notification_action`). */
@@ -955,6 +958,7 @@ function SettingsSheet({
               ? `Connected through ${status.gatewayName}${status.rttMs != null ? ` · ${status.rttMs} ms` : ""}`
               : `Reconnecting${status.error ? `: ${status.error}` : "…"}`}
           </div>
+          <div className="text-[12.5px] text-muted">Access: {scopeBadge(status.scope)}</div>
         </div>
         <div className="mt-2 flex flex-col divide-y divide-line">
           <Toggle
