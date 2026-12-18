@@ -41,6 +41,7 @@ impl Host for FileHost {
         let mut cfg = Config::new(m.format, &m.base_url, &m.model);
         cfg.key = m.key.clone();
         Ok(ModelClient { client: Client::new(cfg), system_prefix: Vec::new(), context_window: None, auto_compact_percent: None, auto_compact_cap: None, plan_guarded: false, chatgpt: None, on_unauthorized: None })
+    }
 
     fn data_dir(&self) -> PathBuf {
         self.data_dir.clone()
