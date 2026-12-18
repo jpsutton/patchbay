@@ -331,6 +331,7 @@ mod tests {
                 system_prefix: Vec::new(),
                 context_window: None,
                 auto_compact_percent: None,
+                auto_compact_cap: None,
                 plan_guarded: false,
                 chatgpt: None,
                 on_unauthorized: Some(Arc::new(move || {
