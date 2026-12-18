@@ -260,7 +260,10 @@ mod tests {
         terms.open("t", cwd, Some("/bin/sh"), 80, 24, s).unwrap();
         // The job ignores HUP before it reports its pid, so it outlives the shell's SIGHUP and the
         // pty hangup: only the group kill ends it (no nohup: that races the close).
-        terms.write("t", "set +m +H\nsh -c 'trap \"\" HUP; echo bg-pid-$$-end; exec sleep 300' &\n").unwrap();
+        // Monitor mode off keeps the job in the shell's process group, which the group kill needs.
+        // `set +m` and `set +H` go on separate lines: dash's `set` stops at the unknown `+H`, and on
+        // one line (`set +m +H`) that leaves monitor mode on, so the job gets a group of its own.
+        terms.write("t", "set +m\nset +H 2>/dev/null\nsh -c 'trap \"\" HUP; echo bg-pid-$$-end; exec sleep 300' &\n").unwrap();
         // The pty echoes the typed line first (`bg-pid-$$-end`); the shell's output has digits.
         let mut out = String::new();
         let pid: i32 = loop {
@@ -276,7 +279,17 @@ mod tests {
                 None => {}
             }
         };
-        let alive = |pid: i32| unsafe { libc::kill(pid, 0) == 0 };
+        // A killed process can linger as a zombie until whoever inherited it reaps it; that is
+        // dead, though `kill(pid, 0)` still succeeds. /proc exists on Linux only, so elsewhere
+        // only the signal check runs.
+        let alive = |pid: i32| {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return false;
+            }
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map(|stat| stat.split_whitespace().nth(2) != Some("Z"))
+                .unwrap_or(true)
+        };
         assert!(alive(pid), "the background job should be running before close");
         terms.close("t");
         for _ in 0..50 {
