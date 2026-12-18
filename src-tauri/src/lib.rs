@@ -3282,6 +3282,88 @@ pub(crate) fn list_agent_sessions(state: &AppState, source_session_id: &str) -> 
     Ok(serde_json::json!(sessions))
 }
 
+/// Most sessions one archive/unarchive call may name.
+const MAX_ARCHIVE_IDS: usize = 50;
+
+/// Why an agent (`caller`) may not archive or unarchive `id`, `None` when it may. Fails closed: only sessions
+/// on this node (any session, as `patchbay-sessions.sh` reaches), never itself, never a pinned or mid-turn one.
+fn archive_refusal(state: &AppState, caller: &str, id: &str, archive: bool) -> anyhow::Result<Option<&'static str>> {
+    let Some(s) = state.db.get_code_session(id)? else { return Ok(Some("unknown session")) };
+    if id == caller {
+        return Ok(Some("a session cannot archive itself"));
+    }
+    if s.archived_at.is_some() == archive {
+        return Ok(Some(if archive { "already archived" } else { "not archived" }));
+    }
+    if archive {
+        if s.host_node.as_deref() != Some(state.mesh.node_id()) {
+            return Ok(Some("runs on another computer: its turn state is unknown"));
+        }
+        if s.pinned {
+            return Ok(Some("pinned"));
+        }
+        if state.code.is_busy(id)
+            || state.code.is_moving(id)
+            || waiting_on_person(state, id)
+            || state.db.code_session_active_turn(id)?.is_some()
+        {
+            return Ok(Some("mid-turn, waiting on an answer, or being moved"));
+        }
+        if scheduler::is_unattended(&state.db, id) {
+            return Ok(Some("an unattended scheduled run is open on it"));
+        }
+    }
+    Ok(None)
+}
+
+/// The agent tools `archive_agent_session` / `unarchive_agent_session`. A dry run (the default) only reports;
+/// each id gets its own result, and the real change is the one the UI and the auto-archive sweep use.
+pub(crate) async fn archive_agent_sessions(state: &AppState, caller: &str, args: &serde_json::Value, archive: bool) -> anyhow::Result<serde_json::Value> {
+    // Defense in depth, like create: the bridge allow list already refuses a scheduled run; a team worker has no
+    // business closing sessions (its lead manages the team's lifecycle).
+    if let Some(why) = scheduler::refuse_unattended(&state.db, caller, "archiving sessions") {
+        anyhow::bail!(why);
+    }
+    if teams::is_member(state, caller) {
+        anyhow::bail!("active team members cannot archive or unarchive sessions");
+    }
+    let ids: Vec<&str> = args["ids"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("ids is required (an array of session ids)"))?
+        .iter()
+        .map(|v| v.as_str().ok_or_else(|| anyhow::anyhow!("every id must be a string")))
+        .collect::<anyhow::Result<_>>()?;
+    if ids.is_empty() || ids.len() > MAX_ARCHIVE_IDS {
+        anyhow::bail!("ids must hold 1 to {MAX_ARCHIVE_IDS} session ids");
+    }
+    // Only an explicit `false` acts; anything else (absent, null, a string) stays a dry run.
+    let dry_run = args.get("dry_run") != Some(&serde_json::Value::Bool(false));
+    let (done, would) = if archive { ("archived", "would_archive") } else { ("unarchived", "would_unarchive") };
+    let mut results = Vec::new();
+    let mut changed = false;
+    for id in ids {
+        let row = match archive_refusal(state, caller, id, archive) {
+            Err(e) => serde_json::json!({ "id": id, "status": "skipped", "reason": format!("{e:#}") }),
+            Ok(Some(why)) => serde_json::json!({ "id": id, "status": "skipped", "reason": why }),
+            Ok(None) if dry_run => serde_json::json!({ "id": id, "status": would }),
+            // shortcut: no lock between this check and the stop, so a turn started in that instant is stopped; same as the auto-archive sweep.
+            Ok(None) => match archive_code_session(state, id, archive).await {
+                Ok(()) => {
+                    tracing::info!("agent session {caller} {done} session {id}");
+                    changed = true;
+                    serde_json::json!({ "id": id, "status": done })
+                }
+                Err(e) => serde_json::json!({ "id": id, "status": "skipped", "reason": format!("{e:#}") }),
+            },
+        };
+        results.push(row);
+    }
+    if changed {
+        (state.emit)("mesh://changed", serde_json::json!({ "tables": ["code_sessions"] }));
+    }
+    Ok(serde_json::json!({ "dryRun": dry_run, "results": results }))
+}
+
 /// Agents that start on the session's model; the others take theirs from Settings.
 const MODEL_ARG_AGENTS: [&str; 2] = ["patchbay", "grok"];
 
