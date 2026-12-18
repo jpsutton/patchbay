@@ -73,7 +73,7 @@ Telemetry cannot show:
 
 - Percent: model setting, then the agent preference (zero or blank counts as unset), then 85. The percent is validated to 10 to 99, so the saved settings cannot switch automatic compaction off.
 - Cap: model setting, then the agent preference, then 200,000. **Blank means the default. 0 means no cap.** An explicit cap lower than the percent threshold lowers the trigger; a cap above it changes nothing.
-- A model with no known window never auto-compacts. Only overflow compaction applies. An absolute fallback for unknown windows is a follow-up.
+- A model with no known window triggers at the absolute cap (200k tokens by default, `DEFAULT_CAP_TOKENS`) unless percent is 0; overflow compaction still applies. Shipped in #744.
 - The context ring and usage metadata report the effective percentage (`effective_percent`), so the tick sits where compaction really happens.
 
 ### Intervention ladder
@@ -134,7 +134,7 @@ If the cache-friendly request overflows, `shrink_overflow` retries once with ima
 1. Tool-result masking or clearing before summarization, with `clear_at_least`-style batching so it does not invalidate the cache for little gain.
 2. Verify Claude Code's default (about 400k on 1M models) and Codex's default trigger against primary sources.
 3. A quality evaluation of the thresholds.
-4. Absolute fallback threshold for models with no known window; an absolute safety reserve.
+4. An absolute safety reserve (the unknown-window fallback shipped in #744).
 5. Summary prompt: add explicit unresolved-bugs and acceptance-criteria sections; consider keeping recent turns verbatim.
 6. Separate manual from automatic compactions in the request log.
 7. pb-20261212-01: the model page accepts a cap of 1 to 999 and the backend rejects it.
