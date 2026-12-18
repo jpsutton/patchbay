@@ -136,6 +136,7 @@ impl Host for AppHost {
             auto_compact_percent: resolved.model.params.auto_compact_percent,
             auto_compact_cap: resolved.model.params.auto_compact_cap,
             plan_guarded,
+            on_unauthorized: providers::unauthorized_hook(&resolved),
         })
     }
 
@@ -310,7 +311,7 @@ mod tests {
             id: "params-provider".into(), name: "Params test".into(),
             kind: ProviderKind::OpenaiResponses, base_url: "http://127.0.0.1:1/v1".into(),
             has_key: false, auth_mode: AuthMode::ApiKey,
-            claude_config_dir: None, grok_home: None, gemini_home: None,
+            claude_config_dir: None, grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
         };
         db.upsert_provider(&provider, None).unwrap();
         let original = model("params-model", &provider.id, "Synced model");

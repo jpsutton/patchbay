@@ -757,6 +757,14 @@ pub async fn access_token(dir: Option<&str>) -> Result<String> {
     }).await?
 }
 
+/// Drop the cached token for config directory `dir` (`None`: the default), so the next use reads the login again
+/// (after a new sign-in).
+pub fn forget(dir: Option<&str>) {
+    if let (Ok(dir), Ok(mut g)) = (resolve_dir(dir), CACHE.write()) {
+        g.remove(&dir);
+    }
+}
+
 /// A rotated login whose save failed: its refresh token is the live one, while the store still
 /// holds `spent`, which the server already used up.
 struct Unsaved {

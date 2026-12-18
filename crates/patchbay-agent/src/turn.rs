@@ -1599,7 +1599,7 @@ mod tests {
                 context_window: self.window,
                 auto_compact_percent: None,
                 auto_compact_cap: None,
-                plan_guarded: false, chatgpt: None,
+                plan_guarded: false, chatgpt: None, on_unauthorized: None,
             })
         }
         fn data_dir(&self) -> std::path::PathBuf {
@@ -2028,7 +2028,7 @@ mod tests {
                 context_window: None,
                 auto_compact_percent: None,
                 auto_compact_cap: None,
-                plan_guarded: false, chatgpt: None,
+                plan_guarded: false, chatgpt: None, on_unauthorized: None,
             })
         }
         fn data_dir(&self) -> std::path::PathBuf {

@@ -36,8 +36,12 @@ fn s(v: &str) -> Value {
 pub fn render(db: &Db, default_model_ref: Option<&str>) -> Result<Rendered> {
     let models = db.list_models()?;
     // A ChatGPT plan sign-in serves only Patchbay's own agent (pb-20261121-04): never exported, so no stale key of
-    // its row can stand in for it.
-    let catalog: Vec<_> = db.list_providers()?.into_iter().filter(|(p, _)| p.auth_mode != crate::db::AuthMode::ChatgptLogin).collect();
+    // its row can stand in for it. An Anthropic profile's token is short-lived and needs headers Grok cannot send.
+    let catalog: Vec<_> = db
+        .list_providers()?
+        .into_iter()
+        .filter(|(p, _)| !matches!(p.auth_mode, crate::db::AuthMode::ChatgptLogin | crate::db::AuthMode::AnthropicProfile))
+        .collect();
     if let Some(selected) = default_model_ref.and_then(|id| models.iter().find(|m| m.id == id)) {
         if let Some((provider, _)) = catalog.iter().find(|(p, _)| p.id == selected.provider_id) {
             selected.validate_params(providers::wire_format(&provider.kind))?;
@@ -240,7 +244,7 @@ mod tests {
                 base_url: "http://x/v1".into(),
                 has_key: false,
             auth_mode: Default::default(),
-            claude_config_dir: None, grok_home: None, gemini_home: None,
+            claude_config_dir: None, grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
         },
             None,
         )
@@ -308,7 +312,7 @@ mod tests {
         db.upsert_provider(&Provider {
             id: "p".into(), name: "provider".into(), kind: ProviderKind::OpenaiResponses,
             base_url: "http://local/v1".into(), has_key: false, auth_mode: Default::default(),
-            claude_config_dir: None, grok_home: None, gemini_home: None,
+            claude_config_dir: None, grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
         }, None).unwrap();
         let params = ModelParams {
             max_output_tokens: Some(4096), temperature: Some(0.5), top_p: Some(0.9),
@@ -366,7 +370,7 @@ mod tests {
                 has_key: false,
                 auth_mode: crate::db::AuthMode::GrokLogin,
                 claude_config_dir: None,
-                grok_home: Some(home.to_string_lossy().into_owned()), gemini_home: None,
+                grok_home: Some(home.to_string_lossy().into_owned()), gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
             },
             None,
         )
