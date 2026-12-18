@@ -2215,6 +2215,12 @@ mod tests {
             run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap();
         }
         server.abort();
+        // A notification reaches the client through the rpc writer and reader tasks, so the last
+        // turn's usage_update can still be in flight when run_turn returns: wait for it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while metas.lock().unwrap().len() < 4 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         let metas = metas.lock().unwrap().clone();
         assert_eq!(metas.len(), 4, "{metas:?}");
         let shown: Vec<Option<&str>> = metas.iter().map(|m| m["servedModel"].as_str()).collect();
