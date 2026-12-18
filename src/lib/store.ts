@@ -132,6 +132,14 @@ export interface CodeState {
    * transcript exists: saving the view would replace a fuller one, so it doesn't.
    */
   partial: boolean;
+  /**
+   * Built only from live events: this window never opened the session (every window gets every
+   * session's events), so it holds just the turns seen since. Never saved, since that would replace
+   * the whole saved transcript with those turns, and opening the session attaches for a whole view.
+   * An attach, a start or a `restarting` event (sent before every agent start, ahead of the replay)
+   * clears it.
+   */
+  placeholder: boolean;
   entries: Entry[];
   toolCalls: Record<string, AcpToolCall>;
   plan: AcpPlanEntry[] | null;
@@ -218,6 +226,7 @@ export const emptyCode = (): CodeState => ({
   status: "idle",
   busy: false,
   partial: false,
+  placeholder: false,
   entries: [],
   toolCalls: {},
   plan: null,
@@ -328,7 +337,7 @@ let stepPoint: EventPoint | undefined;
 function saveTranscript(id: string, s: CodeState) {
   // A view with a gap in it (events missed, the catch-up not in yet) is not saved: it would replace the
   // last whole transcript, and its reach, with one that lacks those events.
-  if (s.entries.length === 0 || s.partial || s.windowed || gapped.has(id)) return;
+  if (s.entries.length === 0 || s.partial || s.placeholder || s.windowed || gapped.has(id)) return;
   const { json, tooBig } = slimTranscript(s.entries, s.toolCalls, s.earlier ?? undefined, undefined, stepPoint);
   if (tooBig) return saveFailed(id, "transcript still over the size limit after dropping every payload");
   writeTranscript(id, json);
@@ -867,12 +876,13 @@ function stepCodeEvent(id: string, s: CodeState, e: Exclude<CodeEvent, { type: "
       };
       break;
     case "restarting":
-      // What startAgent does for the Restart button: what's on screen waits for the reload.
+      // What startAgent does for the Restart button: what's on screen waits for the reload. A
+      // placeholder's turns are not the conversation: the replay alone rebuilds it.
       next = {
         ...emptyCode(),
         configRev: s.configRev,
         catalogRev: s.catalogRev,
-        history: s.entries.length ? { entries: s.entries, toolCalls: endBackground(s.toolCalls) } : s.history,
+        history: s.entries.length && !s.placeholder ? { entries: s.entries, toolCalls: endBackground(s.toolCalls) } : s.history,
         earlier: s.earlier,
       };
       break;
@@ -1644,7 +1654,7 @@ export const useStore = create<Store>((set, get) => ({
   applyCodeEvents: (id, events, points) => {
     flushCodeEvents(id);
     const start = get().code[id];
-    let s = start ?? emptyCode();
+    let s = start ?? { ...emptyCode(), placeholder: true };
     let title: string | null = null;
     let restart = false;
     for (const [i, e] of events.entries()) {

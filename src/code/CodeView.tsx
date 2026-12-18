@@ -1217,7 +1217,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
     sticky.pin();
     if (!activeId) return;
     const cur = useStore.getState().code[activeId];
-    if (cur && cur.status !== "idle") return;
+    // A placeholder holds only the live events this window heard: attach for the whole view.
+    if (cur && cur.status !== "idle" && !cur.placeholder) return;
     const sess = useStore.getState().codeSessions.find((x) => x.id === activeId);
     // Until the mesh state is known, a session might be running on another computer.
     if (sess?.hostNode && !meshLoaded && !remote) return;
@@ -1238,7 +1239,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
       // composer disabled until the user restarted the agent. Attach rather than start: it
       // replays `ready` and what the turn has done so far, and a start would end the turn.
       const now = useStore.getState().code[activeId];
-      if (!now || now.status === "idle") attach(activeId);
+      if (!now || now.status === "idle" || now.placeholder) attach(activeId);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeId, meshLoaded]);
