@@ -16,7 +16,7 @@ These are the builds in `.github/workflows/build.yml` and the install docs. Soun
 
 | Surface | What renders the UI | What ships | Default voice |
 |---|---|---|---|
-| macOS app | WKWebView | `.dmg`, Apple silicon (`macos-latest`) | The Mac's own voices, through `say`. They are part of the OS. |
+| macOS app | WKWebView | `.dmg`, Apple silicon (cross-built on an Intel runner) | The Mac's own voices, through `say`. They are part of the OS. |
 | Windows app | WebView2 | `.exe` and `.msi`, x86_64 | WebView2 `speechSynthesis`. Windows 10 and 11 desktop installs include OneCore voices. |
 | Linux app | WebKitGTK 4.1 | `.deb` (Ubuntu 24.04 / Debian 13), `.rpm` (Fedora, openSUSE), AppImage, Arch. glibc 2.39 or newer. CI builds x86_64. | The bundled synthesizer. The packages do not depend on a speech engine, and WebKitGTK's `speechSynthesis` is not the Linux path. |
 | `patchbayd` | The user's browser | Daemon packages for Linux, Windows, and macOS, including a machine with no display | The browser's `speechSynthesis` when it lists voices. Otherwise the bundled synthesizer. The daemon itself stays silent. |

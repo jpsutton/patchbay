@@ -218,11 +218,15 @@ jobs:
           retention-days: 14
 
   macos:
-    runs-on: macos-latest
+    # An Intel runner that cross-compiles for Apple silicon: the arm64 macOS runners are not
+    # reliably available, and the release ships the arm64 app either way.
+    runs-on: macos-15-intel
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
@@ -235,18 +239,18 @@ jobs:
       # "app" too: with dmg alone, Tauri deletes Patchbay.app after making the .dmg, and the
       # steps below verify it and pack it for the updater.
       - name: Build and bundle
-        run: pnpm tauri build --bundles app,dmg
+        run: pnpm tauri build --target aarch64-apple-darwin --bundles app,dmg
       # tauri.conf.json ad-hoc signs the bundle (signingIdentity "-"). Without a sealed
       # bundle, a downloaded copy fails Gatekeeper as "damaged" instead of "unverified".
       - name: Verify the bundle signature
-        run: codesign --verify --deep --strict --verbose=2 src-tauri/target/release/bundle/macos/Patchbay.app
+        run: codesign --verify --deep --strict --verbose=2 src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Patchbay.app
       # The in-app updater's download: the .app as a tarball, named after the .dmg. release.yml
       # signs it for the updater. COPYFILE_DISABLE keeps macOS's ._ metadata files out, which
       # would land inside the bundle and break its seal. Checked by unpacking and verifying.
       - name: Pack the updater tarball
         run: |
           set -euo pipefail
-          bundle=src-tauri/target/release/bundle
+          bundle=src-tauri/target/aarch64-apple-darwin/release/bundle
           dmg=$(basename "$(ls "$bundle"/dmg/*.dmg)")
           out="$bundle/macos/${dmg%.dmg}.app.tar.gz"
           COPYFILE_DISABLE=1 tar -czf "$out" -C "$bundle/macos" Patchbay.app
@@ -256,14 +260,16 @@ jobs:
       # Best effort within a best-effort job: the desktop installers ship even if this fails.
       - name: Build and pack patchbayd
         continue-on-error: true
+        env:
+          CARGO_BUILD_TARGET: aarch64-apple-darwin
         run: scripts/package-daemon.sh tar
       - uses: actions/upload-artifact@v4
         with:
           name: patchbay-macos
           path: |
-            src-tauri/target/release/bundle/dmg/*.dmg
-            src-tauri/target/release/bundle/macos/*.app.tar.gz
-            src-tauri/target/release/bundle/daemon/*.tar.gz
+            src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+            src-tauri/target/aarch64-apple-darwin/release/bundle/macos/*.app.tar.gz
+            src-tauri/target/aarch64-apple-darwin/release/bundle/daemon/*.tar.gz
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
