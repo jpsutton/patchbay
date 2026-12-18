@@ -1020,7 +1020,12 @@ isolate_init() { # command
         # The lock records its owner; one whose owner is gone (killed or died while picking) is taken over.
         until mkdir "$lk" 2>/dev/null; do
             holder=$(cat "$lk/pid" 2>/dev/null || true)
-            if { [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; } || { [ -z "$holder" ] && [ "$i" -ge 10 ]; }; then
+            # A lock whose pid file is still empty may belong to a run that just took it and has not
+            # written its pid yet, so reap it only once it is old: the wait counter cannot say that,
+            # it counts every wait of this process, and after a long wait it would delete a fresh
+            # owner's lock and let two runs reserve ports at once (seen as duplicate ports in CI).
+            age=$(perl -e 'print time - (stat($ARGV[0]))[9]' "$lk" 2>/dev/null || echo 0)
+            if { [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; } || { [ -z "$holder" ] && [ "$age" -ge 10 ]; }; then
                 # Only one reaper at a time (a second mkdir lock), and the owner is read again under it: a lock that a live
                 # run took in the meantime is left alone. Renaming it away and back, as take_lock does, leaves a gap in which
                 # a third run takes the lock and the live run's lock is lost.
