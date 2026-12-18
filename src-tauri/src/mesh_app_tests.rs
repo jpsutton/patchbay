@@ -2029,19 +2029,26 @@ async fn an_observer_record_is_never_synced_to_a_downgraded_member_over_an_open_
     until("join request", 10, || !a.state.mesh.status()["pending"].as_array().unwrap().is_empty()).await;
     a.state.mesh.approve(&cn).await.unwrap();
     until("C is a member", 10, || c.state.mesh.is_member()).await;
-    // B and C must learn each other's address before the restart below. A direct session teaches it to both
-    // sides, and learned addresses outlive a restart. Restarting right after C joined could beat A's link report
-    // (which carries B's and C's addresses), and the Hellos sent while the restarted listeners still waited for
-    // their old ports carried no port. B and C then met only through A, and once A stopped neither could dial the
-    // other, so "C accepts the downgraded B" timed out.
-    until("B and C link directly", 30, || b.state.mesh.connected_directly(&cn) && c.state.mesh.connected_directly(&bn)).await;
-    // B and C come back on the ports the others already know.
+    // B and C come back on the ports the others already know. B and C learn each other's address only now, from
+    // A's link report, which names a peer's address only if its Hello to A carried its listening port. Restarted
+    // with `set_config` alone, a node dialed A while its old listener still held the port (EADDRINUSE for about
+    // 250 ms in CI), so its Hello had no port: B and C then met only through A, and once A stopped neither could
+    // dial the other ("C accepts the downgraded B" timed out). So each node starts again only once its port is free.
     for n in [&a, &b, &c] {
         let port = n.state.mesh.bound_port().unwrap();
+        n.state.mesh.stop();
+        let t0 = std::time::Instant::now();
+        while std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+            assert!(t0.elapsed() < Duration::from_secs(10), "port {port} was never released");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         n.state.mesh.set_config(None, Some(&format!("127.0.0.1:{port}")), None).unwrap();
+        n.state.mesh.start();
+        until("the listener is back on its port", 10, || n.state.mesh.bound_port() == Some(port)).await;
     }
     until("A sees B and C", 30, || a.state.mesh.connected(&bn) && a.state.mesh.connected(&cn)).await;
-    until("B and C see each other", 30, || b.state.mesh.connected(&cn)).await;
+    // Directly, not only through A: B and C must hold each other's address before A goes offline below.
+    until("B and C see each other directly", 30, || b.state.mesh.connected_directly(&cn) && c.state.mesh.connected_directly(&bn)).await;
     // B and C go offline; A admits an observer (both reported support while they were connected).
     c.state.mesh.stop();
     b.state.mesh.stop();
