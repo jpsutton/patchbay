@@ -1,0 +1,33 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Architectures: arm64
+Codename: stable
+Components: main
+Date: Fri, 18 Dec 2026 18:50:37 +0000
+Label: Patchbay
+Origin: Patchbay
+Suite: stable
+MD5Sum:
+ 0d79ee19bb7742183858f32496b289f4             4461 main/binary-arm64/Packages
+ 5af7ad04c6b390458a7bb02824baa83e             1644 main/binary-arm64/Packages.gz
+ 393dbaf4fa523c6170cea0d1230022ff             1624 main/binary-arm64/Packages.xz
+SHA1:
+ ad643fd29553187addac05d1274079aba620e658             4461 main/binary-arm64/Packages
+ b258d969ebe03030d12be9cbd0149aa353449e82             1644 main/binary-arm64/Packages.gz
+ 3e6a6d200bbc2f15ec11c63507c2c662c114cb4f             1624 main/binary-arm64/Packages.xz
+SHA256:
+ 266c2f51565eb08f5d830883dd6825ce68172800c96e928362538b5aa6dc5baf             4461 main/binary-arm64/Packages
+ 528394508d1a498c4cc64d0301d107d7a201c65092f8f6470873a7774b4aeee1             1644 main/binary-arm64/Packages.gz
+ 0e1c73c9bc6e69dac0524ded45e97b0ac306df3e4a570fb32d91d9071698cc93             1624 main/binary-arm64/Packages.xz
+SHA512:
+ 272d69a8613eecc3eacced281166d659b058a50e5f04d0da331cd9e3a4db4208d19811172717082cbd55ddda3c4a548298e0fed3031f80d9a83472ca0e7e1005             4461 main/binary-arm64/Packages
+ c39d4d8264709fee37547caf5be4428e89b71545268d67545987e7b32f9bb99dd9f57373708db5df803be0a419cfd540cd2fb27eb20306bfcf9372e28e3fe998             1644 main/binary-arm64/Packages.gz
+ 26eff1f76bd71bc27d7dd072a20ad318ef779e6849c37ab5190e17da7b9985f7524ba500bea0e1a85b91dcab6ffdcc5b8acbf999adeea8e00b16a63b0d36d6e4             1624 main/binary-arm64/Packages.xz
+-----BEGIN PGP SIGNATURE-----
+
+iHUEARYKAB0WIQQNOgZN34tjX9hYlOmzp2GLS4jl1wUCayWAfQAKCRCzp2GLS4jl
+1xNiAQDYYXCS/KCY/jd7mg3vCEKC8C+vAjXCwgdFxYHdZqtXxgEAh6X7M3uLu9ha
+CR7P1rCFctzv4XQ1ar6QpJ8f+y76Ggk=
+=ALRn
+-----END PGP SIGNATURE-----
