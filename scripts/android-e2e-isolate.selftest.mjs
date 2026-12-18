@@ -92,6 +92,24 @@ try {
     sleeper.kill();
     rmSync(lockDir, { recursive: true, force: true });
 
+    // A mkdir(1) that reports success when the directory already exists (uutils mkdir 0.10.0 does this to the loser of a
+    // race, and it is /usr/bin/mkdir on the Ubuntu 26.04 runners) must not let a run take a lock a live owner holds.
+    const realMkdir = spawnSync("sh", ["-c", "command -v mkdir"], { encoding: "utf8" }).stdout.trim();
+    const shimBin = join(home, "lying-mkdir");
+    mkdirSync(shimBin);
+    writeFileSync(join(shimBin, "mkdir"), `#!/bin/sh\n"${realMkdir}" "$@" 2>/dev/null\nexit 0\n`, { mode: 0o755 });
+    const holder = spawn("sleep", ["30"]);
+    const f2 = checkout("f2");
+    mkdirSync(lockDir, { recursive: true });
+    writeFileSync(join(lockDir, "pid"), `${holder.pid}\n`);
+    const lied = await bash(f2, show, { PATCHBAY_E2E_ISOLATE: "1", PATCHBAY_E2E_ALLOC_WAIT: "2", PATH: `${shimBin}:${process.env.PATH}` });
+    check(
+      lied.code !== 0 && /held by pid/.test(lied.out) && readFileSync(join(lockDir, "pid"), "utf8").trim() === String(holder.pid),
+      `a mkdir(1) that always reports success does not let a run take a held lock (${lied.out.split("\n").pop()})`,
+    );
+    holder.kill();
+    rmSync(lockDir, { recursive: true, force: true });
+
     // Takeover race: between reading the dead owner and clearing the lock, another run took it over and now holds a LIVE
     // lock. The reaper reads the owner again under its own mutex and must leave that lock alone and wait for it.
     const live = spawn("sleep", ["30"]);
@@ -100,7 +118,7 @@ try {
     writeFileSync(join(lockDir, "pid"), `${dead}\n`);
     const raced = await bash(
       g2,
-      `HOOK="${home}/raced.once"; mkdir() { if [ "\${1##*/}" = alloc.lock.reap ] && [ ! -e "$HOOK" ]; then : >"$HOOK"; command rm -rf "\${1%.reap}"; command mkdir "\${1%.reap}"; echo ${live.pid} >"\${1%.reap}/pid"; fi; command mkdir "$@"; }; isolate_init up`,
+      `HOOK="${home}/raced.once"; mkdir_excl() { if [ "\${1##*/}" = alloc.lock.reap ] && [ ! -e "$HOOK" ]; then : >"$HOOK"; command rm -rf "\${1%.reap}"; command mkdir "\${1%.reap}"; echo ${live.pid} >"\${1%.reap}/pid"; fi; perl -e 'mkdir(shift) or exit 1' "$1"; }; isolate_init up`,
       { PATCHBAY_E2E_ISOLATE: "1", PATCHBAY_E2E_ALLOC_WAIT: "2" },
     );
     check(

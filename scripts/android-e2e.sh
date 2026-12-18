@@ -946,18 +946,23 @@ cmd_down() {
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
 
 # One run at a time: every command that touches $E2E_DIR state or the emulator takes this lock, because two
-# runs wipe each other's seed.json (pb-20261107-24) and the e2e is load-sensitive anyway. mkdir is atomic and
+# runs wipe each other's seed.json (pb-20261107-24) and the e2e is load-sensitive anyway. mkdir(2) is atomic and
 # portable (macOS has no flock). Interactive runs fail fast; from the pre-push gate (a git hook) or with
 # PATCHBAY_E2E_LOCK_WAIT=<seconds> the run queues, naming the holder once and then every 60s, and dies at the deadline.
 # A lock whose pid is dead is stale: it is renamed away (one contender wins the rename) before the retry.
-E2E_LOCK=$E2E_DIR/lock # script-level so the EXIT trap can still see it
+E2E_LOCK=$E2E_DIR/lock
+# Create a directory as a lock: succeeds only for the caller whose mkdir(2) made it. Not mkdir(1): uutils mkdir
+# 0.10.0 (/usr/bin/mkdir on Ubuntu 26.04, the GitHub runner image) reports success to a racer that lost to another
+# mkdir of the same path (fixed in uutils 0.11.0), so two runs held the alloc lock at once and reserved the same
+# ports in CI. perl's mkdir is the system call itself, and perl is already required.
+mkdir_excl() { perl -e 'mkdir(shift) or exit 1' "$1"; } # script-level so the EXIT trap can still see it
 take_lock() {
     local holder lock=$E2E_LOCK wait=${PATCHBAY_E2E_LOCK_WAIT:-${from_hook:+1800}} deadline next=0 stale
     wait=${wait:-0}
     [[ $wait =~ ^[0-9]+$ ]] || die "PATCHBAY_E2E_LOCK_WAIT must be whole seconds, got: $wait"
     deadline=$((SECONDS + wait))
     mkdir -p "$E2E_DIR"
-    until mkdir "$lock" 2>/dev/null; do
+    until mkdir_excl "$lock" 2>/dev/null; do
         holder=$(cat "$lock/pid" 2>/dev/null || true)
         if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
             stale=$lock.stale.$$
@@ -1026,7 +1031,7 @@ isolate_init() { # command
         case "$1" in status | logs | down) ISOLATE_NONE=1; return 0 ;; esac
         mkdir -p "$E2E_DIR"
         # The lock records its owner; one whose owner is gone (killed or died while picking) is taken over.
-        until mkdir "$lk" 2>/dev/null; do
+        until mkdir_excl "$lk" 2>/dev/null; do
             holder=$(cat "$lk/pid" 2>/dev/null || true)
             # A lock whose pid file is still empty may belong to a run that just took it and has not
             # written its pid yet, so reap it only once it is old: the wait counter cannot say that,
@@ -1040,7 +1045,7 @@ isolate_init() { # command
                 # Only one reaper at a time (a second mkdir lock), and the owner is read again under it: a lock that a live
                 # run took in the meantime is left alone. Renaming it away and back, as take_lock does, leaves a gap in which
                 # a third run takes the lock and the live run's lock is lost.
-                if mkdir "$lk.reap" 2>/dev/null; then
+                if mkdir_excl "$lk.reap" 2>/dev/null; then
                     printf '%s\n' "$$" >"$lk.reap/pid"
                     w=$(cat "$lk/pid" 2>/dev/null || true)
                     # An empty owner is checked for age again: the old lock may have gone and a fresh one, not yet
