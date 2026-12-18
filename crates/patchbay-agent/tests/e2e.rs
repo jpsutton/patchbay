@@ -28,6 +28,7 @@ impl Host for TestHost {
         let mut cfg = Config::new(self.format, base, "mock-agent");
         cfg.key = Some("test-key".into());
         Ok(ModelClient { client: Client::new(cfg), system_prefix: Vec::new(), context_window: self.window, auto_compact_percent: self.percent, auto_compact_cap: None, plan_guarded: false, chatgpt: None, on_unauthorized: None })
+    }
 
     fn data_dir(&self) -> PathBuf {
         self.data.clone()
