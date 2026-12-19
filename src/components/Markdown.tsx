@@ -1,10 +1,10 @@
 import { memo, useEffect, useId, useMemo, useState } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
-import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
 import "katex/dist/katex.min.css";
 import { normalizeMath } from "../lib/math";
+import { gfmPlugin } from "../lib/gfm";
 import { isExternalUrl, openExternal } from "../lib/external";
 import { SessionImage } from "./AgentImage";
 import { CheckIcon, CopyIcon } from "./icons";
@@ -189,7 +189,7 @@ function MarkdownImpl({ text, sessionId, keepBreaks }: { text: string; sessionId
   return (
     <div className={keepBreaks ? "prose-chat prose-chat-breaks" : "prose-chat"}>
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, [remarkMath, { singleDollarTextMath: false }], sessionLinks]}
+        remarkPlugins={[[...gfmPlugin], [remarkMath, { singleDollarTextMath: false }], sessionLinks]}
         // The default drops a scheme it does not know; a session link is checked by SessionLink.
         urlTransform={(url) => (url.startsWith(SESSION_LINK_PREFIX) ? url : defaultUrlTransform(url))}
         rehypePlugins={[[rehypeKatex, { throwOnError: false, strict: false }]]}
