@@ -23,7 +23,7 @@ export function switchModelOutcome(picker: { disabled?: boolean } | null): Switc
 
 export const SWITCH_UNAVAILABLE: Record<Exclude<SwitchOutcome, "open">, string> = {
   disabled: "The model picker is off while a reply is running or the agent is starting. Try again when it finishes.",
-  missing: "This agent has no model list here. Change the model or provider in Settings.",
+  missing: "No model picker is visible. If the composer overflow menu is closed, open it to pick a model, or change the model or provider in Settings.",
 };
 
 export interface BannerState {
