@@ -1350,6 +1350,8 @@ export interface Preferences {
   readAloudServerSampleRate: number;
   /** Model ref that rewrites a reply for the ear before it is spoken. Empty means off. */
   readAloudRewriteModel: string;
+  /** Read guids, hashes, ledger ids, PR numbers, paths and URLs as written instead of shortening them. */
+  readAloudIdentifiersFull: boolean;
   /** Which backend answered: the app's own, or a patchbayd it attached to. Read-only, set by get_preferences. */
   backend?: "app" | "daemon";
 }
@@ -1423,6 +1425,7 @@ export const defaultPreferences: Preferences = {
   readAloudServerProviderId: "",
   readAloudServerSampleRate: 24000,
   readAloudRewriteModel: "",
+  readAloudIdentifiersFull: false,
 };
 
 /**

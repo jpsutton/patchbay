@@ -152,20 +152,23 @@ let warnedGeneration = -1;
  * pulled, so a reply queued behind another is ready when its turn comes. A failed rewrite
  * speaks that part as written, with the local clean-up, and says so once.
  */
+const spokenOpts = (prefs: Preferences) => ({ identifiersInFull: prefs.readAloudIdentifiersFull });
+
 function speechFeed(markdown: string, prefs: Preferences, max: number, token: number): Feed {
   const modelRef = prefs.readAloudRewriteModel;
   if (!modelRef || isRemoteApp()) {
     return (async function* () {
-      yield* speechChunks(spokenText(markdown), max);
+      yield* speechChunks(spokenText(markdown, spokenOpts(prefs)), max);
     })();
   }
+  const opts = spokenOpts(prefs);
   const parts = speechSegments(markdown);
   const jobs: Promise<string>[] = [];
   const rewrite = async (part: string): Promise<string> => {
-    const plain = spokenText(part);
+    const plain = spokenText(part, opts);
     if (plain.length < REWRITE_MIN) return plain;
     try {
-      const out = spokenText(await api.rewriteForSpeech(modelRef, part));
+      const out = spokenText(await api.rewriteForSpeech(modelRef, part), opts);
       if (!out) throw new Error("the model returned nothing");
       console.info("[smart speech]", { before: part, after: out });
       return out;
