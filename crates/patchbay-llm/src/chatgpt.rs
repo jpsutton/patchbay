@@ -16,6 +16,8 @@ pub(crate) const RESPONSES_PATH: &str = "/v1/responses";
 const MODELS_PATH: &str = "/v1/models";
 /// Every local tool is declared inside this one namespace (a flat declaration is not accepted).
 const NAMESPACE: &str = "patchbay";
+/// Headers that carry the session id (the cache key); hyphenated, as some proxies drop underscores.
+const SESSION_HEADERS: &[&str] = &["session-id", "thread-id", "x-client-request-id"];
 
 /// Fields the ChatGPT-plan route rejects. Source: developers.openai.com/siwc/token-sharing-open-source/preview-limitations.
 const FORBIDDEN: &[&str] = &[
@@ -33,6 +35,12 @@ impl Profile {
     pub fn url(&self, path: &str) -> String {
         format!("{}{path}", self.origin)
     }
+}
+
+/// A session id sent as a header value: 1..=64 chars of `[A-Za-z0-9._-]`.
+fn check_session_id(id: &str) -> Result<()> {
+    let ok = (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if ok { Ok(()) } else { Err(refuse("a session id that is not header-safe (1-64 of A-Z a-z 0-9 . _ -)")) }
 }
 
 fn refuse(what: &str) -> Error {
@@ -67,7 +75,8 @@ fn validate(cfg: &Config, req: &Request) -> Result<()> {
         (cfg.top_p.is_some(), "top_p"),
         (cfg.reasoning_budget.is_some(), "a reasoning budget"),
         (cfg.extra_body.as_ref().is_some_and(|m| !m.is_empty()), "extra_body"),
-        (!cfg.extra_headers.is_empty() || !cfg.session_headers.is_empty() || cfg.request_id_header.is_some(), "extra headers"),
+        // `new_at` sets exactly SESSION_HEADERS on its own config; anything else is the caller's.
+        (!cfg.extra_headers.is_empty() || !(cfg.session_headers.is_empty() || cfg.session_headers == SESSION_HEADERS) || cfg.request_id_header.is_some(), "extra headers"),
         (!cfg.extra_query.is_empty(), "extra query parameters"),
         (cfg.cloud_code, "Cloud Code"),
         (req.web_search, "hosted web search"),
@@ -95,9 +104,11 @@ fn check_body(b: &Value) -> Result<()> {
 
 pub(crate) fn body(cfg: &Config, req: &Request) -> Result<Value> {
     validate(cfg, req)?;
-    let mut cfg = cfg.clone();
-    cfg.send_cache_key = false;
-    let mut b = wire::responses::body(&cfg, req);
+    // The key becomes three request headers: fail closed on anything not header-safe.
+    if let Some(k) = req.cache_key.as_deref().filter(|_| cfg.send_cache_key) {
+        check_session_id(k)?;
+    }
+    let mut b = wire::responses::body(cfg, req);
     if let Some(tools) = b.get("tools").and_then(Value::as_array).filter(|t| !t.is_empty()) {
         b["tools"] = json!([{"type": "namespace", "name": NAMESPACE, "description": "Patchbay's local tools", "tools": tools}]);
     }
@@ -262,6 +273,9 @@ impl ChatgptClient {
 
     fn new_at(origin: &str, cfg: &Config) -> Result<Self> {
         validate(cfg, &Request::default())?;
+        if !cfg.session_headers.is_empty() {
+            return Err(refuse("extra headers"));
+        }
         let mut c = Config::new(WireFormat::Responses, format!("{origin}/v1"), cfg.model.clone());
         c.effort = cfg.effort;
         c.summary = cfg.summary;
@@ -272,7 +286,13 @@ impl ChatgptClient {
         c.concurrency_scope = cfg.concurrency_scope.clone();
         c.max_concurrent = cfg.max_concurrent;
         c.cache_ttl = cfg.cache_ttl;
-        c.send_cache_key = false;
+        c.send_cache_key = cfg.send_cache_key;
+        // The route derives cache affinity from the session headers, not only the body
+        // `prompt_cache_key` (the official Codex client sends all three with the same id).
+        // Set here, after `validate`, so a caller still cannot add headers of its own.
+        if cfg.send_cache_key {
+            c.session_headers = SESSION_HEADERS.iter().map(|s| (*s).to_owned()).collect();
+        }
         let mut client = Client::new(c);
         client.profile = Some(Profile { origin: origin.to_owned() });
         Ok(ChatgptClient { client })
@@ -454,7 +474,10 @@ mod tests {
         for k in FORBIDDEN {
             assert!(b.get(*k).is_none(), "{k}");
         }
-        assert!(b.get("prompt_cache_key").is_none());
+        assert_eq!(b["prompt_cache_key"], "k");
+        c.send_cache_key = false;
+        assert!(body(&c, &req).unwrap().get("prompt_cache_key").is_none());
+        assert!(!ChatgptClient::new(&c).unwrap().client.config.send_cache_key);
         assert_eq!(b["tools"][0]["type"], "namespace");
         assert_eq!(b["tools"][0]["tools"][0]["name"], "ls");
         assert_eq!(b["input"][1]["call_id"], "call_1");
@@ -486,6 +509,10 @@ mod tests {
             assert!(body(c, &req).is_err(), "{c:?}");
             assert!(ChatgptClient::new(c).is_err(), "{c:?}");
         }
+        // Even the exact internal header set is refused when the caller supplies it.
+        let mut c = cfg();
+        c.session_headers = SESSION_HEADERS.iter().map(|s| (*s).to_owned()).collect();
+        assert!(ChatgptClient::new(&c).is_err());
         let mut web = req.clone();
         web.web_search = true;
         assert!(body(&cfg(), &web).is_err());
@@ -513,6 +540,42 @@ mod tests {
         for k in FORBIDDEN {
             assert!(b.get(*k).is_none(), "{k}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_session_headers_carry_the_cache_key_only_when_there_is_one() {
+        let (origin, seen) = serve(vec![sse(&[TEXT, MSG, DONE]), sse(&[TEXT, MSG, DONE])]).await;
+        let mut req = Request::simple("sys", "hi");
+        req.cache_key = Some("sess-1".into());
+        run(&client(&origin, &cfg()).await, &req).await.unwrap();
+        run(&client(&origin, &cfg()).await, &Request::simple("sys", "hi")).await.unwrap();
+        let raws: Vec<String> = seen.lock().unwrap().iter().map(|r| r.to_ascii_lowercase()).collect();
+        for h in SESSION_HEADERS {
+            assert!(raws[0].contains(&format!("\r\n{h}: sess-1\r\n")), "{h}: {}", raws[0]);
+            assert!(!raws[1].contains(&format!("\r\n{h}:")), "{h}: {}", raws[1]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unsafe_or_oversize_cache_key_is_refused_before_any_request() {
+        let (origin, seen) = serve(vec![sse(&[TEXT, MSG, DONE])]).await;
+        for bad in ["", "a b", "a\r\nx: y", "é", &"k".repeat(65)] {
+            let mut req = Request::simple("s", "u");
+            req.cache_key = Some(bad.into());
+            assert!(run(&client(&origin, &cfg()).await, &req).await.is_err(), "{bad:?}");
+        }
+        assert!(seen.lock().unwrap().is_empty());
+        let mut ok = Request::simple("s", "u");
+        ok.cache_key = Some("k".repeat(64));
+        run(&client(&origin, &cfg()).await, &ok).await.unwrap();
+    }
+
+    #[test]
+    fn no_session_headers_when_the_cache_key_is_off() {
+        let mut c = cfg();
+        assert_eq!(ChatgptClient::new(&c).unwrap().client.config.session_headers.len(), SESSION_HEADERS.len());
+        c.send_cache_key = false;
+        assert!(ChatgptClient::new(&c).unwrap().client.config.session_headers.is_empty());
     }
 
     #[tokio::test]
