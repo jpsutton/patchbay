@@ -17,8 +17,13 @@ export function CacheMissBanner({ miss, initial = BANNER_START }: { miss: CacheM
     dispatch({ type: "note", note: null });
     picker!.focus();
     // The desktop picker is a button that toggles its own list; a native select opens through showPicker.
-    if (picker instanceof HTMLSelectElement) picker.showPicker?.();
-    else picker!.click();
+    if (picker instanceof HTMLSelectElement) {
+      try {
+        picker.showPicker?.();
+      } catch {
+        // Not displayed (a closed sheet): the focus above is all that can be done.
+      }
+    } else if (picker!.getAttribute("aria-expanded") !== "true") picker!.click();
   };
   const btn = "rounded border border-line px-2 py-0.5 text-muted hover:text-fg";
   return (
