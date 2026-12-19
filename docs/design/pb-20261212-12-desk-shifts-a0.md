@@ -33,7 +33,9 @@ Applied from the patchbay-central review:
 9. Consistency: `item_revision` now covers criteria only (title, type, lane, brief, edges), so an
    approved item does not trip `criteria_changed` just by moving status. Status, severity and decisions
    are covered by `board_revision`.
-10. Q1 (Desktop-only writes), Q3 (v1 fail-closed), Q4 (id tiebreak, `triaged_at` later) and Q5 (loopback
+10. Q7 and Q8 resolved after Central confirmation of dc8c08a6: `landed` later comes only from
+    `git merge-base --is-ancestor` on the reviewed head; external refs are `hub:v1:<desk-slug>/<item-id>`.
+11. Q1 (Desktop-only writes), Q3 (v1 fail-closed), Q4 (id tiebreak, `triaged_at` later) and Q5 (loopback
     only, `title` untrusted) confirmed.
 
 ## 1. How the board is stored today
@@ -122,7 +124,7 @@ open fails the route returns `503 teams_db_unreadable` and does not retry throug
                         "acceptance": [{ "id": "a1", "text": "…", "check": "…" }],
                         "allowed_paths": ["src-tauri/src/teams/**"] },
       "depends_on": [{ "kind": "item", "item_id": "PB-…", "condition": "merged" },
-                     { "kind": "external", "ref": "hub:patchbay/pb-20261110-19", "condition": "merged" }]
+                     { "kind": "external", "ref": "hub:v1:patchbay/pb-20261110-19", "condition": "merged" }]
     }]
   }]
 }
@@ -139,7 +141,7 @@ Rules:
 - `open_decisions`: `count` of decisions with `item_id` equal to the item and status `awaiting_advisor` or
   `awaiting_user`. `awaiting` is `"user"` if any awaits the user, else `"advisor"` if any, else null. No
   question, option, recommendation or answer text, no ids.
-- `landed` is always `false` in v1 (no merge evidence exists, gap 6). A later additive source (Q3) sets it.
+- `landed` is always `false` in v1 (no merge evidence exists, gap 6). A later additive source (Q7) sets it.
 - `base.commit` is `git rev-parse <pr_base>` run in the team cwd at snapshot time, `null` on any failure.
   Failure is not an error; preview treats `null` as unverifiable. It is the only read outside the SQLite
   transaction, so it can lag a push by moments.
@@ -326,13 +328,19 @@ Q3 `merged` is fail-closed in v1 and local review never satisfies it; Q4 id tieb
 later; Q5 titles are loopback-only and untrusted text; Q6 Hub rows are represented by `external` edges,
 always unsatisfied until G. Q2 settled: Central owns preview, Patchbay ships the reference and fixture.
 
-Remaining:
+Resolved by Central confirmation of dc8c08a6:
 
-- Q7 (David): source of `landed` after v1. Options: git ancestor check of the dispatch head into base at
-  snapshot time, or a Desktop-set flag. Recommended: the git check, as its own later slice. Until then
-  every `merged` and code-`done` dependency blocks.
-- Q8 (Central): what does the `external` `ref` look like? This plan treats it as an opaque string
-  (`hub:<desk>/<id>` in the example). Package G needs to fix the grammar before it can satisfy an edge.
+- Q7 (resolved): v1 is fail-closed, `landed` is always false. A later slice derives `landed` from
+  `git merge-base --is-ancestor <reviewed_head> <base>` on the exact reviewed head, run against the team's
+  base. It is never derived from `pr_url`, item status or a Desktop-set boolean. If the reviewed head is
+  not an ancestor (squash or rebase merge), the dependency stays unsatisfied until a verified platform
+  merge SHA exists. Local review never satisfies `merged` or code-`done`.
+- Q8 (resolved): an `external` ref is `hub:v1:<desk-slug>/<item-id>`. `desk-slug` matches
+  `[a-z0-9][a-z0-9-]*`; `item-id` matches `[A-Za-z0-9][A-Za-z0-9._-]*`. Case-sensitive, no percent-encoding,
+  no whitespace. It maps losslessly to Central's `<source_slug>::<id>`. A0 treats the ref as an opaque
+  string; package G validates and resolves it. A new scheme gets a new prefix (`hub:v2:`, `other:v1:`).
+
+No questions remain open for A0/A.
 
 ## 7. Risks
 
