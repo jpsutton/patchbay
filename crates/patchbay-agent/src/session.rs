@@ -498,7 +498,7 @@ pub(crate) fn entry_updates(e: &Entry) -> Vec<Value> {
             }
             vec![u]
         }
-        Entry::Meta { .. } | Entry::Truncate { .. } | Entry::Req(_) | Entry::Goal { .. } => Vec::new(),
+        Entry::Meta { .. } | Entry::Truncate { .. } | Entry::Req(_) | Entry::CacheMiss { .. } | Entry::Goal { .. } => Vec::new(),
     }
 }
 
@@ -566,7 +566,7 @@ pub fn restore(entries: &[Entry]) -> Restored {
             }
             Entry::Goal { goal } => r.goal = goal.clone(),
             Entry::Notice { rollback, .. } => r.messages.truncate(r.messages.len().saturating_sub(*rollback)),
-            Entry::Tool { .. } | Entry::Truncate { .. } | Entry::Req(_) => {}
+            Entry::Tool { .. } | Entry::Truncate { .. } | Entry::Req(_) | Entry::CacheMiss { .. } => {}
         }
     }
     // No turn survives a restart, so a goal that was running is paused.

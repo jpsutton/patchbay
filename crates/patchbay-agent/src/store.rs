@@ -33,6 +33,9 @@ pub enum Entry {
     /// How one model call went. Diagnostics only: replay and restore skip it, and a build that
     /// predates it skips the line.
     Req(ReqRec),
+    /// The prompt-cache warning was raised (see `cachewatch.rs`). Diagnostics only, like `Req`:
+    /// numbers and the model's ID, never prompt text. A build that predates it skips the line.
+    CacheMiss { at: u64, provider: String, model: String, input: u64, cached: u64 },
     /// The session's `/goal`; the last one wins, and `None` is a goal that was cleared. A build
     /// that predates it skips the line.
     Goal { goal: Option<crate::goal::Goal> },
@@ -156,7 +159,7 @@ pub fn effective(entries: &[Entry]) -> Vec<Entry> {
 /// in-memory history (as a rewind would cut it), or whole with `None`. Request records stay with
 /// the session that made the calls.
 pub fn fork_entries(entries: &[Entry], keep: Option<usize>) -> Vec<Entry> {
-    let mut v: Vec<Entry> = entries.iter().filter(|e| !matches!(e, Entry::Req(_))).cloned().collect();
+    let mut v: Vec<Entry> = entries.iter().filter(|e| !matches!(e, Entry::Req(_) | Entry::CacheMiss { .. })).cloned().collect();
     if let Some(len) = keep {
         v.push(Entry::Truncate { len });
     }
