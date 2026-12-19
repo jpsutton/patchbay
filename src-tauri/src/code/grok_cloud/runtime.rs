@@ -122,7 +122,10 @@ async fn run(
                     continue;
                 }
                 if event.kind == "assistant" {
-                    job.reply.push_str(event.data["text"].as_str().unwrap_or_default());
+                    // Only used to trim a repeated final reply: a longer one just repeats in full.
+                    if job.reply.len() < 64 * 1024 {
+                        job.reply.push_str(event.data["text"].as_str().unwrap_or_default());
+                    }
                 }
                 apply_event(spec, &event);
                 if let Some(cursor) = event.id {

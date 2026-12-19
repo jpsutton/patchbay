@@ -32,3 +32,11 @@ Send plain text and wait for the turn to finish before sending a follow-up. Patc
 After saving the connection, start a local Patchbay session and ask it to delegate a bounded change. Review the destination and instructions in the desktop approval card. Keep the returned job ID for follow-ups in that session. The five tools are `cloud_agent_start`, `cloud_agent_status`, `cloud_agent_followup`, `cloud_agent_result` and `cloud_agent_cancel`. Each operation requires approval. Team workers, forked agents and unattended jobs cannot use them.
 
 The integration uses the [Cloud Agents v1 API](https://docs.grok.com/build/agents-window/cloud-agent/api/endpoints), currently in public beta. It is a separate connection from the local Grok Build CLI, Cursor CLI and Chat model providers.
+
+## API host
+
+The credential is sent only to `https://api.cursor.com` (the Cloud Agents API that serves Grok Build Cloud),
+over https, without redirects. A unit test pins this host. Provider commands cannot read, replace or delete the
+credential: provider ids are limited to existing providers or plain tokens without a dot, so they never name its keychain account.
+Output from the remote agent reaches the model inside an untrusted-data envelope and the cloud tools are withheld
+from forks and subagents.

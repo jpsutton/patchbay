@@ -261,6 +261,16 @@ pub fn keyring_delete(account: &str) -> Deleted {
     store().delete(&scoped(account))
 }
 
+/// Provider ids double as keychain accounts. Accept an existing provider or a plain token (letters, digits, `-`, `_`).
+/// The reserved accounts (`grok-cloud.connection`, `web-search.brave`) contain a dot, so no provider id can name them.
+pub fn check_provider_id(db: &Db, id: &str) -> anyhow::Result<()> {
+    let plain = !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    if plain || matches!(db.get_provider(id), Ok(Some(_))) {
+        return Ok(());
+    }
+    Err(anyhow::anyhow!("invalid provider id"))
+}
+
 const WEB_SEARCH_ACCOUNT: &str = "web-search.brave";
 const WEB_SEARCH_INLINE: &str = "web_search.inline_key";
 
@@ -2426,5 +2436,18 @@ mod anthropic_profile_tests {
         for shown in [format!("{cfg:?}"), format!("{:?}", r.provider), format!("{:?}", r.extras)] {
             assert!(!shown.contains(SENTINEL), "{shown}");
         }
+    }
+}
+
+#[cfg(test)]
+mod provider_id_tests {
+    use super::*;
+
+    #[test]
+    fn provider_id_cannot_name_another_secret() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        assert!(check_provider_id(&db, "grok-cloud.connection").is_err());
+        assert!(check_provider_id(&db, WEB_SEARCH_ACCOUNT).is_err());
+        assert!(check_provider_id(&db, &crate::db::new_id()).is_ok());
     }
 }

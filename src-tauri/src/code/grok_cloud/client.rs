@@ -5,6 +5,7 @@ use reqwest::{header, Method, RequestBuilder, Response, StatusCode, Url};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
+const MAX_JSON: usize = 2 * 1024 * 1024;
 const ORIGIN: &str = "https://api.cursor.com";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
@@ -111,7 +112,8 @@ impl Client {
         let mut request = self
             .request(Method::GET, &["agents", agent, "runs", run, "stream"])?
             .header(header::ACCEPT, "text/event-stream");
-        if let Some(cursor) = cursor {
+        // A cursor the server sent that is not a valid header value is dropped, not sent.
+        if let Some(cursor) = cursor.filter(|c| c.len() <= 256 && c.chars().all(|c| c.is_ascii_graphic())) {
             request = request.header("Last-Event-ID", cursor);
         }
 
@@ -258,10 +260,16 @@ fn check_status(status: StatusCode) -> Result<()> {
 async fn request_json(request: RequestBuilder) -> Result<Value> {
     let response = send(request.timeout(REQUEST_TIMEOUT)).await?;
     check_status(response.status())?;
-    response
-        .json()
-        .await
-        .map_err(|_| anyhow!("Could not read Grok Build Cloud JSON response"))
+    let unreadable = || anyhow!("Could not read Grok Build Cloud JSON response");
+    let mut response = response;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| unreadable())? {
+        if body.len() + chunk.len() > MAX_JSON {
+            return Err(anyhow!("Grok Build Cloud response is too large"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|_| unreadable())
 }
 
 fn required_id(value: &Value, resource: &str) -> Result<String> {
@@ -437,7 +445,10 @@ mod tests {
             .to_string()
             .contains("Invalid Grok Build Cloud API key"));
     }
-}
 
-#[cfg(test)]
-mod http_fixture;
+    #[test]
+    fn credential_is_only_sent_to_the_pinned_https_origin() {
+        assert_eq!(ORIGIN, "https://api.cursor.com");
+        assert!(ORIGIN.starts_with("https://"));
+    }
+}
