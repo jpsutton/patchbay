@@ -34,9 +34,12 @@ export function spokenText(markdown: string, opts: SpokenOptions = {}): string {
     .trim();
 }
 
-/** Spoken stand-in for a name with dots: no "." so `speechChunks` never cuts it. */
-const dotted = (name: string) => name.replace(/\./g, " dot ");
-const URL_RE = /https?:\/\/([^\s/?#)>\]]+)[^\s)>\]]*/g;
+/** Spoken stand-in for a name with dots: no "." and only non-breaking spaces, so `speechChunks` never cuts it. */
+const dotted = (name: string) => name.replace(/\./g, "\u00a0dot\u00a0");
+// Host and rest never end in sentence punctuation, so "...a/b. Then" keeps its period; ")" ends a URL.
+const URL_RE = /https?:\/\/([^\s/?#)>\]]*[^\s/?#)>\].,;:!?])(?:[^\s)>\]]*[^\s)>\].,;:!?])?/g;
+// Right before a hash: the word already says it is one, so only add "ending xxxx".
+const HASH_LEAD_RE = /\b(?:commit|sha\d*|hash|id)[\s:=]*$/i;
 const GUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
 const LEDGER_RE = /\b[a-z]{2,6}-\d{8}-(\d{1,3})\b/g;
 // Absolute or home paths with 3+ segments; relative paths with 3+ segments ending in an extension.
@@ -62,7 +65,11 @@ function shortenIdentifiers(s: string): string {
       return `file ${dotted(name)}`;
     })
     .replace(PR_RE, "pull request $1")
-    .replace(HASH_RE, (m) => `commit ending ${m.slice(-4)}`);
+    .replace(HASH_RE, (m, ...a) => {
+      const offset = a[a.length - 2] as number;
+      const whole = a[a.length - 1] as string;
+      return `${HASH_LEAD_RE.test(whole.slice(Math.max(0, offset - 12), offset)) ? "" : "commit "}ending ${m.slice(-4)}`;
+    });
 }
 
 function fence(lang: string, body: string): string {
@@ -112,7 +119,15 @@ export function speechChunks(text: string, max = 320, first = FIRST_CHUNK): stri
       out.push(piece);
       return;
     }
-    for (let i = 0; i < piece.length; i += max) out.push(piece.slice(i, i + max));
+    // Cut at a plain space when one is near; a replacement like "github dot com" has none.
+    let rest = piece;
+    while (rest.length > max) {
+      const sp = rest.lastIndexOf(" ", max);
+      const cut = sp > 0 ? sp : max;
+      out.push(rest.slice(0, cut).trim());
+      rest = rest.slice(cut).trim();
+    }
+    if (rest) out.push(rest);
   };
   let buf = "";
   for (const sentence of sentences) {

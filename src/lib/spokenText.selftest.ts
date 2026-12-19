@@ -145,10 +145,11 @@ console.log("spokenText.selftest: ok");
 // Identifier shortening (see shortenIdentifiers). Default on; `identifiersInFull` restores as-written.
 {
   const t = (s: string) => spokenText(s);
-  const eq = (got: string, want: string) => assert(got === want, `want ${JSON.stringify(want)} got ${JSON.stringify(got)}`);
+  // "dot" is joined with non-breaking spaces so chunking cannot cut it; compare as plain spaces.
+  const eq = (got: string, want: string) => assert(got.replace(/\u00a0/g, " ") === want, `want ${JSON.stringify(want)} got ${JSON.stringify(got)}`);
   eq(t("Fixed in 3a8872a3."), "Fixed in commit ending 72a3.");
   eq(t("Fixed in `b2605f2`."), "Fixed in commit ending 05f2.");
-  eq(t("sha 0123456789abcdef0123456789abcdef01234567 ok"), "sha commit ending 4567 ok");
+  eq(t("sha 0123456789abcdef0123456789abcdef01234567 ok"), "sha ending 4567 ok");
   eq(t("session 72de962b-7ffb-46f4-b2d7-57404adfc02f done"), "session an ID ending fc02f".replace("fc02f", "c02f") + " done");
   eq(t("see pb-20261219-14 and pb-20261219-05"), "see item 14 and item 5");
   eq(t("PR #772 merged, also (#44)"), "pull request 772 merged, also (pull request 44)");
@@ -172,10 +173,35 @@ console.log("spokenText.selftest: ok");
   const full = (s: string) => spokenText(s, { identifiersInFull: true });
   for (const raw of ["Fixed in 3a8872a3.", "pb-20261219-14", "#772", "/Users/x/ci-vm/config.json", "72de962b-7ffb-46f4-b2d7-57404adfc02f"]) eq(full(raw), raw);
   eq(full("see https://example.com/a/b"), "see https://example.com/a/b");
+  // sentence punctuation after a URL stays; no doubled lead word before a hash
+  eq(t("Open https://github.com/a/b. Then"), "Open github dot com. Then");
+  eq(t("Open https://github.com/a/b, then"), "Open github dot com, then");
+  eq(t("(see https://github.com/a/b) now"), "(see github dot com) now");
+  eq(t("Is it https://github.com/a/b? Yes"), "Is it github dot com? Yes");
+  eq(t("Visit https://github.com. Then"), "Visit github dot com. Then");
+  eq(t("commit 3a8872a3f1c2d4e5"), "commit ending d4e5");
+  eq(t("sha256:aabbccdd11223344"), "sha256:ending 3344");
+  eq(t("fixed 3a8872a3f1c2d4e5"), "fixed commit ending d4e5");
+  // linear on adversarial input
+  for (const adv of ["https://" + "a.".repeat(50_000), "https://a/" + "b.".repeat(50_000), "https://a/" + ".,;".repeat(33_000), "a".repeat(100_000) + "3"]) {
+    const t1 = Date.now();
+    t(adv);
+    assert(Date.now() - t1 < 1000, "url/hash regexes stay linear");
+  }
+  // chunking: a replacement is never cut, even with no sentence boundary near it
+  {
+    const noStop = `${"word ".repeat(60)}see https://github.com/a/b and src-tauri/src/mesh/node.rs ${"more ".repeat(60)}`;
+    for (const max of [40, 53, 61, 97, 320]) {
+      const cs = speechChunks(t(noStop), max);
+      const joined = cs.join(" ").replace(/\u00a0/g, " ");
+      assert(joined.includes("github dot com") && joined.includes("node dot rs"), "replacements survive");
+      assert(cs.every((c) => !/(^|\s)(github|node)$/.test(c) && !/^(dot|com|rs)(\s|$)/.test(c)), `no cut in a replacement at ${max}`);
+    }
+  }
   // chunking: a replacement is never cut, even in a long reply
   const long = `${"Filler sentence here. ".repeat(30)}Merged 3a8872a3 for pb-20261219-14 in src-tauri/src/mesh/node.rs.`;
   const chunks = speechChunks(t(long), 80);
   for (const want of ["commit ending 72a3", "item 14", "file node dot rs"]) {
-    assert(chunks.some((c) => c.includes(want)), `chunk holds "${want}" whole: ${JSON.stringify(chunks.slice(-3))}`);
+    assert(chunks.some((c) => c.replace(/\u00a0/g, " ").includes(want)), `chunk holds "${want}" whole: ${JSON.stringify(chunks.slice(-3))}`);
   }
 }
