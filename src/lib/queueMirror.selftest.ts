@@ -12,7 +12,6 @@
  * 3. A hard drop (!restore: user removal, MCP accept, pre-stop drain) removes everything
  *    listed — each of those having already told its sender.
  */
-// @ts-expect-error — node:fs has no types in this app config (types: [vite/client]); this
 // selftest runs under `node --experimental-strip-types`, not in the app bundle.
 import { readFileSync } from "node:fs";
 import { applyUnqueued, handBack } from "./queueMirror.ts";

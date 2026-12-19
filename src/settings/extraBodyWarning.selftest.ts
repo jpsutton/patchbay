@@ -5,7 +5,6 @@
  * The backend refuses credential-like key names on save (`ModelParams::validate`); this pins the warning the
  * user reads before typing, so a rewrite of the editor can't drop it unnoticed.
  */
-// @ts-expect-error node:fs is not part of the app tsconfig
 import { readFileSync } from "node:fs";
 
 function assert(ok: unknown, msg: string): asserts ok {

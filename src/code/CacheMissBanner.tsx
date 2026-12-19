@@ -1,6 +1,6 @@
-import { useEffect, useReducer } from "react";
+import { useEffect, useReducer, type MouseEvent } from "react";
 import type { CacheMiss } from "../lib/ipc";
-import { BANNER_START, MODEL_PICKER, SWITCH_UNAVAILABLE, bannerReducer, switchModelOutcome, type BannerState } from "./cacheMiss";
+import { BANNER_START, SWITCH_UNAVAILABLE, bannerReducer, openModelPicker, type BannerState } from "./cacheMiss";
 
 /** Non-blocking warning that the provider's prompt cache keeps missing: every turn is billed for the full prompt. */
 export function CacheMissBanner({ miss, initial = BANNER_START }: { miss: CacheMiss | null | undefined; initial?: BannerState }) {
@@ -10,20 +10,9 @@ export function CacheMissBanner({ miss, initial = BANNER_START }: { miss: CacheM
   }, [miss]);
   if (!miss || dismissed) return null;
   const what = [miss.provider, miss.model].filter(Boolean).join(" ");
-  const switchModel = () => {
-    const picker = document.querySelector<HTMLButtonElement | HTMLSelectElement>(MODEL_PICKER);
-    const outcome = switchModelOutcome(picker);
-    if (outcome !== "open") return dispatch({ type: "note", note: SWITCH_UNAVAILABLE[outcome] });
-    dispatch({ type: "note", note: null });
-    picker!.focus();
-    // The desktop picker is a button that toggles its own list; a native select opens through showPicker.
-    if (picker instanceof HTMLSelectElement) {
-      try {
-        picker.showPicker?.();
-      } catch {
-        // Not displayed (a closed sheet): the focus above is all that can be done.
-      }
-    } else if (picker!.getAttribute("aria-expanded") !== "true") picker!.click();
+  const switchModel = (e: MouseEvent<HTMLButtonElement>) => {
+    const outcome = openModelPicker(e.currentTarget);
+    dispatch({ type: "note", note: outcome === "open" ? null : SWITCH_UNAVAILABLE[outcome] });
   };
   const btn = "rounded border border-line px-2 py-0.5 text-muted hover:text-fg";
   return (

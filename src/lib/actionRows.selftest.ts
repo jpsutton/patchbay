@@ -7,7 +7,6 @@
  * the two message rows (chat reply, Code agent reply) still carry `action-row` and both buttons, and (3) that no
  * other hover-revealed row appears without `action-row` (or a keyboard way in) unnoticed.
  */
-// @ts-expect-error node:fs is not part of the app tsconfig
 import { readFileSync, readdirSync, statSync } from "node:fs";
 
 function assert(ok: unknown, msg: string): asserts ok {

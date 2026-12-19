@@ -147,7 +147,7 @@ export function ComposerFooterRow({ items, label }: { items: ReactNode[]; label:
     <div ref={rowRef} className="flex min-w-0 flex-1 items-center gap-1.5">
       {items.map((item, i) => (
         // `contents` keeps each control a direct flex item of the row; `hidden` takes a moved one out.
-        <div key={i} data-footer-item={i} className={moved.includes(i) ? "hidden" : "contents"}>
+        <div key={i} data-footer-item={i} data-footer-moved={moved.includes(i) || undefined} className={moved.includes(i) ? "hidden" : "contents"}>
           {item}
         </div>
       ))}

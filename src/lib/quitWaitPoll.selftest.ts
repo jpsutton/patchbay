@@ -7,7 +7,6 @@
  * poll forever. The wiring assertions pin the shipped component to this gate — the bug was
  * wiring, not arithmetic.
  */
-// @ts-expect-error — node:fs has no types in this app config (types: [vite/client]); this
 // selftest runs under `node --experimental-strip-types`, not in the app bundle.
 import { readFileSync } from "node:fs";
 import { shouldPollQuitWait } from "./quitWaitPoll.ts";
