@@ -290,6 +290,11 @@ async fn save_provider(state: &AppState, input: ProviderInput) -> CmdResult<Prov
         (db::ProviderKind::OpenaiResponses, db::AuthMode::ChatgptLogin) => db::AuthMode::ChatgptLogin,
         _ => db::AuthMode::ApiKey,
     };
+    // A caller-chosen id is also a keychain account: only an existing row or a plain token may be used, so it can never
+    // name another secret (the Grok Build Cloud credential, the search key).
+    if let Some(id) = input.id.as_deref() {
+        providers::check_provider_id(&state.db, id)?;
+    }
     let p = Provider {
         id: input.id.unwrap_or_else(new_id),
         name: input.name.trim().to_owned(),
@@ -410,6 +415,10 @@ async fn chatgpt_before_provider_delete(state: &AppState, id: &str) -> CmdResult
 }
 
 async fn delete_provider(state: &AppState, id: String) -> CmdResult<Option<String>> {
+    // The id is a keychain account: only a provider that exists may have its key deleted.
+    if state.db.get_provider(&id)?.is_none() {
+        return Err(CmdError("provider not found".into()));
+    }
     // Refused before anything is changed, so a sign-out never runs for a provider that stays.
     providers::check_no_sessions(&state.db, &id)?;
     // A ChatGPT sign-in ends on this computer first (marker, revoke, local delete); the row goes after.

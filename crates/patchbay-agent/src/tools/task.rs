@@ -17,7 +17,10 @@ use crate::store::Entry;
 const READ_ONLY: [&str; 5] = ["Read", "Glob", "Grep", "WebFetch", "WebSearch"];
 /// What a subagent never gets: it cannot ask the user, plan, track tasks for the main agent or
 /// start subagents of its own.
-const WITHHELD: [&str; 8] = ["Task", "SendMessage", "TaskStop", "TaskStatus", "TodoWrite", "ExitPlanMode", "AskUserQuestion", "KillShell"];
+const WITHHELD: [&str; 13] = [
+    "Task", "SendMessage", "TaskStop", "TaskStatus", "TodoWrite", "ExitPlanMode", "AskUserQuestion", "KillShell",
+    "cloud_agent_start", "cloud_agent_status", "cloud_agent_followup", "cloud_agent_result", "cloud_agent_cancel",
+];
 
 fn valid_name(n: &str) -> bool {
     !n.is_empty() && n.len() <= 40 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
