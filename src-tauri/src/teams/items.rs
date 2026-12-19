@@ -259,7 +259,7 @@ impl TeamsDb {
         let mut ids = std::collections::HashSet::new();
         for a in &brief.acceptance {
             let (aid, text) = (a.id.trim(), a.text.trim());
-            if aid.is_empty() || aid.len() > 64 || aid.chars().any(char::is_control) || text.is_empty() || text.len() > 2000 || a.check.len() > 2000 {
+            if aid.is_empty() || aid.len() > 64 || aid.chars().any(char::is_control) || text.is_empty() || text.len() > 2000 || a.check.len() > 2000 || !plain_text(text) || !plain_text(&a.check) || !plain_text(aid) {
                 bail!("acceptance needs a short id and text, text and check at most 2000 bytes");
             }
             if !ids.insert(aid) {
@@ -1054,19 +1054,23 @@ pub struct BriefInput {
     pub depends_on: Vec<DepInput>,
 }
 
-/// Repo-relative glob: no absolute path, drive, backslash, `..` component or control character.
+/// Repo-relative glob over a closed charset: no brace or class syntax (it could spell `/` or `..`),
+/// no negation, no `.git` (hooks run code), no dot-only component.
 fn check_allowed_path(p: &str) -> Result<()> {
     let bad = p.is_empty()
         || p.len() > 300
         || p.starts_with('/')
-        || p.contains('\\')
-        || p.chars().any(char::is_control)
-        || p.as_bytes().get(1) == Some(&b':')
-        || p.split('/').any(|c| c == "..");
+        || !p.chars().all(|c| c.is_ascii_alphanumeric() || "._-/*?".contains(c))
+        || p.split('/').any(|c| c.is_empty() && !p.ends_with('/') || c.chars().all(|d| d == '.') && !c.is_empty() || c.eq_ignore_ascii_case(".git"));
     if bad {
-        bail!("allowed path {p:?} must be a repo-relative glob (no leading /, drive, backslash or ..)");
+        bail!("allowed path {p:?} must be a repo-relative glob of letters, digits and . _ - / * ? (no .., .git or empty parts)");
     }
     Ok(())
+}
+
+/// Text a person will read in an approval card: no control or invisible formatting characters.
+fn plain_text(s: &str) -> bool {
+    !s.chars().any(|c| c.is_control() || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'))
 }
 
 /// Desktop window only (`api::refusal`): an agent that could write its own allowed paths could widen
@@ -1158,7 +1162,7 @@ mod tests {
     fn brief_set_rejects_bad_input_and_stores_nothing() {
         let (_d, t, team) = setup();
         let a = t.add_item(&team, None, "20261219", "a", "bug", "normal", "", None).unwrap();
-        for p in ["/etc/passwd", "../x", "a/../b", "C:/x", "a\\b", ""] {
+        for p in ["/etc/passwd", "../x", "a/../b", "C:/x", "a\\b", "", "{..,x}/y", "[/]etc", ".git/hooks/x", ".GIT/x", "!a", " a", "a/.../b", "a//b", "a\u{202e}b"] {
             assert!(t.set_brief(&team.id, &a.id, None, &brief(&[p], vec![])).is_err(), "{p:?}");
         }
         for d in [dep("item", &a.id, "done"), dep("item", "NOPE-1", "done"), dep("item", "x", "bogus"), dep("other", "x", "done"), dep("external", "has space", "merged")] {
