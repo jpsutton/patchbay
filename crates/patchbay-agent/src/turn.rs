@@ -355,7 +355,13 @@ fn watch_cache(session: &Session, mc: &ModelClient, head: u64, u: &Usage) -> Opt
     }
     let meta = w.meta(provider, &cfg.model);
     if meta.is_object() {
-        eprintln!("cache-miss warning: provider={provider} model={:?} input_tokens={} cached_tokens={}", cfg.model, u.input, u.cached_read);
+        session.store.append(&Entry::CacheMiss {
+            at: crate::cache::now_ms(),
+            provider: provider.into(),
+            model: cfg.model.clone(),
+            input: u.input,
+            cached: u.cached_read,
+        });
     }
     Some(meta)
 }
@@ -2064,6 +2070,46 @@ mod tests {
         fn settings(&self) -> crate::host::Settings {
             crate::host::Settings { repeat_call_limit: Some(2), ..Default::default() }
         }
+    }
+
+    /// The wiring from a finished request to the host: two misses at one head raise the `cacheMiss`
+    /// meta and log a diagnostics entry (numbers only), a format that reports no cache clears it.
+    #[tokio::test]
+    async fn watch_cache_raises_logs_and_clears_the_warning() {
+        use patchbay_llm::{Usage, WireFormat};
+        let client = |f: WireFormat| {
+            let cfg = patchbay_llm::Config::new(f, "http://localhost", "mock-model");
+            crate::host::ModelClient {
+                client: patchbay_llm::Client::new(cfg),
+                system_prefix: Vec::new(),
+                context_window: None,
+                auto_compact_percent: None,
+                auto_compact_cap: None,
+                plan_guarded: false, chatgpt: None, on_unauthorized: None,
+            }
+        };
+        let (a, b) = tokio::io::duplex(1024);
+        let (peer, _incoming) = crate::rpc::connect(a, b);
+        let id = format!("cachewatch-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+        let cwd = crate::test_dir::TestDir::new("cachewatch");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let host = Arc::new(RepeatHost { base_url: "http://localhost".into() });
+        let session = Session::new(id, cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
+        let miss = |input| Usage { input, cached_read: 0, ..Default::default() };
+        let anthropic = client(WireFormat::Anthropic);
+        assert!(watch_cache(&session, &anthropic, 1, &miss(5000)).is_none(), "cold start");
+        assert!(watch_cache(&session, &anthropic, 1, &miss(5100)).is_none(), "one miss");
+        let meta = watch_cache(&session, &anthropic, 1, &miss(5200)).expect("second miss raises it");
+        assert_eq!(meta["provider"], "Anthropic");
+        assert_eq!(meta["input"], 5200);
+        assert_eq!(meta["turns"].as_array().unwrap().len(), 3);
+        let logged: Vec<_> = session.store.load().into_iter().filter(|e| matches!(e, Entry::CacheMiss { .. })).collect();
+        assert!(matches!(&logged[..], [Entry::CacheMiss { input: 5200, cached: 0, model, .. }] if model == "mock-model"), "{logged:?}");
+        assert!(watch_cache(&session, &anthropic, 1, &miss(5300)).is_none(), "still tripped: nothing new to say");
+        let cleared = watch_cache(&session, &client(WireFormat::ChatCompletions), 1, &miss(5400));
+        assert_eq!(cleared, Some(Value::Null), "an unwatched format clears the warning");
+        assert_eq!(session.store.load().iter().filter(|e| matches!(e, Entry::CacheMiss { .. })).count(), 1, "clearing logs nothing");
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 
     /// One turn in which the model answers with three identical Write calls in a single reply, then
