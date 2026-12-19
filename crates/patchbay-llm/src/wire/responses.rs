@@ -319,6 +319,7 @@ fn debug_usage() -> bool {
 pub(crate) struct UsageLog {
     enabled: bool,
     key: Option<String>,
+    head: Option<String>,
     prefix: Option<String>,
     full: Option<String>,
     items: Option<usize>,
@@ -344,6 +345,7 @@ impl UsageLog {
         Self {
             enabled: true,
             key: body.get("prompt_cache_key").and_then(Value::as_str).map(hash12),
+            head: Some(hash12(&material(body, 0))),
             prefix: Some(hash12(&prefix_material(body))),
             full: Some(hash12(&full_material(body))),
             items: input.map(Vec::len),
@@ -435,9 +437,10 @@ pub(crate) fn usage_log_line(u: &Value, log: &UsageLog) -> Option<String> {
         ),
     };
     Some(format!(
-        "usage: seq={} prompt_cache_key_hash={} prefix_hash={} full_hash={} items={} item_hashes={} input_tokens={} output_tokens={} total_tokens={} {details}",
+        "usage: seq={} prompt_cache_key_hash={} head_hash={} prefix_hash={} full_hash={} items={} item_hashes={} input_tokens={} output_tokens={} total_tokens={} {details}",
         next_seq(),
         log.key.as_deref().unwrap_or("absent"),
+        log.head.as_deref().unwrap_or("absent"),
         log.prefix.as_deref().unwrap_or("absent"),
         log.full.as_deref().unwrap_or("absent"),
         log.items.map_or_else(|| "absent".to_owned(), |n| n.to_string()),
@@ -569,6 +572,15 @@ mod tests {
         assert_eq!(UsageLog::hashed(&base).prefix, UsageLog::hashed(&same_prefix).prefix, "the trailing message is not prefix");
         assert_ne!(UsageLog::hashed(&base).prefix, UsageLog::hashed(&request_body("other system", tools.clone(), "hi")).prefix);
         assert_ne!(UsageLog::hashed(&base).prefix, UsageLog::hashed(&request_body("sys", json!([{"type": "function", "name": "cat"}]), "hi")).prefix);
+    }
+
+    #[test]
+    fn the_head_hash_covers_model_instructions_and_tools_but_not_input() {
+        let tools = json!([{"type": "function", "name": "ls"}]);
+        let h = |i: &str, t: Value, u: &str| UsageLog::hashed(&request_body(i, t, u)).head;
+        assert_eq!(h("sys", tools.clone(), "a"), h("sys", tools.clone(), "b"));
+        assert_ne!(h("sys", tools.clone(), "a"), h("other", tools.clone(), "a"));
+        assert_ne!(h("sys", tools, "a"), h("sys", json!([]), "a"));
     }
 
     #[test]
