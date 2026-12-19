@@ -260,7 +260,7 @@ impl Job {
         };
         (self.agent, self.run) = match response {
             Ok(ids) => ids,
-            Err(error) if client::rejected(&error) => {
+            Err(error) if client::not_dispatched(&error) => {
                 self.submitting = false;
                 self.save(db)?;
                 return Err(error);
