@@ -345,7 +345,8 @@ fn watch_cache(session: &Session, mc: &ModelClient, head: u64, u: &Usage) -> Opt
     let provider = match cfg.format {
         WireFormat::Anthropic => "Anthropic",
         WireFormat::Responses => "OpenAI Responses",
-        _ => return None,
+        // Not watched (an earlier model may have raised the warning): clear it.
+        _ => return Some(Value::Null),
     };
     let ttl = cfg.cache_ttl_secs().unwrap_or(crate::cachewatch::DEFAULT_TTL_SECS);
     let mut w = session.cache_watch.lock().unwrap();
@@ -354,7 +355,7 @@ fn watch_cache(session: &Session, mc: &ModelClient, head: u64, u: &Usage) -> Opt
     }
     let meta = w.meta(provider, &cfg.model);
     if meta.is_object() {
-        eprintln!("cache-miss warning: provider={provider} model={} input_tokens={} cached_tokens={}", cfg.model, u.input, u.cached_read);
+        eprintln!("cache-miss warning: provider={provider} model={:?} input_tokens={} cached_tokens={}", cfg.model, u.input, u.cached_read);
     }
     Some(meta)
 }

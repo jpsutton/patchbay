@@ -75,7 +75,9 @@ pub struct CodeUsageState {
     /// The model the provider served the last reply with, when not the one asked for.
     pub served_model: Option<String>,
     pub fallback: Option<patchbay_llm::FallbackInfo>,
-    /// Set while the agent reports that the prompt cache keeps missing (see `cachewatch.rs`).
+    /// Set while the agent reports that the prompt cache keeps missing (see `cachewatch.rs`). Not
+    /// saved or synced: a restarted agent starts clean, and a peer's copy would skip `from_meta`'s cleanup.
+    #[serde(skip)]
     pub cache_miss: Option<CacheMiss>,
     /// This process reports totals through Grok's status line, so per-turn usage would double
     /// count.
