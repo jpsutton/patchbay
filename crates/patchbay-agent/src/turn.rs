@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use patchbay_llm::{Event, Message, Part, Request, Role, StopReason, SystemBlock, ToolCall, ToolResult};
+use patchbay_llm::{Event, Message, Part, Request, Role, StopReason, SystemBlock, ToolCall, ToolResult, Usage};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -337,6 +337,28 @@ pub(crate) async fn build_request(
     (registry, request)
 }
 
+/// Feed the cache-miss detector. Only formats that report cached tokens (Anthropic, Responses) are
+/// watched. Returns the `cacheMiss` meta to send when the warning was raised or cleared.
+fn watch_cache(session: &Session, mc: &ModelClient, head: u64, u: &Usage) -> Option<Value> {
+    use patchbay_llm::WireFormat;
+    let cfg = &mc.client.config;
+    let provider = match cfg.format {
+        WireFormat::Anthropic => "Anthropic",
+        WireFormat::Responses => "OpenAI Responses",
+        _ => return None,
+    };
+    let ttl = cfg.cache_ttl_secs().unwrap_or(crate::cachewatch::DEFAULT_TTL_SECS);
+    let mut w = session.cache_watch.lock().unwrap();
+    if !w.observe(head, crate::cache::now_ms(), ttl, u) {
+        return None;
+    }
+    let meta = w.meta(provider, &cfg.model);
+    if meta.is_object() {
+        eprintln!("cache-miss warning: provider={provider} model={} input_tokens={} cached_tokens={}", cfg.model, u.input, u.cached_read);
+    }
+    Some(meta)
+}
+
 /// `/compact [focus]`: the user asked for a summary instead of a reply.
 fn compact_command(parts: &[Part]) -> Option<String> {
     let [Part::Text(t)] = parts else { return None };
@@ -572,6 +594,7 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
             messages.push(Message::user(prompt::reminder(&note)));
         }
         let (registry, request) = build_request(&session, &mc, &model_id, mode, messages).await;
+        let head = crate::cachewatch::head_hash(&model_id, &request);
 
         let mut streamed = String::new();
         let mut timer = ReqTimer::start();
@@ -655,6 +678,9 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
             // No clock (a model with no known cache lifetime): say so with null, so the host drops
             // a clock it kept from an earlier process or model.
             update["_meta"]["cache"] = session.cache.lock().unwrap().meta().unwrap_or(Value::Null);
+            if let Some(meta) = watch_cache(&session, &mc, head, &u) {
+                update["_meta"]["cacheMiss"] = meta;
+            }
             session.update(update);
         }
         if response.stop == StopReason::Refusal {

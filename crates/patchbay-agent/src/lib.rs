@@ -7,6 +7,7 @@
 
 mod agent;
 mod cache;
+mod cachewatch;
 mod compact;
 mod extract;
 mod goal;
