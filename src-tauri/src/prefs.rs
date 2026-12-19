@@ -94,6 +94,9 @@ pub struct Preferences {
     /// Model ref that rewrites each reply for the ear before it is spoken (file names, code and
     /// numbers read naturally). Empty means off: the reply is cleaned up with local rules only.
     pub read_aloud_rewrite_model: String,
+    /// Read guids, commit hashes, ledger ids, PR numbers, paths and URLs as written. Off: they are
+    /// shortened (`spokenText.ts`).
+    pub read_aloud_identifiers_full: bool,
 
     // ---- Code agents ----
     /// Agent for new Code sessions: an `AgentKind` id (patchbay, grok, claude-code, opencode, cursor, kilo).
@@ -273,6 +276,7 @@ impl Default for Preferences {
             read_aloud_server_provider_id: String::new(),
             read_aloud_server_sample_rate: 24_000,
             read_aloud_rewrite_model: String::new(),
+            read_aloud_identifiers_full: false,
             default_agent: "patchbay".into(),
             agent_paths: Default::default(),
             agent_providers: Default::default(),
@@ -478,6 +482,7 @@ mod tests {
         assert_eq!(p.icon_size, "medium");
         assert_eq!(p.read_aloud_engine, "auto");
         assert!(!p.read_aloud_listen);
+        assert!(!p.read_aloud_identifiers_full);
         assert!(!p.dictation_auto_send, "dictation leaves the transcript to check by default");
         let on: Preferences = serde_json::from_str(r#"{"dictationAutoSend":true}"#).unwrap();
         assert!(on.dictation_auto_send);

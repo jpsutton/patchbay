@@ -67,6 +67,21 @@ try {
   assert.equal(speech.speakingNow(), null);
   assert.equal(speaks.length, 2, "native failure never silently falls back");
 
+  // Identifiers are shortened on the Android (remote) path; the pref restores them.
+  listError = null;
+  const idsReply = "Fixed in 3a8872a3 for pb-20261219-14.";
+  const before = speaks.length;
+  const ids = speech.speakText(idsReply, "ids");
+  await turn();
+  assert.equal(speaks[before].text, "Fixed in commit ending 72a3 for item 14.");
+  speech.stopSpeech(); await ids;
+  prefs.readAloudIdentifiersFull = true;
+  const idsFull = speech.speakText(idsReply, "ids-full");
+  await turn();
+  assert.equal(speaks[before + 1].text, idsReply);
+  speech.stopSpeech(); await idsFull;
+  prefs.readAloudIdentifiersFull = false;
+
   // Explicit Built-in remains usable even with a broken Android engine.
   const sources = [];
   const rates = [];
