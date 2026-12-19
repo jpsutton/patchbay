@@ -142,6 +142,9 @@ pub fn board(
     };
     // git runs after the read transaction is closed, so a slow checkout never pins the WAL snapshot.
     for (t, (cwd, r)) in teams.iter_mut().zip(&bases) {
+        if t.get("error").is_some() {
+            continue;
+        }
         t["base"]["commit"] = json!(base_of(cwd, r));
     }
     let scope = json!({"team_id": scope_team});
@@ -191,15 +194,28 @@ fn build(c: &Connection, team: Option<&str>, library: &dyn Fn(&str) -> Option<St
     let (mut teams, mut bases) = (Vec::new(), Vec::new());
     for r in rows {
         let (id, slug, prefix, pr_base, cwd, archived, seats_json) = r?;
-        let seats_json = seats_json.ok_or_else(|| anyhow!("team {id} has no template"))?;
-        let seats: Vec<Seat> = serde_json::from_str(&seats_json).map_err(|e| anyhow!("seats of {id}: {e}"))?;
-        let seats = seats_of(c, &id, &seats, &roles, library)?;
-        let items = items_of(c, &id)?;
-        bases.push((cwd, pr_base.clone()));
-        teams.push(json!({
-            "team_id": id, "slug": slug, "id_prefix": prefix, "archived": archived.is_some(),
-            "base": {"ref": pr_base, "commit": null}, "seats": seats, "items": items,
-        }));
+        // One malformed team or row must not take the whole board down: it reports an error of its own.
+        let one = || -> Result<Value> {
+            let seats_json = seats_json.ok_or_else(|| anyhow!("team {id} has no template"))?;
+            let seats: Vec<Seat> = serde_json::from_str(&seats_json).map_err(|e| anyhow!("seats of {id}: {e}"))?;
+            let seats = seats_of(c, &id, &seats, &roles, library)?;
+            let items = items_of(c, &id)?;
+            Ok(json!({
+                "team_id": id, "slug": slug, "id_prefix": prefix, "archived": archived.is_some(),
+                "base": {"ref": pr_base, "commit": null}, "seats": seats, "items": items,
+            }))
+        };
+        match one() {
+            Ok(t) => {
+                bases.push((cwd, pr_base.clone()));
+                teams.push(t);
+            }
+            Err(e) => {
+                tracing::warn!("teams board: team {id}: {e:#}");
+                bases.push((String::new(), String::new()));
+                teams.push(json!({"team_id": id, "slug": slug, "error": "team_snapshot_failed"}));
+            }
+        }
     }
     if team.is_some() && teams.is_empty() {
         return Ok(None);
@@ -314,13 +330,13 @@ fn items_of(c: &Connection, team_id: &str) -> Result<Vec<Value>> {
         let key = if kind == "external" { "ref" } else { "item_id" };
         deps.entry(id).or_default().push(json!({"kind": kind, key: target, "condition": condition}));
     }
-    let mut st = c.prepare("SELECT id, title, type, severity, status, lane FROM items WHERE team_id = ?1 ORDER BY id")?;
+    let mut st = c.prepare("SELECT id, title, type, severity, status, lane, plan FROM items WHERE team_id = ?1 ORDER BY id")?;
     let rows = st.query_map([team_id], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, Option<String>>(5)?))
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, Option<String>>(5)?, r.get::<_, String>(6)?))
     })?;
     let mut out = Vec::new();
     for r in rows {
-        let (id, title, kind, severity, status, lane) = r?;
+        let (id, title, kind, severity, status, lane, plan) = r?;
         let depends_on = deps.remove(&id).unwrap_or_default();
         let (brief, brief_rev) = match briefs.get(&id).map(|(a, p)| checked_brief(a, p)) {
             Some(Some((acceptance, paths))) => {
@@ -331,11 +347,13 @@ fn items_of(c: &Connection, team_id: &str) -> Result<Vec<Value>> {
             Some(None) => (Value::Null, json!("invalid")),
             None => (Value::Null, Value::Null),
         };
-        let item_revision = rev("pb.item.v1", &json!({"item_id": id, "title": title, "type": kind, "lane": lane, "brief_revision": brief_rev, "depends_on": depends_on}));
+        let item_revision = rev("pb.item.v1", &json!({"team_id": team_id, "item_id": id, "title": title, "type": kind, "lane": lane, "brief_revision": brief_rev, "depends_on": depends_on}));
         let (count, user) = decisions.get(&id).copied().unwrap_or_default();
         let awaiting = if count == 0 { Value::Null } else { json!(if user { "user" } else { "advisor" }) };
         out.push(json!({
-            "item_id": id, "item_revision": item_revision, "title": title, "type": kind, "severity": severity,
+            "item_id": id, "item_revision": item_revision,
+            // Outside `item_revision` (the plan text may hold secrets: only its hash leaves), so a plan rewritten after approval is visible.
+            "plan_hash": sha("pb.plan.v1", &plan), "title": title, "type": kind, "severity": severity,
             "status": status, "lane": lane, "dispatched": dispatched.contains(&id),
             // No merge evidence exists yet: fail closed (plan Q7).
             "landed": false,
@@ -494,6 +512,55 @@ mod tests {
         let ok = get(&d);
         typed(&ok);
         assert_eq!(ok.body["db_version"].as_i64(), Some(14));
+    }
+
+    #[test]
+    fn plan_hash_is_a_separate_field_and_never_the_plan() {
+        let (d, t, team) = setup();
+        let a = t.add_item(&team, None, "20261219", "a", "bug", "normal", "SECRET plan", None).unwrap();
+        let read = |d: &Path| get(d).body["teams"][0]["items"][0].clone();
+        let (i0, h0) = (read(&d), sha("pb.plan.v1", "SECRET plan"));
+        assert_eq!(i0["plan_hash"], json!(h0));
+        assert!(!serde_json::to_string(&get(&d).body).unwrap().contains("SECRET"));
+        sql(&d, &format!("UPDATE items SET plan='rewritten' WHERE id='{}'", a.id));
+        let i1 = read(&d);
+        assert_ne!(i1["plan_hash"], i0["plan_hash"], "a rewritten plan shows");
+        assert_eq!(i1["item_revision"], i0["item_revision"], "item_revision stays plan-free");
+    }
+
+    #[test]
+    fn one_broken_team_reports_its_own_error_not_a_500() {
+        let (d, t, team) = setup();
+        let other = t
+            .create_team(NewTeam {
+                template_id: "builtin-triage-desk".into(),
+                slug: "other".into(),
+                cwd: d.join("proj").to_string_lossy().into_owned(),
+                id_prefix: Some("OT".into()),
+                pr_base: None,
+                worktree_root: None,
+                project_rules: None,
+                export_dir: None,
+            })
+            .unwrap();
+        sql(&d, &format!("PRAGMA foreign_keys=OFF; UPDATE teams SET template_id='gone' WHERE id='{}'", other.id));
+        let r = get(&d);
+        assert_eq!(r.status, 200);
+        let by = |id: &str| r.body["teams"].as_array().unwrap().iter().find(|t| t["team_id"] == id).unwrap().clone();
+        assert_eq!(by(&other.id)["error"], "team_snapshot_failed");
+        assert!(by(&team.id)["seats"].is_array(), "the healthy team is served");
+    }
+
+    #[test]
+    fn a_wal_mode_db_reads_and_is_left_unchanged() {
+        let (d, t, team) = setup();
+        t.add_item(&team, None, "20261219", "a", "bug", "normal", "", None).unwrap();
+        drop(t);
+        Connection::open(d.join("teams.db")).unwrap().pragma_update(None, "journal_mode", "WAL").unwrap();
+        let main = std::fs::read(d.join("teams.db")).unwrap();
+        let r = get(&d);
+        assert_eq!((r.status, r.body["teams"][0]["items"].as_array().map(Vec::len)), (200, Some(1)));
+        assert_eq!(std::fs::read(d.join("teams.db")).unwrap(), main, "the main file is untouched");
     }
 
     #[test]
@@ -666,6 +733,7 @@ mod tests {
         let item = &b["teams"][0]["items"][0];
         assert_eq!(item["brief"]["brief_revision"], fx["brief_revision"]);
         assert_eq!(item["item_revision"], fx["item_revision"]);
+        assert_eq!(item["plan_hash"], fx["plan_hash_of_empty_plan"]);
         assert_eq!(b["teams"][0]["seats"][0]["role_hash"], fx["role_hash"]);
         assert_eq!(b["board_revision"], fx["board_revision"]);
     }

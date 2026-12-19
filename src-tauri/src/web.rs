@@ -1072,7 +1072,14 @@ mod tests {
             assert_eq!(send(&app, "GET", "/api/v1/sessions", "", None).await.0, StatusCode::UNAUTHORIZED);
             assert_eq!(send(&app, "GET", "/api/v1/sessions", "", Some("sharedtoken")).await.0, StatusCode::OK);
             assert_eq!(send(&app, "GET", "/api/v1/teams/board", "", None).await.0, StatusCode::UNAUTHORIZED);
-            assert_eq!(send(&app, "GET", "/api/v1/teams/board", "", Some("sharedtoken")).await.0, StatusCode::OK);
+            // The test router records no peer address: the loopback rule fails closed. The live accept
+            // loop adds it (`ConnectInfo`), shown here with a loopback and a LAN peer.
+            assert_eq!(send(&app, "GET", "/api/v1/teams/board", "", Some("sharedtoken")).await.0, StatusCode::FORBIDDEN);
+            for (peer, want) in [("127.0.0.1:9", StatusCode::OK), ("192.168.1.9:9", StatusCode::FORBIDDEN)] {
+                let mut r = axum::http::Request::builder().uri("/api/v1/teams/board").header(header::AUTHORIZATION, "Bearer sharedtoken").body(Body::empty()).unwrap();
+                r.extensions_mut().insert(axum::extract::ConnectInfo(peer.parse::<std::net::SocketAddr>().unwrap()));
+                assert_eq!(app.clone().oneshot(r).await.unwrap().status(), want, "{peer}");
+            }
             let pair = send(&app, "POST", "/pair/claim", "{}", None).await.0;
             assert_eq!(pair != StatusCode::NOT_FOUND && pair != StatusCode::METHOD_NOT_ALLOWED, with_devices);
         }
