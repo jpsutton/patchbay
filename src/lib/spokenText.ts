@@ -40,8 +40,8 @@ const URL_RE = /https?:\/\/([^\s/?#)>\]]+)[^\s)>\]]*/g;
 const GUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
 const LEDGER_RE = /\b[a-z]{2,6}-\d{8}-(\d{1,3})\b/g;
 // Absolute or home paths with 3+ segments; relative paths with 3+ segments ending in an extension.
-const PATH_RE = /(?<![\w./:@-])(?:(?:~|\.{1,2})?\/[\w.@+-]+(?:\/[\w.@+-]+){2,}|[\w.@+-]+(?:\/[\w.@+-]+){2,}\.[A-Za-z0-9]{1,8})(?![\w/])/g;
-const PR_RE = /(?<![\w&/#])#(\d{2,6})\b/g;
+const PATH_RE = /(?<![\w./:@+-])(?:(?:~|\.{1,2})?\/[\w.@+-]+(?:\/[\w.@+-]+){2,}|[\w.@+-]+(?:\/[\w.@+-]+){2,}\.[A-Za-z0-9]{1,8})(?![\w/])/g;
+const PR_RE = /(?:\bPR\s*)?(?<![\w&/#])#(\d{2,6})\b/g;
 // 7-40 hex digits holding a digit and a letter, so "deadbeef", "1234567" and "decade" stay words/numbers.
 // Not touching - or . on the left (dates, versions, ids) or - on the right.
 const HASH_RE = /(?<![\w.\-/])(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}(?![\w-])/gi;
@@ -54,7 +54,7 @@ const HASH_RE = /(?<![\w.\-/])(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}(?!
  */
 function shortenIdentifiers(s: string): string {
   return s
-    .replace(URL_RE, (_m, host: string) => dotted(host.replace(/^www\./, "").replace(/:\d+$/, "")))
+    .replace(URL_RE, (_m, host: string) => dotted(host.replace(/^[^@]*@/, "").replace(/^www\./, "").replace(/:\d+$/, "")))
     .replace(GUID_RE, (m) => `an ID ending ${m.slice(-4)}`)
     .replace(LEDGER_RE, (_m, n: string) => `item ${Number(n)}`)
     .replace(PATH_RE, (m) => {
