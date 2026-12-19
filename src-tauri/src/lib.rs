@@ -76,7 +76,7 @@ use crate::db::{
 };
 use crate::mesh::Mesh;
 use crate::roles::{apply_session_role, delete_library_role, list_library_roles, restart_session_with_role, save_library_role, set_session_role};
-use crate::teams::{team_board, team_decision_answer, team_restart_member, delete_role, delete_template, save_role, save_template, team_session_roles, create_team, list_roles, list_team_templates, list_teams, team_archive, team_attach, team_detach, team_detail};
+use crate::teams::{team_board, team_decision_answer, team_item_brief_set, team_restart_member, delete_role, delete_template, save_role, save_template, team_session_roles, create_team, list_roles, list_team_templates, list_teams, team_archive, team_attach, team_detach, team_detail};
 use crate::terminal::{TermEvent, TerminalManager};
 
 /// Everything commands share. Cheap to clone (all handles), so the mesh's request handler and

@@ -45,7 +45,7 @@ pub(crate) static REFRESH_PROMPTS: std::sync::Mutex<Vec<(String, String)>> = std
 pub fn dispatch_prompts() -> Vec<(String, String)> {
     dispatch::FAKE_PROMPTS.lock().unwrap().clone()
 }
-pub(crate) use items::{team_board, team_decision_answer};
+pub(crate) use items::{team_board, team_decision_answer, team_item_brief_set};
 pub use items::{call_tool, is_member, is_tool, refuse_create_if_team_member, tool_defs};
 #[cfg(test)]
 pub(crate) use items::TOOLS as TOOLS_FOR_TESTS;
@@ -129,7 +129,7 @@ CREATE TABLE IF NOT EXISTS session_process_facts (
 "#, r#"
 -- A team role may point at a standalone library role (role_library in patchbay.sqlite); NULL: stored
 -- instructions. Idempotent ADD COLUMN via ensure_column.
-"#];
+"#, items::BRIEF_MIGRATION];
 
 /// Per-step side effects for migrations whose SQL is intentionally empty (idempotent ALTER).
 /// Index must match [`MIGRATIONS`].
@@ -2166,6 +2166,8 @@ mod tests {
             ("decisions", &["team_id", "id", "item_id", "question", "options_json", "recommendation", "class", "opened_by", "advisor_verdict", "advisor_choice", "advisor_text", "user_answer", "status", "created_at", "resolved_at"]),
             ("dispatches", &["id", "team_id", "item_id", "seat", "desk_session", "session_id", "base_commit", "at", "worktree_path"]),
             ("session_process_facts", &["session_id", "launched_as_worker"]),
+            ("item_briefs", &["team_id", "item_id", "acceptance_json", "allowed_paths_json"]),
+            ("item_deps", &["team_id", "item_id", "kind", "target", "condition"]),
         ];
         for (table, columns) in expected {
             let actual = table_columns(conn, table);

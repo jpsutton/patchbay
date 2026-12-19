@@ -24,6 +24,26 @@ pub const DONE_REQUIRES_CLEAN_WORKTREE: &str =
 pub const DONE_REQUIRES_COMMITS_AHEAD: &str =
     "Cannot mark item done: branch has no new commits ahead of base branch. Worker must commit changes.";
 
+/// Desk-shift brief storage (pb-20261212-12 slice 1). Written only by the Desktop-only
+/// `team_item_brief_set`; no agent tool touches these tables.
+pub const BRIEF_MIGRATION: &str = r#"
+CREATE TABLE IF NOT EXISTS item_briefs (
+    team_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    acceptance_json TEXT NOT NULL,
+    allowed_paths_json TEXT NOT NULL,
+    PRIMARY KEY (team_id, item_id)
+);
+CREATE TABLE IF NOT EXISTS item_deps (
+    team_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    target TEXT NOT NULL,
+    condition TEXT NOT NULL,
+    PRIMARY KEY (team_id, item_id, kind, target, condition)
+);
+"#;
+
 pub const MIGRATION: &str = r#"
 CREATE TABLE IF NOT EXISTS items (
     team_id TEXT NOT NULL REFERENCES teams(id),
@@ -227,6 +247,68 @@ impl TeamsDb {
                 |r| r.get::<_, i64>(0),
             )?
             > 0)
+    }
+
+    /// Replace an item's acceptance, allowed paths and dependency edges wholesale. Validated here,
+    /// fail closed: nothing is stored unless every part is well formed.
+    pub fn set_brief(&self, team_id: &str, id: &str, actor: Option<&str>, brief: &BriefInput) -> Result<()> {
+        self.item(team_id, id)?;
+        if brief.acceptance.len() > 50 || brief.allowed_paths.len() > 100 || brief.depends_on.len() > 50 {
+            bail!("brief too large: at most 50 acceptance checks, 100 paths, 50 dependencies");
+        }
+        let mut ids = std::collections::HashSet::new();
+        for a in &brief.acceptance {
+            let (aid, text) = (a.id.trim(), a.text.trim());
+            if aid.is_empty() || aid.len() > 64 || aid.chars().any(char::is_control) || text.is_empty() || text.len() > 2000 || a.check.len() > 2000 || !plain_text(text) || !plain_text(&a.check) || !plain_text(aid) {
+                bail!("acceptance needs a short id and text, text and check at most 2000 bytes");
+            }
+            if !ids.insert(aid) {
+                bail!("duplicate acceptance id {aid}");
+            }
+        }
+        for p in &brief.allowed_paths {
+            check_allowed_path(p)?;
+        }
+        let mut deps = std::collections::BTreeSet::new();
+        for d in &brief.depends_on {
+            if !matches!(d.condition.as_str(), "reviewed" | "done" | "merged") {
+                bail!("dependency condition must be reviewed, done or merged");
+            }
+            match d.kind.as_str() {
+                "item" => {
+                    if d.target == id {
+                        bail!("{id} cannot depend on itself");
+                    }
+                    self.item(team_id, &d.target).map_err(|_| anyhow!("dependency {} is not an item on this team", d.target))?;
+                }
+                // Opaque to A0; package G validates and resolves it.
+                "external" => {
+                    if d.target.is_empty() || d.target.len() > 200 || d.target.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                        bail!("an external ref is non-empty text with no whitespace");
+                    }
+                }
+                _ => bail!("dependency kind must be item or external"),
+            }
+            deps.insert((d.kind.as_str(), d.target.as_str(), d.condition.as_str()));
+        }
+        let acceptance: Vec<Value> = brief.acceptance.iter().map(|a| json!({"id": a.id.trim(), "text": a.text.trim(), "check": a.check})).collect();
+        let tx = self.0.unchecked_transaction()?;
+        self.0.execute(
+            "INSERT INTO item_briefs(team_id, item_id, acceptance_json, allowed_paths_json) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(team_id, item_id) DO UPDATE SET acceptance_json = ?3, allowed_paths_json = ?4",
+            params![team_id, id, serde_json::to_string(&acceptance)?, serde_json::to_string(&brief.allowed_paths)?],
+        )?;
+        self.0.execute("DELETE FROM item_deps WHERE team_id = ?1 AND item_id = ?2", params![team_id, id])?;
+        for (kind, target, condition) in &deps {
+            self.0.execute(
+                "INSERT INTO item_deps(team_id, item_id, kind, target, condition) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![team_id, id, kind, target, condition],
+            )?;
+        }
+        // Counts only: the event log is visible to agents and the criteria are authority-bearing.
+        self.event(team_id, id, actor, "brief", &format!("brief set: {} checks, {} paths, {} dependencies", acceptance.len(), brief.allowed_paths.len(), deps.len()))?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Change named fields of an item; every change leaves an event. `patch` is a JSON object.
@@ -947,6 +1029,58 @@ fn fence_send(tdb: &TeamsDb, c: &Caller, target: &str) -> Result<()> {
 
 // ---------------- commands for the UI ----------------
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AcceptanceInput {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub check: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DepInput {
+    pub kind: String,
+    pub target: String,
+    pub condition: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BriefInput {
+    pub acceptance: Vec<AcceptanceInput>,
+    pub allowed_paths: Vec<String>,
+    pub depends_on: Vec<DepInput>,
+}
+
+/// Repo-relative glob over a closed charset: no brace or class syntax (it could spell `/` or `..`),
+/// no negation, no `.git` (hooks run code), no dot-only component.
+fn check_allowed_path(p: &str) -> Result<()> {
+    let bad = p.is_empty()
+        || p.len() > 300
+        || p.starts_with('/')
+        || !p.chars().all(|c| c.is_ascii_alphanumeric() || "._-/*?".contains(c))
+        || p.split('/').any(|c| c.is_empty() && !p.ends_with('/') || c.chars().all(|d| d == '.') && !c.is_empty() || c.eq_ignore_ascii_case(".git"));
+    if bad {
+        bail!("allowed path {p:?} must be a repo-relative glob of letters, digits and . _ - / * ? (no .., .git or empty parts)");
+    }
+    Ok(())
+}
+
+/// Text a person will read in an approval card: no control or invisible formatting characters.
+fn plain_text(s: &str) -> bool {
+    !s.chars().any(|c| c.is_control() || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'))
+}
+
+/// Desktop window only (`api::refusal`): an agent that could write its own allowed paths could widen
+/// its own authority.
+pub(crate) async fn team_item_brief_set(state: &AppState, team_id: String, item_id: String, brief: BriefInput) -> CmdResult<()> {
+    let tdb = open(state)?;
+    tdb.set_brief(&team_id, &item_id, None, &brief)?;
+    Ok(())
+}
+
 /// Items, decisions and recent events of a team, for the Teams page.
 pub(crate) async fn team_board(state: &AppState, team_id: String) -> CmdResult<Value> {
     let tdb = open(state)?;
@@ -994,6 +1128,52 @@ mod tests {
             })
             .unwrap();
         (d, t, team)
+    }
+
+    fn brief(paths: &[&str], deps: Vec<DepInput>) -> BriefInput {
+        BriefInput {
+            acceptance: vec![AcceptanceInput { id: "a1".into(), text: "works".into(), check: "cargo test".into() }],
+            allowed_paths: paths.iter().map(|p| p.to_string()).collect(),
+            depends_on: deps,
+        }
+    }
+
+    fn dep(kind: &str, target: &str, condition: &str) -> DepInput {
+        DepInput { kind: kind.into(), target: target.into(), condition: condition.into() }
+    }
+
+    #[test]
+    fn brief_set_stores_replaces_and_logs_counts_only() {
+        let (_d, t, team) = setup();
+        let a = t.add_item(&team, None, "20261219", "a", "bug", "normal", "", None).unwrap();
+        let b = t.add_item(&team, None, "20261219", "b", "bug", "normal", "", None).unwrap();
+        let deps = vec![dep("item", &b.id, "done"), dep("external", "hub:v1:patchbay/pb-1", "merged"), dep("item", &b.id, "done")];
+        t.set_brief(&team.id, &a.id, None, &brief(&["src-tauri/src/teams/**"], deps)).unwrap();
+        let n = |sql: &str| t.0.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(n("SELECT COUNT(*) FROM item_deps"), 2, "duplicate edge collapsed");
+        t.set_brief(&team.id, &a.id, None, &brief(&["docs/**"], vec![])).unwrap();
+        assert_eq!(n("SELECT COUNT(*) FROM item_deps"), 0, "set replaces");
+        assert_eq!(n("SELECT COUNT(*) FROM item_briefs"), 1);
+        let ev = t.item_events(&team.id, Some(&a.id), 10).unwrap();
+        assert!(ev.iter().any(|e| e.kind == "brief" && !e.text.contains("docs/**") && !e.text.contains("works")));
+    }
+
+    #[test]
+    fn brief_set_rejects_bad_input_and_stores_nothing() {
+        let (_d, t, team) = setup();
+        let a = t.add_item(&team, None, "20261219", "a", "bug", "normal", "", None).unwrap();
+        for p in ["/etc/passwd", "../x", "a/../b", "C:/x", "a\\b", "", "{..,x}/y", "[/]etc", ".git/hooks/x", ".GIT/x", "!a", " a", "a/.../b", "a//b", "a\u{202e}b"] {
+            assert!(t.set_brief(&team.id, &a.id, None, &brief(&[p], vec![])).is_err(), "{p:?}");
+        }
+        for d in [dep("item", &a.id, "done"), dep("item", "NOPE-1", "done"), dep("item", "x", "bogus"), dep("other", "x", "done"), dep("external", "has space", "merged")] {
+            assert!(t.set_brief(&team.id, &a.id, None, &brief(&["a/**"], vec![d])).is_err());
+        }
+        let mut dup = brief(&["a/**"], vec![]);
+        dup.acceptance.push(AcceptanceInput { id: "a1".into(), text: "again".into(), check: String::new() });
+        assert!(t.set_brief(&team.id, &a.id, None, &dup).is_err());
+        assert!(t.set_brief(&team.id, "NOPE-1", None, &brief(&["a/**"], vec![])).is_err());
+        let n: i64 = t.0.query_row("SELECT COUNT(*) FROM item_briefs", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
     }
 
     fn tiered() -> (crate::test_support::TestDir, TeamsDb, Team) {
