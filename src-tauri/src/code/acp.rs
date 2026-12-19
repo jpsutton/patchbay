@@ -318,7 +318,7 @@ pub struct UserMessage {
 }
 
 impl UserMessage {
-    fn event(&self, delivery: Delivery) -> CodeEvent {
+    pub(crate) fn event(&self, delivery: Delivery) -> CodeEvent {
         CodeEvent::UserPrompt {
             prompt_id: self.id.clone(),
             text: self.text.clone(),
@@ -1954,12 +1954,15 @@ impl UiClient {
 
     /// Show the card and wait until the user submits it. `None` when the agent process is gone, and
     /// at once, with nothing shown or kept, when the session is an unattended run.
-    async fn ask(&self, form: QuestionForm) -> Option<QuestionReply> {
+    async fn ask(&self, form: QuestionForm, local_only: bool) -> Option<QuestionReply> {
         if (self.unattended)() {
             self.block("question", serde_json::to_value(&form).unwrap_or(Value::Null));
             return None;
         }
-        let request_id = crate::db::new_id();
+        let mut request_id = crate::db::new_id();
+        if local_only {
+            request_id.insert_str(0, "cloud-local-");
+        }
         let (tx, rx) = oneshot::channel();
         self.questions
             .lock()
@@ -2013,7 +2016,7 @@ impl UiClient {
                 self.block(&tool, args);
                 return json!({ "outcome": { "outcome": "cancelled" } });
             }
-            let reply = self.ask(form.clone()).await;
+            let reply = self.ask(form.clone(), false).await;
             let option_id = reply.as_ref().and_then(|r| questions::permission_option(&form, &r.answers));
             return match option_id {
                 Some(id) => json!({ "outcome": { "outcome": "selected", "optionId": id } }),
@@ -2215,7 +2218,7 @@ impl acp::Client for UiClient {
         if &*args.method != super::wire::RAW_PERMISSION {
             let raw = serde_json::from_str::<Value>(args.params.get()).unwrap_or(Value::Null);
             if let Some(form) = questions::from_ext(method, &raw) {
-                let reply = self.ask(form.clone()).await;
+                let reply = self.ask(form.clone(), raw["_meta"]["patchbayLocalApproval"] == true).await;
                 let body = match reply {
                     Some(r) if method.contains("ask_user_question") => questions::grok_response(&r.answers),
                     Some(r) => questions::elicitation_response(&form, &r.answers),
