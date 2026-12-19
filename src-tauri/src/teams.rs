@@ -37,6 +37,7 @@ pub(crate) fn gate_session_start(db: &crate::db::Db, data_dir: &Path, manager: &
 #[cfg(test)]
 pub(crate) use dispatch::{FailStartAgent, fail_start_agent_in};
 pub(crate) use dispatch::start_agent;
+pub(crate) use dispatch::is_team_session;
 /// The prompt each refreshed session was sent, so a test can see what the new worker is told.
 #[cfg(test)]
 pub(crate) static REFRESH_PROMPTS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());

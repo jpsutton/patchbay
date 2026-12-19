@@ -786,7 +786,7 @@ fn wait_secs(recent: &[std::time::Instant], max: usize, window: std::time::Durat
 }
 
 /// At most `RATE_MAX` sends per session per 10 minutes.
-fn check_rate(session_id: &str) -> Result<()> {
+pub(crate) fn check_rate(session_id: &str) -> Result<()> {
     static SENDS: std::sync::LazyLock<
         std::sync::Mutex<std::collections::HashMap<String, Vec<std::time::Instant>>>,
     > = std::sync::LazyLock::new(Default::default);
