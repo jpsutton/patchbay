@@ -1071,6 +1071,8 @@ mod tests {
             let (app, _, _dir) = app(if with_devices { "browser-api-1" } else { "browser-api-2" }, with_devices);
             assert_eq!(send(&app, "GET", "/api/v1/sessions", "", None).await.0, StatusCode::UNAUTHORIZED);
             assert_eq!(send(&app, "GET", "/api/v1/sessions", "", Some("sharedtoken")).await.0, StatusCode::OK);
+            assert_eq!(send(&app, "GET", "/api/v1/teams/board", "", None).await.0, StatusCode::UNAUTHORIZED);
+            assert_eq!(send(&app, "GET", "/api/v1/teams/board", "", Some("sharedtoken")).await.0, StatusCode::OK);
             let pair = send(&app, "POST", "/pair/claim", "{}", None).await.0;
             assert_eq!(pair != StatusCode::NOT_FOUND && pair != StatusCode::METHOD_NOT_ALLOWED, with_devices);
         }
