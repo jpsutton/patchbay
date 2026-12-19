@@ -7,7 +7,6 @@
  * 3. A typed folder in the wrong form keeps Move disabled.
  * The decision itself (fullPathOn) is unit-tested in pathOf.selftest.ts; these anchor its use.
  */
-// @ts-expect-error — node:fs has no types in this app config
 import { readFileSync } from "node:fs";
 
 function assert(cond: unknown, msg: string): asserts cond {
