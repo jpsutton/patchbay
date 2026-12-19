@@ -1,3 +1,4 @@
+import { CacheMissBanner } from "./CacheMissBanner";
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { TEXT_TOOL_CALL_RETRY_PROMPT } from "../lib/textToolCall";
 import {
@@ -2604,6 +2605,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
                 </>
               }
             />
+            <CacheMissBanner key={session.id} miss={s?.usage?.cacheMiss} />
             <UsageBar
               totals={s?.usage?.totals ?? null}
               contextTokens={s?.usage?.contextTokens ?? null}

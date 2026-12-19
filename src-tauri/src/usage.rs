@@ -75,6 +75,10 @@ pub struct CodeUsageState {
     /// The model the provider served the last reply with, when not the one asked for.
     pub served_model: Option<String>,
     pub fallback: Option<patchbay_llm::FallbackInfo>,
+    /// Set while the agent reports that the prompt cache keeps missing (see `cachewatch.rs`). Not
+    /// saved or synced: a restarted agent starts clean, and a peer's copy would skip `from_meta`'s cleanup.
+    #[serde(skip)]
+    pub cache_miss: Option<CacheMiss>,
     /// This process reports totals through Grok's status line, so per-turn usage would double
     /// count.
     #[serde(skip)]
@@ -114,6 +118,46 @@ pub struct UsageView {
     pub cache: Option<CacheClock>,
     pub served_model: Option<String>,
     pub fallback: Option<patchbay_llm::FallbackInfo>,
+    pub cache_miss: Option<CacheMiss>,
+}
+
+/// A prompt cache that keeps missing, for the in-session warning.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CacheMiss {
+    pub provider: String,
+    pub model: String,
+    pub input: u64,
+    /// Latest turns, oldest first.
+    pub turns: Vec<CacheTurn>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CacheTurn {
+    pub input: u64,
+    pub cached: u64,
+}
+
+/// Plain label text only; anything else becomes empty.
+fn label(s: &str) -> String {
+    let s = s.trim();
+    if s.len() <= 100 && s.chars().all(|c| c.is_ascii_alphanumeric() || " -_.:/@".contains(c)) { s.to_owned() } else { String::new() }
+}
+
+impl CacheMiss {
+    /// Read the agent's `_meta.cacheMiss`. The provider and model are the agent's text, so they
+    /// are cleaned again here.
+    fn from_meta(m: &Value) -> Option<Self> {
+        m.is_object().then(|| CacheMiss {
+            provider: label(m["provider"].as_str().unwrap_or("")),
+            model: label(m["model"].as_str().unwrap_or("")),
+            input: m["input"].as_u64().unwrap_or(0),
+            turns: m["turns"]
+                .as_array()
+                .map(|a| a.iter().take(8).map(|t| CacheTurn { input: t["input"].as_u64().unwrap_or(0), cached: t["cached"].as_u64().unwrap_or(0) }).collect())
+                .unwrap_or_default(),
+        })
+    }
 }
 
 impl CodeUsageState {
@@ -126,6 +170,7 @@ impl CodeUsageState {
             cache: self.cache,
             served_model: self.served_model.clone(),
             fallback: self.fallback.clone(),
+            cache_miss: self.cache_miss.clone(),
         }
     }
 
@@ -191,6 +236,10 @@ impl CodeUsageState {
             let s = |k: &str| f.get(k).and_then(Value::as_str);
             self.fallback = (self.served_model.is_some() && f.is_object())
                 .then(|| patchbay_llm::FallbackInfo::sanitize(s("from_model"), s("to_model"), s("trigger_category"), f["sticky"].as_bool().unwrap_or(false)));
+        }
+        // An object raises the cache-miss warning, null clears it, absent leaves it.
+        if let Some(m) = update["_meta"].get("cacheMiss") {
+            self.cache_miss = CacheMiss::from_meta(m);
         }
         // An explicit null: the agent's model has no cache clock, so a saved one is stale.
         if update["_meta"].get("cache").is_some_and(Value::is_null) {
@@ -347,6 +396,18 @@ mod tests {
         assert_eq!(v.context_tokens, Some(520));
         assert_eq!(v.context_window, Some(32000));
         assert_eq!(v.auto_compact_percent, Some(85));
+    }
+
+    #[test]
+    fn a_cache_miss_is_set_by_an_object_and_cleared_by_null() {
+        let mut s = CodeUsageState::default();
+        let miss = serde_json::json!({"provider": "OpenAI Responses", "model": "gpt-5", "input": 9000, "turns": [{"input": 9000, "cached": 0}]});
+        s.apply_context(&serde_json::json!({ "used": 1, "_meta": { "cacheMiss": miss } }));
+        assert_eq!(s.view().cache_miss.unwrap().input, 9000);
+        s.apply_context(&serde_json::json!({ "used": 2 }));
+        assert!(s.view().cache_miss.is_some(), "silence leaves it");
+        s.apply_context(&serde_json::json!({ "_meta": { "cacheMiss": null } }));
+        assert!(s.view().cache_miss.is_none());
     }
 
     #[test]

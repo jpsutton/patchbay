@@ -165,6 +165,14 @@ export interface CacheClock {
   auto: boolean;
 }
 
+/** The agent's report that the prompt cache keeps missing (see `cachewatch.rs`). */
+export interface CacheMiss {
+  provider: string;
+  model: string;
+  input: number;
+  turns: { input: number; cached: number }[];
+}
+
 export interface UsageView {
   totals: Tokens;
   contextTokens: number | null;
@@ -175,6 +183,7 @@ export interface UsageView {
   /** The model the provider served the last reply with, when it is not the one selected. */
   servedModel?: string | null;
   fallback?: { from_model?: string; to_model?: string; trigger_category?: string; sticky?: boolean } | null;
+  cacheMiss?: CacheMiss | null;
 }
 
 /** One plan usage window (Claude, or a Grok seat's weekly pool): the fraction used (0 to 1) and when it resets (unix seconds). */
