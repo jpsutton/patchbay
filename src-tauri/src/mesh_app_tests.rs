@@ -10383,13 +10383,30 @@ async fn archive_tool_fences_team_sessions_and_rate_limits() {
         assert_eq!(v["results"][0]["status"], "skipped", "{v}");
         assert!(a.state.db.get_code_session(id).unwrap().unwrap().archived_at.is_none());
     }
-    // Dry runs are free; real archives are limited.
+    // Refusal text does not name team structure.
+    let v = archive_agent_sessions(&a.state, &caller, &args(&coord, false), true).await.unwrap();
+    let reason = v["results"][0]["reason"].as_str().unwrap();
+    assert!(!reason.contains("team") && !reason.contains("lead") && !reason.contains("worker"), "{reason}");
+    // Dry runs are free.
     for _ in 0..40 {
         archive_agent_sessions(&a.state, &caller, &args("no-such", true), true).await.unwrap();
     }
-    let mut limited = false;
+    // Refused ids are free too.
     for _ in 0..40 {
-        limited |= archive_agent_sessions(&a.state, &caller, &args("no-such", false), true).await.is_err();
+        archive_agent_sessions(&a.state, &caller, &args("no-such", false), true).await.unwrap();
     }
-    assert!(limited, "no rate limit");
+    // One call naming many archivable ids spends one token each; once limited the rest stay unarchived.
+    let ids: Vec<String> = (0..MAX_ARCHIVE_IDS_FOR_TEST)
+        .map(|_| a.state.db.create_code_session("/tmp", None, "claude", "default").unwrap().id)
+        .collect();
+    let err = archive_agent_sessions(&a.state, &caller, &serde_json::json!({ "ids": ids, "dry_run": false }), true)
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<crate::agent_messaging::RateLimited>().is_some(), "{err:#}");
+    let archived = |id: &String| a.state.db.get_code_session(id).unwrap().unwrap().archived_at.is_some();
+    let n = ids.iter().filter(|i| archived(i)).count();
+    assert!(n > 0 && n < ids.len(), "archived {n} of {}", ids.len());
+    assert!(!archived(ids.last().unwrap()), "later ids stay unarchived");
 }
+
+const MAX_ARCHIVE_IDS_FOR_TEST: usize = 50;

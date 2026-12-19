@@ -361,6 +361,17 @@ pub fn is_active_dispatched_worker(state: &AppState, session: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether `session` is a team seat or an active dispatched worker. Unlike `is_member` and
+/// `is_active_dispatched_worker` (which read a database error as "no"), a database error is an error here,
+/// so a caller that must fail closed can refuse. No teams.db means no team, not an error.
+pub(crate) fn is_team_session(state: &AppState, session: &str) -> Result<bool> {
+    if !state.data_dir.join("teams.db").is_file() {
+        return Ok(false);
+    }
+    let t = TeamsDb::open(&state.data_dir)?;
+    Ok(t.membership(session)?.is_some() || t.active_dispatched_worker(session)?)
+}
+
 fn agent_config_paths(agent: &str) -> Result<&'static [&'static str]> {
     match agent {
         "codex" => Ok(&[".codex", ".agents", "config.toml"]),

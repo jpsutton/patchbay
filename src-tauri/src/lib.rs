@@ -3311,8 +3311,10 @@ fn archive_refusal(state: &AppState, caller: &str, id: &str, archive: bool) -> a
     }
     if archive {
         // The team fence: a seat belongs to its team's lead, and a dispatched worker to its dispatcher.
-        if teams::is_member(state, id) || teams::is_active_dispatched_worker(state, id) {
-            return Ok(Some("a team member or worker: its lead manages it"));
+        // A database error is an error (the id is reported skipped), so it fails closed. The reason is generic
+        // so a caller cannot probe team structure.
+        if teams::is_team_session(state, id)? {
+            return Ok(Some("not available to archive"));
         }
         if s.host_node.as_deref() != Some(state.mesh.node_id()) {
             return Ok(Some("runs on another computer: its turn state is unknown"));
@@ -3357,9 +3359,6 @@ pub(crate) async fn archive_agent_sessions(state: &AppState, caller: &str, args:
     // Only an explicit `false` acts; anything else (absent, null, a string) stays a dry run.
     let dry_run = args.get("dry_run") != Some(&serde_json::Value::Bool(false));
     let (done, would) = if archive { ("archived", "would_archive") } else { ("unarchived", "would_unarchive") };
-    if archive && !dry_run {
-        agent_messaging::check_rate(caller)?;
-    }
     let mut results = Vec::new();
     let mut changed = false;
     for id in ids {
@@ -3369,14 +3368,24 @@ pub(crate) async fn archive_agent_sessions(state: &AppState, caller: &str, args:
             Ok(None) if dry_run => serde_json::json!({ "id": id, "status": would }),
             // The refusal is checked again just before the stop (archive_code_session_guarded), so only a turn that
             // starts between that check and the synchronous stop is stopped.
-            Ok(None) => match archive_code_session_guarded(state, id, archive, None, archive.then_some(caller)).await {
-                Ok(()) => {
-                    tracing::info!("agent session {caller} {done} session {id}");
-                    changed = true;
-                    serde_json::json!({ "id": id, "status": done })
+            Ok(None) => {
+                // One token per real archive, from the same per-session budget as agent messages. Once
+                // limited, the later ids stay unarchived.
+                if archive && let Err(e) = agent_messaging::check_rate(caller) {
+                    if changed {
+                        (state.emit)("mesh://changed", serde_json::json!({ "tables": ["code_sessions"] }));
+                    }
+                    return Err(e);
                 }
-                Err(e) => serde_json::json!({ "id": id, "status": "skipped", "reason": format!("{e:#}") }),
-            },
+                match archive_code_session_guarded(state, id, archive, None, archive.then_some(caller)).await {
+                    Ok(()) => {
+                        tracing::info!("agent session {caller} {done} session {id}");
+                        changed = true;
+                        serde_json::json!({ "id": id, "status": done })
+                    }
+                    Err(e) => serde_json::json!({ "id": id, "status": "skipped", "reason": format!("{e:#}") }),
+                }
+            }
         };
         results.push(row);
     }
