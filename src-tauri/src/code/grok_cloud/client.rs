@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 const MAX_JSON: usize = 2 * 1024 * 1024;
+const MAX_ERROR_BODY: usize = 8 * 1024;
+const MAX_ERROR_TEXT: usize = 200;
 const ORIGIN: &str = "https://api.cursor.com";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
@@ -73,7 +75,11 @@ impl Client {
         target: &str,
         name: &str,
     ) -> Result<(String, String)> {
-        let body = create_body(prompt, repo, starting_ref, model, target, name)?;
+        // docs.cursor.com Cloud Agents API: a model without a default variant needs
+        // model.params, so send the default variant's params from GET /v1/models.
+        let listing = request_json(self.request(Method::GET, &["models"])?).await?;
+        let params = variant_params(&listing, model);
+        let body = create_body(prompt, repo, starting_ref, model, &params, target, name)?;
         let response = request_json(self.request(Method::POST, &["agents"])?.json(&body)).await?;
         Ok((
             required_id(&response["agent"]["id"], "agent")?,
@@ -131,7 +137,7 @@ impl Client {
                 .await;
             return Ok(());
         }
-        check_status(response.status())?;
+        let mut response = check_response(response).await?;
 
         let mut decoder = EventDecoder::default();
         loop {
@@ -174,11 +180,40 @@ impl Client {
     }
 }
 
+/// Params of the model's default variant (else its first), from a `GET /v1/models` listing.
+pub(super) fn variant_params(listing: &Value, model: &str) -> Vec<Value> {
+    let Some(variants) = listing["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["id"] == model))
+        .and_then(|item| item["variants"].as_array())
+    else {
+        return Vec::new();
+    };
+    let chosen = variants
+        .iter()
+        .find(|variant| variant["isDefault"] == true)
+        .or_else(|| variants.first());
+    chosen
+        .and_then(|variant| variant["params"].as_array())
+        .map(|params| {
+            params
+                .iter()
+                .filter_map(|param| {
+                    let id = param["id"].as_str()?;
+                    let value = param["value"].as_str()?;
+                    Some(json!({ "id": id, "value": value }))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub(super) fn create_body(
     prompt: &str,
     repo: &str,
     starting_ref: &str,
     model: &str,
+    params: &[Value],
     target: &str,
     name: &str,
 ) -> Result<Value> {
@@ -212,9 +247,14 @@ pub(super) fn create_body(
         }
         _ => bail!("Invalid Grok Build Cloud execution target"),
     };
+    let model = if params.is_empty() {
+        json!({ "id": model })
+    } else {
+        json!({ "id": model, "params": params })
+    };
     Ok(json!({
         "prompt": { "text": prompt },
-        "model": { "id": model },
+        "model": model,
         "repos": [{ "url": repo, "startingRef": starting_ref }],
         "env": env,
         "workOnCurrentBranch": false,
@@ -233,11 +273,15 @@ async fn send(request: RequestBuilder) -> Result<Response> {
 }
 
 #[derive(Debug)]
-struct HttpStatus(StatusCode);
+struct HttpStatus(StatusCode, Option<String>);
 
 impl std::fmt::Display for HttpStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Grok Build Cloud returned HTTP {}", self.0.as_u16())
+        write!(f, "Grok Build Cloud returned HTTP {}", self.0.as_u16())?;
+        match &self.1 {
+            Some(detail) => write!(f, ": {detail}"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -252,14 +296,75 @@ pub(super) fn rejected(error: &anyhow::Error) -> bool {
 fn check_status(status: StatusCode) -> Result<()> {
     // Upstream error bodies may echo request values. Only surface the status.
     if !status.is_success() {
-        return Err(HttpStatus(status).into());
+        return Err(HttpStatus(status, None).into());
     }
     Ok(())
 }
 
+/// Like `check_status`, plus a short sanitized message from the error body.
+async fn check_response(mut response: Response) -> Result<Response> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let mut body = Vec::new();
+    while body.len() < MAX_ERROR_BODY {
+        match response.chunk().await {
+            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+            _ => break,
+        }
+    }
+    body.truncate(MAX_ERROR_BODY);
+    Err(HttpStatus(status, error_detail(&body)).into())
+}
+
+/// Message field of a JSON error body, with URLs, key-like tokens and control
+/// characters removed and the length capped. Raw bodies are never shown.
+pub(super) fn error_detail(body: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let raw = [
+        &value["error"]["message"],
+        &value["message"],
+        &value["error"],
+        &value["detail"],
+    ]
+    .into_iter()
+    .find_map(Value::as_str)?;
+    let mut words = Vec::new();
+    let mut hide_next = false;
+    for word in raw.split_whitespace() {
+        let word: String = word
+            .chars()
+            .filter(|c| {
+                !c.is_control()
+                    && !matches!(*c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+            .collect();
+        if word.is_empty() {
+            continue;
+        }
+        let core = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        let scheme = word.eq_ignore_ascii_case("bearer") || word.eq_ignore_ascii_case("basic");
+        let token = core.len() >= 20
+            && core
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/' | '='))
+            && (core.len() >= 32 || core.chars().any(|c| c.is_ascii_digit()));
+        words.push(if word.contains("://") {
+            "[url]".to_owned()
+        } else if hide_next || token || word.contains('@') {
+            "[redacted]".to_owned()
+        } else {
+            word
+        });
+        hide_next = scheme;
+    }
+    let text: String = words.join(" ").chars().take(MAX_ERROR_TEXT).collect();
+    (!text.is_empty()).then_some(text)
+}
+
 async fn request_json(request: RequestBuilder) -> Result<Value> {
-    let response = send(request.timeout(REQUEST_TIMEOUT)).await?;
-    check_status(response.status())?;
+    let response = check_response(send(request.timeout(REQUEST_TIMEOUT)).await?).await?;
     let unreadable = || anyhow!("Could not read Grok Build Cloud JSON response");
     let mut response = response;
     let mut body = Vec::new();
@@ -347,6 +452,7 @@ mod tests {
             "https://github.com/example/repo",
             "staging",
             "composer-2",
+            &[],
             target,
             name,
         )
@@ -389,6 +495,7 @@ mod tests {
             "https://user:secret@github.com/example/repo",
             "staging",
             "composer-2",
+            &[],
             "cloud",
             "",
         )
@@ -444,6 +551,53 @@ mod tests {
             .unwrap()
             .to_string()
             .contains("Invalid Grok Build Cloud API key"));
+    }
+
+    #[test]
+    fn default_variant_params_are_sent_when_the_model_lists_variants() {
+        let listing = json!({"items": [
+            {"id": "grok-4.7", "variants": [
+                {"params": [{"id": "effort", "value": "low"}], "displayName": "Low"},
+                {"params": [{"id": "effort", "value": "medium"}, {"id": "context", "value": "500k"}],
+                 "displayName": "Medium", "isDefault": true}
+            ]},
+            {"id": "composer-2", "variants": [{"params": [], "displayName": "Default"}]},
+            {"id": "plain"}
+        ]});
+        let params = variant_params(&listing, "grok-4.7");
+        assert_eq!(
+            params,
+            vec![json!({"id":"effort","value":"medium"}), json!({"id":"context","value":"500k"})]
+        );
+        let body = create_body("p", "https://github.com/o/r", "main", "grok-4.7", &params, "cloud", "").unwrap();
+        assert_eq!(body["model"]["params"][1]["value"], "500k");
+        // No default flagged: first variant. No variants / unknown model: no params key.
+        assert!(variant_params(&listing, "composer-2").is_empty());
+        assert!(variant_params(&listing, "plain").is_empty());
+        assert!(variant_params(&listing, "missing").is_empty());
+        let body = create_body("p", "https://github.com/o/r", "main", "plain", &[], "cloud", "").unwrap();
+        assert_eq!(body["model"], json!({"id": "plain"}));
+    }
+
+    #[test]
+    fn upstream_error_detail_is_short_and_never_echoes_secrets() {
+        let key = "crsr_0123456789abcdef0123456789abcdef";
+        let body = json!({"error": {"message": format!(
+            "Invalid model.params for repos[0].startingRef. Authorization: Bearer {key} see https://example.com/?token=abc x@y.z\u{202e}\n{}",
+            "long ".repeat(100)
+        )}})
+        .to_string();
+        let detail = error_detail(body.as_bytes()).unwrap();
+        assert!(detail.contains("Invalid model.params for repos[0].startingRef"));
+        for leaked in [key, "Bearer crsr", "example.com", "token=abc", "x@y.z", "\u{202e}", "\n"] {
+            assert!(!detail.contains(leaked), "{leaked}");
+        }
+        assert!(detail.chars().count() <= MAX_ERROR_TEXT);
+        assert_eq!(error_detail(b"<html>nope</html>"), None);
+        assert_eq!(error_detail(br#"{"other": 1}"#), None);
+        let error: anyhow::Error = HttpStatus(StatusCode::BAD_REQUEST, Some(detail)).into();
+        assert!(error.to_string().starts_with("Grok Build Cloud returned HTTP 400: "));
+        assert!(rejected(&error));
     }
 
     #[test]

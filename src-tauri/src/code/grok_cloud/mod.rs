@@ -39,6 +39,7 @@ impl Config {
             &self.repo,
             &self.starting_ref,
             &self.model,
+            &[],
             &self.target,
             &self.name,
         )?;
