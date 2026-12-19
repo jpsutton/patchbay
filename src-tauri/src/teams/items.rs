@@ -1056,7 +1056,7 @@ pub struct BriefInput {
 
 /// Repo-relative glob over a closed charset: no brace or class syntax (it could spell `/` or `..`),
 /// no negation, no `.git` (hooks run code), no dot-only component.
-fn check_allowed_path(p: &str) -> Result<()> {
+pub(super) fn check_allowed_path(p: &str) -> Result<()> {
     let bad = p.is_empty()
         || p.len() > 300
         || p.starts_with('/')
@@ -1069,7 +1069,7 @@ fn check_allowed_path(p: &str) -> Result<()> {
 }
 
 /// Text a person will read in an approval card: no control or invisible formatting characters.
-fn plain_text(s: &str) -> bool {
+pub(super) fn plain_text(s: &str) -> bool {
     !s.chars().any(|c| c.is_control() || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'))
 }
 

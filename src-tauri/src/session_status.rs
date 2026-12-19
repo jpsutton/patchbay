@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -84,6 +84,7 @@ fn router_with_debounce(state: AppState, token: String, surface: Surface, deboun
     Router::new()
         .route("/api/v1/sessions", get(sessions))
         .route("/api/v1/sessions/stream", get(sessions_stream))
+        .route("/api/v1/teams/board", get(teams_board))
         .with_state(Ctx { state, token: token.into(), surface, debounce })
 }
 
@@ -110,6 +111,38 @@ async fn sessions(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
         )
             .into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("session status unavailable: {e:#}")).into_response(),
+    }
+}
+
+/// Desk-shift board snapshot (pb-20261212-12): read-only, same token fence as the sessions feed.
+async fn teams_board(State(ctx): State<Ctx>, headers: HeaderMap, peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>, uri: axum::http::Uri) -> Response {
+    match bearer(&headers) {
+        Some(given) if token_matches(given, &ctx.token) => {}
+        _ => return StatusCode::UNAUTHORIZED.into_response(),
+    }
+    // Loopback peers only, even with a valid token. No peer address (a listener that does not record
+    // one) fails closed.
+    if !peer.is_some_and(|axum::Extension(axum::extract::ConnectInfo(a))| a.ip().to_canonical().is_loopback()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    // Parsed after auth, so a bad query is 400 only for a caller that may ask at all.
+    let Ok(Query(q)) = Query::<HashMap<String, String>>::try_from_uri(&uri) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let (db, dir) = (ctx.state.db.clone(), ctx.state.data_dir.clone());
+    let reply = tokio::task::spawn_blocking(move || {
+        let lib = |id: &str| db.get_library_role(id).ok().flatten().map(|l| l.prompt);
+        crate::teams::snapshot::board(&dir, q.get("team").map(String::as_str), q.get("version").map(String::as_str), &lib, &crate::teams::snapshot::git_base)
+    })
+    .await;
+    match reply {
+        Ok(r) => (
+            StatusCode::from_u16(r.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            [(header::CONTENT_TYPE, "application/json; charset=utf-8"), (header::CACHE_CONTROL, "no-store")],
+            serde_json::to_vec(&r.body).unwrap_or_default(),
+        )
+            .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
@@ -1923,6 +1956,52 @@ mod tests {
         }
         let res = r().oneshot(get(Some("right-token"), "/api/v1/sessions")).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_teams_board_needs_the_token_and_is_mounted_on_both_hosts() {
+        let (s, dir) = state_named("teams-board");
+        let registry = Arc::new(crate::shares::ShareRegistry::load(&dir, crate::shares::DEFAULT_BASE_URL.to_owned(), "node".to_owned()));
+        let apps = [
+            router(s.clone(), "right".into(), DAEMON),
+            router(s.clone(), "right".into(), APP),
+            crate::shares::app_router(registry, s.clone(), Some("right".into())),
+        ];
+        let from = |ip: &str, tok: Option<&str>, uri: &str| {
+            let mut r = get(tok, uri);
+            let peer: std::net::SocketAddr = format!("{}:5555", if ip.contains(':') { format!("[{ip}]") } else { ip.to_owned() }).parse().unwrap();
+            r.extensions_mut().insert(axum::extract::ConnectInfo(peer));
+            r
+        };
+        for app in apps {
+            for tok in [None, Some("wrong"), Some("")] {
+                let res = app.clone().oneshot(from("127.0.0.1", tok, "/api/v1/teams/board")).await.unwrap();
+                assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "token {tok:?}");
+            }
+            // Bad query without a token is 401, not 400: auth comes first.
+            let res = app.clone().oneshot(from("127.0.0.1", None, "/api/v1/teams/board?team=%ff")).await.unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+            // Loopback only: a valid token from another address, or from none, is 403.
+            for ip in ["192.168.1.5", "100.64.0.1", "2001:db8::1"] {
+                let res = app.clone().oneshot(from(ip, Some("right"), "/api/v1/teams/board")).await.unwrap();
+                assert_eq!(res.status(), StatusCode::FORBIDDEN, "peer {ip}");
+            }
+            let res = app.clone().oneshot(get(Some("right"), "/api/v1/teams/board")).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "no peer address fails closed");
+            for ip in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+                let res = app.clone().oneshot(from(ip, Some("right"), "/api/v1/teams/board")).await.unwrap();
+                assert_eq!(res.status(), StatusCode::OK, "peer {ip}");
+            }
+            let res = app.clone().oneshot(from("127.0.0.1", Some("right"), "/api/v1/teams/board")).await.unwrap();
+            let body = body_json(res).await;
+            assert_eq!((body["schema"].as_str(), body["teams"].clone()), (Some("patchbay.teams.board"), json!([])));
+            let res = app.clone().oneshot(from("127.0.0.1", Some("right"), "/api/v1/teams/board?version=2")).await.unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            let res = app.clone().oneshot(Request::builder().method("POST").uri("/api/v1/teams/board").body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+        }
+        assert!(!dir.join("teams.db").exists(), "a read never creates the database");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

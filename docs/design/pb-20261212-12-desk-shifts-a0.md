@@ -164,10 +164,12 @@ Rules:
 Revisions are content hashes, not counters, so they survive reopen, restore and replay:
 
 - `brief_revision = sha256("pb.brief.v1\n" + canonical_json({acceptance by id, allowed_paths sorted}))`.
-- `item_revision = sha256("pb.item.v1\n" + canonical_json({item_id, title, type, lane, brief_revision,
+- `item_revision = sha256("pb.item.v1\n" + canonical_json({team_id, item_id, title, type, lane, brief_revision,
   depends_on sorted by (kind, item_id|ref, condition)}))`. It covers what an approval freezes (spec: item
   IDs, acceptance criteria and limits). It excludes status, severity, `landed`, `open_decisions`,
-  `created_at`, `updated_at`, `member_session`, `pr_url`, events and `plan` (free text, may hold secrets).
+  `created_at`, `updated_at`, `member_session`, `pr_url`, events and `plan` (free text, may hold secrets). `plan` is bound separately: each item carries
+  `plan_hash = sha256("pb.plan.v1\n" + plan)`, outside `item_revision`, so a plan rewritten after approval is
+  visible and the plan text never leaves.
 - `role_hash = sha256("pb.role.v1\n" + effective_text)`. Effective text per member: its pinned
   `role_text` if set, else the library prompt if linked and present, else stored `instructions` (the order
   of `role_text()`, `teams.rs:1295-1310`, without its write). `role_source` names the source. A seat is
@@ -203,10 +205,10 @@ tested. Any change in any returned field except the informational three changes 
 ## 3. Who may call it, and what it must never expose
 
 Callers. The HTTP feed has no `Caller` (that enum is for commands, `api.rs:18`). Its fence is the existing
-one: loopback, `Authorization: Bearer <web-token>` via `token_matches` (`session_status.rs:98`,
+one: `Authorization: Bearer <web-token>`, plus a loopback peer check on this route (403 for any other address even with a valid token; no peer address fails closed) via `token_matches` (`session_status.rs:98`,
 `ipc.rs:75`). Same posture as the sessions feed, which documents that the token already carries full
 command power (`session_status.rs:15-17`), so the route adds no reach. Not available to mesh peers (no
-`remote.*` method), agents (the injected MCP server gets nothing) or share links. Loopback only (Q5).
+`remote.*` method), agents (the injected MCP server gets nothing) or share links. Loopback only (Q5), enforced by the peer-address check.
 
 Writing the new item data (dependencies, external edges, acceptance, allowed paths) is a different matter.
 An agent that could write its own allowed paths could widen its own authority. One new Desktop-only
