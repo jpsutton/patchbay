@@ -60,22 +60,31 @@ fn rev(prefix: &str, v: &Value) -> String {
     sha(prefix, &canonical(v))
 }
 
-/// `git rev-parse <ref>` in `cwd`; None on any failure.
-// shortcut: no timeout on git, add one if a hung checkout ever stalls the feed.
+/// The team's base commit, resolved the way dispatch resolves it (explicit `refs/heads/<base>`, then
+/// `refs/remotes/origin/<base>`: a tag or revision syntax cannot stand in). None on any failure or after
+/// 3 s: the feed must not hang on one bad checkout.
 pub fn git_base(cwd: &str, r: &str) -> Option<String> {
-    if r.is_empty() || r.starts_with('-') {
+    let ok_ref = !r.is_empty() && !r.starts_with('-') && !r.contains("..") && r.chars().all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c));
+    if !ok_ref || !Path::new(cwd).is_absolute() || !Path::new(cwd).is_dir() {
         return None;
     }
-    let out = std::process::Command::new("git")
-        .args(["-C", cwd, "rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{r}^{{commit}}")])
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
-        .ok()?;
-    let s = String::from_utf8(out.stdout).ok()?.trim().to_owned();
-    (out.status.success() && matches!(s.len(), 40 | 64) && s.chars().all(|c| c.is_ascii_hexdigit())).then_some(s)
+    let (cwd, r) = (cwd.to_owned(), r.to_owned());
+    let (tx, rx) = std::sync::mpsc::channel();
+    // shortcut: a hung git leaves its thread behind, cache per (cwd, ref) if that ever piles up.
+    std::thread::spawn(move || {
+        let run = |args: &[&str]| {
+            let mut cmd = super::dispatch::hardened_git(Path::new(&cwd));
+            cmd.args(args).env("GIT_OPTIONAL_LOCKS", "0");
+            patchbay_agent::proc::output_after_exit(&mut cmd, b"").ok()
+        };
+        let found = [format!("refs/heads/{r}"), format!("refs/remotes/origin/{r}")]
+            .into_iter()
+            .find(|full| run(&["show-ref", "--verify", "--quiet", full]).is_some_and(|o| o.status.success()));
+        let out = found.and_then(|full| run(&["rev-parse", "--verify", "--quiet", &format!("{full}^{{commit}}")]));
+        let s = out.filter(|o| o.status.success()).and_then(|o| String::from_utf8(o.stdout).ok()).map(|s| s.trim().to_owned());
+        let _ = tx.send(s.filter(|s| matches!(s.len(), 40 | 64) && s.chars().all(|c| c.is_ascii_hexdigit())));
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(3)).ok().flatten()
 }
 
 /// The route body. `library` resolves a library role id to its prompt, `base_of(cwd, ref)` to a commit.
@@ -91,7 +100,15 @@ pub fn board(
     }
     let required = MIGRATIONS.len() as i64;
     let path = data_dir.join("teams.db");
-    let (db_version, teams, scope_team) = if path.is_file() {
+    // Anything but "no such file" (a dangling link, a permission error) is not an empty board.
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return fail(503, "teams_db_unreadable", json!({})),
+        Ok(_) if !path.is_file() => return fail(503, "teams_db_unreadable", json!({})),
+        Ok(_) => {}
+    }
+    let mut bases = Vec::new();
+    let (db_version, mut teams, scope_team) = if path.is_file() {
         let unreadable = |e: &dyn std::fmt::Display| {
             tracing::debug!("teams board: {e}");
             fail(503, "teams_db_unreadable", json!({}))
@@ -109,8 +126,11 @@ pub fn board(
         if uv != required {
             return fail(503, if uv < required { "teams_db_older" } else { "teams_db_newer" }, json!({"db_version": uv, "required": required}));
         }
-        match build(&tx, team, library, base_of) {
-            Ok(Some((teams, scope))) => (json!(uv), teams, Some(scope)),
+        match build(&tx, team, library) {
+            Ok(Some((teams, scope, b))) => {
+                bases = b;
+                (json!(uv), teams, scope)
+            }
             Ok(None) => return fail(404, "team_not_found", json!({})),
             Err(e) => {
                 tracing::warn!("teams board: {e:#}");
@@ -120,6 +140,10 @@ pub fn board(
     } else {
         (Value::Null, Vec::new(), None)
     };
+    // git runs after the read transaction is closed, so a slow checkout never pins the WAL snapshot.
+    for (t, (cwd, r)) in teams.iter_mut().zip(&bases) {
+        t["base"]["commit"] = json!(base_of(cwd, r));
+    }
     let scope = json!({"team_id": scope_team});
     let teams = Value::Array(teams);
     let board_revision = rev("pb.board.v1", &json!({"scope": scope, "teams": teams}));
@@ -134,6 +158,7 @@ pub fn board(
 
 struct RoleRow {
     caps: Caps,
+    standing: bool,
     instructions: String,
     library: Option<String>,
 }
@@ -145,46 +170,48 @@ fn effective(r: &RoleRow, library: &dyn Fn(&str) -> Option<String>) -> (&'static
     }
 }
 
-type Built = Option<(Vec<Value>, Option<String>)>;
+type Built = Option<(Vec<Value>, Option<String>, Vec<(String, String)>)>;
 
-fn build(c: &Connection, team: Option<&str>, library: &dyn Fn(&str) -> Option<String>, base_of: &dyn Fn(&str, &str) -> Option<String>) -> Result<Built> {
+fn build(c: &Connection, team: Option<&str>, library: &dyn Fn(&str) -> Option<String>) -> Result<Built> {
     let mut roles = BTreeMap::new();
-    let mut st = c.prepare("SELECT id, caps_json, instructions, library_role_id FROM roles")?;
-    for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?)))? {
-        let (id, caps, instructions, library) = r?;
+    let mut st = c.prepare("SELECT id, caps_json, instructions, library_role_id, standing FROM roles")?;
+    for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, bool>(4)?)))? {
+        let (id, caps, instructions, library, standing) = r?;
         // A caps blob that does not parse reads as no capabilities: fail closed.
-        roles.insert(id, RoleRow { caps: serde_json::from_str(&caps).unwrap_or_default(), instructions, library });
+        roles.insert(id, RoleRow { caps: serde_json::from_str(&caps).unwrap_or_default(), standing, instructions, library });
     }
     let mut st = c.prepare(
-        "SELECT t.id, t.slug, t.id_prefix, t.pr_base, t.cwd, t.archived_at, COALESCE(p.seats_json, '[]')
+        "SELECT t.id, t.slug, t.id_prefix, t.pr_base, t.cwd, t.archived_at, p.seats_json
          FROM teams t LEFT JOIN templates p ON p.id = t.template_id
-         WHERE (?1 IS NULL AND t.archived_at IS NULL) OR (?1 IS NOT NULL AND (t.id = ?1 OR t.slug = ?1)) ORDER BY t.id",
+         WHERE (?1 IS NULL AND t.archived_at IS NULL) OR (?1 IS NOT NULL AND (t.id = ?1 OR (t.slug = ?1 AND NOT EXISTS (SELECT 1 FROM teams x WHERE x.id = ?1)))) ORDER BY t.id",
     )?;
     let rows = st.query_map(params![team], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, Option<i64>>(5)?, r.get::<_, String>(6)?))
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, Option<i64>>(5)?, r.get::<_, Option<String>>(6)?))
     })?;
-    let mut teams = Vec::new();
+    let (mut teams, mut bases) = (Vec::new(), Vec::new());
     for r in rows {
         let (id, slug, prefix, pr_base, cwd, archived, seats_json) = r?;
+        let seats_json = seats_json.ok_or_else(|| anyhow!("team {id} has no template"))?;
         let seats: Vec<Seat> = serde_json::from_str(&seats_json).map_err(|e| anyhow!("seats of {id}: {e}"))?;
         let seats = seats_of(c, &id, &seats, &roles, library)?;
         let items = items_of(c, &id)?;
-        let commit = base_of(&cwd, &pr_base);
+        bases.push((cwd, pr_base.clone()));
         teams.push(json!({
             "team_id": id, "slug": slug, "id_prefix": prefix, "archived": archived.is_some(),
-            "base": {"ref": pr_base, "commit": commit}, "seats": seats, "items": items,
+            "base": {"ref": pr_base, "commit": null}, "seats": seats, "items": items,
         }));
     }
     if team.is_some() && teams.is_empty() {
         return Ok(None);
     }
     let scope = teams.first().and_then(|t| t["team_id"].as_str()).filter(|_| team.is_some()).map(str::to_owned);
-    Ok(Some((teams, scope)))
+    Ok(Some((teams, scope, bases)))
 }
 
 fn seats_of(c: &Connection, team_id: &str, seats: &[Seat], roles: &BTreeMap<String, RoleRow>, library: &dyn Fn(&str) -> Option<String>) -> Result<Vec<Value>> {
     let mut members: BTreeMap<String, Vec<(String, Option<String>)>> = BTreeMap::new();
-    let mut st = c.prepare("SELECT seat, role_id, role_text FROM members WHERE team_id = ?1 AND left_at IS NULL")?;
+    // A `reserved` row is a placeholder for a worker not started yet: not filled, no text.
+    let mut st = c.prepare("SELECT seat, role_id, role_text FROM members WHERE team_id = ?1 AND left_at IS NULL AND status != 'reserved'")?;
     for m in st.query_map([team_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))? {
         let (seat, role, text) = m?;
         members.entry(seat).or_default().push((role, text));
@@ -193,32 +220,72 @@ fn seats_of(c: &Connection, team_id: &str, seats: &[Seat], roles: &BTreeMap<Stri
     for s in seats {
         let seat_role = roles.get(&s.role_id);
         let live = members.get(&s.seat).map(Vec::as_slice).unwrap_or_default();
-        // Effective text per member in `role_text()` order (pinned, library, stored), minus its write.
-        let mut texts: Vec<(&'static str, String)> = live
-            .iter()
-            .filter_map(|(role, pinned)| match pinned {
-                Some(p) => Some(("pinned", p.clone())),
-                None => roles.get(role).or(seat_role).map(|r| effective(r, library)),
-            })
-            .collect();
-        if live.is_empty() {
-            texts.extend(seat_role.map(|r| effective(r, library)));
-        }
-        let distinct: BTreeSet<&str> = texts.iter().map(|(_, t)| t.as_str()).collect();
-        // Several members with differing texts: no single hash, refuse rather than aggregate.
-        let (hash, source) = match (distinct.len(), texts.iter().min()) {
-            (1, Some((src, text))) => (Value::String(sha("pb.role.v1", text)), *src),
-            (0, _) => (Value::Null, "stored"),
+        // Effective text in `role_text()` order, minus its write: a pin counts only for a library-linked
+        // role (without a link `role_text()` returns the stored text and ignores the pin). A member whose
+        // role row is gone has no text: it makes the seat `mixed`.
+        let texts: Vec<Option<(&'static str, String)>> = if live.is_empty() {
+            vec![seat_role.map(|r| effective(r, library))]
+        } else {
+            live.iter()
+                .map(|(role, pinned)| {
+                    let r = roles.get(role)?;
+                    match (&r.library, pinned) {
+                        (Some(_), Some(p)) => Some(("pinned", p.clone())),
+                        _ => Some(effective(r, library)),
+                    }
+                })
+                .collect()
+        };
+        let distinct: BTreeSet<Option<&str>> = texts.iter().map(|t| t.as_ref().map(|(_, t)| t.as_str())).collect();
+        let (hash, source) = match distinct.iter().next() {
+            Some(Some(text)) if distinct.len() == 1 => {
+                let rank = |s: &str| ["pinned", "library", "stored"].iter().position(|x| *x == s);
+                let src = texts.iter().flatten().map(|(s, _)| *s).min_by_key(|s| rank(s)).unwrap_or("stored");
+                (Value::String(sha("pb.role.v1", text)), src)
+            }
+            None => (Value::Null, "stored"),
             _ => (Value::Null, "mixed"),
         };
+        // What enforcement uses is the member's own role, not the template seat's: report the union.
+        let mut caps = Caps::default();
+        let member_roles: Vec<&RoleRow> = if live.is_empty() { seat_role.into_iter().collect() } else { live.iter().filter_map(|(r, _)| roles.get(r)).collect() };
+        for r in member_roles {
+            caps = Caps { writes_items: caps.writes_items || r.caps.writes_items, dispatches: caps.dispatches || r.caps.dispatches, decides: caps.decides || r.caps.decides, merges: caps.merges || r.caps.merges };
+        }
+        let choices: Vec<Value> = s.choices.iter().map(|c| json!({"agent": c.agent, "model": c.model})).collect();
         out.push(json!({
             "seat": s.seat, "lane": s.lane, "role_id": s.role_id, "role_hash": hash, "role_source": source,
-            "agent": s.agent, "model": s.model, "permission_mode": s.permission_mode,
-            "caps": seat_role.map_or_else(|| json!(Caps::default()), |r| json!(r.caps)),
-            "count": s.count, "filled": live.len(),
+            "agent": s.agent, "model": s.model, "permission_mode": s.permission_mode, "choices": choices,
+            "standing": seat_role.map(|r| r.standing),
+            "caps": caps, "count": s.count, "filled": live.len(),
         }));
     }
     Ok(out)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Check {
+    id: String,
+    text: String,
+    check: String,
+}
+
+/// Read-side twin of `Item::set_brief`'s rules: rows an agent forged in `teams.db` are rejected, not hashed.
+fn checked_brief(acceptance: &str, paths: &str) -> Option<(Vec<Value>, Vec<String>)> {
+    use super::items::{check_allowed_path, plain_text};
+    let mut a: Vec<Check> = serde_json::from_str(acceptance).ok()?;
+    let mut p: Vec<String> = serde_json::from_str(paths).ok()?;
+    if a.len() > 50 || p.len() > 100 || p.iter().any(|x| check_allowed_path(x).is_err()) {
+        return None;
+    }
+    let ok = |c: &Check| !c.id.is_empty() && c.id.len() <= 64 && !c.text.is_empty() && c.text.len() <= 2000 && c.check.len() <= 2000 && [&c.id, &c.text, &c.check].into_iter().all(|s| plain_text(s));
+    a.sort_by(|x, y| x.id.cmp(&y.id));
+    if !a.iter().all(ok) || a.windows(2).any(|w| w[0].id == w[1].id) {
+        return None;
+    }
+    p.sort();
+    Some((a.into_iter().map(|c| json!({"id": c.id, "text": c.text, "check": c.check})).collect(), p))
 }
 
 fn items_of(c: &Connection, team_id: &str) -> Result<Vec<Value>> {
@@ -255,15 +322,13 @@ fn items_of(c: &Connection, team_id: &str) -> Result<Vec<Value>> {
     for r in rows {
         let (id, title, kind, severity, status, lane) = r?;
         let depends_on = deps.remove(&id).unwrap_or_default();
-        let (brief, brief_rev) = match briefs.get(&id) {
-            Some((a, p)) => {
-                let mut acceptance: Vec<Value> = serde_json::from_str(a)?;
-                acceptance.sort_by(|x, y| x["id"].as_str().cmp(&y["id"].as_str()));
-                let mut paths: Vec<String> = serde_json::from_str(p)?;
-                paths.sort();
+        let (brief, brief_rev) = match briefs.get(&id).map(|(a, p)| checked_brief(a, p)) {
+            Some(Some((acceptance, paths))) => {
                 let r = rev("pb.brief.v1", &json!({"acceptance": acceptance, "allowed_paths": paths}));
                 (json!({"brief_revision": r, "acceptance": acceptance, "allowed_paths": paths}), json!(r))
             }
+            // A stored brief that fails the write-side rules is not served as a brief: not ready.
+            Some(None) => (Value::Null, json!("invalid")),
             None => (Value::Null, Value::Null),
         };
         let item_revision = rev("pb.item.v1", &json!({"item_id": id, "title": title, "type": kind, "lane": lane, "brief_revision": brief_rev, "depends_on": depends_on}));
@@ -275,7 +340,7 @@ fn items_of(c: &Connection, team_id: &str) -> Result<Vec<Value>> {
             // No merge evidence exists yet: fail closed (plan Q7).
             "landed": false,
             "open_decisions": {"count": count, "awaiting": awaiting},
-            "brief": brief, "depends_on": depends_on,
+            "brief": brief, "brief_invalid": brief_rev == json!("invalid"), "depends_on": depends_on,
         }));
     }
     Ok(out)
@@ -428,7 +493,7 @@ mod tests {
         assert_eq!(r.status, 404);
         let ok = get(&d);
         typed(&ok);
-        assert_eq!((ok.body["db_version"].as_i64(), ok.body["landed"].is_null()), (Some(14), true));
+        assert_eq!(ok.body["db_version"].as_i64(), Some(14));
     }
 
     #[test]
@@ -537,6 +602,45 @@ mod tests {
         let it = &body["teams"][0]["items"][0];
         assert_eq!(it["open_decisions"], json!({"count": 1, "awaiting": "user"}));
         assert_eq!((it["dispatched"].as_bool(), it["landed"].as_bool()), (Some(true), Some(false)));
+    }
+
+    #[test]
+    fn a_forged_brief_is_flagged_not_served() {
+        let (d, t, team) = setup();
+        let item = t.add_item(&team, None, "20261219", "title", "bug", "normal", "", None).unwrap();
+        t.set_brief(&team.id, &item.id, None, &brief(&["src/**"], vec![])).unwrap();
+        sql(&d, r#"UPDATE item_briefs SET allowed_paths_json='[".git/hooks/**"]'"#);
+        let b = get(&d).body;
+        let it = &b["teams"][0]["items"][0];
+        assert_eq!((it["brief"].clone(), it["brief_invalid"].clone()), (Value::Null, json!(true)));
+    }
+
+    #[test]
+    fn team_matches_an_exact_id_before_a_slug() {
+        let (d, _t, team) = setup();
+        assert_eq!(get_with(&d, Some(&team.id), None, &HashMap::new()).status, 200);
+        assert_eq!(get_with(&d, Some("demo"), None, &HashMap::new()).status, 200);
+    }
+
+    #[test]
+    fn reserved_members_do_not_fill_a_seat() {
+        let (d, t, team) = setup();
+        let s0 = get(&d).body["teams"][0]["seats"][0].clone();
+        let (seat, role) = (s0["seat"].as_str().unwrap().to_owned(), s0["role_id"].as_str().unwrap().to_owned());
+        let before = s0["filled"].clone();
+        sql(&d, &format!("INSERT INTO members(team_id, session_id, seat, role_id, status, joined_at) VALUES ('{}','r1','{seat}','{role}','reserved',1)", team.id));
+        assert_eq!(get(&d).body["teams"][0]["seats"][0]["filled"], before);
+        let _ = t;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_db_is_unreadable_not_absent() {
+        let d = TestDir::new("pb", "snap-link");
+        std::os::unix::fs::symlink(d.join("nowhere"), d.join("teams.db")).unwrap();
+        let r = get(&d);
+        assert_eq!(r.status, 503);
+        assert_eq!(r.body["error"], "teams_db_unreadable");
     }
 
     /// The digest fixture Central reimplements against: `board-v1.fixture.json`.

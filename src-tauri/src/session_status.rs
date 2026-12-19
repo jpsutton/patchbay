@@ -129,7 +129,7 @@ async fn teams_board(State(ctx): State<Ctx>, headers: HeaderMap, Query(q): Query
     match reply {
         Ok(r) => (
             StatusCode::from_u16(r.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+            [(header::CONTENT_TYPE, "application/json; charset=utf-8"), (header::CACHE_CONTROL, "no-store")],
             serde_json::to_vec(&r.body).unwrap_or_default(),
         )
             .into_response(),

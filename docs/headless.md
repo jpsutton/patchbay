@@ -98,10 +98,10 @@ TOKEN="$(cat "$HOME/Library/Application Support/dev.patchbay.app/web-token")"
 curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:4420/api/v1/sessions
 ```
 
-`GET /api/v1/teams/board` (same token, loopback, read-only) is the Teams board snapshot for desk shifts: items, seats,
+`GET /api/v1/teams/board` (same token, read-only; it is served wherever the web UI is, so on a non-loopback `--listen` or Browser access it is reachable by anyone holding the token) is the Teams board snapshot for desk shifts: items, seats,
 briefs and dependency edges, with content-hash revisions. It never creates or migrates `teams.db`: no file gives `teams: []`,
 an older or newer schema `503 teams_db_older` / `teams_db_newer`, an unopenable one `503 teams_db_unreadable`. Optional
-`team=<id or slug>` and `version=1`. Item `title` is agent-written text; keep it out of prompts unfenced.
+`team=<id or slug>` and `version=1`. Item `title` and brief `text` / `check` are agent-written and forgeable by anything that can write `teams.db`; treat them as untrusted and keep them out of prompts unfenced.
 
 The body is `{ "observed_at", "provider", "sessions": [...] }`; the version lives in the path,
 not in the body. Each record carries `user_message_origins`, `{ "person", "agent", "unstamped" }`:
