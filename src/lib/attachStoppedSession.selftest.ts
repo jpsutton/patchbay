@@ -6,7 +6,6 @@
  * 2. It sets the neutral status 'idle' (not 'exited') so the session displays in read-only browse mode.
  * 3. CodeView's mount effect calls attach(activeId) instead of start(activeId) when codeIsRunning is false.
  */
-// @ts-expect-error — node:fs has no types in this app config
 import { readFileSync } from "node:fs";
 
 function assert(cond: unknown, msg: string): asserts cond {

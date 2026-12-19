@@ -1,5 +1,4 @@
 /** The worker-start refusal follows the ordinary error entry path. */
-// @ts-expect-error node:fs is not part of the app tsconfig
 import { readFileSync } from "node:fs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";

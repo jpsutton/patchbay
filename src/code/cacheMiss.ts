@@ -3,6 +3,16 @@
 /** The model picker: the combobox button on desktop (its label adds the current model), the select in the mobile sheet. */
 export const MODEL_PICKER = '[role="combobox"][aria-label^="Agent model"], select[aria-label="Agent model"]';
 
+/**
+ * The picker in the pane that owns `from`. A pane's footer may also hold a hidden copy of the picker
+ * (a control moved into the overflow menu stays mounted, `data-footer-moved`): skip it, the live copy is in the menu.
+ */
+export function findPicker(from: Element): HTMLButtonElement | HTMLSelectElement | null {
+  const scope = from.closest("[data-pane]") ?? document;
+  const all = scope.querySelectorAll<HTMLButtonElement | HTMLSelectElement>(MODEL_PICKER);
+  return Array.from(all).find((el) => !el.closest("[data-footer-moved]")) ?? null;
+}
+
 export type SwitchOutcome = "open" | "disabled" | "missing";
 
 /** What "Switch model" can do with what the page has: open the picker, or say why it cannot. */
@@ -39,4 +49,21 @@ export function bannerReducer(s: BannerState, a: BannerAction): BannerState {
     case "reset":
       return BANNER_START;
   }
+}
+
+/** Focus and open the model picker of the pane that owns `from`; says why when it cannot. */
+export function openModelPicker(from: Element): SwitchOutcome {
+  const picker = findPicker(from);
+  const outcome = switchModelOutcome(picker);
+  if (outcome !== "open" || !picker) return outcome;
+  picker.focus();
+  // The desktop picker is a button that toggles its own list; a native select opens through showPicker.
+  if (picker instanceof HTMLSelectElement) {
+    try {
+      picker.showPicker?.();
+    } catch {
+      // Not displayed (a closed sheet): the focus above is all that can be done.
+    }
+  } else if (picker.getAttribute("aria-expanded") !== "true") picker.click();
+  return "open";
 }

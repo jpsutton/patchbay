@@ -6,11 +6,8 @@
  *
  * Run: node --experimental-strip-types src/lib/revealPaths.selftest.ts
  */
-// @ts-expect-error node:fs is not part of the app tsconfig (types: [vite/client])
 import { readFileSync, readdirSync } from "node:fs";
-// @ts-expect-error node:path is not part of the app tsconfig
 import { join, relative, sep } from "node:path";
-// @ts-expect-error node:url is not part of the app tsconfig
 import { fileURLToPath } from "node:url";
 
 function assert(cond: unknown, msg: string): asserts cond {
