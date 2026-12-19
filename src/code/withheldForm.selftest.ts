@@ -17,4 +17,10 @@ if (withheldFormNote(call({ status: "completed", content: [text(MSG)] })) !== nu
 if (withheldFormNote(call({ content: [text("The user dismissed this question")] })) !== null) throw new Error("dismissal");
 if (withheldFormNote(call({})) !== null) throw new Error("bare failure");
 
+// Malformed agent JSON must not throw.
+const bad = (content: unknown) => withheldFormNote(call({ content: content as AcpToolCall["content"] }));
+for (const c of [[{ type: "content", content: { type: "text", text: 123 } }], [null], [{ type: "content", content: null }], null, "x"]) {
+  if (bad(c) !== null) throw new Error(`malformed ${JSON.stringify(c)}`);
+}
+
 console.log("withheldForm selftest ok");

@@ -12,7 +12,9 @@ const WITHHELD = "The question couldn't be shown to the user in this client";
 export function withheldFormNote(tc: AcpToolCall): string | null {
   if (tc.status !== "failed") return null;
   const err = (tc.rawOutput as { error?: unknown } | null | undefined)?.error;
-  const texts = [typeof err === "string" ? err : "", ...(tc.content ?? []).map((c) => (c.type === "content" && c.content.type === "text" ? c.content.text : ""))];
-  if (!texts.some((t) => t.includes(WITHHELD))) return null;
+  // The agent's JSON is not checked on the way in: read it defensively so a malformed block can't crash the card.
+  const blocks: unknown[] = Array.isArray(tc.content) ? tc.content : [];
+  const texts = [err, ...blocks.map((c) => (c as { content?: { text?: unknown } } | null)?.content?.text)];
+  if (!texts.some((t) => typeof t === "string" && t.includes(WITHHELD))) return null;
   return "OpenCode withheld this question: its own guard blocks forms that mention password, secret, token, API key or credential. Not a Patchbay fault. Ask the agent to reword it.";
 }
