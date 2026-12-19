@@ -20,7 +20,7 @@ export function folderActions({
   isRemote: boolean;
   start: (agent?: AgentId, role?: LibraryRole) => void;
 }): ItemAction[] {
-  const usable = agents.filter((a) => a.available);
+  const usable = agents.filter((a) => a.available && a.id !== "grok-cloud");
   const usableIds = usable.map((a) => a.id);
   return [
     ...usable.map((a) => ({

@@ -871,8 +871,8 @@ function stepCodeEvent(id: string, s: CodeState, e: Exclude<CodeEvent, { type: "
     case "status":
       next = {
         ...s,
-        status: e.state,
-        busy: e.state === "exited" ? false : s.busy,
+        status: e.state === "busy" ? "ready" : e.state,
+        busy: e.state !== "exited" && (e.state === "busy" || s.busy),
         entries: e.state === "exited" ? noPending(s.entries) : s.entries,
         permissions: e.state === "exited" ? [] : s.permissions,
         questions: e.state === "exited" ? [] : s.questions,

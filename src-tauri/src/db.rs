@@ -418,6 +418,13 @@ CREATE TABLE IF NOT EXISTS session_prompted (
     // provider uses: its config directory (`ANTHROPIC_CONFIG_DIR`, NULL for the default) and profile name (NULL
     // for the directory's active profile). Local, not mesh-synced: a path on one node means nothing on another.
     "ALTER TABLE providers ADD COLUMN anthropic_config_dir TEXT; ALTER TABLE providers ADD COLUMN anthropic_profile TEXT;",
+    // Node-local. Neither mesh sync nor generic get_setting/set_setting may access dispatch state.
+    "CREATE TABLE IF NOT EXISTS grok_cloud (
+        id TEXT PRIMARY KEY,
+        session_id TEXT REFERENCES code_sessions(id) ON DELETE CASCADE,
+        record TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS grok_cloud_owner ON grok_cloud(session_id);",
 ];
 
 pub fn now_ms() -> i64 {

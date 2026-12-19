@@ -86,7 +86,7 @@ export function QuestionCard({
         <ReadAloudButton id={`question:${requestId}:${q.id}`} text={questionSpeech(q)} />
       </div>
       <div className="flex items-start gap-3">
-        <p className="min-w-0 flex-1 text-[15px] leading-6">{q.prompt}</p>
+        <p className="min-w-0 flex-1 whitespace-pre-wrap break-words text-[15px] leading-6">{q.prompt}</p>
         {questions.length > 1 && (
           <div className="flex shrink-0 items-center gap-1 text-[12px] text-muted">
             <button

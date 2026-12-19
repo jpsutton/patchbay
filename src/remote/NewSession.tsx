@@ -98,7 +98,7 @@ export function NewSessionSheet({
       (o) => {
         if (!live) return;
         setOpts(o);
-        const usable = o.agents.filter((a) => a.available);
+        const usable = o.agents.filter((a) => a.available && a.id !== "grok-cloud");
         setAgent(usable.some((a) => a.id === o.defaultAgent) ? o.defaultAgent : (usable[0]?.id ?? null));
         setFolder(initialCwd && host === initialHost ? initialCwd : (o.recent[0] ?? null));
       },
@@ -211,7 +211,7 @@ export function NewSessionSheet({
     );
   }
 
-  const agents = opts?.agents.filter((a) => a.available) ?? [];
+  const agents = opts?.agents.filter((a) => a.available && a.id !== "grok-cloud") ?? [];
   const folders = folder && opts && !opts.recent.includes(folder) ? [folder, ...opts.recent] : (opts?.recent ?? []);
   const filteredFolders = folders.filter((f) => matchesFolder(recentFilter, tilde(f, home)) || matchesFolder(recentFilter, f));
 
