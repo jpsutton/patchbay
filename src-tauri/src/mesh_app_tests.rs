@@ -10348,3 +10348,48 @@ async fn an_agent_archives_any_idle_unpinned_session_but_itself() {
     crate::scheduler::test_open_run(db, &caller);
     assert!(call(&[&mine], Some(false), true).await.unwrap_err().to_string().contains("unattended scheduled run"));
 }
+
+/// A turn that starts while the tool waits on the dropped-message notices is not stopped: the refusal is rechecked before the stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archive_tool_rechecks_busy_before_the_stop() {
+    let a = node("alpha-archive-race");
+    let db = &a.state.db;
+    let caller = db.create_code_session("/tmp", None, "claude", "default").unwrap().id;
+    let target = db.create_code_session("/tmp", None, "claude", "default").unwrap().id;
+    let mut rx = a.state.code.attach_test_agent(&target);
+    let state = a.state.clone();
+    let (c, t) = (caller.clone(), target.clone());
+    let call = tokio::spawn(async move {
+        archive_agent_sessions(&state, &c, &serde_json::json!({ "ids": [t], "dry_run": false }), true).await
+    });
+    // The tool now waits for the agent to answer the drain; a turn begins before it does.
+    let Some(crate::code::acp::AgentCmd::DrainQueuedAgent { reply }) = rx.recv().await else { panic!("no drain") };
+    a.state.code.set_busy(&target, true);
+    reply.send(Vec::new()).unwrap();
+    let v = call.await.unwrap().unwrap();
+    assert_eq!(v["results"][0]["status"], "skipped", "{v}");
+    assert!(db.get_code_session(&target).unwrap().unwrap().archived_at.is_none());
+    assert!(!matches!(rx.try_recv(), Ok(crate::code::acp::AgentCmd::Shutdown)), "a busy session was stopped");
+}
+
+/// The tool will not archive a team seat or a dispatched worker, and real archives draw on a per-caller budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archive_tool_fences_team_sessions_and_rate_limits() {
+    let (a, _team, coord, [(s1, _), _]) = two_worker_fixture("archive-fence").await;
+    let caller = a.state.db.create_code_session("/tmp", None, "claude", "default").unwrap().id;
+    let args = |id: &str, dry: bool| serde_json::json!({ "ids": [id], "dry_run": dry });
+    for id in [&coord, &s1] {
+        let v = archive_agent_sessions(&a.state, &caller, &args(id, false), true).await.unwrap();
+        assert_eq!(v["results"][0]["status"], "skipped", "{v}");
+        assert!(a.state.db.get_code_session(id).unwrap().unwrap().archived_at.is_none());
+    }
+    // Dry runs are free; real archives are limited.
+    for _ in 0..40 {
+        archive_agent_sessions(&a.state, &caller, &args("no-such", true), true).await.unwrap();
+    }
+    let mut limited = false;
+    for _ in 0..40 {
+        limited |= archive_agent_sessions(&a.state, &caller, &args("no-such", false), true).await.is_err();
+    }
+    assert!(limited, "no rate limit");
+}

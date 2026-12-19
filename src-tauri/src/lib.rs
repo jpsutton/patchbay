@@ -1280,6 +1280,12 @@ pub(crate) async fn archive_code_session(state: &AppState, id: &str, archived: b
 /// [`archive_code_session`] for a phone (`caller`): the stop passed on to the session's host names the
 /// phone and the scope the gateway attested, so the host re-checks it like any other forwarded call (R1).
 pub(crate) async fn archive_code_session_for(state: &AppState, id: &str, archived: bool, caller: Option<&str>) -> anyhow::Result<()> {
+    archive_code_session_guarded(state, id, archived, caller, None).await
+}
+
+/// [`archive_code_session_for`]; with `agent_caller` (the `archive_agent_session` tool) the archive refusal is checked
+/// again after the queued-message notices, the last await before the stop, so a turn that began meanwhile is not stopped.
+async fn archive_code_session_guarded(state: &AppState, id: &str, archived: bool, caller: Option<&str>, agent_caller: Option<&str>) -> anyhow::Result<()> {
     if archived {
         match remote_host(state, id).map_err(|e| anyhow::anyhow!(e.0))? {
             Some(host) if state.mesh.connected(&host) => {
@@ -1290,7 +1296,15 @@ pub(crate) async fn archive_code_session_for(state: &AppState, id: &str, archive
                 state.mesh.rpc(&host, "code.stop", params).await?;
             }
             Some(_) => {}
-            None => stop_with_notices(state, id, "the session was archived").await,
+            None => {
+                notice_dropped_queued(state, id, "the session was archived").await;
+                if let Some(c) = agent_caller
+                    && let Some(why) = archive_refusal(state, c, id, true)?
+                {
+                    anyhow::bail!("not archived: {why}");
+                }
+                stop_now(state, id);
+            }
         }
     }
     // Restoring a member of a successor lineage must not leave it with three unarchived desks (checked
@@ -3296,6 +3310,10 @@ fn archive_refusal(state: &AppState, caller: &str, id: &str, archive: bool) -> a
         return Ok(Some(if archive { "already archived" } else { "not archived" }));
     }
     if archive {
+        // The team fence: a seat belongs to its team's lead, and a dispatched worker to its dispatcher.
+        if teams::is_member(state, id) || teams::is_active_dispatched_worker(state, id) {
+            return Ok(Some("a team member or worker: its lead manages it"));
+        }
         if s.host_node.as_deref() != Some(state.mesh.node_id()) {
             return Ok(Some("runs on another computer: its turn state is unknown"));
         }
@@ -3339,6 +3357,9 @@ pub(crate) async fn archive_agent_sessions(state: &AppState, caller: &str, args:
     // Only an explicit `false` acts; anything else (absent, null, a string) stays a dry run.
     let dry_run = args.get("dry_run") != Some(&serde_json::Value::Bool(false));
     let (done, would) = if archive { ("archived", "would_archive") } else { ("unarchived", "would_unarchive") };
+    if archive && !dry_run {
+        agent_messaging::check_rate(caller)?;
+    }
     let mut results = Vec::new();
     let mut changed = false;
     for id in ids {
@@ -3346,8 +3367,9 @@ pub(crate) async fn archive_agent_sessions(state: &AppState, caller: &str, args:
             Err(e) => serde_json::json!({ "id": id, "status": "skipped", "reason": format!("{e:#}") }),
             Ok(Some(why)) => serde_json::json!({ "id": id, "status": "skipped", "reason": why }),
             Ok(None) if dry_run => serde_json::json!({ "id": id, "status": would }),
-            // shortcut: no lock between this check and the stop, so a turn started in that instant is stopped; same as the auto-archive sweep.
-            Ok(None) => match archive_code_session(state, id, archive).await {
+            // The refusal is checked again just before the stop (archive_code_session_guarded), so only a turn that
+            // starts between that check and the synchronous stop is stopped.
+            Ok(None) => match archive_code_session_guarded(state, id, archive, None, archive.then_some(caller)).await {
                 Ok(()) => {
                     tracing::info!("agent session {caller} {done} session {id}");
                     changed = true;
@@ -4236,6 +4258,10 @@ fn schedule_rewake(state: &AppState, sender_node: &str, sender_session: &str, ta
 /// stop path (`code.stop`) notices instead.
 async fn stop_with_notices(state: &AppState, id: &str, reason: &str) {
     notice_dropped_queued(state, id, reason).await;
+    stop_now(state, id);
+}
+
+fn stop_now(state: &AppState, id: &str) {
     state.code.stop(id);
     state.session_status.notify_changed();
     // U1: do NOT clear persisted launched_as_worker here — stop only queues Shutdown; a request
