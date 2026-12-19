@@ -30,6 +30,7 @@ pub enum AgentKind {
     Kilo,
     Codex,
     Antigravity,
+    GrokCloud,
 }
 
 /// The Claude Code ACP adapter, run through `npx` when it isn't installed.
@@ -38,7 +39,7 @@ pub const CLAUDE_ACP_PACKAGE: &str = "@agentclientprotocol/claude-agent-acp@0.93
 pub const CODEX_ACP_PACKAGE: &str = "@agentclientprotocol/codex-acp@2.2.2";
 
 impl AgentKind {
-    pub const ALL: [AgentKind; 8] = [
+    pub const ALL: [AgentKind; 9] = [
         AgentKind::Patchbay,
         AgentKind::Grok,
         AgentKind::ClaudeCode,
@@ -47,11 +48,13 @@ impl AgentKind {
         AgentKind::Kilo,
         AgentKind::Codex,
         AgentKind::Antigravity,
+        AgentKind::GrokCloud,
     ];
 
     /// The id stored in `code_sessions.agent` and preferences.
     pub fn id(self) -> &'static str {
         match self {
+            AgentKind::GrokCloud => "grok-cloud",
             AgentKind::Patchbay => "patchbay",
             AgentKind::Grok => "grok",
             AgentKind::ClaudeCode => "claude-code",
@@ -77,7 +80,7 @@ impl AgentKind {
     pub(crate) fn allowed_for_limited(self) -> bool {
         match self {
             AgentKind::Patchbay | AgentKind::Grok | AgentKind::Opencode | AgentKind::Kilo => true,
-            AgentKind::ClaudeCode | AgentKind::Cursor | AgentKind::Codex | AgentKind::Antigravity => false,
+            AgentKind::ClaudeCode | AgentKind::Cursor | AgentKind::Codex | AgentKind::Antigravity | AgentKind::GrokCloud => false,
         }
     }
 
@@ -92,6 +95,7 @@ impl AgentKind {
 
     pub fn label(self) -> &'static str {
         match self {
+            AgentKind::GrokCloud => "Grok Build Cloud",
             AgentKind::Patchbay => "Patchbay",
             AgentKind::Grok => "Grok Build",
             AgentKind::ClaudeCode => "Claude Code",
@@ -106,7 +110,7 @@ impl AgentKind {
     /// Executables to look for on PATH, in order, and the arguments that start ACP on stdio.
     fn program(self) -> (&'static [&'static str], &'static [&'static str]) {
         match self {
-            AgentKind::Patchbay => (&[], &[]),
+            AgentKind::Patchbay | AgentKind::GrokCloud => (&[], &[]),
             // `prepare_grok` adds the arguments that start its ACP server.
             AgentKind::Grok => (&["grok"], &[]),
             AgentKind::ClaudeCode => (&["claude-agent-acp"], &[]),
@@ -149,6 +153,7 @@ impl AgentKind {
 
     pub fn install_hint(self) -> &'static str {
         match self {
+            AgentKind::GrokCloud => "Connect Grok Build Cloud in Settings → Coding agents.",
             AgentKind::Patchbay => "Built into Patchbay. Add a provider and model in Settings.",
             AgentKind::Grok => {
                 "Install Grok Build (https://github.com/xai-org/grok-build) so that `grok` is on your PATH, or set its path in Settings."
@@ -175,6 +180,7 @@ impl AgentKind {
     /// How to sign in, for an `auth_required` error.
     pub fn login_hint(self) -> &'static str {
         match self {
+            AgentKind::GrokCloud => self.install_hint(),
             AgentKind::Patchbay | AgentKind::Grok => "Add a provider and model in Settings.",
             AgentKind::ClaudeCode => "Run `claude` in a terminal and sign in with /login.",
             AgentKind::Opencode => "Run `opencode auth login` in a terminal.",
@@ -290,6 +296,10 @@ impl ApprovalSetup {
 
     pub(crate) fn for_agent(kind: AgentKind) -> Self {
         match kind {
+            AgentKind::GrokCloud => Self {
+                gaps: &["Remote tools and commands run without Patchbay approval and may incur charges."],
+                ..Self::default()
+            },
             AgentKind::Patchbay => Self {
                 select_mode: None,
                 hide_modes: &[],
@@ -1574,7 +1584,7 @@ fn detect(kind: AgentKind, overrides: &AgentPaths) -> AgentInfo {
             _ => None,
         },
     };
-    if kind.is_builtin() {
+    if kind.is_builtin() || kind == AgentKind::GrokCloud {
         info.available = true;
         info.source = Some(Source::Builtin);
         info.version = Some(env!("CARGO_PKG_VERSION").to_owned());
@@ -1666,6 +1676,15 @@ pub fn supports_instructions(kind: AgentKind) -> bool {
 pub fn prepare(db: &std::sync::Arc<Db>, data_dir: &Path, session: &CodeSession) -> Result<Launch> {
     let kind = AgentKind::parse(&session.agent)
         .ok_or_else(|| anyhow!("unknown coding agent {:?}", session.agent))?;
+    if kind == AgentKind::GrokCloud {
+        super::grok_cloud::Job::load(db, &session.id)?.preflight()?;
+        return Ok(Launch {
+            program: PathBuf::new(), args: vec![], env: vec![], env_remove: vec![],
+            ext: Extensions::default(), session_meta: Value::Null, initial_model: None,
+            login_hint: kind.login_hint(), approvals: ApprovalSetup::for_agent(kind),
+            native: None, scrub_git_env: false, launched_as_worker: false,
+        });
+    }
     let prefs = crate::prefs::load(db);
     if kind == AgentKind::Patchbay {
         return prepare_patchbay(db, data_dir, session);

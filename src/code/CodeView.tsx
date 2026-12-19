@@ -46,6 +46,7 @@ import { modelsByProvider } from "../lib/modelGroups";
 import { agentMessageBody, isAgentOrigin, isScheduledOrigin, parseAgentMessageLabel, scheduledTaskId } from "../lib/agentMessage";
 import { taskName } from "../lib/scheduled";
 import { MobilePlanUsage } from "../components/MobilePlanUsage";
+import { grokCloudTargetLabel, grokCloudWarning } from "./GrokCloudFields";
 import { TerminalPane } from "../terminal/TerminalPane";
 import { QuestionCard } from "./QuestionCard";
 import { PermissionCard, PlanDocCard, planDocOf, StopButton, ToolCallCard, ToolGroup } from "./ToolCallCard";
@@ -77,7 +78,7 @@ import { enqueueSpeech, speakingNow, stopSpeech } from "../lib/speech";
 import { liveCursorNow, takeLiveProse, takeLiveQuestions, type LiveCursor, type LiveQuestionCursor } from "../lib/spokenText";
 import { HeaderButton } from "../components/HeaderButton";
 import { useDragRegion, WindowControls } from "../components/WindowControls";
-import { isRemoteApp, uuid } from "../lib/platform";
+import { isDesktopApp, isRemoteApp, uuid } from "../lib/platform";
 import { promptRename, sessionActions } from "../lib/itemActions";
 import { headerMenuParams } from "../lib/sessionMenuParams";
 import {
@@ -356,11 +357,11 @@ function SessionAgentPicker({
       live = false;
     };
   }, [host]);
-  const usable = agents.filter((a) => a.available || a.id === session.agent);
+  const usable = agents.filter((a) => a.id === session.agent || (a.available && a.id !== "grok-cloud"));
   const rows = useContext(ChipRows);
   const label = (id: string) => agents.find((a) => a.id === id)?.label ?? AGENT_LABELS[id as AgentId] ?? id;
   const overflow = useContext(ChipOverflow);
-  if (usable.length < 2) return rows || overflow ? <ChipText label="Agent">{label(session.agent)}</ChipText> : null;
+  if (usable.length < 2 || session.agent === "grok-cloud") return rows || overflow ? <ChipText label="Agent">{label(session.agent)}</ChipText> : null;
   return (
     <ChipSelect
       className="max-w-44 shrink-0"
@@ -410,7 +411,7 @@ function AgentPicker() {
   const updatePrefs = useStore((s) => s.updatePrefs);
   const [agents, setAgents] = useState<AgentInfo[] | null>(null);
   useEffect(() => {
-    api.listAgents().then(setAgents, () => setAgents(null));
+    api.listAgents().then((list) => setAgents(list.filter((a) => a.id !== "grok-cloud")), () => setAgents(null));
   }, []);
   if (!agents) return null;
   const cur = agents.find((a) => a.id === prefs.defaultAgent);
@@ -1149,6 +1150,25 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
   const insertViewActive = useContext(ViewActive);
   const insertPaneFocused = useContext(PaneContext)?.focused ?? true;
   const session = sessions.find((s) => s.id === activeId) ?? null;
+  const mesh = useStore((st) => st.mesh);
+  const cloud = session?.agent === "grok-cloud";
+  const cloudId = cloud && isDesktopApp() && !remoteHost(session, mesh) ? session.id : null;
+  const [cloudDetails, setCloudDetails] = useState<{
+    id: string;
+    config?: Awaited<ReturnType<typeof api.grokCloudSession>>;
+    error?: string;
+  } | null>(null);
+  const confirmedCloud = useRef<string | null>(null);
+  useEffect(() => {
+    if (!cloudId) return;
+    let live = true;
+    api.grokCloudSession(cloudId).then(
+      (config) => { if (live) setCloudDetails({ id: cloudId, config }); },
+      (e) => { if (live) setCloudDetails({ id: cloudId, error: errorText(e) }); },
+    );
+    return () => { live = false; };
+  }, [cloudId]);
+  const currentCloud = cloudDetails?.id === cloudId ? cloudDetails : null;
   const teamRoles = useTeamRoles();
   const teamRole = session ? teamRoles[session.id] : undefined;
   // A deleted role disables the standalone restart, with the reason beside the item.
@@ -1207,7 +1227,6 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
     const r = el.closest("[data-find-row]");
     return r ? Number(r.getAttribute("data-find-row")) : null;
   }, []);
-  const mesh = useStore((st) => st.mesh);
   const meshLoaded = !!mesh;
 
   const start = useStore((st) => st.startAgent);
@@ -1559,7 +1578,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
   const hostOffline = !!host && !memberOnline(mesh, host);
   const ready = status === "ready";
   // Cancel the running turn to send now. Not on the phone yet: its app doesn't pass it on.
-  const forceSend = !!s?.extensions.forceSend && !isRemoteApp();
+  const forceSend = !cloud && !!s?.extensions.forceSend && !isRemoteApp();
   // Commands the agent backgrounded: its turn is over, but they still run (and it resumes when
   // they end).
   const background = Object.values(s?.toolCalls ?? {}).filter((tc) => tc.background);
@@ -1582,7 +1601,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
   // What the session is waiting on, said plainly. A phone reaches it through a gateway, so it
   // can be reconnecting, or catching up on a session whose agent already runs.
   const reconnecting = remote && !!mesh?.phase && mesh.phase !== "online";
-  const canSend = (ready || status === "idle" || status === "exited") && !hostOffline && !reconnecting;
+  const canSend = (ready || status === "idle" || status === "exited") && !hostOffline && !reconnecting && (!cloud || !!currentCloud?.config);
   const waiting = reconnecting
     ? "Reconnecting…"
     : remote && status === "idle"
@@ -1622,7 +1641,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
 
   /** `force`: mid-turn, cancel the running turn and send this next. */
   const send = async (text: string, atts: Attachment[], mentions: string[] = [], force = false) => {
-    if (!activeId) return;
+    if (!activeId || (cloud && (!currentCloud?.config || atts.length > 0 || mentions.length > 0 || working))) return;
     const promptId = uuid();
     // Events still waiting may end the turn: apply them before deciding.
     flushCodeEvents(activeId);
@@ -1659,6 +1678,24 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
    */
   const confirmColdCache = async (text: string): Promise<boolean> => {
     if (!activeId) return true;
+    if (cloud) {
+      const config = currentCloud?.config;
+      if (!config) return false;
+      if (confirmedCloud.current === activeId) return true;
+      const { ok } = await askConfirm({
+        title: "Send to Grok Build Cloud?",
+        body: [
+          grokCloudWarning,
+          `Repository: ${config.repo}`,
+          `Starting ref: ${config.startingRef}`,
+          `Model: ${config.model}`,
+          `Target: ${grokCloudTargetLabel(config)}`,
+        ].join("\n"),
+        confirmLabel: "Send to Grok",
+      });
+      if (ok) confirmedCloud.current = activeId;
+      return ok;
+    }
     const st = useStore.getState().code[activeId];
     // Mid-turn the message steers or queues, and the cache is in use.
     if (!st || st.busy || isCacheCommand(text)) return true;
@@ -1920,7 +1957,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
   const stopTurn = () => {
     if (s?.busy) skipListen.current = true;
     if (s?.busy && remote) amendAfterStop.current = session.id;
-    api.codeCancel(session.id);
+    api.codeCancel(session.id).catch((e) => setToast(errorText(e)));
   };
 
   const setAcpMode = async (id: string) => {
@@ -2076,7 +2113,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
     />
   );
 
-  const showMove = !remote && !!mesh?.member && mesh.members.filter((m) => m.state !== "removed").length > 1;
+  const showMove = !cloud && !remote && !!mesh?.member && mesh.members.filter((m) => m.state !== "removed").length > 1;
   const exportAs = (f: ExportFormat) =>
     s &&
     saveExport(
@@ -2115,7 +2152,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
     ...(canForkSession ? [{ label: "Fork session", onSelect: () => void forkSession(null) }] : []),
     { label: "Session info…", onSelect: () => useStore.getState().setSessionInfoId(session.id) },
     ...(isRemoteApp() ? [{ label: "Find in session", onSelect: () => setFinding(true) }] : []),
-    { label: "Restart the agent", onSelect: () => start(session.id) },
+    { label: cloud ? "Reconnect to Grok Build Cloud" : "Restart the agent", onSelect: () => start(session.id) },
     ...(teamRole && session && session.archivedAt == null && !remoteHost(session, mesh)
       ? [
           {
@@ -2185,7 +2222,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
           <>
             {goalChip}
             {modeControl}
-            {approvalControl}
+            {!cloud && approvalControl}
             {gapsButton}
           </>
         )}
@@ -2262,7 +2299,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
             {/* On the phone, level 1 puts More where this button was (same width), so Find, which has no room
                 in the header by then, is always one tap away: button at level 0, More from level 1. */}
             {!(remote && level === 1) && (
-              <HeaderButton label="Restart the agent and reload this session" onClick={() => start(session.id)}>
+              <HeaderButton label={cloud ? "Reconnect to Grok Build Cloud" : "Restart the agent and reload this session"} onClick={() => start(session.id)}>
                 <RestartIcon />
               </HeaderButton>
             )}
@@ -2298,8 +2335,37 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
           {level >= 2 && <HostBadge session={session} />}
           {goalChip}
           {modeControl}
-          {approvalControl}
+          {!cloud && approvalControl}
           {gapsButton}
+        </div>
+      )}
+      {cloud && (
+        <div className="shrink-0 border-b border-line px-4 py-2 text-xs text-muted">
+          {currentCloud?.config ? (
+            <>
+              <div className="flex flex-wrap gap-x-3 gap-y-1 break-all">
+                <span>{currentCloud.config.repo} @ {currentCloud.config.startingRef}</span>
+                <span>{currentCloud.config.model}</span>
+                <span>{grokCloudTargetLabel(currentCloud.config)}</span>
+              </div>
+              <div className="mt-1 flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                <p className="text-warn">Grok runs remotely. Stop requests cancellation. Detaching leaves remote work running.</p>
+                {working && (
+                  <button
+                    type="button"
+                    className="min-h-6 text-accent-ink underline underline-offset-2"
+                    onClick={() => { api.codeStop(session.id).catch((e) => setToast(errorText(e))); }}
+                  >
+                    Detach
+                  </button>
+                )}
+              </div>
+            </>
+          ) : currentCloud?.error ? (
+            <p className="text-danger" role="alert">{currentCloud.error}</p>
+          ) : (
+            <p role="status">{cloudId ? "Loading Grok Build Cloud session…" : "Open this session on its desktop host to send prompts."}</p>
+          )}
         </div>
       )}
       {more && <ContextMenu x={more.x} y={more.y} title="More" actions={moreActions} onClose={() => setMore(null)} />}
@@ -2354,8 +2420,10 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
                 )}
                 {ready && (s?.entries.length ?? 0) === 0 && !s?.history && !s?.earlier && (
                   <div className="mt-16 text-center text-muted">
-                    Ask the agent to read, change, or run things in{" "}
-                    <span className="font-mono text-[13px] text-fg/80">{session.cwd}</span>.
+                    {cloud ? "Send a prompt to start work in the remote repository." : (
+                      <>Ask the agent to read, change, or run things in{" "}
+                        <span className="font-mono text-[13px] text-fg/80">{session.cwd}</span>.</>
+                    )}
                   </div>
                 )}
                 {rows.length > 0 && <TranscriptRows rows={rows} scroller={sticky.el} handle={rowsHandle} />}
@@ -2475,7 +2543,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
               busy={working}
               // Hosts that steer or queue say whether the agent steers; an older host would send a
               // second prompt into the running turn.
-              sendWhileBusy={s?.extensions.steering !== undefined}
+              sendWhileBusy={!cloud && s?.extensions.steering !== undefined}
               busySendHint={
                 s?.extensions.steering
                   ? "Send now: the agent reads it during this turn"
@@ -2487,9 +2555,10 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
               commands={s?.commands}
               // A phone never sees the agent's events, so `commands` stays empty there: ask the host.
               slashCommands={isRemoteApp() ? () => api.listSessionCommands(session.id) : undefined}
-              mentionFiles={() => api.listProjectFiles(session.cwd, session.id)}
+              allowAttachments={!cloud}
+              mentionFiles={cloud ? undefined : () => api.listProjectFiles(session.cwd, session.id)}
               onEditLast={() => {
-                if (!ready || working || !s) return;
+                if (cloud || !ready || working || !s) return;
                 for (let i = s.entries.length - 1; i >= 0; i--) {
                   if (s.entries[i].kind === "user") return setEditingIdx(i);
                 }
@@ -2507,7 +2576,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
                       ? "Add to what the agent is doing…"
                       : "Queue a message for when the agent finishes…"
                     : canSend
-                    ? `Ask the agent…${s?.commands?.length ? "  / for commands, @ for files" : "  @ for files"}`
+                    ? cloud ? "Ask Grok Build Cloud…" : `Ask the agent…${s?.commands?.length ? "  / for commands, @ for files" : "  @ for files"}`
                     : (waiting ?? (s?.auth ? "Sign in to start the agent" : "Agent not running"))
               }
               warnNoVision={model ? !model.vision : false}
@@ -2592,7 +2661,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
                     {goalChip && <div className="px-3 pb-2">{goalChip}</div>}
                     {modeControl}
                     <div>
-                      {approvalControl}
+                      {!cloud && approvalControl}
                       {gaps.length > 0 && (
                         <div className="px-3 pb-3 text-[12.5px] leading-5 text-muted">
                           Runs without asking, whatever the approval mode: {gaps.join(" ")}

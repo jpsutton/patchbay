@@ -198,6 +198,10 @@ Patchbay talks to coding agents over the [Agent Client Protocol](https://agentcl
 
 These agents use their own sign-in and model list. Pick the default agent in Settings → Coding agents.
 
+### Grok Build Cloud
+
+[Connect Grok Build Cloud](docs/grok-build-cloud.md) in Settings → Coding agents to run a Code session on a managed VM, a named machine or a worker pool. Patchbay's built-in agent can also delegate a task with your approval. Grok runs the agent and may bill your account.
+
 ## Known limitations
 
 - Only Anthropic and Gemini models read PDFs directly. Other models get the PDF's text, or page images when a page has no text.

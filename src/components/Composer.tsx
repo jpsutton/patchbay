@@ -170,6 +170,7 @@ export function Composer({
   commands,
   slashCommands,
   mentionFiles,
+  allowAttachments = true,
   onEditLast,
   sendWhileBusy,
   busySendHint,
@@ -201,6 +202,7 @@ export function Composer({
   slashCommands?: () => Promise<AcpCommand[]>;
   /** Enables @-mentions of project files (Code tab). */
   mentionFiles?: () => Promise<string[]>;
+  allowAttachments?: boolean;
   /** Up arrow in an empty composer. */
   onEditLast?: () => void;
   /** Sending stays open while `busy`, beside Stop (Code tab: the message steers or queues). */
@@ -424,6 +426,7 @@ export function Composer({
   };
 
   const addMany = async (jobs: (() => Promise<Attachment>)[]) => {
+    if (!allowAttachments) return;
     const room = MAX_ATTACHMENTS - atts.length;
     if (jobs.length > room) setToast(`At most ${MAX_ATTACHMENTS} attachments per message`);
     const run = jobs.slice(0, Math.max(0, room));
@@ -466,6 +469,8 @@ export function Composer({
     return !r || (x >= r.left && x < r.right && y >= r.top && y < r.bottom);
   };
   useEffect(() => {
+    setDragging(false);
+    if (!allowAttachments) return;
     if (isWeb()) return webDrops();
     let unlisten: (() => void) | undefined;
     let gone = false;
@@ -495,7 +500,7 @@ export function Composer({
       gone = true;
       unlisten?.();
     };
-  }, []);
+  }, [allowAttachments]);
 
   // Switching conversations, or leaving the view, keeps the draft with the one it was typed into.
   // `shownKey` is the key whose draft the state holds; until it catches up, nothing is saved.
@@ -795,7 +800,7 @@ export function Composer({
         }}
         onPaste={(e) => {
           const files = Array.from(e.clipboardData.files);
-          if (files.length === 0) return;
+          if (!allowAttachments || files.length === 0) return;
           e.preventDefault();
           addMany(
             files.map((f, i) => async () => {
@@ -808,7 +813,7 @@ export function Composer({
         }}
       />
       <div className="flex items-center gap-1.5 px-2.5 pb-2.5">
-        <button
+        {allowAttachments && <button
           className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border border-border text-muted hover:bg-panel-2/60 hover:text-fg disabled:opacity-40"
           onClick={pick}
           disabled={disabled || atts.length >= MAX_ATTACHMENTS}
@@ -816,9 +821,9 @@ export function Composer({
           aria-label="Attach files"
         >
           <PaperclipIcon size={16} />
-        </button>
+        </button>}
         {dictationSupported() && <DictationButton disabled={disabled} onTranscript={onTranscript} />}
-        {(isRemoteApp() || isWeb()) && (
+        {allowAttachments && (isRemoteApp() || isWeb()) && (
           <input
             ref={filesRef}
             type="file"

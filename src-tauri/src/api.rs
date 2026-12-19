@@ -53,6 +53,9 @@ fn is_gbot_command(cmd: &str) -> bool {
 }
 
 pub fn refusal(caller: Caller, cmd: &str) -> Option<String> {
+    if cmd.starts_with("grok_cloud_") && caller != Caller::Desktop {
+        return Some("Grok Build Cloud is managed only in the desktop app".into());
+    }
     if cmd.starts_with("browser_") && caller != Caller::Desktop {
         return Some("Browser access is managed only in the Patchbay app".to_owned());
     }
@@ -287,6 +290,10 @@ commands! {
     list_mcp_servers();
     save_mcp_server(input);
     delete_mcp_server(id);
+    grok_cloud_status();
+    grok_cloud_save(key, config);
+    grok_cloud_session(id);
+    grok_cloud_disconnect();
     gbot_status();
     gbot_setup_mcp();
     gbot_roster();
@@ -511,6 +518,17 @@ mod tests {
         }
         for cmd in SCHEDULED_COMMANDS {
             assert!(COMMANDS.contains(cmd), "{cmd} is not served");
+        }
+    }
+
+    #[test]
+    fn grok_cloud_configuration_is_desktop_only() {
+        for cmd in ["grok_cloud_status", "grok_cloud_save", "grok_cloud_session", "grok_cloud_disconnect"] {
+            assert!(COMMANDS.contains(&cmd));
+            assert!(refusal(Caller::Desktop, cmd).is_none());
+            for caller in [Caller::Web, Caller::Socket] {
+                assert!(refusal(caller, cmd).is_some());
+            }
         }
     }
 

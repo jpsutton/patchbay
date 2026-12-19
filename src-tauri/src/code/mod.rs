@@ -6,6 +6,7 @@ pub mod agent_providers;
 pub mod agent_state;
 pub mod agents;
 pub mod grok_config;
+pub(crate) mod grok_cloud;
 pub mod import_claude;
 pub mod mcp;
 pub mod native;
@@ -473,7 +474,11 @@ impl CodeManager {
             stop_requested: stop_requested.clone(),
         };
         self.with_spawn_generation(&current, || {
-            let (tx, thread) = acp::spawn(spec);
+            let (tx, thread) = if spec.agent == agents::AgentKind::GrokCloud.id() {
+                grok_cloud::runtime::spawn(spec, db.clone())
+            } else {
+                acp::spawn(spec)
+            };
             self.agents.lock().unwrap().insert(
                 code_session_id.to_owned(),
                 Agent {
@@ -556,6 +561,11 @@ impl CodeManager {
         // agent must not be invited to re-run the call, and a Stop is not a failure to tell senders of.
         match &mut cmd {
             AgentCmd::Prompt { msg, force, .. } => {
+                if msg.origin == grok_cloud::runtime::DESKTOP_ORIGIN
+                    && crate::api::caller() != Some(crate::api::Caller::Desktop)
+                {
+                    anyhow::bail!("Cloud dispatch requires the local desktop");
+                }
                 if *force {
                     let why = "the user sent a new message with Send now";
                     self.note_cancel(code_session_id, why, "send_now", None, false);
@@ -792,6 +802,9 @@ impl CodeManager {
     /// `session_id` is required and must equal the card's session; mismatch is an error and the card
     /// stays, for every caller (the window, a browser, a peer over the mesh).
     pub fn respond_question(&self, request_id: &str, answers: serde_json::Value, session_id: &str) -> Result<()> {
+        if request_id.starts_with("cloud-local-") && crate::api::caller() != Some(crate::api::Caller::Desktop) {
+            anyhow::bail!("Only the local desktop can approve Grok Build Cloud work");
+        }
         let mut map = self.questions.lock().unwrap();
         if let Some((owner, _)) = map.get(request_id)
             && owner != session_id
@@ -1293,6 +1306,23 @@ mod tests {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         racers.into_iter().for_each(|h| h.join().unwrap());
         assert_eq!(rx.try_recv().unwrap(), Some("local".to_owned()), "a mesh answer got through");
+    }
+
+    #[tokio::test]
+    async fn grok_cloud_approval_requires_the_desktop_even_for_the_correct_session() {
+        use crate::api::{Caller, as_caller};
+        let m = CodeManager::default();
+        let (tx, mut rx) = oneshot::channel();
+        let question = "cloud-local-test";
+        m.questions.lock().unwrap().insert(question.into(), ("owner".into(), tx));
+        let answer = || async { m.respond_question(question, serde_json::json!([]), "owner") };
+        assert!(answer().await.is_err());
+        for caller in [Caller::Web, Caller::Socket] {
+            assert!(as_caller(caller, answer()).await.is_err());
+        }
+        assert!(rx.try_recv().is_err());
+        as_caller(Caller::Desktop, answer()).await.unwrap();
+        assert!(rx.try_recv().is_ok());
     }
 
     /// pb-20261202-19: a question card answers only for its own session, for every caller.

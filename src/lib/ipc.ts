@@ -763,7 +763,23 @@ export type CodeResume =
   /** The host isn't connected. */
   | { mode: "offline" };
 
-export type AgentId = "patchbay" | "grok" | "claude-code" | "opencode" | "cursor" | "kilo" | "codex" | "antigravity";
+export type AgentId = "patchbay" | "grok" | "grok-cloud" | "claude-code" | "opencode" | "cursor" | "kilo" | "codex" | "antigravity";
+
+export type GrokCloudTarget = "cloud" | "machine" | "pool";
+
+export interface GrokCloudConfig {
+  repo: string;
+  startingRef: string;
+  model: string;
+  target: GrokCloudTarget;
+  name: string;
+}
+
+export interface GrokCloudStatus {
+  connected: boolean;
+  models: string[];
+  config: GrokCloudConfig;
+}
 
 /** One coding agent backend, as the Agents settings page lists it. */
 export interface AgentInfo {
@@ -789,6 +805,7 @@ export interface AgentInfo {
 export const AGENT_LABELS: Record<AgentId, string> = {
   patchbay: "Patchbay",
   grok: "Grok Build",
+  "grok-cloud": "Grok Build Cloud",
   "claude-code": "Claude Code",
   opencode: "OpenCode",
   cursor: "Cursor CLI",
@@ -856,7 +873,7 @@ export interface AuthChoice {
 }
 
 export type CodeEvent =
-  | { type: "status"; state: "starting" | "ready" | "exited"; message: string | null }
+  | { type: "status"; state: "starting" | "ready" | "busy" | "exited"; message: string | null }
   | { type: "restarting" }
   | {
       type: "sessionReady";
@@ -1682,6 +1699,11 @@ export const api = {
     invoke<CodeSession[]>("import_claude_sessions", { ids, agent: agent ?? null }),
   /** With `host`, the agents installed on that computer. */
   listAgents: (host?: string | null) => invoke<AgentInfo[]>("list_agents", { host: host ?? null }),
+  grokCloudSession: (id: string) => invoke<GrokCloudConfig>("grok_cloud_session", { id }),
+  grokCloudStatus: () => invoke<GrokCloudStatus>("grok_cloud_status"),
+  grokCloudSave: (key: string | null, config: GrokCloudConfig) =>
+    invoke<GrokCloudStatus>("grok_cloud_save", { key, config }),
+  grokCloudDisconnect: () => invoke<void>("grok_cloud_disconnect"),
   /** Download and configure Google's Antigravity ACP server into Patchbay's data directory. */
   installAntigravityAgent: () => invoke<string>("install_antigravity_agent"),
   /** Clear Antigravity's saved authentication so a session prompts to sign in again. */

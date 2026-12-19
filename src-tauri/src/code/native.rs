@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use patchbay_agent::{ClaudeConfig, Host, Limits, ModelClient, ModelInfo, Settings};
 
 use super::acp::NativeAgent;
+use super::grok_cloud::delegate::Delegation;
 use super::grok_config::{model_key, model_ref_from_key};
 use crate::db::Db;
 use crate::providers;
@@ -20,11 +21,18 @@ pub struct AppHost {
     team_worker: bool,
     /// The Code session this agent serves, fixed for the host's life: the ChatGPT fence re-reads its row per request.
     session_id: String,
+    delegation: Option<Arc<Delegation>>,
 }
 
 /// The factory `acp::spawn` calls to start the agent on its pipe.
 pub fn launcher(db: Arc<Db>, data_dir: &Path, team_worker: bool, session_id: &str) -> NativeAgent {
-    let host = Arc::new(AppHost { db, data_dir: data_dir.to_path_buf(), team_worker, session_id: session_id.to_owned() });
+    let delegation = (!team_worker)
+        .then(|| Delegation::configured(&db, data_dir, session_id))
+        .flatten()
+        .map(Arc::new);
+    let host = Arc::new(AppHost {
+        db, data_dir: data_dir.to_path_buf(), team_worker, session_id: session_id.to_owned(), delegation,
+    });
     Arc::new(move |reader, writer| {
         // A native session started on any path gets the scratch Claude home and the MCP gate first.
         #[cfg(test)]
@@ -37,7 +45,7 @@ pub fn launcher(db: Arc<Db>, data_dir: &Path, team_worker: bool, session_id: &st
 #[cfg(test)]
 impl AppHost {
     pub(crate) fn for_test(db: Arc<Db>, data_dir: &Path, session_id: &str) -> Self {
-        AppHost { db, data_dir: data_dir.to_path_buf(), team_worker: false, session_id: session_id.to_owned() }
+        AppHost { db, data_dir: data_dir.to_path_buf(), team_worker: false, session_id: session_id.to_owned(), delegation: None }
     }
 }
 
@@ -59,6 +67,31 @@ fn picker_names<'a>(models: &[crate::db::Model], provider_name: impl Fn(&str) ->
 #[async_trait]
 impl Host for AppHost {
     fn team_worker(&self) -> bool { self.team_worker }
+
+    fn cloud_available(&self) -> bool {
+        self.delegation.as_ref().is_some_and(|cloud| cloud.available(&self.db))
+    }
+
+    fn cloud_destination(&self) -> Option<String> {
+        self.delegation.as_ref().map(|cloud| cloud.destination())
+    }
+
+    async fn cloud_agent(
+        &self,
+        action: &str,
+        job: Option<&str>,
+        prompt: Option<&str>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let cloud = self.delegation.clone().ok_or_else(|| anyhow::anyhow!("Cloud delegation is unavailable"))?;
+        let (db, action, job, prompt) = (
+            self.db.clone(), action.to_owned(), job.map(str::to_owned), prompt.map(str::to_owned),
+        );
+        // Once submitted, let the operation finish recording remote IDs even if the turn stops.
+        tokio::spawn(async move {
+            cloud.execute(&db, &action, job.as_deref(), prompt.as_deref()).await
+        })
+        .await?
+    }
 
     fn models(&self) -> Vec<ModelInfo> {
         let models = self.db.list_models().unwrap_or_default();
@@ -317,7 +350,7 @@ mod tests {
         let original = model("params-model", &provider.id, "Synced model");
         db.upsert_model(&original).unwrap();
         let writer = rusqlite::Connection::open(&path).unwrap();
-        let host = AppHost { db: db.clone(), data_dir: root.to_path_buf(), team_worker: false, session_id: String::new() };
+        let host = AppHost { db: db.clone(), data_dir: root.to_path_buf(), team_worker: false, session_id: String::new(), delegation: None };
         let oversized = serde_json::json!({"extraBody": {"padding": "x".repeat(16_385)}}).to_string();
         let cases = [
             ("{", "malformed"),

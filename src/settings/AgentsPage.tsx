@@ -14,6 +14,8 @@ import { PermissionRulesList } from "./PermissionRules";
 import { Choice, Deferred, Row } from "./PreferencesPage";
 import { Toggle } from "../components/Toggle";
 import { input } from "./ProviderPage";
+import { GrokCloudPage } from "./GrokCloudPage";
+import { isDesktopApp } from "../lib/platform";
 import { Dot } from "../components/Dot";
 
 const SOURCE: Record<NonNullable<AgentInfo["source"]>, string> = {
@@ -621,15 +623,13 @@ export function AgentsPage({ list, onOpen }: { list: AgentList; onOpen: (id: Age
   const update = useStore((s) => s.updatePrefs);
   const setToast = useStore((s) => s.setToast);
   useEffect(list.want, []);
-  const ids = list.agents?.map((a) => a.id) ?? (Object.keys(AGENT_LABELS) as AgentId[]);
+  const ids = (list.agents?.map((a) => a.id) ?? (Object.keys(AGENT_LABELS) as AgentId[])).filter((id) => id !== "grok-cloud");
 
   return (
     <div className="flex max-w-xl flex-col">
       <p className="pb-2 text-xs text-muted">
-        Code sessions run a coding agent over the Agent Client Protocol. Patchbay's own agent is built in and uses your
-        providers and models. The others bring their own sign-in and models; install and sign in to them in a
-        terminal. A session keeps the agent it started with. The settings here apply to every agent; open an agent for
-        its own.
+        Patchbay's built-in coding agent uses your configured providers and models. Local ACP agents bring their own
+        sign-in and models. Open an agent to see its settings. A session keeps the agent it started with.
       </p>
       <Row label="Default agent" hint="New Code sessions start with it. You can pick another for each session.">
         <select
@@ -723,7 +723,7 @@ export function AgentsPage({ list, onOpen }: { list: AgentList; onOpen: (id: Age
 
       <div className="pt-3 text-sm">Agents</div>
       <Loading list={list} />
-      {list.agents?.map((a) => (
+      {list.agents?.filter((a) => a.id !== "grok-cloud" || isDesktopApp()).map((a) => (
         <button
           key={a.id}
           className="flex items-center justify-between gap-6 border-b border-border py-2.5 text-left last:border-b-0 hover:bg-panel-2/40"
@@ -740,7 +740,7 @@ export function AgentsPage({ list, onOpen }: { list: AgentList; onOpen: (id: Age
             )}
           </span>
           <span className="flex shrink-0 items-center gap-2 text-xs text-muted">
-            {a.available ? (a.version ?? "installed") : "not found"}
+            {a.id === "grok-cloud" ? "Remote · API key" : a.available ? (a.version ?? "installed") : "not found"}
             <span aria-hidden>›</span>
           </span>
         </button>
@@ -788,6 +788,7 @@ export function AgentPage({ id, list }: { id: AgentId; list: AgentList }) {
     }
   };
 
+  if (id === "grok-cloud") return <GrokCloudPage onChange={list.reload} />;
   if (!a) return <Loading list={list} />;
 
   return (

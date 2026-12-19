@@ -242,6 +242,9 @@ pub(crate) async fn registry_for(session: &Arc<Session>) -> Registry {
     if worker {
         registry.retain(|name| !matches!(name, "Task" | "SendMessage" | "TaskStop" | "TaskStatus" | "Skill"));
     }
+    if !worker && session.card_prefix.is_empty() && session.host.cloud_available() {
+        crate::tools::cloud::register(&mut registry);
+    }
     registry
 }
 

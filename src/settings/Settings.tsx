@@ -5,7 +5,7 @@ import { ProviderPage } from "./ProviderPage";
 import { ModelPage } from "./ModelPage";
 import { AgentPage, AgentsPage, useAgentList } from "./AgentsPage";
 import { AgentPromptPage } from "./AgentPromptPage";
-import { isWeb } from "../lib/platform";
+import { isDesktopApp, isWeb } from "../lib/platform";
 import { PREF_SECTIONS, PreferencesPage, type PrefSection } from "./PreferencesPage";
 import { CHATGPT_BADGE } from "./chatgptLogin";
 
@@ -112,7 +112,7 @@ export function Settings() {
                   {x.label}
                 </button>
                 {x.id === "agents" &&
-                  (agentList.agents?.map((a) => a.id) ?? (Object.keys(AGENT_LABELS) as AgentId[])).map((id) => (
+                  (agentList.agents?.map((a) => a.id) ?? (Object.keys(AGENT_LABELS) as AgentId[])).filter((id) => id !== "grok-cloud" || isDesktopApp()).map((id) => (
                     <button
                       key={id}
                       className={`mx-2 flex w-[calc(100%-1rem)] items-center rounded-md py-1 pl-7 pr-2 text-left text-xs ${
