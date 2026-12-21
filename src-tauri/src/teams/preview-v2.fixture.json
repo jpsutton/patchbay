@@ -1,6 +1,340 @@
 {
-  "canonical": "preview_digest = sha256(\"pb.preview.v2\\n\" + canonical_json({ordered, skipped, rejected, snapshot_digest, approval, scope})); approval is the request's bool, scope the request's {team_id} or null. canonical_json is UTF-8 bytes of: keys sorted by code point, separators (',', ':'), no whitespace, integers only, strings as serde_json writes them (raw UTF-8 for non-ASCII; only quote, backslash and control characters escaped: \\n \\r \\t \\b \\f, others as lowercase \\u00xx). Python: json.dumps(v, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8'). board_revision is recomputed the same way as sha256(\"pb.board.v1\\n\" + canonical_json({scope, teams}))",
+  "canonical": "preview_digest = sha256(\"pb.preview.v2\\n\" + canonical_json({ordered, skipped, rejected, snapshot_digest, approval, scope})); approval is the request's bool, scope the request's whole Scope object ({team_id}) or null. Request fields are exactly typed: lists are [] and objects {}, never null (null is a parse error); unknown fields are a parse error. Package B treats a request parse error as a refusal and never falls back to a default request. B refuses whenever `rejected` is non-empty, not only on a digest mismatch. B dispatches only ordered entries with dispatchable:true and, in the same transaction that writes the dispatch, re-checks that no dispatches row exists and status is triaged. The snapshot recompute proves consistency, not provenance: B builds its own snapshot in process. canonical_json is UTF-8 bytes of: keys sorted by code point, separators (',', ':'), no whitespace, integers only, strings as serde_json writes them (raw UTF-8 for non-ASCII; only quote, backslash and control characters escaped: \\n \\r \\t \\b \\f, others as lowercase \\u00xx). Python: json.dumps(v, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8'). board_revision is recomputed the same way as sha256(\"pb.board.v1\\n\" + canonical_json({scope, teams}))",
   "cases": [
+    {
+      "expected": {
+        "ordered": [
+          {
+            "dispatchable": false,
+            "item_id": "PB-1",
+            "position": 0,
+            "reason": "in_flight"
+          },
+          {
+            "dispatchable": false,
+            "item_id": "PB-2",
+            "position": 1,
+            "reason": "in_flight"
+          },
+          {
+            "dispatchable": true,
+            "item_id": "PB-3",
+            "position": 2,
+            "reason": "severity"
+          }
+        ],
+        "preview_digest": "sha256:1a6f299c9e83a5c204916701f008eaaa976407c19969ceb21b0dfc1c4b604934",
+        "rejected": [],
+        "skipped": [],
+        "snapshot_digest": "sha256:9411754ce260d8feb35ee00c3abbd42935f0586da11597f660f638f0c017121b"
+      },
+      "name": "in_flight_not_dispatchable",
+      "request": {
+        "approval": false,
+        "expect": null,
+        "item_ids": [
+          "PB-1",
+          "PB-2",
+          "PB-3"
+        ],
+        "pinned": [],
+        "scope": null
+      },
+      "snapshot": {
+        "board_revision": "sha256:9411754ce260d8feb35ee00c3abbd42935f0586da11597f660f638f0c017121b",
+        "db_version": 14,
+        "observed_at": 1,
+        "schema": "patchbay.teams.board",
+        "scope": {
+          "team_id": null
+        },
+        "teams": [
+          {
+            "archived": false,
+            "base": {
+              "commit": "c0ffee0000000000000000000000000000000000",
+              "ref": "staging"
+            },
+            "id_prefix": "PB",
+            "items": [
+              {
+                "brief": {
+                  "acceptance": [
+                    {
+                      "check": "y",
+                      "id": "a1",
+                      "text": "x"
+                    }
+                  ],
+                  "allowed_paths": [
+                    "src/**"
+                  ],
+                  "brief_revision": "sha256:b"
+                },
+                "brief_invalid": false,
+                "depends_on": [],
+                "dispatched": false,
+                "item_id": "PB-1",
+                "item_revision": "sha256:262debca6ef3a7f0819bf89d4a83e5e8f15a4f75f20b4b41bb66d8dfe9156868",
+                "landed": false,
+                "lane": null,
+                "open_decisions": {
+                  "awaiting": null,
+                  "count": 0
+                },
+                "plan_hash": "sha256:p",
+                "severity": "normal",
+                "status": "in-progress",
+                "title": "t",
+                "type": "bug"
+              },
+              {
+                "brief": {
+                  "acceptance": [
+                    {
+                      "check": "y",
+                      "id": "a1",
+                      "text": "x"
+                    }
+                  ],
+                  "allowed_paths": [
+                    "src/**"
+                  ],
+                  "brief_revision": "sha256:b"
+                },
+                "brief_invalid": false,
+                "depends_on": [],
+                "dispatched": true,
+                "item_id": "PB-2",
+                "item_revision": "sha256:43e025bbca8bd6724f6736be14a75958f774c872626e853d12ca8c095cb2b138",
+                "landed": false,
+                "lane": null,
+                "open_decisions": {
+                  "awaiting": null,
+                  "count": 0
+                },
+                "plan_hash": "sha256:p",
+                "severity": "normal",
+                "status": "triaged",
+                "title": "t",
+                "type": "bug"
+              },
+              {
+                "brief": {
+                  "acceptance": [
+                    {
+                      "check": "y",
+                      "id": "a1",
+                      "text": "x"
+                    }
+                  ],
+                  "allowed_paths": [
+                    "src/**"
+                  ],
+                  "brief_revision": "sha256:b"
+                },
+                "brief_invalid": false,
+                "depends_on": [],
+                "dispatched": false,
+                "item_id": "PB-3",
+                "item_revision": "sha256:fa89a6e7572f54a6629a9885efa6c40f699653fd9ee49158e739fc7722c0910b",
+                "landed": false,
+                "lane": null,
+                "open_decisions": {
+                  "awaiting": null,
+                  "count": 0
+                },
+                "plan_hash": "sha256:p",
+                "severity": "normal",
+                "status": "triaged",
+                "title": "t",
+                "type": "bug"
+              }
+            ],
+            "seats": [
+              {
+                "caps": {},
+                "count": 1,
+                "filled": 1,
+                "lane": null,
+                "role_hash": "sha256:r",
+                "role_source": "stored",
+                "seat": "w",
+                "standing": false
+              }
+            ],
+            "slug": "s",
+            "team_id": "t1"
+          }
+        ],
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "ordered": [
+          {
+            "dispatchable": true,
+            "item_id": "PB-1",
+            "position": 0,
+            "reason": "severity"
+          }
+        ],
+        "preview_digest": "sha256:617a06f11a3a575cb6119ffaf02c0c8b7ebd0eee47a2c1de9db9dc1a525e6b53",
+        "rejected": [],
+        "skipped": [
+          {
+            "code": "unknown_dispatch_state",
+            "item_id": "PB-2"
+          },
+          {
+            "code": "unknown_dispatch_state",
+            "item_id": "PB-3"
+          }
+        ],
+        "snapshot_digest": "sha256:09acbf03053cc13a7ac26b78cbec37f9a29c856ff573a84cdf96ba9de68586dd"
+      },
+      "name": "dispatched_missing_fails_closed",
+      "request": {
+        "approval": false,
+        "expect": null,
+        "item_ids": [
+          "PB-1",
+          "PB-2",
+          "PB-3"
+        ],
+        "pinned": [],
+        "scope": null
+      },
+      "snapshot": {
+        "board_revision": "sha256:09acbf03053cc13a7ac26b78cbec37f9a29c856ff573a84cdf96ba9de68586dd",
+        "db_version": 14,
+        "observed_at": 1,
+        "schema": "patchbay.teams.board",
+        "scope": {
+          "team_id": null
+        },
+        "teams": [
+          {
+            "archived": false,
+            "base": {
+              "commit": "c0ffee0000000000000000000000000000000000",
+              "ref": "staging"
+            },
+            "id_prefix": "PB",
+            "items": [
+              {
+                "brief": {
+                  "acceptance": [
+                    {
+                      "check": "y",
+                      "id": "a1",
+                      "text": "x"
+                    }
+                  ],
+                  "allowed_paths": [
+                    "src/**"
+                  ],
+                  "brief_revision": "sha256:b"
+                },
+                "brief_invalid": false,
+                "depends_on": [],
+                "dispatched": false,
+                "item_id": "PB-1",
+                "item_revision": "sha256:262debca6ef3a7f0819bf89d4a83e5e8f15a4f75f20b4b41bb66d8dfe9156868",
+                "landed": false,
+                "lane": null,
+                "open_decisions": {
+                  "awaiting": null,
+                  "count": 0
+                },
+                "plan_hash": "sha256:p",
+                "severity": "normal",
+                "status": "triaged",
+                "title": "t",
+                "type": "bug"
+              },
+              {
+                "brief": {
+                  "acceptance": [
+                    {
+                      "check": "y",
+                      "id": "a1",
+                      "text": "x"
+                    }
+                  ],
+                  "allowed_paths": [
+                    "src/**"
+                  ],
+                  "brief_revision": "sha256:b"
+                },
+                "brief_invalid": false,
+                "depends_on": [],
+                "item_id": "PB-2",
+                "item_revision": "sha256:43e025bbca8bd6724f6736be14a75958f774c872626e853d12ca8c095cb2b138",
+                "landed": false,
+                "lane": null,
+                "open_decisions": {
+                  "awaiting": null,
+                  "count": 0
+                },
+                "plan_hash": "sha256:p",
+                "severity": "normal",
+                "status": "triaged",
+                "title": "t",
+                "type": "bug"
+              },
+              {
+                "brief": {
+                  "acceptance": [
+                    {
+                      "check": "y",
+                      "id": "a1",
+                      "text": "x"
+                    }
+                  ],
+                  "allowed_paths": [
+                    "src/**"
+                  ],
+                  "brief_revision": "sha256:b"
+                },
+                "brief_invalid": false,
+                "depends_on": [],
+                "dispatched": null,
+                "item_id": "PB-3",
+                "item_revision": "sha256:fa89a6e7572f54a6629a9885efa6c40f699653fd9ee49158e739fc7722c0910b",
+                "landed": false,
+                "lane": null,
+                "open_decisions": {
+                  "awaiting": null,
+                  "count": 0
+                },
+                "plan_hash": "sha256:p",
+                "severity": "normal",
+                "status": "triaged",
+                "title": "t",
+                "type": "bug"
+              }
+            ],
+            "seats": [
+              {
+                "caps": {},
+                "count": 1,
+                "filled": 1,
+                "lane": null,
+                "role_hash": "sha256:r",
+                "role_source": "stored",
+                "seat": "w",
+                "standing": false
+              }
+            ],
+            "slug": "s",
+            "team_id": "t1"
+          }
+        ],
+        "version": 1
+      }
+    },
     {
       "expected": {
         "ordered": [],
@@ -187,22 +521,25 @@
       "expected": {
         "ordered": [
           {
+            "dispatchable": false,
             "item_id": "PB-2",
             "position": 0,
             "reason": "in_flight"
           },
           {
+            "dispatchable": false,
             "item_id": "PB-3",
             "position": 1,
             "reason": "in_flight"
           },
           {
+            "dispatchable": true,
             "item_id": "PB-5",
             "position": 2,
             "reason": "severity"
           }
         ],
-        "preview_digest": "sha256:4a64f808991ef36e42160682a90873b6ddf5c7f4972f3292ef3ea4b59c64f4e4",
+        "preview_digest": "sha256:a6e14cfed9f5322db9e4b649dd6390f2be08c5debfc52b27e5edde134134751c",
         "rejected": [],
         "skipped": [
           {
@@ -426,22 +763,25 @@
       "expected": {
         "ordered": [
           {
+            "dispatchable": true,
             "item_id": "PB-\u001fx",
             "position": 0,
             "reason": "severity"
           },
           {
+            "dispatchable": true,
             "item_id": "PB-z",
             "position": 1,
             "reason": "severity"
           },
           {
+            "dispatchable": true,
             "item_id": "PB-é-日本",
             "position": 2,
             "reason": "severity"
           }
         ],
-        "preview_digest": "sha256:e9e08207b33fa6c2d2d99d7258dc505257f8b02fe7b16458ce0f1a90a5deb1c5",
+        "preview_digest": "sha256:d47e3d3a0b55b9992759f287527a23f190fc12a9976a9611728966fed5e94c59",
         "rejected": [],
         "skipped": [],
         "snapshot_digest": "sha256:2dad9f406b0e351809962d0bfd23755d5c4baba8027785f38620dcb51055c7f4"
@@ -591,12 +931,13 @@
     {
       "expected": {
         "ordered": [],
-        "preview_digest": "sha256:56bee9e5a3820df76c34bb5053fa333ebc0ceb6ef21150102384d716c5407cda",
+        "preview_digest": "sha256:e120b1ee95da34d1ded14b2909184d1b4aae6fbe31f5eba43b42b6634a169bed",
         "rejected": [
           {
             "code": "unknown_edge",
             "detail": "ambiguous_item_id",
-            "item_id": "PB-1"
+            "item_id": "PB-1",
+            "members": []
           }
         ],
         "skipped": [],
@@ -738,12 +1079,13 @@
     {
       "expected": {
         "ordered": [],
-        "preview_digest": "sha256:df3be875a179b79a9eb3f4f1ada24b9c54a548e018d8cf7aa648efd7f1ddf264",
+        "preview_digest": "sha256:e5e236c7d3a6481e21490619fc02d409ac5ef69482ccb00aa3ef81803b79ca7b",
         "rejected": [
           {
             "code": "missing_expect",
             "detail": "base_commit",
-            "item_id": null
+            "item_id": null,
+            "members": []
           }
         ],
         "skipped": [],
@@ -839,22 +1181,25 @@
       "expected": {
         "ordered": [
           {
+            "dispatchable": false,
             "item_id": "PB-3",
             "position": 0,
             "reason": "in_flight"
           },
           {
+            "dispatchable": true,
             "item_id": "PB-1",
             "position": 1,
             "reason": "pinned"
           },
           {
+            "dispatchable": true,
             "item_id": "PB-2",
             "position": 2,
             "reason": "severity"
           }
         ],
-        "preview_digest": "sha256:685caac7789c39915c8fd49a3eeef89446333e54f3555053ce81d1885dae6b9c",
+        "preview_digest": "sha256:becdc0a4f1c2fe85417a91138bd5391e41ad85a0a5a64f15f17feb77db9f0b44",
         "rejected": [],
         "skipped": [
           {
@@ -1223,12 +1568,17 @@
     {
       "expected": {
         "ordered": [],
-        "preview_digest": "sha256:3461dd03a1f6f7a8ae107b9ae313c5d140f1f20cbd500ac3675527beed464ca7",
+        "preview_digest": "sha256:8d4e506d65808343e939c9f83fbc061ce681e609c72a09ee6deb1c0a675d326b",
         "rejected": [
           {
             "code": "cycle",
-            "detail": "PB-1,PB-2,PB-3",
-            "item_id": null
+            "detail": "cycle",
+            "item_id": null,
+            "members": [
+              "PB-1",
+              "PB-2",
+              "PB-3"
+            ]
           }
         ],
         "skipped": [],
@@ -1396,12 +1746,13 @@
       "expected": {
         "ordered": [
           {
+            "dispatchable": true,
             "item_id": "PB-1",
             "position": 0,
             "reason": "severity"
           }
         ],
-        "preview_digest": "sha256:23a7513ac70b99db6c701f6aba5386b8880afd16a49cb88588d58985de3b2115",
+        "preview_digest": "sha256:5ee3cad5e5013ccccfbc5f8f8541fb126a437394775fddfe02f816d7a70da5a9",
         "rejected": [],
         "skipped": [],
         "snapshot_digest": "sha256:198cc2ac707b739951c8d582eff168daadf3beeee484b62643914ac274ef4d29"
@@ -1495,27 +1846,31 @@
     {
       "expected": {
         "ordered": [],
-        "preview_digest": "sha256:75f0969de0b8995a68d81e513750b4bc223698958771664ec9fad6854431a3da",
+        "preview_digest": "sha256:0fa660a53aa4972ca70b70b584462f611c7446405a5358c9c8054946eacb83c0",
         "rejected": [
           {
             "code": "missing_expect",
             "detail": "base_commit",
-            "item_id": null
+            "item_id": null,
+            "members": []
           },
           {
             "code": "missing_expect",
             "detail": "board_revision",
-            "item_id": null
+            "item_id": null,
+            "members": []
           },
           {
             "code": "missing_expect",
             "detail": "scope",
-            "item_id": null
+            "item_id": null,
+            "members": []
           },
           {
             "code": "missing_expect",
             "detail": "item_revision",
-            "item_id": "PB-1"
+            "item_id": "PB-1",
+            "members": []
           }
         ],
         "skipped": [],
@@ -1602,12 +1957,13 @@
     {
       "expected": {
         "ordered": [],
-        "preview_digest": "sha256:0f483a8fbc0bb0a4622020eaefb8ba81649ea0bc7b7d492352f340a58650cf51",
+        "preview_digest": "sha256:6f9b0adbf1487da29f07984505ceb30d18acac9d46fad876681d40caee45650a",
         "rejected": [
           {
             "code": "base_moved",
             "detail": "base_commit",
-            "item_id": null
+            "item_id": null,
+            "members": []
           }
         ],
         "skipped": [],
@@ -1702,12 +2058,13 @@
     {
       "expected": {
         "ordered": [],
-        "preview_digest": "sha256:ee95bea95add77ee9920db39df31e9cfa04011635cf6b5af77a623f4463b2b96",
+        "preview_digest": "sha256:e6408a9b3e3da231c6189827fc951b1c5c011f8ed8947b3dc4c0d86bf54bcb92",
         "rejected": [
           {
             "code": "base_moved",
             "detail": "base_unverifiable",
-            "item_id": null
+            "item_id": null,
+            "members": []
           }
         ],
         "skipped": [],
@@ -1802,12 +2159,13 @@
     {
       "expected": {
         "ordered": [],
-        "preview_digest": "sha256:c9bae6ffbca7fde5618c62d55c24d00b3e39c407e2d5fc4c3620a5b5a8379c06",
+        "preview_digest": "sha256:b5763e802eea4a56ccf30b78f7f3353e16db37438b0bfd618a3ce5c04d2d9a36",
         "rejected": [
           {
             "code": "criteria_changed",
             "detail": "item_revision",
-            "item_id": "PB-1"
+            "item_id": "PB-1",
+            "members": []
           }
         ],
         "skipped": [],
@@ -1902,12 +2260,13 @@
     {
       "expected": {
         "ordered": [],
-        "preview_digest": "sha256:3cd870b73a715d083fac3ae7baf7e3385c4d3ecd976bb48186b23e77bdb3ec77",
+        "preview_digest": "sha256:255e30c97bc88b4d7be7675d801b461c5b7e2996cf7b9fa55fc93dfb602d8b8c",
         "rejected": [
           {
             "code": "stale_board",
             "detail": "board_revision",
-            "item_id": null
+            "item_id": null,
+            "members": []
           }
         ],
         "skipped": [],
@@ -2002,12 +2361,13 @@
     {
       "expected": {
         "ordered": [],
-        "preview_digest": "sha256:0006f220ac96c6dc107c2ab6b9dec9421eadc74c8fd9acfe387e7ed11f3fad10",
+        "preview_digest": "sha256:ece4ac4680ac63469c80948f47d45bb5c5eb8a721be8b50db49ef358daebf14f",
         "rejected": [
           {
             "code": "unknown_edge",
             "detail": "unknown_item",
-            "item_id": "PB-404"
+            "item_id": "PB-404",
+            "members": []
           }
         ],
         "skipped": [],

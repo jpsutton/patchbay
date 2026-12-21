@@ -18,13 +18,13 @@ use serde_json::Value;
 use super::items::STATUSES;
 use super::snapshot::{SCHEMA, VERSION, canonical, rev, sha};
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Scope {
     pub team_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Expect {
     pub board_revision: Option<String>,
@@ -32,7 +32,7 @@ pub struct Expect {
     pub items: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Request {
     pub scope: Option<Scope>,
@@ -47,6 +47,8 @@ pub struct Ordered {
     pub item_id: String,
     pub position: usize,
     pub reason: &'static str,
+    /// False for an already-running item (`reason` is then `in_flight`): package B dispatches only `true`.
+    pub dispatchable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -59,7 +61,10 @@ pub struct Skipped {
 pub struct Rejected {
     pub item_id: Option<String>,
     pub code: &'static str,
+    /// A fixed token, never snapshot text.
     pub detail: String,
+    /// Item ids a cycle runs through, sorted; empty for every other code. Ids stay out of `detail`.
+    pub members: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -72,7 +77,7 @@ pub struct PreviewResult {
 }
 
 const REJECT_ORDER: &[&str] = &["cycle", "unknown_edge", "base_moved", "criteria_changed", "stale_board", "missing_expect"];
-const SKIP_ORDER: &[&str] = &["missing_brief", "not_triaged", "parked_decision", "dependency_unmet", "external_dependency", "no_seat", "seat_role_ambiguous", "unknown_status"];
+const SKIP_ORDER: &[&str] = &["missing_brief", "not_triaged", "parked_decision", "dependency_unmet", "external_dependency", "no_seat", "seat_role_ambiguous", "unknown_dispatch_state", "unknown_status"];
 const IN_FLIGHT: &[&str] = &["dispatched", "in-progress", "awaiting-review"];
 const SEVERITY: &[&str] = &["critical", "high", "normal", "low"];
 const CONDITIONS: &[&str] = &["reviewed", "done", "merged"];
@@ -83,16 +88,26 @@ type Key<'a> = (usize, &'a str);
 /// preview can never share a digest with a display-only one (or one for another scope).
 fn finish(req: &Request, ordered: Vec<Ordered>, skipped: Vec<Skipped>, mut rejected: Vec<Rejected>, snapshot_digest: Option<String>) -> PreviewResult {
     let rank = |c: &str| REJECT_ORDER.iter().position(|x| *x == c).unwrap_or(usize::MAX);
-    rejected.sort_by(|a, b| (rank(a.code), &a.item_id, &a.detail).cmp(&(rank(b.code), &b.item_id, &b.detail)));
+    rejected.sort_by(|a, b| (rank(a.code), &a.item_id, &a.detail, &a.members).cmp(&(rank(b.code), &b.item_id, &b.detail, &b.members)));
     rejected.dedup();
-    let scope = req.scope.as_ref().map(|s| serde_json::json!({"team_id": s.team_id}));
+    // The whole Scope struct, so a future field cannot be dropped from the digest unnoticed.
+    let scope = serde_json::to_value(&req.scope).unwrap_or(Value::Null);
     let body = serde_json::json!({"ordered": ordered, "skipped": skipped, "rejected": rejected, "snapshot_digest": snapshot_digest, "approval": req.approval, "scope": scope});
     let preview_digest = sha("pb.preview.v2", &canonical(&body));
     PreviewResult { ordered, skipped, rejected, snapshot_digest, preview_digest }
 }
 
 fn reject(code: &'static str, item: Option<&str>, detail: &str) -> Rejected {
-    Rejected { item_id: item.map(str::to_owned), code, detail: detail.to_owned() }
+    Rejected { item_id: item.map(str::to_owned), code, detail: detail.to_owned(), members: vec![] }
+}
+
+fn has_float(v: &Value) -> bool {
+    match v {
+        Value::Number(n) => n.is_f64(),
+        Value::Array(a) => a.iter().any(has_float),
+        Value::Object(m) => m.values().any(has_float),
+        _ => false,
+    }
 }
 
 fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
@@ -119,6 +134,10 @@ fn satisfied(target: &Value, condition: &str) -> bool {
 pub fn preview(snap: &Value, req: &Request) -> PreviewResult {
     let board_revision = s(snap, "board_revision");
     // The supplied `board_revision` is never trusted: it is recomputed from the snapshot's own scope and teams.
+    // Checked first: canonical() holds integers only, so a float must never reach it.
+    if has_float(snap) {
+        return finish(req, vec![], vec![], vec![reject("stale_board", None, "snapshot_invalid")], None);
+    }
     let recomputed = snap["teams"].is_array().then(|| rev("pb.board.v1", &serde_json::json!({"scope": snap["scope"], "teams": snap["teams"]})));
     if s(snap, "schema") != Some(SCHEMA) || snap["version"].as_i64() != Some(VERSION) || board_revision.is_none() || recomputed.as_deref() != board_revision {
         return finish(req, vec![], vec![], vec![reject("stale_board", None, "snapshot_invalid")], None);
@@ -196,9 +215,9 @@ pub fn preview(snap: &Value, req: &Request) -> PreviewResult {
                 Some("item") => {
                     let target = s(e, "item_id").and_then(|id| lookup.get_key_value(&(k.0, id)));
                     match (target, s(e, "condition")) {
-                        (None, _) => rej.push(reject("unknown_edge", Some(k.1), s(e, "item_id").unwrap_or("target"))),
+                        (None, _) => rej.push(reject("unknown_edge", Some(k.1), "target")),
                         (Some(_), c) if !c.is_some_and(|c| CONDITIONS.contains(&c)) => rej.push(reject("unknown_edge", Some(k.1), "condition")),
-                        (Some((_, tv)), _) if !s(tv, "status").is_some_and(|st| STATUSES.contains(&st)) => rej.push(reject("unknown_edge", Some(k.1), s(e, "item_id").unwrap_or("target"))),
+                        (Some((_, tv)), _) if !s(tv, "status").is_some_and(|st| STATUSES.contains(&st)) => rej.push(reject("unknown_edge", Some(k.1), "target_status")),
                         (Some((tk, _)), _) => next.push(*tk),
                     }
                 }
@@ -224,7 +243,7 @@ pub fn preview(snap: &Value, req: &Request) -> PreviewResult {
         .filter(|(k, r)| r.contains(*k))
         .map(|(k, r)| r.iter().filter(|m| closure[*m].contains(k)).map(|m| m.1).collect::<BTreeSet<_>>().into_iter().collect())
         .collect();
-    rej.extend(cycles.into_iter().map(|c| reject("cycle", None, &c.join(","))));
+    rej.extend(cycles.into_iter().map(|c| Rejected { members: c.into_iter().map(str::to_owned).collect(), ..reject("cycle", None, "cycle") }));
 
     let digest = board_revision.map(str::to_owned);
     if !rej.is_empty() {
@@ -244,6 +263,10 @@ pub fn preview(snap: &Value, req: &Request) -> PreviewResult {
             let full = |f: &str| brief[f].as_array().is_some_and(|a| !a.is_empty());
             if !brief.is_object() || it["brief_invalid"].as_bool() != Some(false) || !full("acceptance") || !full("allowed_paths") {
                 codes.push("missing_brief");
+            }
+            // Fail closed: a missing or non-bool `dispatched` could be a running item.
+            if it["dispatched"].as_bool().is_none() {
+                codes.push("unknown_dispatch_state");
             }
             // Already-running items stay in `ordered` as `in_flight` (plan section 4); B never dispatches them.
             if status != "triaged" && !IN_FLIGHT.contains(&status) {
@@ -289,6 +312,7 @@ pub fn preview(snap: &Value, req: &Request) -> PreviewResult {
             item_id: k.1.to_owned(),
             position,
             reason: if in_flight(it) { "in_flight" } else if pin(k.1).is_some() { "pinned" } else { "severity" },
+            dispatchable: !in_flight(it),
         })
         .collect();
     finish(req, ordered, skipped, vec![], digest)
@@ -383,6 +407,7 @@ mod tests {
         req.pinned = vec!["F".into(), "B".into(), "ghost".into()];
         let r = run(items, &req);
         let got: Vec<_> = r.ordered.iter().map(|o| (o.item_id.as_str(), o.position, o.reason)).collect();
+        assert!(r.ordered.iter().all(|o| o.dispatchable == (o.reason != "in_flight")));
         assert_eq!(got, [("E", 0, "in_flight"), ("F", 1, "pinned"), ("B", 2, "pinned"), ("D", 3, "severity"), ("C", 4, "severity"), ("A", 5, "severity")]);
         assert!(r.rejected.is_empty() && r.skipped.is_empty());
     }
@@ -468,7 +493,7 @@ mod tests {
             // N0 is selected; the rest are reached only through edges.
             let r = run(items, &ids(&["N0", "ok"]));
             assert_eq!(codes(&r), [(None, "cycle")]);
-            assert_eq!(r.rejected[0].detail, names.join(","));
+            assert_eq!((r.rejected[0].detail.as_str(), r.rejected[0].members.clone()), ("cycle", names.clone()));
             assert!(r.ordered.is_empty() && r.skipped.is_empty());
         }
     }
@@ -593,6 +618,41 @@ mod tests {
     }
 
     #[test]
+    fn missing_or_non_bool_dispatched_fails_closed() {
+        let mut gone = item("G");
+        gone.as_object_mut().unwrap().remove("dispatched");
+        let r = run(vec![gone, with(item("N"), "dispatched", Value::Null), with(item("S"), "dispatched", json!("false")), item("OK")], &ids(&["G", "N", "S", "OK"]));
+        assert_eq!(skip_codes(&r), [("G", "unknown_dispatch_state"), ("N", "unknown_dispatch_state"), ("S", "unknown_dispatch_state")]);
+        assert_eq!(r.ordered.iter().map(|o| (o.item_id.as_str(), o.dispatchable)).collect::<Vec<_>>(), [("OK", true)]);
+    }
+
+    #[test]
+    fn edge_target_text_never_reaches_the_output() {
+        let bad = with(item("A"), "depends_on", json!([dep("SENTINEL-TARGET,x", "done")]));
+        let r = run(vec![bad], &ids(&["A"]));
+        assert_eq!(r.rejected[0].detail, "target");
+        assert!(!serde_json::to_string(&r).unwrap().contains("SENTINEL"));
+        let r = run(vec![with(item("A"), "depends_on", json!([dep("B", "done")])), with(item("B"), "status", json!("SENTINEL-STATUS"))], &ids(&["A"]));
+        assert_eq!(r.rejected[0].detail, "target_status");
+        assert!(!serde_json::to_string(&r).unwrap().contains("SENTINEL"));
+    }
+
+    #[test]
+    fn cycle_members_are_an_array_so_commas_in_ids_stay_unambiguous() {
+        let r = run(vec![with(item("A,B"), "depends_on", json!([dep("C", "reviewed")])), with(item("C"), "depends_on", json!([dep("A,B", "reviewed")]))], &ids(&["A,B"]));
+        assert_eq!(r.rejected[0].members, ["A,B", "C"]);
+        assert_eq!(r.rejected[0].detail, "cycle");
+    }
+
+    #[test]
+    fn a_float_anywhere_in_the_snapshot_is_snapshot_invalid_without_panic() {
+        let mut s = snap(vec![team(vec![item("A")])]);
+        s["teams"][0]["items"][0]["extra"] = json!(1.5);
+        let r = preview(&s, &ids(&["A"]));
+        assert_eq!((codes(&r), r.rejected[0].detail.as_str(), r.snapshot_digest.as_deref()), (vec![(None, "stale_board")], "snapshot_invalid", None));
+    }
+
+    #[test]
     fn unknown_request_fields_are_refused() {
         assert!(serde_json::from_value::<Request>(json!({"item_ids": [], "aproval": true})).is_err());
         assert!(serde_json::from_value::<Expect>(json!({"base": "x"})).is_err());
@@ -665,7 +725,13 @@ mod tests {
             with(item("PB-4"), "open_decisions", json!({"count": -1, "awaiting": null})),
             item("PB-5"),
         ])]);
+        let mut nodisp = item("PB-2");
+        nodisp.as_object_mut().unwrap().remove("dispatched");
+        let flight = snap(vec![team(vec![with(item("PB-1"), "status", json!("in-progress")), with(item("PB-2"), "dispatched", json!(true)), item("PB-3")])]);
+        let nodisp = snap(vec![team(vec![item("PB-1"), nodisp, with(item("PB-3"), "dispatched", Value::Null)])]);
         vec![
+            ("in_flight_not_dispatchable", flight, ids(&["PB-1", "PB-2", "PB-3"])),
+            ("dispatched_missing_fails_closed", nodisp, ids(&["PB-1", "PB-2", "PB-3"])),
             ("no_seat", snap(vec![noseat]), ids(&["PB-1"])),
             ("seat_role_ambiguous", snap(vec![ambiguous_seat]), ids(&["PB-1"])),
             ("unknown_status_in_flight_and_negative_decisions", misc, ids(&["PB-1", "PB-2", "PB-3", "PB-4", "PB-5"])),
@@ -692,15 +758,11 @@ mod tests {
                 json!({"name": name, "snapshot": snapshot, "request": request_json(&request), "expected": preview(&snapshot, &req)})
             })
             .collect();
-        json!({"version": 2, "canonical": "preview_digest = sha256(\"pb.preview.v2\\n\" + canonical_json({ordered, skipped, rejected, snapshot_digest, approval, scope})); approval is the request's bool, scope the request's {team_id} or null. canonical_json is UTF-8 bytes of: keys sorted by code point, separators (',', ':'), no whitespace, integers only, strings as serde_json writes them (raw UTF-8 for non-ASCII; only quote, backslash and control characters escaped: \\n \\r \\t \\b \\f, others as lowercase \\u00xx). Python: json.dumps(v, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8'). board_revision is recomputed the same way as sha256(\"pb.board.v1\\n\" + canonical_json({scope, teams}))", "cases": rows})
+        json!({"version": 2, "canonical": "preview_digest = sha256(\"pb.preview.v2\\n\" + canonical_json({ordered, skipped, rejected, snapshot_digest, approval, scope})); approval is the request's bool, scope the request's whole Scope object ({team_id}) or null. Request fields are exactly typed: lists are [] and objects {}, never null (null is a parse error); unknown fields are a parse error. Package B treats a request parse error as a refusal and never falls back to a default request. B refuses whenever `rejected` is non-empty, not only on a digest mismatch. B dispatches only ordered entries with dispatchable:true and, in the same transaction that writes the dispatch, re-checks that no dispatches row exists and status is triaged. The snapshot recompute proves consistency, not provenance: B builds its own snapshot in process. canonical_json is UTF-8 bytes of: keys sorted by code point, separators (',', ':'), no whitespace, integers only, strings as serde_json writes them (raw UTF-8 for non-ASCII; only quote, backslash and control characters escaped: \\n \\r \\t \\b \\f, others as lowercase \\u00xx). Python: json.dumps(v, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8'). board_revision is recomputed the same way as sha256(\"pb.board.v1\\n\" + canonical_json({scope, teams}))", "cases": rows})
     }
 
     fn request_json(r: &Request) -> Value {
-        json!({
-            "scope": r.scope.as_ref().map(|s| json!({"team_id": s.team_id})),
-            "item_ids": r.item_ids, "pinned": r.pinned, "approval": r.approval,
-            "expect": r.expect.as_ref().map(|e| json!({"board_revision": e.board_revision, "base_commit": e.base_commit, "items": e.items})),
-        })
+        serde_json::to_value(r).unwrap()
     }
 
     #[test]
