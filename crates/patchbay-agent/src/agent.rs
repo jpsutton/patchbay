@@ -323,6 +323,7 @@ impl Agent {
         s.store.append(&crate::store::Entry::Truncate { len: msg_index });
         s.files.lock().unwrap().clear();
         s.notified.lock().unwrap().clear();
+        *s.told.lock().unwrap() = None; // the message that carried a change note may be gone
         if failed.is_empty() {
             Ok(json!({}))
         } else {

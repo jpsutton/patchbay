@@ -10,8 +10,11 @@ use crate::prompts::Prompts;
 use crate::session::Mode;
 
 /// Text the harness injects into the conversation, wrapped so the model can tell it from the user.
+/// Interpolated text (an MCP tool description, an instruction file) cannot close the wrapper:
+/// any `<system-reminder` / `</system-reminder` inside it, in any case, is defanged.
 pub fn reminder(text: &str) -> String {
-    format!("<system-reminder>\n{}\n</system-reminder>", text.trim())
+    static TAG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)<(/?\s*system-reminder)").unwrap());
+    format!("<system-reminder>\n{}\n</system-reminder>", TAG.replace_all(text.trim(), "&lt;$1"))
 }
 
 pub fn is_reminder(text: &str) -> bool {

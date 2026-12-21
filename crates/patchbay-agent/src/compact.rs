@@ -201,6 +201,8 @@ pub async fn compact(
     }
     // Rewind points before the summary no longer exist, and neither does the cached prefix.
     session.prompts.lock().unwrap().clear();
+    // The message that carried a change note may be gone: re-diff against the frozen prompt.
+    *session.told.lock().unwrap() = None;
     session.cache_reset();
     session.text_chunk("agent_thought_chunk", "Summarized the conversation to free up context.\n");
     Ok(())
@@ -266,6 +268,8 @@ pub async fn compact_overflow(
         st.messages = new_messages;
     }
     session.prompts.lock().unwrap().clear();
+    // The message that carried a change note may be gone: re-diff against the frozen prompt.
+    *session.told.lock().unwrap() = None;
     session.cache_reset();
     session.text_chunk("agent_thought_chunk", "Summarized earlier conversation to free up context.\n");
     Ok(())
