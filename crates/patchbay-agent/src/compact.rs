@@ -379,6 +379,41 @@ mod tests {
         assert_eq!(compaction.system[0].cache, patchbay_llm::Cache::Breakpoint);
     }
 
+    /// A compaction request meets the same prefix-mismatch 400 as a turn: it is asked again once
+    /// with drop_block, so /compact does not leave the session stuck.
+    #[tokio::test]
+    async fn compaction_retries_a_prefix_mismatch_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = sent.clone();
+        tokio::spawn(async move {
+            let ok = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"m\",\"usage\":{\"input_tokens\":3}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+            let bad = r#"{"type":"error","error":{"type":"invalid_request_error","message":"thinking block is bound to a different conversation"}}"#;
+            for (status, body) in [(400, bad), (200, ok)] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                seen.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let reply = format!("HTTP/1.1 {status} X\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        let session = cache_session(crate::session::Mode::Default);
+        let mut mc = cache_client();
+        let mut cfg = patchbay_llm::Config::new(patchbay_llm::WireFormat::Anthropic, format!("http://127.0.0.1:{port}/v1"), "claude-opus-5-6");
+        cfg.key = Some("k".into());
+        cfg.max_retries = 0;
+        mc.client = patchbay_llm::Client::new(cfg);
+        let req = request(&session, &mc, vec![Message::user("summarize")]).await;
+        let res = mc.complete(&req, &tokio_util::sync::CancellationToken::new(), |_| {}).await;
+        assert!(res.is_ok(), "{res:?}");
+        let sent = sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert!(!sent[0].contains("drop_block") && sent[1].contains("drop_block") && sent[1].contains("thinking-binding-controls-2026-08-01"));
+    }
+
     /// The plan reminder is the turn's to deliver once: compaction must leave its flag alone.
     #[tokio::test]
     async fn compaction_does_not_consume_the_plan_reminder() {

@@ -150,6 +150,27 @@ pub fn refuses_adaptive(message: &str) -> bool {
     message.to_ascii_lowercase().contains("adaptive thinking is not supported")
 }
 
+const BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+
+/// Ask the API to drop thinking blocks that fail its prefix check instead of rejecting the request.
+/// Retry only: the docs say not to send it on every conversation. Builds the adaptive thinking
+/// object when the request has none (it is omitted when effort is off).
+pub fn drop_mismatched_thinking(body: &mut Value) {
+    if !body["thinking"].is_object() {
+        body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
+    }
+    body["thinking"]["block_binding"] = json!({"prefix_mismatch_behavior": "drop_block"});
+}
+
+/// Add the binding-controls beta to `anthropic-beta`, keeping any betas already set there.
+pub fn add_binding_beta(headers: &mut Vec<(String, String)>) {
+    match headers.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case("anthropic-beta")) {
+        Some((_, v)) if v.split(',').any(|b| b.trim() == BINDING_BETA) => {}
+        Some((_, v)) => *v = format!("{v},{BINDING_BETA}"),
+        None => headers.push(("anthropic-beta".into(), BINDING_BETA.into())),
+    }
+}
+
 /// Switch a request from adaptive thinking to a token budget sized from its effort. Returns false
 /// when the request has no adaptive thinking to change.
 pub fn downgrade_thinking(body: &mut Value) -> bool {
