@@ -18,6 +18,7 @@ use crate::{AppState, CmdError, CmdResult, session_activity};
 pub(crate) mod allow;
 mod dispatch;
 mod items;
+pub(crate) mod preview;
 pub(crate) mod snapshot;
 pub use allow::{
     allow_team_tool, enrich_worker_git_permission, forget_worker_session, is_active_team_member,

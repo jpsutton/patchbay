@@ -1,0 +1,1258 @@
+{
+  "canonical": "preview_digest = sha256(\"pb.preview.v1\\n\" + canonical_json({ordered, skipped, rejected, snapshot_digest}))",
+  "cases": [
+    {
+      "expected": {
+        "ordered": [
+          {
+            "item_id": "PB-3",
+            "position": 0,
+            "reason": "in_flight"
+          },
+          {
+            "item_id": "PB-1",
+            "position": 1,
+            "reason": "pinned"
+          },
+          {
+            "item_id": "PB-2",
+            "position": 2,
+            "reason": "severity"
+          }
+        ],
+        "preview_digest": "sha256:925dc8abb35f66848463a2fb2a31b8ea6e14e31965fa13969fe9d55dbf8e278f",
+        "rejected": [],
+        "skipped": [
+          {
+            "code": "dependency_unmet",
+            "item_id": "PB-4"
+          },
+          {
+            "code": "external_dependency",
+            "item_id": "PB-5"
+          },
+          {
+            "code": "parked_decision",
+            "item_id": "PB-6"
+          },
+          {
+            "code": "missing_brief",
+            "item_id": "PB-7"
+          },
+          {
+            "code": "not_triaged",
+            "item_id": "PB-8"
+          },
+          {
+            "code": "not_triaged",
+            "item_id": "PB-9"
+          }
+        ],
+        "snapshot_digest": "sha256:360d14a7cfc535ee31c38a334c470cb4ee4b349b23c0f57e82a9438ea54b4c54"
+      },
+      "name": "ordering_and_skips",
+      "request": {
+        "approval": false,
+        "expect": null,
+        "item_ids": [
+          "PB-1",
+          "PB-2",
+          "PB-3",
+          "PB-4",
+          "PB-5",
+          "PB-6",
+          "PB-7",
+          "PB-8",
+          "PB-9"
+        ],
+        "pinned": [
+          "PB-1"
+        ],
+        "scope": null
+      },
+      "snapshot": {
+        "board_revision": "sha256:360d14a7cfc535ee31c38a334c470cb4ee4b349b23c0f57e82a9438ea54b4c54",
+        "db_version": 14,
+        "observed_at": 1,
+        "schema": "patchbay.teams.board",
+        "scope": {
+          "team_id": null
+        },
+        "teams": [
+          {
+            "archived": false,
+            "base": {
+              "commit": "c0ffee0000000000000000000000000000000000",
+              "ref": "staging"
+            },
+            "id_prefix": "PB",
+            "items": [
+              {
+                "brief": {
+                  "acceptance": [
+                    {
+                      "check": "y",
+                      "id": "a1",
+                      "text": "x"
+                    }
+                  ],
+                  "allowed_paths": [
+                    "src/**"
+                  ],
+                  "brief_revision": "sha256:b"
+                },
+                "brief_invalid": false,
+                "depends_on": [],
+                "dispatched": false,
+                "item_id": "PB-1",
+                "item_revision": "sha256:262debca6ef3a7f0819bf89d4a83e5e8f15a4f75f20b4b41bb66d8dfe9156868",
+                "landed": false,
+                "lane": null,
+                "open_decisions": {
+                  "awaiting": null,
+                  "count": 0
+                },
+                "plan_hash": "sha256:p",
+                "severity": "low",
+                "status": "triaged",
+                "title": "t",
+                "type": "bug"
+              },
+              {
+                "brief": {
+                  "acceptance": [
+                    {
+                      "check": "y",
+                      "id": "a1",
+                      "text": "x"
+                    }
+                  ],
+                  "allowed_paths": [
+                    "src/**"
+                  ],
+                  "brief_revision": "sha256:b"
+                },
+                "brief_invalid": false,
+                "depends_on": [],
+                "dispatched": false,
+                "item_id": "PB-2",
+                "item_revision": "sha256:43e025bbca8bd6724f6736be14a75958f774c872626e853d12ca8c095cb2b138",
+                "landed": false,
+                "lane": null,
+                "open_decisions": {
+                  "awaiting": null,
+                  "count": 0
+                },
+                "plan_hash": "sha256:p",
+                "severity": "high",
+                "status": "triaged",
+                "title": "t",
+                "type": "bug"
+              },
+              {
+                "brief": {
+                  "acceptance": [
+                    {
+                      "check": "y",
+                      "id": "a1",
+                      "text": "x"
+                    }
+                  ],
+                  "allowed_paths": [
+                    "src/**"
+                  ],
+                  "brief_revision": "sha256:b"
+                },
+                "brief_invalid": false,
+                "depends_on": [],
+                "dispatched": true,
+                "item_id": "PB-3",
+                "item_revision": "sha256:fa89a6e7572f54a6629a9885efa6c40f699653fd9ee49158e739fc7722c0910b",
+                "landed": false,
+                "lane": null,
+                "open_decisions": {
+                  "awaiting": null,
+                  "count": 0
+                },
+                "plan_hash": "sha256:p",
+                "severity": "normal",
+                "status": "triaged",
+                "title": "t",
+                "type": "bug"
+              },
+              {
+                "brief": {
+                  "acceptance": [
+                    {
+                      "check": "y",
+                      "id": "a1",
+                      "text": "x"
+                    }
+                  ],
+                  "allowed_paths": [
+                    "src/**"
+                  ],
+                  "brief_revision": "sha256:b"
+                },
+                "brief_invalid": false,
+                "depends_on": [
+                  {
+                    "condition": "done",
+                    "item_id": "PB-9",
+                    "kind": "item"
+                  }
+                ],
+                "dispatched": false,
+                "item_id": "PB-4",
+                "item_revision": "sha256:54851c724aab04a876a4f8c73e45bac73892a2d54dacff21437fd0bad48de525",
+                "landed": false,
+                "lane": null,
+                "open_decisions": {
+                  "awaiting": null,
+                  "count": 0
+                },
+                "plan_hash": "sha256:p",
+                "severity": "normal",
+                "status": "triaged",
+                "title": "t",
+                "type": "bug"
+              },
+              {
+                "brief": {
+                  "acceptance": [
+                    {
+                      "check": "y",
+                      "id": "a1",
+                      "text": "x"
+                    }
+                  ],
+                  "allowed_paths": [
+                    "src/**"
+                  ],
+                  "brief_revision": "sha256:b"
+                },
+                "brief_invalid": false,
+                "depends_on": [
+                  {
+                    "condition": "merged",
+                    "kind": "external",
+                    "ref": "hub:v1:patchbay/pb-1"
+                  }
+                ],
+                "dispatched": false,
+                "item_id": "PB-5",
+                "item_revision": "sha256:0cabf5f82f62824657c06762b8810aaecbd7702173bdf1da4830a08d8e6c12ea",
+                "landed": false,
+                "lane": null,
+                "open_decisions": {
+                  "awaiting": null,
+                  "count": 0
+                },
+                "plan_hash": "sha256:p",
+                "severity": "normal",
+                "status": "triaged",
+                "title": "t",
+                "type": "bug"
+              },
+              {
+                "brief": {
+                  "acceptance": [
+                    {
+                      "check": "y",
+                      "id": "a1",
+                      "text": "x"
+                    }
+                  ],
+                  "allowed_paths": [
+                    "src/**"
+                  ],
+                  "brief_revision": "sha256:b"
+                },
+                "brief_invalid": false,
+                "depends_on": [],
+                "dispatched": false,
+                "item_id": "PB-6",
+                "item_revision": "sha256:d099c4ac5e023b14bff2f831392978b5865503a1ff055766eeaadc071fdef074",
+                "landed": false,
+                "lane": null,
+                "open_decisions": {
+                  "awaiting": "user",
+                  "count": 1
+                },
+                "plan_hash": "sha256:p",
+                "severity": "normal",
+                "status": "triaged",
+                "title": "t",
+                "type": "bug"
+              },
+              {
+                "brief": null,
+                "brief_invalid": false,
+                "depends_on": [],
+                "dispatched": false,
+                "item_id": "PB-7",
+                "item_revision": "sha256:9632598175f8eae65550706ffe26e37aed81e1fa2dcbf23e3909a0615dacaa94",
+                "landed": false,
+                "lane": null,
+                "open_decisions": {
+                  "awaiting": null,
+                  "count": 0
+                },
+                "plan_hash": "sha256:p",
+                "severity": "normal",
+                "status": "triaged",
+                "title": "t",
+                "type": "bug"
+              },
+              {
+                "brief": {
+                  "acceptance": [
+                    {
+                      "check": "y",
+                      "id": "a1",
+                      "text": "x"
+                    }
+                  ],
+                  "allowed_paths": [
+                    "src/**"
+                  ],
+                  "brief_revision": "sha256:b"
+                },
+                "brief_invalid": false,
+                "depends_on": [],
+                "dispatched": false,
+                "item_id": "PB-8",
+                "item_revision": "sha256:d0c75f22a5bb191425d45fa8bb40c4cb9e2d5e1e6acbbf9c0b92976e4203c73c",
+                "landed": false,
+                "lane": null,
+                "open_decisions": {
+                  "awaiting": null,
+                  "count": 0
+                },
+                "plan_hash": "sha256:p",
+                "severity": "normal",
+                "status": "noticed",
+                "title": "t",
+                "type": "bug"
+              },
+              {
+                "brief": {
+                  "acceptance": [
+                    {
+                      "check": "y",
+                      "id": "a1",
+                      "text": "x"
+                    }
+                  ],
+                  "allowed_paths": [
+                    "src/**"
+                  ],
+                  "brief_revision": "sha256:b"
+                },
+                "brief_invalid": false,
+                "depends_on": [],
+                "dispatched": true,
+                "item_id": "PB-9",
+                "item_revision": "sha256:f5b3bbb2c74e1c9e48342e492de70a35e0998c510484d616dee2bafd76cb2979",
+                "landed": false,
+                "lane": null,
+                "open_decisions": {
+                  "awaiting": null,
+                  "count": 0
+                },
+                "plan_hash": "sha256:p",
+                "severity": "normal",
+                "status": "done",
+                "title": "t",
+                "type": "bug"
+              }
+            ],
+            "seats": [
+              {
+                "caps": {},
+                "count": 1,
+                "filled": 1,
+                "lane": null,
+                "role_hash": "sha256:r",
+                "role_source": "stored",
+                "seat": "w",
+                "standing": false
+              }
+            ],
+            "slug": "s",
+            "team_id": "t1"
+          }
+        ],
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "ordered": [],
+        "preview_digest": "sha256:c24c4938e8daa053aa1bd057b7ced1fd69d6f310509edb0be38e1e877d8bc94c",
+        "rejected": [
+          {
+            "code": "cycle",
+            "detail": "PB-1,PB-2,PB-3",
+            "item_id": null
+          }
+        ],
+        "skipped": [],
+        "snapshot_digest": "sha256:ec241c3223c29278131ffed8a717bb3f246fff77954b9013fd2ec19eb4f6cc53"
+      },
+      "name": "cycle_of_three",
+      "request": {
+        "approval": false,
+        "expect": null,
+        "item_ids": [
+          "PB-1"
+        ],
+        "pinned": [],
+        "scope": null
+      },
+      "snapshot": {
+        "board_revision": "sha256:ec241c3223c29278131ffed8a717bb3f246fff77954b9013fd2ec19eb4f6cc53",
+        "db_version": 14,
+        "observed_at": 1,
+        "schema": "patchbay.teams.board",
+        "scope": {
+          "team_id": null
+        },
+        "teams": [
+          {
+            "archived": false,
+            "base": {
+              "commit": "c0ffee0000000000000000000000000000000000",
+              "ref": "staging"
+            },
+            "id_prefix": "PB",
+            "items": [
+              {
+                "brief": {
+                  "acceptance": [
+                    {
+                      "check": "y",
+                      "id": "a1",
+                      "text": "x"
+                    }
+                  ],
+                  "allowed_paths": [
+                    "src/**"
+                  ],
+                  "brief_revision": "sha256:b"
+                },
+                "brief_invalid": false,
+                "depends_on": [
+                  {
+                    "condition": "reviewed",
+                    "item_id": "PB-2",
+                    "kind": "item"
+                  }
+                ],
+                "dispatched": false,
+                "item_id": "PB-1",
+                "item_revision": "sha256:262debca6ef3a7f0819bf89d4a83e5e8f15a4f75f20b4b41bb66d8dfe9156868",
+                "landed": false,
+                "lane": null,
+                "open_decisions": {
+                  "awaiting": null,
+                  "count": 0
+                },
+                "plan_hash": "sha256:p",
+                "severity": "normal",
+                "status": "triaged",
+                "title": "t",
+                "type": "bug"
+              },
+              {
+                "brief": {
+                  "acceptance": [
+                    {
+                      "check": "y",
+                      "id": "a1",
+                      "text": "x"
+                    }
+                  ],
+                  "allowed_paths": [
+                    "src/**"
+                  ],
+                  "brief_revision": "sha256:b"
+                },
+                "brief_invalid": false,
+                "depends_on": [
+                  {
+                    "condition": "reviewed",
+                    "item_id": "PB-3",
+                    "kind": "item"
+                  }
+                ],
+                "dispatched": false,
+                "item_id": "PB-2",
+                "item_revision": "sha256:43e025bbca8bd6724f6736be14a75958f774c872626e853d12ca8c095cb2b138",
+                "landed": false,
+                "lane": null,
+                "open_decisions": {
+                  "awaiting": null,
+                  "count": 0
+                },
+                "plan_hash": "sha256:p",
+                "severity": "normal",
+                "status": "triaged",
+                "title": "t",
+                "type": "bug"
+              },
+              {
+                "brief": {
+                  "acceptance": [
+                    {
+                      "check": "y",
+                      "id": "a1",
+                      "text": "x"
+                    }
+                  ],
+                  "allowed_paths": [
+                    "src/**"
+                  ],
+                  "brief_revision": "sha256:b"
+                },
+                "brief_invalid": false,
+                "depends_on": [
+                  {
+                    "condition": "reviewed",
+                    "item_id": "PB-1",
+                    "kind": "item"
+                  }
+                ],
+                "dispatched": false,
+                "item_id": "PB-3",
+                "item_revision": "sha256:fa89a6e7572f54a6629a9885efa6c40f699653fd9ee49158e739fc7722c0910b",
+                "landed": false,
+                "lane": null,
+                "open_decisions": {
+                  "awaiting": null,
+                  "count": 0
+                },
+                "plan_hash": "sha256:p",
+                "severity": "normal",
+                "status": "triaged",
+                "title": "t",
+                "type": "bug"
+              }
+            ],
+            "seats": [
+              {
+                "caps": {},
+                "count": 1,
+                "filled": 1,
+                "lane": null,
+                "role_hash": "sha256:r",
+                "role_source": "stored",
+                "seat": "w",
+                "standing": false
+              }
+            ],
+            "slug": "s",
+            "team_id": "t1"
+          }
+        ],
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "ordered": [
+          {
+            "item_id": "PB-1",
+            "position": 0,
+            "reason": "severity"
+          }
+        ],
+        "preview_digest": "sha256:515744032b70436476a3d3ae892a470a45b0e09199fe5c8a49d32a0dd3303c79",
+        "rejected": [],
+        "skipped": [],
+        "snapshot_digest": "sha256:198cc2ac707b739951c8d582eff168daadf3beeee484b62643914ac274ef4d29"
+      },
+      "name": "approved_ok",
+      "request": {
+        "approval": true,
+        "expect": {
+          "base_commit": "c0ffee0000000000000000000000000000000000",
+          "board_revision": "sha256:198cc2ac707b739951c8d582eff168daadf3beeee484b62643914ac274ef4d29",
+          "items": {
+            "PB-1": "sha256:262debca6ef3a7f0819bf89d4a83e5e8f15a4f75f20b4b41bb66d8dfe9156868"
+          }
+        },
+        "item_ids": [
+          "PB-1"
+        ],
+        "pinned": [],
+        "scope": {
+          "team_id": null
+        }
+      },
+      "snapshot": {
+        "board_revision": "sha256:198cc2ac707b739951c8d582eff168daadf3beeee484b62643914ac274ef4d29",
+        "db_version": 14,
+        "observed_at": 1,
+        "schema": "patchbay.teams.board",
+        "scope": {
+          "team_id": null
+        },
+        "teams": [
+          {
+            "archived": false,
+            "base": {
+              "commit": "c0ffee0000000000000000000000000000000000",
+              "ref": "staging"
+            },
+            "id_prefix": "PB",
+            "items": [
+              {
+                "brief": {
+                  "acceptance": [
+                    {
+                      "check": "y",
+                      "id": "a1",
+                      "text": "x"
+                    }
+                  ],
+                  "allowed_paths": [
+                    "src/**"
+                  ],
+                  "brief_revision": "sha256:b"
+                },
+                "brief_invalid": false,
+                "depends_on": [],
+                "dispatched": false,
+                "item_id": "PB-1",
+                "item_revision": "sha256:262debca6ef3a7f0819bf89d4a83e5e8f15a4f75f20b4b41bb66d8dfe9156868",
+                "landed": false,
+                "lane": null,
+                "open_decisions": {
+                  "awaiting": null,
+                  "count": 0
+                },
+                "plan_hash": "sha256:p",
+                "severity": "normal",
+                "status": "triaged",
+                "title": "t",
+                "type": "bug"
+              }
+            ],
+            "seats": [
+              {
+                "caps": {},
+                "count": 1,
+                "filled": 1,
+                "lane": null,
+                "role_hash": "sha256:r",
+                "role_source": "stored",
+                "seat": "w",
+                "standing": false
+              }
+            ],
+            "slug": "s",
+            "team_id": "t1"
+          }
+        ],
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "ordered": [],
+        "preview_digest": "sha256:58cdc973283818751ff57642f29f8bce18dca8ea24e4a569dd1116a463613e85",
+        "rejected": [
+          {
+            "code": "missing_expect",
+            "detail": "board_revision",
+            "item_id": null
+          },
+          {
+            "code": "missing_expect",
+            "detail": "scope",
+            "item_id": null
+          },
+          {
+            "code": "missing_expect",
+            "detail": "item_revision",
+            "item_id": "PB-1"
+          }
+        ],
+        "skipped": [],
+        "snapshot_digest": "sha256:198cc2ac707b739951c8d582eff168daadf3beeee484b62643914ac274ef4d29"
+      },
+      "name": "approval_missing_expect",
+      "request": {
+        "approval": true,
+        "expect": null,
+        "item_ids": [
+          "PB-1"
+        ],
+        "pinned": [],
+        "scope": null
+      },
+      "snapshot": {
+        "board_revision": "sha256:198cc2ac707b739951c8d582eff168daadf3beeee484b62643914ac274ef4d29",
+        "db_version": 14,
+        "observed_at": 1,
+        "schema": "patchbay.teams.board",
+        "scope": {
+          "team_id": null
+        },
+        "teams": [
+          {
+            "archived": false,
+            "base": {
+              "commit": "c0ffee0000000000000000000000000000000000",
+              "ref": "staging"
+            },
+            "id_prefix": "PB",
+            "items": [
+              {
+                "brief": {
+                  "acceptance": [
+                    {
+                      "check": "y",
+                      "id": "a1",
+                      "text": "x"
+                    }
+                  ],
+                  "allowed_paths": [
+                    "src/**"
+                  ],
+                  "brief_revision": "sha256:b"
+                },
+                "brief_invalid": false,
+                "depends_on": [],
+                "dispatched": false,
+                "item_id": "PB-1",
+                "item_revision": "sha256:262debca6ef3a7f0819bf89d4a83e5e8f15a4f75f20b4b41bb66d8dfe9156868",
+                "landed": false,
+                "lane": null,
+                "open_decisions": {
+                  "awaiting": null,
+                  "count": 0
+                },
+                "plan_hash": "sha256:p",
+                "severity": "normal",
+                "status": "triaged",
+                "title": "t",
+                "type": "bug"
+              }
+            ],
+            "seats": [
+              {
+                "caps": {},
+                "count": 1,
+                "filled": 1,
+                "lane": null,
+                "role_hash": "sha256:r",
+                "role_source": "stored",
+                "seat": "w",
+                "standing": false
+              }
+            ],
+            "slug": "s",
+            "team_id": "t1"
+          }
+        ],
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "ordered": [],
+        "preview_digest": "sha256:c4f74dbf88775c3253b09262348422dc9360869403989a0a21f2c2f7e0c5473f",
+        "rejected": [
+          {
+            "code": "base_moved",
+            "detail": "base_commit",
+            "item_id": null
+          }
+        ],
+        "skipped": [],
+        "snapshot_digest": "sha256:198cc2ac707b739951c8d582eff168daadf3beeee484b62643914ac274ef4d29"
+      },
+      "name": "base_moved",
+      "request": {
+        "approval": true,
+        "expect": {
+          "base_commit": "deadbeef00000000000000000000000000000000",
+          "board_revision": "sha256:198cc2ac707b739951c8d582eff168daadf3beeee484b62643914ac274ef4d29",
+          "items": {
+            "PB-1": "sha256:262debca6ef3a7f0819bf89d4a83e5e8f15a4f75f20b4b41bb66d8dfe9156868"
+          }
+        },
+        "item_ids": [
+          "PB-1"
+        ],
+        "pinned": [],
+        "scope": {
+          "team_id": null
+        }
+      },
+      "snapshot": {
+        "board_revision": "sha256:198cc2ac707b739951c8d582eff168daadf3beeee484b62643914ac274ef4d29",
+        "db_version": 14,
+        "observed_at": 1,
+        "schema": "patchbay.teams.board",
+        "scope": {
+          "team_id": null
+        },
+        "teams": [
+          {
+            "archived": false,
+            "base": {
+              "commit": "c0ffee0000000000000000000000000000000000",
+              "ref": "staging"
+            },
+            "id_prefix": "PB",
+            "items": [
+              {
+                "brief": {
+                  "acceptance": [
+                    {
+                      "check": "y",
+                      "id": "a1",
+                      "text": "x"
+                    }
+                  ],
+                  "allowed_paths": [
+                    "src/**"
+                  ],
+                  "brief_revision": "sha256:b"
+                },
+                "brief_invalid": false,
+                "depends_on": [],
+                "dispatched": false,
+                "item_id": "PB-1",
+                "item_revision": "sha256:262debca6ef3a7f0819bf89d4a83e5e8f15a4f75f20b4b41bb66d8dfe9156868",
+                "landed": false,
+                "lane": null,
+                "open_decisions": {
+                  "awaiting": null,
+                  "count": 0
+                },
+                "plan_hash": "sha256:p",
+                "severity": "normal",
+                "status": "triaged",
+                "title": "t",
+                "type": "bug"
+              }
+            ],
+            "seats": [
+              {
+                "caps": {},
+                "count": 1,
+                "filled": 1,
+                "lane": null,
+                "role_hash": "sha256:r",
+                "role_source": "stored",
+                "seat": "w",
+                "standing": false
+              }
+            ],
+            "slug": "s",
+            "team_id": "t1"
+          }
+        ],
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "ordered": [],
+        "preview_digest": "sha256:8e339de4160891702721213a6b864f3de12a2b057ac8fa24901c1a8145f97673",
+        "rejected": [
+          {
+            "code": "base_moved",
+            "detail": "base_unverifiable",
+            "item_id": null
+          }
+        ],
+        "skipped": [],
+        "snapshot_digest": "sha256:61f84c58b2b414e0ddbdc0e8a8a1be3d074d7a60a5dcc92ca134b2dafb13c5e0"
+      },
+      "name": "base_unverifiable",
+      "request": {
+        "approval": true,
+        "expect": {
+          "base_commit": "c0ffee0000000000000000000000000000000000",
+          "board_revision": "sha256:61f84c58b2b414e0ddbdc0e8a8a1be3d074d7a60a5dcc92ca134b2dafb13c5e0",
+          "items": {
+            "PB-1": "sha256:262debca6ef3a7f0819bf89d4a83e5e8f15a4f75f20b4b41bb66d8dfe9156868"
+          }
+        },
+        "item_ids": [
+          "PB-1"
+        ],
+        "pinned": [],
+        "scope": {
+          "team_id": null
+        }
+      },
+      "snapshot": {
+        "board_revision": "sha256:61f84c58b2b414e0ddbdc0e8a8a1be3d074d7a60a5dcc92ca134b2dafb13c5e0",
+        "db_version": 14,
+        "observed_at": 1,
+        "schema": "patchbay.teams.board",
+        "scope": {
+          "team_id": null
+        },
+        "teams": [
+          {
+            "archived": false,
+            "base": {
+              "commit": null,
+              "ref": "staging"
+            },
+            "id_prefix": "PB",
+            "items": [
+              {
+                "brief": {
+                  "acceptance": [
+                    {
+                      "check": "y",
+                      "id": "a1",
+                      "text": "x"
+                    }
+                  ],
+                  "allowed_paths": [
+                    "src/**"
+                  ],
+                  "brief_revision": "sha256:b"
+                },
+                "brief_invalid": false,
+                "depends_on": [],
+                "dispatched": false,
+                "item_id": "PB-1",
+                "item_revision": "sha256:262debca6ef3a7f0819bf89d4a83e5e8f15a4f75f20b4b41bb66d8dfe9156868",
+                "landed": false,
+                "lane": null,
+                "open_decisions": {
+                  "awaiting": null,
+                  "count": 0
+                },
+                "plan_hash": "sha256:p",
+                "severity": "normal",
+                "status": "triaged",
+                "title": "t",
+                "type": "bug"
+              }
+            ],
+            "seats": [
+              {
+                "caps": {},
+                "count": 1,
+                "filled": 1,
+                "lane": null,
+                "role_hash": "sha256:r",
+                "role_source": "stored",
+                "seat": "w",
+                "standing": false
+              }
+            ],
+            "slug": "s",
+            "team_id": "t1"
+          }
+        ],
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "ordered": [],
+        "preview_digest": "sha256:823c60a7df85e9f9d2ad8d4b4099813a81775f713f217e94f204a84fea4ef30d",
+        "rejected": [
+          {
+            "code": "criteria_changed",
+            "detail": "item_revision",
+            "item_id": "PB-1"
+          }
+        ],
+        "skipped": [],
+        "snapshot_digest": "sha256:198cc2ac707b739951c8d582eff168daadf3beeee484b62643914ac274ef4d29"
+      },
+      "name": "criteria_changed",
+      "request": {
+        "approval": true,
+        "expect": {
+          "base_commit": "c0ffee0000000000000000000000000000000000",
+          "board_revision": "sha256:198cc2ac707b739951c8d582eff168daadf3beeee484b62643914ac274ef4d29",
+          "items": {
+            "PB-1": "sha256:old"
+          }
+        },
+        "item_ids": [
+          "PB-1"
+        ],
+        "pinned": [],
+        "scope": {
+          "team_id": null
+        }
+      },
+      "snapshot": {
+        "board_revision": "sha256:198cc2ac707b739951c8d582eff168daadf3beeee484b62643914ac274ef4d29",
+        "db_version": 14,
+        "observed_at": 1,
+        "schema": "patchbay.teams.board",
+        "scope": {
+          "team_id": null
+        },
+        "teams": [
+          {
+            "archived": false,
+            "base": {
+              "commit": "c0ffee0000000000000000000000000000000000",
+              "ref": "staging"
+            },
+            "id_prefix": "PB",
+            "items": [
+              {
+                "brief": {
+                  "acceptance": [
+                    {
+                      "check": "y",
+                      "id": "a1",
+                      "text": "x"
+                    }
+                  ],
+                  "allowed_paths": [
+                    "src/**"
+                  ],
+                  "brief_revision": "sha256:b"
+                },
+                "brief_invalid": false,
+                "depends_on": [],
+                "dispatched": false,
+                "item_id": "PB-1",
+                "item_revision": "sha256:262debca6ef3a7f0819bf89d4a83e5e8f15a4f75f20b4b41bb66d8dfe9156868",
+                "landed": false,
+                "lane": null,
+                "open_decisions": {
+                  "awaiting": null,
+                  "count": 0
+                },
+                "plan_hash": "sha256:p",
+                "severity": "normal",
+                "status": "triaged",
+                "title": "t",
+                "type": "bug"
+              }
+            ],
+            "seats": [
+              {
+                "caps": {},
+                "count": 1,
+                "filled": 1,
+                "lane": null,
+                "role_hash": "sha256:r",
+                "role_source": "stored",
+                "seat": "w",
+                "standing": false
+              }
+            ],
+            "slug": "s",
+            "team_id": "t1"
+          }
+        ],
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "ordered": [],
+        "preview_digest": "sha256:1f4f8cbe5285bbd41ee997264115be0d95636564d7bd7a7a7453ba5b6e9db951",
+        "rejected": [
+          {
+            "code": "stale_board",
+            "detail": "board_revision",
+            "item_id": null
+          }
+        ],
+        "skipped": [],
+        "snapshot_digest": "sha256:198cc2ac707b739951c8d582eff168daadf3beeee484b62643914ac274ef4d29"
+      },
+      "name": "stale_board",
+      "request": {
+        "approval": true,
+        "expect": {
+          "base_commit": "c0ffee0000000000000000000000000000000000",
+          "board_revision": "sha256:old",
+          "items": {
+            "PB-1": "sha256:262debca6ef3a7f0819bf89d4a83e5e8f15a4f75f20b4b41bb66d8dfe9156868"
+          }
+        },
+        "item_ids": [
+          "PB-1"
+        ],
+        "pinned": [],
+        "scope": {
+          "team_id": null
+        }
+      },
+      "snapshot": {
+        "board_revision": "sha256:198cc2ac707b739951c8d582eff168daadf3beeee484b62643914ac274ef4d29",
+        "db_version": 14,
+        "observed_at": 1,
+        "schema": "patchbay.teams.board",
+        "scope": {
+          "team_id": null
+        },
+        "teams": [
+          {
+            "archived": false,
+            "base": {
+              "commit": "c0ffee0000000000000000000000000000000000",
+              "ref": "staging"
+            },
+            "id_prefix": "PB",
+            "items": [
+              {
+                "brief": {
+                  "acceptance": [
+                    {
+                      "check": "y",
+                      "id": "a1",
+                      "text": "x"
+                    }
+                  ],
+                  "allowed_paths": [
+                    "src/**"
+                  ],
+                  "brief_revision": "sha256:b"
+                },
+                "brief_invalid": false,
+                "depends_on": [],
+                "dispatched": false,
+                "item_id": "PB-1",
+                "item_revision": "sha256:262debca6ef3a7f0819bf89d4a83e5e8f15a4f75f20b4b41bb66d8dfe9156868",
+                "landed": false,
+                "lane": null,
+                "open_decisions": {
+                  "awaiting": null,
+                  "count": 0
+                },
+                "plan_hash": "sha256:p",
+                "severity": "normal",
+                "status": "triaged",
+                "title": "t",
+                "type": "bug"
+              }
+            ],
+            "seats": [
+              {
+                "caps": {},
+                "count": 1,
+                "filled": 1,
+                "lane": null,
+                "role_hash": "sha256:r",
+                "role_source": "stored",
+                "seat": "w",
+                "standing": false
+              }
+            ],
+            "slug": "s",
+            "team_id": "t1"
+          }
+        ],
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "ordered": [],
+        "preview_digest": "sha256:3cc9293fea5f9d15f161db37f8d9033fa1b8b107d3027d6d6419a597356dc2f8",
+        "rejected": [
+          {
+            "code": "unknown_edge",
+            "detail": "unknown_item",
+            "item_id": "PB-404"
+          }
+        ],
+        "skipped": [],
+        "snapshot_digest": "sha256:198cc2ac707b739951c8d582eff168daadf3beeee484b62643914ac274ef4d29"
+      },
+      "name": "unknown_item",
+      "request": {
+        "approval": false,
+        "expect": null,
+        "item_ids": [
+          "PB-1",
+          "PB-404"
+        ],
+        "pinned": [],
+        "scope": null
+      },
+      "snapshot": {
+        "board_revision": "sha256:198cc2ac707b739951c8d582eff168daadf3beeee484b62643914ac274ef4d29",
+        "db_version": 14,
+        "observed_at": 1,
+        "schema": "patchbay.teams.board",
+        "scope": {
+          "team_id": null
+        },
+        "teams": [
+          {
+            "archived": false,
+            "base": {
+              "commit": "c0ffee0000000000000000000000000000000000",
+              "ref": "staging"
+            },
+            "id_prefix": "PB",
+            "items": [
+              {
+                "brief": {
+                  "acceptance": [
+                    {
+                      "check": "y",
+                      "id": "a1",
+                      "text": "x"
+                    }
+                  ],
+                  "allowed_paths": [
+                    "src/**"
+                  ],
+                  "brief_revision": "sha256:b"
+                },
+                "brief_invalid": false,
+                "depends_on": [],
+                "dispatched": false,
+                "item_id": "PB-1",
+                "item_revision": "sha256:262debca6ef3a7f0819bf89d4a83e5e8f15a4f75f20b4b41bb66d8dfe9156868",
+                "landed": false,
+                "lane": null,
+                "open_decisions": {
+                  "awaiting": null,
+                  "count": 0
+                },
+                "plan_hash": "sha256:p",
+                "severity": "normal",
+                "status": "triaged",
+                "title": "t",
+                "type": "bug"
+              }
+            ],
+            "seats": [
+              {
+                "caps": {},
+                "count": 1,
+                "filled": 1,
+                "lane": null,
+                "role_hash": "sha256:r",
+                "role_source": "stored",
+                "seat": "w",
+                "standing": false
+              }
+            ],
+            "slug": "s",
+            "team_id": "t1"
+          }
+        ],
+        "version": 1
+      }
+    }
+  ],
+  "version": 1
+}

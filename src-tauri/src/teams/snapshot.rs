@@ -52,11 +52,11 @@ pub fn canonical(v: &Value) -> String {
     }
 }
 
-fn sha(prefix: &str, body: &str) -> String {
+pub(super) fn sha(prefix: &str, body: &str) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(format!("{prefix}\n{body}").as_bytes())))
 }
 
-fn rev(prefix: &str, v: &Value) -> String {
+pub(super) fn rev(prefix: &str, v: &Value) -> String {
     sha(prefix, &canonical(v))
 }
 
