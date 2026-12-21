@@ -158,6 +158,11 @@ const BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 pub fn drop_mismatched_thinking(body: &mut Value) {
     if !body["thinking"].is_object() {
         body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
+        // Thinking only runs at the default temperature; body() sent these when it was off.
+        if let Some(o) = body.as_object_mut() {
+            o.remove("temperature");
+            o.remove("top_p");
+        }
     }
     body["thinking"]["block_binding"] = json!({"prefix_mismatch_behavior": "drop_block"});
 }
@@ -187,10 +192,16 @@ pub fn downgrade_thinking(body: &mut Value) -> bool {
     let max = body["max_tokens"].as_u64().unwrap_or(8192);
     // The budget has to leave room for the answer.
     let budget = budget.min(max.saturating_sub(1024));
+    // Keep a binding retry's drop_block: the beta header stays on every later attempt.
+    let binding = body["thinking"]["block_binding"].clone();
     if let Some(o) = body.as_object_mut() {
         o.remove("output_config");
         if budget >= 1024 {
-            o.insert("thinking".into(), json!({"type": "enabled", "budget_tokens": budget}));
+            let mut t = json!({"type": "enabled", "budget_tokens": budget});
+            if !binding.is_null() {
+                t["block_binding"] = binding;
+            }
+            o.insert("thinking".into(), t);
         } else {
             o.remove("thinking");
         }
@@ -765,6 +776,21 @@ mod tests {
         assert!(downgrade_thinking(&mut b));
         assert_eq!(b["thinking"], json!({"type": "enabled", "budget_tokens": 6976}));
         assert!(!downgrade_thinking(&mut b), "already downgraded");
+    }
+
+    #[test]
+    fn binding_retry_without_thinking_drops_sampling_and_survives_downgrade() {
+        let mut c = cfg();
+        c.effort = None;
+        c.temperature = Some(0.2);
+        c.top_p = Some(0.9);
+        let mut b = body(&c, &Request::simple("s", "hi"));
+        assert!(b.get("temperature").is_some());
+        drop_mismatched_thinking(&mut b);
+        assert!(b.get("temperature").is_none() && b.get("top_p").is_none());
+        assert_eq!(b["thinking"]["type"], "adaptive");
+        assert!(downgrade_thinking(&mut b));
+        assert_eq!(b["thinking"]["block_binding"]["prefix_mismatch_behavior"], "drop_block");
     }
 
     #[test]
