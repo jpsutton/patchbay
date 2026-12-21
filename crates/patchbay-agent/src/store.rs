@@ -39,6 +39,9 @@ pub enum Entry {
     /// The session's `/goal`; the last one wins, and `None` is a goal that was cleared. A build
     /// that predates it skips the line.
     Goal { goal: Option<crate::goal::Goal> },
+    /// The system prompt and tool list the session froze at its first request (see
+    /// `session::Frozen`); the last one wins. A build that predates it skips the line.
+    Prefix(crate::session::Frozen),
     /// Something the user should see that is not part of the conversation with the model (a
     /// provider refusal, say). Replay shows it; `restore` never sends it to the model. A build that
     /// predates it skips the line.
@@ -227,7 +230,7 @@ impl Store {
             if let Some(dir) = self.path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            *guard = std::fs::OpenOptions::new().create(true).append(true).open(&self.path).ok();
+            *guard = private_options().create(true).append(true).open(&self.path).ok();
         }
         let Some(f) = guard.as_mut() else {
             tracing::warn!("cannot write {}", self.path.display());
@@ -251,7 +254,7 @@ impl Store {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&self.path)?;
+        let mut f = private_options().write(true).create_new(true).open(&self.path)?;
         f.write_all(text.as_bytes())?;
         f.sync_all()
     }
@@ -261,6 +264,14 @@ impl Store {
         let Ok(text) = std::fs::read_to_string(&self.path) else { return Vec::new() };
         text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
     }
+}
+
+/// Open options for a session file: owner-only on unix (it holds the whole conversation).
+fn private_options() -> std::fs::OpenOptions {
+    let mut o = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o
 }
 
 #[cfg(test)]
@@ -475,5 +486,19 @@ mod tests {
         assert_eq!(kept.iter().filter(|e| matches!(e, Entry::Req(_))).count(), 1, "the rewound call's record goes with it");
         let restored = crate::session::restore(&entries);
         assert_eq!(restored.messages.iter().map(|m| m.text()).collect::<Vec<_>>(), ["one", "three"]);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod perm_tests {
+    use super::*;
+
+    #[test]
+    fn the_session_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_dir::TestDir::new("store-mode");
+        let st = Store::at(dir.join("s.jsonl"));
+        st.append(&Entry::Truncate { len: 0 });
+        assert_eq!(std::fs::metadata(&dir.join("s.jsonl")).unwrap().permissions().mode() & 0o777, 0o600);
     }
 }

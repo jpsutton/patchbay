@@ -323,6 +323,7 @@ impl Agent {
         s.store.append(&crate::store::Entry::Truncate { len: msg_index });
         s.files.lock().unwrap().clear();
         s.notified.lock().unwrap().clear();
+        *s.told.lock().unwrap() = None; // the message that carried a change note may be gone
         if failed.is_empty() {
             Ok(json!({}))
         } else {
@@ -482,6 +483,7 @@ impl Agent {
         *s.prompts.lock().unwrap() = session::prompts_of(&restored.messages);
         s.state.lock().await.messages = restored.messages;
         *s.goal.lock().unwrap() = restored.goal;
+        *s.frozen.lock().unwrap() = restored.frozen.map(Arc::new);
         s.replay(&entries);
         crate::goal::announce(&s);
         self.start_claude(&s, "resume").await;
