@@ -671,6 +671,14 @@ struct TokenResponse {
     expires_in: i64,
 }
 
+/// The refresh token itself was refused (expired or revoked): only a new sign-in helps.
+fn refresh_rejected(status: u16, body: &str) -> bool {
+    status == 400
+        && serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .is_some_and(|v| v["error"].as_str() == Some("invalid_grant"))
+}
+
 async fn refresh_http(refresh_token: &str) -> Result<TokenResponse> {
     // No redirects: a 307/308 would replay the refresh token to wherever it points (pb-20261124-01).
     let client = reqwest::Client::builder()
@@ -693,6 +701,9 @@ async fn refresh_http(refresh_token: &str) -> Result<TokenResponse> {
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
+        if refresh_rejected(status.as_u16(), &body) {
+            return Err(anyhow!("Claude login expired or was revoked. Run `claude` in a terminal and sign in with /login."));
+        }
         return Err(anyhow!(
             "Claude Code token refresh failed ({status}){}",
             patchbay_llm::errbody::detail(&body)
@@ -895,6 +906,27 @@ mod tests {
             assert!(r.is_err(), "{status}");
             assert_eq!((first.load(Ordering::SeqCst), second.load(Ordering::SeqCst)), (1, 0), "{status}: followed");
         }
+    }
+
+    #[test]
+    fn only_a_refused_refresh_token_reads_as_an_expired_login() {
+        assert!(refresh_rejected(400, r#"{"error":"invalid_grant","error_description":"Refresh token expired"}"#));
+        assert!(!refresh_rejected(400, r#"{"error":"invalid_request"}"#));
+        assert!(!refresh_rejected(500, r#"{"error":"invalid_grant"}"#));
+        assert!(!refresh_rejected(400, "not json"));
+    }
+
+    #[tokio::test]
+    async fn an_expired_login_says_to_run_login_and_leaks_nothing() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = ENV_LOCK.lock().await;
+        let base = crate::test_support::error_server(400, r#"{"error":"invalid_grant","error_description":"Refresh token expired RSECRET"}"#).await;
+        // SAFETY: TEST_LOCK and ENV_LOCK serialise this file's tests that set it; restored below.
+        unsafe { std::env::set_var("PATCHBAY_CLAUDE_TOKEN_URL", format!("{base}/token")) };
+        let r = refresh_http("RSECRET").await;
+        unsafe { std::env::remove_var("PATCHBAY_CLAUDE_TOKEN_URL") };
+        let text = format!("{:#}", r.err().unwrap());
+        assert!(text.contains("/login") && !text.contains("RSECRET") && !text.contains("400"), "{text}");
     }
 
     /// Serialize tests that touch process-wide cache / env.

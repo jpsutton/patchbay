@@ -116,6 +116,23 @@ tool-call timeout. The code is `src-tauri/src/file_transfer.rs`.
   sending agent gets a message from the target session. Each transfer also counts against the send budgets.
 - **Limits.** One regular file, at most 1 GiB. The name is reduced to `A-Z a-z 0-9 . - _`.
 
+### Archiving sessions
+
+`archive_agent_session` and `unarchive_agent_session` (`ids`, up to 50; `dry_run`, default `true`) let an
+agent clear sessions off the list. A dry run reports and changes nothing; only an explicit
+`dry_run: false` acts. Each id gets its own result (`archived` / `would_archive` / `unarchived` /
+`would_unarchive`, or `skipped` with a reason); nothing is dropped silently. The change is the one the UI and
+the auto-archive sweep use (`archive_code_session`), so archiving stops the agent first.
+- **Who.** Any session on this node, the same reach as `patchbay-sessions.sh` (desk decision, David: an
+  agent may archive sessions it did not create). Never the caller itself. Unknown ids are skipped
+  ("unknown session"). There is no approved-id list and no force flag.
+- **Archive refuses** pinned sessions, ones mid-turn or waiting on an answer or being moved, ones with an open
+  scheduled run, and ones hosted
+  on another computer (their turn state is unknown: fail closed). Unarchive is refused for a successor
+  lineage already at its limit of unarchived desks.
+- **Callers.** Only the agent bridge reaches these tools, so a caller is always a running agent session; a
+  scheduled unattended run and an active team member are refused. Each applied change is logged with the caller. Phone and mesh callers have no such tool.
+
 ### Creating a session
 
 `create_agent_session` (`cwd`, `prompt`, optional `title`, `agent`, `model`) lets an agent start a

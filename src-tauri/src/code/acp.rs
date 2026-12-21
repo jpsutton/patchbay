@@ -672,7 +672,7 @@ fn start_turn(ctx: &TurnCtx, msg: UserMessage) -> Result<Delivery> {
                             attempt + 1
                         )
                     } else {
-                        e.to_string()
+                        go_cancel_message(&e).unwrap_or_else(|| e.to_string())
                     };
                     emit(sink, csid, CodeEvent::Error { message });
                     let (kind, resets_at) = failure_kind(&e);
@@ -1222,13 +1222,13 @@ mod tool_call_tests {
         tx.send(AgentCmd::Shutdown).unwrap();
         let (joined, result) = std::sync::mpsc::channel();
         std::thread::spawn(move || joined.send(thread.join()).unwrap());
-        match result.recv_timeout(Duration::from_secs(3)) {
+        match result.recv_timeout(std::time::Duration::from_secs(3)) {
             Ok(Ok(())) => {}
             Ok(Err(_)) => panic!("ACP thread panicked while stopping startup"),
             Err(_) => {
                 // Keep the mutation red bounded and leave no test child behind.
                 let _ = block_on(terminate_agent_group(child_group));
-                result.recv_timeout(Duration::from_secs(3)).expect("cleaned up stuck ACP thread").unwrap();
+                result.recv_timeout(std::time::Duration::from_secs(3)).expect("cleaned up stuck ACP thread").unwrap();
                 panic!("Shutdown was not serviced during ACP initialize");
             }
         }
@@ -2520,7 +2520,14 @@ async fn run(
     }))?;
     let mut startup_commands = VecDeque::new();
     let init = match wait_during_startup(conn.initialize(init), &mut child, &mut rx, &mut startup_commands).await {
-        StartupResult::Ready(r) => r.map_err(|e| anyhow!("initialize failed: {e}"))?,
+        StartupResult::Ready(Err(e)) => {
+            reject_startup_queue(&mut startup_commands, "the agent failed during startup");
+            let msg = format!("initialize failed: {e}");
+            // Only a transport loss (surfaced as Internal error) can mean the child died.
+            if i32::from(e.code) != -32603 { return Err(anyhow!(msg)); }
+            return Err(startup_failed(msg, &mut child, &stderr_tail).await);
+        }
+        StartupResult::Ready(Ok(r)) => r,
         StartupResult::Exited(status) => { reject_startup_queue(&mut startup_commands, "the agent exited during startup"); return Err(exited(status, &stderr_tail)); }
         StartupResult::Stopped => {
             reject_startup_queue(&mut startup_commands, "the agent stopped during startup");
@@ -3713,6 +3720,20 @@ fn acp_error_text(e: &acp::Error) -> String {
     }
 }
 
+/// A startup RPC failed. If the agent's stdout closed because it died, the RPC error races ahead
+/// of `child.wait()`; give the process a moment to be reaped so the user sees how it ended and its
+/// stderr tail, not only the bare transport error.
+async fn startup_failed(msg: String, child: &mut AgentProc, stderr_tail: &Rc<RefCell<Vec<String>>>) -> anyhow::Error {
+    match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
+        Ok(status) => {
+            // Let the stderr reader drain what the dead child left in the pipe.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            exited(status, stderr_tail).context(msg)
+        }
+        Err(_) => anyhow!(msg),
+    }
+}
+
 fn exited(status: std::io::Result<String>, stderr_tail: &Rc<RefCell<Vec<String>>>) -> anyhow::Error {
     let tail = stderr_tail.borrow().join("\n");
     let code = status.unwrap_or_else(|e| e.to_string());
@@ -3739,6 +3760,21 @@ fn is_auth_required(e: &acp::Error) -> bool {
 /// "Internal error" and `data.details: "Session not found: <id>"` after losing its own backend.
 fn is_session_lost(e: &acp::Error) -> bool {
     e.to_string().to_ascii_lowercase().contains("session not found")
+}
+
+/// Go-based agents report a turn they dropped as the bare Go error text. Say what it means, never
+/// the raw text: only the matched kind is shown, nothing from the message (pb-20261111-11).
+fn go_cancel_message(e: &acp::Error) -> Option<String> {
+    let reason = internal_error_reason(e)?.to_ascii_lowercase();
+    match reason.as_str() {
+        "context canceled" | "context cancelled" => {
+            Some("The agent ended this turn early: its request was cancelled (not by an error in your message). Send your message again.".into())
+        }
+        "context deadline exceeded" => {
+            Some("The agent ended this turn early: one of its requests timed out. Send your message again.".into())
+        }
+        _ => None,
+    }
 }
 
 /// Cursor (and some other agents) end an ACP turn on a brief transport blip. The error names
@@ -4160,6 +4196,15 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_go_cancel_error_is_explained() {
+        let m = |s: &str| super::go_cancel_message(&super::acp::Error::new(-32603, s));
+        assert!(m("Internal error: context canceled").unwrap().contains("cancelled"));
+        assert!(m("context deadline exceeded").unwrap().contains("timed out"));
+        assert!(m("Internal error: context canceled while reading /secret/path").is_none());
+        assert!(super::go_cancel_message(&super::acp::Error::new(-32000, "context canceled")).is_none());
+    }
+
+    #[test]
     fn auth_required_event_serializes_for_the_ui() {
         let ev = CodeEvent::AuthRequired {
             message: "Sign in".into(),
@@ -4297,6 +4342,12 @@ for line in sys.stdin:
         continue
     i, meth, p = m["id"], m["method"], m.get("params") or {}
     if meth == "initialize":
+        if "--die-in-init" in sys.argv:
+            sys.stderr.write("boom: unpack failed\n"); sys.stderr.flush()
+            os.close(1)
+            import time
+            time.sleep(0.3)
+            os._exit(7)
         if "--startup-init-hang" in sys.argv:
             mark_startup()
             if os.fork() == 0:
@@ -4536,12 +4587,12 @@ for line in sys.stdin:
         tx.send(AgentCmd::Shutdown).unwrap();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || done_tx.send(thread.join()).unwrap());
-        match done_rx.recv_timeout(Duration::from_secs(4)) {
+        match done_rx.recv_timeout(std::time::Duration::from_secs(4)) {
             Ok(Ok(())) => {}
             Ok(Err(_)) => panic!("ACP thread panicked during startup stop"),
             Err(_) => {
                 let _ = test_block_on(terminate_agent_group(pgid));
-                let _ = done_rx.recv_timeout(Duration::from_secs(3));
+                let _ = done_rx.recv_timeout(std::time::Duration::from_secs(3));
                 panic!("Shutdown did not preempt the blocked startup RPC");
             }
         }
@@ -4608,7 +4659,7 @@ for line in sys.stdin:
         );
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || done_tx.send(thread.join()).unwrap());
-        assert!(matches!(done_rx.recv_timeout(Duration::from_secs(10)), Ok(Ok(()))), "the agent loop did not end");
+        assert!(matches!(done_rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(Ok(()))), "the agent loop did not end");
         let group = pgid.load(std::sync::atomic::Ordering::SeqCst);
         assert!(group > 1, "the agent's process group was never recorded");
         test_block_on(wait_for_group_exit_with(tokio::time::Instant::now() + Duration::from_secs(3), || agent_group_has_live_members(group)))
@@ -4709,13 +4760,30 @@ for line in sys.stdin:
         tx.send(AgentCmd::Shutdown).unwrap();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || done_tx.send(thread.join()).unwrap());
-        assert!(matches!(done_rx.recv_timeout(Duration::from_secs(4)), Ok(Ok(()))), "startup did not stop promptly");
+        assert!(matches!(done_rx.recv_timeout(std::time::Duration::from_secs(4)), Ok(Ok(()))), "startup did not stop promptly");
         assert!(reply_rx.blocking_recv().unwrap().is_err(), "queued prompt must receive a refusal");
         test_block_on(wait_for_group_exit_with(
             tokio::time::Instant::now() + Duration::from_secs(2),
             || agent_group_has_live_members(pgid),
         )).unwrap();
         assert!(!dir.join("prompt-received").exists(), "queued prompt reached the agent after Shutdown");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_dying_during_initialize_reports_exit_status_and_stderr() {
+        let dir = crate::test_support::TestDir::new("pb", "acp-init-die");
+        let Some((events, _tx, thread)) = spawn_fake_agent_full(&dir, &["--die-in-init"], "", Default::default(), Default::default()) else {
+            panic!("Python is required for the fake ACP child test");
+        };
+        thread.join().unwrap();
+        let msgs: Vec<String> = events.lock().unwrap().iter().filter_map(|e| match e {
+            CodeEvent::Error { message } => Some(message.clone()),
+            _ => None,
+        }).collect();
+        let m = msgs.join("\n");
+        assert!(m.contains("exited") && m.contains("exit status: 7") && m.contains("boom: unpack failed"), "{m}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

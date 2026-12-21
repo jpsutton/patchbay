@@ -108,6 +108,13 @@ export function ReadAloudSettings() {
           onChange={(v) => void setListen(v).then((err) => err && setToast(err))}
         />
       </Row>
+      <Row label="Read identifiers in full" hint="Off: long IDs are shortened so replies are easier to follow. A commit hash is read as &quot;commit ending&quot; and its last four characters, a GUID as &quot;an ID ending&quot; and its last four, pb-20261219-14 as &quot;item 14&quot;, #772 as &quot;pull request 772&quot;, and long file paths and web addresses as the file name or site only. On: they are read exactly as written, character by character.">
+        <Toggle
+          label="Read identifiers in full"
+          checked={prefs.readAloudIdentifiersFull}
+          onChange={(v) => void set("readAloudIdentifiersFull", v)}
+        />
+      </Row>
       {!isRemoteApp() && (
         <Row
           label="Smart speech"

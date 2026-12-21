@@ -36,6 +36,8 @@ const TOOL_LIST_MODELS: &str = "list_agent_models";
 const TOOL_LIST_QUEUED: &str = "list_queued_agent_messages";
 const TOOL_ACCEPT_QUEUED: &str = "accept_queued_agent_message";
 const TOOL_CREATE: &str = "create_agent_session";
+const TOOL_ARCHIVE: &str = "archive_agent_session";
+const TOOL_UNARCHIVE: &str = "unarchive_agent_session";
 /// Share an artifact the agent generated inside its session folder (pb-20261105-18).
 const TOOL_SHARE: &str = "share_artifact";
 /// Send a file to another session over the mesh; Patchbay moves it in the background.
@@ -573,6 +575,7 @@ pub(crate) const UNATTENDED_ACTIONS: &[&str] = &["list", "list_models"];
 fn unattended_what(action: &str) -> &'static str {
     match action {
         "create" => "creating a session",
+        "archive" | "unarchive" => "archiving sessions",
         "share" => "sharing files",
         "send" | "send_file" => "messaging",
         _ => "that action",
@@ -664,6 +667,14 @@ async fn handle_bridge(
                     purpose,
                 )
                 .await
+            }
+            "archive" => {
+                let args = request.arguments.as_ref().ok_or_else(|| anyhow!("arguments are required"))?;
+                crate::archive_agent_sessions(&state, &request.source_session_id, args, true).await
+            }
+            "unarchive" => {
+                let args = request.arguments.as_ref().ok_or_else(|| anyhow!("arguments are required"))?;
+                crate::archive_agent_sessions(&state, &request.source_session_id, args, false).await
             }
             // Agent share tool (pb-20261105-18): confine to the source session's cwd, then reuse
             // the ordinary share registry (token/expiry/revoke) unchanged. `source` was already
@@ -775,7 +786,7 @@ fn wait_secs(recent: &[std::time::Instant], max: usize, window: std::time::Durat
 }
 
 /// At most `RATE_MAX` sends per session per 10 minutes.
-fn check_rate(session_id: &str) -> Result<()> {
+pub(crate) fn check_rate(session_id: &str) -> Result<()> {
     static SENDS: std::sync::LazyLock<
         std::sync::Mutex<std::collections::HashMap<String, Vec<std::time::Instant>>>,
     > = std::sync::LazyLock::new(Default::default);
@@ -1058,6 +1069,32 @@ fn tools_list_for(can_steer: bool) -> Value {
                 "purpose": { "type": "string", "enum": ["successor"], "description": "Optional. Omit for an ordinary session. \"successor\" makes your own replacement: it is outside the limit of 5 running sessions; a desk and its successors may have at most 2 unarchived at once." }
             },
             "required": ["cwd", "prompt"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": TOOL_ARCHIVE,
+        "description": "Archive Patchbay Code sessions to clear them off the list. Dry run by default: pass dry_run=false to act. Each id gets its own result: archived, would_archive, or skipped with a reason. Skipped: unknown ids, yourself, pinned sessions, sessions mid-turn or waiting on an answer, sessions on another computer, and ones already archived. Archiving stops the session's agent. Undo with unarchive_agent_session.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ids": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 50, "description": "Session IDs from list_agent_sessions." },
+                "dry_run": { "type": "boolean", "description": "Default true: only report what would happen. Pass false to act." }
+            },
+            "required": ["ids"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": TOOL_UNARCHIVE,
+        "description": "Restore archived Patchbay Code sessions. Dry run by default: pass dry_run=false to act. Each id gets its own result: unarchived, would_unarchive, or skipped with a reason (unknown, yourself, not archived, or a successor lineage that already has its maximum of unarchived desks).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ids": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 50, "description": "Session IDs from list_agent_sessions." },
+                "dry_run": { "type": "boolean", "description": "Default true: only report what would happen. Pass false to act." }
+            },
+            "required": ["ids"],
             "additionalProperties": false
         }
     }));
@@ -1349,6 +1386,8 @@ pub(crate) async fn call_tool(
         ),
         t if crate::teams::is_tool(t) => (t, None, None, None),
         TOOL_CREATE => ("create", None, None, None),
+        TOOL_ARCHIVE => ("archive", None, None, None),
+        TOOL_UNARCHIVE => ("unarchive", None, None, None),
         TOOL_SHARE => ("share", None, None, None),
         TOOL_SEND_FILE => ("send_file", None, None, None),
         TOOL_LIST_SESSIONS => ("list", None, None, None),
@@ -1377,7 +1416,7 @@ pub(crate) async fn call_tool(
         "targetSessionId": target_session_id,
         "message": message,
         "messageId": message_id,
-        "arguments": (matches!(name, TOOL_CREATE | TOOL_SHARE | TOOL_SEND_FILE) || crate::teams::is_tool(name)).then(|| params["arguments"].clone()),
+        "arguments": (matches!(name, TOOL_CREATE | TOOL_ARCHIVE | TOOL_UNARCHIVE | TOOL_SHARE | TOOL_SEND_FILE) || crate::teams::is_tool(name)).then(|| params["arguments"].clone()),
     });
     write.write_all(request.to_string().as_bytes()).await?;
     write.write_all(b"\n").await?;
@@ -1951,6 +1990,8 @@ time.sleep(3600)
         ("list_models", true),
         ("send", false),
         ("create", false),
+        ("archive", false),
+        ("unarchive", false),
         ("share", false),
         ("send_file", false),
         ("team_member", false),

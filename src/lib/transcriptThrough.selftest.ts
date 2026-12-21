@@ -6,7 +6,6 @@
  * not save a view that has a gap in it. The store needs the app to run, so this reads its
  * source, as attachStoppedSession.selftest.ts does.
  */
-// @ts-expect-error — node:fs has no types in this app config
 import { readFileSync } from "node:fs";
 
 function assert(cond: unknown, msg: string): asserts cond {

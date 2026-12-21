@@ -1,0 +1,24 @@
+{
+  "canonical": [
+    {
+      "input": {
+        "b": 1,
+        "a": [
+          true,
+          null,
+          "x\"y"
+        ],
+        "c": {
+          "z": 2,
+          "y": "\u00e9"
+        }
+      },
+      "output": "{\"a\":[true,null,\"x\\\"y\"],\"b\":1,\"c\":{\"y\":\"\u00e9\",\"z\":2}}"
+    }
+  ],
+  "brief_revision": "sha256:cd5751fcbbaf563d1d90f5587b2309f7686a3cff6b4e2cd4948b4b52db0ca12f",
+  "item_revision": "sha256:871571d8bd1490a3cfaca79aa68f6b5a3be95a047bb16572db941c31f96c193c",
+  "role_hash": "sha256:3c2624ed1080400650a3f62bdbf37912f5dfc961672cc4f02ac6b30d3419c451",
+  "board_revision": "sha256:033961139c80c2f255a678e7d2659ad7fb16c1aee9d0d656def5461306f71335",
+  "plan_hash_of_empty_plan": "sha256:b921f7389f2ff8af14d3dfab89b610e667821cf612241d09a87685160d442df3"
+}

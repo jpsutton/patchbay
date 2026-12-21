@@ -63,6 +63,11 @@ pub fn refusal(caller: Caller, cmd: &str) -> Option<String> {
     if is_gbot_command(cmd) && caller != Caller::Desktop && !GBOT_READS.contains(&cmd) {
         return Some("Grok Bot is managed only in the Patchbay app".to_owned());
     }
+    // Acceptance, allowed paths and dependencies are authority an approval freezes: an agent must not
+    // be able to write its own, so only the app window sets them.
+    if cmd.starts_with("team_item_brief_") && caller != Caller::Desktop {
+        return Some("Item briefs are set only in the Patchbay app".to_owned());
+    }
     // A scheduled task is a standing unattended grant: only a person at this computer's window may
     // make, change, run or even read one. No agent, mesh peer, phone, browser or CLI path exists.
     (cmd.starts_with("scheduled_") && caller != Caller::Desktop)
@@ -314,6 +319,7 @@ commands! {
     team_detail(team_id);
     team_board(team_id);
     team_decision_answer(team_id, decision_id, answer);
+    team_item_brief_set(team_id, item_id, brief);
     list_library_roles();
     save_library_role(id, name, prompt, takeover, agent, model_ref);
     delete_library_role(id);
@@ -511,6 +517,15 @@ mod tests {
         }
         for cmd in SCHEDULED_COMMANDS {
             assert!(COMMANDS.contains(cmd), "{cmd} is not served");
+        }
+    }
+
+    #[test]
+    fn item_brief_set_is_the_desktop_windows_alone() {
+        assert!(COMMANDS.contains(&"team_item_brief_set"));
+        assert!(refusal(Caller::Desktop, "team_item_brief_set").is_none());
+        for caller in [Caller::Socket, Caller::Web] {
+            assert!(refusal(caller, "team_item_brief_set").is_some(), "{caller:?}");
         }
     }
 

@@ -141,3 +141,67 @@ const idleThenActive = takeLiveQuestions(arrived, null, "s1", true);
 assert(idleThenActive.forms.length === 0, "a fresh cursor baselines everything pending");
 
 console.log("spokenText.selftest: ok");
+
+// Identifier shortening (see shortenIdentifiers). Default on; `identifiersInFull` restores as-written.
+{
+  const t = (s: string) => spokenText(s);
+  // "dot" is joined with non-breaking spaces so chunking cannot cut it; compare as plain spaces.
+  const eq = (got: string, want: string) => assert(got.replace(/\u00a0/g, " ") === want, `want ${JSON.stringify(want)} got ${JSON.stringify(got)}`);
+  eq(t("Fixed in 3a8872a3."), "Fixed in commit ending 72a3.");
+  eq(t("Fixed in `b2605f2`."), "Fixed in commit ending 05f2.");
+  eq(t("sha 0123456789abcdef0123456789abcdef01234567 ok"), "sha ending 4567 ok");
+  eq(t("session 72de962b-7ffb-46f4-b2d7-57404adfc02f done"), "session an ID ending fc02f".replace("fc02f", "c02f") + " done");
+  eq(t("see pb-20261219-14 and pb-20261219-05"), "see item 14 and item 5");
+  eq(t("PR #772 merged, also (#44)"), "pull request 772 merged, also (pull request 44)");
+  eq(t("https://user:tok@github.com/x"), "github dot com");
+  const t0 = Date.now();
+  t("+a".repeat(50_000));
+  assert(Date.now() - t0 < 2000, "no quadratic backtracking on +a+a+a");
+  eq(t("edit ~/.hub/ci-vm/config.json now"), "edit file config dot json now");
+  eq(t("in src-tauri/src/mesh/node.rs line"), "in file node dot rs line");
+  eq(t("open https://github.com/jpsutton/patchbay/pull/772 now"), "open github dot com now");
+  eq(t("http://127.0.0.1:4521/#token=abc"), "127 dot 0 dot 0 dot 1");
+  // false-positive guards: words, versions, dates, short or digit-only runs, short paths, prose slashes, issue-ish small numbers
+  for (const keep of [
+    "deadbeef is a word", "version 1.2.3 and v0.30.1-rc.1", "on 2026-12-19", "number 12345678 here", "abc1234 no",
+    "decade face", "and/or either", "src/lib here", "option #3", "src/a.ts", "a/b/c", "ISO 8601 SHA-256 ADR-037", "color #ff00cc", "1e5a-1234abcd-x",
+  ]) {
+    if (keep === "abc1234 no") continue; // 7 hex with digit+letter IS a hash; covered above
+    eq(t(keep), keep);
+  }
+  // toggle
+  const full = (s: string) => spokenText(s, { identifiersInFull: true });
+  for (const raw of ["Fixed in 3a8872a3.", "pb-20261219-14", "#772", "/Users/x/ci-vm/config.json", "72de962b-7ffb-46f4-b2d7-57404adfc02f"]) eq(full(raw), raw);
+  eq(full("see https://example.com/a/b"), "see https://example.com/a/b");
+  // sentence punctuation after a URL stays; no doubled lead word before a hash
+  eq(t("Open https://github.com/a/b. Then"), "Open github dot com. Then");
+  eq(t("Open https://github.com/a/b, then"), "Open github dot com, then");
+  eq(t("(see https://github.com/a/b) now"), "(see github dot com) now");
+  eq(t("Is it https://github.com/a/b? Yes"), "Is it github dot com? Yes");
+  eq(t("Visit https://github.com. Then"), "Visit github dot com. Then");
+  eq(t("commit 3a8872a3f1c2d4e5"), "commit ending d4e5");
+  eq(t("sha256:aabbccdd11223344"), "sha256:ending 3344");
+  eq(t("fixed 3a8872a3f1c2d4e5"), "fixed commit ending d4e5");
+  // linear on adversarial input
+  for (const adv of ["https://" + "a.".repeat(50_000), "https://a/" + "b.".repeat(50_000), "https://a/" + ".,;".repeat(33_000), "a".repeat(100_000) + "3"]) {
+    const t1 = Date.now();
+    t(adv);
+    assert(Date.now() - t1 < 1000, "url/hash regexes stay linear");
+  }
+  // chunking: a replacement is never cut, even with no sentence boundary near it
+  {
+    const noStop = `${"word ".repeat(60)}see https://github.com/a/b and src-tauri/src/mesh/node.rs ${"more ".repeat(60)}`;
+    for (const max of [40, 53, 61, 97, 320]) {
+      const cs = speechChunks(t(noStop), max);
+      const joined = cs.join(" ").replace(/\u00a0/g, " ");
+      assert(joined.includes("github dot com") && joined.includes("node dot rs"), "replacements survive");
+      assert(cs.every((c) => !/(^|\s)(github|node)$/.test(c) && !/^(dot|com|rs)(\s|$)/.test(c)), `no cut in a replacement at ${max}`);
+    }
+  }
+  // chunking: a replacement is never cut, even in a long reply
+  const long = `${"Filler sentence here. ".repeat(30)}Merged 3a8872a3 for pb-20261219-14 in src-tauri/src/mesh/node.rs.`;
+  const chunks = speechChunks(t(long), 80);
+  for (const want of ["commit ending 72a3", "item 14", "file node dot rs"]) {
+    assert(chunks.some((c) => c.replace(/\u00a0/g, " ").includes(want)), `chunk holds "${want}" whole: ${JSON.stringify(chunks.slice(-3))}`);
+  }
+}

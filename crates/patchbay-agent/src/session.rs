@@ -146,6 +146,8 @@ pub struct Session {
     pub start_context: Mutex<Vec<String>>,
     /// When the provider's prompt cache was last used (see `cache.rs`).
     pub cache: Mutex<crate::cache::CacheState>,
+    /// Watches for a prompt cache that never hits (see `cachewatch.rs`).
+    pub cache_watch: Mutex<crate::cachewatch::CacheWatch>,
     /// The standing `/goal`, if one is set (see `goal.rs`).
     pub goal: Mutex<Option<crate::goal::Goal>>,
     /// The date the session started (`YYYY-MM-DD`, UTC). With `Settings::stable_prefix` the
@@ -220,6 +222,7 @@ impl Session {
             claude: Mutex::default(),
             start_context: Mutex::default(),
             cache: Mutex::default(),
+            cache_watch: Mutex::default(),
             goal: Mutex::new(None),
             started_on: crate::prompt::today(),
             plan_noted: AtomicBool::new(false),
@@ -393,6 +396,7 @@ impl Session {
             claude: Mutex::new(self.claude()),
             start_context: Mutex::default(),
             cache: Mutex::default(),
+            cache_watch: Mutex::default(),
             goal: Mutex::new(None),
             // A fork shares its parent's prompt cache, so it shows the same date.
             started_on: self.started_on.clone(),
@@ -494,7 +498,7 @@ pub(crate) fn entry_updates(e: &Entry) -> Vec<Value> {
             }
             vec![u]
         }
-        Entry::Meta { .. } | Entry::Truncate { .. } | Entry::Req(_) | Entry::Goal { .. } => Vec::new(),
+        Entry::Meta { .. } | Entry::Truncate { .. } | Entry::Req(_) | Entry::CacheMiss { .. } | Entry::Goal { .. } => Vec::new(),
     }
 }
 
@@ -562,7 +566,7 @@ pub fn restore(entries: &[Entry]) -> Restored {
             }
             Entry::Goal { goal } => r.goal = goal.clone(),
             Entry::Notice { rollback, .. } => r.messages.truncate(r.messages.len().saturating_sub(*rollback)),
-            Entry::Tool { .. } | Entry::Truncate { .. } | Entry::Req(_) => {}
+            Entry::Tool { .. } | Entry::Truncate { .. } | Entry::Req(_) | Entry::CacheMiss { .. } => {}
         }
     }
     // No turn survives a restart, so a goal that was running is paused.

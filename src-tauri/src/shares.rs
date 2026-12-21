@@ -710,7 +710,7 @@ pub fn spawn(state: &crate::AppState) {
                 tracing::info!("artifact share server on http://{addr}");
                 let app = app_router(registry.clone(), state, token);
                 tokio::select! {
-                    r = axum::serve(listener, app) => {
+                    r = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()) => {
                         if let Err(e) = r {
                             tracing::warn!("artifact share server stopped: {e:#}");
                         }

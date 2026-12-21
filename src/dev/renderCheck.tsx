@@ -11,6 +11,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { SessionUsageBlade, SessionUsageButton } from "../components/SessionUsage";
 import { emptyParams, type CodeSession, type Model, type UsageView } from "../lib/ipc";
 import { useStore } from "../lib/store";
+import { CacheMissBanner } from "../code/CacheMissBanner";
+import { BANNER_START } from "../code/cacheMiss";
 
 // The app has no @types/node; this runs under plain node, not in the app.
 declare const process: { argv: string[]; exit(code?: number): never };
@@ -137,6 +139,26 @@ checks.push({
   name: "pane: open but nothing reported renders nothing",
   html: renderToStaticMarkup(<SessionUsageBlade />),
   want: (h) => h === "",
+});
+
+const miss = { provider: "Anthropic", model: "m", input: 9000, turns: [{ input: 9000, cached: 0 }, { input: 9100, cached: 10 }] };
+const banner = (m: typeof miss | null, initial = BANNER_START) => renderToStaticMarkup(<CacheMissBanner miss={m} initial={initial} />);
+checks.push({
+  name: "cache miss: a tripped warning is a status banner with all three buttons, details collapsed",
+  html: banner(miss),
+  want: (h) => h.includes('role="status"') && h.includes("Switch model") && h.includes("Details") && h.includes("Dismiss") && h.includes('aria-expanded="false"') && !h.includes("cached of"),
+});
+checks.push({ name: "cache miss: no warning renders nothing", html: banner(null), want: (h) => h === "" });
+checks.push({ name: "cache miss: dismissed renders nothing", html: banner(miss, { ...BANNER_START, dismissed: true }), want: (h) => h === "" });
+checks.push({
+  name: "cache miss: details list each turn",
+  html: banner(miss, { ...BANNER_START, details: true }),
+  want: (h) => h.includes('aria-expanded="true"') && h.includes("turn 2: 10 cached of 9,100 input tokens"),
+});
+checks.push({
+  name: "cache miss: an unavailable picker is explained in the banner",
+  html: banner(miss, { ...BANNER_START, note: "The model picker is off" }),
+  want: (h) => h.includes("The model picker is off"),
 });
 
 let failed = 0;

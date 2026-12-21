@@ -8,6 +8,7 @@ import { DiffView, diffStats } from "./DiffView";
 import { hunkStarts } from "./hunkStarts";
 import { shellCommandOf, toolDescription } from "./toolLabel";
 import { findStarter, jobArgs, jobIdOf, jobOf, labelWithJob, type BackgroundJob } from "./backgroundJob";
+import { withheldFormNote } from "./withheldForm";
 import { readImagePath } from "./readImage";
 import { permissionCardView } from "./permissionCardView";
 import { Markdown } from "../components/Markdown";
@@ -315,6 +316,7 @@ export function ToolCallCard({ tc, autoApproved }: { tc: AcpToolCall; autoApprov
   const Icon = KIND_ICON[tc.kind ?? "other"] ?? DotIcon;
   // Images show without opening the row: they're usually what the agent wanted you to see.
   const images = imagesOf(tc);
+  const withheld = withheldFormNote(tc);
   // A read of an image file shows the file when the row opens, unless the agent sent the image itself.
   const sessionId = usePaneSession();
   const fileImage = images.length === 0 && sessionId ? readImagePath(tc) : null;
@@ -361,6 +363,7 @@ export function ToolCallCard({ tc, autoApproved }: { tc: AcpToolCall; autoApprov
       </button>
       <StopButton tc={tc} className="mr-2" />
       </div>
+      {withheld && <div className="border-t border-line px-3 py-2 text-[12px] text-muted">{withheld}</div>}
       {images.length > 0 && (
         <div className="border-t border-line px-3 py-2.5">
           <ToolImages images={images} label={tc.title || "Tool output"} />
