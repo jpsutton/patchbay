@@ -567,6 +567,8 @@ pub fn is_user_prompt(m: &Message) -> bool {
         && !m.parts.is_empty()
         && !m.parts.iter().any(|p| matches!(p, Part::ToolResult(_)))
         && !m.text().starts_with(crate::compact::SUMMARY_MARK)
+        // Harness notes stored as messages (step budget, cut-off reply) are not the user's.
+        && !m.parts.iter().all(|p| matches!(p, Part::Text(t) if crate::prompt::is_reminder(t)))
 }
 
 /// The rewind points of a restored conversation (their file snapshots are gone).
@@ -696,6 +698,18 @@ mod tests {
         assert_eq!(r.mode, Some(Mode::Plan));
         assert_eq!(r.minify, Some(true));
         assert_eq!(r.effort, Some(Effort::High));
+    }
+
+    /// Reminder-only messages stored in the log (step budget, cut-off reply) are not rewind points.
+    #[test]
+    fn a_stored_harness_note_is_not_a_prompt_after_a_reload() {
+        let note = Message::user(crate::prompt::reminder("step_budget_low"));
+        let live = vec![Message::user("one"), Message::assistant("a"), note.clone(), Message::assistant("b"), Message::user("two")];
+        let entries: Vec<Entry> = live.iter().map(|m| Entry::Msg { m: m.clone() }).collect();
+        let restored = restore(&entries);
+        let idx: Vec<usize> = prompts_of(&restored.messages).iter().map(|p| p.msg_index).collect();
+        assert_eq!(idx, vec![0, 4], "the live session's rewind points");
+        assert!(!is_user_prompt(&note));
     }
 
     /// The reads `may_read` lets through without approval: the working directory, the

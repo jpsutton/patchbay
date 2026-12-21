@@ -2109,6 +2109,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&cwd);
     }
 
+    /// `compact_overflow` itself, not just `strip_reasoning`: the kept tail reaches the history
+    /// without signed thinking blocks and its tool_use/tool_result pair stays whole.
+    #[tokio::test]
+    async fn compact_overflow_keeps_the_tail_without_thinking_and_with_its_tool_pair() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let _ = read_http_request(&mut sock).await;
+                write_sse_response(&mut sock, "summary of earlier work").await;
+            }
+        });
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (peer, _incoming) = crate::rpc::connect(a, b);
+        let host = Arc::new(MockOverflowHost { base_url: format!("http://127.0.0.1:{port}/v1"), window: None, max_steps: None });
+        let mc = crate::host::Host::model_client(host.as_ref(), "mock-model").await.unwrap();
+        let cwd = crate::test_dir::TestDir::new("overflow-tail");
+        let session = Session::new("overflow-tail".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
+        let call = ToolCall { id: "c1".into(), name: "Read".into(), arguments: json!({}), signature: None };
+        let signed = Part::Reasoning { text: "t".into(), signature: Some("sig".into()), opaque: None };
+        session.state.lock().await.messages = vec![
+            Message::user("old"),
+            Message::assistant("older reply"),
+            Message::user("this turn"),
+            Message::with_parts(patchbay_llm::Role::Assistant, vec![signed, Part::ToolCall(call.clone())]),
+            Message::with_parts(patchbay_llm::Role::User, vec![Part::ToolResult(patchbay_llm::ToolResult::text(&call, "ok", false))]),
+        ];
+        crate::compact::compact_overflow(&session, &mc, 2, &CancellationToken::new()).await.unwrap();
+        let st = session.state.lock().await;
+        assert_eq!(st.messages.len(), 4, "{:?}", st.messages);
+        assert!(st.messages.iter().all(|m| !m.parts.iter().any(|p| matches!(p, Part::Reasoning { .. }))));
+        assert!(matches!(&st.messages[2].parts[..], [Part::ToolCall(c)] if c.id == "c1"));
+        assert!(matches!(&st.messages[3].parts[..], [Part::ToolResult(r)] if r.call_id == "c1"));
+        let _ = server.await;
+    }
+
     #[tokio::test]
     async fn tool_execution_count_unchanged_across_overflow_retry() {
         use std::sync::atomic::{AtomicUsize, Ordering};

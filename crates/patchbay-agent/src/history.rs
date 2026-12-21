@@ -174,4 +174,12 @@ mod tests {
         let w = window(&e, None, 99, false);
         assert_eq!(texts(&w), ["u1", "a1", "u3"]);
     }
+
+    #[test]
+    fn a_stored_harness_note_is_not_a_prompt_of_the_window() {
+        let note = Entry::Msg { m: Message::user(crate::prompt::reminder("step_budget_low")) };
+        let e = vec![user("u1"), assistant("a1"), note, assistant("a2"), user("u2"), assistant("a3")];
+        let w = window(&e, None, 1, false);
+        assert_eq!((w.start, w.prompts_before), (4, 1), "one prompt before u2, not two");
+    }
 }
