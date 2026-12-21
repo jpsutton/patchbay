@@ -65,6 +65,16 @@ async fn request(session: &Arc<Session>, mc: &ModelClient, messages: Vec<Message
     request
 }
 
+/// Signed thinking blocks are bound to the prefix they were produced under; the kept tail now
+/// follows a new summary, so replaying them would be refused.
+fn strip_reasoning(mut messages: Vec<Message>) -> Vec<Message> {
+    for m in &mut messages {
+        m.parts.retain(|p| !matches!(p, Part::Reasoning { .. }));
+    }
+    messages.retain(|m| !m.parts.is_empty());
+    messages
+}
+
 /// The history as the summarizer sees it on overflow: aggressively trims tool outputs and caps total history size.
 fn shrink_overflow(messages: &[Message]) -> Vec<Message> {
     let mut shrunk: Vec<Message> = messages
@@ -264,7 +274,7 @@ pub async fn compact_overflow(
         let mut st = session.state.lock().await;
         st.context_tokens = (summary.len() as u64) / 3;
         let mut new_messages = vec![summary_msg];
-        new_messages.extend(tail);
+        new_messages.extend(strip_reasoning(tail));
         st.messages = new_messages;
     }
     session.prompts.lock().unwrap().clear();
@@ -449,6 +459,21 @@ mod tests {
             Part::ToolResult(r) => assert!(r.joined_text().len() <= 600, "actual len: {}", r.joined_text().len()),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn the_kept_tail_loses_its_thinking_blocks() {
+        let call = ToolCall { id: "1".into(), name: "Read".into(), arguments: serde_json::json!({}), signature: None };
+        let signed = Part::Reasoning { text: "t".into(), signature: Some("sig".into()), opaque: None };
+        let opaque = Part::Reasoning { text: String::new(), signature: None, opaque: Some(serde_json::json!({"type": "redacted_thinking"})) };
+        let tail = vec![
+            Message::user("prompt"),
+            Message::with_parts(Role::Assistant, vec![signed.clone(), opaque.clone(), Part::ToolCall(call.clone())]),
+            Message::with_parts(Role::Assistant, vec![signed]),
+        ];
+        let out = strip_reasoning(tail);
+        assert_eq!(out.len(), 2, "a message of only thinking is dropped");
+        assert_eq!(out[1].parts, vec![Part::ToolCall(call)]);
     }
 
     #[test]

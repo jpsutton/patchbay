@@ -681,14 +681,18 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
             session.text_chunk("agent_thought_chunk", &format!("Could not compact the conversation: {e}\n"));
         }
         let mut messages = session.state.lock().await.messages.clone();
-        // Near the cap, say how much is left so the model can finish inside it. Not stored: it
-        // describes this turn only.
+        // Near the cap, say how much is left so the model can finish inside it. Stored like any
+        // message: a later request must replay it unchanged or signed thinking blocks stop
+        // matching their prefix. Refusal rollback, rewind and /compact drop it with its turn.
         let left = cap.saturating_sub(used);
         if left <= STEP_WARNING {
             let note = session
                 .prompts()
                 .msg("step_budget_low", &[("remaining", &left.to_string()), ("steps", &cap.to_string())]);
-            messages.push(Message::user(prompt::reminder(&note)));
+            let m = Message::user(prompt::reminder(&note));
+            session.store.append(&Entry::Msg { m: m.clone() });
+            session.state.lock().await.messages.push(m.clone());
+            messages.push(m);
         }
         let (registry, request) = build_request(&session, &mc, &model_id, mode, messages).await;
         let head = crate::cachewatch::head_hash(&model_id, &request);
@@ -2240,7 +2244,11 @@ mod tests {
         for (i, body) in bodies.iter().enumerate() {
             let shown = body.contains("steps left in this turn");
             assert_eq!(shown, i >= 2, "request {i}: shown = {shown}");
+            // Each note stays in the history, so a later request replays it unchanged.
+            assert_eq!(body.matches("steps left in this turn").count(), i.saturating_sub(1), "request {i}");
         }
+        let stored = session.state.lock().await.messages.iter().filter(|m| m.text().contains("steps left in this turn")).count();
+        assert_eq!(stored, cap - 2);
         let _ = server.await;
     }
 
