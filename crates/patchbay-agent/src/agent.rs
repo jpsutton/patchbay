@@ -482,6 +482,7 @@ impl Agent {
         *s.prompts.lock().unwrap() = session::prompts_of(&restored.messages);
         s.state.lock().await.messages = restored.messages;
         *s.goal.lock().unwrap() = restored.goal;
+        *s.frozen.lock().unwrap() = restored.frozen.map(Arc::new);
         s.replay(&entries);
         crate::goal::announce(&s);
         self.start_claude(&s, "resume").await;

@@ -13,7 +13,7 @@ use crate::goal;
 use crate::host::ModelClient;
 use crate::prompt;
 use crate::reqlog::ReqTimer;
-use crate::session::{Mode, PromptRec, Session, Totals, stamp_of};
+use crate::session::{Frozen, Mode, PromptRec, Session, Told, Totals, stamp_of};
 use crate::subagent::notes_part;
 use crate::store::Entry;
 use crate::tools::{Registry, Tool, ToolCtx, ToolOutput, clip_middle};
@@ -285,18 +285,18 @@ pub(crate) fn prompt_mode(settings: &crate::host::Settings, mode: Mode) -> Mode 
     if settings.stable_prefix { Mode::Default } else { mode }
 }
 
-/// The date the system prompt shows: the session's first under a stable prefix, else today's.
+/// The date the system prompt shows: the session's first under a stable prefix, else today's. A
+/// frozen prefix (also after a reload) keeps the date it was frozen with.
 pub(crate) fn stable_date(settings: &crate::host::Settings, session: &Session) -> Option<String> {
-    settings.stable_prefix.then(|| session.started_on.clone())
+    let frozen = session.frozen.lock().unwrap().as_ref().map(|f| f.date.clone());
+    (settings.stable_prefix || frozen.is_some()).then(|| frozen.unwrap_or_else(|| session.started_on.clone()))
 }
 
-/// Under a stable prefix, the note that tells the model plan mode is on, or that it is off again
-/// after the conversation was told it was on. `None` when nothing changed.
-pub(crate) fn plan_note(settings: &crate::host::Settings, session: &Session, mode: Mode) -> Option<Part> {
+/// The note that tells the model plan mode is on, or that it is off again after the conversation
+/// was told it was on. `None` when nothing changed. The prefix never carries plan mode (see
+/// [`Frozen`]), so this is how the model learns of it.
+pub(crate) fn plan_note(_settings: &crate::host::Settings, session: &Session, mode: Mode) -> Option<Part> {
     use std::sync::atomic::Ordering;
-    if !settings.stable_prefix {
-        return None;
-    }
     let p = session.prompts();
     if mode == Mode::Plan {
         session.plan_noted.store(true, Ordering::Relaxed);
@@ -308,32 +308,108 @@ pub(crate) fn plan_note(settings: &crate::host::Settings, session: &Session, mod
     }
 }
 
-/// The tools and the request for the next model call over `messages`. The prompt cache keys on
-/// this exactly, so everything that builds a request for the session's history goes through here:
-/// a refresh of the cache is only a refresh when it matches the real request.
-pub(crate) async fn build_request(
-    session: &Arc<Session>,
-    mc: &ModelClient,
-    model_id: &str,
-    mode: Mode,
-    messages: Vec<Message>,
-) -> (Registry, Request) {
+/// What the prefix would be now: the registry, the dynamic system sections, and a request holding
+/// the system blocks (the model client's own prefix first) and tools, without messages. Built for
+/// the default mode: plan mode reaches the model as a note, and `execute` refuses what it forbids.
+async fn fresh_prefix(session: &Arc<Session>, mc: &ModelClient, model_id: &str) -> (Registry, Vec<prompt::Section>, Request) {
     let settings = session.host.settings();
     let setup = session.claude();
     let registry = registry_for(session).await;
-    let mut system = mc.system_prefix.clone();
     let model_name = session.host.models().into_iter().find(|m| m.id == model_id).map(|m| m.name).unwrap_or(model_id.to_owned());
-    let extras = prompt::Extras { claude: settings.claude.clone(), skills: &setup.skills, date: stable_date(&settings, session) };
-    let prompt_mode = prompt_mode(&settings, mode);
-    system.extend(prompt::system_blocks(&session.cwd, &model_name, &settings.instructions, prompt_mode, session.prompts(), &extras));
+    let extras = prompt::Extras { claude: settings.claude.clone(), skills: &setup.skills, date: None };
+    let sections = prompt::sections(crate::claude::home().as_deref(), &session.cwd, &model_name, &settings.instructions, Mode::Default, session.prompts(), &extras);
+    let mut system = mc.system_prefix.clone();
+    system.extend(prompt::blocks(&sections));
     let mut request = Request {
         system,
-        messages,
-        tools: registry.specs(prompt_mode == Mode::Plan, session.prompts()),
+        tools: registry.specs(false, session.prompts()),
         cache_key: Some(session.id.clone()),
         ..Default::default()
     };
     use_native_search(session.host.as_ref(), model_id, &registry, &mut request);
+    (registry, sections, request)
+}
+
+/// The session's frozen prefix: made from `request` and stored on the first call, the same one
+/// after. The model client's own system prefix (`skip` blocks) is not part of it: it belongs to the
+/// provider, which a model switch may change. The flag says this call froze it.
+fn freeze(session: &Session, sections: &[prompt::Section], request: &Request, skip: usize) -> (Arc<Frozen>, bool) {
+    let mut slot = session.frozen.lock().unwrap();
+    if let Some(f) = slot.as_ref() {
+        return (f.clone(), false);
+    }
+    let f = Arc::new(Frozen {
+        system: request.system[skip..].to_vec(),
+        tools: request.tools.clone(),
+        web_search: request.web_search,
+        sections: sections.to_vec(),
+        date: prompt::today(),
+    });
+    session.store.append(&Entry::Prefix((*f).clone()));
+    *slot = Some(f.clone());
+    (f, true)
+}
+
+/// What changed in the prompt since the conversation last heard of it, as a reminder to put in
+/// the next user message; `None` when nothing did. The first call of a session only freezes it.
+pub(crate) async fn prefix_note(session: &Arc<Session>, mc: &ModelClient, model_id: &str) -> Option<Part> {
+    let (_, sections, request) = fresh_prefix(session, mc, model_id).await;
+    let (frozen, new) = freeze(session, &sections, &request, mc.system_prefix.len());
+    if new {
+        return None;
+    }
+    let mut told = session.told.lock().unwrap();
+    let (old_sections, old_tools) = match told.as_ref() {
+        Some(t) => (t.sections.clone(), t.tools.clone()),
+        None => (frozen.sections.clone(), frozen.tools.clone()),
+    };
+    let mut lines = Vec::new();
+    // Block 0 (persona, terse style) is the same for every session and is not reported.
+    for s in sections.iter().filter(|s| s.block == 1) {
+        if old_sections.iter().find(|o| o.id == s.id).is_none_or(|o| o.text != s.text) {
+            lines.push(format!("Now in effect ({}):\n{}", s.id, s.text));
+        }
+    }
+    for o in old_sections.iter().filter(|o| o.block == 1 && !sections.iter().any(|s| s.id == o.id)) {
+        lines.push(format!("No longer in effect: {}", o.id));
+    }
+    for t in &request.tools {
+        if old_tools.iter().find(|o| o.name == t.name).is_none_or(|o| o != t) {
+            lines.push(format!("Tool {} is now: {} Parameters: {}", t.name, t.description, t.parameters));
+        }
+    }
+    for o in old_tools.iter().filter(|o| !request.tools.iter().any(|t| t.name == o.name)) {
+        lines.push(format!("Tool {} is no longer available.", o.name));
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    *told = Some(Told { sections, tools: request.tools });
+    let head = "The system prompt and the tool list of this conversation stay as they were at its start; these changed since. Use the tool definitions below when they differ from the tool list.";
+    Some(Part::Text(prompt::reminder(&format!("{head}\n\n{}", lines.join("\n\n")))))
+}
+
+/// The tools and the request for the next model call over `messages`. The prompt cache keys on
+/// this exactly, so everything that builds a request for the session's history goes through here:
+/// a refresh of the cache is only a refresh when it matches the real request. `system` and `tools`
+/// are the session's frozen ones ([`Frozen`]), so they are the same on every call.
+pub(crate) async fn build_request(
+    session: &Arc<Session>,
+    mc: &ModelClient,
+    model_id: &str,
+    _mode: Mode,
+    messages: Vec<Message>,
+) -> (Registry, Request) {
+    let (registry, sections, mut request) = fresh_prefix(session, mc, model_id).await;
+    let skip = mc.system_prefix.len();
+    let (frozen, _) = freeze(session, &sections, &request, skip);
+    // A provider that gained or lost its own web search sends what it needs, frozen or not.
+    if frozen.web_search == request.web_search {
+        request.system.truncate(skip);
+        request.system.extend(frozen.system.iter().cloned());
+        request.tools = frozen.tools.clone();
+    }
+    request.messages = messages;
     (registry, request)
 }
 
@@ -512,6 +588,10 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
         parts.push(Part::Text(prompt::reminder(note)));
     }
     parts.extend(plan_note(&session.host.settings(), &session, mode_now));
+    let model_id_now = session.state.lock().await.model_id.clone();
+    if let Ok(mc) = session.model_client(&model_id_now).await {
+        parts.extend(prefix_note(&session, &mc, &model_id_now).await);
+    }
     let model_name = {
         let id = session.state.lock().await.model_id.clone();
         session.host.models().into_iter().find(|m| m.id == id).map(|m| m.name).unwrap_or(id)
@@ -1250,6 +1330,118 @@ mod tests {
         s.stable_prefix = true;
         assert_eq!(prompt_mode(&s, Mode::Plan), Mode::Default);
         assert_eq!(prompt_mode(&s, Mode::Default), Mode::Default);
+    }
+
+    /// A host that names two models, to switch between.
+    struct TwoModelHost;
+
+    #[async_trait::async_trait]
+    impl crate::host::Host for TwoModelHost {
+        fn models(&self) -> Vec<crate::host::ModelInfo> {
+            vec![
+                crate::host::ModelInfo { id: "m55".into(), name: "Sonnet 5.5".into(), effort: None },
+                crate::host::ModelInfo { id: "m56".into(), name: "Sonnet 5.6".into(), effort: None },
+            ]
+        }
+        async fn model_client(&self, _: &str) -> Result<crate::host::ModelClient, String> {
+            Err("not used".into())
+        }
+        fn data_dir(&self) -> std::path::PathBuf {
+            std::env::temp_dir()
+        }
+    }
+
+    fn frozen_client() -> ModelClient {
+        let mut cfg = patchbay_llm::Config::new(patchbay_llm::WireFormat::Anthropic, "http://localhost", "m");
+        cfg.key = Some("k".into());
+        ModelClient { client: patchbay_llm::Client::new(cfg), system_prefix: Vec::new(), context_window: None, auto_compact_percent: None, auto_compact_cap: None, plan_guarded: false, chatgpt: None, on_unauthorized: None }
+    }
+
+    fn frozen_session(id: &str) -> Arc<Session> {
+        let (a, b) = tokio::io::duplex(1024);
+        let (peer, _incoming) = crate::rpc::connect(a, b);
+        Session::new(id.into(), std::env::temp_dir(), Arc::new(TwoModelHost), peer, "m55".into(), Mode::Default)
+    }
+
+    fn note_text(p: Option<Part>) -> String {
+        match p {
+            Some(Part::Text(t)) => t,
+            _ => String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_prefix_is_byte_identical_across_plan_mode_and_a_model_switch() {
+        let s = frozen_session("frozen-prefix-plan-model");
+        let mc = frozen_client();
+        let msgs = vec![Message::user("hi")];
+        let (_, first) = build_request(&s, &mc, "m55", Mode::Default, msgs.clone()).await;
+        let (_, plan) = build_request(&s, &mc, "m55", Mode::Plan, msgs.clone()).await;
+        let (_, switched) = build_request(&s, &mc, "m56", Mode::Default, msgs.clone()).await;
+        for r in [&plan, &switched] {
+            assert_eq!(r.system, first.system);
+            assert_eq!(r.tools, first.tools);
+        }
+        // The switch reaches the model as a note, once.
+        assert!(note_text(prefix_note(&s, &mc, "m55").await).is_empty(), "the first call only freezes");
+        let n = note_text(prefix_note(&s, &mc, "m56").await);
+        assert!(n.contains("Sonnet 5.6"), "{n}");
+        assert!(note_text(prefix_note(&s, &mc, "m56").await).is_empty(), "told once");
+        // Plan mode is a note, not a prompt or tool change.
+        let p = note_text(plan_note(&Default::default(), &s, Mode::Plan));
+        assert!(p.contains("<system-reminder>"));
+    }
+
+    /// A date that rolls over, and a tool list that changes, leave the request alone and arrive as
+    /// a note; a reload (the stored prefix) sends the same bytes.
+    #[tokio::test]
+    async fn a_date_rollover_and_a_tool_change_become_notes() {
+        let s = frozen_session("frozen-prefix-date-tools");
+        let mc = frozen_client();
+        let msgs = vec![Message::user("hi")];
+        let (_, first) = build_request(&s, &mc, "m55", Mode::Default, msgs.clone()).await;
+        let today = prompt::today();
+        // As if the session had started on an earlier day, with one tool fewer.
+        let old = {
+            let mut f = (**s.frozen.lock().unwrap().as_ref().unwrap()).clone();
+            for b in &mut f.system {
+                b.text = b.text.replace(&today, "2000-01-01");
+            }
+            for sec in &mut f.sections {
+                sec.text = sec.text.replace(&today, "2000-01-01");
+            }
+            f.date = "2000-01-01".into();
+            f.tools.pop();
+            f
+        };
+        *s.frozen.lock().unwrap() = Some(Arc::new(old.clone()));
+        let (_, later) = build_request(&s, &mc, "m55", Mode::Default, msgs).await;
+        assert_eq!(later.system, old.system);
+        assert_eq!(later.tools, old.tools);
+        assert_ne!(later.system, first.system);
+        let n = note_text(prefix_note(&s, &mc, "m55").await);
+        assert!(n.contains(&today), "{n}");
+        assert!(n.contains(&format!("Tool {} is now", first.tools.last().unwrap().name)), "{n}");
+        assert!(note_text(prefix_note(&s, &mc, "m55").await).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reloaded_session_keeps_the_stored_prefix_and_its_date() {
+        let s = frozen_session("0b91d1a5-9d5e-4a2b-8c3f-1e2d3c4b5a77");
+        let mc = frozen_client();
+        let (_, first) = build_request(&s, &mc, "m55", Mode::Default, vec![]).await;
+        let entries = s.store.load();
+        let restored = crate::session::restore(&entries);
+        let mut f = restored.frozen.expect("the prefix was stored");
+        // An older session: its stored date is not today's.
+        f.date = "2000-01-01".into();
+        let r = frozen_session("frozen-reload");
+        *r.frozen.lock().unwrap() = Some(Arc::new(f.clone()));
+        let (_, again) = build_request(&r, &mc, "m55", Mode::Default, vec![]).await;
+        assert_eq!(again.system, first.system);
+        assert_eq!(again.tools, first.tools);
+        assert_eq!(stable_date(&Default::default(), &r).as_deref(), Some("2000-01-01"));
+        let _ = std::fs::remove_file(crate::store::sessions_dir(&std::env::temp_dir()).join(format!("{}.jsonl", s.id)));
     }
 
     #[test]

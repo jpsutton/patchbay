@@ -39,6 +39,9 @@ pub enum Entry {
     /// The session's `/goal`; the last one wins, and `None` is a goal that was cleared. A build
     /// that predates it skips the line.
     Goal { goal: Option<crate::goal::Goal> },
+    /// The system prompt and tool list the session froze at its first request (see
+    /// `session::Frozen`); the last one wins. A build that predates it skips the line.
+    Prefix(crate::session::Frozen),
     /// Something the user should see that is not part of the conversation with the model (a
     /// provider refusal, say). Replay shows it; `restore` never sends it to the model. A build that
     /// predates it skips the line.

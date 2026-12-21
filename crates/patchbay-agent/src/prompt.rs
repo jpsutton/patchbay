@@ -28,7 +28,7 @@ pub struct Extras<'a> {
 }
 
 /// One piece of the system prompt, in the order it is sent.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Section {
     /// `persona`, `terse`, `environment`, `plan_mode`, `custom_instructions`, `skills`, or
     /// `instructions:<path>` for one instruction file.
@@ -80,6 +80,11 @@ pub fn skills_text(p: Prompts, skills: &[Skill]) -> String {
 
 pub fn system_blocks(cwd: &Path, model_name: &str, instructions: &str, mode: Mode, p: Prompts, extras: &Extras) -> Vec<SystemBlock> {
     let all = sections(crate::claude::home().as_deref(), cwd, model_name, instructions, mode, p, extras);
+    blocks(&all)
+}
+
+/// The two system blocks the sections make up.
+pub fn blocks(all: &[Section]) -> Vec<SystemBlock> {
     let joined = |block: usize| all.iter().filter(|s| s.block == block).map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n\n");
     vec![SystemBlock::cached(joined(0)), SystemBlock::new(joined(1))]
 }
