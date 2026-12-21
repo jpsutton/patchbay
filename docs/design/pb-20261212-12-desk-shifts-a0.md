@@ -247,10 +247,10 @@ and the scope are required, and a missing one is rejected (`missing_expect`). A 
 omit them. `scope` must equal the snapshot's `scope`.
 
 Output: `ordered: [{item_id, position, reason}]`, `skipped: [{item_id, code}]`, `rejected: [{item_id|null,
-code, detail}]`, `snapshot_digest` (= `board_revision`), `preview_digest` (hash of the canonical output).
+code, detail}]`, `snapshot_digest` (= `board_revision`), `preview_digest` = `sha256("pb.preview.v2\n" + canonical_json({ordered, skipped, rejected, snapshot_digest, approval, scope}))`, where `approval` and `scope` are the request's own, so an approval-bound preview never shares a digest with a display-only one or one for another scope. `preview()` recomputes `board_revision` from the snapshot's `scope` and `teams` and never trusts the supplied string: a mismatch (or a wrong schema or version) is `stale_board` with detail `snapshot_invalid`, `snapshot_digest` null and nothing ordered. Request types reject unknown fields. The fixture pins the canonical JSON bytes: raw UTF-8, serde_json string escaping (control characters as lowercase `\u00xx`), Python `json.dumps(..., ensure_ascii=False, sort_keys=True, separators=(',', ':'))`.
 
 Order (spec "Select", limited to what the snapshot knows): items already `dispatched`, `in-progress` or
-`awaiting-review` first, then `pinned` in request order, then severity rank, then item id ascending as
+`awaiting-review` first (reason `in_flight`; they are already running, so they skip the `triaged` check but every other check applies, and B must never dispatch an `in_flight` entry), then `pinned` in request order, then severity rank, then item id ascending as
 the final tiebreak. Oldest-ready time is not in the snapshot, so the id tiebreak stands in for v1
 (Q4; an optional `triaged_at` can be added later without a version bump).
 
@@ -263,10 +263,10 @@ Reason codes (closed set; unknown future codes are ignored by old consumers):
 | `base_moved` | rejected | `expect.base_commit` differs from `base.commit`, or either is null |
 | `criteria_changed` | rejected | `expect.items[id]` differs from `item_revision` |
 | `stale_board` | rejected | `expect.board_revision` set and differs from `board_revision` |
-| `missing_expect` | rejected | approval-bound request without `expect.board_revision` or scope |
+| `missing_expect` | rejected | approval-bound request without `expect.board_revision`, `expect.base_commit` or scope (details `board_revision`, `base_commit`, `scope`), or without `expect.items[id]` for a selected item |
 | `missing_brief` | skipped | no acceptance or no allowed_paths |
-| `not_triaged` | skipped | status not `triaged` (spec: positive readiness evidence; `noticed` and `blocked` are refused although manual dispatch allows them) |
-| `parked_decision` | skipped | `open_decisions.count > 0`: park only that item, others proceed |
+| `not_triaged` | skipped | status neither `triaged` nor in flight (spec: positive readiness evidence; `noticed` and `blocked` are refused although manual dispatch allows them) |
+| `parked_decision` | skipped | `open_decisions.count` not 0 (negative or missing parks too): park only that item, others proceed |
 | `dependency_unmet` | skipped | an `item` edge's condition is not satisfied |
 | `external_dependency` | skipped | any `external` edge (unsatisfied until G) |
 | `no_seat` | skipped | no filled worker seat in the item's lane |
@@ -310,7 +310,7 @@ Contract tests (Rust, in the existing modules; no new framework):
   unsatisfied (regression for the local-review-is-not-merge rule); `reviewed` never satisfies `done` or
   `merged`; a title that names another item creates no edge.
 - Teams absent and Teams present both covered, as the Central plan requires.
-- Fixture parity: `preview-v1` fixture (snapshots, requests, expected outputs and digests) is the contract
+- Fixture parity: `preview-v2` fixture (snapshots, requests, expected outputs and digests) is the contract
   Central tests against.
 
 Slices (linear dependency, each shippable and CI-green alone):
@@ -319,7 +319,7 @@ Slices (linear dependency, each shippable and CI-green alone):
 |---|---|---|---|---|
 | 1. Brief storage | Migration index 13 (`user_version` 14): `item_briefs(team_id, item_id, acceptance_json, allowed_paths_json)` and `item_deps(team_id, item_id, kind, target, condition)`; validation; Desktop-only `team_item_brief_set`; migration side-effect and upgrade test updates | `teams.rs` (MIGRATIONS, `migration_side_effect`, tests), `teams/items.rs`, `api.rs` (command line, `refusal`, its tests), `lib.rs` (registration) | ~350 lines | none |
 | 2. Snapshot and route (A0) | Read-only reader, snapshot builder, canonical JSON and hashing (`sha2` already a dependency, `Cargo.toml:89`), role hash, `/api/v1/teams/board`, version, older/newer/unreadable/no-file behaviour, digest fixture | new `teams/snapshot.rs`, `teams.rs` (mod and `pub(crate)` exports only), `session_status.rs` (route and tests), `web.rs` and `shares.rs` (mount tests), `docs/headless.md` (one line on the route) | ~650 lines | PR 1 |
-| 3. Reference preview (A) | Pure `preview()`, reason codes, digests, request and response types, `preview-v1` fixture; no route | new `teams/preview.rs`, fixture file beside the tests, `teams.rs` (mod) | ~450 lines | PR 2 (types) |
+| 3. Reference preview (A) | Pure `preview()`, reason codes, digests, request and response types, `preview-v2` fixture; no route | new `teams/preview.rs`, fixture file beside the tests, `teams.rs` (mod) | ~450 lines | PR 2 (types) |
 
 No frontend change is needed in any slice.
 

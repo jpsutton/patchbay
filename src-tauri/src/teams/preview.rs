@@ -1,5 +1,5 @@
 //! Desk shifts A (pb-20261212-12 slice 3): the reference `preview()` Central's implementation must
-//! reproduce, pinned by `preview-v1.fixture.json`.
+//! reproduce, pinned by `preview-v2.fixture.json`.
 //!
 //! Pure: no clock, no random, no I/O, no git. It reads a snapshot already built by `snapshot::board`
 //! and a request, and returns the same bytes for the same inputs whatever the input order. Output holds
@@ -16,16 +16,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::items::STATUSES;
-use super::snapshot::{SCHEMA, VERSION, canonical, sha};
+use super::snapshot::{SCHEMA, VERSION, canonical, rev, sha};
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Scope {
     pub team_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Expect {
     pub board_revision: Option<String>,
     pub base_commit: Option<String>,
@@ -33,7 +33,7 @@ pub struct Expect {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Request {
     pub scope: Option<Scope>,
     pub item_ids: Vec<String>,
@@ -79,12 +79,15 @@ const CONDITIONS: &[&str] = &["reviewed", "done", "merged"];
 
 type Key<'a> = (usize, &'a str);
 
-fn finish(ordered: Vec<Ordered>, skipped: Vec<Skipped>, mut rejected: Vec<Rejected>, snapshot_digest: Option<String>) -> PreviewResult {
+/// The digest binds the request's `approval` and `scope` as well as the output, so an approval-bound
+/// preview can never share a digest with a display-only one (or one for another scope).
+fn finish(req: &Request, ordered: Vec<Ordered>, skipped: Vec<Skipped>, mut rejected: Vec<Rejected>, snapshot_digest: Option<String>) -> PreviewResult {
     let rank = |c: &str| REJECT_ORDER.iter().position(|x| *x == c).unwrap_or(usize::MAX);
     rejected.sort_by(|a, b| (rank(a.code), &a.item_id, &a.detail).cmp(&(rank(b.code), &b.item_id, &b.detail)));
     rejected.dedup();
-    let body = serde_json::json!({"ordered": ordered, "skipped": skipped, "rejected": rejected, "snapshot_digest": snapshot_digest});
-    let preview_digest = sha("pb.preview.v1", &canonical(&body));
+    let scope = req.scope.as_ref().map(|s| serde_json::json!({"team_id": s.team_id}));
+    let body = serde_json::json!({"ordered": ordered, "skipped": skipped, "rejected": rejected, "snapshot_digest": snapshot_digest, "approval": req.approval, "scope": scope});
+    let preview_digest = sha("pb.preview.v2", &canonical(&body));
     PreviewResult { ordered, skipped, rejected, snapshot_digest, preview_digest }
 }
 
@@ -115,8 +118,10 @@ fn satisfied(target: &Value, condition: &str) -> bool {
 
 pub fn preview(snap: &Value, req: &Request) -> PreviewResult {
     let board_revision = s(snap, "board_revision");
-    if s(snap, "schema") != Some(SCHEMA) || snap["version"].as_i64() != Some(VERSION) || board_revision.is_none() || !snap["teams"].is_array() {
-        return finish(vec![], vec![], vec![reject("stale_board", None, "snapshot_invalid")], None);
+    // The supplied `board_revision` is never trusted: it is recomputed from the snapshot's own scope and teams.
+    let recomputed = snap["teams"].is_array().then(|| rev("pb.board.v1", &serde_json::json!({"scope": snap["scope"], "teams": snap["teams"]})));
+    if s(snap, "schema") != Some(SCHEMA) || snap["version"].as_i64() != Some(VERSION) || board_revision.is_none() || recomputed.as_deref() != board_revision {
+        return finish(req, vec![], vec![], vec![reject("stale_board", None, "snapshot_invalid")], None);
     }
     let mut rej: Vec<Rejected> = Vec::new();
     let teams = snap["teams"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -147,6 +152,9 @@ pub fn preview(snap: &Value, req: &Request) -> PreviewResult {
         }
         if req.expect.as_ref().and_then(|e| e.board_revision.as_ref()).is_none() {
             rej.push(reject("missing_expect", None, "board_revision"));
+        }
+        if req.expect.as_ref().and_then(|e| e.base_commit.as_ref()).is_none() {
+            rej.push(reject("missing_expect", None, "base_commit"));
         }
     }
     if req.scope.as_ref().is_some_and(|sc| sc.team_id.as_deref() != s(&snap["scope"], "team_id")) {
@@ -220,7 +228,7 @@ pub fn preview(snap: &Value, req: &Request) -> PreviewResult {
 
     let digest = board_revision.map(str::to_owned);
     if !rej.is_empty() {
-        return finish(vec![], vec![], rej, digest);
+        return finish(req, vec![], vec![], rej, digest);
     }
 
     let mut skipped = Vec::new();
@@ -237,10 +245,11 @@ pub fn preview(snap: &Value, req: &Request) -> PreviewResult {
             if !brief.is_object() || it["brief_invalid"].as_bool() != Some(false) || !full("acceptance") || !full("allowed_paths") {
                 codes.push("missing_brief");
             }
-            if status != "triaged" {
+            // Already-running items stay in `ordered` as `in_flight` (plan section 4); B never dispatches them.
+            if status != "triaged" && !IN_FLIGHT.contains(&status) {
                 codes.push("not_triaged");
             }
-            if it["open_decisions"]["count"].as_i64().is_none_or(|n| n > 0) {
+            if it["open_decisions"]["count"].as_i64().is_none_or(|n| n != 0) {
                 codes.push("parked_decision");
             }
             if edges(it).any(|e| s(e, "kind") == Some("item") && !s(e, "item_id").and_then(|id| lookup.get(&(k.0, id))).is_some_and(|t| satisfied(t, s(e, "condition").unwrap_or("")))) {
@@ -282,13 +291,12 @@ pub fn preview(snap: &Value, req: &Request) -> PreviewResult {
             reason: if in_flight(it) { "in_flight" } else if pin(k.1).is_some() { "pinned" } else { "severity" },
         })
         .collect();
-    finish(ordered, skipped, vec![], digest)
+    finish(req, ordered, skipped, vec![], digest)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::teams::snapshot::rev;
     use serde_json::json;
 
     const COMMIT: &str = "c0ffee0000000000000000000000000000000000";
@@ -520,8 +528,13 @@ mod tests {
     fn approval_without_expect_or_scope_is_rejected() {
         let s = snap(vec![team(vec![item("A")])]);
         let r = preview(&s, &Request { approval: true, ..ids(&["A"]) });
-        assert_eq!(codes(&r), [(None, "missing_expect"), (None, "missing_expect"), (Some("A"), "missing_expect")]);
+        assert_eq!(codes(&r), [(None, "missing_expect"), (None, "missing_expect"), (None, "missing_expect"), (Some("A"), "missing_expect")]);
         assert!(r.ordered.is_empty());
+        // approval-bound without a base commit is refused (plan section 4: base_commit null on either side)
+        let mut req = approval(&s, &["A"]);
+        req.expect.as_mut().unwrap().base_commit = None;
+        let r = preview(&s, &req);
+        assert_eq!((codes(&r), r.rejected[0].detail.as_str()), (vec![(None, "missing_expect")], "base_commit"));
         let mut req = approval(&s, &["A"]);
         req.expect.as_mut().unwrap().board_revision = None;
         assert_eq!(preview(&s, &req).rejected[0].detail, "board_revision");
@@ -538,6 +551,52 @@ mod tests {
         let r = preview(&json!({"schema": SCHEMA, "version": 2}), &ids(&["A"]));
         assert_eq!(codes(&r), [(None, "stale_board")]);
         assert_eq!(r.snapshot_digest, None);
+    }
+
+    #[test]
+    fn a_supplied_board_revision_is_recomputed_not_trusted() {
+        let mut s = snap(vec![team(vec![item("A")])]);
+        s["teams"][0]["items"][0]["severity"] = json!("low"); // content changed, revision string left as is
+        let r = preview(&s, &ids(&["A"]));
+        assert_eq!((codes(&r), r.rejected[0].detail.as_str(), r.snapshot_digest.as_deref()), (vec![(None, "stale_board")], "snapshot_invalid", None));
+        assert!(r.ordered.is_empty());
+    }
+
+    #[test]
+    fn digest_binds_approval_and_scope() {
+        let s = snap(vec![team(vec![item("A")])]);
+        let display = preview(&s, &ids(&["A"])).preview_digest;
+        let approved = preview(&s, &approval(&s, &["A"])).preview_digest;
+        let mut scoped = ids(&["A"]);
+        scoped.scope = Some(Scope::default());
+        assert_ne!(display, approved);
+        assert_ne!(display, preview(&s, &scoped).preview_digest);
+    }
+
+    #[test]
+    fn ambiguous_item_id_is_rejected() {
+        let mut t2 = team(vec![item("A")]);
+        t2["team_id"] = json!("t2");
+        let r = preview(&snap(vec![team(vec![item("A")]), t2]), &ids(&["A"]));
+        assert_eq!((codes(&r), r.rejected[0].detail.as_str()), (vec![(Some("A"), "unknown_edge")], "ambiguous_item_id"));
+        assert!(r.ordered.is_empty());
+    }
+
+    #[test]
+    fn in_flight_statuses_order_first_and_negative_decisions_park() {
+        let items = vec![with(item("A"), "status", json!("in-progress")), with(item("B"), "status", json!("awaiting-review")), item("C"),
+                         with(item("N"), "open_decisions", json!({"count": -1, "awaiting": null}))];
+        let r = run(items, &ids(&["A", "B", "C", "N"]));
+        let got: Vec<_> = r.ordered.iter().map(|o| (o.item_id.as_str(), o.reason)).collect();
+        assert_eq!(got, [("A", "in_flight"), ("B", "in_flight"), ("C", "severity")]);
+        assert_eq!(skip_codes(&r), [("N", "parked_decision")]);
+    }
+
+    #[test]
+    fn unknown_request_fields_are_refused() {
+        assert!(serde_json::from_value::<Request>(json!({"item_ids": [], "aproval": true})).is_err());
+        assert!(serde_json::from_value::<Expect>(json!({"base": "x"})).is_err());
+        assert!(serde_json::from_value::<Scope>(json!({"team": "x"})).is_err());
     }
 
     #[test]
@@ -559,7 +618,7 @@ mod tests {
         assert!(!out.contains("SENTINEL"));
     }
 
-    /// The contract Central reproduces: `preview-v1.fixture.json`.
+    /// The contract Central reproduces: `preview-v2.fixture.json`.
     fn cases() -> Vec<(&'static str, Value, Request)> {
         let rich = snap(vec![team(vec![
             with(item("PB-1"), "severity", json!("low")),
@@ -590,7 +649,29 @@ mod tests {
         let mut stale = approval(&one, &["PB-1"]);
         stale.expect.as_mut().unwrap().board_revision = Some("sha256:old".into());
         let ghost = ids(&["PB-1", "PB-404"]);
+        let mut nobasecommit = approval(&one, &["PB-1"]);
+        nobasecommit.expect.as_mut().unwrap().base_commit = None;
+        let noseat = team(vec![with(item("PB-1"), "lane", json!("z"))]);
+        let mut ambiguous_seat = team(vec![item("PB-1")]);
+        ambiguous_seat["seats"] = json!([seat(Value::Null, false, 1, Value::Null)]);
+        let mut t2 = team(vec![item("PB-1")]);
+        t2["team_id"] = json!("t2");
+        // Non-ASCII, and a control character (serde_json writes it as lowercase \u001f).
+        let exotic = snap(vec![team(vec![item("PB-é-日本"), item("PB-\u{1f}x"), item("PB-z")])]);
+        let misc = snap(vec![team(vec![
+            with(item("PB-1"), "status", json!("open")),
+            with(item("PB-2"), "status", json!("in-progress")),
+            with(item("PB-3"), "status", json!("awaiting-review")),
+            with(item("PB-4"), "open_decisions", json!({"count": -1, "awaiting": null})),
+            item("PB-5"),
+        ])]);
         vec![
+            ("no_seat", snap(vec![noseat]), ids(&["PB-1"])),
+            ("seat_role_ambiguous", snap(vec![ambiguous_seat]), ids(&["PB-1"])),
+            ("unknown_status_in_flight_and_negative_decisions", misc, ids(&["PB-1", "PB-2", "PB-3", "PB-4", "PB-5"])),
+            ("non_ascii_ids", exotic, ids(&["PB-z", "PB-é-日本", "PB-\u{1f}x"])),
+            ("ambiguous_item_id", snap(vec![team(vec![item("PB-1")]), t2]), ids(&["PB-1"])),
+            ("approval_missing_base_commit", one.clone(), nobasecommit),
             ("ordering_and_skips", rich.clone(), pinned),
             ("cycle_of_three", cyc.clone(), ids(&["PB-1"])),
             ("approved_ok", one.clone(), approval(&one, &["PB-1"])),
@@ -611,7 +692,7 @@ mod tests {
                 json!({"name": name, "snapshot": snapshot, "request": request_json(&request), "expected": preview(&snapshot, &req)})
             })
             .collect();
-        json!({"version": 1, "canonical": "preview_digest = sha256(\"pb.preview.v1\\n\" + canonical_json({ordered, skipped, rejected, snapshot_digest}))", "cases": rows})
+        json!({"version": 2, "canonical": "preview_digest = sha256(\"pb.preview.v2\\n\" + canonical_json({ordered, skipped, rejected, snapshot_digest, approval, scope})); approval is the request's bool, scope the request's {team_id} or null. canonical_json is UTF-8 bytes of: keys sorted by code point, separators (',', ':'), no whitespace, integers only, strings as serde_json writes them (raw UTF-8 for non-ASCII; only quote, backslash and control characters escaped: \\n \\r \\t \\b \\f, others as lowercase \\u00xx). Python: json.dumps(v, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8'). board_revision is recomputed the same way as sha256(\"pb.board.v1\\n\" + canonical_json({scope, teams}))", "cases": rows})
     }
 
     fn request_json(r: &Request) -> Value {
@@ -624,7 +705,7 @@ mod tests {
 
     #[test]
     fn matches_the_pinned_fixture() {
-        let fx: Value = serde_json::from_str(include_str!("preview-v1.fixture.json")).unwrap();
+        let fx: Value = serde_json::from_str(include_str!("preview-v2.fixture.json")).unwrap();
         assert_eq!(fx["cases"].as_array().unwrap().len(), cases().len());
         for c in fx["cases"].as_array().unwrap() {
             // The snapshot's own digest is Central-verifiable too.
@@ -635,13 +716,13 @@ mod tests {
             assert_eq!(got, c["expected"], "{}", c["name"]);
             assert_eq!(got["snapshot_digest"], snapshot["board_revision"]);
         }
-        assert_eq!(fx, fixture_value(), "fixture is stale: run `PREVIEW_V1_WRITE=1 cargo test regen_preview_fixture`");
+        assert_eq!(fx, fixture_value(), "fixture is stale: run `PREVIEW_V2_WRITE=1 cargo test regen_preview_fixture`");
     }
 
     #[test]
     fn regen_preview_fixture() {
-        if std::env::var_os("PREVIEW_V1_WRITE").is_some() {
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/teams/preview-v1.fixture.json");
+        if std::env::var_os("PREVIEW_V2_WRITE").is_some() {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/teams/preview-v2.fixture.json");
             std::fs::write(path, serde_json::to_string_pretty(&fixture_value()).unwrap() + "\n").unwrap();
         }
     }
