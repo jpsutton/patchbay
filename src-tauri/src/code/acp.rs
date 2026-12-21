@@ -672,7 +672,7 @@ fn start_turn(ctx: &TurnCtx, msg: UserMessage) -> Result<Delivery> {
                             attempt + 1
                         )
                     } else {
-                        e.to_string()
+                        go_cancel_message(&e).unwrap_or_else(|| e.to_string())
                     };
                     emit(sink, csid, CodeEvent::Error { message });
                     let (kind, resets_at) = failure_kind(&e);
@@ -3762,6 +3762,21 @@ fn is_session_lost(e: &acp::Error) -> bool {
     e.to_string().to_ascii_lowercase().contains("session not found")
 }
 
+/// Go-based agents report a turn they dropped as the bare Go error text. Say what it means, never
+/// the raw text: only the matched kind is shown, nothing from the message (pb-20261111-11).
+fn go_cancel_message(e: &acp::Error) -> Option<String> {
+    let reason = internal_error_reason(e)?.to_ascii_lowercase();
+    match reason.as_str() {
+        "context canceled" | "context cancelled" => {
+            Some("The agent ended this turn early: its request was cancelled (not by an error in your message). Send your message again.".into())
+        }
+        "context deadline exceeded" => {
+            Some("The agent ended this turn early: one of its requests timed out. Send your message again.".into())
+        }
+        _ => None,
+    }
+}
+
 /// Cursor (and some other agents) end an ACP turn on a brief transport blip. The error names
 /// itself retriable, but ACP never retries. Match the shapes Cursor staff and users report.
 fn is_retriable_transport(e: &acp::Error) -> bool {
@@ -4178,6 +4193,15 @@ mod tests {
             auth_metas(Some(" sk-1 ")),
             [Some(json!({ "api-key": "sk-1" })), Some(json!({ "api-key": { "apiKey": "sk-1" } }))]
         );
+    }
+
+    #[test]
+    fn a_bare_go_cancel_error_is_explained() {
+        let m = |s: &str| super::go_cancel_message(&super::acp::Error::new(-32603, s));
+        assert!(m("Internal error: context canceled").unwrap().contains("cancelled"));
+        assert!(m("context deadline exceeded").unwrap().contains("timed out"));
+        assert!(m("Internal error: context canceled while reading /secret/path").is_none());
+        assert!(super::go_cancel_message(&super::acp::Error::new(-32000, "context canceled")).is_none());
     }
 
     #[test]
