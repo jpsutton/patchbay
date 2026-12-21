@@ -582,12 +582,13 @@ impl Client {
         };
         let mut attempt = 0u32;
         let mut project_fallback_attempted = false;
+        let mut drop_binding = false;
         loop {
             let mut emitted = false;
             // The slot is held for one attempt only, so a request waiting out a backoff blocks no one.
             let result = {
                 let _slot = slots.acquire(cancel).await?;
-                self.attempt(key, &url, &body, req.cache_key.as_deref(), cancel, &mut emitted, &mut on_event).await
+                self.attempt(key, &url, &body, req.cache_key.as_deref(), drop_binding, cancel, &mut emitted, &mut on_event).await
             };
             match result {
                 Ok(resp) => return Ok(resp),
@@ -612,6 +613,12 @@ impl Client {
                         && !emitted
                         && wire::anthropic::downgrade_thinking(&mut body) =>
                 {
+                    continue;
+                }
+                // Signed thinking no longer matches its prefix: once, never on a first attempt, drop it.
+                Err(e) if cfg.format == WireFormat::Anthropic && e.hints.prefix_mismatch && !drop_binding && !emitted => {
+                    drop_binding = true;
+                    wire::anthropic::drop_mismatched_thinking(&mut body);
                     continue;
                 }
                 Err(e) if e.retryable && !emitted && attempt < cfg.max_retries => {
@@ -644,6 +651,7 @@ impl Client {
         url: &str,
         body: &serde_json::Value,
         session: Option<&str>,
+        drop_binding: bool,
         cancel: &CancellationToken,
         emitted: &mut bool,
         on_event: &mut (impl FnMut(Event) + Send),
@@ -673,11 +681,13 @@ impl Client {
                 AuthScheme::GoogApiKey => rb.header("x-goog-api-key", k),
             };
         }
-        for (k, v) in wire::default_headers(cfg)
-            .iter()
-            .chain(cfg.extra_headers.iter())
-            .chain(request_headers(cfg, session).iter())
-        {
+        let mut headers: Vec<(String, String)> = wire::default_headers(cfg);
+        headers.extend(cfg.extra_headers.iter().cloned());
+        headers.extend(request_headers(cfg, session));
+        if drop_binding {
+            wire::anthropic::add_binding_beta(&mut headers);
+        }
+        for (k, v) in &headers {
             rb = rb.header(k, v);
         }
         // Until the first chunk the server may still be reading the prompt: `first_byte_timeout`
@@ -1262,6 +1272,70 @@ mod tests {
         // And the error itself, had it been shown, kept no text of the server's.
         let e = wire::stream_error(&serde_json::json!({"error": {"message": "adaptive thinking is not supported KSECRET-ECHOED"}})).unwrap();
         assert!(!e.message.contains("ECHOED") && e.hints.adaptive_refused, "{e:?}");
+    }
+
+    /// Serve `replies` in order (one per connection); returns the raw requests seen.
+    async fn serve_replies(replies: Vec<(u16, &'static str)>) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = sent.clone();
+        tokio::spawn(async move {
+            for (status, body) in replies {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let len = sock.read(&mut buf).await.unwrap_or(0);
+                seen.lock().unwrap().push(String::from_utf8_lossy(&buf[..len]).into_owned());
+                let reply = format!("HTTP/1.1 {status} X\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        (port, sent)
+    }
+
+    const MISMATCH: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: thinking block is bound to a different conversation"}}"#;
+    const OTHER_400: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: too large"}}"#;
+    const OK: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"m\",\"usage\":{\"input_tokens\":3}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+    async fn run_mismatch(replies: Vec<(u16, &'static str)>, effort: Option<Effort>) -> (Result<Response>, Vec<String>) {
+        let (port, sent) = serve_replies(replies).await;
+        let mut cfg = Config::new(WireFormat::Anthropic, format!("http://127.0.0.1:{port}/v1"), "claude-opus-5-6");
+        cfg.effort = effort;
+        cfg.max_retries = 0;
+        cfg.extra_headers.push(("anthropic-beta".into(), "other-beta".into()));
+        let req = Request { messages: vec![Message::user("hi")], ..Default::default() };
+        let res = Client::new(cfg).complete(&req, &CancellationToken::new(), |_| {}).await;
+        let sent = sent.lock().unwrap().clone();
+        (res, sent)
+    }
+
+    #[tokio::test]
+    async fn a_prefix_mismatch_400_is_retried_once_with_drop_block() {
+        // Effort off: the first attempt has no thinking object at all.
+        let (res, sent) = run_mismatch(vec![(400, MISMATCH), (200, OK)], None).await;
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(sent.len(), 2);
+        assert!(!sent[0].contains("drop_block") && !sent[0].contains("thinking-binding-controls"), "{}", sent[0]);
+        assert!(sent[1].contains("\"drop_block\"") && sent[1].contains("\"adaptive\""), "{}", sent[1]);
+        let lower = sent[1].to_ascii_lowercase();
+        assert!(lower.contains("other-beta,thinking-binding-controls-2026-08-01"), "{}", sent[1]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_retry_is_a_clear_error_and_does_not_loop() {
+        let (res, sent) = run_mismatch(vec![(400, MISMATCH), (400, MISMATCH)], Some(Effort::High)).await;
+        let e = res.unwrap_err().to_string();
+        assert_eq!(sent.len(), 2, "one retry only");
+        assert!(e.contains("start a new session") && !e.contains("{"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn another_400_is_not_retried_for_prefix_mismatch() {
+        let (res, sent) = run_mismatch(vec![(400, OTHER_400)], Some(Effort::High)).await;
+        assert!(res.is_err());
+        assert_eq!(sent.len(), 1);
+        assert!(!sent[0].contains("drop_block"));
     }
 
     /// A refusal that arrives after text already reached the caller is not retried: the second attempt

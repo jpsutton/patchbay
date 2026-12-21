@@ -541,6 +541,9 @@ pub struct Hints {
     pub project_required: bool,
     /// The model cannot do adaptive thinking: ask again with a token budget.
     pub adaptive_refused: bool,
+    /// Preserved thinking is signed against the prefix it was made under, and system, tools or an
+    /// earlier message has changed since: ask again once with the bad blocks dropped.
+    pub prefix_mismatch: bool,
 }
 
 /// The `code` an error carries once its HTTP status and text say the prompt did not fit.
@@ -561,6 +564,7 @@ pub(crate) fn hints(status: Option<u16>, raw: &str) -> Hints {
             && lower.contains("project")
             && ["required", "missing", "provide"].iter().any(|w| lower.contains(w)),
         adaptive_refused: crate::wire::anthropic::refuses_adaptive(raw),
+        prefix_mismatch: status == Some(400) && lower.contains("bound to a different conversation"),
     }
 }
 
@@ -634,7 +638,11 @@ impl Error {
         e.hints = hints(Some(status), raw);
         // Overflow read from the provider's words (it named no code) is still said, in our own words.
         let overflow = if e.is_context_overflow() { " (the prompt did not fit the model's context window)" } else { "" };
-        e.message = format!("error response{}{overflow}{}", errbody::detail_with(body, debug), grok_hint(status, raw));
+        e.message = if e.hints.prefix_mismatch {
+            "the saved thinking no longer matches this conversation's system prompt, tools or earlier messages (the model rejected it as bound to a different conversation); start a new session or switch models".to_owned()
+        } else {
+            format!("error response{}{overflow}{}", errbody::detail_with(body, debug), grok_hint(status, raw))
+        };
         if e.code.is_none() {
             e.code = server_code.and_then(errbody::known_code);
         }
@@ -716,14 +724,14 @@ mod tests {
         assert!(!Error::from_response_with(429, None, raw, echo, false).is_context_overflow());
         // The recoveries the text asks for are read before it is dropped.
         let p = Error::from_response_with(403, None, "Cloud Code: a project is required KSECRET", "{}", false);
-        assert_eq!((p.hints, p.message.contains("KSECRET")), (Hints { project_required: true, adaptive_refused: false }, false));
+        assert_eq!((p.hints, p.message.contains("KSECRET")), (Hints { project_required: true, ..Hints::default() }, false));
         let a = Error::from_response_with(400, None, "adaptive thinking is not supported on this model KSECRET", "{}", false);
-        assert_eq!((a.hints, a.message.contains("KSECRET")), (Hints { project_required: false, adaptive_refused: true }, false));
+        assert_eq!((a.hints, a.message.contains("KSECRET")), (Hints { adaptive_refused: true, ..Hints::default() }, false));
         assert_eq!(Error::from_response_with(401, None, "a project is required", "{}", false).hints, Hints::default(), "only on 400/403");
         assert_eq!(Error::from_response_with(400, None, "nothing special", "{}", false).hints, Hints::default());
         // One text can say both: each recovery is judged on its own.
         let both = Error::from_response_with(400, None, "the project field is required; adaptive thinking is not supported", "{}", false);
-        assert_eq!(both.hints, Hints { project_required: true, adaptive_refused: true });
+        assert_eq!(both.hints, Hints { project_required: true, adaptive_refused: true, ..Hints::default() });
         // An overflow the provider only worded (no code) is still named in the message, in our words.
         let worded = Error::from_response_with(400, None, "KSECRET: prompt is too long", r#"{"error":{"message":"KSECRET: prompt is too long"}}"#, false);
         assert!(worded.is_context_overflow() && worded.to_string().contains("did not fit") && !worded.to_string().contains("KSECRET"), "{worded}");
