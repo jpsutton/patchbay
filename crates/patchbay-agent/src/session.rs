@@ -155,6 +155,35 @@ pub struct Session {
     pub started_on: String,
     /// With `Settings::stable_prefix`: the conversation was last told plan mode is on.
     pub plan_noted: AtomicBool,
+    /// The system prompt and tools this session sends, fixed at its first request (see
+    /// [`Frozen`]); `None` until then.
+    pub frozen: Mutex<Option<Arc<Frozen>>>,
+    /// What the conversation was last told about the prompt, when that differs from `frozen`
+    /// (see `turn::prefix_note`). Not stored: a reload tells once more.
+    pub told: Mutex<Option<Told>>,
+}
+
+/// The prefix of every request the session sends: `system` and `tools`. A signed thinking block
+/// is bound to the prefix it was produced under, and a later model refuses a replayed block when
+/// `system`, `tools` or an earlier message changed. So both are fixed at the first request, stored
+/// (a reload sends the same bytes) and everything that changes later (date, plan mode, model,
+/// instruction files, skills, tool list) reaches the model as a reminder in the conversation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Frozen {
+    pub system: Vec<patchbay_llm::SystemBlock>,
+    pub tools: Vec<patchbay_llm::ToolSpec>,
+    pub web_search: bool,
+    /// The dynamic system sections as frozen: what a later change is compared with.
+    pub sections: Vec<crate::prompt::Section>,
+    /// The date the system prompt shows (`YYYY-MM-DD`, UTC).
+    pub date: String,
+}
+
+/// What the conversation knows of the prompt now.
+#[derive(Debug, Clone)]
+pub struct Told {
+    pub sections: Vec<crate::prompt::Section>,
+    pub tools: Vec<patchbay_llm::ToolSpec>,
 }
 
 /// Messages steered into a running turn, waiting for the next step.
@@ -226,6 +255,8 @@ impl Session {
             goal: Mutex::new(None),
             started_on: crate::prompt::today(),
             plan_noted: AtomicBool::new(false),
+            frozen: Mutex::new(None),
+            told: Mutex::new(None),
         })
     }
 
@@ -401,6 +432,8 @@ impl Session {
             // A fork shares its parent's prompt cache, so it shows the same date.
             started_on: self.started_on.clone(),
             plan_noted: AtomicBool::new(false),
+            frozen: Mutex::new(None),
+            told: Mutex::new(None),
         })
     }
 
@@ -498,7 +531,7 @@ pub(crate) fn entry_updates(e: &Entry) -> Vec<Value> {
             }
             vec![u]
         }
-        Entry::Meta { .. } | Entry::Truncate { .. } | Entry::Req(_) | Entry::CacheMiss { .. } | Entry::Goal { .. } => Vec::new(),
+        Entry::Meta { .. } | Entry::Truncate { .. } | Entry::Req(_) | Entry::CacheMiss { .. } | Entry::Goal { .. } | Entry::Prefix(_) => Vec::new(),
     }
 }
 
@@ -525,6 +558,7 @@ pub struct Restored {
     pub mode: Option<Mode>,
     pub messages: Vec<Message>,
     pub goal: Option<crate::goal::Goal>,
+    pub frozen: Option<Frozen>,
 }
 
 /// A message the user wrote, as opposed to tool results and compaction summaries.
@@ -533,6 +567,8 @@ pub fn is_user_prompt(m: &Message) -> bool {
         && !m.parts.is_empty()
         && !m.parts.iter().any(|p| matches!(p, Part::ToolResult(_)))
         && !m.text().starts_with(crate::compact::SUMMARY_MARK)
+        // Harness notes stored as messages (step budget, cut-off reply) are not the user's.
+        && !m.parts.iter().all(|p| matches!(p, Part::Text(t) if crate::prompt::is_reminder(t)))
 }
 
 /// The rewind points of a restored conversation (their file snapshots are gone).
@@ -550,7 +586,7 @@ pub fn prompts_of(messages: &[Message]) -> Vec<PromptRec> {
 }
 
 pub fn restore(entries: &[Entry]) -> Restored {
-    let mut r = Restored { minify: None, effort: None, cwd: None, model: None, mode: None, messages: Vec::new(), goal: None };
+    let mut r = Restored { minify: None, effort: None, cwd: None, model: None, mode: None, messages: Vec::new(), goal: None, frozen: None };
     for e in &effective(entries) {
         match e {
             Entry::Meta { cwd, model, mode, minify, effort } => {
@@ -565,6 +601,7 @@ pub fn restore(entries: &[Entry]) -> Restored {
                 r.messages = vec![summary.clone()];
             }
             Entry::Goal { goal } => r.goal = goal.clone(),
+            Entry::Prefix(f) => r.frozen = Some(f.clone()),
             Entry::Notice { rollback, .. } => r.messages.truncate(r.messages.len().saturating_sub(*rollback)),
             Entry::Tool { .. } | Entry::Truncate { .. } | Entry::Req(_) | Entry::CacheMiss { .. } => {}
         }
@@ -661,6 +698,18 @@ mod tests {
         assert_eq!(r.mode, Some(Mode::Plan));
         assert_eq!(r.minify, Some(true));
         assert_eq!(r.effort, Some(Effort::High));
+    }
+
+    /// Reminder-only messages stored in the log (step budget, cut-off reply) are not rewind points.
+    #[test]
+    fn a_stored_harness_note_is_not_a_prompt_after_a_reload() {
+        let note = Message::user(crate::prompt::reminder("step_budget_low"));
+        let live = vec![Message::user("one"), Message::assistant("a"), note.clone(), Message::assistant("b"), Message::user("two")];
+        let entries: Vec<Entry> = live.iter().map(|m| Entry::Msg { m: m.clone() }).collect();
+        let restored = restore(&entries);
+        let idx: Vec<usize> = prompts_of(&restored.messages).iter().map(|p| p.msg_index).collect();
+        assert_eq!(idx, vec![0, 4], "the live session's rewind points");
+        assert!(!is_user_prompt(&note));
     }
 
     /// The reads `may_read` lets through without approval: the working directory, the

@@ -65,6 +65,16 @@ async fn request(session: &Arc<Session>, mc: &ModelClient, messages: Vec<Message
     request
 }
 
+/// Signed thinking blocks are bound to the prefix they were produced under; the kept tail now
+/// follows a new summary, so replaying them would be refused.
+fn strip_reasoning(mut messages: Vec<Message>) -> Vec<Message> {
+    for m in &mut messages {
+        m.parts.retain(|p| !matches!(p, Part::Reasoning { .. }));
+    }
+    messages.retain(|m| !m.parts.is_empty());
+    messages
+}
+
 /// The history as the summarizer sees it on overflow: aggressively trims tool outputs and caps total history size.
 fn shrink_overflow(messages: &[Message]) -> Vec<Message> {
     let mut shrunk: Vec<Message> = messages
@@ -201,6 +211,8 @@ pub async fn compact(
     }
     // Rewind points before the summary no longer exist, and neither does the cached prefix.
     session.prompts.lock().unwrap().clear();
+    // The message that carried a change note may be gone: re-diff against the frozen prompt.
+    *session.told.lock().unwrap() = None;
     session.cache_reset();
     session.text_chunk("agent_thought_chunk", "Summarized the conversation to free up context.\n");
     Ok(())
@@ -262,10 +274,12 @@ pub async fn compact_overflow(
         let mut st = session.state.lock().await;
         st.context_tokens = (summary.len() as u64) / 3;
         let mut new_messages = vec![summary_msg];
-        new_messages.extend(tail);
+        new_messages.extend(strip_reasoning(tail));
         st.messages = new_messages;
     }
     session.prompts.lock().unwrap().clear();
+    // The message that carried a change note may be gone: re-diff against the frozen prompt.
+    *session.told.lock().unwrap() = None;
     session.cache_reset();
     session.text_chunk("agent_thought_chunk", "Summarized earlier conversation to free up context.\n");
     Ok(())
@@ -379,6 +393,41 @@ mod tests {
         assert_eq!(compaction.system[0].cache, patchbay_llm::Cache::Breakpoint);
     }
 
+    /// A compaction request meets the same prefix-mismatch 400 as a turn: it is asked again once
+    /// with drop_block, so /compact does not leave the session stuck.
+    #[tokio::test]
+    async fn compaction_retries_a_prefix_mismatch_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = sent.clone();
+        tokio::spawn(async move {
+            let ok = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"m\",\"usage\":{\"input_tokens\":3}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+            let bad = r#"{"type":"error","error":{"type":"invalid_request_error","message":"thinking block is bound to a different conversation"}}"#;
+            for (status, body) in [(400, bad), (200, ok)] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                seen.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let reply = format!("HTTP/1.1 {status} X\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        let session = cache_session(crate::session::Mode::Default);
+        let mut mc = cache_client();
+        let mut cfg = patchbay_llm::Config::new(patchbay_llm::WireFormat::Anthropic, format!("http://127.0.0.1:{port}/v1"), "claude-opus-5-6");
+        cfg.key = Some("k".into());
+        cfg.max_retries = 0;
+        mc.client = patchbay_llm::Client::new(cfg);
+        let req = request(&session, &mc, vec![Message::user("summarize")]).await;
+        let res = mc.complete(&req, &tokio_util::sync::CancellationToken::new(), |_| {}).await;
+        assert!(res.is_ok(), "{res:?}");
+        let sent = sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert!(!sent[0].contains("drop_block") && sent[1].contains("drop_block") && sent[1].contains("thinking-binding-controls-2026-08-01"));
+    }
+
     /// The plan reminder is the turn's to deliver once: compaction must leave its flag alone.
     #[tokio::test]
     async fn compaction_does_not_consume_the_plan_reminder() {
@@ -410,6 +459,21 @@ mod tests {
             Part::ToolResult(r) => assert!(r.joined_text().len() <= 600, "actual len: {}", r.joined_text().len()),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn the_kept_tail_loses_its_thinking_blocks() {
+        let call = ToolCall { id: "1".into(), name: "Read".into(), arguments: serde_json::json!({}), signature: None };
+        let signed = Part::Reasoning { text: "t".into(), signature: Some("sig".into()), opaque: None };
+        let opaque = Part::Reasoning { text: String::new(), signature: None, opaque: Some(serde_json::json!({"type": "redacted_thinking"})) };
+        let tail = vec![
+            Message::user("prompt"),
+            Message::with_parts(Role::Assistant, vec![signed.clone(), opaque.clone(), Part::ToolCall(call.clone())]),
+            Message::with_parts(Role::Assistant, vec![signed]),
+        ];
+        let out = strip_reasoning(tail);
+        assert_eq!(out.len(), 2, "a message of only thinking is dropped");
+        assert_eq!(out[1].parts, vec![Part::ToolCall(call)]);
     }
 
     #[test]

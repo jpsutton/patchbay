@@ -150,6 +150,32 @@ pub fn refuses_adaptive(message: &str) -> bool {
     message.to_ascii_lowercase().contains("adaptive thinking is not supported")
 }
 
+const BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+
+/// Ask the API to drop thinking blocks that fail its prefix check instead of rejecting the request.
+/// Retry only: the docs say not to send it on every conversation. Builds the adaptive thinking
+/// object when the request has none (it is omitted when effort is off).
+pub fn drop_mismatched_thinking(body: &mut Value) {
+    if !body["thinking"].is_object() {
+        body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
+        // Thinking only runs at the default temperature; body() sent these when it was off.
+        if let Some(o) = body.as_object_mut() {
+            o.remove("temperature");
+            o.remove("top_p");
+        }
+    }
+    body["thinking"]["block_binding"] = json!({"prefix_mismatch_behavior": "drop_block"});
+}
+
+/// Add the binding-controls beta to `anthropic-beta`, keeping any betas already set there.
+pub fn add_binding_beta(headers: &mut Vec<(String, String)>) {
+    match headers.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case("anthropic-beta")) {
+        Some((_, v)) if v.split(',').any(|b| b.trim() == BINDING_BETA) => {}
+        Some((_, v)) => *v = format!("{v},{BINDING_BETA}"),
+        None => headers.push(("anthropic-beta".into(), BINDING_BETA.into())),
+    }
+}
+
 /// Switch a request from adaptive thinking to a token budget sized from its effort. Returns false
 /// when the request has no adaptive thinking to change.
 pub fn downgrade_thinking(body: &mut Value) -> bool {
@@ -166,10 +192,16 @@ pub fn downgrade_thinking(body: &mut Value) -> bool {
     let max = body["max_tokens"].as_u64().unwrap_or(8192);
     // The budget has to leave room for the answer.
     let budget = budget.min(max.saturating_sub(1024));
+    // Keep a binding retry's drop_block: the beta header stays on every later attempt.
+    let binding = body["thinking"]["block_binding"].clone();
     if let Some(o) = body.as_object_mut() {
         o.remove("output_config");
         if budget >= 1024 {
-            o.insert("thinking".into(), json!({"type": "enabled", "budget_tokens": budget}));
+            let mut t = json!({"type": "enabled", "budget_tokens": budget});
+            if !binding.is_null() {
+                t["block_binding"] = binding;
+            }
+            o.insert("thinking".into(), t);
         } else {
             o.remove("thinking");
         }
@@ -744,6 +776,21 @@ mod tests {
         assert!(downgrade_thinking(&mut b));
         assert_eq!(b["thinking"], json!({"type": "enabled", "budget_tokens": 6976}));
         assert!(!downgrade_thinking(&mut b), "already downgraded");
+    }
+
+    #[test]
+    fn binding_retry_without_thinking_drops_sampling_and_survives_downgrade() {
+        let mut c = cfg();
+        c.effort = None;
+        c.temperature = Some(0.2);
+        c.top_p = Some(0.9);
+        let mut b = body(&c, &Request::simple("s", "hi"));
+        assert!(b.get("temperature").is_some());
+        drop_mismatched_thinking(&mut b);
+        assert!(b.get("temperature").is_none() && b.get("top_p").is_none());
+        assert_eq!(b["thinking"]["type"], "adaptive");
+        assert!(downgrade_thinking(&mut b));
+        assert_eq!(b["thinking"]["block_binding"]["prefix_mismatch_behavior"], "drop_block");
     }
 
     #[test]

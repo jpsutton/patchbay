@@ -264,7 +264,7 @@ async fn gemini_edit_flow() {
 
 #[tokio::test]
 #[ignore]
-async fn plan_mode_hides_writes_and_asks_to_exit() {
+async fn plan_mode_refuses_writes_and_asks_to_exit() {
     let cwd = workdir();
     let mut acp = Acp::start(WireFormat::ChatCompletions, cwd.join("data"));
     let sid = open(&mut acp, &cwd).await;
@@ -274,7 +274,13 @@ async fn plan_mode_hides_writes_and_asks_to_exit() {
     let names = acp.text_of("agent_message_chunk");
     let list: Vec<&str> = names.trim_start_matches("tool names: ").split(", ").collect();
     assert!(list.contains(&"ExitPlanMode") && list.contains(&"Grep"), "{names}");
-    assert!(!list.contains(&"Bash") && !list.contains(&"Edit") && !list.contains(&"Write"), "{names}");
+    // The request's tools are frozen per session, so plan mode no longer hides writes from the list;
+    // the call check refuses them: no approval is asked and nothing is written.
+    let r = prompt(&mut acp, &sid, "please !edit it").await;
+    assert_eq!(r["stopReason"], "end_turn");
+    assert!(acp.asked.is_empty(), "{:?}", acp.asked);
+    assert!(!cwd.join("patchbay-test.txt").exists());
+    assert!(acp.updates.iter().any(|u| u["sessionUpdate"] == "tool_call_update" && u["status"] == "failed"));
     let _ = std::fs::remove_dir_all(cwd);
 }
 
@@ -675,7 +681,11 @@ async fn prompts_can_be_minified_per_session_and_the_choice_is_kept() {
     let before = request_size(&mut acp, &sid).await;
     let r = acp.call("session/set_config_option", json!({"sessionId": sid, "configId": "minify_prompts", "value": "on"})).await;
     assert_eq!(option(&r, "minify_prompts")["currentValue"], "on");
-    let after = request_size(&mut acp, &sid).await;
+    // The session's tools and system prompt are frozen at its first request, so only a session that
+    // starts minified sends the shorter ones; this one sends the terse reminder on its next prompt.
+    request_size(&mut acp, &sid).await;
+    let s2 = acp.call("session/new", json!({"cwd": cwd, "mcpServers": [], "_meta": {"minifyPrompts": true}})).await;
+    let after = request_size(&mut acp, s2["sessionId"].as_str().unwrap()).await;
     println!("request: {before} -> {after} bytes ({}% smaller)", 100 - after * 100 / before);
     // The terse-reply instruction is part of the minified request, so it saves less than the texts alone.
     assert!(after < before, "minified request {after} vs full {before} bytes");
