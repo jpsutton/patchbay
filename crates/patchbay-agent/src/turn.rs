@@ -2192,8 +2192,10 @@ mod tests {
 
     #[tokio::test]
     async fn bare_413_after_compaction_fails_without_looping() {
-        let (r, bodies) = run_scripted_turn(vec![Some(413), None, Some(413)], "bare-413-twice").await;
-        assert!(r.unwrap_err().contains("HTTP 413"));
+        let (r, bodies) = run_scripted_turn(vec![Some(413), None, Some(413), None, Some(413)], "bare-413-twice").await;
+        // Extra scripted steps: a second compaction (guard removed) would be served, not refused.
+        let err = r.unwrap_err();
+        assert!(err.contains("HTTP 413") && !err.contains("compaction failed"), "{err}");
         assert_eq!(bodies.len(), 3, "no fourth request");
     }
 
