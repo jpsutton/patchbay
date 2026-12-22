@@ -75,6 +75,20 @@ fn strip_reasoning(mut messages: Vec<Message>) -> Vec<Message> {
     messages
 }
 
+/// The messages with inline images and documents (also inside tool results) replaced by a note.
+fn drop_media(mut messages: Vec<Message>) -> Vec<Message> {
+    fn note(p: &mut Part) {
+        match p {
+            Part::Image { .. } => *p = Part::Text("[image omitted: request too large]".into()),
+            Part::Document { name, .. } => *p = Part::Text(format!("[document {name} omitted: request too large]")),
+            Part::ToolResult(r) => r.content.iter_mut().for_each(note),
+            _ => {}
+        }
+    }
+    messages.iter_mut().flat_map(|m| m.parts.iter_mut()).for_each(note);
+    messages
+}
+
 /// The history as the summarizer sees it on overflow: aggressively trims tool outputs and caps total history size.
 fn shrink_overflow(messages: &[Message]) -> Vec<Message> {
     let mut shrunk: Vec<Message> = messages
@@ -177,7 +191,7 @@ pub async fn compact(
     let request = request(session, mc, messages).await;
     let mut timer = ReqTimer::start();
     let mut result = mc.complete(&request, cancel, |ev| timer.event(&ev)).await;
-    if matches!(&result, Err(e) if e.is_context_overflow()) {
+    if matches!(&result, Err(e) if e.is_context_overflow() || e.is_request_too_large()) {
         session.store.append(&Entry::Req(timer.finish(&mc.client.config, Some("compact"), &result)));
         // The cache-friendly request did not fit: retry once with a trimmed history, which
         // cannot share the cached prefix but is small enough to summarize near the limit.
@@ -219,10 +233,12 @@ pub async fn compact(
 }
 
 /// Compact earlier conversation history upon provider context overflow, preserving this turn's prompt.
+/// `shrink_tail`: the request was too large in bytes, so the kept tail's images and documents go too.
 pub async fn compact_overflow(
     session: &Arc<Session>,
     mc: &ModelClient,
     turn_start: usize,
+    shrink_tail: bool,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
     let history = session.state.lock().await.messages.clone();
@@ -274,7 +290,7 @@ pub async fn compact_overflow(
         let mut st = session.state.lock().await;
         st.context_tokens = (summary.len() as u64) / 3;
         let mut new_messages = vec![summary_msg];
-        new_messages.extend(strip_reasoning(tail));
+        new_messages.extend(strip_reasoning(if shrink_tail { drop_media(tail) } else { tail }));
         st.messages = new_messages;
     }
     session.prompts.lock().unwrap().clear();
