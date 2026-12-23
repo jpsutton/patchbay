@@ -14,8 +14,22 @@ impl TestDir {
         let dir = std::env::temp_dir().join(format!("pb-{name}-{}-{nanos}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&dir).unwrap();
         // Canonical, so a test that compares paths is not tripped by a symlinked temp dir (macOS /var).
-        TestDir(dir.canonicalize().unwrap_or(dir))
+        TestDir(plain(dir.canonicalize().unwrap_or(dir)))
     }
+}
+
+/// On Windows, `canonicalize` spells a drive path verbatim (`\\?\C:\...`). That is not the folder a
+/// user or a session works in: tests that write their own `\\?\` in front got `\\?\\\?\C:\...`, and
+/// `mklink` and git refuse it. Keep the canonical long name and case, drop the `\\?\`. A test that
+/// means a verbatim path writes one.
+fn plain(p: PathBuf) -> PathBuf {
+    if cfg!(windows)
+        && let Some(rest) = p.to_str().and_then(|s| s.strip_prefix(r"\\?\"))
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return PathBuf::from(rest);
+    }
+    p
 }
 
 impl std::ops::Deref for TestDir {

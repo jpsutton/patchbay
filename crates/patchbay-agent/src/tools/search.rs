@@ -433,13 +433,19 @@ mod tests {
         }
     }
 
+    /// A path as the tools print it: in the platform's own spelling, so on Windows `src\a.rs`, which
+    /// `cmd` (the Bash tool's shell there) takes where it refuses `src/a.rs` (`type src/a.rs`).
+    fn shown(p: &str) -> String {
+        p.replace('/', std::path::MAIN_SEPARATOR_STR)
+    }
+
     #[test]
     fn globs_by_extension_anywhere() {
         let dir = tree();
         let (files, _) = glob(&dir, &dir, "*.rs").unwrap();
-        assert_eq!(files, vec!["src/a.rs"]);
+        assert_eq!(files, vec![shown("src/a.rs")]);
         let (files, _) = glob(&dir, &dir, "src/**/*.py").unwrap();
-        assert_eq!(files, vec!["src/b.py"]);
+        assert_eq!(files, vec![shown("src/b.py")]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -447,17 +453,18 @@ mod tests {
     fn greps_in_three_modes() {
         let dir = tree();
         let files = grep(&args(&dir, Mode::Files));
-        assert!(files.contains("src/a.rs") && files.contains("src/b.py") && !files.contains("notes.md"), "{files}");
+        assert!(files.contains(&shown("src/a.rs")) && files.contains(&shown("src/b.py")) && !files.contains("notes.md"), "{files}");
         let content = grep(&args(&dir, Mode::Content));
-        assert!(content.contains("src/a.rs:3:// TODO one"), "{content}");
+        assert!(content.contains(&format!("{}:3:// TODO one", shown("src/a.rs"))), "{content}");
         let count = grep(&args(&dir, Mode::Count));
-        assert!(count.contains("src/b.py:1"), "{count}");
+        assert!(count.contains(&format!("{}:1", shown("src/b.py"))), "{count}");
         let mut a = args(&dir, Mode::Content);
         a.after = 1;
         a.before = 1;
         a.re = regex::Regex::new("beta").unwrap();
         let ctx = grep(&a);
-        assert_eq!(ctx, "src/a.rs-1-fn alpha() {}\nsrc/a.rs:2:fn beta() {}\nsrc/a.rs-3-// TODO one");
+        let a_rs = shown("src/a.rs");
+        assert_eq!(ctx, format!("{a_rs}-1-fn alpha() {{}}\n{a_rs}:2:fn beta() {{}}\n{a_rs}-3-// TODO one"));
         a.re = regex::Regex::new("nothing-here").unwrap();
         assert_eq!(grep(&a), "No matches found");
         let _ = std::fs::remove_dir_all(dir);
