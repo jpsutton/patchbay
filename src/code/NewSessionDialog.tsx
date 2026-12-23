@@ -1,13 +1,13 @@
 import { useEffect, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { AGENT_LABELS, api, errorText, usesPatchbayModels, type AgentId, type DirListing, type LibraryRole, type NewSessionOptions } from "../lib/ipc";
-import { takeoverCandidates, takeoverLabel, effectiveAgent, effectiveModel, staleModelRef } from "../lib/roles";
-import { memberName, memberOnline, remoteHost, useStore } from "../lib/store";
-import { fmtAgo } from "../lib/format";
+import { takeoverArg, effectiveAgent, effectiveModel, staleModelRef } from "../lib/roles";
+import { memberOnline, remoteHost, useStore } from "../lib/store";
 import { isWeb } from "../lib/platform";
 import { ChevronLeftIcon, ChevronRightIcon, FolderPlusIcon, MonitorIcon, XIcon } from "../components/icons";
 import { Dot } from "../components/Dot";
 import { ModelOptions } from "../components/ModelOptions";
+import { TakeoverSelect } from "../components/TakeoverSelect";
 
 /** `~/…` for paths in the home folder. */
 function tilde(path: string, home: string | null): string {
@@ -61,7 +61,6 @@ function Dialog() {
   const [roles, setRoles] = useState<LibraryRole[]>([]);
   const [roleId, setRoleId] = useState("");
   const [takesOver, setTakesOver] = useState("");
-  const codeSessions = useStore((s) => s.codeSessions);
   const role = roles.find((r) => r.id === roleId);
   const close = () => setOpen(false);
   useEffect(() => {
@@ -132,7 +131,7 @@ function Dialog() {
       // The session exists either way; a failed first message leaves it with its role.
       if (role) {
         await api
-          .applySessionRole(s.id, role.id, role.takeover && takesOver ? takesOver : null)
+          .applySessionRole(s.id, role.id, takeoverArg(role, takesOver))
           .catch((e) => st.setToast(`The session was made but its role's first message was not sent: ${errorText(e)}`));
       }
       await st.refreshCodeSessions();
@@ -313,19 +312,11 @@ function Dialog() {
                   <>
                     <div className={labelCls}>Takes over from</div>
                     <div className="px-5">
-                      <select
+                      <TakeoverSelect
                         className="h-9 w-full rounded-lg border border-border bg-panel px-2.5 text-sm text-fg outline-none focus:border-accent/60"
                         value={takesOver}
-                        aria-label="Takes over from"
-                        onChange={(e) => setTakesOver(e.target.value)}
-                      >
-                        <option value="">Nobody</option>
-                        {takeoverCandidates(codeSessions).map((c) => (
-                          <option key={c.id} value={c.id}>
-                            {takeoverLabel(c, fmtAgo(c.updatedAt), remoteHost(c, mesh) && memberName(mesh, remoteHost(c, mesh)))}
-                          </option>
-                        ))}
-                      </select>
+                        onChange={setTakesOver}
+                      />
                     </div>
                   </>
                 )}

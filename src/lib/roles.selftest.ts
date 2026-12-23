@@ -5,7 +5,7 @@
  * restart is blocked (with a reason) once the role is deleted, and the confirm text says the CURRENT
  * role text is used. Also scans the shipped example roles for references to one user's local setup.
  */
-import { LABEL_ONLY_WARNING, effectiveAgent, effectiveModel, restartBlocked, roleChangeMode, restartBody, staleModelRef, takeoverCandidates, takeoverLabel } from "./roles.ts";
+import { LABEL_ONLY_WARNING, effectiveAgent, effectiveModel, restartBlocked, roleChangeMode, restartBody, staleModelRef, takeoverArg, takeoverCandidates, takeoverLabel } from "./roles.ts";
 import { ROLE_TEMPLATES } from "./roleTemplates.ts";
 import type { CodeSession, LibraryRole } from "./ipc.ts";
 
@@ -47,6 +47,11 @@ for (const t of ROLE_TEMPLATES) {
 console.log("roles selftest ok");
 
 // pb-20261216-15: the takeover option text separates same-titled sessions by folder, age and (remote) computer.
+assert(takeoverArg({ takeover: true }, "a") === "a", "a takeover role names its predecessor");
+assert(takeoverArg({ takeover: true }, "") === null, "nobody is null");
+assert(takeoverArg({ takeover: false }, "a") === null, "a plain role never names one");
+assert(takeoverArg(undefined, "a") === null, "no role, no predecessor");
+
 const lab = (cwd: string, host?: string | null) => takeoverLabel({ title: "Fix bug", cwd }, "5 minutes ago", host);
 assert(lab("/Users/x/patchbay") === "Fix bug · patchbay · 5 minutes ago", `basename and age: ${lab("/Users/x/patchbay")}`);
 assert(lab("/Users/x/other/") !== lab("/Users/x/patchbay"), "same title, different folder differs");
