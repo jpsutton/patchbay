@@ -89,6 +89,57 @@ fn drop_media(mut messages: Vec<Message>) -> Vec<Message> {
     messages
 }
 
+/// Total inline image bytes (base64) in the history, tool results included.
+fn image_bytes(messages: &[Message]) -> usize {
+    fn n(p: &Part) -> usize {
+        match p {
+            Part::Image { data, .. } => data.len(),
+            Part::ToolResult(r) => r.content.iter().map(n).sum(),
+            _ => 0,
+        }
+    }
+    messages.iter().flat_map(|m| m.parts.iter()).map(n).sum()
+}
+
+/// When inline images exceed `budget` bytes, replace the oldest with a text note until the rest
+/// fit; the newest stay. Returns how many were replaced. Runs on the stored history, so once it
+/// fires the prefix is stable again and later requests keep the cached prefix (0 = no-op).
+pub(crate) fn evict_old_images(messages: &mut [Message], budget: usize) -> usize {
+    let mut total = image_bytes(messages);
+    if total <= budget {
+        return 0;
+    }
+    fn evict(parts: &mut [Part], total: &mut usize, budget: usize, count: &mut usize) {
+        for i in 0..parts.len() {
+            if *total <= budget {
+                return;
+            }
+            match &mut parts[i] {
+                Part::ToolResult(r) => evict(&mut r.content, total, budget, count),
+                Part::Image { data, .. } => {
+                    *total -= data.len();
+                    *count += 1;
+                    // The Read tool precedes each image with "Image <path> (N bytes):".
+                    let path = i.checked_sub(1).and_then(|j| match &parts[j] {
+                        Part::Text(t) => t.strip_prefix("Image ")?.rsplit_once(" (").map(|(p, _)| p.to_owned()),
+                        _ => None,
+                    });
+                    parts[i] = Part::Text(match path {
+                        Some(p) => format!("[earlier image omitted: {p}]"),
+                        None => "[earlier image omitted]".into(),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut count = 0;
+    for m in messages.iter_mut() {
+        evict(&mut m.parts, &mut total, budget, &mut count);
+    }
+    count
+}
+
 /// The history as the summarizer sees it on overflow: aggressively trims tool outputs and caps total history size.
 fn shrink_overflow(messages: &[Message]) -> Vec<Message> {
     let mut shrunk: Vec<Message> = messages
@@ -513,5 +564,53 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod image_budget_tests {
+    use super::*;
+    use patchbay_llm::{Role, ToolCall, ToolResult};
+
+    fn read(path: &str, data: &str) -> Vec<Message> {
+        let call = ToolCall { id: path.into(), name: "Read".into(), arguments: serde_json::json!({}), signature: None };
+        let mut r = ToolResult::text(&call, &format!("Image {path} (3 bytes):"), false);
+        r.content.push(Part::Image { mime: "image/png".into(), data: data.into() });
+        vec![
+            Message::with_parts(Role::Assistant, vec![Part::ToolCall(call)]),
+            Message::with_parts(Role::User, vec![Part::ToolResult(r)]),
+        ]
+    }
+
+    fn history() -> Vec<Message> {
+        ["a.png", "b.png", "c.png"].iter().flat_map(|p| read(p, "xxxx")).collect()
+    }
+
+    #[test]
+    fn under_budget_is_untouched() {
+        let mut m = history();
+        let before = serde_json::to_string(&m).unwrap();
+        assert_eq!(evict_old_images(&mut m, 12), 0);
+        assert_eq!(serde_json::to_string(&m).unwrap(), before);
+    }
+
+    #[test]
+    fn over_budget_evicts_oldest_keeps_newest_and_fires_once() {
+        let mut m = history();
+        assert_eq!(evict_old_images(&mut m, 8), 1);
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.contains("[earlier image omitted: a.png]"), "{json}");
+        assert_eq!(image_bytes(&m), 8);
+        assert!(!json.contains("omitted: b.png") && !json.contains("omitted: c.png"));
+        let after = json;
+        assert_eq!(evict_old_images(&mut m, 8), 0, "second call must be a no-op");
+        assert_eq!(serde_json::to_string(&m).unwrap(), after);
+    }
+
+    #[test]
+    fn evicts_as_many_as_needed() {
+        let mut m = history();
+        assert_eq!(evict_old_images(&mut m, 4), 2);
+        assert_eq!(image_bytes(&m), 4);
     }
 }
