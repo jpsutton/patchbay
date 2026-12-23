@@ -2152,6 +2152,89 @@ mod tests {
         let _ = server.await;
     }
 
+    /// Image eviction rewrites an earlier message, so the signed thinking after it no longer
+    /// matches its prefix and must go; thinking before it, and made after it, stays.
+    #[tokio::test]
+    async fn image_eviction_drops_only_the_thinking_it_invalidates() {
+        struct ImageHost(String);
+        #[async_trait::async_trait]
+        impl crate::host::Host for ImageHost {
+            fn models(&self) -> Vec<crate::host::ModelInfo> {
+                vec![crate::host::ModelInfo { id: "mock-model".into(), name: "Mock".into(), effort: None }]
+            }
+            fn settings(&self) -> crate::host::Settings {
+                crate::host::Settings { limits: crate::host::Limits { image_budget_bytes: 4, ..Default::default() }, ..Default::default() }
+            }
+            async fn model_client(&self, _: &str) -> Result<crate::host::ModelClient, String> {
+                let mut cfg = patchbay_llm::Config::new(patchbay_llm::WireFormat::Anthropic, &self.0, "claude-opus-5-6");
+                cfg.key = Some("k".into());
+                cfg.max_retries = 0;
+                Ok(crate::host::ModelClient { client: patchbay_llm::Client::new(cfg), system_prefix: Vec::new(), context_window: None, auto_compact_percent: None, auto_compact_cap: None, plan_guarded: false, chatgpt: None, on_unauthorized: None })
+            }
+            fn data_dir(&self) -> std::path::PathBuf {
+                std::env::temp_dir()
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = bodies.clone();
+        let server = tokio::spawn(async move {
+            let events = [
+                json!({"type": "message_start", "message": {"model": "m", "usage": {"input_tokens": 3}}}),
+                json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}),
+                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig-new"}}),
+                json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": "ok"}}),
+                json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
+                json!({"type": "message_stop"}),
+            ];
+            let sse: String = events.iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap())).collect();
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let (_, body) = read_http_request(&mut sock).await;
+                seen.lock().unwrap().push(body);
+                write_http_response(&mut sock, 200, "text/event-stream", &sse).await;
+            }
+        });
+
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (peer, _incoming) = crate::rpc::connect(a, b);
+        let cwd = crate::test_dir::TestDir::new("image-eviction");
+        let host = Arc::new(ImageHost(format!("http://127.0.0.1:{port}/v1")));
+        let session = Session::new("image-eviction".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
+        let signed = |sig: &str| Part::Reasoning { text: "t".into(), signature: Some(sig.into()), opaque: None };
+        let image = |data: &str| Part::Image { mime: "image/png".into(), data: data.into() };
+        let call = ToolCall { id: "c1".into(), name: "Read".into(), arguments: json!({}), signature: None };
+        let mut result = patchbay_llm::ToolResult::text(&call, "read", false);
+        result.content.push(image("BBBB"));
+        use patchbay_llm::Role::{Assistant, User};
+        session.state.lock().await.messages = vec![
+            Message::user("start"),
+            Message::with_parts(Assistant, vec![signed("sig-before"), Part::Text("hi".into())]),
+            Message::with_parts(User, vec![image("AAAA"), Part::Text("look".into())]),
+            Message::with_parts(Assistant, vec![signed("sig-stale"), Part::ToolCall(call.clone())]),
+            Message::with_parts(User, vec![Part::ToolResult(result)]),
+            Message::with_parts(Assistant, vec![signed("sig-alone")]),
+        ];
+
+        for text in ["first", "second"] {
+            let prompt = json!([{"type": "text", "text": text}]);
+            run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap();
+        }
+        let _ = server.await;
+
+        let bodies = bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2);
+        for body in &bodies {
+            assert!(body.contains("[earlier image omitted]") && !body.contains("AAAA") && body.contains("BBBB"), "{body}");
+            assert!(body.contains("sig-before"), "{body}");
+            assert!(!body.contains("sig-stale") && !body.contains("sig-alone"), "{body}");
+            assert!(body.contains("\"tool_use\"") && body.contains("\"tool_result\""), "{body}");
+        }
+        assert!(bodies[1].contains("sig-new"), "a second eviction would have dropped it: {}", bodies[1]);
+    }
+
     /// Serve one scripted reply per request: `Some(status)` a bare error, `None` a summary stream.
     /// Returns the port and every request body seen.
     async fn serve_script(script: Vec<Option<u16>>) -> (u16, Arc<std::sync::Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {

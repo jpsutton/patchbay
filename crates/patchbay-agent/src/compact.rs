@@ -65,12 +65,17 @@ async fn request(session: &Arc<Session>, mc: &ModelClient, messages: Vec<Message
     request
 }
 
-/// Signed thinking blocks are bound to the prefix they were produced under; the kept tail now
-/// follows a new summary, so replaying them would be refused.
-fn strip_reasoning(mut messages: Vec<Message>) -> Vec<Message> {
-    for m in &mut messages {
+/// Signed thinking blocks are bound to the prefix they were produced under; once that prefix
+/// changes, replaying them is refused.
+fn drop_reasoning(messages: &mut [Message]) {
+    for m in messages {
         m.parts.retain(|p| !matches!(p, Part::Reasoning { .. }));
     }
+}
+
+/// The kept tail of an overflow compaction: it now follows a new summary.
+fn strip_reasoning(mut messages: Vec<Message>) -> Vec<Message> {
+    drop_reasoning(&mut messages);
     messages.retain(|m| !m.parts.is_empty());
     messages
 }
@@ -104,6 +109,8 @@ fn image_bytes(messages: &[Message]) -> usize {
 /// When inline images exceed `budget` bytes, replace the oldest with a text note until the rest
 /// fit; the newest stay. Returns how many were replaced. Runs on the stored history, so once it
 /// fires the prefix is stable again and later requests keep the cached prefix (0 = no-op).
+/// Reasoning from the first rewritten message on is dropped with it. A message left empty stays:
+/// `turn_start` and rewind points are indexes into the history.
 pub(crate) fn evict_old_images(messages: &mut [Message], budget: usize) -> usize {
     let mut total = image_bytes(messages);
     if total <= budget {
@@ -134,8 +141,15 @@ pub(crate) fn evict_old_images(messages: &mut [Message], budget: usize) -> usize
         }
     }
     let mut count = 0;
-    for m in messages.iter_mut() {
+    let mut first = None;
+    for (i, m) in messages.iter_mut().enumerate() {
         evict(&mut m.parts, &mut total, budget, &mut count);
+        if count > 0 {
+            first.get_or_insert(i);
+        }
+    }
+    if let Some(i) = first {
+        drop_reasoning(&mut messages[i..]);
     }
     count
 }
@@ -576,8 +590,9 @@ mod image_budget_tests {
         let call = ToolCall { id: path.into(), name: "Read".into(), arguments: serde_json::json!({}), signature: None };
         let mut r = ToolResult::text(&call, &format!("Image {path} (3 bytes):"), false);
         r.content.push(Part::Image { mime: "image/png".into(), data: data.into() });
+        let thinking = Part::Reasoning { text: "t".into(), signature: Some(format!("sig-{path}")), opaque: None };
         vec![
-            Message::with_parts(Role::Assistant, vec![Part::ToolCall(call)]),
+            Message::with_parts(Role::Assistant, vec![thinking, Part::ToolCall(call)]),
             Message::with_parts(Role::User, vec![Part::ToolResult(r)]),
         ]
     }
@@ -592,6 +607,7 @@ mod image_budget_tests {
         let before = serde_json::to_string(&m).unwrap();
         assert_eq!(evict_old_images(&mut m, 12), 0);
         assert_eq!(serde_json::to_string(&m).unwrap(), before);
+        assert!(before.contains("sig-a.png") && before.contains("sig-c.png"), "{before}");
     }
 
     #[test]
