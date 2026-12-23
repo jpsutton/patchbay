@@ -452,8 +452,9 @@ mod git_env_tests {
         let _ = init.output();
         let mut cfg = poisoned(&decoy, false);
         cfg.arg("-C").arg(&fixture).args(["config", "user.email", "t@t"]);
-        let _ = cfg.output();
-        assert_ne!(snapshot(&decoy).0, before.0, "the control must change the other repo's config");
+        // Its outcome is the decoy's config, not its exit status; git's own words say why it did not land.
+        let out = cfg.output().unwrap();
+        assert_ne!(snapshot(&decoy).0, before.0, "the control must change the other repo's config: {}", String::from_utf8_lossy(&out.stderr));
         let _ = std::fs::remove_dir_all(decoy);
         let _ = std::fs::remove_dir_all(fixture);
     }

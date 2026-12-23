@@ -488,10 +488,13 @@ impl Session {
         }
     }
 
-    /// Resolve a path the model gave against the session's directory.
+    /// Resolve a path the model gave against the session's directory. A `\\?\` path the model wrote
+    /// has its `/` read as `\` ([`crate::tools::verbatim_separators`]): as written Windows cannot open
+    /// it, and the guards judge the `\` reading.
     pub fn resolve(&self, p: &str) -> PathBuf {
         let p = Path::new(p);
-        if p.is_absolute() { p.to_path_buf() } else { self.cwd.join(p) }
+        let joined = if p.is_absolute() { p.to_path_buf() } else { self.cwd.join(p) };
+        crate::tools::verbatim_separators(&joined).into_owned()
     }
 
     /// Show the stored conversation to the client: what `session/load` replays.

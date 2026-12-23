@@ -1013,7 +1013,11 @@ mod tests {
         assert_eq!(setup.mcp[1].transport, "sse");
         // The project's `.mcp.json` comes before the user's servers.
         assert_eq!(setup.mcp[2].transport, "stdio");
-        assert!(setup.mcp[3].config["command"].as_str().unwrap().ends_with("plugins/cave/bin/srv"));
+        // `${CLAUDE_PLUGIN_ROOT}` is the plugin's directory in the OS's own spelling (on Windows
+        // `...\plugins\cave`); the rest is the config's text as written.
+        let command = setup.mcp[3].config["command"].as_str().unwrap();
+        let root = command.strip_suffix("/bin/srv").unwrap_or_else(|| panic!("{command}"));
+        assert_eq!(Path::new(root).canonicalize().unwrap(), base.join("plugins").join("cave").canonicalize().unwrap(), "{command}");
         let some = Setup::load_from(Some(&home), &ClaudeConfig { disabled_mcp_servers: vec!["web".into()], ..Default::default() }, &cwd);
         assert!(!some.mcp.iter().any(|e| e.name == "web"));
         assert_eq!(expand("a${PB_TEST_UNSET:-d}b", &[]), "adb");
