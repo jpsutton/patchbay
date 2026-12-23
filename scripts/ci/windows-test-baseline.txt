@@ -14,7 +14,6 @@ src-tauri default: claude_auth::tests::tier_and_token_lookups_pick_the_same_item
 src-tauri default: code::import_claude::tests::converts_the_main_branch
 src-tauri default: mesh_app_tests::live_path_upgrade_and_session_config_dir_keep_accounts_apart
 src-tauri default: mesh_app_tests::load_folds_foreign_path_accounts_into_the_default
-src-tauri default: mesh_app_tests::move_take_over_and_orphaned_work
 src-tauri default: mesh_app_tests::pinned_tests_ignore_an_exported_account_directory
 src-tauri default: mesh_app_tests::plan_limits_reach_every_member
 src-tauri default: mesh_app_tests::remote_session_commands_and_terminal
@@ -29,7 +28,6 @@ src-tauri ipc-test: claude_auth::tests::tier_and_token_lookups_pick_the_same_ite
 src-tauri ipc-test: code::import_claude::tests::converts_the_main_branch
 src-tauri ipc-test: mesh_app_tests::live_path_upgrade_and_session_config_dir_keep_accounts_apart
 src-tauri ipc-test: mesh_app_tests::load_folds_foreign_path_accounts_into_the_default
-src-tauri ipc-test: mesh_app_tests::move_take_over_and_orphaned_work
 src-tauri ipc-test: mesh_app_tests::pinned_tests_ignore_an_exported_account_directory
 src-tauri ipc-test: mesh_app_tests::plan_limits_reach_every_member
 src-tauri ipc-test: mesh_app_tests::remote_session_commands_and_terminal
@@ -44,7 +42,6 @@ src-tauri web: claude_auth::tests::tier_and_token_lookups_pick_the_same_item
 src-tauri web: code::import_claude::tests::converts_the_main_branch
 src-tauri web: mesh_app_tests::live_path_upgrade_and_session_config_dir_keep_accounts_apart
 src-tauri web: mesh_app_tests::load_folds_foreign_path_accounts_into_the_default
-src-tauri web: mesh_app_tests::move_take_over_and_orphaned_work
 src-tauri web: mesh_app_tests::pinned_tests_ignore_an_exported_account_directory
 src-tauri web: mesh_app_tests::plan_limits_reach_every_member
 src-tauri web: mesh_app_tests::remote_session_commands_and_terminal

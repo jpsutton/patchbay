@@ -179,6 +179,8 @@ fn repo(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     git(dir, &["init", "-q", "-b", "main"]);
     std::fs::write(dir.join("app.txt"), "v1\n").unwrap();
+    // Byte-exact on every checkout, whatever the runner's core.autocrlf says: it travels with a move.
+    std::fs::write(dir.join(".gitattributes"), "* -text\n").unwrap();
     git(dir, &["add", "."]);
     git(dir, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "first"]);
 }
