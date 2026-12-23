@@ -4,6 +4,10 @@
 # line-ending difference as staleness (pb-20261106-13).
 THIRD_PARTY_NOTICES.md text eol=lf
 
+# Source-guard tests read .rs files and search them for LF-delimited text, so a
+# core.autocrlf=true checkout (the Windows CI runner) fails them (pb-20261223-08).
+*.rs text eol=lf
+
 # vendor/ is an upstream copy kept byte-for-byte so it can be diffed against the published
 # crate: never rewrite its line endings on checkout (a Windows core.autocrlf would).
 vendor/** -text
