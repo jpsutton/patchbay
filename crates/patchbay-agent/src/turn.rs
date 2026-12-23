@@ -680,7 +680,14 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
             }
             session.text_chunk("agent_thought_chunk", &format!("Could not compact the conversation: {e}\n"));
         }
-        let mut messages = session.state.lock().await.messages.clone();
+        let mut messages = {
+            let mut st = session.state.lock().await;
+            let budget = settings.limits.image_budget_bytes;
+            if budget > 0 && compact::evict_old_images(&mut st.messages, budget) > 0 {
+                session.text_chunk("agent_thought_chunk", "Older images dropped to keep the request small.\n");
+            }
+            st.messages.clone()
+        };
         // Near the cap, say how much is left so the model can finish inside it. Stored like any
         // message: a later request must replay it unchanged or signed thinking blocks stop
         // matching their prefix. Refusal rollback, rewind and /compact drop it with its turn.
