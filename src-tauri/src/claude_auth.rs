@@ -208,11 +208,14 @@ pub fn same_dir(a: &Path, b: &Path) -> bool {
 /// True when `key` is a config-directory path fallback, not Claude Code's portable
 /// `<accountUuid>:<organizationUuid>`. Path keys are machine-local: the same login on another
 /// computer has a different path, so the mesh must not keep them as separate accounts.
-/// A Windows drive path counts even on unix receivers, where `Path::is_absolute` says no.
+/// A Windows drive path counts even on unix receivers, where `Path::is_absolute` says no, and so
+/// does any rooted path on Windows receivers, where one without a drive is not absolute either: a
+/// unix path from a Mac or Linux member (`/Users/...`), and that path as Windows spells it once
+/// resolved here (`\Users\...`, the key `account` then gives it).
 pub fn is_path_account_key(key: &str) -> bool {
     let b = key.as_bytes();
     let drive = b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/');
-    key.starts_with("~/") || Path::new(key).is_absolute() || drive
+    key.starts_with("~/") || key.starts_with(['/', '\\']) || Path::new(key).is_absolute() || drive
 }
 
 /// The Claude account a config directory is signed in to, as a key that is the same on every
@@ -988,6 +991,13 @@ mod tests {
         keychain_candidates(setting, ambient, Path::new("/Users/u")).unwrap().primary
     }
 
+    /// The fake home joined with `rest` the way `~/` expands it: by the OS's own join, as
+    /// `resolve_dir` does for the directory Claude Code is given. On macOS and Linux that is
+    /// `/Users/u/<rest>` (the pinned hashes); on Windows `/Users/u\<rest>`.
+    fn home_join(rest: &str) -> String {
+        Path::new("/Users/u").join(rest).to_string_lossy().into_owned()
+    }
+
     #[test]
     fn keychain_service_matches_claude_code() {
         // No variable: the plain item.
@@ -995,7 +1005,7 @@ mod tests {
         // A real Claude Code item for a secondary directory.
         assert_eq!(service_for(Some("/Users/dfrazer/.claudetvg"), None), "Claude Code-credentials-986364fc");
         // `~/` is expanded the way a shell does before Claude Code sees it.
-        assert_eq!(service_for(Some("~/.claudetvg"), None), service_for(Some("/Users/u/.claudetvg"), None));
+        assert_eq!(service_for(Some("~/.claudetvg"), None), service_for(Some(&home_join(".claudetvg")), None));
         // Claude Code hashes the string as given: slash, `.` and `//` variants are different items.
         assert_eq!(service_for(Some("/Users/u/.claudetvg"), None), "Claude Code-credentials-facf62bf");
         assert_eq!(service_for(Some("/Users/u/.claudetvg/"), None), "Claude Code-credentials-23e8fe31");
@@ -1044,7 +1054,11 @@ mod tests {
             move |svc: &str| m.get(svc).cloned()
         };
         let plain = "Claude Code-credentials";
-        let hashed_default = "Claude Code-credentials-ff2684fe"; // sha256("/Users/u/.claude")
+        // `~/.claude` below: sha256("/Users/u/.claude"), `…-ff2684fe` (pinned above), off Windows.
+        let hashed_default = service_for(Some(&home_join(".claude")), None);
+        let hashed_default = hashed_default.as_str();
+        #[cfg(unix)]
+        assert_eq!(hashed_default, "Claude Code-credentials-ff2684fe");
         let tvg = "Claude Code-credentials-facf62bf";
         // env set: its hashed item, even though the plain one exists too (another account's).
         let c = keychain_candidates(Some("/Users/u/.claudetvg"), None, home).unwrap();
@@ -1125,9 +1139,10 @@ mod tests {
         let creds = |tier: &str| format!(r#"{{"claudeAiOauth":{{"accessToken":"t","refreshToken":"r","expiresAt":1,"rateLimitTier":"{tier}"}}}}"#);
         // (setting, ambient, the service Claude Code uses, so the one holding "right")
         let classes: [(Option<&str>, Option<&str>, String); 6] = [
-            (Some("~/.claudetvg/"), None, service_for(Some("/Users/u/.claudetvg/"), None)),
+            (Some("~/.claudetvg/"), None, service_for(Some(&home_join(".claudetvg/")), None)),
             (Some("/Users/u/.claudetvg/"), None, "Claude Code-credentials-23e8fe31".into()),
-            (Some("~/.claude"), None, "Claude Code-credentials-ff2684fe".into()),
+            // `…-ff2684fe` off Windows (pinned in `keychain_service_matches_claude_code`).
+            (Some("~/.claude"), None, service_for(Some(&home_join(".claude")), None)),
             (Some("/Users/u/.claude/"), None, "Claude Code-credentials-e28f4e3b".into()),
             (None, Some("/Users/u/.claudetvg "), "Claude Code-credentials-c73157f9".into()),
             (None, Some("/Users/u/.claudetvg"), "Claude Code-credentials-facf62bf".into()),
@@ -1319,6 +1334,8 @@ mod tests {
         assert!(is_path_account_key("~/foo/.claude"));
         // A Windows member's path key counts as machine-local on a unix receiver too.
         assert!(is_path_account_key(r"C:\Users\DavidFrazer\.claude"));
+        // A unix member's path as a Windows receiver resolves it (rooted, no drive).
+        assert!(is_path_account_key(r"\home\molly\.claude"));
         assert!(!is_path_account_key("d6f72690-3451-4e35-afa6-d653c2ce62ad:25c4ff7e-72e8-4c05-b845-c761306a53cc"));
         assert!(!is_path_account_key("u2:o2"));
     }
