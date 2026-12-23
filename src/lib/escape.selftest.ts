@@ -3,7 +3,7 @@
  * see must not keep Escape from stopping it.
  * Run: node --experimental-strip-types src/lib/escape.selftest.ts
  */
-import { overlayOwnsEscape } from "./escape.ts";
+import { claimEscape, overlayOwnsEscape } from "./escape.ts";
 
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(msg);
@@ -27,5 +27,15 @@ assert(none.asked() === '[aria-modal="true"], [role="menu"]', "modal dialogs and
 assert(overlayOwnsEscape(doc(false).root), "an open overlay takes Escape");
 assert(!overlayOwnsEscape(doc(true).root), "an overlay in a hidden view does not");
 assert(overlayOwnsEscape(doc(true, false).root), "a visible overlay behind a hidden one does");
+
+/** Whether an overlay (in an inert view or not) marks the key as handled. */
+const claims = (inert: boolean) => {
+  let claimed = false;
+  const overlay = { closest: (s: string) => (inert && s === "[inert]" ? {} : null) } as unknown as Element;
+  claimEscape({ preventDefault: () => (claimed = true) }, overlay);
+  return claimed;
+};
+assert(claims(false), "a visible overlay claims its Escape");
+assert(!claims(true), "one in a hidden view leaves it to the app");
 
 console.log("escape selftest: ok");

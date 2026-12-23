@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { claimEscape } from "../lib/escape";
 import type { GoalView } from "../lib/ipc";
 
 const LABEL: Record<GoalView["status"], string> = {
@@ -45,7 +46,7 @@ export function GoalChip({
     const esc = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       // Runs before the app's Escape shortcut, which would otherwise also stop the turn.
-      e.preventDefault();
+      claimEscape(e, root.current);
       setOpen(false);
     };
     document.addEventListener("pointerdown", away);
