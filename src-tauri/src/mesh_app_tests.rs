@@ -744,6 +744,10 @@ async fn remote_session_commands_and_terminal() {
     // The default shell computes `mesh-42`, so the pty's echo of the typed line cannot pass for it:
     // `sh` here, `cmd.exe` (Enter is `\r`) on Windows.
     let line = if cfg!(windows) { "cmd /v:on /c \"set /a n=40+2 >nul & echo mesh-!n!\"\r" } else { "echo mesh-$((40+2))\n" };
+    // ConPTY holds the shell's output until told where the cursor is (see `terminal::tests::open_shell`).
+    if cfg!(windows) {
+        b.state.mesh.rpc(&an, "term.write", json!({ "termId": "t1", "data": "\x1b[1;1R" })).await.unwrap();
+    }
     b.state.mesh.rpc(&an, "term.write", json!({ "termId": "t1", "data": line })).await.unwrap();
     let output = || {
         use base64::Engine;

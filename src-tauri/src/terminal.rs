@@ -223,6 +223,16 @@ mod tests {
         if cfg!(windows) { format!("cmd /v:on /c \"set /a n=40+2 >nul & echo {tag}-!n!\"{ENTER}") } else { format!("echo {tag}-$((40+2)){ENTER}") }
     }
 
+    /// Open the test shell. On Windows ConPTY first asks where the cursor is (`ESC[6n`, portable-pty
+    /// asks for it) and holds the shell's output until told; the app's terminal answers, so here the
+    /// test does.
+    fn open_shell(terms: &TerminalManager, cwd: &str, sink: TermSink) {
+        terms.open("t", cwd, Some(SHELL), 80, 24, sink).unwrap();
+        if cfg!(windows) {
+            terms.write("t", "\x1b[1;1R").unwrap();
+        }
+    }
+
     /// Output until the shell exits, or until `want` shows up.
     fn read_until(rx: &mpsc::Receiver<TermEvent>, want: Option<&str>) -> (String, bool) {
         let mut out = Vec::new();
@@ -245,12 +255,12 @@ mod tests {
         let cwd = std::env::temp_dir();
         let cwd = cwd.to_str().unwrap();
         let (s, rx) = sink();
-        terms.open("t", cwd, Some(SHELL), 80, 24, s).unwrap();
+        open_shell(&terms, cwd, s);
         terms.write("t", &format!("exit{ENTER}")).unwrap();
         assert!(read_until(&rx, None).1, "the shell should exit");
 
         let (s, rx) = sink();
-        terms.open("t", cwd, Some(SHELL), 80, 24, s).unwrap();
+        open_shell(&terms, cwd, s);
         terms.write("t", &computed_echo("again")).unwrap();
         let (out, exited) = read_until(&rx, Some("again-42"));
         assert!(!exited && out.contains("again-42"), "{out}");
@@ -340,7 +350,7 @@ mod tests {
         let cwd = std::env::temp_dir();
         let cwd = cwd.to_str().unwrap();
         let (s1, rx1) = sink();
-        terms.open("t", cwd, Some(SHELL), 80, 24, s1).unwrap();
+        open_shell(&terms, cwd, s1);
         // A command still running when the shell is replaced (`ping` waits a second per count).
         let wait = if cfg!(windows) { "ping -n 61 127.0.0.1 >nul" } else { "sleep 60" };
         terms.write("t", &format!("{wait}{ENTER}")).unwrap();
@@ -348,7 +358,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
 
         let (s2, rx2) = sink();
-        terms.open("t", cwd, Some(SHELL), 80, 24, s2).unwrap();
+        open_shell(&terms, cwd, s2);
         terms.write("t", &computed_echo("second")).unwrap();
         let (out, exited) = read_until(&rx2, Some("second-42"));
         assert!(!exited && out.contains("second-42"), "{out}");
