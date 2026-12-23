@@ -26,6 +26,10 @@ pub struct Config {
     /// Headers that carry the request's `cache_key` (the session id), for endpoints that group
     /// a conversation's requests by header (Grok's `x-grok-conv-id`, `x-grok-session-id`).
     pub session_headers: Vec<String>,
+    /// When a request has no `cache_key`, generate a fallback session id anyway. Needed by
+    /// OpenCode Go, which requires `x-opencode-session` on every request; other headers (ChatGPT's
+    /// session-id, Grok's) are only sent when the request actually has a cache key.
+    pub fallback_session_id: bool,
     /// A header that carries a fresh id on every attempt (Grok's `x-grok-req-id`).
     pub request_id_header: Option<String>,
     /// Use Google's internal Cloud Code `v1internal` envelope for Gemini requests.
@@ -108,6 +112,7 @@ impl Config {
             extra_headers: Vec::new(),
             extra_query: Vec::new(),
             session_headers: Vec::new(),
+            fallback_session_id: false,
             request_id_header: None,
             cloud_code: false,
             cloud_code_project: None,
@@ -186,19 +191,54 @@ pub fn require_google_https(base_url: &str) -> Result<()> {
     }
 }
 
+/// The session id that goes under `cfg.session_headers`. When a request has no `cache_key` and
+/// the endpoint requires a session header (OpenCode Go), generate a fallback once per request.
+fn session_id(cfg: &Config, cache_key: Option<&str>) -> Option<String> {
+    cache_key
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| (cfg.fallback_session_id && !cfg.session_headers.is_empty()).then(request_id))
+}
+
 /// The headers that differ per request: the session id under each of `cfg.session_headers`
-/// (when the request has one), and a fresh id under `cfg.request_id_header`.
+/// (when the request has one), and a fresh id under `cfg.request_id_header`. A header the user
+/// already supplied in `cfg.extra_headers` (in any case) is left to the user's value.
 fn request_headers(cfg: &Config, session: Option<&str>) -> Vec<(String, String)> {
+    let user_supplied = |name: &str| cfg.extra_headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
     let mut out = Vec::new();
     if let Some(s) = session.filter(|s| !s.is_empty()) {
         for name in &cfg.session_headers {
-            out.push((name.clone(), s.to_owned()));
+            if !user_supplied(name) {
+                out.push((name.clone(), s.to_owned()));
+            }
         }
     }
     if let Some(name) = &cfg.request_id_header {
-        out.push((name.clone(), request_id()));
+        if !user_supplied(name) {
+            out.push((name.clone(), request_id()));
+        }
     }
     out
+}
+
+/// The complete list of request-specific headers Patchbay adds on top of the content-type,
+/// accept and auth headers: wire defaults, the user's extras, then Patchbay's generated headers.
+/// Header names are case-insensitive, so only the first value for each name is kept, and a
+/// user-supplied header wins over a generated one of the same name.
+fn outgoing_headers(cfg: &Config, session: Option<&str>, drop_binding: bool) -> Vec<(String, String)> {
+    let user_supplied = |name: &str| cfg.extra_headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
+    let mut headers: Vec<(String, String)> = wire::default_headers(cfg)
+        .into_iter()
+        .filter(|(name, _)| !user_supplied(name))
+        .collect();
+    headers.extend(cfg.extra_headers.iter().cloned());
+    headers.extend(request_headers(cfg, session));
+    if drop_binding {
+        wire::anthropic::add_binding_beta(&mut headers);
+    }
+    let mut seen = std::collections::HashSet::new();
+    headers.retain(|(name, _)| seen.insert(name.to_ascii_lowercase()));
+    headers
 }
 
 /// A random id in UUID layout. It needs no uniqueness guarantee beyond "different each time", so
@@ -576,6 +616,8 @@ impl Client {
     ) -> Result<Response> {
         let cfg = &self.config;
         let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner()).sync(cfg);
+        // Generate a fallback session id once so retries of this request share it.
+        let session = session_id(cfg, req.cache_key.as_deref());
         let (mut body, url) = match &self.profile {
             Some(p) => (crate::chatgpt::body(cfg, req)?, p.url(crate::chatgpt::RESPONSES_PATH)),
             None => (wire::body(cfg, req), wire::url(cfg)),
@@ -588,7 +630,7 @@ impl Client {
             // The slot is held for one attempt only, so a request waiting out a backoff blocks no one.
             let result = {
                 let _slot = slots.acquire(cancel).await?;
-                self.attempt(key, &url, &body, req.cache_key.as_deref(), drop_binding, cancel, &mut emitted, &mut on_event).await
+                self.attempt(key, &url, &body, session.as_deref(), drop_binding, cancel, &mut emitted, &mut on_event).await
             };
             match result {
                 Ok(resp) => return Ok(resp),
@@ -681,12 +723,7 @@ impl Client {
                 AuthScheme::GoogApiKey => rb.header("x-goog-api-key", k),
             };
         }
-        let mut headers: Vec<(String, String)> = wire::default_headers(cfg);
-        headers.extend(cfg.extra_headers.iter().cloned());
-        headers.extend(request_headers(cfg, session));
-        if drop_binding {
-            wire::anthropic::add_binding_beta(&mut headers);
-        }
+        let headers = outgoing_headers(cfg, session, drop_binding);
         for (k, v) in &headers {
             rb = rb.header(k, v);
         }
@@ -1565,6 +1602,64 @@ mod tests {
         assert_eq!(h, vec![("x-conv-id".to_owned(), "s1".to_owned()), ("x-session-id".to_owned(), "s1".to_owned())]);
         assert!(request_headers(&cfg, None).is_empty(), "a request with no session sends none");
         assert!(request_headers(&cfg, Some("")).is_empty());
+    }
+
+    #[test]
+    fn a_session_header_uses_the_cache_key_and_a_user_supplied_header_wins_once() {
+        let mut cfg = Config::new(WireFormat::ChatCompletions, "https://opencode.ai/inference/go/openai/v1", "m");
+        cfg.session_headers = vec!["x-opencode-session".into()];
+        let session = session_id(&cfg, Some("557ae7d7-454f-4d69-acd7-fa34add9fc15")).unwrap();
+        assert_eq!(outgoing_headers(&cfg, Some(&session), false), vec![("x-opencode-session".to_owned(), session)]);
+
+        // A user-supplied header in any case is kept, and Patchbay does not add a second one.
+        cfg.extra_headers = vec![("X-OpenCode-Session".into(), "ses_user_value".into())];
+        let headers = outgoing_headers(&cfg, Some("557ae7d7-454f-4d69-acd7-fa34add9fc15"), false);
+        let matching: Vec<_> = headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("x-opencode-session")).collect();
+        assert_eq!(matching, vec![&("X-OpenCode-Session".to_owned(), "ses_user_value".to_owned())]);
+        assert_eq!(headers.len(), 1, "{headers:?}");
+    }
+
+    #[test]
+    fn no_cache_key_generates_a_fallback_session_id_only_when_configured() {
+        let mut cfg = Config::new(WireFormat::ChatCompletions, "https://opencode.ai/inference/go/openai/v1", "m");
+        cfg.session_headers = vec!["x-opencode-session".into()];
+        assert_eq!(session_id(&cfg, None), None, "fallback is off by default");
+        cfg.fallback_session_id = true;
+        let fallback = session_id(&cfg, None).expect("fallback when no cache_key");
+        assert_eq!(fallback.len(), 36, "{fallback}");
+        assert_eq!(fallback.matches('-').count(), 4, "{fallback}");
+        assert!(fallback.chars().all(|c| c == '-' || c.is_ascii_hexdigit()), "{fallback}");
+        assert_eq!(outgoing_headers(&cfg, Some(&fallback), false), vec![("x-opencode-session".to_owned(), fallback)]);
+
+        let plain = Config::new(WireFormat::ChatCompletions, "https://opencode.ai/inference/openai/v1", "m");
+        assert_eq!(session_id(&plain, None), None, "nothing configured, nothing generated");
+    }
+
+    #[tokio::test]
+    async fn a_request_without_cache_key_sends_one_fallback_id_across_retries() {
+        let ok_body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let (port, sent) = serve_replies(vec![(500, "{\"error\":\"retry me\"}"), (200, ok_body)]).await;
+        let mut cfg = Config::new(WireFormat::ChatCompletions, format!("http://127.0.0.1:{port}/inference/go/openai/v1"), "m");
+        cfg.max_retries = 1;
+        cfg.session_headers = vec!["x-opencode-session".into()];
+        cfg.fallback_session_id = true;
+        let req = Request { messages: vec![Message::user("hi")], ..Default::default() };
+        let res = Client::new(cfg).complete(&req, &CancellationToken::new(), |_| {}).await;
+        assert!(res.is_ok(), "{res:?}");
+        let sent = sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        let session_headers = |raw: &str| {
+            raw.lines()
+                .filter_map(|line| line.split_once(':'))
+                .filter(|(name, _)| name.eq_ignore_ascii_case("x-opencode-session"))
+                .map(|(_, value)| value.trim().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let first = session_headers(&sent[0]);
+        let second = session_headers(&sent[1]);
+        assert_eq!(first.len(), 1, "{}", sent[0]);
+        assert_eq!(first, second, "the fallback id is shared by retries");
+        assert_eq!(first[0].len(), 36, "{}", first[0]);
     }
 
     /// A 429 window is longer than a 1s/2s guess, so a hint wins when the server sends one, and a
