@@ -27,7 +27,6 @@ when a choice can't meet its role. Warn first; decide on blocking at dispatch la
 | Host | signed in | `agents.rs:490` (Antigravity only); otherwise ACP `auth_required` at runtime | Mostly runtime |
 | Host | macOS Accessibility / Screen Recording | none | not found |
 | Teams | `Caps` = workflow powers (writes_items, dispatches, decides, merges) | `teams.rs:86` | Not agent capabilities; keep separate |
-| model-registry | models.dev fields: `limit.context`, `reasoning`, `reasoning_options`, `status`, cost | `docs/model-registry/poll_diff.py:119` | Feed; no vision/tool-call fields extracted yet |
 
 ## Vocabulary (v1)
 
@@ -66,7 +65,7 @@ Rust:
 - Seat read-fill, the same pattern as `gaps`: `seat.capability_check: Vec<ChoiceCheck { agent, model, has: [cap], missing: [[cap]], unknown: [cap] }>` for the seat agent and each `choice`. Computed on read and never stored, like `gaps` (`teams.rs:170-181`).
 - Model capabilities:
   - Agents that use Patchbay models (patchbay, grok) read the `Model` row: `vision`, `context_window`.
-  - Other agents choose their own model. For those the seat's `model` string is looked up in a small cached models.dev snapshot (the registry's fields: vision via modalities, tool_call, reasoning, `limit.context`).
+  - Other agents choose their own model. For those the seat's `model` string is looked up in a small cached models.dev snapshot (fields: vision via modalities, tool_call, reasoning, `limit.context`).
   - No match gives `unknown`, never `missing`.
 - MCP tags: `McpServer.tags: Vec<String>`. A session tag counts only if the server is enabled and its transport is stdio, or the agent has `mcp_http`.
 
@@ -83,7 +82,7 @@ UI:
 | installed, context (Patchbay models), `team_tools_auto` (per host) | detected | |
 | `mcp_http` | declared | confirm from ACP initialize; record the last seen value per agent |
 | MCP tool tags | declared (user tags) | `tools/list` probe against each configured server, to suggest tags |
-| vision / tool_call / reasoning (other agents) | models.dev snapshot | refresh with the model-registry poller |
+| vision / tool_call / reasoning (other agents) | models.dev snapshot | refresh method not built yet |
 | vision (Patchbay models) | user flag | prefill from models.dev on model add |
 | signed_in | detected for Antigravity, else unknown | per-agent auth probes |
 | computer_use permissions | not checked; warning text only | macOS TCC preflight. Open question: TCC attributes the child agent's access to which process? Needs a spike before we rely on it. |
