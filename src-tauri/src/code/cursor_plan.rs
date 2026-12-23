@@ -663,18 +663,29 @@ mod tests {
     /// Run by `test_support::tests::the_real_home_hatch_lets_children_inherit_home` with
     /// PB_TEST_REAL_HOME=1 and a decoy HOME: the child must then see that HOME. (Without the hatch it
     /// does nothing, so the plain suite passes it trivially.)
-    #[cfg(unix)]
     #[test]
     fn agent_status_inherits_home_under_the_hatch() {
-        use std::os::unix::fs::PermissionsExt;
         if !crate::test_support::real_home_requested() {
             return;
         }
         let dir = crate::test_support::TestDir::new("pb", "cursor-hatch");
         std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("cursor-agent");
-        std::fs::write(&script, "#!/bin/sh\nprintf '%s' \"$HOME\" > \"$(dirname \"$0\")/home.txt\"\necho '{}'\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A stand-in `cursor-agent` that records the HOME it was given: a shell script, or on
+        // Windows a batch file (`set /p` writes the value without a line ending).
+        #[cfg(unix)]
+        let script = {
+            use std::os::unix::fs::PermissionsExt;
+            let script = dir.join("cursor-agent");
+            std::fs::write(&script, "#!/bin/sh\nprintf '%s' \"$HOME\" > \"$(dirname \"$0\")/home.txt\"\necho '{}'\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            script
+        };
+        #[cfg(windows)]
+        let script = {
+            let script = dir.join("cursor-agent.cmd");
+            std::fs::write(&script, "@echo off\r\n<nul set /p=\"%HOME%\" > \"%~dp0home.txt\"\r\necho {}\r\n").unwrap();
+            script
+        };
         assert!(agent_status(Some(&script)).is_some());
         let seen = std::fs::read_to_string(dir.join("home.txt")).unwrap();
         let _ = std::fs::remove_dir_all(&dir);

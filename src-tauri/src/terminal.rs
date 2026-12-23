@@ -212,6 +212,17 @@ mod tests {
         (Arc::new(move |ev| tx.send(ev).is_ok()), rx)
     }
 
+    /// The shell these tests open, and its line ending: `/bin/sh` where there is one, `cmd.exe` on
+    /// Windows, whose console takes Enter as `\r`.
+    const SHELL: &str = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+    const ENTER: &str = if cfg!(windows) { "\r" } else { "\n" };
+
+    /// A line that makes the shell print `<tag>-42` by computing it, so the pty's echo of the typed
+    /// line (which never holds `<tag>-42`) cannot pass for the shell's output.
+    fn computed_echo(tag: &str) -> String {
+        if cfg!(windows) { format!("cmd /v:on /c \"set /a n=40+2 >nul & echo {tag}-!n!\"{ENTER}") } else { format!("echo {tag}-$((40+2)){ENTER}") }
+    }
+
     /// Output until the shell exits, or until `want` shows up.
     fn read_until(rx: &mpsc::Receiver<TermEvent>, want: Option<&str>) -> (String, bool) {
         let mut out = Vec::new();
@@ -234,13 +245,13 @@ mod tests {
         let cwd = std::env::temp_dir();
         let cwd = cwd.to_str().unwrap();
         let (s, rx) = sink();
-        terms.open("t", cwd, Some("/bin/sh"), 80, 24, s).unwrap();
-        terms.write("t", "exit\n").unwrap();
+        terms.open("t", cwd, Some(SHELL), 80, 24, s).unwrap();
+        terms.write("t", &format!("exit{ENTER}")).unwrap();
         assert!(read_until(&rx, None).1, "the shell should exit");
 
         let (s, rx) = sink();
-        terms.open("t", cwd, Some("/bin/sh"), 80, 24, s).unwrap();
-        terms.write("t", "echo again-$((40+2))\n").unwrap();
+        terms.open("t", cwd, Some(SHELL), 80, 24, s).unwrap();
+        terms.write("t", &computed_echo("again")).unwrap();
         let (out, exited) = read_until(&rx, Some("again-42"));
         assert!(!exited && out.contains("again-42"), "{out}");
         terms.close("t");
@@ -329,14 +340,16 @@ mod tests {
         let cwd = std::env::temp_dir();
         let cwd = cwd.to_str().unwrap();
         let (s1, rx1) = sink();
-        terms.open("t", cwd, Some("/bin/sh"), 80, 24, s1).unwrap();
-        terms.write("t", "sleep 60\n").unwrap();
+        terms.open("t", cwd, Some(SHELL), 80, 24, s1).unwrap();
+        // A command still running when the shell is replaced (`ping` waits a second per count).
+        let wait = if cfg!(windows) { "ping -n 61 127.0.0.1 >nul" } else { "sleep 60" };
+        terms.write("t", &format!("{wait}{ENTER}")).unwrap();
         // Let the first shell get started before it is replaced.
         std::thread::sleep(Duration::from_millis(300));
 
         let (s2, rx2) = sink();
-        terms.open("t", cwd, Some("/bin/sh"), 80, 24, s2).unwrap();
-        terms.write("t", "echo second-$((40+2))\n").unwrap();
+        terms.open("t", cwd, Some(SHELL), 80, 24, s2).unwrap();
+        terms.write("t", &computed_echo("second")).unwrap();
         let (out, exited) = read_until(&rx2, Some("second-42"));
         assert!(!exited && out.contains("second-42"), "{out}");
 

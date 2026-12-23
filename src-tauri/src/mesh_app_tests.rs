@@ -741,7 +741,10 @@ async fn remote_session_commands_and_terminal() {
     // A shell on A, driven from B.
     let p = json!({ "termId": "t1", "sessionId": s.id, "cols": 80, "rows": 24 });
     b.state.mesh.rpc(&an, "term.open", p).await.unwrap();
-    b.state.mesh.rpc(&an, "term.write", json!({ "termId": "t1", "data": "echo mesh-$((40+2))\n" })).await.unwrap();
+    // The default shell computes `mesh-42`, so the pty's echo of the typed line cannot pass for it:
+    // `sh` here, `cmd.exe` (Enter is `\r`) on Windows.
+    let line = if cfg!(windows) { "cmd /v:on /c \"set /a n=40+2 >nul & echo mesh-!n!\"\r" } else { "echo mesh-$((40+2))\n" };
+    b.state.mesh.rpc(&an, "term.write", json!({ "termId": "t1", "data": line })).await.unwrap();
     let output = || {
         use base64::Engine;
         let ev = b.events.lock().unwrap();
@@ -3347,7 +3350,10 @@ async fn usage_limit_stops_claude_turns() {
     emit(&a, &other.id, CodeEvent::PlanLimits { limits: limits(0.2) });
     assert!(other_rx.try_recv().is_err(), "the other account is under its limit");
     assert_eq!(notices(), 1);
-    let usable = a.state.code.plan.hit("/tmp/pb-other-claude", &prefs::load(&a.state.db).usage_limit, code::plan_limits::now());
+    // The provider's directory as this machine names it (on Windows `\tmp\pb-other-claude`): the
+    // key its path-keyed account is filed under.
+    let other_key = claude_auth::resolve_dir(Some("/tmp/pb-other-claude")).unwrap().to_string_lossy().into_owned();
+    let usable = a.state.code.plan.hit(&other_key, &prefs::load(&a.state.db).usage_limit, code::plan_limits::now());
     assert!(usable.is_none());
 
     emit(&a, &claude.id, CodeEvent::PromptDone { stop_reason: json!("cancelled"), stop_details: None });
@@ -3391,7 +3397,7 @@ async fn usage_limit_stops_claude_turns() {
     let again = AppState::new(a.state.db.clone(), a.dir.to_path_buf(), a.state.mesh.clone(), Arc::new(|_: &str, _: Value| {}));
     let latest = |acct: &str| again.code.plan.account(acct).latest.and_then(|l| l.five_hour).map(|w| w.utilization);
     assert_eq!(latest(&crate::default_plan_account().0), Some(0.97));
-    assert_eq!(latest("/tmp/pb-other-claude"), Some(0.2));
+    assert_eq!(latest(&other_key), Some(0.2));
 }
 
 /// Two accounts in one guard, constructed directly: a session is stopped only by its own
