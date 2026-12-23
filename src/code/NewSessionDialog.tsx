@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { AGENT_LABELS, api, errorText, usesPatchbayModels, type AgentId, type DirListing, type LibraryRole, type NewSessionOptions } from "../lib/ipc";
+import { AGENT_LABELS, api, errorText, usesPatchbayModels, type AgentId, type DirListing, type GrokCloudStatus, type LibraryRole, type NewSessionOptions } from "../lib/ipc";
 import { takeoverCandidates, takeoverLabel, effectiveAgent, effectiveModel, staleModelRef } from "../lib/roles";
 import { memberName, memberOnline, remoteHost, useStore } from "../lib/store";
 import { fmtAgo } from "../lib/format";
-import { isWeb } from "../lib/platform";
+import { isDesktopApp, isWeb } from "../lib/platform";
 import { ChevronLeftIcon, ChevronRightIcon, FolderPlusIcon, MonitorIcon, XIcon } from "../components/icons";
+import { grokCloudTargetLabel, grokCloudWarning } from "./GrokCloudFields";
 import { Dot } from "../components/Dot";
 import { ModelOptions } from "../components/ModelOptions";
 
@@ -55,6 +56,21 @@ function Dialog() {
   const [modelTouched, setModelTouched] = useState(false);
   const [folder, setFolder] = useState<string | null>(null);
   const [browse, setBrowse] = useState<DirListing | null>(null);
+  const cloud = agent === "grok-cloud" && !host && isDesktopApp();
+  const [cloudStatus, setCloudStatus] = useState<GrokCloudStatus | null>(null);
+  const [cloudError, setCloudError] = useState("");
+  useEffect(() => {
+    if (!cloud) return;
+    let live = true;
+    setCloudStatus(null);
+    setCloudError("");
+    api.grokCloudStatus().then(
+      (status) => { if (live) setCloudStatus(status); },
+      (e) => { if (live) setCloudError(errorText(e)); },
+    );
+    return () => { live = false; };
+  }, [cloud]);
+  const cloudConfig = cloudStatus?.config;
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   // Optional role: its text is sent as the new session's first message. A takeover role also names the session it replaces.
@@ -62,7 +78,7 @@ function Dialog() {
   const [roleId, setRoleId] = useState("");
   const [takesOver, setTakesOver] = useState("");
   const codeSessions = useStore((s) => s.codeSessions);
-  const role = roles.find((r) => r.id === roleId);
+  const role = !cloud ? roles.find((r) => r.id === roleId) : undefined;
   const close = () => setOpen(false);
   useEffect(() => {
     api.listLibraryRoles().then(setRoles, () => {});
@@ -78,7 +94,7 @@ function Dialog() {
       (o) => {
         if (!live) return;
         setOpts(o);
-        const usable = o.agents.filter((a) => a.available);
+        const usable = o.agents.filter((a) => a.available && a.id !== "grok-cloud");
         setAgent(usable.some((a) => a.id === o.defaultAgent) ? o.defaultAgent : (usable[0]?.id ?? null));
         setFolder(host === initial.host && initial.cwd ? initial.cwd : (o.recent[0] ?? null));
       },
@@ -92,10 +108,11 @@ function Dialog() {
   // A role's saved defaults prefill the form; an explicit choice made here always wins.
   useEffect(() => {
     if (!opts) return;
-    const usable = opts.agents.filter((a) => a.available);
+    const usable = opts.agents.filter((a) => a.available && a.id !== "grok-cloud");
+    if (cloud) return;
     const fallback = usable.some((a) => a.id === opts.defaultAgent) ? opts.defaultAgent : (usable[0]?.id ?? null);
     setAgent(effectiveAgent(agentTouched, agent, role, usable.map((a) => a.id), fallback));
-  }, [role, opts, agentTouched, agent]);
+  }, [role, opts, agentTouched, agent, cloud]);
   useEffect(() => {
     setModelRef(effectiveModel(modelTouched, modelRef, role, useStore.getState().defaultModelRef));
   }, [role, modelTouched, modelRef]);
@@ -119,13 +136,16 @@ function Dialog() {
   const pickModel = !!agent && usesPatchbayModels(agent) && models.length > 0;
   // A saved model id that no longer exists stays visible and cannot be started: never silently swap it.
   const staleModel = pickModel && staleModelRef(modelRef, models);
-  const ready = !!agent && !!folder && !busy && (!pickModel || (!!modelRef && !staleModel));
+  const cloudReady = cloudStatus?.connected && cloudConfig?.repo.trim() && cloudConfig.startingRef.trim() &&
+    cloudStatus.models.includes(cloudConfig.model) && (cloudConfig.target === "cloud" || cloudConfig.name.trim());
+  const ready = !!opts && !!agent && !!folder && !busy && (!pickModel || (!!modelRef && !staleModel)) &&
+    (agent !== "grok-cloud" || (cloud && !!cloudReady));
   const start = async () => {
-    if (!agent || !folder) return;
+    if (!agent || !folder || !ready) return;
     setBusy(true);
     try {
       const st = useStore.getState();
-      const s = await api.createCodeSession(folder, pickModel ? modelRef : st.defaultModelRef, agent, host);
+      const s = await api.createCodeSession(folder, cloud ? null : pickModel ? modelRef : st.defaultModelRef, agent, host);
       // A new session is an explicit start: opening a stopped session starts nothing (pb-20261117-08),
       // and without a running agent the composer's model and option chips stay empty until a restart.
       await api.codeStart(s.id).catch((e) => st.setToast(`The session was made but its agent did not start: ${errorText(e)}`));
@@ -151,7 +171,7 @@ function Dialog() {
         e.preventDefault();
         if (browse) setBrowse(null);
         else close();
-      } else if (e.key === "Enter" && !browse && ready && !(e.target instanceof HTMLSelectElement)) {
+      } else if (e.key === "Enter" && !browse && !cloud && ready && !(e.target instanceof HTMLSelectElement)) {
         e.preventDefault();
         start();
       }
@@ -161,7 +181,7 @@ function Dialog() {
   });
 
   const home = opts?.home ?? browse?.home ?? null;
-  const agents = opts?.agents.filter((a) => a.available) ?? [];
+  const agents = opts?.agents.filter((a) => a.id === "grok-cloud" ? !host && isDesktopApp() : a.available) ?? [];
   const folders = folder && opts && !opts.recent.includes(folder) ? [folder, ...opts.recent] : (opts?.recent ?? []);
   const where = host ? (mesh?.members.find((m) => m.nodeId === host)?.name ?? "that computer") : "this computer";
 
@@ -218,7 +238,12 @@ function Dialog() {
                     <button
                       key={m.nodeId ?? ""}
                       aria-pressed={host === m.nodeId}
-                      onClick={() => setHost(m.nodeId)}
+                      onClick={() => {
+                        if (host === m.nodeId) return;
+                        setAgentTouched(false);
+                        setAgent(null);
+                        setHost(m.nodeId);
+                      }}
                       className={`flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs ${
                         host === m.nodeId
                           ? "border-accent/60 bg-accent/10 text-fg"
@@ -286,7 +311,7 @@ function Dialog() {
                   </>
                 )}
 
-                {roles.length > 0 && (
+                {!cloud && roles.length > 0 && (
                   <>
                     <div className={labelCls}>Role</div>
                     <div className="px-5">
@@ -330,7 +355,32 @@ function Dialog() {
                   </>
                 )}
 
-                <div className={labelCls}>Folder</div>
+                {cloud && (
+                  <div className="mx-5 mt-3 flex flex-col gap-2 rounded-lg border border-border p-3 text-xs">
+                    <p className="text-warn">{grokCloudWarning}</p>
+                    {cloudError && <p className="text-danger" role="alert">{cloudError}</p>}
+                    {!cloudError && !cloudStatus && <p role="status" className="text-muted">Checking connection…</p>}
+                    {cloudReady && cloudConfig && (
+                      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
+                        <dt className="text-muted">Repository</dt><dd className="break-all">{cloudConfig.repo}</dd>
+                        <dt className="text-muted">Starting ref</dt><dd className="break-all">{cloudConfig.startingRef}</dd>
+                        <dt className="text-muted">Model</dt><dd className="break-all">{cloudConfig.model}</dd>
+                        <dt className="text-muted">Target</dt><dd className="break-all">{grokCloudTargetLabel(cloudConfig)}</dd>
+                      </dl>
+                    )}
+                    {cloudStatus && !cloudReady && (
+                      <p className="text-muted">Connect your Grok account and save a repository, starting ref, model, and target before starting a session.</p>
+                    )}
+                    <button type="button" className="self-start text-accent-ink underline underline-offset-2" onClick={() => {
+                      close();
+                      useStore.getState().openSettingsAt("agent:grok-cloud");
+                    }}>
+                      Open Grok Build Cloud settings
+                    </button>
+                  </div>
+                )}
+                <div className={labelCls}>{cloud ? "Local grouping folder" : "Folder"}</div>
+                {cloud && <p className="px-5 pb-1 text-xs text-muted">Grok uses the repository above as its source.</p>}
                 <button className={`${rowCls} text-accent-ink`} onClick={pickFolder}>
                   <FolderPlusIcon size={14} />
                   {folders.length ? "Another folder…" : "Choose a folder…"}

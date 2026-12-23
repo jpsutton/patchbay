@@ -81,7 +81,7 @@ export function ScheduledTaskEditor({
 
   useEffect(() => {
     api.listAgents().then(
-      (list) => setAgents(list.filter((a) => a.available).map((a) => a.id)),
+      (list) => setAgents(list.filter((a) => a.available && a.id !== "grok-cloud").map((a) => a.id)),
       () => setAgents([]),
     );
   }, []);
@@ -128,7 +128,7 @@ export function ScheduledTaskEditor({
           <div>
             <label className={label} htmlFor="sched-agent">Agent</label>
             <select id="sched-agent" className={input} value={draft.agent} onChange={(e) => change({ agent: e.target.value })}>
-              {(agents.length ? agents : (Object.keys(AGENT_LABELS) as AgentId[])).map((a) => (
+              {(agents.length ? agents : (Object.keys(AGENT_LABELS) as AgentId[])).filter((id) => id !== "grok-cloud").map((a) => (
                 <option key={a} value={a}>{AGENT_LABELS[a as AgentId] ?? a}</option>
               ))}
             </select>

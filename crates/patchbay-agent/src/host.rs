@@ -254,6 +254,26 @@ pub trait Host: Send + Sync + 'static {
     /// Whether this host is serving a Patchbay team worker session with restricted tools.
     fn team_worker(&self) -> bool { false }
 
+    /// Whether the host has a fixed, user-configured cloud delegation target.
+    fn cloud_available(&self) -> bool {
+        false
+    }
+
+    /// Human-readable destination for the approval card.
+    fn cloud_destination(&self) -> Option<String> {
+        None
+    }
+
+    /// Delegate to the fixed target. The host must verify job ownership before remote access.
+    async fn cloud_agent(
+        &self,
+        _action: &str,
+        _job: Option<&str>,
+        _prompt: Option<&str>,
+    ) -> anyhow::Result<serde_json::Value> {
+        anyhow::bail!("Cloud delegation is unavailable")
+    }
+
     /// The model a new session starts with.
     fn default_model(&self) -> Option<String> {
         self.models().into_iter().next().map(|m| m.id)

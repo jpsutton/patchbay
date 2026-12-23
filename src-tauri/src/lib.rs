@@ -290,6 +290,11 @@ async fn save_provider(state: &AppState, input: ProviderInput) -> CmdResult<Prov
         (db::ProviderKind::OpenaiResponses, db::AuthMode::ChatgptLogin) => db::AuthMode::ChatgptLogin,
         _ => db::AuthMode::ApiKey,
     };
+    // A caller-chosen id is also a keychain account: only an existing row or a plain token may be used, so it can never
+    // name another secret (the Grok Build Cloud credential, the search key).
+    if let Some(id) = input.id.as_deref() {
+        providers::check_provider_id(&state.db, id)?;
+    }
     let p = Provider {
         id: input.id.unwrap_or_else(new_id),
         name: input.name.trim().to_owned(),
@@ -410,6 +415,10 @@ async fn chatgpt_before_provider_delete(state: &AppState, id: &str) -> CmdResult
 }
 
 async fn delete_provider(state: &AppState, id: String) -> CmdResult<Option<String>> {
+    // The id is a keychain account: only a provider that exists may have its key deleted.
+    if state.db.get_provider(&id)?.is_none() {
+        return Err(CmdError("provider not found".into()));
+    }
     // Refused before anything is changed, so a sign-out never runs for a provider that stays.
     providers::check_no_sessions(&state.db, &id)?;
     // A ChatGPT sign-in ends on this computer first (marker, revoke, local delete); the row goes after.
@@ -1020,6 +1029,22 @@ async fn list_code_sessions(state: &AppState) -> CmdResult<Vec<CodeSession>> {
 }
 
 /// A new Code session in `cwd`, here or, with `host`, on that computer.
+async fn grok_cloud_status(state: &AppState) -> CmdResult<code::grok_cloud::Status> {
+    Ok(code::grok_cloud::status(&state.db)?)
+}
+
+async fn grok_cloud_save(state: &AppState, key: Option<String>, config: code::grok_cloud::Config) -> CmdResult<code::grok_cloud::Status> {
+    Ok(code::grok_cloud::save(&state.db, key, config).await?)
+}
+
+async fn grok_cloud_session(state: &AppState, id: String) -> CmdResult<code::grok_cloud::Config> {
+    Ok(code::grok_cloud::Job::load(&state.db, &id)?.config)
+}
+
+async fn grok_cloud_disconnect(state: &AppState) -> CmdResult<()> {
+    Ok(code::grok_cloud::disconnect(&state.db).await?)
+}
+
 async fn create_code_session(
     state: &AppState,
     cwd: String,
@@ -1170,6 +1195,13 @@ pub(crate) fn create_code_session_inner(
     if code::agents::AgentKind::parse(&agent).is_none() {
         anyhow::bail!("unknown coding agent {agent}");
     }
+    let cloud = if agent == "grok-cloud" {
+        anyhow::ensure!(local_user && run_id.is_none(), "Create Grok Build Cloud sessions from the local desktop");
+        Some(code::grok_cloud::configured(&state.db)
+            .ok_or_else(|| anyhow::anyhow!("Connect Grok Build Cloud and save a repository, ref and model in Settings"))?)
+    } else {
+        None
+    };
     let mode = match permission_mode {
         Some(m) if db::PERMISSION_MODES.contains(&m) => m,
         Some(m) => anyhow::bail!("unknown permission mode {m:?}"),
@@ -1186,6 +1218,9 @@ pub(crate) fn create_code_session_inner(
             state.db.create_code_session_marked(cwd, model_ref, &agent, mode, local_user, chatgpt)?
         }
     };
+    if let Some(config) = cloud {
+        code::grok_cloud::Job::new(s.id.clone(), config).save(&state.db)?;
+    }
     state.session_status.notify_changed();
     Ok(s)
 }
@@ -1591,7 +1626,9 @@ fn on_code_event(state: &AppState, env: code::acp::Envelope) {
         if matches!(env.event, CodeEvent::UserPrompt { .. }) {
             let _ = state.db.mark_code_session_prompted(&env.code_session_id);
         }
-        if matches!(env.event, CodeEvent::UserPrompt { delivery: code::acp::Delivery::Sent, .. }) {
+        if matches!(env.event, CodeEvent::UserPrompt { delivery: code::acp::Delivery::Sent, .. })
+            || matches!(&env.event, CodeEvent::Status { state, .. } if state == "busy")
+        {
             state.code.set_busy(&env.code_session_id, true);
             // pb-20261111-22: a turn is in flight — mark the continuous active set.
             let _ = state.db.set_code_session_active_turn(&env.code_session_id, Some(crate::db::now_ms()));
@@ -4353,7 +4390,17 @@ async fn code_prompt(
         state.mesh.rpc(&host, "code.prompt", params).await?;
         return Ok(());
     }
-    let me = state.mesh.node_id().to_owned();
+    let me = if state.db.get_code_session(&id)?.is_some_and(|s| s.agent == "grok-cloud") {
+        if api::caller() != Some(api::Caller::Desktop) {
+            return Err(CmdError("Send cloud prompts from the local desktop".into()));
+        }
+        if !attachment_ids.is_empty() || !mentions.is_empty() {
+            return Err(CmdError("Grok Build Cloud accepts text only".into()));
+        }
+        code::grok_cloud::runtime::DESKTOP_ORIGIN.to_owned()
+    } else {
+        state.mesh.node_id().to_owned()
+    };
     code_prompt_local(state, id, text, attachment_ids, mentions, me, prompt_id, force).await?;
     Ok(())
 }
@@ -4477,6 +4524,9 @@ async fn code_set_agent_local(state: &AppState, id: &str, agent: &str, model_ref
     }
     if session.agent == agent {
         return Ok(());
+    }
+    if agent == "grok-cloud" || session.agent == "grok-cloud" {
+        anyhow::bail!("Start a new session to switch to or from Grok Build Cloud");
     }
     if state.code.is_busy(id) {
         anyhow::bail!("the agent is working; wait for it to finish, or stop it, before switching agents");

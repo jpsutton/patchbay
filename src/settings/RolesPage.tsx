@@ -116,7 +116,7 @@ export function RolesPage() {
                 onChange={(e) => setDraft({ ...draft, agent: (e.target.value || null) as AgentId | null })}
               >
                 <option value="">No default</option>
-                {(Object.keys(AGENT_LABELS) as AgentId[]).map((id) => (
+                {(Object.keys(AGENT_LABELS) as AgentId[]).filter((id) => id !== "grok-cloud").map((id) => (
                   <option key={id} value={id}>
                     {AGENT_LABELS[id]}
                   </option>

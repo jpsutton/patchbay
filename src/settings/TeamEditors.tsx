@@ -390,7 +390,7 @@ export function TemplatesEditor() {
                 </Field>
                 <Field label="Agent">
                   <select className={input} value={s.agent} disabled={ro} onChange={(e) => setSeat(i, { agent: e.target.value, model: null })}>
-                    {Object.entries(AGENT_LABELS).map(([id, label]) => (
+                    {Object.entries(AGENT_LABELS).filter(([id]) => id !== "grok-cloud").map(([id, label]) => (
                       <option key={id} value={id}>{label}</option>
                     ))}
                   </select>
@@ -443,7 +443,7 @@ export function TemplatesEditor() {
                               setSeat(i, { choices: cur.map((x, cj) => (cj === ci ? { ...x, agent: e.target.value, model: null } : x)) });
                             }}
                           >
-                            {Object.entries(AGENT_LABELS).map(([id, label]) => (
+                            {Object.entries(AGENT_LABELS).filter(([id]) => id !== "grok-cloud").map(([id, label]) => (
                               <option key={id} value={id}>{label}</option>
                             ))}
                           </select>

@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::session::Session;
 
 pub mod ask;
+pub(crate) mod cloud;
 pub mod fs;
 pub mod misc;
 pub mod notebook;
