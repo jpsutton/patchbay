@@ -10360,9 +10360,9 @@ async fn a_role_applied_from_another_computer_names_the_session_on_its_host() {
 
     crate::roles::apply_session_role(&a.state, s.id.clone(), role.id.clone(), None).await.map_err(|e| e.0).unwrap();
     let row = |n: &Node| n.state.db.get_code_session(&s.id).unwrap().unwrap();
-    let title = row(&a).title;
-    assert!(title.starts_with("Steward: proj - "), "{title}");
-    assert_eq!((row(&b).title, row(&b).title_manual), (title.clone(), true), "on the host as soon as the prompt was taken");
+    let title = row(&b).title;
+    assert!(title.starts_with("Steward: proj - ") && row(&b).title_manual, "on the host as soon as the prompt was taken: {title}");
+    until("the title syncs back to A", 10, || row(&a).title == title).await;
     assert!(b.events.lock().unwrap().iter().any(|(n, _)| n == "mesh://changed"), "the host's windows are told");
 
     // Still so on both once everything has synced: the label is written before the title, so it is not proof alone.
@@ -10376,6 +10376,115 @@ async fn a_role_applied_from_another_computer_names_the_session_on_its_host() {
     b.state.mesh.rpc(a.state.mesh.node_id(), "code.role_title", json!({ "id": s.id, "title": "x" })).await.expect_err("A does not host it");
     a.state.mesh.rpc(b.state.mesh.node_id(), "code.role_title", json!({ "id": s.id, "title": "x" })).await.unwrap();
     assert_eq!(row(&b).title, title);
+}
+
+/// A computer from before `code.role_title`: it refuses that call and answers every other one.
+struct NoRoleTitle(MeshRpc);
+
+#[async_trait::async_trait]
+impl mesh::node::RpcHandler for NoRoleTitle {
+    async fn call(&self, from: String, method: String, params: Value) -> anyhow::Result<Value> {
+        if method == "code.role_title" {
+            anyhow::bail!("unknown method {method}");
+        }
+        self.0.call(from, method, params).await
+    }
+    fn synced(&self, applied: &mesh::sync::Applied) {
+        self.0.synced(applied)
+    }
+}
+
+/// Wait until each computer has everything the other wrote about session `id` so far: changes arrive in the order
+/// they were written, so a marker written now is the last of them.
+async fn settled(a: &Node, b: &Node, id: &str) {
+    for (from, to, pinned) in [(a, b, true), (b, a, false)] {
+        from.state.db.set_code_session_pinned(id, pinned).unwrap();
+        until("the marker syncs", 10, || to.state.db.get_code_session(id).unwrap().is_some_and(|s| s.pinned == pinned)).await;
+    }
+}
+
+/// pb-20261224-35: a host that refuses `code.role_title` names the session from the prompt. That title is not pinned
+/// on either computer, so the agent's own title still replaces it. Repeated, because the fault it guards against
+/// depends on which computer wrote last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_that_refuses_the_role_title_leaves_no_pinned_prompt_title() {
+    let (a, b) = (node("alpha-role-title-old"), node("bravo-role-title-old"));
+    link(&a, &b).await;
+    b.state.mesh.set_handler(Arc::new(NoRoleTitle(MeshRpc { state: b.state.clone() })));
+    let proj = b.dir.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let role = a.state.db.save_library_role(None, "Steward", "You are the steward", false, None, None).unwrap();
+    for round in 0..8 {
+        let id = b.state.db.create_code_session(&proj.to_string_lossy(), None, "grok", "default").unwrap().id;
+        crate::teams::start_agent(&b.state, &id).await.unwrap();
+        until("the session reaches A", 10, || a.state.db.get_code_session(&id).unwrap().is_some()).await;
+        crate::roles::apply_session_role(&a.state, id.clone(), role.id.clone(), None).await.map_err(|e| e.0).unwrap();
+        settled(&a, &b, &id).await;
+        let named = |n: &Node| n.state.db.get_code_session(&id).unwrap().map(|s| (s.title, s.title_manual)).unwrap();
+        for n in [&a, &b] {
+            assert_eq!(named(n), ("You are the steward".into(), false), "round {round}");
+        }
+        emit(&b, &id, code::acp::CodeEvent::Update { update: json!({ "sessionUpdate": "session_info_update", "title": "Agent title" }) });
+        settled(&a, &b, &id).await;
+        for n in [&a, &b] {
+            assert_eq!(named(n), ("Agent title".into(), false), "round {round}");
+        }
+    }
+}
+
+/// pb-20261224-35: a role applied from a phone keeps a name the session already has, typed or automatic, and one a
+/// person types while the message is on its way to the session's computer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_applied_from_a_phone_keeps_a_title_the_session_has() {
+    let (a, b) = (node("alpha-role-phone-title"), node("bravo-role-phone-title"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let full = online_remote(&a, "full-title").await;
+    let pid = full.client.node_id();
+    until("B holds the phone's record", 10, || members::get(&b.state.db, &pid).unwrap().is_some()).await;
+    let role = a.state.db.save_library_role(None, "Plain", "plain text", false, None, None).unwrap();
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let make = || async {
+        let new = json!({ "host": bn, "cwd": proj.to_string_lossy(), "agent": "grok" });
+        let made = full.client.rpc("remote.create_code_session", new).await.unwrap();
+        let id = made["id"].as_str().unwrap().to_owned();
+        crate::teams::start_agent(&b.state, &id).await.unwrap();
+        until("the session reaches A", 10, || a.state.db.get_code_session(&id).unwrap().is_some()).await;
+        id
+    };
+    let apply = |id: &str| full.client.rpc("remote.apply_session_role", json!({ "id": id, "roleId": role.id }));
+    let named = |n: &Node, id: &str| n.state.db.get_code_session(id).unwrap().map(|s| (s.title, s.title_manual)).unwrap();
+
+    // Before the role is applied.
+    for (title, manual) in [("my steward", true), ("Fix the login bug", false)] {
+        let id = make().await;
+        a.state.db.set_code_session_title(&id, title, manual).unwrap();
+        settled(&a, &b, &id).await;
+        apply(&id).await.unwrap();
+        settled(&a, &b, &id).await;
+        for n in [&a, &b] {
+            assert_eq!(named(n, &id), (title.to_owned(), manual));
+        }
+    }
+
+    // While the session's computer is taking the message.
+    let id = make().await;
+    let (reached, release) = crate::hold_next_in("prompt", &b.state.data_dir);
+    let typing = async {
+        tokio::time::timeout(Duration::from_secs(20), reached.notified()).await.expect("the message reached B");
+        // B has named the session from the message. Typing once A has that name makes the typed one the newer write;
+        // typed in the same millisecond, either could win the sync.
+        until("the automatic title reaches A", 10, || named(&a, &id).0 == "plain text").await;
+        a.state.db.set_code_session_title(&id, "typed meanwhile", true).unwrap();
+        release.notify_one();
+    };
+    let (applied, ()) = tokio::join!(apply(&id), typing);
+    applied.unwrap();
+    settled(&a, &b, &id).await;
+    for n in [&a, &b] {
+        assert_eq!(named(n, &id), ("typed meanwhile".into(), true));
+    }
 }
 
 /// pb-20261224-35: a role restart dates a role title again, and copies any other title as typed or automatic.

@@ -199,13 +199,16 @@ async fn apply_role(state: &AppState, id: &str, role: &LibraryRole, takes_over: 
     state.db.set_code_session_role(id, Some(&role.id))?;
     if let Some(s) = to_name {
         let title = new_role_title(state, role, &s.cwd);
-        set_role_title(state, id, &title).await?;
-        // The title also syncs to the session's host, but the prompt below can get there first, and the host would
-        // then name the session from the prompt. A host too old to know the call still gets the synced title.
-        if let Some(host) = s.host_node.filter(|h| h != state.mesh.node_id())
-            && let Err(e) = state.mesh.rpc(&host, "code.role_title", serde_json::json!({ "id": id, "title": title })).await
-        {
-            tracing::warn!("role title: {e:#}");
+        match s.host_node.filter(|h| h != state.mesh.node_id()) {
+            None => set_role_title(state, id, &title).await?,
+            // Only the host writes the title, before it takes the prompt, and the title syncs back here. Written here
+            // as well, a host that refuses the call (one too old to know it) would name the session from the prompt
+            // with a newer clock, and our pin would stay on that title. Without the call the title stays automatic.
+            Some(host) => {
+                if let Err(e) = state.mesh.rpc(&host, "code.role_title", serde_json::json!({ "id": id, "title": title })).await {
+                    tracing::warn!("role title: {e:#}");
+                }
+            }
         }
     }
     crate::code_prompt(state, id.to_owned(), role_text(id, role, predecessor.as_ref()), Vec::new(), None, None, None)
