@@ -1475,7 +1475,17 @@ export function install() {
           Object.assign(m, { modelId: i.modelId, displayName: i.displayName || m.displayName, vision: i.vision ?? m.vision, contextWindow: i.contextWindow !== undefined ? i.contextWindow : m.contextWindow, params: i.params ?? m.params });
           return m;
         }
-        case "delete_model": db.models = db.models.filter((m) => m.id !== a.id); return null;
+        case "model_session_usage": {
+          const on = db.code.filter((s) => s.modelRef === a.id && (s.agent === "patchbay" || s.agent === "grok"));
+          return { total: on.length, archived: on.filter((s) => s.archivedAt).length };
+        }
+        case "delete_model": {
+          const on = db.code.filter((s) => s.modelRef === a.id && (s.agent === "patchbay" || s.agent === "grok"));
+          if (on.length && !db.models.some((m) => m.id === a.replacementId && m.id !== a.id)) throw "Pick another model to move to first.";
+          for (const s of on) s.modelRef = a.replacementId as string;
+          db.models = db.models.filter((m) => m.id !== a.id);
+          return null;
+        }
         case "get_preferences": return { ...JSON.parse(db.settings.preferences ?? "{}"), backend: "app" };
         case "set_preferences": {
           const p = a.prefs as {
