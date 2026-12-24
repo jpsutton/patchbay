@@ -144,7 +144,7 @@ pub enum Class {
     ReadSession,
     /// Changes one session (prompt, stop, rewind, ...).
     DriveSession,
-    /// Raises what an agent may do (approval mode, agent, sign-in).
+    /// Raises what an agent may do (approval mode, agent, sign-in), and the role library: full access only.
     Privileged,
     /// Makes a new Code session, in a folder named by the call.
     Create,
@@ -218,6 +218,7 @@ pub fn class_of(method: &str) -> Option<Class> {
         "remote.create_conversation" => NewChat,
         "remote.attach_put" => Upload,
         "remote.admit" | "remote.reject" => Approve,
+        "remote.list_library_roles" | "remote.set_session_role" | "remote.apply_session_role" => Privileged,
         "remote.messages" | "remote.switch_branch" | "remote.update_conversation" | "remote.chat_send"
         | "remote.chat_regenerate" | "remote.chat_cancel" | "remote.streams" => Chat,
         _ => return None,
