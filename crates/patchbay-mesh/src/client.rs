@@ -42,6 +42,7 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(8);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const STAGGER: Duration = Duration::from_millis(250);
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
+const MEMBER_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 /// How long an RPC waits for a gateway before failing.
 const CONNECT_WAIT: Duration = Duration::from_secs(20);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
@@ -820,8 +821,11 @@ impl Inner {
     async fn race(self: Arc<Self>) -> Result<Established> {
         let cands = self.candidates();
         if cands.is_empty() {
+            tracing::info!("remote: dial race failed: no known address for any computer");
             bail!("no known address for any computer in the mesh");
         }
+        let addresses = cands.len();
+        let computers = cands.iter().map(|(node, _)| node).collect::<BTreeSet<_>>().len();
         let won = CancellationToken::new();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut tasks = tokio::task::JoinSet::new();
@@ -847,7 +851,11 @@ impl Inner {
                 r = rx.recv() => match r {
                     Some(Ok(e)) => break Ok(e),
                     Some(Err(e)) => errors.push(e),
-                    None => break Err(anyhow!("no computer in the mesh answered ({})", errors.join("; "))),
+                    None => {
+                        // Counts only: the errors name every address tried. They show in the status.
+                        tracing::info!("remote: dial race failed: tried {addresses} address(es) of {computers} computer(s)");
+                        break Err(anyhow!("no computer in the mesh answered ({})", errors.join("; ")));
+                    }
                 },
             }
         };
@@ -981,14 +989,14 @@ impl Inner {
         tracing::info!("remote: connected to {name} at {url}{}", if resumed { " (resumed)" } else { "" });
         self.connected.send_replace(true);
         self.emit_status();
-        tokio::spawn(self.clone().after_connect());
+        let refresh_requested = Notify::new();
 
         let mut last_seen = Instant::now();
         let mut probe_until: Option<Instant> = None;
         let interval = |fg: bool| Duration::from_secs(if fg { 15 } else { 60 });
         let mut ping = tokio::time::interval(interval(true));
         let mut fg = true;
-        let res: Result<()> = async {
+        let session = async {
             loop {
                 let now_fg = self.st.lock().unwrap().foreground;
                 if now_fg != fg {
@@ -1008,7 +1016,12 @@ impl Inner {
                         last_seen = Instant::now();
                         probe_until = None;
                         match m {
-                            Msg::Event { name: ev, payload } => self.on_event(&ev, payload),
+                            Msg::Event { name: ev, payload } => {
+                                if ev == remote::EV_INDEX {
+                                    refresh_requested.notify_one();
+                                }
+                                self.on_event(&ev, payload);
+                            }
                             Msg::RpcResult { id, ok, err } => {
                                 if let Some(w) = self.st.lock().unwrap().waiters.remove(&id) {
                                     let _ = w.send(match err { Some(e) => Err(e), None => Ok(ok.unwrap_or(Value::Null)) });
@@ -1057,8 +1070,24 @@ impl Inner {
                     _ = probe_wait => bail!("{name} didn't answer after the network changed"),
                 }
             }
-        }
-        .await;
+        };
+        let refresh = async {
+            self.clone().after_connect().await;
+            loop {
+                if let Err(e) = self.clone().refresh_members().await {
+                    tracing::debug!("remote: member list: {e:#}");
+                }
+                // Notify holds one request through the RPC and cooldown. Consume it after
+                // sleeping so a burst during the cooldown produces one trailing refresh.
+                tokio::time::sleep(MEMBER_REFRESH_INTERVAL).await;
+                refresh_requested.notified().await;
+            }
+        };
+        // Drive the RPCs alongside the message loop and drop the refresh future at disconnect.
+        let res: Result<()> = tokio::select! {
+            res = session => res,
+            _ = refresh => unreachable!(),
+        };
         let waiters: Vec<_> = {
             let mut st = self.st.lock().unwrap();
             if st.conn.as_ref().is_some_and(|c| c.gateway == gateway) {
@@ -1068,6 +1097,8 @@ impl Inner {
             st.error = res.as_ref().err().map(|e| format!("{e:#}"));
             // The next gateway lists what waits when we connect to it.
             st.join_requests.clear();
+            // after_connect empties these when its call fails, but it was dropped with the connection.
+            st.pending.clear();
             st.waiters.drain().map(|(_, w)| w).collect()
         };
         for w in waiters {
@@ -1159,7 +1190,7 @@ impl Inner {
         }
     }
 
-    /// Resubscribe from the last points, then refresh the member list.
+    /// Resubscribe from the last points.
     async fn after_connect(self: Arc<Self>) {
         let topics: Vec<(String, Option<Point>)> = {
             let mut st = self.st.lock().unwrap();
@@ -1191,9 +1222,6 @@ impl Inner {
                 tracing::debug!("remote: resubscribe: {e:#}");
                 self.st.lock().unwrap().pending.clear();
             }
-        }
-        if let Err(e) = self.refresh_members().await {
-            tracing::debug!("remote: member list: {e:#}");
         }
     }
 
@@ -1249,6 +1277,87 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn index_events_coalesce_into_a_trailing_member_refresh() {
+        async fn next_rpc(sec: &mut Secure, link: &mut Link, expected: &str) -> u64 {
+            loop {
+                match recv(sec, link).await.unwrap().unwrap() {
+                    Msg::Ping { t } => send(sec, link, &Msg::Pong { t }).unwrap(),
+                    Msg::Rpc { id, method, .. } => {
+                        assert_eq!(method, expected);
+                        return id;
+                    }
+                    other => panic!("unexpected message: {other:?}"),
+                }
+            }
+        }
+
+        let dir = crate::test_dir::TestDir::new("client-refresh");
+        let refreshed = Arc::new(Notify::new());
+        let sink = {
+            let refreshed = refreshed.clone();
+            Arc::new(move |name: &str, _| {
+                if name == EV_MEMBERS {
+                    refreshed.notify_one();
+                }
+            })
+        };
+        let client = RemoteClient::new(dir.to_path_buf(), Arc::new(crate::keys::MemKeyStore::default()), sink).unwrap();
+        let (mut phone, mut gateway) = Link::pair();
+        let (a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let (sec, peer) = tokio::join!(
+            handshake::initiate(&mut phone, "test mesh", &a.noise_private),
+            handshake::respond(&mut gateway, "test mesh", &b.noise_private),
+        );
+        let mut peer = peer.unwrap();
+        let session = tokio::spawn(client.0.clone().run_session(Established {
+            sec: sec.unwrap(),
+            link: phone,
+            gateway: "a".into(),
+            name: "A".into(),
+            url: "ws://a".into(),
+            resumed: false,
+        }));
+        let check = async {
+            let id = next_rpc(&mut peer, &mut gateway, "remote.subscribe").await;
+            send(&mut peer, &gateway, &Msg::RpcResult { id, ok: Some(json!({"results": []})), err: None }).unwrap();
+            let id = next_rpc(&mut peer, &mut gateway, "remote.members").await;
+            let index = Msg::Event { name: remote::EV_INDEX.into(), payload: Value::Null };
+            // Leave the initial refresh in flight and send a burst. A ping confirms the event loop
+            // is still responsive and has processed the whole burst before we answer the refresh.
+            for _ in 0..32 {
+                send(&mut peer, &gateway, &index).unwrap();
+            }
+            send(&mut peer, &gateway, &Msg::Ping { t: 42 }).unwrap();
+            loop {
+                match recv(&mut peer, &mut gateway).await.unwrap().unwrap() {
+                    // The phone's own first ping may only arrive now.
+                    Msg::Ping { t } => send(&mut peer, &gateway, &Msg::Pong { t }).unwrap(),
+                    Msg::Pong { t } => {
+                        assert_eq!(t, 42);
+                        break;
+                    }
+                    other => panic!("unexpected message: {other:?}"),
+                }
+            }
+
+            let replied_at = tokio::time::Instant::now();
+            send(&mut peer, &gateway, &Msg::RpcResult { id, ok: Some(Value::Null), err: None }).unwrap();
+            refreshed.notified().await;
+            // A final event inside the cooldown must be carried through it with the burst.
+            send(&mut peer, &gateway, &index).unwrap();
+            let id = tokio::time::timeout(MEMBER_REFRESH_INTERVAL + Duration::from_secs(3), next_rpc(&mut peer, &mut gateway, "remote.members"))
+                .await
+                .expect("the trailing member refresh never arrived");
+            assert!(replied_at.elapsed() >= MEMBER_REFRESH_INTERVAL);
+            send(&mut peer, &gateway, &Msg::RpcResult { id, ok: Some(Value::Null), err: None }).unwrap();
+            assert!(tokio::time::timeout(MEMBER_REFRESH_INTERVAL + Duration::from_millis(250), recv(&mut peer, &mut gateway)).await.is_err());
+        };
+        tokio::time::timeout(Duration::from_secs(12), check).await.unwrap();
+        drop(gateway);
+        session.await.unwrap();
+    }
 
     /// A keystore that will not let go of the mesh key: leaving says so in the status (pb-20261204-10).
     #[derive(Default)]

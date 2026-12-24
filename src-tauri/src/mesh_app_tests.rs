@@ -8548,6 +8548,10 @@ async fn legacy_gateway_refuses_a_phone_that_the_current_build_takes(a: &Node, b
     if unknown_first {
         forget_member_for_test(b, pid);
     }
+    until("the phone sees B as a relay", 10, || {
+        p.client.status()["members"].as_array().unwrap().iter().any(|m| m["nodeId"] == bn && m["state"] == "relay")
+    })
+    .await;
     a.state.mesh.stop();
     // B serves the phone while its own member list shows it attached directly. The bound follows the phone's retry
     // schedule, not a sleep: each failed round backs off up to 30 s and one attempt may spend ~33 s (8 s dial, 15 s
@@ -8598,6 +8602,40 @@ async fn a_legacy_computer_refuses_a_v3_scoped_phone_before_storing_its_record()
     let (p, pid) = scoped_phone(&a, "own", "own-phone").await;
     until("B knows the scoped record", 30, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
     legacy_gateway_refuses_a_phone_that_the_current_build_takes(&a, &b, &p, &pid, "scoped", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phone_switches_to_a_computer_that_joined_after_its_initial_refresh() {
+    let (a, b) = (node("alpha-late"), node("bravo-late"));
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("A's listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let p = phone();
+    let pid = join_remote(&a, &p, "pocket").await;
+    a.state.mesh.approve(&pid).await.unwrap();
+    // Admission also emits EV_MEMBERS. Wait for the separate refresh on the established session.
+    until("the phone's initial member refresh", 10, || {
+        p.count(|name, _| name == patchbay_mesh::client::EV_MEMBERS) >= 2
+    })
+    .await;
+
+    b.state.mesh.start();
+    until("B's listener", 5, || b.state.mesh.bound_port().is_some()).await;
+    let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
+    b.state.mesh.join(&url, PASS, "b").unwrap();
+    let bn = b.state.mesh.node_id().to_owned();
+    until("B's join request", 10, || {
+        a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == bn)
+    })
+    .await;
+    a.state.mesh.approve(&bn).await.unwrap();
+    until("the phone learns B from A", 10, || {
+        let status = p.client.status();
+        status["gateway"] == a.state.mesh.node_id()
+            && status["members"].as_array().unwrap().iter().any(|m| m["nodeId"] == bn && m["state"] == "relay")
+    })
+    .await;
+    a.state.mesh.stop();
+    until("the phone switches to B", PHONE_GATEWAY_SWITCH_SAFETY_NET, || p.client.status()["gateway"] == bn).await;
 }
 
 /// pb-20261204-25: a deleted creator leaves `created_by` dangling. The depth walk must not read that as the
