@@ -86,6 +86,14 @@ pub(crate) fn scope_of(db: &crate::db::Db, from: &str) -> Result<Scope> {
     Scope::from_record(rec.scope.as_deref()).map_err(|e| anyhow!("this device has a limit this Patchbay can't read ({e})"))
 }
 
+/// Refuse unless `from` is a phone with full access now: not an observer, and no limit on its record.
+pub(crate) fn require_full_access(db: &crate::db::Db, from: &str) -> Result<()> {
+    if is_restricted(db, from) || scope_of(db, from)? != Scope::All {
+        bail!("this needs a phone with full access");
+    }
+    Ok(())
+}
+
 /// The owner key a phone's creations carry (`phone:<node_id>`): see [`Principal::owner_key`].
 pub(crate) fn owner_key(phone: &str) -> String {
     Principal::Phone { node_id: phone.to_owned() }.owner_key()
@@ -581,7 +589,11 @@ pub(crate) async fn call(state: &AppState, from: &str, method: &str, p: &Value) 
             Value::Null
         }
         "remote.apply_session_role" => {
-            let takes_over = p["takesOver"].as_str().map(str::to_owned);
+            let takes_over = match &p["takesOver"] {
+                Value::Null => None,
+                Value::String(t) => Some(t.clone()),
+                _ => bail!("takesOver must be text"),
+            };
             crate::roles::apply_session_role_for_phone(state, from, s("id")?, s("roleId")?, takes_over).await?;
             Value::Null
         }

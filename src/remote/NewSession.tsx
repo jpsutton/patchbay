@@ -168,7 +168,7 @@ export function NewSessionSheet({
       // A new session is an explicit start: opening a stopped session starts nothing (pb-20261117-08),
       // and without a running agent the composer's model and option chips stay empty until a restart.
       await api.codeStart(s.id).catch((e) => st.setToast(`The session was made but its agent did not start: ${errorText(e)}`));
-      // The session exists either way; a failed first message leaves it with its role.
+      // The session exists either way; a failed first message leaves it without its role.
       if (role) {
         await api
           .applySessionRole(s.id, role.id, takeoverArg(role, takesOver))
