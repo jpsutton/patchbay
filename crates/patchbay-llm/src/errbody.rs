@@ -82,7 +82,7 @@ pub mod testing {
 const KNOWN: &[&str] = &[
     // OpenAI-compatible
     "invalid_api_key", "rate_limit_exceeded", "rate_limit", "model_not_found",
-    "context_length_exceeded", "server_error", "billing_not_active",
+    "context_length_exceeded", "server_error",
     "invalid_organization", "engine_overloaded", "access_terminated", "invalid_authentication", "unsupported_country_region_territory",
     "subscription_sharing_usage_limit_exceeded", "misalignment_policy_violation", "service_unavailable_error", "server_is_overloaded",
     "previous_response_not_found",
@@ -187,27 +187,35 @@ pub(crate) enum SpentLimit {
     OpenCode,
 }
 
-/// OpenAI's codes: `error.code`, and `insufficient_quota` in `error.type` too.
+/// OpenAI-compatible billing and quota codes.
 const OPENAI_SPENT: &[&str] = &[
     "insufficient_quota", "credit_balance_exhausted", "organization_spend_limit_exceeded", "project_spend_limit_exceeded",
-    "api_key_spend_limit_exceeded", "organization_usage_limit_exceeded",
+    "api_key_spend_limit_exceeded", "organization_usage_limit_exceeded", "billing_not_active", "billing_error",
 ];
 /// OpenCode's `error.type`.
 const OPENCODE_SPENT: &[&str] = &["FreeUsageLimitError", "GoUsageLimitError", "BudgetLimitError", "FreeLimitGoActiveError"];
 /// Anthropic's `error.details.error_code`; its `error.type` is the ordinary `rate_limit_error`.
 const ANTHROPIC_SPENT: &str = "enforced_spend_limit_reached";
 
-/// The spent limit the body of a 429 names in its own code or type field, by exact equality. The
-/// message is never read.
+/// The spent limit named by a 429. Only whole code or type strings count.
 pub(crate) fn spent_limit(body: &str) -> Option<SpentLimit> {
     let v: Value = serde_json::from_str(body).ok()?;
-    let e = v.get("error").filter(|e| e.is_object()).unwrap_or(&v);
-    let named = |list: &[&str]| ["code", "type"].iter().filter_map(|k| e.get(k)?.as_str()).any(|s| list.contains(&s));
-    if named(OPENAI_SPENT) || e.pointer("/details/error_code").and_then(Value::as_str) == Some(ANTHROPIC_SPENT) {
-        Some(SpentLimit::Billing)
-    } else {
-        named(OPENCODE_SPENT).then_some(SpentLimit::OpenCode)
-    }
+    let entries = v.as_array().map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(&v));
+    entries.iter().find_map(|entry| {
+        let error = entry.get("error");
+        let e = error.filter(|e| e.is_object()).unwrap_or(entry);
+        let detail_code = entry.pointer("/detail/code").and_then(Value::as_str);
+        let mut names = ["code", "type"].into_iter().filter_map(|k| e.get(k)?.as_str()).chain(detail_code);
+        let billing = names.clone().chain(error.and_then(Value::as_str))
+            .any(|name| OPENAI_SPENT.iter().any(|code| code.eq_ignore_ascii_case(name)));
+        if billing || e.get("type").and_then(Value::as_str) == Some("CreditsError")
+            || e.pointer("/details/error_code").and_then(Value::as_str) == Some(ANTHROPIC_SPENT)
+        {
+            Some(SpentLimit::Billing)
+        } else {
+            names.any(|name| OPENCODE_SPENT.contains(&name)).then_some(SpentLimit::OpenCode)
+        }
+    })
 }
 
 /// The code, type and status an error object (or a whole response body) names.
