@@ -102,8 +102,9 @@ pub fn may_poll(key: &str, now: i64) -> bool {
 }
 
 /// Ask the billing endpoint under `base_url` (a Grok provider's, `https://cli-chat-proxy.grok.com/v1`)
-/// with the login in Grok home `home`.
+/// with the login in Grok home `home`. Any other host is refused before the login is read.
 pub async fn fetch(home: Option<&str>, base_url: &str) -> Result<GrokPlan> {
+    crate::providers::check_sign_in_host(crate::providers::Auth::GrokLogin, base_url)?;
     let creds = crate::grok_auth::credentials(home).await?;
     let dir = crate::grok_auth::resolve_dir(home)?;
     let (account, team) = crate::grok_auth::account(&dir);
@@ -117,7 +118,8 @@ pub async fn fetch(home: Option<&str>, base_url: &str) -> Result<GrokPlan> {
     Ok(GrokPlan { account, name: Some(name), limits })
 }
 
-/// The billing document under `base_url`, asked with the login `creds`.
+/// The billing document under `base_url`, asked with the login `creds`: past `fetch`'s host check (a test points it
+/// at a loopback server).
 async fn billing(base_url: &str, creds: &crate::grok_auth::Credentials) -> Result<Value> {
     let url = format!("{}/billing?format=credits", base_url.trim_end_matches('/'));
     // No redirects: the login token and Grok headers would follow a 3xx (pb-20261124-01).
@@ -156,6 +158,20 @@ mod tests {
             assert!(billing(&base, &creds).await.is_err(), "{status}");
             assert_eq!((first.load(Ordering::SeqCst), second.load(Ordering::SeqCst)), (1, 0), "{status}: followed");
         }
+    }
+
+    /// Usage is not asked for at a base URL outside Grok's own host: refused before the login is read (there is none
+    /// here, and the error is not about that), with nothing sent.
+    #[tokio::test]
+    async fn billing_is_refused_for_another_host_before_the_login_is_read() {
+        use std::sync::atomic::Ordering;
+        let dir = crate::test_support::TestDir::new("pb", "grok-billing-host");
+        let (base, first, _) = crate::test_support::redirect_trap(302).await;
+        for bad in [base.as_str(), "https://proxy.example/v1"] {
+            let e = fetch(dir.join("no-login").to_str(), bad).await.unwrap_err().to_string();
+            assert!(e.starts_with("A Grok sign-in may only be used with https://cli-chat-proxy.grok.com;"), "{bad}: {e}");
+        }
+        assert_eq!(first.load(Ordering::SeqCst), 0, "nothing is sent");
     }
 
     /// A server that echoes the login token in its error body never shows it in the error, which

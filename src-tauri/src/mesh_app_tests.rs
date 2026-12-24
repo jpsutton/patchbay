@@ -3871,9 +3871,9 @@ async fn live_plan_reports_go_through_the_sender_gate() {
 /// Cursor / Antigravity account ids that may leave this machine: a numeric or string user id, a JWT
 /// `sub`, an email, or the last-resort `token:<fingerprint>`.
 const PORTABLE_PROVIDER_IDS: [&str; 7] =
-    ["42", "1234567890", "user_01HXYZ", "a@b.c", "me@example.com", "auth0|65f1", "token:eyJhbGciOiJSUzI1"];
+    ["42", "1234567890", "user_01HXYZ", "a@b.c", "me@example.com", "auth0|65f1", "token:0123456789ab"];
 
-const NON_PORTABLE_PROVIDER_IDS: [&str; 16] = [
+const NON_PORTABLE_PROVIDER_IDS: [&str; 19] = [
     "",
     " ",
     ".",
@@ -3885,6 +3885,10 @@ const NON_PORTABLE_PROVIDER_IDS: [&str; 16] = [
     "a b",
     "token:",
     "token:a:b",
+    // Not the hash form.
+    "token:older-form-00001",
+    "token:older-form-1",
+    "token:0123456789abcdef",
     "x/y",
     r"C:\x",
     "u\n",
@@ -3937,6 +3941,97 @@ async fn cursor_reports_go_through_the_sender_gate() {
     adopt_cursor_plan(&a.state, cursor_report("42", 40.0), true);
     until("B has the control", 10, || b.state.code.cursor_plan.latest().is_some_and(|l| l.account_id == "42")).await;
     assert_eq!(b.state.code.cursor_plan.latest().unwrap().account_id, "42", "the UNC-shaped id never reached B");
+}
+
+const HASH_TOKEN_ID: &str = "token:0123456789ab";
+const OLD_TOKEN_ID: &str = "token:older-form-00001";
+
+fn antigravity_report(account: &str) -> code::antigravity_plan::AntigravityPlanLimits {
+    code::antigravity_plan::AntigravityPlanLimits::unavailable(account.into(), None, "n/a".into(), code::antigravity_plan::now())
+}
+
+/// A node with one session of `agent`, and a phone that asks for that session's plan usage.
+async fn node_with_plan_session(name: &str, agent: &str) -> (Node, Phone, String) {
+    let a = node(name);
+    let session = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, agent, "default").unwrap();
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let p = online_remote(&a, "pocket").await;
+    (a, p, session.id)
+}
+
+/// A report saved under a `token:` id that is not the hash form is dropped at startup, and the setting no longer
+/// holds it. A hash id is kept.
+async fn old_token_id_is_dropped_at_startup(agent: &str, key: &str, report: impl Fn(&str) -> Value) {
+    let (a, p, session) = node_with_plan_session(&format!("alpha-{agent}-old-id"), agent).await;
+    let pid = p.client.node_id();
+    let restart = || AppState::new(a.state.db.clone(), a.dir.to_path_buf(), a.state.mesh.clone(), Arc::new(|_: &str, _: Value| {}));
+    let save = |id: &str| a.state.db.set_setting(key, &report(id).to_string()).unwrap();
+
+    save(HASH_TOKEN_ID);
+    let kept = restart();
+    let v = crate::gateway::call(&kept, &pid, "remote.session_plan_usage", &json!({ "id": session })).await.unwrap();
+    assert_eq!(v["limits"]["accountId"], HASH_TOKEN_ID, "{v}");
+
+    save(OLD_TOKEN_ID);
+    let dropped = restart();
+    let v = crate::gateway::call(&dropped, &pid, "remote.session_plan_usage", &json!({ "id": session })).await.unwrap();
+    assert_eq!(v, json!({ "kind": agent, "limits": null }), "unknown, not a report");
+    let saved = a.state.db.get_setting(key).unwrap().unwrap_or_default();
+    assert!(!saved.contains("token:"), "{saved}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_cursor_token_id_is_dropped_at_startup() {
+    old_token_id_is_dropped_at_startup("cursor", crate::CURSOR_PLAN_KEY, |id| json!(cursor_report(id, 55.0))).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_antigravity_token_id_is_dropped_at_startup() {
+    old_token_id_is_dropped_at_startup("antigravity", crate::ANTIGRAVITY_PLAN_KEY, |id| json!(antigravity_report(id))).await;
+}
+
+/// The same id from another computer, or seen here, is not taken, saved or shown. A hash id is, either way.
+/// `keys`: the setting, the mesh event and the window event. `seen_here` adopts a report made on this computer.
+async fn old_token_id_is_not_adopted(
+    agent: &str,
+    keys: [&str; 3],
+    report: impl Fn(&str) -> Value,
+    seen_here: impl Fn(&AppState, &str),
+) {
+    let [setting, mesh_event, window_event] = keys;
+    let from_peer = |state: &AppState, id: &str| {
+        let payload = json!({ "accountId": id, "limits": report(id) });
+        mesh::RpcHandler::event(&MeshRpc { state: state.clone() }, "a-member", mesh_event, &payload);
+    };
+    let ways: [(&str, &dyn Fn(&AppState, &str)); 2] = [("peer", &from_peer), ("here", &seen_here)];
+    for (way, take) in ways {
+        let (a, p, session) = node_with_plan_session(&format!("alpha-{agent}-old-{way}"), agent).await;
+        let pid = p.client.node_id();
+        take(&a.state, OLD_TOKEN_ID);
+        let v = gw(&a, &pid, "remote.session_plan_usage", json!({ "id": session })).await.unwrap();
+        assert_eq!(v, json!({ "kind": agent, "limits": null }), "{way}");
+        assert!(a.state.db.get_setting(setting).unwrap().is_none(), "{way}: nothing saved");
+        assert!(!a.events.lock().unwrap().iter().any(|(n, _)| n == window_event), "{way}: no window is told");
+        // Not vacuous: a hash id that comes the same way is taken.
+        take(&a.state, HASH_TOKEN_ID);
+        let v = gw(&a, &pid, "remote.session_plan_usage", json!({ "id": session })).await.unwrap();
+        assert_eq!(v["limits"]["accountId"], HASH_TOKEN_ID, "{way}: {v}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_cursor_token_id_is_not_adopted() {
+    let keys = [crate::CURSOR_PLAN_KEY, MESH_CURSOR_PLAN_EVENT, crate::CURSOR_PLAN_EVENT];
+    let seen_here = |state: &AppState, id: &str| adopt_cursor_plan(state, cursor_report(id, 55.0), true);
+    old_token_id_is_not_adopted("cursor", keys, |id| json!(cursor_report(id, 55.0)), seen_here).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_antigravity_token_id_is_not_adopted() {
+    let keys = [crate::ANTIGRAVITY_PLAN_KEY, MESH_ANTIGRAVITY_PLAN_EVENT, crate::ANTIGRAVITY_PLAN_EVENT];
+    let seen_here = |state: &AppState, id: &str| adopt_antigravity_plan(state, antigravity_report(id), true);
+    old_token_id_is_not_adopted("antigravity", keys, |id| json!(antigravity_report(id)), seen_here).await;
 }
 
 /// Antigravity's event goes through the gate, same shape as Cursor's.
@@ -11535,6 +11630,115 @@ async fn saving_an_anthropic_profile_provider_refuses_bad_profile_dir_and_host()
     let dir = if cfg!(windows) { "C:\\ant" } else { "/ant" };
     let saved = save_provider(&a.state, input(Some("defense"), Some(dir), ok_url)).await.unwrap();
     assert_eq!(saved.anthropic_profile.as_deref(), Some("defense"));
+}
+
+/// A provider on a Claude or Grok sign-in, with that sign-in's directory.
+fn sign_in_provider(id: &str, mode: db::AuthMode, home: &Path, base_url: &str) -> Provider {
+    let grok = mode == db::AuthMode::GrokLogin;
+    let dir = home.to_string_lossy().into_owned();
+    Provider {
+        id: id.into(),
+        name: id.into(),
+        kind: if grok { db::ProviderKind::OpenaiResponses } else { db::ProviderKind::Anthropic },
+        base_url: base_url.into(),
+        has_key: false,
+        auth_mode: mode,
+        claude_config_dir: (!grok).then(|| dir.clone()),
+        grok_home: grok.then_some(dir),
+        gemini_home: None,
+        anthropic_config_dir: None,
+        anthropic_profile: None,
+    }
+}
+
+/// A Grok home signed in as `grok:team-1:user-1`.
+fn grok_home(dir: &Path) -> PathBuf {
+    let home = dir.join("grok-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let login = json!({ "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828": {
+        "key": "tok", "auth_mode": "oidc", "refresh_token": "r", "user_id": "user-1", "team_id": "team-1",
+        "expires_at": "2099-01-01T00:00:00Z"
+    }});
+    std::fs::write(home.join("auth.json"), login.to_string()).unwrap();
+    home
+}
+
+/// Saving a Claude or Grok sign-in provider says at once that its base URL must be the provider's own host.
+#[tokio::test]
+async fn saving_a_sign_in_provider_refuses_another_host() {
+    let a = node("alpha-save-sign-in");
+    let home = grok_home(&a.dir);
+    let input = |mode: db::AuthMode, url: &str| {
+        let p = sign_in_provider("p", mode, &home, url);
+        ProviderInput {
+            id: None,
+            name: "Sign-in".into(),
+            kind: p.kind,
+            base_url: p.base_url,
+            api_key: None,
+            auth_mode: p.auth_mode,
+            claude_config_dir: p.claude_config_dir,
+            grok_home: p.grok_home,
+            gemini_home: None,
+            anthropic_config_dir: None,
+            anthropic_profile: None,
+        }
+    };
+    for (mode, sign_in, host) in [
+        (db::AuthMode::ClaudeLogin, "A Claude sign-in", "https://api.anthropic.com"),
+        (db::AuthMode::GrokLogin, "A Grok sign-in", "https://cli-chat-proxy.grok.com"),
+    ] {
+        let e = save_provider(&a.state, input(mode.clone(), "https://proxy.example/v1")).await.unwrap_err().0;
+        assert_eq!(e, format!("{sign_in} may only be used with {host}; to use another server, add an API-key provider for it."));
+        assert!(a.state.db.list_providers().unwrap().is_empty(), "nothing saved");
+        let saved = save_provider(&a.state, input(mode.clone(), &format!("{host}/v1/"))).await.unwrap();
+        assert_eq!(saved.auth_mode, mode);
+        a.state.db.delete_provider(&saved.id).unwrap();
+    }
+}
+
+/// Listing a sign-in provider's models is refused for another host before the sign-in is read (there is none in
+/// these directories, and the error is not about that), and nothing is sent.
+#[tokio::test]
+async fn listing_models_is_refused_for_another_host_before_the_sign_in_is_read() {
+    let a = node("alpha-discover-sign-in");
+    let (base, first, _) = crate::test_support::redirect_trap(302).await;
+    for (mode, sign_in) in [(db::AuthMode::ClaudeLogin, "A Claude sign-in"), (db::AuthMode::GrokLogin, "A Grok sign-in")] {
+        a.state.db.upsert_provider(&sign_in_provider("p", mode, &a.dir.join("no-login"), &base), None).unwrap();
+        let e = discover_models(&a.state, "p".into()).await.unwrap_err().0;
+        assert!(e.starts_with(&format!("{sign_in} may only be used with https://")), "{e}");
+    }
+    assert_eq!(first.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing is sent");
+}
+
+/// Grok usage at another host stays unknown (no report, never 0%), the token is not read, and such a provider does
+/// not take the place of a good one on the same login.
+#[tokio::test]
+async fn grok_usage_at_another_host_stays_unknown() {
+    let a = node("alpha-grok-host");
+    let home = grok_home(&a.dir);
+    let (base, first, _) = crate::test_support::redirect_trap(302).await;
+    let dir = home.to_string_lossy().into_owned();
+    poll_grok_plan(&a.state, Some(dir.clone()), base.clone(), true).await;
+    assert_eq!(first.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing is sent");
+    assert!(grok_auth::cached_token(Some(&dir)).is_none(), "the login was not read");
+    assert!(a.state.code.plan.accounts().is_empty(), "no usage is recorded");
+
+    let good = "https://cli-chat-proxy.grok.com/v1";
+    a.state.db.upsert_provider(&sign_in_provider("a-bad", db::AuthMode::GrokLogin, &home, &base), None).unwrap();
+    assert!(grok_logins(&a.state.db).is_empty());
+    a.state.db.upsert_provider(&sign_in_provider("b-good", db::AuthMode::GrokLogin, &home, good), None).unwrap();
+    assert_eq!(grok_logins(&a.state.db), [(Some(dir.clone()), good.to_owned())]);
+
+    for (provider, want) in [("a-bad", None), ("b-good", Some((Some(dir), good.to_owned())))] {
+        let model = db::Model {
+            params_error: None, id: format!("m-{provider}"), provider_id: provider.into(), model_id: "x".into(), display_name: "x".into(),
+            vision: false, context_window: None, params: Default::default(),
+        };
+        a.state.db.upsert_model(&model).unwrap();
+        let s = a.state.db.create_code_session("/tmp", Some(&model.id), "patchbay", "default").unwrap();
+        assert_eq!(grok_login_of_session(&a.state, &s.id), want, "{provider}");
+    }
 }
 
 /// An agent may archive any idle, unpinned session but itself; a dry run changes nothing.
