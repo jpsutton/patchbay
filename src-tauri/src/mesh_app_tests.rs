@@ -9980,6 +9980,121 @@ async fn restart_with_role_appends_the_summary_for_the_native_agent_only() {
     assert!(restart(&other, None).await.is_ok());
 }
 
+/// pb-20261224-35: a session that still has its default title is named after its role before the first prompt goes
+/// out, and the prompt does not rename it. A title a person typed stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn applying_a_role_names_an_unnamed_session_after_the_role() {
+    let a = node("alpha-role-title");
+    let proj = a.dir.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let cwd = proj.to_string_lossy().into_owned();
+    let role = a.state.db.save_library_role(None, "Steward", "You are the steward", false, None, None).unwrap();
+    let apply = |id: String| {
+        let (state, rid) = (a.state.clone(), role.id.clone());
+        async move {
+            crate::teams::start_agent(&state, &id).await.unwrap();
+            crate::roles::apply_session_role(&state, id.clone(), rid, None).await.map_err(|e| e.0).unwrap();
+            state.db.get_code_session(&id).unwrap().unwrap()
+        }
+    };
+    let mk = || a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap().id;
+
+    a.events.lock().unwrap().clear();
+    let first = apply(mk()).await;
+    let date = first.title.strip_prefix("Steward: proj - ").unwrap_or_else(|| panic!("{}", first.title));
+    assert!(chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok(), "{}", first.title);
+    assert!(first.title_manual, "neither the agent nor a title call replaces it");
+    assert_eq!(role_prompt_for(&first.id).as_deref(), Some("You are the steward"));
+    assert!(
+        a.events.lock().unwrap().iter().any(|(n, p)| n == "mesh://changed" && p["tables"] == json!(["code_sessions"])),
+        "open windows are told to read the list again"
+    );
+    let second = apply(mk()).await;
+    assert!(second.title.starts_with("Steward: proj - ") && second.title != first.title, "{}", second.title);
+
+    let typed = mk();
+    a.state.db.set_code_session_title(&typed, "my steward", true).unwrap();
+    let typed = apply(typed).await;
+    assert_eq!((typed.title.as_str(), typed.title_manual), ("my steward", true));
+}
+
+/// pb-20261224-35: the role is applied on a computer that only views the session. The host has the title before it
+/// takes the role's prompt, so it does not name the session from the prompt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_applied_from_another_computer_names_the_session_on_its_host() {
+    let (a, b) = (node("alpha-role-title-far"), node("bravo-role-title-far"));
+    link(&a, &b).await;
+    let proj = b.dir.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let role = a.state.db.save_library_role(None, "Steward", "You are the steward", false, None, None).unwrap();
+    let s = b.state.db.create_code_session(&proj.to_string_lossy(), None, "grok", "default").unwrap();
+    crate::teams::start_agent(&b.state, &s.id).await.unwrap();
+    until("the session reaches A", 10, || a.state.db.get_code_session(&s.id).unwrap().is_some()).await;
+    b.events.lock().unwrap().clear();
+
+    crate::roles::apply_session_role(&a.state, s.id.clone(), role.id.clone(), None).await.map_err(|e| e.0).unwrap();
+    let row = |n: &Node| n.state.db.get_code_session(&s.id).unwrap().unwrap();
+    let title = row(&a).title;
+    assert!(title.starts_with("Steward: proj - "), "{title}");
+    assert_eq!((row(&b).title, row(&b).title_manual), (title.clone(), true), "on the host as soon as the prompt was taken");
+    assert!(b.events.lock().unwrap().iter().any(|(n, _)| n == "mesh://changed"), "the host's windows are told");
+
+    // Still so on both once everything has synced: the label is written before the title, so it is not proof alone.
+    until("the role label reaches B", 10, || row(&b).role_id.is_some()).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for n in [&a, &b] {
+        assert_eq!((row(n).title, row(n).title_manual), (title.clone(), true));
+    }
+
+    // The host keeps a name it already has.
+    b.state.mesh.rpc(a.state.mesh.node_id(), "code.role_title", json!({ "id": s.id, "title": "x" })).await.expect_err("A does not host it");
+    a.state.mesh.rpc(b.state.mesh.node_id(), "code.role_title", json!({ "id": s.id, "title": "x" })).await.unwrap();
+    assert_eq!(row(&b).title, title);
+}
+
+/// pb-20261224-35: a role restart dates a role title again, and copies any other title as typed or automatic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_restart_dates_a_role_title_again_and_copies_others_with_their_flag() {
+    let a = node("alpha-role-title-restart");
+    let proj = a.dir.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let cwd = proj.to_string_lossy().into_owned();
+    let role = a.state.db.save_library_role(None, "Steward", "You are the steward", false, None, None).unwrap();
+    let restarted = |title: Option<(&str, bool)>| {
+        let s = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+        a.state.db.set_code_session_role(&s.id, Some(&role.id)).unwrap();
+        if let Some((title, manual)) = title {
+            a.state.db.set_code_session_title(&s.id, title, manual).unwrap();
+        }
+        let a = &a;
+        async move {
+            let new = roles_restart(a, &s.id).await.unwrap();
+            (new.title, new.title_manual)
+        }
+    };
+    let (title, manual) = restarted(Some(("Steward: proj - 2020-01-02", true))).await;
+    assert!(title.starts_with("Steward: proj - ") && !title.contains("2020") && manual, "{title}");
+    assert_eq!(restarted(Some(("my steward", true))).await, ("my steward".into(), true));
+    assert_eq!(restarted(Some(("Fix the login bug", false))).await, ("Fix the login bug".into(), false));
+    // Never named: the restart names it, not the role's first line.
+    let (title, manual) = restarted(None).await;
+    assert!(title.starts_with("Steward: proj - ") && manual, "{title}");
+}
+
+/// pb-20261224-35: a team member's restart copies the title as typed or automatic too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_team_restart_copies_a_title_with_its_flag() {
+    let (a, team, _coord, [(s1, _), (s2, _)]) = two_worker_fixture("restart-title-flag").await;
+    a.state.db.unpin_code_session_title(&s1).unwrap();
+    for (id, manual) in [(s1, false), (s2, true)] {
+        a.state.db.set_code_session_title(&id, "Fix the login bug", manual).unwrap();
+        let member = teams::team_restart_member(&a.state, team.clone(), id).await.unwrap();
+        let new = serde_json::to_value(&member).unwrap()["sessionId"].as_str().unwrap().to_owned();
+        let new = a.state.db.get_code_session(&new).unwrap().unwrap();
+        assert_eq!((new.title.as_str(), new.title_manual), ("Fix the login bug", manual));
+    }
+}
+
 async fn roles_restart(a: &Node, id: &str) -> Result<CodeSession, String> {
     crate::roles::restart_session_with_role(&a.state, id.to_owned(), None).await.map_err(|e| e.0)
 }

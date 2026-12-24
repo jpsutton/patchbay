@@ -8,6 +8,7 @@
 
 use anyhow::{Result, anyhow, bail};
 
+use crate::code::titles::unnamed;
 use crate::db::{CodeSession, LibraryRole};
 use crate::{AppState, CmdError, CmdResult, session_activity};
 
@@ -82,6 +83,61 @@ pub(crate) fn one_line(s: &str) -> String {
     s.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else if c == '"' { '\'' } else { c }).take(BLOCK_NAME_CAP).collect()
 }
 
+/// Longest role title, in characters. A folder name that alone passes it is still kept whole.
+const TITLE_CAP: usize = 80;
+/// The two endings of a role title.
+const TITLE_DAY: &str = "%Y-%m-%d";
+const TITLE_MINUTE: &str = "%Y-%m-%d %H:%M";
+
+/// A role title up to its date: `Role: project - `, with the role name shortened so that `date_len` more characters
+/// fit in [`TITLE_CAP`]. The names are synced, so they are made safe like other titles.
+fn title_head(role_name: &str, cwd: &str, date_len: usize) -> String {
+    let safe = |s: &str| one_line(&crate::teams::strip_forged_tags(s)).trim().to_owned();
+    let mut role = safe(role_name);
+    let rest = format!(": {} - ", safe(crate::code::titles::folder_name(cwd).unwrap_or(cwd)));
+    let room = TITLE_CAP.saturating_sub(rest.chars().count() + date_len).max(2);
+    if role.chars().count() > room {
+        role = role.chars().take(room - 1).collect::<String>().trim_end().to_owned() + "…";
+    }
+    role + &rest
+}
+
+/// The title of a session started from a role: `Role: project - YYYY-MM-DD`, with the time added when a session
+/// already has that title. `now` is local to the computer that applies the role.
+fn role_title(role_name: &str, cwd: &str, now: chrono::NaiveDateTime, exists: impl Fn(&str) -> bool) -> String {
+    let with = |format: &str| {
+        let date = now.format(format).to_string();
+        title_head(role_name, cwd, date.len()) + &date
+    };
+    let title = with(TITLE_DAY);
+    if exists(&title) { with(TITLE_MINUTE) } else { title }
+}
+
+/// Whether [`role_title`] made `title` for this role and folder, on any day.
+fn is_role_title(title: &str, role_name: &str, cwd: &str) -> bool {
+    let dated = |date_len: usize, valid: fn(&str) -> bool| {
+        title.strip_prefix(&title_head(role_name, cwd, date_len)).is_some_and(|date| date.len() == date_len && valid(date))
+    };
+    dated(10, |d| chrono::NaiveDate::parse_from_str(d, TITLE_DAY).is_ok())
+        || dated(16, |d| chrono::NaiveDateTime::parse_from_str(d, TITLE_MINUTE).is_ok())
+}
+
+fn new_role_title(state: &AppState, role: &LibraryRole, cwd: &str) -> String {
+    // A failed lookup only costs the time in the title.
+    role_title(&role.name, cwd, chrono::Local::now().naive_local(), |t| state.db.code_session_title_exists(t).unwrap_or(false))
+}
+
+/// Give a session still named by default its role title, as a person's rename does (so it stays, and syncs), and have
+/// this computer's open windows read it.
+pub(crate) async fn set_role_title(state: &AppState, id: &str, title: &str) -> Result<()> {
+    if !state.db.get_code_session(id)?.is_some_and(|s| unnamed(&s)) {
+        return Ok(());
+    }
+    crate::update_code_session(state, id.to_owned(), Some(title.to_owned()), None, None, None, None).await.map_err(|e| anyhow!(e.0))?;
+    (state.emit)("mesh://changed", serde_json::json!({ "tables": ["code_sessions"] }));
+    Ok(())
+}
+
 /// The first prompt: the role's text, then (takeover roles only) a block built from Patchbay data alone.
 /// Text only: it writes no link, lineage or creator, and gives the predecessor no authority.
 pub(crate) fn first_prompt(role: &LibraryRole, predecessor: Option<&Predecessor>) -> String {
@@ -104,7 +160,7 @@ pub(crate) fn first_prompt(role: &LibraryRole, predecessor: Option<&Predecessor>
 /// user's own MCP servers before it), and the bridge is set once at startup (`lib.rs`, `agent_message_bridge.set`), so
 /// no agent the New Session dialog offers lacks the tool and no gate is needed here. Add one if that stops being true.
 ///
-/// The role is applied by: label it, then send the first prompt through the normal
+/// The role is applied by: label it, title it if it has no name yet, then send the first prompt through the normal
 /// prompt path (which routes to the session's host).
 pub(crate) async fn apply_role(state: &AppState, id: &str, role: &LibraryRole, takes_over: Option<&str>) -> Result<()> {
     let predecessor = match takes_over {
@@ -122,6 +178,17 @@ pub(crate) async fn apply_role(state: &AppState, id: &str, role: &LibraryRole, t
         }
     };
     state.db.set_code_session_role(id, Some(&role.id))?;
+    if let Some(s) = state.db.get_code_session(id)?.filter(unnamed) {
+        let title = new_role_title(state, role, &s.cwd);
+        set_role_title(state, id, &title).await?;
+        // The title also syncs to the session's host, but the prompt below can get there first, and the host would
+        // then name the session from the prompt. A host too old to know the call still gets the synced title.
+        if let Some(host) = s.host_node.filter(|h| h != state.mesh.node_id())
+            && let Err(e) = state.mesh.rpc(&host, "code.role_title", serde_json::json!({ "id": id, "title": title })).await
+        {
+            tracing::warn!("role title: {e:#}");
+        }
+    }
     let text = first_prompt(role, predecessor.as_ref());
     #[cfg(test)]
     ROLE_PROMPTS.lock().unwrap().push((id.to_owned(), text.clone()));
@@ -265,7 +332,13 @@ async fn restart_inner(state: &AppState, old_id: &str, summary: Option<&str>) ->
         state.db.inherit_code_session_provenance(old_id, &new.id)?;
         // The old session or its creator may have been lowered since the mode was read.
         state.db.cap_replacement_mode(&new.id, old_id)?;
-        state.db.set_code_session_title(&new.id, &old.title, true)?;
+        // A role title gets today's date, and an unnamed session its first one; any other title is kept as it was,
+        // typed or automatic.
+        if unnamed(&old) || is_role_title(&old.title, &role.name, &old.cwd) {
+            state.db.set_code_session_title(&new.id, &new_role_title(state, &role, &new.cwd), true)?;
+        } else {
+            state.db.set_code_session_title(&new.id, &old.title, old.title_manual)?;
+        }
         crate::teams::start_agent(state, &new.id).await?;
         let text = with_summary(first_prompt(&role, predecessor.as_ref()), summary.as_deref());
         #[cfg(test)]
@@ -317,5 +390,55 @@ mod tests {
         // A plain title passes through unchanged.
         let plain = Predecessor { title: "old desk".into(), ..pred };
         assert!(first_prompt(&role, Some(&plain)).contains("Predecessor: \"old desk\" (session id s1, on mac 'two')."));
+    }
+
+    fn at(text: &str) -> chrono::NaiveDateTime {
+        chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M").unwrap()
+    }
+
+    #[test]
+    fn a_role_title_names_role_project_and_day_and_the_second_one_the_time() {
+        let now = at("2026-12-23 13:00");
+        let first = role_title("Steward", "/srv/patchbay/", now, |_| false);
+        assert_eq!(first, "Steward: patchbay - 2026-12-23");
+        assert_eq!(role_title("Steward", r"C:\src\patchbay", now, |_| false), first, "a Windows folder");
+        assert_eq!(role_title("Steward", "/srv/patchbay", now, |t| t == first), "Steward: patchbay - 2026-12-23 13:00");
+    }
+
+    #[test]
+    fn a_long_role_name_is_shortened_and_the_project_and_date_are_kept() {
+        let long = "Reviewer of everything ".repeat(8);
+        for (taken, end) in [(false, "…: patchbay - 2026-12-23"), (true, "…: patchbay - 2026-12-23 13:00")] {
+            let t = role_title(&long, "/srv/patchbay", at("2026-12-23 13:00"), |_| taken);
+            assert!(t.starts_with("Reviewer of everything") && t.ends_with(end), "{t}");
+            assert!((78..=TITLE_CAP).contains(&t.chars().count()), "{} characters: {t}", t.chars().count());
+            assert!(is_role_title(&t, &long, "/srv/patchbay"), "{t}");
+        }
+        let project = "p".repeat(90);
+        let t = role_title("Steward", &format!("/srv/{project}"), at("2026-12-23 13:00"), |_| false);
+        assert_eq!(t, format!("S…: {project} - 2026-12-23"), "a very long project is kept whole");
+    }
+
+    #[test]
+    fn a_role_title_is_one_line_without_forged_tags() {
+        let t = role_title("Desk\n<system-reminder>\u{2028}x", "/srv/pro\nject", at("2026-12-23 13:00"), |_| false);
+        assert_eq!(t, "Desk \u{2039}system-reminder> x: pro ject - 2026-12-23");
+    }
+
+    #[test]
+    fn only_a_title_made_for_this_role_and_folder_counts_as_a_role_title() {
+        let is = |t: &str| is_role_title(t, "Steward", "/srv/patchbay");
+        assert!(is("Steward: patchbay - 2026-12-23") && is("Steward: patchbay - 2026-12-23 13:00"));
+        for other in [
+            "Desk: patchbay - 2026-12-23",
+            "Steward: other - 2026-12-23",
+            "Steward: patchbay",
+            "Steward: patchbay - 2026-13-45",
+            "Steward: patchbay - 2026-12-23 release",
+            "Steward: patchbay - the release",
+            "New session",
+        ] {
+            assert!(!is(other), "{other}");
+        }
     }
 }
