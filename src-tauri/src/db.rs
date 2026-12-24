@@ -460,6 +460,18 @@ impl ProviderKind {
 /// `Db::chatgpt_provenance`: (local start by the window, `created_by`, `owner_member`).
 pub type Provenance = (bool, Option<String>, Option<String>);
 
+/// `code_sessions` rows whose agent runs on the model `?1` (`AgentKind::uses_patchbay_models`).
+const RUNS_ON_MODEL: &str = "model_ref = ?1 AND agent IN ('patchbay', 'grok')";
+
+/// A Code session that runs on a model (`Db::sessions_on_model`).
+#[derive(Debug, Clone)]
+pub struct ModelSession {
+    pub id: String,
+    pub title: String,
+    pub host_node: Option<String>,
+    pub archived: bool,
+}
+
 /// `Db::chatgpt_models`: (the ChatGPT model this window chose, the stored `model_ref`).
 pub type ChosenAndStored = (Option<String>, Option<String>);
 
@@ -1262,6 +1274,52 @@ impl Db {
 
     pub fn delete_model(&self, id: &str) -> Result<()> {
         self.conn().execute("DELETE FROM models WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// The Code sessions that run on `model_id`, archived ones included. Other agents bring their own model: their
+    /// `model_ref` is only the default of the day they were made, so they don't use it.
+    pub fn sessions_on_model(&self, model_id: &str) -> Result<Vec<ModelSession>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, title, host_node, archived_at IS NOT NULL FROM code_sessions WHERE {RUNS_ON_MODEL} ORDER BY created_at, id"
+        ))?;
+        let rows = stmt.query_map([model_id], |r| {
+            Ok(ModelSession { id: r.get(0)?, title: r.get(1)?, host_node: r.get(2)?, archived: r.get(3)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Delete `old_id` and move the sessions other computers host from it to `replacement_id`, in one transaction.
+    /// A session hosted here must have been switched before (`code_set_model_local`: the ChatGPT fence), and nothing
+    /// is moved to a ChatGPT sign-in model from here (`to_chatgpt`): a session left on `old_id` then refuses it all.
+    pub fn repoint_and_delete_model(&self, old_id: &str, replacement_id: &str, to_chatgpt: bool) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let replacement: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM models WHERE id = ?1 AND id <> ?2)",
+            params![replacement_id, old_id],
+            |r| r.get(0),
+        )?;
+        if !replacement {
+            anyhow::bail!("the replacement model was not found");
+        }
+        let left: i64 = tx.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM code_sessions WHERE {RUNS_ON_MODEL}
+                 AND (?2 OR host_node IS NULL OR host_node IS (SELECT node_id FROM sync_meta))"
+            ),
+            params![old_id, to_chatgpt],
+            |r| r.get(0),
+        )?;
+        if left > 0 {
+            anyhow::bail!("{left} more session{} started using it; try again", if left == 1 { "" } else { "s" });
+        }
+        tx.execute(&format!("UPDATE code_sessions SET model_ref = ?2 WHERE {RUNS_ON_MODEL}"), params![old_id, replacement_id])?;
+        if tx.execute("DELETE FROM models WHERE id = ?1", [old_id])? == 0 {
+            anyhow::bail!("the model was not found");
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -2789,6 +2847,67 @@ fn map_code_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<CodeSession> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// pb-20261223-05: the last step of deleting a model in use moves only what other computers host, and does all or
+    /// nothing.
+    #[test]
+    fn delete_model_repoints_other_hosts_sessions_or_changes_nothing() {
+        let dir = crate::test_support::TestDir::new("pb", "db-delete-model");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("db.sqlite")).unwrap();
+        db.with_conn(|c| {
+            c.execute_batch(
+                "INSERT INTO providers (id, name, kind, base_url, created_at) VALUES ('p', 'p', 'anthropic', 'https://example.invalid', 0);
+                 INSERT INTO models (id, provider_id, model_id, display_name) VALUES ('a', 'p', 'a', 'a'), ('b', 'p', 'b', 'b');",
+            )
+        })
+        .unwrap();
+        let mk = |model: &str, agent: &str, host: Option<&str>| {
+            let id = db.create_code_session("/tmp", Some(model), agent, "default").unwrap().id;
+            if let Some(h) = host {
+                db.with_conn(|c| c.execute("UPDATE code_sessions SET host_node = ?2 WHERE id = ?1", [id.as_str(), h])).unwrap();
+            }
+            id
+        };
+        let on = |id: &str| db.get_code_session(id).unwrap().unwrap().model_ref.unwrap();
+        let (far, far_archived) = (mk("a", "patchbay", Some("far")), mk("a", "grok", Some("far")));
+        db.set_code_session_archived(&far_archived, true).unwrap();
+        let (other, claude) = (mk("b", "patchbay", None), mk("a", "claude-code", None));
+        let listed = db.sessions_on_model("a").unwrap();
+        assert_eq!(listed.len(), 2, "an agent with its own models does not use it");
+        assert_eq!(listed.iter().filter(|s| s.archived).count(), 1);
+        // The query's agents are the ones that run on Patchbay's models.
+        for k in crate::code::agents::AgentKind::ALL {
+            assert_eq!(RUNS_ON_MODEL.contains(&format!("'{}'", k.id())), k.uses_patchbay_models(), "{}", k.id());
+        }
+
+        let unchanged = |why: &str| {
+            assert!(db.get_model("a").unwrap().is_some(), "{why}");
+            assert_eq!((on(&far).as_str(), on(&far_archived).as_str()), ("a", "a"), "{why}");
+        };
+        for bad in ["a", "nope"] {
+            assert!(db.repoint_and_delete_model("a", bad, false).is_err());
+            unchanged(bad);
+        }
+        assert!(db.repoint_and_delete_model("a", "b", true).is_err());
+        unchanged("nothing is moved to a ChatGPT model here");
+        let here = mk("a", "patchbay", None);
+        assert!(db.repoint_and_delete_model("a", "b", false).is_err());
+        unchanged("a session hosted here was not switched");
+        assert_eq!(on(&here), "a");
+        db.update_code_session(&here, None, None, Some("b")).unwrap();
+        db.with_conn(|c| c.execute_batch("CREATE TEMP TRIGGER no_delete BEFORE DELETE ON models BEGIN SELECT RAISE(ABORT, 'no'); END")).unwrap();
+        assert!(db.repoint_and_delete_model("a", "b", false).is_err());
+        unchanged("the delete failed after the move");
+        db.with_conn(|c| c.execute_batch("DROP TRIGGER no_delete")).unwrap();
+
+        db.repoint_and_delete_model("a", "b", false).unwrap();
+        assert!(db.get_model("a").unwrap().is_none());
+        for id in [&far, &far_archived, &other, &here] {
+            assert_eq!(on(id), "b");
+        }
+        assert_eq!(on(&claude), "a", "left as it was");
+    }
 
     /// Saving model settings refuses every reserved extra body field of the provider's wire format, and
     /// one format's field is fine in another (`mcp_servers` on Gemini, `instructions` on Anthropic).

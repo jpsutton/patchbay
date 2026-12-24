@@ -533,8 +533,128 @@ async fn save_model(state: &AppState, input: ModelInput) -> CmdResult<Model> {
     Ok(m)
 }
 
-async fn delete_model(state: &AppState, id: String) -> CmdResult<()> {
-    Ok(state.db.delete_model(&id)?)
+/// How many Code sessions run on a model, for the delete dialog.
+#[derive(serde::Serialize)]
+struct ModelSessionUsage {
+    total: usize,
+    archived: usize,
+}
+
+async fn model_session_usage(state: &AppState, id: String) -> CmdResult<ModelSessionUsage> {
+    let on = state.db.sessions_on_model(&id)?;
+    Ok(ModelSessionUsage { total: on.len(), archived: on.iter().filter(|s| s.archived).count() })
+}
+
+/// Delete a model. The Code sessions that run on it move to `replacement_id` first; if one can't, the model stays
+/// and the ones already moved go back.
+async fn delete_model(state: &AppState, id: String, replacement_id: Option<String>) -> CmdResult<()> {
+    let count = state.db.sessions_on_model(&id)?.len();
+    if count == 0 {
+        return Ok(state.db.delete_model(&id)?);
+    }
+    if state.db.get_model(&id)?.is_none() {
+        return Err(CmdError("This model is already deleted.".into()));
+    }
+    let Some(new) = replacement_id.filter(|r| *r != id) else {
+        let use_it = if count == 1 { "1 Code session uses".to_owned() } else { format!("{count} Code sessions use") };
+        return Err(CmdError(format!("{use_it} this model. Pick another model to move to first.")));
+    };
+    if state.db.get_model(&new)?.is_none() {
+        return Err(CmdError("The replacement model was not found. Pick another one.".into()));
+    }
+    let to_chatgpt = chatgpt_fence::model_is_chatgpt(&state.db, &new);
+    let mut moved = Vec::new();
+    if let Err(e) = move_model_sessions(state, &id, &new, to_chatgpt, &mut moved).await {
+        let mut stuck = Vec::new();
+        for s in &moved {
+            if let Err(e) = switch_model_session(state, s, &id).await {
+                tracing::warn!("model delete: session {} did not switch back: {e:#}", s.id);
+                stuck.push(s);
+            }
+        }
+        let stuck = if stuck.is_empty() { String::new() } else { format!(" Now on the new model: {}.", name_sessions(&stuck)) };
+        return Err(CmdError(format!("The model was not deleted. {e:#}{stuck}")));
+    }
+    // No await since the last look at the sessions. They stay on the replacement if this fails; trying again is safe.
+    state
+        .db
+        .repoint_and_delete_model(&id, &new, to_chatgpt)
+        .map_err(|e| CmdError(format!("The model was not deleted, but its sessions were moved: {e:#}")))
+}
+
+/// Switch every session on `id` that needs its host to do it: all the ones here (stopped and archived too, for the
+/// ChatGPT fence) and the unarchived ones elsewhere. `moved` gets each one as it is switched.
+async fn move_model_sessions(state: &AppState, id: &str, new: &str, to_chatgpt: bool, moved: &mut Vec<db::ModelSession>) -> anyhow::Result<()> {
+    let mut passes = 0;
+    // Again after each pass, for sessions started meanwhile.
+    loop {
+        let (away, here): (Vec<_>, Vec<_>) = state.db.sessions_on_model(id)?.into_iter().partition(|s| model_session_host(state, s).is_some());
+        if to_chatgpt && !away.is_empty() {
+            anyhow::bail!(
+                "Sessions on another computer can't be moved to a ChatGPT plan model from here. Pick a different model, or switch them on that computer. {}",
+                name_by_host(state, &away)
+            );
+        }
+        // A row from another computer keeps the old model until its host's change syncs back.
+        let away: Vec<_> = away.into_iter().filter(|s| !s.archived && !moved.iter().any(|m| m.id == s.id)).collect();
+        let offline: Vec<_> = away.iter().filter(|s| model_session_host(state, s).is_some_and(|h| !state.mesh.connected(h))).cloned().collect();
+        if !offline.is_empty() {
+            anyhow::bail!(
+                "Some sessions are on a computer that is offline. Connect it, or archive those sessions, then try again. {}",
+                name_by_host(state, &offline)
+            );
+        }
+        if here.is_empty() && away.is_empty() {
+            return Ok(());
+        }
+        if passes == 3 {
+            anyhow::bail!("New sessions keep starting on this model. Try again.");
+        }
+        passes += 1;
+        for s in here.into_iter().chain(away) {
+            if let Err(e) = switch_model_session(state, &s, new).await {
+                let host = model_session_host(state, &s).map(|h| format!(" on {}", state.mesh.member_name(h))).unwrap_or_default();
+                // No answer: it may have switched all the same.
+                if !host.is_empty() || e.is::<tokio::time::error::Elapsed>() {
+                    let _ = switch_model_session(state, &s, id).await;
+                }
+                anyhow::bail!("{}{host} could not switch: {e:#}", name_sessions(&[&s]));
+            }
+            moved.push(s);
+        }
+    }
+}
+
+/// Switch one session to `model` on the computer that hosts it.
+async fn switch_model_session(state: &AppState, s: &db::ModelSession, model: &str) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let key = code::grok_config::model_key(model);
+    if let Some(host) = model_session_host(state, s) {
+        state.mesh.rpc(host, "code.set_model", serde_json::json!({ "id": s.id, "modelId": key })).await?;
+        return Ok(());
+    }
+    // Bounded: an agent that never answers must not hold the delete open.
+    tokio::time::timeout(std::time::Duration::from_secs(30), code_set_model_local(state, &s.id, key))
+        .await
+        .context("its agent did not answer")?
+}
+
+/// The other computer that hosts `s`, if one does.
+fn model_session_host<'a>(state: &AppState, s: &'a db::ModelSession) -> Option<&'a str> {
+    s.host_node.as_deref().filter(|h| *h != state.mesh.node_id())
+}
+
+fn name_sessions(sessions: &[&db::ModelSession]) -> String {
+    sessions.iter().map(|s| format!("\"{}\" ({})", s.title, s.id)).collect::<Vec<_>>().join(", ")
+}
+
+/// `Studio: "Fix the build" (id), "Docs" (id). Laptop: ...`
+fn name_by_host(state: &AppState, sessions: &[db::ModelSession]) -> String {
+    let mut hosts = std::collections::BTreeMap::<&str, Vec<&db::ModelSession>>::new();
+    for s in sessions {
+        hosts.entry(model_session_host(state, s).unwrap_or_default()).or_default().push(s);
+    }
+    hosts.iter().map(|(h, s)| format!("{}: {}.", state.mesh.member_name(h), name_sessions(s))).collect::<Vec<_>>().join(" ")
 }
 
 async fn get_preferences(state: &AppState) -> CmdResult<serde_json::Value> {

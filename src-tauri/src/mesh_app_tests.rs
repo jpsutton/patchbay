@@ -8320,6 +8320,143 @@ async fn a_provider_in_use_stays_and_a_session_with_a_missing_model_can_pick_ano
     assert_eq!(a.state.db.get_code_session(&live.id).unwrap().unwrap().model_ref.as_deref(), Some("m-a"));
 }
 
+/// `n` gets provider `prov` and the models `ids` (no key, no keychain).
+fn catalog(n: &Node, ids: &[&str]) {
+    n.state
+        .db
+        .with_conn(|c| {
+            c.execute("INSERT INTO providers (id, name, kind, base_url, created_at) VALUES ('prov', 'prov', 'anthropic', 'https://example.invalid', 0)", [])?;
+            for id in ids {
+                c.execute("INSERT INTO models (id, provider_id, model_id, display_name) VALUES (?1, 'prov', ?1, ?1)", [id])?;
+            }
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+}
+
+fn model_of(n: &Node, id: &str) -> String {
+    n.state.db.get_code_session(id).unwrap().unwrap().model_ref.unwrap()
+}
+
+/// A patchbay session on `model`, made at `at`, hosted by `host` (else by `n`).
+fn session_on(n: &Node, model: &str, at: i64, host: Option<&str>) -> String {
+    let id = n.state.db.create_code_session("/tmp/delete-model", Some(model), "patchbay", "default").unwrap().id;
+    n.state.db.set_code_session_times(&id, at, at).unwrap();
+    if let Some(h) = host {
+        n.state.db.with_conn(|c| c.execute("UPDATE code_sessions SET host_node = ?2 WHERE id = ?1", [id.as_str(), h])).unwrap();
+    }
+    id
+}
+
+/// The next model a test agent is asked to switch to; it answers `answer`.
+async fn answer_switch(rx: &mut tokio::sync::mpsc::UnboundedReceiver<code::acp::AgentCmd>, answer: anyhow::Result<()>) -> String {
+    let next = async {
+        loop {
+            if let code::acp::AgentCmd::SetModel { model_id, reply, .. } = rx.recv().await.expect("the agent's channel is open") {
+                let _ = reply.send(answer);
+                return model_id;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), next).await.expect("the running agent is told to switch")
+}
+
+/// pb-20261223-05: deleting a model moves the sessions that run on it to the one the user picked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_model_moves_its_sessions_to_the_picked_model() {
+    let a = node("alpha-del");
+    catalog(&a, &["old", "new", "unused"]);
+    let db = &a.state.db;
+    delete_model(&a.state, "unused".into(), None).await.unwrap();
+    assert!(db.get_model("unused").unwrap().is_none(), "no session, no replacement needed");
+
+    let (stopped, archived, running) = (session_on(&a, "old", 1, None), session_on(&a, "old", 2, None), session_on(&a, "old", 3, None));
+    db.set_code_session_archived(&archived, true).unwrap();
+    let claude = db.create_code_session("/tmp/delete-model", Some("old"), "claude-code", "default").unwrap().id;
+    let mut claude_rx = a.state.code.attach_test_agent(&claude);
+    let mut rx = a.state.code.attach_test_agent(&running);
+    a.state.code.set_busy(&running, true); // mid-turn: allowed for a model that is not a ChatGPT sign-in
+    let u = model_session_usage(&a.state, "old".into()).await.unwrap();
+    assert_eq!((u.total, u.archived), (3, 1));
+
+    for bad in [None, Some("old"), Some("nope")] {
+        assert!(delete_model(&a.state, "old".into(), bad.map(str::to_owned)).await.is_err(), "{bad:?}");
+        assert!(db.get_model("old").unwrap().is_some());
+        assert_eq!(model_of(&a, &stopped), "old");
+    }
+    let (r, asked) = tokio::join!(delete_model(&a.state, "old".into(), Some("new".into())), answer_switch(&mut rx, Ok(())));
+    r.unwrap();
+    assert_eq!(asked, "pb-new");
+    assert!(db.get_model("old").unwrap().is_none());
+    for id in [&stopped, &archived, &running] {
+        assert_eq!(model_of(&a, id), "new");
+    }
+    assert!(db.get_code_session(&archived).unwrap().unwrap().archived_at.is_some(), "still archived");
+    assert!(claude_rx.try_recv().is_err(), "an agent with its own models is not asked to switch");
+}
+
+/// pb-20261223-05: one session that can't switch keeps the model, and the ones already moved go back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_model_stops_and_switches_back_when_a_session_refuses() {
+    let a = node("alpha-del-fail");
+    catalog(&a, &["old", "new"]);
+    let (stopped, first, second) = (session_on(&a, "old", 1, None), session_on(&a, "old", 2, None), session_on(&a, "old", 3, None));
+    let mut first_rx = a.state.code.attach_test_agent(&first);
+    let mut second_rx = a.state.code.attach_test_agent(&second);
+    let first_agent = async { [answer_switch(&mut first_rx, Ok(())).await, answer_switch(&mut first_rx, Ok(())).await] };
+    let (r, asked, _) = tokio::join!(
+        delete_model(&a.state, "old".into(), Some("new".into())),
+        first_agent,
+        answer_switch(&mut second_rx, Err(anyhow::anyhow!("agent says no")))
+    );
+    let e = r.unwrap_err().0;
+    assert!(e.contains("agent says no") && e.contains(&second), "{e}");
+    assert_eq!(asked, ["pb-new", "pb-old"], "the running agent is switched back too");
+    assert!(a.state.db.get_model("old").unwrap().is_some());
+    for id in [&stopped, &first, &second] {
+        assert_eq!(model_of(&a, id), "old");
+    }
+}
+
+/// pb-20261223-05: an offline host blocks the delete only for sessions that are not archived.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_model_needs_an_offline_host_only_for_unarchived_sessions() {
+    let a = node("alpha-del-off");
+    catalog(&a, &["old", "new"]);
+    let (here, far) = (session_on(&a, "old", 1, None), session_on(&a, "old", 2, Some("far-node")));
+    let e = delete_model(&a.state, "old".into(), Some("new".into())).await.unwrap_err().0;
+    assert!(e.contains("offline") && e.contains("far-node") && e.contains(&far) && !e.contains(&here), "{e}");
+    assert!(a.state.db.get_model("old").unwrap().is_some());
+    assert_eq!((model_of(&a, &here), model_of(&a, &far)), ("old".into(), "old".into()));
+
+    a.state.db.set_code_session_archived(&far, true).unwrap();
+    delete_model(&a.state, "old".into(), Some("new".into())).await.unwrap();
+    assert!(a.state.db.get_model("old").unwrap().is_none());
+    assert_eq!((model_of(&a, &here), model_of(&a, &far)), ("new".into(), "new".into()));
+}
+
+/// pb-20261223-05: a connected host switches its own running session before the model goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_model_asks_a_connected_host_to_switch_its_session() {
+    let (a, b) = (node("alpha-del-rpc"), node("bravo-del-rpc"));
+    catalog(&a, &["old", "new"]);
+    link(&a, &b).await;
+    let an = a.state.mesh.node_id().to_owned();
+    until("B's session with A", 30, || b.state.mesh.connected(&an)).await;
+    let id = session_on(&a, "old", 1, None);
+    let mut rx = a.state.code.attach_test_agent(&id);
+    until("the session and models on B", 30, || {
+        b.state.db.get_code_session(&id).unwrap().is_some() && b.state.db.list_models().unwrap().len() == 2
+    })
+    .await;
+    let (r, asked) = tokio::join!(delete_model(&b.state, "old".into(), Some("new".into())), answer_switch(&mut rx, Ok(())));
+    r.unwrap();
+    assert_eq!(asked, "pb-new");
+    assert_eq!((model_of(&a, &id), model_of(&b, &id)), ("new".into(), "new".into()));
+    until("the delete on A", 30, || a.state.db.get_model("old").unwrap().is_none()).await;
+    assert_eq!(model_of(&a, &id), "new");
+}
+
 /// pb-20261203-25: a provider command that cannot remove a key from the keychain fails and changes nothing else.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn provider_commands_fail_cleanly_when_the_keychain_will_not_let_go_of_a_key() {

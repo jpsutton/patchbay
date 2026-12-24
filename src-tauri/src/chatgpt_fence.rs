@@ -840,6 +840,60 @@ mod tests {
         assert_eq!(fx.state.db.get_code_session(&own.id).unwrap().unwrap().model_ref.as_deref(), Some(CG_MODEL));
     }
 
+    /// Deleting a model with a ChatGPT replacement: each session here passes the fence and is recorded, stopped and
+    /// archived ones too; a fenced or a remote one keeps the model (pb-20261223-05).
+    #[tokio::test]
+    async fn delete_model_moves_sessions_to_chatgpt_only_through_the_fence() {
+        let fx = fixture("cg-delete-model");
+        let db = &fx.state.db;
+        let chans: api::ChanFactory = Arc::new(|_| None);
+        let delete = || api::call(&fx.state, Caller::Desktop, "delete_model", json!({ "id": KEY_MODEL, "replacementId": CG_MODEL }), &chans);
+        let stopped = fx.create(Caller::Desktop, KEY_MODEL).await.unwrap().id;
+        let archived = fx.create(Caller::Desktop, KEY_MODEL).await.unwrap().id;
+        db.set_code_session_archived(&archived, true).unwrap();
+        let on_key = Some((None, Some(KEY_MODEL.to_owned())));
+        let unchanged = |why: &str| {
+            assert!(db.get_model(KEY_MODEL).unwrap().is_some(), "{why}");
+            assert_eq!(db.chatgpt_models(&stopped).unwrap(), on_key, "{why}");
+            assert_eq!(db.chatgpt_models(&archived).unwrap(), on_key, "{why}");
+        };
+
+        // An agent made this one.
+        let fenced = fx.create(Caller::Desktop, KEY_MODEL).await.unwrap().id;
+        db.set_code_session_created_by(&fenced, "desk-1").unwrap();
+        db.set_code_session_archived(&fenced, true).unwrap();
+        let e = delete().await.unwrap_err().0;
+        assert!(e.contains(FENCED) && e.contains(&fenced), "{e}");
+        unchanged("fenced");
+        db.delete_code_session(&fenced).unwrap();
+
+        // Another computer hosts this one, archived or not.
+        let far = fx.create(Caller::Desktop, KEY_MODEL).await.unwrap().id;
+        db.with_conn(|c| c.execute("UPDATE code_sessions SET host_node = 'far-node' WHERE id = ?1", [&far])).unwrap();
+        for archive in [false, true] {
+            db.set_code_session_archived(&far, archive).unwrap();
+            let e = delete().await.unwrap_err().0;
+            assert!(e.contains("ChatGPT") && e.contains("far-node") && e.contains(&far) && !e.contains(&stopped), "{e}");
+            unchanged("remote");
+        }
+        db.delete_code_session(&far).unwrap();
+
+        // Working: refused by the busy check, whatever was already moved goes back.
+        let _rx = fx.state.code.attach_test_agent(&stopped);
+        fx.state.code.set_busy(&stopped, true);
+        let e = delete().await.unwrap_err().0;
+        assert!(e.contains(BUSY), "{e}");
+        unchanged("busy");
+        fx.state.code.set_busy(&stopped, false);
+        drop(_rx);
+
+        delete().await.unwrap();
+        assert!(db.get_model(KEY_MODEL).unwrap().is_none());
+        for id in [&stopped, &archived] {
+            assert_eq!(db.chatgpt_models(id).unwrap(), Some((Some(CG_MODEL.into()), Some(CG_MODEL.into()))));
+        }
+    }
+
     // ---- point (b): the credential choke point ----
 
     #[tokio::test]

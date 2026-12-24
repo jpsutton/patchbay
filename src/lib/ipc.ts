@@ -564,6 +564,11 @@ export interface AgentCapabilities {
   mcpCapabilities?: { http?: boolean; sse?: boolean };
 }
 
+export interface ModelSessionUsage {
+  total: number;
+  archived: number;
+}
+
 export interface CodeSession {
   id: string;
   cwd: string;
@@ -1525,7 +1530,10 @@ export const api = {
     contextWindow?: number | null;
     params?: ModelParams;
   }) => invoke<Model>("save_model", { input }),
-  deleteModel: (id: string) => invoke<void>("delete_model", { id }),
+  /** The Code sessions that run on a model, archived ones included in `total`. */
+  modelSessionUsage: (id: string) => invoke<ModelSessionUsage>("model_session_usage", { id }),
+  /** `replacementId` is required when Code sessions run on the model: they move to it first. */
+  deleteModel: (id: string, replacementId?: string) => invoke<void>("delete_model", { id, replacementId: replacementId ?? null }),
   getPreferences: () => invoke<Preferences>("get_preferences"),
   setPreferences: (prefs: Preferences) => invoke<void>("set_preferences", { prefs }),
   webSearchStatus: () =>
