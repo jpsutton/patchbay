@@ -2376,6 +2376,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
                   <SignInCard
                     key={session.id}
                     sessionId={session.id}
+                    agent={session.agent}
                     cwd={session.cwd}
                     message={s.auth.message}
                     methods={s.auth.methods}
