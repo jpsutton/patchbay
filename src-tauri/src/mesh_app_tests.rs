@@ -8335,7 +8335,32 @@ fn catalog(n: &Node, ids: &[&str]) {
 }
 
 fn model_of(n: &Node, id: &str) -> String {
-    n.state.db.get_code_session(id).unwrap().unwrap().model_ref.unwrap()
+    model_of_state(&n.state, id)
+}
+
+fn model_of_state(state: &AppState, id: &str) -> String {
+    state.db.get_code_session(id).unwrap().unwrap().model_ref.unwrap()
+}
+
+/// A log one test can read.
+#[derive(Clone, Default)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = LogBuf;
+    fn make_writer(&'a self) -> LogBuf {
+        self.clone()
+    }
 }
 
 /// A patchbay session on `model`, made at `at`, hosted by `host` (else by `n`).
@@ -8416,6 +8441,170 @@ async fn delete_model_stops_and_switches_back_when_a_session_refuses() {
     for id in [&stopped, &first, &second] {
         assert_eq!(model_of(&a, id), "old");
     }
+}
+
+/// The next switch a test agent is asked for, not answered yet.
+async fn asked_to_switch(rx: &mut tokio::sync::mpsc::UnboundedReceiver<code::acp::AgentCmd>) -> (String, tokio::sync::oneshot::Sender<anyhow::Result<()>>) {
+    let next = async {
+        loop {
+            if let code::acp::AgentCmd::SetModel { model_id, reply, .. } = rx.recv().await.expect("the agent's channel is open") {
+                return (model_id, reply);
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), next).await.expect("the running agent is told to switch")
+}
+
+/// pb-20261223-05: a session someone moved to another model meanwhile keeps it, both when sessions are moved and when
+/// they are switched back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_model_keeps_a_model_picked_meanwhile() {
+    let a = node("alpha-del-pick");
+    catalog(&a, &["old", "new", "other"]);
+    let pick = |id: &str| code_set_model(&a.state, id.to_owned(), "pb-other".into());
+    let delete = || delete_model(&a.state, "old".into(), Some("new".into()));
+
+    // Switched back: `first` was moved, then picked another model while `second` was asked.
+    let (first, second) = (session_on(&a, "old", 1, None), session_on(&a, "old", 2, None));
+    let mut rx = a.state.code.attach_test_agent(&second);
+    let (r, _) = tokio::join!(delete(), async {
+        let (_, reply) = asked_to_switch(&mut rx).await;
+        assert_eq!(model_of(&a, &first), "new");
+        pick(&first).await.unwrap();
+        reply.send(Err(anyhow::anyhow!("agent says no"))).unwrap();
+    });
+    assert!(r.is_err());
+    assert_eq!((model_of(&a, &first), model_of(&a, &second)), ("other".into(), "old".into()));
+
+    // Moved: `third` picks another model while `second` is asked.
+    let third = session_on(&a, "old", 3, None);
+    // And `fourth` was asked for another model before the delete, but its agent answers during it.
+    let fourth = session_on(&a, "old", 4, None);
+    let mut slow = a.state.code.attach_test_agent(&fourth);
+    let (picked, r, _) = tokio::join!(pick(&fourth), delete(), async {
+        let (model, answer_pick) = asked_to_switch(&mut slow).await;
+        assert_eq!(model, "pb-other");
+        let (_, reply) = asked_to_switch(&mut rx).await;
+        pick(&third).await.unwrap();
+        reply.send(Ok(())).unwrap();
+        // Time for the delete to reach `fourth`.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(slow.try_recv().is_err(), "a session being switched to another model is not switched again");
+        answer_pick.send(Ok(())).unwrap();
+    });
+    picked.unwrap();
+    r.unwrap();
+    assert!(a.state.db.get_model("old").unwrap().is_none());
+    for (id, model) in [(&first, "other"), (&second, "new"), (&third, "other"), (&fourth, "other")] {
+        assert_eq!(model_of(&a, id), model);
+    }
+}
+
+/// pb-20261223-05: the same for a session on another computer, as far as its new model has synced here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_model_keeps_a_model_picked_meanwhile_on_another_computer() {
+    let (a, b) = (node("alpha-del-rpick"), node("bravo-del-rpick"));
+    catalog(&a, &["old", "new", "other"]);
+    link(&a, &b).await;
+    let an = a.state.mesh.node_id().to_owned();
+    until("B's session with A", 30, || b.state.mesh.connected(&an)).await;
+    let (first, second) = (session_on(&a, "old", 1, None), session_on(&a, "old", 2, None));
+    let mut rx = a.state.code.attach_test_agent(&first);
+    until("the sessions and models on B", 30, || {
+        [&first, &second].iter().all(|id| b.state.db.get_code_session(id).unwrap().is_some()) && b.state.db.list_models().unwrap().len() == 3
+    })
+    .await;
+    let (r, _) = tokio::join!(delete_model(&b.state, "old".into(), Some("new".into())), async {
+        let (_, reply) = asked_to_switch(&mut rx).await;
+        code_set_model(&a.state, second.clone(), "pb-other".into()).await.unwrap();
+        until("the picked model on B", 20, || model_of(&b, &second) == "other").await;
+        reply.send(Ok(())).unwrap();
+    });
+    r.unwrap();
+    assert_eq!((model_of(&a, &first), model_of(&a, &second)), ("new".into(), "other".into()));
+}
+
+/// pb-20261223-05: the replacement is deleted while the sessions move. They go back, one that can't is named, and what
+/// its agent said is not logged.
+#[tokio::test]
+async fn delete_model_switches_back_when_the_replacement_is_gone() {
+    let a = node("alpha-del-gone");
+    catalog(&a, &["old", "new"]);
+    let (stopped, back, stays) = (session_on(&a, "old", 1, None), session_on(&a, "old", 2, None), session_on(&a, "old", 3, None));
+    let mut back_rx = a.state.code.attach_test_agent(&back);
+    let mut stays_rx = a.state.code.attach_test_agent(&stays);
+    let logs = LogBuf::default();
+    let guard = tracing::subscriber::set_default(tracing_subscriber::fmt().with_writer(logs.clone()).with_ansi(false).finish());
+    let (r, asked, _) = tokio::join!(
+        delete_model(&a.state, "old".into(), Some("new".into())),
+        async { [answer_switch(&mut back_rx, Ok(())).await, answer_switch(&mut back_rx, Ok(())).await] },
+        async {
+            let (_, reply) = asked_to_switch(&mut stays_rx).await;
+            a.state.db.delete_model("new").unwrap();
+            reply.send(Ok(())).unwrap();
+            answer_switch(&mut stays_rx, Err(anyhow::anyhow!("agent says no"))).await
+        }
+    );
+    drop(guard);
+    let e = r.unwrap_err().0;
+    assert!(e.contains("replacement") && e.contains(&stays) && !e.contains(&back) && !e.contains(&stopped), "{e}");
+    assert_eq!(asked, ["pb-new", "pb-old"]);
+    assert!(a.state.db.get_model("old").unwrap().is_some());
+    for (id, model) in [(&stopped, "old"), (&back, "old"), (&stays, "new")] {
+        assert_eq!(model_of(&a, id), model);
+    }
+    let log = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    assert!(log.contains(&stays), "logged: {log}");
+    assert!(!log.contains("agent says no"), "the agent's own text is not logged: {log}");
+}
+
+/// pb-20261223-05: another computer refuses the switch and the switch back: the user is told where the session may be.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_model_says_when_the_failed_session_may_have_switched() {
+    let (a, b) = (node("alpha-del-unsure"), node("bravo-del-unsure"));
+    catalog(&a, &["old", "new"]);
+    link(&a, &b).await;
+    let an = a.state.mesh.node_id().to_owned();
+    until("B's session with A", 30, || b.state.mesh.connected(&an)).await;
+    let id = session_on(&a, "old", 1, None);
+    let mut rx = a.state.code.attach_test_agent(&id);
+    until("the session and models on B", 30, || {
+        b.state.db.get_code_session(&id).unwrap().is_some() && b.state.db.list_models().unwrap().len() == 2
+    })
+    .await;
+    for back_fails in [false, true] {
+        let back = if back_fails { Err(anyhow::anyhow!("nor back")) } else { Ok(()) };
+        let (r, asked) = tokio::join!(delete_model(&b.state, "old".into(), Some("new".into())), async {
+            [answer_switch(&mut rx, Err(anyhow::anyhow!("agent says no"))).await, answer_switch(&mut rx, back).await]
+        });
+        let e = r.unwrap_err().0;
+        assert_eq!(asked, ["pb-new", "pb-old"]);
+        assert!(e.contains(&id) && e.contains("agent says no"), "{e}");
+        assert_eq!(e.contains("may now be on the new model"), back_fails, "{e}");
+        assert!(b.state.db.get_model("old").unwrap().is_some());
+    }
+}
+
+/// pb-20261223-05: a switch between a start's read of the session and the agent's registration only changes the row, so
+/// the start is refused instead of bringing the agent up on the old model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_is_refused_when_the_model_was_switched_under_it() {
+    let a = node("alpha-del-start");
+    catalog(&a, &["old", "new"]);
+    let id = session_on(&a, "old", 1, None);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let (state, sid) = (a.state.clone(), id.clone());
+    let rt = tokio::runtime::Handle::current();
+    *a.state.code.before_second_gate.lock().unwrap() = Some(Box::new(move || {
+        rt.block_on(delete_model(&state, "old".into(), Some("new".into()))).unwrap();
+        assert_eq!(model_of_state(&state, &sid), "new");
+    }));
+    let e = code_start_local(&a.state, id.clone()).await.unwrap_err().to_string();
+    assert!(e.contains("start it again"), "{e}");
+    assert!(!a.state.code.is_running(&id) && started.try_recv().is_err(), "no agent on the old model");
+    code_start_local(&a.state, id.clone()).await.unwrap();
+    assert!(a.state.code.is_running(&id));
 }
 
 /// pb-20261223-05: an offline host blocks the delete only for sessions that are not archived.

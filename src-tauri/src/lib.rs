@@ -565,21 +565,34 @@ async fn delete_model(state: &AppState, id: String, replacement_id: Option<Strin
     let to_chatgpt = chatgpt_fence::model_is_chatgpt(&state.db, &new);
     let mut moved = Vec::new();
     if let Err(e) = move_model_sessions(state, &id, &new, to_chatgpt, &mut moved).await {
-        let mut stuck = Vec::new();
-        for s in &moved {
-            if let Err(e) = switch_model_session(state, s, &id).await {
-                tracing::warn!("model delete: session {} did not switch back: {e:#}", s.id);
-                stuck.push(s);
-            }
-        }
+        let stuck = switch_back(state, &moved, &id, &new).await;
         let stuck = if stuck.is_empty() { String::new() } else { format!(" Now on the new model: {}.", name_sessions(&stuck)) };
         return Err(CmdError(format!("The model was not deleted. {e:#}{stuck}")));
     }
-    // No await since the last look at the sessions. They stay on the replacement if this fails; trying again is safe.
-    state
-        .db
-        .repoint_and_delete_model(&id, &new, to_chatgpt)
-        .map_err(|e| CmdError(format!("The model was not deleted, but its sessions were moved: {e:#}")))
+    // No await since the last look at the sessions.
+    let Err(e) = state.db.repoint_and_delete_model(&id, &new, to_chatgpt) else { return Ok(()) };
+    // The replacement itself went away meanwhile: nothing may stay on it.
+    if matches!(state.db.get_model(&new), Ok(None)) {
+        let stuck = switch_back(state, &moved, &id, &new).await;
+        let stuck = if stuck.is_empty() { String::new() } else { format!(" Still on the removed replacement: {}.", name_sessions(&stuck)) };
+        return Err(CmdError(format!("The model was not deleted: {e:#}. Pick another one.{stuck}")));
+    }
+    // Otherwise they stay on the replacement; trying again is safe.
+    Err(CmdError(format!("The model was not deleted, but its sessions were moved: {e:#}")))
+}
+
+/// Put sessions that were (or may have been) moved from `old` to `new` back on `old`. Returns the ones that could not be.
+async fn switch_back<'a>(state: &AppState, sessions: &'a [db::ModelSession], old: &str, new: &str) -> Vec<&'a db::ModelSession> {
+    let mut stuck = Vec::new();
+    for s in sessions {
+        // `old` too: a switch that got no answer, or one on another computer, may not show in the row yet.
+        if switch_model_session(state, s, &[new, old], old).await.is_err() {
+            // Not the error: it can hold an agent's or another computer's own text.
+            tracing::warn!("model delete: session {} did not switch back", s.id);
+            stuck.push(s);
+        }
+    }
+    stuck
 }
 
 /// Switch every session on `id` that needs its host to do it: all the ones here (stopped and archived too, for the
@@ -612,31 +625,48 @@ async fn move_model_sessions(state: &AppState, id: &str, new: &str, to_chatgpt: 
         }
         passes += 1;
         for s in here.into_iter().chain(away) {
-            if let Err(e) = switch_model_session(state, &s, new).await {
-                let host = model_session_host(state, &s).map(|h| format!(" on {}", state.mesh.member_name(h))).unwrap_or_default();
-                // No answer: it may have switched all the same.
-                if !host.is_empty() || e.is::<tokio::time::error::Elapsed>() {
-                    let _ = switch_model_session(state, &s, id).await;
+            let switched = match switch_model_session(state, &s, &[id], new).await {
+                Ok(switched) => switched,
+                Err(e) => {
+                    let host = model_session_host(state, &s).map(|h| format!(" on {}", state.mesh.member_name(h))).unwrap_or_default();
+                    // No answer: it may have switched all the same.
+                    let unsure = !host.is_empty() || e.is::<tokio::time::error::Elapsed>();
+                    let stuck = unsure && !switch_back(state, std::slice::from_ref(&s), id, new).await.is_empty();
+                    let stuck = if stuck { ". It may now be on the new model" } else { "" };
+                    anyhow::bail!("{}{host} could not switch: {e:#}{stuck}", name_sessions(&[&s]));
                 }
-                anyhow::bail!("{}{host} could not switch: {e:#}", name_sessions(&[&s]));
+            };
+            if switched {
+                moved.push(s);
             }
-            moved.push(s);
         }
     }
 }
 
-/// Switch one session to `model` on the computer that hosts it.
-async fn switch_model_session(state: &AppState, s: &db::ModelSession, model: &str) -> anyhow::Result<()> {
+/// Switch one session to `model` on the computer that hosts it. `false`: left alone, as it is on none of the models in
+/// `from` any more (someone picked another one). For another computer's session that is what has synced here so far.
+async fn switch_model_session(state: &AppState, s: &db::ModelSession, from: &[&str], model: &str) -> anyhow::Result<bool> {
     use anyhow::Context as _;
     let key = code::grok_config::model_key(model);
     if let Some(host) = model_session_host(state, s) {
+        if !runs_on_one_of(state.db.get_code_session(&s.id)?.as_ref(), from) {
+            return Ok(false);
+        }
         state.mesh.rpc(host, "code.set_model", serde_json::json!({ "id": s.id, "modelId": key })).await?;
-        return Ok(());
+        return Ok(true);
     }
     // Bounded: an agent that never answers must not hold the delete open.
-    tokio::time::timeout(std::time::Duration::from_secs(30), code_set_model_local(state, &s.id, key))
+    tokio::time::timeout(std::time::Duration::from_secs(30), switch_model_local(state, &s.id, key, Some(from)))
         .await
         .context("its agent did not answer")?
+}
+
+/// Whether the session's agent runs on one of `models`.
+fn runs_on_one_of(session: Option<&CodeSession>, models: &[&str]) -> bool {
+    session.is_some_and(|s| {
+        code::agents::AgentKind::parse(&s.agent).is_some_and(|k| k.uses_patchbay_models())
+            && s.model_ref.as_deref().is_some_and(|m| models.contains(&m))
+    })
 }
 
 /// The other computer that hosts `s`, if one does.
@@ -4526,6 +4556,17 @@ async fn code_kill_shell(state: &AppState, id: String, shell_id: String) -> CmdR
 }
 
 async fn code_set_model_local(state: &AppState, id: &str, model_id: String) -> anyhow::Result<()> {
+    switch_model_local(state, id, model_id, None).await.map(|_| ())
+}
+
+/// `from`: switch only a session that is still on one of these models, else leave it alone and answer `false`.
+async fn switch_model_local(state: &AppState, id: &str, model_id: String, from: Option<&[&str]>) -> anyhow::Result<bool> {
+    // One switch at a time: a switch the agent has not answered yet is not in the row.
+    let _switching = state.code.switch_lock(id).await;
+    let session = state.db.get_code_session(id)?;
+    if from.is_some_and(|from| !runs_on_one_of(session.as_ref(), from)) {
+        return Ok(false);
+    }
     ensure_local_host(state, id)?;
     let to_chatgpt = code::grok_config::model_ref_from_key(&model_id).is_some_and(|r| chatgpt_fence::model_is_chatgpt(&state.db, r));
     // Under the prompt admission lock: no prompt is half-admitted while the busy check and the switch run.
@@ -4535,19 +4576,22 @@ async fn code_set_model_local(state: &AppState, id: &str, model_id: String) -> a
     {
         anyhow::bail!(why);
     }
-    let session = state.db.get_code_session(id)?;
     let patchbay_models = session
         .as_ref()
         .and_then(|s| code::agents::AgentKind::parse(&s.agent))
         .is_some_and(|k| k.uses_patchbay_models());
     // A session whose model is gone (its provider was removed) never launches, so there is no agent to ask:
     // the catalog model is saved and the next launch uses it.
-    if patchbay_models && !state.code.is_running(id) {
-        let r = code::grok_config::model_ref_from_key(&model_id).filter(|r| state.db.get_model(r).ok().flatten().is_some());
-        let r = r.ok_or_else(|| anyhow::anyhow!("unknown model {model_id}"))?;
-        state.db.update_code_session(id, None, None, Some(r))?;
-        chatgpt_fence::record_switch(&state.db, id, r)?;
-        return Ok(());
+    if patchbay_models {
+        let saved = state.code.while_stopped(id, || {
+            let r = code::grok_config::model_ref_from_key(&model_id).filter(|r| state.db.get_model(r).ok().flatten().is_some());
+            let r = r.ok_or_else(|| anyhow::anyhow!("unknown model {model_id}"))?;
+            state.db.update_code_session(id, None, None, Some(r))?;
+            chatgpt_fence::record_switch(&state.db, id, r)
+        });
+        if let Some(saved) = saved {
+            return saved.map(|()| true);
+        }
     }
     // `exclusive`: the agent's own loop refuses it while a turn runs or anything is queued or steered.
     state.code.set_model(id, model_id.clone(), to_chatgpt).await?;
@@ -4560,7 +4604,7 @@ async fn code_set_model_local(state: &AppState, id: &str, model_id: String) -> a
         // Remembered so the next agent process for this session reselects it.
         state.db.set_code_session_agent_model(id, &model_id)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 async fn code_set_model(state: &AppState, id: String, model_id: String) -> CmdResult<()> {

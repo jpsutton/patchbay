@@ -103,6 +103,8 @@ pub struct CodeManager {
     turn_ends: Mutex<HashMap<String, TurnEnd>>,
     /// Sessions being handed to another node: no restarts until the handover settles.
     moving: Mutex<HashMap<String, std::time::Instant>>,
+    /// One lock per session whose model was ever switched (`switch_lock`).
+    switching: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// The newest agent started for each session. An agent stopped while still starting keeps
     /// running until it reads its `Shutdown`; anything it sends after a newer one starts is dropped.
     generations: Arc<Mutex<HashMap<String, GenerationState>>>,
@@ -133,21 +135,24 @@ impl CodeManager {
     /// Stand in for a running agent: commands for the session come out of the returned channel.
     #[cfg(test)]
     pub fn attach_test_agent(&self, code_session_id: &str) -> mpsc::UnboundedReceiver<AgentCmd> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let thread = std::thread::spawn(|| {});
-        self.agents.lock().unwrap().insert(
-            code_session_id.to_owned(),
-            Agent {
-                tx,
-                stop_requested: Arc::new(AtomicBool::new(false)),
-                thread,
-                stopping: false,
-                launched_as_worker: false,
-                process_group: Arc::new(AtomicU32::new(0)),
-                group_stop_failed: Arc::new(AtomicBool::new(false)),
-            },
-        );
+        let (agent, rx) = Self::test_agent();
+        self.agents.lock().unwrap().insert(code_session_id.to_owned(), agent);
         rx
+    }
+
+    #[cfg(test)]
+    fn test_agent() -> (Agent, mpsc::UnboundedReceiver<AgentCmd>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let agent = Agent {
+            tx,
+            stop_requested: Arc::new(AtomicBool::new(false)),
+            thread: std::thread::spawn(|| {}),
+            stopping: false,
+            launched_as_worker: false,
+            process_group: Arc::new(AtomicU32::new(0)),
+            group_stop_failed: Arc::new(AtomicBool::new(false)),
+        };
+        (agent, rx)
     }
 
     /// Tests: the agent's process group could not be confirmed stopped.
@@ -224,6 +229,31 @@ impl CodeManager {
             .unwrap()
             .get(code_session_id)
             .is_some_and(|a| !a.stopping && !a.tx.is_closed())
+    }
+
+    /// Held across a model switch, from the look at the session's model until the new one is saved.
+    pub async fn switch_lock(&self, code_session_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self.switching.lock().unwrap().entry(code_session_id.to_owned()).or_default().clone();
+        lock.lock_owned().await
+    }
+
+    /// Run `save` if no agent runs for the session, and let none register meanwhile: `register` then sees what it saved.
+    pub fn while_stopped<T>(&self, code_session_id: &str, save: impl FnOnce() -> T) -> Option<T> {
+        let agents = self.agents.lock().unwrap();
+        let running = agents.get(code_session_id).is_some_and(|a| !a.stopping && !a.tx.is_closed());
+        (!running).then(save)
+    }
+
+    /// Launch and register the agent prepared for `session`, unless the session's model was switched since that row was
+    /// read (`while_stopped`): the agent would come up on the old model.
+    fn register(&self, db: &Db, session: &crate::db::CodeSession, launch: impl FnOnce() -> Agent) -> Result<()> {
+        let mut agents = self.agents.lock().unwrap();
+        let now = db.get_code_session(&session.id)?.and_then(|s| s.model_ref);
+        if now != session.model_ref && agents::AgentKind::parse(&session.agent).is_some_and(|k| k.uses_patchbay_models()) {
+            anyhow::bail!("this session's model was changed while its agent was starting; start it again");
+        }
+        agents.insert(session.id.clone(), launch());
+        Ok(())
     }
 
     /// Mark a new agent as this session's newest. The returned check stays true until another starts.
@@ -329,8 +359,9 @@ impl CodeManager {
                 if let Some(hook) = self.before_second_gate.lock().unwrap().take() { hook(); }
                 crate::teams::gate_session_start(&db, data_dir, self, &session)?;
                 self.with_current_generation(&current, || {
-                    tx.send((code_session_id.to_owned(), self.attach_test_agent(code_session_id)))
-                        .map_err(|_| anyhow!("stand-in agent failed to start"))
+                    let (agent, rx) = Self::test_agent();
+                    self.register(&db, &session, || agent)?;
+                    tx.send((code_session_id.to_owned(), rx)).map_err(|_| anyhow!("stand-in agent failed to start"))
                 })??;
                 return Ok(());
             }
@@ -473,9 +504,8 @@ impl CodeManager {
             stop_requested: stop_requested.clone(),
         };
         self.with_spawn_generation(&current, || {
-            let (tx, thread) = acp::spawn(spec);
-            self.agents.lock().unwrap().insert(
-                code_session_id.to_owned(),
+            self.register(&db, &session, || {
+                let (tx, thread) = acp::spawn(spec);
                 Agent {
                     tx,
                     stop_requested,
@@ -484,10 +514,9 @@ impl CodeManager {
                     launched_as_worker: process_launched_as_worker,
                     process_group,
                     group_stop_failed,
-                },
-            );
-        })?;
-        Ok(())
+                }
+            })
+        })?
     }
 
     /// Claim a fresh worker launch, then run the first spawn gate. Shared by
