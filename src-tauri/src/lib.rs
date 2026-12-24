@@ -2939,6 +2939,8 @@ fn track_titles(state: &AppState, env: &code::acp::Envelope) {
                         return;
                     }
                     match code::titles::generate(&state.db, &session, convo).await {
+                        // The agent may have named the session while the model was thinking.
+                        Ok(_) if state.code.titles.agent_titled(&id) => {}
                         Ok(t) => set_auto_title(&state, &id, &t),
                         Err(e) => tracing::warn!("session title: {e:#}"),
                     }
@@ -3577,6 +3579,35 @@ pub(crate) async fn archive_agent_sessions(state: &AppState, caller: &str, args:
         (state.emit)("mesh://changed", serde_json::json!({ "tables": ["code_sessions"] }));
     }
     Ok(serde_json::json!({ "dryRun": dry_run, "results": results }))
+}
+
+/// Longest title an agent may give its session, in characters: the same as other automatic titles.
+const AGENT_TITLE_CAP: usize = 80;
+
+/// The agent tool `rename_agent_session`: the calling session's own title, stored as automatic. A typed title stays:
+/// the database refuses it in the same statement as the write, so a person's rename at that moment wins.
+pub(crate) fn rename_agent_session(state: &AppState, caller: &str, title: &str) -> anyhow::Result<serde_json::Value> {
+    // Like create and archive: a team's lead names its workers.
+    if teams::is_member(state, caller) {
+        anyhow::bail!("active team members cannot rename their session");
+    }
+    // Invisible characters go first, so none can hide a forged tag from the check after it.
+    let flat: String = title.chars().map(|c| if c.is_control() || roles::flattened(c) { ' ' } else { c }).collect();
+    let title = chat::clip(teams::strip_forged_tags(&flat).trim(), AGENT_TITLE_CAP);
+    if title.is_empty() {
+        anyhow::bail!("title cannot be empty");
+    }
+    agent_messaging::check_rate(caller)?;
+    if !state.db.set_code_session_title(caller, &title, false)? {
+        anyhow::bail!("this session's title was set by a person or by whatever started the session, so it stays; the user can rename it or choose an automatic title");
+    }
+    // As for an agent that names its session itself: Patchbay's own title call leaves it alone from here on.
+    state.code.titles.on_agent_title(caller);
+    on_code_event(
+        state,
+        code::acp::Envelope { code_session_id: caller.to_owned(), event: code::acp::CodeEvent::Title { title: title.clone() } },
+    );
+    Ok(serde_json::json!({ "title": title }))
 }
 
 /// Agents that start on the session's model; the others take theirs from Settings.

@@ -116,6 +116,22 @@ tool-call timeout. The code is `src-tauri/src/file_transfer.rs`.
   sending agent gets a message from the target session. Each transfer also counts against the send budgets.
 - **Limits.** One regular file, at most 1 GiB. The name is reduced to `A-Z a-z 0-9 . - _`.
 
+### Renaming its own session
+
+`rename_agent_session` (`title`) gives the calling session a new title. There is no session id argument: the
+bridge takes the session from the caller's token, on the computer that hosts it.
+- **Typed titles stay.** A title stored as typed is refused, in the same database statement as the write, so a
+  person's rename at that moment wins. That covers every title Patchbay stores as typed: a person's, a role's
+  (`Role: project - date`), a scheduled run's, a fork's, and one passed to `create_agent_session`.
+- **The new title is automatic.** A person can rename it and Auto-retitle still works. Patchbay's own title call
+  after the first and third turns skips the session (remembered until the app restarts), as it does for an
+  agent that names its sessions. A title that the agent program itself reports (`session_info_update`) still
+  replaces it, like any other automatic title.
+- **Cleaning.** Control and invisible characters become spaces, forged tags are defanged, and the title is cut
+  after 80 characters. Nothing left is refused.
+- **Callers.** As for archiving: an unattended scheduled run and an active team member are refused, and each
+  rename uses the caller's message budget. Phone and mesh callers have no such tool.
+
 ### Archiving sessions
 
 `archive_agent_session` and `unarchive_agent_session` (`ids`, up to 50; `dry_run`, default `true`) let an

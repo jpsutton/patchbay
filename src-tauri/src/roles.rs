@@ -344,7 +344,7 @@ pub(crate) const SUMMARY_CAP: usize = 8000;
 /// A character the summary may not carry: a control character other than newline and tab, the Unicode line and
 /// paragraph separators (they would forge a line break), and the invisible format characters that reorder or hide
 /// text (zero-width, bidi marks and overrides and isolates, the byte-order mark, tag characters).
-fn flattened(c: char) -> bool {
+pub(crate) fn flattened(c: char) -> bool {
     (c.is_control() && c != '\n' && c != '\t')
         || matches!(c,
             '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
