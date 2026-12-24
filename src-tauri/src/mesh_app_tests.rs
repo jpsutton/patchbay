@@ -3871,9 +3871,9 @@ async fn live_plan_reports_go_through_the_sender_gate() {
 /// Cursor / Antigravity account ids that may leave this machine: a numeric or string user id, a JWT
 /// `sub`, an email, or the last-resort `token:<fingerprint>`.
 const PORTABLE_PROVIDER_IDS: [&str; 7] =
-    ["42", "1234567890", "user_01HXYZ", "a@b.c", "me@example.com", "auth0|65f1", "token:eyJhbGciOiJSUzI1"];
+    ["42", "1234567890", "user_01HXYZ", "a@b.c", "me@example.com", "auth0|65f1", "token:0123456789ab"];
 
-const NON_PORTABLE_PROVIDER_IDS: [&str; 16] = [
+const NON_PORTABLE_PROVIDER_IDS: [&str; 19] = [
     "",
     " ",
     ".",
@@ -3885,6 +3885,10 @@ const NON_PORTABLE_PROVIDER_IDS: [&str; 16] = [
     "a b",
     "token:",
     "token:a:b",
+    // Not the hash form.
+    "token:older-form-00001",
+    "token:older-form-1",
+    "token:0123456789abcdef",
     "x/y",
     r"C:\x",
     "u\n",
@@ -3937,6 +3941,97 @@ async fn cursor_reports_go_through_the_sender_gate() {
     adopt_cursor_plan(&a.state, cursor_report("42", 40.0), true);
     until("B has the control", 10, || b.state.code.cursor_plan.latest().is_some_and(|l| l.account_id == "42")).await;
     assert_eq!(b.state.code.cursor_plan.latest().unwrap().account_id, "42", "the UNC-shaped id never reached B");
+}
+
+const HASH_TOKEN_ID: &str = "token:0123456789ab";
+const OLD_TOKEN_ID: &str = "token:older-form-00001";
+
+fn antigravity_report(account: &str) -> code::antigravity_plan::AntigravityPlanLimits {
+    code::antigravity_plan::AntigravityPlanLimits::unavailable(account.into(), None, "n/a".into(), code::antigravity_plan::now())
+}
+
+/// A node with one session of `agent`, and a phone that asks for that session's plan usage.
+async fn node_with_plan_session(name: &str, agent: &str) -> (Node, Phone, String) {
+    let a = node(name);
+    let session = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, agent, "default").unwrap();
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let p = online_remote(&a, "pocket").await;
+    (a, p, session.id)
+}
+
+/// A report saved under a `token:` id that is not the hash form is dropped at startup, and the setting no longer
+/// holds it. A hash id is kept.
+async fn old_token_id_is_dropped_at_startup(agent: &str, key: &str, report: impl Fn(&str) -> Value) {
+    let (a, p, session) = node_with_plan_session(&format!("alpha-{agent}-old-id"), agent).await;
+    let pid = p.client.node_id();
+    let restart = || AppState::new(a.state.db.clone(), a.dir.to_path_buf(), a.state.mesh.clone(), Arc::new(|_: &str, _: Value| {}));
+    let save = |id: &str| a.state.db.set_setting(key, &report(id).to_string()).unwrap();
+
+    save(HASH_TOKEN_ID);
+    let kept = restart();
+    let v = crate::gateway::call(&kept, &pid, "remote.session_plan_usage", &json!({ "id": session })).await.unwrap();
+    assert_eq!(v["limits"]["accountId"], HASH_TOKEN_ID, "{v}");
+
+    save(OLD_TOKEN_ID);
+    let dropped = restart();
+    let v = crate::gateway::call(&dropped, &pid, "remote.session_plan_usage", &json!({ "id": session })).await.unwrap();
+    assert_eq!(v, json!({ "kind": agent, "limits": null }), "unknown, not a report");
+    let saved = a.state.db.get_setting(key).unwrap().unwrap_or_default();
+    assert!(!saved.contains("token:"), "{saved}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_cursor_token_id_is_dropped_at_startup() {
+    old_token_id_is_dropped_at_startup("cursor", crate::CURSOR_PLAN_KEY, |id| json!(cursor_report(id, 55.0))).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_antigravity_token_id_is_dropped_at_startup() {
+    old_token_id_is_dropped_at_startup("antigravity", crate::ANTIGRAVITY_PLAN_KEY, |id| json!(antigravity_report(id))).await;
+}
+
+/// The same id from another computer, or seen here, is not taken, saved or shown. A hash id is, either way.
+/// `keys`: the setting, the mesh event and the window event. `seen_here` adopts a report made on this computer.
+async fn old_token_id_is_not_adopted(
+    agent: &str,
+    keys: [&str; 3],
+    report: impl Fn(&str) -> Value,
+    seen_here: impl Fn(&AppState, &str),
+) {
+    let [setting, mesh_event, window_event] = keys;
+    let from_peer = |state: &AppState, id: &str| {
+        let payload = json!({ "accountId": id, "limits": report(id) });
+        mesh::RpcHandler::event(&MeshRpc { state: state.clone() }, "a-member", mesh_event, &payload);
+    };
+    let ways: [(&str, &dyn Fn(&AppState, &str)); 2] = [("peer", &from_peer), ("here", &seen_here)];
+    for (way, take) in ways {
+        let (a, p, session) = node_with_plan_session(&format!("alpha-{agent}-old-{way}"), agent).await;
+        let pid = p.client.node_id();
+        take(&a.state, OLD_TOKEN_ID);
+        let v = gw(&a, &pid, "remote.session_plan_usage", json!({ "id": session })).await.unwrap();
+        assert_eq!(v, json!({ "kind": agent, "limits": null }), "{way}");
+        assert!(a.state.db.get_setting(setting).unwrap().is_none(), "{way}: nothing saved");
+        assert!(!a.events.lock().unwrap().iter().any(|(n, _)| n == window_event), "{way}: no window is told");
+        // Not vacuous: a hash id that comes the same way is taken.
+        take(&a.state, HASH_TOKEN_ID);
+        let v = gw(&a, &pid, "remote.session_plan_usage", json!({ "id": session })).await.unwrap();
+        assert_eq!(v["limits"]["accountId"], HASH_TOKEN_ID, "{way}: {v}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_cursor_token_id_is_not_adopted() {
+    let keys = [crate::CURSOR_PLAN_KEY, MESH_CURSOR_PLAN_EVENT, crate::CURSOR_PLAN_EVENT];
+    let seen_here = |state: &AppState, id: &str| adopt_cursor_plan(state, cursor_report(id, 55.0), true);
+    old_token_id_is_not_adopted("cursor", keys, |id| json!(cursor_report(id, 55.0)), seen_here).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_antigravity_token_id_is_not_adopted() {
+    let keys = [crate::ANTIGRAVITY_PLAN_KEY, MESH_ANTIGRAVITY_PLAN_EVENT, crate::ANTIGRAVITY_PLAN_EVENT];
+    let seen_here = |state: &AppState, id: &str| adopt_antigravity_plan(state, antigravity_report(id), true);
+    old_token_id_is_not_adopted("antigravity", keys, |id| json!(antigravity_report(id)), seen_here).await;
 }
 
 /// Antigravity's event goes through the gate, same shape as Cursor's.
@@ -10306,6 +10401,230 @@ async fn restart_with_role_appends_the_summary_for_the_native_agent_only() {
     assert!(restart(&other, None).await.is_ok());
 }
 
+/// pb-20261224-35: a session that still has its default title is named after its role before the first prompt goes
+/// out, and the prompt does not rename it. A title a person typed stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn applying_a_role_names_an_unnamed_session_after_the_role() {
+    let a = node("alpha-role-title");
+    let proj = a.dir.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let cwd = proj.to_string_lossy().into_owned();
+    let role = a.state.db.save_library_role(None, "Steward", "You are the steward", false, None, None).unwrap();
+    let apply = |id: String| {
+        let (state, rid) = (a.state.clone(), role.id.clone());
+        async move {
+            crate::teams::start_agent(&state, &id).await.unwrap();
+            crate::roles::apply_session_role(&state, id.clone(), rid, None).await.map_err(|e| e.0).unwrap();
+            state.db.get_code_session(&id).unwrap().unwrap()
+        }
+    };
+    let mk = || a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap().id;
+
+    a.events.lock().unwrap().clear();
+    let first = apply(mk()).await;
+    let date = first.title.strip_prefix("Steward: proj - ").unwrap_or_else(|| panic!("{}", first.title));
+    assert!(chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok(), "{}", first.title);
+    assert!(first.title_manual, "neither the agent nor a title call replaces it");
+    assert_eq!(role_prompt_for(&first.id).as_deref(), Some("You are the steward"));
+    assert!(
+        a.events.lock().unwrap().iter().any(|(n, p)| n == "mesh://changed" && p["tables"] == json!(["code_sessions"])),
+        "open windows are told to read the list again"
+    );
+    let second = apply(mk()).await;
+    assert!(second.title.starts_with("Steward: proj - ") && second.title != first.title, "{}", second.title);
+
+    let typed = mk();
+    a.state.db.set_code_session_title(&typed, "my steward", true).unwrap();
+    let typed = apply(typed).await;
+    assert_eq!((typed.title.as_str(), typed.title_manual), ("my steward", true));
+}
+
+/// pb-20261224-35: the role is applied on a computer that only views the session. The host has the title before it
+/// takes the role's prompt, so it does not name the session from the prompt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_applied_from_another_computer_names_the_session_on_its_host() {
+    let (a, b) = (node("alpha-role-title-far"), node("bravo-role-title-far"));
+    link(&a, &b).await;
+    let proj = b.dir.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let role = a.state.db.save_library_role(None, "Steward", "You are the steward", false, None, None).unwrap();
+    let s = b.state.db.create_code_session(&proj.to_string_lossy(), None, "grok", "default").unwrap();
+    crate::teams::start_agent(&b.state, &s.id).await.unwrap();
+    until("the session reaches A", 10, || a.state.db.get_code_session(&s.id).unwrap().is_some()).await;
+    b.events.lock().unwrap().clear();
+
+    crate::roles::apply_session_role(&a.state, s.id.clone(), role.id.clone(), None).await.map_err(|e| e.0).unwrap();
+    let row = |n: &Node| n.state.db.get_code_session(&s.id).unwrap().unwrap();
+    let title = row(&b).title;
+    assert!(title.starts_with("Steward: proj - ") && row(&b).title_manual, "on the host as soon as the prompt was taken: {title}");
+    until("the title syncs back to A", 10, || row(&a).title == title).await;
+    assert!(b.events.lock().unwrap().iter().any(|(n, _)| n == "mesh://changed"), "the host's windows are told");
+
+    // Still so on both once everything has synced: the label is written before the title, so it is not proof alone.
+    until("the role label reaches B", 10, || row(&b).role_id.is_some()).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for n in [&a, &b] {
+        assert_eq!((row(n).title, row(n).title_manual), (title.clone(), true));
+    }
+
+    // The host keeps a name it already has.
+    b.state.mesh.rpc(a.state.mesh.node_id(), "code.role_title", json!({ "id": s.id, "title": "x" })).await.expect_err("A does not host it");
+    a.state.mesh.rpc(b.state.mesh.node_id(), "code.role_title", json!({ "id": s.id, "title": "x" })).await.unwrap();
+    assert_eq!(row(&b).title, title);
+}
+
+/// A computer from before `code.role_title`: it refuses that call and answers every other one.
+struct NoRoleTitle(MeshRpc);
+
+#[async_trait::async_trait]
+impl mesh::node::RpcHandler for NoRoleTitle {
+    async fn call(&self, from: String, method: String, params: Value) -> anyhow::Result<Value> {
+        if method == "code.role_title" {
+            anyhow::bail!("unknown method {method}");
+        }
+        self.0.call(from, method, params).await
+    }
+    fn synced(&self, applied: &mesh::sync::Applied) {
+        self.0.synced(applied)
+    }
+}
+
+/// Wait until each computer has everything the other wrote about session `id` so far: changes arrive in the order
+/// they were written, so a marker written now is the last of them.
+async fn settled(a: &Node, b: &Node, id: &str) {
+    for (from, to, pinned) in [(a, b, true), (b, a, false)] {
+        from.state.db.set_code_session_pinned(id, pinned).unwrap();
+        until("the marker syncs", 10, || to.state.db.get_code_session(id).unwrap().is_some_and(|s| s.pinned == pinned)).await;
+    }
+}
+
+/// pb-20261224-35: a host that refuses `code.role_title` names the session from the prompt. That title is not pinned
+/// on either computer, so the agent's own title still replaces it. Repeated, because the fault it guards against
+/// depends on which computer wrote last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_that_refuses_the_role_title_leaves_no_pinned_prompt_title() {
+    let (a, b) = (node("alpha-role-title-old"), node("bravo-role-title-old"));
+    link(&a, &b).await;
+    b.state.mesh.set_handler(Arc::new(NoRoleTitle(MeshRpc { state: b.state.clone() })));
+    let proj = b.dir.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let role = a.state.db.save_library_role(None, "Steward", "You are the steward", false, None, None).unwrap();
+    for round in 0..8 {
+        let id = b.state.db.create_code_session(&proj.to_string_lossy(), None, "grok", "default").unwrap().id;
+        crate::teams::start_agent(&b.state, &id).await.unwrap();
+        until("the session reaches A", 10, || a.state.db.get_code_session(&id).unwrap().is_some()).await;
+        crate::roles::apply_session_role(&a.state, id.clone(), role.id.clone(), None).await.map_err(|e| e.0).unwrap();
+        settled(&a, &b, &id).await;
+        let named = |n: &Node| n.state.db.get_code_session(&id).unwrap().map(|s| (s.title, s.title_manual)).unwrap();
+        for n in [&a, &b] {
+            assert_eq!(named(n), ("You are the steward".into(), false), "round {round}");
+        }
+        emit(&b, &id, code::acp::CodeEvent::Update { update: json!({ "sessionUpdate": "session_info_update", "title": "Agent title" }) });
+        settled(&a, &b, &id).await;
+        for n in [&a, &b] {
+            assert_eq!(named(n), ("Agent title".into(), false), "round {round}");
+        }
+    }
+}
+
+/// pb-20261224-35: a role applied from a phone keeps a name the session already has, typed or automatic, and one a
+/// person types while the message is on its way to the session's computer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_applied_from_a_phone_keeps_a_title_the_session_has() {
+    let (a, b) = (node("alpha-role-phone-title"), node("bravo-role-phone-title"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let full = online_remote(&a, "full-title").await;
+    let pid = full.client.node_id();
+    until("B holds the phone's record", 10, || members::get(&b.state.db, &pid).unwrap().is_some()).await;
+    let role = a.state.db.save_library_role(None, "Plain", "plain text", false, None, None).unwrap();
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let make = || async {
+        let new = json!({ "host": bn, "cwd": proj.to_string_lossy(), "agent": "grok" });
+        let made = full.client.rpc("remote.create_code_session", new).await.unwrap();
+        let id = made["id"].as_str().unwrap().to_owned();
+        crate::teams::start_agent(&b.state, &id).await.unwrap();
+        until("the session reaches A", 10, || a.state.db.get_code_session(&id).unwrap().is_some()).await;
+        id
+    };
+    let apply = |id: &str| full.client.rpc("remote.apply_session_role", json!({ "id": id, "roleId": role.id }));
+    let named = |n: &Node, id: &str| n.state.db.get_code_session(id).unwrap().map(|s| (s.title, s.title_manual)).unwrap();
+
+    // Before the role is applied.
+    for (title, manual) in [("my steward", true), ("Fix the login bug", false)] {
+        let id = make().await;
+        a.state.db.set_code_session_title(&id, title, manual).unwrap();
+        settled(&a, &b, &id).await;
+        apply(&id).await.unwrap();
+        settled(&a, &b, &id).await;
+        for n in [&a, &b] {
+            assert_eq!(named(n, &id), (title.to_owned(), manual));
+        }
+    }
+
+    // While the session's computer is taking the message.
+    let id = make().await;
+    let (reached, release) = crate::hold_next_in("prompt", &b.state.data_dir);
+    let typing = async {
+        tokio::time::timeout(Duration::from_secs(20), reached.notified()).await.expect("the message reached B");
+        // B has named the session from the message. Typing once A has that name makes the typed one the newer write;
+        // typed in the same millisecond, either could win the sync.
+        until("the automatic title reaches A", 10, || named(&a, &id).0 == "plain text").await;
+        a.state.db.set_code_session_title(&id, "typed meanwhile", true).unwrap();
+        release.notify_one();
+    };
+    let (applied, ()) = tokio::join!(apply(&id), typing);
+    applied.unwrap();
+    settled(&a, &b, &id).await;
+    for n in [&a, &b] {
+        assert_eq!(named(n, &id), ("typed meanwhile".into(), true));
+    }
+}
+
+/// pb-20261224-35: a role restart dates a role title again, and copies any other title as typed or automatic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_restart_dates_a_role_title_again_and_copies_others_with_their_flag() {
+    let a = node("alpha-role-title-restart");
+    let proj = a.dir.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let cwd = proj.to_string_lossy().into_owned();
+    let role = a.state.db.save_library_role(None, "Steward", "You are the steward", false, None, None).unwrap();
+    let restarted = |title: Option<(&str, bool)>| {
+        let s = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
+        a.state.db.set_code_session_role(&s.id, Some(&role.id)).unwrap();
+        if let Some((title, manual)) = title {
+            a.state.db.set_code_session_title(&s.id, title, manual).unwrap();
+        }
+        let a = &a;
+        async move {
+            let new = roles_restart(a, &s.id).await.unwrap();
+            (new.title, new.title_manual)
+        }
+    };
+    let (title, manual) = restarted(Some(("Steward: proj - 2020-01-02", true))).await;
+    assert!(title.starts_with("Steward: proj - ") && !title.contains("2020") && manual, "{title}");
+    assert_eq!(restarted(Some(("my steward", true))).await, ("my steward".into(), true));
+    assert_eq!(restarted(Some(("Fix the login bug", false))).await, ("Fix the login bug".into(), false));
+    // Never named: the restart names it, not the role's first line.
+    let (title, manual) = restarted(None).await;
+    assert!(title.starts_with("Steward: proj - ") && manual, "{title}");
+}
+
+/// pb-20261224-35: a team member's restart copies the title as typed or automatic too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_team_restart_copies_a_title_with_its_flag() {
+    let (a, team, _coord, [(s1, _), (s2, _)]) = two_worker_fixture("restart-title-flag").await;
+    a.state.db.unpin_code_session_title(&s1).unwrap();
+    for (id, manual) in [(s1, false), (s2, true)] {
+        a.state.db.set_code_session_title(&id, "Fix the login bug", manual).unwrap();
+        let member = teams::team_restart_member(&a.state, team.clone(), id).await.unwrap();
+        let new = serde_json::to_value(&member).unwrap()["sessionId"].as_str().unwrap().to_owned();
+        let new = a.state.db.get_code_session(&new).unwrap().unwrap();
+        assert_eq!((new.title.as_str(), new.title_manual), ("Fix the login bug", manual));
+    }
+}
+
 async fn roles_restart(a: &Node, id: &str) -> Result<CodeSession, String> {
     crate::roles::restart_session_with_role(&a.state, id.to_owned(), None).await.map_err(|e| e.0)
 }
@@ -10476,6 +10795,7 @@ async fn only_a_full_phone_lists_sets_and_applies_roles() {
     assert_eq!(role_prompt_for(&fresh).as_deref(), Some("secret role text"));
     let after = a.state.db.get_code_session(&fresh).unwrap().unwrap();
     assert_eq!(after.role_id.as_deref(), Some(role.id.as_str()));
+    assert!(after.title.starts_with("Plain: ") && after.title_manual, "{}", after.title);
     assert_eq!((before.agent, before.model_ref, before.permission_mode), (after.agent, after.model_ref, after.permission_mode));
 
     // A session another computer runs is refused by name of the computer.
@@ -10556,12 +10876,18 @@ async fn a_role_applied_from_a_phone_is_judged_by_the_sessions_host_as_the_phone
     let ok = make().await;
     apply(ok.clone()).await.unwrap();
     assert_eq!(role_of(&ok).as_deref(), Some(role.id.as_str()));
+    let title = a.state.db.get_code_session(&ok).unwrap().unwrap().title;
+    assert!(title.starts_with("Plain: proj - "), "{title}");
+    until("the title reaches the host", 10, || b.state.db.get_code_session(&ok).unwrap().is_some_and(|s| s.title == title && s.title_manual)).await;
 
     let theirs = make().await;
     b.state.mesh.replace_record_here_only_for_test(&pid, Some("read"));
     let e = format!("{:#}", apply(theirs.clone()).await.unwrap_err());
     assert!(e.contains("isn't available with this device's access"), "{e}");
     assert!(role_of(&theirs).is_none(), "labelled although the message was refused");
+    for n in [&a, &b] {
+        assert!(!n.state.db.get_code_session(&theirs).unwrap().unwrap().title.starts_with("Plain:"), "named although the message was refused");
+    }
 }
 
 /// On another computer a phone applies a role only to a session it started; an owner that syncs later is waited for.
@@ -11304,6 +11630,115 @@ async fn saving_an_anthropic_profile_provider_refuses_bad_profile_dir_and_host()
     let dir = if cfg!(windows) { "C:\\ant" } else { "/ant" };
     let saved = save_provider(&a.state, input(Some("defense"), Some(dir), ok_url)).await.unwrap();
     assert_eq!(saved.anthropic_profile.as_deref(), Some("defense"));
+}
+
+/// A provider on a Claude or Grok sign-in, with that sign-in's directory.
+fn sign_in_provider(id: &str, mode: db::AuthMode, home: &Path, base_url: &str) -> Provider {
+    let grok = mode == db::AuthMode::GrokLogin;
+    let dir = home.to_string_lossy().into_owned();
+    Provider {
+        id: id.into(),
+        name: id.into(),
+        kind: if grok { db::ProviderKind::OpenaiResponses } else { db::ProviderKind::Anthropic },
+        base_url: base_url.into(),
+        has_key: false,
+        auth_mode: mode,
+        claude_config_dir: (!grok).then(|| dir.clone()),
+        grok_home: grok.then_some(dir),
+        gemini_home: None,
+        anthropic_config_dir: None,
+        anthropic_profile: None,
+    }
+}
+
+/// A Grok home signed in as `grok:team-1:user-1`.
+fn grok_home(dir: &Path) -> PathBuf {
+    let home = dir.join("grok-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let login = json!({ "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828": {
+        "key": "tok", "auth_mode": "oidc", "refresh_token": "r", "user_id": "user-1", "team_id": "team-1",
+        "expires_at": "2099-01-01T00:00:00Z"
+    }});
+    std::fs::write(home.join("auth.json"), login.to_string()).unwrap();
+    home
+}
+
+/// Saving a Claude or Grok sign-in provider says at once that its base URL must be the provider's own host.
+#[tokio::test]
+async fn saving_a_sign_in_provider_refuses_another_host() {
+    let a = node("alpha-save-sign-in");
+    let home = grok_home(&a.dir);
+    let input = |mode: db::AuthMode, url: &str| {
+        let p = sign_in_provider("p", mode, &home, url);
+        ProviderInput {
+            id: None,
+            name: "Sign-in".into(),
+            kind: p.kind,
+            base_url: p.base_url,
+            api_key: None,
+            auth_mode: p.auth_mode,
+            claude_config_dir: p.claude_config_dir,
+            grok_home: p.grok_home,
+            gemini_home: None,
+            anthropic_config_dir: None,
+            anthropic_profile: None,
+        }
+    };
+    for (mode, sign_in, host) in [
+        (db::AuthMode::ClaudeLogin, "A Claude sign-in", "https://api.anthropic.com"),
+        (db::AuthMode::GrokLogin, "A Grok sign-in", "https://cli-chat-proxy.grok.com"),
+    ] {
+        let e = save_provider(&a.state, input(mode.clone(), "https://proxy.example/v1")).await.unwrap_err().0;
+        assert_eq!(e, format!("{sign_in} may only be used with {host}; to use another server, add an API-key provider for it."));
+        assert!(a.state.db.list_providers().unwrap().is_empty(), "nothing saved");
+        let saved = save_provider(&a.state, input(mode.clone(), &format!("{host}/v1/"))).await.unwrap();
+        assert_eq!(saved.auth_mode, mode);
+        a.state.db.delete_provider(&saved.id).unwrap();
+    }
+}
+
+/// Listing a sign-in provider's models is refused for another host before the sign-in is read (there is none in
+/// these directories, and the error is not about that), and nothing is sent.
+#[tokio::test]
+async fn listing_models_is_refused_for_another_host_before_the_sign_in_is_read() {
+    let a = node("alpha-discover-sign-in");
+    let (base, first, _) = crate::test_support::redirect_trap(302).await;
+    for (mode, sign_in) in [(db::AuthMode::ClaudeLogin, "A Claude sign-in"), (db::AuthMode::GrokLogin, "A Grok sign-in")] {
+        a.state.db.upsert_provider(&sign_in_provider("p", mode, &a.dir.join("no-login"), &base), None).unwrap();
+        let e = discover_models(&a.state, "p".into()).await.unwrap_err().0;
+        assert!(e.starts_with(&format!("{sign_in} may only be used with https://")), "{e}");
+    }
+    assert_eq!(first.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing is sent");
+}
+
+/// Grok usage at another host stays unknown (no report, never 0%), the token is not read, and such a provider does
+/// not take the place of a good one on the same login.
+#[tokio::test]
+async fn grok_usage_at_another_host_stays_unknown() {
+    let a = node("alpha-grok-host");
+    let home = grok_home(&a.dir);
+    let (base, first, _) = crate::test_support::redirect_trap(302).await;
+    let dir = home.to_string_lossy().into_owned();
+    poll_grok_plan(&a.state, Some(dir.clone()), base.clone(), true).await;
+    assert_eq!(first.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing is sent");
+    assert!(grok_auth::cached_token(Some(&dir)).is_none(), "the login was not read");
+    assert!(a.state.code.plan.accounts().is_empty(), "no usage is recorded");
+
+    let good = "https://cli-chat-proxy.grok.com/v1";
+    a.state.db.upsert_provider(&sign_in_provider("a-bad", db::AuthMode::GrokLogin, &home, &base), None).unwrap();
+    assert!(grok_logins(&a.state.db).is_empty());
+    a.state.db.upsert_provider(&sign_in_provider("b-good", db::AuthMode::GrokLogin, &home, good), None).unwrap();
+    assert_eq!(grok_logins(&a.state.db), [(Some(dir.clone()), good.to_owned())]);
+
+    for (provider, want) in [("a-bad", None), ("b-good", Some((Some(dir), good.to_owned())))] {
+        let model = db::Model {
+            params_error: None, id: format!("m-{provider}"), provider_id: provider.into(), model_id: "x".into(), display_name: "x".into(),
+            vision: false, context_window: None, params: Default::default(),
+        };
+        a.state.db.upsert_model(&model).unwrap();
+        let s = a.state.db.create_code_session("/tmp", Some(&model.id), "patchbay", "default").unwrap();
+        assert_eq!(grok_login_of_session(&a.state, &s.id), want, "{provider}");
+    }
 }
 
 /// An agent may archive any idle, unpinned session but itself; a dry run changes nothing.

@@ -171,9 +171,13 @@ impl AppState {
             .get_setting(CURSOR_PLAN_KEY)
             .ok()
             .flatten()
-            .and_then(|j| serde_json::from_str(&j).ok())
+            .and_then(|j| serde_json::from_str::<code::cursor_plan::CursorPlanLimits>(&j).ok())
         {
-            state.code.cursor_plan.record(l);
+            if is_old_token_account_id(&l.account_id) {
+                let _ = state.db.set_setting(CURSOR_PLAN_KEY, "");
+            } else {
+                state.code.cursor_plan.record(l);
+            }
         }
         if let Some(r) = state
             .db
@@ -189,9 +193,13 @@ impl AppState {
             .get_setting(ANTIGRAVITY_PLAN_KEY)
             .ok()
             .flatten()
-            .and_then(|j| serde_json::from_str(&j).ok())
+            .and_then(|j| serde_json::from_str::<code::antigravity_plan::AntigravityPlanLimits>(&j).ok())
         {
-            state.code.antigravity_plan.record(l);
+            if is_old_token_account_id(&l.account_id) {
+                let _ = state.db.set_setting(ANTIGRAVITY_PLAN_KEY, "");
+            } else {
+                state.code.antigravity_plan.record(l);
+            }
         }
         mesh.set_ui(emit);
         mesh.set_handler(Arc::new(MeshRpc { state: state.clone() }));
@@ -321,6 +329,8 @@ async fn save_provider(state: &AppState, input: ProviderInput) -> CmdResult<Prov
     if p.name.is_empty() || p.base_url.is_empty() {
         return Err(CmdError("name and base URL are required".into()));
     }
+    // Said at once here; the check that counts is the one at every use.
+    providers::check_sign_in_host(providers::Auth::of(&p.auth_mode), &p.base_url)?;
     if let Some(d) = &p.claude_config_dir {
         if !claude_auth::resolve_dir(Some(d))?.is_dir() {
             return Err(CmdError(format!("Claude config directory {d} does not exist")));
@@ -334,11 +344,10 @@ async fn save_provider(state: &AppState, input: ProviderInput) -> CmdResult<Prov
         antigravity_auth::check(p.gemini_home.as_deref()).await?;
     }
     if p.auth_mode == db::AuthMode::AnthropicProfile {
-        // Only the name and the host are checked (again at every use): the provider may be saved before its first
+        // Only the names are checked (again at every use): the provider may be saved before its first
         // sign-in. An unset profile is refused: it would follow `ant profile activate`.
         anthropic_profile::profile_name(p.anthropic_profile.as_deref())?;
         anthropic_profile::config_dir(p.anthropic_config_dir.as_deref())?;
-        anthropic_profile::check_host(&p.base_url)?;
     }
     let drop_key = matches!(
         p.auth_mode,
@@ -446,6 +455,8 @@ async fn discover_models(
         db::AuthMode::ChatgptLogin => return Err(CmdError(chatgpt_fence::BACKGROUND.into())),
         db::AuthMode::ApiKey => providers::Auth::Key,
     };
+    // Before any token is read or refreshed.
+    providers::check_sign_in_host(auth, &p.base_url)?;
     let mut grok_user = None;
     let key = match auth {
         providers::Auth::ClaudeLogin => Some(claude_auth::access_token(p.claude_config_dir.as_deref()).await?),
@@ -1598,14 +1609,23 @@ fn shareable_plan_report<L: serde::Serialize>(account: &str, name: &Option<Strin
 
 /// True when `id` may leave this machine as a Cursor / Antigravity account id: what those producers
 /// emit is Cursor's `userId` (a number or string), a JWT `sub`, an email address, or the last-resort
-/// `token:<fingerprint>` (`cursor_plan::identity`, `antigravity_plan`'s auth). Same allowlist
-/// charset as [`is_portable_plan_account`]; no path separators, `~`, spaces or empty/dots-only ids.
+/// `token:<fingerprint>` (`antigravity_auth::token_id`), which must be the hash form; older forms are
+/// not shared. Same allowlist charset as [`is_portable_plan_account`]; no path separators, `~`, spaces or
+/// empty/dots-only ids.
 fn is_portable_provider_account_id(id: &str) -> bool {
-    let body = id.strip_prefix("token:").unwrap_or(id);
-    !body.is_empty()
-        && body.len() <= 512
-        && !body.bytes().all(|b| b == b'.')
-        && body.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-@+=|".contains(&b))
+    if let Some(hash) = id.strip_prefix("token:") {
+        return hash.len() == antigravity_auth::TOKEN_ID_HEX && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    }
+    !id.is_empty()
+        && id.len() <= 512
+        && !id.bytes().all(|b| b == b'.')
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-@+=|".contains(&b))
+}
+
+/// True for a `token:` account id that is not the hash form: only a version before the hash made those. A Cursor or
+/// Antigravity report under one is dropped, so its usage is unknown until the next poll.
+fn is_old_token_account_id(id: &str) -> bool {
+    id.starts_with("token:") && !is_portable_provider_account_id(id)
 }
 
 /// The mesh payload for a Cursor / Antigravity report, or `None` when its account id is not
@@ -2202,6 +2222,9 @@ fn save_cursor_resumes(state: &AppState) {
 
 /// Take a Cursor plan report seen here, or a newer one from another member for the same account.
 fn adopt_cursor_plan(state: &AppState, mut limits: code::cursor_plan::CursorPlanLimits, seen_here: bool) {
+    if is_old_token_account_id(&limits.account_id) {
+        return;
+    }
     if seen_here {
         state.code.cursor_plan.record(limits.clone());
     } else {
@@ -2361,6 +2384,9 @@ fn adopt_antigravity_plan(
     mut limits: code::antigravity_plan::AntigravityPlanLimits,
     seen_here: bool,
 ) {
+    if is_old_token_account_id(&limits.account_id) {
+        return;
+    }
     if seen_here {
         state.code.antigravity_plan.record(limits.clone());
     } else {
@@ -2568,7 +2594,13 @@ fn grok_login_of_session(state: &AppState, id: &str) -> Option<(Option<String>, 
     }
     let model = state.db.get_model(&session.model_ref?).ok().flatten()?;
     let (p, _) = state.db.get_provider(&model.provider_id).ok().flatten()?;
-    (p.auth_mode == db::AuthMode::GrokLogin).then_some((p.grok_home, p.base_url))
+    may_use_grok_login(&p).then_some((p.grok_home, p.base_url))
+}
+
+/// A Grok login provider whose base URL may receive the login's token. Others are skipped, so their usage stays
+/// unknown and they never stand in for a good provider on the same login.
+fn may_use_grok_login(p: &Provider) -> bool {
+    p.auth_mode == db::AuthMode::GrokLogin && providers::check_sign_in_host(providers::Auth::GrokLogin, &p.base_url).is_ok()
 }
 
 /// Every Grok login a provider here uses, once each: (Grok home, provider base URL).
@@ -2577,7 +2609,7 @@ fn grok_logins(db: &Db) -> Vec<(Option<String>, String)> {
     db.list_providers()
         .unwrap_or_default()
         .into_iter()
-        .filter(|(p, _)| p.auth_mode == db::AuthMode::GrokLogin)
+        .filter(|(p, _)| may_use_grok_login(p))
         .filter(|(p, _)| seen.insert(grok_auth::resolve_dir(p.grok_home.as_deref()).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default()))
         .map(|(p, _)| (p.grok_home, p.base_url))
         .collect()
@@ -5532,6 +5564,13 @@ impl mesh::RpcHandler for MeshRpc {
                 Ok(Value::Null)
             }
             "code.auto_title" => Ok(json!(code_auto_title_local(state, &id()?).await?)),
+            // Another computer applies a role to a session here: its title, ahead of the role's first prompt.
+            "code.role_title" => {
+                let id = id()?;
+                ensure_local_host(state, &id)?;
+                roles::set_role_title(state, &id, param(&p, "title")?).await?;
+                Ok(Value::Null)
+            }
             "code.files" => {
                 let s = state.db.get_code_session(&id()?)?.ok_or_else(|| anyhow::anyhow!("no such session"))?;
                 let data_dir = state.data_dir.clone();

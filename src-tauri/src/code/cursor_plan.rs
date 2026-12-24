@@ -479,8 +479,8 @@ fn identity(cursor_agent: Option<&Path>, token: &str, email_hint: Option<String>
     if let Some(email) = email_hint {
         return (email.clone(), Some(email));
     }
-    // Last resort: fingerprint the token so mesh peers with the same login still match.
-    (format!("token:{}", &token[..token.len().min(16)]), None)
+    // Last resort: a hash of the token, so mesh peers with the same login still match and no token text is shared.
+    (crate::antigravity_auth::token_id(token), None)
 }
 
 fn agent_status(cursor_agent: Option<&Path>) -> Option<Value> {
@@ -640,10 +640,25 @@ mod tests {
             identity(Some(gone), "crsr_0123456789abcdefghij", None).0,
         ];
         assert_eq!(forms[0], "user_01HXYZ");
-        assert_eq!(forms[3], "token:crsr_0123456789a", "a truncated 16-character prefix");
+        assert_eq!(forms[3], crate::antigravity_auth::token_id("crsr_0123456789abcdefghij"));
         for id in forms {
             assert!(crate::is_portable_provider_account_id(&id), "{id:?} must pass the gate");
         }
+    }
+
+    /// The last-resort account id is a hash: no part of the token is in it, and one token always gives one id.
+    #[test]
+    fn the_last_resort_account_id_holds_no_token_text() {
+        let gone = Path::new("/nonexistent/cursor-agent");
+        crate::test_support::expect_refusal("/nonexistent/cursor-agent");
+        let id = |token: &str| identity(Some(gone), token, None).0;
+        let token = "crsr_é_0123456789-TSECRET";
+        let got = id(token);
+        let hash = got.strip_prefix("token:").expect("the token: form");
+        assert!(hash.len() == 12 && hash.bytes().all(|b| b.is_ascii_hexdigit()), "{got}");
+        assert!(!got.contains("crsr") && !got.contains("0123") && !got.contains("TSECRET"), "{got}");
+        assert_eq!(got, id(token), "stable per token");
+        assert_ne!(got, id("crsr_é_0123456789-OTHER"), "the whole token counts, not its start");
     }
 
     /// Run by `test_support::tests::an_exported_xdg_config_home_is_ignored` with a decoy exported.
