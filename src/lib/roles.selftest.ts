@@ -6,7 +6,7 @@
  * role text is used. Also scans the shipped example roles for references to one user's local setup.
  */
 import { readFileSync } from "node:fs";
-import { LABEL_ONLY_WARNING, effectiveAgent, effectiveModel, offersSetRole, phoneHasFullAccess, restartBlocked, roleChangeMode, restartBody, staleModelRef, takeoverArg, takeoverCandidates, takeoverLabel } from "./roles.ts";
+import { LABEL_ONLY_WARNING, effectiveAgent, effectiveModel, offersSetRole, phoneHasFullAccess, restartBlocked, roleChangeMode, restartBody, sessionModelRemoved, staleModelRef, takeoverArg, takeoverCandidates, takeoverLabel } from "./roles.ts";
 import { ROLE_TEMPLATES } from "./roleTemplates.ts";
 import type { CodeSession, LibraryRole } from "./ipc.ts";
 
@@ -36,6 +36,21 @@ assert(effectiveAgent(false, null, role, ["grok"], "grok") === "grok", "a role w
 assert(effectiveModel(false, null, role, "pb-default") === "pb-default", "a role without a model keeps the default");
 assert(staleModelRef("pb-gone", [{ id: "pb-m1" }]), "a stale saved model is detected");
 assert(!staleModelRef("pb-m1", [{ id: "pb-m1" }]) && !staleModelRef(null, []), "a known or absent model is not stale");
+
+// pb-20261223-06: a stopped session on a removed model asks for another; anything uncertain never blocks sending.
+const kept = [{ id: "m1" }];
+const gone = { modelRef: "gone", hostNode: "here" };
+assert(sessionModelRemoved(gone, { status: "idle" }, kept, "here"), "a stopped session on a removed model is caught");
+assert(sessionModelRemoved(gone, { status: "exited" }, kept, "here"), "so is one whose agent exited");
+assert(sessionModelRemoved({ ...gone, hostNode: null }, { status: "idle" }, kept, undefined), "a session outside a mesh is local");
+assert(!sessionModelRemoved({ ...gone, modelRef: "m1" }, { status: "idle" }, kept, "here"), "a session on a known model is fine");
+assert(!sessionModelRemoved({ ...gone, modelRef: null }, { status: "idle" }, kept, "here"), "a session with no saved model is not blocked");
+assert(!sessionModelRemoved(gone, { status: "idle" }, [], "here"), "nothing is said while the catalog loads");
+assert(!sessionModelRemoved(gone, undefined, kept, "here"), "nothing is said before the session's state is known");
+assert(!sessionModelRemoved(gone, { status: "idle", placeholder: true }, kept, "here"), "a placeholder may be a running agent");
+assert(!sessionModelRemoved(gone, { status: "ready" }, kept, "here"), "a running agent is not blocked");
+assert(!sessionModelRemoved(gone, { status: "idle" }, kept, "elsewhere"), "another computer's session is that computer's call");
+assert(!sessionModelRemoved(gone, { status: "idle" }, kept, undefined), "an unknown host is not judged before the mesh loads");
 
 // Source: David's rule (2026-12-05): shipped role text names only Patchbay features and generic tools. The classes
 // (home paths, skills dirs, skill files, numbered standards, local command wrappers) are the Rust scan's in

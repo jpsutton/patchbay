@@ -118,3 +118,19 @@ export function effectiveModel(
 export function staleModelRef(modelRef: string | null, models: Pick<Model, "id">[]): boolean {
   return !!modelRef && !models.some((m) => m.id === modelRef);
 }
+
+/**
+ * A stopped session whose catalog model was removed: it cannot start until another is picked. False
+ * while that is not certain: the catalog or the mesh state has not loaded (`models` empty, `nodeId`
+ * undefined), another computer runs the session and knows its own catalog, or the agent still runs.
+ */
+export function sessionModelRemoved(
+  session: Pick<CodeSession, "modelRef" | "hostNode">,
+  state: { status: string; placeholder?: boolean } | undefined,
+  models: Pick<Model, "id">[],
+  nodeId: string | null | undefined,
+): boolean {
+  if (!state || state.placeholder || (state.status !== "idle" && state.status !== "exited")) return false;
+  if (session.hostNode && session.hostNode !== nodeId) return false;
+  return models.length > 0 && staleModelRef(session.modelRef, models);
+}

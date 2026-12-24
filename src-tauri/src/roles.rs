@@ -347,7 +347,11 @@ async fn restart_inner(state: &AppState, old_id: &str, summary: Option<&str>) ->
         }
     };
     let setup: Result<()> = async {
+        #[cfg(test)]
+        if let Some(hook) = state.code.before_created_by.lock().unwrap().take() { hook(); }
         state.db.inherit_code_session_provenance(old_id, &new.id)?;
+        // The old session or its creator may have been lowered since the mode was read.
+        state.db.cap_replacement_mode(&new.id, old_id)?;
         state.db.set_code_session_title(&new.id, &old.title, true)?;
         crate::teams::start_agent(state, &new.id).await?;
         let text = with_summary(first_prompt(&role, predecessor.as_ref()), summary.as_deref());
