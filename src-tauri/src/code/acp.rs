@@ -374,7 +374,11 @@ pub enum AgentCmd {
     /// Stop one background shell. Patchbay's own agent only.
     KillShell { shell_id: String },
     SetModel { model_id: String, exclusive: bool, reply: oneshot::Sender<Result<()>> },
-    SetMode { mode_id: String, reply: oneshot::Sender<Result<()>> },
+    /// For an agent whose mode follows the approval mode (Codex), `mode_id` is only what the sender
+    /// saw: the loop applies what the saved approval mode implies when it gets here, so of several
+    /// changes the last one applied is the latest saved. Answers whether a turn is running that
+    /// keeps the looser mode it began with.
+    SetMode { mode_id: String, reply: oneshot::Sender<Result<bool>> },
     SetConfigOption { config_id: String, value: String, reply: oneshot::Sender<Result<()>> },
     /// Drop the `ordinal`-th user prompt (0-based, as shown in the transcript) and everything
     /// after it. `revert_files` also restores files the agent changed since then.
@@ -1033,12 +1037,7 @@ impl UiClient {
         let (Some(current), Some(fixed)) = (current, self.approvals.select_mode.as_ref()) else { return };
         // Codex: the mode the session's approval mode implies right now, read-only when it can't be read.
         let want = if self.approvals.follows_approval {
-            super::agents::codex_mode_for(
-                (self.permission_mode)().as_deref(),
-                self.approvals.dispatched_worker,
-                self.approvals.session_cwd.as_deref(),
-            )
-            .to_owned()
+            codex_mode_now(&self.approvals, &self.permission_mode, &self.data_dir, &self.code_session_id).to_owned()
         } else if self.approvals.hide_modes.contains(&current) {
             fixed.clone()
         } else {
@@ -1060,6 +1059,13 @@ impl UiClient {
             },
         );
     }
+}
+
+/// The Codex mode the session's saved approval mode implies now, for the one place that applies it
+/// and the one that checks it: they must agree. A worker released since the launch counts as one no more.
+fn codex_mode_now(approvals: &ApprovalSetup, saved: &PermissionModeNow, data_dir: &std::path::Path, session: &str) -> &'static str {
+    let worker = approvals.dispatched_worker && crate::teams::is_active_dispatched_worker_in(data_dir, session);
+    super::agents::codex_mode_for(saved().as_deref(), worker, approvals.session_cwd.as_deref())
 }
 
 /// Fill in the ACP defaults a `tool_call` announcement may leave out. The schema crate skips
@@ -1386,6 +1392,15 @@ mod tool_call_tests {
         (client, rx, tx)
     }
 
+    /// A stored Codex session under Approve all.
+    fn saved_session() -> (crate::test_support::TestDir, crate::db::Db, String) {
+        let dir = crate::test_support::TestDir::new("pb", "acp-saved-mode");
+        std::fs::create_dir_all(&*dir).unwrap();
+        let db = crate::db::Db::open(&dir.join("app.db")).unwrap();
+        let id = db.create_code_session("/p", None, "codex", "always-approve").unwrap().id;
+        (dir, db, id)
+    }
+
     /// The mode `keep_mode` asked the agent for, if it asked.
     fn kept(rx: &mut mpsc::UnboundedReceiver<AgentCmd>) -> Option<String> {
         match rx.try_recv() {
@@ -1423,23 +1438,14 @@ mod tool_call_tests {
     #[test]
     fn a_mode_report_during_the_switch_to_ask_does_not_flip_the_sandbox_back() {
         use crate::code::agents::AgentKind::Codex;
-        let saved = Arc::new(Mutex::new(Some("always-approve".to_owned())));
+        let (_dir, db, id) = saved_session();
+        let saved = Arc::new(Mutex::new(None));
         let (c, mut rx, _tx) = client_for(Codex, saved.clone());
-        let write = saved.clone();
-        futures::executor::block_on(crate::save_then_move(
-            move |m| {
-                *write.lock().unwrap() = Some(m.to_owned());
-                Ok(())
-            },
-            "always-approve",
-            "default",
-            || async {
-                // Inside the window: the adapter has applied read-only and reports it.
-                c.keep_mode(Some("read-only"));
-                Ok(())
-            },
-        ))
-        .unwrap();
+        let read = || *saved.lock().unwrap() = db.get_code_session(&id).unwrap().map(|s| s.permission_mode);
+        db.set_code_session_permission_mode(&id, "default").unwrap();
+        read();
+        // Inside the window: the adapter has applied read-only and reports it.
+        c.keep_mode(Some("read-only"));
         assert_eq!(kept(&mut rx), None, "keep_mode flipped the sandbox back during the switch");
         assert_eq!(saved.lock().unwrap().as_deref(), Some("default"));
     }
@@ -1449,19 +1455,12 @@ mod tool_call_tests {
     #[test]
     fn a_refused_switch_restores_the_previous_mode() {
         use crate::code::agents::AgentKind::Codex;
-        let saved = Arc::new(Mutex::new(Some("always-approve".to_owned())));
+        let (_dir, db, id) = saved_session();
+        let saved = Arc::new(Mutex::new(None));
         let (c, mut rx, _tx) = client_for(Codex, saved.clone());
-        let write = saved.clone();
-        let r = futures::executor::block_on(crate::save_then_move(
-            move |m| {
-                *write.lock().unwrap() = Some(m.to_owned());
-                Ok(())
-            },
-            "always-approve",
-            "default",
-            || async { Err(anyhow::anyhow!("agent refused")) },
-        ));
-        assert!(r.is_err());
+        let change = db.set_code_session_permission_mode(&id, "default").unwrap();
+        assert!(db.restore_code_session_permission_mode(&id, &change).unwrap().is_some());
+        *saved.lock().unwrap() = db.get_code_session(&id).unwrap().map(|s| s.permission_mode);
         assert_eq!(saved.lock().unwrap().as_deref(), Some("always-approve"));
         c.keep_mode(Some("workspace-write"));
         assert_eq!(kept(&mut rx), None, "the old sandbox is the right one again");
@@ -2470,6 +2469,10 @@ async fn run(
     let config_ids: Rc<RefCell<ConfigIds>> = Rc::default();
     let config: Rc<RefCell<SessionConfig>> = Rc::default();
     let acp_session: Rc<RefCell<Option<String>>> = Rc::default();
+    let mode_now = {
+        let (approvals, saved, data_dir, csid) = (approvals.clone(), permission_mode.clone(), data_dir.clone(), csid.clone());
+        move || codex_mode_now(&approvals, &saved, &data_dir, &csid)
+    };
     let client = UiClient {
         sink: sink.clone(),
         code_session_id: csid.clone(),
@@ -2539,12 +2542,12 @@ async fn run(
         StartupResult::Exited(status) => { reject_startup_queue(&mut startup_commands, "the agent exited during startup"); return Err(exited(status, &stderr_tail)); }
         StartupResult::Stopped => {
             reject_startup_queue(&mut startup_commands, "the agent stopped during startup");
-            close(io_task, conn, &mut child, false).await?;
+            close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?;
             return Ok(());
         }
         StartupResult::QueueFull => {
             reject_startup_queue(&mut startup_commands, "the agent startup command queue is full");
-            close(io_task, conn, &mut child, false).await?;
+            close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?;
             anyhow::bail!("the agent startup command queue is full")
         }
     };
@@ -2593,12 +2596,12 @@ async fn run(
             StartupResult::Exited(status) => { reject_startup_queue(&mut startup_commands, "the agent exited during startup"); return Err(exited(status, &stderr_tail)); }
             StartupResult::Stopped => {
                 reject_startup_queue(&mut startup_commands, "the agent stopped during startup");
-                close(io_task, conn, &mut child, false).await?;
+                close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?;
                 return Ok(());
             }
             StartupResult::QueueFull => {
                 reject_startup_queue(&mut startup_commands, "the agent startup command queue is full");
-                close(io_task, conn, &mut child, false).await?;
+                close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?;
                 anyhow::bail!("the agent startup command queue is full")
             }
         };
@@ -2626,7 +2629,7 @@ async fn run(
             let _ = reply.send(Err(anyhow!(message.clone())));
         }
         emit(&sink, &csid, CodeEvent::AuthRequired { message, methods: auth_methods.clone() });
-        match wait_for_sign_in(&conn, &mut rx, &mut child, &stderr_tail, &login_command).await? {
+        match wait_for_sign_in(&conn, &mut rx, &mut child, &stderr_tail, &login_command, approvals.follows_approval).await? {
             Some(reply) => signing_in = Some(reply),
             None => {
                 if let Err(e) = close(io_task, conn, &mut child, true).await {
@@ -2651,8 +2654,8 @@ async fn run(
     }) {
         let result = wait_during_startup(set_model(&conn, &session_id, &cfg.ids(), &want), &mut child, &mut rx, &mut startup_commands).await;
         match result {
-            StartupResult::Stopped => { reject_startup_queue(&mut startup_commands, "the agent stopped during startup"); close(io_task, conn, &mut child, false).await?; return Ok(()); }
-            StartupResult::QueueFull => { reject_startup_queue(&mut startup_commands, "the agent startup command queue is full"); close(io_task, conn, &mut child, false).await?; anyhow::bail!("the agent startup command queue is full"); }
+            StartupResult::Stopped => { reject_startup_queue(&mut startup_commands, "the agent stopped during startup"); close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?; return Ok(()); }
+            StartupResult::QueueFull => { reject_startup_queue(&mut startup_commands, "the agent startup command queue is full"); close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?; anyhow::bail!("the agent startup command queue is full"); }
             StartupResult::Exited(status) => { reject_startup_queue(&mut startup_commands, "the agent exited during startup"); return Err(exited(status, &stderr_tail)); }
             StartupResult::Ready(Ok(Some(updated))) => cfg = merge_config(cfg, updated),
             StartupResult::Ready(Ok(None)) => cfg.models["currentModelId"] = json!(want),
@@ -2664,30 +2667,30 @@ async fn run(
     // Agents with approval policies of their own: start in the one that asks.
     let start_mode = if approvals.follows_approval {
         // Read now, not at launch: the approval mode may have changed while the agent started.
-        Some(
-            super::agents::codex_mode_for(
-                permission_mode().as_deref(),
-                approvals.dispatched_worker,
-                approvals.session_cwd.as_deref(),
-            )
-            .to_owned(),
-        )
+        Some(mode_now().to_owned())
     } else {
         approvals.select_mode.clone()
     };
     if let Some(want) = start_mode.as_ref().filter(|m| {
-        cfg.modes["currentModeId"].as_str() != Some(m.as_str())
-            && cfg.modes["availableModes"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|x| x["id"].as_str() == Some(m.as_str())))
+        let current = cfg.modes["currentModeId"].as_str();
+        let offered = cfg.modes["availableModes"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x["id"].as_str() == Some(m.as_str())));
+        current != Some(m.as_str()) && (offered || (approvals.follows_approval && current.is_some()))
     }) {
         let result = wait_during_startup(set_mode(&conn, &session_id, &cfg.ids(), want), &mut child, &mut rx, &mut startup_commands).await;
         match result {
-            StartupResult::Stopped => { reject_startup_queue(&mut startup_commands, "the agent stopped during startup"); close(io_task, conn, &mut child, false).await?; return Ok(()); }
-            StartupResult::QueueFull => { reject_startup_queue(&mut startup_commands, "the agent startup command queue is full"); close(io_task, conn, &mut child, false).await?; anyhow::bail!("the agent startup command queue is full"); }
+            StartupResult::Stopped => { reject_startup_queue(&mut startup_commands, "the agent stopped during startup"); close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?; return Ok(()); }
+            StartupResult::QueueFull => { reject_startup_queue(&mut startup_commands, "the agent startup command queue is full"); close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?; anyhow::bail!("the agent startup command queue is full"); }
             StartupResult::Exited(status) => { reject_startup_queue(&mut startup_commands, "the agent exited during startup"); return Err(exited(status, &stderr_tail)); }
             StartupResult::Ready(Ok(Some(updated))) => cfg = merge_config(cfg, updated),
             StartupResult::Ready(Ok(None)) => cfg.modes["currentModeId"] = json!(want),
+            // It would run in a mode the approval mode doesn't allow.
+            StartupResult::Ready(Err(e)) if approvals.follows_approval => {
+                reject_startup_queue(&mut startup_commands, "the agent failed during startup");
+                close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?;
+                anyhow::bail!("the agent did not take the mode this session's approval mode needs ({want}): {e:#}");
+            }
             StartupResult::Ready(Err(e)) => tracing::warn!("could not select mode {want}: {e:#}"),
         }
         *config_ids.borrow_mut() = cfg.ids();
@@ -2809,6 +2812,11 @@ async fn run(
     let mut force_armed = false;
     // Whether the agent gets a moment to flush when the loop ends; not one that has stopped answering.
     let mut graceful = true;
+    // Whether the running turn began, or was, in a looser mode than one applied during it: Codex
+    // takes a mode from its next turn on.
+    let mut loose_turn = false;
+    // Codex: the mode applied last, `None` when it reported none.
+    let mut applied = start_mode.filter(|m| config.borrow().modes["currentModeId"].as_str() == Some(m.as_str()));
 
     loop {
         tokio::select! {
@@ -2821,6 +2829,7 @@ async fn run(
             }
             Some(go_on) = done_rx.recv() => {
                 running = false;
+                loose_turn = false;
                 force_armed = false;
                 steered_in.clear();
                 let forced = std::mem::take(&mut forcing) && !auth_lost.get();
@@ -3116,6 +3125,9 @@ async fn run(
                         }));
                     }
                     AgentCmd::SetMode { mode_id, reply } => {
+                        let follows = approvals.follows_approval;
+                        let mode_id = if follows { mode_now().to_owned() } else { mode_id };
+                        let asking = follows && mode_id == super::agents::CODEX_ASKING_MODE;
                         let ids = config_ids.borrow().clone();
                         // An agent that never answers must not keep a stop from being seen.
                         let r = match wait_during_startup(set_mode(&conn, &session_id, &ids, &mode_id), &mut child, &mut rx, &mut startup_commands).await {
@@ -3132,10 +3144,29 @@ async fn run(
                                 break;
                             }
                         };
-                        let _ = reply.send(r.map(|updated| match updated {
-                            Some(options) => apply_config(options),
-                            None => apply_legacy(&|cfg| cfg.modes["currentModeId"] = json!(mode_id)),
-                        }));
+                        let r = r.map(|updated| {
+                            match updated {
+                                Some(options) => apply_config(options),
+                                None => apply_legacy(&|cfg| cfg.modes["currentModeId"] = json!(mode_id)),
+                            }
+                            if running && applied.as_deref() != Some(super::agents::CODEX_ASKING_MODE) {
+                                loose_turn = true;
+                            }
+                            applied = Some(mode_id);
+                            running && asking && loose_turn
+                        });
+                        // Refused with nobody left to act on it (`keep_mode` doesn't wait for the
+                        // answer): the agent can't go on in a mode looser than the saved one.
+                        if let Err(Err(e)) = reply.send(r)
+                            && asking
+                        {
+                            emit(&sink, &csid, CodeEvent::Error {
+                                message: format!("Patchbay stopped the agent: it did not take the mode this session's approval mode needs: {e:#}"),
+                            });
+                            reject_startup_queue(&mut startup_commands, "the agent was stopped");
+                            drop_queue(&turns, &mut queue, "the agent was stopped");
+                            break;
+                        }
                     }
                     AgentCmd::SetConfigOption { config_id, value, reply } => {
                         // The mode option is the one `SetMode` also reaches, and callers (the UI, a
@@ -3253,7 +3284,8 @@ fn reject_startup_queue(queue: &mut VecDeque<AgentCmd>, reason: &str) {
 fn reject_startup_command(command: AgentCmd, reason: &str) {
     match command {
         AgentCmd::Prompt { reply, .. } => answer(reply, Err(anyhow!(reason.to_owned()))),
-        AgentCmd::SetModel { reply, .. } | AgentCmd::SetMode { reply, .. } | AgentCmd::SetConfigOption { reply, .. } | AgentCmd::Rewind { reply, .. } => { let _ = reply.send(Err(anyhow!(reason.to_owned()))); }
+        AgentCmd::SetMode { reply, .. } => { let _ = reply.send(Err(anyhow!(reason.to_owned()))); }
+        AgentCmd::SetModel { reply, .. } | AgentCmd::SetConfigOption { reply, .. } | AgentCmd::Rewind { reply, .. } => { let _ = reply.send(Err(anyhow!(reason.to_owned()))); }
         AgentCmd::Fork { reply, .. } => { let _ = reply.send(Err(anyhow!(reason.to_owned()))); }
         AgentCmd::Authenticate { reply, .. } => { let _ = reply.send(Err(anyhow!(reason.to_owned()))); }
         AgentCmd::TerminalAuth { reply, .. } => { let _ = reply.send(Err(anyhow!(reason.to_owned()))); }
@@ -3388,6 +3420,18 @@ async fn close(
         }
     }
     Ok(())
+}
+
+/// `close` for an agent that isn't up yet; a stop that can't be confirmed is remembered.
+async fn close_at_startup(
+    io_task: tokio::task::JoinHandle<acp::Result<()>>,
+    conn: Rc<acp::ClientSideConnection>,
+    child: &mut AgentProc,
+    group_stop_failed: &std::sync::atomic::AtomicBool,
+) -> anyhow::Result<()> {
+    close(io_task, conn, child, false)
+        .await
+        .inspect_err(|_| group_stop_failed.store(true, std::sync::atomic::Ordering::SeqCst))
 }
 
 async fn wait_agent_native_task_with(
@@ -3546,6 +3590,7 @@ async fn wait_for_sign_in(
     child: &mut AgentProc,
     stderr_tail: &Rc<RefCell<Vec<String>>>,
     login_command: &dyn Fn(&str) -> Result<crate::terminal::Program>,
+    follows_approval: bool,
 ) -> Result<Option<oneshot::Sender<Result<()>>>> {
     loop {
         let (method_id, api_key, reply) = tokio::select! {
@@ -3559,7 +3604,7 @@ async fn wait_for_sign_in(
                     continue;
                 }
                 Some(other) => {
-                    refuse_until_signed_in(other);
+                    refuse_until_signed_in(other, follows_approval);
                     continue;
                 }
             },
@@ -3583,7 +3628,7 @@ async fn wait_for_sign_in(
                     Some(AgentCmd::TerminalAuth { method_id, reply }) => {
                         let _ = reply.send(login_command(&method_id));
                     }
-                    Some(other) => refuse_until_signed_in(other),
+                    Some(other) => refuse_until_signed_in(other, follows_approval),
                 },
             }
         };
@@ -3596,10 +3641,16 @@ async fn wait_for_sign_in(
     }
 }
 
-fn refuse_until_signed_in(cmd: AgentCmd) {
+fn refuse_until_signed_in(cmd: AgentCmd, follows_approval: bool) {
     match cmd {
+        // Its mode is chosen once the session opens, from the approval mode saved by then.
+        AgentCmd::SetMode { reply, .. } if follows_approval => {
+            let _ = reply.send(Ok(false));
+        }
+        AgentCmd::SetMode { reply, .. } => {
+            let _ = reply.send(Err(anyhow!("the agent isn't signed in yet")));
+        }
         AgentCmd::SetModel { reply, .. }
-        | AgentCmd::SetMode { reply, .. }
         | AgentCmd::SetConfigOption { reply, .. }
         | AgentCmd::Rewind { reply, .. } => {
             let _ = reply.send(Err(anyhow!("the agent isn't signed in yet")));
@@ -4405,9 +4456,18 @@ for line in sys.stdin:
             if legacy or "--startup-set-model" in sys.argv or "--startup-set-mode" in sys.argv:
                 r["models"] = {"currentModelId": "m1", "availableModels": [{"modelId": "m1", "name": "M1"}, {"modelId": "m2", "name": "M2"}]}
                 r["modes"] = {"currentModeId": "ask", "availableModes": [{"id": "ask", "name": "Ask"}, {"id": "go", "name": "Go"}]}
+            if "--codex-modes" in sys.argv:
+                r["modes"] = {"currentModeId": "workspace-write", "availableModes": [{"id": "read-only", "name": "R"}, {"id": "workspace-write", "name": "W"}]}
             send({"jsonrpc": "2.0", "id": i, "result": r})
         else:
             err(i, "Authentication required")
+    elif meth == "session/set_mode" and "--codex-modes" in sys.argv:
+        with open("modes.txt", "a") as f:
+            f.write(p["modeId"] + "\n")
+        if "--refuse-modes" in sys.argv:
+            err(i, "mode refused")
+        else:
+            send({"jsonrpc": "2.0", "id": i, "result": {}})
     elif meth == "session/set_config_option" and "--config-options" in sys.argv:
         with open(__import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "received.txt"), "a") as f:
             f.write(p["value"] + "\n")
@@ -4543,7 +4603,105 @@ for line in sys.stdin:
         ext: crate::code::agents::Extensions,
         approvals: crate::code::agents::ApprovalSetup,
     ) -> Option<Fake> {
-        spawn_fake_agent_run(dir, flags, login_hint, ext, approvals, Arc::new(|| false), Arc::new(std::sync::atomic::AtomicU32::new(0)))
+        spawn_fake_agent_run(dir, flags, login_hint, ext, approvals, Arc::new(|| None), Arc::new(|| false), Arc::new(std::sync::atomic::AtomicU32::new(0)))
+    }
+
+    type Saved = Arc<Mutex<Option<String>>>;
+
+    /// The fake with Codex's two modes, starting in `workspace-write`, under the saved approval mode `saved`.
+    fn spawn_fake_codex(dir: &std::path::Path, flags: &[&str], saved: &str) -> (Fake, Saved) {
+        let mode: Saved = Arc::new(Mutex::new(Some(saved.to_owned())));
+        let read = mode.clone();
+        let mut all = vec!["--codex-modes", "--no-methods"];
+        all.extend(flags);
+        let approvals = ApprovalSetup::for_agent(crate::code::agents::AgentKind::Codex);
+        let fake = spawn_fake_agent_run(
+            dir, &all, "", Default::default(), approvals,
+            Arc::new(move || read.lock().unwrap().clone()),
+            Arc::new(|| false), Default::default(),
+        )
+        .expect("Python is required for the fake ACP child test");
+        (fake, mode)
+    }
+
+    fn modes_asked(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("modes.txt")).unwrap_or_default().lines().map(str::to_owned).collect()
+    }
+
+    fn is_ready(evs: &[CodeEvent]) -> bool {
+        evs.iter().any(|e| matches!(e, CodeEvent::SessionReady { .. }))
+    }
+
+    fn ask_mode(tx: &mpsc::UnboundedSender<AgentCmd>, mode_id: &str) -> oneshot::Receiver<anyhow::Result<bool>> {
+        let (reply, rx) = oneshot::channel();
+        tx.send(AgentCmd::SetMode { mode_id: mode_id.into(), reply }).unwrap();
+        rx
+    }
+
+    /// Two changes whose commands arrive in the other order than they were saved in: each applies
+    /// what is saved, so the agent ends in the mode saved last.
+    #[test]
+    fn mode_changes_apply_the_saved_mode_whatever_their_order() {
+        let dir = crate::test_support::TestDir::new("pb", "acp-mode-order");
+        let ((events, tx, thread), saved) = spawn_fake_codex(&dir, &[], "always-approve");
+        wait_for(&events, "sessionReady", is_ready);
+        assert!(modes_asked(&dir).is_empty(), "it starts in the right mode");
+        *saved.lock().unwrap() = Some("default".into());
+        let (newer, older) = (ask_mode(&tx, "read-only"), ask_mode(&tx, "workspace-write"));
+        newer.blocking_recv().unwrap().unwrap();
+        older.blocking_recv().unwrap().unwrap();
+        assert_eq!(modes_asked(&dir), ["read-only", "read-only"]);
+        tx.send(AgentCmd::Shutdown).unwrap();
+        thread.join().unwrap();
+    }
+
+    /// The answer to a mode change says whether a running turn keeps a looser mode.
+    #[test]
+    fn a_mode_change_says_whether_a_running_turn_keeps_the_old_one() {
+        let dir = crate::test_support::TestDir::new("pb", "acp-mode-turn");
+        let ((events, tx, thread), saved) = spawn_fake_codex(&dir, &[], "always-approve");
+        wait_for(&events, "sessionReady", is_ready);
+        let set = |mode: &str| {
+            *saved.lock().unwrap() = Some(mode.into());
+            ask_mode(&tx, "").blocking_recv().unwrap().unwrap()
+        };
+        assert!(!set("default"), "no turn is running");
+        assert!(!set("always-approve"));
+        send_prompt(&tx, "hold");
+        assert!(set("default"), "the turn began in the looser mode");
+        assert!(set("default"), "and still runs in it");
+        tx.send(AgentCmd::Cancel).unwrap();
+        wait_for(&events, "promptDone", |evs| evs.iter().any(prompt_done));
+        send_prompt(&tx, "hold");
+        assert!(!set("default"), "this turn began in the stricter mode");
+        tx.send(AgentCmd::Shutdown).unwrap();
+        thread.join().unwrap();
+    }
+
+    /// An agent whose mode follows the approval mode, and that refuses it as it starts, doesn't start.
+    #[test]
+    fn a_refused_start_mode_is_a_failed_start() {
+        let dir = crate::test_support::TestDir::new("pb", "acp-mode-start");
+        let ((events, _tx, thread), _saved) = spawn_fake_codex(&dir, &["--refuse-modes"], "default");
+        wait_for(&events, "exited", |evs| evs.iter().any(|e| matches!(e, CodeEvent::Status { state, .. } if state == "exited")) || is_ready(evs));
+        assert!(!is_ready(&events.lock().unwrap()), "it started in a mode it may not have");
+        assert!(events.lock().unwrap().iter().any(|e| matches!(e, CodeEvent::Error { message } if message.contains("did not take the mode"))));
+        thread.join().unwrap();
+        assert_eq!(modes_asked(&dir), ["read-only"]);
+    }
+
+    /// Nobody waits for the answer when Patchbay puts the agent back in its mode: a refusal ends it.
+    #[test]
+    fn an_agent_that_cannot_be_put_back_in_its_mode_is_ended() {
+        let dir = crate::test_support::TestDir::new("pb", "acp-mode-unheard");
+        let ((events, tx, thread), saved) = spawn_fake_codex(&dir, &["--refuse-modes"], "always-approve");
+        wait_for(&events, "sessionReady", is_ready);
+        // Someone waiting for it decides for themselves.
+        *saved.lock().unwrap() = Some("default".into());
+        assert!(ask_mode(&tx, "read-only").blocking_recv().unwrap().is_err());
+        drop(ask_mode(&tx, "read-only"));
+        wait_for(&events, "exited", |evs| evs.iter().any(|e| matches!(e, CodeEvent::Status { state, .. } if state == "exited")));
+        thread.join().unwrap();
     }
 
     fn spawn_fake_agent_run(
@@ -4552,6 +4710,7 @@ for line in sys.stdin:
         login_hint: &'static str,
         ext: crate::code::agents::Extensions,
         approvals: crate::code::agents::ApprovalSetup,
+        permission_mode: crate::code::acp::PermissionModeNow,
         unattended: crate::code::acp::UnattendedNow,
         process_group: Arc<std::sync::atomic::AtomicU32>,
     ) -> Option<Fake> {
@@ -4590,7 +4749,7 @@ for line in sys.stdin:
             questions: Arc::default(),
             on_session: Box::new(|_| {}),
             auto_approve: Arc::new(|_, _| None),
-            permission_mode: Arc::new(|| None),
+            permission_mode,
             unattended,
             mcp: Box::new(|_| (Vec::new(), Vec::new())),
             process_group,
@@ -4669,7 +4828,7 @@ for line in sys.stdin:
         let pgid = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let unattended = crate::scheduler::unattended_now(db.clone(), session.id.clone());
         let Some((events, tx, thread)) =
-            spawn_fake_agent_run(&dir, &["--no-methods"], "", Default::default(), Default::default(), unattended, pgid.clone())
+            spawn_fake_agent_run(&dir, &["--no-methods"], "", Default::default(), Default::default(), Arc::new(|| None), unattended, pgid.clone())
         else {
             panic!("Python is required for the fake ACP child test");
         };

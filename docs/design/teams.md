@@ -470,9 +470,14 @@ Members report progress with `item_note`; the coordinator keeps sole ownership o
     under /tmp and $TMPDIR without asking; network stays off; anything else outside still asks."
   - **Mode.** The stricter of the seat's mode and the coordinator's current mode; always-approve is
     refused. Workers have `created_by` = the coordinator, so lowering the coordinator's mode lowers theirs.
-    A running Codex worker is told its new mode, and is stopped if it refuses or doesn't answer
-    within 10 seconds. Codex applies a mode from its next turn: a turn already running ends in the
-    sandbox it started with.
+    Every running session below the coordinator is checked, also one whose saved mode was strict
+    already. A running Codex worker is told its new mode, and is stopped if it refuses or doesn't
+    answer within 10 seconds. OpenCode launched with allow rules (Approve all) is stopped, also when
+    its own mode is lowered; one that is still starting then doesn't start. Codex applies a mode from
+    its next turn: a turn already running isn't cancelled and ends in the sandbox it started with,
+    and a notice in the worker and in the session whose mode was changed says so. A Codex that
+    refuses its mode while starting doesn't start. A member's restart takes the strictest of the old
+    session's mode, as it is when the new one is created, and the coordinator's.
     A **current** active dispatched Codex worker whose effective mode is Auto launches in Codex
     `workspace-write` (network off; worktree plus `/tmp` and `$TMPDIR` writable) only when `cwd` is
     set and `codex_worker_workspace_write_blocked` is clear: a linked item worktree whose common git
