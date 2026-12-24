@@ -1,8 +1,10 @@
-import { useState } from "react";
-import { api, errorText, type AuthChoice } from "../lib/ipc";
+import { useEffect, useRef, useState } from "react";
+import type { Terminal } from "@xterm/xterm";
+import { api, errorText, type AgentId, type AuthChoice } from "../lib/ipc";
 import { useStore } from "../lib/store";
 import { TerminalPane } from "../terminal/TerminalPane";
 import { Dot } from "../components/Dot";
+import { showsSignedIn, SIGNED_IN_GRACE_MS } from "./signInSuccess";
 
 /**
  * The agent wants a sign-in: before it starts a session, or (`again`) mid-session, after it
@@ -12,12 +14,14 @@ import { Dot } from "../components/Dot";
  */
 export function SignInCard({
   sessionId,
+  agent,
   cwd,
   message,
   methods,
   again,
 }: {
   sessionId: string;
+  agent: AgentId;
   cwd: string;
   message: string;
   methods: AuthChoice[];
@@ -28,6 +32,14 @@ export function SignInCard({
   const [pending, setPending] = useState<AuthChoice | null>(null);
   const [terminal, setTerminal] = useState<AuthChoice | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // This terminal's login has ended (by its exit or its success line): act on that once.
+  const ended = useRef(false);
+  const grace = useRef<number | undefined>(undefined);
+  const stopGrace = () => {
+    window.clearTimeout(grace.current);
+    grace.current = undefined;
+  };
+  useEffect(() => stopGrace, []);
 
   const signIn = async (m: AuthChoice, apiKey?: string) => {
     setPending(m);
@@ -52,8 +64,19 @@ export function SignInCard({
   // The login command ended. Signed in: a fresh agent process reads the new login (and resumes
   // the session); the card goes away as the old one exits.
   const terminalDone = (m: AuthChoice, code: number | null) => {
+    stopGrace();
+    if (ended.current) return;
+    ended.current = true;
     if (code === 0) useStore.getState().startAgent(sessionId);
     else setError(`${m.name}: the sign-in ${code == null ? "didn't start" : `exited with code ${code}`}.`);
+  };
+
+  // Claude Code's `/login` stays in its TUI after signing in, so its exit may never come. The
+  // success line stands in for it, after a moment for a command that does exit. It is only a cue to
+  // restart: the fresh agent checks the login itself, and asks again if there is none.
+  const terminalOutput = (m: AuthChoice, term: Terminal) => {
+    if (ended.current || grace.current !== undefined || !showsSignedIn(term)) return;
+    grace.current = window.setTimeout(() => terminalDone(m, 0), SIGNED_IN_GRACE_MS);
   };
 
   const keyMethod = methods.find((m) => m.id === keyFor);
@@ -78,6 +101,7 @@ export function SignInCard({
               visible
               authMethod={terminal.id}
               onExit={(code) => terminalDone(terminal, code)}
+              onOutput={agent === "claude-code" ? (term) => terminalOutput(terminal, term) : undefined}
             />
           </div>
           <div className="flex flex-wrap items-center gap-3 text-sm">
@@ -88,6 +112,7 @@ export function SignInCard({
             <button
               className="h-[34px] rounded-lg border border-border bg-panel px-3 text-xs text-fg hover:bg-panel-2"
               onClick={() => {
+                stopGrace();
                 setTerminal(null);
                 setError(null);
               }}
@@ -161,7 +186,10 @@ export function SignInCard({
               }`}
               onClick={() => {
                 setError(null);
-                if (m.terminal) setTerminal(m);
+                if (m.terminal) {
+                  ended.current = false;
+                  setTerminal(m);
+                }
                 else if (m.apiKey) setKeyFor(m.id);
                 else signIn(m);
               }}

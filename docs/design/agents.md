@@ -265,6 +265,7 @@ How Patchbay runs a terminal method:
   - The agent's launch environment applies, plus the method's `env`. A method id that isn't an advertised terminal method is refused.
 - The command runs in a PTY in the session's folder, on the computer that runs the agent, through `TerminalManager::open_program`.
 - When it exits 0, the card restarts the agent (`startAgent`), as its Cancel button does. A fresh process reads the new login, and the restart resumes the session (`session/load`) when the sign-in was mid-session. Patchbay doesn't call ACP `authenticate` after a terminal sign-in, because the spec doesn't ask for it and Claude's adapter rejects it for these methods. A non-zero exit shows the exit code on the card, and Back returns to the method list.
+- Claude's `claude-login` method opens its TUI, which stays open after `/login`, so no exit comes. For Claude Code the card therefore also reads the sign-in terminal's screen for the line "Login successful" (`signInSuccess.ts`). A command that shows it gets 1.5 s to exit by itself; then the card restarts the agent as for exit 0, once per terminal. The line is only a cue to restart: the new agent process checks the login and sends `authRequired` again if there is none. Patchbay doesn't watch the stored credentials instead: on macOS that needs more Keychain reads, which can raise a dialog, and `.claude.json` is shared by every Claude process and need not change when the same account signs in again.
 
 ### UI
 
