@@ -14,11 +14,14 @@ use crate::host::ClaudeConfig;
 use crate::prompt::{self, Extras};
 use crate::prompts::Prompts;
 use crate::session::Mode;
+use crate::tools::LiveDatabases;
 use crate::turn::assemble_registry;
 
 /// What to preview.
 pub struct PreviewRequest<'a> {
     pub cwd: &'a Path,
+    /// The host's data folder.
+    pub data_dir: &'a Path,
     pub model_name: &'a str,
     /// The custom instructions from Settings.
     pub instructions: &'a str,
@@ -106,8 +109,9 @@ pub fn build(req: &PreviewRequest) -> Preview {
 /// The preview with the Claude Code directory `home` (tests point it at a temporary one).
 pub fn build_in(home: Option<&Path>, req: &PreviewRequest) -> Preview {
     let p = Prompts::new(req.minify);
-    let setup = Setup::load_from(home, req.config, req.cwd);
-    let extras = Extras { claude: req.config.clone(), skills: &setup.skills, date: None };
+    let live = LiveDatabases::new(req.data_dir);
+    let setup = Setup::load_from(home, req.config, req.cwd, &live);
+    let extras = Extras { claude: req.config.clone(), skills: &setup.skills, date: None, live };
     let actual = prompt::sections(home, req.cwd, req.model_name, req.instructions, Mode::Default, p, &extras);
     let find = |id: &str| actual.iter().find(|s| s.id == id);
 
@@ -134,7 +138,7 @@ pub fn build_in(home: Option<&Path>, req: &PreviewRequest) -> Preview {
         custom.is_some(),
     ));
     // Every file the setup holds, whatever the switches say; the prompt has the enabled ones.
-    for (path, text) in claude::instructions(home, req.cwd, &ClaudeConfig::default()) {
+    for (path, text) in claude::instructions(home, req.cwd, &ClaudeConfig::default(), &extras.live) {
         let id = format!("instructions:{}", path.display());
         let scope = if home.is_some_and(|h| path.starts_with(h)) { "user" } else { "project" };
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -154,8 +158,8 @@ pub fn build_in(home: Option<&Path>, req: &PreviewRequest) -> Preview {
         skills_section.map(|s| s.text.clone()).unwrap_or_default(),
         skills_section.is_some(),
     ));
-    let roots = claude::roots(home, req.cwd, &ClaudeConfig::default());
-    let skills = claude::skills(&roots)
+    let roots = claude::roots(home, req.cwd, &ClaudeConfig::default(), &extras.live);
+    let skills = claude::skills(&roots, &extras.live)
         .into_iter()
         .map(|s| PreviewSkill {
             tokens: estimate_tokens(&format!("- {}: {}", s.name, s.description)),
@@ -212,7 +216,7 @@ mod tests {
     }
 
     fn request<'a>(cwd: &'a Path, config: &'a ClaudeConfig) -> PreviewRequest<'a> {
-        PreviewRequest { cwd, model_name: "m", instructions: "", config, minify: false, web_fetch: true, provider_prefix: Vec::new() }
+        PreviewRequest { cwd, data_dir: Path::new(""), model_name: "m", instructions: "", config, minify: false, web_fetch: true, provider_prefix: Vec::new() }
     }
 
     fn section<'a>(p: &'a Preview, id_part: &str) -> &'a PreviewSection {

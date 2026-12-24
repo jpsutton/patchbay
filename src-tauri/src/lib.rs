@@ -533,8 +533,158 @@ async fn save_model(state: &AppState, input: ModelInput) -> CmdResult<Model> {
     Ok(m)
 }
 
-async fn delete_model(state: &AppState, id: String) -> CmdResult<()> {
-    Ok(state.db.delete_model(&id)?)
+/// How many Code sessions run on a model, for the delete dialog.
+#[derive(serde::Serialize)]
+struct ModelSessionUsage {
+    total: usize,
+    archived: usize,
+}
+
+async fn model_session_usage(state: &AppState, id: String) -> CmdResult<ModelSessionUsage> {
+    let on = state.db.sessions_on_model(&id)?;
+    Ok(ModelSessionUsage { total: on.len(), archived: on.iter().filter(|s| s.archived).count() })
+}
+
+/// Delete a model. The Code sessions that run on it move to `replacement_id` first; if one can't, the model stays
+/// and the ones already moved go back.
+async fn delete_model(state: &AppState, id: String, replacement_id: Option<String>) -> CmdResult<()> {
+    let count = state.db.sessions_on_model(&id)?.len();
+    if count == 0 {
+        return Ok(state.db.delete_model(&id)?);
+    }
+    if state.db.get_model(&id)?.is_none() {
+        return Err(CmdError("This model is already deleted.".into()));
+    }
+    let Some(new) = replacement_id.filter(|r| *r != id) else {
+        let use_it = if count == 1 { "1 Code session uses".to_owned() } else { format!("{count} Code sessions use") };
+        return Err(CmdError(format!("{use_it} this model. Pick another model to move to first.")));
+    };
+    if state.db.get_model(&new)?.is_none() {
+        return Err(CmdError("The replacement model was not found. Pick another one.".into()));
+    }
+    let to_chatgpt = chatgpt_fence::model_is_chatgpt(&state.db, &new);
+    let mut moved = Vec::new();
+    if let Err(e) = move_model_sessions(state, &id, &new, to_chatgpt, &mut moved).await {
+        let stuck = switch_back(state, &moved, &id, &new).await;
+        let stuck = if stuck.is_empty() { String::new() } else { format!(" Now on the new model: {}.", name_sessions(&stuck)) };
+        return Err(CmdError(format!("The model was not deleted. {e:#}{stuck}")));
+    }
+    // No await since the last look at the sessions.
+    let Err(e) = state.db.repoint_and_delete_model(&id, &new, to_chatgpt) else { return Ok(()) };
+    // The replacement itself went away meanwhile: nothing may stay on it.
+    if matches!(state.db.get_model(&new), Ok(None)) {
+        let stuck = switch_back(state, &moved, &id, &new).await;
+        let stuck = if stuck.is_empty() { String::new() } else { format!(" Still on the removed replacement: {}.", name_sessions(&stuck)) };
+        return Err(CmdError(format!("The model was not deleted: {e:#}. Pick another one.{stuck}")));
+    }
+    // Otherwise they stay on the replacement; trying again is safe.
+    Err(CmdError(format!("The model was not deleted, but its sessions were moved: {e:#}")))
+}
+
+/// Put sessions that were (or may have been) moved from `old` to `new` back on `old`. Returns the ones that could not be.
+async fn switch_back<'a>(state: &AppState, sessions: &'a [db::ModelSession], old: &str, new: &str) -> Vec<&'a db::ModelSession> {
+    let mut stuck = Vec::new();
+    for s in sessions {
+        // `old` too: a switch that got no answer, or one on another computer, may not show in the row yet.
+        if switch_model_session(state, s, &[new, old], old).await.is_err() {
+            // Not the error: it can hold an agent's or another computer's own text.
+            tracing::warn!("model delete: session {} did not switch back", s.id);
+            stuck.push(s);
+        }
+    }
+    stuck
+}
+
+/// Switch every session on `id` that needs its host to do it: all the ones here (stopped and archived too, for the
+/// ChatGPT fence) and the unarchived ones elsewhere. `moved` gets each one as it is switched.
+async fn move_model_sessions(state: &AppState, id: &str, new: &str, to_chatgpt: bool, moved: &mut Vec<db::ModelSession>) -> anyhow::Result<()> {
+    let mut passes = 0;
+    // Again after each pass, for sessions started meanwhile.
+    loop {
+        let (away, here): (Vec<_>, Vec<_>) = state.db.sessions_on_model(id)?.into_iter().partition(|s| model_session_host(state, s).is_some());
+        if to_chatgpt && !away.is_empty() {
+            anyhow::bail!(
+                "Sessions on another computer can't be moved to a ChatGPT plan model from here. Pick a different model, or switch them on that computer. {}",
+                name_by_host(state, &away)
+            );
+        }
+        // A row from another computer keeps the old model until its host's change syncs back.
+        let away: Vec<_> = away.into_iter().filter(|s| !s.archived && !moved.iter().any(|m| m.id == s.id)).collect();
+        let offline: Vec<_> = away.iter().filter(|s| model_session_host(state, s).is_some_and(|h| !state.mesh.connected(h))).cloned().collect();
+        if !offline.is_empty() {
+            anyhow::bail!(
+                "Some sessions are on a computer that is offline. Connect it, or archive those sessions, then try again. {}",
+                name_by_host(state, &offline)
+            );
+        }
+        if here.is_empty() && away.is_empty() {
+            return Ok(());
+        }
+        if passes == 3 {
+            anyhow::bail!("New sessions keep starting on this model. Try again.");
+        }
+        passes += 1;
+        for s in here.into_iter().chain(away) {
+            let switched = match switch_model_session(state, &s, &[id], new).await {
+                Ok(switched) => switched,
+                Err(e) => {
+                    let host = model_session_host(state, &s).map(|h| format!(" on {}", state.mesh.member_name(h))).unwrap_or_default();
+                    // No answer: it may have switched all the same.
+                    let unsure = !host.is_empty() || e.is::<tokio::time::error::Elapsed>();
+                    let stuck = unsure && !switch_back(state, std::slice::from_ref(&s), id, new).await.is_empty();
+                    let stuck = if stuck { ". It may now be on the new model" } else { "" };
+                    anyhow::bail!("{}{host} could not switch: {e:#}{stuck}", name_sessions(&[&s]));
+                }
+            };
+            if switched {
+                moved.push(s);
+            }
+        }
+    }
+}
+
+/// Switch one session to `model` on the computer that hosts it. `false`: left alone, as it is on none of the models in
+/// `from` any more (someone picked another one). For another computer's session that is what has synced here so far.
+async fn switch_model_session(state: &AppState, s: &db::ModelSession, from: &[&str], model: &str) -> anyhow::Result<bool> {
+    use anyhow::Context as _;
+    let key = code::grok_config::model_key(model);
+    if let Some(host) = model_session_host(state, s) {
+        if !runs_on_one_of(state.db.get_code_session(&s.id)?.as_ref(), from) {
+            return Ok(false);
+        }
+        state.mesh.rpc(host, "code.set_model", serde_json::json!({ "id": s.id, "modelId": key })).await?;
+        return Ok(true);
+    }
+    // Bounded: an agent that never answers must not hold the delete open.
+    tokio::time::timeout(std::time::Duration::from_secs(30), switch_model_local(state, &s.id, key, Some(from)))
+        .await
+        .context("its agent did not answer")?
+}
+
+/// Whether the session's agent runs on one of `models`.
+fn runs_on_one_of(session: Option<&CodeSession>, models: &[&str]) -> bool {
+    session.is_some_and(|s| {
+        code::agents::AgentKind::parse(&s.agent).is_some_and(|k| k.uses_patchbay_models())
+            && s.model_ref.as_deref().is_some_and(|m| models.contains(&m))
+    })
+}
+
+/// The other computer that hosts `s`, if one does.
+fn model_session_host<'a>(state: &AppState, s: &'a db::ModelSession) -> Option<&'a str> {
+    s.host_node.as_deref().filter(|h| *h != state.mesh.node_id())
+}
+
+fn name_sessions(sessions: &[&db::ModelSession]) -> String {
+    sessions.iter().map(|s| format!("\"{}\" ({})", s.title, s.id)).collect::<Vec<_>>().join(", ")
+}
+
+/// `Studio: "Fix the build" (id), "Docs" (id). Laptop: ...`
+fn name_by_host(state: &AppState, sessions: &[db::ModelSession]) -> String {
+    let mut hosts = std::collections::BTreeMap::<&str, Vec<&db::ModelSession>>::new();
+    for s in sessions {
+        hosts.entry(model_session_host(state, s).unwrap_or_default()).or_default().push(s);
+    }
+    hosts.iter().map(|(h, s)| format!("{}: {}.", state.mesh.member_name(h), name_sessions(s))).collect::<Vec<_>>().join(" ")
 }
 
 async fn get_preferences(state: &AppState) -> CmdResult<serde_json::Value> {
@@ -624,7 +774,8 @@ async fn web_search_status(state: &AppState) -> CmdResult<serde_json::Value> {
 async fn claude_overview(state: &AppState, cwd: Option<String>) -> CmdResult<serde_json::Value> {
     let prefs = prefs::load(&state.db);
     let cwd = cwd.map(std::path::PathBuf::from);
-    Ok(tokio::task::spawn_blocking(move || code::native::claude_overview(&prefs, cwd.as_deref())).await.map_err(anyhow::Error::from)?)
+    let data_dir = state.data_dir.clone();
+    Ok(tokio::task::spawn_blocking(move || code::native::claude_overview(&prefs, &data_dir, cwd.as_deref())).await.map_err(anyhow::Error::from)?)
 }
 
 /// What goes into Patchbay's agent prompt for `model_ref` in `cwd`'s project, for Settings.
@@ -640,7 +791,8 @@ async fn agent_prompt_preview(
         _ => ("the selected model".to_owned(), Vec::new()),
     };
     let cwd = cwd.map(std::path::PathBuf::from);
-    Ok(tokio::task::spawn_blocking(move || code::native::agent_prompt_preview(&prefs, cwd.as_deref(), &model_name, prefix, minify))
+    let data_dir = state.data_dir.clone();
+    Ok(tokio::task::spawn_blocking(move || code::native::agent_prompt_preview(&prefs, &data_dir, cwd.as_deref(), &model_name, prefix, minify))
         .await
         .map_err(anyhow::Error::from)?)
 }
@@ -4414,6 +4566,17 @@ async fn code_kill_shell(state: &AppState, id: String, shell_id: String) -> CmdR
 }
 
 async fn code_set_model_local(state: &AppState, id: &str, model_id: String) -> anyhow::Result<()> {
+    switch_model_local(state, id, model_id, None).await.map(|_| ())
+}
+
+/// `from`: switch only a session that is still on one of these models, else leave it alone and answer `false`.
+async fn switch_model_local(state: &AppState, id: &str, model_id: String, from: Option<&[&str]>) -> anyhow::Result<bool> {
+    // One switch at a time: a switch the agent has not answered yet is not in the row.
+    let _switching = state.code.switch_lock(id).await;
+    let session = state.db.get_code_session(id)?;
+    if from.is_some_and(|from| !runs_on_one_of(session.as_ref(), from)) {
+        return Ok(false);
+    }
     ensure_local_host(state, id)?;
     let to_chatgpt = code::grok_config::model_ref_from_key(&model_id).is_some_and(|r| chatgpt_fence::model_is_chatgpt(&state.db, r));
     // Under the prompt admission lock: no prompt is half-admitted while the busy check and the switch run.
@@ -4423,19 +4586,22 @@ async fn code_set_model_local(state: &AppState, id: &str, model_id: String) -> a
     {
         anyhow::bail!(why);
     }
-    let session = state.db.get_code_session(id)?;
     let patchbay_models = session
         .as_ref()
         .and_then(|s| code::agents::AgentKind::parse(&s.agent))
         .is_some_and(|k| k.uses_patchbay_models());
     // A session whose model is gone (its provider was removed) never launches, so there is no agent to ask:
     // the catalog model is saved and the next launch uses it.
-    if patchbay_models && !state.code.is_running(id) {
-        let r = code::grok_config::model_ref_from_key(&model_id).filter(|r| state.db.get_model(r).ok().flatten().is_some());
-        let r = r.ok_or_else(|| anyhow::anyhow!("unknown model {model_id}"))?;
-        state.db.update_code_session(id, None, None, Some(r))?;
-        chatgpt_fence::record_switch(&state.db, id, r)?;
-        return Ok(());
+    if patchbay_models {
+        let saved = state.code.while_stopped(id, || {
+            let r = code::grok_config::model_ref_from_key(&model_id).filter(|r| state.db.get_model(r).ok().flatten().is_some());
+            let r = r.ok_or_else(|| anyhow::anyhow!("unknown model {model_id}"))?;
+            state.db.update_code_session(id, None, None, Some(r))?;
+            chatgpt_fence::record_switch(&state.db, id, r)
+        });
+        if let Some(saved) = saved {
+            return saved.map(|()| true);
+        }
     }
     // `exclusive`: the agent's own loop refuses it while a turn runs or anything is queued or steered.
     state.code.set_model(id, model_id.clone(), to_chatgpt).await?;
@@ -4448,7 +4614,7 @@ async fn code_set_model_local(state: &AppState, id: &str, model_id: String) -> a
         // Remembered so the next agent process for this session reselects it.
         state.db.set_code_session_agent_model(id, &model_id)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 async fn code_set_model(state: &AppState, id: String, model_id: String) -> CmdResult<()> {
@@ -5358,7 +5524,8 @@ impl mesh::RpcHandler for MeshRpc {
             "code.auto_title" => Ok(json!(code_auto_title_local(state, &id()?).await?)),
             "code.files" => {
                 let s = state.db.get_code_session(&id()?)?.ok_or_else(|| anyhow::anyhow!("no such session"))?;
-                let files = tokio::task::spawn_blocking(move || files::list(std::path::Path::new(&s.cwd))).await??;
+                let data_dir = state.data_dir.clone();
+                let files = tokio::task::spawn_blocking(move || files::list(&data_dir, std::path::Path::new(&s.cwd))).await??;
                 Ok(json!(files))
             }
             "code.commands" => Ok(session_commands(state, &id()?)),
@@ -5367,7 +5534,8 @@ impl mesh::RpcHandler for MeshRpc {
                 ensure_local_host(state, &id)?;
                 let path = param(&p, "path")?.to_owned();
                 let s = state.db.get_code_session(&id)?.ok_or_else(|| anyhow::anyhow!("no such session"))?;
-                let url = tokio::task::spawn_blocking(move || files::session_image_confined(std::path::Path::new(&s.cwd), &path)).await??;
+                let data_dir = state.data_dir.clone();
+                let url = tokio::task::spawn_blocking(move || files::session_image_confined(&data_dir, std::path::Path::new(&s.cwd), &path)).await??;
                 Ok(json!(url))
             }
             "chat.cancel" => {
@@ -6035,7 +6203,8 @@ async fn list_project_files(state: &AppState, cwd: String, session_id: Option<St
         let v = state.mesh.rpc(&host, "code.files", serde_json::json!({ "id": id })).await?;
         return Ok(serde_json::from_value(v)?);
     }
-    Ok(tokio::task::spawn_blocking(move || files::list(std::path::Path::new(&cwd))).await??)
+    let data_dir = state.data_dir.clone();
+    Ok(tokio::task::spawn_blocking(move || files::list(&data_dir, std::path::Path::new(&cwd))).await??)
 }
 
 /// A picture a reply linked, read on the computer that holds the session.
@@ -6055,9 +6224,10 @@ async fn code_session_image_for(state: &AppState, id: String, path: String, conf
         return v.as_str().map(str::to_owned).ok_or_else(|| CmdError("no image".into()));
     }
     let s = state.db.get_code_session(&id)?.ok_or_else(|| CmdError("no such session".into()))?;
+    let data_dir = state.data_dir.clone();
     Ok(tokio::task::spawn_blocking(move || {
         let cwd = std::path::Path::new(&s.cwd);
-        if confine { files::session_image_confined(cwd, &path) } else { files::session_image(cwd, &path) }
+        if confine { files::session_image_confined(&data_dir, cwd, &path) } else { files::session_image(&data_dir, cwd, &path) }
     })
     .await??)
 }
