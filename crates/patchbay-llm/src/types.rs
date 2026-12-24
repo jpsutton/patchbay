@@ -593,6 +593,23 @@ fn says_overflow(status: u16, raw: &str) -> bool {
 }
 
 impl Error {
+    fn http_diagnosis(&self) -> Option<(Option<&'static str>, &'static str)> {
+        Some(match self.status? {
+            401 => (Some("auth"), "The provider refused the key or sign-in. Check your key or sign-in."),
+            402 => (Some("billing"), "The provider needs payment or credit."),
+            403 => (Some("forbidden"), "The provider does not allow this request for this account or model."),
+            404 | 410 => (Some("model_unavailable"), "The model or endpoint is unavailable. Pick another model or check the address."),
+            429 => (None, "The provider is limiting requests."),
+            500..=599 => (Some("overloaded"), "The provider had a problem. Try again later."),
+            _ => return None,
+        })
+    }
+
+    /// Patchbay's error kind for this HTTP status.
+    pub fn error_kind(&self) -> Option<&'static str> {
+        self.http_diagnosis().and_then(|(kind, _)| kind)
+    }
+
     pub fn new(message: impl Into<String>) -> Self {
         Error { message: message.into(), status: None, code: None, retryable: false, cancelled: false, retry_after: None, hints: Hints::default() }
     }
@@ -643,6 +660,9 @@ impl Error {
         } else {
             format!("error response{}{overflow}{}", errbody::detail_with(body, debug), grok_hint(status, raw))
         };
+        if let Some((_, sentence)) = e.http_diagnosis() {
+            e.message = format!("{sentence} {}", e.message);
+        }
         if e.code.is_none() {
             e.code = server_code.and_then(errbody::known_code);
         }
@@ -667,6 +687,33 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_status_gives_safe_sentence_and_kind() {
+        let _flag = errbody::testing::debug_flag(false);
+        let raw = "sk-test-ECHOED-KEY";
+        let body = r#"{"error":{"message":"sk-test-ECHOED-KEY","code":"model_not_found","type":"sk-test-ECHOED-KEY"}}"#;
+        for (status, kind, sentence, retryable) in [
+            (401, Some("auth"), "The provider refused the key or sign-in. Check your key or sign-in.", false),
+            (402, Some("billing"), "The provider needs payment or credit.", false),
+            (403, Some("forbidden"), "The provider does not allow this request for this account or model.", false),
+            (404, Some("model_unavailable"), "The model or endpoint is unavailable. Pick another model or check the address.", false),
+            (410, Some("model_unavailable"), "The model or endpoint is unavailable. Pick another model or check the address.", false),
+            (418, None, "", false),
+            (429, None, "The provider is limiting requests.", true),
+            (500, Some("overloaded"), "The provider had a problem. Try again later.", true),
+            (529, Some("overloaded"), "The provider had a problem. Try again later.", true),
+            (599, Some("overloaded"), "The provider had a problem. Try again later.", true),
+        ] {
+            let e = Error::from_response(status, Some("model_not_found"), raw, body);
+            assert_eq!(e.error_kind(), kind, "HTTP {status}");
+            let prefix = if sentence.is_empty() { String::new() } else { format!("{sentence} ") };
+            assert_eq!(e.to_string(), format!("{prefix}error response (code model_not_found) (HTTP {status})"));
+            assert_eq!(e.retryable, retryable, "HTTP {status}");
+        }
+        let unknown = Error::from_response(418, Some(raw), raw, raw);
+        assert_eq!(unknown.to_string(), "error response (error body not shown; PATCHBAY_DEBUG_ERROR_BODIES=1 shows it) (HTTP 418)");
+    }
 
     #[test]
     fn snapshot_ids_are_not_routing_but_other_models_are() {

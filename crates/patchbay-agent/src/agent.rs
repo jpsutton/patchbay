@@ -517,7 +517,7 @@ impl Agent {
             Ok(r) => r,
             // Aborted by a stop: report it as the cancellation the client expects.
             Err(e) if e.is_cancelled() => Ok(turn::TurnResult { stop_reason: "cancelled", usage: session::Totals::default(), stop_details: None }),
-            Err(e) => Err(format!("the turn ended without a result: {e}")),
+            Err(e) => Err(patchbay_llm::Error::new(format!("the turn ended without a result: {e}"))),
         };
         *s.turn.lock().unwrap() = None;
         // A message steered in after the turn's last step (it stopped early, failed or was
@@ -545,14 +545,35 @@ impl Agent {
                     "totalTokens": r.usage.input + r.usage.output,
                 },
             })),
-            Err(e) => Err(RpcError::internal(e)),
+            Err(e) => Err(provider_turn_error(e)),
         }
     }
+}
+
+fn provider_turn_error(error: patchbay_llm::Error) -> RpcError {
+    let mut rpc = RpcError::internal(error.to_string());
+    rpc.data = error.error_kind().map(|kind| json!({"errorKind": kind}));
+    rpc
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_turn_error_sends_only_safe_text_and_kind() {
+        let _flag = patchbay_llm::errbody::testing::debug_flag(false);
+        let marker = "sk-test-ECHOED-KEY";
+        let body = r#"{"error":{"message":"sk-test-ECHOED-KEY","code":"sk-test-ECHOED-KEY"}}"#;
+        for (status, data) in [(410, Some(json!({"errorKind": "model_unavailable"}))), (429, None), (418, None)] {
+            let error = patchbay_llm::Error::from_response(status, Some(marker), marker, body);
+            let rpc = provider_turn_error(error);
+            assert_eq!(rpc.code, -32603);
+            assert_eq!(rpc.data, data);
+            assert!(rpc.message.ends_with(&format!("(HTTP {status})")));
+            assert!(!rpc.message.contains(marker));
+        }
+    }
 
     /// The host a test agent runs against: no model is called, only `data_dir`.
     struct TestHost(PathBuf);

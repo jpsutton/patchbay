@@ -6279,6 +6279,31 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn failure_kind_reads_native_provider_errors() {
+        for (status, expected) in [
+            (401, "auth"),
+            (402, "billing"),
+            (403, "forbidden"),
+            (404, "model_unavailable"),
+            (410, "model_unavailable"),
+            (429, "rpc_-32603"),
+            (503, "overloaded"),
+        ] {
+            let error = patchbay_llm::Error::from_response(status, None, "", "");
+            let mut rpc = super::acp::Error::new(-32603, error.to_string());
+            if let Some(kind) = error.error_kind() {
+                rpc = rpc.data(json!({ "errorKind": kind }));
+            }
+            let (kind, resets_at) = failure_kind(&rpc);
+            assert_eq!(kind, expected, "HTTP {status}");
+            assert_eq!(resets_at, None);
+            assert!(!super::is_auth_required(&rpc));
+            assert!(!is_retriable_transport(&rpc));
+            assert!(!crate::turn_failure::may_rewake(&crate::turn_failure::Failure { kind, resets_at }, 0));
+        }
+    }
+
+    #[test]
     fn failure_kind_reads_codes_never_prose() {
         let e = |data: Value| super::acp::Error::new(-32603, "Internal error: ACCOUNT-DETAIL-SECRET").data(data);
         assert_eq!(failure_kind(&e(json!({ "errorKind": "authentication_failed" }))).0, "authentication_failed");
