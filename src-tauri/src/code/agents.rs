@@ -237,6 +237,9 @@ pub struct ApprovalSetup {
     /// Agent modes that are really approval policies of the agent's own; hidden from the UI, and
     /// refused when a caller tries to set one directly (`refuse_mode`).
     pub hide_modes: &'static [&'static str],
+    /// The only modes the session may start in, for an agent that can report `select_mode` without
+    /// being in it: it is then sent `select_mode` at every start. Empty: only `hide_modes` count.
+    pub start_modes: &'static [&'static str],
     /// What this agent does without asking, whatever the mode. Shown in the session header.
     pub gaps: &'static [&'static str],
     /// `select_mode` is not fixed: it follows the session's approval mode (`codex_mode_for`), at
@@ -302,6 +305,7 @@ impl ApprovalSetup {
             AgentKind::ClaudeCode => Self {
                 select_mode: Some("default".into()),
                 hide_modes: &["acceptEdits", "auto", "bypassPermissions", "dontAsk"],
+                start_modes: &["default", "plan"],
                 gaps: &[
                     "Rules in your own Claude Code settings (permissions.allow) run without asking.",
                     "This project's own Claude Code settings and subagent files can also let things run without asking.",
