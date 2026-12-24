@@ -1,6 +1,6 @@
 //! The tools the agent offers the model.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -453,6 +453,9 @@ pub fn protected_refusal(session: &Session, raw: &str) -> Option<String> {
 /// and `-journal` are covered.
 const LIVE_DATABASES: &[&str] = &["db.sqlite", "patchbay.sqlite", "teams.db"];
 
+/// A database and the files SQLite keeps beside it.
+const DATABASE_SUFFIXES: &[&str] = &["", "-wal", "-shm", "-journal"];
+
 fn is_live_name(name: &std::ffi::OsStr) -> bool {
     let name = name.to_string_lossy().to_lowercase();
     LIVE_DATABASES.iter().any(|f| name.starts_with(f))
@@ -472,7 +475,7 @@ pub struct LiveDatabases {
     /// The data folder, canonical.
     dir: PathBuf,
     /// Where the files really are, canonical: a database in the folder may be a link to elsewhere.
-    files: Vec<PathBuf>,
+    files: BTreeSet<PathBuf>,
     /// Device and inode of each, for hard links.
     #[cfg(unix)]
     ids: Vec<(u64, u64)>,
@@ -481,14 +484,17 @@ pub struct LiveDatabases {
 impl LiveDatabases {
     pub fn new(data_dir: &Path) -> LiveDatabases {
         let dir = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
-        let mut files = Vec::new();
-        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten().filter(|e| is_live_name(&e.file_name())) {
-            let Ok(real) = std::fs::canonicalize(e.path()) else { continue };
+        // The fixed names are asked for one by one as well: the folder may be reachable but not listable.
+        let mut names: BTreeSet<OsString> =
+            LIVE_DATABASES.iter().flat_map(|f| DATABASE_SUFFIXES.iter().map(move |s| format!("{f}{s}").into())).collect();
+        names.extend(std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.file_name()).filter(|n| is_live_name(n)));
+        let mut files = BTreeSet::new();
+        for real in names.iter().filter_map(|n| std::fs::canonicalize(dir.join(n)).ok()) {
             // SQLite keeps these beside the real file, not beside a link to it.
-            for suffix in ["", "-wal", "-shm", "-journal"] {
+            for suffix in DATABASE_SUFFIXES {
                 let mut f = real.clone().into_os_string();
                 f.push(suffix);
-                files.push(PathBuf::from(f));
+                files.insert(PathBuf::from(f));
             }
         }
         LiveDatabases {
@@ -1849,5 +1855,25 @@ mod tests {
         std::os::unix::fs::symlink(&real, data.join("db.sqlite")).unwrap();
         let live = LiveDatabases::new(&data);
         assert!(live.holds(&real) && live.holds(&base.join("real.db-shm")));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn live_databases_are_known_in_a_folder_that_cannot_be_listed() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_base, data, proj) = data_fixture("live-unlistable");
+        std::os::unix::fs::symlink(data.join("patchbay.sqlite-shm"), proj.join("soft.txt")).unwrap();
+        std::fs::hard_link(data.join("patchbay.sqlite-shm"), proj.join("hard.txt")).unwrap();
+        let before = std::fs::metadata(&data).unwrap().permissions();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o311)).unwrap();
+        let listable = std::fs::read_dir(&data).is_ok();
+        let held = ["soft.txt", "hard.txt"].map(|f| live_database_refusal(&data, &proj.join(f)).is_some());
+        // Before any assertion, so the folder can be removed when one fails.
+        std::fs::set_permissions(&data, before).unwrap();
+        if listable {
+            eprintln!("skipped: this user can list a folder of mode 0311 (root)");
+            return;
+        }
+        assert_eq!(held, [true, true], "symlink, hard link");
     }
 }

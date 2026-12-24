@@ -3901,8 +3901,9 @@ fn is_sha256(s: &str) -> bool {
 pub async fn read_chunk(data_dir: &Path, path: PathBuf, offset: u64) -> Result<Value> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     const CHUNK: usize = 4 * 1024 * 1024;
-    if let Some(why) = patchbay_agent::live_database_refusal(data_dir, &path) {
-        bail!(why);
+    // The answer goes to another computer, so it does not name the local path.
+    if patchbay_agent::live_database_refusal(data_dir, &path).is_some() {
+        bail!("this file is a live Patchbay database and cannot be sent");
     }
     let mut f = tokio::fs::File::open(&path).await.context("file not here")?;
     let size = f.metadata().await?.len();

@@ -437,8 +437,9 @@ mod tests {
             assert!(e.contains("is a database Patchbay has open"), "{e}");
             // An offer made before the path became a link to one.
             let token = register_offer(dir.join(f), "node-b");
-            let e = serve_chunk(&dir, "node-b", &json!({ "token": token, "offset": 0 })).await.expect_err(f).to_string();
-            assert!(e.contains("is a database Patchbay has open"), "{e}");
+            let e = serve_chunk(&dir, "node-b", &json!({ "token": token, "offset": 0 })).await.expect_err(f);
+            assert_eq!(e.to_string(), "this file is a live Patchbay database and cannot be sent");
+            assert!(!format!("{e:#}").contains(&*dir.to_string_lossy()), "{e:#}");
             drop_offer("node-b", &token);
         }
         assert!(sha256_file(&dir, &dir.join("notes.txt")).await.is_ok());
