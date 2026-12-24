@@ -105,6 +105,8 @@ pub struct CodeManager {
     turn_ends: Mutex<HashMap<String, TurnEnd>>,
     /// Sessions being handed to another node: no restarts until the handover settles.
     moving: Mutex<HashMap<String, std::time::Instant>>,
+    /// One lock per session whose model was ever switched (`switch_lock`).
+    switching: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// The newest agent started for each session. An agent stopped while still starting keeps
     /// running until it reads its `Shutdown`; anything it sends after a newer one starts is dropped.
     generations: Arc<Mutex<HashMap<String, GenerationState>>>,
@@ -186,12 +188,17 @@ impl CodeManager {
     /// started when the saved mode has changed since. A mode change saves first and looks in the map
     /// after, and the mode is read here under the map's lock, so one of the two always sees the other.
     /// Made under that lock too: an agent that reads its mode as it starts (Codex) reads one that no
-    /// change has yet looked past.
+    /// change has yet looked past. The same goes for a model switched since that row was read
+    /// (`while_stopped`): the agent would come up on the old one.
     fn register(&self, db: &Db, session: &crate::db::CodeSession, make: impl FnOnce() -> Agent) -> Result<()> {
         let launch_allows = session.agent == agents::AgentKind::Opencode.id() && session.permission_mode == "always-approve";
         let mut agents = self.agents.lock().unwrap();
         if launch_allows && db.get_code_session(&session.id)?.is_none_or(|s| s.permission_mode != "always-approve") {
             anyhow::bail!("the session's approval mode was lowered while its agent was starting; start it again");
+        }
+        let model = db.get_code_session(&session.id)?.and_then(|s| s.model_ref);
+        if model != session.model_ref && agents::AgentKind::parse(&session.agent).is_some_and(|k| k.uses_patchbay_models()) {
+            anyhow::bail!("this session's model was changed while its agent was starting; start it again");
         }
         agents.insert(session.id.clone(), Agent { launch_allows, ..make() });
         Ok(())
@@ -282,6 +289,19 @@ impl CodeManager {
             .unwrap()
             .get(code_session_id)
             .is_some_and(|a| !a.stopping && !a.tx.is_closed())
+    }
+
+    /// Held across a model switch, from the look at the session's model until the new one is saved.
+    pub async fn switch_lock(&self, code_session_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self.switching.lock().unwrap().entry(code_session_id.to_owned()).or_default().clone();
+        lock.lock_owned().await
+    }
+
+    /// Run `save` if no agent runs for the session, and let none register meanwhile: `register` then sees what it saved.
+    pub fn while_stopped<T>(&self, code_session_id: &str, save: impl FnOnce() -> T) -> Option<T> {
+        let agents = self.agents.lock().unwrap();
+        let running = agents.get(code_session_id).is_some_and(|a| !a.stopping && !a.tx.is_closed());
+        (!running).then(save)
     }
 
     /// Mark a new agent as this session's newest. The returned check stays true until another starts.
@@ -545,8 +565,7 @@ impl CodeManager {
                     group_stop_failed,
                 }
             })
-        })??;
-        Ok(())
+        })?
     }
 
     /// Claim a fresh worker launch, then run the first spawn gate. Shared by

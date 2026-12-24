@@ -133,6 +133,10 @@ pub(crate) async fn set_role_title(state: &AppState, id: &str, title: &str) -> R
     if !state.db.get_code_session(id)?.is_some_and(|s| unnamed(&s)) {
         return Ok(());
     }
+    write_role_title(state, id, title).await
+}
+
+async fn write_role_title(state: &AppState, id: &str, title: &str) -> Result<()> {
     crate::update_code_session(state, id.to_owned(), Some(title.to_owned()), None, None, None, None).await.map_err(|e| anyhow!(e.0))?;
     (state.emit)("mesh://changed", serde_json::json!({ "tables": ["code_sessions"] }));
     Ok(())
@@ -160,9 +164,11 @@ pub(crate) fn first_prompt(role: &LibraryRole, predecessor: Option<&Predecessor>
 /// user's own MCP servers before it), and the bridge is set once at startup (`lib.rs`, `agent_message_bridge.set`), so
 /// no agent the New Session dialog offers lacks the tool and no gate is needed here. Add one if that stops being true.
 ///
-/// The role is applied by: label it, title it if it has no name yet, then send the first prompt through the normal
-/// prompt path (which routes to the session's host).
-pub(crate) async fn apply_role(state: &AppState, id: &str, role: &LibraryRole, takes_over: Option<&str>) -> Result<()> {
+/// The role is applied by: title it if it has no name yet, label it, then send the first prompt through the normal
+/// prompt path (which routes to the session's host). `phone`: the phone that asked. Its prompt goes the way a
+/// message typed on it does, under its own name, so the host holds it to that phone's access; the label and the
+/// title are written only once the host has accepted that message.
+async fn apply_role(state: &AppState, id: &str, role: &LibraryRole, takes_over: Option<&str>, phone: Option<&str>) -> Result<()> {
     let predecessor = match takes_over {
         None => None,
         Some(_) if !role.takeover => bail!("role \"{}\" does not take over a session", role.name),
@@ -177,8 +183,21 @@ pub(crate) async fn apply_role(state: &AppState, id: &str, role: &LibraryRole, t
             Some(Predecessor::of(state, &s))
         }
     };
+    let to_name = state.db.get_code_session(id)?.filter(unnamed);
+    if let Some(phone) = phone {
+        let call = serde_json::json!({ "method": "code.prompt", "params": { "id": id, "text": role_text(id, role, predecessor.as_ref()) } });
+        crate::gateway::forward_code(state, phone, &call).await?;
+        state.db.set_code_session_role(id, Some(&role.id))?;
+        // By now the host may have named the session from the prompt; only a title a person typed since is kept.
+        if let Some(s) = to_name
+            && state.db.get_code_session(id)?.is_some_and(|now| !now.title_manual)
+        {
+            write_role_title(state, id, &new_role_title(state, role, &s.cwd)).await?;
+        }
+        return Ok(());
+    }
     state.db.set_code_session_role(id, Some(&role.id))?;
-    if let Some(s) = state.db.get_code_session(id)?.filter(unnamed) {
+    if let Some(s) = to_name {
         let title = new_role_title(state, role, &s.cwd);
         set_role_title(state, id, &title).await?;
         // The title also syncs to the session's host, but the prompt below can get there first, and the host would
@@ -189,12 +208,17 @@ pub(crate) async fn apply_role(state: &AppState, id: &str, role: &LibraryRole, t
             tracing::warn!("role title: {e:#}");
         }
     }
-    let text = first_prompt(role, predecessor.as_ref());
-    #[cfg(test)]
-    ROLE_PROMPTS.lock().unwrap().push((id.to_owned(), text.clone()));
-    crate::code_prompt(state, id.to_owned(), text, Vec::new(), None, None, None)
+    crate::code_prompt(state, id.to_owned(), role_text(id, role, predecessor.as_ref()), Vec::new(), None, None, None)
         .await
         .map_err(|e| anyhow!(e.0))
+}
+
+/// [`first_prompt`] for session `id`, recorded for the tests.
+fn role_text(_id: &str, role: &LibraryRole, predecessor: Option<&Predecessor>) -> String {
+    let text = first_prompt(role, predecessor);
+    #[cfg(test)]
+    ROLE_PROMPTS.lock().unwrap().push((_id.to_owned(), text.clone()));
+    text
 }
 
 /// The prompt `apply_role` sent each session, so a test can compare it with the role text.
@@ -213,6 +237,10 @@ pub(crate) async fn apply_session_role(
     role_id: String,
     takes_over: Option<String>,
 ) -> CmdResult<()> {
+    apply_checked(state, id, role_id, takes_over, None).await
+}
+
+async fn apply_checked(state: &AppState, id: String, role_id: String, takes_over: Option<String>, phone: Option<&str>) -> CmdResult<()> {
     let role = state.db.get_library_role(&role_id)?.ok_or_else(|| CmdError("that role no longer exists".into()))?;
     if mid_turn(state, &id) {
         return Err(CmdError("refused: session is currently mid-turn".into()));
@@ -222,7 +250,81 @@ pub(crate) async fn apply_session_role(
             "refused: this session already has messages, so the role text is not applied. Change the role label instead, or restart with fresh context".into(),
         ));
     }
-    apply_role(state, &id, &role, takes_over.as_deref()).await.map_err(err)
+    apply_role(state, &id, &role, takes_over.as_deref(), phone).await.map_err(err)
+}
+
+/// A team seat's role is the team's. A computer's window hides "Set role..." for one; a phone is not told which
+/// sessions hold a seat, so it is refused here.
+fn refuse_team_seat(state: &AppState, id: &str) -> Result<()> {
+    if crate::teams::is_active_team_member(&state.data_dir, id) {
+        bail!("this session holds a team seat; its role is set in the team");
+    }
+    Ok(())
+}
+
+/// An archived session is left as it is.
+fn refuse_archived(state: &AppState, id: &str) -> Result<()> {
+    if state.db.get_code_session(id)?.is_some_and(|s| s.archived_at.is_some()) {
+        bail!("this session is archived");
+    }
+    Ok(())
+}
+
+/// [`set_session_role`] for a phone connected to this computer (the gateway has checked it has full access).
+/// Only for a session that runs here, as "Set role..." is offered on a computer.
+pub(crate) async fn set_session_role_for_phone(state: &AppState, id: String, role_id: Option<String>) -> Result<()> {
+    if let Some(host) = crate::remote_host(state, &id).map_err(|e| anyhow!(e.0))? {
+        bail!("this session runs on {}; set its role there", state.mesh.member_name(&host));
+    }
+    refuse_archived(state, &id)?;
+    refuse_team_seat(state, &id)?;
+    if let Some(r) = &role_id
+        && state.db.get_library_role(r)?.is_none()
+    {
+        bail!("that role no longer exists");
+    }
+    set_session_role(state, id, role_id).await.map_err(|e| anyhow!(e.0))
+}
+
+/// [`apply_session_role`] for phone `phone`. A session it just made on another computer may not have synced here
+/// yet, so that is waited for. On another computer only a session this phone started is accepted: that computer's
+/// team seats and running turns can't be seen from here.
+pub(crate) async fn apply_session_role_for_phone(
+    state: &AppState,
+    phone: &str,
+    id: String,
+    role_id: String,
+    takes_over: Option<String>,
+) -> Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mine = crate::gateway::owner_key(phone);
+    loop {
+        let session = state.db.get_code_session(&id)?;
+        let waiting_for = match &session {
+            None => "that session hasn't reached this computer yet".to_owned(),
+            Some(s) => match s.host_node.as_deref().filter(|h| *h != state.mesh.node_id()) {
+                None => break,
+                Some(host) => {
+                    let not_mine = format!("this session runs on {} and wasn't started from this phone; set its role there", state.mesh.member_name(host));
+                    // The owner is written after the row, so it can sync later.
+                    match state.db.code_session_owner(&id)? {
+                        Some(owner) if owner == mine => break,
+                        Some(_) => bail!("{not_mine}"),
+                        None => not_mine,
+                    }
+                }
+            },
+        };
+        if std::time::Instant::now() >= deadline {
+            bail!("{waiting_for}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    refuse_archived(state, &id)?;
+    refuse_team_seat(state, &id)?;
+    // The phone's access may have changed during the wait.
+    crate::gateway::require_full_access(&state.db, phone)?;
+    apply_checked(state, id, role_id, takes_over, Some(phone)).await.map_err(|e| anyhow!(e.0))
 }
 
 /// Restart with fresh context: a new session with the same folder, agent, model and mode, the role's CURRENT

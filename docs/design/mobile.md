@@ -65,6 +65,7 @@ All are `Rpc` messages from the phone to its gateway (`src-tauri/src/gateway.rs`
 | `remote.code` | A Code command (`code.prompt`, `code.permission`, `code.cancel`, …) run on the session's host. |
 | `remote.transcript`, `remote.usage`, `remote.session_plan_usage`, `remote.update_code_session` | The transcript cache, turn usage, Claude/Cursor/Antigravity plan usage for that session, and the title. |
 | `remote.session_status` | What every Code session is doing, in the `GET /api/v1/sessions` envelope (`docs/headless.md`). Read-only. The gateway asks each other computer for the records of the sessions it hosts (`session.status`, 5 s); a computer that does not answer leaves its sessions `unknown` with no question. |
+| `remote.list_library_roles`, `remote.set_session_role`, `remote.apply_session_role` | Session roles, for a phone with full access only: the library without the role texts, a session's role label, and sending a role's text as the first message. The message goes out as the phone's own (`code.prompt`). Only for sessions on the gateway, except a role applied to a session the phone just made on another computer. The library is edited on a computer only. |
 | `remote.attach_put`, `remote.thumbnail` | Upload an attachment in 3 MB chunks; an image's thumbnail. |
 | `remote.subscribe`, `remote.unsubscribe` | Follow topics, each from a point (section 3). |
 | `remote.admit`, `remote.reject` | Decide a join request waiting on any member (section 7, "Join requests"). |
