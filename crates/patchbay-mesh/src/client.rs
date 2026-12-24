@@ -473,6 +473,8 @@ impl Inner {
             "nodeId": s.node_id,
             "name": s.name,
             "member": member,
+            // Only for what the app offers; the gateway decides. No own record, another role or any scope: not full.
+            "fullAccess": s.members.iter().any(|m| m.node_id == s.node_id && Some(&m.mesh_id) == s.mesh_id.as_ref() && !m.is_removed() && m.is_remote() && !m.is_scoped()),
             "meshId": s.mesh_id,
             "phase": if member { st.phase.clone() } else { "offline".into() },
             "error": st.error,

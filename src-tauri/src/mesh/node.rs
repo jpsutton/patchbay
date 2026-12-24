@@ -433,6 +433,13 @@ impl Mesh {
         members::upsert_unsynced(&self.0.db, &rec).unwrap();
     }
 
+    /// The same for a phone re-admitted as an observer.
+    pub(crate) fn replace_record_with_observer_here_only_for_test(&self, node_id: &str) {
+        let old = members::get(&self.0.db, node_id).unwrap().expect("member");
+        let rec = self.admitted_by_me_for_test(node_id, &old.name, &old.sign_pub, &old.noise_pub, Some(ROLE_OBSERVER));
+        members::upsert_unsynced(&self.0.db, &rec).unwrap();
+    }
+
     /// This node's copy of phone `node_id`'s record, as it is (to put back later).
     pub(crate) fn record_for_test(&self, node_id: &str) -> Member {
         members::get(&self.0.db, node_id).unwrap().expect("member")
