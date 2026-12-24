@@ -1275,9 +1275,19 @@ fn worker_prompt_floor(session: &Session, tool: &Arc<dyn Tool>, input: &Value) -
     if tool.kind() == "execute" || tool.kind() == "network" { return true; }
     let writing = tool.kind() == "edit";
     if !writing && tool.kind() != "read" { return false; }
+    #[cfg(windows)]
+    if ["file_path", "notebook_path", "path"].iter().filter_map(|key| input[*key].as_str())
+        .any(|p| crate::tools::ambiguous_windows_path(std::path::Path::new(p)))
+    {
+        return true;
+    }
     let root = match session.cwd.canonicalize() { Ok(p) => p, Err(_) => return true };
     for location in tool.locations(input, session) {
         let mut path = std::path::PathBuf::from(&location);
+        #[cfg(windows)]
+        if crate::tools::ambiguous_windows_path(&path) {
+            return true;
+        }
         let mut tail = Vec::new();
         while std::fs::symlink_metadata(&path).is_err() {
             let Some(name) = path.file_name() else { return true };
@@ -1288,6 +1298,10 @@ fn worker_prompt_floor(session: &Session, tool: &Arc<dyn Tool>, input: &Value) -
         let Ok(mut real) = path.canonicalize() else { return true };
         for name in tail.into_iter().rev() { real.push(name); }
         let Ok(rel) = real.strip_prefix(&root) else { return true };
+        #[cfg(windows)]
+        if crate::tools::ambiguous_windows_path(rel) {
+            return true;
+        }
         if writing {
             let comps: Vec<_> = rel.iter().filter_map(|c| c.to_str()).collect();
             if comps.iter().take(comps.len().saturating_sub(1)).any(|c| is_protected_component(c))
@@ -1559,6 +1573,10 @@ mod tests {
         {
             std::os::unix::fs::symlink(&outside, cwd.join("escape")).unwrap();
             calls.push(("Write", json!({"file_path":cwd.join("escape/new"),"content":"x"})));
+        }
+        #[cfg(windows)]
+        for file_path in ["missing./file.txt", "file.txt:summary"] {
+            calls.push(("Write", json!({"file_path":file_path,"content":"x"})));
         }
         let expected_prompts = calls.len();
         for (i, (name, arguments)) in calls.into_iter().enumerate() {

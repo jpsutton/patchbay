@@ -133,6 +133,10 @@ pub(crate) const AGENT_CONFIG: &[&str] = &[
 
 /// Whether these path components name agent config; `config.toml` counts only at the project root.
 pub(crate) fn agent_config_path(comps: &[&str]) -> bool {
+    #[cfg(windows)]
+    if comps.iter().any(|c| patchbay_agent::ambiguous_windows_name(c)) {
+        return true;
+    }
     comps.iter().any(|c| AGENT_CONFIG.iter().any(|d| same_component(c, d)))
         || (comps.len() == 1 && same_component(comps[0], "config.toml"))
 }
@@ -173,7 +177,9 @@ fn resolve(root: &Path, p: &str) -> Option<PathBuf> {
 fn resolve_with(root: &Path, p: &str, canon: &dyn Fn(&Path) -> std::io::Result<PathBuf>) -> Option<PathBuf> {
     use std::path::Component;
     let p = p.strip_prefix("file://").unwrap_or(p);
-    let joined = if Path::new(p).is_absolute() { PathBuf::from(p) } else { root.join(p) };
+    let p = patchbay_agent::normalize_windows_path(Path::new(p));
+    let joined = if p.is_absolute() { p.into_owned() } else { root.join(p) };
+    let joined = patchbay_agent::normalize_windows_path(&joined);
     let comps: Vec<Component> = joined.components().collect();
     // The longest prefix that exists resolves on disk, symlinks and `..` included; the rest
     // can only be followed by hand.
@@ -234,6 +240,10 @@ fn paths_of(tool_call: &Value) -> Vec<String> {
 
 /// Whether every path is inside the project and none is protected; `None` when one can't be read.
 fn all_inside(cwd: &str, paths: &[String]) -> Option<bool> {
+    #[cfg(windows)]
+    if paths.iter().any(|p| patchbay_agent::ambiguous_windows_path(Path::new(p.strip_prefix("file://").unwrap_or(p)))) {
+        return Some(false);
+    }
     let root = Path::new(cwd).canonicalize().ok()?;
     for p in paths {
         // Before anything is resolved: a path that is, or goes through a link to, another machine's
@@ -343,6 +353,17 @@ mod tests {
     fn protected_components_match_case_insensitively() {
         for rel in ["Config.toml", ".GIT/hooks/x", ".Codex/config.toml", ".MCP.JSON"] {
             assert!(protected(Path::new(rel)), "{rel}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_names_that_cannot_be_judged_are_outside() {
+        let root = crate::test_support::TestDir::new("pb", "windows-path-names");
+        let options = json!([{"kind":"allow_once"},{"kind":"reject_once"}]);
+        for path in ["missing./file.txt", "missing /file.txt", "file.txt:summary"] {
+            let call = json!({"kind":"edit","rawInput":{"file_path":path}});
+            assert_eq!(classify(&call, &options, &root.to_string_lossy()), Class::Outside, "{path}");
         }
     }
 
