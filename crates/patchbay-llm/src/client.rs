@@ -1528,6 +1528,26 @@ mod tests {
         }
     }
 
+    /// `inference_failed` never causes a retry and never stops one: requests are counted for each status.
+    #[tokio::test]
+    async fn inference_failed_leaves_the_retry_to_the_status() {
+        let _flag = crate::errbody::testing::debug_flag(false);
+        for field in ["code", "type"] {
+            let body = format!(r#"{{"error":{{"message":"KSECRET-ECHOED","{field}":"inference_failed"}}}}"#);
+            for (status, retries) in [(400, 0), (401, 0), (402, 0), (403, 0), (404, 0), (410, 0), (422, 0), (409, 1), (429, 1), (500, 1), (503, 1)] {
+                let (requests, reasons, e) = ask_failing(status, "", &body, false).await;
+                assert_eq!((requests, reasons.len()), (1, retries), "HTTP {status} {field}");
+                let shown = reasons.first().cloned().unwrap_or_else(|| e.to_string());
+                assert!(shown.contains(&format!("({field} inference_failed)")), "{shown}");
+                assert!(!format!("{shown} {e:?}").contains("KSECRET"), "{shown} {e:?}");
+            }
+        }
+        // In a stream there is no status, and the word is no reason to ask again either.
+        let (requests, reasons, e) = ask_failing(200, "", "data: {\"error\":{\"message\":\"KSECRET\",\"code\":\"inference_failed\"}}\n\n", false).await;
+        assert_eq!((requests, reasons.len()), (1, 0));
+        assert_eq!(e.to_string(), "provider error (code inference_failed)");
+    }
+
     /// Serve `replies` in order (one per connection); returns the raw requests seen.
     async fn serve_replies(replies: Vec<(u16, &'static str)>) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
