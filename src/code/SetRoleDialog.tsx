@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { AGENT_LABELS, api, type LibraryRole } from "../lib/ipc";
 import { useStore } from "../lib/store";
-import { LABEL_ONLY_WARNING, roleChangeMode } from "../lib/roles";
+import { LABEL_ONLY_WARNING, roleChangeMode, takeoverArg } from "../lib/roles";
 import { XIcon } from "../components/icons";
+import { TakeoverSelect } from "../components/TakeoverSelect";
 
 /**
  * "Set role…" from a session's menu (pb-20261216-18). A session with no messages gets the role's
@@ -14,12 +15,14 @@ export function SetRoleDialog() {
   const state = useStore((s) => (s.roleSessionId ? s.code[s.roleSessionId] : undefined));
   const [roles, setRoles] = useState<LibraryRole[]>([]);
   const [pick, setPick] = useState("");
+  const [takesOver, setTakesOver] = useState("");
   const [busy, setBusy] = useState(false);
   const close = () => useStore.getState().setRoleSessionId(null);
 
   useEffect(() => {
     if (!id) return;
     let live = true;
+    setTakesOver("");
     setPick(useStore.getState().codeSessions.find((x) => x.id === id)?.roleId ?? "");
     api.listLibraryRoles().then(
       (r) => live && setRoles(r),
@@ -39,9 +42,6 @@ export function SetRoleDialog() {
   const mode = roleChangeMode(state);
   const clearing = pick === "";
   const unchanged = pick === (session.roleId ?? "");
-  // A takeover role needs a predecessor block that this dialog cannot supply, so it is not offered
-  // when the role text would be sent. Label-only, and the current role, stay visible.
-  const offered = roles.filter((r) => mode === "label" || !r.takeover || r.id === session.roleId);
   const picked = roles.find((r) => r.id === pick);
   const otherAgent = mode === "apply" && picked?.agent && picked.agent !== session.agent ? picked.agent : null;
 
@@ -50,14 +50,10 @@ export function SetRoleDialog() {
     // Decided now, not at render: a turn may have started since the dialog opened.
     const now = roleChangeMode(st.code[id]);
     const role = roles.find((r) => r.id === pick);
-    if (!clearing && now === "apply" && role?.takeover) {
-      st.setToast("A takeover role cannot be applied here. Start a new session with it instead.");
-      return;
-    }
     setBusy(true);
     try {
       if (clearing || now === "label") await api.setSessionRole(id, clearing ? null : pick);
-      else await api.applySessionRole(id, pick, null);
+      else await api.applySessionRole(id, pick, takeoverArg(role, takesOver));
       await st.refreshCodeSessions();
       st.setToast(clearing ? "Role cleared" : now === "label" ? "Role label changed. Nothing was sent." : "Role applied");
       close();
@@ -91,16 +87,30 @@ export function SetRoleDialog() {
         <select
           className="rounded-md border border-border bg-panel px-2 py-1.5 text-sm"
           value={pick}
-          onChange={(e) => setPick(e.target.value)}
+          onChange={(e) => {
+            setPick(e.target.value);
+            setTakesOver("");
+          }}
           aria-label="Role"
         >
           <option value="">No role</option>
-          {offered.map((r) => (
+          {roles.map((r) => (
             <option key={r.id} value={r.id}>
               {r.name}
             </option>
           ))}
         </select>
+        {mode === "apply" && picked?.takeover && !unchanged && (
+          <label className="flex flex-col gap-1 text-xs text-muted">
+            Takes over from
+            <TakeoverSelect
+              className="w-full min-w-0 rounded-md border border-border bg-panel px-2 py-1.5 text-sm text-fg"
+              value={takesOver}
+              onChange={setTakesOver}
+              selfId={id}
+            />
+          </label>
+        )}
         {mode === "label" ? (
           <div role="note" className="rounded-md border border-border bg-panel-2 p-2 text-xs text-fg">
             {LABEL_ONLY_WARNING}

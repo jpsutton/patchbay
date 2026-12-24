@@ -7,6 +7,11 @@ export function takeoverCandidates(sessions: CodeSession[], selfId?: string): Co
     .sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
+/** The predecessor to send with a role's text: only a takeover role names one, and "" is nobody. */
+export function takeoverArg(role: Pick<LibraryRole, "takeover"> | undefined, picked: string): string | null {
+  return role?.takeover && picked ? picked : null;
+}
+
 /** One line that tells similar titles apart: title · folder basename · age, plus the computer when the session runs elsewhere. */
 export function takeoverLabel(s: Pick<CodeSession, "title" | "cwd">, age: string, host?: string | null): string {
   const folder = s.cwd.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || s.cwd;
