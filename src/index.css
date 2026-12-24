@@ -335,3 +335,9 @@ html.rounded-window #root {
     opacity: 1;
   }
 }
+
+/* A drag that can't be dropped anywhere (lib/paneDrag.ts). `*`, because rows, links and fields set their own cursor. */
+.drag-blocked,
+.drag-blocked * {
+  cursor: not-allowed !important;
+}

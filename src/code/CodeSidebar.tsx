@@ -26,7 +26,7 @@ import {
   type Target,
   type TopItem,
 } from "../lib/sidebarLayout";
-import { startSessionDrag } from "../lib/paneDrag";
+import { startBlockedSessionDrag, startSessionDrag } from "../lib/paneDrag";
 import { rowStatus } from "../lib/sessionLive";
 import {
   DEFAULT_VIEW,
@@ -540,7 +540,11 @@ export function CodeSidebar() {
         host={prefs.groupByProject ? hostLabel(s) : undefined}
         pinned={s.pinned}
         status={row.running ? "running" : "idle"}
-        onPointerDown={s.archivedAt == null ? (e) => startSessionDrag(e, s.id, s.title) : undefined}
+        onPointerDown={(e) =>
+          s.archivedAt == null
+            ? startSessionDrag(e, s.id, s.title)
+            : startBlockedSessionDrag(e, s.id, "Archived. Click to restore and open.")
+        }
         onSelect={async (e) => {
           // Alt+click opens the session beside the open one.
           if (e.altKey && s.archivedAt == null) {
