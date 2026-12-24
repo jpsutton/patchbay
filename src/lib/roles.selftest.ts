@@ -5,7 +5,8 @@
  * restart is blocked (with a reason) once the role is deleted, and the confirm text says the CURRENT
  * role text is used. Also scans the shipped example roles for references to one user's local setup.
  */
-import { LABEL_ONLY_WARNING, effectiveAgent, effectiveModel, restartBlocked, roleChangeMode, restartBody, sessionModelRemoved, staleModelRef, takeoverArg, takeoverCandidates, takeoverLabel } from "./roles.ts";
+import { readFileSync } from "node:fs";
+import { LABEL_ONLY_WARNING, effectiveAgent, effectiveModel, offersSetRole, phoneHasFullAccess, restartBlocked, roleChangeMode, restartBody, sessionModelRemoved, staleModelRef, takeoverArg, takeoverCandidates, takeoverLabel } from "./roles.ts";
 import { ROLE_TEMPLATES } from "./roleTemplates.ts";
 import type { CodeSession, LibraryRole } from "./ipc.ts";
 
@@ -88,3 +89,23 @@ assert(roleChangeMode({ entries: [], status: "starting" }) === "label", "startin
 assert(roleChangeMode({ entries: [], busy: false, queued: [], status: "ready", earlier: null }) === "apply", "idle empty session applies");
 assert(roleChangeMode({ entries: [{ kind: "image", from: "user" }] }) === "label", "replayed user image is a turn");
 assert(roleChangeMode({ entries: [{ kind: "image" }] }) === "apply", "agent image is not a turn");
+
+// pb-20261223-04: "Set role…" and the phone's role picker, by access level. Only an explicit "full" counts.
+const phoneMenu = (mesh: { fullAccess?: boolean; gateway?: string | null } | null, over: Partial<Parameters<typeof offersSetRole>[0]> = {}) =>
+  offersSetRole({ phone: true, desktop: false, local: false, archived: false, hostNode: "gw", mesh, ...over });
+assert(phoneMenu({ fullAccess: true, gateway: "gw" }), "a full-access phone is offered Set role on its computer's session");
+assert(!phoneMenu({ fullAccess: false, gateway: "gw" }), "a limited phone or an observer is not");
+assert(!phoneMenu({ gateway: "gw" }) && !phoneMenu(null), "unknown access is not full");
+assert(!phoneMenu({ fullAccess: "yes" as unknown as boolean, gateway: "gw" }), "nor is anything but true");
+assert(!phoneMenu({ fullAccess: true, gateway: "gw" }, { hostNode: "other" }), "a session on another computer: set it there");
+assert(!phoneMenu({ fullAccess: true, gateway: null }, { hostNode: null }), "not connected");
+assert(!phoneMenu({ fullAccess: true, gateway: "gw" }, { archived: true }), "archived");
+assert(!phoneMenu({ fullAccess: false, gateway: "gw" }, { desktop: true, local: true }), "a phone is judged as a phone whatever flags its list passes");
+const deskMenu = (over: Partial<Parameters<typeof offersSetRole>[0]>) =>
+  offersSetRole({ phone: false, desktop: true, local: true, archived: false, hostNode: "me", mesh: null, ...over });
+assert(deskMenu({}) && !deskMenu({ local: false }) && !deskMenu({ teamRole: "lead" }) && !deskMenu({ archived: true }), "the desktop's rule is unchanged");
+assert(phoneHasFullAccess({ fullAccess: true }) && !phoneHasFullAccess({}) && !phoneHasFullAccess(undefined), "full access is explicit");
+const srcOf = (rel: string) => readFileSync(new URL(rel, import.meta.url), "utf8");
+assert(/if \(offersSetRole\([^\n]*\n\s*actions\.push\(\{ label: "Set role…"/.test(srcOf("./itemActions.ts")), "the menu item is behind offersSetRole");
+assert(srcOf("../remote/NewSession.tsx").includes("{mayPickRole && (roles.length > 0 || rolesErr) && ("), "the phone's role picker is behind full access");
+console.log("roles selftest: phone access ok");
