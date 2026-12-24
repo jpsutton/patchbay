@@ -283,6 +283,8 @@ const TOUCH_SLOP = 8;
 
 /** Plain primary-button presses only: modifiers select rows, and a button inside the row is a click. */
 function startsRowDrag(e: ReactPointerEvent<HTMLElement>): boolean {
+  // The row's menu is a portal: React bubbles its presses here, and capturing one would turn it into a click on the row.
+  if (!e.currentTarget.contains(e.target as Node)) return false;
   if (e.button !== 0 || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return false;
   return !(e.target as Element).closest("button, input");
 }

@@ -112,6 +112,21 @@ try {
     assertClean(JSON.stringify(Object.keys(over)));
   }
 
+  // The row's menu is a portal, so React sends its presses to the row too. They must not capture the pointer.
+  const menu = document.createElement("div");
+  body.appendChild(menu);
+  let captured = 0;
+  row.setPointerCapture = () => captured++;
+  for (const start of [() => blocked({ target: menu }), () => startSessionDrag(press({ target: menu }), "live", "Live session")]) {
+    start();
+    assert.equal(captured, 0, "a press in the row's menu isn't captured");
+    fire("pointermove", 300, 300);
+    assertClean("press in the row's menu");
+  }
+  blocked();
+  assert.equal(captured, 1, "a press on the row is");
+  fire("pointerup", 10, 10);
+
   // The same gesture on a live row still finds the pane and opens there.
   startSessionDrag(press(), "live", "Live session");
   fire("pointermove", 300, 300);
