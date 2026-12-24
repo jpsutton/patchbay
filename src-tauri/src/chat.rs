@@ -525,7 +525,8 @@ fn strip_reasoning(raw: &str) -> Option<&str> {
         }
     }
     // Some chat templates supply the opening tag, so the reply holds only the closing one.
-    Some(text.rsplit_once("</think>\n").map_or(text, |(_, rest)| rest))
+    let end = text.rsplit_once("</think>\n").or_else(|| text.rsplit_once("</think>\r\n"));
+    Some(end.map_or(text, |(_, rest)| rest))
 }
 
 /// Whether a line starts with a tool call written as text. Only the start counts, so a title may
@@ -535,7 +536,13 @@ fn starts_with_tool_call(line: &str) -> bool {
     const TAGS: [&str; 6] = ["tool_call", "tool_use", "tool_code", "function=", "function_calls", "invoke "];
     let line = line.replace(['*', '`'], "");
     let line = line.trim();
-    if ["<|", "<｜", "[TOOL_CALLS]", "{\""].iter().any(|m| line.starts_with(m)) {
+    if ["<|", "<｜", "[TOOL_CALLS]"].iter().any(|m| line.starts_with(m)) {
+        return true;
+    }
+    // JSON: opening brackets, then a quoted key or value.
+    if line.starts_with(['{', '['])
+        && line.trim_start_matches(|c: char| matches!(c, '{' | '[') || c.is_whitespace()).starts_with('"')
+    {
         return true;
     }
     let Some(tag) = line.strip_prefix('<') else { return false };
@@ -569,8 +576,8 @@ fn clean_title(raw: &str) -> Option<String> {
         .trim()
         .trim_end_matches(['.', ':'])
         .trim();
-    // Checked again without the label and quotes; a lone bracket opens pretty-printed JSON.
-    if matches!(t, "" | "{" | "[") || starts_with_tool_call(t) {
+    // Checked again without the label and quotes; only brackets (or nothing) is JSON or no title.
+    if t.chars().all(|c| matches!(c, '{' | '}' | '[' | ']') || c.is_whitespace()) || starts_with_tool_call(t) {
         return None;
     }
     let mut out: String = t.chars().take(60).collect();
@@ -615,6 +622,8 @@ mod tests {
             "Strip <think> tags from titles",
             "Parse <tool_call> text",
             "<",
+            "[WIP] Refactor parser",
+            "{braces} in format strings",
         ] {
             assert_eq!(clean_title(title).as_deref(), Some(title));
         }
@@ -629,6 +638,11 @@ mod tests {
             "{\"name\":\"lookup\"}",
             "```json\n{\"name\":\"lookup\"}\n```",
             "{\n  \"name\": \"lookup\"\n}",
+            "{ \"name\": \"lookup\" }",
+            "[{\"name\": \"lookup\", \"arguments\": {}}]",
+            "```json\n{ \"name\": \"lookup\" }\n```",
+            "```json\n[{\"name\": \"lookup\", \"arguments\": {}}]\n```",
+            "[{\n  \"name\": \"lookup\"\n}]",
             "Title: <tool_call>lookup</tool_call>",
             "\"<tool_call>lookup</tool_call>\"",
             "<|tool_call|>lookup",
@@ -649,6 +663,7 @@ mod tests {
         for raw in [
             "<think>\n<tool_call>ignored\n</think>\nReal title",
             "Thinking it through</think>\nReal title",
+            "Thinking it through</think>\r\nReal title",
             "<thinking>Draft</thinking>\nReal title",
             "<reasoning>Draft</reasoning>\nReal title",
         ] {
