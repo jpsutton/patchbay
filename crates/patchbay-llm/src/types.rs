@@ -695,11 +695,16 @@ impl Error {
         } else {
             format!("error response{}{overflow}{}", errbody::detail_with(body, debug), grok_hint(status, raw))
         };
-        if let Some((_, sentence)) = e.http_diagnosis() {
-            e.message = format!("{sentence} {}", e.message);
-        }
         if e.code.is_none() {
-            e.code = server_code.and_then(errbody::known_code);
+            e.code = match server_code {
+                Some(c) => errbody::known_code(c),
+                None => serde_json::from_str(body).ok().and_then(|v| errbody::type_code(&v)),
+            };
+        }
+        // What the code means says more than the status does.
+        let sentence = e.code.as_deref().and_then(errbody::sentence).or(e.http_diagnosis().map(|(_, s)| s));
+        if let Some(sentence) = sentence {
+            e.message = format!("{sentence} {}", e.message);
         }
         e
     }
@@ -831,6 +836,63 @@ mod tests {
         // Only the debug flag brings the body back.
         let d = Error::from_response_with(401, None, "ECHOED", r#"{"error":{"message":"ECHOED"}}"#, true);
         assert!(d.message.contains("ECHOED"), "{}", d.message);
+    }
+
+    /// Naming a code or type changes what an error says, never whether it is asked again: not by a
+    /// retry, not by shortening the conversation, not through its kind.
+    #[test]
+    fn a_listed_code_or_type_decides_no_retry() {
+        let _flag = errbody::testing::debug_flag(false);
+        let names = [
+            "inference_failed", "conflict_error", "misalignment_policy_violation", "service_unavailable_error", "server_is_overloaded",
+            "previous_response_not_found", "overloaded_error", "request_too_large", "MissingSessionID", "CreditsError",
+        ];
+        for status in [400, 401, 402, 403, 404, 408, 409, 410, 413, 422, 425, 429, 500, 502, 503, 504, 529] {
+            let plain = Error::from_response(status, None, "x", r#"{"error":{"message":"x"}}"#);
+            assert_eq!(plain.retryable, matches!(status, 408 | 409 | 425 | 429) || status >= 500, "HTTP {status}");
+            for name in names {
+                for field in ["code", "type"] {
+                    let body = format!(r#"{{"error":{{"message":"x","{field}":"{name}"}}}}"#);
+                    let e = Error::from_response(status, (field == "code").then_some(name), "x", &body);
+                    let acts = |e: &Error| (e.retryable, e.error_kind(), e.hints, e.is_context_overflow());
+                    assert_eq!(acts(&e), acts(&plain), "HTTP {status} {field} {name}");
+                    // The one code that is acted on, and only from the code field, as before.
+                    let too_large = status == 413 || (field == "code" && name == "request_too_large");
+                    assert_eq!(e.is_request_too_large(), too_large, "HTTP {status} {field} {name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_documented_code_or_type_says_what_it_means() {
+        let _flag = errbody::testing::debug_flag(false);
+        for (status, code, body, text, kept) in [
+            (409, None, r#"{"type":"error","error":{"type":"conflict_error","message":"ECHOED"}}"#,
+             "The request conflicts with the current state of a resource. error response (type conflict_error) (HTTP 409)", Some("conflict_error")),
+            (403, Some("misalignment_policy_violation"), r#"{"error":{"type":"invalid_request_error","code":"misalignment_policy_violation","message":"ECHOED"}}"#,
+             "The provider's safety monitoring blocked this request. Do not send it again. error response (code misalignment_policy_violation, type invalid_request_error) (HTTP 403)",
+             Some("misalignment_policy_violation")),
+            (503, Some("server_is_overloaded"), r#"{"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"ECHOED"}}"#,
+             "The model is temporarily overloaded. Try again later. error response (code server_is_overloaded, type service_unavailable_error) (HTTP 503)",
+             Some("server_is_overloaded")),
+            (400, None, r#"{"type":"error","error":{"type":"MissingSessionID","message":"ECHOED"}}"#,
+             "The provider needs a session id with the request. error response (type MissingSessionID) (HTTP 400)", Some("MissingSessionID")),
+            // Not a refused key, whatever the status says.
+            (401, None, r#"{"type":"error","error":{"type":"CreditsError","message":"ECHOED"}}"#,
+             "The provider needs payment or credit. error response (type CreditsError) (HTTP 401)", Some("CreditsError")),
+            // No documented meaning: the code shows and the status alone speaks.
+            (400, Some("inference_failed"), r#"{"error":{"code":"inference_failed","message":"ECHOED"}}"#,
+             "error response (code inference_failed) (HTTP 400)", Some("inference_failed")),
+            (410, Some("inference_failed"), r#"{"error":{"code":"inference_failed","message":"ECHOED"}}"#,
+             "The model or endpoint is unavailable. Pick another model or check the address. error response (code inference_failed) (HTTP 410)", Some("inference_failed")),
+            // An unlisted code hides itself and its place is not taken by the type.
+            (409, Some("ECHOED"), r#"{"error":{"type":"conflict_error","code":"ECHOED"}}"#, "error response (type conflict_error) (HTTP 409)", None),
+        ] {
+            let e = Error::from_response(status, code, "ECHOED", body);
+            assert_eq!((e.to_string().as_str(), e.code.as_deref()), (text, kept), "{body}");
+            assert!(!format!("{e:?}").contains("ECHOED"), "{e:?}");
+        }
     }
 
     #[test]
