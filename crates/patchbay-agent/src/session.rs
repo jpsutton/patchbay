@@ -488,13 +488,14 @@ impl Session {
         }
     }
 
-    /// Resolve a path the model gave against the session's directory. A `\\?\` path the model wrote
-    /// has its `/` read as `\` ([`crate::tools::verbatim_separators`]): as written Windows cannot open
-    /// it, and the guards judge the `\` reading.
+    /// Resolve a model path against the session directory before opening it.
     pub fn resolve(&self, p: &str) -> PathBuf {
-        let p = Path::new(p);
-        let joined = if p.is_absolute() { p.to_path_buf() } else { self.cwd.join(p) };
-        crate::tools::verbatim_separators(&joined).into_owned()
+        crate::tools::normalize_windows_path(&self.joined_path(p)).into_owned()
+    }
+
+    pub(crate) fn joined_path(&self, p: &str) -> PathBuf {
+        let p = crate::tools::verbatim_separators(Path::new(p));
+        if p.is_absolute() { p.into_owned() } else { self.cwd.join(p) }
     }
 
     /// Show the stored conversation to the client: what `session/load` replays.
@@ -654,6 +655,65 @@ fn answer_dangling_calls(messages: &mut Vec<Message>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn file_tools_use_normalized_windows_paths_with_a_verbatim_cwd() {
+        use crate::tools::{Tool, ToolCtx, fs::{Read, Write}};
+
+        let base = crate::test_dir::TestDir::new("verbatim-file-tools");
+        let cwd = base.join("work");
+        std::fs::create_dir_all(cwd.join("notes")).unwrap();
+        let (a, b) = tokio::io::duplex(64);
+        let (peer, _incoming) = crate::rpc::connect(a, b);
+        let host = Arc::new(TestHost { data: base.join("data") });
+        let cwd = cwd.canonicalize().unwrap();
+        let session = Session::new(uuid::Uuid::new_v4().to_string(), cwd.clone(), host, peer, "pb-mock".into(), Mode::Default);
+        let ctx = ToolCtx { session, call_id: "c".into(), cancel: Default::default() };
+
+        let file = format!(r"{}\notes/file.txt", cwd.display());
+        let result = Write.run(json!({"file_path": file, "content": "sample text"}), &ctx).await;
+        assert!(!result.is_error, "{:?}", result.content);
+        assert_eq!(std::fs::read_to_string(cwd.join("notes").join("file.txt")).unwrap(), "sample text");
+
+        let slash_prefix = file.replace('\\', "/");
+        assert!(slash_prefix.starts_with("//?/"));
+        for file in [file.as_str(), slash_prefix.as_str(), "notes/file.txt"] {
+            let args = json!({"file_path": file});
+            assert!(!Read.needs_permission(&args, &ctx.session));
+            let result = Read.run(args, &ctx).await;
+            assert!(!result.is_error, "{:?}", result.content);
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn file_tools_refuse_unjudged_windows_write_paths() {
+        use crate::tools::{Tool, ToolCtx, fs::Write};
+
+        let base = crate::test_dir::TestDir::new("windows-write-names");
+        let (a, b) = tokio::io::duplex(64);
+        let (peer, _incoming) = crate::rpc::connect(a, b);
+        let host = Arc::new(TestHost { data: base.join("data") });
+        let session = Session::new(uuid::Uuid::new_v4().to_string(), base.to_path_buf(), host, peer, "pb-mock".into(), Mode::Default);
+        let ctx = ToolCtx { session, call_id: "c".into(), cancel: Default::default() };
+
+        for file in ["missing./file.txt", "file.txt:summary"] {
+            assert!(crate::tools::protected_path(&base.join("data"), &base.join(file)));
+            let result = Write.run(json!({"file_path": file, "content": "sample text"}), &ctx).await;
+            assert!(result.is_error, "{file}");
+            assert!(!base.join("missing").exists());
+            assert!(!base.join("file.txt").exists());
+        }
+
+        let cwd = base.canonicalize().unwrap();
+        for dot in [".", ".."] {
+            let file = format!(r"{}\new-folder/{dot}/file.txt", cwd.display());
+            let result = Write.run(json!({"file_path": file, "content": "sample text"}), &ctx).await;
+            assert!(result.is_error);
+            assert!(!base.join("new-folder").exists());
+        }
+    }
 
     #[test]
     fn restore_answers_calls_a_crash_left_open() {
