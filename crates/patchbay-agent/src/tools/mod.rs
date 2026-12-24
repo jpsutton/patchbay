@@ -230,6 +230,32 @@ pub fn bool_arg(input: &Value, key: &str) -> bool {
 
 // --- paths ---
 
+/// Agent config and instruction names (lowercase), matched as any path component. One list: what asks for
+/// approval, the native worker's prompt floor and the team refresh trust check all read it.
+pub const AGENT_CONFIG: &[&str] = &[
+    ".git", ".claude", ".cursor", ".grok", ".opencode", ".kilocode", ".codex", ".agents", ".agent", ".gemini", ".mcp.json",
+    "opencode.json", "opencode.jsonc", ".kilocoderules", ".cursorrules", "claude.local.md", "agents.override.md",
+];
+
+/// `text` after case folding. Upper case first: `to_lowercase` alone keeps letters whose capital is
+/// an ASCII one, and ligatures.
+fn fold_case(text: &str) -> String {
+    text.to_uppercase().to_lowercase()
+}
+
+/// `name` as it is compared with an ASCII name: after case folding, without what is still not ASCII
+/// (some file systems ignore characters of no width).
+pub fn fold_name(name: &str) -> String {
+    let mut folded = fold_case(name);
+    folded.retain(|c| c.is_ascii());
+    folded
+}
+
+/// Whether a path component equals the lowercase ASCII `name`. Names are compared after case folding.
+pub fn same_name(component: &str, name: &str) -> bool {
+    fold_name(component) == name
+}
+
 /// Whether `p` lies inside `root`.
 ///
 /// On Unix a link is followed before applying `..`. Windows folds plain paths first.
@@ -243,7 +269,7 @@ pub fn bool_arg(input: &Value, key: &str) -> bool {
 /// Windows connect to an attacker's share and send it the user's credentials.
 pub fn inside(root: &Path, p: &Path) -> bool {
     #[cfg(windows)]
-    if ambiguous_windows_path(p) {
+    if ambiguous_windows_path(p) || verbatim_has_dot_components(p) {
         return false;
     }
     // The root is the session's own directory: trusted, it may be anywhere.
@@ -277,20 +303,35 @@ pub fn verbatim_separators(p: &Path) -> std::borrow::Cow<'_, Path> {
 }
 
 /// Windows can drop a trailing dot or space from a name. A colon in a name
-/// selects a stream. These names cannot be judged by literal comparison.
+/// selects a stream. A device name stands for the device in any folder. These names
+/// cannot be judged by literal comparison.
 #[cfg(any(windows, test))]
 pub fn ambiguous_windows_name(name: &str) -> bool {
-    !matches!(name, "." | "..") && (name.ends_with(['.', ' ']) || name.contains(':'))
+    !matches!(name, "." | "..") && (name.ends_with(['.', ' ']) || name.contains(':') || is_windows_device_name(name))
 }
 
-/// Whether a Windows path has a name that cannot be judged literally.
+/// Whether `name` is a Windows device name, in any case, with or without an extension or spaces before it.
+#[cfg(any(windows, test))]
+fn is_windows_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end_matches(' ').to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+        return true;
+    }
+    let Some(port) = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT")) else { return false };
+    let mut port = port.chars();
+    matches!((port.next(), port.next()), (Some('0'..='9' | '¹' | '²' | '³'), None))
+}
+
+/// Whether a Windows path has a name that cannot be judged literally, or names a drive without its root
+/// (`C:x` starts at that drive's current directory).
 #[cfg(windows)]
 pub fn ambiguous_windows_path(path: &Path) -> bool {
-    use std::path::Prefix::{DeviceNS, UNC, Verbatim, VerbatimUNC};
+    use std::path::Prefix::{DeviceNS, Disk, UNC, Verbatim, VerbatimUNC};
     let path = verbatim_separators(path);
     path.components().any(|c| match c {
         Component::Normal(name) => ambiguous_windows_name(&name.to_string_lossy()),
         Component::Prefix(p) => match p.kind() {
+            Disk(_) => !path.has_root(),
             UNC(server, share) | VerbatimUNC(server, share) => [server, share].iter().any(|name| ambiguous_windows_name(&name.to_string_lossy())),
             Verbatim(name) | DeviceNS(name) => ambiguous_windows_name(&name.to_string_lossy()),
             _ => false,
@@ -440,10 +481,10 @@ fn protected_entries(data: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// `rel` (lowercased, `/` separated) names a protected file, or lies under a name that would be one
-/// (so a protected file cannot be pre-empted by a directory of that name).
+/// `rel` (after case folding, `/` separated) names a protected file, or lies under a name that would be
+/// one (so a protected file cannot be pre-empted by a directory of that name).
 fn rel_is_protected(rel: &str) -> bool {
-    let rel = rel.to_lowercase().replace('\\', "/");
+    let rel = fold_name(rel).replace('\\', "/");
     PROTECTED_DATA_PATHS.iter().any(|f| rel.starts_with(f))
 }
 
@@ -480,7 +521,7 @@ fn resolve_real(p: &Path, hops: usize) -> Option<PathBuf> {
 }
 
 /// True when `path` is one of Patchbay's own sensitive files under `data_dir` ([`PROTECTED_DATA_PATHS`]):
-/// by name after symlinks and `..` are resolved (compared case-insensitively, since the data dir
+/// by name after symlinks and `..` are resolved (compared after case folding, since the data dir
 /// may sit on a case-insensitive filesystem), or as the resolved target of a protected entry that
 /// is itself a link, or (unix) by being the same file (dev/ino, so hard links) as an existing
 /// protected entry. Only those files: `data_dir/agent/worktrees` and the rest stay writable. A link
@@ -501,8 +542,8 @@ pub fn protected_path(data_dir: &Path, path: &Path) -> bool {
         }
         // Keep literal reserved ancestors without querying components removed by the fold.
         if path.components().any(|c| c == Component::ParentDir) && prefix_key(&path) == prefix_key(data_dir) {
-            let data = without_prefix(data_dir).to_string_lossy().to_lowercase();
-            let raw = without_prefix(&path).to_string_lossy().to_lowercase();
+            let data = fold_case(&without_prefix(data_dir).to_string_lossy());
+            let raw = fold_case(&without_prefix(&path).to_string_lossy());
             if Path::new(&raw).strip_prefix(&data).is_ok_and(|rel| rel_is_protected(&rel.to_string_lossy())) {
                 return true;
             }
@@ -516,7 +557,7 @@ fn protected_one(data_dir: &Path, path: &Path) -> bool {
     let (Some(target), Some(data)) = (resolve_real(path, LINK_HOPS), resolve_real(data_dir, LINK_HOPS)) else {
         return true;
     };
-    let (t, d) = (target.to_string_lossy().to_lowercase(), data.to_string_lossy().to_lowercase());
+    let (t, d) = (fold_case(&target.to_string_lossy()), fold_case(&data.to_string_lossy()));
     if let Some(rel) = Path::new(&t).strip_prefix(&d).ok().map(|r| r.to_string_lossy().into_owned())
         && rel_is_protected(&rel)
     {
@@ -525,7 +566,7 @@ fn protected_one(data_dir: &Path, path: &Path) -> bool {
     // mesh/ may itself be a link elsewhere: compare against where it really is, so protected files
     // (and a regular file or dir pre-empting a missing one) are refused there too.
     if let Some(real) = resolve_real(&data.join("mesh"), LINK_HOPS)
-        && Path::new(&t).starts_with(real.to_string_lossy().to_lowercase())
+        && Path::new(&t).starts_with(fold_case(&real.to_string_lossy()))
     {
         return true;
     }
@@ -542,7 +583,7 @@ fn protected_one(data_dir: &Path, path: &Path) -> bool {
                 return true;
             }
         }
-        resolve_real(e, LINK_HOPS).is_some_and(|r| r.to_string_lossy().to_lowercase() == t)
+        resolve_real(e, LINK_HOPS).is_some_and(|r| fold_case(&r.to_string_lossy()) == t)
     })
 }
 
@@ -555,7 +596,7 @@ pub fn protected_refusal(session: &Session, raw: &str) -> Option<String> {
             return Some(format!("Refused: {raw} contains a dot component in a verbatim Windows path."));
         }
         if ambiguous_windows_path(path) {
-            return Some(format!("Refused: {raw} contains a Windows path name with a trailing dot, trailing space, or stream separator."));
+            return Some(format!("Refused: {raw} contains a Windows path name with a trailing dot, trailing space, or stream separator, a device name, or a drive without its root."));
         }
     }
     protected_path(&session.host.data_dir(), &session.joined_path(raw))
@@ -570,7 +611,7 @@ const LIVE_DATABASES: &[&str] = &["db.sqlite", "patchbay.sqlite", "teams.db"];
 const DATABASE_SUFFIXES: &[&str] = &["", "-wal", "-shm", "-journal"];
 
 fn is_live_name(name: &std::ffi::OsStr) -> bool {
-    let name = name.to_string_lossy().to_lowercase();
+    let name = fold_name(&name.to_string_lossy());
     LIVE_DATABASES.iter().any(|f| name.starts_with(f))
 }
 
@@ -840,6 +881,11 @@ fn resolve(p: &Path, own: Option<&str>) -> Option<PathBuf> {
                     if hops == 0 {
                         return None;
                     }
+                    // A target that cannot be judged literally is not followed.
+                    #[cfg(windows)]
+                    if ambiguous_windows_path(&target) || verbatim_has_dot_components(&target) {
+                        return None;
+                    }
                     hops -= 1;
                     real.pop();
                     let mut target: VecDeque<Step> = normalize_windows_path(&target).components().map(Step::of).collect();
@@ -921,6 +967,54 @@ mod tests {
         for name in [".", "..", ".config", "some notes.txt", "notes.txt"] {
             assert!(!ambiguous_windows_name(name), "{name}");
         }
+    }
+
+    #[test]
+    fn windows_device_names_are_ambiguous() {
+        for name in [
+            "CON", "prn", "Aux", "NUL", "conin$", "CONOUT$", "COM0", "com1", "COM9", "LPT0", "lpt9", "COM¹", "com²", "LPT³",
+            "nul.txt", "Con.tar.gz", "aux .txt", "com1  .log",
+        ] {
+            assert!(ambiguous_windows_name(name), "{name}");
+        }
+        for name in ["console", "con-1.txt", "null", "auxiliary.rs", "COM", "com10", "COMA", "lpt", "LPT¹1", "my.con", "conin", "COM⁴"] {
+            assert!(!ambiguous_windows_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn names_are_compared_after_case_folding() {
+        for (component, name) in [
+            (".MCP.json", ".mcp.json"),
+            (".cur\u{17f}or", ".cursor"),
+            (".\u{212a}ilocode", ".kilocode"),
+            ("con\u{fb01}g.toml", "config.toml"),
+            (".g\u{200b}it", ".git"),
+        ] {
+            assert!(same_name(component, name), "{component:?}");
+        }
+        for component in ["git", ".gitignore", "caf\u{e9}.md", "stra\u{df}e.rs", "\u{8a2d}\u{5b9a}.md", ""] {
+            assert!(!AGENT_CONFIG.iter().any(|name| same_name(component, name)), "{component:?}");
+        }
+        // The list is what a folded name is compared with.
+        assert!(AGENT_CONFIG.iter().all(|name| fold_name(name) == *name));
+    }
+
+    /// Patchbay's own data files, by a name that does not exist yet.
+    #[test]
+    fn data_file_names_are_compared_after_case_folding() {
+        let base = scratch("datafold");
+        let data = base.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        for name in ["\u{17f}hares.json", "web-to\u{212a}en", "me\u{17f}h/new.json", "team\u{17f}.db-wal", "ipc-\u{200b}token"] {
+            assert!(protected_path(&data, &data.join(name)), "{name:?}");
+        }
+        for name in ["notes.txt", "caf\u{e9}.md", "\u{8a2d}\u{5b9a}.json"] {
+            assert!(!protected_path(&data, &data.join(name)), "{name:?}");
+        }
+        assert!(is_live_name("team\u{17f}.db-shm".as_ref()));
+        assert!(is_live_name("patchbay.\u{17f}qlite".as_ref()));
+        assert!(!is_live_name("notes.txt".as_ref()));
     }
 
     #[test]
@@ -1534,8 +1628,74 @@ mod tests {
             assert!(!inside(&root, &escape), "a verbatim `..` path was judged inside: {}", escape.display());
             assert!(std::fs::read(&escape).is_err(), "the OS reached outside through a verbatim `..`: {}", escape.display());
         }
-        // A verbatim `..` that stays under the root is judged by where it lands.
-        assert!(inside(&root, &v(r"a\..\a\new.txt")));
+        // One that stays under the root cannot be opened as written either, so it is not judged inside.
+        for dots in [v(r"a\..\a\new.txt"), v(r"a\.\new.txt")] {
+            assert!(!inside(&root, &dots), "{}", dots.display());
+        }
+        assert!(inside(&root, &v(r"a\new.txt")), "the control");
+    }
+
+    /// A link whose target cannot be judged literally is not followed, so what lies behind it is not inside.
+    #[test]
+    #[cfg(windows)]
+    fn a_link_target_with_a_trailing_dot_is_not_inside() {
+        let base = scratch("linkdot");
+        let root = base.join("work");
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        // Relative, so the link keeps the target as written.
+        if let Err(e) = std::os::windows::fs::symlink_dir("real.", root.join("dotted")) {
+            skip(&format!("cannot create a directory symlink here ({e})"));
+            return;
+        }
+        std::os::windows::fs::symlink_dir("real", root.join("plain")).unwrap();
+        assert!(!inside(&root, &root.join("dotted").join("new.txt")));
+        assert!(inside(&root, &root.join("plain").join("new.txt")), "the control");
+    }
+
+    /// A drive without its root starts at that drive's current directory: not judged literally.
+    #[test]
+    #[cfg(windows)]
+    fn a_drive_without_its_root_is_ambiguous() {
+        for path in ["C:x", r"C:a\b.txt", "C:", "C:..", r"C:..\x"] {
+            assert!(ambiguous_windows_path(Path::new(path)), "{path}");
+        }
+        for path in [r"C:\x", "C:/x", r"\\?\C:\x", r"\x", r"a\b.txt", r"\\srv\share\x", r"\\srv\share"] {
+            assert!(!ambiguous_windows_path(Path::new(path)), "{path}");
+        }
+        let base = scratch("driverel");
+        assert!(!inside(&std::env::current_dir().unwrap(), Path::new("C:new.txt")));
+        assert!(protected_path(&base.join("data"), Path::new("C:new.txt")));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_drive_relative_parent_and_a_share_fold() {
+        let folded = normalize_windows_path(Path::new(r"C:..\x.txt")).into_owned();
+        assert!(folded.is_absolute() && !folded.components().any(|c| c == Component::ParentDir), "{}", folded.display());
+        assert_eq!(normalize_windows_path(Path::new(r"\\srv\share\a\..\b")), Path::new(r"\\srv\share\b"));
+        assert_eq!(normalize_windows_path(Path::new(r"\\srv\share\..\..\b")), Path::new(r"\\srv\share\b"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_trailing_dot_on_a_parent_of_the_data_folder_is_protected() {
+        let base = scratch("datadot");
+        let data = base.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        assert!(protected_path(&data, Path::new(&format!(r"{}.\data\notes.txt", base.display()))));
+        assert!(!protected_path(&data, &data.join("notes.txt")), "the control");
+    }
+
+    /// A junction outside the root that points into it: what lies behind it is in the root.
+    #[test]
+    #[cfg(windows)]
+    fn a_junction_outside_the_root_that_points_in_is_inside() {
+        let base = scratch("junctionin");
+        let root = base.join("work");
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        junction(&base.join("door"), &root.join("real"));
+        assert!(inside(&root, &base.join("door").join("new.txt")));
+        assert!(!inside(&root, &base.join("door2").join("new.txt")), "the control");
     }
 
     /// Names ending in a dot or space are outside the set of paths judged literally.
