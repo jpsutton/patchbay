@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 /// How long a statement waits on another connection's write lock before failing with SQLITE_BUSY.
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-pub struct Db(Mutex<Connection>);
+/// The connection, and how often each session's approval mode was written since this start (`ModeChange`).
+pub struct Db(Mutex<Connection>, Mutex<std::collections::HashMap<String, u64>>);
 
 const MIGRATIONS: &[&str] = &[r#"
 CREATE TABLE providers (
@@ -1048,6 +1049,24 @@ pub const CODE_ACTIVITIES: &[&str] = &["chat", "edit", "commit", "branch", "pr"]
 /// Values `code_sessions.permission_mode` may hold.
 pub const PERMISSION_MODES: &[&str] = &["default", "auto", "always-approve"];
 
+/// How loose a mode is; an unknown one counts as the strictest.
+fn mode_rank(mode: &str) -> usize {
+    PERMISSION_MODES.iter().position(|m| *m == mode).unwrap_or(0)
+}
+
+/// What saving an approval mode did (`Db::set_code_session_permission_mode`).
+#[derive(Debug)]
+pub struct ModeChange {
+    pub previous: String,
+    /// The session's count of mode writes with this one.
+    write: u64,
+    /// The created sessions, at any depth, whose saved mode this lowered.
+    pub lowered: Vec<String>,
+    /// The created sessions whose agent has to be brought in line with its saved mode: after a
+    /// lowering all of them, since a strict row doesn't prove that a running agent follows it.
+    pub check: Vec<String>,
+}
+
 impl Db {
     /// Tests only: close the database FILE while the `Db` itself stays alive. The app state and the
     /// mesh hold each other (the mesh's RPC handler owns the app state), so a test node's `Db` is
@@ -1081,7 +1100,7 @@ impl Db {
         if !had_ui_prefs {
             crate::prefs::seed_synced(&conn)?;
         }
-        Ok(Self(Mutex::new(conn)))
+        Ok(Self(Mutex::new(conn), Mutex::default()))
     }
 
     fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -2027,32 +2046,115 @@ impl Db {
         Ok(())
     }
 
-    pub fn set_code_session_permission_mode(&self, id: &str, mode: &str) -> Result<()> {
+    /// Save a session's approval mode, and lower the sessions it created, at any depth, that are
+    /// looser. All of it is saved, or none.
+    pub fn set_code_session_permission_mode(&self, id: &str, mode: &str) -> Result<ModeChange> {
         if !PERMISSION_MODES.contains(&mode) {
             anyhow::bail!("unknown permission mode {mode:?}");
         }
-        // Like activity: a setting change shouldn't move the session to the top of the list.
-        self.conn().execute(
-            "UPDATE code_sessions SET permission_mode = ?2 WHERE id = ?1",
-            params![id, mode],
-        )?;
-        // Sessions an agent created never hold a looser mode than their creator, so lowering the
-        // creator's mode lowers theirs too (raising it leaves them as they are).
-        let rank = |m: &str| PERMISSION_MODES.iter().position(|x| *x == m);
-        let looser: Vec<String> = {
-            let conn = self.conn();
-            let mut stmt = conn.prepare("SELECT id, permission_mode FROM code_sessions WHERE created_by = ?1")?;
-            let rows = stmt.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter()
-                .filter(|(_, m)| rank(m) > rank(mode))
-                .map(|(kid, _)| kid)
-                .collect()
-        };
-        for kid in looser {
-            self.set_code_session_permission_mode(&kid, mode)?;
+        self.write_mode(&self.conn(), id, mode)
+    }
+
+    /// Undo `change` after the agent refused it: `None`, and nothing written, when the session's mode
+    /// was written again since, even with the same value. Never looser than its creator is now.
+    pub fn restore_code_session_permission_mode(&self, id: &str, change: &ModeChange) -> Result<Option<ModeChange>> {
+        let conn = self.conn();
+        if self.mode_writes(id) != change.write {
+            return Ok(None);
         }
-        Ok(())
+        let creator: Option<String> = conn
+            .query_row(
+                "SELECT c.permission_mode FROM code_sessions s JOIN code_sessions c ON c.id = s.created_by WHERE s.id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let rank = creator.map_or(usize::MAX, |c| mode_rank(&c)).min(mode_rank(&change.previous));
+        self.write_mode(&conn, id, PERMISSION_MODES[rank]).map(Some)
+    }
+
+    fn mode_writes(&self, id: &str) -> u64 {
+        self.1.lock().unwrap_or_else(|e| e.into_inner()).get(id).copied().unwrap_or(0)
+    }
+
+    /// Count a write of `id`'s approval mode. Only with the connection locked, so a count and the
+    /// value it belongs to never come apart.
+    fn count_mode_write(&self, id: &str) -> u64 {
+        let mut writes = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        let n = writes.entry(id.to_owned()).or_default();
+        *n += 1;
+        *n
+    }
+
+    fn write_mode(&self, conn: &Connection, id: &str, mode: &str) -> Result<ModeChange> {
+        const SET: &str = "UPDATE code_sessions SET permission_mode = ?2 WHERE id = ?1";
+        let tx = conn.unchecked_transaction()?;
+        let previous: Option<String> =
+            tx.query_row("SELECT permission_mode FROM code_sessions WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+        let previous = previous.unwrap_or_else(|| mode.to_owned());
+        // Like activity: a setting change shouldn't move the session to the top of the list.
+        tx.execute(SET, params![id, mode])?;
+        // Sessions an agent created never hold a looser mode than their creator, so lowering the
+        // creator's mode lowers theirs too (raising it leaves them as they are). A stricter one is
+        // walked through: what it created may be looser again.
+        let (mut created, mut lowered) = (Vec::new(), Vec::new());
+        let mut seen = std::collections::HashSet::from([id.to_owned()]);
+        let mut creators = vec![id.to_owned()];
+        while let Some(creator) = creators.pop() {
+            let mut stmt = tx.prepare("SELECT id, permission_mode FROM code_sessions WHERE created_by = ?1")?;
+            let rows = stmt
+                .query_map([&creator], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (kid, own) in rows {
+                if !seen.insert(kid.clone()) {
+                    continue;
+                }
+                if mode_rank(&own) > mode_rank(mode) {
+                    tx.execute(SET, params![kid, mode])?;
+                    lowered.push(kid.clone());
+                }
+                creators.push(kid.clone());
+                created.push(kid);
+            }
+        }
+        tx.commit()?;
+        for kid in &lowered {
+            self.count_mode_write(kid);
+        }
+        let write = self.count_mode_write(id);
+        // A raised mode, or the loosest one, restrains nobody who wasn't lowered just now.
+        let restrains = mode_rank(mode) <= mode_rank(&previous) && mode_rank(mode) + 1 < PERMISSION_MODES.len();
+        let check = if restrains { created } else { lowered.clone() };
+        Ok(ModeChange { previous, write, lowered, check })
+    }
+
+    /// Lower `id` to its creator's current mode when it is looser, and return the mode it now has. For
+    /// a session being created, once `created_by` is set: a creator lowered before that did not reach
+    /// it. Read and written under one lock, so it can't undo a lowering that comes in between.
+    pub fn cap_code_session_mode_to_creator(&self, id: &str) -> Result<String> {
+        self.cap_mode(id, None)
+    }
+
+    /// The same for a session that replaces `old`, whose mode was copied earlier: no looser than
+    /// `old` is now, either.
+    pub fn cap_replacement_mode(&self, id: &str, old: &str) -> Result<String> {
+        self.cap_mode(id, Some(old))
+    }
+
+    fn cap_mode(&self, id: &str, old: Option<&str>) -> Result<String> {
+        let conn = self.conn();
+        let (own, creator, old): (String, Option<String>, Option<String>) = conn.query_row(
+            "SELECT s.permission_mode, c.permission_mode, o.permission_mode FROM code_sessions s
+             LEFT JOIN code_sessions c ON c.id = s.created_by
+             LEFT JOIN code_sessions o ON o.id = ?2 WHERE s.id = ?1",
+            params![id, old],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let cap = [creator, old].into_iter().flatten().map(|m| mode_rank(&m)).min();
+        let Some(cap) = cap.filter(|c| *c < mode_rank(&own)) else { return Ok(own) };
+        conn.execute("UPDATE code_sessions SET permission_mode = ?2 WHERE id = ?1", params![id, PERMISSION_MODES[cap]])?;
+        self.count_mode_write(id);
+        Ok(PERMISSION_MODES[cap].to_owned())
     }
 
     pub fn update_code_session(
@@ -3040,6 +3142,102 @@ mod tests {
         // Raising the creator's mode leaves them alone.
         db.set_code_session_permission_mode(&creator.id, "always-approve").unwrap();
         assert_eq!(mode(&child.id), "default");
+    }
+
+    #[test]
+    fn setting_a_mode_returns_exactly_the_created_sessions_it_lowered() {
+        let (db, _dir) = temp_db();
+        let mk = |mode: &str, by: Option<&str>| {
+            let id = db.create_code_session("/p", None, "grok", mode).unwrap().id;
+            if let Some(by) = by {
+                db.set_code_session_created_by(&id, by).unwrap();
+            }
+            id
+        };
+        let creator = mk("always-approve", None);
+        let child = mk("always-approve", Some(&creator));
+        let grand = mk("auto", Some(&child));
+        let strict = mk("default", Some(&creator));
+        let _other = mk("always-approve", None);
+        let set = |mode: &str| {
+            let mut ids = db.set_code_session_permission_mode(&creator, mode).unwrap().lowered;
+            ids.sort();
+            ids
+        };
+        let sorted = |mut ids: Vec<String>| {
+            ids.sort();
+            ids
+        };
+        assert_eq!(set("auto"), [child.clone()], "the grandchild was at auto already");
+        assert_eq!(set("default"), sorted(vec![child, grand]));
+        assert!(set("default").is_empty(), "nothing left to lower");
+        assert!(set("always-approve").is_empty(), "raising lowers nobody");
+        assert_eq!(db.get_code_session(&strict).unwrap().unwrap().permission_mode, "default");
+    }
+
+    #[test]
+    fn a_looser_session_below_a_stricter_one_is_lowered_too() {
+        let (db, _dir) = temp_db();
+        let mk = |mode: &str, by: Option<&str>| {
+            let id = db.create_code_session("/p", None, "grok", mode).unwrap().id;
+            if let Some(by) = by {
+                db.set_code_session_created_by(&id, by).unwrap();
+            }
+            id
+        };
+        let creator = mk("always-approve", None);
+        let child = mk("default", Some(&creator));
+        let grand = mk("always-approve", Some(&child));
+        // A loop in the creation tree ends the walk instead of repeating it.
+        db.set_code_session_created_by(&creator, &grand).unwrap();
+        let change = db.set_code_session_permission_mode(&creator, "auto").unwrap();
+        assert_eq!(change.lowered, [grand.clone()]);
+        assert_eq!(change.check, [child.clone(), grand.clone()], "a strict row is still checked");
+        let mode = |id: &str| db.get_code_session(id).unwrap().unwrap().permission_mode;
+        assert_eq!((mode(&child).as_str(), mode(&grand).as_str()), ("default", "auto"));
+        // Saved again: nothing to lower, all to check. Raised: neither.
+        let again = db.set_code_session_permission_mode(&creator, "auto").unwrap();
+        assert_eq!((again.lowered.len(), again.check.len()), (0, 2));
+        let raised = db.set_code_session_permission_mode(&creator, "always-approve").unwrap();
+        assert!(raised.lowered.is_empty() && raised.check.is_empty());
+    }
+
+    #[test]
+    fn a_mode_is_restored_only_when_nothing_wrote_it_since_and_within_the_creators() {
+        let (db, _dir) = temp_db();
+        let creator = db.create_code_session("/p", None, "codex", "always-approve").unwrap().id;
+        let child = db.create_code_session("/p", None, "codex", "always-approve").unwrap().id;
+        db.set_code_session_created_by(&child, &creator).unwrap();
+        let mode = || db.get_code_session(&child).unwrap().unwrap().permission_mode;
+        // Written again, with the same value: that one stands.
+        let first = db.set_code_session_permission_mode(&child, "default").unwrap();
+        db.set_code_session_permission_mode(&child, "default").unwrap();
+        assert!(db.restore_code_session_permission_mode(&child, &first).unwrap().is_none());
+        assert_eq!(mode(), "default");
+        // Untouched: restored.
+        db.set_code_session_permission_mode(&child, "always-approve").unwrap();
+        let change = db.set_code_session_permission_mode(&child, "default").unwrap();
+        assert!(db.restore_code_session_permission_mode(&child, &change).unwrap().is_some());
+        assert_eq!(mode(), "always-approve");
+        // The creator was lowered meanwhile, which didn't write the (stricter) child.
+        let change = db.set_code_session_permission_mode(&child, "default").unwrap();
+        db.set_code_session_permission_mode(&creator, "auto").unwrap();
+        assert!(db.restore_code_session_permission_mode(&child, &change).unwrap().is_some());
+        assert_eq!(mode(), "auto");
+    }
+
+    #[test]
+    fn a_created_session_is_capped_to_its_creators_mode_and_never_raised() {
+        let (db, _dir) = temp_db();
+        let creator = db.create_code_session("/p", None, "grok", "auto").unwrap().id;
+        let child = db.create_code_session("/p", None, "grok", "always-approve").unwrap().id;
+        let cap = || db.cap_code_session_mode_to_creator(&child).unwrap();
+        assert_eq!(cap(), "always-approve", "no creator, no cap");
+        db.set_code_session_created_by(&child, &creator).unwrap();
+        assert_eq!(cap(), "auto");
+        assert_eq!(db.get_code_session(&child).unwrap().unwrap().permission_mode, "auto");
+        db.set_code_session_permission_mode(&creator, "always-approve").unwrap();
+        assert_eq!(cap(), "auto");
     }
 
     #[test]

@@ -6359,11 +6359,22 @@ async fn codex_sandbox_follows_a_live_approval_change() {
     {
         let (asked, refuse, db, id) = (asked.clone(), refuse.clone(), a.state.db.clone(), codex.id.clone());
         tokio::spawn(async move {
+            let mut current = "read-only".to_owned();
             while let Some(cmd) = codex_rx.recv().await {
                 if let AgentCmd::SetMode { mode_id, reply } = cmd {
+                    // Being told the mode it is in changes nothing, so there is nothing to refuse.
+                    if mode_id == current {
+                        let _ = reply.send(Ok(false));
+                        continue;
+                    }
                     let saved = db.get_code_session(&id).unwrap().unwrap().permission_mode;
-                    asked.lock().unwrap().push((mode_id, saved));
-                    let _ = reply.send(if refuse.load(Ordering::SeqCst) { Err(anyhow::anyhow!("agent refused")) } else { Ok(()) });
+                    asked.lock().unwrap().push((mode_id.clone(), saved));
+                    let _ = reply.send(if refuse.load(Ordering::SeqCst) {
+                        Err(anyhow::anyhow!("agent refused"))
+                    } else {
+                        current = mode_id;
+                        Ok(false)
+                    });
                 }
             }
         });
@@ -6408,11 +6419,383 @@ async fn codex_sandbox_follows_a_live_approval_change() {
     refuse.store(true, Ordering::SeqCst);
     assert!(set(&codex.id, "always-approve").await.is_err());
     assert_eq!(saved(&codex.id), "default", "a refused widening leaves Ask in place");
+    assert!(a.state.code.is_running(&codex.id), "a refused change doesn't end the session");
 
     // Another agent: saved, no mode change sent, no header event.
     set(&claude.id, "always-approve").await.unwrap();
     assert_eq!(saved(&claude.id), "always-approve");
     assert!(claude_rx.try_recv().is_err());
+}
+
+/// A stand-in Codex: records each mode it is asked for, and answers as `reply` says (`None`: never).
+fn codex_stand_in(a: &Node, id: &str, answer: Option<bool>) -> Arc<Mutex<Vec<String>>> {
+    stand_in(a.state.code.attach_test_agent(id), answer, false)
+}
+
+/// `codex_stand_in` for a started agent; `mid_turn`: it says a running turn keeps the looser mode.
+fn stand_in(mut rx: tokio::sync::mpsc::UnboundedReceiver<code::acp::AgentCmd>, answer: Option<bool>, mid_turn: bool) -> Arc<Mutex<Vec<String>>> {
+    use code::acp::AgentCmd;
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen = asked.clone();
+    tokio::spawn(async move {
+        let mut unanswered = Vec::new();
+        while let Some(cmd) = rx.recv().await {
+            match cmd {
+                AgentCmd::SetMode { mode_id, reply } => {
+                    seen.lock().unwrap().push(mode_id);
+                    match answer {
+                        Some(true) => drop(reply.send(Ok(mid_turn))),
+                        Some(false) => drop(reply.send(Err(anyhow::anyhow!("agent refused")))),
+                        None => unanswered.push(reply),
+                    }
+                }
+                AgentCmd::Shutdown => break,
+                _ => {}
+            }
+        }
+    });
+    asked
+}
+
+/// Lowering a session's approval mode reaches the running sessions it created, at every depth: Codex
+/// is told its new mode, one that refuses is stopped, and one launched with allow rules of its own is
+/// stopped too. The others need nothing. Raising touches none of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lowered_mode_reaches_the_running_sessions_it_created() {
+    let a = node("alpha-lowered-mode");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let mk = |agent: &str, by: Option<&str>| {
+        let s = a.state.db.create_code_session(&cwd, None, agent, "always-approve").unwrap();
+        if let Some(by) = by {
+            a.state.db.set_code_session_created_by(&s.id, by).unwrap();
+        }
+        s.id
+    };
+    let creator = mk("codex", None);
+    let (child, refuser) = (mk("codex", Some(&creator)), mk("codex", Some(&creator)));
+    let grand = mk("codex", Some(&child));
+    let other = mk("codex", None);
+    let (claude, opencode) = (mk("claude-code", Some(&creator)), mk("opencode", Some(&creator)));
+    let own = codex_stand_in(&a, &creator, Some(true));
+    let (child_asked, grand_asked) = (codex_stand_in(&a, &child, Some(true)), codex_stand_in(&a, &grand, Some(true)));
+    let refuser_asked = codex_stand_in(&a, &refuser, Some(false));
+    let other_asked = codex_stand_in(&a, &other, Some(true));
+    let claude_asked = codex_stand_in(&a, &claude, Some(true));
+    a.state.db.record_pending_first_launch(&opencode).unwrap();
+    // Through the real start, which notes what the agent is launched with.
+    let _opencode_asked = stand_in(start_stand_in(&a, &opencode).await.unwrap(), Some(true), false);
+
+    set_permission_mode_local(&a.state, &creator, "default").await.unwrap();
+    let saved = |id: &str| a.state.db.get_code_session(id).unwrap().unwrap().permission_mode;
+    for asked in [&own, &child_asked, &grand_asked, &refuser_asked] {
+        assert_eq!(asked.lock().unwrap().as_slice(), ["read-only"]);
+    }
+    for id in [&creator, &child, &grand, &claude] {
+        assert!(a.state.code.is_running(id) && saved(id) == "default");
+    }
+    assert!(!a.state.code.is_running(&refuser), "a session that refuses is stopped");
+    assert_eq!(saved(&refuser), "default", "and stays lowered for its next start");
+    assert!(!a.state.code.is_running(&opencode), "its launch rules can't be taken back while it runs");
+    assert!(claude_asked.lock().unwrap().is_empty());
+    assert!(other_asked.lock().unwrap().is_empty() && saved(&other) == "always-approve");
+
+    set_permission_mode_local(&a.state, &creator, "always-approve").await.unwrap();
+    assert_eq!(own.lock().unwrap().len(), 2);
+    for (id, asked) in [(&child, &child_asked), (&grand, &grand_asked)] {
+        assert_eq!((asked.lock().unwrap().len(), saved(id).as_str()), (1, "default"), "raising leaves it alone");
+        assert!(a.state.code.is_running(id));
+    }
+}
+
+/// `code_start` with a stand-in for the agent process; its commands come out of the channel.
+async fn start_stand_in(a: &Node, id: &str) -> anyhow::Result<tokio::sync::mpsc::UnboundedReceiver<code::acp::AgentCmd>> {
+    let (tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(tx);
+    let r = crate::code_start_local(&a.state, id.to_owned()).await;
+    *a.state.code.test_started.lock().unwrap() = None;
+    r.map(|()| started.try_recv().unwrap().1)
+}
+
+/// The messages of the notices session `id` got.
+fn notices(a: &Node, id: &str) -> Vec<String> {
+    let events = a.events.lock().unwrap();
+    let of = events.iter().filter(|(n, p)| n == code::acp::EVENT && p["codeSessionId"] == id && p["event"]["type"] == "notice");
+    of.map(|(_, p)| p["event"]["message"].as_str().unwrap().to_owned()).collect()
+}
+
+/// A session lowered while its agent is being started with allow rules: the agent doesn't start.
+/// Started again it does, without them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_lowered_while_it_starts_does_not_start_with_the_old_rules() {
+    let a = node("alpha-start-lowered");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let creator = a.state.db.create_code_session(&cwd, None, "grok", "always-approve").unwrap().id;
+    let id = a.state.db.create_code_session(&cwd, None, "opencode", "always-approve").unwrap().id;
+    a.state.db.set_code_session_created_by(&id, &creator).unwrap();
+    a.state.db.record_pending_first_launch(&id).unwrap();
+    let (state, by, rt) = (a.state.clone(), creator.clone(), tokio::runtime::Handle::current());
+    *a.state.code.before_second_gate.lock().unwrap() = Some(Box::new(move || {
+        // On a thread of its own: the hook runs inside the start.
+        std::thread::spawn(move || rt.block_on(set_permission_mode_local(&state, &by, "default")).unwrap()).join().unwrap();
+    }));
+    let err = start_stand_in(&a, &id).await.expect_err("it would run with the old rules").to_string();
+    assert!(err.contains("lowered while its agent was starting"), "{err}");
+    assert!(!a.state.code.is_running(&id));
+    // The first start is used up; put the scratch DB back to "never launched".
+    a.state.db.with_conn(|c| c.execute("UPDATE session_launch_history SET launched = 0 WHERE session_id = ?1", [&id])).unwrap();
+    let _rx = start_stand_in(&a, &id).await.unwrap();
+    assert!(a.state.code.is_running(&id) && !a.state.code.launched_with_allows(&id));
+}
+
+/// A session launched with allow rules and lowered directly is stopped, like a created one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_launched_with_allow_rules_is_stopped_when_lowered() {
+    let a = node("alpha-allows-lowered");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let id = a.state.db.create_code_session(&cwd, None, "opencode", "always-approve").unwrap().id;
+    let _asked = stand_in(start_stand_in(&a, &id).await.unwrap(), Some(true), false);
+    set_permission_mode_local(&a.state, &id, "always-approve").await.unwrap();
+    assert!(a.state.code.is_running(&id), "nothing was lowered");
+    set_permission_mode_local(&a.state, &id, "auto").await.unwrap();
+    assert!(!a.state.code.is_running(&id));
+    assert!(notices(&a, &id).iter().any(|n| n.contains("Patchbay stopped this session")), "{:?}", notices(&a, &id));
+}
+
+/// A refused change puts the old mode back only when nothing else changed the mode meanwhile, and
+/// not above the creator's. The agent then takes the mode that is saved, or is stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_change_never_brings_back_a_looser_mode_over_a_later_one() {
+    use code::acp::AgentCmd;
+    let a = node("alpha-refused-overlap");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let mk = || a.state.db.create_code_session(&cwd, None, "codex", "always-approve").unwrap().id;
+    let saved = |id: &str| a.state.db.get_code_session(id).unwrap().unwrap().permission_mode;
+    // `meanwhile` runs before the first request is refused; later ones are answered `then`.
+    let refuse_after = |id: &str, then: bool, meanwhile: Box<dyn FnOnce() + Send>| {
+        let mut rx = a.state.code.attach_test_agent(id);
+        let mut meanwhile = Some(meanwhile);
+        tokio::spawn(async move {
+            while let Some(cmd) = rx.recv().await {
+                if let AgentCmd::SetMode { reply, .. } = cmd {
+                    let first = meanwhile.take().map(|f| f()).is_some();
+                    let _ = reply.send(if first || !then { Err(anyhow::anyhow!("agent refused")) } else { Ok(false) });
+                }
+            }
+        });
+    };
+    // The same value written again by someone else.
+    for (then, running) in [(true, true), (false, false)] {
+        let id = mk();
+        let (db, own) = (a.state.db.clone(), id.clone());
+        refuse_after(&id, then, Box::new(move || drop(db.set_code_session_permission_mode(&own, "default").unwrap())));
+        assert!(set_permission_mode_local(&a.state, &id, "default").await.is_err());
+        assert_eq!(saved(&id), "default", "the later change stands");
+        assert_eq!(a.state.code.is_running(&id), running, "an agent that won't take it is stopped");
+    }
+    // The creator was lowered.
+    let (creator, id) = (mk(), mk());
+    a.state.db.set_code_session_created_by(&id, &creator).unwrap();
+    let (db, by) = (a.state.db.clone(), creator.clone());
+    refuse_after(&id, true, Box::new(move || drop(db.set_code_session_permission_mode(&by, "auto").unwrap())));
+    assert!(set_permission_mode_local(&a.state, &id, "default").await.is_err());
+    assert_eq!(saved(&id), "auto", "no looser than its creator");
+}
+
+/// A saved mode that is strict already says nothing about the agent: it is told all the same, and a
+/// session whose processes may still be alive is reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_strict_saved_mode_is_not_taken_for_a_restrained_agent() {
+    let a = node("alpha-strict-row");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let mk = |by: Option<&str>| {
+        let id = a.state.db.create_code_session(&cwd, None, "codex", "default").unwrap().id;
+        if let Some(by) = by {
+            a.state.db.set_code_session_created_by(&id, by).unwrap();
+        }
+        id
+    };
+    let creator = mk(None);
+    let child = mk(Some(&creator));
+    let grand = mk(Some(&child));
+    let (child_asked, grand_asked) = (codex_stand_in(&a, &child, Some(true)), codex_stand_in(&a, &grand, Some(false)));
+    set_permission_mode_local(&a.state, &creator, "default").await.unwrap();
+    assert_eq!((child_asked.lock().unwrap().len(), grand_asked.lock().unwrap().len()), (1, 1));
+    assert!(a.state.code.is_running(&child) && !a.state.code.is_running(&grand));
+
+    a.state.code.fail_group_stop(&child);
+    a.state.code.stop(&child);
+    let err = set_permission_mode_local(&a.state, &creator, "default").await.unwrap_err().to_string();
+    assert!(err.contains(&child) && err.contains("could not be moved to it or stopped"), "{err}");
+}
+
+/// The session whose own mode is changed has a bound too: its agent never answers, so it is stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_session_is_stopped_when_its_own_mode_changes() {
+    let a = node("alpha-silent-own");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let id = a.state.db.create_code_session(&cwd, None, "codex", "always-approve").unwrap().id;
+    let _silent = codex_stand_in(&a, &id, None);
+    let changed = tokio::time::timeout(Duration::from_secs(30), set_permission_mode_local(&a.state, &id, "default")).await.expect("it must not hang the caller");
+    assert!(changed.unwrap_err().to_string().contains("did not answer"));
+    assert!(!a.state.code.is_running(&id));
+    assert_eq!(a.state.db.get_code_session(&id).unwrap().unwrap().permission_mode, "default");
+}
+
+/// A turn that keeps the looser mode it began with isn't cancelled, and isn't passed over in
+/// silence: its session says so, and so does the one whose mode was changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_that_outlives_a_lowered_mode_is_announced() {
+    let a = node("alpha-turn-notice");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let mk = || a.state.db.create_code_session(&cwd, None, "codex", "always-approve").unwrap().id;
+    let (creator, busy, idle) = (mk(), mk(), mk());
+    for id in [&busy, &idle] {
+        a.state.db.set_code_session_created_by(id, &creator).unwrap();
+    }
+    a.state.db.set_code_session_title(&busy, "Busy one", true).unwrap();
+    let _busy = stand_in(a.state.code.attach_test_agent(&busy), Some(true), true);
+    let _idle = codex_stand_in(&a, &idle, Some(true));
+    set_permission_mode_local(&a.state, &creator, "default").await.unwrap();
+    let (own, of_creator) = (notices(&a, &busy), notices(&a, &creator));
+    assert!(own.len() == 1 && own[0].contains("running turn finishes under the previous one"), "{own:?}");
+    assert!(of_creator.len() == 1 && of_creator[0].contains("Busy one"), "{of_creator:?}");
+    assert!(notices(&a, &idle).is_empty());
+    assert!(a.state.code.is_running(&busy), "the turn goes on");
+
+    // Changed directly: told once.
+    let own = mk();
+    let _own = stand_in(a.state.code.attach_test_agent(&own), Some(true), true);
+    set_permission_mode_local(&a.state, &own, "default").await.unwrap();
+    assert_eq!(notices(&a, &own).len(), 1);
+}
+
+/// An agent chosen while the creator approved everything is refused once the creator is lowered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_agent_choice_is_checked_against_the_lowered_mode() {
+    let a = node("alpha-agent-choice");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let creator = a.state.db.create_code_session(&cwd, None, "grok", "always-approve").unwrap().id;
+    let _rx = a.state.code.attach_test_agent(&creator);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let (db, id) = (a.state.db.clone(), creator.clone());
+    *a.state.code.before_created_by.lock().unwrap() = Some(Box::new(move || {
+        db.set_code_session_permission_mode(&id, "default").unwrap();
+    }));
+    let made = tokio::time::timeout(
+        Duration::from_secs(20),
+        create_agent_session(&a.state, &creator, &cwd, "Build it", None, Some("claude-code"), None),
+    );
+    let err = made.await.expect("it was started").unwrap_err().to_string();
+    assert!(err.contains("can act without asking"), "{err}");
+    assert!(started.try_recv().is_err(), "its agent never started");
+}
+
+/// A created session that never answers is stopped once the bound is over; the ones around it are
+/// handled all the same, and so are all of them when the creator's own agent refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_created_session_is_stopped_after_the_bound() {
+    let a = node("alpha-silent-mode");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let creator = a.state.db.create_code_session(&cwd, None, "codex", "always-approve").unwrap().id;
+    let kids: Vec<String> = (0..3)
+        .map(|_| {
+            let id = a.state.db.create_code_session(&cwd, None, "codex", "always-approve").unwrap().id;
+            a.state.db.set_code_session_created_by(&id, &creator).unwrap();
+            id
+        })
+        .collect();
+    let _own = codex_stand_in(&a, &creator, Some(false));
+    let first = codex_stand_in(&a, &kids[0], Some(true));
+    let silent = codex_stand_in(&a, &kids[1], None);
+    let last = codex_stand_in(&a, &kids[2], Some(true));
+
+    let t0 = std::time::Instant::now();
+    let changed = tokio::time::timeout(Duration::from_secs(60), set_permission_mode_local(&a.state, &creator, "default")).await.expect("one silent session must not hang the caller");
+    assert!(changed.unwrap_err().to_string().contains("agent refused"), "the creator's own refusal is still reported");
+    assert!(t0.elapsed() >= CREATED_MODE_BOUND, "it had its time to answer");
+    for asked in [&first, &silent, &last] {
+        assert_eq!(asked.lock().unwrap().as_slice(), ["read-only"]);
+    }
+    let running: Vec<bool> = kids.iter().map(|id| a.state.code.is_running(id)).collect();
+    assert_eq!(running, [true, false, true]);
+}
+
+/// A creator lowered while a session is being created from it: the new session starts in the lowered
+/// mode, not the one read at the beginning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_being_created_gets_a_mode_lowered_meanwhile() {
+    let a = node("alpha-create-lowered");
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let creator = a.state.db.create_code_session(&cwd, None, "grok", "auto").unwrap().id;
+    let _rx = a.state.code.attach_test_agent(&creator);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let (db, id) = (a.state.db.clone(), creator.clone());
+    *a.state.code.before_created_by.lock().unwrap() = Some(Box::new(move || {
+        db.set_code_session_permission_mode(&id, "default").unwrap();
+    }));
+    let child_side = async {
+        let (id, mut rx) = started.recv().await.expect("the agent is started");
+        let at_start = a.state.db.get_code_session(&id).unwrap().unwrap().permission_mode;
+        take_agent_message(&mut rx).await;
+        at_start
+    };
+    let (made, at_start) = tokio::join!(create_agent_session(&a.state, &creator, &cwd, "Build it", None, None, None), child_side);
+    assert_eq!(made.unwrap()["permissionMode"], "default");
+    assert_eq!(at_start, "default", "lowered before its agent starts");
+}
+
+/// The same for a worker a team dispatches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_being_dispatched_gets_a_mode_lowered_meanwhile() {
+    let a = node("alpha-dispatch-lowered");
+    let p = a.dir.join("proj");
+    repo(&p);
+    let cwd = p.to_string_lossy().into_owned();
+    let coord = a.state.db.create_code_session(&cwd, None, "opencode", "auto").unwrap().id;
+    let builtin = teams::list_team_templates(&a.state).await.unwrap().into_iter().find(|t| t.id == "builtin-triage-desk").unwrap();
+    let mut value = serde_json::to_value(&builtin).unwrap();
+    for s in value["seats"].as_array_mut().unwrap() {
+        if s["seat"] == "workers" {
+            s["agent"] = json!("codex");
+            s["model"] = json!(null);
+            s["choices"] = json!([]);
+            s["permissionMode"] = json!("auto");
+            s["allowUnasked"] = json!(true);
+        }
+    }
+    value["id"] = json!(null);
+    value["name"] = json!("lowered");
+    let tpl = teams::save_template(&a.state, serde_json::from_value(value).unwrap()).await.unwrap();
+    let team = teams::create_team(
+        &a.state,
+        serde_json::from_value(json!({
+            "templateId": tpl.id, "slug": "lo", "idPrefix": "L", "cwd": cwd, "worktreeRoot": p.join("trees").to_string_lossy(),
+            "exportDir": a.dir.join("out").to_string_lossy(),
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    teams::team_attach(&a.state, team.id.clone(), coord.clone(), "coordinator".into()).await.unwrap();
+    let mut modes = Vec::new();
+    for lower in [false, true] {
+        let it = teams::call_tool(&a.state, &coord, "item_add", &json!({ "title": "t", "plan": "p" })).await.unwrap();
+        if lower {
+            let (db, id) = (a.state.db.clone(), coord.clone());
+            *a.state.code.before_created_by.lock().unwrap() = Some(Box::new(move || {
+                db.set_code_session_permission_mode(&id, "default").unwrap();
+            }));
+        }
+        let w = teams::call_tool(&a.state, &coord, "dispatch_item", &json!({ "itemId": it["id"] })).await.unwrap();
+        let row = a.state.db.get_code_session(w["sessionId"].as_str().unwrap()).unwrap().unwrap();
+        assert_eq!(w["permissionMode"], row.permission_mode.as_str());
+        modes.push(row.permission_mode);
+    }
+    assert_eq!(modes, ["auto", "default"]);
 }
 
 /// Live, manual: case D of pb-20261110-15 through Patchbay's own `code_set_permission_mode` (not the
@@ -6520,7 +6903,7 @@ async fn hidden_agent_modes_are_refused_through_ipc_and_mesh() {
                 while let Some(cmd) = rx.recv().await {
                     if let AgentCmd::SetMode { mode_id, reply } = cmd {
                         reached.lock().unwrap().push(mode_id);
-                        let _ = reply.send(Ok(()));
+                        let _ = reply.send(Ok(false));
                     }
                 }
             });
@@ -6548,7 +6931,7 @@ async fn hidden_agent_modes_are_refused_through_ipc_and_mesh() {
     tokio::spawn(async move {
         while let Some(cmd) = rx.recv().await {
             if let AgentCmd::SetMode { reply, .. } = cmd {
-                let _ = reply.send(Ok(()));
+                let _ = reply.send(Ok(false));
             }
         }
     });
@@ -7611,6 +7994,7 @@ async fn two_worker_fixture(name: &str) -> (Node, String, String, [(String, Path
     for s in value["seats"].as_array_mut().unwrap() {
         if s["seat"] == "workers" {
             s["count"] = json!(2);
+            s["permissionMode"] = json!("auto");
             s["agent"] = json!("patchbay");
             s["choices"] = json!([{ "agent": "codex", "model": null }]);
             s["allowUnasked"] = json!(true);
@@ -9496,6 +9880,50 @@ async fn restart_with_role_uses_the_current_role_text() {
     a.state.db.save_library_role(Some(&role.id), "Reviewer", "third wording", false, None, None).unwrap();
     let again = roles_restart(&a, &new.id).await.unwrap();
     assert_eq!(role_prompt_for(&again.id).as_deref(), Some("third wording"));
+}
+
+/// The mode a restart copies is read early: the old session, or its creator, lowered before the new
+/// one has its place in the creation tree lowers the new one too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_session_gets_a_mode_lowered_meanwhile() {
+    let a = node("alpha-role-restart-lowered");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let role = a.state.db.save_library_role(None, "Reviewer", "text", false, None, None).unwrap();
+    for lower_creator in [false, true] {
+        let creator = a.state.db.create_code_session(&cwd, None, "grok", "auto").unwrap();
+        let old = a.state.db.create_code_session(&cwd, None, "grok", "auto").unwrap();
+        a.state.db.set_code_session_created_by(&old.id, &creator.id).unwrap();
+        a.state.db.set_code_session_role(&old.id, Some(&role.id)).unwrap();
+        let (db, id) = (a.state.db.clone(), if lower_creator { creator.id } else { old.id.clone() });
+        *a.state.code.before_created_by.lock().unwrap() = Some(Box::new(move || {
+            db.set_code_session_permission_mode(&id, "default").unwrap();
+        }));
+        let new = roles_restart(&a, &old.id).await.unwrap();
+        assert_eq!(new.permission_mode, "default", "lower_creator: {lower_creator}");
+    }
+}
+
+/// The same for a team member's restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_team_member_gets_a_mode_lowered_meanwhile() {
+    for lower in ["none", "old", "coordinator"] {
+        let (a, team, coord, [(s1, _), _]) = two_worker_fixture(&format!("restart-lowered-{lower}")).await;
+        // The template's worker seat and the coordinator allow Auto; the worker had been in it.
+        for id in [&coord, &s1] {
+            a.state.db.set_code_session_permission_mode(id, "auto").unwrap();
+        }
+        let (db, id) = (a.state.db.clone(), if lower == "old" { s1.clone() } else { coord.clone() });
+        if lower != "none" {
+            *a.state.code.before_created_by.lock().unwrap() = Some(Box::new(move || {
+                db.set_code_session_permission_mode(&id, "default").unwrap();
+            }));
+        }
+        let member = teams::team_restart_member(&a.state, team, s1.clone()).await.unwrap();
+        let new = serde_json::to_value(&member).unwrap()["sessionId"].as_str().unwrap().to_owned();
+        assert_ne!(new, s1);
+        let expected = if lower == "none" { "auto" } else { "default" };
+        assert_eq!(a.state.db.get_code_session(&new).unwrap().unwrap().permission_mode, expected, "{lower}");
+    }
 }
 
 /// pb-20261216-19: restart with a summary keeps the role and sends the summary as a text-only block after the
