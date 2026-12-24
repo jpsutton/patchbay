@@ -264,56 +264,8 @@ pub(crate) fn request_id() -> String {
 /// `{"error":{"code":"rate_limit","reset_at":...}}`, `{"retry_after_ms":...}`, or Gemini's
 /// `RetryInfo` detail `{"retryDelay":"12s"}`. Last, a "try again in 12.5s" / "reset in 30 seconds"
 /// phrase in the error text. Zero hints are dropped: they mean "no idea", not "now".
-fn retry_hint(headers: &reqwest::header::HeaderMap, body: &str, message: &str) -> Option<u64> {    let header = headers.get("retry-after").and_then(|v| v.to_str().ok());
-    let from_header = header.and_then(|v| {
-        if let Ok(s) = v.trim().parse::<u64>() {
-            return Some(s);
-        }
-        // The header may be an HTTP date instead of a number of seconds.
-        let when = http_date_epoch(v)?;
-        let now = unix_now_secs();
-        when.checked_sub(now)
-    });
-    if let Some(s) = from_header.filter(|s| *s > 0) {
-        return Some(s.saturating_mul(1000));
-    }
-    // Any key whose name says "retry after" or "reset", at any nesting depth: provider shapes differ.
-    let json: Option<serde_json::Value> = serde_json::from_str(body).ok();
-    let numeric = json.as_ref().and_then(|j| {
-        let mut found = None;
-        walk(j, &mut |value| {
-            if found.is_some() {
-                return;
-            }
-            let Some(obj) = value.as_object() else { return };
-            for (k, v) in obj {
-                let k = k.to_ascii_lowercase();
-                let n = v.as_u64().or_else(|| v.as_f64().map(|f| f as u64));
-                if k.contains("retry_after_ms") {
-                    found = n;
-                } else if k.contains("retry_after") || k.contains("retrydelay") || k.contains("reset_after") {
-                    // A number is seconds. Gemini writes a protobuf duration, `"12s"`.
-                    found = n
-                        .map(|s| s.saturating_mul(1000))
-                        .or_else(|| v.as_str().and_then(duration_string_ms));
-                } else if k.contains("reset") && (k.contains("at") || k.contains("in")) {
-                    // Epoch seconds, epoch ms or a plain duration: only a timestamp is that large.
-                    let now = unix_now_secs();
-                    found = n.map(|n| {
-                        if n > 1_000_000_000_000 {
-                            n.saturating_sub(now * 1000)
-                        } else if n > 1_000_000_000 {
-                            n.saturating_sub(now).saturating_mul(1000)
-                        } else {
-                            n.saturating_mul(1000)
-                        }
-                    });
-                }
-            }
-        });
-        found
-    });
-    if let Some(ms) = numeric.filter(|ms| *ms > 0) {
+fn retry_hint(headers: &reqwest::header::HeaderMap, body: &str, message: &str) -> Option<u64> {
+    if let Some(ms) = stated_wait(headers, body) {
         return Some(ms);
     }
     // Last resort: a number in the message, when the message talks about retrying or a reset.
@@ -326,6 +278,71 @@ fn retry_hint(headers: &reqwest::header::HeaderMap, body: &str, message: &str) -
         .filter_map(|w| w.parse::<f64>().ok())
         .next();
     secs.filter(|s| *s > 0.0).map(|s| (s * 1000.0) as u64)
+}
+
+/// The wait in milliseconds the response states in a header or a field of its own, never one guessed
+/// from its text.
+fn stated_wait(headers: &reqwest::header::HeaderMap, body: &str) -> Option<u64> {
+    let header = headers.get("retry-after").and_then(|v| v.to_str().ok());
+    let from_header = header.and_then(|v| {
+        if let Ok(s) = v.trim().parse::<u64>() {
+            return Some(s);
+        }
+        // The header may be an HTTP date instead of a number of seconds.
+        let when = http_date_epoch(v)?;
+        let now = unix_now_secs();
+        when.checked_sub(now)
+    });
+    if let Some(s) = from_header.filter(|s| *s > 0) {
+        return Some(s.saturating_mul(1000));
+    }
+    body_wait(&serde_json::from_str(body).ok()?)
+}
+
+/// The wait in milliseconds a body names: any key whose name says "retry after" or "reset", at any
+/// nesting depth, since provider shapes differ.
+pub(crate) fn body_wait(body: &serde_json::Value) -> Option<u64> {
+    let mut found = None;
+    walk(body, &mut |value| {
+        if found.is_some() {
+            return;
+        }
+        let Some(obj) = value.as_object() else { return };
+        for (k, v) in obj {
+            let k = k.to_ascii_lowercase();
+            let n = v.as_u64().or_else(|| v.as_f64().map(|f| f as u64));
+            if k.contains("retry_after_ms") {
+                found = n;
+            } else if k.contains("retry_after") || k.contains("retrydelay") || k.contains("reset_after") {
+                // A number is seconds. Gemini writes a protobuf duration, `"12s"`.
+                found = n
+                    .map(|s| s.saturating_mul(1000))
+                    .or_else(|| v.as_str().and_then(duration_string_ms));
+            } else if k.contains("reset") && (k.contains("at") || k.contains("in")) {
+                // Epoch seconds, epoch ms or a plain duration: only a timestamp is that large.
+                let now = unix_now_secs();
+                found = n.map(|n| {
+                    if n > 1_000_000_000_000 {
+                        n.saturating_sub(now * 1000)
+                    } else if n > 1_000_000_000 {
+                        n.saturating_sub(now).saturating_mul(1000)
+                    } else {
+                        n.saturating_mul(1000)
+                    }
+                });
+            }
+        }
+    });
+    found.filter(|ms| *ms > 0)
+}
+
+/// The longest wait taken for a limit's reset: a monthly window. A longer one is a bad value.
+const MAX_RESET_MS: u64 = 31 * 24 * 3600 * 1000;
+
+/// The epoch second at which a wait of `ms` stated just now is over, or `None` for a wait that is not
+/// a believable reset.
+pub(crate) fn reset_time(ms: u64) -> Option<u64> {
+    (1..=MAX_RESET_MS).contains(&ms).then(|| unix_now_secs() + ms.div_ceil(1000))
 }
 
 /// `"12s"`, `"12.5s"`, `"500ms"`. Anything else is not a duration.
@@ -769,14 +786,18 @@ impl Client {
             // `raw` is the server's own text: read for classification and the retry hint, never kept.
             let (code, raw) = wire::error_details(&text);
             let hint = retry_hint(&headers, &text, &raw);
+            // Taken now, while the wait counts from this response. Only a stated time: the retry wait may be
+            // a guess from the text, this one is shown and acted on.
+            let resets_at = stated_wait(&headers, &text).and_then(reset_time);
             let mut e = if self.profile.is_some() {
                 crate::chatgpt::error_from(status.as_u16(), &text, key.unwrap_or(""), crate::errbody::debug())
             } else {
-                Error::from_answer(status.as_u16(), code.as_deref(), &raw, &text, hint.is_some(), crate::errbody::debug())
+                Error::from_answer(status.as_u16(), code.as_deref(), &raw, &text, resets_at.is_some(), crate::errbody::debug())
             };
             // Carried on the error instead of slept here: only `complete` knows whether the call is
             // retried at all, and it can be cancelled while it waits.
             e.retry_after = hint.filter(|_| e.retryable);
+            e.hints.resets_at = resets_at;
             return Err(e);
         }
 
@@ -1316,6 +1337,11 @@ mod tests {
     /// reason of each announced retry, and the final error. Without `wait` the call is cancelled at
     /// its first announced retry, so no test sits out a real 30 s backoff.
     async fn ask_failing(status: u16, headers: &str, body: &str, wait: bool) -> (usize, Vec<String>, Error) {
+        // The default of `max_retries`.
+        ask_failing_with(status, headers, body, wait, 2).await
+    }
+
+    async fn ask_failing_with(status: u16, headers: &str, body: &str, wait: bool, max_retries: u32) -> (usize, Vec<String>, Error) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1331,8 +1357,8 @@ mod tests {
                 let _ = sock.write_all(reply.as_bytes()).await;
             }
         });
-        // `max_retries` stays at its default of 2.
-        let cfg = Config::new(WireFormat::ChatCompletions, format!("http://127.0.0.1:{port}/v1"), "m");
+        let mut cfg = Config::new(WireFormat::ChatCompletions, format!("http://127.0.0.1:{port}/v1"), "m");
+        cfg.max_retries = max_retries;
         let req = Request { messages: vec![Message::user("hi")], ..Default::default() };
         let cancel = CancellationToken::new();
         let mut reasons = Vec::new();
@@ -1391,7 +1417,7 @@ mod tests {
             for (headers, body) in [("retry-after: 3600\r\n", &plain), ("", &in_body)] {
                 let (requests, reasons, e) = ask_failing(429, headers, body, false).await;
                 assert_eq!((requests, reasons.len()), (1, 0), "{headers}{body}");
-                assert_eq!((e.status, e.error_kind(), e.retryable), (Some(429), None, false), "{headers}{body}");
+                assert_eq!((e.status, e.error_kind(), e.retryable), (Some(429), Some("rate_limit"), false), "{headers}{body}");
                 assert!(e.to_string().starts_with(LIMITING), "{e}");
                 assert!(!format!("{e} {e:?}").contains("KSECRET"), "{e:?}");
             }
@@ -1429,8 +1455,59 @@ mod tests {
         // The retries really happen, and the last error is what it was before.
         let (requests, reasons, e) = ask_failing(429, "", r#"{"error":{"message":"x","code":"rate_limit_exceeded","retry_after_ms":1}}"#, true).await;
         assert_eq!((requests, reasons.len()), (3, 2));
-        assert_eq!((e.error_kind(), e.retryable, e.retry_after), (None, true, Some(1)));
+        assert_eq!((e.error_kind(), e.retryable, e.retry_after), (Some("rate_limit"), true, Some(1)));
         assert_eq!(e.to_string(), format!("{LIMITING}error response (code rate_limit_exceeded) (HTTP 429)"));
+    }
+
+    /// A limit gives its kind, and a reset time only when the response states one that can be true. A
+    /// limit that needs payment never gives either, whatever the response says about a wait.
+    #[tokio::test]
+    async fn a_429_gives_the_limit_kind_and_only_a_stated_believable_reset_time() {
+        let _flag = crate::errbody::testing::debug_flag(false);
+        const DAY: u64 = 86_400;
+        let plain = r#"{"error":{"message":"KSECRET-ECHOED","code":"rate_limit_exceeded"}}"#.to_owned();
+        let quota = r#"{"error":{"message":"KSECRET-ECHOED","code":"insufficient_quota"}}"#.to_owned();
+        let open = |rest: &str| format!(r#"{{"error":{{"type":"GoUsageLimitError","message":"KSECRET-ECHOED {rest}"}}}}"#);
+        let at = |t: u64| format!(r#"{{"error":{{"message":"KSECRET-ECHOED","code":"rate_limit_exceeded","resets_at":{t}}}}}"#);
+        let open_at = |t: u64| format!(r#"{{"error":{{"type":"GoUsageLimitError","message":"KSECRET-ECHOED"}},"metadata":{{"reset_at":{t}}}}}"#);
+        let now = unix_now_secs();
+        let retry_after = |s: u64| format!("retry-after: {s}\r\n");
+        for (what, headers, body, kind, wait) in [
+            ("no hint", String::new(), plain.clone(), "rate_limit", None),
+            ("Retry-After", retry_after(600), plain.clone(), "rate_limit", Some(600)),
+            ("a field", String::new(), at(now + 3600), "rate_limit", Some(3600)),
+            ("a field in ms", String::new(), at((now + 3600) * 1000), "rate_limit", Some(3600)),
+            ("less than a second", String::new(), plain.replace("}}", r#","retry_after_ms":20}}"#), "rate_limit", Some(1)),
+            ("the past", String::new(), at(now - 3600), "rate_limit", None),
+            ("a past date", "retry-after: Sun, 06 Nov 1994 08:49:37 GMT\r\n".into(), plain.clone(), "rate_limit", None),
+            ("zero", retry_after(0), plain.clone(), "rate_limit", None),
+            ("31 days", retry_after(31 * DAY), plain.clone(), "rate_limit", Some(31 * DAY)),
+            ("over 31 days", retry_after(31 * DAY + 1), plain.clone(), "rate_limit", None),
+            ("absurd", retry_after(u64::MAX), plain.clone(), "rate_limit", None),
+            ("prose", String::new(), plain.replace("ECHOED", "ECHOED. Limit 500, try again in 20s"), "rate_limit", None),
+            ("quota with Retry-After", retry_after(600), quota.clone(), "billing", None),
+            ("quota with a field", String::new(), at(now + 3600).replace("rate_limit_exceeded", "insufficient_quota"), "billing", None),
+            ("OpenCode, no hint", String::new(), open(""), "billing", None),
+            ("OpenCode, Retry-After", retry_after(3600), open(""), "rate_limit", Some(3600)),
+            ("OpenCode, a field", String::new(), open_at(now + 3600), "rate_limit", Some(3600)),
+            ("OpenCode, the past", String::new(), open_at(now - 3600), "billing", None),
+            ("OpenCode, absurd", retry_after(400 * DAY), open(""), "billing", None),
+            ("OpenCode, prose", String::new(), open("try again in 5 hours"), "billing", None),
+        ] {
+            let before = unix_now_secs();
+            let (_, _, e) = ask_failing_with(429, &headers, &body, false, 0).await;
+            let after = unix_now_secs();
+            assert_eq!((e.status, e.error_kind()), (Some(429), Some(kind)), "{what}");
+            match (e.resets_at(), wait) {
+                // One second of slack: a stated instant is turned into a wait and back, over two clock reads.
+                (Some(got), Some(w)) => assert!((before + w - 1..=after + w + 1).contains(&got), "{what}: {got}"),
+                (got, want) => assert_eq!(got, want, "{what}"),
+            }
+            assert!(!format!("{e} {e:?}").contains("KSECRET"), "{what}: {e:?}");
+        }
+        // Another status keeps its own kind and never has a reset time.
+        let (_, _, e) = ask_failing_with(503, "retry-after: 600\r\n", "", false, 0).await;
+        assert_eq!((e.error_kind(), e.resets_at()), (Some("overloaded"), None));
     }
 
     /// The same names on another status change nothing: the status alone decides.

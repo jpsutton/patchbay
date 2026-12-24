@@ -153,7 +153,7 @@ objc2 = "0.6"
 tower = { version = "0.5", features = ["util"] }
 # ChatGPT fence tests drive the real ChatgptClient against a 127.0.0.1 fixture (pb-20261121-04). Test builds only:
 # never add this feature to [dependencies] (a guard test in chatgpt_fence.rs fails if it appears outside here).
-patchbay-llm = { path = "../crates/patchbay-llm", features = ["test-origin"] }
+patchbay-llm = { path = "../crates/patchbay-llm", features = ["test-origin", "test-debug"] }
 
 [profile.dev.package."*"]
 opt-level = 1

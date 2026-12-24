@@ -593,10 +593,12 @@ fn failure_kind(e: &acp::Error) -> (String, Option<u64>) {
     (kind, resets_at)
 }
 
-/// The text to show for a failed turn. `data` with only an `errorKind` is for `failure_kind`, so the
-/// message stands alone; any other `data` can hold details and is shown with it.
+/// The text to show for a failed turn. `data` with only an `errorKind`, or that and a numeric `resetsAt`,
+/// is for `failure_kind`, so the message stands alone; any other `data` can hold details and is shown with it.
 fn turn_error_text(e: &acp::Error) -> String {
-    let only_kind = e.data.as_ref().and_then(Value::as_object).is_some_and(|d| d.len() == 1 && d.contains_key("errorKind"));
+    let only_kind = e.data.as_ref().and_then(Value::as_object).is_some_and(|d| {
+        d.contains_key("errorKind") && d.iter().all(|(k, v)| k == "errorKind" || (k == "resetsAt" && v.is_number()))
+    });
     if only_kind && !e.message.is_empty() { e.message.clone() } else { e.to_string() }
 }
 
@@ -630,7 +632,14 @@ fn start_turn(ctx: &TurnCtx, msg: UserMessage) -> Result<Delivery> {
                     break false;
                 }
             };
-            match ctx.conn.prompt(req).await {
+            let result = ctx.conn.prompt(req).await;
+            if result.is_err() {
+                // The ACP crate handles each update in a task of its own but wakes this one directly, so an
+                // update read together with the error can still be waiting. Let it go first: a tool call must
+                // be counted before the turn ends, or the re-wake would replay a turn that acted.
+                tokio::task::yield_now().await;
+            }
+            match result {
                 Ok(resp) => {
                     let v = serde_json::to_value(&resp).unwrap_or_default();
                     if v["usage"].is_object() {
@@ -4509,6 +4518,15 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": i, "error": {"code": -32603,
                   "message": "The model or endpoint is unavailable. error response (HTTP 410)", "data": data}})
             continue
+        if t == "limit-after-tool":
+            # One write, so Patchbay reads the call and the failure together.
+            call = {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1",
+                    "update": {"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Run"}}}
+            fail = {"jsonrpc": "2.0", "id": i, "error": {"code": -32603, "message": "limited",
+                    "data": {"errorKind": "rate_limit", "resetsAt": 1794449520}}}
+            with lock:
+                sys.stdout.write(json.dumps(call) + "\n" + json.dumps(fail) + "\n"); sys.stdout.flush()
+            continue
         if t == "usage-limit":
             send({"jsonrpc": "2.0", "id": i, "error": {"code": -32603,
                   "message": "Internal error: You hit your usage limit ACCOUNT-DETAIL-SECRET, try again at 9:52 PM.",
@@ -6536,7 +6554,7 @@ for line in sys.stdin:
             (403, "forbidden"),
             (404, "model_unavailable"),
             (410, "model_unavailable"),
-            (429, "rpc_-32603"),
+            (429, "rate_limit"),
             (503, "overloaded"),
         ] {
             let error = patchbay_llm::Error::from_response(status, None, "", "");
@@ -6549,8 +6567,202 @@ for line in sys.stdin:
             assert_eq!(resets_at, None);
             assert!(!super::is_auth_required(&rpc));
             assert!(!is_retriable_transport(&rpc));
-            assert!(!crate::turn_failure::may_rewake(&crate::turn_failure::Failure { kind, resets_at }, 0));
+            let failure = crate::turn_failure::Failure { kind, resets_at };
+            assert_eq!(crate::turn_failure::may_rewake(&failure, 0), status == 429, "HTTP {status}");
+            assert!(!crate::turn_failure::may_rewake(&failure, 1), "HTTP {status}");
         }
+    }
+
+    /// The two fields Patchbay's own agent sends are read, and are not shown. Anything else in `data`,
+    /// or a reset that is not a number, still is.
+    #[test]
+    fn a_kind_with_a_reset_time_is_read_and_not_shown() {
+        let e = |data: Value| super::acp::Error::new(-32603, "The provider is limiting requests.").data(data);
+        let limit = e(json!({ "errorKind": "rate_limit", "resetsAt": 1_794_449_520u64 }));
+        assert_eq!(failure_kind(&limit), ("rate_limit".to_owned(), Some(1_794_449_520)));
+        for hidden in [json!({ "errorKind": "rate_limit", "resetsAt": 5 }), json!({ "errorKind": "rate_limit" })] {
+            assert_eq!(super::turn_error_text(&e(hidden)), "The provider is limiting requests.");
+        }
+        for shown in [
+            json!({ "errorKind": "rate_limit", "resetsAt": "DETAIL" }),
+            json!({ "errorKind": "rate_limit", "resetsAt": 5, "details": "DETAIL" }),
+            json!({ "errorKind": "rate_limit", "details": "DETAIL" }),
+            json!({ "resetsAt": 5, "DETAIL": 1 }),
+        ] {
+            assert!(super::turn_error_text(&e(shown.clone())).contains("DETAIL"), "{shown}");
+        }
+        assert!(super::turn_error_text(&e(json!({ "resetsAt": 5 }))).contains("resetsAt"));
+    }
+
+    /// How the turn that `events` holds ended, as the delivery log and the re-wake see it.
+    fn ended_turn(events: &Events) -> crate::turn_failure::TurnEnded {
+        let tracker = crate::turn_failure::TurnTracker::default();
+        let events = events.lock().unwrap();
+        events.iter().find_map(|e| tracker.observe("cs", e).ended).expect("a turn that ended")
+    }
+
+    /// A tool call read together with the failure that follows it still counts, or a turn that acted
+    /// would be replayed.
+    #[test]
+    fn a_tool_call_right_before_the_failure_is_counted() {
+        let dir = crate::test_support::TestDir::new("pb", "limittool");
+        let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods"], "") else {
+            eprintln!("skipped: no python");
+            return;
+        };
+        wait_for(&events, "sessionReady", |evs| evs.iter().any(|e| matches!(e, CodeEvent::SessionReady { .. })));
+        send_prompt(&tx, "limit-after-tool");
+        wait_for(&events, "promptDone", |evs| evs.iter().any(prompt_done));
+        let ended = ended_turn(&events);
+        assert_eq!(ended.tool_calls, 1);
+        assert!(!crate::turn_failure::may_rewake(&ended.failure.unwrap(), ended.tool_calls));
+        tx.send(AgentCmd::Shutdown).unwrap();
+        thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Patchbay's own agent against a model server at `base_url`.
+    struct LimitHost {
+        base_url: String,
+        dir: std::path::PathBuf,
+    }
+
+    #[async_trait::async_trait]
+    impl patchbay_agent::Host for LimitHost {
+        fn models(&self) -> Vec<patchbay_agent::ModelInfo> {
+            vec![patchbay_agent::ModelInfo { id: "m".into(), name: "Mock".into(), effort: None }]
+        }
+        async fn model_client(&self, _: &str) -> Result<patchbay_agent::ModelClient, String> {
+            let mut cfg = patchbay_llm::Config::new(patchbay_llm::WireFormat::ChatCompletions, &self.base_url, "m");
+            cfg.max_retries = 0;
+            Ok(patchbay_agent::ModelClient {
+                client: patchbay_llm::Client::new(cfg),
+                system_prefix: Vec::new(),
+                context_window: None,
+                auto_compact_percent: None,
+                auto_compact_cap: None,
+                plan_guarded: false,
+                chatgpt: None,
+                on_unauthorized: None,
+            })
+        }
+        fn data_dir(&self) -> std::path::PathBuf {
+            self.dir.clone()
+        }
+    }
+
+    /// Run one turn of Patchbay's own agent in which the model makes each of `calls` (a tool and its
+    /// input) in a step of its own, then answers the next request with `last`.
+    fn native_turn(calls: &[(&str, Value)], last: &str) -> (crate::turn_failure::TurnEnded, Vec<String>) {
+        use std::io::{Read, Write};
+        let dir = crate::test_support::TestDir::new("pb", "nativelimit");
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://127.0.0.1:{}/v1", listener.local_addr().unwrap().port());
+        let mut replies: Vec<String> = calls
+            .iter()
+            .enumerate()
+            .map(|(n, (name, args))| {
+                let call = json!({ "index": 0, "id": format!("c{n}"), "type": "function", "function": { "name": name, "arguments": args.to_string() } });
+                let body = format!(
+                    "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                    json!({ "choices": [{ "delta": { "tool_calls": [call] }, "finish_reason": null }] }),
+                    json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] }),
+                );
+                format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+            })
+            .collect();
+        replies.push(last.to_owned());
+        let server = std::thread::spawn(move || {
+            for reply in replies {
+                let (mut sock, _) = listener.accept().unwrap();
+                let (mut seen, mut chunk) = (Vec::new(), [0u8; 8192]);
+                loop {
+                    let n = sock.read(&mut chunk).unwrap();
+                    seen.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&seen);
+                    let Some((head, _)) = text.split_once("\r\n\r\n") else { continue };
+                    let len: usize = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok()).unwrap_or(0);
+                    if n == 0 || seen.len() >= head.len() + 4 + len {
+                        break;
+                    }
+                }
+                sock.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let events: Events = Arc::default();
+        let ev = events.clone();
+        let host = Arc::new(LimitHost { base_url, dir: dir.to_path_buf() });
+        let (tx, thread) = super::spawn(SpawnSpec {
+            sink: Arc::new(move |e: Envelope| ev.lock().unwrap().push(e.event)),
+            code_session_id: "cs".into(),
+            agent: "patchbay".into(),
+            launch: crate::code::agents::Launch {
+                program: "patchbay".into(),
+                args: Vec::new(),
+                env: Vec::new(),
+                env_remove: Vec::new(),
+                ext: Default::default(),
+                session_meta: json!({}),
+                initial_model: None,
+                login_hint: "",
+                approvals: Default::default(),
+                native: Some(Arc::new(move |r, w| Box::pin(patchbay_agent::serve(host.clone(), r, w)))),
+                scrub_git_env: false,
+                launched_as_worker: false,
+            },
+            cwd: dir.to_path_buf(),
+            data_dir: dir.to_path_buf(),
+            resume: None,
+            pending: Arc::default(),
+            questions: Arc::default(),
+            on_session: Box::new(|_| {}),
+            auto_approve: Arc::new(|_, _| Some(("allow".into(), "test".into()))),
+            permission_mode: Arc::new(|| None),
+            unattended: Arc::new(|| false),
+            mcp: Box::new(|_| (Vec::new(), Vec::new())),
+            process_group: Arc::default(),
+            group_stop_failed: Arc::default(),
+            stop_requested: Arc::default(),
+        });
+        wait_for(&events, "sessionReady", |evs| evs.iter().any(|e| matches!(e, CodeEvent::SessionReady { .. })));
+        send_prompt(&tx, "go");
+        wait_for(&events, "promptDone", |evs| evs.iter().any(prompt_done));
+        tx.send(AgentCmd::Shutdown).unwrap();
+        thread.join().unwrap();
+        server.join().unwrap();
+        let shown = events.lock().unwrap().iter().filter_map(|e| if let CodeEvent::Error { message } = e { Some(message.clone()) } else { None }).collect();
+        (ended_turn(&events), shown)
+    }
+
+    /// The whole way from a provider's 429 to the re-wake decision, through Patchbay's own agent: only a
+    /// limit, and only in a turn that made no tool call, whatever became of the call.
+    #[test]
+    fn a_native_turn_that_hit_a_limit_is_rewakeable_only_if_it_made_no_tool_call() {
+        let _flag = patchbay_llm::errbody::testing::debug_flag(false);
+        let reply = |code: &str| {
+            let body = format!(r#"{{"error":{{"message":"KSECRET-ECHOED","code":"{code}"}}}}"#);
+            format!("HTTP/1.1 429 Too Many Requests\r\nretry-after: 600\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+        };
+        let limit = reply("rate_limit_exceeded");
+        let write = ("Write", json!({ "file_path": "out.txt", "content": "x" }));
+        let shell = ("Bash", json!({ "command": "true", "description": "x" }));
+        let refused = ("NoSuchTool", json!({}));
+        for (calls, count) in [(vec![], 0), (vec![write.clone()], 1), (vec![shell], 1), (vec![refused.clone()], 1), (vec![write, refused], 2)] {
+            let (ended, shown) = native_turn(&calls, &limit);
+            let failure = ended.failure.expect("the turn failed");
+            let now = chrono::Utc::now().timestamp() as u64;
+            assert_eq!((failure.kind.as_str(), ended.tool_calls), ("rate_limit", count), "{calls:?}");
+            assert!(failure.resets_at.is_some_and(|t| t > now && t <= now + 601), "{failure:?}");
+            assert_eq!(crate::turn_failure::may_rewake(&failure, ended.tool_calls), count == 0, "{calls:?}");
+            assert_eq!(shown.len(), 1, "{shown:?}");
+            assert!(shown[0].ends_with("(HTTP 429)") && !shown[0].contains("resetsAt") && !shown[0].contains("KSECRET"), "{shown:?}");
+        }
+        // A spent quota is never re-woken, even with a wait and no tool call.
+        let (ended, _) = native_turn(&[], &reply("insufficient_quota"));
+        let failure = ended.failure.expect("the turn failed");
+        assert_eq!((failure.kind.as_str(), failure.resets_at, ended.tool_calls), ("billing", None, 0));
+        assert!(!crate::turn_failure::may_rewake(&failure, 0));
     }
 
     #[test]
