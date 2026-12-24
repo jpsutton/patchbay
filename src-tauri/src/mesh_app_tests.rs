@@ -11461,3 +11461,255 @@ async fn send_file_refuses_a_live_database() {
     assert!(e.contains("is a database Patchbay has open"), "{e}");
     assert_eq!(send("notes.txt").await.unwrap()["bytes"], 5);
 }
+
+// ---------------- pb-20261224-42: what can hold a call between two computers ----------------
+
+/// Counts the sync batches this computer applied and records how many that were when each call reached the app.
+/// Every batch costs it `per_batch`, as on a computer with a slow disk. `slow` answers after 2 s, all else at once.
+#[derive(Clone, Default)]
+struct HeldHost {
+    per_batch: Arc<Mutex<Duration>>,
+    batches: Arc<std::sync::atomic::AtomicUsize>,
+    /// (tag, batches applied by then).
+    seen: Arc<Mutex<Vec<(String, usize)>>>,
+}
+
+#[async_trait::async_trait]
+impl mesh::node::RpcHandler for HeldHost {
+    async fn call(&self, _from: String, method: String, p: Value) -> anyhow::Result<Value> {
+        self.seen.lock().unwrap().push((p["tag"].as_str().unwrap_or(&method).to_owned(), self.applied()));
+        if method == "slow" {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        Ok(Value::Null)
+    }
+    fn synced(&self, _applied: &mesh::sync::Applied) {
+        let cost = *self.per_batch.lock().unwrap();
+        std::thread::sleep(cost);
+        self.batches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl HeldHost {
+    fn on(n: &Node) -> HeldHost {
+        let h = HeldHost::default();
+        n.state.mesh.set_handler(Arc::new(h.clone()));
+        h
+    }
+    fn cost(&self, ms: u64) {
+        *self.per_batch.lock().unwrap() = Duration::from_millis(ms);
+    }
+    fn applied(&self) -> usize {
+        self.batches.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// How many batches had been applied when the call `tag` was handled.
+    fn seen(&self, tag: &str) -> Option<usize> {
+        self.seen.lock().unwrap().iter().find(|(t, _)| t == tag).map(|(_, n)| *n)
+    }
+}
+
+/// Two computers linked directly, with nothing left to sync.
+async fn held_pair(tag: &str) -> (Node, Node, HeldHost) {
+    let (a, b) = (node(&format!("alpha-{tag}")), node(&format!("bravo-{tag}")));
+    link(&a, &b).await;
+    until("both connected", 20, || {
+        a.state.mesh.connected_directly(b.state.mesh.node_id()) && b.state.mesh.connected_directly(a.state.mesh.node_id())
+    })
+    .await;
+    let host = HeldHost::on(&b);
+    let first = a.state.db.create_conversation(None).unwrap().id;
+    until("the link syncs", 10, || b.state.db.get_conversation(&first).unwrap().is_some()).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    (a, b, host)
+}
+
+fn title_on(n: &Node, id: &str) -> Option<String> {
+    n.state.db.get_conversation(id).unwrap().map(|c| c.title)
+}
+
+async fn held_call(from: &Node, to: &Node, method: &str, tag: &str, wait: Duration) -> anyhow::Result<Value> {
+    from.state.mesh.rpc_within(to.state.mesh.node_id(), method, json!({ "tag": tag }), wait).await
+}
+
+/// `from` changes a chat's title for `run`, while `to` needs 400 ms for every batch. Returns how many batches `to`
+/// applied between a call being sent at the end and it being handled.
+async fn batches_ahead_of_a_call(from: &Node, to: &Node, host: &HeldHost, run: Duration) -> usize {
+    let id = from.state.db.create_conversation(None).unwrap().id;
+    host.cost(400);
+    let t0 = std::time::Instant::now();
+    let mut title = String::new();
+    while t0.elapsed() < run {
+        title = format!("title {}", t0.elapsed().as_millis());
+        from.state.db.update_conversation(&id, Some(&title), None, None).unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let at_send = host.applied();
+    held_call(from, to, "probe", "last", Duration::from_secs(30)).await.unwrap();
+    let ahead = host.seen("last").unwrap() - at_send;
+    host.cost(0);
+    until("the last title arrives", 20, || title_on(to, &id).as_deref() == Some(title.as_str())).await;
+    ahead
+}
+
+/// Changes made faster than the other computer applies them do not collect in front of a call: one batch is on its
+/// way at a time (one more may leave as the first ends). Before, 1.5 s of changes put six or more there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_call_waits_behind_one_sync_batch_not_a_queue_of_them() {
+    let (a, b, host) = held_pair("backlog").await;
+    let ahead = batches_ahead_of_a_call(&a, &b, &host, Duration::from_millis(1500)).await;
+    println!("PROBE backlog: batches_ahead={ahead}");
+    assert!(ahead <= 3, "{ahead} batches were applied before the call");
+}
+
+/// The same between two computers that reach each other only through a third.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "takes about 12 s: three computers link up first"]
+async fn a_call_over_a_relayed_link_waits_behind_few_sync_batches() {
+    let (a, b, c) = (node("alpha-relay"), node("bravo-relay"), node("charlie-relay"));
+    link(&a, &b).await;
+    let (an, cn) = (a.state.mesh.node_id().to_owned(), c.state.mesh.node_id().to_owned());
+    a.state.mesh.block_direct(&cn);
+    c.state.mesh.block_direct(&an);
+    c.state.mesh.start();
+    until("C's listener", 5, || c.state.mesh.bound_port().is_some()).await;
+    c.state.mesh.join(&format!("127.0.0.1:{}", b.state.mesh.bound_port().unwrap()), PASS, "c").unwrap();
+    until("join request", 10, || !b.state.mesh.status()["pending"].as_array().unwrap().is_empty()).await;
+    b.state.mesh.approve(&cn).await.unwrap();
+    until("A and C meet through B", 20, || a.state.mesh.connected(&cn) && c.state.mesh.connected(&an)).await;
+    assert!(!a.state.mesh.connected_directly(&cn), "the link is relayed");
+    let host = HeldHost::on(&c);
+    let ahead = batches_ahead_of_a_call(&a, &c, &host, Duration::from_millis(2000)).await;
+    println!("PROBE relayed: batches_ahead={ahead}");
+    // C has two links that bring it changes: A's through B, and B's own.
+    assert!(ahead <= 4, "{ahead} batches were applied before the call");
+}
+
+/// Changes made while a batch is on its way go out together in the next one, and none is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn changes_made_while_a_batch_is_on_its_way_all_arrive_in_the_next() {
+    let (a, b, host) = held_pair("merge").await;
+    let ids: Vec<String> = (0..4).map(|_| a.state.db.create_conversation(None).unwrap().id).collect();
+    until("the chats arrive", 10, || ids.iter().all(|i| title_on(&b, i).is_some())).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let before = host.applied();
+    host.cost(800);
+    a.state.db.update_conversation(&ids[0], Some("first"), None, None).unwrap();
+    until("the first batch is being applied", 5, || title_on(&b, &ids[0]).as_deref() == Some("first")).await;
+    // Each far enough from the last that the watcher sees it as a change of its own.
+    for id in &ids[1..] {
+        a.state.db.update_conversation(id, Some("held"), None, None).unwrap();
+        tokio::time::sleep(Duration::from_millis(170)).await;
+    }
+    host.cost(0);
+    until("the rest arrives", 10, || ids[1..].iter().all(|i| title_on(&b, i).as_deref() == Some("held"))).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let batches = host.applied() - before;
+    println!("PROBE merge: batches={batches}");
+    assert_eq!(batches, 2, "one batch for the first change, one for the three made meanwhile");
+}
+
+/// A first sync of several batches arrives whole, with a change made while it runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_first_sync_of_many_batches_arrives_whole() {
+    let (a, b) = (node("alpha-full"), node("bravo-full"));
+    let ids: Vec<String> = (0..700).map(|_| a.state.db.create_conversation(None).unwrap().id).collect();
+    let host = HeldHost::on(&b);
+    host.cost(50);
+    link(&a, &b).await;
+    until("the first chats arrive", 10, || ids.iter().any(|i| title_on(&b, i).is_some())).await;
+    a.state.db.update_conversation(&ids[699], Some("changed meanwhile"), None, None).unwrap();
+    until("every chat arrives", 30, || ids.iter().all(|i| title_on(&b, i).is_some())).await;
+    until("the change arrives", 10, || title_on(&b, &ids[699]).as_deref() == Some("changed meanwhile")).await;
+    println!("PROBE full: batches={}", host.applied());
+    assert!(host.applied() >= 3, "it took several batches: {}", host.applied());
+}
+
+/// B answers no Ping, or each with the Pong of another: the next batch waits `SYNC_ACK_WAIT` (1 s in tests), then goes.
+async fn sync_goes_on_without_the_right_pong(tag: &str, wrong: bool) {
+    let (a, b, _host) = held_pair(tag).await;
+    let id = a.state.db.create_conversation(None).unwrap().id;
+    until("the chat arrives", 5, || title_on(&b, &id).is_some()).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    b.state.mesh.break_pongs_for_test(wrong);
+    a.state.db.update_conversation(&id, Some("one"), None, None).unwrap();
+    until("the first change arrives", 5, || title_on(&b, &id).as_deref() == Some("one")).await;
+    let t0 = std::time::Instant::now();
+    a.state.db.update_conversation(&id, Some("two"), None, None).unwrap();
+    until("the second change arrives", 10, || title_on(&b, &id).as_deref() == Some("two")).await;
+    println!("PROBE {tag}: second_change_after={:?}", t0.elapsed());
+    assert!(t0.elapsed() > Duration::from_millis(600), "it waited for the answer: {:?}", t0.elapsed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_that_never_answers_a_ping_does_not_stop_sync() {
+    sync_goes_on_without_the_right_pong("nopong", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pong_for_another_ping_does_not_release_the_next_batch() {
+    sync_goes_on_without_the_right_pong("wrongpong", true).await;
+}
+
+/// A computer that leaves while a batch is on its way still tells the others: what waited goes out before the
+/// link closes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn leaving_while_a_batch_is_on_its_way_still_reaches_the_peer() {
+    let (a, b, host) = held_pair("leave").await;
+    let id = a.state.db.create_conversation(None).unwrap().id;
+    host.cost(900);
+    until("the batch is being applied", 5, || title_on(&b, &id).is_some()).await;
+    a.state.mesh.leave().await.unwrap();
+    host.cost(0);
+    let an = a.state.mesh.node_id().to_owned();
+    until("B learns that A left", 5, || members::get(&b.state.db, &an).unwrap().is_some_and(|m| m.has_left())).await;
+}
+
+/// When a link ends, a call waiting for its answer fails at once, and a message's error says it may still arrive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_fails_at_once_when_its_link_ends() {
+    let (a, b, host) = held_pair("linkends").await;
+    let sent = std::time::Instant::now();
+    let (told, _) = tokio::join!(held_call(&a, &b, "slow", "cut", Duration::from_secs(20)), async {
+        until("the call runs on B", 5, || host.seen("cut").is_some()).await;
+        b.state.mesh.stop();
+    });
+    let text = format!("{:#}", explain_late_message(told.unwrap_err()));
+    println!("PROBE linkends: after={:?} told={text}", sent.elapsed());
+    assert!(text.ends_with("disconnected before it answered. The message may still arrive: check for a reply before sending it again"), "{text}");
+    assert!(sent.elapsed() < Duration::from_secs(10), "{:?}", sent.elapsed());
+}
+
+/// A message whose answer is late may still be delivered, and its error says so; an error that means it was
+/// never sent is passed on as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_without_an_answer_says_it_may_still_arrive() {
+    let (a, b, host) = held_pair("latetext").await;
+    let late = held_call(&a, &b, "slow", "late", Duration::from_millis(300)).await.unwrap_err();
+    let text = format!("{:#}", explain_late_message(late));
+    assert!(text.ends_with("did not answer in time. The message may still arrive: check for a reply before sending it again"), "{text}");
+    assert!(host.seen("late").is_some(), "the call did run on B");
+    let offline = a.state.mesh.rpc("nobody", "probe", Value::Null).await.unwrap_err();
+    let before = format!("{offline:#}");
+    assert_eq!(format!("{:#}", explain_late_message(offline)), before);
+}
+
+/// A slow batch and a call that waited behind it are logged once each, by type and numbers alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_slow_batch_and_a_held_call_are_logged_once_without_names() {
+    let (a, b, host) = held_pair("slowlog").await;
+    host.cost(800);
+    for round in ["one", "two"] {
+        let id = a.state.db.create_conversation(None).unwrap().id;
+        a.state.db.update_conversation(&id, Some("private title"), None, None).unwrap();
+        until("the batch is being applied", 5, || title_on(&b, &id).is_some()).await;
+        held_call(&a, &b, "probe", round, Duration::from_secs(10)).await.unwrap();
+    }
+    let log = std::fs::read_to_string(b.dir.join("logs").join("agent-messaging-mcp.log")).unwrap();
+    println!("PROBE slowlog: {log}");
+    let lines: Vec<&str> = log.lines().filter(|l| l.contains("event=mesh_slow")).collect();
+    assert_eq!(lines.len(), 2, "one line of each kind in a minute: {log}");
+    assert!(lines.iter().any(|l| l.contains("what=apply type=sync_ops ms=") && l.contains(" queued=")), "{log}");
+    assert!(lines.iter().any(|l| l.contains("what=wait type=")), "{log}");
+    let private = ["private title", "alpha", "bravo", "127.0.0.1", a.state.mesh.node_id(), b.state.mesh.node_id()];
+    assert!(private.iter().all(|p| !log.contains(p)), "{log}");
+}
