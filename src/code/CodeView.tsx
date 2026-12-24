@@ -451,7 +451,7 @@ function Thought({ text }: { text: string }) {
         Thinking
       </button>
       {open && (
-        <div className="mt-2 whitespace-pre-wrap border-l-2 border-line pl-3 leading-relaxed text-muted">{text}</div>
+        <div className="mt-2 whitespace-pre-wrap [overflow-wrap:anywhere] border-l-2 border-line pl-3 leading-relaxed text-muted">{text}</div>
       )}
     </div>
   );
@@ -475,7 +475,7 @@ function HarnessEntry({ text }: { text: string }) {
         <span className="truncate font-mono">{tags.join(", ")}</span>
       </button>
       {open && (
-        <div className="mt-1 max-h-80 overflow-auto whitespace-pre-wrap border-l-2 border-line pl-3 font-mono leading-relaxed text-faint">
+        <div className="mt-1 max-h-80 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere] border-l-2 border-line pl-3 font-mono leading-relaxed text-faint">
           {text}
         </div>
       )}
@@ -561,7 +561,7 @@ function UserEntry({
       )}
       {body && (
         <div
-          className={`max-w-[82%] whitespace-pre-wrap rounded-[16px_16px_4px_16px] border px-3.5 py-2.5 leading-6 ${
+          className={`max-w-[82%] whitespace-pre-wrap [overflow-wrap:anywhere] rounded-[16px_16px_4px_16px] border px-3.5 py-2.5 leading-6 ${
             fromAgent ? "border-accent/35 bg-accent/[0.04]" : fromScheduled ? "border-warn/35 bg-warn/[0.04]" : "border-line bg-panel-2"
           }`}
           data-origin={fromAgent ? "agent" : fromScheduled ? "scheduled" : undefined}

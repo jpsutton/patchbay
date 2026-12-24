@@ -619,8 +619,10 @@ function SidebarList() {
   return (
     <div className="relative min-h-0 min-w-0 flex-1">
       <ScrollFade show={!atTop} />
+      {/* `relative`: contains the rows' absolutely positioned `sr-only` labels, which otherwise
+          escape the scroller and make the whole page scroll. */}
       <div
-        className={`flex h-full min-w-0 flex-col overflow-x-hidden overflow-y-auto pb-2 ${atTop ? "" : "fade-top"}`}
+        className={`relative flex h-full min-w-0 flex-col overflow-x-hidden overflow-y-auto pb-2 ${atTop ? "" : "fade-top"}`}
         onScroll={(e) => {
           // `overflow-x: hidden` still leaves the scroller scrollable horizontally: a wheel/trackpad
           // swipe, a focused child, or a programmatic scroll can set scrollLeft and shift the whole
