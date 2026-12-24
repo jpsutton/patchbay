@@ -273,7 +273,7 @@ export function ToolCallBody({ tc, withImages = true }: { tc: AcpToolCall; withI
         </div>
       )}
       {tc.terminalOutput && (
-        <pre className="max-h-72 overflow-auto whitespace-pre-wrap rounded-lg border border-line bg-bg px-3 py-2 font-mono text-[12.5px] leading-5">
+        <pre className="max-h-72 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere] rounded-lg border border-line bg-bg px-3 py-2 font-mono text-[12.5px] leading-5">
           {tc.terminalOutput.trimEnd()}
         </pre>
       )}
@@ -281,12 +281,12 @@ export function ToolCallBody({ tc, withImages = true }: { tc: AcpToolCall; withI
         <div className="font-mono text-[12px] text-danger">exit code {tc.terminalExit.exitCode}</div>
       )}
       {(texts.length > 0 || output) && (
-        <pre className="max-h-72 overflow-auto whitespace-pre-wrap rounded-lg border border-line bg-bg px-3 py-2 font-mono text-[12.5px] leading-5">
+        <pre className="max-h-72 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere] rounded-lg border border-line bg-bg px-3 py-2 font-mono text-[12.5px] leading-5">
           {texts.length > 0 ? texts.join("\n") : output}
         </pre>
       )}
       {!cmd && !jobId && diffs.length === 0 && texts.length === 0 && images.length === 0 && terminals.length === 0 && !output && tc.rawInput != null && (
-        <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded-lg border border-line bg-bg px-3 py-2 font-mono text-[12.5px] leading-5 text-muted">
+        <pre className="max-h-48 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere] rounded-lg border border-line bg-bg px-3 py-2 font-mono text-[12.5px] leading-5 text-muted">
           {JSON.stringify(tc.rawInput, null, 2)}
         </pre>
       )}
