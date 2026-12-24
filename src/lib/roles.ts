@@ -1,4 +1,27 @@
-import type { AgentId, CodeSession, LibraryRole, Model } from "./ipc";
+import type { AgentId, CodeSession, LibraryRole, MeshStatus, Model, RoleChoice } from "./ipc";
+
+/** Whether this phone has full access. Only an explicit yes counts: unknown or missing is no. The host decides; this only hides. */
+export function phoneHasFullAccess(mesh: Pick<MeshStatus, "fullAccess"> | null | undefined): boolean {
+  return mesh?.fullAccess === true;
+}
+
+/**
+ * Whether a session's menu offers "Set role…". On a computer: its own sessions. On a phone: full access,
+ * and a session on the computer it is connected to. Never an archived session or a team seat (the team sets that role).
+ */
+export function offersSetRole(o: {
+  phone: boolean;
+  desktop: boolean;
+  local: boolean;
+  archived: boolean;
+  teamRole?: string;
+  hostNode?: string | null;
+  mesh: Pick<MeshStatus, "fullAccess" | "gateway"> | null;
+}): boolean {
+  if (o.archived || o.teamRole) return false;
+  if (!o.phone) return o.desktop && o.local;
+  return phoneHasFullAccess(o.mesh) && !!o.mesh?.gateway && o.hostNode === o.mesh.gateway;
+}
 
 /** Sessions a takeover role may replace: the user's own, running (not archived), never the new session itself. */
 export function takeoverCandidates(sessions: CodeSession[], selfId?: string): CodeSession[] {
@@ -69,7 +92,7 @@ export function restartBody(role: LibraryRole): string {
 export function effectiveAgent(
   touched: boolean,
   chosen: AgentId | null,
-  role: LibraryRole | undefined,
+  role: RoleChoice | undefined,
   usable: AgentId[],
   fallback: AgentId | null,
 ): AgentId | null {
@@ -84,7 +107,7 @@ export function effectiveAgent(
 export function effectiveModel(
   touched: boolean,
   chosen: string | null,
-  role: LibraryRole | undefined,
+  role: RoleChoice | undefined,
   fallback: string | null,
 ): string | null {
   if (touched) return chosen;

@@ -377,6 +377,18 @@ impl Remote {
         Ok(self.client.rpc("remote.code", json!({ "method": method, "params": params })).await?)
     }
 
+    /// A role request. A computer from before phones could set roles does not know it: say that plainly.
+    async fn roles(&self, method: &str, params: Value) -> CmdResult<Value> {
+        self.client.rpc(method, params).await.map_err(|e| {
+            let text = format!("{e:#}");
+            CmdError(if text.contains(&format!("unknown request {method}")) {
+                "Update Patchbay on the computer this phone is connected to. Its version can't set roles from a phone.".into()
+            } else {
+                text
+            })
+        })
+    }
+
     async fn upload(&self, name: &str, bytes: &[u8]) -> CmdResult<Value> {
         let id = hex::encode(rand::random::<[u8; 16]>());
         let b64 = base64::engine::general_purpose::STANDARD;
@@ -637,6 +649,26 @@ async fn remote_create_code_session(
     r.forget_index();
     let p = json!({ "host": host, "cwd": cwd, "modelRef": model_ref, "agent": agent });
     Ok(r.client.rpc("remote.create_code_session", p).await?)
+}
+
+/// The role library, without the role texts.
+#[tauri::command]
+async fn list_library_roles(r: Shared<'_>) -> CmdResult<Value> {
+    r.roles("remote.list_library_roles", Value::Null).await
+}
+
+#[tauri::command]
+async fn set_session_role(r: Shared<'_>, id: String, role_id: Option<String>) -> CmdResult<()> {
+    r.forget_index();
+    r.roles("remote.set_session_role", json!({ "id": id, "roleId": role_id })).await?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn apply_session_role(r: Shared<'_>, id: String, role_id: String, takes_over: Option<String>) -> CmdResult<()> {
+    r.forget_index();
+    r.roles("remote.apply_session_role", json!({ "id": id, "roleId": role_id, "takesOver": takes_over })).await?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -1210,6 +1242,9 @@ pub fn run() {
             remote_new_session_options,
             remote_list_dirs,
             remote_create_code_session,
+            list_library_roles,
+            set_session_role,
+            apply_session_role,
             update_conversation,
             delete_conversation,
             list_messages,

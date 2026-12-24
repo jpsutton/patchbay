@@ -9617,6 +9617,10 @@ async fn restart_with_role_routes_a_team_member_to_the_team_path() {
     teams::team_attach(&a.state, team.id.clone(), coord.id.clone(), "coordinator".into()).await.unwrap();
     let err = roles_restart(&a, &coord.id).await.unwrap_err();
     assert!(err.contains("team seat"), "{err}");
+    // Nor does a phone change a seat's role (its menu can't tell which sessions hold one).
+    let set = crate::roles::set_session_role_for_phone(&a.state, coord.id.clone(), None).await.unwrap_err();
+    let apply = crate::roles::apply_session_role_for_phone(&a.state, "p", coord.id.clone(), role.id.clone(), None).await.unwrap_err();
+    assert!(set.to_string().contains("team seat") && apply.to_string().contains("team seat"), "{set} / {apply}");
     assert!(a.state.db.get_code_session(&coord.id).unwrap().unwrap().archived_at.is_none());
 }
 
@@ -9678,6 +9682,119 @@ async fn apply_session_role_refuses_a_mid_turn_or_already_prompted_session() {
     // A Sent prompt also marks the turn busy; once it ends, the marker alone must still refuse.
     a.state.code.set_busy(&fresh, false);
     assert!(apply(fresh.clone()).await.unwrap_err().contains("already has messages"));
+}
+
+/// A phone with full access lists the roles (without their texts), sets and applies one, and can do no more: the
+/// library is not edited, a team's and another computer's sessions keep their roles, and a limited phone, an
+/// observer and a device whose access is unknown are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_full_phone_lists_sets_and_applies_roles() {
+    let a = node("alpha-role-phone");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let role = a.state.db.save_library_role(None, "Plain", "secret role text", false, Some("grok"), Some("pb-m1")).unwrap();
+    let mk = || a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap().id;
+    let role_of = |id: &str| a.state.db.get_code_session(id).unwrap().unwrap().role_id;
+    let full = online_remote(&a, "full").await;
+    assert_eq!(full.client.status()["fullAccess"], true);
+
+    let list = full.client.rpc("remote.list_library_roles", Value::Null).await.unwrap();
+    assert_eq!(list, json!([{ "id": role.id, "name": "Plain", "takeover": false, "agent": "grok", "modelRef": "pb-m1" }]));
+
+    let sid = mk();
+    let set = |r: Value| json!({ "id": sid, "roleId": r });
+    full.client.rpc("remote.set_session_role", set(json!(role.id))).await.unwrap();
+    assert_eq!(role_of(&sid).as_deref(), Some(role.id.as_str()));
+    refused(full.client.rpc("remote.set_session_role", set(json!("gone"))).await, "no longer exists");
+    refused(full.client.rpc("remote.set_session_role", set(json!(7))).await, "must be text");
+    assert_eq!(role_of(&sid).as_deref(), Some(role.id.as_str()), "a refused call changes nothing");
+    full.client.rpc("remote.set_session_role", set(Value::Null)).await.unwrap();
+    assert!(role_of(&sid).is_none());
+
+    // Applied: label and first message, and the session's agent, model and approval mode stay as they were.
+    let fresh = mk();
+    crate::teams::start_agent(&a.state, &fresh).await.unwrap();
+    let before = a.state.db.get_code_session(&fresh).unwrap().unwrap();
+    full.client.rpc("remote.apply_session_role", json!({ "id": fresh, "roleId": role.id })).await.unwrap();
+    assert_eq!(role_prompt_for(&fresh).as_deref(), Some("secret role text"));
+    let after = a.state.db.get_code_session(&fresh).unwrap().unwrap();
+    assert_eq!(after.role_id.as_deref(), Some(role.id.as_str()));
+    assert_eq!((before.agent, before.model_ref, before.permission_mode), (after.agent, after.model_ref, after.permission_mode));
+
+    // A session another computer runs is refused by name of the computer.
+    let far = mk();
+    a.state.db.with_conn(|c| c.execute("UPDATE code_sessions SET host_node = 'someone-else' WHERE id = ?1", [&far])).unwrap();
+    refused(full.client.rpc("remote.set_session_role", json!({ "id": far, "roleId": role.id })).await, "set its role there");
+
+    // The library is not a phone's to edit.
+    let edit = json!({ "id": role.id, "name": "x", "prompt": "x", "takeover": false });
+    for m in ["remote.save_library_role", "remote.delete_library_role", "save_library_role", "delete_library_role"] {
+        assert!(full.client.rpc(m, edit.clone()).await.is_err(), "{m}");
+        assert!(full.client.rpc("remote.code", json!({ "method": m, "params": edit })).await.is_err(), "{m} wrapped");
+    }
+    assert_eq!(a.state.db.get_library_role(&role.id).unwrap().unwrap().prompt, "secret role text");
+
+    // Unknown access: a device with no record, and one whose record no longer verifies here.
+    let calls = |id: &str| {
+        [
+            ("remote.list_library_roles", Value::Null),
+            ("remote.set_session_role", json!({ "id": id, "roleId": role.id })),
+            ("remote.apply_session_role", json!({ "id": id, "roleId": role.id })),
+        ]
+    };
+    let target = mk();
+    for (m, p) in calls(&target) {
+        assert!(gw(&a, "ghost", m, p).await.is_err(), "{m} from an unknown device");
+    }
+    let fid = full.client.node_id();
+    a.state.db.with_conn(|c| c.execute("UPDATE mesh_members SET scope = 'everything' WHERE node_id = ?1", [&fid])).unwrap();
+    for (m, p) in calls(&target) {
+        assert!(gw(&a, &fid, m, p).await.is_err(), "{m} with an unreadable access level");
+    }
+
+    // Limited phones, and an observer.
+    for scope in ["own", "read"] {
+        let (p, pid) = scoped_phone(&a, scope, scope).await;
+        assert_eq!(p.client.status()["fullAccess"], false, "{scope}");
+        a.state.db.set_code_session_owner(&target, &crate::gateway::owner_key(&pid)).unwrap();
+        for (m, params) in calls(&target) {
+            refused(p.client.rpc(m, params).await, "isn't available");
+        }
+    }
+    let watcher = phone();
+    join_observer(&a, &watcher, "watcher").await;
+    a.state.mesh.approve(&watcher.client.node_id()).await.unwrap();
+    until("observer online", 10, || watcher.client.status()["phase"] == "online").await;
+    assert_eq!(watcher.client.status()["fullAccess"], false);
+    for (m, params) in calls(&target) {
+        refused(watcher.client.rpc(m, params).await, "observer");
+    }
+    assert!(role_of(&target).is_none() && role_prompt_for(&target).is_none(), "no refused call left a trace");
+}
+
+/// A role a phone applies is sent as that phone's own message, so a session on another computer is held to that
+/// computer's record of the phone, exactly like a message typed on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_applied_from_a_phone_is_judged_by_the_sessions_host_as_the_phones() {
+    let (a, b) = (node("alpha-role-far"), node("bravo-role-far"));
+    link(&a, &b).await;
+    let full = online_remote(&a, "full-far").await;
+    let pid = full.client.node_id();
+    until("B holds the phone's record", 10, || members::get(&b.state.db, &pid).unwrap().is_some()).await;
+    let role = a.state.db.save_library_role(None, "Plain", "plain text", false, None, None).unwrap();
+    let mk = || b.state.db.create_code_session(&b.dir.to_string_lossy(), None, "grok", "default").unwrap().id;
+    let apply = |id: String| full.client.rpc("remote.apply_session_role", json!({ "id": id, "roleId": role.id }));
+
+    let ok = mk();
+    crate::teams::start_agent(&b.state, &ok).await.unwrap();
+    apply(ok).await.unwrap();
+
+    b.state.mesh.replace_record_here_only_for_test(&pid, Some("own"));
+    let theirs = mk();
+    crate::teams::start_agent(&b.state, &theirs).await.unwrap();
+    let e = format!("{:#}", apply(theirs).await.unwrap_err());
+    assert!(e.contains("isn't yours"), "{e}");
 }
 
 /// New Session: the role text is the first message; a takeover role adds a Patchbay-only block naming the

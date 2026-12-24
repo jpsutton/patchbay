@@ -44,6 +44,16 @@ const CODE_METHODS: &[&str] = &[
     "code.image",
     "code.auto_title",
 ];
+/// Commands no phone may send, whatever its access: the role library is edited, and a session restarted
+/// from its role, on a computer.
+const COMPUTER_ONLY: &[&str] = &["save_library_role", "delete_library_role", "restart_session_with_role"];
+
+/// Whether a call names one of [`COMPUTER_ONLY`], directly, with a prefix, or inside `remote.code`.
+fn is_computer_only(method: &str, params: &Value) -> bool {
+    let m = if method == "remote.code" { params["method"].as_str().unwrap_or_default() } else { method };
+    COMPUTER_ONLY.contains(&m.rsplit('.').next().unwrap_or(m))
+}
+
 /// Everything an observer (read-only phone) may call: what Central v1 needs. Any other method,
 /// including one added later, is refused until it is listed here. `remote.subscribe` is further
 /// limited to the index topic (see [`observer_allows`]).
@@ -96,6 +106,9 @@ fn conversation_target<'a>(method: &str, params: &'a Value) -> Option<&'a str> {
 /// scope but `all`. Ownership reads the `owner_member` the creator stored; a row that is missing
 /// (not synced here yet) or has no owner is refused.
 pub(crate) fn scope_allows(db: &crate::db::Db, from: &str, scope: &Scope, method: &str, params: &Value) -> Result<()> {
+    if is_computer_only(method, params) {
+        bail!("roles are edited on a computer, not from a phone");
+    }
     if *scope == Scope::All {
         return Ok(());
     }
@@ -547,6 +560,29 @@ pub(crate) async fn call(state: &AppState, from: &str, method: &str, p: &Value) 
                 crate::archive_code_session_for(state, &id, archived, Some(from)).await?;
             }
             state.session_status.notify_changed();
+            Value::Null
+        }
+        // The role library, for a phone with full access only (class `Privileged`). Without the role texts:
+        // the phone picks by name, and this computer sends the text.
+        "remote.list_library_roles" => {
+            let roles = db.list_library_roles()?;
+            json!(roles
+                .iter()
+                .map(|r| json!({ "id": r.id, "name": r.name, "takeover": r.takeover, "agent": r.agent, "modelRef": r.model_ref }))
+                .collect::<Vec<_>>())
+        }
+        "remote.set_session_role" => {
+            let role_id = match &p["roleId"] {
+                Value::Null => None,
+                Value::String(r) => Some(r.clone()),
+                _ => bail!("roleId must be text"),
+            };
+            crate::roles::set_session_role_for_phone(state, s("id")?, role_id).await?;
+            Value::Null
+        }
+        "remote.apply_session_role" => {
+            let takes_over = p["takesOver"].as_str().map(str::to_owned);
+            crate::roles::apply_session_role_for_phone(state, from, s("id")?, s("roleId")?, takes_over).await?;
             Value::Null
         }
         // Starting a Code session on a chosen computer.
@@ -1030,7 +1066,7 @@ fn phone_code_method(method: &str) -> Option<String> {
 }
 
 /// Run a Code command here when this node hosts the session, else pass it to the host.
-async fn forward_code(state: &AppState, from: &str, p: &Value) -> Result<Value> {
+pub(crate) async fn forward_code(state: &AppState, from: &str, p: &Value) -> Result<Value> {
     let method = p["method"].as_str().ok_or_else(|| anyhow!("missing method"))?;
     if let Some(why) = phone_code_method(method) {
         bail!("{why}");
@@ -1292,11 +1328,11 @@ mod observer_tests {
         assert!(scope_allows(&db, "p", &scope, "remote.create_code_session", &json!({ "host": me })).is_err(), "no folder named");
         assert!(scope_allows(&db, "p", &scope, "remote.create_code_session", &json!({ "host": "elsewhere", "cwd": "/srv/proj/x" })).is_err(), "another computer");
     }
-    /// pb-20261117-04, advisor S1c: the standalone-role commands are desktop/browser commands only. A phone, a scoped
-    /// phone and an observer are refused every one of them, by name and through the Code wrapper; nothing was
-    /// allow-listed to make that so (these names are in neither allow list).
+    /// The standalone-role commands: a limited phone and an observer are refused every one of them, by name and
+    /// through the Code wrapper. A phone with full access may list the roles, set one and apply one; it may not
+    /// save, delete or restart, under any spelling, and none of the six passes as a Code command.
     #[test]
-    fn the_session_role_commands_are_refused_to_phones_scoped_phones_and_observers() {
+    fn the_session_role_commands_are_refused_to_limited_phones_and_observers() {
         let names = [
             "list_library_roles",
             "save_library_role",
@@ -1308,14 +1344,24 @@ mod observer_tests {
         let dir = crate::test_support::TestDir::new("pb", "gw-roles");
         std::fs::create_dir_all(&dir).unwrap();
         let db = crate::db::Db::open(&dir.join("db.sqlite")).unwrap();
+        for n in ["list_library_roles", "set_session_role", "apply_session_role"] {
+            assert_eq!(class_of_call(&format!("remote.{n}"), &Value::Null), Some(patchbay_mesh::scope::Class::Privileged), "{n}");
+        }
         for n in names {
             for m in [n.to_owned(), format!("remote.{n}"), format!("code.{n}")] {
                 assert!(!OBSERVER_METHODS.contains(&m.as_str()) && !VIEW_ONLY_CODE_METHODS.contains(&m.as_str()), "{m} was allow-listed");
                 assert!(observer_allows(&m, &Value::Null).is_err(), "{m} reaches an observer");
-                for scope in [Scope::Own, Scope::Folders(vec!["/".into()])] {
+                for scope in [Scope::Own, Scope::Read, Scope::Folders(vec!["/".into()])] {
                     assert!(scope_allows(&db, "p", &scope, &m, &json!({ "id": "x", "sessionId": "x" })).is_err(), "{m} reaches a scoped phone");
                     let wrapped = json!({ "method": m, "params": { "id": "x" } });
                     assert!(scope_allows(&db, "p", &scope, "remote.code", &wrapped).is_err(), "{m} via remote.code reaches a scoped phone");
+                }
+                assert!(phone_code_method(&m).is_some(), "{m} is a Code command a phone may send");
+                let editing = matches!(n, "save_library_role" | "delete_library_role" | "restart_session_with_role");
+                assert_eq!(scope_allows(&db, "p", &Scope::All, &m, &json!({ "id": "x" })).is_err(), editing, "{m} with full access");
+                if editing {
+                    let wrapped = json!({ "method": m, "params": { "id": "x" } });
+                    assert!(scope_allows(&db, "p", &Scope::All, "remote.code", &wrapped).is_err(), "{m} via remote.code with full access");
                 }
             }
         }

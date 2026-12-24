@@ -552,6 +552,9 @@ export interface LibraryRole {
   updatedAt: number;
 }
 
+/** What picking a role needs. A phone is sent this much of each role and never its text. */
+export type RoleChoice = Omit<LibraryRole, "prompt" | "updatedAt">;
+
 export interface UsageReport {
   chat: { day: string; modelRef: string | null; replies: number; usage: Tokens }[];
   code: { id: string; title: string; cwd: string; modelRef: string | null; agent: AgentId; agentModel: string | null; updatedAt: number; usage: Tokens }[];
@@ -655,6 +658,9 @@ export interface MeshStatus {
   nodeId: string;
   /** On a phone: its connection to the gateway. */
   phase?: "offline" | "connecting" | "online";
+  /** On a phone: the computer it is connected to, and whether its access is full. */
+  gateway?: string | null;
+  fullAccess?: boolean;
   name: string;
   member: boolean;
   meshId: string | null;
@@ -1771,6 +1777,8 @@ export const api = {
   teamRestartMember: (teamId: string, sessionId: string) => invoke<TeamMember>("team_restart_member", { teamId, sessionId }),
   teamArchive: (teamId: string) => invoke<void>("team_archive", { teamId }),
 
+  /** The roles as a picker needs them: the one list a phone can read. */
+  listRoleChoices: () => invoke<RoleChoice[]>("list_library_roles"),
   listLibraryRoles: () => invoke<LibraryRole[]>("list_library_roles"),
   saveLibraryRole: (input: { id?: string; name: string; prompt: string; takeover: boolean; agent: AgentId | null; modelRef: string | null }) =>
     invoke<LibraryRole>("save_library_role", { ...input, id: input.id ?? null }),
