@@ -237,10 +237,10 @@ pub const AGENT_CONFIG: &[&str] = &[
     "opencode.json", "opencode.jsonc", ".kilocoderules", ".cursorrules", "claude.local.md", "agents.override.md",
 ];
 
-/// `text` after case folding. Upper case first: `to_lowercase` alone keeps letters whose capital is
-/// an ASCII one, and ligatures.
+/// `text` after case folding. Through upper case: `to_lowercase` alone keeps letters whose capital is
+/// an ASCII one, and ligatures. Lower case first, for the capital sharp s.
 fn fold_case(text: &str) -> String {
-    text.to_uppercase().to_lowercase()
+    text.to_lowercase().to_uppercase().to_lowercase()
 }
 
 /// `name` as it is compared with an ASCII name: after case folding, without what is still not ASCII
@@ -1015,6 +1015,7 @@ mod tests {
         assert!(is_live_name("team\u{17f}.db-shm".as_ref()));
         assert!(is_live_name("patchbay.\u{17f}qlite".as_ref()));
         assert!(!is_live_name("notes.txt".as_ref()));
+        assert_eq!(fold_case("\u{1e9e}"), "ss");
     }
 
     #[test]
