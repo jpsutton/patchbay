@@ -4765,7 +4765,9 @@ async fn an_agent_creates_a_session_within_its_limits() {
     let child = a.state.db.get_code_session(&child_id).unwrap().unwrap();
     assert_eq!(child.permission_mode, "auto", "inherits the creator's mode");
     assert_eq!(child.created_by.as_deref(), Some(sa.id.as_str()));
-    assert_eq!((child.title.as_str(), child.agent.as_str(), child.cwd.as_str()), ("Builder", "grok", std::fs::canonicalize(&work).unwrap().to_str().unwrap()));
+    // The plain form of the real folder: on Windows `canonicalize` is `\\?\C:\..`.
+    let real_work = crate::win_path::strip_windows_verbatim(work.canonicalize().unwrap()).unwrap();
+    assert_eq!((child.title.as_str(), child.agent.as_str(), child.cwd.as_str()), ("Builder", "grok", real_work.to_str().unwrap()));
     let listed = list_agent_sessions(&a.state, &sa.id).unwrap();
     assert!(listed.as_array().unwrap().iter().any(|s| s["sessionId"] == child_id.as_str()));
 

@@ -87,7 +87,7 @@ function Reasoning({ text, live }: { text: string; live: boolean }) {
         <span className={live ? "signal-pulse" : ""}>{live ? "Thinking…" : "Thought process"}</span>
       </button>
       {open && (
-        <div className="mt-2 whitespace-pre-wrap border-l-2 border-line pl-3 leading-relaxed text-muted">{text}</div>
+        <div className="mt-2 whitespace-pre-wrap [overflow-wrap:anywhere] border-l-2 border-line pl-3 leading-relaxed text-muted">{text}</div>
       )}
     </div>
   );
