@@ -1143,12 +1143,14 @@ mod tests {
     #[tokio::test]
     async fn a_plan_limit_stops_with_the_usage_link_after_one_request() {
         let fx = fixture("cg-429");
-        let (origin, seen) = serve(vec![status("429 Too Many Requests"), ok_reply()]).await;
+        let (origin, seen) = serve(vec![status("429 Too Many Requests\r\nRetry-After: 600"), ok_reply()]).await;
         let (host, _) = host_at(&fx, &origin, fake(vec![Ok("tok-1".into())])).await;
         let mc = host.model_client(&crate::code::grok_config::model_key(CG_MODEL)).await.unwrap();
         assert_eq!(mc.client.config.max_retries, 0, "the client's own 429 backoff never runs");
         let e = step(&host).await.unwrap_err();
         assert_eq!(e.message, patchbay_agent::CHATGPT_PLAN_LIMIT);
+        assert_eq!((e.error_kind(), e.retryable), (Some("rate_limit"), false));
+        assert!(e.resets_at().is_some(), "the time the server stated is kept");
         assert_eq!(seen.lock().unwrap().len(), 1, "exactly one request");
     }
 

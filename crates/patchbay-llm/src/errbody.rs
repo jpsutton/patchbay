@@ -124,8 +124,13 @@ pub fn known_code(s: &str) -> Option<String> {
 /// The plain message for a known code whose server wording is not shown, such as a ChatGPT plan
 /// limit, which otherwise reads as a bare code.
 pub fn meaning(c: &str) -> Option<&'static str> {
-    (c == "subscription_sharing_usage_limit_exceeded")
+    is_plan_limit(c)
         .then_some("ChatGPT subscription usage limit reached; try again after it resets")
+}
+
+/// Whether `c` is the code of a ChatGPT plan's usage limit, which clears at a set time.
+pub(crate) fn is_plan_limit(c: &str) -> bool {
+    c == "subscription_sharing_usage_limit_exceeded"
 }
 
 /// A limit a 429 names that no retry wait outlasts: a used-up quota, a spend limit, a spent plan.
@@ -148,7 +153,8 @@ const OPENCODE_SPENT: &[&str] = &["FreeUsageLimitError", "GoUsageLimitError", "B
 const ANTHROPIC_SPENT: &str = "enforced_spend_limit_reached";
 
 /// The spent limit the body of a 429 names in its own code or type field, by exact equality. The
-/// message is never read. The names are not in [`KNOWN`]: matching one does not make it shown.
+/// message is never read. Of these names only `insufficient_quota` is in [`KNOWN`]: matching any other
+/// one does not make it shown.
 pub(crate) fn spent_limit(body: &str) -> Option<SpentLimit> {
     let v: Value = serde_json::from_str(body).ok()?;
     let e = v.get("error").filter(|e| e.is_object()).unwrap_or(&v);

@@ -3724,6 +3724,35 @@ fn refuse_relative_folder(cwd: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn created_session_cwd(creator_cwd: &str, cwd: &str) -> anyhow::Result<String> {
+    // Auto mode trusts edits inside a session's own folder, so a child may not reach beyond its creator's.
+    let root = std::fs::canonicalize(creator_cwd)
+        .map_err(|e| anyhow::anyhow!("the creating session's folder {creator_cwd} is not usable: {e}"))?;
+    let folder = std::fs::canonicalize(cwd).map_err(|e| anyhow::anyhow!("{cwd} is not a usable folder: {e}"))?;
+    if !folder.starts_with(&root) {
+        anyhow::bail!("cwd must be {creator_cwd} or a folder inside it");
+    }
+    // The creator's own folder keeps its stored spelling, so permission rules keyed by it still apply.
+    if folder == root {
+        return Ok(creator_cwd.to_owned());
+    }
+    let plain = crate::win_path::strip_windows_verbatim(folder)
+        .ok_or_else(|| anyhow::anyhow!("{cwd} has no plain path"))?;
+    Ok(plain.to_string_lossy().into_owned())
+}
+
+#[test]
+fn created_session_cwd_preserves_creator_spelling_and_stores_plain_subfolder() {
+    let base = crate::test_support::TestDir::new("pb-app", "created-session-cwd");
+    let child = base.join("child");
+    std::fs::create_dir(&child).unwrap();
+    let creator = format!("{}/.", base.display());
+    assert_eq!(created_session_cwd(&creator, &base.to_string_lossy()).unwrap(), creator);
+    let canonical = child.canonicalize().unwrap();
+    let expected = crate::win_path::strip_windows_verbatim(canonical).unwrap();
+    assert_eq!(created_session_cwd(&creator, &child.to_string_lossy()).unwrap(), expected.to_string_lossy());
+}
+
 fn refuse_foreign_folder(creator_cwd: &str, cwd: &str, links: &dyn patchbay_agent::LinkReader) -> anyhow::Result<()> {
     let base = std::path::Path::new(creator_cwd);
     if patchbay_agent::foreign_target_with(base, base, links) {
@@ -3807,15 +3836,7 @@ pub(crate) async fn create_agent_session_for(
     refuse_foreign_folder(&creator.cwd, cwd, &patchbay_agent::OsLinks)?;
     // Active team members must provision workers through dispatch_item, not ad-hoc creates.
     teams::refuse_create_if_team_member(&state.data_dir, creator_id)?;
-    // Auto mode trusts edits inside a session's own folder, so a child may not reach beyond its creator's.
-    let root = std::fs::canonicalize(&creator.cwd)
-        .map_err(|e| anyhow::anyhow!("the creating session's folder {} is not usable: {e}", creator.cwd))?;
-    let folder = std::fs::canonicalize(cwd).map_err(|e| anyhow::anyhow!("{cwd} is not a usable folder: {e}"))?;
-    if !folder.starts_with(&root) {
-        anyhow::bail!("cwd must be {} or a folder inside it", creator.cwd);
-    }
-    // The creator's own folder keeps its stored spelling, so permission rules keyed by it still apply.
-    let cwd = if folder == root { creator.cwd.clone() } else { folder.to_string_lossy().into_owned() };
+    let cwd = created_session_cwd(&creator.cwd, cwd)?;
     // An agent that acts without asking would run outside the approval mode the child inherits.
     if let Some(a) = agent.filter(|a| *a != creator.agent)
         && creator.permission_mode != "always-approve"

@@ -162,8 +162,14 @@ pub(crate) fn stream_error(v: &Value) -> Option<Error> {
         code,
         retryable: meaning.is_none() && matches!(kind, "overloaded_error" | "api_error" | "server_error"),
         cancelled: false,
-        retry_after: None, hints: crate::types::hints(None, raw),
+        retry_after: None, hints: Hints { resets_at: stream_reset(e), ..crate::types::hints(None, raw) },
     })
+}
+
+/// When the plan limit an error object in a stream names clears, if the object states it.
+pub(crate) fn stream_reset(e: &Value) -> Option<u64> {
+    e.get("code").and_then(Value::as_str).filter(|c| crate::errbody::is_plan_limit(c))?;
+    crate::client::body_wait(e).and_then(crate::client::reset_time)
 }
 
 pub(crate) fn data_uri(mime: &str, b64: &str) -> String {

@@ -550,9 +550,14 @@ impl Agent {
     }
 }
 
+/// A failed turn as the client sees it. `data` holds only our own fixed kind and, for a limit whose
+/// response said when it clears, that time in epoch seconds.
 fn provider_turn_error(error: patchbay_llm::Error) -> RpcError {
     let mut rpc = RpcError::internal(error.to_string());
-    rpc.data = error.error_kind().map(|kind| json!({"errorKind": kind}));
+    rpc.data = error.error_kind().map(|kind| match error.resets_at() {
+        Some(at) => json!({"errorKind": kind, "resetsAt": at}),
+        None => json!({"errorKind": kind}),
+    });
     rpc
 }
 
@@ -565,7 +570,7 @@ mod tests {
         let _flag = patchbay_llm::errbody::testing::debug_flag(false);
         let marker = "sk-test-ECHOED-KEY";
         let body = r#"{"error":{"message":"sk-test-ECHOED-KEY","code":"sk-test-ECHOED-KEY"}}"#;
-        for (status, data) in [(410, Some(json!({"errorKind": "model_unavailable"}))), (429, None), (418, None)] {
+        for (status, data) in [(410, Some(json!({"errorKind": "model_unavailable"}))), (429, Some(json!({"errorKind": "rate_limit"}))), (418, None)] {
             let error = patchbay_llm::Error::from_response(status, Some(marker), marker, body);
             let rpc = provider_turn_error(error);
             assert_eq!(rpc.code, -32603);
@@ -573,6 +578,14 @@ mod tests {
             assert!(rpc.message.ends_with(&format!("(HTTP {status})")));
             assert!(!rpc.message.contains(marker));
         }
+        // A reset time goes out with a limit, as a number, and with nothing else.
+        let hints = patchbay_llm::Hints { resets_at: Some(1_794_449_520), ..Default::default() };
+        let limited = |status| patchbay_llm::Error { hints, ..patchbay_llm::Error::from_response(status, Some(marker), marker, body) };
+        assert_eq!(provider_turn_error(limited(429)).data, Some(json!({"errorKind": "rate_limit", "resetsAt": 1_794_449_520u64})));
+        assert_eq!(provider_turn_error(limited(503)).data, Some(json!({"errorKind": "overloaded"})));
+        let mut spent = limited(429);
+        spent.hints.billing = true;
+        assert_eq!(provider_turn_error(spent).data, Some(json!({"errorKind": "billing"})));
     }
 
     /// The host a test agent runs against: no model is called, only `data_dir`.

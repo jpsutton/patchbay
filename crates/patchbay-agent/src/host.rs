@@ -79,7 +79,8 @@ impl Chatgpt {
             }
             r => r,
         };
-        out.map_err(|e| if e.status == Some(429) { patchbay_llm::Error::new(CHATGPT_PLAN_LIMIT) } else { e })
+        // The status and the reset time stay on the error: they say what kind of failure this is.
+        out.map_err(|e| if e.status == Some(429) { patchbay_llm::Error { message: CHATGPT_PLAN_LIMIT.into(), retryable: false, ..e } } else { e })
     }
 }
 

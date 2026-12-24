@@ -546,10 +546,16 @@ pub struct Hints {
     pub prefix_mismatch: bool,
     /// A 429 that names a used-up quota or spend limit: it needs payment or credit, like a 402.
     pub billing: bool,
+    /// When the limit clears (epoch seconds), from a time the response stated in a header or field and
+    /// counted from its arrival. Read it through [`Error::resets_at`].
+    pub resets_at: Option<u64>,
 }
 
 /// The `code` an error carries once its HTTP status and text say the prompt did not fit.
 pub const CONTEXT_OVERFLOW_CODE: &str = "context_length_exceeded";
+
+/// The error kind of a limit that clears by itself.
+const RATE_LIMIT: &str = "rate_limit";
 
 const GROK_HINT: &str = " (the plan's usage is used up, or this account has no Grok subscription)";
 
@@ -567,7 +573,9 @@ pub(crate) fn hints(status: Option<u16>, raw: &str) -> Hints {
             && ["required", "missing", "provide"].iter().any(|w| lower.contains(w)),
         adaptive_refused: crate::wire::anthropic::refuses_adaptive(raw),
         prefix_mismatch: status == Some(400) && lower.contains("bound to a different conversation"),
-        billing: false, // never read from the text: see `Error::from_answer`
+        // Never read from the text: see `Error::from_answer` and `Client::attempt`.
+        billing: false,
+        resets_at: None,
     }
 }
 
@@ -596,22 +604,32 @@ fn says_overflow(status: u16, raw: &str) -> bool {
 }
 
 impl Error {
-    fn http_diagnosis(&self) -> Option<(Option<&'static str>, &'static str)> {
+    fn http_diagnosis(&self) -> Option<(&'static str, &'static str)> {
         Some(match self.status? {
-            401 => (Some("auth"), "The provider refused the key or sign-in. Check your key or sign-in."),
-            402 => (Some("billing"), "The provider needs payment or credit."),
-            429 if self.hints.billing => (Some("billing"), "The provider needs payment or credit."),
-            403 => (Some("forbidden"), "The provider does not allow this request for this account or model."),
-            404 | 410 => (Some("model_unavailable"), "The model or endpoint is unavailable. Pick another model or check the address."),
-            429 => (None, "The provider is limiting requests."),
-            500..=599 => (Some("overloaded"), "The provider had a problem. Try again later."),
+            401 => ("auth", "The provider refused the key or sign-in. Check your key or sign-in."),
+            402 => ("billing", "The provider needs payment or credit."),
+            429 if self.hints.billing => ("billing", "The provider needs payment or credit."),
+            403 => ("forbidden", "The provider does not allow this request for this account or model."),
+            404 | 410 => ("model_unavailable", "The model or endpoint is unavailable. Pick another model or check the address."),
+            429 => (RATE_LIMIT, "The provider is limiting requests."),
+            500..=599 => ("overloaded", "The provider had a problem. Try again later."),
             _ => return None,
         })
     }
 
-    /// Patchbay's error kind for this HTTP status (and, for a 429, the limit it named).
+    /// Patchbay's error kind for this HTTP status (and, for a 429, the limit it named), or for the
+    /// plan limit a stream reported by its code.
     pub fn error_kind(&self) -> Option<&'static str> {
-        self.http_diagnosis().and_then(|(kind, _)| kind)
+        match self.http_diagnosis() {
+            Some((kind, _)) => Some(kind),
+            None => self.code.as_deref().filter(|c| errbody::is_plan_limit(c)).map(|_| RATE_LIMIT),
+        }
+    }
+
+    /// When a rate or usage limit clears (epoch seconds), if the response said so. `None` for every
+    /// other kind of error, whatever its response stated.
+    pub fn resets_at(&self) -> Option<u64> {
+        self.hints.resets_at.filter(|_| self.error_kind() == Some(RATE_LIMIT))
     }
 
     pub fn new(message: impl Into<String>) -> Self {
@@ -655,7 +673,7 @@ impl Error {
     }
 
     /// [`Error::from_response_with`] for a caller that has the whole response: `resets` is whether it
-    /// (headers included) says when the limit clears.
+    /// (headers included) states a usable time at which the limit clears.
     pub(crate) fn from_answer(status: u16, server_code: Option<&str>, raw: &str, body: &str, resets: bool, debug: bool) -> Self {
         let mut e = Error::http(status, raw);
         // llama.cpp names the overflow in the error's `type`, not its message or code.
@@ -717,7 +735,7 @@ mod tests {
             (404, Some("model_unavailable"), "The model or endpoint is unavailable. Pick another model or check the address.", false),
             (410, Some("model_unavailable"), "The model or endpoint is unavailable. Pick another model or check the address.", false),
             (418, None, "", false),
-            (429, None, "The provider is limiting requests.", true),
+            (429, Some("rate_limit"), "The provider is limiting requests.", true),
             (500, Some("overloaded"), "The provider had a problem. Try again later.", true),
             (529, Some("overloaded"), "The provider had a problem. Try again later.", true),
             (599, Some("overloaded"), "The provider had a problem. Try again later.", true),
