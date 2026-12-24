@@ -33,8 +33,12 @@ pub struct Program {
 /// Where a terminal's output goes (this window, or another mesh node); false once nobody listens.
 pub type TermSink = Arc<dyn Fn(TermEvent) -> bool + Send + Sync>;
 
+/// The pty's controlling end, until it is closed. On Windows the thread that waits for the shell
+/// also holds it, to close the pseudoconsole when the shell ends.
+type Master = Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>;
+
 struct Term {
-    master: Box<dyn MasterPty + Send>,
+    master: Master,
     writer: Box<dyn Write + Send>,
     killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
     /// The pty child leads its own session and process group: close kills the whole group.
@@ -45,6 +49,20 @@ struct Term {
     /// (it died to a signal), and a remote UI can't tell that exit from its new shell's — it would
     /// mark the fresh shell exited and respawn in a loop.
     wanted: Arc<AtomicBool>,
+}
+
+/// Dropping a terminal closes its pty. On Windows that can block until the output is drained, so
+/// a `Term` must not be dropped while the `terms` lock is held.
+impl Drop for Term {
+    fn drop(&mut self) {
+        close_master(&self.master);
+    }
+}
+
+/// Take the master out, then close it with no lock held.
+fn close_master(master: &Master) {
+    let taken = master.lock().unwrap().take();
+    drop(taken);
 }
 
 #[derive(Default)]
@@ -103,47 +121,71 @@ impl TerminalManager {
         crate::test_support::isolate_pty(&mut cmd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
-        let mut child = pty.slave.spawn_command(cmd)?;
+        let child = pty.slave.spawn_command(cmd)?;
         drop(pty.slave);
         let killer = child.clone_killer();
         let pid = Arc::new(AtomicU32::new(child.process_id().unwrap_or(0)));
         let reaped_pid = pid.clone();
         let mut reader = pty.master.try_clone_reader()?;
         let writer = pty.master.take_writer()?;
+        let master: Master = Arc::new(Mutex::new(Some(pty.master)));
         let wanted = Arc::new(AtomicBool::new(true));
         let report_exit = wanted.clone();
 
+        let wait = move || {
+            let mut child = child;
+            child.wait().ok().map(|s| s.exit_code())
+        };
+        // ConPTY keeps the output open for as long as the pseudoconsole is, so the reader would
+        // never reach its end: wait for the shell on a thread of its own and close it from there.
+        #[cfg(windows)]
+        let wait = {
+            let master = master.clone();
+            let waiter = std::thread::spawn(move || {
+                let code = wait();
+                close_master(&master);
+                code
+            });
+            move || waiter.join().ok().flatten()
+        };
+
         std::thread::spawn(move || {
             let mut buf = [0u8; 16 * 1024];
+            let mut listening = true;
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if !sink(TermEvent::Data {
-                            data: B64.encode(&buf[..n]),
-                        }) {
+                        if listening {
+                            listening = sink(TermEvent::Data {
+                                data: B64.encode(&buf[..n]),
+                            });
+                        }
+                        // Windows reads on after nobody listens: closing the pseudoconsole can
+                        // block until its output is drained.
+                        if !listening && !cfg!(windows) {
                             break;
                         }
                     }
                 }
             }
-            let code = child.wait().ok().map(|s| s.exit_code());
+            let code = wait();
             reaped_pid.store(0, Ordering::Release);
             if report_exit.load(Ordering::Acquire) {
                 sink(TermEvent::Exit { code });
             }
         });
 
-        self.terms.lock().unwrap().insert(
-            id.to_owned(),
-            Term {
-                master: pty.master,
-                writer,
-                killer,
-                pid,
-                wanted,
-            },
-        );
+        let term = Term {
+            master,
+            writer,
+            killer,
+            pid,
+            wanted,
+        };
+        // Dropped below, after the lock is released.
+        let replaced = self.terms.lock().unwrap().insert(id.to_owned(), term);
+        drop(replaced);
         Ok(())
     }
 
@@ -158,24 +200,29 @@ impl TerminalManager {
     pub fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<()> {
         let terms = self.terms.lock().unwrap();
         let t = terms.get(id).ok_or_else(|| anyhow!("terminal not open"))?;
-        t.master.resize(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        })?;
+        // Gone once a Windows shell has ended: nothing is left to resize.
+        if let Some(master) = t.master.lock().unwrap().as_ref() {
+            master.resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })?;
+        }
         Ok(())
     }
 
     pub fn close(&self, id: &str) {
-        if let Some(mut t) = self.terms.lock().unwrap().remove(id) {
+        let closed = self.terms.lock().unwrap().remove(id);
+        if let Some(mut t) = closed {
             t.wanted.store(false, Ordering::Release);
             t.kill();
         }
     }
 
     pub fn close_all(&self) {
-        for (_, mut t) in self.terms.lock().unwrap().drain() {
+        let closed: Vec<_> = self.terms.lock().unwrap().drain().collect();
+        for (_, mut t) in closed {
             t.wanted.store(false, Ordering::Release);
             t.kill();
         }
@@ -264,6 +311,40 @@ mod tests {
         terms.write("t", &computed_echo("again")).unwrap();
         let (out, exited) = read_until(&rx, Some("again-42"));
         assert!(!exited && out.contains("again-42"), "{out}");
+        terms.close("t");
+    }
+
+    /// A program that ends reports its exit code, after all of its output and with nothing after.
+    /// Sign-in terminals act on this.
+    #[test]
+    fn a_program_that_ends_reports_its_exit_code() {
+        crate::test_support::raise_fd_limit();
+        let terms = TerminalManager::default();
+        let cwd = std::env::temp_dir();
+        let line = if cfg!(windows) { "echo program-done& exit 7" } else { "echo program-done; exit 7" };
+        let program = Program {
+            program: SHELL.into(),
+            args: vec![if cfg!(windows) { "/c" } else { "-c" }.into(), line.into()],
+            env: vec![],
+            env_remove: vec![],
+        };
+        let (s, rx) = sink();
+        terms.open_program("t", cwd.to_str().unwrap(), &program, 80, 24, s).unwrap();
+        if cfg!(windows) {
+            // The cursor position ConPTY asks for. The program may already be gone.
+            let _ = terms.write("t", "\x1b[1;1R");
+        }
+        let mut out = Vec::new();
+        let code = loop {
+            match rx.recv_timeout(Duration::from_secs(10)).expect("the program should exit") {
+                TermEvent::Data { data } => out.extend(B64.decode(data).unwrap()),
+                TermEvent::Exit { code } => break code,
+            }
+        };
+        let out = String::from_utf8_lossy(&out);
+        assert_eq!(code, Some(7), "{out}");
+        assert!(out.contains("program-done"), "{out}");
+        assert!(rx.recv_timeout(Duration::from_millis(500)).is_err(), "nothing follows Exit");
         terms.close("t");
     }
 

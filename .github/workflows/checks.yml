@@ -289,7 +289,7 @@ jobs:
     runs-on: windows-latest
     continue-on-error: true
     # A cold build compiles Tauri, its plugins and every crate for Windows.
-    timeout-minutes: 90
+    timeout-minutes: 120
     defaults:
       run:
         shell: bash
@@ -298,6 +298,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
+          # pb-20261224-02: v0 caches hold a portable-pty built from the source our old build.rs
+          # rewrote. Cargo does not re-check registry sources, so it would reuse that build.
+          prefix-key: v1-rust
           workspaces: |
             src-tauri -> target
             crates/patchbay-mesh -> target
