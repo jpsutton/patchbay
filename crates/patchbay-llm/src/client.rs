@@ -311,17 +311,18 @@ pub(crate) fn body_wait(body: &serde_json::Value) -> Option<u64> {
         for (k, v) in obj {
             let k = k.to_ascii_lowercase();
             let n = v.as_u64().or_else(|| v.as_f64().map(|f| f as u64));
-            if k.contains("retry_after_ms") {
-                found = n;
+            let wait = if k.contains("retry_after_ms")
+                || (k.ends_with("_ms") && (k.contains("reset_after") || k.contains("reset_in")))
+            {
+                n.or_else(|| v.as_str().and_then(duration_string_ms))
             } else if k.contains("retry_after") || k.contains("retrydelay") || k.contains("reset_after") {
                 // A number is seconds. Gemini writes a protobuf duration, `"12s"`.
-                found = n
-                    .map(|s| s.saturating_mul(1000))
-                    .or_else(|| v.as_str().and_then(duration_string_ms));
+                n.map(|s| s.saturating_mul(1000))
+                    .or_else(|| v.as_str().and_then(duration_string_ms))
             } else if k.contains("reset") && (k.contains("at") || k.contains("in")) {
                 // Epoch seconds, epoch ms or a plain duration: only a timestamp is that large.
                 let now = unix_now_secs();
-                found = n.map(|n| {
+                n.map(|n| {
                     if n > 1_000_000_000_000 {
                         n.saturating_sub(now * 1000)
                     } else if n > 1_000_000_000 {
@@ -329,11 +330,16 @@ pub(crate) fn body_wait(body: &serde_json::Value) -> Option<u64> {
                     } else {
                         n.saturating_mul(1000)
                     }
-                });
+                })
+            } else {
+                None
+            };
+            if let Some(ms) = wait.filter(|ms| *ms > 0) {
+                found = Some(ms);
             }
         }
     });
-    found.filter(|ms| *ms > 0)
+    found
 }
 
 /// The longest wait taken for a limit's reset: a monthly window. A longer one is a bad value.
@@ -401,6 +407,9 @@ fn http_date_epoch(s: &str) -> Option<u64> {
         Ok(d) => d,
         Err(_) => words.next()?.parse().ok()?,
     };
+    if !(1..=31).contains(&d) {
+        return None;
+    }
     let mon = match words.next()? {
         "Jan" => 1,
         "Feb" => 2,
@@ -797,7 +806,7 @@ impl Client {
             // Carried on the error instead of slept here: only `complete` knows whether the call is
             // retried at all, and it can be cancelled while it waits.
             e.retry_after = hint.filter(|_| e.retryable);
-            e.hints.resets_at = resets_at;
+            e.hints.resets_at = resets_at.filter(|_| !e.hints.billing);
             return Err(e);
         }
 
@@ -1259,14 +1268,13 @@ mod tests {
     #[tokio::test]
     async fn an_error_body_never_reaches_the_error_text_but_overflow_and_retry_hints_still_work() {
         let _flag = crate::errbody::testing::debug_flag(false);
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         async fn answer(status: u16, body: &'static str) -> Error {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             tokio::spawn(async move {
                 let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = vec![0u8; 16384];
-                let _ = sock.read(&mut buf).await;
+                read_test_request(&mut sock).await;
                 let reply = format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
                 let _ = sock.write_all(reply.as_bytes()).await;
             });
@@ -1333,6 +1341,32 @@ mod tests {
         assert!(!e.message.contains("ECHOED") && e.hints.adaptive_refused, "{e:?}");
     }
 
+    async fn read_test_request(sock: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut reader = BufReader::new(sock);
+            let mut headers = String::new();
+            let mut limited = (&mut reader).take(16 * 1024);
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(limited.read_line(&mut headers).await.unwrap(), 0, "incomplete request headers");
+            }
+            let length = headers.lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .expect("request content length");
+            assert!(length <= 64 * 1024, "test request body too large");
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).await.unwrap();
+            headers.push_str(std::str::from_utf8(&body).unwrap());
+            headers
+        })
+        .await
+        .expect("timed out reading test request")
+    }
+
     /// Answer every request with `status`, `headers` and `body`. Returns how many requests came, the
     /// reason of each announced retry, and the final error. Without `wait` the call is cancelled at
     /// its first announced retry, so no test sits out a real 30 s backoff.
@@ -1343,7 +1377,7 @@ mod tests {
 
     async fn ask_failing_with(status: u16, headers: &str, body: &str, wait: bool, max_retries: u32) -> (usize, Vec<String>, Error) {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let reply = format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
@@ -1352,8 +1386,7 @@ mod tests {
         let server = tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
                 n.fetch_add(1, Ordering::SeqCst);
-                let mut buf = vec![0u8; 16384];
-                let _ = sock.read(&mut buf).await;
+                read_test_request(&mut sock).await;
                 let _ = sock.write_all(reply.as_bytes()).await;
             }
         });
@@ -1407,6 +1440,44 @@ mod tests {
         assert_eq!((requests, e.error_kind()), (1, Some("billing")));
     }
 
+    #[tokio::test]
+    async fn billing_codes_in_provider_error_forms_ignore_retry_after() {
+        let _flag = crate::errbody::testing::debug_flag(false);
+        let bodies = [
+            r#"{"error":{"code":"billing_not_active"}}"#,
+            r#"{"error":{"type":"billing_error"}}"#,
+            r#"{"error":"insufficient_quota"}"#,
+            r#"{"detail":{"code":"credit_balance_exhausted","message":"KSECRET-ECHOED"}}"#,
+            r#"[{"error":{"code":"project_spend_limit_exceeded","message":"KSECRET-ECHOED"}}]"#,
+            r#"{"error":{"code":"INSUFFICIENT_QUOTA"}}"#,
+        ];
+        for body in bodies {
+            let e = Error::from_answer(429, None, "", body, true, false);
+            assert_eq!((e.error_kind(), e.retryable), (Some("billing"), false), "{body}");
+        }
+        for body in bodies {
+            let (requests, reasons, e) = ask_failing(429, "retry-after: 7\r\n", body, false).await;
+            assert_eq!((requests, reasons.len(), e.error_kind()), (1, 0, Some("billing")), "{body}");
+            assert_eq!((e.retryable, e.retry_after, e.resets_at(), e.hints.resets_at), (false, None, None, None), "{body}");
+            assert!(!format!("{e} {e:?}").contains("KSECRET"), "{e:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn opencode_credits_error_uses_the_http_status_and_ignores_retry_after() {
+        let body = r#"{"type":"error","error":{"type":"CreditsError","message":"KSECRET-ECHOED"}}"#;
+        let cases = [(429, "billing"), (401, "auth")];
+        for (status, kind) in cases {
+            let e = Error::from_answer(status, None, "", body, true, false);
+            assert_eq!((e.error_kind(), e.retryable), (Some(kind), false), "{status}");
+        }
+        for (status, kind) in cases {
+            let (requests, reasons, e) = ask_failing(status, "retry-after: 7\r\n", body, false).await;
+            assert_eq!((requests, reasons.len(), e.error_kind()), (1, 0, Some(kind)), "{status}");
+            assert_eq!((e.retryable, e.retry_after, e.resets_at()), (false, None, None), "{status}");
+        }
+    }
+
     /// An OpenCode limit that says when it resets is not a payment problem, and is still not retried.
     #[tokio::test]
     async fn an_opencode_limit_with_a_reset_hint_is_asked_once_and_is_not_billing() {
@@ -1432,13 +1503,13 @@ mod tests {
             "",
             "insufficient_quota",
             r#""insufficient_quota""#,
-            r#"{"error":"insufficient_quota"}"#,
+            r#"{"error":"insufficient_quota: KSECRET-ECHOED"}"#,
             r#"{"error":{"message":"slow down","code":"rate_limit_exceeded"}}"#,
             r#"{"error":{"message":"slow down","code":"violet_river"}}"#,
             r#"{"error":{"message":"insufficient_quota: FreeUsageLimitError, enforced_spend_limit_reached"}}"#,
             r#"{"error":{"message":"x","code":"insufficient_quota_soon"}}"#,
             r#"{"error":{"message":"x","code":"insufficient"}}"#,
-            r#"{"error":{"message":"x","code":"INSUFFICIENT_QUOTA"}}"#,
+            r#"{"error":{"message":"x","type":"creditserror"}}"#,
             r#"{"error":{"message":"x","code":" insufficient_quota"}}"#,
             r#"{"error":{"message":"x","code":["insufficient_quota"]}}"#,
             r#"{"error":{"message":"x","param":"insufficient_quota"}}"#,
@@ -1451,6 +1522,7 @@ mod tests {
             let (requests, reasons, e) = ask_failing(429, "", body, false).await;
             assert_eq!((requests, reasons.len(), e.cancelled), (1, 1, true), "a retry was announced, then cancelled: {body}");
             assert!(reasons[0].starts_with(LIMITING), "{}", reasons[0]);
+            assert!(!reasons[0].contains("KSECRET"), "{}", reasons[0]);
         }
         // The retries really happen, and the last error is what it was before.
         let (requests, reasons, e) = ask_failing(429, "", r#"{"error":{"message":"x","code":"rate_limit_exceeded","retry_after_ms":1}}"#, true).await;
@@ -1943,6 +2015,22 @@ mod tests {
             Some(12_500),
             "a phrase with a time is used"
         );
+    }
+
+    #[test]
+    fn millisecond_reset_hints_survive_later_unreadable_fields() {
+        for key in ["reset_after_ms", "reset_in_ms"] {
+            assert_eq!(body_wait(&serde_json::json!({(key): 2500})), Some(2500), "{key}");
+        }
+        let body = serde_json::json!({"reset_after": 3, "reset_in_ms": null, "retry_after": "unknown"});
+        assert_eq!(body_wait(&body), Some(3000));
+    }
+
+    #[test]
+    fn http_dates_reject_day_zero_and_day_32() {
+        for day in ["00", "32"] {
+            assert_eq!(http_date_epoch(&format!("Sun, {day} Mar 1994 08:49:37 GMT")), None);
+        }
     }
 
     /// RFC 9110's example IMF-fixdate. A date in the past is not a wait, so this checks the parser
