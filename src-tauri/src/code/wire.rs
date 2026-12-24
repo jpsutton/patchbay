@@ -28,7 +28,8 @@ pub const RAW_PERMISSION: &str = "patchbay/raw/session/request_permission";
 
 /// Account notifications Claude's adapter sends every client (0.119). The crate knows neither, and
 /// logs the whole params (account email, organization) of a notification it can't decode. As
-/// extension notifications they are ignored instead.
+/// extension notifications they are ignored instead. The wire log keeps their names only, also under
+/// the adapter's own `_auth/status_update`.
 const STATUS_UPDATES: [&str; 2] = ["auth/status_update", "quota/status_update"];
 
 /// How long the wire log records once turned on.
@@ -365,6 +366,9 @@ pub fn prepare(line: &[u8]) -> String {
     let line = line.as_ref();
     let text = match serde_json::from_str::<Value>(line) {
         Ok(mut v) => {
+            if v["method"].as_str().is_some_and(|m| STATUS_UPDATES.contains(&m.trim_start_matches('_'))) {
+                v["params"] = REDACTED.into();
+            }
             redact(&mut v);
             serde_json::to_string(&v).unwrap_or_default()
         }
@@ -661,6 +665,18 @@ mod tests {
             assert!(!r.what.contains('@') && !r.error.contains('@'), "the note names no account");
             assert!(reroute(&frame(&format!("_{method}"))).is_none(), "already an extension");
         }
+    }
+
+    #[test]
+    fn the_wire_log_keeps_no_account_from_status_updates() {
+        for method in ["auth/status_update", "_auth/status_update", "quota/status_update", "_quota/status_update"] {
+            let params = json!({ "authStatus": { "label": "Plan", "account": { "email": "user@example.com" } } });
+            let text = prepare(json!({ "jsonrpc": "2.0", "method": method, "params": params }).to_string().as_bytes());
+            assert!(text.contains(method), "the frame is still listed: {text}");
+            assert!(!text.contains("example.com") && !text.contains("Plan"), "{text}");
+        }
+        let other = prepare(br#"{"method":"session/update","params":{"text":"user@example.com"}}"#);
+        assert!(other.contains("user@example.com"), "other frames are kept: {other}");
     }
 
     #[test]
