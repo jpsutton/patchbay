@@ -672,13 +672,15 @@ mod tests {
     fn converts_the_main_branch() {
         let dir = tempdir();
         let path = dir.join("s1.jsonl");
-        std::fs::write(&path, fixture()).unwrap();
+        // Claude Code records the cwd in its own machine's spelling: on Windows a drive path.
+        let proj = if cfg!(windows) { r"C:\work\proj" } else { "/work/proj" };
+        let with_cwd = |cwd: &str| fixture().replace("\"/work/proj\"", &serde_json::to_string(cwd).unwrap());
+        std::fs::write(&path, with_cwd(proj)).unwrap();
         let c = convert(&path).unwrap();
         assert_eq!(c.title, "Fix it");
-        assert_eq!(c.cwd, "/work/proj");
-        let slashed = fixture().replace("\"/work/proj\"", "\"/work/proj/\"");
-        std::fs::write(&path, slashed).unwrap();
-        assert_eq!(convert(&path).unwrap().cwd, "/work/proj", "trailing slash dropped");
+        assert_eq!(c.cwd, proj);
+        std::fs::write(&path, with_cwd(&format!("{proj}{}", std::path::MAIN_SEPARATOR))).unwrap();
+        assert_eq!(convert(&path).unwrap().cwd, proj, "trailing slash dropped");
         std::fs::write(&path, fixture()).unwrap();
         let v: Value = serde_json::from_str(&c.transcript).unwrap();
         let kinds: Vec<&str> = v["earlier"]["entries"].as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();

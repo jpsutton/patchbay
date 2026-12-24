@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -3046,7 +3046,7 @@ impl Inner {
                 }
                 let offset = params["offset"].as_u64().unwrap_or(0);
                 let path = crate::attachments::stored_path(&self.data_dir, sha, name);
-                read_chunk(path, offset).await
+                read_chunk(&self.data_dir, path, offset).await
             }
             // Another computer member decides a node waiting here.
             "mesh.admit" => {
@@ -3898,9 +3898,13 @@ fn is_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-pub async fn read_chunk(path: PathBuf, offset: u64) -> Result<Value> {
+pub async fn read_chunk(data_dir: &Path, path: PathBuf, offset: u64) -> Result<Value> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     const CHUNK: usize = 4 * 1024 * 1024;
+    // The answer goes to another computer, so it does not name the local path.
+    if patchbay_agent::live_database_refusal(data_dir, &path).is_some() {
+        bail!("this file is a live Patchbay database and cannot be sent");
+    }
     let mut f = tokio::fs::File::open(&path).await.context("file not here")?;
     let size = f.metadata().await?.len();
     f.seek(std::io::SeekFrom::Start(offset)).await?;

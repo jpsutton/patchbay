@@ -194,6 +194,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
+          # pb-20261224-02: v0 caches hold a portable-pty built from the source our old build.rs
+          # rewrote. Cargo does not re-check registry sources, so it would reuse that build.
+          prefix-key: v1-rust
           workspaces: src-tauri -> target
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4

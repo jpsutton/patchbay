@@ -179,6 +179,8 @@ fn repo(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     git(dir, &["init", "-q", "-b", "main"]);
     std::fs::write(dir.join("app.txt"), "v1\n").unwrap();
+    // Byte-exact on every checkout, whatever the runner's core.autocrlf says: it travels with a move.
+    std::fs::write(dir.join(".gitattributes"), "* -text\n").unwrap();
     git(dir, &["add", "."]);
     git(dir, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "first"]);
 }
@@ -739,7 +741,14 @@ async fn remote_session_commands_and_terminal() {
     // A shell on A, driven from B.
     let p = json!({ "termId": "t1", "sessionId": s.id, "cols": 80, "rows": 24 });
     b.state.mesh.rpc(&an, "term.open", p).await.unwrap();
-    b.state.mesh.rpc(&an, "term.write", json!({ "termId": "t1", "data": "echo mesh-$((40+2))\n" })).await.unwrap();
+    // The default shell computes `mesh-42`, so the pty's echo of the typed line cannot pass for it:
+    // `sh` here, `cmd.exe` (Enter is `\r`) on Windows.
+    let line = if cfg!(windows) { "cmd /v:on /c \"set /a n=40+2 >nul & echo mesh-!n!\"\r" } else { "echo mesh-$((40+2))\n" };
+    // ConPTY holds the shell's output until told where the cursor is (see `terminal::tests::open_shell`).
+    if cfg!(windows) {
+        b.state.mesh.rpc(&an, "term.write", json!({ "termId": "t1", "data": "\x1b[1;1R" })).await.unwrap();
+    }
+    b.state.mesh.rpc(&an, "term.write", json!({ "termId": "t1", "data": line })).await.unwrap();
     let output = || {
         use base64::Engine;
         let ev = b.events.lock().unwrap();
@@ -3345,7 +3354,10 @@ async fn usage_limit_stops_claude_turns() {
     emit(&a, &other.id, CodeEvent::PlanLimits { limits: limits(0.2) });
     assert!(other_rx.try_recv().is_err(), "the other account is under its limit");
     assert_eq!(notices(), 1);
-    let usable = a.state.code.plan.hit("/tmp/pb-other-claude", &prefs::load(&a.state.db).usage_limit, code::plan_limits::now());
+    // The provider's directory as this machine names it (on Windows `\tmp\pb-other-claude`): the
+    // key its path-keyed account is filed under.
+    let other_key = claude_auth::resolve_dir(Some("/tmp/pb-other-claude")).unwrap().to_string_lossy().into_owned();
+    let usable = a.state.code.plan.hit(&other_key, &prefs::load(&a.state.db).usage_limit, code::plan_limits::now());
     assert!(usable.is_none());
 
     emit(&a, &claude.id, CodeEvent::PromptDone { stop_reason: json!("cancelled"), stop_details: None });
@@ -3389,7 +3401,7 @@ async fn usage_limit_stops_claude_turns() {
     let again = AppState::new(a.state.db.clone(), a.dir.to_path_buf(), a.state.mesh.clone(), Arc::new(|_: &str, _: Value| {}));
     let latest = |acct: &str| again.code.plan.account(acct).latest.and_then(|l| l.five_hour).map(|w| w.utilization);
     assert_eq!(latest(&crate::default_plan_account().0), Some(0.97));
-    assert_eq!(latest("/tmp/pb-other-claude"), Some(0.2));
+    assert_eq!(latest(&other_key), Some(0.2));
 }
 
 /// Two accounts in one guard, constructed directly: a session is stopped only by its own
@@ -10410,3 +10422,18 @@ async fn archive_tool_fences_team_sessions_and_rate_limits() {
 }
 
 const MAX_ARCHIVE_IDS_FOR_TEST: usize = 50;
+
+/// `send_file` refuses the app's own open database before it reads it, and sends an ordinary file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn send_file_refuses_a_live_database() {
+    let a = node("alpha-ft-live");
+    let proj = a.dir.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(a.dir.join("notes.txt"), "hello").unwrap();
+    let new = || a.state.db.create_code_session(&proj.to_string_lossy(), None, "grok", "default").unwrap().id;
+    let (from, to) = (new(), new());
+    let send = |f: &str| crate::file_transfer::send_file(&a.state, &from, &to, a.dir.join(f), None);
+    let e = send("db.sqlite").await.unwrap_err().to_string();
+    assert!(e.contains("is a database Patchbay has open"), "{e}");
+    assert_eq!(send("notes.txt").await.unwrap()["bytes"], 5);
+}

@@ -488,10 +488,13 @@ impl Session {
         }
     }
 
-    /// Resolve a path the model gave against the session's directory.
+    /// Resolve a path the model gave against the session's directory. A `\\?\` path the model wrote
+    /// has its `/` read as `\` ([`crate::tools::verbatim_separators`]): as written Windows cannot open
+    /// it, and the guards judge the `\` reading.
     pub fn resolve(&self, p: &str) -> PathBuf {
         let p = Path::new(p);
-        if p.is_absolute() { p.to_path_buf() } else { self.cwd.join(p) }
+        let joined = if p.is_absolute() { p.to_path_buf() } else { self.cwd.join(p) };
+        crate::tools::verbatim_separators(&joined).into_owned()
     }
 
     /// Show the stored conversation to the client: what `session/load` replays.
@@ -852,6 +855,57 @@ mod tests {
         assert!(wt.join("f.txt").exists());
     }
 
+    /// The app's live databases are never opened by Read, by Write's preview or by a Grep that starts
+    /// above the data folder; transcripts and a project's own file of the same name are.
+    #[tokio::test]
+    async fn live_databases_are_not_read_by_the_tools() {
+        use crate::tools::{Tool, ToolCtx, fs::{Read, Write}, search::Grep};
+        let base = crate::test_dir::TestDir::new("live-db");
+        let (cwd, data) = (base.join("work"), base.join("data"));
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(data.join("agent/sessions")).unwrap();
+        let databases = ["patchbay.sqlite", "patchbay.sqlite-wal", "patchbay.sqlite-shm", "db.sqlite", "teams.db", "teams.db-shm"];
+        for f in databases.iter().chain(&["patchbay.sqlite.pdf", "agent/sessions/s.jsonl"]) {
+            std::fs::write(data.join(f), "NEEDLE").unwrap();
+        }
+        let png = b"\x89PNG\r\n\x1a\nrest";
+        std::fs::write(data.join("patchbay.sqlite.png"), png).unwrap();
+        std::fs::write(cwd.join("patchbay.sqlite"), "NEEDLE").unwrap();
+        std::fs::write(cwd.join("doc.pdf"), "NEEDLE").unwrap();
+        #[allow(unused_mut)]
+        let mut refused: Vec<PathBuf> = databases.iter().chain(&["patchbay.sqlite.pdf", "patchbay.sqlite.png"]).map(|f| data.join(f)).collect();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(data.join("patchbay.sqlite-shm"), cwd.join("soft.txt")).unwrap();
+            std::fs::hard_link(data.join("patchbay.sqlite-shm"), cwd.join("hard.txt")).unwrap();
+            std::fs::hard_link(data.join("patchbay.sqlite-wal"), cwd.join("hard.pdf")).unwrap();
+            refused.extend(["soft.txt", "hard.txt", "hard.pdf"].map(|f| cwd.join(f)));
+        }
+        let (a, b) = tokio::io::duplex(64);
+        let (peer, _incoming) = crate::rpc::connect(a, b);
+        let host = Arc::new(TestHost { data: data.clone() });
+        let s = Session::new("0b91d1a5-9d5e-4a2b-8c3f-1e2d3c4b5a6c".into(), cwd.clone(), host, peer, "pb-mock".into(), Mode::Default);
+        let ctx = ToolCtx { session: s.clone(), call_id: "c".into(), cancel: Default::default() };
+
+        for p in &refused {
+            let out = Read.run(serde_json::json!({"file_path": p}), &ctx).await;
+            assert!(out.is_error && out.text_of().contains("is a database Patchbay has open"), "{}: {}", p.display(), out.text_of());
+            let shown = Write.preview(&serde_json::json!({"file_path": p, "content": "new"}), &s).await;
+            assert!(shown.is_empty(), "{}: {shown:?}", p.display());
+        }
+        for p in [data.join("agent/sessions/s.jsonl"), cwd.join("patchbay.sqlite"), cwd.join("doc.pdf")] {
+            let out = Read.run(serde_json::json!({"file_path": p}), &ctx).await;
+            assert!(!out.is_error && out.text_of().contains("NEEDLE"), "{}: {}", p.display(), out.text_of());
+        }
+
+        let out = Grep.run(serde_json::json!({"pattern": "NEEDLE", "path": base.to_path_buf()}), &ctx).await.text_of();
+        let mut found: Vec<PathBuf> = out.lines().map(|l| cwd.join(l)).collect();
+        found.sort();
+        assert_eq!(found, [data.join("agent/sessions/s.jsonl"), cwd.join("doc.pdf"), cwd.join("patchbay.sqlite")], "{out}");
+        let out = Grep.run(serde_json::json!({"pattern": "NEEDLE", "path": data.join("patchbay.sqlite-shm")}), &ctx).await.text_of();
+        assert_eq!(out, "No matches found", "a database named as the root");
+    }
+
     /// The host a test session runs against: no model is called, only `data_dir`.
     struct TestHost {
         data: PathBuf,
@@ -869,6 +923,10 @@ mod tests {
 
         fn data_dir(&self) -> PathBuf {
             self.data.clone()
+        }
+
+        fn read_pdf(&self, path: &Path, _: Option<&str>) -> Result<String, String> {
+            std::fs::read_to_string(path).map_err(|e| e.to_string())
         }
     }
 

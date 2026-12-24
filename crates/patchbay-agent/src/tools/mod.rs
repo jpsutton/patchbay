@@ -1,6 +1,6 @@
 //! The tools the agent offers the model.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -251,6 +251,32 @@ pub fn inside(root: &Path, p: &Path) -> bool {
     prefix_key(&p_r) == own && without_prefix(&p_r).starts_with(without_prefix(&root_r))
 }
 
+/// `p` with every `/` read as `\` when it is a verbatim drive or share path (`\\?\C:\...`,
+/// `\\?\UNC\server\share\...`); any other path unchanged.
+///
+/// A verbatim path takes only `\` as a separator, so std reads `link/../x` after `\\?\C:\work\` as ONE
+/// name. No file can have that name (Windows refuses `/` in one and the open fails), but judged as one
+/// name it stayed under the root whatever `link` is: `link/../x` was "inside" with `link` a junction out
+/// of it, and `ipc-token/../x` lost the protected name it climbs through. Only a path WRITTEN verbatim
+/// keeps its `/` (a relative path joined to a verbatim cwd does not: std folds `..` and turns `/` into
+/// `\` when it pushes onto a verbatim path). Read as `\`, the walk sees the link and the `..`, and the
+/// path a tool then opens is the one that was judged. Other verbatim namespaces stay as written: they
+/// are refused anyway.
+pub fn verbatim_separators(p: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use std::path::Prefix::{VerbatimDisk, VerbatimUNC};
+        let verbatim = matches!(p.components().next(), Some(Component::Prefix(pc)) if matches!(pc.kind(), VerbatimDisk(_) | VerbatimUNC(..)));
+        let slash = u16::from(b'/');
+        if verbatim && p.as_os_str().encode_wide().any(|c| c == slash) {
+            let wide: Vec<u16> = p.as_os_str().encode_wide().map(|c| if c == slash { u16::from(b'\\') } else { c }).collect();
+            return std::borrow::Cow::Owned(PathBuf::from(OsString::from_wide(&wide)));
+        }
+    }
+    std::borrow::Cow::Borrowed(p)
+}
+
 /// Whether `p` names another machine's share, a device or a volume namespace: a path that opens
 /// with a pair of separators (a UNC share, `\\?\UNC\...`, `\\.\...`, `\\?\Volume{...}`, even `\\host`
 /// alone) or with the NT prefix `\??\`, unless it is a verbatim drive (`\\?\C:\...`) or the share the
@@ -338,6 +364,7 @@ fn rel_is_protected(rel: &str) -> bool {
 /// chain outruns `hops`: the caller refuses (fail closed).
 fn resolve_real(p: &Path, hops: usize) -> Option<PathBuf> {
     use std::path::Component;
+    let p = &verbatim_separators(p);
     let mut cur = PathBuf::new();
     for c in p.components() {
         match c {
@@ -377,8 +404,9 @@ fn resolve_real(p: &Path, hops: usize) -> Option<PathBuf> {
 /// shortcut: no hard-link check on Windows (needs file ids); add one when Windows is a target.
 pub fn protected_path(data_dir: &Path, path: &Path) -> bool {
     // Every lexical ancestor too, before `..` is folded away: `data/ipc-token/../x` must not get to
-    // create a directory named `ipc-token` on its way.
-    path.ancestors().any(|p| protected_one(data_dir, p))
+    // create a directory named `ipc-token` on its way. Verbatim `/` first, or `ipc-token/../x` is one
+    // name with no `ipc-token` ancestor ([`verbatim_separators`]).
+    verbatim_separators(path).ancestors().any(|p| protected_one(data_dir, p))
 }
 
 fn protected_one(data_dir: &Path, path: &Path) -> bool {
@@ -419,6 +447,98 @@ fn protected_one(data_dir: &Path, path: &Path) -> bool {
 pub fn protected_refusal(session: &Session, raw: &str) -> Option<String> {
     protected_path(&session.host.data_dir(), &session.resolve(raw))
         .then(|| format!("Refused: {raw} is one of Patchbay's own data files and cannot be changed with the file tools."))
+}
+
+/// The databases the app keeps open, by name in the data folder. Matched by prefix, so `-wal`, `-shm`
+/// and `-journal` are covered.
+const LIVE_DATABASES: &[&str] = &["db.sqlite", "patchbay.sqlite", "teams.db"];
+
+/// A database and the files SQLite keeps beside it.
+const DATABASE_SUFFIXES: &[&str] = &["", "-wal", "-shm", "-journal"];
+
+fn is_live_name(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy().to_lowercase();
+    LIVE_DATABASES.iter().any(|f| name.starts_with(f))
+}
+
+/// The live database files of one data folder, listed once so a Grep can ask about every file it meets.
+///
+/// Code that runs in the app process must never open these files, not even to read: closing any
+/// descriptor of a file drops all POSIX locks the process holds on it, SQLite's included. Another process
+/// that opens the database next then takes it for unused and truncates `-shm` under the app's mapping,
+/// which kills the app with SIGBUS. So this only lists the folder, stats and canonicalizes; it opens no
+/// file. Narrower than [`protected_path`] on purpose: transcripts and the rest stay readable.
+/// shortcut: on Windows a hard link under another name is not recognized (the file id needs an open handle or
+/// an unstable API). Windows locks belong to the handle, so the crash above does not happen there.
+#[derive(Default)]
+pub struct LiveDatabases {
+    /// The data folder, canonical.
+    dir: PathBuf,
+    /// Where the files really are, canonical: a database in the folder may be a link to elsewhere.
+    files: BTreeSet<PathBuf>,
+    /// Device and inode of each, for hard links.
+    #[cfg(unix)]
+    ids: Vec<(u64, u64)>,
+}
+
+impl LiveDatabases {
+    pub fn new(data_dir: &Path) -> LiveDatabases {
+        let dir = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+        // The fixed names are asked for one by one as well: the folder may be reachable but not listable.
+        let mut names: BTreeSet<OsString> =
+            LIVE_DATABASES.iter().flat_map(|f| DATABASE_SUFFIXES.iter().map(move |s| format!("{f}{s}").into())).collect();
+        names.extend(std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.file_name()).filter(|n| is_live_name(n)));
+        let mut files = BTreeSet::new();
+        for real in names.iter().filter_map(|n| std::fs::canonicalize(dir.join(n)).ok()) {
+            // SQLite keeps these beside the real file, not beside a link to it.
+            for suffix in DATABASE_SUFFIXES {
+                let mut f = real.clone().into_os_string();
+                f.push(suffix);
+                files.insert(PathBuf::from(f));
+            }
+        }
+        LiveDatabases {
+            #[cfg(unix)]
+            ids: files.iter().filter_map(|f| file_id(f)).collect(),
+            dir,
+            files,
+        }
+    }
+
+    /// Whether opening `path` would open one of these files. Cheap for any other file: the path is
+    /// resolved only when its name fits (or, on Windows, when it is a link).
+    pub fn holds(&self, path: &Path) -> bool {
+        #[cfg(unix)]
+        if file_id(path).is_some_and(|id| self.ids.contains(&id)) {
+            return true;
+        }
+        let named = path.file_name().is_some_and(|n| {
+            is_live_name(n)
+                || self.files.iter().any(|f| f.file_name() == Some(n))
+                || (cfg!(windows) && n.to_string_lossy().contains('~')) // may be a short (8.3) name
+        });
+        // Off Windows the inode has already followed a link.
+        if !named && !(cfg!(windows) && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink())) {
+            return false;
+        }
+        // A path that does not resolve cannot be opened either.
+        let Ok(real) = std::fs::canonicalize(path) else { return false };
+        self.files.contains(&real) || (real.parent() == Some(self.dir.as_path()) && real.file_name().is_some_and(is_live_name))
+    }
+}
+
+/// Device and inode of what `path` leads to.
+#[cfg(unix)]
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// Refusal text when `path` is a live database file of the app ([`LiveDatabases`]). Ask before any open.
+pub fn live_database_refusal(data_dir: &Path, path: &Path) -> Option<String> {
+    LiveDatabases::new(data_dir)
+        .holds(path)
+        .then(|| format!("{} is a database Patchbay has open, and reading it from inside the app can crash Patchbay.", path.display()))
 }
 
 /// Most links followed in [`foreign_target`]; a chain longer than that is refused, not followed.
@@ -469,6 +589,7 @@ pub fn foreign_target_with(cwd: &Path, p: &Path, links: &dyn LinkReader) -> bool
 
 fn link_leads_off_machine(cwd: &Path, p: &Path, hops: usize, links: &dyn LinkReader) -> bool {
     let p = if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
+    let p = verbatim_separators(&p);
     let mut real = PathBuf::new();
     for c in p.components() {
         match c {
@@ -559,6 +680,7 @@ impl Step {
 /// ([`prefix_allowed`]) or a chain of links it cannot follow to the end: the caller reads either as
 /// "not inside" without having opened anything it should not.
 fn resolve(p: &Path, own: Option<&str>) -> Option<PathBuf> {
+    let p = &verbatim_separators(p);
     // A relative path means "from here", and `..` may climb out of here.
     let mut real = if p.is_absolute() {
         PathBuf::new()
@@ -1001,15 +1123,16 @@ mod tests {
     // it through) and the verbatim spellings both sides must agree on.
 
     /// A root, an outside directory with a secret, and the long-named dirs the link kinds below use.
+    /// The scratch folder comes back first: dropping it removes the folder, so the caller holds it.
     #[cfg(windows)]
-    fn link_fixture(tag: &str) -> (PathBuf, PathBuf) {
+    fn link_fixture(tag: &str) -> (crate::test_dir::TestDir, PathBuf, PathBuf) {
         let base = scratch(tag);
         let root = base.join("work_directory_with_a_long_name");
         let outside = base.join("outside_directory_with_a_long_name");
         std::fs::create_dir_all(root.join("a")).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("secret.txt"), "s").unwrap();
-        (root, outside)
+        (base, root, outside)
     }
 
     /// The four tests below take one kind of link each (so one regression names the kind that
@@ -1018,7 +1141,7 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn a_new_file_behind_a_junction_by_its_long_name_is_outside() {
-        let (root, outside) = link_fixture("nl-junction");
+        let (_base, root, outside) = link_fixture("nl-junction");
         let link = root.join("a_junction_with_a_long_name");
         junction(&link, &outside);
         assert!(!inside(&root, &link.join("new.txt")), "new file behind a junction");
@@ -1031,7 +1154,7 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn a_new_file_behind_a_junction_named_by_its_8_3_alias_is_outside() {
-        let (root, outside) = link_fixture("nl-alias");
+        let (_base, root, outside) = link_fixture("nl-alias");
         let link = root.join("a_junction_with_a_long_name");
         junction(&link, &outside);
         let short = short_path(&link);
@@ -1053,7 +1176,7 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn a_new_file_behind_a_directory_symlink_is_outside() {
-        let (root, outside) = link_fixture("nl-symlink");
+        let (_base, root, outside) = link_fixture("nl-symlink");
         if let Err(e) = std::os::windows::fs::symlink_dir(&outside, root.join("symlink_dir")) {
             skip(&format!("cannot create a directory symlink here ({e})"));
             return;
@@ -1067,7 +1190,7 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn a_new_file_through_mixed_separator_dotdot_is_outside() {
-        let (root, _outside) = link_fixture("nl-mixed");
+        let (_base, root, _outside) = link_fixture("nl-mixed");
         let r = root.display();
         for escape in [format!("{r}\\a/..\\..\\new.txt"), format!("{r}/a\\../..\\new.txt"), format!("{r}\\..\\new.txt")] {
             assert!(!inside(&root, Path::new(&escape)), "mixed separators, new file: {escape}");
@@ -1100,6 +1223,76 @@ mod tests {
         assert!(inside(&v_root, &root.join("in.txt")), "verbatim ROOT, plain inside path");
         assert!(inside(&v_root, &root.join("new.txt")), "verbatim ROOT, plain new inside path");
         assert!(inside(&v_root, &v_root.join("new.txt")));
+    }
+
+    /// A verbatim ROOT (a session's cwd can be one: a folder made by `canonicalize`) and paths under it
+    /// written with `/`. Two shapes, judged by where they really open:
+    /// - written whole (`\\?\C:\...\work\link/../x`, as the model may): std reads `link/../x` as ONE
+    ///   name, so it was judged inside whatever `link` is. Windows cannot open that spelling at all, so
+    ///   nothing leaked, but the answer was wrong; read as `\`, the junction and the `..` are seen.
+    /// - joined (`cwd.join("link/../x")`, what `Session::resolve` does with a relative path): std folds
+    ///   `..` lexically when it pushes onto a verbatim path, so it IS `work\x`, and `work\x` is what
+    ///   opens. Inside, and the file opened is the root's own.
+    #[test]
+    #[cfg(windows)]
+    fn a_verbatim_root_reads_slashes_as_separators() {
+        let base = scratch("vroot");
+        let root = base.join("work");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "s").unwrap();
+        std::fs::write(base.join("stolen.txt"), "s").unwrap();
+        std::fs::write(root.join("real/in.txt"), "x").unwrap();
+        junction(&root.join("link"), &outside);
+        let v_root = PathBuf::from(format!(r"\\?\{}", root.display()));
+        let whole = |tail: &str| PathBuf::from(format!(r"{}\{tail}", v_root.display()));
+        for r in [&v_root, &root] {
+            assert!(!inside(r, &whole("link/../stolen.txt")), "junction + .. under a verbatim root, root {}", r.display());
+            assert!(!inside(r, &whole("link/secret.txt")), "behind a junction, root {}", r.display());
+            assert!(!inside(r, &whole("link/new.txt")), "new file behind a junction, root {}", r.display());
+            assert!(!inside(r, &whole("real/../../stolen.txt")), "dotdot out, root {}", r.display());
+            // The controls, so the refusals above are the link and the `..`, not every `/`.
+            assert!(inside(r, &whole("real/in.txt")), "inside, existing, root {}", r.display());
+            assert!(inside(r, &whole("real/x/new.txt")), "inside, new, root {}", r.display());
+            // Joined, `..` is folded before anything is judged or opened: the root's own `stolen.txt`.
+            assert_eq!(v_root.join("link/../stolen.txt"), v_root.join("stolen.txt"), "std no longer folds a verbatim join: rethink");
+            assert!(inside(r, &v_root.join("link/../stolen.txt")));
+            assert!(!inside(r, &v_root.join("link/secret.txt")), "joined, behind a junction, root {}", r.display());
+            assert!(!inside(r, &v_root.join("../stolen.txt")), "joined, dotdot out, root {}", r.display());
+        }
+        // What is judged is what opens: the `\` reading, which Windows can open where the `/` one fails.
+        let opened = resolve_for_open(&whole("real/in.txt")).unwrap();
+        assert_eq!(std::fs::read_to_string(&opened).unwrap(), "x", "{}", opened.display());
+        assert!(std::fs::read(whole("real/in.txt")).is_err(), "Windows opened a verbatim path with `/`: the premise changed");
+        // Only verbatim drive and share paths are rewritten.
+        for unchanged in [r"C:/a/b", r"\\?\GLOBALROOT/x", r"\\.\pipe/x", r"a/b"] {
+            assert_eq!(verbatim_separators(Path::new(unchanged)), Path::new(unchanged));
+        }
+        assert_eq!(verbatim_separators(Path::new(r"\\?\C:\a/b")), Path::new(r"\\?\C:\a\b"));
+        assert_eq!(verbatim_separators(Path::new(r"\\?\UNC\srv\share\a/b")), Path::new(r"\\?\UNC\srv\share\a\b"));
+    }
+
+    /// A verbatim data dir: `ipc-token/../x` climbs through a protected name, which a `/` hid inside one
+    /// component; `notes.txt` beside it stays writable.
+    #[test]
+    #[cfg(windows)]
+    fn a_verbatim_data_dir_keeps_its_protected_names() {
+        let base = scratch("vdata");
+        let data = base.join("data");
+        std::fs::create_dir_all(data.join("mesh")).unwrap();
+        std::fs::write(data.join("ipc-token"), "t").unwrap();
+        let v_data = PathBuf::from(format!(r"\\?\{}", data.display()));
+        // Written whole, so the `/` reaches the check (a join would fold `..` first, see above).
+        let whole = |tail: &str| PathBuf::from(format!(r"{}\{tail}", v_data.display()));
+        for d in [&v_data, &data] {
+            assert!(protected_path(d, &whole("ipc-token/../notes.txt")), "dotdot after a protected name, data {}", d.display());
+            assert!(protected_path(d, &whole("ipc-token")), "data {}", d.display());
+            assert!(protected_path(d, &whole("mesh/secrets.json")), "data {}", d.display());
+            assert!(protected_path(d, &whole("agent/../web-token")), "data {}", d.display());
+            assert!(!protected_path(d, &whole("notes.txt")), "control, data {}", d.display());
+            assert!(!protected_path(d, &whole("agent/worktrees/a-1/db.sqlite")), "control, data {}", d.display());
+        }
     }
 
     /// A UNC path names another machine's share: outside, whatever it is called, and judging it must
@@ -1610,4 +1803,77 @@ mod tests {
         }
     }
 
+    /// A data folder with databases and a transcript, and a project beside it.
+    fn data_fixture(name: &str) -> (crate::test_dir::TestDir, PathBuf, PathBuf) {
+        let base = crate::test_dir::TestDir::new(name);
+        let (data, proj) = (base.join("data"), base.join("proj"));
+        std::fs::create_dir_all(data.join("agent/sessions")).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        for f in ["patchbay.sqlite", "patchbay.sqlite-wal", "patchbay.sqlite-shm", "db.sqlite", "teams.db", "teams.db-journal", "agent/sessions/s.jsonl", "shares.json"] {
+            std::fs::write(data.join(f), "x").unwrap();
+        }
+        std::fs::write(proj.join("patchbay.sqlite"), "x").unwrap();
+        (base, data, proj)
+    }
+
+    #[test]
+    fn live_databases_are_known_by_name_and_nothing_else_is() {
+        let (_base, data, proj) = data_fixture("live-name");
+        let live = LiveDatabases::new(&data);
+        for f in ["patchbay.sqlite", "patchbay.sqlite-wal", "patchbay.sqlite-shm", "db.sqlite", "teams.db", "teams.db-journal", "agent/../patchbay.sqlite-shm"] {
+            assert!(live.holds(&data.join(f)), "{f}");
+        }
+        // One that SQLite made after the folder was listed.
+        std::fs::write(data.join("teams.db-shm"), "x").unwrap();
+        assert!(live.holds(&data.join("teams.db-shm")));
+        for f in ["agent/sessions/s.jsonl", "shares.json", "missing.txt"] {
+            assert!(!live.holds(&data.join(f)), "{f}");
+        }
+        assert!(!live.holds(&proj.join("patchbay.sqlite")), "a project's own file of that name");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn live_databases_are_known_through_links() {
+        let (base, data, proj) = data_fixture("live-link");
+        std::os::unix::fs::symlink(data.join("patchbay.sqlite-shm"), proj.join("soft.txt")).unwrap();
+        std::os::unix::fs::symlink(&data, proj.join("folder")).unwrap();
+        std::fs::hard_link(data.join("patchbay.sqlite-shm"), proj.join("hard.txt")).unwrap();
+        std::os::unix::fs::symlink(data.join("agent/sessions/s.jsonl"), proj.join("transcript")).unwrap();
+        let live = LiveDatabases::new(&data);
+        for f in ["soft.txt", "hard.txt", "folder/teams.db", "folder/patchbay.sqlite-wal"] {
+            assert!(live.holds(&proj.join(f)), "{f}");
+        }
+        assert!(!live.holds(&proj.join("transcript")));
+        // A data folder reached through a link, and a database that is itself a link: SQLite keeps `-shm`
+        // beside the real file.
+        assert!(LiveDatabases::new(&proj.join("folder")).holds(&data.join("db.sqlite")));
+        let real = base.join("real.db");
+        std::fs::write(&real, "x").unwrap();
+        std::fs::write(base.join("real.db-shm"), "x").unwrap();
+        std::fs::remove_file(data.join("db.sqlite")).unwrap();
+        std::os::unix::fs::symlink(&real, data.join("db.sqlite")).unwrap();
+        let live = LiveDatabases::new(&data);
+        assert!(live.holds(&real) && live.holds(&base.join("real.db-shm")));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn live_databases_are_known_in_a_folder_that_cannot_be_listed() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_base, data, proj) = data_fixture("live-unlistable");
+        std::os::unix::fs::symlink(data.join("patchbay.sqlite-shm"), proj.join("soft.txt")).unwrap();
+        std::fs::hard_link(data.join("patchbay.sqlite-shm"), proj.join("hard.txt")).unwrap();
+        let before = std::fs::metadata(&data).unwrap().permissions();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o311)).unwrap();
+        let listable = std::fs::read_dir(&data).is_ok();
+        let held = ["soft.txt", "hard.txt"].map(|f| live_database_refusal(&data, &proj.join(f)).is_some());
+        // Before any assertion, so the folder can be removed when one fails.
+        std::fs::set_permissions(&data, before).unwrap();
+        if listable {
+            eprintln!("skipped: this user can list a folder of mode 0311 (root)");
+            return;
+        }
+        assert_eq!(held, [true, true], "symlink, hard link");
+    }
 }

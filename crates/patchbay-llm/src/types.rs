@@ -654,6 +654,12 @@ impl Error {
     pub fn is_context_overflow(&self) -> bool {
         matches!(self.status, Some(400 | 413)) && self.code.as_deref() == Some(CONTEXT_OVERFLOW_CODE)
     }
+
+    /// Whether the request body was too big for the provider (HTTP 413 whatever the body says, or
+    /// the `request_too_large` code). Not a token overflow, but shrinking the history cures it too.
+    pub fn is_request_too_large(&self) -> bool {
+        self.status == Some(413) || self.code.as_deref() == Some("request_too_large")
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -786,6 +792,15 @@ mod tests {
         assert!(!Error::http(404, "context_length_exceeded").is_context_overflow());
         assert!(!Error::http(500, "context window exceeded").is_context_overflow());
         assert!(!Error::new("prompt is too long").is_context_overflow()); // status: None
+
+        // A bare 413 is request-too-large, not a context overflow; other statuses are neither.
+        let bare = Error::http(413, "");
+        assert!(bare.is_request_too_large() && !bare.is_context_overflow());
+        assert!(Error::from_response_with(400, Some("request_too_large"), "x", "{}", false).is_request_too_large());
+        for s in [400, 401, 403, 429, 500] {
+            assert!(!Error::http(s, "").is_request_too_large(), "{s}");
+        }
+        assert!(!Error::new("x").is_request_too_large());
 
         // llama.cpp names the overflow only in the error's type.
         let llama = r#"{"error":{"code":400,"message":"ECHOED","type":"exceed_context_size_error","n_prompt_tokens":300000,"n_ctx":262144}}"#;

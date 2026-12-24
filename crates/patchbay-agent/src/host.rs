@@ -173,7 +173,13 @@ pub struct Limits {
     pub shell_timeout_ms: u64,
     /// Checks one start or resume of a `/goal` may make before it pauses.
     pub goal_max_rounds: usize,
+    /// Inline image bytes (base64) one request may carry; past it the oldest images become text
+    /// notes. 0 = no cap. Keep it under the smallest request body a provider accepts.
+    pub image_budget_bytes: usize,
 }
+
+/// Default for [`Limits::image_budget_bytes`]: 16 MiB, leaving room under common ~25 MiB body caps.
+pub const DEFAULT_IMAGE_BUDGET: usize = 16 << 20;
 
 /// Model requests one prompt may make when the user sets no limit and nothing else guards the turn.
 pub const DEFAULT_MAX_STEPS: usize = 100;
@@ -183,7 +189,7 @@ pub const DEFAULT_GOAL_ROUNDS: usize = 20;
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { max_steps: None, subagent_max_steps: 100, shell_timeout_ms: 120_000, goal_max_rounds: DEFAULT_GOAL_ROUNDS }
+        Limits { max_steps: None, subagent_max_steps: 100, shell_timeout_ms: 120_000, goal_max_rounds: DEFAULT_GOAL_ROUNDS, image_budget_bytes: DEFAULT_IMAGE_BUDGET }
     }
 }
 

@@ -680,7 +680,14 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
             }
             session.text_chunk("agent_thought_chunk", &format!("Could not compact the conversation: {e}\n"));
         }
-        let mut messages = session.state.lock().await.messages.clone();
+        let mut messages = {
+            let mut st = session.state.lock().await;
+            let budget = settings.limits.image_budget_bytes;
+            if budget > 0 && compact::evict_old_images(&mut st.messages, budget) > 0 {
+                session.text_chunk("agent_thought_chunk", "Older images dropped to keep the request small.\n");
+            }
+            st.messages.clone()
+        };
         // Near the cap, say how much is left so the model can finish inside it. Stored like any
         // message: a later request must replay it unchanged or signed thinking blocks stop
         // matching their prefix. Refusal rollback, rewind and /compact drop it with its turn.
@@ -728,13 +735,13 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
                 }
                 return Ok(TurnResult { stop_reason: "cancelled", usage: totals, stop_details: None });
             }
-            Err(e) if e.is_context_overflow() && !overflow_compacted => {
+            Err(e) if (e.is_context_overflow() || e.is_request_too_large()) && !overflow_compacted => {
                 overflow_compacted = true;
                 session.text_chunk(
                     "agent_thought_chunk",
                     "Context limit reached; summarizing conversation and retrying turn...\n",
                 );
-                if let Err(compact_err) = compact::compact_overflow(&session, &mc, turn_start, &cancel).await {
+                if let Err(compact_err) = compact::compact_overflow(&session, &mc, turn_start, e.is_request_too_large(), &cancel).await {
                     if compact_err == "cancelled" {
                         return Ok(TurnResult { stop_reason: "cancelled", usage: totals, stop_details: None });
                     }
@@ -2136,12 +2143,202 @@ mod tests {
             Message::with_parts(patchbay_llm::Role::Assistant, vec![signed, Part::ToolCall(call.clone())]),
             Message::with_parts(patchbay_llm::Role::User, vec![Part::ToolResult(patchbay_llm::ToolResult::text(&call, "ok", false))]),
         ];
-        crate::compact::compact_overflow(&session, &mc, 2, &CancellationToken::new()).await.unwrap();
+        crate::compact::compact_overflow(&session, &mc, 2, false, &CancellationToken::new()).await.unwrap();
         let st = session.state.lock().await;
         assert_eq!(st.messages.len(), 4, "{:?}", st.messages);
         assert!(st.messages.iter().all(|m| !m.parts.iter().any(|p| matches!(p, Part::Reasoning { .. }))));
         assert!(matches!(&st.messages[2].parts[..], [Part::ToolCall(c)] if c.id == "c1"));
         assert!(matches!(&st.messages[3].parts[..], [Part::ToolResult(r)] if r.call_id == "c1"));
+        let _ = server.await;
+    }
+
+    /// Image eviction rewrites an earlier message, so the signed thinking after it no longer
+    /// matches its prefix and must go; thinking before it, and made after it, stays.
+    #[tokio::test]
+    async fn image_eviction_drops_only_the_thinking_it_invalidates() {
+        struct ImageHost(String);
+        #[async_trait::async_trait]
+        impl crate::host::Host for ImageHost {
+            fn models(&self) -> Vec<crate::host::ModelInfo> {
+                vec![crate::host::ModelInfo { id: "mock-model".into(), name: "Mock".into(), effort: None }]
+            }
+            fn settings(&self) -> crate::host::Settings {
+                crate::host::Settings { limits: crate::host::Limits { image_budget_bytes: 4, ..Default::default() }, ..Default::default() }
+            }
+            async fn model_client(&self, _: &str) -> Result<crate::host::ModelClient, String> {
+                let mut cfg = patchbay_llm::Config::new(patchbay_llm::WireFormat::Anthropic, &self.0, "claude-opus-5-6");
+                cfg.key = Some("k".into());
+                cfg.max_retries = 0;
+                Ok(crate::host::ModelClient { client: patchbay_llm::Client::new(cfg), system_prefix: Vec::new(), context_window: None, auto_compact_percent: None, auto_compact_cap: None, plan_guarded: false, chatgpt: None, on_unauthorized: None })
+            }
+            fn data_dir(&self) -> std::path::PathBuf {
+                std::env::temp_dir()
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = bodies.clone();
+        let server = tokio::spawn(async move {
+            let events = [
+                json!({"type": "message_start", "message": {"model": "m", "usage": {"input_tokens": 3}}}),
+                json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}),
+                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig-new"}}),
+                json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": "ok"}}),
+                json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
+                json!({"type": "message_stop"}),
+            ];
+            let sse: String = events.iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap())).collect();
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let (_, body) = read_http_request(&mut sock).await;
+                seen.lock().unwrap().push(body);
+                write_http_response(&mut sock, 200, "text/event-stream", &sse).await;
+            }
+        });
+
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (peer, _incoming) = crate::rpc::connect(a, b);
+        let cwd = crate::test_dir::TestDir::new("image-eviction");
+        let host = Arc::new(ImageHost(format!("http://127.0.0.1:{port}/v1")));
+        let session = Session::new("image-eviction".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
+        let signed = |sig: &str| Part::Reasoning { text: "t".into(), signature: Some(sig.into()), opaque: None };
+        let image = |data: &str| Part::Image { mime: "image/png".into(), data: data.into() };
+        let call = ToolCall { id: "c1".into(), name: "Read".into(), arguments: json!({}), signature: None };
+        let mut result = patchbay_llm::ToolResult::text(&call, "read", false);
+        result.content.push(image("BBBB"));
+        use patchbay_llm::Role::{Assistant, User};
+        session.state.lock().await.messages = vec![
+            Message::user("start"),
+            Message::with_parts(Assistant, vec![signed("sig-before"), Part::Text("hi".into())]),
+            Message::with_parts(User, vec![image("AAAA"), Part::Text("look".into())]),
+            Message::with_parts(Assistant, vec![signed("sig-stale"), Part::ToolCall(call.clone())]),
+            Message::with_parts(User, vec![Part::ToolResult(result)]),
+            Message::with_parts(Assistant, vec![signed("sig-alone")]),
+        ];
+
+        for text in ["first", "second"] {
+            let prompt = json!([{"type": "text", "text": text}]);
+            run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap();
+        }
+        let _ = server.await;
+
+        let bodies = bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2);
+        for body in &bodies {
+            assert!(body.contains("[earlier image omitted]") && !body.contains("AAAA") && body.contains("BBBB"), "{body}");
+            assert!(body.contains("sig-before"), "{body}");
+            assert!(!body.contains("sig-stale") && !body.contains("sig-alone"), "{body}");
+            assert!(body.contains("\"tool_use\"") && body.contains("\"tool_result\""), "{body}");
+        }
+        assert!(bodies[1].contains("sig-new"), "a second eviction would have dropped it: {}", bodies[1]);
+    }
+
+    /// Serve one scripted reply per request: `Some(status)` a bare error, `None` a summary stream.
+    /// Returns the port and every request body seen.
+    async fn serve_script(script: Vec<Option<u16>>) -> (u16, Arc<std::sync::Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = bodies.clone();
+        let server = tokio::spawn(async move {
+            for step in script {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let (_, body) = read_http_request(&mut sock).await;
+                seen.lock().unwrap().push(body);
+                match step {
+                    Some(status) => write_http_response(&mut sock, status, "text/plain", "").await,
+                    None => write_sse_response(&mut sock, "summary of earlier work").await,
+                }
+            }
+        });
+        (port, bodies, server)
+    }
+
+    async fn run_scripted_turn(script: Vec<Option<u16>>, name: &str) -> (Result<TurnResult, String>, Vec<String>) {
+        let (port, bodies, server) = serve_script(script).await;
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (peer, _incoming) = crate::rpc::connect(a, b);
+        let cwd = crate::test_dir::TestDir::new(name);
+        std::fs::create_dir_all(&cwd).unwrap();
+        let host = Arc::new(MockOverflowHost { base_url: format!("http://127.0.0.1:{port}/v1"), window: None, max_steps: None });
+        let session = Session::new(name.into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
+        session.state.lock().await.messages = vec![Message::user("old"), Message::assistant("older reply")];
+        let prompt = json!([{"type": "text", "text": "current prompt"}]);
+        let result = run_turn(session, &prompt, CancellationToken::new()).await;
+        server.abort();
+        let seen = bodies.lock().unwrap().clone();
+        (result, seen)
+    }
+
+    #[tokio::test]
+    async fn bare_413_compacts_and_retries_once() {
+        let (r, bodies) = run_scripted_turn(vec![Some(413), None, None], "bare-413").await;
+        assert_eq!(r.unwrap().stop_reason, "end_turn");
+        assert_eq!(bodies.len(), 3);
+        assert!(bodies[2].contains("summary of earlier work") && bodies[2].contains("current prompt"), "{}", bodies[2]);
+    }
+
+    #[tokio::test]
+    async fn bare_413_after_compaction_fails_without_looping() {
+        let (r, bodies) = run_scripted_turn(vec![Some(413), None, Some(413), None, Some(413)], "bare-413-twice").await;
+        // Extra scripted steps: a second compaction (guard removed) would be served, not refused.
+        let err = r.unwrap_err();
+        assert!(err.contains("HTTP 413") && !err.contains("compaction failed"), "{err}");
+        assert_eq!(bodies.len(), 3, "no fourth request");
+    }
+
+    #[tokio::test]
+    async fn other_statuses_do_not_compact() {
+        for status in [401, 403] {
+            let (r, bodies) = run_scripted_turn(vec![Some(status)], "no-compact").await;
+            assert!(r.is_err());
+            assert_eq!(bodies.len(), 1, "HTTP {status} must not be recovered");
+        }
+    }
+
+    #[tokio::test]
+    async fn request_too_large_drops_the_tails_images_and_documents() {
+        let (port, _bodies, server) = serve_script(vec![None]).await;
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (peer, _incoming) = crate::rpc::connect(a, b);
+        let host = Arc::new(MockOverflowHost { base_url: format!("http://127.0.0.1:{port}/v1"), window: None, max_steps: None });
+        let mc = crate::host::Host::model_client(host.as_ref(), "mock-model").await.unwrap();
+        let cwd = crate::test_dir::TestDir::new("shrink-tail");
+        let session = Session::new("shrink-tail".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
+        let img = || Part::Image { mime: "image/png".into(), data: "QUJD".into() };
+        let call = ToolCall { id: "c1".into(), name: "Read".into(), arguments: json!({}), signature: None };
+        let mut result = patchbay_llm::ToolResult::text(&call, "ok", false);
+        result.content.push(img());
+        session.state.lock().await.messages = vec![
+            Message::user("old"),
+            Message::assistant("older reply"),
+            Message::with_parts(patchbay_llm::Role::User, vec![Part::Text("this turn".into()), img()]),
+            Message::with_parts(patchbay_llm::Role::Assistant, vec![Part::ToolCall(call.clone())]),
+            Message::with_parts(patchbay_llm::Role::User, vec![Part::ToolResult(result)]),
+        ];
+        crate::compact::compact_overflow(&session, &mc, 2, true, &CancellationToken::new()).await.unwrap();
+        let st = session.state.lock().await;
+        assert_eq!(st.messages.len(), 4);
+        let json = serde_json::to_string(&st.messages).unwrap();
+        assert!(!json.contains("QUJD") && json.contains("image omitted"), "{json}");
+        assert!(matches!(&st.messages[3].parts[..], [Part::ToolResult(r)] if r.call_id == "c1"));
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn bare_413_during_compact_retries_with_a_trimmed_request() {
+        let (port, bodies, server) = serve_script(vec![Some(413), None]).await;
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (peer, _incoming) = crate::rpc::connect(a, b);
+        let host = Arc::new(MockOverflowHost { base_url: format!("http://127.0.0.1:{port}/v1"), window: None, max_steps: None });
+        let mc = crate::host::Host::model_client(host.as_ref(), "mock-model").await.unwrap();
+        let cwd = crate::test_dir::TestDir::new("compact-413");
+        let session = Session::new("compact-413".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
+        session.state.lock().await.messages = vec![Message::user("old"), Message::assistant("older reply")];
+        crate::compact::compact(&session, &mc, None, &CancellationToken::new()).await.unwrap();
+        assert_eq!(bodies.lock().unwrap().len(), 2);
         let _ = server.await;
     }
 

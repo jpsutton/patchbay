@@ -65,14 +65,93 @@ async fn request(session: &Arc<Session>, mc: &ModelClient, messages: Vec<Message
     request
 }
 
-/// Signed thinking blocks are bound to the prefix they were produced under; the kept tail now
-/// follows a new summary, so replaying them would be refused.
-fn strip_reasoning(mut messages: Vec<Message>) -> Vec<Message> {
-    for m in &mut messages {
+/// Signed thinking blocks are bound to the prefix they were produced under; once that prefix
+/// changes, replaying them is refused.
+fn drop_reasoning(messages: &mut [Message]) {
+    for m in messages {
         m.parts.retain(|p| !matches!(p, Part::Reasoning { .. }));
     }
+}
+
+/// The kept tail of an overflow compaction: it now follows a new summary.
+fn strip_reasoning(mut messages: Vec<Message>) -> Vec<Message> {
+    drop_reasoning(&mut messages);
     messages.retain(|m| !m.parts.is_empty());
     messages
+}
+
+/// The messages with inline images and documents (also inside tool results) replaced by a note.
+fn drop_media(mut messages: Vec<Message>) -> Vec<Message> {
+    fn note(p: &mut Part) {
+        match p {
+            Part::Image { .. } => *p = Part::Text("[image omitted: request too large]".into()),
+            Part::Document { name, .. } => *p = Part::Text(format!("[document {name} omitted: request too large]")),
+            Part::ToolResult(r) => r.content.iter_mut().for_each(note),
+            _ => {}
+        }
+    }
+    messages.iter_mut().flat_map(|m| m.parts.iter_mut()).for_each(note);
+    messages
+}
+
+/// Total inline image bytes (base64) in the history, tool results included.
+fn image_bytes(messages: &[Message]) -> usize {
+    fn n(p: &Part) -> usize {
+        match p {
+            Part::Image { data, .. } => data.len(),
+            Part::ToolResult(r) => r.content.iter().map(n).sum(),
+            _ => 0,
+        }
+    }
+    messages.iter().flat_map(|m| m.parts.iter()).map(n).sum()
+}
+
+/// When inline images exceed `budget` bytes, replace the oldest with a text note until the rest
+/// fit; the newest stay. Returns how many were replaced. Runs on the stored history, so once it
+/// fires the prefix is stable again and later requests keep the cached prefix (0 = no-op).
+/// Reasoning from the first rewritten message on is dropped with it. A message left empty stays:
+/// `turn_start` and rewind points are indexes into the history.
+pub(crate) fn evict_old_images(messages: &mut [Message], budget: usize) -> usize {
+    let mut total = image_bytes(messages);
+    if total <= budget {
+        return 0;
+    }
+    fn evict(parts: &mut [Part], total: &mut usize, budget: usize, count: &mut usize) {
+        for i in 0..parts.len() {
+            if *total <= budget {
+                return;
+            }
+            match &mut parts[i] {
+                Part::ToolResult(r) => evict(&mut r.content, total, budget, count),
+                Part::Image { data, .. } => {
+                    *total -= data.len();
+                    *count += 1;
+                    // The Read tool precedes each image with "Image <path> (N bytes):".
+                    let path = i.checked_sub(1).and_then(|j| match &parts[j] {
+                        Part::Text(t) => t.strip_prefix("Image ")?.rsplit_once(" (").map(|(p, _)| p.to_owned()),
+                        _ => None,
+                    });
+                    parts[i] = Part::Text(match path {
+                        Some(p) => format!("[earlier image omitted: {p}]"),
+                        None => "[earlier image omitted]".into(),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut count = 0;
+    let mut first = None;
+    for (i, m) in messages.iter_mut().enumerate() {
+        evict(&mut m.parts, &mut total, budget, &mut count);
+        if count > 0 {
+            first.get_or_insert(i);
+        }
+    }
+    if let Some(i) = first {
+        drop_reasoning(&mut messages[i..]);
+    }
+    count
 }
 
 /// The history as the summarizer sees it on overflow: aggressively trims tool outputs and caps total history size.
@@ -177,7 +256,7 @@ pub async fn compact(
     let request = request(session, mc, messages).await;
     let mut timer = ReqTimer::start();
     let mut result = mc.complete(&request, cancel, |ev| timer.event(&ev)).await;
-    if matches!(&result, Err(e) if e.is_context_overflow()) {
+    if matches!(&result, Err(e) if e.is_context_overflow() || e.is_request_too_large()) {
         session.store.append(&Entry::Req(timer.finish(&mc.client.config, Some("compact"), &result)));
         // The cache-friendly request did not fit: retry once with a trimmed history, which
         // cannot share the cached prefix but is small enough to summarize near the limit.
@@ -219,10 +298,12 @@ pub async fn compact(
 }
 
 /// Compact earlier conversation history upon provider context overflow, preserving this turn's prompt.
+/// `shrink_tail`: the request was too large in bytes, so the kept tail's images and documents go too.
 pub async fn compact_overflow(
     session: &Arc<Session>,
     mc: &ModelClient,
     turn_start: usize,
+    shrink_tail: bool,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
     let history = session.state.lock().await.messages.clone();
@@ -274,7 +355,7 @@ pub async fn compact_overflow(
         let mut st = session.state.lock().await;
         st.context_tokens = (summary.len() as u64) / 3;
         let mut new_messages = vec![summary_msg];
-        new_messages.extend(strip_reasoning(tail));
+        new_messages.extend(strip_reasoning(if shrink_tail { drop_media(tail) } else { tail }));
         st.messages = new_messages;
     }
     session.prompts.lock().unwrap().clear();
@@ -497,5 +578,55 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod image_budget_tests {
+    use super::*;
+    use patchbay_llm::{Role, ToolCall, ToolResult};
+
+    fn read(path: &str, data: &str) -> Vec<Message> {
+        let call = ToolCall { id: path.into(), name: "Read".into(), arguments: serde_json::json!({}), signature: None };
+        let mut r = ToolResult::text(&call, &format!("Image {path} (3 bytes):"), false);
+        r.content.push(Part::Image { mime: "image/png".into(), data: data.into() });
+        let thinking = Part::Reasoning { text: "t".into(), signature: Some(format!("sig-{path}")), opaque: None };
+        vec![
+            Message::with_parts(Role::Assistant, vec![thinking, Part::ToolCall(call)]),
+            Message::with_parts(Role::User, vec![Part::ToolResult(r)]),
+        ]
+    }
+
+    fn history() -> Vec<Message> {
+        ["a.png", "b.png", "c.png"].iter().flat_map(|p| read(p, "xxxx")).collect()
+    }
+
+    #[test]
+    fn under_budget_is_untouched() {
+        let mut m = history();
+        let before = serde_json::to_string(&m).unwrap();
+        assert_eq!(evict_old_images(&mut m, 12), 0);
+        assert_eq!(serde_json::to_string(&m).unwrap(), before);
+        assert!(before.contains("sig-a.png") && before.contains("sig-c.png"), "{before}");
+    }
+
+    #[test]
+    fn over_budget_evicts_oldest_keeps_newest_and_fires_once() {
+        let mut m = history();
+        assert_eq!(evict_old_images(&mut m, 8), 1);
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.contains("[earlier image omitted: a.png]"), "{json}");
+        assert_eq!(image_bytes(&m), 8);
+        assert!(!json.contains("omitted: b.png") && !json.contains("omitted: c.png"));
+        let after = json;
+        assert_eq!(evict_old_images(&mut m, 8), 0, "second call must be a no-op");
+        assert_eq!(serde_json::to_string(&m).unwrap(), after);
+    }
+
+    #[test]
+    fn evicts_as_many_as_needed() {
+        let mut m = history();
+        assert_eq!(evict_old_images(&mut m, 4), 2);
+        assert_eq!(image_bytes(&m), 4);
     }
 }
