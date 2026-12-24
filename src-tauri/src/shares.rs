@@ -174,11 +174,20 @@ impl ShareRegistry {
         &self.node_id
     }
 
+    /// Why `file` may not be opened, when it is one of the app's live databases. `shares.json` lies in
+    /// the data folder.
+    fn refusal(&self, file: &Path) -> Option<String> {
+        patchbay_agent::live_database_refusal(self.file.parent()?, file)
+    }
+
     /// Create a share for one file. `path` may be absolute, `~/…`, or relative to the session's
     /// `cwd`. The file is canonicalized (symlinks resolved, `..` resolved) and confined to that
     /// single regular file.
     pub fn create(&self, path: &str, cwd: Option<&str>, ttl_secs: Option<i64>) -> Result<ShareInfo> {
         let canonical = resolve_path(path, cwd)?;
+        if let Some(why) = self.refusal(&canonical) {
+            bail!(why);
+        }
         let mime = infer_mime(&canonical);
         let name = canonical
             .file_name()
@@ -255,7 +264,7 @@ impl ShareRegistry {
         // Re-canonicalize at serve time: if the shared path was swapped for a symlink after
         // creation, this resolves elsewhere and we refuse rather than leak the new target.
         let canonical = std::fs::canonicalize(&rec.path).ok()?;
-        if canonical.as_path() != Path::new(&rec.path) || !canonical.is_file() {
+        if canonical.as_path() != Path::new(&rec.path) || !canonical.is_file() || self.refusal(&canonical).is_some() {
             return None;
         }
         Some(ResolvedShare {
@@ -1265,5 +1274,31 @@ mod tests {
             .unwrap();
         assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_live_database_is_neither_shared_nor_served() {
+        let dir = crate::test_support::short_dir("share-live");
+        let files = ["patchbay.sqlite", "patchbay.sqlite-wal", "patchbay.sqlite-shm", "teams.db"].map(|f| write_file(&dir, f, b"x"));
+        let elsewhere = write_file(&dir.join("proj"), "patchbay.sqlite", b"x");
+        let r = registry(&dir, DEFAULT_BASE_URL);
+        #[allow(unused_mut)]
+        let mut refused = files.to_vec();
+        #[cfg(unix)]
+        {
+            let hard = dir.join("proj/hard.txt");
+            std::fs::hard_link(&files[2], &hard).unwrap();
+            refused.push(hard);
+        }
+        for f in &refused {
+            let e = r.create(&f.to_string_lossy(), None, None).err().expect("refused").to_string();
+            assert!(e.contains("is a database Patchbay has open"), "{e}");
+        }
+        let info = r.create(&elsewhere.to_string_lossy(), None, None).unwrap();
+        assert_eq!(fetch_local(&r, &info.token).await.status, 200);
+        // A share recorded by an older version, which did not refuse it.
+        r.records.lock().unwrap().get_mut(&info.token).unwrap().path = canonical(&files[2]);
+        assert_eq!(fetch_local(&r, &info.token).await.status, 404);
+        assert_eq!(handle(&r, &info.token, &HeaderMap::new()).await.status(), StatusCode::NOT_FOUND);
     }
 }

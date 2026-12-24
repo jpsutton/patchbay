@@ -119,6 +119,9 @@ come back as cells. Give an absolute path. For a large file read only the part y
         }
         let session = &ctx.session;
         let path = session.resolve(file);
+        if let Some(m) = crate::tools::live_database_refusal(&session.host.data_dir(), &path) {
+            return ToolOutput::error(m);
+        }
         let meta = match std::fs::metadata(&path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -290,6 +293,10 @@ fails. Prefer Edit for partial changes. Do not create documentation files unless
             return Vec::new();
         }
         let path = session.resolve(p);
+        // The preview comes before `run` refuses the path, so it must not open it either.
+        if crate::tools::live_database_refusal(&session.host.data_dir(), &path).is_some() {
+            return Vec::new();
+        }
         let old = std::fs::read_to_string(&path).ok();
         vec![diff_item(&path, old.as_deref(), c)]
     }

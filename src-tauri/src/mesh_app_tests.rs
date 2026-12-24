@@ -10422,3 +10422,18 @@ async fn archive_tool_fences_team_sessions_and_rate_limits() {
 }
 
 const MAX_ARCHIVE_IDS_FOR_TEST: usize = 50;
+
+/// `send_file` refuses the app's own open database before it reads it, and sends an ordinary file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn send_file_refuses_a_live_database() {
+    let a = node("alpha-ft-live");
+    let proj = a.dir.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(a.dir.join("notes.txt"), "hello").unwrap();
+    let new = || a.state.db.create_code_session(&proj.to_string_lossy(), None, "grok", "default").unwrap().id;
+    let (from, to) = (new(), new());
+    let send = |f: &str| crate::file_transfer::send_file(&a.state, &from, &to, a.dir.join(f), None);
+    let e = send("db.sqlite").await.unwrap_err().to_string();
+    assert!(e.contains("is a database Patchbay has open"), "{e}");
+    assert_eq!(send("notes.txt").await.unwrap()["bytes"], 5);
+}

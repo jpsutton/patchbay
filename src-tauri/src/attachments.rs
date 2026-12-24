@@ -122,6 +122,9 @@ pub fn ingest(db: &Db, data_dir: &Path, name: &str, bytes: &[u8]) -> Result<Atta
 }
 
 pub fn ingest_path(db: &Db, data_dir: &Path, path: &Path) -> Result<Attachment> {
+    if let Some(why) = patchbay_agent::live_database_refusal(data_dir, path) {
+        bail!(why);
+    }
     let meta = std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
     if meta.len() as usize > MAX_FILE_BYTES {
         bail!("{} exceeds the {} MB limit", path.display(), MAX_FILE_BYTES / 1_048_576);
@@ -524,5 +527,35 @@ mod tests {
         let parts = rename_text(vec![Prepared::Text { text: "hi\n".into() }], &att);
         let Prepared::Text { text } = &parts[0] else { panic!() };
         assert_eq!(text, "<file name=\"a.txt\" type=\"text/plain\">\nhi\n</file>");
+    }
+
+    #[test]
+    fn a_live_database_is_never_attached() {
+        let base = crate::test_support::TestDir::new("pb", "attach-live");
+        let (data, proj) = (base.join("data"), base.join("proj"));
+        std::fs::create_dir_all(data.join("agent/sessions")).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        let files = ["patchbay.sqlite", "patchbay.sqlite-wal", "patchbay.sqlite-shm", "teams.db"];
+        for f in files.iter().chain(&["agent/sessions/s.jsonl"]) {
+            std::fs::write(data.join(f), "text").unwrap();
+        }
+        std::fs::write(proj.join("patchbay.sqlite"), "text").unwrap();
+        #[allow(unused_mut)]
+        let mut refused: Vec<PathBuf> = files.iter().map(|f| data.join(f)).collect();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(data.join("patchbay.sqlite-shm"), proj.join("soft.txt")).unwrap();
+            std::fs::hard_link(data.join("patchbay.sqlite-shm"), proj.join("hard.txt")).unwrap();
+            refused.extend([proj.join("soft.txt"), proj.join("hard.txt")]);
+        }
+        let db = Db::open(&base.join("test.sqlite")).unwrap();
+        for p in &refused {
+            let e = ingest_path(&db, &data, p).expect_err(&p.display().to_string()).to_string();
+            assert!(e.contains("is a database Patchbay has open"), "{e}");
+        }
+        for p in [data.join("agent/sessions/s.jsonl"), proj.join("patchbay.sqlite")] {
+            assert_eq!(ingest_path(&db, &data, &p).unwrap().size, 4, "{}", p.display());
+        }
+        db.release_files();
     }
 }
