@@ -513,6 +513,8 @@ enum CodexPrompt {
     /// and runs no model tools (the user's own compact hooks aside). Patchbay sends `/compact` only
     /// when the user chose it in a dialog.
     Local,
+    /// `/goal pause` or `/goal clear`: no turn either, and no goal runs once it went through.
+    GoalStop,
     /// Starts a turn that doesn't carry the mode, so it runs under the one the thread has.
     Command(String),
 }
@@ -532,7 +534,8 @@ impl CodexPrompt {
         let rest = rest.trim_matches(space);
         match name.as_str() {
             "plan" | "status" | "rename" | "logout" | "skills" | "mcp" | "compact" => Self::Local,
-            "goal" if rest.is_empty() || ["pause", "clear"].iter().any(|a| rest.eq_ignore_ascii_case(a)) => Self::Local,
+            "goal" if rest.is_empty() => Self::Local,
+            "goal" if ["pause", "clear"].iter().any(|a| rest.eq_ignore_ascii_case(a)) => Self::GoalStop,
             "goal" | "review" | "review-branch" | "review-commit" => Self::Command(name),
             _ => Self::Normal,
         }
@@ -545,9 +548,14 @@ impl CodexPrompt {
 struct ModeSync {
     /// The mode the agent was launched with.
     launch: Option<String>,
+    /// The mode the session's approval mode implies now (`codex_mode_now`).
+    now: Box<dyn Fn() -> &'static str>,
     /// The mode it is in; `None` while a change is under way, and after one that failed.
     current: RefCell<Option<String>>,
-    /// Whether a `/goal` that starts work was sent since the last notice about one.
+    /// `current` as it was before the last change.
+    before: RefCell<Option<String>>,
+    /// Whether a goal may be running: one was sent, or the session was resumed, which Codex may do
+    /// with its goal too. `/goal pause` and `/goal clear` end that.
     goal: std::cell::Cell<bool>,
     /// How many times the mode was changed since the start.
     changes: std::cell::Cell<u64>,
@@ -556,11 +564,13 @@ struct ModeSync {
 }
 
 impl ModeSync {
-    fn new(launch: Option<String>, current: Option<String>) -> Self {
+    fn new(launch: Option<String>, current: Option<String>, now: Box<dyn Fn() -> &'static str>, resumed: bool) -> Self {
         Self {
             launch,
+            now,
             current: RefCell::new(current),
-            goal: Default::default(),
+            before: Default::default(),
+            goal: std::cell::Cell::new(resumed),
             changes: Default::default(),
             reached: Default::default(),
         }
@@ -569,27 +579,30 @@ impl ModeSync {
     /// A mode change is about to be sent. One that fails may still have changed something.
     fn changing(&self) {
         self.changes.set(self.changes.get() + 1);
-        *self.current.borrow_mut() = None;
+        self.before.replace(self.current.take());
     }
 
-    /// The change went through and the agent is in `mode` (`None`: it didn't say). Returns what to
-    /// tell the user about a goal that may still run in the mode before.
-    fn changed(&self, mode: Option<String>) -> Option<&'static str> {
-        *self.current.borrow_mut() = mode;
-        // A goal starts only in the launch mode (see `refuse`).
-        (!self.in_launch_mode() && self.goal.replace(false)).then_some(
-            "If a /goal is still running, it may keep the previous approval mode until you send a normal message. /goal pause stops it.",
+    /// The change went through and the agent is in `mode`. Returns what to tell the user about a
+    /// goal that may run in another mode.
+    fn changed(&self, mode: &str) -> Option<&'static str> {
+        self.current.replace(Some(mode.to_owned()));
+        // A normal message is no cure: when the adapter has to start Codex again, the goal can come
+        // back in the launch mode.
+        (self.goal.get() && self.before.borrow().as_deref() != Some(mode)).then_some(
+            "If a /goal is still running, it may not follow the new approval mode, so send /goal pause, or stop the session and open it again.",
         )
     }
 
-    fn in_launch_mode(&self) -> bool {
-        self.launch.is_some() && *self.current.borrow() == self.launch
+    /// Whether Codex is in the mode it was launched with and the approval mode still implies that one.
+    fn in_force(&self) -> bool {
+        let current = self.current.borrow();
+        current.is_some() && *current == self.launch && current.as_deref() == Some((self.now)())
     }
 
     /// Why this prompt can't go to Codex now, or `None` when it can.
     fn refuse(&self, blocks: &[Value]) -> Option<String> {
         let CodexPrompt::Command(name) = CodexPrompt::of(blocks) else { return None };
-        if !self.in_launch_mode() {
+        if !self.in_force() {
             return Some(format!(
                 "/{name} can't run because the session's approval mode changed after Codex started. Stop the session and open it again, send a normal message, then /{name}."
             ));
@@ -600,6 +613,17 @@ impl ModeSync {
         Some(format!(
             "/{name} runs under the session's approval mode, which Codex takes from a normal message. Send one first, then /{name} again."
         ))
+    }
+}
+
+/// Why an agent's answer to a mode change shows that it is not in the mode `asked` for, or `None`
+/// when it doesn't. `options`: the option list it answered with; `session/set_mode` has none.
+/// `must_say`: a list that names no mode counts as not taken.
+fn mode_not_taken(asked: &str, options: Option<&Value>, must_say: bool) -> Option<String> {
+    match SessionConfig::from_options(options?).modes["currentModeId"].as_str() {
+        Some(m) if m != asked => Some(format!("it is in its \"{m}\" mode")),
+        None if must_say => Some("it did not say which mode it is in".to_owned()),
+        _ => None,
     }
 }
 
@@ -635,13 +659,9 @@ impl TurnCtx {
         self.mode_sync.as_ref().and_then(|m| m.refuse(&msg.blocks))
     }
 
-    /// The agent took a mode change; `options` is what it answered, when it has config options.
-    fn mode_changed(&self, asked: &str, options: Option<&Value>) {
+    /// The agent took a mode change (see `mode_not_taken`) and is in `mode`.
+    fn mode_changed(&self, mode: &str) {
         let Some(sync) = &self.mode_sync else { return };
-        let mode = match options {
-            Some(o) => SessionConfig::from_options(o).modes["currentModeId"].as_str().map(str::to_owned),
-            None => Some(asked.to_owned()),
-        };
         if let Some(message) = sync.changed(mode) {
             emit(&self.sink, &self.csid, CodeEvent::Notice { message: message.into() });
         }
@@ -792,6 +812,11 @@ fn start_turn(ctx: &TurnCtx, msg: UserMessage) -> Result<Delivery> {
             let result = ctx.conn.prompt(req).await;
             if let Some((change, sync)) = mode_sent.as_ref().filter(|_| codex_turn_started(&result)) {
                 sync.reached.set(Some(*change));
+            }
+            if let Some(sync) = ctx.mode_sync.as_ref().filter(|_| kind == CodexPrompt::GoalStop)
+                && matches!(&result, Ok(r) if !matches!(r.stop_reason, acp::StopReason::Cancelled))
+            {
+                sync.goal.set(false);
             }
             if result.is_err() {
                 // The ACP crate handles each update in a task of its own but wakes this one directly, so an
@@ -1750,7 +1775,7 @@ mod tool_call_tests {
 
         for (approval, implied) in [("always-approve", "workspace-write"), ("auto", "read-only"), ("default", "read-only")] {
             let setup = ApprovalSetup::for_session(Codex, approval, false, None);
-            assert!(setup.refuse_mode("permission-profile:open", Some(approval)).is_some(), "{approval}");
+            assert!(setup.refuse_mode("permission-profile:open", implied).is_some(), "{approval}");
             let (c, mut rx, _tx) = client_for(Codex, Arc::new(Mutex::new(Some(approval.to_owned()))));
             c.keep_mode(Some("permission-profile:open"));
             assert_eq!(kept(&mut rx).as_deref(), Some(implied), "{approval}");
@@ -3134,7 +3159,7 @@ async fn run(
         // The start failed above unless the agent is in `start_mode`.
         mode_sync: approvals
             .follows_approval
-            .then(|| Rc::new(ModeSync::new(approvals.select_mode.clone(), start_mode.clone()))),
+            .then(|| Rc::new(ModeSync::new(approvals.select_mode.clone(), start_mode.clone(), Box::new(mode_now.clone()), loaded))),
         done: done_tx,
     };
     let mut running = false;
@@ -3270,6 +3295,10 @@ async fn run(
                         background_tools(&conn);
                         AgentCmd::Prompt { msg, force: false, reply }
                     }
+                    // A Codex command that has to wait for the mode queues; the turn is not cancelled for it.
+                    AgentCmd::Prompt { msg, force: true, reply } if running && turns.refuse(&msg).is_some() => {
+                        AgentCmd::Prompt { msg, force: false, reply }
+                    }
                     other => other,
                 };
                 match cmd {
@@ -3386,6 +3415,11 @@ async fn run(
                             answer(reply, Err(anyhow!("that message is no longer waiting to be sent")));
                             continue;
                         }
+                        let waiting = queued_at.map(|i| &queue[i].1).or_else(|| steered_in.get(&prompt_id));
+                        if running && waiting.is_some_and(|m| turns.refuse(m).is_some()) {
+                            answer(reply, Err(anyhow!("that message has to wait for the agent's next turn")));
+                            continue;
+                        }
                         if force_steers {
                             // Nothing is cancelled: a steered message stays steered, until the
                             // shell command it waits on ends or is in the background. A queued
@@ -3494,13 +3528,17 @@ async fn run(
                         }
                         let change = async {
                             let change = set_mode(&conn, &session_id, &ids, &mode_id);
-                            if left.is_none() {
-                                return change.await;
-                            }
-                            let updated = tokio::time::timeout(PUT_BACK_WAIT, change).await.map_err(|_| anyhow!("it did not answer"))??;
-                            let now = updated.as_ref().map(|o| SessionConfig::from_options(o).modes["currentModeId"].clone());
-                            match now.as_ref().and_then(Value::as_str) {
-                                Some(m) if m != mode_id => Err(anyhow!("it is in its \"{m}\" mode")),
+                            let updated = if left.is_none() {
+                                change.await?
+                            } else {
+                                tokio::time::timeout(PUT_BACK_WAIT, change).await.map_err(|_| anyhow!("it did not answer"))??
+                            };
+                            match mode_not_taken(&mode_id, updated.as_ref(), follows) {
+                                Some(why) if follows || left.is_some() => {
+                                    // It may be in a looser mode than the one applied last.
+                                    applied = None;
+                                    Err(anyhow!(why))
+                                }
                                 _ => Ok(updated),
                             }
                         };
@@ -3520,7 +3558,7 @@ async fn run(
                             }
                         };
                         let r = r.map(|updated| {
-                            turns.mode_changed(&mode_id, updated.as_ref());
+                            turns.mode_changed(&mode_id);
                             match updated {
                                 Some(options) => apply_config(options),
                                 None => apply_legacy(&|cfg| cfg.modes["currentModeId"] = json!(mode_id)),
@@ -3562,7 +3600,7 @@ async fn run(
                         // mesh peer, a phone) may not pick the agent's own approval modes with it.
                         let is_mode = config_ids.borrow().mode.as_deref() == Some(config_id.as_str());
                         let refused =
-                            is_mode.then(|| approvals.refuse_mode(&value, permission_mode().as_deref())).flatten();
+                            is_mode.then(|| approvals.refuse_mode(&value, mode_now())).flatten();
                         if let Some(m) = turns.mode_sync.as_ref().filter(|_| is_mode && refused.is_none()) {
                             m.changing();
                         }
@@ -3571,10 +3609,16 @@ async fn run(
                                 tracing::warn!("refused setting {config_id} to {value} on session {csid}: {why}");
                                 Err(anyhow!(why))
                             }
-                            None => set_config_option(&conn, &session_id, &config_id, &value)
-                                .await
-                                .inspect(|options| if is_mode { turns.mode_changed(&value, Some(options)) })
-                                .map(apply_config),
+                            None => set_config_option(&conn, &session_id, &config_id, &value).await.and_then(|options| {
+                                if is_mode && approvals.follows_approval {
+                                    if let Some(why) = mode_not_taken(&value, Some(&options), true) {
+                                        return Err(anyhow!(why));
+                                    }
+                                    turns.mode_changed(&value);
+                                }
+                                apply_config(options);
+                                Ok(())
+                            }),
                         };
                         let _ = reply.send(r);
                     }
@@ -4774,9 +4818,12 @@ mod tests {
     /// the turn 0.3s later; `--late-cancel` ends it 1s later, past a forced send's patience.
     ///
     /// With `--config-options`, `--starts-loose` starts the session in `bypassPermissions`, and
-    /// `--refuse-mode` refuses every option change. `--answer-mode=<m>` answers each with mode `m`. The
+    /// `--refuse-mode` refuses every option change. `--answer-mode=<m>` answers each with mode `m`
+    /// (`none`: with no mode option), and so does a file `answer-mode` while it exists. The
     /// prompt `loosen` puts it in `bypassPermissions` by itself; `--refuse-put-back` then refuses option
     /// changes, `--ignore-put-back` never answers them, and `--deny-put-back` answers with that mode.
+    ///
+    /// `--can-load` resumes a session instead of starting a new one.
     const FAKE_AGENT: &str = r#"
 import json, os, sys, threading
 if "--login" in sys.argv:
@@ -4798,6 +4845,9 @@ lock = threading.Lock()
 held = None
 loosened = False
 answer_mode = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--answer-mode=")), None)
+def answered(asked):
+    m = open("answer-mode").read() if os.path.exists("answer-mode") else answer_mode or asked
+    return [] if m == "none" else [mode_opt(m)]
 flaky_left = 2
 TRANSPORT = "Error: RetriableError: [canceled] http/2 stream closed with error code CANCEL (0x8)"
 def send(m):
@@ -4856,7 +4906,7 @@ for line in sys.stdin:
             methods.append({"id": "tui", "name": "Terminal", "type": "terminal", "args": ["--login"],
                             "env": {"FAKE_LOGIN": "1"}})
         meta = {"steering": {"supported": True}} if "--steering" in sys.argv else {}
-        send({"jsonrpc": "2.0", "id": i, "result": {"protocolVersion": 1, "agentCapabilities": {},
+        send({"jsonrpc": "2.0", "id": i, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": "--can-load" in sys.argv},
               "agentInfo": {"name": "fake", "title": "Fake Agent", "version": "1"},
               "authMethods": [] if no_methods else methods, "_meta": meta}})
     elif meth == "authenticate":
@@ -4866,7 +4916,7 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": i, "result": {}})
         else:
             err(i, "Authentication required", "bad key")
-    elif meth == "session/new":
+    elif meth == "session/new" or (meth == "session/load" and "--can-load" in sys.argv):
         if authed:
             r = {"sessionId": "s1"}
             if "--config-options" in sys.argv:
@@ -4903,7 +4953,7 @@ for line in sys.stdin:
     elif meth == "session/set_config_option" and "--config-options" in sys.argv:
         with open(__import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "received.txt"), "a") as f:
             f.write(p["value"] + "\n")
-        send({"jsonrpc": "2.0", "id": i, "result": {"configOptions": [mode_opt(answer_mode or p["value"])]}})
+        send({"jsonrpc": "2.0", "id": i, "result": {"configOptions": answered(p["value"])}})
     elif meth in ("session/set_model", "session/set_mode") and legacy:
         send({"jsonrpc": "2.0", "id": i, "result": {}})
     elif meth == "session/set_model" and "--startup-set-model" in sys.argv:
@@ -5067,13 +5117,14 @@ for line in sys.stdin:
 
     type Saved = Arc<Mutex<Option<String>>>;
 
-    /// The fake with Codex's two modes, starting in `workspace-write`, under the saved approval mode `saved`.
+    /// The fake with Codex's two modes, starting in `workspace-write`, launched under the saved approval
+    /// mode `saved`.
     fn spawn_fake_codex(dir: &std::path::Path, flags: &[&str], saved: &str) -> (Fake, Saved) {
         let mode: Saved = Arc::new(Mutex::new(Some(saved.to_owned())));
         let read = mode.clone();
         let mut all = vec!["--codex-modes", "--no-methods"];
         all.extend(flags);
-        let approvals = ApprovalSetup::for_agent(crate::code::agents::AgentKind::Codex);
+        let approvals = ApprovalSetup::for_session(crate::code::agents::AgentKind::Codex, saved, false, None);
         let fake = spawn_fake_agent_run(
             dir, &all, "", Default::default(), approvals,
             Arc::new(move || read.lock().unwrap().clone()),
@@ -5203,7 +5254,7 @@ for line in sys.stdin:
             },
             cwd: dir.to_owned(),
             data_dir: dir.to_owned(),
-            resume: None,
+            resume: flags.contains(&"--can-load").then(|| "s1".to_owned()),
             pending: Arc::default(),
             questions: Arc::default(),
             on_session: Box::new(|_| {}),
@@ -5826,8 +5877,11 @@ for line in sys.stdin:
         ] {
             assert_eq!(of(text), command(name), "{text:?}");
         }
-        for text in ["/goal", "/goal clear", "/goal  Pause ", "/status", "/plan", "/mcp x", "/rename a", "/skills", "/logout", "/compact", "/Compact keep names"] {
+        for text in ["/goal", "/status", "/plan", "/mcp x", "/rename a", "/skills", "/logout", "/compact", "/Compact keep names"] {
             assert_eq!(of(text), CodexPrompt::Local, "{text:?}");
+        }
+        for text in ["/goal clear", "/goal  Pause "] {
+            assert_eq!(of(text), CodexPrompt::GoalStop, "{text:?}");
         }
         for text in ["hello", "", "/", "please /goal x", "/goals x", "/reviewer", "/compact\u{85}", "/$skill", "/other"] {
             assert_eq!(of(text), CodexPrompt::Normal, "{text:?}");
@@ -5992,13 +6046,20 @@ for line in sys.stdin:
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A goal that may still run is mentioned once when the mode changes, and only after one was sent.
+    fn goal_notices(events: &Events) -> usize {
+        count(events, |e| {
+            matches!(e, CodeEvent::Notice { message }
+                if message.contains("/goal pause") && message.contains("open it again") && !message.contains("normal message"))
+        })
+    }
+
+    /// A goal that may still run is mentioned at every change of the mode, until it is paused or cleared.
     #[test]
     fn a_mode_change_says_a_goal_may_keep_the_previous_mode() {
         let dir = crate::test_support::TestDir::new("pb", "codex-goal");
         let ((events, tx, thread), saved) = spawn_fake_codex(&dir, &[], "default");
         ready(&events);
-        let told = || count(&events, |e| matches!(e, CodeEvent::Notice { message } if message.contains("/goal pause")));
+        let told = || goal_notices(&events);
         let mut turns = 0;
         let mut run = |text: &str| {
             prompt(&tx, text);
@@ -6015,12 +6076,179 @@ for line in sys.stdin:
         assert_eq!(told(), 0, "the mode is the same");
         save_mode(&tx, &saved, "always-approve").unwrap();
         assert_eq!(told(), 1);
+        // Back in the launch mode, it may have run in the looser one meanwhile.
         save_mode(&tx, &saved, "default").unwrap();
+        assert_eq!(told(), 2);
+        run("/status");
         save_mode(&tx, &saved, "always-approve").unwrap();
-        assert_eq!(told(), 1, "said once");
+        assert_eq!(told(), 3, "it may still run");
+        for (i, stop) in ["/goal pause", "/goal clear"].into_iter().enumerate() {
+            run(stop);
+            save_mode(&tx, &saved, "default").unwrap();
+            assert_eq!(told(), 3 + i, "{stop}");
+            run("hello");
+            run("/goal resume");
+            save_mode(&tx, &saved, "always-approve").unwrap();
+            assert_eq!(told(), 4 + i, "started again after {stop}");
+        }
         tx.send(AgentCmd::Shutdown).unwrap();
         thread.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Codex may go on with the goal of a session it resumes, though none was sent since.
+    #[test]
+    fn a_resumed_session_may_have_a_goal_that_keeps_the_previous_mode() {
+        for (flags, told) in [(&["--can-load"][..], 1), (&[][..], 0)] {
+            let dir = crate::test_support::TestDir::new("pb", "codex-resumed-goal");
+            let ((events, tx, thread), saved) = spawn_fake_codex(&dir, flags, "always-approve");
+            ready(&events);
+            let resumed = |e: &CodeEvent| matches!(e, CodeEvent::SessionReady { loaded: true, .. });
+            assert_eq!(count(&events, resumed), told, "{flags:?}");
+            save_mode(&tx, &saved, "default").unwrap();
+            assert_eq!(goal_notices(&events), told, "{flags:?}");
+            tx.send(AgentCmd::Shutdown).unwrap();
+            thread.join().unwrap();
+        }
+    }
+
+    /// Launched in the looser mode and then lowered: Codex could come back in the looser one, so no
+    /// message lifts the hold.
+    #[test]
+    fn a_codex_command_is_held_after_the_launch_mode_was_lowered() {
+        let dir = crate::test_support::TestDir::new("pb", "codex-lowered");
+        let ((events, tx, thread), saved) = spawn_fake_codex(&dir, &[], "always-approve");
+        ready(&events);
+        let done = |n: usize| wait_for(&events, "promptDone", |evs| evs.iter().filter(|e| prompt_done(e)).count() == n);
+        prompt(&tx, "hello");
+        done(1);
+        prompt(&tx, "/review");
+        done(2);
+        save_mode(&tx, &saved, "default").unwrap();
+        prompt(&tx, "hello");
+        done(3);
+        let why = try_prompt(&tx, "/review", false).unwrap_err().to_string();
+        assert!(why.contains("open it again"), "{why}");
+        tx.send(AgentCmd::Shutdown).unwrap();
+        thread.join().unwrap();
+    }
+
+    /// An answer that names another mode, or none, is a failed change, and commands stay held.
+    #[test]
+    fn a_codex_mode_change_answered_with_another_mode_or_none_fails() {
+        for (answer, says) in [("workspace-write", "it is in its \"workspace-write\" mode"), ("none", "did not say which mode")] {
+            let dir = crate::test_support::TestDir::new("pb", "codex-answer");
+            let flag = format!("--answer-mode={answer}");
+            let ((events, tx, thread), saved) = spawn_fake_codex(&dir, &["--config-options", "--no-modes", &flag], "always-approve");
+            ready(&events);
+            let done = |n: usize| wait_for(&events, "promptDone", |evs| evs.iter().filter(|e| prompt_done(e)).count() == n);
+            let held = || {
+                let why = try_prompt(&tx, "/review", false).unwrap_err().to_string();
+                assert!(why.contains("open it again"), "{answer}: {why}");
+            };
+            prompt(&tx, "hello");
+            done(1);
+            let why = save_mode(&tx, &saved, "default").unwrap_err().to_string();
+            assert!(why.contains(says), "{answer}: {why}");
+            prompt(&tx, "hello");
+            done(2);
+            held();
+            let (reply, rx) = oneshot::channel();
+            tx.send(AgentCmd::SetConfigOption { config_id: "mode".into(), value: "read-only".into(), reply }).unwrap();
+            let why = rx.blocking_recv().unwrap().unwrap_err().to_string();
+            assert!(why.contains(says), "{answer}: {why}");
+            held();
+            tx.send(AgentCmd::Shutdown).unwrap();
+            thread.join().unwrap();
+        }
+    }
+
+    /// After a change that ended in an unexpected mode, a running turn may have a looser one.
+    #[test]
+    fn a_turn_may_be_looser_after_a_mode_change_that_went_elsewhere() {
+        let dir = crate::test_support::TestDir::new("pb", "codex-elsewhere");
+        let ((events, tx, thread), saved) = spawn_fake_codex(&dir, &["--config-options", "--no-modes"], "default");
+        ready(&events);
+        std::fs::write(dir.join("answer-mode"), "agent").unwrap();
+        save_mode(&tx, &saved, "always-approve").unwrap_err();
+        std::fs::remove_file(dir.join("answer-mode")).unwrap();
+        prompt(&tx, "hold");
+        assert!(save_mode(&tx, &saved, "default").unwrap(), "the turn began in the mode it went to");
+        tx.send(AgentCmd::Shutdown).unwrap();
+        thread.join().unwrap();
+    }
+
+    /// The item of a team worker is done while it runs: its approval mode implies the asking mode from
+    /// then on, though nothing told Codex, so its commands are held and the writing mode is refused.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_codex_worker_whose_item_is_done_has_its_commands_held() {
+        use crate::code::agents::tests::{f2_add_worktree, f2_git_init_commit, f2_non_temp_fixture, seed_active_worker};
+        let home = f2_non_temp_fixture(&format!("acp-worker-{}", crate::db::new_id()));
+        f2_git_init_commit(&home, "README", "home");
+        let wt = home.join("trees/i1");
+        f2_add_worktree(&home, "i1", &wt);
+        let dir = crate::test_support::TestDir::new("pb", "codex-worker-done");
+        let team = crate::teams::TeamsDb::open(&dir)
+            .unwrap()
+            .create_team(crate::teams::NewTeam {
+                template_id: "builtin-triage-desk".into(),
+                slug: "done".into(),
+                cwd: home.to_string_lossy().into_owned(),
+                id_prefix: Some("DN".into()),
+                pr_base: Some("main".into()),
+                worktree_root: Some(home.join("trees").to_string_lossy().into_owned()),
+                project_rules: None,
+                export_dir: Some(dir.join("out").to_string_lossy().into_owned()),
+            })
+            .unwrap();
+        // "cs": the session id of the fake.
+        seed_active_worker(&dir, &team.id, "cs", "i1", "in-progress");
+        let approvals = ApprovalSetup::for_session(crate::code::agents::AgentKind::Codex, "auto", true, Some(&wt));
+        assert_eq!(approvals.select_mode.as_deref(), Some("workspace-write"));
+        let (events, tx, thread) = spawn_fake_agent_run(
+            &dir, &["--codex-modes", "--no-methods", "--config-options", "--no-modes"], "", Default::default(), approvals,
+            Arc::new(|| Some("auto".into())), Arc::new(|| false), Default::default(),
+        )
+        .expect("Python is required for the fake ACP child test");
+        ready(&events);
+        let done = |n: usize| wait_for(&events, "promptDone", |evs| evs.iter().filter(|e| prompt_done(e)).count() == n);
+        prompt(&tx, "hello");
+        done(1);
+        prompt(&tx, "/review");
+        done(2);
+        rusqlite::Connection::open(dir.join("teams.db")).unwrap().execute("UPDATE items SET status = 'done' WHERE id = 'i1'", []).unwrap();
+        let why = try_prompt(&tx, "/review", false).unwrap_err().to_string();
+        assert!(why.contains("open it again"), "{why}");
+        let (reply, rx) = oneshot::channel();
+        tx.send(AgentCmd::SetConfigOption { config_id: "mode".into(), value: "workspace-write".into(), reply }).unwrap();
+        let why = rx.blocking_recv().unwrap().unwrap_err().to_string();
+        assert!(why.contains("read-only right now"), "{why}");
+        tx.send(AgentCmd::Shutdown).unwrap();
+        thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A forced command that would be refused leaves the running turn alone and goes after it; so does
+    /// "Send now" on it.
+    #[test]
+    fn a_forced_codex_command_that_has_to_wait_does_not_cancel_the_turn() {
+        let dir = crate::test_support::TestDir::new("pb", "codex-forced");
+        let ((events, tx, thread), _saved) = spawn_fake_codex(&dir, &["--steering"], "default");
+        ready(&events);
+        assert_eq!(prompt(&tx, "hold"), Delivery::Sent);
+        assert_eq!(try_prompt(&tx, "/review", true).unwrap(), Delivery::Queued);
+        let (reply, rx) = oneshot::channel();
+        tx.send(AgentCmd::SendNow { prompt_id: "/review".into(), reply: Some(reply) }).unwrap();
+        let why = rx.blocking_recv().unwrap().unwrap_err().to_string();
+        assert!(why.contains("next turn"), "{why}");
+        assert_eq!(prompt(&tx, "release"), Delivery::Steered);
+        wait_for(&events, "two turns", |evs| evs.iter().filter(|e| prompt_done(e)).count() == 2);
+        assert_eq!(stop_reasons(&events), [json!("end_turn"), json!("end_turn")]);
+        assert_eq!(agent_heard(&events, 3), ["prompt:hold", "steer:release", "prompt:/review"]);
+        no_errors(&events);
+        tx.send(AgentCmd::Shutdown).unwrap();
+        thread.join().unwrap();
     }
 
     /// A command steered into a turn that ended meanwhile comes back, and the mode changed too: it is

@@ -279,11 +279,9 @@ impl ApprovalSetup {
     /// when it may. The agent's own approval modes are hidden because Patchbay's approval control
     /// decides what runs without asking; setting one directly would remove that control, and
     /// nothing would put it back. Codex's mode follows the approval control, so only the mode that
-    /// control implies right now is accepted. `approval_now`: the session's saved approval mode.
-    pub(crate) fn refuse_mode(&self, mode_id: &str, approval_now: Option<&str>) -> Option<String> {
+    /// control implies right now is accepted. `implied`: that mode; other agents ignore it.
+    pub(crate) fn refuse_mode(&self, mode_id: &str, implied: &str) -> Option<String> {
         if self.follows_approval {
-            let implied =
-                codex_mode_for(approval_now, self.dispatched_worker, self.session_cwd.as_deref());
             return (mode_id != implied).then(|| {
                 format!("Codex's mode follows the session's approval control ({implied} right now), so \"{mode_id}\" can't be set directly.")
             });
@@ -1997,7 +1995,7 @@ fn prepare_grok(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// pb-20261107-32 item 1: restored from staging e8f6b6c (deleted by this PR's earlier
@@ -3197,7 +3195,7 @@ time.sleep(60)
     }
 
     /// Seed an active dispatched worker membership + open item for `session`.
-    fn seed_active_worker(dir: &std::path::Path, team_id: &str, session: &str, item: &str, status: &str) {
+    pub(crate) fn seed_active_worker(dir: &std::path::Path, team_id: &str, session: &str, item: &str, status: &str) {
         let conn = rusqlite::Connection::open(dir.join("teams.db")).unwrap();
         conn.execute(
             "INSERT INTO items(team_id, id, title, type, severity, status, plan, created_at, updated_at)
@@ -3355,7 +3353,7 @@ time.sleep(60)
     /// for workspace-write. Prefer `CARGO_TARGET_DIR` (writable in CI/restricted sandboxes) over
     /// a hard-coded home path like `~/…/data`. Nested `git init` under target is fine
     /// for ALLOW (own repo). Temp refuse tests intentionally use `temp_dir` instead.
-    fn f2_non_temp_fixture(id: &str) -> PathBuf {
+    pub(crate) fn f2_non_temp_fixture(id: &str) -> PathBuf {
         let base = std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
@@ -3386,7 +3384,7 @@ time.sleep(60)
         .unwrap();
     }
 
-    fn f2_git_init_commit(dir: &Path, file: &str, contents: &str) {
+    pub(crate) fn f2_git_init_commit(dir: &Path, file: &str, contents: &str) {
         assert!(
             patchbay_agent::proc::git_command()
                 .args(["-c", "init.defaultBranch=main", "init"])
@@ -3418,7 +3416,7 @@ time.sleep(60)
         );
     }
 
-    fn f2_add_worktree(repo: &Path, branch: &str, wt: &Path) {
+    pub(crate) fn f2_add_worktree(repo: &Path, branch: &str, wt: &Path) {
         let wt_s = wt.to_string_lossy().into_owned();
         assert!(
             patchbay_agent::proc::git_command()

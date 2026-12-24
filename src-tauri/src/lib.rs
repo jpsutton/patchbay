@@ -4568,7 +4568,7 @@ fn check_mode_request(state: &AppState, id: &str, mode_id: &str) -> anyhow::Resu
         crate::teams::is_active_dispatched_worker(state, id),
         Some(std::path::Path::new(&session.cwd)),
     );
-    if let Some(why) = setup.refuse_mode(mode_id, Some(&session.permission_mode)) {
+    if let Some(why) = setup.refuse_mode(mode_id, setup.select_mode.as_deref().unwrap_or_default()) {
         tracing::warn!("refused setting {mode_id} on session {id} ({}): {why}", kind.id());
         anyhow::bail!("{why}");
     }
