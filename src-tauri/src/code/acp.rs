@@ -565,7 +565,7 @@ fn code_of(v: &Value) -> Option<String> {
 }
 
 /// What went wrong with a turn, as a structured code, plus when the agent says it may be retried
-/// (epoch seconds or milliseconds, as sent). Reads `data.errorKind`, `data.codex_error_info` / `data.codexErrorInfo` and
+/// (epoch seconds or milliseconds as sent, or an RFC 3339 time). Reads `data.errorKind`, `data.codex_error_info` / `data.codexErrorInfo` and
 /// `data.error_kind` when they are code tokens (Claude's and Codex's own names, `usage_limit_exceeded`
 /// among them); otherwise the JSON-RPC code. NEVER the message: it can carry account details.
 fn failure_kind(e: &acp::Error) -> (String, Option<u64>) {
@@ -576,7 +576,7 @@ fn failure_kind(e: &acp::Error) -> (String, Option<u64>) {
         .unwrap_or_else(|| format!("rpc_{}", i32::from(e.code)));
     let resets_at = ["resetsAt", "resets_at", "reset_at"]
         .iter()
-        .find_map(|k| data.and_then(|d| d[*k].as_u64()))
+        .find_map(|k| data.and_then(|d| d[*k].as_u64().or_else(|| rfc3339_secs(&d[*k]))))
         // Codex says only "try again at 2:37 PM." (local clock, no date or zone): read it as the next
         // such time, and only for a limit (pb-20261111-28). Unparseable stays None: notify, never retry.
         .or_else(|| {
@@ -6763,6 +6763,26 @@ for line in sys.stdin:
         }
         let e = super::acp::Error::new(-32603, text).data(json!({ "errorKind": "rate_limit", "details": "why" }));
         assert!(super::turn_error_text(&e).contains("why"), "other data is still shown");
+    }
+
+    /// A plan limit's reset time, sent as text, is read like a number. A limit field in a shape no agent
+    /// sends is a detail, and stays visible.
+    #[test]
+    fn a_plan_limit_reset_is_read_and_unknown_shapes_stay_visible() {
+        let e = |data: Value| super::acp::Error::new(-32003, "Limit reached").data(data);
+        let limit = e(json!({ "errorKind": "rate_limit", "resetsAt": "2027-01-15T08:00:00.000Z" }));
+        assert_eq!(failure_kind(&limit), ("rate_limit".to_owned(), Some(1_800_000_000)));
+        assert_eq!(failure_kind(&e(json!({ "errorKind": "rate_limit", "resetsAt": "soon" }))).1, None);
+        for (field, value) in [
+            ("rateLimit", json!("DETAIL")),
+            ("rateLimit", json!({ "note": "DETAIL" })),
+            ("poolId", json!("the DETAIL pool")),
+            ("meterId", json!({ "id": "DETAIL" })),
+        ] {
+            let mut data = json!({ "errorKind": "rate_limit" });
+            data[field] = value;
+            assert!(super::turn_error_text(&e(data)).contains("DETAIL"), "{field}");
+        }
     }
 
     #[test]
