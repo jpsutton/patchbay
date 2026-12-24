@@ -16,6 +16,13 @@ pub(crate) fn strip_windows_verbatim(path: PathBuf) -> Option<PathBuf> {
     }
 }
 
+/// The plain form of `real`, a canonical folder, when it still names that folder: some names mean
+/// another place, or nothing, without the prefix.
+pub(crate) fn plain_folder(real: PathBuf) -> Option<PathBuf> {
+    let plain = strip_windows_verbatim(real.clone())?;
+    (std::fs::canonicalize(&plain).ok()? == real).then_some(plain)
+}
+
 /// Pure string form of [`strip_windows_verbatim`] (testable on every OS).
 pub(crate) fn strip_windows_verbatim_str(s: &str) -> Option<String> {
     let Some(rest) = s.strip_prefix(r"\\?\") else {
@@ -42,6 +49,35 @@ pub(crate) fn strip_windows_verbatim_str(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plain_folder_must_name_the_folder_it_came_from() {
+        let base = crate::test_support::TestDir::new("pb", "plain-folder");
+        std::fs::create_dir_all(base.join("real")).unwrap();
+        let real = base.join("real").canonicalize().unwrap();
+        assert_eq!(plain_folder(real.clone()), Some(real.clone()));
+        std::os::unix::fs::symlink(&real, base.join("link")).unwrap();
+        assert_eq!(plain_folder(real.with_file_name("link")), None, "names another folder");
+        assert_eq!(plain_folder(real.with_file_name("gone")), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_plain_folder_must_name_the_folder_it_came_from() {
+        let base = crate::test_support::TestDir::new("pb", "plain-folder");
+        std::fs::create_dir_all(base.join("child")).unwrap();
+        let real = base.join("child").canonicalize().unwrap();
+        assert_eq!(plain_folder(real.clone()), strip_windows_verbatim(real.clone()));
+        // Only a verbatim path can make this one; its plain form names `child`.
+        let mut dotted = real.into_os_string();
+        dotted.push(".");
+        let dotted = PathBuf::from(dotted);
+        std::fs::create_dir(&dotted).unwrap();
+        let found = plain_folder(dotted.canonicalize().unwrap());
+        std::fs::remove_dir(&dotted).unwrap();
+        assert_eq!(found, None);
+    }
 
     #[test]
     fn strip_windows_verbatim_accepts_drive_and_unc_refuses_other_namespaces() {

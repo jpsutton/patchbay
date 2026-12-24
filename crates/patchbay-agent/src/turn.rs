@@ -1305,9 +1305,11 @@ fn worker_prompt_floor(session: &Session, tool: &Arc<dyn Tool>, input: &Value) -
             return true;
         }
         if writing {
-            let comps: Vec<_> = rel.iter().filter_map(|c| c.to_str()).collect();
+            // A name that is not valid text cannot be compared, so it asks.
+            let Some(comps) = rel.iter().map(|c| c.to_str()).collect::<Option<Vec<_>>>() else { return true };
             if comps.iter().take(comps.len().saturating_sub(1)).any(|c| is_protected_component(c))
                 || (comps.len() == 1 && is_protected_component(comps[0]))
+                || comps.last().is_some_and(|c| is_agent_config(c))
             {
                 return true;
             }
@@ -1316,11 +1318,13 @@ fn worker_prompt_floor(session: &Session, tool: &Arc<dyn Tool>, input: &Value) -
     false
 }
 
+fn is_agent_config(component: &str) -> bool {
+    crate::tools::AGENT_CONFIG.iter().any(|name| crate::tools::same_name(component, name))
+}
+
+/// `config.toml` counts as a folder or at the root, not as a file in a subfolder.
 fn is_protected_component(component: &str) -> bool {
-    [".git", ".codex", ".agents", ".claude", ".mcp.json", ".cursor", ".opencode", "opencode.json", ".gemini"]
-        .iter()
-        .any(|name| component.eq_ignore_ascii_case(name))
-        || component.eq_ignore_ascii_case("config.toml")
+    is_agent_config(component) || crate::tools::same_name(component, "config.toml")
 }
 
 #[cfg(test)]
@@ -1488,6 +1492,46 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn native_worker_names_are_compared_after_case_folding() {
+        let (a, b) = tokio::io::duplex(1024);
+        let (peer, _incoming) = crate::rpc::connect(a, b);
+        let cwd = crate::test_dir::TestDir::new("worker-names");
+        std::fs::create_dir_all(&*cwd).unwrap();
+        let session = Session::new("native-worker-names-test".into(), cwd.to_path_buf(), Arc::new(NativeWorkerHost), peer, "pb-worker-test".into(), Mode::Default);
+        let registry = Registry::builtin(false, false);
+        let write = registry.get("Write").unwrap();
+        let asks = |file: &str| worker_prompt_floor(&session, &write, &json!({"file_path": cwd.join(file), "content": "x"}));
+        for file in [
+            ".mcp.j\u{17f}on", ".cur\u{17f}or/a", "sub/.cur\u{17f}or/a", ".\u{212a}ilocode/a", "con\u{fb01}g.toml", ".g\u{200b}it/hooks/x",
+            // In the shared list, and a listed file in a subfolder.
+            ".grok/a", ".cursorrules", "sub/claude.local.md", "sub/.mcp.json", "sub/.mcp.j\u{17f}on",
+        ] {
+            assert!(asks(file), "{file:?}");
+        }
+        for file in ["caf\u{e9}.md", "stra\u{df}e.rs", "\u{8a2d}\u{5b9a}.md", "sub/config.toml", "src/main.rs"] {
+            assert!(!asks(file), "{file:?}");
+        }
+    }
+
+    /// Not on macOS: its file system refuses such a name.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn native_worker_asks_for_a_name_that_is_not_valid_text() {
+        use std::os::unix::ffi::OsStrExt;
+        let (a, b) = tokio::io::duplex(1024);
+        let (peer, _incoming) = crate::rpc::connect(a, b);
+        let cwd = crate::test_dir::TestDir::new("worker-bytes");
+        let odd = cwd.join(std::ffi::OsStr::from_bytes(b"odd\xff"));
+        std::fs::create_dir_all(&odd).unwrap();
+        // The call names a link: its own text is always valid.
+        std::os::unix::fs::symlink(&odd, cwd.join("link")).unwrap();
+        let session = Session::new("native-worker-bytes-test".into(), cwd.to_path_buf(), Arc::new(NativeWorkerHost), peer, "pb-worker-test".into(), Mode::Default);
+        let registry = Registry::builtin(false, false);
+        let write = registry.get("Write").unwrap();
+        assert!(worker_prompt_floor(&session, &write, &json!({"file_path": cwd.join("link/a.txt"), "content": "x"})));
+    }
+
     /// A host whose provider has a web search of its own.
     struct NativeSearchHost;
 
@@ -1577,7 +1621,7 @@ mod tests {
             calls.push(("Write", json!({"file_path":cwd.join("escape/new"),"content":"x"})));
         }
         #[cfg(windows)]
-        for file_path in ["missing./file.txt", "file.txt:summary"] {
+        for file_path in ["missing./file.txt", "file.txt:summary", "nul.txt", "C:file.txt"] {
             calls.push(("Write", json!({"file_path":file_path,"content":"x"})));
         }
         let expected_prompts = calls.len();
