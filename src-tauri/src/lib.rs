@@ -4727,10 +4727,13 @@ async fn stop_unrestrained(state: &AppState, id: &str, why: &str) -> bool {
     // Senders of messages it holds are told, if its loop still answers.
     let held = tokio::time::timeout(std::time::Duration::from_secs(1), state.code.drain_queued_agent_messages(id)).await;
     stop_now(state, id);
-    if let Ok(Ok(held)) = held {
+    let undelivered = if let Ok(Ok(held)) = held {
         let (state, id) = (state.clone(), id.to_owned());
         tokio::spawn(async move { tell_senders_of_dropped(&state, &id, held, "the session was stopped").await });
-    }
+        ""
+    } else {
+        " Any messages waiting in it were not delivered."
+    };
     let (code, sid) = (state.code.clone(), id.to_owned());
     let stopped = tokio::task::spawn_blocking(move || code.stop_and_wait(&sid, STOP_BOUND)).await.unwrap_or(false);
     if !stopped {
@@ -4738,7 +4741,7 @@ async fn stop_unrestrained(state: &AppState, id: &str, why: &str) -> bool {
         return false;
     }
     // A stopped agent's own events are dropped, so the windows hear it from here.
-    emit_notice(state, id, format!("Patchbay stopped this session: its approval mode was changed and the agent did not take the change ({why}). Send a message to start it again in its current mode."));
+    emit_notice(state, id, format!("Patchbay stopped this session: its approval mode was changed and the agent did not take the change ({why}).{undelivered} Send a message to start it again in its current mode."));
     let event = code::acp::CodeEvent::Status { state: "exited".into(), message: None };
     on_code_event(state, code::acp::Envelope { code_session_id: id.to_owned(), event });
     true
