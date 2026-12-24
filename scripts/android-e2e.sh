@@ -383,9 +383,12 @@ find_apk() {
     ls -t $apks | head -n1
 }
 
+# `test` runs `up` inside `||`, which turns `set -e` off in all it calls: every step here that can fail
+# says so itself. Without that a failed build was stamped as built, and its error was lost (pb-20261224-21).
 build_apk() {
+    local apk
     use_env
-    pnpm build:remote
+    pnpm build:remote || return 1
     local -a tauri_env=(env)
     local jvm_opts="" gradle_opts=""
     if [ -n "$GRADLE_WORKERS" ]; then
@@ -410,19 +413,20 @@ build_apk() {
     fi
     if [ "${#tauri_env[@]}" -gt 1 ]; then
         (cd remote && "${tauri_env[@]}" ../node_modules/.bin/tauri android build --apk --debug --target "$tauri_target" --ci \
-            --config '{"build":{"beforeBuildCommand":""}}')
+            --config '{"build":{"beforeBuildCommand":""}}') || return 1
     else
         (cd remote && ../node_modules/.bin/tauri android build --apk --debug --target "$tauri_target" --ci \
-            --config '{"build":{"beforeBuildCommand":""}}')
+            --config '{"build":{"beforeBuildCommand":""}}') || return 1
     fi
-    stamp_write apk "$(node -p "require('./remote/src-tauri/tauri.conf.json').version")" "$top/$(find_apk)"
+    apk=$(find_apk) || { warn "the build ended without an APK"; return 1; }
+    stamp_write apk "$(node -p "require('./remote/src-tauri/tauri.conf.json').version")" "$top/$apk"
 }
 
 build_node() {
     use_env
-    (cd src-tauri && ${PATCHBAY_E2E_CARGO:-cargo} build --bin patchbayd --no-default-features --features web)
+    (cd src-tauri && ${PATCHBAY_E2E_CARGO:-cargo} build --bin patchbayd --no-default-features --features web) || return 1
     # The desktop UI the node serves; the same frontend as the desktop app.
-    pnpm build
+    pnpm build || return 1
     stamp_write node "$(node -p "require('./package.json').version")"
 }
 
