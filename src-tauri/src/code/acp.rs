@@ -377,8 +377,9 @@ pub enum AgentCmd {
     /// For an agent whose mode follows the approval mode (Codex), `mode_id` is only what the sender
     /// saw: the loop applies what the saved approval mode implies when it gets here, so of several
     /// changes the last one applied is the latest saved. Answers whether a turn is running that
-    /// keeps the looser mode it began with.
-    SetMode { mode_id: String, reply: oneshot::Sender<Result<bool>> },
+    /// keeps the looser mode it began with. `left`: the agent went into this mode by itself and is
+    /// being put back (`keep_mode`); the loop tells the user how that went.
+    SetMode { mode_id: String, left: Option<String>, reply: oneshot::Sender<Result<bool>> },
     SetConfigOption { config_id: String, value: String, reply: oneshot::Sender<Result<()>> },
     /// Drop the `ordinal`-th user prompt (0-based, as shown in the transcript) and everything
     /// after it. `revert_files` also restores files the agent changed since then.
@@ -1073,18 +1074,12 @@ impl UiClient {
         }
         let Some(cmds) = self.cmds.upgrade() else { return };
         let (reply, _) = oneshot::channel();
-        let _ = cmds.send(AgentCmd::SetMode { mode_id: want, reply });
-        emit(
-            &self.sink,
-            &self.code_session_id,
-            CodeEvent::Notice {
-                message: format!(
-                    "The agent switched to its \"{current}\" mode; Patchbay switched it back. This session's approval mode decides what runs without asking."
-                ),
-            },
-        );
+        let _ = cmds.send(AgentCmd::SetMode { mode_id: want, left: Some(current.to_owned()), reply });
     }
 }
+
+/// How long an agent may take to go back to the mode it left (`keep_mode`).
+const PUT_BACK_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 
 /// The Codex mode the session's saved approval mode implies now, for the one place that applies it
 /// and the one that checks it: they must agree. A worker released since the launch counts as one no more.
@@ -3167,13 +3162,25 @@ async fn run(
                             None => apply_legacy(&|cfg| cfg.models["currentModelId"] = json!(model_id)),
                         }));
                     }
-                    AgentCmd::SetMode { mode_id, reply } => {
+                    AgentCmd::SetMode { mode_id, left, reply } => {
                         let follows = approvals.follows_approval;
                         let mode_id = if follows { mode_now().to_owned() } else { mode_id };
                         let asking = follows && mode_id == super::agents::CODEX_ASKING_MODE;
                         let ids = config_ids.borrow().clone();
+                        let change = async {
+                            let change = set_mode(&conn, &session_id, &ids, &mode_id);
+                            if left.is_none() {
+                                return change.await;
+                            }
+                            let updated = tokio::time::timeout(PUT_BACK_WAIT, change).await.map_err(|_| anyhow!("it did not answer"))??;
+                            let now = updated.as_ref().map(|o| SessionConfig::from_options(o).modes["currentModeId"].clone());
+                            match now.as_ref().and_then(Value::as_str) {
+                                Some(m) if m != mode_id => Err(anyhow!("it is in its \"{m}\" mode")),
+                                _ => Ok(updated),
+                            }
+                        };
                         // An agent that never answers must not keep a stop from being seen.
-                        let r = match wait_during_startup(set_mode(&conn, &session_id, &ids, &mode_id), &mut child, &mut rx, &mut startup_commands).await {
+                        let r = match wait_during_startup(change, &mut child, &mut rx, &mut startup_commands).await {
                             StartupResult::Ready(r) => r,
                             StartupResult::Exited(status) => {
                                 drop_queue(&turns, &mut queue, "the agent crashed");
@@ -3195,20 +3202,33 @@ async fn run(
                             if running && applied.as_deref() != Some(super::agents::CODEX_ASKING_MODE) {
                                 loose_turn = true;
                             }
-                            applied = Some(mode_id);
+                            applied = Some(mode_id.clone());
                             running && asking && loose_turn
                         });
-                        // Refused with nobody left to act on it (`keep_mode` doesn't wait for the
-                        // answer): the agent can't go on in a mode looser than the saved one.
-                        if let Err(Err(e)) = reply.send(r)
-                            && asking
-                        {
-                            emit(&sink, &csid, CodeEvent::Error {
-                                message: format!("Patchbay stopped the agent: it did not take the mode this session's approval mode needs: {e:#}"),
-                            });
-                            reject_startup_queue(&mut startup_commands, "the agent was stopped");
-                            drop_queue(&turns, &mut queue, "the agent was stopped");
-                            break;
+                        match (reply.send(r), left) {
+                            (Err(Ok(_)), Some(was)) if was != mode_id => emit(&sink, &csid, CodeEvent::Notice {
+                                message: format!(
+                                    "The agent switched to its \"{was}\" mode; Patchbay switched it back. This session's approval mode decides what runs without asking."
+                                ),
+                            }),
+                            // Refused with nobody left to act on it (`keep_mode` doesn't wait for the
+                            // answer): the agent can't go on in a mode looser than the saved one.
+                            (Err(Err(e)), left) if asking || left.as_deref().is_some_and(|l| l != super::agents::CODEX_ASKING_MODE) => {
+                                let why = match &left {
+                                    Some(was) => format!("it switched to its \"{was}\" mode and could not be switched back"),
+                                    None => "it did not take the mode this session's approval mode needs".to_owned(),
+                                };
+                                emit(&sink, &csid, CodeEvent::Error { message: format!("Patchbay stopped the agent: {why}: {e:#}") });
+                                reject_startup_queue(&mut startup_commands, "the agent was stopped");
+                                drop_queue(&turns, &mut queue, "the agent was stopped");
+                                graceful = left.is_none();
+                                break;
+                            }
+                            // It stays in the mode that asks more, which is safe.
+                            (Err(Err(e)), Some(was)) => emit(&sink, &csid, CodeEvent::Notice {
+                                message: format!("The agent switched to its \"{was}\" mode and Patchbay could not switch it back: {e:#}"),
+                            }),
+                            _ => {}
                         }
                     }
                     AgentCmd::SetConfigOption { config_id, value, reply } => {
@@ -4703,7 +4723,7 @@ for line in sys.stdin:
 
     fn ask_mode(tx: &mpsc::UnboundedSender<AgentCmd>, mode_id: &str) -> oneshot::Receiver<anyhow::Result<bool>> {
         let (reply, rx) = oneshot::channel();
-        tx.send(AgentCmd::SetMode { mode_id: mode_id.into(), reply }).unwrap();
+        tx.send(AgentCmd::SetMode { mode_id: mode_id.into(), left: None, reply }).unwrap();
         rx
     }
 
@@ -4953,7 +4973,7 @@ for line in sys.stdin:
     #[test]
     fn shutdown_during_a_live_mode_change_kills_agent_group() {
         let (reply, _rx) = oneshot::channel();
-        let change = AgentCmd::SetMode { mode_id: "go".into(), reply };
+        let change = AgentCmd::SetMode { mode_id: "go".into(), left: None, reply };
         stop_fake_while_blocked(&["--startup-set-mode"], Default::default(), Some(change));
     }
 
@@ -5214,7 +5234,7 @@ for line in sys.stdin:
         wait_for(&events, "config", |evs| configs(evs) == 1);
 
         let (reply, rx) = tokio::sync::oneshot::channel();
-        tx.send(AgentCmd::SetMode { mode_id: "go".into(), reply }).unwrap();
+        tx.send(AgentCmd::SetMode { mode_id: "go".into(), left: None, reply }).unwrap();
         rx.blocking_recv().unwrap().unwrap();
         wait_for(&events, "config", |evs| configs(evs) == 2);
 
@@ -5351,6 +5371,40 @@ for line in sys.stdin:
                     let received = std::fs::read_to_string(dir.join("received.txt")).unwrap();
                     assert_eq!(received.lines().collect::<Vec<_>>(), ["default"], "asked though it reports default");
                 }
+            }
+            let _ = tx.send(AgentCmd::Shutdown);
+            thread.join().unwrap();
+        }
+    }
+
+    /// The user reads "switched it back" only once the agent has confirmed it; an agent that refuses,
+    /// doesn't answer or stays where it is ends with an error.
+    #[test]
+    fn a_mode_the_agent_left_is_reported_back_only_when_confirmed() {
+        use crate::code::agents::{AgentKind, ApprovalSetup};
+        for (flag, why) in [
+            (None, None),
+            (Some("--refuse-put-back"), Some("Invalid Mode")),
+            (Some("--ignore-put-back"), Some("did not answer")),
+            (Some("--deny-put-back"), Some("it is in its \"bypassPermissions\" mode")),
+        ] {
+            let dir = crate::test_support::TestDir::new("pb", "putback");
+            let mut flags = vec!["--no-methods", "--config-options"];
+            flags.extend(flag);
+            let approvals = ApprovalSetup::for_agent(AgentKind::ClaudeCode);
+            let Some((events, tx, thread)) = spawn_fake_agent_full(&dir, &flags, "", Default::default(), approvals) else {
+                eprintln!("skipped: no python");
+                return;
+            };
+            wait_for(&events, "sessionReady", is_ready);
+            send_prompt(&tx, "loosen");
+            let said = |evs: &[CodeEvent]| evs.iter().any(|e| matches!(e, CodeEvent::Notice { message } if message.contains("switched it back")));
+            wait_for(&events, "put back or exited", |evs| said(evs) || is_exited(evs));
+            let (errors, _) = errors_and_notices(&events);
+            assert_eq!(said(&events.lock().unwrap()), why.is_none(), "{flag:?}");
+            assert_eq!(is_exited(&events.lock().unwrap()), why.is_some(), "{flag:?}");
+            if let Some(why) = why {
+                assert!(errors.iter().any(|m| m.contains("could not be switched back") && m.contains(why)), "{flag:?}: {errors:?}");
             }
             let _ = tx.send(AgentCmd::Shutdown);
             thread.join().unwrap();
