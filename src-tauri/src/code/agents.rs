@@ -1603,6 +1603,12 @@ fn detect(kind: AgentKind, overrides: &AgentPaths) -> AgentInfo {
 
 fn version_of(program: &Path) -> Option<String> {
     use patchbay_agent::proc::NoWindow;
+    // Even `--version` is not free of side effects: `cursor-agent` probes the keychain, which raises a
+    // dialog on macOS when HOME is a scratch folder. Unlike a launch, this is no failure of the test.
+    #[cfg(test)]
+    if !crate::test_support::launch_allowed(&program.to_string_lossy(), &["--version".to_owned()]) {
+        return None;
+    }
     let mut cmd = std::process::Command::new(program);
     cmd.arg("--version")
         .stdin(std::process::Stdio::null())
@@ -1962,6 +1968,32 @@ fn prepare_grok(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// pb-20261224-27: listing agents in a test names an installed CLI but never starts it, not even for
+    /// `--version`. `git` stands in for one: it is installed, is no fixture, and would print a version.
+    #[test]
+    fn a_test_never_starts_an_installed_agent_to_ask_its_version() {
+        let git = which("git").expect("git is installed").to_string_lossy().into_owned();
+        let kind = AgentKind::Cursor;
+        let info = detect(kind, &AgentPaths::from([(kind.id().to_owned(), git.clone())]));
+        assert!(info.available, "{:?}", info.error);
+        assert_eq!(info.version, None, "the real program was started");
+        crate::test_support::expect_refusal(&git);
+        assert!(crate::test_support::gate_probe(Path::new(&git), &["--version".to_owned()]).is_err());
+
+        // A fixture is still asked.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = crate::test_support::TestDir::new("agent-version", "a");
+            let dir: &Path = dir.as_ref();
+            let fake = dir.join("fake-agent");
+            std::fs::write(&fake, "#!/bin/sh\necho 'fake 1.2.3'\n").unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let info = detect(kind, &AgentPaths::from([(kind.id().to_owned(), fake.to_string_lossy().into_owned())]));
+            assert_eq!(info.version.as_deref(), Some("fake 1.2.3"));
+        }
+    }
 
     /// pb-20261107-32 item 1: restored from staging e8f6b6c (deleted by this PR's earlier
     /// refactor, not rebase noise; `git log e8f6b6c..origin/staging -- agents.rs` is empty).

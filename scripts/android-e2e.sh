@@ -553,7 +553,16 @@ node_start() {
     # Isolated mode keeps the real HOME instead: the private --data-dir scopes its keychain entries, which teardown deletes.
     local -a home_env=()
     if [ -z "$ISOLATE" ]; then mkdir -p "$E2E_DIR/home"; home_env=(HOME="$E2E_DIR/home"); fi
-    detach "$E2E_DIR/logs/node.log" env ${home_env[@]+"${home_env[@]}"} PATCHBAY_LOG="${PATCHBAY_LOG:-info}" \
+    # Stand-ins for the coding-agent CLIs come first on its PATH: the node asks every agent it finds for
+    # its version, and a real one has side effects (cursor-agent probes the keychain, which raises a macOS
+    # dialog under the HOME above). No scenario uses an external agent.
+    local n stubs=$E2E_DIR/no-agents
+    mkdir -p "$stubs"
+    for n in agy agy-acp-server agy_acp_server agy_acp_server.par claude-agent-acp codex-acp cursor-agent gbot grok kilo kilocode opencode; do
+        printf '#!/bin/sh\nexit 0\n' >"$stubs/$n"
+        chmod 755 "$stubs/$n"
+    done
+    detach "$E2E_DIR/logs/node.log" env ${home_env[@]+"${home_env[@]}"} PATH="$stubs:$PATH" PATCHBAY_LOG="${PATCHBAY_LOG:-info}" \
         "$bin" --data-dir "$E2E_DIR/node" --listen "127.0.0.1:$WEB_PORT" --ui-dir "$top/dist"
     echo $! >"$E2E_DIR/node.pid"
     wait_port "$WEB_PORT" 60 || { tail -n 20 "$E2E_DIR/logs/node.log" >&2; die "the node did not start"; }

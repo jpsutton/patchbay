@@ -426,11 +426,7 @@ static ISOLATE_AT_LOAD: extern "C" fn() = isolate_agent_world_at_load;
 static ISOLATE_AT_LOAD: extern "C" fn() = isolate_agent_world_at_load;
 
 /// A helper probe a test reaches (`<agent> serve`, `cursor-agent status`): started only if it is a fixture.
-/// `--version` is read-only and runs under the scratch HOME, so it is not gated.
 pub fn gate_probe(program: &Path, args: &[String]) -> Result<(), String> {
-    if args == ["--version"] {
-        return Ok(());
-    }
     gate_launch("probe", &program.to_string_lossy(), args)
 }
 
