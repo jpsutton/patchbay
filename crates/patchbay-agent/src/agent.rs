@@ -467,13 +467,16 @@ impl Agent {
         let restored = session::restore(&entries);
         let cwd = params["cwd"].as_str().map(PathBuf::from).or_else(|| restored.cwd.clone().map(PathBuf::from));
         let Some(cwd) = cwd else { return Err(RpcError::invalid_params("cwd is required")) };
-        let known = self.host.models();
-        // A model that was removed since falls back to the default.
-        let model = restored
-            .model
-            .filter(|m| known.iter().any(|k| &k.id == m))
-            .or_else(|| self.host.default_model())
-            .ok_or_else(|| RpcError::internal("add a provider and model in Settings first"))?;
+        // The client's pin wins over the transcript's: the model may have been changed while the
+        // session was stopped. A removed model is refused, never swapped for one nobody picked.
+        let model = match params["_meta"]["model"].as_str().or(restored.model.as_deref()) {
+            Some(m) if self.host.models().iter().any(|k| k.id == m) => m.to_owned(),
+            Some(m) => return Err(RpcError::model_removed(m)),
+            None => self
+                .host
+                .default_model()
+                .ok_or_else(|| RpcError::internal("add a provider and model in Settings first"))?,
+        };
         let mode = restored.mode.unwrap_or(Mode::Default);
         let s = Session::new(id.clone(), cwd, self.host.clone(), self.peer.clone(), model.clone(), mode);
         s.keep_open.store(self.subagents_cap.load(Ordering::SeqCst), Ordering::SeqCst);
@@ -485,6 +488,9 @@ impl Agent {
         *s.goal.lock().unwrap() = restored.goal;
         *s.frozen.lock().unwrap() = restored.frozen.map(Arc::new);
         s.replay(&entries);
+        if restored.model.as_deref() != Some(model.as_str()) {
+            s.save_meta(&model, mode);
+        }
         crate::goal::announce(&s);
         self.start_claude(&s, "resume").await;
         self.attach_mcp(&s, params).await;
@@ -575,13 +581,13 @@ mod tests {
         }
     }
 
-    /// The host a test agent runs against: no model is called, only `data_dir`.
-    struct TestHost(PathBuf);
+    /// The host a test agent runs against: no model is called, only `data_dir` and the model ids.
+    struct TestHost(PathBuf, &'static [&'static str]);
 
     #[async_trait::async_trait]
     impl Host for TestHost {
         fn models(&self) -> Vec<crate::host::ModelInfo> {
-            Vec::new()
+            self.1.iter().map(|id| crate::host::ModelInfo { id: (*id).into(), name: (*id).into(), effort: None }).collect()
         }
 
         async fn model_client(&self, _: &str) -> Result<crate::host::ModelClient, String> {
@@ -595,10 +601,14 @@ mod tests {
 
     /// An agent with nowhere to talk to: the peer's reader is held for the test's life.
     fn test_agent(data: PathBuf) -> (Agent, tokio::task::JoinHandle<()>) {
+        test_agent_with(data, &[])
+    }
+
+    fn test_agent_with(data: PathBuf, models: &'static [&'static str]) -> (Agent, tokio::task::JoinHandle<()>) {
         let (a, b) = tokio::io::duplex(1 << 16);
         let (peer, mut incoming) = rpc::connect(a, b);
         let keep = tokio::spawn(async move { let _ = incoming.recv().await; });
-        (Agent { host: Arc::new(TestHost(data)), peer, sessions: Sessions::default(), subagents_cap: Default::default() }, keep)
+        (Agent { host: Arc::new(TestHost(data, models)), peer, sessions: Sessions::default(), subagents_cap: Default::default() }, keep)
     }
 
     /// `session/load` names a file with the id it is given, so only an id this agent
@@ -617,6 +627,87 @@ mod tests {
         let err = agent.load_session(&json!({"sessionId": id})).await.unwrap_err();
         assert!(err.message.contains("no stored session"), "{err}");
         keep.abort();
+    }
+
+    const STORED: &str = "0b91d1a5-9d5e-4a2b-8c3f-1e2d3c4b5a69";
+
+    /// Load a stored session last on `stored` (`None`: a transcript that names no model) with
+    /// `requested` as `_meta.model`. Returns the answer, whether the agent now holds the session, and
+    /// the model the transcript names afterwards.
+    async fn load_with(
+        stored: Option<&str>,
+        requested: Option<&str>,
+        models: &'static [&'static str],
+    ) -> (Result<Value, RpcError>, bool, Option<String>) {
+        let data = crate::test_dir::TestDir::new("load-model");
+        let (agent, keep) = test_agent_with(data.to_path_buf(), models);
+        let store = crate::store::Store::new(&agent.host.data_dir(), STORED);
+        if let Some(m) = stored {
+            store.append(&crate::store::Entry::Meta {
+                cwd: data.to_string_lossy().into_owned(),
+                model: m.into(),
+                mode: "default".into(),
+                minify: None,
+                effort: None,
+            });
+        }
+        store.append(&crate::store::Entry::Msg { m: patchbay_llm::Message::user("hi") });
+        let got = agent
+            .load_session(&json!({"sessionId": STORED, "cwd": data.to_string_lossy(), "_meta": {"model": requested}}))
+            .await;
+        let held = agent.session(STORED).is_some();
+        let saved = session::restore(&store.load()).model;
+        keep.abort();
+        (got, held, saved)
+    }
+
+    fn assert_removed(got: Result<Value, RpcError>, model: &str) {
+        let err = got.expect_err("a removed model must not load");
+        assert_eq!(err.code, -32602);
+        assert_eq!(err.message, format!("model {model} was removed; pick another model"));
+        assert_eq!(err.data, Some(json!({"kind": "model_removed", "model": model})));
+    }
+
+    #[tokio::test]
+    async fn session_load_refuses_removed_stored_model_without_switching() {
+        let (got, held, saved) = load_with(Some("pb-gone"), None, &["pb-kept"]).await;
+        assert_removed(got, "pb-gone");
+        assert!(!held);
+        assert_eq!(saved.as_deref(), Some("pb-gone"));
+    }
+
+    #[tokio::test]
+    async fn session_load_uses_a_valid_requested_model_over_a_removed_stored_one() {
+        let (got, held, saved) = load_with(Some("pb-gone"), Some("pb-kept"), &["pb-other", "pb-kept"]).await;
+        assert_eq!(got.unwrap()["models"]["currentModelId"], "pb-kept");
+        assert!(held);
+        assert_eq!(saved.as_deref(), Some("pb-kept"), "the transcript must name the new model");
+    }
+
+    #[tokio::test]
+    async fn session_load_refuses_an_unknown_requested_model() {
+        let (got, held, saved) = load_with(Some("pb-kept"), Some("pb-gone"), &["pb-kept"]).await;
+        assert_removed(got, "pb-gone");
+        assert!(!held);
+        assert_eq!(saved.as_deref(), Some("pb-kept"));
+    }
+
+    #[tokio::test]
+    async fn session_load_keeps_a_valid_stored_model() {
+        let (got, held, _) = load_with(Some("pb-kept"), None, &["pb-other", "pb-kept"]).await;
+        assert_eq!(got.unwrap()["models"]["currentModelId"], "pb-kept");
+        assert!(held);
+    }
+
+    #[tokio::test]
+    async fn session_load_legacy_transcript_uses_default_model() {
+        let (got, held, saved) = load_with(None, None, &["pb-kept", "pb-other"]).await;
+        assert_eq!(got.unwrap()["models"]["currentModelId"], "pb-kept");
+        assert!(held);
+        assert_eq!(saved.as_deref(), Some("pb-kept"));
+        let (got, held, _) = load_with(None, None, &[]).await;
+        assert_eq!(got.unwrap_err().message, "add a provider and model in Settings first");
+        assert!(!held);
     }
 
     fn test_session(data: &crate::test_dir::TestDir) -> (Arc<Session>, tokio::task::JoinHandle<()>) {

@@ -71,7 +71,7 @@ import { GoalChip } from "./GoalChip";
 import { PaneContext, useViewAction, ViewActive } from "../lib/shortcuts";
 import { usePaneSession } from "../lib/pane";
 import { useRememberedOpen } from "../lib/rowMemory";
-import { restartBlocked } from "../lib/roles";
+import { restartBlocked, sessionModelRemoved } from "../lib/roles";
 import { restartRoleSession, restartTeamMember, useTeamRoles } from "../lib/teamRoles";
 import { enqueueSpeech, speakingNow, stopSpeech } from "../lib/speech";
 import { liveCursorNow, takeLiveProse, takeLiveQuestions, type LiveCursor, type LiveQuestionCursor } from "../lib/spokenText";
@@ -1582,7 +1582,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
   // What the session is waiting on, said plainly. A phone reaches it through a gateway, so it
   // can be reconnecting, or catching up on a session whose agent already runs.
   const reconnecting = remote && !!mesh?.phase && mesh.phase !== "online";
-  const canSend = (ready || status === "idle" || status === "exited") && !hostOffline && !reconnecting;
+  const modelRemoved = usesPatchbayModels(session.agent) && sessionModelRemoved(session, s, models, mesh?.nodeId);
+  const canSend = (ready || status === "idle" || status === "exited") && !hostOffline && !reconnecting && !modelRemoved;
   const waiting = reconnecting
     ? "Reconnecting…"
     : remote && status === "idle"
@@ -1594,7 +1595,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
         : null;
   // A catalog agent that never started (its model was removed with its provider) offers no models of its own:
   // list the catalog, so the session can be pointed at any Patchbay model.
-  const agentOffersModels = !!s?.models?.availableModels.length;
+  // An agent that stopped leaves its old list behind, which may still name the removed model.
+  const agentOffersModels = !modelRemoved && !!s?.models?.availableModels.length;
   const acpModels =
     agentOffersModels || !usesPatchbayModels(session.agent) || models.length === 0
       ? s?.models
@@ -2470,6 +2472,11 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
                 </span>
               </button>
             )}
+            {modelRemoved && (
+              <div role="status" className="mb-2 rounded-lg border border-warn/35 bg-warn/[0.04] px-3 py-2.5 text-xs">
+                The model this session used was removed. Pick another model to continue.
+              </div>
+            )}
             <Composer
               draftKey={`code:${session.id}`}
               busy={working}
@@ -2508,6 +2515,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
                       : "Queue a message for when the agent finishes…"
                     : canSend
                     ? `Ask the agent…${s?.commands?.length ? "  / for commands, @ for files" : "  @ for files"}`
+                    : modelRemoved
+                    ? "Pick another model to continue"
                     : (waiting ?? (s?.auth ? "Sign in to start the agent" : "Agent not running"))
               }
               warnNoVision={model ? !model.vision : false}

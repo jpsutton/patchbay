@@ -1305,6 +1305,90 @@ mod tool_call_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Resume a session on an in-process agent that refuses `session/load` with `data` (and any new
+    /// session). Returns the methods it was asked and every event sent.
+    fn resume_refused_with(data: Value) -> (Vec<String>, String) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let dir = crate::test_support::TestDir::new("pb", "acp-load-refused");
+        std::fs::create_dir_all(&dir).unwrap();
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let events: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (methods, seen) = (asked.clone(), events.clone());
+        let agent: super::NativeAgent = Arc::new(move |input, mut output| {
+            let (methods, data) = (methods.clone(), data.clone());
+            Box::pin(async move {
+                let mut lines = tokio::io::BufReader::new(input).lines();
+                while let Some(line) = lines.next_line().await? {
+                    let v: Value = serde_json::from_str(&line)?;
+                    let method = v["method"].as_str().unwrap_or_default().to_owned();
+                    let mut reply = json!({ "jsonrpc": "2.0", "id": v["id"] });
+                    match method.as_str() {
+                        "initialize" => {
+                            reply["result"] = json!({ "protocolVersion": 1, "agentCapabilities": { "loadSession": true }, "authMethods": [] })
+                        }
+                        "session/load" => reply["error"] = json!({ "code": -32602, "message": "refused", "data": data }),
+                        _ => reply["error"] = json!({ "code": -32603, "message": "no new session" }),
+                    }
+                    methods.lock().unwrap().push(method);
+                    output.write_all(format!("{reply}\n").as_bytes()).await?;
+                }
+                Ok(())
+            })
+        });
+        let (_tx, thread) = super::spawn(SpawnSpec {
+            sink: Arc::new(move |e: Envelope| seen.lock().unwrap().push(serde_json::to_string(&e).unwrap())),
+            code_session_id: "cs".into(),
+            agent: "patchbay".into(),
+            launch: crate::code::agents::Launch {
+                program: Default::default(),
+                args: Vec::new(),
+                env: Vec::new(),
+                env_remove: Vec::new(),
+                ext: Default::default(),
+                session_meta: json!({}),
+                initial_model: None,
+                login_hint: "",
+                approvals: Default::default(),
+                native: Some(agent),
+                scrub_git_env: false,
+                launched_as_worker: false,
+            },
+            cwd: dir.to_path_buf(),
+            data_dir: dir.to_path_buf(),
+            resume: Some("stored".into()),
+            pending: Arc::default(),
+            questions: Arc::default(),
+            on_session: Box::new(|_| {}),
+            auto_approve: Arc::new(|_, _| None),
+            permission_mode: Arc::new(|| None),
+            unattended: Arc::new(|| false),
+            mcp: Box::new(|_| (Vec::new(), Vec::new())),
+            process_group: Arc::default(),
+            group_stop_failed: Arc::default(),
+            stop_requested: Arc::default(),
+        });
+        thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let methods = asked.lock().unwrap().clone();
+        let events = events.lock().unwrap().join("\n");
+        (methods, events)
+    }
+
+    /// pb-20261223-06: a session refused because its model was removed says so and stops. A new session
+    /// would drop the conversation; that fallback stays for every other refusal.
+    #[test]
+    fn a_removed_model_never_falls_back_to_a_new_session() {
+        let (methods, events) = resume_refused_with(json!({ "kind": "model_removed", "model": "pb-gone" }));
+        assert_eq!(methods, ["initialize", "session/load"], "{events}");
+        assert!(events.contains("The model this session used was removed. Pick another model to continue."), "{events}");
+        assert!(events.contains("exited") && !events.contains("Couldn't resume"), "{events}");
+        for other in [Value::Null, json!({ "errorKind": "model_removed" }), json!({ "kind": "other" })] {
+            let (methods, events) = resume_refused_with(other);
+            assert_eq!(methods, ["initialize", "session/load", "session/new"], "{events}");
+            assert!(events.contains("Couldn't resume"), "{events}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn stop_kills_agent_group_before_restart_gate_can_run() {
@@ -3764,6 +3848,11 @@ fn is_auth_required(e: &acp::Error) -> bool {
     }
 }
 
+/// Patchbay's own agent refused `session/load`: the session's model is no longer in the catalog.
+fn is_model_removed(e: &acp::Error) -> bool {
+    e.data.as_ref().and_then(|d| d["kind"].as_str()) == Some("model_removed")
+}
+
 /// The running agent dropped the session: Antigravity's ACP server answers every prompt with
 /// "Internal error" and `data.details: "Session not found: <id>"` after losing its own backend.
 fn is_session_lost(e: &acp::Error) -> bool {
@@ -4022,6 +4111,12 @@ async fn open_session(
         match conn.load_session(req).await {
             Ok(resp) => return Ok((sid.to_owned(), serde_json::to_value(&resp).unwrap_or_default(), true)),
             Err(e) if is_auth_required(&e) => return Err(OpenError::Auth(e)),
+            // A new session here would drop the conversation and hide why.
+            Err(e) if is_model_removed(&e) => {
+                return Err(OpenError::Other(anyhow!(
+                    "The model this session used was removed. Pick another model to continue."
+                )));
+            }
             Err(e) => {
                 // Not an error: some agents (Cursor, Claude Code) can't load a session that
                 // never got a prompt, and the transcript cache still shows earlier turns.
