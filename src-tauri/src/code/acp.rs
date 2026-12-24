@@ -2123,6 +2123,22 @@ mod tool_call_tests {
         assert_eq!(c.tool_calls.borrow()["t2"]["status"], "in_progress");
     }
 
+    /// Patchbay's own agent sends run times in `_meta.timing`: the typed decoding must not drop them.
+    #[test]
+    fn tool_run_times_survive_the_typed_decoding() {
+        let (c, events, _tx) = client();
+        notify(&c, json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Run", "kind": "execute" }));
+        let started = json!({ "timing": { "start_ms": 1_790_000_000_000_u64 } });
+        notify(&c, json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "in_progress", "_meta": started }));
+        assert_eq!(last_update(&events)["_meta"], started);
+        let done = json!({ "terminal_exit": { "exit_code": 0 }, "timing": { "start_ms": 1_790_000_000_000_u64, "run_ms": 2400, "wait_ms": 0 } });
+        notify(&c, json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed", "_meta": done }));
+        assert_eq!(last_update(&events)["_meta"], done);
+        // A reload replays the whole card as a new call.
+        notify(&c, json!({ "sessionUpdate": "tool_call", "toolCallId": "t2", "title": "Run", "status": "completed", "_meta": done }));
+        assert_eq!(last_update(&events)["_meta"], done);
+    }
+
     #[test]
     fn reannounced_tool_call_keeps_its_status_and_kind() {
         let (c, events, _tx) = client();
