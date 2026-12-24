@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::host::ClaudeConfig;
+use crate::tools::LiveDatabases;
 
 static HOME_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
@@ -91,15 +92,15 @@ pub struct Plugin {
 }
 
 /// Installed plugins, from `~/.claude/plugins/installed_plugins.json` (version 1 or 2).
-pub fn plugins(home: &Path) -> Vec<Plugin> {
-    let installed = read_json(&home.join("plugins/installed_plugins.json"));
-    let enabled = &read_json(&home.join("settings.json"))["enabledPlugins"];
+pub fn plugins(home: &Path, live: &LiveDatabases) -> Vec<Plugin> {
+    let installed = read_json(&home.join("plugins/installed_plugins.json"), live);
+    let enabled = &read_json(&home.join("settings.json"), live)["enabledPlugins"];
     let mut out = Vec::new();
     for (id, v) in installed["plugins"].as_object().into_iter().flatten() {
         // Version 2 lists installs per scope; version 1 has one object.
         let entry = v.as_array().and_then(|a| a.iter().find(|e| e["scope"] == "user").or(a.first())).unwrap_or(v);
         let Some(path) = entry["installPath"].as_str().map(PathBuf::from).filter(|p| p.is_dir()) else { continue };
-        let name = read_json(&path.join(".claude-plugin/plugin.json"))["name"]
+        let name = read_json(&path.join(".claude-plugin/plugin.json"), live)["name"]
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| id.split('@').next().unwrap_or(id).to_owned());
@@ -113,7 +114,7 @@ pub fn plugins(home: &Path) -> Vec<Plugin> {
 
 /// The directories to search, highest precedence first: the project's (nearest first), the
 /// user's, then enabled plugins.
-pub fn roots(home: Option<&Path>, cwd: &Path, cfg: &ClaudeConfig) -> Vec<Root> {
+pub fn roots(home: Option<&Path>, cwd: &Path, cfg: &ClaudeConfig, live: &LiveDatabases) -> Vec<Root> {
     let mut out: Vec<Root> = project_dirs(cwd)
         .into_iter()
         .map(|d| d.join(".claude"))
@@ -123,7 +124,7 @@ pub fn roots(home: Option<&Path>, cwd: &Path, cfg: &ClaudeConfig) -> Vec<Root> {
     if let Some(h) = home.filter(|h| h.is_dir()) {
         out.push(Root { dir: h.to_path_buf(), source: Source::User });
         if cfg.plugins {
-            for p in plugins(h).into_iter().filter(|p| p.enabled && !cfg.disabled_plugins.contains(&p.id)) {
+            for p in plugins(h, live).into_iter().filter(|p| p.enabled && !cfg.disabled_plugins.contains(&p.id)) {
                 out.push(Root { dir: p.path, source: Source::Plugin(p.name) });
             }
         }
@@ -131,8 +132,17 @@ pub fn roots(home: Option<&Path>, cwd: &Path, cfg: &ClaudeConfig) -> Vec<Root> {
     out
 }
 
-pub(crate) fn read_json(path: &Path) -> Value {
-    std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)
+/// The text of a setup file. A project chooses what its files are, links included, so every reader here goes
+/// through this: code in the app process must not open the app's live databases (see [`LiveDatabases`]).
+fn read_text(path: &Path, live: &LiveDatabases) -> Option<String> {
+    if live.holds(path) {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+fn read_json(path: &Path, live: &LiveDatabases) -> Value {
+    read_text(path, live).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)
 }
 
 // --- frontmatter ---
@@ -218,8 +228,8 @@ fn first_line(body: &str) -> String {
 /// Longest instruction file kept, in bytes.
 const MAX_INSTRUCTIONS: usize = 40_000;
 
-fn read_capped(path: &Path) -> Option<String> {
-    let mut text = std::fs::read_to_string(path).ok()?;
+fn read_capped(path: &Path, live: &LiveDatabases) -> Option<String> {
+    let mut text = read_text(path, live)?;
     if text.trim().is_empty() {
         return None;
     }
@@ -238,7 +248,7 @@ fn read_capped(path: &Path) -> Option<String> {
 /// Code's `~/.claude/CLAUDE.md`, its rules, and per directory `CLAUDE.md`, `.claude/CLAUDE.md`,
 /// `CLAUDE.local.md` and `.claude/rules/*.md`. A file reached twice counts once. A file named in
 /// `disabled_instructions` (by path) is skipped, `AGENTS.md` too.
-pub fn instructions(home: Option<&Path>, cwd: &Path, cfg: &ClaudeConfig) -> Vec<(PathBuf, String)> {
+pub fn instructions(home: Option<&Path>, cwd: &Path, cfg: &ClaudeConfig, live: &LiveDatabases) -> Vec<(PathBuf, String)> {
     let mut paths: Vec<PathBuf> = Vec::new();
     if cfg.instructions
         && let Some(h) = home
@@ -263,7 +273,7 @@ pub fn instructions(home: Option<&Path>, cwd: &Path, cfg: &ClaudeConfig) -> Vec<
         .into_iter()
         .filter(|p| !cfg.disabled_instructions.iter().any(|d| Path::new(d) == p.as_path()))
         .filter(|p| p.is_file() && seen.insert(p.canonicalize().unwrap_or_else(|_| p.clone())))
-        .filter_map(|p| read_capped(&p).map(|t| (p, t)))
+        .filter_map(|p| read_capped(&p, live).map(|t| (p, t)))
         .collect()
 }
 
@@ -356,7 +366,7 @@ fn qualified(source: &Source, name: &str) -> String {
 }
 
 /// Slash commands in `roots`, the first of each name winning.
-pub fn commands(roots: &[Root]) -> Vec<Command> {
+pub fn commands(roots: &[Root], live: &LiveDatabases) -> Vec<Command> {
     let mut out: Vec<Command> = Vec::new();
     for root in roots {
         let dir = root.dir.join("commands");
@@ -364,7 +374,7 @@ pub fn commands(roots: &[Root]) -> Vec<Command> {
         walk_md(&dir, &mut files);
         files.sort();
         for f in files {
-            let Ok(text) = std::fs::read_to_string(&f) else { continue };
+            let Some(text) = read_text(&f, live) else { continue };
             let rel = f.strip_prefix(&dir).unwrap_or(&f).with_extension("");
             let local = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join(":");
             let name = qualified(&root.source, &local);
@@ -385,14 +395,14 @@ pub fn commands(roots: &[Root]) -> Vec<Command> {
 }
 
 /// Skills in `roots`, the first of each name winning.
-pub fn skills(roots: &[Root]) -> Vec<Skill> {
+pub fn skills(roots: &[Root], live: &LiveDatabases) -> Vec<Skill> {
     let mut out: Vec<Skill> = Vec::new();
     for root in roots {
         let Ok(entries) = std::fs::read_dir(root.dir.join("skills")) else { continue };
         let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.join("SKILL.md").is_file()).collect();
         dirs.sort();
         for dir in dirs {
-            let Ok(text) = std::fs::read_to_string(dir.join("SKILL.md")) else { continue };
+            let Some(text) = read_text(&dir.join("SKILL.md"), live) else { continue };
             let (fields, body) = frontmatter(&text);
             let local = field(&fields, "name").map_or_else(|| dir.file_name().unwrap_or_default().to_string_lossy().into_owned(), str::to_owned);
             let name = qualified(&root.source, &local);
@@ -413,14 +423,14 @@ pub fn skills(roots: &[Root]) -> Vec<Skill> {
 
 /// Subagent definitions in `roots`, the first of each name winning. A file without a name and
 /// description isn't one.
-pub fn agents(roots: &[Root]) -> Vec<AgentDef> {
+pub fn agents(roots: &[Root], live: &LiveDatabases) -> Vec<AgentDef> {
     let mut out: Vec<AgentDef> = Vec::new();
     for root in roots {
         let Ok(entries) = std::fs::read_dir(root.dir.join("agents")) else { continue };
         let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "md")).collect();
         files.sort();
         for f in files {
-            let Ok(text) = std::fs::read_to_string(&f) else { continue };
+            let Some(text) = read_text(&f, live) else { continue };
             let (fields, body) = frontmatter(&text);
             let (Some(local), Some(description)) = (field(&fields, "name"), field(&fields, "description")) else { continue };
             let name = qualified(&root.source, local);
@@ -515,25 +525,25 @@ fn convert_server(name: &str, s: &Value, cwd: &Path, vars: &[(&str, &str)]) -> O
 /// MCP servers from Claude's configuration, the first of each name winning: the project's
 /// local servers in `~/.claude.json`, its `.mcp.json`, the user's servers, then plugins'.
 /// Lists every server found; the caller drops the ones turned off.
-pub fn mcp_servers(home: Option<&Path>, cwd: &Path, roots: &[Root]) -> Vec<McpEntry> {
+pub fn mcp_servers(home: Option<&Path>, cwd: &Path, roots: &[Root], live: &LiveDatabases) -> Vec<McpEntry> {
     let mut found: Vec<(Source, Value, Option<PathBuf>)> = Vec::new();
-    let user = home.map(|h| read_json(&user_json(h))).unwrap_or(Value::Null);
+    let user = home.map(|h| read_json(&user_json(h), live)).unwrap_or(Value::Null);
     for dir in project_dirs(cwd) {
         found.push((Source::Project, user["projects"][dir.to_string_lossy().as_ref()]["mcpServers"].clone(), None));
     }
     for dir in project_dirs(cwd) {
-        found.push((Source::Project, read_json(&dir.join(".mcp.json"))["mcpServers"].clone(), None));
+        found.push((Source::Project, read_json(&dir.join(".mcp.json"), live)["mcpServers"].clone(), None));
     }
     found.push((Source::User, user["mcpServers"].clone(), None));
     for root in roots.iter().filter(|r| matches!(r.source, Source::Plugin(_))) {
-        let file = read_json(&root.dir.join(".mcp.json"));
+        let file = read_json(&root.dir.join(".mcp.json"), live);
         // A plugin's `.mcp.json` may or may not wrap its servers in `mcpServers`.
         let servers = if file["mcpServers"].is_object() { file["mcpServers"].clone() } else { file };
         found.push((root.source.clone(), servers, Some(root.dir.clone())));
-        let manifest = &read_json(&root.dir.join(".claude-plugin/plugin.json"))["mcpServers"];
+        let manifest = &read_json(&root.dir.join(".claude-plugin/plugin.json"), live)["mcpServers"];
         let inline = match manifest {
             Value::String(rel) => {
-                let f = read_json(&root.dir.join(rel));
+                let f = read_json(&root.dir.join(rel), live);
                 if f["mcpServers"].is_object() { f["mcpServers"].clone() } else { f }
             }
             v => v.clone(),
@@ -612,7 +622,7 @@ fn parse_hooks(v: &Value, source: &Source, plugin_root: Option<&Path>, out: &mut
 
 /// Command hooks from the user's and the project's settings and from plugins. None when a
 /// settings file sets `disableAllHooks`.
-pub fn hooks(home: Option<&Path>, cwd: &Path, roots: &[Root]) -> Vec<Hook> {
+pub fn hooks(home: Option<&Path>, cwd: &Path, roots: &[Root], live: &LiveDatabases) -> Vec<Hook> {
     let mut files: Vec<(Source, PathBuf)> = Vec::new();
     if let Some(h) = home {
         files.push((Source::User, h.join("settings.json")));
@@ -627,19 +637,19 @@ pub fn hooks(home: Option<&Path>, cwd: &Path, roots: &[Root]) -> Vec<Hook> {
     }
     let mut out = Vec::new();
     for (source, f) in &files {
-        let v = read_json(f);
+        let v = read_json(f, live);
         if v["disableAllHooks"] == true {
             return Vec::new();
         }
         parse_hooks(&v["hooks"], source, None, &mut out);
     }
     for root in roots.iter().filter(|r| matches!(r.source, Source::Plugin(_))) {
-        let file = read_json(&root.dir.join("hooks/hooks.json"));
+        let file = read_json(&root.dir.join("hooks/hooks.json"), live);
         let v = if file["hooks"].is_object() { &file["hooks"] } else { &file };
         parse_hooks(v, &root.source, Some(&root.dir), &mut out);
-        match &read_json(&root.dir.join(".claude-plugin/plugin.json"))["hooks"] {
+        match &read_json(&root.dir.join(".claude-plugin/plugin.json"), live)["hooks"] {
             Value::String(rel) if rel.trim_start_matches("./") != "hooks/hooks.json" => {
-                let f = read_json(&root.dir.join(rel));
+                let f = read_json(&root.dir.join(rel), live);
                 parse_hooks(if f["hooks"].is_object() { &f["hooks"] } else { &f }, &root.source, Some(&root.dir), &mut out);
             }
             v @ Value::Object(_) => parse_hooks(v, &root.source, Some(&root.dir), &mut out),
@@ -663,23 +673,24 @@ pub struct Setup {
 }
 
 impl Setup {
-    pub fn load(cfg: &ClaudeConfig, cwd: &Path) -> Setup {
-        Setup::load_from(home().as_deref(), cfg, cwd)
+    /// `data_dir` is the host's data folder.
+    pub fn load(cfg: &ClaudeConfig, cwd: &Path, data_dir: &Path) -> Setup {
+        Setup::load_from(home().as_deref(), cfg, cwd, &LiveDatabases::new(data_dir))
     }
 
-    pub fn load_from(home: Option<&Path>, cfg: &ClaudeConfig, cwd: &Path) -> Setup {
-        let roots = roots(home, cwd, cfg);
+    pub fn load_from(home: Option<&Path>, cfg: &ClaudeConfig, cwd: &Path, live: &LiveDatabases) -> Setup {
+        let roots = roots(home, cwd, cfg, live);
         Setup {
-            commands: if cfg.skills { commands(&roots) } else { Vec::new() },
+            commands: if cfg.skills { commands(&roots, live) } else { Vec::new() },
             skills: if cfg.skills {
-                skills(&roots).into_iter().filter(|s| !cfg.disabled_skills.contains(&s.name)).collect()
+                skills(&roots, live).into_iter().filter(|s| !cfg.disabled_skills.contains(&s.name)).collect()
             } else {
                 Vec::new()
             },
-            agents: if cfg.agents { agents(&roots) } else { Vec::new() },
-            hooks: if cfg.hooks { hooks(home, cwd, &roots) } else { Vec::new() },
+            agents: if cfg.agents { agents(&roots, live) } else { Vec::new() },
+            hooks: if cfg.hooks { hooks(home, cwd, &roots, live) } else { Vec::new() },
             mcp: if cfg.mcp_servers {
-                mcp_servers(home, cwd, &roots).into_iter().filter(|e| !cfg.disabled_mcp_servers.contains(&e.name)).collect()
+                mcp_servers(home, cwd, &roots, live).into_iter().filter(|e| !cfg.disabled_mcp_servers.contains(&e.name)).collect()
             } else {
                 Vec::new()
             },
@@ -946,10 +957,10 @@ mod tests {
     #[test]
     fn instructions_follow_the_switch() {
         let (base, home, cwd) = fixture();
-        let on = instructions(Some(&home), &cwd, &ClaudeConfig::default());
+        let on = instructions(Some(&home), &cwd, &ClaudeConfig::default(), &LiveDatabases::default());
         let texts: Vec<&str> = on.iter().map(|(_, t)| t.as_str()).collect();
         assert_eq!(texts, ["user rules", "agents file", "project claude", "style rule"]);
-        let off = instructions(Some(&home), &cwd, &ClaudeConfig { instructions: false, ..Default::default() });
+        let off = instructions(Some(&home), &cwd, &ClaudeConfig { instructions: false, ..Default::default() }, &LiveDatabases::default());
         assert_eq!(off.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(), ["agents file"]);
         let _ = std::fs::remove_dir_all(base);
     }
@@ -957,24 +968,24 @@ mod tests {
     #[test]
     fn single_instruction_files_and_skills_can_be_disabled() {
         let (base, home, cwd) = fixture();
-        let all = instructions(Some(&home), &cwd, &ClaudeConfig::default());
+        let all = instructions(Some(&home), &cwd, &ClaudeConfig::default(), &LiveDatabases::default());
         let off = |p: &Path| ClaudeConfig { disabled_instructions: vec![p.display().to_string()], ..Default::default() };
         for (gone, _) in &all {
-            let left = instructions(Some(&home), &cwd, &off(gone));
+            let left = instructions(Some(&home), &cwd, &off(gone), &LiveDatabases::default());
             assert_eq!(left.len(), all.len() - 1, "{} should be skipped", gone.display());
             assert!(left.iter().all(|(p, _)| p != gone));
         }
         let cfg = ClaudeConfig { disabled_skills: vec!["pdf".into()], ..Default::default() };
-        let setup = Setup::load_from(Some(&home), &cfg, &cwd);
+        let setup = Setup::load_from(Some(&home), &cfg, &cwd, &LiveDatabases::default());
         assert!(setup.skills.iter().all(|s| s.name != "pdf"));
-        assert!(!Setup::load_from(Some(&home), &ClaudeConfig::default(), &cwd).skills.is_empty());
+        assert!(!Setup::load_from(Some(&home), &ClaudeConfig::default(), &cwd, &LiveDatabases::default()).skills.is_empty());
         let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]
     fn commands_skills_and_agents_load_with_precedence() {
         let (base, home, cwd) = fixture();
-        let setup = Setup::load_from(Some(&home), &ClaudeConfig::default(), &cwd);
+        let setup = Setup::load_from(Some(&home), &ClaudeConfig::default(), &cwd, &LiveDatabases::default());
         let names: Vec<&str> = setup.commands.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["frontend:test", "hello", "cave:talk"]);
         // The project's command wins over the user's of the same name.
@@ -987,11 +998,45 @@ mod tests {
         assert_eq!(setup.expand_slash("/frontend:test"), Some("Run the frontend tests".into()));
         assert_eq!(setup.expand_slash("/nope"), None);
 
-        let off = Setup::load_from(Some(&home), &ClaudeConfig { skills: false, agents: false, ..Default::default() }, &cwd);
+        let off = Setup::load_from(Some(&home), &ClaudeConfig { skills: false, agents: false, ..Default::default() }, &cwd, &LiveDatabases::default());
         assert!(off.commands.is_empty() && off.skills.is_empty() && off.agents.is_empty());
-        let no_plugin = Setup::load_from(Some(&home), &ClaudeConfig { disabled_plugins: vec!["cave@market".into()], ..Default::default() }, &cwd);
+        let no_plugin = Setup::load_from(Some(&home), &ClaudeConfig { disabled_plugins: vec!["cave@market".into()], ..Default::default() }, &cwd, &LiveDatabases::default());
         assert!(!no_plugin.commands.iter().any(|c| c.name == "cave:talk"));
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A setup file that is a link to a live database is left out by every reader; a link to any other file loads.
+    #[cfg(unix)]
+    #[test]
+    fn live_databases_are_not_read_as_setup_files() {
+        let cases = [
+            ("repo/AGENTS.md", "marker"),
+            ("repo/.claude/rules/linked.md", "marker"),
+            ("repo/.claude/commands/linked.md", "marker"),
+            ("repo/.claude/skills/linked/SKILL.md", "marker"),
+            ("repo/.claude/agents/linked.md", "---\nname: linked\ndescription: d\n---\nmarker"),
+            ("repo/.mcp.json", r#"{"mcpServers": {"marker": {"command": "x"}}}"#),
+            ("repo/.claude/settings.json", r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "marker"}]}]}}"#),
+        ];
+        let (base, home, cwd) = fixture();
+        let (database, ordinary) = (base.join("data/patchbay.sqlite"), base.join("ordinary"));
+        for (file, text) in cases {
+            put(&database, text);
+            put(&ordinary, text);
+            let live = LiveDatabases::new(&base.join("data"));
+            let at = base.join(file);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            for (target, loads) in [(&database, false), (&ordinary, true)] {
+                for hard in [false, true] {
+                    let _ = std::fs::remove_file(&at);
+                    if hard { std::fs::hard_link(target, &at) } else { std::os::unix::fs::symlink(target, &at) }.unwrap();
+                    let cfg = ClaudeConfig::default();
+                    let all = format!("{:?} {:?}", instructions(Some(&home), &cwd, &cfg, &live), Setup::load_from(Some(&home), &cfg, &cwd, &live));
+                    assert_eq!(all.contains("marker"), loads, "{file}, hard link: {hard}, target: {}", target.display());
+                }
+            }
+            std::fs::remove_file(&at).unwrap();
+        }
     }
 
     #[test]
@@ -1005,7 +1050,7 @@ mod tests {
     #[test]
     fn mcp_servers_convert_and_merge() {
         let (base, home, cwd) = fixture();
-        let setup = Setup::load_from(Some(&home), &ClaudeConfig::default(), &cwd);
+        let setup = Setup::load_from(Some(&home), &ClaudeConfig::default(), &cwd, &LiveDatabases::default());
         let names: Vec<&str> = setup.mcp.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["local", "proj", "web", "cavemcp"]);
         let local = &setup.mcp[0].config;
@@ -1018,7 +1063,7 @@ mod tests {
         let command = setup.mcp[3].config["command"].as_str().unwrap();
         let root = command.strip_suffix("/bin/srv").unwrap_or_else(|| panic!("{command}"));
         assert_eq!(Path::new(root).canonicalize().unwrap(), base.join("plugins").join("cave").canonicalize().unwrap(), "{command}");
-        let some = Setup::load_from(Some(&home), &ClaudeConfig { disabled_mcp_servers: vec!["web".into()], ..Default::default() }, &cwd);
+        let some = Setup::load_from(Some(&home), &ClaudeConfig { disabled_mcp_servers: vec!["web".into()], ..Default::default() }, &cwd, &LiveDatabases::default());
         assert!(!some.mcp.iter().any(|e| e.name == "web"));
         assert_eq!(expand("a${PB_TEST_UNSET:-d}b", &[]), "adb");
         let _ = std::fs::remove_dir_all(base);
@@ -1027,12 +1072,12 @@ mod tests {
     #[test]
     fn hooks_load_and_match() {
         let (base, home, cwd) = fixture();
-        let setup = Setup::load_from(Some(&home), &ClaudeConfig::default(), &cwd);
+        let setup = Setup::load_from(Some(&home), &ClaudeConfig::default(), &cwd, &LiveDatabases::default());
         let events: Vec<&str> = setup.hooks.iter().map(|h| h.event.as_str()).collect();
         assert_eq!(events, ["PreToolUse", "UserPromptSubmit", "Stop"]);
         assert!(setup.hooks[0].matches(Some("Edit")) && !setup.hooks[0].matches(Some("Read")));
         assert!(setup.hooks[2].plugin_root.is_some());
-        let off = Setup::load_from(Some(&home), &ClaudeConfig { hooks: false, ..Default::default() }, &cwd);
+        let off = Setup::load_from(Some(&home), &ClaudeConfig { hooks: false, ..Default::default() }, &cwd, &LiveDatabases::default());
         assert!(off.hooks.is_empty());
         let _ = std::fs::remove_dir_all(base);
     }

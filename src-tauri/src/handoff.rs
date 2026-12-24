@@ -274,6 +274,10 @@ fn package_with_max(
         if !cwd.is_dir() {
             bail!("{} doesn't exist on this computer", s.cwd);
         }
+        if holds_own_data(data_dir, cwd)? {
+            let _ = std::fs::remove_dir_all(&dir);
+            bail!("This folder contains Patchbay's own data, so it can't be copied to another computer.");
+        }
         let size = dir_size(cwd)?;
         if size > MAX_TARBALL {
             bail!("{} isn't a git repository and is too large ({} MB) to copy", s.cwd, size / 1_048_576);
@@ -310,6 +314,17 @@ fn package_with_max(
     };
     std::fs::write(dir.join("meta.json"), serde_json::to_vec_pretty(&meta)?)?;
     Ok((dir, meta))
+}
+
+/// Whether copying `cwd` would read Patchbay's own data: the data folder is `cwd` or inside it, or a file in
+/// `cwd` is a live database under another name. Code in the app process must not open these files; see
+/// `LiveDatabases`.
+fn holds_own_data(data_dir: &Path, cwd: &Path) -> Result<bool> {
+    if data_dir.canonicalize()?.starts_with(cwd.canonicalize()?) {
+        return Ok(true);
+    }
+    let live = patchbay_agent::LiveDatabases::new(data_dir);
+    Ok(walk(cwd)?.iter().any(|e| live.holds(&e.path())))
 }
 
 fn dir_size(p: &Path) -> Result<u64> {
@@ -636,6 +651,49 @@ mod tests {
         // Changes arrive uncommitted and unstaged.
         assert_eq!(git(&dst, &["diff", "--cached", "--name-only"]).unwrap(), "");
         assert!(git(&dst, &["status", "--porcelain"]).unwrap().contains("M a.txt"));
+    }
+
+    /// A plain folder that is, holds or links to Patchbay's data is not copied, and nothing is left to send. One
+    /// with an ordinary link is.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_with_patchbays_own_data_is_not_copied() {
+        let base = crate::test_support::TestDir::new("pb", "handoff-own-data");
+        let (outer, src) = (base.join("outer"), base.join("src"));
+        let data = outer.join("nested/data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(data.join("patchbay.sqlite"), "").unwrap();
+        std::fs::write(base.join("ordinary.txt"), "hello").unwrap();
+        std::os::unix::fs::symlink(&outer, base.join("outer-link")).unwrap();
+        let refused = |cwd: &Path, what: &str| {
+            let err = package(&data, &data, &session(cwd), "handoff", &[]).map(|_| ()).expect_err(what).to_string();
+            assert_eq!(err, "This folder contains Patchbay's own data, so it can't be copied to another computer.", "{what}");
+            assert_eq!(std::fs::read_dir(outbox(&data)).unwrap().count(), 0, "{what}: something was left to send");
+        };
+        // Asked directly, not through `package`: if this check broke, the archive would be written into the
+        // folder it copies and grow until the disk is full. No database there, so the folder alone decides.
+        std::fs::rename(data.join("patchbay.sqlite"), base.join("aside")).unwrap();
+        for cwd in [&outer, &data, &base.join("outer-link")] {
+            assert!(holds_own_data(&data, cwd).unwrap(), "{}", cwd.display());
+        }
+        std::fs::rename(base.join("aside"), data.join("patchbay.sqlite")).unwrap();
+        let at = src.join("sub/notes.txt");
+        std::fs::hard_link(data.join("patchbay.sqlite"), &at).unwrap();
+        refused(&src, "a hard link");
+        std::fs::remove_file(&at).unwrap();
+        std::os::unix::fs::symlink(data.join("patchbay.sqlite"), &at).unwrap();
+        refused(&src, "a soft link");
+        std::fs::remove_file(&at).unwrap();
+
+        std::fs::hard_link(base.join("ordinary.txt"), &at).unwrap();
+        std::os::unix::fs::symlink(base.join("ordinary.txt"), src.join("soft.txt")).unwrap();
+        let (dir, meta) = package(&data, &data, &session(&src), "handoff", &[]).unwrap();
+        assert!(meta.tarball);
+        let dst = base.join("dst");
+        apply_tarball(&dir.join("workspace.tar"), &dst).unwrap();
+        assert_eq!(std::fs::read_to_string(dst.join("sub/notes.txt")).unwrap(), "hello");
+        assert!(dst.join("soft.txt").is_symlink());
     }
 
     #[test]
