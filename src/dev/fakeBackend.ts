@@ -1216,6 +1216,7 @@ async function fakeRemoteStream() {
 
 const PHONE = "n-phone";
 const phoneApp = (window as { __PATCHBAY_REMOTE__?: boolean }).__PATCHBAY_REMOTE__ === true;
+const phoneAccess = new URLSearchParams(location.search).get("access") ?? "full";
 const phone = {
   nodeId: PHONE,
   name: "pixel",
@@ -1224,6 +1225,8 @@ const phone = {
   phase: "online",
   error: null as string | null,
   gateway: "n-studio",
+  // `?access=limited`: a phone whose access is not full. `?access=unknown`: a backend that does not say.
+  fullAccess: ({ limited: false, unknown: undefined } as Record<string, boolean | undefined>)[phoneAccess],
   gatewayName: "studio",
   gatewayUrl: "ws://192.168.1.20:41890",
   rttMs: 12,
@@ -1245,6 +1248,11 @@ function phoneMesh() {
     ...mesh.members.slice(1).map((m) => (m.nodeId === "n-studio" ? { ...m, state: "direct" as const } : m)),
   ];
   phone.members = mesh.members;
+  if (phoneAccess === "full") phone.fullAccess = true;
+  Object.assign(mesh, { gateway: phone.gateway, fullAccess: phone.fullAccess });
+  const role = (name: string, takeover: boolean, agent: AgentId | null): LibraryRole =>
+    ({ id: `role-${name}`, name, prompt: `You are the ${name}.`, takeover, agent, modelRef: null, updatedAt: now() });
+  db.libraryRoles = [role("Reviewer", false, "grok"), role("Release desk that also watches the nightly builds and their logs", true, null)];
 }
 
 const CLAUDE_SESSIONS = [
@@ -1511,7 +1519,17 @@ export function install() {
           Object.assign(m, { modelId: i.modelId, displayName: i.displayName || m.displayName, vision: i.vision ?? m.vision, contextWindow: i.contextWindow !== undefined ? i.contextWindow : m.contextWindow, params: i.params ?? m.params });
           return m;
         }
-        case "delete_model": db.models = db.models.filter((m) => m.id !== a.id); return null;
+        case "model_session_usage": {
+          const on = db.code.filter((s) => s.modelRef === a.id && (s.agent === "patchbay" || s.agent === "grok"));
+          return { total: on.length, archived: on.filter((s) => s.archivedAt).length };
+        }
+        case "delete_model": {
+          const on = db.code.filter((s) => s.modelRef === a.id && (s.agent === "patchbay" || s.agent === "grok"));
+          if (on.length && !db.models.some((m) => m.id === a.replacementId && m.id !== a.id)) throw "Pick another model to move to first.";
+          for (const s of on) s.modelRef = a.replacementId as string;
+          db.models = db.models.filter((m) => m.id !== a.id);
+          return null;
+        }
         case "get_preferences": return { ...JSON.parse(db.settings.preferences ?? "{}"), backend: "app" };
         case "set_preferences": {
           const p = a.prefs as {
@@ -2163,7 +2181,14 @@ export function install() {
             }),
           };
         }
-        case "list_library_roles": return [...db.libraryRoles].sort((x, y) => x.name.localeCompare(y.name));
+        case "list_library_roles": {
+          // `?oldHost`: the phone's computer runs a version without these commands.
+          if (phoneApp && new URLSearchParams(location.search).has("oldHost")) {
+            throw "Update Patchbay on the computer this phone is connected to. Its version can't set roles from a phone.";
+          }
+          const roles = [...db.libraryRoles].sort((x, y) => x.name.localeCompare(y.name));
+          return phoneApp ? roles.map(({ prompt: _p, updatedAt: _u, ...r }) => r) : roles;
+        }
         case "save_library_role": {
           const r: LibraryRole = { id: (a.id as string | null) ?? id(), name: (a.name as string).trim(), prompt: a.prompt as string, takeover: !!a.takeover, agent: (a.agent as LibraryRole["agent"]) ?? null, modelRef: (a.modelRef as string | null) ?? null, updatedAt: now() };
           if (!r.name) throw new Error("name is required");

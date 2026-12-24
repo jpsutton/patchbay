@@ -8704,6 +8704,332 @@ async fn a_provider_in_use_stays_and_a_session_with_a_missing_model_can_pick_ano
     assert_eq!(a.state.db.get_code_session(&live.id).unwrap().unwrap().model_ref.as_deref(), Some("m-a"));
 }
 
+/// `n` gets provider `prov` and the models `ids` (no key, no keychain).
+fn catalog(n: &Node, ids: &[&str]) {
+    n.state
+        .db
+        .with_conn(|c| {
+            c.execute("INSERT INTO providers (id, name, kind, base_url, created_at) VALUES ('prov', 'prov', 'anthropic', 'https://example.invalid', 0)", [])?;
+            for id in ids {
+                c.execute("INSERT INTO models (id, provider_id, model_id, display_name) VALUES (?1, 'prov', ?1, ?1)", [id])?;
+            }
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+}
+
+fn model_of(n: &Node, id: &str) -> String {
+    model_of_state(&n.state, id)
+}
+
+fn model_of_state(state: &AppState, id: &str) -> String {
+    state.db.get_code_session(id).unwrap().unwrap().model_ref.unwrap()
+}
+
+/// A log one test can read.
+#[derive(Clone, Default)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = LogBuf;
+    fn make_writer(&'a self) -> LogBuf {
+        self.clone()
+    }
+}
+
+/// A patchbay session on `model`, made at `at`, hosted by `host` (else by `n`).
+fn session_on(n: &Node, model: &str, at: i64, host: Option<&str>) -> String {
+    let id = n.state.db.create_code_session("/tmp/delete-model", Some(model), "patchbay", "default").unwrap().id;
+    n.state.db.set_code_session_times(&id, at, at).unwrap();
+    if let Some(h) = host {
+        n.state.db.with_conn(|c| c.execute("UPDATE code_sessions SET host_node = ?2 WHERE id = ?1", [id.as_str(), h])).unwrap();
+    }
+    id
+}
+
+/// The next model a test agent is asked to switch to; it answers `answer`.
+async fn answer_switch(rx: &mut tokio::sync::mpsc::UnboundedReceiver<code::acp::AgentCmd>, answer: anyhow::Result<()>) -> String {
+    let next = async {
+        loop {
+            if let code::acp::AgentCmd::SetModel { model_id, reply, .. } = rx.recv().await.expect("the agent's channel is open") {
+                let _ = reply.send(answer);
+                return model_id;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), next).await.expect("the running agent is told to switch")
+}
+
+/// pb-20261223-05: deleting a model moves the sessions that run on it to the one the user picked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_model_moves_its_sessions_to_the_picked_model() {
+    let a = node("alpha-del");
+    catalog(&a, &["old", "new", "unused"]);
+    let db = &a.state.db;
+    delete_model(&a.state, "unused".into(), None).await.unwrap();
+    assert!(db.get_model("unused").unwrap().is_none(), "no session, no replacement needed");
+
+    let (stopped, archived, running) = (session_on(&a, "old", 1, None), session_on(&a, "old", 2, None), session_on(&a, "old", 3, None));
+    db.set_code_session_archived(&archived, true).unwrap();
+    let claude = db.create_code_session("/tmp/delete-model", Some("old"), "claude-code", "default").unwrap().id;
+    let mut claude_rx = a.state.code.attach_test_agent(&claude);
+    let mut rx = a.state.code.attach_test_agent(&running);
+    a.state.code.set_busy(&running, true); // mid-turn: allowed for a model that is not a ChatGPT sign-in
+    let u = model_session_usage(&a.state, "old".into()).await.unwrap();
+    assert_eq!((u.total, u.archived), (3, 1));
+
+    for bad in [None, Some("old"), Some("nope")] {
+        assert!(delete_model(&a.state, "old".into(), bad.map(str::to_owned)).await.is_err(), "{bad:?}");
+        assert!(db.get_model("old").unwrap().is_some());
+        assert_eq!(model_of(&a, &stopped), "old");
+    }
+    let (r, asked) = tokio::join!(delete_model(&a.state, "old".into(), Some("new".into())), answer_switch(&mut rx, Ok(())));
+    r.unwrap();
+    assert_eq!(asked, "pb-new");
+    assert!(db.get_model("old").unwrap().is_none());
+    for id in [&stopped, &archived, &running] {
+        assert_eq!(model_of(&a, id), "new");
+    }
+    assert!(db.get_code_session(&archived).unwrap().unwrap().archived_at.is_some(), "still archived");
+    assert!(claude_rx.try_recv().is_err(), "an agent with its own models is not asked to switch");
+}
+
+/// pb-20261223-05: one session that can't switch keeps the model, and the ones already moved go back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_model_stops_and_switches_back_when_a_session_refuses() {
+    let a = node("alpha-del-fail");
+    catalog(&a, &["old", "new"]);
+    let (stopped, first, second) = (session_on(&a, "old", 1, None), session_on(&a, "old", 2, None), session_on(&a, "old", 3, None));
+    let mut first_rx = a.state.code.attach_test_agent(&first);
+    let mut second_rx = a.state.code.attach_test_agent(&second);
+    let first_agent = async { [answer_switch(&mut first_rx, Ok(())).await, answer_switch(&mut first_rx, Ok(())).await] };
+    let (r, asked, _) = tokio::join!(
+        delete_model(&a.state, "old".into(), Some("new".into())),
+        first_agent,
+        answer_switch(&mut second_rx, Err(anyhow::anyhow!("agent says no")))
+    );
+    let e = r.unwrap_err().0;
+    assert!(e.contains("agent says no") && e.contains(&second), "{e}");
+    assert_eq!(asked, ["pb-new", "pb-old"], "the running agent is switched back too");
+    assert!(a.state.db.get_model("old").unwrap().is_some());
+    for id in [&stopped, &first, &second] {
+        assert_eq!(model_of(&a, id), "old");
+    }
+}
+
+/// The next switch a test agent is asked for, not answered yet.
+async fn asked_to_switch(rx: &mut tokio::sync::mpsc::UnboundedReceiver<code::acp::AgentCmd>) -> (String, tokio::sync::oneshot::Sender<anyhow::Result<()>>) {
+    let next = async {
+        loop {
+            if let code::acp::AgentCmd::SetModel { model_id, reply, .. } = rx.recv().await.expect("the agent's channel is open") {
+                return (model_id, reply);
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), next).await.expect("the running agent is told to switch")
+}
+
+/// pb-20261223-05: a session someone moved to another model meanwhile keeps it, both when sessions are moved and when
+/// they are switched back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_model_keeps_a_model_picked_meanwhile() {
+    let a = node("alpha-del-pick");
+    catalog(&a, &["old", "new", "other"]);
+    let pick = |id: &str| code_set_model(&a.state, id.to_owned(), "pb-other".into());
+    let delete = || delete_model(&a.state, "old".into(), Some("new".into()));
+
+    // Switched back: `first` was moved, then picked another model while `second` was asked.
+    let (first, second) = (session_on(&a, "old", 1, None), session_on(&a, "old", 2, None));
+    let mut rx = a.state.code.attach_test_agent(&second);
+    let (r, _) = tokio::join!(delete(), async {
+        let (_, reply) = asked_to_switch(&mut rx).await;
+        assert_eq!(model_of(&a, &first), "new");
+        pick(&first).await.unwrap();
+        reply.send(Err(anyhow::anyhow!("agent says no"))).unwrap();
+    });
+    assert!(r.is_err());
+    assert_eq!((model_of(&a, &first), model_of(&a, &second)), ("other".into(), "old".into()));
+
+    // Moved: `third` picks another model while `second` is asked.
+    let third = session_on(&a, "old", 3, None);
+    // And `fourth` was asked for another model before the delete, but its agent answers during it.
+    let fourth = session_on(&a, "old", 4, None);
+    let mut slow = a.state.code.attach_test_agent(&fourth);
+    let (picked, r, _) = tokio::join!(pick(&fourth), delete(), async {
+        let (model, answer_pick) = asked_to_switch(&mut slow).await;
+        assert_eq!(model, "pb-other");
+        let (_, reply) = asked_to_switch(&mut rx).await;
+        pick(&third).await.unwrap();
+        reply.send(Ok(())).unwrap();
+        // Time for the delete to reach `fourth`.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(slow.try_recv().is_err(), "a session being switched to another model is not switched again");
+        answer_pick.send(Ok(())).unwrap();
+    });
+    picked.unwrap();
+    r.unwrap();
+    assert!(a.state.db.get_model("old").unwrap().is_none());
+    for (id, model) in [(&first, "other"), (&second, "new"), (&third, "other"), (&fourth, "other")] {
+        assert_eq!(model_of(&a, id), model);
+    }
+}
+
+/// pb-20261223-05: the same for a session on another computer, as far as its new model has synced here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_model_keeps_a_model_picked_meanwhile_on_another_computer() {
+    let (a, b) = (node("alpha-del-rpick"), node("bravo-del-rpick"));
+    catalog(&a, &["old", "new", "other"]);
+    link(&a, &b).await;
+    let an = a.state.mesh.node_id().to_owned();
+    until("B's session with A", 30, || b.state.mesh.connected(&an)).await;
+    let (first, second) = (session_on(&a, "old", 1, None), session_on(&a, "old", 2, None));
+    let mut rx = a.state.code.attach_test_agent(&first);
+    until("the sessions and models on B", 30, || {
+        [&first, &second].iter().all(|id| b.state.db.get_code_session(id).unwrap().is_some()) && b.state.db.list_models().unwrap().len() == 3
+    })
+    .await;
+    let (r, _) = tokio::join!(delete_model(&b.state, "old".into(), Some("new".into())), async {
+        let (_, reply) = asked_to_switch(&mut rx).await;
+        code_set_model(&a.state, second.clone(), "pb-other".into()).await.unwrap();
+        until("the picked model on B", 20, || model_of(&b, &second) == "other").await;
+        reply.send(Ok(())).unwrap();
+    });
+    r.unwrap();
+    assert_eq!((model_of(&a, &first), model_of(&a, &second)), ("new".into(), "other".into()));
+}
+
+/// pb-20261223-05: the replacement is deleted while the sessions move. They go back, one that can't is named, and what
+/// its agent said is not logged.
+#[tokio::test]
+async fn delete_model_switches_back_when_the_replacement_is_gone() {
+    let a = node("alpha-del-gone");
+    catalog(&a, &["old", "new"]);
+    let (stopped, back, stays) = (session_on(&a, "old", 1, None), session_on(&a, "old", 2, None), session_on(&a, "old", 3, None));
+    let mut back_rx = a.state.code.attach_test_agent(&back);
+    let mut stays_rx = a.state.code.attach_test_agent(&stays);
+    let logs = LogBuf::default();
+    let guard = tracing::subscriber::set_default(tracing_subscriber::fmt().with_writer(logs.clone()).with_ansi(false).finish());
+    let (r, asked, _) = tokio::join!(
+        delete_model(&a.state, "old".into(), Some("new".into())),
+        async { [answer_switch(&mut back_rx, Ok(())).await, answer_switch(&mut back_rx, Ok(())).await] },
+        async {
+            let (_, reply) = asked_to_switch(&mut stays_rx).await;
+            a.state.db.delete_model("new").unwrap();
+            reply.send(Ok(())).unwrap();
+            answer_switch(&mut stays_rx, Err(anyhow::anyhow!("agent says no"))).await
+        }
+    );
+    drop(guard);
+    let e = r.unwrap_err().0;
+    assert!(e.contains("replacement") && e.contains(&stays) && !e.contains(&back) && !e.contains(&stopped), "{e}");
+    assert_eq!(asked, ["pb-new", "pb-old"]);
+    assert!(a.state.db.get_model("old").unwrap().is_some());
+    for (id, model) in [(&stopped, "old"), (&back, "old"), (&stays, "new")] {
+        assert_eq!(model_of(&a, id), model);
+    }
+    let log = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    assert!(log.contains(&stays), "logged: {log}");
+    assert!(!log.contains("agent says no"), "the agent's own text is not logged: {log}");
+}
+
+/// pb-20261223-05: another computer refuses the switch and the switch back: the user is told where the session may be.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_model_says_when_the_failed_session_may_have_switched() {
+    let (a, b) = (node("alpha-del-unsure"), node("bravo-del-unsure"));
+    catalog(&a, &["old", "new"]);
+    link(&a, &b).await;
+    let an = a.state.mesh.node_id().to_owned();
+    until("B's session with A", 30, || b.state.mesh.connected(&an)).await;
+    let id = session_on(&a, "old", 1, None);
+    let mut rx = a.state.code.attach_test_agent(&id);
+    until("the session and models on B", 30, || {
+        b.state.db.get_code_session(&id).unwrap().is_some() && b.state.db.list_models().unwrap().len() == 2
+    })
+    .await;
+    for back_fails in [false, true] {
+        let back = if back_fails { Err(anyhow::anyhow!("nor back")) } else { Ok(()) };
+        let (r, asked) = tokio::join!(delete_model(&b.state, "old".into(), Some("new".into())), async {
+            [answer_switch(&mut rx, Err(anyhow::anyhow!("agent says no"))).await, answer_switch(&mut rx, back).await]
+        });
+        let e = r.unwrap_err().0;
+        assert_eq!(asked, ["pb-new", "pb-old"]);
+        assert!(e.contains(&id) && e.contains("agent says no"), "{e}");
+        assert_eq!(e.contains("may now be on the new model"), back_fails, "{e}");
+        assert!(b.state.db.get_model("old").unwrap().is_some());
+    }
+}
+
+/// pb-20261223-05: a switch between a start's read of the session and the agent's registration only changes the row, so
+/// the start is refused instead of bringing the agent up on the old model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_is_refused_when_the_model_was_switched_under_it() {
+    let a = node("alpha-del-start");
+    catalog(&a, &["old", "new"]);
+    let id = session_on(&a, "old", 1, None);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let (state, sid) = (a.state.clone(), id.clone());
+    let rt = tokio::runtime::Handle::current();
+    *a.state.code.before_second_gate.lock().unwrap() = Some(Box::new(move || {
+        rt.block_on(delete_model(&state, "old".into(), Some("new".into()))).unwrap();
+        assert_eq!(model_of_state(&state, &sid), "new");
+    }));
+    let e = code_start_local(&a.state, id.clone()).await.unwrap_err().to_string();
+    assert!(e.contains("start it again"), "{e}");
+    assert!(!a.state.code.is_running(&id) && started.try_recv().is_err(), "no agent on the old model");
+    code_start_local(&a.state, id.clone()).await.unwrap();
+    assert!(a.state.code.is_running(&id));
+}
+
+/// pb-20261223-05: an offline host blocks the delete only for sessions that are not archived.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_model_needs_an_offline_host_only_for_unarchived_sessions() {
+    let a = node("alpha-del-off");
+    catalog(&a, &["old", "new"]);
+    let (here, far) = (session_on(&a, "old", 1, None), session_on(&a, "old", 2, Some("far-node")));
+    let e = delete_model(&a.state, "old".into(), Some("new".into())).await.unwrap_err().0;
+    assert!(e.contains("offline") && e.contains("far-node") && e.contains(&far) && !e.contains(&here), "{e}");
+    assert!(a.state.db.get_model("old").unwrap().is_some());
+    assert_eq!((model_of(&a, &here), model_of(&a, &far)), ("old".into(), "old".into()));
+
+    a.state.db.set_code_session_archived(&far, true).unwrap();
+    delete_model(&a.state, "old".into(), Some("new".into())).await.unwrap();
+    assert!(a.state.db.get_model("old").unwrap().is_none());
+    assert_eq!((model_of(&a, &here), model_of(&a, &far)), ("new".into(), "new".into()));
+}
+
+/// pb-20261223-05: a connected host switches its own running session before the model goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_model_asks_a_connected_host_to_switch_its_session() {
+    let (a, b) = (node("alpha-del-rpc"), node("bravo-del-rpc"));
+    catalog(&a, &["old", "new"]);
+    link(&a, &b).await;
+    let an = a.state.mesh.node_id().to_owned();
+    until("B's session with A", 30, || b.state.mesh.connected(&an)).await;
+    let id = session_on(&a, "old", 1, None);
+    let mut rx = a.state.code.attach_test_agent(&id);
+    until("the session and models on B", 30, || {
+        b.state.db.get_code_session(&id).unwrap().is_some() && b.state.db.list_models().unwrap().len() == 2
+    })
+    .await;
+    let (r, asked) = tokio::join!(delete_model(&b.state, "old".into(), Some("new".into())), answer_switch(&mut rx, Ok(())));
+    r.unwrap();
+    assert_eq!(asked, "pb-new");
+    assert_eq!((model_of(&a, &id), model_of(&b, &id)), ("new".into(), "new".into()));
+    until("the delete on A", 30, || a.state.db.get_model("old").unwrap().is_none()).await;
+    assert_eq!(model_of(&a, &id), "new");
+}
+
 /// pb-20261203-25: a provider command that cannot remove a key from the keychain fails and changes nothing else.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn provider_commands_fail_cleanly_when_the_keychain_will_not_let_go_of_a_key() {
@@ -10047,6 +10373,10 @@ async fn restart_with_role_routes_a_team_member_to_the_team_path() {
     teams::team_attach(&a.state, team.id.clone(), coord.id.clone(), "coordinator".into()).await.unwrap();
     let err = roles_restart(&a, &coord.id).await.unwrap_err();
     assert!(err.contains("team seat"), "{err}");
+    // Nor does a phone change a seat's role (its menu can't tell which sessions hold one).
+    let set = crate::roles::set_session_role_for_phone(&a.state, coord.id.clone(), None).await.unwrap_err();
+    let apply = crate::roles::apply_session_role_for_phone(&a.state, "p", coord.id.clone(), role.id.clone(), None).await.unwrap_err();
+    assert!(set.to_string().contains("team seat") && apply.to_string().contains("team seat"), "{set} / {apply}");
     assert!(a.state.db.get_code_session(&coord.id).unwrap().unwrap().archived_at.is_none());
 }
 
@@ -10108,6 +10438,232 @@ async fn apply_session_role_refuses_a_mid_turn_or_already_prompted_session() {
     // A Sent prompt also marks the turn busy; once it ends, the marker alone must still refuse.
     a.state.code.set_busy(&fresh, false);
     assert!(apply(fresh.clone()).await.unwrap_err().contains("already has messages"));
+}
+
+/// A phone with full access lists the roles (without their texts), sets and applies one, and can do no more: the
+/// library is not edited, a team's and another computer's sessions keep their roles, and a limited phone, an
+/// observer and a device whose access is unknown are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_full_phone_lists_sets_and_applies_roles() {
+    let a = node("alpha-role-phone");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let role = a.state.db.save_library_role(None, "Plain", "secret role text", false, Some("grok"), Some("pb-m1")).unwrap();
+    let mk = || a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap().id;
+    let role_of = |id: &str| a.state.db.get_code_session(id).unwrap().unwrap().role_id;
+    let full = online_remote(&a, "full").await;
+    assert_eq!(full.client.status()["fullAccess"], true);
+
+    let list = full.client.rpc("remote.list_library_roles", Value::Null).await.unwrap();
+    assert_eq!(list, json!([{ "id": role.id, "name": "Plain", "takeover": false, "agent": "grok", "modelRef": "pb-m1" }]));
+
+    let sid = mk();
+    let set = |r: Value| json!({ "id": sid, "roleId": r });
+    full.client.rpc("remote.set_session_role", set(json!(role.id))).await.unwrap();
+    assert_eq!(role_of(&sid).as_deref(), Some(role.id.as_str()));
+    refused(full.client.rpc("remote.set_session_role", set(json!("gone"))).await, "no longer exists");
+    refused(full.client.rpc("remote.set_session_role", set(json!(7))).await, "must be text");
+    assert_eq!(role_of(&sid).as_deref(), Some(role.id.as_str()), "a refused call changes nothing");
+    full.client.rpc("remote.set_session_role", set(Value::Null)).await.unwrap();
+    assert!(role_of(&sid).is_none());
+
+    // Applied: label and first message, and the session's agent, model and approval mode stay as they were.
+    let fresh = mk();
+    crate::teams::start_agent(&a.state, &fresh).await.unwrap();
+    let before = a.state.db.get_code_session(&fresh).unwrap().unwrap();
+    full.client.rpc("remote.apply_session_role", json!({ "id": fresh, "roleId": role.id })).await.unwrap();
+    assert_eq!(role_prompt_for(&fresh).as_deref(), Some("secret role text"));
+    let after = a.state.db.get_code_session(&fresh).unwrap().unwrap();
+    assert_eq!(after.role_id.as_deref(), Some(role.id.as_str()));
+    assert_eq!((before.agent, before.model_ref, before.permission_mode), (after.agent, after.model_ref, after.permission_mode));
+
+    // A session another computer runs is refused by name of the computer.
+    let far = mk();
+    a.state.db.with_conn(|c| c.execute("UPDATE code_sessions SET host_node = 'someone-else' WHERE id = ?1", [&far])).unwrap();
+    refused(full.client.rpc("remote.set_session_role", json!({ "id": far, "roleId": role.id })).await, "set its role there");
+
+    // The library is not a phone's to edit.
+    let edit = json!({ "id": role.id, "name": "x", "prompt": "x", "takeover": false });
+    for m in ["remote.save_library_role", "remote.delete_library_role", "save_library_role", "delete_library_role"] {
+        assert!(full.client.rpc(m, edit.clone()).await.is_err(), "{m}");
+        assert!(full.client.rpc("remote.code", json!({ "method": m, "params": edit })).await.is_err(), "{m} wrapped");
+    }
+    assert_eq!(a.state.db.get_library_role(&role.id).unwrap().unwrap().prompt, "secret role text");
+
+    // Unknown access: a device with no record, and one whose record no longer verifies here.
+    let calls = |id: &str| {
+        [
+            ("remote.list_library_roles", Value::Null),
+            ("remote.set_session_role", json!({ "id": id, "roleId": role.id })),
+            ("remote.apply_session_role", json!({ "id": id, "roleId": role.id })),
+        ]
+    };
+    let target = mk();
+    for (m, p) in calls(&target) {
+        assert!(gw(&a, "ghost", m, p).await.is_err(), "{m} from an unknown device");
+    }
+    let fid = full.client.node_id();
+    a.state.db.with_conn(|c| c.execute("UPDATE mesh_members SET scope = 'everything' WHERE node_id = ?1", [&fid])).unwrap();
+    for (m, p) in calls(&target) {
+        assert!(gw(&a, &fid, m, p).await.is_err(), "{m} with an unreadable access level");
+    }
+
+    // Limited phones, and an observer.
+    for scope in ["own", "read"] {
+        let (p, pid) = scoped_phone(&a, scope, scope).await;
+        assert_eq!(p.client.status()["fullAccess"], false, "{scope}");
+        a.state.db.set_code_session_owner(&target, &crate::gateway::owner_key(&pid)).unwrap();
+        for (m, params) in calls(&target) {
+            refused(p.client.rpc(m, params).await, "isn't available");
+        }
+    }
+    let watcher = phone();
+    join_observer(&a, &watcher, "watcher").await;
+    a.state.mesh.approve(&watcher.client.node_id()).await.unwrap();
+    until("observer online", 10, || watcher.client.status()["phase"] == "online").await;
+    assert_eq!(watcher.client.status()["fullAccess"], false);
+    for (m, params) in calls(&target) {
+        refused(watcher.client.rpc(m, params).await, "observer");
+    }
+    assert!(role_of(&target).is_none() && role_prompt_for(&target).is_none(), "no refused call left a trace");
+}
+
+/// A role a phone applies is sent as that phone's own message, so a session on another computer is held to that
+/// computer's record of the phone, exactly like a message typed on it. A refused message leaves no label.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_applied_from_a_phone_is_judged_by_the_sessions_host_as_the_phones() {
+    let (a, b) = (node("alpha-role-far"), node("bravo-role-far"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let full = online_remote(&a, "full-far").await;
+    let pid = full.client.node_id();
+    until("B holds the phone's record", 10, || members::get(&b.state.db, &pid).unwrap().is_some()).await;
+    let role = a.state.db.save_library_role(None, "Plain", "plain text", false, None, None).unwrap();
+    let proj = b.dir.join("proj");
+    repo(&proj);
+    let role_of = |id: &str| a.state.db.get_code_session(id).unwrap().and_then(|s| s.role_id);
+    let make = || async {
+        let new = json!({ "host": bn, "cwd": proj.to_string_lossy(), "agent": "grok" });
+        let made = full.client.rpc("remote.create_code_session", new).await.unwrap();
+        let id = made["id"].as_str().unwrap().to_owned();
+        crate::teams::start_agent(&b.state, &id).await.unwrap();
+        id
+    };
+    let apply = |id: String| full.client.rpc("remote.apply_session_role", json!({ "id": id, "roleId": role.id }));
+
+    // New session with a role on another computer, applied at once as the phone does it.
+    let ok = make().await;
+    apply(ok.clone()).await.unwrap();
+    assert_eq!(role_of(&ok).as_deref(), Some(role.id.as_str()));
+
+    let theirs = make().await;
+    b.state.mesh.replace_record_here_only_for_test(&pid, Some("read"));
+    let e = format!("{:#}", apply(theirs.clone()).await.unwrap_err());
+    assert!(e.contains("isn't available with this device's access"), "{e}");
+    assert!(role_of(&theirs).is_none(), "labelled although the message was refused");
+}
+
+/// On another computer a phone applies a role only to a session it started; an owner that syncs later is waited for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phone_applies_a_role_on_another_computer_only_to_its_own_session() {
+    let (a, b) = (node("alpha-role-own"), node("bravo-role-own"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let full = online_remote(&a, "full-own").await;
+    let pid = full.client.node_id();
+    until("B holds the phone's record", 10, || members::get(&b.state.db, &pid).unwrap().is_some()).await;
+    let role = a.state.db.save_library_role(None, "Plain", "plain text", false, None, None).unwrap();
+    let mk = || b.state.db.create_code_session(&b.dir.to_string_lossy(), None, "grok", "default").unwrap().id;
+    let (other, nobodys, late) = (mk(), mk(), mk());
+    b.state.db.set_code_session_owner(&other, &crate::gateway::owner_key("another-phone")).unwrap();
+    for id in [&other, &nobodys, &late] {
+        crate::teams::start_agent(&b.state, id).await.unwrap();
+    }
+    until("A has the sessions", 15, || {
+        [&other, &nobodys, &late].iter().all(|id| a.state.db.get_code_session(id).unwrap().is_some_and(|s| s.host_node.as_deref() == Some(bn.as_str())))
+            && a.state.db.code_session_owner(&other).unwrap().is_some()
+    })
+    .await;
+    let call = |id: &str| gw(&a, &pid, "remote.apply_session_role", json!({ "id": id, "roleId": role.id }));
+
+    let own_later = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        b.state.db.set_code_session_owner(&late, &crate::gateway::owner_key(&pid)).unwrap();
+    };
+    let (another, none, waited, ()) = tokio::join!(call(&other), call(&nobodys), call(&late), own_later);
+    refused_with(another, "wasn't started from this phone");
+    refused_with(none, "wasn't started from this phone");
+    waited.unwrap();
+    assert!(role_prompt_for(&other).is_none() && role_prompt_for(&nobodys).is_none(), "nothing was sent");
+}
+
+/// A phone whose access is cut while its session is waited for is refused, and nothing is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phone_that_loses_full_access_during_the_wait_applies_no_role() {
+    let a = node("alpha-role-wait");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let role = a.state.db.save_library_role(None, "Plain", "plain text", false, None, None).unwrap();
+    for access in ["own", "observer"] {
+        let pid = online_remote(&a, access).await.client.node_id();
+        // The session exists, but under another id until the phone's access has changed.
+        let hidden = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "grok", "default").unwrap().id;
+        a.state.db.set_code_session_owner(&hidden, &crate::gateway::owner_key(&pid)).unwrap();
+        let id = format!("late-{hidden}");
+        let change = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if access == "observer" {
+                a.state.mesh.replace_record_with_observer_here_only_for_test(&pid);
+            } else {
+                a.state.mesh.replace_record_here_only_for_test(&pid, Some(access));
+            }
+            a.state.db.with_conn(|c| c.execute("UPDATE code_sessions SET id = ?2 WHERE id = ?1", [&hidden, &id])).unwrap();
+        };
+        let (r, ()) = tokio::join!(gw(&a, &pid, "remote.apply_session_role", json!({ "id": id, "roleId": role.id })), change);
+        refused_with(r, "full access");
+        assert!(role_prompt_for(&id).is_none(), "{access}: nothing was sent");
+        assert!(a.state.db.get_code_session(&id).unwrap().unwrap().role_id.is_none(), "{access}");
+    }
+}
+
+/// From a phone, an archived session's role is neither set nor applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phone_leaves_an_archived_sessions_role_alone() {
+    let a = node("alpha-role-archived");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let role = a.state.db.save_library_role(None, "Plain", "plain text", false, None, None).unwrap();
+    let pid = online_remote(&a, "full-archived").await.client.node_id();
+    let id = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "grok", "default").unwrap().id;
+    crate::teams::start_agent(&a.state, &id).await.unwrap();
+    a.state.db.set_code_session_archived(&id, true).unwrap();
+    let set = gw(&a, &pid, "remote.set_session_role", json!({ "id": id, "roleId": role.id })).await;
+    let apply = gw(&a, &pid, "remote.apply_session_role", json!({ "id": id, "roleId": role.id })).await;
+    assert!(set.is_err() && apply.is_err(), "set {set:?}, apply {apply:?}");
+    refused_with(set, "is archived");
+    refused_with(apply, "is archived");
+    assert!(role_prompt_for(&id).is_none(), "nothing was sent");
+    assert!(a.state.db.get_code_session(&id).unwrap().unwrap().role_id.is_none());
+}
+
+/// `takesOver` is a session id or nothing; any other type is refused rather than read as "nothing".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phones_takes_over_must_be_text() {
+    let a = node("alpha-role-takes");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let role = a.state.db.save_library_role(None, "Desk", "desk text", true, None, None).unwrap();
+    let pid = online_remote(&a, "full-takes").await.client.node_id();
+    let id = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "grok", "default").unwrap().id;
+    crate::teams::start_agent(&a.state, &id).await.unwrap();
+    let apply = |t: Value| gw(&a, &pid, "remote.apply_session_role", json!({ "id": id, "roleId": role.id, "takesOver": t }));
+    for bad in [json!(7), json!(true), json!(["x"]), json!({ "id": "x" })] {
+        refused_with(apply(bad).await, "must be text");
+    }
+    assert!(role_prompt_for(&id).is_none(), "nothing was sent");
+    refused_with(apply(json!("gone")).await, "was not found");
+    apply(Value::Null).await.unwrap();
 }
 
 /// New Session: the role text is the first message; a takeover role adds a Patchbay-only block naming the

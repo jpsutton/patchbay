@@ -179,7 +179,8 @@ commands! {
     discover_models(provider_id);
     list_models();
     save_model(input);
-    delete_model(id);
+    model_session_usage(id);
+    delete_model(id, replacement_id);
     get_preferences();
     set_preferences(prefs);
     synthesize_speech(provider_id, base_url, model, voice, text, stream_id, on_audio);
