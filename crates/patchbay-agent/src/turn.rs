@@ -514,7 +514,7 @@ async fn keepwarm(session: &Arc<Session>, args: &str, cancel: &CancellationToken
     done("end_turn")
 }
 
-pub async fn run_turn(session: Arc<Session>, prompt_blocks: &Value, cancel: CancellationToken) -> Result<TurnResult, String> {
+pub async fn run_turn(session: Arc<Session>, prompt_blocks: &Value, cancel: CancellationToken) -> patchbay_llm::Result<TurnResult> {
     let mut result = run_turn_inner(&session, prompt_blocks, cancel).await;
     // A goal that is still active here was cut short: the check ends it any other way.
     goal::interrupted(&session, match &result {
@@ -533,15 +533,15 @@ pub async fn run_turn(session: Arc<Session>, prompt_blocks: &Value, cancel: Canc
     result
 }
 
-async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: CancellationToken) -> Result<TurnResult, String> {
+async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: CancellationToken) -> patchbay_llm::Result<TurnResult> {
     let session = session.clone();
     let mut parts = blocks_to_parts(prompt_blocks);
     if parts.is_empty() {
-        return Err("the prompt is empty".into());
+        return Err(patchbay_llm::Error::new("the prompt is empty"));
     }
     if let Some(focus) = compact_command(&parts) {
         let model_id = session.state.lock().await.model_id.clone();
-        let mc = session.model_client(&model_id).await?;
+        let mc = session.model_client(&model_id).await.map_err(patchbay_llm::Error::new)?;
         return match compact::compact(&session, &mc, Some(&focus), &cancel).await {
             Ok(()) => Ok(TurnResult { stop_reason: "end_turn", usage: Totals::default(), stop_details: None }),
             Err(e) if e == "cancelled" => Ok(TurnResult { stop_reason: "cancelled", usage: Totals::default(), stop_details: None }),
@@ -656,7 +656,7 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
             (st.model_id.clone(), st.mode)
         };
         let settings = session.host.settings();
-        let mc = session.model_client(&model_id).await?;
+        let mc = session.model_client(&model_id).await.map_err(patchbay_llm::Error::new)?;
         // Checked at the top so every way of going on (tool results, a cut-off reply, a Stop hook)
         // counts. The cap follows the model in use: a plan-guarded one has none unless set.
         let cap = settings.limits.steps(mc.plan_guarded);
@@ -745,11 +745,13 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
                     if compact_err == "cancelled" {
                         return Ok(TurnResult { stop_reason: "cancelled", usage: totals, stop_details: None });
                     }
-                    return Err(format!("Context overflow occurred and compaction failed: {compact_err} (original error: {e})"));
+                    return Err(patchbay_llm::Error::new(format!(
+                        "Context overflow occurred and compaction failed: {compact_err} (original error: {e})"
+                    )));
                 }
                 continue 'steps;
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(e),
         };
 
         let served = response.served_model(&mc.client.config.model);
@@ -2072,7 +2074,7 @@ mod tests {
 
         let session = Session::new("overflow-session-2".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
         let prompt = json!([{"type": "text", "text": "task prompt"}]);
-        let err = run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap_err();
+        let err = run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap_err().to_string();
 
         // The server's words are not kept (pb-20261203-17); the documented code and the status say it.
         assert!(err.contains("context_length_exceeded") && err.contains("HTTP 400") && !err.contains("maximum context length"), "expected overflow error, got: {err}");
@@ -2125,7 +2127,7 @@ mod tests {
 
         let session = Session::new("overflow-session-3".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
         let prompt = json!([{"type": "text", "text": "task prompt"}]);
-        let err = run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap_err();
+        let err = run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap_err().to_string();
 
         assert!(err.contains("compaction failed"), "expected compaction failure message, got: {err}");
         assert_eq!(request_count.load(Ordering::SeqCst), 2, "must make exactly 2 requests (no loop)");
@@ -2274,7 +2276,7 @@ mod tests {
         (port, bodies, server)
     }
 
-    async fn run_scripted_turn(script: Vec<Option<u16>>, name: &str) -> (Result<TurnResult, String>, Vec<String>) {
+    async fn run_scripted_turn(script: Vec<Option<u16>>, name: &str) -> (patchbay_llm::Result<TurnResult>, Vec<String>) {
         let (port, bodies, server) = serve_script(script).await;
         let (a, b) = tokio::io::duplex(1 << 16);
         let (peer, _incoming) = crate::rpc::connect(a, b);
@@ -2302,7 +2304,7 @@ mod tests {
     async fn bare_413_after_compaction_fails_without_looping() {
         let (r, bodies) = run_scripted_turn(vec![Some(413), None, Some(413), None, Some(413)], "bare-413-twice").await;
         // Extra scripted steps: a second compaction (guard removed) would be served, not refused.
-        let err = r.unwrap_err();
+        let err = r.unwrap_err().to_string();
         assert!(err.contains("HTTP 413") && !err.contains("compaction failed"), "{err}");
         assert_eq!(bodies.len(), 3, "no fourth request");
     }

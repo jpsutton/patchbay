@@ -589,6 +589,13 @@ fn failure_kind(e: &acp::Error) -> (String, Option<u64>) {
     (kind, resets_at)
 }
 
+/// The text to show for a failed turn. `data` with only an `errorKind` is for `failure_kind`, so the
+/// message stands alone; any other `data` can hold details and is shown with it.
+fn turn_error_text(e: &acp::Error) -> String {
+    let only_kind = e.data.as_ref().and_then(Value::as_object).is_some_and(|d| d.len() == 1 && d.contains_key("errorKind"));
+    if only_kind && !e.message.is_empty() { e.message.clone() } else { e.to_string() }
+}
+
 /// The delivery log's record that the turn for `msg` failed (see `CodeEvent::TurnFailed`).
 fn turn_failed(msg: &UserMessage, kind: &str, resets_at: Option<u64>) -> CodeEvent {
     CodeEvent::TurnFailed {
@@ -660,7 +667,7 @@ fn start_turn(ctx: &TurnCtx, msg: UserMessage) -> Result<Delivery> {
                     tokio::time::sleep(transport_backoff(attempt - 1)).await;
                 }
                 Err(e) if is_session_lost(&e) => {
-                    emit(sink, csid, CodeEvent::SessionLost { message: msg.clone(), error: e.to_string() });
+                    emit(sink, csid, CodeEvent::SessionLost { message: msg.clone(), error: turn_error_text(&e) });
                     emit(sink, csid, turn_failed(&msg, "session_lost", None));
                     emit(sink, csid, CodeEvent::PromptDone { stop_reason: json!("error"), stop_details: None });
                     break false;
@@ -668,11 +675,12 @@ fn start_turn(ctx: &TurnCtx, msg: UserMessage) -> Result<Delivery> {
                 Err(e) => {
                     let message = if attempt > 0 {
                         format!(
-                            "The agent's connection dropped after {} tries. Send your message again.\n{e}",
-                            attempt + 1
+                            "The agent's connection dropped after {} tries. Send your message again.\n{}",
+                            attempt + 1,
+                            turn_error_text(&e)
                         )
                     } else {
-                        go_cancel_message(&e).unwrap_or_else(|| e.to_string())
+                        go_cancel_message(&e).unwrap_or_else(|| turn_error_text(&e))
                     };
                     emit(sink, csid, CodeEvent::Error { message });
                     let (kind, resets_at) = failure_kind(&e);
@@ -4417,6 +4425,13 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": i, "error": {"code": -32603, "message": "Internal error: boom",
                   "data": {"errorKind": "unknown"}}})
             continue
+        if t in ("model-gone", "model-gone-detail"):
+            data = {"errorKind": "model_unavailable"}
+            if t == "model-gone-detail":
+                data["details"] = "retired last week"
+            send({"jsonrpc": "2.0", "id": i, "error": {"code": -32603,
+                  "message": "The model or endpoint is unavailable. error response (HTTP 410)", "data": data}})
+            continue
         if t == "usage-limit":
             send({"jsonrpc": "2.0", "id": i, "error": {"code": -32603,
                   "message": "Internal error: You hit your usage limit ACCOUNT-DETAIL-SECRET, try again at 9:52 PM.",
@@ -6276,6 +6291,72 @@ for line in sys.stdin:
         tx.send(AgentCmd::Shutdown).unwrap();
         thread.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `data` with nothing but `errorKind` is for the delivery log, not the reader; any other
+    /// `data` can explain the error, so it stays in the text.
+    #[test]
+    fn a_lone_error_kind_is_not_shown_in_the_turn_error() {
+        let dir = crate::test_support::TestDir::new("pb", "kind");
+        let Some((events, tx, thread)) = spawn_fake_agent(&dir) else {
+            eprintln!("skipped: no python");
+            return;
+        };
+        wait_for(&events, "authRequired", |evs| auth_events(evs) == 1);
+        authenticate(&tx, "api-key", Some("sk-test")).unwrap();
+        wait_for(&events, "sessionReady", |evs| evs.iter().any(|e| matches!(e, CodeEvent::SessionReady { .. })));
+        send_prompt(&tx, "model-gone");
+        wait_for(&events, "promptDone", |evs| evs.iter().filter(|e| prompt_done(e)).count() == 1);
+        send_prompt(&tx, "model-gone-detail");
+        wait_for(&events, "second promptDone", |evs| evs.iter().filter(|e| prompt_done(e)).count() == 2);
+        let evs = events.lock().unwrap();
+        let errors: Vec<&str> = evs
+            .iter()
+            .filter_map(|e| match e {
+                CodeEvent::Error { message } => Some(message.as_str()),
+                _ => None,
+            })
+            .collect();
+        let kinds: Vec<&str> = evs
+            .iter()
+            .filter_map(|e| match e {
+                CodeEvent::TurnFailed { kind, .. } => Some(kind.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kinds, ["model_unavailable", "model_unavailable"]);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].ends_with("(HTTP 410)") && !errors[0].contains("errorKind"), "{errors:?}");
+        assert!(errors[1].contains("errorKind") && errors[1].contains("retired last week"), "{errors:?}");
+        drop(evs);
+        tx.send(AgentCmd::Shutdown).unwrap();
+        thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failure_kind_reads_native_provider_errors() {
+        for (status, expected) in [
+            (401, "auth"),
+            (402, "billing"),
+            (403, "forbidden"),
+            (404, "model_unavailable"),
+            (410, "model_unavailable"),
+            (429, "rpc_-32603"),
+            (503, "overloaded"),
+        ] {
+            let error = patchbay_llm::Error::from_response(status, None, "", "");
+            let mut rpc = super::acp::Error::new(-32603, error.to_string());
+            if let Some(kind) = error.error_kind() {
+                rpc = rpc.data(json!({ "errorKind": kind }));
+            }
+            let (kind, resets_at) = failure_kind(&rpc);
+            assert_eq!(kind, expected, "HTTP {status}");
+            assert_eq!(resets_at, None);
+            assert!(!super::is_auth_required(&rpc));
+            assert!(!is_retriable_transport(&rpc));
+            assert!(!crate::turn_failure::may_rewake(&crate::turn_failure::Failure { kind, resets_at }, 0));
+        }
     }
 
     #[test]
