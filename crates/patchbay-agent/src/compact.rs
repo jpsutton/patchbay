@@ -106,23 +106,33 @@ fn image_bytes(messages: &[Message]) -> usize {
     messages.iter().flat_map(|m| m.parts.iter()).map(n).sum()
 }
 
-/// When inline images exceed `budget` bytes, replace the oldest with a text note until the rest
-/// fit; the newest stay. Returns how many were replaced. Runs on the stored history, so once it
-/// fires the prefix is stable again and later requests keep the cached prefix (0 = no-op).
-/// Reasoning from the first rewritten message on is dropped with it. A message left empty stays:
+/// When inline images exceed `budget` bytes, replace the oldest with a text note until they fit
+/// within three quarters of the budget. The newest image stays if it fits the full budget.
+/// Returns how many were replaced. Drop prefix-bound thinking from the first rewritten message
+/// on. A message left empty stays:
 /// `turn_start` and rewind points are indexes into the history.
 pub(crate) fn evict_old_images(messages: &mut [Message], budget: usize) -> usize {
     let mut total = image_bytes(messages);
     if total <= budget {
         return 0;
     }
-    fn evict(parts: &mut [Part], total: &mut usize, budget: usize, count: &mut usize) {
+    fn last_image_size(part: &Part) -> Option<usize> {
+        match part {
+            Part::Image { data, .. } => Some(data.len()),
+            Part::ToolResult(r) => r.content.iter().rev().find_map(last_image_size),
+            _ => None,
+        }
+    }
+    let newest = messages.iter().rev().flat_map(|m| m.parts.iter().rev()).find_map(last_image_size);
+    let target = (budget - budget.div_ceil(4)).max(newest.filter(|&size| size <= budget).unwrap_or(0));
+
+    fn evict(parts: &mut [Part], total: &mut usize, target: usize, count: &mut usize) {
         for i in 0..parts.len() {
-            if *total <= budget {
+            if *total <= target {
                 return;
             }
             match &mut parts[i] {
-                Part::ToolResult(r) => evict(&mut r.content, total, budget, count),
+                Part::ToolResult(r) => evict(&mut r.content, total, target, count),
                 Part::Image { data, .. } => {
                     *total -= data.len();
                     *count += 1;
@@ -143,13 +153,24 @@ pub(crate) fn evict_old_images(messages: &mut [Message], budget: usize) -> usize
     let mut count = 0;
     let mut first = None;
     for (i, m) in messages.iter_mut().enumerate() {
-        evict(&mut m.parts, &mut total, budget, &mut count);
+        evict(&mut m.parts, &mut total, target, &mut count);
         if count > 0 {
             first.get_or_insert(i);
         }
     }
     if let Some(i) = first {
-        drop_reasoning(&mut messages[i..]);
+        for m in &mut messages[i..] {
+            m.parts.retain(|part| match part {
+                Part::Reasoning { signature, opaque, .. } => {
+                    signature.is_none()
+                        && !matches!(
+                            opaque.as_ref().and_then(|block| block.get("type")?.as_str()),
+                            Some("thinking" | "redacted_thinking")
+                        )
+                }
+                _ => true,
+            });
+        }
     }
     count
 }
@@ -638,11 +659,12 @@ mod image_budget_tests {
     #[test]
     fn over_budget_evicts_oldest_keeps_newest_and_fires_once() {
         let mut m = history();
-        assert_eq!(evict_old_images(&mut m, 8), 1);
+        assert_eq!(evict_old_images(&mut m, 8), 2);
         let json = serde_json::to_string(&m).unwrap();
         assert!(json.contains("[earlier image omitted: a.png]"), "{json}");
-        assert_eq!(image_bytes(&m), 8);
-        assert!(!json.contains("omitted: b.png") && !json.contains("omitted: c.png"));
+        assert!(json.contains("[earlier image omitted: b.png]"), "{json}");
+        assert_eq!(image_bytes(&m), 4);
+        assert!(!json.contains("omitted: c.png"));
         let after = json;
         assert_eq!(evict_old_images(&mut m, 8), 0, "second call must be a no-op");
         assert_eq!(serde_json::to_string(&m).unwrap(), after);
@@ -653,5 +675,56 @@ mod image_budget_tests {
         let mut m = history();
         assert_eq!(evict_old_images(&mut m, 4), 2);
         assert_eq!(image_bytes(&m), 4);
+    }
+
+    #[test]
+    fn eviction_drops_only_prefix_bound_thinking() {
+        let signed = Part::Reasoning { text: "thinking".into(), signature: Some("sig".into()), opaque: None };
+        let opaque = |kind| Part::Reasoning {
+            text: String::new(),
+            signature: None,
+            opaque: Some(serde_json::json!({"type": kind})),
+        };
+        let removed = vec![signed, opaque("thinking"), opaque("redacted_thinking")];
+        let kept = vec![
+            Part::Reasoning { text: "keep this".into(), signature: None, opaque: None },
+            opaque("server_tool_use"),
+            opaque("web_search_tool_result"),
+            opaque("reasoning"),
+        ];
+        let before = Message::with_parts(Role::Assistant, removed.clone());
+        let mut m = vec![before.clone()];
+        m.extend(read("old.png", "xxxx"));
+        m[2].parts.extend(removed.clone());
+        m[2].parts.extend(kept.clone());
+        m.push(Message::with_parts(Role::Assistant, removed));
+        m.extend(read("new.png", "xxxx"));
+
+        assert_eq!(evict_old_images(&mut m, 6), 1);
+        assert_eq!(m[0], before);
+        assert_eq!(&m[2].parts[1..], kept.as_slice());
+        assert!(m[3].parts.is_empty());
+        assert_eq!(m.len(), 6);
+    }
+
+    #[test]
+    fn eviction_leaves_room_for_a_small_image() {
+        let mut m = history();
+        evict_old_images(&mut m, 8);
+        m.extend(read("d.png", "xx"));
+        let before = m.clone();
+        assert_eq!(evict_old_images(&mut m, 8), 0);
+        assert_eq!(m, before);
+    }
+
+    #[test]
+    fn eviction_keeps_the_newest_image_above_the_target() {
+        let mut m = read("old.png", "xxxx");
+        m.extend(read("middle.png", "xx"));
+        m.extend(read("new.png", "xxxxxxxxxx"));
+
+        assert_eq!(evict_old_images(&mut m, 12), 2);
+        assert_eq!(image_bytes(&m), 10);
+        assert_eq!(m.last(), read("new.png", "xxxxxxxxxx").last());
     }
 }
