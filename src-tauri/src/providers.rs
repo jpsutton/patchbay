@@ -364,6 +364,50 @@ pub enum Auth {
     ChatgptLogin,
 }
 
+impl Auth {
+    pub fn of(mode: &AuthMode) -> Self {
+        match mode {
+            AuthMode::ClaudeLogin => Auth::ClaudeLogin,
+            AuthMode::GrokLogin => Auth::GrokLogin,
+            AuthMode::AntigravityLogin => Auth::AntigravityLogin,
+            AuthMode::AnthropicProfile => Auth::AnthropicProfile,
+            AuthMode::ChatgptLogin => Auth::ChatgptLogin,
+            AuthMode::ApiKey => Auth::Key,
+        }
+    }
+}
+
+/// A sign-in's token goes only to the provider's own host: https, the default port, no user info, query or
+/// fragment. Called before the token is read and again where it is attached, never trusting what was checked at save
+/// (a provider's base URL also arrives by mesh sync). The error never repeats the URL, which can hold a secret.
+pub fn check_sign_in_host(auth: Auth, base_url: &str) -> Result<()> {
+    let base_url = normalize_base_url(base_url);
+    let (sign_in, host) = match auth {
+        Auth::ClaudeLogin => ("A Claude sign-in", "api.anthropic.com"),
+        Auth::AnthropicProfile => ("An Anthropic profile sign-in", "api.anthropic.com"),
+        Auth::GrokLogin => ("A Grok sign-in", "cli-chat-proxy.grok.com"),
+        Auth::AntigravityLogin => return patchbay_llm::require_google_https(&base_url).map_err(|e| anyhow!(e.message)),
+        // No sign-in token goes to the base URL: a key goes where its owner says, and ChatGPT has a fixed route.
+        Auth::Key | Auth::ChatgptLogin => return Ok(()),
+    };
+    // Backslashes and inner whitespace are read differently by other URL parsers (Grok Build gets this URL too).
+    let ok = !base_url.contains(|c: char| c == '\\' || c.is_whitespace() || c.is_control())
+        && reqwest::Url::parse(&base_url).is_ok_and(|u| {
+            u.scheme() == "https"
+                && u.host_str() == Some(host)
+                && u.port().is_none()
+                && u.username().is_empty()
+                && u.password().is_none()
+                && u.query().is_none()
+                && u.fragment().is_none()
+        });
+    if ok {
+        Ok(())
+    } else {
+        bail!("{sign_in} may only be used with https://{host}; to use another server, add an API-key provider for it.")
+    }
+}
+
 /// A provider's extra request headers and query parameters, with their values. The values are
 /// secrets (an `api-key`, a gateway token): they live only in the keyring (`extras_account`), never
 /// in the database, the mesh sync or a log line, and `Debug` shows names only.
@@ -594,14 +638,7 @@ pub fn resolve(db: &Db, model_ref: &str) -> Result<Resolved> {
         .filter(|m| providers.iter().any(|(p, _)| p.id == m.provider_id && (local || p.id == provider.id) && patchbay_llm::normalized_server(&p.base_url) == server))
         .filter_map(|m| m.params.max_concurrent)
         .min();
-    let auth = match provider.auth_mode {
-        AuthMode::ClaudeLogin => Auth::ClaudeLogin,
-        AuthMode::GrokLogin => Auth::GrokLogin,
-        AuthMode::AntigravityLogin => Auth::AntigravityLogin,
-        AuthMode::AnthropicProfile => Auth::AnthropicProfile,
-        AuthMode::ChatgptLogin => Auth::ChatgptLogin,
-        AuthMode::ApiKey => Auth::Key,
-    };
+    let auth = Auth::of(&provider.auth_mode);
     let key = match auth {
         Auth::ClaudeLogin | Auth::GrokLogin | Auth::AntigravityLogin | Auth::AnthropicProfile | Auth::ChatgptLogin => None,
         Auth::Key => load_key(&provider.id, inline.as_deref()),
@@ -622,6 +659,8 @@ pub fn resolve(db: &Db, model_ref: &str) -> Result<Resolved> {
 
 /// Fill `resolved.key` for Claude and Grok login providers (no-op for API-key auth).
 pub async fn ensure_token(resolved: &mut Resolved) -> Result<()> {
+    // Before any token is read or refreshed.
+    check_sign_in_host(resolved.auth, &resolved.provider.base_url)?;
     match resolved.auth {
         Auth::ClaudeLogin => {
             resolved.key = Some(crate::claude_auth::access_token(resolved.provider.claude_config_dir.as_deref()).await?);
@@ -632,14 +671,11 @@ pub async fn ensure_token(resolved: &mut Resolved) -> Result<()> {
             resolved.grok_user = Some(c.user_id);
         }
         Auth::AntigravityLogin => {
-            // Before the token is even read: it may only go to https *.googleapis.com.
-            patchbay_llm::require_google_https(&normalize_base_url(&resolved.provider.base_url)).map_err(|e| anyhow!(e.message))?;
             let auth = crate::antigravity_auth::credentials(resolved.provider.gemini_home.as_deref()).await?;
             resolved.key = Some(auth.access_token.clone());
             resolved.antigravity = Some(auth);
         }
         Auth::AnthropicProfile => {
-            // Host pin first: the token is not even asked for unless the URL is api.anthropic.com.
             let p = &resolved.provider;
             resolved.key = Some(crate::anthropic_profile::access_token(&p.base_url, p.anthropic_config_dir.as_deref(), p.anthropic_profile.as_deref()).await?);
         }
@@ -771,6 +807,8 @@ pub fn chatgpt_config(r: &Resolved) -> Result<patchbay_llm::Config> {
 fn llm_config_any(r: &Resolved) -> Result<patchbay_llm::Config> {
     // Recheck at the last boundary: callers can also construct/modify Resolved directly.
     r.model.validate_params(wire_format(&r.provider.kind))?;
+    // The bearer is attached below: checked again here, whatever `ensure_token` saw.
+    check_sign_in_host(r.auth, &r.provider.base_url)?;
     let mut cfg = patchbay_llm::Config::new(
         wire_format(&r.provider.kind),
         normalize_base_url(&r.provider.base_url),
@@ -785,11 +823,7 @@ fn llm_config_any(r: &Resolved) -> Result<patchbay_llm::Config> {
                 cfg.extra_headers.push(("anthropic-beta".into(), ANTHROPIC_OAUTH_BETA.into()));
             }
             // An ant token is a plain Console bearer: no oauth beta (docs show only Bearer + anthropic-version).
-            // Checked again here, where the bearer is attached, whatever `ensure_token` saw.
-            Auth::AnthropicProfile => {
-                crate::anthropic_profile::check_host(&r.provider.base_url)?;
-                cfg.auth = AuthScheme::Bearer;
-            }
+            Auth::AnthropicProfile => cfg.auth = AuthScheme::Bearer,
             Auth::Key => cfg.auth = AuthScheme::XApiKey,
             // A Claude login on an Anthropic provider only; a Grok login never reaches here.
             Auth::GrokLogin | Auth::AntigravityLogin | Auth::ChatgptLogin => {}
@@ -932,6 +966,7 @@ pub async fn discover_models_for(
     grok_user: Option<&str>,
     extras: &Extras,
 ) -> Result<Vec<DiscoveredModel>> {
+    check_sign_in_host(auth, base_url)?;
     let mut url = format!("{}/models", normalize_base_url(base_url));
     if *kind == ProviderKind::Gemini {
         url.push_str("?pageSize=1000");
@@ -951,7 +986,6 @@ pub async fn discover_models_for(
                 .header("anthropic-beta", ANTHROPIC_OAUTH_BETA);
         }
         (ProviderKind::Anthropic, Auth::AnthropicProfile, Some(k)) => {
-            crate::anthropic_profile::check_host(base_url)?;
             req = req.bearer_auth(k).header("anthropic-version", ANTHROPIC_VERSION);
         }
         (ProviderKind::Anthropic, Auth::ClaudeLogin, None) => {
@@ -1055,6 +1089,7 @@ async fn llama_served_context(client: &reqwest::Client, mut req: reqwest::Reques
 }
 
 pub async fn discover_antigravity_models(base_url: &str, gemini_home: Option<&str>, extras: &Extras) -> Result<Vec<DiscoveredModel>> {
+    check_sign_in_host(Auth::AntigravityLogin, base_url)?;
     let auth = crate::antigravity_auth::credentials(gemini_home).await?;
     discover_antigravity_models_with_auth(base_url, &auth, extras).await
 }
@@ -2503,5 +2538,88 @@ mod anthropic_profile_tests {
         for shown in [format!("{cfg:?}"), format!("{:?}", r.provider), format!("{:?}", r.extras)] {
             assert!(!shown.contains(SENTINEL), "{shown}");
         }
+    }
+}
+
+#[cfg(test)]
+mod sign_in_host_tests {
+    use super::*;
+
+    const SIGN_INS: [(Auth, AuthMode, &str, &str); 2] = [
+        (Auth::ClaudeLogin, AuthMode::ClaudeLogin, "A Claude sign-in", "api.anthropic.com"),
+        (Auth::GrokLogin, AuthMode::GrokLogin, "A Grok sign-in", "cli-chat-proxy.grok.com"),
+    ];
+
+    fn resolved(auth: Auth, mode: AuthMode, base_url: &str, home: &str, key: Option<&str>) -> Resolved {
+        Resolved {
+            extras: Extras::default(),
+            provider: Provider {
+                id: "p".into(), name: "n".into(), base_url: base_url.into(), has_key: false, auth_mode: mode,
+                kind: if auth == Auth::GrokLogin { ProviderKind::OpenaiResponses } else { ProviderKind::Anthropic },
+                claude_config_dir: Some(home.into()), grok_home: Some(home.into()), gemini_home: None,
+                anthropic_config_dir: None, anthropic_profile: None,
+            },
+            model: Model { params_error: None, id: "m".into(), provider_id: "p".into(), model_id: "x".into(), display_name: "x".into(), vision: false, context_window: None, params: Default::default() },
+            key: key.map(str::to_owned),
+            auth,
+            server_max_concurrent: None,
+            grok_user: None,
+            antigravity: None,
+        }
+    }
+
+    #[test]
+    fn a_sign_in_may_only_use_the_providers_own_host() {
+        for (auth, _, sign_in, host) in SIGN_INS {
+            let upper = host.to_uppercase();
+            for ok in [
+                format!("https://{host}"), format!("https://{host}/"), format!("https://{host}/v1"), format!("https://{host}/v1/"),
+                format!("https://{host}:443/v1"), format!("https://{upper}/v1"), format!(" https://{host}/v1 "),
+            ] {
+                assert!(check_sign_in_host(auth, &ok).is_ok(), "{ok}");
+            }
+            for bad in [
+                format!("http://{host}/v1"), "https://proxy.example/v1".into(), format!("https://{host}.proxy.example/v1"),
+                format!("https://proxy-{host}/v1"), format!("https://proxy.example/{host}"), format!("https://{host}@proxy.example"),
+                format!("https://USECRET:PSECRET@{host}/v1?k=QSECRET"), format!("https://USECRET@{host}"), format!("https://{host}:8443/v1"),
+                format!("https://{host}./v1"), format!("https://{host}\\@proxy.example"), format!("https://{host}/\tv1"),
+                format!("https://{host}/v1?k=QSECRET"), format!("https://{host}?"), format!("https://{host}/v1#FSECRET"), format!("https://{host}/v1#"),
+                "http://127.0.0.1:9/v1".into(), "https://localhost/v1".into(), "https://[::1]/v1".into(), host.into(), String::new(),
+            ] {
+                let e = check_sign_in_host(auth, &bad).expect_err(&bad).to_string();
+                assert_eq!(e, format!("{sign_in} may only be used with https://{host}; to use another server, add an API-key provider for it."), "{bad}");
+            }
+        }
+        assert!(check_sign_in_host(Auth::Key, "http://127.0.0.1:9/v1").is_ok(), "an API-key provider uses any server");
+    }
+
+    /// The sign-in is not read for another host: these directories hold none, and the error is not about that.
+    #[tokio::test]
+    async fn another_host_is_refused_before_the_sign_in_is_read() {
+        let dir = crate::test_support::TestDir::new("pb", "sign-in-host");
+        let home = dir.join("no-login").to_string_lossy().into_owned();
+        for (auth, mode, sign_in, _) in SIGN_INS {
+            let mut r = resolved(auth, mode, "https://proxy.example/v1", &home, None);
+            let e = ensure_token(&mut r).await.unwrap_err().to_string();
+            assert!(e.starts_with(&format!("{sign_in} may only be used with https://")), "{e}");
+            assert!(r.key.is_none() && r.grok_user.is_none());
+        }
+        // The same for a Google sign-in's model list.
+        let e = discover_antigravity_models("https://proxy.example", Some(&home), &Extras::default()).await.unwrap_err().to_string();
+        assert!(e.contains("Antigravity login refused"), "{e}");
+    }
+
+    /// Where the bearer is attached the host is checked again, even with the token already set.
+    #[tokio::test]
+    async fn a_token_already_read_is_not_attached_for_another_host() {
+        let (base, first, _) = crate::test_support::redirect_trap(302).await;
+        for (auth, mode, sign_in, _) in SIGN_INS {
+            let r = resolved(auth, mode, &base, "/nonexistent", Some("TSECRET"));
+            let e = llm_config(&r).unwrap_err().to_string();
+            assert!(e.starts_with(sign_in) && !e.contains("TSECRET"), "{e}");
+            let e = discover_models_for(&r.provider.kind, &base, Some("TSECRET"), auth, None, &Extras::default()).await.unwrap_err().to_string();
+            assert!(e.starts_with(sign_in) && !e.contains("TSECRET"), "{e}");
+        }
+        assert_eq!(first.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing is sent");
     }
 }
