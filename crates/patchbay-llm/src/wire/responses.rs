@@ -207,11 +207,13 @@ impl Parser for ResponsesParser {
                 }
             }
             "response.failed" => {
-                let (message, code) = match v.pointer("/response/error") {
+                let error = v.pointer("/response/error");
+                let resets_at = error.and_then(super::stream_reset);
+                let (message, code) = match error {
                     Some(e) => super::safe_error("the response failed", e),
                     None => ("the response failed".to_owned(), None),
                 };
-                return Err(Error { message, status: None, code, retryable: false, cancelled: false, retry_after: None, hints: Hints::default() });
+                return Err(Error { message, status: None, code, retryable: false, cancelled: false, retry_after: None, hints: Hints { resets_at, ..Hints::default() } });
             }
             "error" => {
                 // ChatGPT nests the error object inside the event; the flat documented shape has it at the top.
