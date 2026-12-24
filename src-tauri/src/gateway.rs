@@ -338,7 +338,7 @@ fn confine_on_host(db: &crate::db::Db, roots: &[String], method: &str, params: &
             let cwd = params["cwd"].as_str().ok_or_else(|| anyhow!("missing cwd"))?;
             let real = confine_to_roots(roots, std::path::Path::new(crate::gateway::folder_key(cwd))).map_err(outside)?;
             // Windows resolves to `\\?\C:\..`, which git and the agents do not take: the plain form of the same folder.
-            let plain = crate::win_path::strip_windows_verbatim(real).ok_or_else(|| anyhow!("outside this device's folders: that folder has no plain path"))?;
+            let plain = crate::win_path::plain_folder(real).ok_or_else(|| anyhow!("outside this device's folders: that folder has no plain path"))?;
             Ok(Some(plain.to_string_lossy().into_owned()))
         }
         "fs.dirs" | "remote.list_dirs" => match params["path"].as_str().filter(|p| !p.is_empty()) {

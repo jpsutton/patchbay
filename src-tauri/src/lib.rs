@@ -3872,7 +3872,7 @@ fn created_session_cwd(creator_cwd: &str, cwd: &str) -> anyhow::Result<String> {
     if folder == root {
         return Ok(creator_cwd.to_owned());
     }
-    let plain = crate::win_path::strip_windows_verbatim(folder)
+    let plain = crate::win_path::plain_folder(folder)
         .ok_or_else(|| anyhow::anyhow!("{cwd} has no plain path"))?;
     Ok(plain.to_string_lossy().into_owned())
 }

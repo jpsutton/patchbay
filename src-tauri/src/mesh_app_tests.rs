@@ -6361,7 +6361,7 @@ async fn codex_sandbox_follows_a_live_approval_change() {
         tokio::spawn(async move {
             let mut current = "read-only".to_owned();
             while let Some(cmd) = codex_rx.recv().await {
-                if let AgentCmd::SetMode { mode_id, reply } = cmd {
+                if let AgentCmd::SetMode { mode_id, reply, .. } = cmd {
                     // Being told the mode it is in changes nothing, so there is nothing to refuse.
                     if mode_id == current {
                         let _ = reply.send(Ok(false));
@@ -6441,7 +6441,7 @@ fn stand_in(mut rx: tokio::sync::mpsc::UnboundedReceiver<code::acp::AgentCmd>, a
         let mut unanswered = Vec::new();
         while let Some(cmd) = rx.recv().await {
             match cmd {
-                AgentCmd::SetMode { mode_id, reply } => {
+                AgentCmd::SetMode { mode_id, reply, .. } => {
                     seen.lock().unwrap().push(mode_id);
                     match answer {
                         Some(true) => drop(reply.send(Ok(mid_turn))),
@@ -6901,7 +6901,7 @@ async fn hidden_agent_modes_are_refused_through_ipc_and_mesh() {
             let reached = reached.clone();
             tokio::spawn(async move {
                 while let Some(cmd) = rx.recv().await {
-                    if let AgentCmd::SetMode { mode_id, reply } = cmd {
+                    if let AgentCmd::SetMode { mode_id, reply, .. } = cmd {
                         reached.lock().unwrap().push(mode_id);
                         let _ = reply.send(Ok(false));
                     }

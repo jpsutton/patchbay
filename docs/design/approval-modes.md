@@ -80,6 +80,8 @@ pub struct ApprovalSetup {
     /// Agent modes that are really approval policies; hidden from the agent-mode control, and
     /// refused when a caller (the UI, a mesh peer, a phone) tries to set one directly.
     pub hide_modes: Vec<String>,
+    /// The only modes the session may start in; empty when only `hide_modes` count.
+    pub start_modes: Vec<String>,
     /// What this agent does without asking, whatever the mode. Shown in the header.
     pub gaps: Vec<&'static str>,
 }
@@ -105,11 +107,13 @@ An agent's hidden modes are approval policies of its own (Claude Code `bypassPer
 - Gaps: none known.
 - Later, maybe: Grok's Auto is a background classifier, not a fixed list. It could be offered as an extra Grok-only mode through the `x.ai/yolo_mode_changed` notification (`{"permission_mode": "auto"}`). That notification affects the whole process, and Patchbay runs one Grok process per session, so it would work per session. It's out of scope here.
 
-### Claude Code (`claude-agent-acp` 0.93.0)
+### Claude Code (`claude-agent-acp` 0.119.2)
 
-- After `session/new` or `session/load`, `session/set_mode` to `default` (its "Manual" mode). The starting mode comes only from the user's settings files; `_meta.claudeCode.options.permissionMode` is overwritten by the adapter.
-- `hide_modes`: `acceptEdits`, `auto`, `bypassPermissions`, `dontAsk`. Keep `default` and `plan` in the agent-mode control. Leaving plan mode re-selects `default`, not the mode ExitPlanMode's options would pick.
-- Gaps: rules in the user's `permissions.allow` (in their Claude settings) run without asking. Patchbay could pass `_meta.claudeCode.options.settings` to override them, but that block is SDK-side and unverified, and overriding the user's own allow rules is a choice to make deliberately. Start by documenting the gap.
+- After `session/new` or `session/load`, `session/set_mode` to `default` (its "Manual" mode). A resumed session starts in the mode its transcript ends in, a new one in the user's `permissions.defaultMode`, and without that setting in `auto`, where Claude decides what runs (0.93 started in `default`). `_meta.claudeCode.options.permissionMode` is overwritten by the adapter. The adapter can also report `default` when its switch to it failed, so Patchbay sends the `set_mode` at every start, even when `default` is reported. If the agent refuses it, or its answer names anything but `default` or `plan` (`start_modes`), Patchbay stops the agent with an error instead of starting it.
+- If Claude goes into a hidden mode by itself later, Patchbay asks for `default` again. The user reads that it was switched back only when the agent confirms it. If it refuses, answers with another mode, or doesn't answer within 10 seconds, Patchbay stops the agent and shows an error. The same holds for the other agents with a fixed or implied mode, except that a Codex left in `read-only` keeps running.
+- `_meta.claudeCode.options` also sets `settings.remoteControlAtStartup` to `false`, so Remote Control starts only when the user runs `/remote-control`, and `allowDangerouslySkipPermissions` to `false`, so the adapter doesn't offer `bypassPermissions`. The `settings` option is a layer over the user's settings files: every other key in them still applies.
+- `hide_modes`: `acceptEdits`, `auto`, `bypassPermissions`, `dontAsk`. Keep `default` and `plan` in the agent-mode control. The adapter leaves `auto` out when the user's settings disable it. Leaving plan mode re-selects `default`, not the mode ExitPlanMode's options would pick.
+- Gaps: rules in the user's `permissions.allow` (in their Claude settings) run without asking, and the project's own Claude settings and subagent files can let things run too. Patchbay could override allow rules through `_meta.claudeCode.options.settings`, but overriding the user's own rules is a choice to make deliberately. Start by documenting the gap.
 
 ### Codex (`codex-acp` 2.2.2)
 
