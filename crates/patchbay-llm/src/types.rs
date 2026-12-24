@@ -838,8 +838,7 @@ mod tests {
         assert!(d.message.contains("ECHOED"), "{}", d.message);
     }
 
-    /// Naming a code or type changes what an error says, never whether it is asked again: not by a
-    /// retry, not by shortening the conversation, not through its kind.
+    /// These names leave the status-based retry rules in place, except for OpenCode credit errors on 429.
     #[test]
     fn a_listed_code_or_type_decides_no_retry() {
         let _flag = errbody::testing::debug_flag(false);
@@ -855,7 +854,12 @@ mod tests {
                     let body = format!(r#"{{"error":{{"message":"x","{field}":"{name}"}}}}"#);
                     let e = Error::from_response(status, (field == "code").then_some(name), "x", &body);
                     let acts = |e: &Error| (e.retryable, e.error_kind(), e.hints, e.is_context_overflow());
-                    assert_eq!(acts(&e), acts(&plain), "HTTP {status} {field} {name}");
+                    let expected = if (status, field, name) == (429, "type", "CreditsError") {
+                        (false, Some("billing"), Hints { billing: true, ..Hints::default() }, false)
+                    } else {
+                        acts(&plain)
+                    };
+                    assert_eq!(acts(&e), expected, "HTTP {status} {field} {name}");
                     // The one code that is acted on, and only from the code field, as before.
                     let too_large = status == 413 || (field == "code" && name == "request_too_large");
                     assert_eq!(e.is_request_too_large(), too_large, "HTTP {status} {field} {name}");

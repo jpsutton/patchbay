@@ -35,7 +35,7 @@ pub enum AgentKind {
 /// The Claude Code ACP adapter, run through `npx` when it isn't installed.
 pub const CLAUDE_ACP_PACKAGE: &str = "@agentclientprotocol/claude-agent-acp@0.119.2";
 /// The Codex ACP adapter, which brings its own Codex binary.
-pub const CODEX_ACP_PACKAGE: &str = "@agentclientprotocol/codex-acp@2.2.2";
+pub const CODEX_ACP_PACKAGE: &str = "@agentclientprotocol/codex-acp@2.12.1";
 
 impl AgentKind {
     pub const ALL: [AgentKind; 8] = [
@@ -235,7 +235,8 @@ pub struct ApprovalSetup {
     /// one in `hide_modes`.
     pub select_mode: Option<String>,
     /// Agent modes that are really approval policies of the agent's own; hidden from the UI, and
-    /// refused when a caller tries to set one directly (`refuse_mode`).
+    /// refused when a caller tries to set one directly (`refuse_mode`). For the UI an entry ending
+    /// in `:` hides every id that starts with it.
     pub hide_modes: &'static [&'static str],
     /// The only modes the session may start in, for an agent that can report `select_mode` without
     /// being in it: it is then sent `select_mode` at every start. Empty: only `hide_modes` count.
@@ -278,11 +279,9 @@ impl ApprovalSetup {
     /// when it may. The agent's own approval modes are hidden because Patchbay's approval control
     /// decides what runs without asking; setting one directly would remove that control, and
     /// nothing would put it back. Codex's mode follows the approval control, so only the mode that
-    /// control implies right now is accepted. `approval_now`: the session's saved approval mode.
-    pub(crate) fn refuse_mode(&self, mode_id: &str, approval_now: Option<&str>) -> Option<String> {
+    /// control implies right now is accepted. `implied`: that mode; other agents ignore it.
+    pub(crate) fn refuse_mode(&self, mode_id: &str, implied: &str) -> Option<String> {
         if self.follows_approval {
-            let implied =
-                codex_mode_for(approval_now, self.dispatched_worker, self.session_cwd.as_deref());
             return (mode_id != implied).then(|| {
                 format!("Codex's mode follows the session's approval control ({implied} right now), so \"{mode_id}\" can't be set directly.")
             });
@@ -317,7 +316,7 @@ impl ApprovalSetup {
             // one the approval mode implies if it leaves it. Starts as the asking one.
             AgentKind::Codex => Self {
                 select_mode: Some(CODEX_ASKING_MODE.into()),
-                hide_modes: &[CODEX_ASKING_MODE, CODEX_WRITING_MODE, "agent", "agent-full-access"],
+                hide_modes: &[CODEX_ASKING_MODE, CODEX_WRITING_MODE, "agent", "agent-full-access", CODEX_PROFILE_MODES],
                 gaps: CODEX_ASKING_GAPS,
                 follows_approval: true,
                 dispatched_worker: false,
@@ -348,7 +347,7 @@ pub(crate) const CODEX_ASKING_MODE: &str = "read-only";
 /// Codex mode that edits the project without asking; network and anything outside the sandbox
 /// still go through Codex's own `on-request` approvals (pb-20261110-15).
 ///
-/// Under `codex-acp` 2.2.2 the live `workspace-write` turn policy also keeps temp folders writable
+/// Under `codex-acp` 2.12.1 (as in 2.2.2) the live `workspace-write` turn policy also keeps temp folders writable
 /// (`/tmp` and `$TMPDIR` on unix; system `%TEMP%`/`%TMP%` on Windows — `excludeSlashTmp` /
 /// `excludeTmpdirEnvVar` hardcoded false). Patchbay cannot confirm those excludes at ACP launch
 /// (F1), so a dispatched worker only takes this mode when
@@ -364,7 +363,7 @@ pub(crate) const CODEX_WORKER_TEMP_READONLY_HINT: &str =
 pub(crate) const CODEX_WORKER_WINDOWS_READONLY_HINT: &str =
     "Codex worker stays read-only on Windows until codex-acp sandboxing there is proven";
 
-/// `codex-acp` 2.2.2's `workspace-write` / `agent` modes hardcode `excludeSlashTmp` and
+/// `codex-acp` 2.12.1's `workspace-write` / `agent` modes (as in 2.2.2) hardcode `excludeSlashTmp` and
 /// `excludeTmpdirEnvVar` to false on every turn, so `CODEX_CONFIG` / `[sandbox_workspace_write]`
 /// excludes do not stick. Stay false until an adapter (or Patchbay) can confirm them in effect.
 pub(crate) const CODEX_WORKER_TEMP_EXCLUDES_CONFIRMED: bool = false;
@@ -421,9 +420,48 @@ const CODEX_WORKER_WINDOWS_REFUSED_GAPS: &[&str] = &[
     CODEX_CONFIG_GAP,
 ];
 
-/// Steers Codex to the blocking question tool, which codex-acp turns into a question card;
-/// `request_user_input_async` questions are dropped by the adapter (codex-acp 2.2.2).
-const CODEX_ASK_RULE: &str = "When you need an answer from the user, ask with the request_user_input tool. Never use request_user_input_async: this client does not show its questions.";
+/// Codex's own permission profiles, which codex-acp 2.12.1 offers as modes beside its four presets
+/// (`permission-profile:<id>`). A profile can allow more than any preset. The trailing `:` makes
+/// this entry of `hide_modes` match every id that starts with it.
+const CODEX_PROFILE_MODES: &str = "permission-profile:";
+
+/// Steers Codex to the blocking question tool, which codex-acp turns into a question card.
+/// codex-acp 2.12.1 shows `request_user_input_async` questions too (2.2.2 dropped them), but an
+/// answer given after the turn ended starts a turn that no `session/prompt` reports the end of.
+const CODEX_ASK_RULE: &str = "When you need an answer from the user, ask with the request_user_input tool.";
+/// Goes with any instructions Patchbay sends. Alone it is not worth replacing the user's own
+/// `developer_instructions`: Patchbay declines such a question and shows it (`codex_async`).
+const CODEX_NO_ASYNC_RULE: &str = "Never use request_user_input_async: this client does not fully support it.";
+
+/// The version of [`CODEX_ACP_PACKAGE`].
+fn codex_acp_pin() -> &'static str {
+    CODEX_ACP_PACKAGE.rsplit('@').next().unwrap_or_default()
+}
+
+/// What to log when the running Codex adapter is not the pinned one: a `codex-acp` on PATH or set
+/// in Settings is used instead of the pin. `init`: the `initialize` answer.
+pub(crate) fn codex_version_warning(init: &Value) -> Option<String> {
+    let version = init["agentInfo"]["version"].as_str().unwrap_or("unknown");
+    let pin = codex_acp_pin();
+    (version != pin).then(|| {
+        format!("the Codex adapter reports version {version}, not {pin}, the one Patchbay was checked with")
+    })
+}
+
+/// The config a Codex thread starts with, matching the preset codex-acp sends with every normal
+/// prompt under `mode` (its `AgentMode` table). Dotted keys leave the user's other
+/// `sandbox_workspace_write` settings in place.
+fn codex_mode_config(mode: &str) -> serde_json::Map<String, Value> {
+    let mut config = serde_json::Map::new();
+    config.insert("approval_policy".into(), json!("on-request"));
+    config.insert("approvals_reviewer".into(), json!("user"));
+    config.insert("sandbox_mode".into(), json!(mode));
+    if mode == CODEX_WRITING_MODE {
+        config.insert("sandbox_workspace_write.network_access".into(), json!(false));
+        config.insert("sandbox_workspace_write.writable_roots".into(), json!([]));
+    }
+    config
+}
 
 /// What Codex does without asking under a session's approval mode: the header's text.
 ///
@@ -1603,6 +1641,12 @@ fn detect(kind: AgentKind, overrides: &AgentPaths) -> AgentInfo {
 
 fn version_of(program: &Path) -> Option<String> {
     use patchbay_agent::proc::NoWindow;
+    // Even `--version` is not free of side effects: `cursor-agent` probes the keychain, which raises a
+    // dialog on macOS when HOME is a scratch folder. Unlike a launch, this is no failure of the test.
+    #[cfg(test)]
+    if !crate::test_support::launch_allowed(&program.to_string_lossy(), &["--version".to_owned()]) {
+        return None;
+    }
     let mut cmd = std::process::Command::new(program);
     cmd.arg("--version")
         .stdin(std::process::Stdio::null())
@@ -1725,11 +1769,8 @@ pub fn prepare(db: &std::sync::Arc<Db>, data_dir: &Path, session: &CodeSession) 
         AgentKind::Kilo => env.push(("KILO_CONFIG_CONTENT".to_owned(), base_config)),
         AgentKind::Codex => {
             let dispatched = crate::teams::is_active_dispatched_worker_in(data_dir, &session.id);
-            env.push((
-                "INITIAL_AGENT_MODE".to_owned(),
-                codex_mode_for(Some(&session.permission_mode), dispatched, Some(Path::new(&session.cwd)))
-                    .to_owned(),
-            ));
+            let mode = codex_mode_for(Some(&session.permission_mode), dispatched, Some(Path::new(&session.cwd)));
+            env.push(("INITIAL_AGENT_MODE".to_owned(), mode.to_owned()));
             // The adapter reads an API key from the environment only when told to sign in with
             // one; without a login it otherwise stops at `auth_required`.
             if ["CODEX_API_KEY", "OPENAI_API_KEY"]
@@ -1742,7 +1783,7 @@ pub fn prepare(db: &std::sync::Arc<Db>, data_dir: &Path, session: &CodeSession) 
                 ));
             }
             // Merged into every thread's config; `developer_instructions` joins Codex's prompt.
-            let mut config = serde_json::Map::new();
+            let mut config = codex_mode_config(mode);
             let mut rules = rules.clone();
             // A dotted key sets one flag; a `features` object would replace the user's whole table.
             // The flag only offers the blocking tool: without the line Codex still picks the async one.
@@ -1753,12 +1794,12 @@ pub fn prepare(db: &std::sync::Arc<Db>, data_dir: &Path, session: &CodeSession) 
                 }
                 rules.push_str(CODEX_ASK_RULE);
             }
+            // Only with something to say: it replaces the value in the user's own config.toml.
             if !rules.is_empty() {
-                config.insert("developer_instructions".into(), json!(rules));
+                let sep = if prefs.codex_question_forms { " " } else { "\n\n" };
+                config.insert("developer_instructions".into(), json!(format!("{rules}{sep}{CODEX_NO_ASYNC_RULE}")));
             }
-            if !config.is_empty() {
-                env.push(("CODEX_CONFIG".to_owned(), Value::Object(config).to_string()));
-            }
+            env.push(("CODEX_CONFIG".to_owned(), Value::Object(config).to_string()));
         }
         AgentKind::Cursor => {
             env.extend(cursor_preload(data_dir, std::env::var("NODE_OPTIONS").ok()))
@@ -1960,8 +2001,34 @@ fn prepare_grok(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// pb-20261224-27: listing agents in a test names an installed CLI but never starts it, not even for
+    /// `--version`. `git` stands in for one: it is installed, is no fixture, and would print a version.
+    #[test]
+    fn a_test_never_starts_an_installed_agent_to_ask_its_version() {
+        let git = which("git").expect("git is installed").to_string_lossy().into_owned();
+        let kind = AgentKind::Cursor;
+        let info = detect(kind, &AgentPaths::from([(kind.id().to_owned(), git.clone())]));
+        assert!(info.available, "{:?}", info.error);
+        assert_eq!(info.version, None, "the real program was started");
+        crate::test_support::expect_refusal(&git);
+        assert!(crate::test_support::gate_probe(Path::new(&git), &["--version".to_owned()]).is_err());
+
+        // A fixture is still asked.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = crate::test_support::TestDir::new("agent-version", "a");
+            let dir: &Path = dir.as_ref();
+            let fake = dir.join("fake-agent");
+            std::fs::write(&fake, "#!/bin/sh\necho 'fake 1.2.3'\n").unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let info = detect(kind, &AgentPaths::from([(kind.id().to_owned(), fake.to_string_lossy().into_owned())]));
+            assert_eq!(info.version.as_deref(), Some("fake 1.2.3"));
+        }
+    }
 
     /// pb-20261107-32 item 1: restored from staging e8f6b6c (deleted by this PR's earlier
     /// refactor, not rebase noise; `git log e8f6b6c..origin/staging -- agents.rs` is empty).
@@ -2928,7 +2995,16 @@ time.sleep(60)
 
         let l = prepare(&db, &dir, &session).unwrap();
         assert_eq!(env(&l, "INITIAL_AGENT_MODE").as_deref(), Some("read-only"));
-        assert_eq!(env(&l, "CODEX_CONFIG"), None);
+        let config: Value = serde_json::from_str(&env(&l, "CODEX_CONFIG").unwrap()).unwrap();
+        assert_eq!(
+            config,
+            json!({
+                "approval_policy": "on-request",
+                "approvals_reviewer": "user",
+                "sandbox_mode": "read-only",
+            }),
+            "the user's own developer_instructions must survive"
+        );
         assert_eq!(l.approvals.select_mode.as_deref(), Some("read-only"));
         assert_eq!(l.approvals.gaps, codex_gaps_for(Some("default"), false, Some(Path::new(&session.cwd))));
 
@@ -2936,7 +3012,8 @@ time.sleep(60)
         crate::prefs::save(&db, &prefs).unwrap();
         let l = prepare(&db, &dir, &session).unwrap();
         let config: Value = serde_json::from_str(&env(&l, "CODEX_CONFIG").unwrap()).unwrap();
-        assert_eq!(config, json!({ "developer_instructions": "be terse" }));
+        assert_eq!(config["developer_instructions"], format!("be terse\n\n{CODEX_NO_ASYNC_RULE}"));
+        assert_eq!(config["sandbox_mode"], "read-only");
 
         prefs.codex_question_forms = true;
         crate::prefs::save(&db, &prefs).unwrap();
@@ -2945,11 +3022,23 @@ time.sleep(60)
         assert_eq!(
             config,
             json!({
-                "developer_instructions": format!("be terse\n\n{CODEX_ASK_RULE}"),
+                "approval_policy": "on-request",
+                "approvals_reviewer": "user",
+                "sandbox_mode": "read-only",
+                "developer_instructions": format!("be terse\n\n{CODEX_ASK_RULE} {CODEX_NO_ASYNC_RULE}"),
                 "features.default_mode_request_user_input": true,
             })
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_codex_adapter_other_than_the_pin_is_worth_a_warning() {
+        let init = |v: Value| json!({ "agentInfo": { "name": "codex-acp", "version": v } });
+        assert_eq!(codex_version_warning(&init(json!(codex_acp_pin()))), None);
+        let other = codex_version_warning(&init(json!("2.2.2"))).unwrap();
+        assert!(other.contains("2.2.2") && other.contains(codex_acp_pin()), "{other}");
+        assert!(codex_version_warning(&json!({})).unwrap().contains("unknown"));
     }
 
     /// A Codex session is launched from its SAVED approval mode, every time: Approve all => the
@@ -2979,6 +3068,16 @@ time.sleep(60)
             let l = launch();
             assert_eq!(env(&l, "INITIAL_AGENT_MODE").as_deref(), Some(mode), "{approval}");
             assert_eq!(l.approvals.select_mode.as_deref(), Some(mode), "{approval}");
+            // The thread's own defaults say the same as the mode.
+            let config: Value = serde_json::from_str(&env(&l, "CODEX_CONFIG").unwrap()).unwrap();
+            assert_eq!(config["sandbox_mode"], mode, "{approval}");
+            assert_eq!(config["approval_policy"], "on-request", "{approval}");
+            assert_eq!(config["approvals_reviewer"], "user", "{approval}");
+            let writing = mode == "workspace-write";
+            let network = config.get("sandbox_workspace_write.network_access");
+            assert_eq!(network, writing.then_some(&json!(false)), "{approval}");
+            let roots = config.get("sandbox_workspace_write.writable_roots");
+            assert_eq!(roots, writing.then_some(&json!([])), "{approval}");
             assert_eq!(
                 l.approvals.gaps,
                 codex_gaps_for(Some(approval), false, Some(Path::new(&session.cwd))),
@@ -3128,7 +3227,7 @@ time.sleep(60)
     }
 
     /// Seed an active dispatched worker membership + open item for `session`.
-    fn seed_active_worker(dir: &std::path::Path, team_id: &str, session: &str, item: &str, status: &str) {
+    pub(crate) fn seed_active_worker(dir: &std::path::Path, team_id: &str, session: &str, item: &str, status: &str) {
         let conn = rusqlite::Connection::open(dir.join("teams.db")).unwrap();
         conn.execute(
             "INSERT INTO items(team_id, id, title, type, severity, status, plan, created_at, updated_at)
@@ -3286,7 +3385,7 @@ time.sleep(60)
     /// for workspace-write. Prefer `CARGO_TARGET_DIR` (writable in CI/restricted sandboxes) over
     /// a hard-coded home path like `~/…/data`. Nested `git init` under target is fine
     /// for ALLOW (own repo). Temp refuse tests intentionally use `temp_dir` instead.
-    fn f2_non_temp_fixture(id: &str) -> PathBuf {
+    pub(crate) fn f2_non_temp_fixture(id: &str) -> PathBuf {
         let base = std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
@@ -3317,7 +3416,7 @@ time.sleep(60)
         .unwrap();
     }
 
-    fn f2_git_init_commit(dir: &Path, file: &str, contents: &str) {
+    pub(crate) fn f2_git_init_commit(dir: &Path, file: &str, contents: &str) {
         assert!(
             patchbay_agent::proc::git_command()
                 .args(["-c", "init.defaultBranch=main", "init"])
@@ -3349,7 +3448,7 @@ time.sleep(60)
         );
     }
 
-    fn f2_add_worktree(repo: &Path, branch: &str, wt: &Path) {
+    pub(crate) fn f2_add_worktree(repo: &Path, branch: &str, wt: &Path) {
         let wt_s = wt.to_string_lossy().into_owned();
         assert!(
             patchbay_agent::proc::git_command()

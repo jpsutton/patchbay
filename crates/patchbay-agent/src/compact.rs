@@ -106,23 +106,33 @@ fn image_bytes(messages: &[Message]) -> usize {
     messages.iter().flat_map(|m| m.parts.iter()).map(n).sum()
 }
 
-/// When inline images exceed `budget` bytes, replace the oldest with a text note until the rest
-/// fit; the newest stay. Returns how many were replaced. Runs on the stored history, so once it
-/// fires the prefix is stable again and later requests keep the cached prefix (0 = no-op).
-/// Reasoning from the first rewritten message on is dropped with it. A message left empty stays:
+/// When inline images exceed `budget` bytes, replace the oldest with a text note until they fit
+/// within three quarters of the budget. The newest image stays if it fits the full budget.
+/// Returns how many were replaced. Drop prefix-bound thinking from the first rewritten message
+/// on. A message left empty stays:
 /// `turn_start` and rewind points are indexes into the history.
 pub(crate) fn evict_old_images(messages: &mut [Message], budget: usize) -> usize {
     let mut total = image_bytes(messages);
     if total <= budget {
         return 0;
     }
-    fn evict(parts: &mut [Part], total: &mut usize, budget: usize, count: &mut usize) {
+    fn last_image_size(part: &Part) -> Option<usize> {
+        match part {
+            Part::Image { data, .. } => Some(data.len()),
+            Part::ToolResult(r) => r.content.iter().rev().find_map(last_image_size),
+            _ => None,
+        }
+    }
+    let newest = messages.iter().rev().flat_map(|m| m.parts.iter().rev()).find_map(last_image_size);
+    let target = (budget - budget.div_ceil(4)).max(newest.filter(|&size| size <= budget).unwrap_or(0));
+
+    fn evict(parts: &mut [Part], total: &mut usize, target: usize, count: &mut usize) {
         for i in 0..parts.len() {
-            if *total <= budget {
+            if *total <= target {
                 return;
             }
             match &mut parts[i] {
-                Part::ToolResult(r) => evict(&mut r.content, total, budget, count),
+                Part::ToolResult(r) => evict(&mut r.content, total, target, count),
                 Part::Image { data, .. } => {
                     *total -= data.len();
                     *count += 1;
@@ -143,13 +153,24 @@ pub(crate) fn evict_old_images(messages: &mut [Message], budget: usize) -> usize
     let mut count = 0;
     let mut first = None;
     for (i, m) in messages.iter_mut().enumerate() {
-        evict(&mut m.parts, &mut total, budget, &mut count);
+        evict(&mut m.parts, &mut total, target, &mut count);
         if count > 0 {
             first.get_or_insert(i);
         }
     }
     if let Some(i) = first {
-        drop_reasoning(&mut messages[i..]);
+        for m in &mut messages[i..] {
+            m.parts.retain(|part| match part {
+                Part::Reasoning { signature, opaque, .. } => {
+                    signature.is_none()
+                        && !matches!(
+                            opaque.as_ref().and_then(|block| block.get("type")?.as_str()),
+                            Some("thinking" | "redacted_thinking")
+                        )
+                }
+                _ => true,
+            });
+        }
     }
     count
 }
@@ -474,11 +495,37 @@ mod tests {
         assert_eq!(compaction.system[0].cache, patchbay_llm::Cache::Breakpoint);
     }
 
+    async fn read_test_request(sock: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut reader = BufReader::new(sock);
+            let mut headers = String::new();
+            let mut limited = (&mut reader).take(16 * 1024);
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(limited.read_line(&mut headers).await.unwrap(), 0, "incomplete request headers");
+            }
+            let length = headers.lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .expect("request content length");
+            assert!(length <= 64 * 1024, "test request body too large");
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).await.unwrap();
+            headers.push_str(std::str::from_utf8(&body).unwrap());
+            headers
+        })
+        .await
+        .expect("timed out reading test request")
+    }
+
     /// A compaction request meets the same prefix-mismatch 400 as a turn: it is asked again once
     /// with drop_block, so /compact does not leave the session stuck.
     #[tokio::test]
     async fn compaction_retries_a_prefix_mismatch_once() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let sent = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -488,9 +535,8 @@ mod tests {
             let bad = r#"{"type":"error","error":{"type":"invalid_request_error","message":"thinking block is bound to a different conversation"}}"#;
             for (status, body) in [(400, bad), (200, ok)] {
                 let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = vec![0u8; 65536];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                seen.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let request = read_test_request(&mut sock).await;
+                seen.lock().unwrap().push(request);
                 let reply = format!("HTTP/1.1 {status} X\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
                 let _ = sock.write_all(reply.as_bytes()).await;
             }
@@ -613,11 +659,12 @@ mod image_budget_tests {
     #[test]
     fn over_budget_evicts_oldest_keeps_newest_and_fires_once() {
         let mut m = history();
-        assert_eq!(evict_old_images(&mut m, 8), 1);
+        assert_eq!(evict_old_images(&mut m, 8), 2);
         let json = serde_json::to_string(&m).unwrap();
         assert!(json.contains("[earlier image omitted: a.png]"), "{json}");
-        assert_eq!(image_bytes(&m), 8);
-        assert!(!json.contains("omitted: b.png") && !json.contains("omitted: c.png"));
+        assert!(json.contains("[earlier image omitted: b.png]"), "{json}");
+        assert_eq!(image_bytes(&m), 4);
+        assert!(!json.contains("omitted: c.png"));
         let after = json;
         assert_eq!(evict_old_images(&mut m, 8), 0, "second call must be a no-op");
         assert_eq!(serde_json::to_string(&m).unwrap(), after);
@@ -628,5 +675,56 @@ mod image_budget_tests {
         let mut m = history();
         assert_eq!(evict_old_images(&mut m, 4), 2);
         assert_eq!(image_bytes(&m), 4);
+    }
+
+    #[test]
+    fn eviction_drops_only_prefix_bound_thinking() {
+        let signed = Part::Reasoning { text: "thinking".into(), signature: Some("sig".into()), opaque: None };
+        let opaque = |kind| Part::Reasoning {
+            text: String::new(),
+            signature: None,
+            opaque: Some(serde_json::json!({"type": kind})),
+        };
+        let removed = vec![signed, opaque("thinking"), opaque("redacted_thinking")];
+        let kept = vec![
+            Part::Reasoning { text: "keep this".into(), signature: None, opaque: None },
+            opaque("server_tool_use"),
+            opaque("web_search_tool_result"),
+            opaque("reasoning"),
+        ];
+        let before = Message::with_parts(Role::Assistant, removed.clone());
+        let mut m = vec![before.clone()];
+        m.extend(read("old.png", "xxxx"));
+        m[2].parts.extend(removed.clone());
+        m[2].parts.extend(kept.clone());
+        m.push(Message::with_parts(Role::Assistant, removed));
+        m.extend(read("new.png", "xxxx"));
+
+        assert_eq!(evict_old_images(&mut m, 6), 1);
+        assert_eq!(m[0], before);
+        assert_eq!(&m[2].parts[1..], kept.as_slice());
+        assert!(m[3].parts.is_empty());
+        assert_eq!(m.len(), 6);
+    }
+
+    #[test]
+    fn eviction_leaves_room_for_a_small_image() {
+        let mut m = history();
+        evict_old_images(&mut m, 8);
+        m.extend(read("d.png", "xx"));
+        let before = m.clone();
+        assert_eq!(evict_old_images(&mut m, 8), 0);
+        assert_eq!(m, before);
+    }
+
+    #[test]
+    fn eviction_keeps_the_newest_image_above_the_target() {
+        let mut m = read("old.png", "xxxx");
+        m.extend(read("middle.png", "xx"));
+        m.extend(read("new.png", "xxxxxxxxxx"));
+
+        assert_eq!(evict_old_images(&mut m, 12), 2);
+        assert_eq!(image_bytes(&m), 10);
+        assert_eq!(m.last(), read("new.png", "xxxxxxxxxx").last());
     }
 }
