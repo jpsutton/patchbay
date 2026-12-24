@@ -128,6 +128,38 @@ pub fn meaning(c: &str) -> Option<&'static str> {
         .then_some("ChatGPT subscription usage limit reached; try again after it resets")
 }
 
+/// A limit a 429 names that no retry wait outlasts: a used-up quota, a spend limit, a spent plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpentLimit {
+    /// Clears only with payment, credit or a higher limit.
+    Billing,
+    /// An OpenCode limit: it may reset by itself, and then the response says when.
+    OpenCode,
+}
+
+/// OpenAI's codes: `error.code`, and `insufficient_quota` in `error.type` too.
+const OPENAI_SPENT: &[&str] = &[
+    "insufficient_quota", "credit_balance_exhausted", "organization_spend_limit_exceeded", "project_spend_limit_exceeded",
+    "api_key_spend_limit_exceeded", "organization_usage_limit_exceeded",
+];
+/// OpenCode's `error.type`.
+const OPENCODE_SPENT: &[&str] = &["FreeUsageLimitError", "GoUsageLimitError", "BudgetLimitError", "FreeLimitGoActiveError"];
+/// Anthropic's `error.details.error_code`; its `error.type` is the ordinary `rate_limit_error`.
+const ANTHROPIC_SPENT: &str = "enforced_spend_limit_reached";
+
+/// The spent limit the body of a 429 names in its own code or type field, by exact equality. The
+/// message is never read. The names are not in [`KNOWN`]: matching one does not make it shown.
+pub(crate) fn spent_limit(body: &str) -> Option<SpentLimit> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let e = v.get("error").filter(|e| e.is_object()).unwrap_or(&v);
+    let named = |list: &[&str]| ["code", "type"].iter().filter_map(|k| e.get(k)?.as_str()).any(|s| list.contains(&s));
+    if named(OPENAI_SPENT) || e.pointer("/details/error_code").and_then(Value::as_str) == Some(ANTHROPIC_SPENT) {
+        Some(SpentLimit::Billing)
+    } else {
+        named(OPENCODE_SPENT).then_some(SpentLimit::OpenCode)
+    }
+}
+
 /// The code, type and status an error object (or a whole response body) names.
 fn known(v: &Value) -> Vec<String> {
     let e = v.get("error").filter(|e| e.is_object()).unwrap_or(v);
