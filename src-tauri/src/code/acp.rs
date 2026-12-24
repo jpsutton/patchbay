@@ -2881,21 +2881,21 @@ async fn run(
     let mut startup_commands = VecDeque::new();
     let init = match wait_during_startup(conn.initialize(init), &mut child, &mut rx, &mut startup_commands).await {
         StartupResult::Ready(Err(e)) => {
-            reject_startup_queue(&mut startup_commands, "the agent failed during startup");
+            end_commands(&mut rx, &mut startup_commands, "the agent failed during startup");
             let msg = format!("initialize failed: {e}");
             // Only a transport loss (surfaced as Internal error) can mean the child died.
             if i32::from(e.code) != -32603 { return Err(anyhow!(msg)); }
             return Err(startup_failed(msg, &mut child, &stderr_tail).await);
         }
         StartupResult::Ready(Ok(r)) => r,
-        StartupResult::Exited(status) => { reject_startup_queue(&mut startup_commands, "the agent exited during startup"); return Err(exited(status, &stderr_tail)); }
+        StartupResult::Exited(status) => { end_commands(&mut rx, &mut startup_commands, "the agent exited during startup"); return Err(exited(status, &stderr_tail)); }
         StartupResult::Stopped => {
-            reject_startup_queue(&mut startup_commands, "the agent stopped during startup");
+            end_commands(&mut rx, &mut startup_commands, "the agent stopped during startup");
             close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?;
             return Ok(());
         }
         StartupResult::QueueFull => {
-            reject_startup_queue(&mut startup_commands, "the agent startup command queue is full");
+            end_commands(&mut rx, &mut startup_commands, "the agent startup command queue is full");
             close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?;
             anyhow::bail!("the agent startup command queue is full")
         }
@@ -2945,14 +2945,14 @@ async fn run(
         ), &mut child, &mut rx, &mut startup_commands).await;
         let opened = match opened {
             StartupResult::Ready(opened) => opened,
-            StartupResult::Exited(status) => { reject_startup_queue(&mut startup_commands, "the agent exited during startup"); return Err(exited(status, &stderr_tail)); }
+            StartupResult::Exited(status) => { end_commands(&mut rx, &mut startup_commands, "the agent exited during startup"); return Err(exited(status, &stderr_tail)); }
             StartupResult::Stopped => {
-                reject_startup_queue(&mut startup_commands, "the agent stopped during startup");
+                end_commands(&mut rx, &mut startup_commands, "the agent stopped during startup");
                 close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?;
                 return Ok(());
             }
             StartupResult::QueueFull => {
-                reject_startup_queue(&mut startup_commands, "the agent startup command queue is full");
+                end_commands(&mut rx, &mut startup_commands, "the agent startup command queue is full");
                 close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?;
                 anyhow::bail!("the agent startup command queue is full")
             }
@@ -2965,6 +2965,7 @@ async fn run(
                 break opened;
             }
             Err(OpenError::Other(e)) => {
+                end_commands(&mut rx, &mut startup_commands, "the agent failed during startup");
                 if let Some(reply) = signing_in.take() {
                     let _ = reply.send(Err(anyhow!("{e:#}")));
                 }
@@ -2974,6 +2975,7 @@ async fn run(
         };
         let message = auth_message(&e, &init_v, login_hint, false);
         if auth_methods.is_empty() {
+            end_commands(&mut rx, &mut startup_commands, "the agent failed during startup");
             return Err(anyhow!(message));
         }
         if let Some(reply) = signing_in.take() {
@@ -2981,7 +2983,11 @@ async fn run(
             let _ = reply.send(Err(anyhow!(message.clone())));
         }
         emit(&sink, &csid, CodeEvent::AuthRequired { message, methods: auth_methods.clone() });
-        match wait_for_sign_in(&conn, &mut rx, &mut child, &stderr_tail, &login_command, approvals.follows_approval).await? {
+        let signed_in = wait_for_sign_in(&conn, &mut rx, &mut child, &stderr_tail, &login_command, approvals.follows_approval).await;
+        if !matches!(signed_in, Ok(Some(_))) {
+            end_commands(&mut rx, &mut startup_commands, "the agent ended before it was signed in");
+        }
+        match signed_in? {
             Some(reply) => signing_in = Some(reply),
             None => {
                 if let Err(e) = close(io_task, conn, &mut child, true).await {
@@ -3006,9 +3012,9 @@ async fn run(
     }) {
         let result = wait_during_startup(set_model(&conn, &session_id, &cfg.ids(), &want), &mut child, &mut rx, &mut startup_commands).await;
         match result {
-            StartupResult::Stopped => { reject_startup_queue(&mut startup_commands, "the agent stopped during startup"); close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?; return Ok(()); }
-            StartupResult::QueueFull => { reject_startup_queue(&mut startup_commands, "the agent startup command queue is full"); close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?; anyhow::bail!("the agent startup command queue is full"); }
-            StartupResult::Exited(status) => { reject_startup_queue(&mut startup_commands, "the agent exited during startup"); return Err(exited(status, &stderr_tail)); }
+            StartupResult::Stopped => { end_commands(&mut rx, &mut startup_commands, "the agent stopped during startup"); close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?; return Ok(()); }
+            StartupResult::QueueFull => { end_commands(&mut rx, &mut startup_commands, "the agent startup command queue is full"); close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?; anyhow::bail!("the agent startup command queue is full"); }
+            StartupResult::Exited(status) => { end_commands(&mut rx, &mut startup_commands, "the agent exited during startup"); return Err(exited(status, &stderr_tail)); }
             StartupResult::Ready(Ok(Some(updated))) => cfg = merge_config(cfg, updated),
             StartupResult::Ready(Ok(None)) => cfg.models["currentModelId"] = json!(want),
             StartupResult::Ready(Err(e)) => tracing::warn!("could not restore model {want}: {e:#}"),
@@ -3035,14 +3041,14 @@ async fn run(
     }) {
         let result = wait_during_startup(set_mode(&conn, &session_id, &cfg.ids(), want), &mut child, &mut rx, &mut startup_commands).await;
         match result {
-            StartupResult::Stopped => { reject_startup_queue(&mut startup_commands, "the agent stopped during startup"); close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?; return Ok(()); }
-            StartupResult::QueueFull => { reject_startup_queue(&mut startup_commands, "the agent startup command queue is full"); close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?; anyhow::bail!("the agent startup command queue is full"); }
-            StartupResult::Exited(status) => { reject_startup_queue(&mut startup_commands, "the agent exited during startup"); return Err(exited(status, &stderr_tail)); }
+            StartupResult::Stopped => { end_commands(&mut rx, &mut startup_commands, "the agent stopped during startup"); close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?; return Ok(()); }
+            StartupResult::QueueFull => { end_commands(&mut rx, &mut startup_commands, "the agent startup command queue is full"); close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?; anyhow::bail!("the agent startup command queue is full"); }
+            StartupResult::Exited(status) => { end_commands(&mut rx, &mut startup_commands, "the agent exited during startup"); return Err(exited(status, &stderr_tail)); }
             StartupResult::Ready(Ok(Some(updated))) => cfg = merge_config(cfg, updated),
             StartupResult::Ready(Ok(None)) => cfg.modes["currentModeId"] = json!(want),
             // It would run in a mode the approval mode doesn't allow.
             StartupResult::Ready(Err(e)) if mode_required => {
-                reject_startup_queue(&mut startup_commands, "the agent failed during startup");
+                end_commands(&mut rx, &mut startup_commands, "the agent failed during startup");
                 close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?;
                 let advice = if offers(&cfg, want) || !approvals.follows_approval { String::new() } else { format!(". {NOT_OFFERED}") };
                 anyhow::bail!("the agent did not take the mode this session's approval mode needs ({want}): {e:#}{advice}");
@@ -3061,7 +3067,7 @@ async fn run(
         let message = format!(
             "The agent did not switch to its \"{want}\" mode, which this session's approval mode needs ({state}). {advice}"
         );
-        reject_startup_queue(&mut startup_commands, &message);
+        end_commands(&mut rx, &mut startup_commands, &message);
         close_at_startup(io_task, conn, &mut child, &group_stop_failed).await.context(message.clone())?;
         anyhow::bail!(message);
     }
@@ -3078,7 +3084,7 @@ async fn run(
         None => Some("The agent didn't say which mode it is in, so the session wasn't started. Try again.".to_owned()),
     };
     if let Some(message) = refused {
-        reject_startup_queue(&mut startup_commands, "the agent could not be put in the mode that asks");
+        end_commands(&mut rx, &mut startup_commands, "the agent could not be put in the mode that asks");
         close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?;
         anyhow::bail!(message);
     }
@@ -3218,6 +3224,7 @@ async fn run(
             // instead of cancelling one that is already over.
             biased;
             status = child.wait() => {
+                end_commands(&mut rx, &mut startup_commands, "the agent crashed");
                 drop_queue(&turns, &mut queue, "the agent crashed");
                 return Err(exited(status, &stderr_tail));
             }
@@ -3554,7 +3561,13 @@ async fn run(
                         }
                         let mut silent = false;
                         let change = async {
-                            let change = set_mode(&conn, &session_id, &ids, &mode_id);
+                            let change = async {
+                                match set_mode(&conn, &session_id, &ids, &mode_id).await {
+                                    // Not an answer: the wait around this sees the agent's exit, or the limit ends it.
+                                    Err(e) if matches!(e.downcast_ref(), Some(ChangeError::Disconnected(_))) => std::future::pending().await,
+                                    r => r,
+                                }
+                            };
                             let limit = if left.is_none() { MODE_WAIT } else { PUT_BACK_WAIT };
                             let updated = tokio::time::timeout(limit, change).await.map_err(|_| {
                                 silent = true;
@@ -3565,7 +3578,7 @@ async fn run(
                                 Some(why) if follows || left.is_some() || unnamed => {
                                     // It may be in a looser mode than the one applied last.
                                     applied = None;
-                                    Err(anyhow!(why))
+                                    Err(if unnamed { anyhow!(why) } else { ChangeError::Refused(why).into() })
                                 }
                                 _ => Ok(updated),
                             }
@@ -3584,33 +3597,30 @@ async fn run(
                         let r = match wait_with_commands(change, &mut child, &mut rx, &mut startup_commands, on_command).await {
                             StartupResult::Ready(r) => r,
                             StartupResult::Exited(status) => {
+                                end_commands(&mut rx, &mut startup_commands, "the agent crashed");
+                                let _ = reply.send(Err(anyhow!("the agent crashed")));
                                 drop_queue(&turns, &mut queue, "the agent crashed");
                                 return Err(exited(status, &stderr_tail));
                             }
                             stopped @ (StartupResult::Stopped | StartupResult::QueueFull) => {
-                                // Closed before the answer: whoever waits for it must find the agent ending.
-                                rx.close();
+                                end_commands(&mut rx, &mut startup_commands, "the agent was stopped");
                                 if matches!(stopped, StartupResult::QueueFull) {
                                     let message = "Patchbay stopped the agent: too many commands were waiting for it to answer a mode change.";
                                     emit(&sink, &csid, CodeEvent::Error { message: message.into() });
                                 }
                                 let _ = reply.send(Err(anyhow!("the agent was stopped")));
-                                reject_startup_queue(&mut startup_commands, "the agent was stopped");
                                 drop_queue(&turns, &mut queue, "the agent was stopped");
                                 graceful = false;
                                 break;
                             }
                         };
-                        // Whether it took the mode can't be known, so it may not go on. Closed before the
-                        // answer: whoever waits for it must find the agent ending, not one that refused
-                        // and stays in the mode it had.
+                        // Whether it took the mode can't be known, so it may not go on.
                         if silent && left.is_none() {
-                            rx.close();
+                            end_commands(&mut rx, &mut startup_commands, "the agent was stopped");
                             let secs = MODE_WAIT.as_secs();
                             let message = format!("Patchbay stopped the agent: it did not answer a change to its \"{mode_id}\" mode within {secs} seconds.");
                             emit(&sink, &csid, CodeEvent::Error { message });
                             let _ = reply.send(r.map(|_| false));
-                            reject_startup_queue(&mut startup_commands, "the agent was stopped");
                             drop_queue(&turns, &mut queue, "the agent was stopped");
                             graceful = false;
                             break;
@@ -3646,8 +3656,8 @@ async fn run(
                                     Some(was) => format!("it switched to its \"{was}\" mode and could not be switched back"),
                                     None => "it did not take the mode this session's approval mode needs".to_owned(),
                                 };
+                                end_commands(&mut rx, &mut startup_commands, "the agent was stopped");
                                 emit(&sink, &csid, CodeEvent::Error { message: format!("Patchbay stopped the agent: {why}: {e:#}") });
-                                reject_startup_queue(&mut startup_commands, "the agent was stopped");
                                 drop_queue(&turns, &mut queue, "the agent was stopped");
                                 graceful = left.is_none();
                                 break;
@@ -3795,6 +3805,13 @@ where
     }
 }
 
+/// The agent is ending: refuse what is buffered for it. The channel is closed first, so whoever gets
+/// one of these answers finds the agent ending (`CodeManager::is_running`), not one that goes on.
+fn end_commands(rx: &mut mpsc::UnboundedReceiver<AgentCmd>, queued: &mut VecDeque<AgentCmd>, reason: &str) {
+    rx.close();
+    reject_startup_queue(queued, reason);
+}
+
 fn reject_startup_queue(queue: &mut VecDeque<AgentCmd>, reason: &str) {
     while let Some(command) = queue.pop_front() { reject_startup_command(command, reason); }
 }
@@ -3816,14 +3833,10 @@ fn reject_startup_command(command: AgentCmd, reason: &str) {
     }
 }
 
+/// `false`: that is one too many. It is in the queue, unanswered, for the caller to refuse.
 fn buffer_startup_command(queue: &mut VecDeque<AgentCmd>, command: AgentCmd) -> bool {
-    if queue.len() >= STARTUP_COMMAND_QUEUE_LIMIT {
-        reject_startup_command(command, "the agent startup command queue is full");
-        false
-    } else {
-        queue.push_back(command);
-        true
-    }
+    queue.push_back(command);
+    queue.len() <= STARTUP_COMMAND_QUEUE_LIMIT
 }
 
 async fn next_startup_or_command(
@@ -3864,7 +3877,13 @@ fn drain_startup_commands(
                 reject_startup_queue(queued, "the agent stopped during startup");
                 return StartupDrain::Shutdown;
             }
-            Ok(command) => { let _ = buffer_startup_command(queued, command); }
+            Ok(command) => {
+                if !buffer_startup_command(queued, command)
+                    && let Some(command) = queued.pop_back()
+                {
+                    reject_startup_command(command, "the agent startup command queue is full");
+                }
+            }
             Err(mpsc::error::TryRecvError::Empty) => return StartupDrain::Ready,
             Err(mpsc::error::TryRecvError::Disconnected) => {
                 reject_startup_queue(queued, "the agent stopped during startup");
@@ -4458,6 +4477,34 @@ async fn set_model(
     Ok(None)
 }
 
+/// Why a change didn't go through, where that is known.
+#[derive(Debug)]
+pub enum ChangeError {
+    /// The agent itself answered no, or that it is in another mode: it goes on as it was.
+    Refused(String),
+    /// The connection ended without an answer.
+    Disconnected(String),
+}
+
+impl std::fmt::Display for ChangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Refused(why) | Self::Disconnected(why)) = self;
+        f.write_str(why)
+    }
+}
+
+impl std::error::Error for ChangeError {}
+
+/// The ACP client reports its own failures as errors too, told apart by their `data`.
+fn change_error(e: acp::Error) -> anyhow::Error {
+    let why = e.to_string();
+    match e.data.as_ref().and_then(Value::as_str) {
+        Some("server shut down unexpectedly" | "connection closed before request could be sent") => ChangeError::Disconnected(why).into(),
+        Some("failed to deserialize response") => anyhow!(why),
+        _ => ChangeError::Refused(why).into(),
+    }
+}
+
 /// Select a mode through the config option when the agent has one, else `session/set_mode`.
 /// Returns the agent's full option list when it sent one back.
 async fn set_mode(
@@ -4470,7 +4517,7 @@ async fn set_mode(
         return set_config_option(conn, session_id, config_id, mode_id).await.map(Some);
     }
     let req: acp::SetSessionModeRequest = from_json(json!({ "sessionId": session_id, "modeId": mode_id }))?;
-    conn.set_session_mode(req).await.map_err(|e| anyhow!("{e}"))?;
+    conn.set_session_mode(req).await.map_err(change_error)?;
     Ok(None)
 }
 
@@ -4485,7 +4532,7 @@ async fn set_config_option(
     let resp = conn
         .set_session_config_option(req)
         .await
-        .map_err(|e| anyhow!("{e}"))?;
+        .map_err(change_error)?;
     Ok(serde_json::to_value(&resp).unwrap_or_default()["configOptions"].clone())
 }
 
@@ -4645,7 +4692,7 @@ async fn open_session(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         CodexPrompt,
         AgentCmd, AuthChoice, CodeEvent, ConfigIds, Delivery, Envelope, RewindPoint, SessionConfig, SpawnSpec, Steer,
@@ -4905,7 +4952,8 @@ mod tests {
     /// changes, `--ignore-put-back` never answers them, and `--deny-put-back` answers with that mode.
     /// `loosen-twice` reports that switch in two updates.
     ///
-    /// `--mode-after-cancel` answers `session/set_mode` only once `session/cancel` arrives.
+    /// `--mode-after-cancel` answers `session/set_mode` only once `session/cancel` arrives, and
+    /// `--die-on-cancel` exits then.
     ///
     /// `--can-load` resumes a session instead of starting a new one.
     const FAKE_AGENT: &str = r#"
@@ -4959,6 +5007,8 @@ def text_of(p):
 for line in sys.stdin:
     m = json.loads(line)
     if m.get("method") == "session/cancel":
+        if "--die-on-cancel" in sys.argv:
+            os._exit(7)
         if "--slow-cancel" in sys.argv or "--late-cancel" in sys.argv:
             say("cancel")
             threading.Timer(1.0 if "--late-cancel" in sys.argv else 0.3, finish, ["cancelled"]).start()
@@ -5179,7 +5229,7 @@ for line in sys.stdin:
 
     type Events = Arc<Mutex<Vec<CodeEvent>>>;
 
-    type Fake = (Events, tokio::sync::mpsc::UnboundedSender<AgentCmd>, std::thread::JoinHandle<()>);
+    pub(crate) type Fake = (Events, tokio::sync::mpsc::UnboundedSender<AgentCmd>, std::thread::JoinHandle<()>);
 
     /// Start `FAKE_AGENT` under Patchbay's ACP client, or `None` without a Python to run it.
     fn spawn_fake_agent(dir: &std::path::Path) -> Option<Fake> {
@@ -5216,16 +5266,16 @@ for line in sys.stdin:
     fn spawn_fake_codex(dir: &std::path::Path, flags: &[&str], saved: &str) -> (Fake, Saved) {
         let mode: Saved = Arc::new(Mutex::new(Some(saved.to_owned())));
         let read = mode.clone();
+        (spawn_fake_codex_reading(dir, flags, saved, Arc::new(move || read.lock().unwrap().clone())), mode)
+    }
+
+    /// `spawn_fake_codex` whose saved approval mode is read with `now`.
+    pub(crate) fn spawn_fake_codex_reading(dir: &std::path::Path, flags: &[&str], launched: &str, now: crate::code::acp::PermissionModeNow) -> Fake {
         let mut all = vec!["--codex-modes", "--no-methods"];
         all.extend(flags);
-        let approvals = ApprovalSetup::for_session(crate::code::agents::AgentKind::Codex, saved, false, None);
-        let fake = spawn_fake_agent_run(
-            dir, &all, "", Default::default(), approvals,
-            Arc::new(move || read.lock().unwrap().clone()),
-            Arc::new(|| false), Default::default(),
-        )
-        .expect("Python is required for the fake ACP child test");
-        (fake, mode)
+        let approvals = ApprovalSetup::for_session(crate::code::agents::AgentKind::Codex, launched, false, None);
+        spawn_fake_agent_run(dir, &all, "", Default::default(), approvals, now, Arc::new(|| false), Default::default())
+            .expect("Python is required for the fake ACP child test")
     }
 
     fn modes_asked(dir: &std::path::Path) -> Vec<String> {
@@ -5386,6 +5436,92 @@ for line in sys.stdin:
         join_within(thread);
         let (errors, _) = errors_and_notices(&events);
         assert!(errors.iter().any(|m| m.contains("too many commands were waiting")), "{errors:?}");
+    }
+
+    /// The answer to a buffered command comes only once the agent is known to be ending.
+    fn refused_by_an_ending_agent(tx: &mpsc::UnboundedSender<AgentCmd>, asked: oneshot::Receiver<anyhow::Result<bool>>) {
+        let e = answer_to(asked).unwrap_err();
+        assert!(tx.is_closed(), "the answer came before the agent was ending: {e:#}");
+        assert!(!matches!(e.downcast_ref(), Some(super::ChangeError::Refused(_))), "the agent refused nothing: {e:#}");
+    }
+
+    /// The agent can't be put back in its mode while a lower one waits to be applied.
+    #[test]
+    fn a_change_buffered_behind_a_failed_put_back_finds_the_agent_ending() {
+        let dir = crate::test_support::TestDir::new("pb", "acp-end-put-back");
+        let ((events, tx, thread), saved) = spawn_fake_codex(&dir, &["--mode-after-cancel"], "always-approve");
+        ready(&events);
+        send_prompt(&tx, "loosen");
+        wait_for(&events, "the put-back", |_| dir.join("mode-asked").exists());
+        *saved.lock().unwrap() = Some("default".into());
+        refused_by_an_ending_agent(&tx, ask_mode(&tx, "read-only"));
+        join_within(thread);
+        let (errors, _) = errors_and_notices(&events);
+        assert!(errors.iter().any(|m| m.contains("could not be switched back")), "{errors:?}");
+    }
+
+    /// The agent exits during a mode change with another one waiting. Neither is taken for a refusal.
+    #[test]
+    fn a_crash_ends_the_agent_before_the_waiting_changes_are_answered() {
+        let dir = crate::test_support::TestDir::new("pb", "acp-end-crash");
+        let ((events, tx, thread), saved) = spawn_fake_codex(&dir, &["--mode-after-cancel", "--die-on-cancel"], "always-approve");
+        ready(&events);
+        *saved.lock().unwrap() = Some("default".into());
+        let first = ask_held_mode(&dir, &tx, &events);
+        let waiting = ask_mode(&tx, "read-only");
+        tx.send(AgentCmd::Cancel).unwrap();
+        refused_by_an_ending_agent(&tx, waiting);
+        refused_by_an_ending_agent(&tx, first);
+        join_within(thread);
+    }
+
+    /// The command that is one too many is answered like the ones before it.
+    #[test]
+    fn a_full_queue_ends_the_agent_before_the_last_command_is_answered() {
+        let dir = crate::test_support::TestDir::new("pb", "acp-end-full");
+        let ((events, tx, thread), saved) = spawn_fake_codex(&dir, &["--mode-after-cancel"], "always-approve");
+        ready(&events);
+        *saved.lock().unwrap() = Some("default".into());
+        let first = ask_held_mode(&dir, &tx, &events);
+        for _ in 0..super::STARTUP_COMMAND_QUEUE_LIMIT {
+            tx.send(AgentCmd::KillShell { shell_id: "none".into() }).unwrap();
+        }
+        refused_by_an_ending_agent(&tx, ask_mode(&tx, "read-only"));
+        refused_by_an_ending_agent(&tx, first);
+        join_within(thread);
+    }
+
+    /// The same while the agent starts: it fails to, or too many commands wait for it.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_start_ends_the_agent_before_the_waiting_changes_are_answered() {
+        for (flags, before) in [
+            (&["--refuse-modes"][..], 0),
+            (&["--die-in-init"][..], 0),
+            (&["--startup-init-hang"][..], super::STARTUP_COMMAND_QUEUE_LIMIT),
+        ] {
+            let dir = crate::test_support::TestDir::new("pb", "acp-end-start");
+            let ((_events, tx, thread), _saved) = spawn_fake_codex(&dir, flags, "default");
+            for _ in 0..before {
+                tx.send(AgentCmd::KillShell { shell_id: "none".into() }).unwrap();
+            }
+            refused_by_an_ending_agent(&tx, ask_mode(&tx, "read-only"));
+            join_within(thread);
+        }
+    }
+
+    /// A change that waits while the user is asked to sign in, and the agent is stopped instead.
+    #[test]
+    fn a_stop_before_the_sign_in_ends_the_agent_before_the_waiting_change_is_answered() {
+        let dir = crate::test_support::TestDir::new("pb", "acp-end-sign-in");
+        let approvals = ApprovalSetup::for_session(crate::code::agents::AgentKind::Codex, "default", false, None);
+        let (events, tx, thread) =
+            spawn_fake_agent_full(&dir, &["--codex-modes"], "", Default::default(), approvals).expect("Python is required for the fake ACP child test");
+        let waiting = ask_mode(&tx, "read-only");
+        wait_for(&events, "the sign-in", |evs| auth_events(evs) == 1);
+        tx.send(AgentCmd::Shutdown).unwrap();
+        refused_by_an_ending_agent(&tx, waiting);
+        join_within(thread);
     }
 
     fn spawn_fake_agent_run(
@@ -5624,9 +5760,23 @@ for line in sys.stdin:
             force: false,
             reply: Some(reply),
         };
-        assert!(!super::buffer_startup_command(&mut queued, overflow));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(overflow).unwrap();
+        assert_eq!(drain_startup_commands(&mut rx, &mut queued), StartupDrain::Ready);
         assert!(reply_rx.blocking_recv().unwrap().unwrap_err().to_string().contains("queue is full"));
         assert_eq!(queued.len(), super::STARTUP_COMMAND_QUEUE_LIMIT);
+    }
+
+    /// One command too many is left for the caller, which first closes the channel when the agent ends.
+    #[test]
+    fn a_command_too_many_is_not_answered_while_it_is_buffered() {
+        let mut queued: VecDeque<_> = (0..super::STARTUP_COMMAND_QUEUE_LIMIT).map(|_| AgentCmd::prompt("buffered")).collect();
+        let (reply, mut asked) = oneshot::channel();
+        assert!(!super::buffer_startup_command(&mut queued, AgentCmd::SetMode { mode_id: "read-only".into(), left: None, reply }));
+        assert!(matches!(asked.try_recv(), Err(oneshot::error::TryRecvError::Empty)), "answered before the channel is closed");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        super::end_commands(&mut rx, &mut queued, "the agent was stopped");
+        refused_by_an_ending_agent(&tx, asked);
     }
 
     #[cfg(unix)]

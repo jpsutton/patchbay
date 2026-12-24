@@ -151,6 +151,13 @@ impl CodeManager {
         rx
     }
 
+    /// Tests: run the session on this agent loop.
+    #[cfg(test)]
+    pub(crate) fn attach_test_loop(&self, id: &str, tx: mpsc::UnboundedSender<AgentCmd>, thread: std::thread::JoinHandle<()>) {
+        let agent = Agent { tx, thread, ..Self::test_agent().0 };
+        self.agents.lock().unwrap().insert(id.to_owned(), agent);
+    }
+
     #[cfg(test)]
     fn test_agent() -> (Agent, mpsc::UnboundedReceiver<AgentCmd>) {
         let (tx, rx) = mpsc::unbounded_channel();

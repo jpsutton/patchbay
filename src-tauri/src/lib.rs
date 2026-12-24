@@ -3662,6 +3662,31 @@ pub(crate) async fn send_agent_message(
     target_session_id: &str,
     message: &str,
 ) -> anyhow::Result<serde_json::Value> {
+    send_agent_message_as(state, from_node, source_session_id, target_session_id, message, None).await
+}
+
+/// The title of the session a message comes from, once it may send one. `own`: the title of a session of
+/// this computer whose dropped queue Patchbay itself reports, even when it is archived, deleted or moved.
+fn source_title(state: &AppState, from_node: &str, id: &str, own: Option<&str>) -> anyhow::Result<String> {
+    if let Some(title) = own {
+        return Ok(title.to_owned());
+    }
+    let source = state.db.get_code_session(id)?.ok_or_else(|| anyhow::anyhow!("source Code session was not found"))?;
+    if source.host_node.as_deref() != Some(from_node) || source.archived_at.is_some() {
+        anyhow::bail!("source session is not hosted by the sending mesh member");
+    }
+    Ok(source.title)
+}
+
+/// `send_agent_message`; `own`: see `source_title`.
+async fn send_agent_message_as(
+    state: &AppState,
+    from_node: &str,
+    source_session_id: &str,
+    target_session_id: &str,
+    message: &str,
+    own: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
     let message = message.trim();
     if message.is_empty() {
         anyhow::bail!("message cannot be empty");
@@ -3672,13 +3697,7 @@ pub(crate) async fn send_agent_message(
     if source_session_id == target_session_id {
         anyhow::bail!("a session cannot message itself");
     }
-    let source = state
-        .db
-        .get_code_session(source_session_id)?
-        .ok_or_else(|| anyhow::anyhow!("source Code session was not found"))?;
-    if source.host_node.as_deref() != Some(from_node) || source.archived_at.is_some() {
-        anyhow::bail!("source session is not hosted by the sending mesh member");
-    }
+    source_title(state, from_node, source_session_id, own)?;
     // Whoever sends it, the text can't pose as Patchbay's own tags (teams/dispatch.rs).
     let message = &teams::strip_forged_tags(message);
     let target = state
@@ -3706,7 +3725,7 @@ pub(crate) async fn send_agent_message(
             )
             .await?);
     }
-    deliver_agent_message_local(state, from_node, source_session_id, target_session_id, message).await
+    deliver_agent_message_as(state, from_node, source_session_id, target_session_id, message, own).await
 }
 
 async fn deliver_agent_message_local(
@@ -3716,19 +3735,25 @@ async fn deliver_agent_message_local(
     target_session_id: &str,
     message: &str,
 ) -> anyhow::Result<serde_json::Value> {
+    deliver_agent_message_as(state, from_node, source_session_id, target_session_id, message, None).await
+}
+
+/// `deliver_agent_message_local`; `own`: see `source_title`.
+async fn deliver_agent_message_as(
+    state: &AppState,
+    from_node: &str,
+    source_session_id: &str,
+    target_session_id: &str,
+    message: &str,
+    own: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
     // pb-20261107-30 (advisor condition 2): once the quit guard is set, deliveries TO a
     // session being stopped are REFUSED and the sender is told so — a woken sender replying
     // into the shutdown must not start work that extends it.
     if state.shutting_down.load(std::sync::atomic::Ordering::Relaxed) {
         anyhow::bail!("the target session is closing; send again after Patchbay reopens it");
     }
-    let source = state
-        .db
-        .get_code_session(source_session_id)?
-        .ok_or_else(|| anyhow::anyhow!("source Code session was not found"))?;
-    if source.host_node.as_deref() != Some(from_node) || source.archived_at.is_some() {
-        anyhow::bail!("source session is not hosted by the sending mesh member");
-    }
+    let title = source_title(state, from_node, source_session_id, own)?;
     let target = state
         .db
         .get_code_session(target_session_id)?
@@ -3783,7 +3808,7 @@ async fn deliver_agent_message_local(
     }
     let source_node = state.mesh.member_name(from_node);
     let text = agent_messaging::peer_prompt_text(
-        &teams::strip_forged_tags(&source.title),
+        &teams::strip_forged_tags(&title),
         source_session_id,
         &source_node,
         from_node,
@@ -4358,7 +4383,8 @@ async fn tell_senders_of_dropped(
             m.message_id, target_title, target_id, reason
         );
         // from_node is THIS node (the queue's host runs the notice); the target may be remote.
-        let sent = send_agent_message(state, state.mesh.node_id(), target_id, session, &text).await;
+        // By now the session may be archived, deleted or moved: its senders are told all the same.
+        let sent = send_agent_message_as(state, state.mesh.node_id(), target_id, session, &text, Some(&target_title)).await;
         mark_notice_sent(&state.turn_notices, &sent);
         note_notice_failure(state, session, target_id, sent);
     }
@@ -4857,8 +4883,9 @@ const CREATED_MODE_BOUND: std::time::Duration = std::time::Duration::from_secs(1
 const OWN_MODE_BOUND: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 3 } else { 30 });
 
 /// Bring the session's own agent in line with the mode `change` saved. A Codex that refuses keeps
-/// running in the mode it had, which is put back unless something else wrote the mode meanwhile; one
-/// that doesn't answer is stopped. Any other agent is treated as a created session's is.
+/// running in the mode it had, which is put back unless something else wrote the mode meanwhile. Only
+/// the agent's own refusal does that (`ChangeError::Refused`): after any other error the saved mode
+/// stands. One that doesn't answer is stopped. Any other agent is treated as a created session's is.
 async fn follow_own_mode(state: &AppState, id: &str, change: &db::ModeChange) -> anyhow::Result<()> {
     let settle = |ids: Vec<String>| restrain_created(state, id, ids, CREATED_MODE_BOUND);
     let codex = state.db.get_code_session(id)?.is_some_and(|s| s.agent == code::agents::AgentKind::Codex.id());
@@ -4872,9 +4899,9 @@ async fn follow_own_mode(state: &AppState, id: &str, change: &db::ModeChange) ->
             }
             return Ok(());
         }
-        // It ended: its next start reads the saved mode.
-        Ok(Err(_)) if !state.code.is_running(id) => return settle(vec![id.to_owned()]).await,
-        Ok(Err(e)) => e,
+        Ok(Err(e)) if state.code.is_running(id) && matches!(e.downcast_ref(), Some(code::acp::ChangeError::Refused(_))) => e,
+        // It ended, and its next start reads the saved mode; or it is asked once more, else stopped.
+        Ok(Err(_)) => return settle(vec![id.to_owned()]).await,
         // Whether it took the mode can't be known, so neither mode can be claimed for it.
         Err(_) => {
             let why = format!("the agent did not answer within {} s", OWN_MODE_BOUND.as_secs());
