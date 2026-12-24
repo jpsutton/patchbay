@@ -743,7 +743,7 @@ impl CodeManager {
     /// `true`: see `AgentCmd::SetMode`.
     pub async fn set_mode(&self, code_session_id: &str, mode_id: String) -> Result<bool> {
         let (reply, rx) = oneshot::channel();
-        self.send(code_session_id, AgentCmd::SetMode { mode_id, reply })?;
+        self.send(code_session_id, AgentCmd::SetMode { mode_id, left: None, reply })?;
         rx.await.map_err(|_| anyhow!("agent stopped"))?
     }
 
