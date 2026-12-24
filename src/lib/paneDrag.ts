@@ -29,6 +29,8 @@ export interface PaneDrag {
   x: number;
   y: number;
   target: PaneDragTarget | null;
+  /** Can't be dropped anywhere: `label` says why. */
+  blocked?: boolean;
 }
 
 /** The drag in progress, for the overlay and the label that follows the pointer. */
@@ -161,6 +163,7 @@ interface Spec {
   label: string;
   targetAt: (x: number, y: number) => PaneDragTarget | null;
   drop: (target: PaneDragTarget) => void;
+  blocked?: boolean;
 }
 
 /** The press captured at pointerdown. A touch drag is armed by a still hold, so `track` starts
@@ -234,6 +237,7 @@ function track(press: Press, spec: Spec, touch = false) {
     const target = usePaneDrag.getState().drag?.target ?? null;
     usePaneDrag.setState({ drag: null });
     document.body.style.cursor = "";
+    document.body.classList.remove("drag-blocked");
     document.body.style.userSelect = "";
     document.body.style.removeProperty("-webkit-user-select");
     if (!moved) {
@@ -249,11 +253,12 @@ function track(press: Press, spec: Spec, touch = false) {
     if (!moved) {
       if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < THRESHOLD) return;
       moved = true;
-      document.body.style.cursor = "grabbing";
+      if (spec.blocked) document.body.classList.add("drag-blocked");
+      else document.body.style.cursor = "grabbing";
       document.getSelection()?.removeAllRanges();
     }
     usePaneDrag.setState({
-      drag: { kind: spec.kind, id: spec.id, label: spec.label, x: ev.clientX, y: ev.clientY, target: spec.targetAt(ev.clientX, ev.clientY) },
+      drag: { kind: spec.kind, id: spec.id, label: spec.label, x: ev.clientX, y: ev.clientY, target: spec.targetAt(ev.clientX, ev.clientY), blocked: spec.blocked },
     });
   };
   const up = () => finish(true);
@@ -276,15 +281,19 @@ const HOLD_MS = 400;
 /** Finger drift during the hold that still counts as holding, not scrolling. */
 const TOUCH_SLOP = 8;
 
+/** Plain primary-button presses only: modifiers select rows, and a button inside the row is a click. */
+function startsRowDrag(e: ReactPointerEvent<HTMLElement>): boolean {
+  if (e.button !== 0 || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return false;
+  return !(e.target as Element).closest("button, input");
+}
+
 /**
  * Press on a session row, move past a few pixels, and the session follows the pointer; let go over
  * a pane to open or insert it beside the target. On touch, a still press-and-hold arms the drag
  * first; an ordinary swipe is left to the browser so the session list keeps scrolling.
  */
 export function startSessionDrag(e: ReactPointerEvent<HTMLElement>, id: string, label: string) {
-  // Plain primary-button presses only: modifiers select rows, and a button inside the row is a click.
-  if (e.button !== 0 || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
-  if ((e.target as Element).closest("button, input")) return;
+  if (!startsRowDrag(e)) return;
   const press = pressOf(e);
   const spec: Spec = {
     kind: "session",
@@ -326,6 +335,15 @@ export function startSessionDrag(e: ReactPointerEvent<HTMLElement>, id: string, 
   document.addEventListener("pointermove", holdMove);
   document.addEventListener("pointerup", stopHolding);
   document.addEventListener("pointercancel", stopHolding);
+}
+
+/**
+ * The same press on an archived row, which can't open in a pane: `reason` follows the pointer and
+ * there is nowhere to drop it. Touch is left to the browser, so the list keeps scrolling.
+ */
+export function startBlockedSessionDrag(e: ReactPointerEvent<HTMLElement>, id: string, reason: string) {
+  if (e.pointerType === "touch" || !startsRowDrag(e)) return;
+  track(pressOf(e), { kind: "session", id, label: reason, targetAt: () => null, drop: () => {}, blocked: true });
 }
 
 /** What a Cmd/Ctrl-drag anywhere in a pane must leave alone: things that take a press themselves. */

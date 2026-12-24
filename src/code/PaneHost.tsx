@@ -120,8 +120,15 @@ function DragFeedback() {
       {createPortal(
         <div
           aria-hidden="true"
-          className="pointer-events-none fixed z-50 max-w-60 truncate rounded-lg border border-border bg-raised px-3 py-1.5 text-[13px] shadow-float"
-          style={{ left: drag.x + 12, top: drag.y + 12 }}
+          className={`pointer-events-none fixed z-50 rounded-lg border border-border bg-raised px-3 py-1.5 text-[13px] shadow-float ${
+            drag.blocked ? "whitespace-nowrap" : "max-w-60 truncate"
+          }`}
+          // The reason a drag is blocked has to be readable: keep it inside the window.
+          style={
+            drag.blocked
+              ? { left: `min(${drag.x + 12}px, 100vw - 17rem)`, top: `min(${drag.y + 12}px, 100vh - 3rem)` }
+              : { left: drag.x + 12, top: drag.y + 12 }
+          }
         >
           {drag.label}
         </div>,
