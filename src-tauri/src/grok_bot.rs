@@ -189,7 +189,11 @@ async fn run_raw(resolved: &Resolved, args: &[&str], timeout: Duration) -> Resul
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     #[cfg(test)]
-    crate::test_support::isolate_tokio(&mut cmd);
+    {
+        let shown: Vec<String> = cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        crate::test_support::gate_probe(cmd.as_std().get_program().as_ref(), &shown).map_err(|e| anyhow!(e))?;
+        crate::test_support::isolate_tokio(&mut cmd);
+    }
     let out = tokio::time::timeout(timeout, cmd.output())
         .await
         .map_err(|_| anyhow!("`gbot` did not answer within {}s", timeout.as_secs()))?
@@ -239,7 +243,11 @@ pub async fn install(data_dir: &Path) -> Result<PathBuf> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     #[cfg(test)]
-    crate::test_support::isolate_tokio(&mut cmd);
+    {
+        let shown: Vec<String> = cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        crate::test_support::gate_probe(cmd.as_std().get_program().as_ref(), &shown).map_err(|e| anyhow!(e))?;
+        crate::test_support::isolate_tokio(&mut cmd);
+    }
     let out = tokio::time::timeout(INSTALL_TIMEOUT, cmd.output())
         .await
         .map_err(|_| anyhow!("`npm install` timed out after {}s — check your network", INSTALL_TIMEOUT.as_secs()))?

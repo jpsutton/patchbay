@@ -27,7 +27,7 @@ use crate::{AppState, api};
 /// Legacy fixed name (pre-nonce). Kept for log filters / older child reports only.
 const SERVER_NAME: &str = "patchbay-agent-messaging";
 /// Prefix for per-session MCP names Patchbay injects via ACP `mcpServers`.
-/// Codex 2.2.2 drops ACP servers that collide with project/user `config.toml` names, so a
+/// codex-acp (2.2.2 and 2.12.1) drops ACP servers that collide with project/user `config.toml` names, so a
 /// fixed name cannot win precedence — each session gets `patchbay_team_<32 hex>`.
 const SERVER_NAME_PREFIX: &str = "patchbay_team_";
 const TOOL_SEND: &str = "send_agent_message";
@@ -346,7 +346,7 @@ impl AgentMessagingBridge {
     /// `can_steer`: this session's agent takes mid-turn prompts (ACP steering or Grok interject).
     /// Non-steering agents get tools to list and accept queued peer messages mid-turn.
     /// `team_seat`: when true (active team membership at spawn), inject a per-session nonce name
-    /// so Codex 2.2.2 cannot drop Patchbay's server behind a colliding project/user config.toml
+    /// so codex-acp (2.2.2 and 2.12.1) cannot drop Patchbay's server behind a colliding project/user config.toml
     /// entry. Non-team sessions keep the fixed [`SERVER_NAME`] byte-for-byte.
     ///
     /// Every process spawn (fresh, resume, SIGKILL relaunch) calls this again: a team seat always

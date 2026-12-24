@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { AcpPermissionRequest, AcpToolCall, AcpToolCallContent } from "../lib/ipc";
 import { api, errorText } from "../lib/ipc";
-import { mergeToolCall, useStore } from "../lib/store";
+import { useStore } from "../lib/store";
+import { mergeToolCall } from "../lib/mergeToolCall";
 import { usePaneSession } from "../lib/pane";
 import { useRememberedOpen } from "../lib/rowMemory";
 import { DiffView, diffStats } from "./DiffView";
 import { hunkStarts } from "./hunkStarts";
 import { shellCommandOf, toolDescription } from "./toolLabel";
 import { findStarter, jobArgs, jobIdOf, jobOf, labelWithJob, type BackgroundJob } from "./backgroundJob";
+import { fmtRunMs, fmtRunning } from "./toolTiming";
 import { withheldFormNote } from "./withheldForm";
 import { readImagePath } from "./readImage";
 import { permissionCardView } from "./permissionCardView";
@@ -294,12 +296,36 @@ export function ToolCallBody({ tc, withImages = true }: { tc: AcpToolCall; withI
   );
 }
 
+/** Seconds since the tool started. Ticks on its own, so only this label re-renders. */
+function RunningTime({ since }: { since: number }) {
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const id = window.setInterval(() => tick((n) => n + 1), 1000);
+    return () => clearInterval(id);
+  }, []);
+  return fmtRunning(Date.now() - since);
+}
+
+/** How long a call ran, or has been running (`live`). Nothing under a second, or when it isn't known. */
+function RunTime({ tc, live }: { tc: AcpToolCall; live: boolean }) {
+  const { timing, runningSince, status, background } = tc;
+  const running = live && status === "in_progress" && !background && runningSince != null;
+  if (!running && (!timing || background || timing.runMs < 1000)) return null;
+  const waited = !running && timing ? fmtRunMs(timing.waitMs) : null;
+  return (
+    <span className="meta shrink-0 whitespace-nowrap text-muted" title={waited ? `Run time. It waited ${waited} for approval first.` : "Run time"}>
+      {running ? <RunningTime since={runningSince} /> : fmtRunMs(timing!.runMs)}
+    </span>
+  );
+}
+
 /**
  * One tool call as a row; consecutive rows sit together in a `ToolGroup` box.
  * A row with a diff opens by default, including when the diff arrives after the row first
- * mounts; a manual open/close is left alone after that.
+ * mounts; a manual open/close is left alone after that. `timing` shows its run time (Patchbay's own
+ * agent only): `live` also counts while it runs, which a replayed call doesn't.
  */
-export function ToolCallCard({ tc, autoApproved }: { tc: AcpToolCall; autoApproved?: string }) {
+export function ToolCallCard({ tc, autoApproved, timing }: { tc: AcpToolCall; autoApproved?: string; timing?: "live" | "replay" }) {
   const hasDiff = (tc.content ?? []).some((c) => c.type === "diff");
   // Kept across the row unmounting out of the virtualized transcript, so it comes back as it was.
   const [open, setOpen, restored] = useRememberedOpen(tc.toolCallId, hasDiff);
@@ -356,6 +382,7 @@ export function ToolCallCard({ tc, autoApproved }: { tc: AcpToolCall; autoApprov
             auto
           </span>
         )}
+        {timing && <RunTime tc={tc} live={timing === "live"} />}
         <StatusMark status={tc.status ?? "pending"} background={tc.background} />
         <span className={`flex shrink-0 text-faint transition-transform ${open ? "rotate-90" : ""}`}>
           <ChevronRightIcon size={12} />
@@ -421,9 +448,14 @@ export function PlanDocCard({ name, text }: { name: string | null; text: string 
   );
 }
 
-/** Consecutive tool calls share one box with hairlines between rows. */
-export function ToolGroup({ children }: { children: ReactNode }) {
-  return <div className="divide-y divide-line overflow-hidden rounded-xl border border-line">{children}</div>;
+/** Consecutive tool calls share one box with hairlines between rows, under a one-line `summary` if given. */
+export function ToolGroup({ summary, children }: { summary?: string | null; children: ReactNode }) {
+  return (
+    <div className="divide-y divide-line overflow-hidden rounded-xl border border-line">
+      {summary && <div className="meta truncate px-3 py-1.5 text-muted">{summary}</div>}
+      {children}
+    </div>
+  );
 }
 
 const OPTION_STYLE: Record<string, string> = {

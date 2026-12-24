@@ -565,6 +565,46 @@ function fakeReadmeReplay(csid: string) {
   say("agent_message_chunk", "Fixed. Upgrades now install into whatever folder you picked the first time.\n\n- **Change:** one `InstallDirRegKey` line in `nulamp.nsi`, reading the key the installer already writes.\n- **Checked:** `makensis` builds the setup with no warnings.\n\nFresh installs still default to `Program Files\\nulamp`.");
 }
 
+/**
+ * `?tools=1`: a seeded session, "Tool run times", with calls that carry `_meta.timing`: a single
+ * one, a parallel group whose times overlap, one that waited for approval, a group with a failed
+ * call, and one still running. Its agent runs already, so opening it (phone too) shows them.
+ */
+const toolsDemo = new URLSearchParams(location.search).has("tools");
+let toolsSessionId: string | null = null;
+
+const toolsBase = Date.now() - 10 * 60_000;
+
+function fakeToolsEvents(): CodeEnvelope["event"][] {
+  const events: CodeEnvelope["event"][] = [];
+  const up = (update: Record<string, unknown>) => events.push({ type: "update", update } as CodeEnvelope["event"]);
+  const say = (sessionUpdate: string, text: string) => up({ sessionUpdate, content: { type: "text", text } });
+  /** A finished call: it started `at` ms into the demo and ran for `run` ms. */
+  const call = (toolCallId: string, title: string, kind: string, at: number, run: number, out: string, more: { wait?: number; failed?: boolean; command?: string } = {}) =>
+    up({
+      sessionUpdate: "tool_call", toolCallId, title, kind, status: more.failed ? "failed" : "completed",
+      rawInput: more.command ? { command: more.command, description: title } : {},
+      content: [{ type: "content", content: { type: "text", text: out } }],
+      _meta: { timing: { start_ms: toolsBase + at, run_ms: run, wait_ms: more.wait ?? 0 } },
+    });
+  say("user_message_chunk", "The export is slow. Find out why and fix it.");
+  call("tt-one", "Run the export benchmark", "execute", 0, 12_400, "export: 11.8 s", { command: "pnpm bench export" });
+  say("agent_message_chunk", "The export takes 11.8 s. I'll look at the three places that could cause it.");
+  call("tt-p1", "Search for `writeRow`", "search", 20_000, 1_800, "src/export.ts:41");
+  call("tt-p2", "Read `src/export.ts`", "read", 20_100, 300, "export function writeRow() {}");
+  call("tt-p3", "Fetch the CSV library's notes", "fetch", 20_200, 2_200, "Use the stream writer for large files.");
+  say("agent_message_chunk", "Each row opens the file again. The stream writer avoids that.");
+  call("tt-ask", "Install the stream writer", "execute", 60_000, 4_700, "added 1 package", { wait: 18_000, command: "pnpm add csv-stream" });
+  say("agent_message_chunk", "Installed. Now the change and the tests.");
+  call("tt-f1", "Edit `src/export.ts`", "edit", 70_000, 40, "Edited.");
+  call("tt-f2", "Run the export tests", "execute", 71_000, 74_000, "1 failed, 41 passed", { failed: true, command: "pnpm test export" });
+  call("tt-f3", "Read `src/export.test.ts`", "read", 146_000, 20, "test('empty export', () => {})");
+  say("agent_message_chunk", "An empty export now writes no header. I fixed that and am running the tests again.");
+  up({ sessionUpdate: "tool_call", toolCallId: "tt-run", title: "Run the export tests again", kind: "execute", status: "pending", rawInput: { command: "pnpm test export", description: "Run the export tests again" } });
+  up({ sessionUpdate: "tool_call_update", toolCallId: "tt-run", status: "in_progress", _meta: { timing: { start_ms: Date.now() } } });
+  return events;
+}
+
 /** A canned Grok Bot turn for the dev backend: no model, no usage, an echo for a reply. */
 async function fakeGbotChat(a: Record<string, unknown>) {
   const convId = a.conversationId as string;
@@ -1351,6 +1391,10 @@ export function install() {
   if (harnessDemo) {
     seed("/home/demo/Projects/uploads", "Claude Code replay", 5, "edit");
     harnessSessionId = db.code[db.code.length - 1].id;
+  }
+  if (toolsDemo) {
+    seed("/home/demo/Projects/uploads", "Tool run times", 1, "edit");
+    toolsSessionId = db.code[db.code.length - 1].id;
   }
   if (meshDemo) {
     // The phone already built its mesh in phoneMesh(). Rebuilding it here would
@@ -2483,6 +2527,10 @@ export function install() {
         case "code_attach": {
           const s = db.code.find((x) => x.id === a.id);
           if (s?.hostNode === "n-old") return { running: false, busy: false, events: [], offline: true };
+          if (a.id === toolsSessionId) {
+            setTimeout(() => fakeReady(a.id as string, true), 50);
+            return { running: true, busy: true, events: fakeToolsEvents() };
+          }
           // An agent this fake started keeps running, so opening its session again just attaches.
           if (fakeRunning.has(a.id as string)) return { running: true, busy: false, events: [] };
           setTimeout(() => codeEmit(a.id as string, { type: "status", state: "ready", message: null }), 50);

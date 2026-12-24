@@ -44,6 +44,7 @@ import { fmtShort, groupByDate, matchesQuery } from "./lib/format";
 import { ModelRing } from "./lib/cable";
 import { emitViewAction, focusComposer, focusSidebarSearch, isMac, isMod, keyLabel, paneShortcut, ViewActive } from "./lib/shortcuts";
 import { ScrollFade } from "./lib/useStickyScroll";
+import { overlayOwnsEscape } from "./lib/escape";
 import { notifyInBackground, openNotified, type NotifyTarget } from "./lib/notify";
 import { hasDeepLinkNavigated, openDeepLinkSession } from "./lib/deepLink";
 import { useDragRegion, useRoundedWindow } from "./components/WindowControls";
@@ -168,6 +169,8 @@ function useGlobalShortcuts() {
       // Fields with their own Esc (rename, search, message edit) keep it; the composer doesn't.
       const ownEsc = !!t && (t.tagName === "INPUT" || (t.tagName === "TEXTAREA" && !t.hasAttribute("data-composer")));
       if (e.key === "Escape" && !modal && !ownEsc && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        // This listener runs before an overlay's own, so the overlay is still in the DOM.
+        if (overlayOwnsEscape(document)) return;
         emitViewAction("stop");
       }
     };

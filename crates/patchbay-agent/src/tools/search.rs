@@ -17,11 +17,19 @@ const GLOB_LIMIT: usize = 100;
 const GREP_DEFAULT_LIMIT: usize = 250;
 const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
 
-fn walker(root: &Path) -> WalkBuilder {
+/// Err is the refusal: an ignore file of `root` or of a folder above it must not be opened.
+fn walker(root: &Path, live: &Arc<LiveDatabases>) -> Result<WalkBuilder, String> {
+    if let Some(m) = live.walk_refusal(root) {
+        return Err(m);
+    }
     let mut b = WalkBuilder::new(root);
-    // Dotfiles are code too; the VCS directory is not.
-    b.hidden(false).filter_entry(|e| e.file_name() != ".git");
-    b
+    let live = live.clone();
+    // Dotfiles are code too; the VCS directory is not. A folder is skipped when entering it would open a
+    // live database as its ignore file.
+    b.hidden(false).filter_entry(move |e| {
+        e.file_name() != ".git" && !(e.file_type().is_some_and(|t| t.is_dir()) && live.held_ignore_file(e.path()).is_some())
+    });
+    Ok(b)
 }
 
 fn search_root(input: &Value, session: &Session) -> PathBuf {
@@ -87,7 +95,8 @@ searches that need several rounds, search step by step yourself."
         }
         let cwd = ctx.session.cwd.clone();
         let pattern = pattern.to_owned();
-        let found = tokio::task::spawn_blocking(move || glob(&root, &cwd, &pattern)).await;
+        let live = Arc::new(LiveDatabases::new(&ctx.session.host.data_dir()));
+        let found = tokio::task::spawn_blocking(move || glob(&root, &cwd, &pattern, &live)).await;
         match found {
             Ok(Ok((files, truncated))) if files.is_empty() => {
                 let _ = truncated;
@@ -106,7 +115,7 @@ searches that need several rounds, search step by step yourself."
     }
 }
 
-fn glob(root: &Path, cwd: &Path, pattern: &str) -> Result<(Vec<String>, bool), String> {
+fn glob(root: &Path, cwd: &Path, pattern: &str, live: &Arc<LiveDatabases>) -> Result<(Vec<String>, bool), String> {
     // A pattern with a leading slash names a path under the search root.
     let pattern = pattern.trim_start_matches("./");
     let set = GlobSetBuilder::new()
@@ -114,7 +123,7 @@ fn glob(root: &Path, cwd: &Path, pattern: &str) -> Result<(Vec<String>, bool), S
         .build()
         .map_err(|e| format!("bad pattern: {e}"))?;
     let mut hits: Vec<(SystemTime, PathBuf)> = Vec::new();
-    for entry in walker(root).build().flatten() {
+    for entry in walker(root, live)?.build().flatten() {
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
@@ -180,7 +189,7 @@ struct GrepArgs {
     limit: usize,
     offset: usize,
     /// Never read, wherever the walk starts.
-    live: LiveDatabases,
+    live: Arc<LiveDatabases>,
 }
 
 fn grep_args(input: &Value, session: &Session) -> Result<GrepArgs, String> {
@@ -227,17 +236,17 @@ fn grep_args(input: &Value, session: &Session) -> Result<GrepArgs, String> {
         numbers: input.get("-n").and_then(Value::as_bool).unwrap_or(true),
         limit: u64_arg(input, "head_limit").map(|n| n as usize).unwrap_or(GREP_DEFAULT_LIMIT),
         offset: u64_arg(input, "offset").map(|n| n as usize).unwrap_or(0),
-        live: LiveDatabases::new(&session.host.data_dir()),
+        live: Arc::new(LiveDatabases::new(&session.host.data_dir())),
     })
 }
 
-fn grep(a: &GrepArgs) -> String {
+fn grep(a: &GrepArgs) -> Result<String, String> {
     let mut lines: Vec<String> = Vec::new();
     let mut files: Vec<(SystemTime, String)> = Vec::new();
     let files_walk: Vec<PathBuf> = if a.root.is_file() {
         vec![a.root.clone()]
     } else {
-        walker(&a.root)
+        walker(&a.root, &a.live)?
             .build()
             .flatten()
             .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
@@ -289,7 +298,7 @@ fn grep(a: &GrepArgs) -> String {
         lines = files.into_iter().map(|(_, p)| p).collect();
     }
     if lines.is_empty() {
-        return "No matches found".into();
+        return Ok("No matches found".into());
     }
     let total = lines.len();
     let page: Vec<String> = if a.limit == 0 {
@@ -301,7 +310,7 @@ fn grep(a: &GrepArgs) -> String {
     if a.limit != 0 && total > a.offset + a.limit {
         out.push_str(&format!("\n\n[Showing results {}-{} of {total}. Use offset to see more.]", a.offset + 1, a.offset + a.limit));
     }
-    out
+    Ok(out)
 }
 
 fn content_matches(a: &GrepArgs, text: &str, shown: &str, out: &mut Vec<String>) {
@@ -404,7 +413,8 @@ braces and parentheses). Respects .gitignore. `output_mode` is `files_with_match
             return ToolOutput::error(format!("Path does not exist: {}", args.root.display()));
         }
         match tokio::task::spawn_blocking(move || grep(&args)).await {
-            Ok(out) => ToolOutput::text(out),
+            Ok(Ok(out)) => ToolOutput::text(out),
+            Ok(Err(e)) => ToolOutput::error(e),
             Err(e) => ToolOutput::error(format!("search failed: {e}")),
         }
     }
@@ -436,7 +446,7 @@ mod tests {
             numbers: true,
             limit: 250,
             offset: 0,
-            live: LiveDatabases::default(),
+            live: Arc::default(),
         }
     }
 
@@ -449,31 +459,86 @@ mod tests {
     #[test]
     fn globs_by_extension_anywhere() {
         let dir = tree();
-        let (files, _) = glob(&dir, &dir, "*.rs").unwrap();
+        let (files, _) = glob(&dir, &dir, "*.rs", &Arc::default()).unwrap();
         assert_eq!(files, vec![shown("src/a.rs")]);
-        let (files, _) = glob(&dir, &dir, "src/**/*.py").unwrap();
+        let (files, _) = glob(&dir, &dir, "src/**/*.py", &Arc::default()).unwrap();
         assert_eq!(files, vec![shown("src/b.py")]);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The walker reads an ignore file that is a link, so its target has to be checked before a walk.
+    #[test]
+    #[cfg(unix)]
+    fn a_linked_ignore_file_is_read() {
+        let dir = tree();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join("x.txt"), "x").unwrap();
+        let elsewhere = crate::test_dir::TestDir::new("search-rules");
+        std::fs::write(elsewhere.join("rules"), "x.txt\n").unwrap();
+        assert_eq!(glob(&dir, &dir, "*.txt", &Arc::default()).unwrap().0, ["x.txt"]);
+        std::os::unix::fs::symlink(elsewhere.join("rules"), dir.join(".gitignore")).unwrap();
+        assert!(glob(&dir, &dir, "*.txt", &Arc::default()).unwrap().0.is_empty());
+    }
+
+    /// A folder whose ignore file is a live database is not entered; when it is the root's or a parent's, the
+    /// search is refused. `.git` as a file leads to `commondir` and on to `info/exclude`.
+    #[test]
+    #[cfg(unix)]
+    fn a_live_database_is_not_read_as_an_ignore_file() {
+        let cases = [".ignore", ".gitignore", ".git/info/exclude", ".git", "gitdir/commondir", "common/info/exclude"];
+        for (file, hard) in cases.iter().flat_map(|f| [(f, false), (f, true)]) {
+            let base = crate::test_dir::TestDir::new("search-live");
+            let (data, proj) = (base.join("data"), base.join("proj"));
+            let sub = proj.join("sub");
+            for d in [&data, &proj.join(".git"), &sub.join("deep")] {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            let database = data.join("patchbay.sqlite");
+            std::fs::write(&database, "").unwrap();
+            for f in ["top.txt", "sub/a.txt", "sub/deep/b.txt"] {
+                std::fs::write(proj.join(f), "TODO").unwrap();
+            }
+            if file.starts_with("gitdir") || file.starts_with("common") {
+                std::fs::create_dir_all(sub.join("gitdir")).unwrap();
+                std::fs::write(sub.join(".git"), format!("gitdir: {}\n", sub.join("gitdir").display())).unwrap();
+                std::fs::write(sub.join("gitdir/commondir"), "../common\n").unwrap();
+            }
+            let at = sub.join(file);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            let _ = std::fs::remove_file(&at);
+            if hard { std::fs::hard_link(&database, &at) } else { std::os::unix::fs::symlink(&database, &at) }.unwrap();
+
+            let live = Arc::new(LiveDatabases::new(&data));
+            let grep_in = |root: &Path| grep(&GrepArgs { live: live.clone(), cwd: proj.clone(), ..args(root, Mode::Files) });
+            assert_eq!(glob(&proj, &proj, "*.txt", &live).unwrap().0, ["top.txt"], "{file}, hard link: {hard}");
+            assert_eq!(grep_in(&proj).unwrap(), "top.txt", "{file}, hard link: {hard}");
+            for root in [&sub, &sub.join("deep")] {
+                let refused = [glob(root, &proj, "*.txt", &live).map(|_| ()), grep_in(root).map(|_| ())];
+                for r in refused {
+                    assert!(r.is_err_and(|e| e.contains("is a database Patchbay has open")), "{file}, hard link: {hard}, {}", root.display());
+                }
+            }
+        }
     }
 
     #[test]
     fn greps_in_three_modes() {
         let dir = tree();
-        let files = grep(&args(&dir, Mode::Files));
+        let files = grep(&args(&dir, Mode::Files)).unwrap();
         assert!(files.contains(&shown("src/a.rs")) && files.contains(&shown("src/b.py")) && !files.contains("notes.md"), "{files}");
-        let content = grep(&args(&dir, Mode::Content));
+        let content = grep(&args(&dir, Mode::Content)).unwrap();
         assert!(content.contains(&format!("{}:3:// TODO one", shown("src/a.rs"))), "{content}");
-        let count = grep(&args(&dir, Mode::Count));
+        let count = grep(&args(&dir, Mode::Count)).unwrap();
         assert!(count.contains(&format!("{}:1", shown("src/b.py"))), "{count}");
         let mut a = args(&dir, Mode::Content);
         a.after = 1;
         a.before = 1;
         a.re = regex::Regex::new("beta").unwrap();
-        let ctx = grep(&a);
+        let ctx = grep(&a).unwrap();
         let a_rs = shown("src/a.rs");
         assert_eq!(ctx, format!("{a_rs}-1-fn alpha() {{}}\n{a_rs}:2:fn beta() {{}}\n{a_rs}-3-// TODO one"));
         a.re = regex::Regex::new("nothing-here").unwrap();
-        assert_eq!(grep(&a), "No matches found");
+        assert_eq!(grep(&a).unwrap(), "No matches found");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

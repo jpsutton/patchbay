@@ -1,6 +1,7 @@
 //! One prompt: stream a reply, run the tools it asks for, repeat until it stops asking.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use patchbay_llm::{Event, Message, Part, Request, Role, StopReason, SystemBlock, ToolCall, ToolResult, Usage};
 use serde_json::{Value, json};
@@ -16,7 +17,7 @@ use crate::reqlog::ReqTimer;
 use crate::session::{Frozen, Mode, PromptRec, Session, Told, Totals, stamp_of};
 use crate::subagent::notes_part;
 use crate::store::Entry;
-use crate::tools::{Registry, Tool, ToolCtx, ToolOutput, clip_middle};
+use crate::tools::{LiveDatabases, Registry, Tool, ToolCtx, ToolOutput, bool_arg, clip_middle};
 
 /// Longest tool result text kept in the history.
 const MAX_RESULT_CHARS: usize = 100_000;
@@ -326,7 +327,7 @@ async fn fresh_prefix(session: &Arc<Session>, mc: &ModelClient, model_id: &str) 
     let setup = session.claude();
     let registry = registry_for(session).await;
     let model_name = session.host.models().into_iter().find(|m| m.id == model_id).map(|m| m.name).unwrap_or(model_id.to_owned());
-    let extras = prompt::Extras { claude: settings.claude.clone(), skills: &setup.skills, date: None };
+    let extras = prompt::Extras { claude: settings.claude.clone(), skills: &setup.skills, date: None, live: LiveDatabases::new(&session.host.data_dir()) };
     let sections = prompt::sections(crate::claude::home().as_deref(), &session.cwd, &model_name, &settings.instructions, Mode::Default, session.prompts(), &extras);
     let mut system = mc.system_prefix.clone();
     system.extend(prompt::blocks(&sections));
@@ -1135,19 +1136,24 @@ async fn ask(session: &Session, card: &Value, tool: &Arc<dyn Tool>, call: &ToolC
     }
 }
 
-fn finish(session: &Session, card: &Value, status: &str, content: Vec<Value>, raw: Value, meta: Option<Value>) {
+/// `timing` goes into `_meta` of both copies; a call that never ran has none.
+fn finish(session: &Session, card: &Value, status: &str, content: Vec<Value>, raw: Value, meta: Option<Value>, timing: Option<Value>) {
     let mut update = card.clone();
     update["status"] = json!(status);
     update["content"] = json!(content);
     update["rawOutput"] = raw;
     // The stored copy is the whole card; the live update carries the terminal channel's end too.
     let mut stored = update.clone();
-    stored["sessionUpdate"] = json!("tool_call");
-    session.store.append(&Entry::Tool { call: stored });
-    update["sessionUpdate"] = json!("tool_call_update");
     if let Some(m) = meta {
         update["_meta"] = m;
     }
+    if let Some(t) = timing {
+        stored["_meta"]["timing"] = t.clone();
+        update["_meta"]["timing"] = t;
+    }
+    stored["sessionUpdate"] = json!("tool_call");
+    session.store.append(&Entry::Tool { call: stored });
+    update["sessionUpdate"] = json!("tool_call_update");
     session.update(update);
 }
 
@@ -1165,7 +1171,7 @@ async fn run_call(
     cancel: CancellationToken,
 ) -> ToolResult {
     let fail = |session: &Session, text: String| {
-        finish(session, &card, "failed", text_content(&text), json!(text), None);
+        finish(session, &card, "failed", text_content(&text), json!(text), None, None);
         ToolResult::text(&call, text, true)
     };
     if cut_off {
@@ -1209,11 +1215,14 @@ async fn run_call(
         Some("ask") => true,
         _ => tool.needs_permission(&call.arguments, &session),
     }};
+    let mut wait_ms = 0;
     if must_ask {
         // A subagent stuck here is waiting on the user, not on anything of its own.
         let what = card["title"].as_str().unwrap_or(&call.name).lines().next().unwrap_or("").chars().take(80).collect::<String>();
         session.live.block(format!("waiting for the user to approve: {what}"));
+        let asked = Instant::now();
         let verdict = ask(&session, &card, &tool, &call, &cancel).await;
+        wait_ms = asked.elapsed().as_millis() as u64;
         session.live.set(format!("running {}", call.name));
         match verdict {
             Verdict::Allow => {}
@@ -1224,11 +1233,18 @@ async fn run_call(
         }
     }
     let card_id = card["toolCallId"].as_str().unwrap_or(&call.id).to_owned();
-    session.update(json!({"sessionUpdate": "tool_call_update", "toolCallId": card_id, "status": "in_progress"}));
+    let start_ms = cache::now_ms();
+    session.update(json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": card_id,
+        "status": "in_progress",
+        "_meta": {"timing": {"start_ms": start_ms}},
+    }));
     // The user can stop this one call (`patchbay/cancel_tool`) without ending the turn.
     let call_cancel = cancel.child_token();
     session.calls.lock().unwrap().insert(card_id.clone(), call_cancel.clone());
     let ctx = ToolCtx { session: session.clone(), call_id: card_id.clone(), cancel: call_cancel.clone() };
+    let started = Instant::now();
     // Biased: the tool sees the cancel first, so a shell command is killed before we move on.
     let out: ToolOutput = tokio::select! {
         biased;
@@ -1238,11 +1254,15 @@ async fn run_call(
             ToolOutput::error(session.prompts().msg(key, &[]))
         }
     };
+    let run_ms = started.elapsed().as_millis() as u64;
     session.calls.lock().unwrap().remove(&card_id);
+    // Work that goes on in the background outlasts this call, so its time would be wrong.
+    let background = bool_arg(&call.arguments, "run_in_background") || out.meta.as_ref().is_some_and(|m| m["background_shell"].is_object());
+    let timing = (!background).then(|| json!({"start_ms": start_ms, "run_ms": run_ms, "wait_ms": wait_ms}));
     let text = out.text_of();
     let content = if out.ui.is_empty() { text_content(&text) } else { out.ui.clone() };
     let raw = if out.raw.is_null() { json!(card_text(&text)) } else { out.raw.clone() };
-    finish(&session, &card, if out.is_error { "failed" } else { "completed" }, content, raw, out.meta.clone());
+    finish(&session, &card, if out.is_error { "failed" } else { "completed" }, content, raw, out.meta.clone(), timing);
     let mut out = out;
     if setup.has_hooks("PostToolUse") && !cancel.is_cancelled() {
         let mut input = session.hook_input(mode);
@@ -2981,5 +3001,162 @@ mod tests {
         let f = s.frozen.lock().unwrap().clone().expect("frozen at the first request");
         assert_eq!(f.system, first.system);
         let _ = std::fs::remove_file(crate::store::sessions_dir(&std::env::temp_dir()).join(format!("{}.jsonl", s.id)));
+    }
+
+    /// A tool that runs for `TIMED_RUN_MS`, can need approval, and can return `_meta` of its own.
+    #[derive(Default)]
+    struct TimedTool {
+        ask: bool,
+        meta: Option<Value>,
+    }
+
+    const TIMED_RUN_MS: u64 = 60;
+    const APPROVAL_MS: u64 = 1000;
+
+    #[async_trait::async_trait]
+    impl Tool for TimedTool {
+        fn spec(&self) -> patchbay_llm::ToolSpec {
+            patchbay_llm::ToolSpec { name: "Timed".into(), description: "d".into(), parameters: json!({"type": "object"}) }
+        }
+        fn kind(&self) -> &'static str {
+            "other"
+        }
+        fn title(&self, _: &Value) -> String {
+            "t".into()
+        }
+        fn concurrent(&self, _: &Value) -> bool {
+            true
+        }
+        fn needs_permission(&self, _: &Value, _: &Session) -> bool {
+            self.ask
+        }
+        fn meta_in(&self, _: &Value, _: &Session) -> Option<Value> {
+            Some(json!({"card": 1}))
+        }
+        async fn run(&self, _: Value, _: &ToolCtx) -> ToolOutput {
+            tokio::time::sleep(std::time::Duration::from_millis(TIMED_RUN_MS)).await;
+            ToolOutput { meta: self.meta.clone(), ..ToolOutput::text("ok") }
+        }
+    }
+
+    struct DirHost(std::path::PathBuf);
+
+    #[async_trait::async_trait]
+    impl crate::host::Host for DirHost {
+        fn models(&self) -> Vec<crate::host::ModelInfo> {
+            Vec::new()
+        }
+        async fn model_client(&self, _: &str) -> Result<crate::host::ModelClient, String> {
+            Err("not used".into())
+        }
+        fn data_dir(&self) -> std::path::PathBuf {
+            self.0.clone()
+        }
+    }
+
+    /// Runs one step of `Timed` calls, one per entry of `args`, answering each approval with `option`
+    /// after `APPROVAL_MS`. Returns the live updates and what a reload replays from the session file.
+    async fn timed_step(tool: TimedTool, option: &'static str, args: Vec<Value>) -> (Vec<Value>, Vec<Value>) {
+        let dir = crate::test_dir::TestDir::new("tool-timing");
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (peer, mut incoming) = crate::rpc::connect(a, b);
+        let live = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let seen = live.clone();
+        tokio::spawn(async move {
+            while let Some(msg) = incoming.recv().await {
+                match msg {
+                    crate::rpc::Incoming::Request { reply, .. } => {
+                        tokio::time::sleep(std::time::Duration::from_millis(APPROVAL_MS)).await;
+                        reply.send(Ok(json!({"outcome": {"outcome": "selected", "optionId": option}})));
+                    }
+                    crate::rpc::Incoming::Notification { params, .. } => seen.lock().unwrap().push(params["update"].clone()),
+                }
+            }
+        });
+        let host = Arc::new(DirHost(dir.to_path_buf()));
+        let session = Session::new("tool-timing".into(), dir.to_path_buf(), host, peer, "m".into(), Mode::Default);
+        let mut registry = Registry::builtin(false, false);
+        registry.push(Arc::new(tool));
+        let n = args.len();
+        let calls = args
+            .into_iter()
+            .enumerate()
+            .map(|(i, arguments)| ToolCall { id: format!("c{i}"), name: "Timed".into(), arguments, signature: None })
+            .collect();
+        execute(&session, &registry, calls, None, &CancellationToken::new(), "").await;
+        // The updates pass through the rpc tasks: wait for the last card of each call.
+        let last = |u: &Value| matches!(u["status"].as_str(), Some("completed" | "failed"));
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while live.lock().unwrap().iter().filter(|u| last(u)).count() < n && Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let live = live.lock().unwrap().clone();
+        assert_eq!(live.iter().filter(|u| last(u)).count(), n, "{live:?}");
+        let replayed = session.store.load().iter().flat_map(crate::session::entry_updates).collect();
+        (live, replayed)
+    }
+
+    fn with_status<'a>(updates: &'a [Value], status: &str) -> Vec<&'a Value> {
+        updates.iter().filter(|u| u["status"] == status).collect()
+    }
+
+    /// The run time is on the live card and on the one a reload replays, next to any other `_meta`.
+    #[tokio::test]
+    async fn a_finished_call_carries_its_run_time_live_and_after_a_reload() {
+        let own = json!({"terminal_exit": {"exit_code": 0}});
+        let (live, replayed) = timed_step(TimedTool { meta: Some(own), ..Default::default() }, "allow", vec![json!({})]).await;
+        let started = &with_status(&live, "in_progress")[0]["_meta"]["timing"];
+        assert!(started["start_ms"].as_u64().is_some_and(|ms| ms > 0) && started.get("run_ms").is_none(), "{started}");
+        let done = &with_status(&live, "completed")[0]["_meta"];
+        assert_eq!(done["terminal_exit"]["exit_code"], 0, "the tool's own _meta stays: {done}");
+        assert_eq!(done["timing"]["start_ms"], started["start_ms"]);
+        assert!(done["timing"]["run_ms"].as_u64().unwrap() >= TIMED_RUN_MS, "{done}");
+        assert_eq!(done["timing"]["wait_ms"], 0);
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0]["_meta"], json!({"card": 1, "timing": done["timing"]}));
+    }
+
+    /// Waiting for the user is not run time.
+    #[tokio::test]
+    async fn the_wait_for_an_approval_is_kept_apart_from_the_run_time() {
+        let (live, _) = timed_step(TimedTool { ask: true, ..Default::default() }, "allow", vec![json!({})]).await;
+        let t = &with_status(&live, "completed")[0]["_meta"]["timing"];
+        assert!(t["wait_ms"].as_u64().unwrap() >= APPROVAL_MS, "{t}");
+        assert!((TIMED_RUN_MS..APPROVAL_MS).contains(&t["run_ms"].as_u64().unwrap()), "{t}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_call_carries_no_time() {
+        let (live, replayed) = timed_step(TimedTool { ask: true, ..Default::default() }, "reject", vec![json!({})]).await;
+        assert!(with_status(&live, "in_progress").is_empty(), "{live:?}");
+        for u in [with_status(&live, "failed")[0], &replayed[0]] {
+            assert_eq!(u["_meta"], json!({"card": 1}));
+        }
+    }
+
+    /// Each call of a parallel batch has its own start and length, so the client can see they overlap.
+    #[tokio::test]
+    async fn parallel_calls_carry_overlapping_times() {
+        let (_, replayed) = timed_step(TimedTool::default(), "allow", vec![json!({"n": 1}), json!({"n": 2}), json!({"n": 3})]).await;
+        assert_eq!(replayed.len(), 3);
+        let span = |u: &Value| {
+            let t = &u["_meta"]["timing"];
+            let start = t["start_ms"].as_u64().unwrap();
+            (start, start + t["run_ms"].as_u64().unwrap())
+        };
+        let last_start = replayed.iter().map(|u| span(u).0).max().unwrap();
+        let first_end = replayed.iter().map(|u| span(u).1).min().unwrap();
+        assert!(last_start < first_end, "{replayed:?}");
+    }
+
+    /// Work that goes on in the background outlasts its call, so the call's own length is left out.
+    #[tokio::test]
+    async fn a_call_that_goes_on_in_the_background_carries_no_time() {
+        let moved = TimedTool { meta: Some(json!({"background_shell": {"id": "bash_1"}})), ..Default::default() };
+        for (tool, args) in [(moved, json!({})), (TimedTool::default(), json!({"run_in_background": true}))] {
+            let (live, replayed) = timed_step(tool, "allow", vec![args]).await;
+            assert!(with_status(&live, "completed")[0]["_meta"].get("timing").is_none(), "{live:?}");
+            assert_eq!(replayed[0]["_meta"], json!({"card": 1}));
+        }
     }
 }

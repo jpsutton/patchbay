@@ -214,9 +214,10 @@ fn agent_claude_config(c: crate::prefs::ClaudeConfig, team_worker: bool) -> Clau
 /// What goes into Patchbay's agent prompt, for Settings: the system prompt piece by piece, what
 /// the Claude Code setup adds, and what is sent beside it. Built by the agent's own code from the
 /// current preferences. `cwd` adds a project's instruction files and skills; `minify` overrides
-/// the compact-prompts preference.
+/// the compact-prompts preference. `data_dir` is the app's data folder.
 pub fn agent_prompt_preview(
     prefs: &crate::prefs::Preferences,
+    data_dir: &Path,
     cwd: Option<&Path>,
     model_name: &str,
     provider_prefix: Vec<String>,
@@ -232,6 +233,7 @@ pub fn agent_prompt_preview(
     let config = agent_claude_config(prefs.claude_config.clone(), false);
     let preview = patchbay_agent::preview::build(&patchbay_agent::preview::PreviewRequest {
         cwd: &cwd,
+        data_dir,
         model_name,
         instructions: &prefs.agent_instructions,
         config: &config,
@@ -243,8 +245,9 @@ pub fn agent_prompt_preview(
 }
 
 /// What Patchbay's agent finds in the user's Claude Code setup, for Settings: everything there,
-/// whatever the switches say, with what's turned off marked. `cwd` adds a project's own setup.
-pub fn claude_overview(prefs: &crate::prefs::Preferences, cwd: Option<&Path>) -> serde_json::Value {
+/// whatever the switches say, with what's turned off marked. `cwd` adds a project's own setup;
+/// `data_dir` is the app's data folder.
+pub fn claude_overview(prefs: &crate::prefs::Preferences, data_dir: &Path, cwd: Option<&Path>) -> serde_json::Value {
     use patchbay_agent::claude;
     use serde_json::json;
     #[cfg(test)]
@@ -256,29 +259,30 @@ pub fn claude_overview(prefs: &crate::prefs::Preferences, cwd: Option<&Path>) ->
     let all = ClaudeConfig::default();
     let cwd = cwd.filter(|p| p.is_dir());
     let project = cwd.map(Path::to_path_buf).unwrap_or_else(|| home.and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default());
-    let roots = claude::roots(home, &project, &all);
-    let plugins: Vec<_> = home.map(claude::plugins).unwrap_or_default();
+    let live = patchbay_agent::LiveDatabases::new(data_dir);
+    let roots = claude::roots(home, &project, &all, &live);
+    let plugins: Vec<_> = home.map(|h| claude::plugins(h, &live)).unwrap_or_default();
     let item = |name: &str, description: &str, source: &claude::Source| json!({"name": name, "description": description, "source": source.label()});
     json!({
         "home": home,
         "project": cwd,
-        "instructions": claude::instructions(home, &project, &all).into_iter().map(|(p, _)| p).collect::<Vec<_>>(),
+        "instructions": claude::instructions(home, &project, &all, &live).into_iter().map(|(p, _)| p).collect::<Vec<_>>(),
         "plugins": plugins.iter().map(|p| json!({
             "id": p.id,
             "name": p.name,
             "enabledInClaude": p.enabled,
             "disabled": c.disabled_plugins.contains(&p.id),
         })).collect::<Vec<_>>(),
-        "commands": claude::commands(&roots).iter().map(|x| item(&x.name, &x.description, &x.source)).collect::<Vec<_>>(),
-        "skills": claude::skills(&roots).iter().map(|x| item(&x.name, &x.description, &x.source)).collect::<Vec<_>>(),
-        "agents": claude::agents(&roots).iter().map(|x| item(&x.name, &x.description, &x.source)).collect::<Vec<_>>(),
-        "mcpServers": claude::mcp_servers(home, &project, &roots).iter().map(|e| json!({
+        "commands": claude::commands(&roots, &live).iter().map(|x| item(&x.name, &x.description, &x.source)).collect::<Vec<_>>(),
+        "skills": claude::skills(&roots, &live).iter().map(|x| item(&x.name, &x.description, &x.source)).collect::<Vec<_>>(),
+        "agents": claude::agents(&roots, &live).iter().map(|x| item(&x.name, &x.description, &x.source)).collect::<Vec<_>>(),
+        "mcpServers": claude::mcp_servers(home, &project, &roots, &live).iter().map(|e| json!({
             "name": e.name,
             "source": e.source.label(),
             "transport": e.transport,
             "disabled": c.disabled_mcp_servers.contains(&e.name),
         })).collect::<Vec<_>>(),
-        "hooks": claude::hooks(home, &project, &roots).iter().map(|h| json!({
+        "hooks": claude::hooks(home, &project, &roots, &live).iter().map(|h| json!({
             "event": h.event,
             "matcher": h.matcher,
             "command": h.command,
