@@ -78,14 +78,18 @@ pub mod testing {
 /// The error codes, types and statuses the providers and OAuth servers document. Only these show:
 /// a value the server picked (a credential it echoed, a message it spelled in code words) is not
 /// on the list, so it cannot appear. An unknown code costs the user a detail, never a secret.
+/// [`OPENAI_SPENT`], [`ANTHROPIC_TYPES`] and (in a type only) [`OPENCODE_TYPES`] show too.
 const KNOWN: &[&str] = &[
     // OpenAI-compatible
-    "invalid_api_key", "invalid_request_error", "insufficient_quota", "rate_limit_exceeded", "rate_limit", "model_not_found",
-    "context_length_exceeded", "server_error", "authentication_error", "permission_error", "not_found_error", "billing_not_active",
+    "invalid_api_key", "rate_limit_exceeded", "rate_limit", "model_not_found",
+    "context_length_exceeded", "server_error", "billing_not_active",
     "invalid_organization", "engine_overloaded", "access_terminated", "invalid_authentication", "unsupported_country_region_territory",
-    "subscription_sharing_usage_limit_exceeded",
-    // Anthropic
-    "request_too_large", "rate_limit_error", "api_error", "overloaded_error", "billing_error", "timeout_error",
+    "subscription_sharing_usage_limit_exceeded", "misalignment_policy_violation", "service_unavailable_error", "server_is_overloaded",
+    "previous_response_not_found",
+    // OpenCode. Seen on several statuses and documented nowhere: it says nothing about the cause.
+    "inference_failed",
+    // Anthropic, also a type; not in `ANTHROPIC_TYPES`, see there.
+    "request_too_large",
     // Google
     "invalid_argument", "failed_precondition", "permission_denied", "not_found", "already_exists", "resource_exhausted", "cancelled",
     "unauthenticated", "unavailable", "deadline_exceeded", "internal", "unknown", "aborted", "out_of_range", "unimplemented", "data_loss",
@@ -94,6 +98,22 @@ const KNOWN: &[&str] = &[
     "temporarily_unavailable", "invalid_token", "expired_token", "authorization_pending", "slow_down", "unauthorized", "forbidden",
     "bad_request", "conflict", "too_many_requests", "internal_error", "service_unavailable",
 ];
+
+/// Anthropic's `error.type` values: its errors have no `error.code`, so the type is the code (see
+/// [`type_code`]). `request_too_large` is left out: as a code it makes the agent shorten the
+/// conversation and ask again, which its HTTP status (413) already decides.
+const ANTHROPIC_TYPES: &[&str] = &[
+    "invalid_request_error", "authentication_error", "billing_error", "permission_error", "not_found_error", "conflict_error",
+    "rate_limit_error", "api_error", "timeout_error", "overloaded_error",
+];
+
+/// OpenCode's other `error.type` values, beside [`OPENCODE_SPENT`]. Its names are CamelCase, which
+/// [`code`] refuses, so they are matched by exact equality, case included.
+const OPENCODE_TYPES: &[&str] = &["MissingSessionID", "CreditsError"];
+
+fn opencode_type(s: &str) -> bool {
+    OPENCODE_TYPES.contains(&s) || OPENCODE_SPENT.contains(&s)
+}
 
 /// A known error code (case-insensitive: Google writes `RESOURCE_EXHAUSTED`), or a number in the
 /// HTTP or JSON-RPC server error ranges. Nothing else, so nothing a server could use to carry a secret.
@@ -108,7 +128,7 @@ fn code(v: &Value) -> Option<String> {
                 && (1..=MAX_WORDS).contains(&words.len())
                 && words.iter().all(|w| (1..=MAX_WORD).contains(&w.len()) && w.chars().all(|c| c.is_ascii_alphabetic()))
                 && one_case
-                && KNOWN.contains(&s.to_ascii_lowercase().as_str()))
+                && [KNOWN, OPENAI_SPENT, ANTHROPIC_TYPES].iter().any(|list| list.contains(&s.to_ascii_lowercase().as_str())))
                 .then(|| s.clone())
         }
         _ => None,
@@ -119,6 +139,31 @@ fn code(v: &Value) -> Option<String> {
 /// code string may take once it is stored on an error.
 pub fn known_code(s: &str) -> Option<String> {
     code(&Value::String(s.to_owned()))
+}
+
+/// The documented `type` that stands for the code in an error object (or a whole response body) that
+/// names no code: Anthropic and OpenCode put it there. A body with a code of its own, known or not,
+/// has none.
+pub(crate) fn type_code(v: &Value) -> Option<String> {
+    let e = v.get("error").filter(|e| e.is_object()).unwrap_or(v);
+    if e.get("code").is_some_and(|c| !c.is_null()) {
+        return None;
+    }
+    let t = e.get("type")?.as_str()?;
+    (ANTHROPIC_TYPES.contains(&t) || opencode_type(t)).then(|| t.to_owned())
+}
+
+/// What a code means, in our words, where its provider's documentation or source says so and the HTTP
+/// status alone does not. Only text: it decides neither a retry nor the error's kind.
+pub(crate) fn sentence(c: &str) -> Option<&'static str> {
+    Some(match c {
+        "conflict_error" => "The request conflicts with the current state of a resource.",
+        "misalignment_policy_violation" => "The provider's safety monitoring blocked this request.",
+        "server_is_overloaded" => "The model is temporarily overloaded. Try again later.",
+        "MissingSessionID" => "The provider needs a session id with the request.",
+        "CreditsError" => "The provider needs payment or credit.",
+        _ => return None,
+    })
 }
 
 /// The plain message for a known code whose server wording is not shown, such as a ChatGPT plan
@@ -153,8 +198,7 @@ const OPENCODE_SPENT: &[&str] = &["FreeUsageLimitError", "GoUsageLimitError", "B
 const ANTHROPIC_SPENT: &str = "enforced_spend_limit_reached";
 
 /// The spent limit the body of a 429 names in its own code or type field, by exact equality. The
-/// message is never read. Of these names only `insufficient_quota` is in [`KNOWN`]: matching any other
-/// one does not make it shown.
+/// message is never read.
 pub(crate) fn spent_limit(body: &str) -> Option<SpentLimit> {
     let v: Value = serde_json::from_str(body).ok()?;
     let e = v.get("error").filter(|e| e.is_object()).unwrap_or(&v);
@@ -171,7 +215,10 @@ fn known(v: &Value) -> Vec<String> {
     let e = v.get("error").filter(|e| e.is_object()).unwrap_or(v);
     let mut out = Vec::new();
     for (label, keys) in [("code", ["code", "error"]), ("type", ["type", "status"])] {
-        let found = keys.iter().find_map(|k| e.get(k).or_else(|| v.get(k)).and_then(code));
+        let found = keys.iter().find_map(|k| {
+            let x = e.get(k).or_else(|| v.get(k))?;
+            code(x).or_else(|| x.as_str().filter(|s| *k == "type" && opencode_type(s)).map(str::to_owned))
+        });
         if let Some(c) = found {
             out.push(format!("{label} {c}"));
         }
@@ -244,5 +291,85 @@ mod tests {
         assert!(detail_with(echo, true).contains("ECHOEDSECRET"));
         assert!(detail_value_with(&serde_json::json!({"message": "ECHOEDSECRET"}), true).contains("ECHOEDSECRET"));
         assert!(detail_with(&"y".repeat(1000), true).len() < 500);
+    }
+
+    /// Every documented name shows where its provider puts it.
+    #[test]
+    fn the_documented_codes_and_types_show() {
+        let _flag = super::testing::debug_flag(false);
+        for c in [
+            "inference_failed", "conflict_error", "credit_balance_exhausted", "organization_spend_limit_exceeded", "project_spend_limit_exceeded",
+            "api_key_spend_limit_exceeded", "organization_usage_limit_exceeded", "insufficient_quota", "misalignment_policy_violation",
+            "service_unavailable_error", "server_is_overloaded", "previous_response_not_found",
+        ] {
+            assert_eq!(known_code(c).as_deref(), Some(c));
+            assert_eq!(detail(&format!(r#"{{"error":{{"message":"ECHOED","code":"{c}"}}}}"#)), format!(" (code {c})"));
+            assert_eq!(detail(&format!(r#"{{"error":{{"message":"ECHOED","type":"{c}"}}}}"#)), format!(" (type {c})"));
+        }
+        for t in ["FreeUsageLimitError", "GoUsageLimitError", "BudgetLimitError", "FreeLimitGoActiveError", "MissingSessionID", "CreditsError"] {
+            let body = format!(r#"{{"type":"error","error":{{"message":"ECHOED","type":"{t}"}}}}"#);
+            assert_eq!(detail(&body), format!(" (type {t})"));
+            // Only as a type: OpenCode never puts them anywhere else.
+            assert_eq!(known_code(t), None);
+            for field in ["code", "status", "message", "param"] {
+                assert!(!detail(&format!(r#"{{"error":{{"{field}":"{t}"}}}}"#)).contains(t), "{field} {t}");
+            }
+        }
+        assert_eq!(sentence("inference_failed"), None, "nobody documents what it means");
+    }
+
+    /// Anything but a listed name stays hidden, in every field either list is read from.
+    #[test]
+    fn near_misses_and_secrets_around_a_listed_name_stay_hidden() {
+        let _flag = super::testing::debug_flag(false);
+        let long = format!("CreditsError{}", "x".repeat(500));
+        for s in [
+            // The snake_case list.
+            "inference_failed_KSECRET", "inference_failed_soon", "xinference_failed", "inference_faile", "inference-failed", "inference failed",
+            " inference_failed", "inference_failed ", "inference_failed\n", "Inference_Failed", "inferencefailed", "inference_failed:sk-abc123",
+            "conflict_errors", "server_is_overloaded_now", "sk_inference_failed", "code: conflict_error",
+            // The CamelCase list.
+            "CreditsErrorKSECRET", "CreditsErrors", "creditserror", "CREDITSERROR", "creditsError", "Credits_Error", " CreditsError", "CreditsError ",
+            "CreditsError\n", "XCreditsError", "MissingSessionId", "missingsessionid", "MissingSessionID=KSECRET", "FreeUsageLimitError,GoUsageLimitError",
+            "GoUsageLimitErrors", "gousagelimiterror", "GoUsageLimit", "UnlistedError", long.as_str(),
+            // Tokens and keys.
+            "sk-ant-KSECRET1234567890", "eyJhbGciOiJIUzI1NiJ9.e30.KSECRET", "AKIAIOSFODNN7EXAMPLE", "VioletRiverKey", "Bearer CreditsError", "",
+        ] {
+            let hidden = format!(" (error body not shown; {ENV}=1 shows it)");
+            for field in ["code", "type", "status"] {
+                let e = serde_json::json!({(field): s, "message": s});
+                assert_eq!(detail(&serde_json::json!({"error": e}).to_string()), hidden, "{field} {s:?}");
+                assert_eq!(detail(&e.to_string()), hidden, "{field} {s:?}");
+                assert_eq!(detail_value(&e), hidden, "{field} {s:?}");
+                assert_eq!(type_code(&serde_json::json!({"error": e})), None, "{field} {s:?}");
+            }
+            assert_eq!(known_code(s), None, "{s:?}");
+        }
+        // Not a string: never read as one.
+        for t in [serde_json::json!(["CreditsError"]), serde_json::json!({"CreditsError": 1})] {
+            assert_eq!(type_code(&serde_json::json!({"error": {"type": t}})), None);
+            assert!(!detail(&serde_json::json!({"error": {"type": t}}).to_string()).contains("CreditsError"));
+        }
+    }
+
+    #[test]
+    fn a_type_is_the_code_only_where_its_provider_names_no_code() {
+        let of = |body: &str| type_code(&serde_json::from_str(body).unwrap());
+        assert_eq!(of(r#"{"type":"error","error":{"type":"conflict_error","message":"x"}}"#).as_deref(), Some("conflict_error"));
+        assert_eq!(of(r#"{"type":"error","error":{"type":"CreditsError","message":"x"}}"#).as_deref(), Some("CreditsError"));
+        assert_eq!(of(r#"{"type":"MissingSessionID","message":"x"}"#).as_deref(), Some("MissingSessionID"));
+        assert_eq!(of(r#"{"error":{"type":"invalid_request_error","code":null}}"#).as_deref(), Some("invalid_request_error"));
+        for body in [
+            r#"{"error":{"type":"conflict_error","code":"violet_river"}}"#,
+            r#"{"error":{"type":"conflict_error","code":409}}"#,
+            // Codes something acts on: read from the code field only, as before.
+            r#"{"error":{"type":"request_too_large"}}"#,
+            r#"{"error":{"type":"context_length_exceeded"}}"#,
+            r#"{"error":{"type":"subscription_sharing_usage_limit_exceeded"}}"#,
+            // Shown, but documented nowhere as a type.
+            r#"{"error":{"type":"inference_failed"}}"#,
+        ] {
+            assert_eq!(of(body), None, "{body}");
+        }
     }
 }
