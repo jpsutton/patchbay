@@ -158,7 +158,7 @@ pub(crate) fn type_code(v: &Value) -> Option<String> {
 pub(crate) fn sentence(c: &str) -> Option<&'static str> {
     Some(match c {
         "conflict_error" => "The request conflicts with the current state of a resource.",
-        "misalignment_policy_violation" => "The provider's safety monitoring blocked this request. Do not send it again.",
+        "misalignment_policy_violation" => "The provider's safety monitoring blocked this request.",
         "server_is_overloaded" => "The model is temporarily overloaded. Try again later.",
         "MissingSessionID" => "The provider needs a session id with the request.",
         "CreditsError" => "The provider needs payment or credit.",

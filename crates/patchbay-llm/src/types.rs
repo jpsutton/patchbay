@@ -871,7 +871,7 @@ mod tests {
             (409, None, r#"{"type":"error","error":{"type":"conflict_error","message":"ECHOED"}}"#,
              "The request conflicts with the current state of a resource. error response (type conflict_error) (HTTP 409)", Some("conflict_error")),
             (403, Some("misalignment_policy_violation"), r#"{"error":{"type":"invalid_request_error","code":"misalignment_policy_violation","message":"ECHOED"}}"#,
-             "The provider's safety monitoring blocked this request. Do not send it again. error response (code misalignment_policy_violation, type invalid_request_error) (HTTP 403)",
+             "The provider's safety monitoring blocked this request. error response (code misalignment_policy_violation, type invalid_request_error) (HTTP 403)",
              Some("misalignment_policy_violation")),
             (503, Some("server_is_overloaded"), r#"{"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"ECHOED"}}"#,
              "The model is temporarily overloaded. Try again later. error response (code server_is_overloaded, type service_unavailable_error) (HTTP 503)",
