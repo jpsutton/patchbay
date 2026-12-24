@@ -4,12 +4,3 @@
 # file fails the job. When a test is fixed, delete its line (the job says which now pass). While
 # this file has entries the job is not a required check; when it is empty, make it required.
 # First windows-latest run of the job: checks run 43302656372 (PR #440 head 9fd9f5cc).
-src-tauri default: mesh_app_tests::remote_session_commands_and_terminal
-src-tauri default: terminal::tests::a_shell_that_exited_opens_again_under_its_id
-src-tauri default: terminal::tests::respawning_over_a_live_shell_hides_its_exit
-src-tauri ipc-test: mesh_app_tests::remote_session_commands_and_terminal
-src-tauri ipc-test: terminal::tests::a_shell_that_exited_opens_again_under_its_id
-src-tauri ipc-test: terminal::tests::respawning_over_a_live_shell_hides_its_exit
-src-tauri web: mesh_app_tests::remote_session_commands_and_terminal
-src-tauri web: terminal::tests::a_shell_that_exited_opens_again_under_its_id
-src-tauri web: terminal::tests::respawning_over_a_live_shell_hides_its_exit
