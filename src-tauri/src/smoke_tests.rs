@@ -87,7 +87,7 @@ async fn smoke_chat_anthropic() {
 // Manual test. If it needs your real home or logins, run it with PB_TEST_REAL_HOME=1 (see test_support).
 #[ignore]
 async fn smoke_generate_title() {
-    // The mock echoes the prompt, so the title is the first line of the echo.
+    // The mock echoes the prompt, which starts with `<conversation>`: the title is "Echo: <conversation>".
     let t = crate::chat::generate_title(&mock_resolved(ProviderKind::OpenaiChat), "how do lifetimes work", "They scope borrows.")
         .await
         .expect("title call");
