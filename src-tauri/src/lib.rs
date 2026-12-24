@@ -5522,6 +5522,13 @@ impl mesh::RpcHandler for MeshRpc {
                 Ok(Value::Null)
             }
             "code.auto_title" => Ok(json!(code_auto_title_local(state, &id()?).await?)),
+            // Another computer applies a role to a session here: its title, ahead of the role's first prompt.
+            "code.role_title" => {
+                let id = id()?;
+                ensure_local_host(state, &id)?;
+                roles::set_role_title(state, &id, param(&p, "title")?).await?;
+                Ok(Value::Null)
+            }
             "code.files" => {
                 let s = state.db.get_code_session(&id()?)?.ok_or_else(|| anyhow::anyhow!("no such session"))?;
                 let data_dir = state.data_dir.clone();

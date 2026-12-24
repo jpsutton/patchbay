@@ -2297,6 +2297,11 @@ impl Db {
         Ok(n > 0)
     }
 
+    /// Whether any Code session, archived ones included, has exactly this title.
+    pub fn code_session_title_exists(&self, title: &str) -> Result<bool> {
+        Ok(self.conn().query_row("SELECT EXISTS(SELECT 1 FROM code_sessions WHERE title = ?1)", [title], |r| r.get(0))?)
+    }
+
     /// Unpin the title so automatic titles apply again.
     pub fn unpin_code_session_title(&self, id: &str) -> Result<()> {
         self.conn().execute("UPDATE code_sessions SET title_manual = 0 WHERE id = ?1", [id])?;

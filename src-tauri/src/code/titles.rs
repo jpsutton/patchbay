@@ -1,7 +1,8 @@
 //! Code session titles. A new session takes its first prompt's first line at once. After that it
 //! takes the agent's own titles (ACP `session_info_update`), or, from agents that send none, a
 //! Patchbay model call after the first and third turns. A title someone typed pins the session
-//! until they ask for an automatic one again. A handoff to another agent or computer keeps the
+//! until they ask for an automatic one again, and so does the title of a session started from a
+//! library role (`roles::role_title`). A handoff to another agent or computer keeps the
 //! title: the agent that takes over sees only the handoff note.
 
 use std::collections::HashMap;
@@ -113,10 +114,19 @@ fn context(lines: &[String]) -> String {
     }
 }
 
+/// The last part of a folder path, written on any system.
+pub fn folder_name(cwd: &str) -> Option<&str> {
+    cwd.rsplit(['/', '\\']).find(|p| !p.is_empty())
+}
+
+/// Nobody and nothing named the session yet: it still has its default title.
+pub fn unnamed(session: &CodeSession) -> bool {
+    !session.title_manual && (session.title == NEW_SESSION_TITLE || Some(session.title.as_str()) == folder_name(&session.cwd))
+}
+
 /// The first prompt's first line, for a session still named by default. `None` once named.
 pub fn first_line_title(session: &CodeSession, text: &str) -> Option<String> {
-    let folder = session.cwd.rsplit(['/', '\\']).find(|p| !p.is_empty());
-    if session.title_manual || (session.title != NEW_SESSION_TITLE && Some(session.title.as_str()) != folder) {
+    if !unnamed(session) {
         return None;
     }
     let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
