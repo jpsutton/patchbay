@@ -617,12 +617,12 @@ impl ModeSync {
 }
 
 /// Why an agent's answer to a mode change shows that it is not in the mode `asked` for, or `None`
-/// when it doesn't. `options`: the option list it answered with; `session/set_mode` has none.
-/// `must_say`: a list that names no mode counts as not taken.
-fn mode_not_taken(asked: &str, options: Option<&Value>, must_say: bool) -> Option<String> {
+/// when it doesn't. `options`: the option list it answered with, where one that names no mode counts
+/// as not taken; `session/set_mode` has none.
+fn mode_not_taken(asked: &str, options: Option<&Value>) -> Option<String> {
     match SessionConfig::from_options(options?).modes["currentModeId"].as_str() {
         Some(m) if m != asked => Some(format!("it is in its \"{m}\" mode")),
-        None if must_say => Some("it did not say which mode it is in".to_owned()),
+        None => Some("it did not say which mode it is in".to_owned()),
         _ => None,
     }
 }
@@ -1264,6 +1264,9 @@ impl UiClient {
 
 /// How long an agent may take to go back to the mode it left (`keep_mode`).
 const PUT_BACK_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+
+/// The same for a mode someone asked for: longer, since the agent may be busy with a turn.
+const MODE_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 5 } else { 30 });
 
 /// The Codex mode the session's saved approval mode implies now, for the one place that applies it
 /// and the one that checks it: they must agree. A worker released since the launch counts as one no more.
@@ -3203,6 +3206,9 @@ async fn run(
     // Whether the running turn began, or was, in a looser mode than one applied during it: Codex
     // takes a mode from its next turn on.
     let mut loose_turn = false;
+    // The mode the agent was last put back from, and how many more reports of that same switch wait
+    // in `startup_commands`. Each is still acted on, but the user is told once.
+    let mut put_back = (String::new(), 0usize);
     // Codex: the mode applied last, `None` when it reported none.
     let mut applied = start_mode.filter(|m| config.borrow().modes["currentModeId"].as_str() == Some(m.as_str()));
 
@@ -3538,19 +3544,25 @@ async fn run(
                         let follows = approvals.follows_approval;
                         let mode_id = if follows { mode_now().to_owned() } else { mode_id };
                         let asking = follows && mode_id == super::agents::CODEX_ASKING_MODE;
+                        let repeated = put_back.1 > 0 && left.as_deref() == Some(put_back.0.as_str());
+                        if repeated {
+                            put_back.1 -= 1;
+                        }
                         let ids = config_ids.borrow().clone();
                         if let Some(m) = &turns.mode_sync {
                             m.changing();
                         }
+                        let mut silent = false;
                         let change = async {
                             let change = set_mode(&conn, &session_id, &ids, &mode_id);
-                            let updated = if left.is_none() {
-                                change.await?
-                            } else {
-                                tokio::time::timeout(PUT_BACK_WAIT, change).await.map_err(|_| anyhow!("it did not answer"))??
-                            };
-                            match mode_not_taken(&mode_id, updated.as_ref(), follows) {
-                                Some(why) if follows || left.is_some() => {
+                            let limit = if left.is_none() { MODE_WAIT } else { PUT_BACK_WAIT };
+                            let updated = tokio::time::timeout(limit, change).await.map_err(|_| {
+                                silent = true;
+                                anyhow!("it did not answer")
+                            })??;
+                            let unnamed = updated.as_ref().is_some_and(|o| SessionConfig::from_options(o).modes["currentModeId"].is_null());
+                            match mode_not_taken(&mode_id, updated.as_ref()) {
+                                Some(why) if follows || left.is_some() || unnamed => {
                                     // It may be in a looser mode than the one applied last.
                                     applied = None;
                                     Err(anyhow!(why))
@@ -3558,14 +3570,30 @@ async fn run(
                                 _ => Ok(updated),
                             }
                         };
-                        // An agent that never answers must not keep a stop from being seen.
-                        let r = match wait_during_startup(change, &mut child, &mut rx, &mut startup_commands).await {
+                        // A stop is seen while the agent has not answered, and a cancel reaches it at once:
+                        // it may answer only when its turn ends. The cancel is buffered too, so that it
+                        // still covers a prompt sent before it.
+                        let on_command = |cmd: &AgentCmd| {
+                            if matches!(cmd, AgentCmd::Cancel) {
+                                cancel_pending(&pending);
+                                forcing = false;
+                                force_armed = false;
+                                cancel_turn(&conn, &session_id);
+                            }
+                        };
+                        let r = match wait_with_commands(change, &mut child, &mut rx, &mut startup_commands, on_command).await {
                             StartupResult::Ready(r) => r,
                             StartupResult::Exited(status) => {
                                 drop_queue(&turns, &mut queue, "the agent crashed");
                                 return Err(exited(status, &stderr_tail));
                             }
-                            StartupResult::Stopped | StartupResult::QueueFull => {
+                            stopped @ (StartupResult::Stopped | StartupResult::QueueFull) => {
+                                // Closed before the answer: whoever waits for it must find the agent ending.
+                                rx.close();
+                                if matches!(stopped, StartupResult::QueueFull) {
+                                    let message = "Patchbay stopped the agent: too many commands were waiting for it to answer a mode change.";
+                                    emit(&sink, &csid, CodeEvent::Error { message: message.into() });
+                                }
                                 let _ = reply.send(Err(anyhow!("the agent was stopped")));
                                 reject_startup_queue(&mut startup_commands, "the agent was stopped");
                                 drop_queue(&turns, &mut queue, "the agent was stopped");
@@ -3573,6 +3601,20 @@ async fn run(
                                 break;
                             }
                         };
+                        // Whether it took the mode can't be known, so it may not go on. Closed before the
+                        // answer: whoever waits for it must find the agent ending, not one that refused
+                        // and stays in the mode it had.
+                        if silent && left.is_none() {
+                            rx.close();
+                            let secs = MODE_WAIT.as_secs();
+                            let message = format!("Patchbay stopped the agent: it did not answer a change to its \"{mode_id}\" mode within {secs} seconds.");
+                            emit(&sink, &csid, CodeEvent::Error { message });
+                            let _ = reply.send(r.map(|_| false));
+                            reject_startup_queue(&mut startup_commands, "the agent was stopped");
+                            drop_queue(&turns, &mut queue, "the agent was stopped");
+                            graceful = false;
+                            break;
+                        }
                         let r = r.map(|updated| {
                             turns.mode_changed(&mode_id);
                             match updated {
@@ -3586,11 +3628,17 @@ async fn run(
                             running && asking && loose_turn
                         });
                         match (reply.send(r), left) {
-                            (Err(Ok(_)), Some(was)) if was != mode_id => emit(&sink, &csid, CodeEvent::Notice {
-                                message: format!(
-                                    "The agent switched to its \"{was}\" mode; Patchbay switched it back. This session's approval mode decides what runs without asking."
-                                ),
-                            }),
+                            (Err(Ok(_)), Some(_)) if repeated => {}
+                            (Err(Ok(_)), Some(was)) if was != mode_id => {
+                                emit(&sink, &csid, CodeEvent::Notice {
+                                    message: format!(
+                                        "The agent switched to its \"{was}\" mode; Patchbay switched it back. This session's approval mode decides what runs without asking."
+                                    ),
+                                });
+                                let same = |c: &&AgentCmd| matches!(c, AgentCmd::SetMode { left: Some(l), .. } if *l == was);
+                                let waiting = startup_commands.iter().filter(same).count();
+                                put_back = (was, waiting);
+                            }
                             // Refused with nobody left to act on it (`keep_mode` doesn't wait for the
                             // answer): the agent can't go on in a mode looser than the saved one.
                             (Err(Err(e)), left) if asking || left.as_deref().is_some_and(|l| l != super::agents::CODEX_ASKING_MODE) => {
@@ -3627,7 +3675,7 @@ async fn run(
                             }
                             None => set_config_option(&conn, &session_id, &config_id, &value).await.and_then(|options| {
                                 if is_mode && approvals.follows_approval {
-                                    if let Some(why) = mode_not_taken(&value, Some(&options), true) {
+                                    if let Some(why) = mode_not_taken(&value, Some(&options)) {
                                         return Err(anyhow!(why));
                                     }
                                     turns.mode_changed(&value);
@@ -3704,14 +3752,28 @@ enum StartupResult<T> {
     QueueFull,
 }
 
-/// Every startup RPC that can wait on the child uses this helper, and so does a mode change in the
-/// command loop. Shutdown wins over queued commands; buffered commands are delivered only after
-/// SessionReady (or, from the loop, after the mode change).
+/// Every startup RPC that can wait on the child uses this helper, and a mode change in the command
+/// loop uses `wait_with_commands` below. Shutdown wins over queued commands; buffered commands are
+/// delivered only after SessionReady (or, from the loop, after the mode change).
 async fn wait_during_startup<T, F>(
     future: F,
     child: &mut AgentProc,
     rx: &mut mpsc::UnboundedReceiver<AgentCmd>,
     queued: &mut VecDeque<AgentCmd>,
+) -> StartupResult<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    wait_with_commands(future, child, rx, queued, |_| {}).await
+}
+
+/// `wait_during_startup` that shows each command to `on_command` before it is buffered.
+async fn wait_with_commands<T, F>(
+    future: F,
+    child: &mut AgentProc,
+    rx: &mut mpsc::UnboundedReceiver<AgentCmd>,
+    queued: &mut VecDeque<AgentCmd>,
+    mut on_command: impl FnMut(&AgentCmd),
 ) -> StartupResult<T>
 where
     F: std::future::Future<Output = T>,
@@ -3722,7 +3784,10 @@ where
             biased;
             command = rx.recv() => match command {
                 None | Some(AgentCmd::Shutdown) => return StartupResult::Stopped,
-                Some(command) => if !buffer_startup_command(queued, command) { return StartupResult::QueueFull; },
+                Some(command) => {
+                    on_command(&command);
+                    if !buffer_startup_command(queued, command) { return StartupResult::QueueFull; }
+                }
             },
             status = child.wait() => return StartupResult::Exited(status),
             result = &mut future => return StartupResult::Ready(result),
@@ -4838,6 +4903,9 @@ mod tests {
     /// (`none`: with no mode option), and so does a file `answer-mode` while it exists. The
     /// prompt `loosen` puts it in `bypassPermissions` by itself; `--refuse-put-back` then refuses option
     /// changes, `--ignore-put-back` never answers them, and `--deny-put-back` answers with that mode.
+    /// `loosen-twice` reports that switch in two updates.
+    ///
+    /// `--mode-after-cancel` answers `session/set_mode` only once `session/cancel` arrives.
     ///
     /// `--can-load` resumes a session instead of starting a new one.
     const FAKE_AGENT: &str = r#"
@@ -4860,6 +4928,7 @@ authed = no_methods or os.path.exists("signed-in")
 lock = threading.Lock()
 held = None
 loosened = False
+mode_waiting = None
 answer_mode = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--answer-mode=")), None)
 def answered(asked):
     m = open("answer-mode").read() if os.path.exists("answer-mode") else answer_mode or asked
@@ -4895,6 +4964,9 @@ for line in sys.stdin:
             threading.Timer(1.0 if "--late-cancel" in sys.argv else 0.3, finish, ["cancelled"]).start()
         else:
             finish("cancelled")
+        if mode_waiting is not None:
+            send({"jsonrpc": "2.0", "id": mode_waiting, "result": {}})
+            mode_waiting = None
         continue
     if m.get("id") == "qa":
         say("answer:" + json.dumps(m.get("result")))
@@ -4952,6 +5024,9 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": i, "result": {"configOptions": [mode_opt("bypassPermissions")]}})
     elif meth == "session/set_config_option" and ("--refuse-mode" in sys.argv or (loosened and "--refuse-put-back" in sys.argv)):
         send({"jsonrpc": "2.0", "id": i, "error": {"code": -32603, "message": "Invalid Mode"}})
+    elif meth == "session/set_mode" and "--mode-after-cancel" in sys.argv:
+        mode_waiting = i
+        open("mode-asked", "w").close()
     elif meth == "session/set_mode" and codex:
         with open("modes.txt", "a") as f:
             f.write(p["modeId"] + "\n")
@@ -5047,7 +5122,10 @@ for line in sys.stdin:
                   "message": "Codex keeps working while you answer.", "_meta": {"codex": {"delivery": "async"}},
                   "requestedSchema": {"type": "object", "properties": {"question_0": {"title": "Which database?",
                       "type": "string", "oneOf": [{"const": "SQLite", "title": "SQLite"}, {"const": "Postgres", "title": "Postgres"}]}}}}})
-        if t == "loosen":
+        if t == "loosen-twice":
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1",
+                  "update": {"sessionUpdate": "config_option_update", "configOptions": [mode_opt("bypassPermissions")]}}})
+        if t in ("loosen", "loosen-twice"):
             loosened = True
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1",
                   "update": {"sessionUpdate": "current_mode_update", "currentModeId": "bypassPermissions"}}})
@@ -5228,6 +5306,86 @@ for line in sys.stdin:
         drop(ask_mode(&tx, "read-only"));
         wait_for(&events, "exited", |evs| evs.iter().any(|e| matches!(e, CodeEvent::Status { state, .. } if state == "exited")));
         thread.join().unwrap();
+    }
+
+    /// A command's answer, within a bound so that a missing one fails the test.
+    fn answer_to<T>(rx: oneshot::Receiver<T>) -> T {
+        test_block_on(async { tokio::time::timeout(Duration::from_secs(20), rx).await }).expect("no answer in 20 s").expect("dropped")
+    }
+
+    fn join_within(thread: std::thread::JoinHandle<()>) {
+        let t0 = std::time::Instant::now();
+        while !thread.is_finished() {
+            assert!(t0.elapsed() < Duration::from_secs(20), "the agent loop did not end");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        thread.join().unwrap();
+    }
+
+    /// A mode change the agent holds back (`--mode-after-cancel`), once the agent has it.
+    fn ask_held_mode(dir: &std::path::Path, tx: &mpsc::UnboundedSender<AgentCmd>, events: &Events) -> oneshot::Receiver<anyhow::Result<bool>> {
+        let rx = ask_mode(tx, "read-only");
+        wait_for(events, "the mode change", |_| dir.join("mode-asked").exists());
+        rx
+    }
+
+    /// An agent that never answers a mode change is ended, with the reason shown, and the senders of
+    /// its queue are told. Whoever waits for the answer finds the agent ending already.
+    #[test]
+    fn a_mode_change_without_an_answer_ends_the_agent() {
+        let dir = crate::test_support::TestDir::new("pb", "acp-mode-silent");
+        let ((events, tx, thread), saved) = spawn_fake_codex(&dir, &["--mode-after-cancel"], "always-approve");
+        ready(&events);
+        hold_with_a_full_queue(&tx);
+        *saved.lock().unwrap() = Some("default".into());
+        let why = answer_to(ask_held_mode(&dir, &tx, &events)).unwrap_err().to_string();
+        assert!(why.contains("did not answer"), "{why}");
+        assert!(tx.is_closed(), "the answer came before the agent was ending");
+        join_within(thread);
+        told_the_queue(&events, "the agent was stopped");
+        let (errors, _) = errors_and_notices(&events);
+        assert!(errors.iter().any(|m| m.contains("it did not answer a change to its \"read-only\" mode")), "{errors:?}");
+    }
+
+    /// Cancel reaches the agent while a mode change waits for it, and still covers the prompt sent just
+    /// before it.
+    #[test]
+    fn cancel_reaches_the_agent_during_a_mode_change() {
+        let dir = crate::test_support::TestDir::new("pb", "acp-mode-cancel");
+        let ((events, tx, thread), saved) = spawn_fake_codex(&dir, &["--mode-after-cancel"], "always-approve");
+        ready(&events);
+        assert_eq!(prompt(&tx, "hold"), Delivery::Sent);
+        *saved.lock().unwrap() = Some("default".into());
+        let changed = ask_held_mode(&dir, &tx, &events);
+        send_prompt(&tx, "hold");
+        tx.send(AgentCmd::Cancel).unwrap();
+        answer_to(changed).expect("the cancelled turn let the agent answer");
+        // The second prompt is handed back, or its turn is cancelled like the first.
+        wait_for(&events, "both prompts over", |evs| {
+            let handed_back = evs.iter().filter(|e| matches!(e, CodeEvent::Unqueued { restore: true, .. })).count();
+            evs.iter().filter(|e| prompt_done(e)).count() + handed_back == 2
+        });
+        no_errors(&events);
+        tx.send(AgentCmd::Shutdown).unwrap();
+        join_within(thread);
+    }
+
+    /// More commands than the loop holds during a mode change end the agent, and the session says why.
+    #[test]
+    fn too_many_commands_during_a_mode_change_end_the_agent_with_a_reason() {
+        let dir = crate::test_support::TestDir::new("pb", "acp-mode-full");
+        let ((events, tx, thread), saved) = spawn_fake_codex(&dir, &["--mode-after-cancel"], "always-approve");
+        ready(&events);
+        *saved.lock().unwrap() = Some("default".into());
+        let changed = ask_held_mode(&dir, &tx, &events);
+        for _ in 0..=super::STARTUP_COMMAND_QUEUE_LIMIT {
+            let _ = tx.send(AgentCmd::KillShell { shell_id: "none".into() });
+        }
+        answer_to(changed).unwrap_err();
+        assert!(tx.is_closed(), "the answer came before the agent was ending");
+        join_within(thread);
+        let (errors, _) = errors_and_notices(&events);
+        assert!(errors.iter().any(|m| m.contains("too many commands were waiting")), "{errors:?}");
     }
 
     fn spawn_fake_agent_run(
@@ -5846,6 +6004,62 @@ for line in sys.stdin:
             let _ = tx.send(AgentCmd::Shutdown);
             thread.join().unwrap();
         }
+    }
+
+    /// An answer that names no mode confirms nothing: a mode someone asked for is an error, and an agent
+    /// that should have been put back in its mode is ended.
+    #[test]
+    fn an_answer_that_names_no_mode_does_not_confirm_a_change() {
+        use crate::code::agents::{AgentKind, ApprovalSetup};
+        let dir = crate::test_support::TestDir::new("pb", "unnamedmode");
+        let approvals = ApprovalSetup::for_agent(AgentKind::ClaudeCode);
+        let Some((events, tx, thread)) = spawn_fake_agent_full(&dir, &["--no-methods", "--config-options"], "", Default::default(), approvals) else {
+            eprintln!("skipped: no python");
+            return;
+        };
+        ready(&events);
+        assert!(!answer_to(ask_mode(&tx, "plan")).unwrap(), "an answer that names the mode confirms it");
+        std::fs::write(dir.join("answer-mode"), "none").unwrap();
+        let why = answer_to(ask_mode(&tx, "default")).unwrap_err().to_string();
+        assert!(why.contains("did not say which mode"), "{why}");
+        assert!(!tx.is_closed(), "the caller was told, so the agent goes on");
+        send_prompt(&tx, "loosen");
+        wait_for(&events, "put back or exited", |evs| {
+            is_exited(evs) || evs.iter().any(|e| matches!(e, CodeEvent::Notice { message } if message.contains("switched it back")))
+        });
+        let (errors, notices) = errors_and_notices(&events);
+        assert!(errors.iter().any(|m| m.contains("could not be switched back") && m.contains("did not say which mode")), "{errors:?} {notices:?}");
+        let _ = tx.send(AgentCmd::Shutdown);
+        join_within(thread);
+    }
+
+    /// One switch the agent reports in two updates is put back for both, and told to the user once.
+    #[test]
+    fn a_mode_switch_reported_twice_is_told_once() {
+        use crate::code::agents::{AgentKind, ApprovalSetup};
+        let dir = crate::test_support::TestDir::new("pb", "toldonce");
+        let approvals = ApprovalSetup::for_agent(AgentKind::ClaudeCode);
+        let Some((events, tx, thread)) = spawn_fake_agent_full(&dir, &["--no-methods", "--config-options"], "", Default::default(), approvals) else {
+            eprintln!("skipped: no python");
+            return;
+        };
+        ready(&events);
+        let told = |evs: &[CodeEvent]| evs.iter().filter(|e| matches!(e, CodeEvent::Notice { message } if message.contains("switched it back"))).count();
+        for (round, asked) in [(1, 3), (2, 5)] {
+            send_prompt(&tx, "loosen-twice");
+            wait_for(&events, "both put back", |_| {
+                std::fs::read_to_string(dir.join("received.txt")).unwrap_or_default().lines().count() == asked
+            });
+            // Answered after the second change is done.
+            let (reply, rx) = oneshot::channel();
+            tx.send(AgentCmd::ListQueuedAgent { reply }).unwrap();
+            assert!(answer_to(rx).unwrap().is_empty());
+            // A later switch is news again.
+            assert_eq!(told(&events.lock().unwrap()), round);
+        }
+        no_errors(&events);
+        tx.send(AgentCmd::Shutdown).unwrap();
+        join_within(thread);
     }
 
     #[test]

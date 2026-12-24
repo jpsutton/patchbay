@@ -4263,10 +4263,26 @@ pub(crate) async fn tell_queued_senders_then<F: FnOnce()>(state: &AppState, fini
 /// skipped; the notice carries the messageId and the reason so the sender can correlate.
 /// Runs on the host that owns the queue (the loop only exists there).
 async fn notice_dropped_queued(state: &AppState, target_id: &str, reason: &str) {
-    let Ok(dropped) = state.code.drain_queued_agent_messages(target_id).await else {
-        return; // no running loop: no queue, nothing to tell
-    };
+    let dropped = take_queued(state, target_id, reason).await;
     tell_senders_of_dropped(state, target_id, dropped, reason).await;
+}
+
+/// Take the peer messages out of a session's queue, for `tell_senders_of_dropped`. An agent loop that
+/// doesn't answer within a second holds nobody up: the senders are told when it does.
+async fn take_queued(state: &AppState, target_id: &str, reason: &str) -> Vec<code::acp::QueuedAgentMessage> {
+    let Some(mut rx) = state.code.begin_drain_queued_agent(target_id) else {
+        return Vec::new(); // no running loop: no queue, nothing to tell
+    };
+    if let Ok(dropped) = tokio::time::timeout(std::time::Duration::from_secs(1), &mut rx).await {
+        return dropped.unwrap_or_default();
+    }
+    let (state, id, reason) = (state.clone(), target_id.to_owned(), reason.to_owned());
+    tokio::spawn(async move {
+        if let Ok(dropped) = rx.await {
+            tell_senders_of_dropped(&state, &id, dropped, &reason).await;
+        }
+    });
+    Vec::new()
 }
 
 /// The send half of a drop notice: one correlated message per sender, best-effort.
@@ -4443,12 +4459,13 @@ fn schedule_rewake(state: &AppState, sender_node: &str, sender_session: &str, ta
     });
 }
 
-/// Stop a locally-hosted session's agent, telling the senders of its queued peer messages
-/// first (pb-20261107-30). For a session hosted elsewhere the queue lives there: its own
-/// stop path (`code.stop`) notices instead.
+/// Stop a locally-hosted session's agent and tell the senders of its queued peer messages
+/// (pb-20261107-30): taken out first, told after, so a slow sender can't hold up the stop. For a
+/// session hosted elsewhere the queue lives there: its own stop path (`code.stop`) notices instead.
 async fn stop_with_notices(state: &AppState, id: &str, reason: &str) {
-    notice_dropped_queued(state, id, reason).await;
+    let dropped = take_queued(state, id, reason).await;
     stop_now(state, id);
+    tell_senders_of_dropped(state, id, dropped, reason).await;
 }
 
 fn stop_now(state: &AppState, id: &str) {

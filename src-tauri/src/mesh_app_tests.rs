@@ -5842,6 +5842,39 @@ async fn notice_on_a_session_without_a_loop_is_a_silent_no_op() {
     assert_eq!(prompts, 0, "no loop, no queue, no notice");
 }
 
+/// Whether `session` was sent a drop notice that contains `what`.
+fn told_of_drop(n: &Node, session: &str, what: &str) -> bool {
+    n.events.lock().unwrap().iter().any(|(name, p)| {
+        *name == code::acp::EVENT
+            && p["codeSessionId"] == session
+            && p["event"]["type"] == "userPrompt"
+            && p["event"]["text"].as_str().is_some_and(|t| t.contains("dropped your queued message") && t.contains(what))
+    })
+}
+
+/// Stop doesn't wait for an agent loop that doesn't answer; the senders of the messages it held are
+/// told once it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_does_not_wait_for_a_loop_that_does_not_answer() {
+    use code::acp::AgentCmd;
+    let n = node("alpha-stop-silent");
+    seed_mock_model(&n);
+    let proj = n.dir.join("proj");
+    repo(&proj);
+    let mk = || n.state.db.create_code_session(&proj.to_string_lossy(), None, "patchbay", "default").unwrap().id;
+    let (sender, target) = (mk(), mk());
+    let mut rx = n.state.code.attach_test_agent(&target);
+    tokio::time::timeout(Duration::from_secs(20), crate::stop_with_notices(&n.state, &target, "the session was stopped"))
+        .await
+        .expect("Stop waited for the agent");
+    assert!(!n.state.code.is_running(&target));
+    let Ok(AgentCmd::DrainQueuedAgent { reply }) = rx.try_recv() else { panic!("the queue was not asked for first") };
+    assert!(matches!(rx.try_recv(), Ok(AgentCmd::Shutdown)));
+    let (_, held) = drained_entry(&n, &target, &sender, "m-late-1");
+    assert!(reply.send(held).is_ok(), "nobody waits for the late answer");
+    until("the sender is told", 60, || told_of_drop(&n, &sender, "m-late-1")).await;
+}
+
 /// Provider + model so a session can actually start (pb-20261107-30 tests: the notice/quit
 /// paths only need launchability; nothing here waits on a real answer).
 fn seed_mock_model(n: &Node) {
