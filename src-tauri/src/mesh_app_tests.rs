@@ -6413,6 +6413,187 @@ async fn codex_sandbox_follows_a_live_approval_change() {
     assert!(claude_rx.try_recv().is_err());
 }
 
+/// A stand-in Codex: records each mode it is asked for, and answers as `reply` says (`None`: never).
+fn codex_stand_in(a: &Node, id: &str, answer: Option<bool>) -> Arc<Mutex<Vec<String>>> {
+    use code::acp::AgentCmd;
+    let mut rx = a.state.code.attach_test_agent(id);
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen = asked.clone();
+    tokio::spawn(async move {
+        let mut unanswered = Vec::new();
+        while let Some(cmd) = rx.recv().await {
+            match cmd {
+                AgentCmd::SetMode { mode_id, reply } => {
+                    seen.lock().unwrap().push(mode_id);
+                    match answer {
+                        Some(true) => drop(reply.send(Ok(()))),
+                        Some(false) => drop(reply.send(Err(anyhow::anyhow!("agent refused")))),
+                        None => unanswered.push(reply),
+                    }
+                }
+                AgentCmd::Shutdown => break,
+                _ => {}
+            }
+        }
+    });
+    asked
+}
+
+/// Lowering a session's approval mode reaches the running sessions it created, at every depth: Codex
+/// is told its new mode, one that refuses is stopped, and one launched with allow rules of its own is
+/// stopped too. The others need nothing. Raising touches none of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lowered_mode_reaches_the_running_sessions_it_created() {
+    let a = node("alpha-lowered-mode");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let mk = |agent: &str, by: Option<&str>| {
+        let s = a.state.db.create_code_session(&cwd, None, agent, "always-approve").unwrap();
+        if let Some(by) = by {
+            a.state.db.set_code_session_created_by(&s.id, by).unwrap();
+        }
+        s.id
+    };
+    let creator = mk("codex", None);
+    let (child, refuser) = (mk("codex", Some(&creator)), mk("codex", Some(&creator)));
+    let grand = mk("codex", Some(&child));
+    let other = mk("codex", None);
+    let (claude, opencode) = (mk("claude-code", Some(&creator)), mk("opencode", Some(&creator)));
+    let own = codex_stand_in(&a, &creator, Some(true));
+    let (child_asked, grand_asked) = (codex_stand_in(&a, &child, Some(true)), codex_stand_in(&a, &grand, Some(true)));
+    let refuser_asked = codex_stand_in(&a, &refuser, Some(false));
+    let other_asked = codex_stand_in(&a, &other, Some(true));
+    let (claude_asked, _opencode_asked) = (codex_stand_in(&a, &claude, Some(true)), codex_stand_in(&a, &opencode, Some(true)));
+    a.state.code.note_launch(&a.state.db.get_code_session(&opencode).unwrap().unwrap());
+
+    set_permission_mode_local(&a.state, &creator, "default").await.unwrap();
+    let saved = |id: &str| a.state.db.get_code_session(id).unwrap().unwrap().permission_mode;
+    for asked in [&own, &child_asked, &grand_asked, &refuser_asked] {
+        assert_eq!(asked.lock().unwrap().as_slice(), ["read-only"]);
+    }
+    for id in [&creator, &child, &grand, &claude] {
+        assert!(a.state.code.is_running(id) && saved(id) == "default");
+    }
+    assert!(!a.state.code.is_running(&refuser), "a session that refuses is stopped");
+    assert_eq!(saved(&refuser), "default", "and stays lowered for its next start");
+    assert!(!a.state.code.is_running(&opencode), "its launch rules can't be taken back while it runs");
+    assert!(claude_asked.lock().unwrap().is_empty());
+    assert!(other_asked.lock().unwrap().is_empty() && saved(&other) == "always-approve");
+
+    set_permission_mode_local(&a.state, &creator, "always-approve").await.unwrap();
+    assert_eq!(own.lock().unwrap().len(), 2);
+    for (id, asked) in [(&child, &child_asked), (&grand, &grand_asked)] {
+        assert_eq!((asked.lock().unwrap().len(), saved(id).as_str()), (1, "default"), "raising leaves it alone");
+        assert!(a.state.code.is_running(id));
+    }
+}
+
+/// A created session that never answers is stopped once the bound is over; the ones around it are
+/// handled all the same, and so are all of them when the creator's own agent refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_created_session_is_stopped_after_the_bound() {
+    let a = node("alpha-silent-mode");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let creator = a.state.db.create_code_session(&cwd, None, "codex", "always-approve").unwrap().id;
+    let kids: Vec<String> = (0..3)
+        .map(|_| {
+            let id = a.state.db.create_code_session(&cwd, None, "codex", "always-approve").unwrap().id;
+            a.state.db.set_code_session_created_by(&id, &creator).unwrap();
+            id
+        })
+        .collect();
+    let _own = codex_stand_in(&a, &creator, Some(false));
+    let first = codex_stand_in(&a, &kids[0], Some(true));
+    let silent = codex_stand_in(&a, &kids[1], None);
+    let last = codex_stand_in(&a, &kids[2], Some(true));
+
+    let t0 = std::time::Instant::now();
+    let changed = tokio::time::timeout(Duration::from_secs(60), set_permission_mode_local(&a.state, &creator, "default")).await.expect("one silent session must not hang the caller");
+    assert!(changed.unwrap_err().to_string().contains("agent refused"), "the creator's own refusal is still reported");
+    assert!(t0.elapsed() >= CREATED_MODE_BOUND, "it had its time to answer");
+    for asked in [&first, &silent, &last] {
+        assert_eq!(asked.lock().unwrap().as_slice(), ["read-only"]);
+    }
+    let running: Vec<bool> = kids.iter().map(|id| a.state.code.is_running(id)).collect();
+    assert_eq!(running, [true, false, true]);
+}
+
+/// A creator lowered while a session is being created from it: the new session starts in the lowered
+/// mode, not the one read at the beginning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_being_created_gets_a_mode_lowered_meanwhile() {
+    let a = node("alpha-create-lowered");
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let creator = a.state.db.create_code_session(&cwd, None, "grok", "auto").unwrap().id;
+    let _rx = a.state.code.attach_test_agent(&creator);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let (db, id) = (a.state.db.clone(), creator.clone());
+    *a.state.code.before_created_by.lock().unwrap() = Some(Box::new(move || {
+        db.set_code_session_permission_mode(&id, "default").unwrap();
+    }));
+    let child_side = async {
+        let (id, mut rx) = started.recv().await.expect("the agent is started");
+        let at_start = a.state.db.get_code_session(&id).unwrap().unwrap().permission_mode;
+        take_agent_message(&mut rx).await;
+        at_start
+    };
+    let (made, at_start) = tokio::join!(create_agent_session(&a.state, &creator, &cwd, "Build it", None, None, None), child_side);
+    assert_eq!(made.unwrap()["permissionMode"], "default");
+    assert_eq!(at_start, "default", "lowered before its agent starts");
+}
+
+/// The same for a worker a team dispatches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_being_dispatched_gets_a_mode_lowered_meanwhile() {
+    let a = node("alpha-dispatch-lowered");
+    let p = a.dir.join("proj");
+    repo(&p);
+    let cwd = p.to_string_lossy().into_owned();
+    let coord = a.state.db.create_code_session(&cwd, None, "opencode", "auto").unwrap().id;
+    let builtin = teams::list_team_templates(&a.state).await.unwrap().into_iter().find(|t| t.id == "builtin-triage-desk").unwrap();
+    let mut value = serde_json::to_value(&builtin).unwrap();
+    for s in value["seats"].as_array_mut().unwrap() {
+        if s["seat"] == "workers" {
+            s["agent"] = json!("codex");
+            s["model"] = json!(null);
+            s["choices"] = json!([]);
+            s["permissionMode"] = json!("auto");
+            s["allowUnasked"] = json!(true);
+        }
+    }
+    value["id"] = json!(null);
+    value["name"] = json!("lowered");
+    let tpl = teams::save_template(&a.state, serde_json::from_value(value).unwrap()).await.unwrap();
+    let team = teams::create_team(
+        &a.state,
+        serde_json::from_value(json!({
+            "templateId": tpl.id, "slug": "lo", "idPrefix": "L", "cwd": cwd, "worktreeRoot": p.join("trees").to_string_lossy(),
+            "exportDir": a.dir.join("out").to_string_lossy(),
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    teams::team_attach(&a.state, team.id.clone(), coord.clone(), "coordinator".into()).await.unwrap();
+    let mut modes = Vec::new();
+    for lower in [false, true] {
+        let it = teams::call_tool(&a.state, &coord, "item_add", &json!({ "title": "t", "plan": "p" })).await.unwrap();
+        if lower {
+            let (db, id) = (a.state.db.clone(), coord.clone());
+            *a.state.code.before_created_by.lock().unwrap() = Some(Box::new(move || {
+                db.set_code_session_permission_mode(&id, "default").unwrap();
+            }));
+        }
+        let w = teams::call_tool(&a.state, &coord, "dispatch_item", &json!({ "itemId": it["id"] })).await.unwrap();
+        let row = a.state.db.get_code_session(w["sessionId"].as_str().unwrap()).unwrap().unwrap();
+        assert_eq!(w["permissionMode"], row.permission_mode.as_str());
+        modes.push(row.permission_mode);
+    }
+    assert_eq!(modes, ["auto", "default"]);
+}
+
 /// Live, manual: case D of pb-20261110-15 through Patchbay's own `code_set_permission_mode` (not the
 /// raw adapter): a real Codex session started under Approve all writes in the project without a
 /// permission request; after the approval control goes to Ask, the same kind of write is ASKED

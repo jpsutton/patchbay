@@ -2807,6 +2807,8 @@ async fn run(
     let force_wait = tokio::time::sleep(FORCE_PATIENCE);
     tokio::pin!(force_wait);
     let mut force_armed = false;
+    // Whether the agent gets a moment to flush when the loop ends; not one that has stopped answering.
+    let mut graceful = true;
 
     loop {
         tokio::select! {
@@ -3115,7 +3117,21 @@ async fn run(
                     }
                     AgentCmd::SetMode { mode_id, reply } => {
                         let ids = config_ids.borrow().clone();
-                        let r = set_mode(&conn, &session_id, &ids, &mode_id).await;
+                        // An agent that never answers must not keep a stop from being seen.
+                        let r = match wait_during_startup(set_mode(&conn, &session_id, &ids, &mode_id), &mut child, &mut rx, &mut startup_commands).await {
+                            StartupResult::Ready(r) => r,
+                            StartupResult::Exited(status) => {
+                                drop_queue(&turns, &mut queue, "the agent crashed");
+                                return Err(exited(status, &stderr_tail));
+                            }
+                            StartupResult::Stopped | StartupResult::QueueFull => {
+                                let _ = reply.send(Err(anyhow!("the agent was stopped")));
+                                reject_startup_queue(&mut startup_commands, "the agent was stopped");
+                                drop_queue(&turns, &mut queue, "the agent was stopped");
+                                graceful = false;
+                                break;
+                            }
+                        };
                         let _ = reply.send(r.map(|updated| match updated {
                             Some(options) => apply_config(options),
                             None => apply_legacy(&|cfg| cfg.modes["currentModeId"] = json!(mode_id)),
@@ -3190,7 +3206,7 @@ async fn run(
     }
     cancel_pending(&pending);
     drop_questions(&questions);
-    if let Err(e) = close(io_task, conn, &mut child, true).await {
+    if let Err(e) = close(io_task, conn, &mut child, graceful).await {
         group_stop_failed.store(true, std::sync::atomic::Ordering::SeqCst);
         return Err(e);
     }
@@ -3204,8 +3220,9 @@ enum StartupResult<T> {
     QueueFull,
 }
 
-/// Every startup RPC that can wait on the child uses this helper. Shutdown wins over queued
-/// commands; buffered commands are delivered only after SessionReady.
+/// Every startup RPC that can wait on the child uses this helper, and so does a mode change in the
+/// command loop. Shutdown wins over queued commands; buffered commands are delivered only after
+/// SessionReady (or, from the loop, after the mode change).
 async fn wait_during_startup<T, F>(
     future: F,
     child: &mut AgentProc,
@@ -4585,6 +4602,12 @@ for line in sys.stdin:
 
     #[cfg(unix)]
     fn stop_fake_during_startup(flags: &[&str], approvals: ApprovalSetup) {
+        stop_fake_while_blocked(flags, approvals, None);
+    }
+
+    /// Send `first`, wait for the fake to block on the RPC it never answers, then stop it.
+    #[cfg(unix)]
+    fn stop_fake_while_blocked(flags: &[&str], approvals: ApprovalSetup, first: Option<AgentCmd>) {
         use std::time::{Duration, Instant};
         let dir = crate::test_support::TestDir::new("pb", "acp-startup-rpc");
         let mut fake_flags = flags.to_vec();
@@ -4592,6 +4615,9 @@ for line in sys.stdin:
         let Some((_events, tx, thread)) = spawn_fake_agent_full(&dir, &fake_flags, "", Default::default(), approvals) else {
             panic!("Python is required for the fake ACP child test");
         };
+        if let Some(cmd) = first {
+            tx.send(cmd).unwrap();
+        }
         let marker = dir.join("startup-request");
         let until = Instant::now() + Duration::from_secs(5);
         while !marker.exists() {
@@ -4692,6 +4718,15 @@ for line in sys.stdin:
     fn shutdown_during_set_mode_kills_agent_group() {
         let approvals = ApprovalSetup { select_mode: Some("go".into()), ..Default::default() };
         stop_fake_during_startup(&["--startup-set-mode"], approvals);
+    }
+
+    /// The same once the session is up: a mode change the agent never answers doesn't block a stop.
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_during_a_live_mode_change_kills_agent_group() {
+        let (reply, _rx) = oneshot::channel();
+        let change = AgentCmd::SetMode { mode_id: "go".into(), reply };
+        stop_fake_while_blocked(&["--startup-set-mode"], Default::default(), Some(change));
     }
 
     #[test]

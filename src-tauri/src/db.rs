@@ -2027,32 +2027,52 @@ impl Db {
         Ok(())
     }
 
-    pub fn set_code_session_permission_mode(&self, id: &str, mode: &str) -> Result<()> {
+    /// Save a session's approval mode. Returns the ids of the created sessions this lowered, at any
+    /// depth: one that is running may still have to be told. All of it is saved, or none.
+    pub fn set_code_session_permission_mode(&self, id: &str, mode: &str) -> Result<Vec<String>> {
         if !PERMISSION_MODES.contains(&mode) {
             anyhow::bail!("unknown permission mode {mode:?}");
         }
+        const SET: &str = "UPDATE code_sessions SET permission_mode = ?2 WHERE id = ?1";
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
         // Like activity: a setting change shouldn't move the session to the top of the list.
-        self.conn().execute(
-            "UPDATE code_sessions SET permission_mode = ?2 WHERE id = ?1",
-            params![id, mode],
-        )?;
+        tx.execute(SET, params![id, mode])?;
         // Sessions an agent created never hold a looser mode than their creator, so lowering the
         // creator's mode lowers theirs too (raising it leaves them as they are).
         let rank = |m: &str| PERMISSION_MODES.iter().position(|x| *x == m);
-        let looser: Vec<String> = {
-            let conn = self.conn();
-            let mut stmt = conn.prepare("SELECT id, permission_mode FROM code_sessions WHERE created_by = ?1")?;
-            let rows = stmt.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter()
-                .filter(|(_, m)| rank(m) > rank(mode))
-                .map(|(kid, _)| kid)
-                .collect()
-        };
-        for kid in looser {
-            self.set_code_session_permission_mode(&kid, mode)?;
+        let mut lowered = Vec::new();
+        let mut creators = vec![id.to_owned()];
+        while let Some(creator) = creators.pop() {
+            let mut stmt = tx.prepare("SELECT id, permission_mode FROM code_sessions WHERE created_by = ?1")?;
+            let rows = stmt
+                .query_map([&creator], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (kid, _) in rows.into_iter().filter(|(_, m)| rank(m) > rank(mode)) {
+                tx.execute(SET, params![kid, mode])?;
+                creators.push(kid.clone());
+                lowered.push(kid);
+            }
         }
-        Ok(())
+        tx.commit()?;
+        Ok(lowered)
+    }
+
+    /// Lower `id` to its creator's current mode when it is looser, and return the mode it now has. For
+    /// a session being created, once `created_by` is set: a creator lowered before that did not reach
+    /// it. Read and written under one lock, so it can't undo a lowering that comes in between.
+    pub fn cap_code_session_mode_to_creator(&self, id: &str) -> Result<String> {
+        let rank = |m: &str| PERMISSION_MODES.iter().position(|x| *x == m).unwrap_or(0);
+        let conn = self.conn();
+        let (own, creator): (String, Option<String>) = conn.query_row(
+            "SELECT s.permission_mode, c.permission_mode FROM code_sessions s
+             LEFT JOIN code_sessions c ON c.id = s.created_by WHERE s.id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let Some(cap) = creator.map(|c| rank(&c)).filter(|c| *c < rank(&own)) else { return Ok(own) };
+        conn.execute("UPDATE code_sessions SET permission_mode = ?2 WHERE id = ?1", params![id, PERMISSION_MODES[cap]])?;
+        Ok(PERMISSION_MODES[cap].to_owned())
     }
 
     pub fn update_code_session(
@@ -3040,6 +3060,51 @@ mod tests {
         // Raising the creator's mode leaves them alone.
         db.set_code_session_permission_mode(&creator.id, "always-approve").unwrap();
         assert_eq!(mode(&child.id), "default");
+    }
+
+    #[test]
+    fn setting_a_mode_returns_exactly_the_created_sessions_it_lowered() {
+        let (db, _dir) = temp_db();
+        let mk = |mode: &str, by: Option<&str>| {
+            let id = db.create_code_session("/p", None, "grok", mode).unwrap().id;
+            if let Some(by) = by {
+                db.set_code_session_created_by(&id, by).unwrap();
+            }
+            id
+        };
+        let creator = mk("always-approve", None);
+        let child = mk("always-approve", Some(&creator));
+        let grand = mk("auto", Some(&child));
+        let strict = mk("default", Some(&creator));
+        let _other = mk("always-approve", None);
+        let set = |mode: &str| {
+            let mut ids = db.set_code_session_permission_mode(&creator, mode).unwrap();
+            ids.sort();
+            ids
+        };
+        let sorted = |mut ids: Vec<String>| {
+            ids.sort();
+            ids
+        };
+        assert_eq!(set("auto"), [child.clone()], "the grandchild was at auto already");
+        assert_eq!(set("default"), sorted(vec![child, grand]));
+        assert!(set("default").is_empty(), "nothing left to lower");
+        assert!(set("always-approve").is_empty(), "raising lowers nobody");
+        assert_eq!(db.get_code_session(&strict).unwrap().unwrap().permission_mode, "default");
+    }
+
+    #[test]
+    fn a_created_session_is_capped_to_its_creators_mode_and_never_raised() {
+        let (db, _dir) = temp_db();
+        let creator = db.create_code_session("/p", None, "grok", "auto").unwrap().id;
+        let child = db.create_code_session("/p", None, "grok", "always-approve").unwrap().id;
+        let cap = || db.cap_code_session_mode_to_creator(&child).unwrap();
+        assert_eq!(cap(), "always-approve", "no creator, no cap");
+        db.set_code_session_created_by(&child, &creator).unwrap();
+        assert_eq!(cap(), "auto");
+        assert_eq!(db.get_code_session(&child).unwrap().unwrap().permission_mode, "auto");
+        db.set_code_session_permission_mode(&creator, "always-approve").unwrap();
+        assert_eq!(cap(), "auto");
     }
 
     #[test]

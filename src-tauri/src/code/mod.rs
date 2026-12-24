@@ -118,6 +118,11 @@ pub struct CodeManager {
     pub test_started: Mutex<Option<mpsc::UnboundedSender<(String, mpsc::UnboundedReceiver<AgentCmd>)>>>,
     #[cfg(test)]
     pub before_second_gate: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Tests: runs once, just before a session being created gets its `created_by`.
+    #[cfg(test)]
+    pub before_created_by: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Sessions whose newest agent was launched with allow rules of its own (`note_launch`).
+    launch_allows: Mutex<std::collections::HashSet<String>>,
 }
 
 impl CodeManager {
@@ -170,6 +175,23 @@ impl CodeManager {
             .unwrap()
             .get(code_session_id)
             .is_some_and(|a| a.launched_as_worker && !a.tx.is_closed())
+    }
+
+    /// Record what `session`'s agent is being launched with. OpenCode under Approve all gets allow
+    /// rules in its launch config (`agents::prepare`), which hold until that process ends.
+    pub(crate) fn note_launch(&self, session: &crate::db::CodeSession) {
+        let allows = session.agent == agents::AgentKind::Opencode.id() && session.permission_mode == "always-approve";
+        let mut set = self.launch_allows.lock().unwrap();
+        if allows {
+            set.insert(session.id.clone());
+        } else {
+            set.remove(&session.id);
+        }
+    }
+
+    /// The session's agent runs some calls without asking because of how it was launched.
+    pub fn launched_with_allows(&self, code_session_id: &str) -> bool {
+        self.launch_allows.lock().unwrap().contains(code_session_id)
     }
 
     pub fn busy_sessions(&self) -> Vec<String> {
@@ -336,6 +358,7 @@ impl CodeManager {
             }
         }
         let launch = agents::prepare(&db, data_dir, &session)?;
+        self.note_launch(&session);
         #[cfg(test)]
         if let Some(hook) = self.before_second_gate.lock().unwrap().take() { hook(); }
         crate::teams::gate_session_start(&db, data_dir, self, &session)?;

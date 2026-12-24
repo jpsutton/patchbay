@@ -3906,7 +3906,11 @@ pub(crate) async fn create_agent_session_for(
         state.db.record_pending_first_launch(&session.id)?;
         // Inherit rather than seed from prefs: a restricted creator can't spawn a looser session.
         state.db.set_code_session_permission_mode(&session.id, &creator.permission_mode)?;
+        #[cfg(test)]
+        if let Some(hook) = state.code.before_created_by.lock().unwrap().take() { hook(); }
         state.db.set_code_session_created_by(&session.id, creator_id)?;
+        // The creator may have been lowered since it was read; from here on a lowering reaches this row.
+        state.db.cap_code_session_mode_to_creator(&session.id)?;
         if successor {
             state.db.set_code_session_successor(&session.id, lineage_root.as_deref().unwrap_or(creator_id))?;
         }
@@ -4563,7 +4567,7 @@ async fn code_set_permission_mode(state: &AppState, id: String, mode: String) ->
 /// `keep_mode` (which reads the saved mode whenever the agent reports its mode) always sees the
 /// target and can't flip the sandbox back in the middle of the switch; if the agent refuses, the
 /// previous mode is put back. A failed switch to Ask therefore never leaves Codex writing under
-/// an Ask session.
+/// an Ask session. The running sessions it created that this lowered follow (`restrain_created`).
 async fn set_permission_mode_local(state: &AppState, id: &str, mode: &str) -> anyhow::Result<()> {
     if scheduler::is_unattended(&state.db, id) {
         anyhow::bail!("this session is running a scheduled task; change its mode after the run ends");
@@ -4585,21 +4589,109 @@ async fn set_permission_mode_local(state: &AppState, id: &str, mode: &str) -> an
     let codex = session
         .as_ref()
         .is_some_and(|s| code::agents::AgentKind::parse(&s.agent) == Some(code::agents::AgentKind::Codex));
-    let save = |m: &str| state.db.set_code_session_permission_mode(id, m).map_err(anyhow::Error::from);
-    if !(codex && state.code.is_running(id)) {
-        return save(mode);
-    }
-    let cwd = session.as_ref().map(|s| s.cwd.clone());
-    let previous = session.map(|s| s.permission_mode).unwrap_or_else(|| "default".into());
-    let dispatched = crate::teams::is_active_dispatched_worker(state, id);
-    let cwd_path = cwd.as_deref().map(std::path::Path::new);
-    save_then_move(save, &previous, mode, || {
-        state.code.set_mode(
-            id,
-            code::agents::codex_mode_for(Some(mode), dispatched, cwd_path).to_owned(),
-        )
+    let lowered = std::sync::Mutex::new(Vec::new());
+    let save = |m: &str| -> anyhow::Result<()> {
+        lowered.lock().unwrap().extend(state.db.set_code_session_permission_mode(id, m)?);
+        Ok(())
+    };
+    let restrain = || restrain_created(state, std::mem::take(&mut *lowered.lock().unwrap()), CREATED_MODE_BOUND);
+    let Some(session) = session.filter(|_| codex && state.code.is_running(id)) else {
+        save(mode)?;
+        return restrain().await;
+    };
+    let mut created = Ok(());
+    let created_out = &mut created;
+    // Side by side: this session's own agent, slow or refusing, holds none of the others up.
+    let moved = save_then_move(save, &session.permission_mode, mode, || async {
+        let (own, others) = tokio::join!(move_codex_mode(state, id, mode, &session.cwd), restrain());
+        *created_out = others;
+        own
     })
-    .await?;
+    .await;
+    // Putting the previous mode back can lower a session too.
+    let rest = restrain().await;
+    moved.and(created).and(rest)
+}
+
+/// How long a running session has to take the mode its creator was lowered to.
+const CREATED_MODE_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Bring the running ones of `ids`, whose saved mode was just lowered with their creator's, in line
+/// with it: all at once, each within `bound`, and stop one that can't be. Tasks of their own, so
+/// neither another session nor a caller that goes away ends the work early.
+async fn restrain_created(state: &AppState, ids: Vec<String>, bound: std::time::Duration) -> anyhow::Result<()> {
+    let tasks: Vec<_> = ids
+        .into_iter()
+        .filter(|id| state.code.is_running(id))
+        .map(|id| {
+            let state = state.clone();
+            (id.clone(), tokio::spawn(async move { restrain_one(&state, &id, bound).await }))
+        })
+        .collect();
+    let mut alive = Vec::new();
+    for (id, task) in tasks {
+        if !task.await.unwrap_or(false) {
+            alive.push(id);
+        }
+    }
+    if !alive.is_empty() {
+        anyhow::bail!("the mode was saved, but these sessions could not be moved to it or stopped: {}; restart Patchbay to end them", alive.join(", "));
+    }
+    Ok(())
+}
+
+/// One session of `restrain_created`. `false`: it neither took the mode nor is known to have stopped.
+async fn restrain_one(state: &AppState, id: &str, bound: std::time::Duration) -> bool {
+    let moved = async {
+        let s = state.db.get_code_session(id)?.ok_or_else(|| anyhow::anyhow!("no such session"))?;
+        if code::agents::AgentKind::parse(&s.agent) == Some(code::agents::AgentKind::Codex) {
+            // The saved mode as it is now: it may have been changed again since.
+            return tokio::time::timeout(bound, move_codex_mode(state, id, &s.permission_mode, &s.cwd))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer within {} s", bound.as_secs())));
+        }
+        if state.code.launched_with_allows(id) {
+            anyhow::bail!("this agent takes its approval mode only when it starts");
+        }
+        // Every other agent asks, and each request is judged by the saved mode at that moment.
+        Ok(())
+    };
+    let Err(e) = moved.await else { return true };
+    tracing::warn!("stopping session {id}, which did not take its creator's lowered approval mode: {e:#}");
+    // Senders of messages it holds are told, if its loop still answers.
+    let held = tokio::time::timeout(std::time::Duration::from_secs(1), state.code.drain_queued_agent_messages(id)).await;
+    stop_now(state, id);
+    if let Ok(Ok(held)) = held {
+        let (state, id) = (state.clone(), id.to_owned());
+        tokio::spawn(async move { tell_senders_of_dropped(&state, &id, held, "the session was stopped").await });
+    }
+    let (code, sid) = (state.code.clone(), id.to_owned());
+    let stopped = tokio::task::spawn_blocking(move || {
+        code.stop_and_wait(&sid, std::time::Duration::from_millis(code::acp::AGENT_MANAGER_STOP_MS))
+    })
+    .await
+    .unwrap_or(false);
+    if !stopped {
+        tracing::error!("session {id} could not be confirmed stopped");
+        return false;
+    }
+    // A stopped agent's own events are dropped, so the windows hear it from here.
+    for event in [
+        code::acp::CodeEvent::Notice {
+            message: format!("Patchbay stopped this session: its creator's approval mode was lowered and the agent did not take the change ({e:#}). Send a message to start it again in the new mode."),
+        },
+        code::acp::CodeEvent::Status { state: "exited".into(), message: None },
+    ] {
+        on_code_event(state, code::acp::Envelope { code_session_id: id.to_owned(), event });
+    }
+    true
+}
+
+/// Move a running Codex session to the sandbox `mode` implies, then refresh its header text.
+async fn move_codex_mode(state: &AppState, id: &str, mode: &str, cwd: &str) -> anyhow::Result<()> {
+    let dispatched = crate::teams::is_active_dispatched_worker(state, id);
+    let cwd_path = Some(std::path::Path::new(cwd));
+    state.code.set_mode(id, code::agents::codex_mode_for(Some(mode), dispatched, cwd_path).to_owned()).await?;
     on_code_event(
         state,
         code::acp::Envelope {
