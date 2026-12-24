@@ -511,22 +511,45 @@ pub(crate) async fn name_with(
     Ok(clean_title(&raw))
 }
 
+const REASONING_TAGS: [(&str, &str); 3] =
+    [("<think>", "</think>"), ("<thinking>", "</thinking>"), ("<reasoning>", "</reasoning>")];
+
+/// Where the ASCII `tag` starts in `text`, ignoring ASCII case: the first match, or the last one.
+/// Compares bytes, so the offset is valid in `text` whatever else it holds.
+fn find_tag(text: &str, tag: &str, last: bool) -> Option<usize> {
+    let mut windows = text.as_bytes().windows(tag.len());
+    let hit = |w: &[u8]| w.eq_ignore_ascii_case(tag.as_bytes());
+    if last { windows.rposition(hit) } else { windows.position(hit) }
+}
+
+/// The tag pair whose opening tag starts `text`.
+fn leading_reasoning(text: &str) -> Option<(&'static str, &'static str)> {
+    REASONING_TAGS.into_iter().find(|(open, _)| {
+        text.as_bytes().get(..open.len()).is_some_and(|start| start.eq_ignore_ascii_case(open.as_bytes()))
+    })
+}
+
 /// `raw` without the reasoning some models write inline before the answer; `None` if it never ends.
 fn strip_reasoning(raw: &str) -> Option<&str> {
     let mut text = raw.trim_start();
-    for (open, close) in [
-        ("<think>", "</think>"),
-        ("<thinking>", "</thinking>"),
-        ("<reasoning>", "</reasoning>"),
-    ] {
-        if let Some(rest) = text.strip_prefix(open) {
-            text = rest.split_once(close)?.1;
-            break;
-        }
+    while let Some((_, close)) = leading_reasoning(text) {
+        text = text[find_tag(text, close, false)? + close.len()..].trim_start();
     }
     // Some chat templates supply the opening tag, so the reply holds only the closing one.
-    let end = text.rsplit_once("</think>\n").or_else(|| text.rsplit_once("</think>\r\n"));
-    Some(end.map_or(text, |(_, rest)| rest))
+    let end = REASONING_TAGS.iter().filter_map(|(_, close)| Some(find_tag(text, close, true)? + close.len())).max();
+    Some(&text[end.unwrap_or(0)..])
+}
+
+/// `text` without an opening code fence and its language word, and without the closing fence. Only
+/// for checks: in "```Fix login```" the first word of the title looks like a language.
+fn unfence(text: &str) -> &str {
+    let text = text.trim();
+    text.strip_prefix("```").map_or(text, |rest| rest.trim_start_matches(is_lang_char).trim_end_matches('`').trim())
+}
+
+/// Whether the whole text is a JSON object or array.
+fn is_json(text: &str) -> bool {
+    matches!(serde_json::from_str(unfence(text)), Ok(serde_json::Value::Object(_) | serde_json::Value::Array(_)))
 }
 
 /// Whether a line starts with a tool call written as text. Only the start counts, so a title may
@@ -534,7 +557,7 @@ fn strip_reasoning(raw: &str) -> Option<&str> {
 /// reply: a new format may belong in both.
 fn starts_with_tool_call(line: &str) -> bool {
     const TAGS: [&str; 6] = ["tool_call", "tool_use", "tool_code", "function=", "function_calls", "invoke "];
-    let line = line.replace(['*', '`'], "");
+    let line = unfence(line).replace(['*', '`'], "");
     let line = line.trim();
     if ["<|", "<｜", "[TOOL_CALLS]"].iter().any(|m| line.starts_with(m)) {
         return true;
@@ -554,17 +577,20 @@ fn starts_with_tool_call(line: &str) -> bool {
     TAGS.iter().any(|t| tag.starts_with(t))
 }
 
+fn is_lang_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+')
+}
+
 /// A bare code fence: three backticks and at most a language word.
 fn is_code_fence(line: &str) -> bool {
-    line.strip_prefix("```")
-        .is_some_and(|lang| lang.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+')))
+    line.strip_prefix("```").is_some_and(|lang| lang.chars().all(is_lang_char))
 }
 
 /// First usable line, without markdown, quotes or a trailing period; `None` if nothing usable or
-/// if the model wrote a tool call instead of a title.
+/// if the model wrote a tool call or JSON instead of a title.
 fn clean_title(raw: &str) -> Option<String> {
     let text = strip_reasoning(raw)?;
-    if text.lines().any(starts_with_tool_call) {
+    if is_json(text) || text.lines().any(starts_with_tool_call) {
         return None;
     }
     let line = text.lines().map(str::trim).find(|l| !l.is_empty() && !is_code_fence(l))?;
@@ -577,7 +603,12 @@ fn clean_title(raw: &str) -> Option<String> {
         .trim_end_matches(['.', ':'])
         .trim();
     // Checked again without the label and quotes; only brackets (or nothing) is JSON or no title.
-    if t.chars().all(|c| matches!(c, '{' | '}' | '[' | ']') || c.is_whitespace()) || starts_with_tool_call(t) {
+    if t.chars().all(|c| matches!(c, '{' | '}' | '[' | ']') || c.is_whitespace())
+        || starts_with_tool_call(t)
+        || is_json(t)
+        || leading_reasoning(t).is_some()
+        || REASONING_TAGS.iter().any(|(_, close)| find_tag(t, close, false).is_some())
+    {
         return None;
     }
     let mut out: String = t.chars().take(60).collect();
@@ -624,6 +655,9 @@ mod tests {
             "<",
             "[WIP] Refactor parser",
             "{braces} in format strings",
+            "[WIP] fix login",
+            "{braces} in templates",
+            "Fix \"quoted\" title",
         ] {
             assert_eq!(clean_title(title).as_deref(), Some(title));
         }
@@ -653,6 +687,14 @@ mod tests {
             "<function_calls>lookup</function_calls>",
             "<invoke name=\"lookup\">",
             "<ns:invoke name=\"lookup\">",
+            "```json {\"name\":\"x\"}```",
+            "```json [1, 2, 3]```",
+            "```json\n[1,\n2]\n```",
+            "[1, 2, 3]",
+            "[{}, {}]",
+            "[1,\n2]",
+            "Title: [1, 2, 3]",
+            "[\"foo\"] indexing bug",
         ] {
             assert_eq!(clean_title(raw), None, "{raw}");
         }
@@ -666,16 +708,31 @@ mod tests {
             "Thinking it through</think>\r\nReal title",
             "<thinking>Draft</thinking>\nReal title",
             "<reasoning>Draft</reasoning>\nReal title",
+            "<think>a</think><think>b</think>Real title",
+            "<think>a</think>\n<reasoning>b</reasoning> Real title",
+            "<THINK>İstanbul</Think>Real title",
+            "draft</think>Real title",
+            "İstanbul draft</THINKING>Real title",
         ] {
             assert_eq!(clean_title(raw).as_deref(), Some("Real title"), "{raw}");
         }
-        assert_eq!(clean_title("<think>still thinking"), None);
+        for raw in [
+            "<think>still thinking",
+            "<Think>still thinking",
+            "<think>a</think><think>still thinking",
+            "draft</think>",
+            "draft</think><think>still thinking",
+            "Title: <think>still thinking",
+            "Real </`think`> title",
+        ] {
+            assert_eq!(clean_title(raw), None, "{raw}");
+        }
         assert_eq!(clean_title("<think>Draft</think>\nTitle\n<tool_call>"), None);
     }
 
     #[test]
     fn keeps_fenced_plain_titles() {
-        for raw in ["```\nReal title\n```", "```tool_code\nReal title\n```"] {
+        for raw in ["```\nReal title\n```", "```tool_code\nReal title\n```", "```Real title```"] {
             assert_eq!(clean_title(raw).as_deref(), Some("Real title"), "{raw}");
         }
     }
