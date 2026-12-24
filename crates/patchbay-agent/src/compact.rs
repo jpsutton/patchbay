@@ -474,11 +474,37 @@ mod tests {
         assert_eq!(compaction.system[0].cache, patchbay_llm::Cache::Breakpoint);
     }
 
+    async fn read_test_request(sock: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut reader = BufReader::new(sock);
+            let mut headers = String::new();
+            let mut limited = (&mut reader).take(16 * 1024);
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(limited.read_line(&mut headers).await.unwrap(), 0, "incomplete request headers");
+            }
+            let length = headers.lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .expect("request content length");
+            assert!(length <= 64 * 1024, "test request body too large");
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).await.unwrap();
+            headers.push_str(std::str::from_utf8(&body).unwrap());
+            headers
+        })
+        .await
+        .expect("timed out reading test request")
+    }
+
     /// A compaction request meets the same prefix-mismatch 400 as a turn: it is asked again once
     /// with drop_block, so /compact does not leave the session stuck.
     #[tokio::test]
     async fn compaction_retries_a_prefix_mismatch_once() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let sent = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -488,9 +514,8 @@ mod tests {
             let bad = r#"{"type":"error","error":{"type":"invalid_request_error","message":"thinking block is bound to a different conversation"}}"#;
             for (status, body) in [(400, bad), (200, ok)] {
                 let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = vec![0u8; 65536];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                seen.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let request = read_test_request(&mut sock).await;
+                seen.lock().unwrap().push(request);
                 let reply = format!("HTTP/1.1 {status} X\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
                 let _ = sock.write_all(reply.as_bytes()).await;
             }
