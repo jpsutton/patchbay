@@ -16,7 +16,7 @@ use crate::reqlog::ReqTimer;
 use crate::session::{Frozen, Mode, PromptRec, Session, Told, Totals, stamp_of};
 use crate::subagent::notes_part;
 use crate::store::Entry;
-use crate::tools::{Registry, Tool, ToolCtx, ToolOutput, clip_middle};
+use crate::tools::{LiveDatabases, Registry, Tool, ToolCtx, ToolOutput, clip_middle};
 
 /// Longest tool result text kept in the history.
 const MAX_RESULT_CHARS: usize = 100_000;
@@ -326,7 +326,7 @@ async fn fresh_prefix(session: &Arc<Session>, mc: &ModelClient, model_id: &str) 
     let setup = session.claude();
     let registry = registry_for(session).await;
     let model_name = session.host.models().into_iter().find(|m| m.id == model_id).map(|m| m.name).unwrap_or(model_id.to_owned());
-    let extras = prompt::Extras { claude: settings.claude.clone(), skills: &setup.skills, date: None };
+    let extras = prompt::Extras { claude: settings.claude.clone(), skills: &setup.skills, date: None, live: LiveDatabases::new(&session.host.data_dir()) };
     let sections = prompt::sections(crate::claude::home().as_deref(), &session.cwd, &model_name, &settings.instructions, Mode::Default, session.prompts(), &extras);
     let mut system = mc.system_prefix.clone();
     system.extend(prompt::blocks(&sections));

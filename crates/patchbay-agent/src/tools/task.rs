@@ -237,7 +237,7 @@ do with one Grep or Read."
             registry
         };
         let steps = settings.limits.subagent_max_steps.max(1).to_string();
-        let extras = prompt::Extras { claude: settings.claude.clone(), skills: &setup.skills, date: crate::turn::stable_date(&settings, parent) };
+        let extras = prompt::Extras { claude: settings.claude.clone(), skills: &setup.skills, date: crate::turn::stable_date(&settings, parent), live: LiveDatabases::new(&parent.host.data_dir()) };
         // Built the way the main agent's is, so a fork matches its cache.
         let prompt_mode = crate::turn::prompt_mode(&settings, mode);
 

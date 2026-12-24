@@ -774,7 +774,8 @@ async fn web_search_status(state: &AppState) -> CmdResult<serde_json::Value> {
 async fn claude_overview(state: &AppState, cwd: Option<String>) -> CmdResult<serde_json::Value> {
     let prefs = prefs::load(&state.db);
     let cwd = cwd.map(std::path::PathBuf::from);
-    Ok(tokio::task::spawn_blocking(move || code::native::claude_overview(&prefs, cwd.as_deref())).await.map_err(anyhow::Error::from)?)
+    let data_dir = state.data_dir.clone();
+    Ok(tokio::task::spawn_blocking(move || code::native::claude_overview(&prefs, &data_dir, cwd.as_deref())).await.map_err(anyhow::Error::from)?)
 }
 
 /// What goes into Patchbay's agent prompt for `model_ref` in `cwd`'s project, for Settings.
@@ -790,7 +791,8 @@ async fn agent_prompt_preview(
         _ => ("the selected model".to_owned(), Vec::new()),
     };
     let cwd = cwd.map(std::path::PathBuf::from);
-    Ok(tokio::task::spawn_blocking(move || code::native::agent_prompt_preview(&prefs, cwd.as_deref(), &model_name, prefix, minify))
+    let data_dir = state.data_dir.clone();
+    Ok(tokio::task::spawn_blocking(move || code::native::agent_prompt_preview(&prefs, &data_dir, cwd.as_deref(), &model_name, prefix, minify))
         .await
         .map_err(anyhow::Error::from)?)
 }
@@ -5522,7 +5524,8 @@ impl mesh::RpcHandler for MeshRpc {
             "code.auto_title" => Ok(json!(code_auto_title_local(state, &id()?).await?)),
             "code.files" => {
                 let s = state.db.get_code_session(&id()?)?.ok_or_else(|| anyhow::anyhow!("no such session"))?;
-                let files = tokio::task::spawn_blocking(move || files::list(std::path::Path::new(&s.cwd))).await??;
+                let data_dir = state.data_dir.clone();
+                let files = tokio::task::spawn_blocking(move || files::list(&data_dir, std::path::Path::new(&s.cwd))).await??;
                 Ok(json!(files))
             }
             "code.commands" => Ok(session_commands(state, &id()?)),
@@ -5531,7 +5534,8 @@ impl mesh::RpcHandler for MeshRpc {
                 ensure_local_host(state, &id)?;
                 let path = param(&p, "path")?.to_owned();
                 let s = state.db.get_code_session(&id)?.ok_or_else(|| anyhow::anyhow!("no such session"))?;
-                let url = tokio::task::spawn_blocking(move || files::session_image_confined(std::path::Path::new(&s.cwd), &path)).await??;
+                let data_dir = state.data_dir.clone();
+                let url = tokio::task::spawn_blocking(move || files::session_image_confined(&data_dir, std::path::Path::new(&s.cwd), &path)).await??;
                 Ok(json!(url))
             }
             "chat.cancel" => {
@@ -6199,7 +6203,8 @@ async fn list_project_files(state: &AppState, cwd: String, session_id: Option<St
         let v = state.mesh.rpc(&host, "code.files", serde_json::json!({ "id": id })).await?;
         return Ok(serde_json::from_value(v)?);
     }
-    Ok(tokio::task::spawn_blocking(move || files::list(std::path::Path::new(&cwd))).await??)
+    let data_dir = state.data_dir.clone();
+    Ok(tokio::task::spawn_blocking(move || files::list(&data_dir, std::path::Path::new(&cwd))).await??)
 }
 
 /// A picture a reply linked, read on the computer that holds the session.
@@ -6219,9 +6224,10 @@ async fn code_session_image_for(state: &AppState, id: String, path: String, conf
         return v.as_str().map(str::to_owned).ok_or_else(|| CmdError("no image".into()));
     }
     let s = state.db.get_code_session(&id)?.ok_or_else(|| CmdError("no such session".into()))?;
+    let data_dir = state.data_dir.clone();
     Ok(tokio::task::spawn_blocking(move || {
         let cwd = std::path::Path::new(&s.cwd);
-        if confine { files::session_image_confined(cwd, &path) } else { files::session_image(cwd, &path) }
+        if confine { files::session_image_confined(&data_dir, cwd, &path) } else { files::session_image(&data_dir, cwd, &path) }
     })
     .await??)
 }

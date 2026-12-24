@@ -313,7 +313,7 @@ impl Session {
     /// whether the slash commands changed.
     pub fn reload_claude(&self) -> bool {
         let cfg = self.host.settings().claude;
-        let setup = Arc::new(crate::claude::Setup::load(&cfg, &self.cwd));
+        let setup = Arc::new(crate::claude::Setup::load(&cfg, &self.cwd, &self.host.data_dir()));
         let mut cur = self.claude.lock().unwrap();
         let changed = cur.commands != setup.commands || cur.skills != setup.skills;
         *cur = setup;
@@ -964,6 +964,51 @@ mod tests {
         assert_eq!(found, [data.join("agent/sessions/s.jsonl"), cwd.join("doc.pdf"), cwd.join("patchbay.sqlite")], "{out}");
         let out = Grep.run(serde_json::json!({"pattern": "NEEDLE", "path": data.join("patchbay.sqlite-shm")}), &ctx).await.text_of();
         assert_eq!(out, "No matches found", "a database named as the root");
+    }
+
+    /// A database in the data folder may be a link: the files SQLite keeps beside the real one are refused by
+    /// the editing tools too, as are links to a database. An ordinary linked file can still be edited.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_databases_are_not_edited_by_the_tools() {
+        use crate::tools::{Tool, ToolCtx, fs::{Edit, Read, Write}, notebook::NotebookEdit};
+        use std::os::unix::fs::symlink;
+        let base = crate::test_dir::TestDir::new("live-edit");
+        let (cwd, data) = (base.join("work"), base.join("data"));
+        for d in [&cwd, &data] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for f in ["data/patchbay.sqlite", "real.db", "real.db-wal", "real.db-shm", "ordinary.txt"] {
+            std::fs::write(base.join(f), "old").unwrap();
+        }
+        symlink(base.join("real.db"), data.join("teams.db")).unwrap();
+        let mut refused = vec![base.join("real.db"), base.join("real.db-wal"), base.join("real.db-shm")];
+        for (i, target) in ["data/patchbay.sqlite", "real.db", "real.db-wal"].iter().enumerate() {
+            let (soft, hard) = (cwd.join(format!("soft{i}.ipynb")), cwd.join(format!("hard{i}.ipynb")));
+            symlink(base.join(target), &soft).unwrap();
+            std::fs::hard_link(base.join(target), &hard).unwrap();
+            refused.extend([soft, hard]);
+        }
+        let (a, b) = tokio::io::duplex(64);
+        let (peer, _incoming) = crate::rpc::connect(a, b);
+        let host = Arc::new(TestHost { data: data.clone() });
+        let s = Session::new("0b91d1a5-9d5e-4a2b-8c3f-1e2d3c4b5a6d".into(), cwd.clone(), host, peer, "pb-mock".into(), Mode::Default);
+        let ctx = ToolCtx { session: s.clone(), call_id: "c".into(), cancel: Default::default() };
+        for p in &refused {
+            for out in [
+                Write.run(json!({"file_path": p, "content": "new"}), &ctx).await,
+                Edit.run(json!({"file_path": p, "old_string": "old", "new_string": "new"}), &ctx).await,
+                NotebookEdit.run(json!({"notebook_path": p, "cell_id": "0", "new_source": "new"}), &ctx).await,
+            ] {
+                assert!(out.is_error && out.text_of().contains("one of Patchbay's own data files"), "{}: {}", p.display(), out.text_of());
+            }
+        }
+        let link = cwd.join("link.txt");
+        symlink(base.join("ordinary.txt"), &link).unwrap();
+        assert!(!Read.run(json!({"file_path": link}), &ctx).await.is_error);
+        let out = Edit.run(json!({"file_path": link, "old_string": "old", "new_string": "new"}), &ctx).await;
+        assert!(!out.is_error, "{}", out.text_of());
+        assert_eq!(std::fs::read_to_string(base.join("ordinary.txt")).unwrap(), "new");
     }
 
     /// The host a test session runs against: no model is called, only `data_dir`.
