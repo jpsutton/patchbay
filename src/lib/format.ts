@@ -21,10 +21,15 @@ export function fmtAgo(ts: number, now = Date.now()): string {
 }
 
 /** "3:42 PM" today, "Oct 3, 3:42 PM" this year, with the year otherwise. */
-export function fmtTime(ts: number, now = Date.now()): string {
+export function fmtTime(ts: number, now = Date.now(), compact = false): string {
   const d = new Date(ts);
   const time = d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
   if (startOfDay(ts) === startOfDay(now)) return time;
+  if (compact) {
+    const week = new Date(startOfDay(now));
+    week.setDate(week.getDate() + 7);
+    if (ts < week.getTime()) return `${d.toLocaleDateString(undefined, { weekday: "short" })} ${time}`;
+  }
   const sameYear = d.getFullYear() === new Date(now).getFullYear();
   const date = d.toLocaleDateString(undefined, { month: "short", day: "numeric", ...(sameYear ? {} : { year: "numeric" }) });
   return `${date}, ${time}`;

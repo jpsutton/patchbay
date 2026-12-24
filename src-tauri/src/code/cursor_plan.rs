@@ -808,10 +808,10 @@ mod tests {
     fn session_limit_cursor_uses_only_the_real_reset() {
         use crate::code::session_limit::{SessionLimit, cursor_limit};
         let mut plan = sample(12.0, 96.0, 40.0, 5000);
-        assert_eq!(cursor_limit(&plan, 1000), Some(SessionLimit { until: Some(5000) }));
+        assert_eq!(cursor_limit(&plan, 1000), Some(SessionLimit { until: Some(5000), reason: crate::mesh::remote::LimitReason::Cursor }));
         assert_eq!(cursor_limit(&plan, 5000), None);
         plan.resets_at = None;
-        assert_eq!(cursor_limit(&plan, 1000), Some(SessionLimit { until: None }));
+        assert_eq!(cursor_limit(&plan, 1000), Some(SessionLimit { until: None, reason: crate::mesh::remote::LimitReason::Cursor }));
     }
 
     #[test]

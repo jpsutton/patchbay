@@ -2750,7 +2750,7 @@ fn session_limit(
     let plan = if state.code.plan.any_hit(&prefs.usage_limit, now) {
         plan_account_for(state, prefs, session)
             .and_then(|(account, _)| state.code.plan.hit(&account, &prefs.usage_limit, now))
-            .map(|hit| SessionLimit { until: Some(hit.resets_at) })
+            .map(|hit| SessionLimit::plan(hit, prefs.usage_limit.percent))
     } else {
         None
     };
@@ -2816,6 +2816,7 @@ fn publish_limit(
         event: code::acp::CodeEvent::Limited {
             limited: limit.is_some(),
             until: limit.and_then(code::session_limit::SessionLimit::until_ms),
+            reason: limit.map(|l| l.reason),
         },
     });
 }

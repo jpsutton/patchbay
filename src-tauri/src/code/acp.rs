@@ -124,7 +124,12 @@ pub enum CodeEvent {
         quiet_secs: u64,
     },
     /// Display-only usage limit. The reset, when known, is Unix ms.
-    Limited { limited: bool, until: Option<i64> },
+    Limited {
+        limited: bool,
+        until: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<crate::mesh::remote::LimitReason>,
+    },
     /// Patchbay's own, for the delivery log (pb-20261111-46): a turn ended in an error. Structured
     /// codes only (never the agent's error text, which can carry account details). Never reaches a
     /// window: `on_code_event` logs it and stops.

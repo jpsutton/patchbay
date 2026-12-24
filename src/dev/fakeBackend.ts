@@ -1351,19 +1351,23 @@ export function install() {
     const tomorrow = new Date();
     tomorrow.setDate(tomorrow.getDate() + 1);
     tomorrow.setHours(16, 40, 0, 0);
-    const limited = (title: string, until: number | null, host = ME, needsYou = false) => {
+    const guard = { cause: "plan", percent: 95, setting: 95, window: "weekly" } as const;
+    const provider = { cause: "provider" } as const;
+    const limited = (title: string, until: number | null, limitReason: CodeLive["limitReason"], host = ME, needsYou = false) => {
       seed("/home/demo/Projects/nulamp", title, 450, null, host, "codex");
       demoLimits[db.code.at(-1)!.id] = {
         status: needsYou ? "ready" : "exited", busy: needsYou, permissions: [],
         questions: needsYou ? ["demo-question"] : [],
-        last: 0, limited: true, limitedUntil: until,
+        last: 0, limited: true, limitedUntil: until, limitReason,
       };
     };
-    limited("Resets today", todayReset);
-    limited("Resets tomorrow", tomorrow.getTime());
-    limited("Reset time unknown", null);
-    limited("Remote session at its limit", tomorrow.getTime(), "n-studio");
-    limited("Limited and waiting for an answer", todayReset, ME, true);
+    limited("Plan guard resets today", todayReset, guard);
+    limited("Plan guard resets tomorrow", tomorrow.getTime(), guard);
+    limited("Plan guard reset unknown", null, guard);
+    limited("Provider limit resets today", todayReset, provider);
+    limited("Provider reset unknown", null, provider);
+    limited("Remote session at its limit", tomorrow.getTime(), provider, "n-studio");
+    limited("Limited and waiting for an answer", todayReset, guard, ME, true);
   }
   if (readmeDemo) {
     readmeSessionId = db.code[db.code.length - 1].id;

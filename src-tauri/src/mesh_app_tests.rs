@@ -11488,13 +11488,14 @@ async fn session_limit_merges_plan_and_provider_evidence_and_clears() {
     disabled.usage_limit.enabled = false;
 
     let view = |prefs, at| session_limit(&a.state, prefs, &s, at);
-    let limit = |until| Some(SessionLimit { until: Some(until) });
+    let limit = |until| Some(SessionLimit::provider(Some(until)));
+    let plan = |until, percent| Some(SessionLimit::plan(code::plan_limits::Hit { what: "5-hour", percent, resets_at: until }, prefs.usage_limit.percent));
     a.state.code.plan.record(&account, Some("Private account label".into()), PlanLimits {
         five_hour: Some(Window { utilization: 1.0, resets_at: t + 1800 }),
         observed_at: t,
         ..Default::default()
     });
-    assert_eq!(view(&prefs, t), limit(t + 1800));
+    assert_eq!(view(&prefs, t), plan(t + 1800, 100));
     let caller = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "codex", "default").unwrap();
     let _caller = a.state.code.attach_test_agent(&caller.id);
     announce_limits(&a.state);
@@ -11503,8 +11504,19 @@ async fn session_limit_merges_plan_and_provider_evidence_and_clears() {
     {
         let events = a.events.lock().unwrap();
         let (_, payload) = events.iter().find(|(_, p)| p["event"]["type"] == "limited").unwrap();
-        assert_eq!(payload["event"], json!({ "type": "limited", "limited": true, "until": (t + 1800) * 1000 }));
+        assert_eq!(payload["event"], json!({ "type": "limited", "limited": true, "until": (t + 1800) * 1000,
+            "reason": { "cause": "plan", "window": "five-hour", "percent": 100, "setting": prefs.usage_limit.percent } }));
     }
+
+    a.state.code.plan.record(&account, None, PlanLimits {
+        five_hour: Some(Window { utilization: 1.01, resets_at: t + 1800 }),
+        observed_at: t,
+        ..Default::default()
+    });
+    announce_limits(&a.state);
+    assert_eq!(a.state.mesh.live()[&s.id].limit_reason, Some(crate::mesh::remote::LimitReason::Plan {
+        percent: 101, setting: prefs.usage_limit.percent, window: crate::mesh::remote::PlanWindow::FiveHour,
+    }));
 
     // The account window can supply the reset even with the guard disabled.
     prefs::save(&a.state.db, &disabled).unwrap();
@@ -11512,7 +11524,7 @@ async fn session_limit_merges_plan_and_provider_evidence_and_clears() {
     assert_eq!(view(&disabled, t), limit(t + 1800));
     emit(&a, &s.id, provider_limit_failure(Some(t + 900)));
     assert_eq!(view(&disabled, t), limit(t + 900));
-    assert_eq!(view(&prefs, t), limit(t + 1800));
+    assert_eq!(view(&prefs, t), plan(t + 1800, 101));
 
     emit(&a, &s.id, provider_limit_failure(Some(t + 3600)));
     assert_eq!(view(&prefs, t), limit(t + 3600));
@@ -11558,7 +11570,7 @@ async fn session_limit_reaches_a_remote_list_and_reconciles_after_reconnect() {
     assert!(row()["lastActivityAt"].is_null());
     let events = a.events.lock().unwrap();
     let limited = events.iter().find(|(_, p)| p["event"]["type"] == "limited").unwrap();
-    assert_eq!(limited.1["event"], json!({ "type": "limited", "limited": true, "until": reset * 1000 }));
+    assert_eq!(limited.1["event"], json!({ "type": "limited", "limited": true, "until": reset * 1000, "reason": { "cause": "provider" } }));
     drop(events);
 
     let bn = b.state.mesh.node_id().to_owned();

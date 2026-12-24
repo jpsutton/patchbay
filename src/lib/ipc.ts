@@ -3,7 +3,7 @@ import type { Activity } from "./activity";
 import type { UpdateInfo } from "./update";
 import type { SidebarEntry } from "./sidebarLayout";
 import { isDesktopApp, isRemoteApp } from "./platform";
-import type { CodeLive } from "./sessionLive";
+import type { CodeLive, LimitReason } from "./sessionLive";
 
 export type ProviderKind = "openai_chat" | "openai_responses" | "anthropic" | "gemini";
 export type AuthMode =
@@ -887,7 +887,7 @@ export type CodeEvent =
   | { type: "autoApproved"; toolCallId: string; description: string }
   | { type: "notice"; message: string }
   /** Patchbay's own: the session's usage limit began, moved or ended. `until` is Unix ms, null when unknown. */
-  | { type: "limited"; limited: boolean; until: number | null }
+  | { type: "limited"; limited: boolean; until: number | null; reason?: LimitReason }
   /** Patchbay's own: the turn has had nothing from the agent for the stall limit. Nothing was cancelled. */
   | { type: "stalled"; message: string; quietSecs: number }
   | { type: "update"; update: AcpUpdate }

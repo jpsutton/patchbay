@@ -1,7 +1,7 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { ActionSheet, useHold, type ItemAction } from "../components/ItemMenu";
 import { Dot } from "../components/Dot";
-import { ChevronRightIcon, MonitorIcon, PlusIcon, StarIcon } from "../components/icons";
+import { ChevronRightIcon, MonitorIcon, PlusIcon, StarIcon, StopIcon } from "../components/icons";
 import { fmtShort } from "../lib/format";
 import { api, errorText, type CodeSession } from "../lib/ipc";
 import { promptRename, sessionActions } from "../lib/itemActions";
@@ -70,7 +70,7 @@ export function CodeSessionList({
   const [showArchived, setShowArchived] = useState(false);
   const [collapsedProjects, setCollapsedProjects] = useState(() => new Set(loadStringList(PROJECT_COLLAPSED_KEY)));
   const [collapsedHosts, setCollapsedHosts] = useState(() => new Set(loadStringList(HOST_COLLAPSED_KEY)));
-  const [menu, setMenu] = useState<{ title: string; actions: ItemAction[] } | null>(null);
+  const [menu, setMenu] = useState<{ title: string; reason?: string; actions: ItemAction[] } | null>(null);
 
   const pinnedFirst = (a: CodeSession, b: CodeSession) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt;
   const hostOf = (s: CodeSession) => s.hostNode ?? "";
@@ -174,6 +174,7 @@ export function CodeSessionList({
         onHold={() =>
           setMenu({
             title: s.title,
+            reason: label?.reason,
             actions: sessionActions(s, {
               desktop: false,
               local: false,
@@ -240,7 +241,7 @@ export function CodeSessionList({
   return (
     <>
       {/* The fixed ActionSheet overlay stays outside the clip wrapper, so it can't be clipped. */}
-      {menu && <ActionSheet title={menu.title} actions={menu.actions} onClose={() => setMenu(null)} />}
+      {menu && <ActionSheet title={menu.title} detail={menu.reason} actions={menu.actions} onClose={() => setMenu(null)} />}
       {/*
        * The list's scroller is a horizontal scroll container (overflow-y:auto coerces overflow-x to
        * auto). Clip one level inside it so a child wider than the phone (a long title or mono path)
@@ -373,7 +374,7 @@ function Row({
 }: {
   title: string;
   sub?: string;
-  detail?: string | null;
+  detail?: { label: string; reason: string } | null;
   indent?: boolean;
   here?: boolean;
   leading?: ReactNode;
@@ -394,7 +395,10 @@ function Row({
       {leading && <span className="shrink-0 text-accent-ink">{leading}</span>}
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="truncate text-[15px]">{title}</span>
-        {detail && <span className="text-[12.5px] text-muted">{detail}</span>}
+        {detail && <span aria-hidden="true" className="flex items-center gap-1 whitespace-nowrap text-[12.5px] text-warn">
+          <StopIcon size={13} />{detail.label}
+        </span>}
+        {detail && <span className="sr-only">{detail.reason}</span>}
         {sub && <span className="truncate text-[12.5px] text-faint">{sub}</span>}
       </span>
       {trailing && <span className="shrink-0">{trailing}</span>}

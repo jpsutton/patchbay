@@ -1,5 +1,6 @@
 //! Host-local evidence of provider limits. Only SessionLimit is used for display.
 use crate::db::{CodeSession, Db};
+use crate::mesh::remote::{LimitReason, PlanWindow};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Mutex};
 
@@ -9,13 +10,28 @@ const KEY: &str = "code.providerLimits";
 pub(crate) struct SessionLimit {
     /// Unix seconds. None means the provider did not report a reset.
     pub until: Option<i64>,
+    pub reason: LimitReason,
 }
 
 impl SessionLimit {
     pub fn merge(self, other: Self) -> Self {
-        Self {
-            until: self.until.max(other.until),
-        }
+        if other.until > self.until { other } else { self }
+    }
+
+    pub fn provider(until: Option<i64>) -> Self {
+        Self { until, reason: LimitReason::Provider }
+    }
+
+    pub fn plan(hit: super::plan_limits::Hit, setting: u8) -> Self {
+        let reason = match hit.what {
+            "5-hour" | "weekly" => LimitReason::Plan {
+                window: if hit.what == "weekly" { PlanWindow::Weekly } else { PlanWindow::FiveHour },
+                percent: hit.percent,
+                setting,
+            },
+            _ => LimitReason::ExtraUsage,
+        };
+        Self { until: Some(hit.resets_at), reason }
     }
 
     pub fn until_ms(self) -> Option<i64> {
@@ -62,7 +78,7 @@ impl Reports {
     pub fn get(&self, s: &CodeSession, now: i64) -> Option<SessionLimit> {
         let reports = self.0.lock().unwrap();
         let r = reports.get(&s.id).filter(|r| r.active_for(s, now))?;
-        Some(SessionLimit { until: r.until })
+        Some(SessionLimit::provider(r.until))
     }
 
     pub fn record(&self, db: &Db, s: &CodeSession, limit: SessionLimit) -> bool {
@@ -130,7 +146,7 @@ pub(crate) fn provider_limit(
     });
     until
         .is_none_or(|t| t.saturating_sub(now) >= 60)
-        .then_some(SessionLimit { until })
+        .then_some(SessionLimit::provider(until))
 }
 
 pub(crate) fn cursor_limit(
@@ -140,12 +156,25 @@ pub(crate) fn cursor_limit(
     plan.hit(now)?;
     Some(SessionLimit {
         until: plan.resets_at,
+        reason: LimitReason::Cursor,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_limit_plan_reason_tracks_the_winning_window() {
+        use super::super::plan_limits::Hit;
+
+        let plan = SessionLimit::plan(Hit { what: "weekly", percent: 96, resets_at: 200 }, 95);
+        assert_eq!(plan.reason, LimitReason::Plan { window: PlanWindow::Weekly, percent: 96, setting: 95 });
+        let extra = SessionLimit::plan(Hit { what: "extra usage", percent: 100, resets_at: 300 }, 95);
+        assert_eq!(serde_json::to_value(extra.reason).unwrap(), serde_json::json!({"cause": "extraUsage"}));
+        assert_eq!(plan.merge(extra), extra);
+        assert_eq!(extra.merge(plan), extra);
+    }
 
     #[test]
     fn session_limit_clock_rollover_is_not_a_day_long_limit() {
@@ -156,14 +185,12 @@ mod tests {
         assert_eq!(provider_limit(Some(reset), true, now), None);
         assert_eq!(
             provider_limit(Some(reset), false, now),
-            Some(SessionLimit { until: Some(reset) })
+            Some(SessionLimit::provider(Some(reset)))
         );
         assert_eq!(provider_limit(Some(now + 59), false, now), None);
         assert_eq!(
             provider_limit(Some(now + 60), false, now),
-            Some(SessionLimit {
-                until: Some(now + 60)
-            })
+            Some(SessionLimit::provider(Some(now + 60)))
         );
     }
 }

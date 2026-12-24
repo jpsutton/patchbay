@@ -965,6 +965,7 @@ pub(crate) fn live_map(
         }
         l.limited = limit.is_some();
         l.limited_until = limit.and_then(crate::code::session_limit::SessionLimit::until_ms);
+        l.limit_reason = limit.map(|l| l.reason);
         if !running {
             continue;
         }
