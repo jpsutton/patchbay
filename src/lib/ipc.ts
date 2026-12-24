@@ -993,6 +993,13 @@ export interface AcpToolCall {
    */
   job?: { id: string; title: string | null; command: string | null };
   /**
+   * Patchbay's own, from `_meta.timing`: when the tool started (the host's clock), how long it ran
+   * and how long it waited for approval first. Absent when it never ran or runs in the background.
+   */
+  timing?: { startMs: number; runMs: number; waitMs: number };
+  /** Patchbay's own: when this window heard that the tool started, in its own clock. */
+  runningSince?: number;
+  /**
    * Patchbay's own: the text a shell command's permission request carried, which says why the
    * agent asked (Cursor: "Not in allowlist: gh, sleep"). Kept apart from `content`, the output.
    */

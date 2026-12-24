@@ -49,6 +49,7 @@ import { MobilePlanUsage } from "../components/MobilePlanUsage";
 import { TerminalPane } from "../terminal/TerminalPane";
 import { QuestionCard } from "./QuestionCard";
 import { PermissionCard, PlanDocCard, planDocOf, StopButton, ToolCallCard, ToolGroup } from "./ToolCallCard";
+import { groupSummary } from "./toolTiming";
 import { toolDescription } from "./toolLabel";
 import { SignInCard } from "./SignInCard";
 import { WorkingIndicator } from "./WorkingIndicator";
@@ -677,6 +678,7 @@ const EntryView = memo(function EntryView({
   tc,
   perm,
   autoApproved,
+  timing,
   cwd,
   editing,
   canEdit,
@@ -702,6 +704,8 @@ const EntryView = memo(function EntryView({
   tc?: AcpToolCall;
   perm?: Permission;
   autoApproved?: string;
+  /** Show the call's run time (Patchbay's own agent), counting while it runs when `live`. */
+  timing?: "live" | "replay";
   cwd: string;
   editing: boolean;
   canEdit: boolean;
@@ -759,7 +763,7 @@ const EntryView = memo(function EntryView({
       if (perm) return <PermissionCard requestId={perm.requestId} request={perm.request} live={tc} cwd={cwd} />;
       const doc = tc && planDocOf(tc);
       if (doc) return <PlanDocCard name={doc.name} text={doc.text} />;
-      return tc ? <ToolCallCard tc={tc} autoApproved={autoApproved} /> : null;
+      return tc ? <ToolCallCard tc={tc} autoApproved={autoApproved} timing={timing} /> : null;
     }
     case "error":
       return <CodeErrorEntry text={e.text} onCompact={onCompact} onRewind={onRewind} />;
@@ -995,12 +999,21 @@ function runsOf(entries: Entry[], s: Pick<CodeState, "toolCalls" | "permissions"
   return out;
 }
 
-/** A run as one transcript row: `key` keeps each entry's row (and measured height) across renders. */
-function runRow(r: Run, key: string, dim: boolean, one: (e: Entry, i: number) => ReactNode, calls: Record<string, AcpToolCall>): TranscriptRow {
+/**
+ * A run as one transcript row: `key` keeps each entry's row (and measured height) across renders.
+ * `own`: the calls are Patchbay's own agent's, so a group of them gets a summary line.
+ */
+function runRow(r: Run, key: string, dim: boolean, one: (e: Entry, i: number) => ReactNode, calls: Record<string, AcpToolCall>, own: boolean): TranscriptRow {
   const textOf = (e: Entry) => entryText(e, e.kind === "tool" ? calls[e.id] : undefined);
-  return "tools" in r
-    ? { key: `${key}g${r.tools[0].i}`, dim, text: r.tools.map(({ e }) => textOf(e)).join("\n"), render: () => <ToolGroup>{r.tools.map(({ e, i }) => one(e, i))}</ToolGroup> }
-    : { key: `${key}${r.i}`, dim, text: textOf(r.e), render: () => one(r.e, r.i) };
+  if (!("tools" in r)) return { key: `${key}${r.i}`, dim, text: textOf(r.e), render: () => one(r.e, r.i) };
+  const summary = own ? groupSummary(r.tools.flatMap(({ e }) => (e.kind === "tool" && calls[e.id]) || [])) : null;
+  return {
+    key: `${key}g${r.tools[0].i}`,
+    dim,
+    // The summary is on the page, so find has to count it too.
+    text: [...(summary ? [summary] : []), ...r.tools.map(({ e }) => textOf(e))].join("\n"),
+    render: () => <ToolGroup summary={summary}>{r.tools.map(({ e, i }) => one(e, i))}</ToolGroup>,
+  };
 }
 
 /**
@@ -1793,6 +1806,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
   // The transcript as rows, mounted only near the viewport: earlier agents' part, the cached
   // history, the plan, then this agent's entries.
   const rows: TranscriptRow[] = [];
+  const own = session.agent === "patchbay";
   if (s?.earlier) {
     const calls = s.earlier.toolCalls;
     rows.push({
@@ -1808,7 +1822,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
       rows.push(
         runRow(r, "e", true, (e, i) => (
           <EntryView key={i} e={e} i={i} tc={e.kind === "tool" ? calls[e.id] : undefined} cwd={session.cwd} editing={false} canEdit={false} speechId={`${session.id}:earlier:${i}`} settled sessionId={session.id} />
-        ), calls),
+        ), calls, false),
       );
     }
     rows.push({ key: "earlier-end", dim: true, render: () => <div className="border-t border-line" /> });
@@ -1827,8 +1841,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
     for (const r of runs) {
       rows.push(
         runRow(r, `o${page.id}_`, false, (e, i) => (
-          <EntryView key={i} e={e} i={i} tc={e.kind === "tool" ? calls[e.id] : undefined} cwd={session.cwd} editing={false} canEdit={false} speechId={`${session.id}:older${page.id}:${i}`} settled sessionId={session.id} />
-        ), calls),
+          <EntryView key={i} e={e} i={i} tc={e.kind === "tool" ? calls[e.id] : undefined} cwd={session.cwd} editing={false} canEdit={false} speechId={`${session.id}:older${page.id}:${i}`} settled sessionId={session.id} timing={own ? "replay" : undefined} />
+        ), calls, own),
       );
     }
   }
@@ -1848,8 +1862,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
     for (const r of historyRuns) {
       rows.push(
         runRow(r, "h", ready, (e, i) => (
-          <EntryView key={i} e={e} i={i} tc={e.kind === "tool" ? calls[e.id] : undefined} cwd={session.cwd} editing={false} canEdit={false} speechId={`${session.id}:history:${i}`} settled sessionId={session.id} />
-        ), calls),
+          <EntryView key={i} e={e} i={i} tc={e.kind === "tool" ? calls[e.id] : undefined} cwd={session.cwd} editing={false} canEdit={false} speechId={`${session.id}:history:${i}`} settled sessionId={session.id} timing={own ? "replay" : undefined} />
+        ), calls, own),
       );
     }
     if (ready) rows.push({ key: "history-end", dim: true, render: () => <div className="border-t border-line" /> });
@@ -1894,8 +1908,9 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
                 : undefined
             }
             sessionId={session.id}
+            timing={own ? (ready ? "live" : "replay") : undefined}
           />
-        ), s.toolCalls),
+        ), s.toolCalls, own),
       );
     }
   }
