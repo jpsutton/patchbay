@@ -179,6 +179,8 @@ struct GrepArgs {
     numbers: bool,
     limit: usize,
     offset: usize,
+    /// Never read, wherever the walk starts.
+    live: LiveDatabases,
 }
 
 fn grep_args(input: &Value, session: &Session) -> Result<GrepArgs, String> {
@@ -225,6 +227,7 @@ fn grep_args(input: &Value, session: &Session) -> Result<GrepArgs, String> {
         numbers: input.get("-n").and_then(Value::as_bool).unwrap_or(true),
         limit: u64_arg(input, "head_limit").map(|n| n as usize).unwrap_or(GREP_DEFAULT_LIMIT),
         offset: u64_arg(input, "offset").map(|n| n as usize).unwrap_or(0),
+        live: LiveDatabases::new(&session.host.data_dir()),
     })
 }
 
@@ -255,6 +258,9 @@ fn grep(a: &GrepArgs) -> String {
         }
         let Ok(meta) = std::fs::metadata(&path) else { continue };
         if meta.len() > MAX_FILE_BYTES {
+            continue;
+        }
+        if a.live.holds(&path) {
             continue;
         }
         let Ok(bytes) = std::fs::read(&path) else { continue };
@@ -430,6 +436,7 @@ mod tests {
             numbers: true,
             limit: 250,
             offset: 0,
+            live: LiveDatabases::default(),
         }
     }
 

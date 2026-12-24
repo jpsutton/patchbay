@@ -5092,7 +5092,7 @@ impl mesh::RpcHandler for MeshRpc {
             }
             // Agent file transfer (file_transfer.rs): the target host pulls an offered file.
             "code.file_offer" => file_transfer::accept_offer(state, &from, &p).await,
-            "code.file_chunk" => file_transfer::serve_chunk(&from, &p).await,
+            "code.file_chunk" => file_transfer::serve_chunk(&state.data_dir, &from, &p).await,
             "code.file_done" => {
                 file_transfer::drop_offer(&from, param(&p, "token")?);
                 Ok(Value::Null)
@@ -5226,7 +5226,7 @@ impl mesh::RpcHandler for MeshRpc {
                     anyhow::bail!("bad name");
                 }
                 let path = handoff::outbox(&state.data_dir).join(token).join(name);
-                mesh::node::read_chunk(path, p["offset"].as_u64().unwrap_or(0)).await
+                mesh::node::read_chunk(&state.data_dir, path, p["offset"].as_u64().unwrap_or(0)).await
             }
             "code.package_done" => {
                 let token = param(&p, "token")?;

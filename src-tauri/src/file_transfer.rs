@@ -66,7 +66,7 @@ pub(crate) fn drop_offer(requester: &str, token: &str) {
 }
 
 /// Source side of `code.file_chunk`: one chunk of an offered file, for the node it was offered to.
-pub(crate) async fn serve_chunk(requester: &str, p: &Value) -> Result<Value> {
+pub(crate) async fn serve_chunk(data_dir: &Path, requester: &str, p: &Value) -> Result<Value> {
     let token = p["token"].as_str().ok_or_else(|| anyhow!("missing token"))?;
     let path = {
         let map = offers().lock().unwrap();
@@ -76,10 +76,13 @@ pub(crate) async fn serve_chunk(requester: &str, p: &Value) -> Result<Value> {
             .ok_or_else(|| anyhow!("no such file offer"))?;
         offer.path.clone()
     };
-    crate::mesh::node::read_chunk(path, p["offset"].as_u64().unwrap_or(0)).await
+    crate::mesh::node::read_chunk(data_dir, path, p["offset"].as_u64().unwrap_or(0)).await
 }
 
-async fn sha256_file(path: &Path) -> Result<String> {
+async fn sha256_file(data_dir: &Path, path: &Path) -> Result<String> {
+    if let Some(why) = patchbay_agent::live_database_refusal(data_dir, path) {
+        bail!(why);
+    }
     let mut f = tokio::fs::File::open(path).await.context("cannot open the file")?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
@@ -120,7 +123,7 @@ pub(crate) async fn send_file(
     if size > MAX_FILE_BYTES {
         bail!("the file is {size} bytes; the limit is {MAX_FILE_BYTES} bytes (1 GiB)");
     }
-    let sha = sha256_file(&file).await?;
+    let sha = sha256_file(&state.data_dir, &file).await?;
     let name = file
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -299,7 +302,7 @@ async fn pull(
 async fn pull_chunk(st: &AppState, from: &str, token: &str, offset: u64) -> Result<Value> {
     let p = json!({ "token": token, "offset": offset });
     if from == st.mesh.node_id() {
-        serve_chunk(from, &p).await
+        serve_chunk(&st.data_dir, from, &p).await
     } else {
         st.mesh.rpc(from, "code.file_chunk", p).await
     }
@@ -407,12 +410,37 @@ mod tests {
         std::fs::write(&path, b"hello").unwrap();
         let token = register_offer(path.clone(), "node-b");
         let p = json!({ "token": token, "offset": 0 });
-        assert!(serve_chunk("node-c", &p).await.is_err());
-        let r = serve_chunk("node-b", &p).await.unwrap();
+        assert!(serve_chunk(&dir, "node-c", &p).await.is_err());
+        let r = serve_chunk(&dir, "node-b", &p).await.unwrap();
         assert_eq!(r["eof"], true);
         assert_eq!(r["size"], 5);
         drop_offer("node-b", &token);
-        assert!(serve_chunk("node-b", &p).await.is_err());
+        assert!(serve_chunk(&dir, "node-b", &p).await.is_err());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn a_live_database_is_neither_hashed_nor_served() {
+        let dir = crate::test_support::TestDir::new("pb", "ft-live");
+        for f in ["patchbay.sqlite", "patchbay.sqlite-shm", "teams.db-wal", "notes.txt"] {
+            std::fs::write(dir.join(f), b"hello").unwrap();
+        }
+        #[allow(unused_mut)]
+        let mut refused = vec!["patchbay.sqlite", "patchbay.sqlite-shm", "teams.db-wal"];
+        #[cfg(unix)]
+        {
+            std::fs::hard_link(dir.join("patchbay.sqlite-shm"), dir.join("hard.bin")).unwrap();
+            refused.push("hard.bin");
+        }
+        for f in refused {
+            let e = sha256_file(&dir, &dir.join(f)).await.expect_err(f).to_string();
+            assert!(e.contains("is a database Patchbay has open"), "{e}");
+            // An offer made before the path became a link to one.
+            let token = register_offer(dir.join(f), "node-b");
+            let e = serve_chunk(&dir, "node-b", &json!({ "token": token, "offset": 0 })).await.expect_err(f).to_string();
+            assert!(e.contains("is a database Patchbay has open"), "{e}");
+            drop_offer("node-b", &token);
+        }
+        assert!(sha256_file(&dir, &dir.join("notes.txt")).await.is_ok());
     }
 }

@@ -449,6 +449,92 @@ pub fn protected_refusal(session: &Session, raw: &str) -> Option<String> {
         .then(|| format!("Refused: {raw} is one of Patchbay's own data files and cannot be changed with the file tools."))
 }
 
+/// The databases the app keeps open, by name in the data folder. Matched by prefix, so `-wal`, `-shm`
+/// and `-journal` are covered.
+const LIVE_DATABASES: &[&str] = &["db.sqlite", "patchbay.sqlite", "teams.db"];
+
+fn is_live_name(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy().to_lowercase();
+    LIVE_DATABASES.iter().any(|f| name.starts_with(f))
+}
+
+/// The live database files of one data folder, listed once so a Grep can ask about every file it meets.
+///
+/// Code that runs in the app process must never open these files, not even to read: closing any
+/// descriptor of a file drops all POSIX locks the process holds on it, SQLite's included. Another process
+/// that opens the database next then takes it for unused and truncates `-shm` under the app's mapping,
+/// which kills the app with SIGBUS. So this only lists the folder, stats and canonicalizes; it opens no
+/// file. Narrower than [`protected_path`] on purpose: transcripts and the rest stay readable.
+/// shortcut: on Windows a hard link under another name is not recognized (the file id needs an open handle or
+/// an unstable API). Windows locks belong to the handle, so the crash above does not happen there.
+#[derive(Default)]
+pub struct LiveDatabases {
+    /// The data folder, canonical.
+    dir: PathBuf,
+    /// Where the files really are, canonical: a database in the folder may be a link to elsewhere.
+    files: Vec<PathBuf>,
+    /// Device and inode of each, for hard links.
+    #[cfg(unix)]
+    ids: Vec<(u64, u64)>,
+}
+
+impl LiveDatabases {
+    pub fn new(data_dir: &Path) -> LiveDatabases {
+        let dir = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+        let mut files = Vec::new();
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten().filter(|e| is_live_name(&e.file_name())) {
+            let Ok(real) = std::fs::canonicalize(e.path()) else { continue };
+            // SQLite keeps these beside the real file, not beside a link to it.
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let mut f = real.clone().into_os_string();
+                f.push(suffix);
+                files.push(PathBuf::from(f));
+            }
+        }
+        LiveDatabases {
+            #[cfg(unix)]
+            ids: files.iter().filter_map(|f| file_id(f)).collect(),
+            dir,
+            files,
+        }
+    }
+
+    /// Whether opening `path` would open one of these files. Cheap for any other file: the path is
+    /// resolved only when its name fits (or, on Windows, when it is a link).
+    pub fn holds(&self, path: &Path) -> bool {
+        #[cfg(unix)]
+        if file_id(path).is_some_and(|id| self.ids.contains(&id)) {
+            return true;
+        }
+        let named = path.file_name().is_some_and(|n| {
+            is_live_name(n)
+                || self.files.iter().any(|f| f.file_name() == Some(n))
+                || (cfg!(windows) && n.to_string_lossy().contains('~')) // may be a short (8.3) name
+        });
+        // Off Windows the inode has already followed a link.
+        if !named && !(cfg!(windows) && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink())) {
+            return false;
+        }
+        // A path that does not resolve cannot be opened either.
+        let Ok(real) = std::fs::canonicalize(path) else { return false };
+        self.files.contains(&real) || (real.parent() == Some(self.dir.as_path()) && real.file_name().is_some_and(is_live_name))
+    }
+}
+
+/// Device and inode of what `path` leads to.
+#[cfg(unix)]
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// Refusal text when `path` is a live database file of the app ([`LiveDatabases`]). Ask before any open.
+pub fn live_database_refusal(data_dir: &Path, path: &Path) -> Option<String> {
+    LiveDatabases::new(data_dir)
+        .holds(path)
+        .then(|| format!("{} is a database Patchbay has open, and reading it from inside the app can crash Patchbay.", path.display()))
+}
+
 /// Most links followed in [`foreign_target`]; a chain longer than that is refused, not followed.
 const LINK_HOPS: usize = 16;
 
@@ -1711,4 +1797,57 @@ mod tests {
         }
     }
 
+    /// A data folder with databases and a transcript, and a project beside it.
+    fn data_fixture(name: &str) -> (crate::test_dir::TestDir, PathBuf, PathBuf) {
+        let base = crate::test_dir::TestDir::new(name);
+        let (data, proj) = (base.join("data"), base.join("proj"));
+        std::fs::create_dir_all(data.join("agent/sessions")).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        for f in ["patchbay.sqlite", "patchbay.sqlite-wal", "patchbay.sqlite-shm", "db.sqlite", "teams.db", "teams.db-journal", "agent/sessions/s.jsonl", "shares.json"] {
+            std::fs::write(data.join(f), "x").unwrap();
+        }
+        std::fs::write(proj.join("patchbay.sqlite"), "x").unwrap();
+        (base, data, proj)
+    }
+
+    #[test]
+    fn live_databases_are_known_by_name_and_nothing_else_is() {
+        let (_base, data, proj) = data_fixture("live-name");
+        let live = LiveDatabases::new(&data);
+        for f in ["patchbay.sqlite", "patchbay.sqlite-wal", "patchbay.sqlite-shm", "db.sqlite", "teams.db", "teams.db-journal", "agent/../patchbay.sqlite-shm"] {
+            assert!(live.holds(&data.join(f)), "{f}");
+        }
+        // One that SQLite made after the folder was listed.
+        std::fs::write(data.join("teams.db-shm"), "x").unwrap();
+        assert!(live.holds(&data.join("teams.db-shm")));
+        for f in ["agent/sessions/s.jsonl", "shares.json", "missing.txt"] {
+            assert!(!live.holds(&data.join(f)), "{f}");
+        }
+        assert!(!live.holds(&proj.join("patchbay.sqlite")), "a project's own file of that name");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn live_databases_are_known_through_links() {
+        let (base, data, proj) = data_fixture("live-link");
+        std::os::unix::fs::symlink(data.join("patchbay.sqlite-shm"), proj.join("soft.txt")).unwrap();
+        std::os::unix::fs::symlink(&data, proj.join("folder")).unwrap();
+        std::fs::hard_link(data.join("patchbay.sqlite-shm"), proj.join("hard.txt")).unwrap();
+        std::os::unix::fs::symlink(data.join("agent/sessions/s.jsonl"), proj.join("transcript")).unwrap();
+        let live = LiveDatabases::new(&data);
+        for f in ["soft.txt", "hard.txt", "folder/teams.db", "folder/patchbay.sqlite-wal"] {
+            assert!(live.holds(&proj.join(f)), "{f}");
+        }
+        assert!(!live.holds(&proj.join("transcript")));
+        // A data folder reached through a link, and a database that is itself a link: SQLite keeps `-shm`
+        // beside the real file.
+        assert!(LiveDatabases::new(&proj.join("folder")).holds(&data.join("db.sqlite")));
+        let real = base.join("real.db");
+        std::fs::write(&real, "x").unwrap();
+        std::fs::write(base.join("real.db-shm"), "x").unwrap();
+        std::fs::remove_file(data.join("db.sqlite")).unwrap();
+        std::os::unix::fs::symlink(&real, data.join("db.sqlite")).unwrap();
+        let live = LiveDatabases::new(&data);
+        assert!(live.holds(&real) && live.holds(&base.join("real.db-shm")));
+    }
 }
