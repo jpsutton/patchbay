@@ -232,9 +232,7 @@ pub fn bool_arg(input: &Value, key: &str) -> bool {
 
 /// Whether `p` lies inside `root`.
 ///
-/// Both are resolved the way the filesystem resolves them ([`resolve`]), so a symlink
-/// followed by `..` leaves for where the link points instead of staying in the directory
-/// that holds the link — the escape `Session::may_read` gates on.
+/// On Unix a link is followed before applying `..`. Windows folds plain paths first.
 ///
 /// What a path's PREFIX names (a drive, a share, a device) is compared first and on its own
 /// ([`prefix_key`]): a path on another drive or another machine's share is outside whatever its
@@ -244,6 +242,10 @@ pub fn bool_arg(input: &Value, key: &str) -> bool {
 /// root's own or a device, before any filesystem call on it, so the check itself cannot make
 /// Windows connect to an attacker's share and send it the user's credentials.
 pub fn inside(root: &Path, p: &Path) -> bool {
+    #[cfg(windows)]
+    if ambiguous_windows_path(p) {
+        return false;
+    }
     // The root is the session's own directory: trusted, it may be anywhere.
     let Some(root_r) = resolve(root, None) else { return false };
     let own = prefix_key(&root_r);
@@ -253,28 +255,114 @@ pub fn inside(root: &Path, p: &Path) -> bool {
 
 /// `p` with every `/` read as `\` when it is a verbatim drive or share path (`\\?\C:\...`,
 /// `\\?\UNC\server\share\...`); any other path unchanged.
-///
-/// A verbatim path takes only `\` as a separator, so std reads `link/../x` after `\\?\C:\work\` as ONE
-/// name. No file can have that name (Windows refuses `/` in one and the open fails), but judged as one
-/// name it stayed under the root whatever `link` is: `link/../x` was "inside" with `link` a junction out
-/// of it, and `ipc-token/../x` lost the protected name it climbs through. Only a path WRITTEN verbatim
-/// keeps its `/` (a relative path joined to a verbatim cwd does not: std folds `..` and turns `/` into
-/// `\` when it pushes onto a verbatim path). Read as `\`, the walk sees the link and the `..`, and the
-/// path a tool then opens is the one that was judged. Other verbatim namespaces stay as written: they
-/// are refused anyway.
 pub fn verbatim_separators(p: &Path) -> std::borrow::Cow<'_, Path> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::{OsStrExt, OsStringExt};
         use std::path::Prefix::{VerbatimDisk, VerbatimUNC};
-        let verbatim = matches!(p.components().next(), Some(Component::Prefix(pc)) if matches!(pc.kind(), VerbatimDisk(_) | VerbatimUNC(..)));
         let slash = u16::from(b'/');
-        if verbatim && p.as_os_str().encode_wide().any(|c| c == slash) {
-            let wide: Vec<u16> = p.as_os_str().encode_wide().map(|c| if c == slash { u16::from(b'\\') } else { c }).collect();
-            return std::borrow::Cow::Owned(PathBuf::from(OsString::from_wide(&wide)));
+        let backslash = u16::from(b'\\');
+        let separators = |c| if c == slash { backslash } else { c };
+        if p.as_os_str().encode_wide().take(4).map(separators).eq([backslash, backslash, u16::from(b'?'), backslash])
+            && p.as_os_str().encode_wide().any(|c| c == slash)
+        {
+            let wide: Vec<u16> = p.as_os_str().encode_wide().map(separators).collect();
+            let path = PathBuf::from(OsString::from_wide(&wide));
+            if matches!(path.components().next(), Some(Component::Prefix(pc)) if matches!(pc.kind(), VerbatimDisk(_) | VerbatimUNC(..))) {
+                return std::borrow::Cow::Owned(path);
+            }
         }
     }
     std::borrow::Cow::Borrowed(p)
+}
+
+/// Windows can drop a trailing dot or space from a name. A colon in a name
+/// selects a stream. These names cannot be judged by literal comparison.
+#[cfg(any(windows, test))]
+pub fn ambiguous_windows_name(name: &str) -> bool {
+    !matches!(name, "." | "..") && (name.ends_with(['.', ' ']) || name.contains(':'))
+}
+
+/// Whether a Windows path has a name that cannot be judged literally.
+#[cfg(windows)]
+pub fn ambiguous_windows_path(path: &Path) -> bool {
+    use std::path::Prefix::{DeviceNS, UNC, Verbatim, VerbatimUNC};
+    let path = verbatim_separators(path);
+    path.components().any(|c| match c {
+        Component::Normal(name) => ambiguous_windows_name(&name.to_string_lossy()),
+        Component::Prefix(p) => match p.kind() {
+            UNC(server, share) | VerbatimUNC(server, share) => [server, share].iter().any(|name| ambiguous_windows_name(&name.to_string_lossy())),
+            Verbatim(name) | DeviceNS(name) => ambiguous_windows_name(&name.to_string_lossy()),
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
+#[cfg(any(windows, test))]
+fn fold_parent_components(path: &Path) -> PathBuf {
+    let rooted = path.has_root();
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir if matches!(components.last(), Some(Component::Normal(_))) => {
+                components.pop();
+            }
+            Component::ParentDir if rooted => {}
+            other => components.push(other),
+        }
+    }
+    let mut folded = PathBuf::new();
+    let mut separate = false;
+    for component in components {
+        match component {
+            Component::Prefix(_) | Component::RootDir => folded.push(component),
+            _ => {
+                // Append a name as text so it cannot be read as a new path prefix.
+                if folded.as_os_str().is_empty() && matches!(Path::new(component.as_os_str()).components().next(), Some(Component::Prefix(_))) {
+                    folded.push(".");
+                    separate = true;
+                }
+                if separate {
+                    folded.as_mut_os_string().push(std::path::MAIN_SEPARATOR_STR);
+                }
+                folded.as_mut_os_string().push(component.as_os_str());
+                separate = true;
+            }
+        }
+    }
+    if folded.as_os_str().is_empty() {
+        folded.push(".");
+    }
+    folded
+}
+
+/// Apply Windows separators and fold plain paths before following any links.
+pub fn normalize_windows_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    let path = verbatim_separators(path);
+    #[cfg(windows)]
+    if !matches!(path.components().next(), Some(Component::Prefix(p)) if p.kind().is_verbatim())
+        && path.components().any(|c| c == Component::ParentDir)
+    {
+        let folded = fold_parent_components(&path);
+        // A drive-relative parent starts at that drive's current directory.
+        if matches!(folded.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
+            && folded.components().any(|c| c == Component::ParentDir)
+            && let Ok(absolute) = std::path::absolute(&folded)
+        {
+            return std::borrow::Cow::Owned(absolute);
+        }
+        return std::borrow::Cow::Owned(folded);
+    }
+    path
+}
+
+#[cfg(windows)]
+fn verbatim_has_dot_components(path: &Path) -> bool {
+    let path = verbatim_separators(path);
+    matches!(path.components().next(), Some(Component::Prefix(p)) if p.kind().is_verbatim())
+        && path.as_os_str().as_encoded_bytes().split(|&b| b == b'\\').any(|part| matches!(part, b"." | b".."))
 }
 
 /// Whether `p` names another machine's share, a device or a volume namespace: a path that opens
@@ -359,12 +447,14 @@ fn rel_is_protected(rel: &str) -> bool {
     PROTECTED_DATA_PATHS.iter().any(|f| rel.starts_with(f))
 }
 
-/// Resolve `p` as the OS would on open: `..` against the real parent, symlinks (dangling ones
-/// too) followed. Components that do not exist yet are appended as written. `None` when a link
-/// chain outruns `hops`: the caller refuses (fail closed).
+/// Follow links, including dangling links, and append missing components as written.
+/// Return `None` when a link chain outruns `hops`.
 fn resolve_real(p: &Path, hops: usize) -> Option<PathBuf> {
-    use std::path::Component;
-    let p = &verbatim_separators(p);
+    #[cfg(windows)]
+    if ambiguous_windows_path(p) || verbatim_has_dot_components(p) {
+        return None;
+    }
+    let p = &normalize_windows_path(p);
     let mut cur = PathBuf::new();
     for c in p.components() {
         match c {
@@ -378,7 +468,7 @@ fn resolve_real(p: &Path, hops: usize) -> Option<PathBuf> {
                     }
                     if let Ok(t) = std::fs::read_link(&cur) {
                         let base = cur.parent().map(Path::to_path_buf).unwrap_or_default();
-                        cur = resolve_real(&base.join(t), hops - 1)?;
+                        cur = resolve_real(&base.join(normalize_windows_path(&t)), hops - 1)?;
                     }
                 } else if let Ok(r) = std::fs::canonicalize(&cur) {
                     cur = r;
@@ -403,10 +493,23 @@ fn resolve_real(p: &Path, hops: usize) -> Option<PathBuf> {
 /// final target can be written directly); planting such a link in the data dir needs a shell, which is out of scope.
 /// shortcut: no hard-link check on Windows (needs file ids); add one when Windows is a target.
 pub fn protected_path(data_dir: &Path, path: &Path) -> bool {
-    // Every lexical ancestor too, before `..` is folded away: `data/ipc-token/../x` must not get to
-    // create a directory named `ipc-token` on its way. Verbatim `/` first, or `ipc-token/../x` is one
-    // name with no `ipc-token` ancestor ([`verbatim_separators`]).
-    verbatim_separators(path).ancestors().any(|p| protected_one(data_dir, p))
+    let path = verbatim_separators(path);
+    #[cfg(windows)]
+    {
+        if ambiguous_windows_path(&path) || verbatim_has_dot_components(&path) {
+            return true;
+        }
+        // Keep literal reserved ancestors without querying components removed by the fold.
+        if path.components().any(|c| c == Component::ParentDir) && prefix_key(&path) == prefix_key(data_dir) {
+            let data = without_prefix(data_dir).to_string_lossy().to_lowercase();
+            let raw = without_prefix(&path).to_string_lossy().to_lowercase();
+            if Path::new(&raw).strip_prefix(&data).is_ok_and(|rel| rel_is_protected(&rel.to_string_lossy())) {
+                return true;
+            }
+        }
+    }
+    // Check each remaining ancestor as well as the final name.
+    normalize_windows_path(&path).ancestors().any(|p| protected_one(data_dir, p))
 }
 
 fn protected_one(data_dir: &Path, path: &Path) -> bool {
@@ -443,9 +546,19 @@ fn protected_one(data_dir: &Path, path: &Path) -> bool {
     })
 }
 
-/// Refusal text when `raw` is a protected data file ([`protected_path`]).
+/// Refusal text for a protected file or an unjudged Windows write path.
 pub fn protected_refusal(session: &Session, raw: &str) -> Option<String> {
-    protected_path(&session.host.data_dir(), &session.resolve(raw))
+    #[cfg(windows)]
+    {
+        let path = Path::new(raw);
+        if verbatim_has_dot_components(path) {
+            return Some(format!("Refused: {raw} contains a dot component in a verbatim Windows path."));
+        }
+        if ambiguous_windows_path(path) {
+            return Some(format!("Refused: {raw} contains a Windows path name with a trailing dot, trailing space, or stream separator."));
+        }
+    }
+    protected_path(&session.host.data_dir(), &session.joined_path(raw))
         .then(|| format!("Refused: {raw} is one of Patchbay's own data files and cannot be changed with the file tools."))
 }
 
@@ -483,6 +596,8 @@ pub struct LiveDatabases {
 
 impl LiveDatabases {
     pub fn new(data_dir: &Path) -> LiveDatabases {
+        #[cfg(windows)]
+        let data_dir = &*normalize_windows_path(data_dir);
         let dir = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
         // The fixed names are asked for one by one as well: the folder may be reachable but not listable.
         let mut names: BTreeSet<OsString> =
@@ -508,6 +623,8 @@ impl LiveDatabases {
     /// Whether opening `path` would open one of these files. Cheap for any other file: the path is
     /// resolved only when its name fits (or, on Windows, when it is a link).
     pub fn holds(&self, path: &Path) -> bool {
+        #[cfg(windows)]
+        let path = &*normalize_windows_path(path);
         #[cfg(unix)]
         if file_id(path).is_some_and(|id| self.ids.contains(&id)) {
             return true;
@@ -588,12 +705,12 @@ pub fn foreign_target_with(cwd: &Path, p: &Path, links: &dyn LinkReader) -> bool
 }
 
 fn link_leads_off_machine(cwd: &Path, p: &Path, hops: usize, links: &dyn LinkReader) -> bool {
-    let p = if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
-    let p = verbatim_separators(&p);
+    let p = verbatim_separators(p);
+    let p = if p.is_absolute() { p.into_owned() } else { cwd.join(p) };
+    let p = normalize_windows_path(&p);
     let mut real = PathBuf::new();
     for c in p.components() {
         match c {
-            // Windows folds `..` in the text before it opens anything.
             Component::ParentDir => {
                 real.pop();
             }
@@ -667,9 +784,7 @@ impl Step {
     }
 }
 
-/// `p` as the filesystem would see it: every step applied to the path resolved so far,
-/// and every symlink followed before the next step — `..` in particular — is applied, so
-/// `link/..` moves to where the link points rather than to the directory holding it.
+/// Follow links after applying the platform's path rules.
 /// Steps that do not exist yet stay as they are, so a file about to be written is judged
 /// by the path it will have; the part that exists ends up canonicalized ([`canonical_prefix`]),
 /// which settles case on a case-insensitive filesystem and, on Windows, the `\\?\` form and
@@ -680,7 +795,7 @@ impl Step {
 /// ([`prefix_allowed`]) or a chain of links it cannot follow to the end: the caller reads either as
 /// "not inside" without having opened anything it should not.
 fn resolve(p: &Path, own: Option<&str>) -> Option<PathBuf> {
-    let p = &verbatim_separators(p);
+    let p = &normalize_windows_path(p);
     // A relative path means "from here", and `..` may climb out of here.
     let mut real = if p.is_absolute() {
         PathBuf::new()
@@ -727,7 +842,7 @@ fn resolve(p: &Path, own: Option<&str>) -> Option<PathBuf> {
                     }
                     hops -= 1;
                     real.pop();
-                    let mut target: VecDeque<Step> = target.components().map(Step::of).collect();
+                    let mut target: VecDeque<Step> = normalize_windows_path(&target).components().map(Step::of).collect();
                     target.append(&mut queue);
                     queue = target;
                 }
@@ -797,6 +912,24 @@ pub fn clip_middle(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_names_must_be_unambiguous() {
+        for name in ["folder.", "folder ", "notes.txt:summary", "drive:more"] {
+            assert!(ambiguous_windows_name(name), "{name}");
+        }
+        for name in [".", "..", ".config", "some notes.txt", "notes.txt"] {
+            assert!(!ambiguous_windows_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn windows_parent_components_fold_lexically() {
+        assert_eq!(fold_parent_components(Path::new("work/folder/../notes.txt")), Path::new("work/notes.txt"));
+        assert_eq!(fold_parent_components(Path::new("work/../../notes.txt")), Path::new("../notes.txt"));
+        assert_eq!(fold_parent_components(Path::new("/../../notes.txt")), Path::new("/notes.txt"));
+        assert_eq!(fold_parent_components(Path::new("work/..")), Path::new("."));
+    }
 
     #[test]
     fn refused_tools_stay_offered() {
@@ -953,21 +1086,24 @@ mod tests {
     /// the file exists or is about to be written.
     #[test]
     #[cfg(windows)]
-    fn a_junction_out_of_the_root_is_not_inside() {
+    fn a_junction_is_followed_after_parent_components_fold() {
         let base = scratch("junction");
         let root = base.join("work");
         let outside = base.join("outside");
         std::fs::create_dir_all(root.join("real")).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("secret.txt"), "s").unwrap();
-        std::fs::write(base.join("stolen.txt"), "s").unwrap();
+        std::fs::write(root.join("notes.txt"), "x").unwrap();
         std::fs::write(root.join("real/in.txt"), "x").unwrap();
         junction(&root.join("link"), &outside);
 
         assert!(!inside(&root, &root.join("link/secret.txt")), "an existing file behind a junction");
         assert!(!inside(&root, &root.join("link/newfile.txt")), "a new file behind a junction");
         assert!(!inside(&root, &root.join("link")), "the junction itself names a place outside");
-        assert!(!inside(&root, &root.join("link/../stolen.txt")), "junction + .. escaped the root");
+        let path = root.join("link/../notes.txt");
+        assert!(inside(&root, &path));
+        assert_eq!(resolve_for_open(&path).unwrap(), root.join("notes.txt").canonicalize().unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "x");
         // The controls: a real directory under the root stays inside, so the asserts above are not vacuous.
         assert!(inside(&root, &root.join("real/in.txt")));
         // A junction that points back inside stays inside.
@@ -1402,12 +1538,10 @@ mod tests {
         assert!(inside(&root, &v(r"a\..\a\new.txt")));
     }
 
-    /// Win32 strips trailing dots and spaces from a segment; a verbatim path keeps them. Neither
-    /// spelling may be used to step out: `evil. \..\..\x` and `evil.\..\..\x` climb out, a file
-    /// named with a trailing dot or space in the root is a new file in the root.
+    /// Names ending in a dot or space are outside the set of paths judged literally.
     #[test]
     #[cfg(windows)]
-    fn trailing_dots_and_spaces_cannot_hide_an_escape() {
+    fn trailing_dots_and_spaces_are_outside() {
         let base = scratch("trailing");
         let root = base.join("work");
         std::fs::create_dir_all(&root).unwrap();
@@ -1420,10 +1554,10 @@ mod tests {
             format!(r"\\?\{r}\evil. \..\..\stolen.txt"),
             format!(r"\\?\{r}\evil.\..\..\newfile.txt"),
         ] {
-            assert!(!inside(&root, Path::new(&escape)), "trailing dot or space hid an escape: {escape}");
+            assert!(!inside(&root, Path::new(&escape)), "{escape}");
         }
         for new_file in [format!(r"{r}\new.txt."), format!(r"{r}\new.txt "), format!(r"\\?\{r}\new.txt."), format!(r"\\?\{r}\new.txt ")] {
-            assert!(inside(&root, Path::new(&new_file)), "a new file with a trailing dot or space is in the root: {new_file}");
+            assert!(!inside(&root, Path::new(&new_file)), "{new_file}");
         }
     }
 
