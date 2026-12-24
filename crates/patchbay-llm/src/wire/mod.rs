@@ -140,8 +140,12 @@ pub fn error_details(body: &str) -> (Option<String>, String) {
 /// The message and the documented code of an error object a server sent inside a stream, without the
 /// server's own words (see `errbody`).
 pub(crate) fn safe_error(what: &str, e: &Value) -> (String, Option<String>) {
-    let code = e.get("code").and_then(Value::as_str).and_then(crate::errbody::known_code);
-    (format!("{what}{}", crate::errbody::detail_value(e)), code)
+    let code = match e.get("code").and_then(Value::as_str) {
+        Some(c) => crate::errbody::known_code(c),
+        None => crate::errbody::type_code(e),
+    };
+    let sentence = code.as_deref().and_then(crate::errbody::sentence).map(|s| format!("{s} ")).unwrap_or_default();
+    (format!("{sentence}{what}{}", crate::errbody::detail_value(e)), code)
 }
 
 /// An error carried inside a stream event (`{"error": {...}}`).
@@ -438,5 +442,30 @@ mod tests {
         let e = p.event(None, &unknown.to_string(), &mut Vec::new()).unwrap_err();
         assert!(e.code.is_none());
         assert!(!e.message.contains("ECHOED"));
+    }
+
+    /// A stream error's documented type is its code when it names none, and neither a listed code nor
+    /// what it means changes which stream errors are retried.
+    #[test]
+    fn a_stream_error_keeps_a_documented_type_as_its_code_and_its_retry_rule() {
+        let _flag = crate::errbody::testing::debug_flag(false);
+        let of = |e: Value| stream_error(&serde_json::json!({"type": "error", "error": e})).unwrap();
+        for (kind, retryable) in [
+            ("overloaded_error", true), ("api_error", true), ("rate_limit_error", false), ("timeout_error", false), ("conflict_error", false),
+            ("CreditsError", false), ("GoUsageLimitError", false),
+        ] {
+            let e = of(serde_json::json!({"type": kind, "message": "ECHOED"}));
+            assert_eq!((e.code.as_deref(), e.retryable, e.error_kind()), (Some(kind), retryable, None), "{kind}");
+            assert!(e.message.ends_with(&format!("provider error (type {kind})")), "{}", e.message);
+        }
+        let e = of(serde_json::json!({"type": "server_error", "code": "server_is_overloaded", "message": "ECHOED"}));
+        assert_eq!(e.message, "The model is temporarily overloaded. Try again later. provider error (code server_is_overloaded, type server_error)");
+        assert!(e.retryable, "still read from the type");
+        assert!(!of(serde_json::json!({"type": "service_unavailable_error", "code": "server_is_overloaded"})).retryable);
+        // Acted on as a code, so not taken from the type.
+        let e = of(serde_json::json!({"type": "request_too_large", "message": "ECHOED"}));
+        assert!(e.code.is_none() && !e.is_request_too_large(), "{e:?}");
+        let e = of(serde_json::json!({"type": "CreditsErrorKSECRET", "message": "ECHOED"}));
+        assert!(e.code.is_none() && !format!("{e:?}").contains("KSECRET"), "{e:?}");
     }
 }
