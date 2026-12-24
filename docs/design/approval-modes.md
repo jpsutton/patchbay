@@ -105,10 +105,10 @@ An agent's hidden modes are approval policies of its own (Claude Code `bypassPer
 - Gaps: none known.
 - Later, maybe: Grok's Auto is a background classifier, not a fixed list. It could be offered as an extra Grok-only mode through the `x.ai/yolo_mode_changed` notification (`{"permission_mode": "auto"}`). That notification affects the whole process, and Patchbay runs one Grok process per session, so it would work per session. It's out of scope here.
 
-### Claude Code (`claude-agent-acp` 0.93.0)
+### Claude Code (`claude-agent-acp` 0.119.2)
 
-- After `session/new` or `session/load`, `session/set_mode` to `default` (its "Manual" mode). The starting mode comes only from the user's settings files; `_meta.claudeCode.options.permissionMode` is overwritten by the adapter.
-- `hide_modes`: `acceptEdits`, `auto`, `bypassPermissions`, `dontAsk`. Keep `default` and `plan` in the agent-mode control. Leaving plan mode re-selects `default`, not the mode ExitPlanMode's options would pick.
+- After `session/new` or `session/load`, `session/set_mode` to `default` (its "Manual" mode). A resumed session starts in the mode its transcript ends in, a new one in the user's `permissions.defaultMode`, and without that setting in `auto`, where Claude decides what runs (0.93 started in `default`). `_meta.claudeCode.options.permissionMode` is overwritten by the adapter. So if the session is still in a hidden mode after the `set_mode`, Patchbay stops the agent with an error instead of starting it.
+- `hide_modes`: `acceptEdits`, `auto`, `bypassPermissions`, `dontAsk`. Keep `default` and `plan` in the agent-mode control. The adapter leaves `auto` out when the user's settings disable it. Leaving plan mode re-selects `default`, not the mode ExitPlanMode's options would pick.
 - Gaps: rules in the user's `permissions.allow` (in their Claude settings) run without asking. Patchbay could pass `_meta.claudeCode.options.settings` to override them, but that block is SDK-side and unverified, and overriding the user's own allow rules is a choice to make deliberately. Start by documenting the gap.
 
 ### Codex (`codex-acp` 2.2.2)

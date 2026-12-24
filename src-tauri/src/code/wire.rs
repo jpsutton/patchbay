@@ -5,6 +5,7 @@
 //!   line, and answers a `session/request_permission` it can't read with an error, so the user
 //!   sees neither. Those frames are renamed to Patchbay extension methods ([`RAW_UPDATE`],
 //!   [`RAW_PERMISSION`]), which the crate hands over as raw JSON, in order with the rest.
+//!   [`STATUS_UPDATES`] are renamed too, because that log line would hold the user's account.
 //! - The wire log (Settings > Diagnostics): raw frames both ways with secrets redacted, kept in
 //!   memory only, recording for [`WINDOW`] each time it is turned on.
 
@@ -24,6 +25,11 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 /// Extension methods (without the leading `_`) that carry frames the ACP crate can't decode.
 pub const RAW_UPDATE: &str = "patchbay/raw/session/update";
 pub const RAW_PERMISSION: &str = "patchbay/raw/session/request_permission";
+
+/// Account notifications Claude's adapter sends every client (0.119). The crate knows neither, and
+/// logs the whole params (account email, organization) of a notification it can't decode. As
+/// extension notifications they are ignored instead.
+const STATUS_UPDATES: [&str; 2] = ["auth/status_update", "quota/status_update"];
 
 /// How long the wire log records once turned on.
 pub const WINDOW: Duration = Duration::from_secs(30 * 60);
@@ -121,10 +127,13 @@ pub fn reroute_bytes(line: &[u8]) -> Option<Rerouted> {
 
 /// `Some` when `line` is a `session/update` or `session/request_permission` the ACP types can't
 /// decode (an unknown update type or enum value, a missing field): the same frame under the
-/// matching `RAW_*` method.
+/// matching `RAW_*` method. Also for [`STATUS_UPDATES`], under their own name with a leading `_`.
 pub fn reroute(line: &str) -> Option<Rerouted> {
-    // Most frames are neither; skip parsing those twice.
-    if !line.contains("session/update") && !line.contains("session/request_permission") {
+    // Most frames are none of these; skip parsing those twice.
+    if !line.contains("session/update")
+        && !line.contains("session/request_permission")
+        && !line.contains("/status_update")
+    {
         return None;
     }
     let head: Head = serde_json::from_str(line).ok()?;
@@ -135,19 +144,20 @@ pub fn reroute(line: &str) -> Option<Rerouted> {
             let v: Value = serde_json::from_str(params.get()).ok()?;
             // Cut: it comes from the agent and keys the once-per-kind note.
             let kind: String = v["update"]["sessionUpdate"].as_str().unwrap_or("?").chars().take(64).collect();
-            (RAW_UPDATE, format!("session/update {kind}"), e)
+            (RAW_UPDATE, format!("session/update {kind}"), e.to_string())
         }
         ("session/request_permission", true) => {
             let e = serde_json::from_str::<acp::RequestPermissionRequest>(params.get()).err()?;
-            (RAW_PERMISSION, "session/request_permission".to_owned(), e)
+            (RAW_PERMISSION, "session/request_permission".to_owned(), e.to_string())
         }
+        (m, false) if STATUS_UPDATES.contains(&m) => (m, m.to_owned(), "unknown notification".to_owned()),
         _ => return None,
     };
     let mut v: Value = serde_json::from_str(line).ok()?;
     v["method"] = Value::String(format!("_{to}"));
     let mut line = serde_json::to_vec(&v).ok()?;
     line.push(b'\n');
-    Some(Rerouted { line, what, error: error.to_string() })
+    Some(Rerouted { line, what, error })
 }
 
 /// Most distinct (agent, message type) pairs [`note_once`] remembers; past it, notes go to debug.
@@ -636,6 +646,20 @@ mod tests {
             let v: Value = serde_json::from_slice(&r.line).unwrap();
             assert_eq!(v["method"], format!("_{RAW_UPDATE}"));
             assert_eq!(v["params"]["update"], update);
+        }
+    }
+
+    /// The crate logs the params of a notification it doesn't know, and these hold the account.
+    #[test]
+    fn account_status_updates_become_extension_notifications() {
+        for method in STATUS_UPDATES {
+            let params = json!({ "state": "authenticated", "accounts": [{ "email": "user@example.com" }] });
+            let frame = |m: &str| json!({ "jsonrpc": "2.0", "method": m, "params": params }).to_string();
+            let r = reroute(&frame(method)).unwrap_or_else(|| panic!("not rerouted: {method}"));
+            let v: Value = serde_json::from_slice(&r.line).unwrap();
+            assert_eq!(v["method"], format!("_{method}"));
+            assert!(!r.what.contains('@') && !r.error.contains('@'), "the note names no account");
+            assert!(reroute(&frame(&format!("_{method}"))).is_none(), "already an extension");
         }
     }
 

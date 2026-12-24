@@ -589,10 +589,18 @@ fn failure_kind(e: &acp::Error) -> (String, Option<u64>) {
     (kind, resets_at)
 }
 
-/// The text to show for a failed turn. `data` with only an `errorKind` is for `failure_kind`, so the
-/// message stands alone; any other `data` can hold details and is shown with it.
+/// `data` fields that only code reads. The last four come with Claude's used-up plan limits
+/// (`-32003`), whose message already says what happened.
+const CODE_ONLY_DATA: [&str; 5] = ["errorKind", "rateLimit", "poolId", "meterId", "resetsAt"];
+
+/// The text to show for a failed turn. `data` with only an `errorKind` (and a plan limit's fields)
+/// is for code, so the message stands alone; any other `data` can hold details and is shown with it.
 fn turn_error_text(e: &acp::Error) -> String {
-    let only_kind = e.data.as_ref().and_then(Value::as_object).is_some_and(|d| d.len() == 1 && d.contains_key("errorKind"));
+    let only_kind = e
+        .data
+        .as_ref()
+        .and_then(Value::as_object)
+        .is_some_and(|d| d.contains_key("errorKind") && d.keys().all(|k| CODE_ONLY_DATA.contains(&k.as_str())));
     if only_kind && !e.message.is_empty() { e.message.clone() } else { e.to_string() }
 }
 
@@ -2692,6 +2700,18 @@ async fn run(
         }
         *config_ids.borrow_mut() = cfg.ids();
     }
+    // Still in one of the agent's own approval modes (Claude Code starts in `auto` when the user's
+    // settings name no mode): it would act without asking while the UI shows Patchbay's control.
+    if !approvals.follows_approval
+        && let Some(current) = cfg.modes["currentModeId"].as_str().filter(|m| approvals.hide_modes.contains(m))
+    {
+        let message = format!(
+            "The agent stayed in its own \"{current}\" mode, which runs things without asking Patchbay, so the session wasn't started. Try again."
+        );
+        reject_startup_queue(&mut startup_commands, "the agent could not be put in the mode that asks");
+        close(io_task, conn, &mut child, false).await?;
+        anyhow::bail!(message);
+    }
     hide_modes(&mut cfg.modes, approvals.hide_modes);
 
     emit(
@@ -2887,8 +2907,8 @@ async fn run(
                     drop_queue(&turns, &mut queue, "the agent was stopped");
                     break;
                 };
-                // A forced send steers instead of cancelling where steering moves a running shell
-                // command to the background and `session/cancel` would kill it (`force_steers`).
+                // A forced send steers instead of cancelling where `session/cancel` would kill a
+                // running shell command (`force_steers`).
                 let force_steers = extensions.force_steers && steer == Some(Steer::Acp) && running && !forcing;
                 let background_tools = |conn: &Rc<acp::ClientSideConnection>| {
                     if force_steers && extensions.background_tools {
@@ -3016,9 +3036,9 @@ async fn run(
                             continue;
                         }
                         if force_steers {
-                            // Nothing is cancelled: a steered message stays steered, once the
-                            // shell command it waits on is in the background. A queued one is
-                            // steered in now.
+                            // Nothing is cancelled: a steered message stays steered, until the
+                            // shell command it waits on ends or is in the background. A queued
+                            // one is steered in now.
                             let Some(i) = queued_at else {
                                 // It went into the running turn when it was sent, and these
                                 // hosts steer rather than cancel, so there is nothing to stop
@@ -4299,6 +4319,9 @@ mod tests {
     /// is answered 0.3s late), and every prompt or steer is echoed as agent text
     /// (`prompt:<text>`, `steer:<text>`). `--slow-cancel` says `cancel` for each cancel and ends
     /// the turn 0.3s later; `--late-cancel` ends it 1s later, past a forced send's patience.
+    ///
+    /// With `--config-options`, `--starts-loose` starts the session in `bypassPermissions`, and
+    /// `--refuse-mode` refuses every option change.
     const FAKE_AGENT: &str = r#"
 import json, os, sys, threading
 if "--login" in sys.argv:
@@ -4384,13 +4407,15 @@ for line in sys.stdin:
         if authed:
             r = {"sessionId": "s1"}
             if "--config-options" in sys.argv:
-                r["configOptions"] = [mode_opt("default")]
+                r["configOptions"] = [mode_opt("bypassPermissions" if "--starts-loose" in sys.argv else "default")]
             if legacy or "--startup-set-model" in sys.argv or "--startup-set-mode" in sys.argv:
                 r["models"] = {"currentModelId": "m1", "availableModels": [{"modelId": "m1", "name": "M1"}, {"modelId": "m2", "name": "M2"}]}
                 r["modes"] = {"currentModeId": "ask", "availableModes": [{"id": "ask", "name": "Ask"}, {"id": "go", "name": "Go"}]}
             send({"jsonrpc": "2.0", "id": i, "result": r})
         else:
             err(i, "Authentication required")
+    elif meth == "session/set_config_option" and "--refuse-mode" in sys.argv:
+        send({"jsonrpc": "2.0", "id": i, "error": {"code": -32603, "message": "Invalid Mode"}})
     elif meth == "session/set_config_option" and "--config-options" in sys.argv:
         with open(__import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "received.txt"), "a") as f:
             f.write(p["value"] + "\n")
@@ -4998,6 +5023,53 @@ for line in sys.stdin:
         tx.send(AgentCmd::Shutdown).unwrap();
         thread.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Claude Code starts in its own `auto` mode when the user's settings name none. Patchbay puts
+    /// it in `default`; if that fails, the session must not start in a mode that doesn't ask.
+    #[test]
+    fn a_session_never_starts_in_a_hidden_mode() {
+        use crate::code::agents::{AgentKind, ApprovalSetup};
+        for refuse in [false, true] {
+            let dir = crate::test_support::TestDir::new("pb", "loosemode");
+            let mut flags = vec!["--no-methods", "--config-options", "--starts-loose"];
+            if refuse {
+                flags.push("--refuse-mode");
+            }
+            let approvals = ApprovalSetup::for_agent(AgentKind::ClaudeCode);
+            let Some((events, tx, thread)) = spawn_fake_agent_full(&dir, &flags, "", Default::default(), approvals) else {
+                eprintln!("skipped: no python");
+                return;
+            };
+            wait_for(&events, "ready or exited", |evs| {
+                evs.iter().any(|e| {
+                    matches!(e, CodeEvent::SessionReady { .. })
+                        || matches!(e, CodeEvent::Status { state, .. } if state == "exited")
+                })
+            });
+            let modes: Vec<Value> = events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|e| match e {
+                    CodeEvent::SessionReady { modes, .. } => Some(modes["currentModeId"].clone()),
+                    _ => None,
+                })
+                .collect();
+            if refuse {
+                assert!(modes.is_empty(), "started in {modes:?}");
+                let evs = events.lock().unwrap();
+                assert!(
+                    evs.iter().any(|e| matches!(e, CodeEvent::Error { message } if message.contains("\"bypassPermissions\" mode"))),
+                    "the user is told why"
+                );
+            } else {
+                assert_eq!(modes, [json!("default")]);
+            }
+            let _ = tx.send(AgentCmd::Shutdown);
+            thread.join().unwrap();
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]
@@ -5786,8 +5858,8 @@ for line in sys.stdin:
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Claude Code and Patchbay's agent move a running shell command to the background on a steer,
-    /// where `session/cancel` kills it: a forced send steers there and the turn is not cancelled.
+    /// `session/cancel` kills a running shell command in Claude Code and Patchbay's agent: a forced
+    /// send steers there (`force_steers`) and the turn is not cancelled.
     #[test]
     fn force_send_steers_where_that_backgrounds_tools() {
         let dir = crate::test_support::TestDir::new("pb", "steer");
@@ -6332,6 +6404,26 @@ for line in sys.stdin:
         tx.send(AgentCmd::Shutdown).unwrap();
         thread.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A used-up Claude plan limit, as claude-agent-acp 0.119 sends it: its fields are for code, so
+    /// the reader sees the message alone, and it is still a limit and not a lost sign-in.
+    #[test]
+    fn a_claude_plan_limit_shows_its_message_only() {
+        let limit = json!({ "status": "rejected", "rateLimitType": "five_hour", "resetsAt": 1_800_000_000 });
+        let text = "You've hit your session limit";
+        for (code, data) in [
+            (-32003, json!({ "poolId": "plan", "meterId": "five_hour", "resetsAt": "2027-01-15T08:00:00.000Z",
+                "errorKind": "rate_limit", "rateLimit": limit })),
+            (-32603, json!({ "errorKind": "rate_limit", "rateLimit": limit })),
+        ] {
+            let e = super::acp::Error::new(code, text).data(data);
+            assert_eq!(super::turn_error_text(&e), text);
+            assert_eq!(failure_kind(&e).0, "rate_limit");
+            assert!(!super::is_auth_required(&e));
+        }
+        let e = super::acp::Error::new(-32603, text).data(json!({ "errorKind": "rate_limit", "details": "why" }));
+        assert!(super::turn_error_text(&e).contains("why"), "other data is still shown");
     }
 
     #[test]

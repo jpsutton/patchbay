@@ -33,7 +33,7 @@ pub enum AgentKind {
 }
 
 /// The Claude Code ACP adapter, run through `npx` when it isn't installed.
-pub const CLAUDE_ACP_PACKAGE: &str = "@agentclientprotocol/claude-agent-acp@0.93.0";
+pub const CLAUDE_ACP_PACKAGE: &str = "@agentclientprotocol/claude-agent-acp@0.119.2";
 /// The Codex ACP adapter, which brings its own Codex binary.
 pub const CODEX_ACP_PACKAGE: &str = "@agentclientprotocol/codex-acp@2.2.2";
 
@@ -215,9 +215,10 @@ pub struct Extensions {
     /// The agent can stop one running tool call, or one background shell, without ending the
     /// turn (`patchbay/cancel_tool`, `patchbay/kill_shell`). Patchbay's own agent only.
     pub cancel_tool: bool,
-    /// A forced send steers the message in instead of cancelling the turn. Claude Code moves the
-    /// foreground tool it waits on (a shell command) to the background on a steer, as its own
-    /// CLI does; `session/cancel` would kill it. Needs the agent to take steering too.
+    /// A forced send steers the message in instead of cancelling the turn, because
+    /// `session/cancel` would kill a running shell command. Patchbay's agent moves that command
+    /// to the background (`background_tools`); Claude's adapter did so on a steer up to 0.93, and
+    /// 0.119 takes the message in when the command ends. Needs the agent to take steering too.
     #[serde(skip)]
     pub force_steers: bool,
     /// The agent moves its running foreground shell commands to the background on
