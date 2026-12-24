@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsString;
+use std::io::BufRead;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -599,7 +600,9 @@ pub fn protected_refusal(session: &Session, raw: &str) -> Option<String> {
             return Some(format!("Refused: {raw} contains a Windows path name with a trailing dot, trailing space, or stream separator, a device name, or a drive without its root."));
         }
     }
-    protected_path(&session.host.data_dir(), &session.joined_path(raw))
+    let (data, path) = (session.host.data_dir(), session.joined_path(raw));
+    // A database that is itself a link has its `-wal` and `-shm` beside the real file, outside the data folder.
+    (protected_path(&data, &path) || LiveDatabases::new(&data).holds(&path))
         .then(|| format!("Refused: {raw} is one of Patchbay's own data files and cannot be changed with the file tools."))
 }
 
@@ -683,6 +686,36 @@ impl LiveDatabases {
         let Ok(real) = std::fs::canonicalize(path) else { return false };
         self.files.contains(&real) || (real.parent() == Some(self.dir.as_path()) && real.file_name().is_some_and(is_live_name))
     }
+
+    /// The first of these files that the `ignore` crate would open when a walk enters `dir`: it reads the
+    /// folder's ignore files itself, through links. When `.git` is a file (a worktree), it also follows that
+    /// file to `commondir` and from there to `info/exclude`, so this takes the same steps, each file asked
+    /// about before it is read.
+    pub fn held_ignore_file(&self, dir: &Path) -> Option<PathBuf> {
+        let held = |p: PathBuf| self.holds(&p).then_some(p);
+        let git = dir.join(".git");
+        let found = [dir.join(".ignore"), dir.join(".gitignore"), git.clone(), git.join("info/exclude")].into_iter().find_map(held);
+        if found.is_some() || !git.is_file() {
+            return found;
+        }
+        let first_line = |p: &Path| std::io::BufReader::new(std::fs::File::open(p).ok()?).lines().next()?.ok();
+        let git_dir = PathBuf::from(first_line(&git)?.strip_prefix("gitdir: ")?);
+        let pointer = git_dir.join("commondir");
+        if self.holds(&pointer) {
+            return Some(pointer);
+        }
+        let common = first_line(&pointer)?;
+        let common = if common.starts_with('.') { git_dir.join(common) } else { PathBuf::from(common) };
+        held(common.join("info/exclude"))
+    }
+
+    /// Refusal text when a walk that starts at `root` would open one of these files before its entry filter
+    /// is asked: the crate reads the ignore files of the root and of every folder above it first. Folders
+    /// below the root are for the filter ([`Self::held_ignore_file`]).
+    pub fn walk_refusal(&self, root: &Path) -> Option<String> {
+        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        root.ancestors().find_map(|d| self.held_ignore_file(d)).map(|p| live_refusal_text(&p))
+    }
 }
 
 /// Device and inode of what `path` leads to.
@@ -692,11 +725,15 @@ fn file_id(path: &Path) -> Option<(u64, u64)> {
     std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
+fn live_refusal_text(path: &Path) -> String {
+    format!("{} is a database Patchbay has open, and reading it from inside the app can crash Patchbay.", path.display())
+}
+
 /// Refusal text when `path` is a live database file of the app ([`LiveDatabases`]). Ask before any open.
+/// shortcut: the check and the caller's open are two steps, so a path swapped between them is not caught.
+/// Opening first and checking the handle is no fix: closing that handle is what must not happen.
 pub fn live_database_refusal(data_dir: &Path, path: &Path) -> Option<String> {
-    LiveDatabases::new(data_dir)
-        .holds(path)
-        .then(|| format!("{} is a database Patchbay has open, and reading it from inside the app can crash Patchbay.", path.display()))
+    LiveDatabases::new(data_dir).holds(path).then(|| live_refusal_text(path))
 }
 
 /// Most links followed in [`foreign_target`]; a chain longer than that is refused, not followed.

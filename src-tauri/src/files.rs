@@ -10,8 +10,14 @@ use base64::engine::general_purpose::STANDARD as B64;
 pub const MAX_FILES: usize = 20_000;
 
 /// Files under `root`, relative and `/`-separated, honoring .gitignore and skipping hidden
-/// entries and `.git`. Stops after `MAX_FILES`.
-pub fn list(root: &Path) -> Result<Vec<String>> {
+/// entries and `.git`. Stops after `MAX_FILES`. The walker opens ignore files itself, and code in the app
+/// process must not open the databases in `data_dir` (see `LiveDatabases`): a folder whose ignore file is one
+/// is left out, and it is an error when `root` or a folder above it has one.
+pub fn list(data_dir: &Path, root: &Path) -> Result<Vec<String>> {
+    let live = patchbay_agent::LiveDatabases::new(data_dir);
+    if let Some(why) = live.walk_refusal(root) {
+        bail!("{why}");
+    }
     let mut out = Vec::new();
     let walker = ignore::WalkBuilder::new(root)
         .hidden(true)
@@ -20,6 +26,7 @@ pub fn list(root: &Path) -> Result<Vec<String>> {
         .git_exclude(true)
         .require_git(false)
         .follow_links(false)
+        .filter_entry(move |e| !(e.file_type().is_some_and(|t| t.is_dir()) && live.held_ignore_file(e.path()).is_some()))
         .build();
     for entry in walker.flatten() {
         if !entry.file_type().is_some_and(|t| t.is_file()) {
@@ -42,9 +49,10 @@ const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 /// A data URL for a picture a reply linked. `raw` is a markdown image source: a path relative to
 /// `cwd`, an absolute path, or a `file:` URL. The agent can point at a file outside the session
 /// folder (a screenshot in another checkout), so the path is not confined to `cwd`. It still has
-/// to be an image file on this computer, and a web address is refused.
-pub fn session_image(cwd: &Path, raw: &str) -> Result<String> {
-    session_image_with(cwd, raw, &patchbay_agent::OsLinks)
+/// to be an image file on this computer, and a web address is refused. So is a database the app has open in
+/// `data_dir`.
+pub fn session_image(data_dir: &Path, cwd: &Path, raw: &str) -> Result<String> {
+    session_image_with(data_dir, cwd, raw, &patchbay_agent::OsLinks)
 }
 
 /// [`session_image`] for a caller that is not this computer's own window: another computer in the
@@ -55,17 +63,17 @@ pub fn session_image(cwd: &Path, raw: &str) -> Result<String> {
 /// the session, and it can already read files through the agent. The window and the local CLI keep
 /// [`session_image`]: the agent runs here with the user's rights and may link a screenshot in another
 /// checkout, and the user already has those files.
-pub fn session_image_confined(cwd: &Path, raw: &str) -> Result<String> {
-    session_image_in(cwd, raw, &patchbay_agent::OsLinks, true)
+pub fn session_image_confined(data_dir: &Path, cwd: &Path, raw: &str) -> Result<String> {
+    session_image_in(data_dir, cwd, raw, &patchbay_agent::OsLinks, true)
 }
 
 /// [`session_image`] with the link reader handed in, so a test can see that the filesystem is not
 /// asked about a source on another machine's share.
-pub fn session_image_with(cwd: &Path, raw: &str, links: &dyn patchbay_agent::LinkReader) -> Result<String> {
-    session_image_in(cwd, raw, links, false)
+pub fn session_image_with(data_dir: &Path, cwd: &Path, raw: &str, links: &dyn patchbay_agent::LinkReader) -> Result<String> {
+    session_image_in(data_dir, cwd, raw, links, false)
 }
 
-fn session_image_in(cwd: &Path, raw: &str, links: &dyn patchbay_agent::LinkReader, confine: bool) -> Result<String> {
+fn session_image_in(data_dir: &Path, cwd: &Path, raw: &str, links: &dyn patchbay_agent::LinkReader, confine: bool) -> Result<String> {
     if raw.trim().is_empty() || raw.len() > 4096 {
         bail!("bad image path");
     }
@@ -89,6 +97,9 @@ fn session_image_in(cwd: &Path, raw: &str, links: &dyn patchbay_agent::LinkReade
     // Canonical on both sides: `..`, links and the spelling of the folder all fold away first.
     if confine && !cwd.canonicalize().is_ok_and(|root| full.starts_with(root)) {
         bail!("the image is outside the session folder");
+    }
+    if let Some(why) = patchbay_agent::live_database_refusal(data_dir, &full) {
+        bail!("{why}");
     }
     let ext = full.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let mime = match ext.as_str() {
@@ -169,8 +180,71 @@ mod tests {
         std::fs::write(dir.join("src/main.rs"), "").unwrap();
         std::fs::write(dir.join("target/junk"), "").unwrap();
         std::fs::write(dir.join("README.md"), "").unwrap();
-        let files = super::list(&dir).unwrap();
+        let files = super::list(Path::new(""), &dir).unwrap();
         assert_eq!(files, vec!["README.md".to_string(), "src/main.rs".to_string()]);
+    }
+
+    /// A folder whose ignore file is a live database is left out; the root's or a parent's is refused.
+    #[test]
+    #[cfg(unix)]
+    fn list_does_not_read_a_live_database_as_an_ignore_file() {
+        for file in [".ignore", ".gitignore", ".git/info/exclude"] {
+            for hard in [false, true] {
+                let base = crate::test_support::TestDir::new("pb-files", "live");
+                let (data, proj) = (base.join("data"), base.join("proj"));
+                let at = proj.join("sub").join(file);
+                std::fs::create_dir_all(&data).unwrap();
+                std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+                std::fs::create_dir_all(proj.join("sub/deep")).unwrap();
+                for f in ["top.txt", "sub/a.txt", "sub/x.txt"] {
+                    std::fs::write(proj.join(f), "").unwrap();
+                }
+                std::fs::write(data.join("patchbay.sqlite"), "").unwrap();
+                std::fs::write(base.join("rules"), "x.txt\n").unwrap();
+                let link = |target: &Path| {
+                    let _ = std::fs::remove_file(&at);
+                    if hard { std::fs::hard_link(target, &at) } else { std::os::unix::fs::symlink(target, &at) }.unwrap();
+                };
+                link(&data.join("patchbay.sqlite"));
+                assert_eq!(super::list(&data, &proj).unwrap(), ["top.txt"], "{file}, hard link: {hard}");
+                for root in ["sub", "sub/deep"] {
+                    let r = super::list(&data, &proj.join(root));
+                    assert!(r.is_err_and(|e| e.to_string().contains("is a database Patchbay has open")), "{root}, {file}, hard link: {hard}");
+                }
+                link(&base.join("rules"));
+                assert_eq!(super::list(&data, &proj).unwrap(), ["sub/a.txt", "top.txt"], "{file}, hard link: {hard}");
+            }
+        }
+    }
+
+    /// A live database with a picture's name, or behind a link with one, is refused before it is read.
+    #[test]
+    #[cfg(unix)]
+    fn session_image_does_not_read_a_live_database() {
+        let base = crate::test_support::TestDir::new("pb-img", "live");
+        let (data, proj) = (base.join("data"), base.join("proj"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(data.join("patchbay.sqlite"), "").unwrap();
+        std::fs::write(data.join("patchbay.sqlite.png"), "").unwrap();
+        png(&base, "ordinary.png");
+        std::fs::hard_link(data.join("patchbay.sqlite"), proj.join("hard.png")).unwrap();
+        std::os::unix::fs::symlink("hard.png", proj.join("soft.png")).unwrap();
+        std::os::unix::fs::symlink(data.join("patchbay.sqlite.png"), proj.join("named.png")).unwrap();
+        for name in ["hard.png", "soft.png", "named.png"] {
+            let err = super::session_image(&data, &proj, name).unwrap_err().to_string();
+            assert!(err.contains("is a database Patchbay has open"), "{name}: {err}");
+        }
+        let err = super::session_image_confined(&data, &proj, "hard.png").unwrap_err().to_string();
+        assert!(err.contains("is a database Patchbay has open"), "{err}");
+        // A link to the database itself: its real name is not a picture's.
+        std::os::unix::fs::symlink(data.join("patchbay.sqlite"), proj.join("direct.png")).unwrap();
+        assert!(super::session_image(&data, &proj, "direct.png").is_err());
+        std::fs::hard_link(base.join("ordinary.png"), proj.join("ok-hard.png")).unwrap();
+        std::os::unix::fs::symlink(base.join("ordinary.png"), proj.join("ok-soft.png")).unwrap();
+        for name in ["ok-hard.png", "ok-soft.png"] {
+            assert!(super::session_image(&data, &proj, name).is_ok(), "{name}");
+        }
     }
 
     fn png(dir: &std::path::Path, name: &str) {
@@ -184,16 +258,16 @@ mod tests {
         std::fs::create_dir_all(dir.join("docs")).unwrap();
         png(&dir, "docs/shot.png");
         std::fs::write(dir.join("notes.txt"), "nope").unwrap();
-        let rel = super::session_image(&dir, "docs/shot.png").unwrap();
-        let abs = super::session_image(&dir, &dir.join("docs/shot.png").to_string_lossy()).unwrap();
+        let rel = super::session_image(Path::new(""), &dir, "docs/shot.png").unwrap();
+        let abs = super::session_image(Path::new(""), &dir, &dir.join("docs/shot.png").to_string_lossy()).unwrap();
         let url = format!("file://{}", dir.join("docs/shot.png").to_string_lossy());
-        let from_url = super::session_image(&dir, &url).unwrap();
+        let from_url = super::session_image(Path::new(""), &dir, &url).unwrap();
         assert!(rel.starts_with("data:image/png;base64,"));
         assert_eq!(rel, abs);
         assert_eq!(rel, from_url);
-        assert!(super::session_image(&dir, "notes.txt").is_err());
-        assert!(super::session_image(&dir, "https://example.com/a.png").is_err());
-        assert!(super::session_image(&dir, "../shot.png").is_err());
+        assert!(super::session_image(Path::new(""), &dir, "notes.txt").is_err());
+        assert!(super::session_image(Path::new(""), &dir, "https://example.com/a.png").is_err());
+        assert!(super::session_image(Path::new(""), &dir, "../shot.png").is_err());
     }
 
     /// A picture source that names another machine's share (or a device path), in any spelling, is
@@ -224,7 +298,7 @@ mod tests {
             "file:\\\\192.0.2.1\\s\\a.png",
         ] {
             let spy = Spy(RefCell::new(Vec::new()));
-            let err = super::session_image_with(cwd, raw, &spy).unwrap_err().to_string();
+            let err = super::session_image_with(Path::new(""), cwd, raw, &spy).unwrap_err().to_string();
             assert!(err.contains("another machine"), "{raw}: {err}");
             assert!(spy.0.borrow().is_empty(), "{raw}: the filesystem was asked: {:?}", spy.0.borrow());
         }
@@ -246,7 +320,7 @@ mod tests {
             "file://localhost//192.0.2.1/s/a.png",
         ] {
             let spy = Spy(RefCell::new(Vec::new()));
-            assert!(super::session_image_with(cwd, raw, &spy).is_err(), "{raw}");
+            assert!(super::session_image_with(Path::new(""), cwd, raw, &spy).is_err(), "{raw}");
             for asked in spy.0.borrow().iter() {
                 assert!(!patchbay_agent::foreign_location(cwd, asked), "{raw}: asked about {}", asked.display());
                 assert!(asked.to_string_lossy().starts_with("C:"), "{raw}: asked about {}", asked.display());
@@ -264,24 +338,24 @@ mod tests {
         png(&dir, "docs/in.png");
         png(&outside, "secret.png");
         let secret = outside.join("secret.png").to_string_lossy().into_owned();
-        assert!(super::session_image_confined(&dir, "docs/in.png").is_ok());
-        assert!(super::session_image_confined(&dir, &dir.join("docs/in.png").to_string_lossy()).is_ok());
+        assert!(super::session_image_confined(Path::new(""), &dir, "docs/in.png").is_ok());
+        assert!(super::session_image_confined(Path::new(""), &dir, &dir.join("docs/in.png").to_string_lossy()).is_ok());
         for raw in [secret.as_str(), &format!("file://{secret}"), &format!("docs/../../{}/secret.png", outside.file_name().unwrap().to_string_lossy())] {
-            let err = super::session_image_confined(&dir, raw).unwrap_err().to_string();
+            let err = super::session_image_confined(Path::new(""), &dir, raw).unwrap_err().to_string();
             assert!(err.contains("outside the session folder"), "{raw}: {err}");
         }
         // The window's own reading is unchanged.
-        assert!(super::session_image(&dir, &secret).is_ok());
+        assert!(super::session_image(Path::new(""), &dir, &secret).is_ok());
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&*outside, dir.join("out")).unwrap();
-            assert!(super::session_image_confined(&dir, "out/secret.png").is_err());
+            assert!(super::session_image_confined(Path::new(""), &dir, "out/secret.png").is_err());
             std::os::unix::fs::symlink(dir.join("docs"), dir.join("docs-link")).unwrap();
-            assert!(super::session_image_confined(&dir, "docs-link/in.png").is_ok());
+            assert!(super::session_image_confined(Path::new(""), &dir, "docs-link/in.png").is_ok());
             // The folder itself reached through a link.
             std::os::unix::fs::symlink(&*dir, outside.join("proj-link")).unwrap();
             let via = outside.join("proj-link").to_string_lossy().into_owned();
-            assert!(super::session_image_confined(Path::new(&via), "docs/in.png").is_ok());
+            assert!(super::session_image_confined(Path::new(""), Path::new(&via), "docs/in.png").is_ok());
         }
     }
 
@@ -291,14 +365,14 @@ mod tests {
         let outside = crate::test_support::TestDir::new("pb-img", "spaced-out");
         png(&dir, "my shot.png");
         png(&outside, "secret.png");
-        let spaced = super::session_image(&dir, "my%20shot.png").unwrap();
+        let spaced = super::session_image(Path::new(""), &dir, "my%20shot.png").unwrap();
         assert!(spaced.starts_with("data:image/png;base64,"));
-        let elsewhere = super::session_image(&dir, &outside.join("secret.png").to_string_lossy()).unwrap();
+        let elsewhere = super::session_image(Path::new(""), &dir, &outside.join("secret.png").to_string_lossy()).unwrap();
         assert!(elsewhere.starts_with("data:image/png;base64,"));
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(outside.join("secret.png"), dir.join("link.png")).unwrap();
-            assert_eq!(super::session_image(&dir, "link.png").unwrap(), elsewhere);
+            assert_eq!(super::session_image(Path::new(""), &dir, "link.png").unwrap(), elsewhere);
         }
     }
 }
