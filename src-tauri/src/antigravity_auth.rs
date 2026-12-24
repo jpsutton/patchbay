@@ -366,6 +366,11 @@ fn read_auth_source(source: AuthSource, home: &Path) -> Option<AntigravityAuth> 
 /// This can raise a modal SecurityAgent dialog. Only `resolve_auth` calls it from spawn_blocking,
 /// and only after both disk sources miss, under the per-home single-flight/backoff gate.
 fn read_keychain_auth() -> Option<AntigravityAuth> {
+    // No test run may touch the real keychain.
+    #[cfg(test)]
+    if !crate::test_support::real_home_requested() {
+        return None;
+    }
     let raw = keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).ok()?.get_password().ok()?;
     let value = if let Some(encoded) = raw.strip_prefix(KEYRING_B64_PREFIX) {
         let bytes = base64::engine::general_purpose::STANDARD.decode(encoded.trim()).ok()?;

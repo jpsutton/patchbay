@@ -671,6 +671,10 @@ fn grok_version() -> &'static str {
         let Ok(r) = crate::code::agents::resolve(crate::code::agents::AgentKind::Grok, &Default::default()) else {
             return GROK_VERSION_FALLBACK.to_owned();
         };
+        #[cfg(test)]
+        if !crate::test_support::launch_allowed(&r.program.to_string_lossy(), &["--version".to_owned()]) {
+            return GROK_VERSION_FALLBACK.to_owned();
+        }
         // A hung `grok` must not hold a request up: ask on a thread and give it a few seconds.
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
