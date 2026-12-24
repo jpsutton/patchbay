@@ -544,6 +544,8 @@ pub struct Hints {
     /// Preserved thinking is signed against the prefix it was made under, and system, tools or an
     /// earlier message has changed since: ask again once with the bad blocks dropped.
     pub prefix_mismatch: bool,
+    /// A 429 that names a used-up quota or spend limit: it needs payment or credit, like a 402.
+    pub billing: bool,
 }
 
 /// The `code` an error carries once its HTTP status and text say the prompt did not fit.
@@ -565,6 +567,7 @@ pub(crate) fn hints(status: Option<u16>, raw: &str) -> Hints {
             && ["required", "missing", "provide"].iter().any(|w| lower.contains(w)),
         adaptive_refused: crate::wire::anthropic::refuses_adaptive(raw),
         prefix_mismatch: status == Some(400) && lower.contains("bound to a different conversation"),
+        billing: false, // never read from the text: see `Error::from_answer`
     }
 }
 
@@ -597,6 +600,7 @@ impl Error {
         Some(match self.status? {
             401 => (Some("auth"), "The provider refused the key or sign-in. Check your key or sign-in."),
             402 => (Some("billing"), "The provider needs payment or credit."),
+            429 if self.hints.billing => (Some("billing"), "The provider needs payment or credit."),
             403 => (Some("forbidden"), "The provider does not allow this request for this account or model."),
             404 | 410 => (Some("model_unavailable"), "The model or endpoint is unavailable. Pick another model or check the address."),
             429 => (None, "The provider is limiting requests."),
@@ -605,7 +609,7 @@ impl Error {
         })
     }
 
-    /// Patchbay's error kind for this HTTP status.
+    /// Patchbay's error kind for this HTTP status (and, for a 429, the limit it named).
     pub fn error_kind(&self) -> Option<&'static str> {
         self.http_diagnosis().and_then(|(kind, _)| kind)
     }
@@ -647,12 +651,25 @@ impl Error {
 
     /// [`Error::from_response`] with the debug flag given (it is read once per process, so tests pass it).
     pub fn from_response_with(status: u16, server_code: Option<&str>, raw: &str, body: &str, debug: bool) -> Self {
+        Self::from_answer(status, server_code, raw, body, false, debug)
+    }
+
+    /// [`Error::from_response_with`] for a caller that has the whole response: `resets` is whether it
+    /// (headers included) says when the limit clears.
+    pub(crate) fn from_answer(status: u16, server_code: Option<&str>, raw: &str, body: &str, resets: bool, debug: bool) -> Self {
         let mut e = Error::http(status, raw);
         // llama.cpp names the overflow in the error's `type`, not its message or code.
         if e.code.is_none() && status == 400 && body.contains("exceed_context_size_error") {
             e.code = Some(CONTEXT_OVERFLOW_CODE.to_owned());
         }
         e.hints = hints(Some(status), raw);
+        // A spent quota or spend limit does not clear in a retry's wait, so a 429 that names one is final.
+        if let Some(limit) = (status == 429).then(|| errbody::spent_limit(body)).flatten() {
+            e.retryable = false;
+            // An OpenCode limit that says when it resets needs waiting, not payment. No other recovery
+            // applies: each of them asks again.
+            e.hints = Hints { billing: limit == errbody::SpentLimit::Billing || !resets, ..Hints::default() };
+        }
         // Overflow read from the provider's words (it named no code) is still said, in our own words.
         let overflow = if e.is_context_overflow() { " (the prompt did not fit the model's context window)" } else { "" };
         e.message = if e.hints.prefix_mismatch {

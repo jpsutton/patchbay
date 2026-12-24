@@ -768,14 +768,15 @@ impl Client {
             let text = resp.text().await.unwrap_or_default();
             // `raw` is the server's own text: read for classification and the retry hint, never kept.
             let (code, raw) = wire::error_details(&text);
+            let hint = retry_hint(&headers, &text, &raw);
             let mut e = if self.profile.is_some() {
                 crate::chatgpt::error_from(status.as_u16(), &text, key.unwrap_or(""), crate::errbody::debug())
             } else {
-                Error::from_response(status.as_u16(), code.as_deref(), &raw, &text)
+                Error::from_answer(status.as_u16(), code.as_deref(), &raw, &text, hint.is_some(), crate::errbody::debug())
             };
             // Carried on the error instead of slept here: only `complete` knows whether the call is
             // retried at all, and it can be cancelled while it waits.
-            e.retry_after = retry_hint(&headers, &text, &raw).filter(|_| e.retryable);
+            e.retry_after = hint.filter(|_| e.retryable);
             return Err(e);
         }
 
@@ -1309,6 +1310,145 @@ mod tests {
         // And the error itself, had it been shown, kept no text of the server's.
         let e = wire::stream_error(&serde_json::json!({"error": {"message": "adaptive thinking is not supported KSECRET-ECHOED"}})).unwrap();
         assert!(!e.message.contains("ECHOED") && e.hints.adaptive_refused, "{e:?}");
+    }
+
+    /// Answer every request with `status`, `headers` and `body`. Returns how many requests came, the
+    /// reason of each announced retry, and the final error. Without `wait` the call is cancelled at
+    /// its first announced retry, so no test sits out a real 30 s backoff.
+    async fn ask_failing(status: u16, headers: &str, body: &str, wait: bool) -> (usize, Vec<String>, Error) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reply = format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let n = requests.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                n.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 16384];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        // `max_retries` stays at its default of 2.
+        let cfg = Config::new(WireFormat::ChatCompletions, format!("http://127.0.0.1:{port}/v1"), "m");
+        let req = Request { messages: vec![Message::user("hi")], ..Default::default() };
+        let cancel = CancellationToken::new();
+        let mut reasons = Vec::new();
+        let client = Client::new(cfg);
+        let call = client.complete(&req, &cancel, |ev| {
+            if let Event::Retrying { reason, .. } = ev {
+                reasons.push(reason);
+                if !wait {
+                    cancel.cancel();
+                }
+            }
+        });
+        let err = tokio::time::timeout(Duration::from_secs(20), call).await.expect("no real backoff").unwrap_err();
+        server.abort();
+        (requests.load(Ordering::SeqCst), reasons, err)
+    }
+
+    const BILLING: &str = "The provider needs payment or credit. ";
+    const LIMITING: &str = "The provider is limiting requests. ";
+
+    /// pb-20261223-49: a used-up quota or a spend limit does not clear in a retry's wait.
+    #[tokio::test]
+    async fn a_429_that_names_a_spent_limit_is_asked_once_and_is_billing() {
+        let _flag = crate::errbody::testing::debug_flag(false);
+        let mut bodies = Vec::new();
+        for code in [
+            "insufficient_quota", "credit_balance_exhausted", "organization_spend_limit_exceeded", "project_spend_limit_exceeded",
+            "api_key_spend_limit_exceeded", "organization_usage_limit_exceeded",
+        ] {
+            bodies.push(format!(r#"{{"error":{{"message":"KSECRET-ECHOED","type":"KSECRET-ECHOED","code":"{code}"}}}}"#));
+        }
+        bodies.push(r#"{"error":{"message":"KSECRET-ECHOED","type":"insufficient_quota","code":"credit_KSECRET"}}"#.to_owned());
+        bodies.push(r#"{"type":"error","error":{"type":"rate_limit_error","message":"KSECRET-ECHOED","details":{"error_code":"enforced_spend_limit_reached"}}}"#.to_owned());
+        for kind in ["FreeUsageLimitError", "GoUsageLimitError", "BudgetLimitError", "FreeLimitGoActiveError"] {
+            bodies.push(format!(r#"{{"type":"error","error":{{"type":"{kind}","message":"KSECRET-ECHOED"}}}}"#));
+        }
+        for body in &bodies {
+            let (requests, reasons, e) = ask_failing(429, "", body, false).await;
+            assert_eq!((requests, reasons.len()), (1, 0), "{body}");
+            assert_eq!((e.status, e.error_kind(), e.retryable), (Some(429), Some("billing"), false), "{body}");
+            assert!(e.to_string().starts_with(BILLING), "{e}");
+            assert!(!format!("{e} {e:?}").contains("KSECRET"), "{e:?}");
+        }
+        // A reset hint changes nothing for a code that needs payment.
+        let (requests, _, e) = ask_failing(429, "retry-after: 7\r\n", &bodies[0], false).await;
+        assert_eq!((requests, e.error_kind()), (1, Some("billing")));
+    }
+
+    /// An OpenCode limit that says when it resets is not a payment problem, and is still not retried.
+    #[tokio::test]
+    async fn an_opencode_limit_with_a_reset_hint_is_asked_once_and_is_not_billing() {
+        let _flag = crate::errbody::testing::debug_flag(false);
+        for kind in ["FreeUsageLimitError", "GoUsageLimitError", "BudgetLimitError", "FreeLimitGoActiveError"] {
+            let plain = format!(r#"{{"type":"error","error":{{"type":"{kind}","message":"KSECRET-ECHOED"}}}}"#);
+            let in_body = format!(r#"{{"type":"error","error":{{"type":"{kind}","message":"KSECRET-ECHOED"}},"metadata":{{"reset_at":{}}}}}"#, unix_now_secs() + 3600);
+            for (headers, body) in [("retry-after: 3600\r\n", &plain), ("", &in_body)] {
+                let (requests, reasons, e) = ask_failing(429, headers, body, false).await;
+                assert_eq!((requests, reasons.len()), (1, 0), "{headers}{body}");
+                assert_eq!((e.status, e.error_kind(), e.retryable), (Some(429), None, false), "{headers}{body}");
+                assert!(e.to_string().starts_with(LIMITING), "{e}");
+                assert!(!format!("{e} {e:?}").contains("KSECRET"), "{e:?}");
+            }
+        }
+    }
+
+    /// Only the exact name in the error's own code or type field counts; everything else is a plain 429.
+    #[tokio::test]
+    async fn a_plain_429_and_near_miss_names_are_still_retried() {
+        let _flag = crate::errbody::testing::debug_flag(false);
+        for body in [
+            "",
+            "insufficient_quota",
+            r#""insufficient_quota""#,
+            r#"{"error":"insufficient_quota"}"#,
+            r#"{"error":{"message":"slow down","code":"rate_limit_exceeded"}}"#,
+            r#"{"error":{"message":"slow down","code":"violet_river"}}"#,
+            r#"{"error":{"message":"insufficient_quota: FreeUsageLimitError, enforced_spend_limit_reached"}}"#,
+            r#"{"error":{"message":"x","code":"insufficient_quota_soon"}}"#,
+            r#"{"error":{"message":"x","code":"insufficient"}}"#,
+            r#"{"error":{"message":"x","code":"INSUFFICIENT_QUOTA"}}"#,
+            r#"{"error":{"message":"x","code":" insufficient_quota"}}"#,
+            r#"{"error":{"message":"x","code":["insufficient_quota"]}}"#,
+            r#"{"error":{"message":"x","param":"insufficient_quota"}}"#,
+            r#"{"error":{"message":"x","type":"freeusagelimiterror"}}"#,
+            r#"{"error":{"message":"x","type":"GoUsageLimitErrors"}}"#,
+            r#"{"error":{"message":"x","code":"enforced_spend_limit_reached"}}"#,
+            r#"{"error":{"type":"rate_limit_error","message":"x","details":{"error_code":"enforced_spend_limit"}}}"#,
+            r#"{"error":{"type":"rate_limit_error","message":"x","details":"enforced_spend_limit_reached"}}"#,
+        ] {
+            let (requests, reasons, e) = ask_failing(429, "", body, false).await;
+            assert_eq!((requests, reasons.len(), e.cancelled), (1, 1, true), "a retry was announced, then cancelled: {body}");
+            assert!(reasons[0].starts_with(LIMITING), "{}", reasons[0]);
+        }
+        // The retries really happen, and the last error is what it was before.
+        let (requests, reasons, e) = ask_failing(429, "", r#"{"error":{"message":"x","code":"rate_limit_exceeded","retry_after_ms":1}}"#, true).await;
+        assert_eq!((requests, reasons.len()), (3, 2));
+        assert_eq!((e.error_kind(), e.retryable, e.retry_after), (None, true, Some(1)));
+        assert_eq!(e.to_string(), format!("{LIMITING}error response (code rate_limit_exceeded) (HTTP 429)"));
+    }
+
+    /// The same names on another status change nothing: the status alone decides.
+    #[tokio::test]
+    async fn a_spent_limit_name_on_another_status_changes_nothing() {
+        let _flag = crate::errbody::testing::debug_flag(false);
+        for body in [
+            r#"{"error":{"message":"x","code":"insufficient_quota"}}"#,
+            r#"{"error":{"message":"x","type":"rate_limit_error","details":{"error_code":"enforced_spend_limit_reached"}}}"#,
+            r#"{"error":{"message":"x","type":"GoUsageLimitError"}}"#,
+        ] {
+            let (requests, reasons, e) = ask_failing(400, "", body, false).await;
+            assert_eq!((requests, reasons.len(), e.error_kind()), (1, 0, None), "{body}");
+            assert!(e.to_string().starts_with("error response"), "{e}");
+            let (requests, reasons, _) = ask_failing(500, "", body, false).await;
+            assert_eq!((requests, reasons.len()), (1, 1), "a 500 is still retried: {body}");
+            assert!(reasons[0].starts_with("The provider had a problem. Try again later. "), "{}", reasons[0]);
+        }
     }
 
     /// Serve `replies` in order (one per connection); returns the raw requests seen.
