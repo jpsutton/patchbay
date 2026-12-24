@@ -5902,15 +5902,16 @@ for line in sys.stdin:
             let why = try_prompt(&tx, text, false).unwrap_err().to_string();
             assert!(why.contains("Stop the session and open it again"), "{text}: {why}");
         };
-        save_mode(&tx, &saved, "always-approve").unwrap();
-        restart("/review");
-        run("hello");
-        restart("/goal ship it");
+        // The failed one comes first, while Codex was last known to be in its launch mode.
         std::fs::write(dir.join("refuse-modes"), "").unwrap();
         save_mode(&tx, &saved, "always-approve").unwrap_err();
         std::fs::remove_file(dir.join("refuse-modes")).unwrap();
         run("hello");
         restart("/review");
+        save_mode(&tx, &saved, "always-approve").unwrap();
+        restart("/review");
+        run("hello");
+        restart("/goal ship it");
         save_mode(&tx, &saved, "default").unwrap();
         all_refused();
         // A turn that started and then failed has taken the mode along.
