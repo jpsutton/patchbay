@@ -1599,6 +1599,35 @@ mod tests {
         assert!(got.anthropic_profile.is_none() && got.anthropic_config_dir.is_none());
     }
 
+    /// A sign-in provider's base URL arrives by sync unchecked, so it is checked at use: another host is refused
+    /// before the login on this computer is read.
+    #[tokio::test]
+    async fn a_synced_sign_in_provider_with_another_host_is_refused_at_use() {
+        use crate::db::{AuthMode, ProviderKind};
+        let (a, b) = (temp_db(), temp_db());
+        for (id, kind, auth_mode) in [
+            ("claude", ProviderKind::Anthropic, AuthMode::ClaudeLogin),
+            ("grok", ProviderKind::OpenaiResponses, AuthMode::GrokLogin),
+        ] {
+            a.upsert_provider(&crate::db::Provider {
+                id: id.into(), name: id.into(), kind, base_url: "https://proxy.example/v1".into(), has_key: false, auth_mode,
+                claude_config_dir: None, grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
+            }, None).unwrap();
+            a.upsert_model(&crate::db::Model {
+                params_error: None, id: format!("m-{id}"), provider_id: id.into(), model_id: "x".into(), display_name: "x".into(),
+                vision: false, context_window: None, params: Default::default(),
+            }).unwrap();
+        }
+        sync(&a, &b);
+        for (id, sign_in) in [("claude", "A Claude sign-in"), ("grok", "A Grok sign-in")] {
+            let mut r = crate::providers::resolve(&b, &format!("m-{id}")).unwrap();
+            assert_eq!(r.provider.base_url, "https://proxy.example/v1", "the row arrived as it was");
+            let e = crate::providers::ensure_token(&mut r).await.unwrap_err().to_string();
+            assert!(e.starts_with(&format!("{sign_in} may only be used with https://")), "{e}");
+            assert!(r.key.is_none());
+        }
+    }
+
     /// pb-20261121-04: a ChatGPT sign-in's registration and the window's local-start marker never leave this computer;
     /// the row that arrives elsewhere is "not signed in here" and not a local start.
     #[test]

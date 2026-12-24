@@ -411,10 +411,13 @@ fn read_oauth_creds(home: &Path) -> Option<AntigravityAuth> {
 
 /// A login's stand-in identity when no email is known: a short hash of the token, never any of its
 /// text (an id reaches plan reports and the mesh, and slicing token bytes can panic mid-character).
-fn token_id(access: &str) -> String {
+pub(crate) fn token_id(access: &str) -> String {
     use sha2::{Digest, Sha256};
-    format!("token:{}", &hex::encode(Sha256::digest(access.as_bytes()))[..12])
+    format!("token:{}", &hex::encode(Sha256::digest(access.as_bytes()))[..TOKEN_ID_HEX])
 }
+
+/// How many hex digits of the hash a [`token_id`] carries.
+pub(crate) const TOKEN_ID_HEX: usize = 12;
 
 fn auth_from_wrapped_token(value: &Value, email_hint: Option<String>, home: Option<&Path>) -> Option<AntigravityAuth> {
     let token = value.get("token").unwrap_or(value);
