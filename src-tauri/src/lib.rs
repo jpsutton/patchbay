@@ -3988,9 +3988,10 @@ pub(crate) async fn create_agent_session_for(
     teams::refuse_create_if_team_member(&state.data_dir, creator_id)?;
     let cwd = created_session_cwd(&creator.cwd, cwd)?;
     // An agent that acts without asking would run outside the approval mode the child inherits.
-    if let Some(a) = agent.filter(|a| *a != creator.agent)
-        && creator.permission_mode != "always-approve"
-    {
+    let agent_fits = |a: &str, mode: &str| -> anyhow::Result<()> {
+        if a == creator.agent || mode == "always-approve" {
+            return Ok(());
+        }
         let kind = code::agents::AgentKind::parse(a).ok_or_else(|| anyhow::anyhow!("unknown coding agent {a}"))?;
         if !code::agents::ApprovalSetup::for_agent(kind).gaps.is_empty() {
             anyhow::bail!(
@@ -3998,7 +3999,9 @@ pub(crate) async fn create_agent_session_for(
                 creator.agent
             );
         }
-    }
+        Ok(())
+    };
+    agent_fits(agent.unwrap_or(&creator.agent), &creator.permission_mode)?;
     // Effective depth: the non-successor hops up the `created_by` chain (a successor adds none, so a desk
     // and its successors all stay at 0).
     let mut depth = 0;
@@ -4077,7 +4080,12 @@ pub(crate) async fn create_agent_session_for(
         state.db.record_pending_first_launch(&session.id)?;
         // Inherit rather than seed from prefs: a restricted creator can't spawn a looser session.
         state.db.set_code_session_permission_mode(&session.id, &creator.permission_mode)?;
+        #[cfg(test)]
+        if let Some(hook) = state.code.before_created_by.lock().unwrap().take() { hook(); }
         state.db.set_code_session_created_by(&session.id, creator_id)?;
+        // The creator may have been lowered since it was read; from here on a lowering reaches this row.
+        let mode = state.db.cap_code_session_mode_to_creator(&session.id)?;
+        agent_fits(&session.agent, &mode)?;
         if successor {
             state.db.set_code_session_successor(&session.id, lineage_root.as_deref().unwrap_or(creator_id))?;
         }
@@ -4704,7 +4712,8 @@ async fn code_set_mode(state: &AppState, id: String, mode_id: String) -> CmdResu
         return Ok(());
     }
     check_mode_request(state, &id, &mode_id)?;
-    Ok(state.code.set_mode(&id, mode_id).await?)
+    state.code.set_mode(&id, mode_id).await?;
+    Ok(())
 }
 
 /// Refuse, loudly, a request to set an agent mode that a caller may not pick: one of the agent's
@@ -4742,13 +4751,15 @@ async fn code_set_permission_mode(state: &AppState, id: String, mode: String) ->
     Ok(set_permission_mode_local(state, &id, &mode).await?)
 }
 
-/// Save a session's approval mode. A running Codex session also has its sandbox moved to the
-/// mode the approval implies (Approve all writes in the project, anything else is read-only) and
-/// its header text refreshed. The NEW mode is saved FIRST and the sandbox moved after, so
-/// `keep_mode` (which reads the saved mode whenever the agent reports its mode) always sees the
-/// target and can't flip the sandbox back in the middle of the switch; if the agent refuses, the
-/// previous mode is put back. A failed switch to Ask therefore never leaves Codex writing under
-/// an Ask session.
+/// Save a session's approval mode and bring what runs in line with it: the session's own agent
+/// (`follow_own_mode`) and the sessions it created (`restrain_created`).
+///
+/// The new mode is saved FIRST, and only then are agents looked for and told. Whatever reads the
+/// saved mode meanwhile (`keep_mode`, an agent that starts) sees the target, and an agent that
+/// started too early to see it is in the map by the time it is looked for (`CodeManager::register`).
+/// Every save, a restore included, is followed by a command that applies the mode saved when it is
+/// carried out, so overlapping changes end with the last one saved, applied; an agent that refuses
+/// that, or doesn't answer, is stopped.
 async fn set_permission_mode_local(state: &AppState, id: &str, mode: &str) -> anyhow::Result<()> {
     if scheduler::is_unattended(&state.db, id) {
         anyhow::bail!("this session is running a scheduled task; change its mode after the run ends");
@@ -4758,61 +4769,197 @@ async fn set_permission_mode_local(state: &AppState, id: &str, mode: &str) -> an
     // (membership refused — not downgraded).
     // U1: refuse Always for a running worker-launched process even if teams.db is gone, and for
     // DB/daemon-memory worker membership (attach without relaunch).
-    if mode == "always-approve"
-        && (state.code.process_launched_as_worker(id)
-            || crate::teams::is_worker_seat_member(&state.data_dir, id))
-    {
+    if mode == "always-approve" && worker_process_or_seat(state, id) {
         anyhow::bail!(
             "workers can't use always-approve; set the seat or the session to default or auto"
         );
     }
-    let session = state.db.get_code_session(id)?;
-    let codex = session
-        .as_ref()
-        .is_some_and(|s| code::agents::AgentKind::parse(&s.agent) == Some(code::agents::AgentKind::Codex));
-    let save = |m: &str| state.db.set_code_session_permission_mode(id, m).map_err(anyhow::Error::from);
-    if !(codex && state.code.is_running(id)) {
-        return save(mode);
-    }
-    let cwd = session.as_ref().map(|s| s.cwd.clone());
-    let previous = session.map(|s| s.permission_mode).unwrap_or_else(|| "default".into());
-    let dispatched = crate::teams::is_active_dispatched_worker(state, id);
-    let cwd_path = cwd.as_deref().map(std::path::Path::new);
-    save_then_move(save, &previous, mode, || {
-        state.code.set_mode(
-            id,
-            code::agents::codex_mode_for(Some(mode), dispatched, cwd_path).to_owned(),
-        )
+    // A task of its own: a caller that goes away must not leave the change half done.
+    let (state, id, mode) = (state.clone(), id.to_owned(), mode.to_owned());
+    tokio::spawn(async move {
+        let mut change = state.db.set_code_session_permission_mode(&id, &mode)?;
+        let created = std::mem::take(&mut change.check);
+        // Side by side: this session's own agent, slow or refusing, holds none of the others up.
+        let (own, created) = tokio::join!(follow_own_mode(&state, &id, &change), restrain_created(&state, &id, created, CREATED_MODE_BOUND));
+        both(own, created)
     })
-    .await?;
-    on_code_event(
-        state,
-        code::acp::Envelope {
-            code_session_id: id.to_owned(),
-            event: code::acp::CodeEvent::ApprovalGaps {
-                gaps: code::agents::codex_gaps_for(Some(mode), dispatched, cwd_path),
-            },
-        },
-    );
+    .await?
+}
+
+/// Whether always-approve is refused for the session (see `set_permission_mode_local`).
+fn worker_process_or_seat(state: &AppState, id: &str) -> bool {
+    state.code.process_launched_as_worker(id) || crate::teams::is_worker_seat_member(&state.data_dir, id)
+}
+
+/// Both outcomes: one error must not hide the other.
+fn both(a: anyhow::Result<()>, b: anyhow::Result<()>) -> anyhow::Result<()> {
+    match (a, b) {
+        (Err(a), Err(b)) => Err(anyhow::anyhow!("{a:#}; {b:#}")),
+        (a, b) => a.and(b),
+    }
+}
+
+/// How long a running session has to take the mode its creator was lowered to.
+const CREATED_MODE_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The same for the session whose mode was changed: longer, since it may still be starting.
+const OWN_MODE_BOUND: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 3 } else { 30 });
+
+/// Bring the session's own agent in line with the mode `change` saved. A Codex that refuses keeps
+/// running in the mode it had, which is put back unless something else wrote the mode meanwhile; one
+/// that doesn't answer is stopped. Any other agent is treated as a created session's is.
+async fn follow_own_mode(state: &AppState, id: &str, change: &db::ModeChange) -> anyhow::Result<()> {
+    let settle = |ids: Vec<String>| restrain_created(state, id, ids, CREATED_MODE_BOUND);
+    let codex = state.db.get_code_session(id)?.is_some_and(|s| s.agent == code::agents::AgentKind::Codex.id());
+    if !codex || !state.code.is_running(id) {
+        return settle(vec![id.to_owned()]).await;
+    }
+    let refused = match tokio::time::timeout(OWN_MODE_BOUND, move_codex_mode(state, id)).await {
+        Ok(Ok(loose_turn)) => {
+            if loose_turn {
+                notice_running_turn(state, id, id);
+            }
+            return Ok(());
+        }
+        // It ended: its next start reads the saved mode.
+        Ok(Err(_)) if !state.code.is_running(id) => return settle(vec![id.to_owned()]).await,
+        Ok(Err(e)) => e,
+        // Whether it took the mode can't be known, so neither mode can be claimed for it.
+        Err(_) => {
+            let why = format!("the agent did not answer within {} s", OWN_MODE_BOUND.as_secs());
+            if !stop_unrestrained(state, id, &why).await {
+                anyhow::bail!("the mode was saved, but {why} and could not be stopped; restart Patchbay to end it");
+            }
+            anyhow::bail!("the mode was saved, but {why}, so Patchbay stopped it; send a message to start it again in the new mode");
+        }
+    };
+    let restored = if change.previous == "always-approve" && worker_process_or_seat(state, id) {
+        Ok(None)
+    } else {
+        state.db.restore_code_session_permission_mode(id, change)
+    };
+    let mut check = vec![id.to_owned()];
+    match restored {
+        Ok(restored) => check.extend(restored.into_iter().flat_map(|r| r.check)),
+        Err(e) => tracing::warn!("could not put the approval mode of {id} back to {}: {e:#}", change.previous),
+    }
+    // Normally the mode it is in already; not when another change overlapped or the restore was capped.
+    both(Err(refused), settle(check).await)
+}
+
+/// Bring the agents of `ids` that run, or aren't known to have ended, in line with their saved
+/// modes after `root`'s was changed: all at once, each within `bound`, and stop one that can't be.
+/// Tasks of their own, so one session never holds up another.
+async fn restrain_created(state: &AppState, root: &str, ids: Vec<String>, bound: std::time::Duration) -> anyhow::Result<()> {
+    let tasks: Vec<_> = ids
+        .into_iter()
+        .filter(|id| state.code.may_be_running(id))
+        .map(|id| {
+            let (state, root) = (state.clone(), root.to_owned());
+            (id.clone(), tokio::spawn(async move { restrain_one(&state, &root, &id, bound).await }))
+        })
+        .collect();
+    let mut alive = Vec::new();
+    for (id, task) in tasks {
+        if !task.await.unwrap_or(false) {
+            alive.push(id);
+        }
+    }
+    if !alive.is_empty() {
+        anyhow::bail!("the mode was saved, but these sessions could not be moved to it or stopped: {}; restart Patchbay to end them", alive.join(", "));
+    }
     Ok(())
 }
 
-/// Save `new`, then run `move_sandbox`; if that fails, save `previous` again and return the error.
-/// The order is the point: anything that reads the saved mode while the sandbox moves sees `new`.
-async fn save_then_move<Fut: std::future::Future<Output = anyhow::Result<()>>>(
-    save: impl Fn(&str) -> anyhow::Result<()>,
-    previous: &str,
-    new: &str,
-    move_sandbox: impl FnOnce() -> Fut,
-) -> anyhow::Result<()> {
-    save(new)?;
-    if let Err(e) = move_sandbox().await {
-        if let Err(restore) = save(previous) {
-            tracing::warn!("could not put the approval mode back to {previous}: {restore:#}");
+const STOP_BOUND: std::time::Duration = std::time::Duration::from_millis(code::acp::AGENT_MANAGER_STOP_MS);
+
+/// One session of `restrain_created`. `false`: it neither took the mode nor is known to have stopped.
+async fn restrain_one(state: &AppState, root: &str, id: &str, bound: std::time::Duration) -> bool {
+    let moved = async {
+        if !state.code.is_running(id) {
+            return Ok(());
         }
-        return Err(e);
+        let s = state.db.get_code_session(id)?.ok_or_else(|| anyhow::anyhow!("no such session"))?;
+        if s.agent == code::agents::AgentKind::Codex.id() {
+            let loose_turn = tokio::time::timeout(bound, move_codex_mode(state, id))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer within {} s", bound.as_secs())))?;
+            if loose_turn {
+                notice_running_turn(state, root, id);
+            }
+        } else if state.code.launched_with_allows(id) && s.permission_mode != "always-approve" {
+            anyhow::bail!("this agent takes its approval mode only when it starts");
+        }
+        // Every other agent asks, and each request is judged by the saved mode at that moment.
+        Ok(())
+    };
+    let moved: anyhow::Result<()> = moved.await;
+    if !state.code.is_running(id) {
+        // Ending already: only make sure that it does.
+        let (code, sid) = (state.code.clone(), id.to_owned());
+        return tokio::task::spawn_blocking(move || code.wait_ended(&sid, STOP_BOUND)).await.unwrap_or(false);
     }
-    Ok(())
+    match moved {
+        Ok(()) => true,
+        Err(e) => stop_unrestrained(state, id, &format!("{e:#}")).await,
+    }
+}
+
+/// Stop a session whose agent didn't follow its approval mode, and say so in it. `false`: it could
+/// not be confirmed stopped.
+async fn stop_unrestrained(state: &AppState, id: &str, why: &str) -> bool {
+    tracing::warn!("stopping session {id}, which did not take its approval mode: {why}");
+    // Senders of messages it holds are told, if its loop still answers.
+    let held = tokio::time::timeout(std::time::Duration::from_secs(1), state.code.drain_queued_agent_messages(id)).await;
+    stop_now(state, id);
+    let undelivered = if let Ok(Ok(held)) = held {
+        let (state, id) = (state.clone(), id.to_owned());
+        tokio::spawn(async move { tell_senders_of_dropped(&state, &id, held, "the session was stopped").await });
+        ""
+    } else {
+        " Any messages waiting in it were not delivered."
+    };
+    let (code, sid) = (state.code.clone(), id.to_owned());
+    let stopped = tokio::task::spawn_blocking(move || code.stop_and_wait(&sid, STOP_BOUND)).await.unwrap_or(false);
+    if !stopped {
+        tracing::error!("session {id} could not be confirmed stopped");
+        return false;
+    }
+    // A stopped agent's own events are dropped, so the windows hear it from here.
+    emit_notice(state, id, format!("Patchbay stopped this session: its approval mode was changed and the agent did not take the change ({why}).{undelivered} Send a message to start it again in its current mode."));
+    let event = code::acp::CodeEvent::Status { state: "exited".into(), message: None };
+    on_code_event(state, code::acp::Envelope { code_session_id: id.to_owned(), event });
+    true
+}
+
+fn emit_notice(state: &AppState, id: &str, message: String) {
+    on_code_event(state, code::acp::Envelope { code_session_id: id.to_owned(), event: code::acp::CodeEvent::Notice { message } });
+}
+
+/// Say, in the session and in the one whose mode was changed, that a turn still runs in the mode it
+/// began with. It is not cancelled: that is the user's to decide.
+fn notice_running_turn(state: &AppState, root: &str, id: &str) {
+    emit_notice(state, id, "The approval mode is stricter now, but the running turn finishes under the previous one. Stop ends it now.".into());
+    if root != id {
+        let title = state.db.get_code_session(id).ok().flatten().map(|s| s.title).unwrap_or_default();
+        emit_notice(state, root, format!("A session this one created (\"{title}\") follows the stricter approval mode from its next turn; its running turn finishes under the previous one. Stop in that session ends it now."));
+    }
+}
+
+/// Have a running Codex session take the sandbox its saved mode implies, then refresh its header
+/// text. `true`: a running turn keeps the looser one it began with.
+async fn move_codex_mode(state: &AppState, id: &str) -> anyhow::Result<bool> {
+    let now = || -> anyhow::Result<_> {
+        let s = state.db.get_code_session(id)?.ok_or_else(|| anyhow::anyhow!("no such session"))?;
+        Ok((s.permission_mode, s.cwd, crate::teams::is_active_dispatched_worker(state, id)))
+    };
+    let (mode, cwd, worker) = now()?;
+    let mode_id = code::agents::codex_mode_for(Some(&mode), worker, Some(std::path::Path::new(&cwd)));
+    let loose_turn = state.code.set_mode(id, mode_id.to_owned()).await?;
+    let (mode, cwd, worker) = now()?;
+    let gaps = code::agents::codex_gaps_for(Some(&mode), worker, Some(std::path::Path::new(&cwd)));
+    on_code_event(state, code::acp::Envelope { code_session_id: id.to_owned(), event: code::acp::CodeEvent::ApprovalGaps { gaps } });
+    Ok(loose_turn)
 }
 
 async fn code_rewind(

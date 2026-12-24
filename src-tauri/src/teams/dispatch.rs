@@ -1089,6 +1089,7 @@ async fn start(state: &AppState, p: &Plan) -> Result<Value> {
     })
     .await??;
     let mut session_id: Option<String> = None;
+    let mut mode = p.mode.clone();
     let made: Result<String> = async {
         let cwd = path.to_string_lossy().into_owned();
         let session = crate::create_code_session_local(state, &cwd, p.model.as_deref(), Some(p.agent.clone()), None)?;
@@ -1096,7 +1097,11 @@ async fn start(state: &AppState, p: &Plan) -> Result<Value> {
         // Created by the coordinator, so lowering its mode lowers the worker's too.
         // Always set after create: stricter(seat, coordinator), never always-approve for workers.
         state.db.set_code_session_permission_mode(&session.id, &p.mode)?;
+        #[cfg(test)]
+        if let Some(hook) = state.code.before_created_by.lock().unwrap().take() { hook(); }
         state.db.set_code_session_created_by(&session.id, &p.desk)?;
+        // The coordinator may have been lowered since `plan` read it; from here on a lowering reaches this row.
+        mode = state.db.cap_code_session_mode_to_creator(&session.id)?;
         state.db.record_worker_provenance(&session.id)?;
         state.db.set_code_session_title(&session.id, &format!("{} {}", p.item.id, super::clean(&p.item.title)), true)?;
         // Member before start: the launch reads the role from teams.db.
@@ -1137,7 +1142,7 @@ async fn start(state: &AppState, p: &Plan) -> Result<Value> {
         (state.emit)(crate::code::acp::EVENT, serde_json::to_value(event)?);
     }
     let mut codex_sandbox = json!(null);
-    if p.agent == "codex" && p.mode == "auto" {
+    if p.agent == "codex" && mode == "auto" {
         if let Some(why) = crate::code::agents::codex_worker_workspace_write_blocked(&path) {
             note = format!("{why}. {note}");
             codex_sandbox = json!("read-only");
@@ -1149,7 +1154,7 @@ async fn start(state: &AppState, p: &Plan) -> Result<Value> {
         "sessionId": worker,
         "agent": p.agent,
         "model": p.model,
-        "permissionMode": p.mode,
+        "permissionMode": mode,
         "worktree": path.to_string_lossy(),
         "branch": branch,
         "codexSandbox": codex_sandbox,

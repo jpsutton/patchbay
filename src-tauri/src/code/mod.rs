@@ -42,6 +42,8 @@ struct Agent {
     /// U1: this process was spawned while filling a worker seat. Lives with the agent handle;
     /// retained until stop is confirmed, including after an unverified stop failure. Independent of teams.db.
     launched_as_worker: bool,
+    /// Launched with allow rules of its own, which hold until the process ends (`register`).
+    launch_allows: bool,
     process_group: Arc<AtomicU32>,
     group_stop_failed: Arc<AtomicBool>,
 }
@@ -120,6 +122,9 @@ pub struct CodeManager {
     pub test_started: Mutex<Option<mpsc::UnboundedSender<(String, mpsc::UnboundedReceiver<AgentCmd>)>>>,
     #[cfg(test)]
     pub before_second_gate: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Tests: runs once, just before a session being created gets its `created_by`.
+    #[cfg(test)]
+    pub before_created_by: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl CodeManager {
@@ -149,6 +154,7 @@ impl CodeManager {
             thread: std::thread::spawn(|| {}),
             stopping: false,
             launched_as_worker: false,
+            launch_allows: false,
             process_group: Arc::new(AtomicU32::new(0)),
             group_stop_failed: Arc::new(AtomicBool::new(false)),
         };
@@ -175,6 +181,60 @@ impl CodeManager {
             .unwrap()
             .get(code_session_id)
             .is_some_and(|a| a.launched_as_worker && !a.tx.is_closed())
+    }
+
+    /// Make the agent launched for `session` (the row its launch was prepared from) and put it in the
+    /// map. OpenCode under Approve all gets allow rules in its launch config (`agents::prepare`): not
+    /// started when the saved mode has changed since. A mode change saves first and looks in the map
+    /// after, and the mode is read here under the map's lock, so one of the two always sees the other.
+    /// Made under that lock too: an agent that reads its mode as it starts (Codex) reads one that no
+    /// change has yet looked past. The same goes for a model switched since that row was read
+    /// (`while_stopped`): the agent would come up on the old one.
+    fn register(&self, db: &Db, session: &crate::db::CodeSession, make: impl FnOnce() -> Agent) -> Result<()> {
+        let launch_allows = session.agent == agents::AgentKind::Opencode.id() && session.permission_mode == "always-approve";
+        let mut agents = self.agents.lock().unwrap();
+        if launch_allows && db.get_code_session(&session.id)?.is_none_or(|s| s.permission_mode != "always-approve") {
+            anyhow::bail!("the session's approval mode was lowered while its agent was starting; start it again");
+        }
+        let model = db.get_code_session(&session.id)?.and_then(|s| s.model_ref);
+        if model != session.model_ref && agents::AgentKind::parse(&session.agent).is_some_and(|k| k.uses_patchbay_models()) {
+            anyhow::bail!("this session's model was changed while its agent was starting; start it again");
+        }
+        agents.insert(session.id.clone(), Agent { launch_allows, ..make() });
+        Ok(())
+    }
+
+    /// The session's agent runs some calls without asking because of how it was launched.
+    pub fn launched_with_allows(&self, code_session_id: &str) -> bool {
+        self.agents.lock().unwrap().get(code_session_id).is_some_and(|a| a.launch_allows)
+    }
+
+    /// `Some(true)`: ended, or a working agent. `Some(false)`: ended, but its processes may be alive.
+    /// `None`: still ending.
+    fn settled(&self, code_session_id: &str) -> Option<bool> {
+        match self.agents.lock().unwrap().get(code_session_id) {
+            None => Some(true),
+            Some(a) if !a.stopping && !a.tx.is_closed() => Some(true),
+            Some(a) if a.thread.is_finished() => Some(!a.group_stop_failed.load(Ordering::SeqCst)),
+            Some(_) => None,
+        }
+    }
+
+    /// Whether the session has a working agent, or one that isn't known to have ended.
+    pub fn may_be_running(&self, code_session_id: &str) -> bool {
+        self.is_running(code_session_id) || self.settled(code_session_id) != Some(true)
+    }
+
+    /// Blocking: wait for an agent that is already ending. `false`: not known to have ended.
+    pub fn wait_ended(&self, code_session_id: &str, timeout: std::time::Duration) -> bool {
+        let t0 = std::time::Instant::now();
+        loop {
+            match self.settled(code_session_id) {
+                Some(ended) => return ended,
+                None if t0.elapsed() >= timeout => return false,
+                None => std::thread::sleep(std::time::Duration::from_millis(25)),
+            }
+        }
     }
 
     pub fn busy_sessions(&self) -> Vec<String> {
@@ -242,18 +302,6 @@ impl CodeManager {
         let agents = self.agents.lock().unwrap();
         let running = agents.get(code_session_id).is_some_and(|a| !a.stopping && !a.tx.is_closed());
         (!running).then(save)
-    }
-
-    /// Launch and register the agent prepared for `session`, unless the session's model was switched since that row was
-    /// read (`while_stopped`): the agent would come up on the old model.
-    fn register(&self, db: &Db, session: &crate::db::CodeSession, launch: impl FnOnce() -> Agent) -> Result<()> {
-        let mut agents = self.agents.lock().unwrap();
-        let now = db.get_code_session(&session.id)?.and_then(|s| s.model_ref);
-        if now != session.model_ref && agents::AgentKind::parse(&session.agent).is_some_and(|k| k.uses_patchbay_models()) {
-            anyhow::bail!("this session's model was changed while its agent was starting; start it again");
-        }
-        agents.insert(session.id.clone(), launch());
-        Ok(())
     }
 
     /// Mark a new agent as this session's newest. The returned check stays true until another starts.
@@ -512,6 +560,7 @@ impl CodeManager {
                     thread,
                     stopping: false,
                     launched_as_worker: process_launched_as_worker,
+                    launch_allows: false,
                     process_group,
                     group_stop_failed,
                 }
@@ -710,7 +759,8 @@ impl CodeManager {
         rx.await.map_err(|_| anyhow!("agent stopped"))?
     }
 
-    pub async fn set_mode(&self, code_session_id: &str, mode_id: String) -> Result<()> {
+    /// `true`: see `AgentCmd::SetMode`.
+    pub async fn set_mode(&self, code_session_id: &str, mode_id: String) -> Result<bool> {
         let (reply, rx) = oneshot::channel();
         self.send(code_session_id, AgentCmd::SetMode { mode_id, reply })?;
         rx.await.map_err(|_| anyhow!("agent stopped"))?
@@ -1011,6 +1061,7 @@ mod tests {
             thread,
             stopping: false,
             launched_as_worker: false,
+            launch_allows: false,
             process_group: Arc::new(AtomicU32::new(0)),
             group_stop_failed: Arc::new(AtomicBool::new(false)),
         });
@@ -1038,6 +1089,7 @@ mod tests {
             thread,
             stopping: false,
             launched_as_worker: true,
+            launch_allows: false,
             process_group: Arc::new(AtomicU32::new(456)),
             group_stop_failed: Arc::new(AtomicBool::new(true)),
         });
@@ -1063,7 +1115,7 @@ mod tests {
             let (tx, _rx) = mpsc::unbounded_channel();
             let thread = std::thread::spawn(|| {});
             manager.agents.lock().unwrap().insert(id.into(), Agent {
-                tx, stop_requested: Arc::new(AtomicBool::new(false)), thread, stopping: false, launched_as_worker: true,
+                tx, stop_requested: Arc::new(AtomicBool::new(false)), thread, stopping: false, launched_as_worker: true, launch_allows: false,
                 process_group: Arc::new(AtomicU32::new(pgid)),
                 group_stop_failed: Arc::new(AtomicBool::new(false)),
             });
@@ -1088,6 +1140,7 @@ mod tests {
             thread: std::thread::spawn(|| {}),
             stopping: false,
             launched_as_worker: false,
+            launch_allows: false,
             process_group: Arc::new(AtomicU32::new(0)),
             group_stop_failed: Arc::new(AtomicBool::new(false)),
         });

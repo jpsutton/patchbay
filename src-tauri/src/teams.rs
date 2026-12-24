@@ -1990,7 +1990,11 @@ async fn restart_member_inner(
         if is_worker { state.db.record_worker_provenance(&new_session.id)?; }
         // Its place in the creation tree: creator, successor purpose and lineage (so a restarted desk keeps its
         // depth and still counts with its successors).
+        #[cfg(test)]
+        if let Some(hook) = state.code.before_created_by.lock().unwrap().take() { hook(); }
         state.db.inherit_code_session_provenance(old_session_id, &new_session.id)?;
+        // The old session or its creator may have been lowered since the mode was read.
+        state.db.cap_replacement_mode(&new_session.id, old_session_id)?;
         state.db.set_code_session_title(&new_session.id, &old_session.title, true)?;
         Ok(())
     })() {
