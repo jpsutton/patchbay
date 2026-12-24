@@ -281,7 +281,7 @@ Residuals (attackers):
   fact; attach/restore of an already-running session keeps the prior env and never gets git
   auto-approve. Mid-shell set is not under Patchbay control; kinds where the tool-shell persists
   `export` (or is unproven / whose recorded ACP `agentInfo.version` is not in the live-proven
-  set, currently 2.2.2) never get git auto-approve. **Live note (live22/live23):** `codex-acp`
+  set, currently 2.2.2 and so not the pinned 2.12.1) never get git auto-approve. **Live note (live22/live23):** `codex-acp`
   2.2.2 wraps each tool-shell execute in a fresh `/bin/zsh -lc …`, so a prior `export` cannot
   survive into a later execute even before any Patchbay scrub question (empty marker after a
   separate printf is evidence of non-persistence for that version). **#449:** worker git never
@@ -424,7 +424,7 @@ Members report progress with `item_note`; the coordinator keeps sole ownership o
   security review before it is built.
 - **Tool-call matching (`teams/allow.rs`).** Non-team Code sessions keep the fixed MCP server name
   `patchbay-agent-messaging`. **Team seats** (active membership at spawn — worker or coordinator)
-  get a per-session nonce `patchbay_team_<32 hex>` instead: Codex 2.2.2 drops ACP `mcpServers`
+  get a per-session nonce `patchbay_team_<32 hex>` instead: codex-acp (2.2.2 and 2.12.1) drops ACP `mcpServers`
   entries that collide with a same-named server in project/user `config.toml`, so a fixed name
   cannot win that race for seats that must auto-approve team tools. Every process spawn (including
   resume and relaunch after a crash) mints a **new** nonce and replaces the stored name. Auto-approve
@@ -477,7 +477,7 @@ Members report progress with `item_note`; the coordinator keeps sole ownership o
     `$TMPDIR`. Omitted cwd maps to `read-only` for the mode (consent gaps may still describe the
     allowed case). On Windows Auto→workspace-write always refuses until codex-acp sandboxing there
     is proven (`CODEX_WORKER_WINDOWS_READONLY_HINT`). **F1 (upstream limit):**
-    `@agentclientprotocol/codex-acp@2.2.2` hardcodes `excludeSlashTmp` / `excludeTmpdirEnvVar`
+    `@agentclientprotocol/codex-acp@2.12.1` (as 2.2.2 did) hardcodes `excludeSlashTmp` / `excludeTmpdirEnvVar`
     (`exclude_slash_tmp` / `exclude_tmpdir_env_var`) to false on every turn, so a `CODEX_CONFIG` /
     `[sandbox_workspace_write]` exclude cannot stick; Patchbay keeps
     `CODEX_WORKER_TEMP_EXCLUDES_CONFIRMED = false` until an adapter (or Patchbay) can confirm those

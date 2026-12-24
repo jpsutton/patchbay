@@ -236,7 +236,9 @@ fn elicitation_form(raw: &Value) -> Option<QuestionForm> {
         .filter(|k| !k.ends_with("_custom") && !enum_options(&props[*k]).is_empty())
         .collect();
     keys.sort_by(|a, b| field_rank(a).cmp(&field_rank(b)).then(a.cmp(b)));
-    let single = keys.len() == 1;
+    // Codex's async questions (codex-acp 2.12.1) carry a fixed sentence as the message, so the
+    // question itself is only in the field's title.
+    let single = keys.len() == 1 && raw["_meta"]["codex"]["delivery"] != "async";
     let mut questions = Vec::new();
     for key in keys {
         let field = &props[key];
@@ -349,6 +351,28 @@ mod tests {
         let resp = grok_response(&[]);
         assert_eq!(resp["answers"], json!({}));
         assert!(resp.get("annotations").is_none());
+    }
+
+    /// The form codex-acp 2.12.1 sends for one `request_user_input_async` question.
+    #[test]
+    fn a_codex_async_question_shows_its_own_text() {
+        let raw = json!({
+            "mode": "form",
+            "message": "Codex keeps working while you answer. Your answer continues the conversation.",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "question_0": {
+                        "title": "Which database?",
+                        "type": "string",
+                        "oneOf": [{ "const": "SQLite", "title": "SQLite" }, { "const": "Postgres", "title": "Postgres" }]
+                    }
+                }
+            },
+            "_meta": { "codex": { "delivery": "async" } }
+        });
+        let form = from_ext("elicitation/create", &raw).unwrap();
+        assert_eq!(form.questions[0].prompt, "Which database?");
     }
 
     #[test]

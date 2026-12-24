@@ -483,8 +483,9 @@ enum Steered {
 }
 
 fn steer_outcome(resp: &Value) -> Steered {
-    // `_session/steering` answers `outcome`; Grok's `x.ai/interject` answers `status`. Codex
-    // starts a turn itself when the running one just ended (`startedNewTurn`).
+    // `_session/steering` answers `outcome`; Grok's `x.ai/interject` answers `status`.
+    // codex-acp 2.2.2 starts a turn itself when the running one just ended (`startedNewTurn`);
+    // 2.12.1 hands the message back (`promptRequired`).
     match resp["outcome"].as_str().or(resp["status"].as_str()) {
         Some("injected" | "startedNewTurn" | "queued") => Steered::Yes,
         Some("promptRequired") => Steered::HandedBack,
@@ -1018,7 +1019,8 @@ fn select_values(options: &Value) -> Vec<(Value, Value, Value)> {
 /// Drop the agent's own approval-policy modes from what the UI offers.
 fn hide_modes(modes: &mut Value, hide: &[&str]) {
     if let Some(list) = modes["availableModes"].as_array_mut() {
-        list.retain(|m| !m["id"].as_str().is_some_and(|id| hide.contains(&id)));
+        let hidden = |id: &str| hide.iter().any(|h| id == *h || (h.ends_with(':') && id.starts_with(h)));
+        list.retain(|m| !m["id"].as_str().is_some_and(hidden));
     }
 }
 
@@ -1474,6 +1476,34 @@ mod tool_call_tests {
         assert_eq!(saved.lock().unwrap().as_deref(), Some("always-approve"));
         c.keep_mode(Some("workspace-write"));
         assert_eq!(kept(&mut rx), None, "the old sandbox is the right one again");
+    }
+
+    /// codex-acp 2.12.1 groups its modes when the user has Codex permission profiles and offers each
+    /// profile as a mode. None may be shown, set or kept: a profile can allow more than the presets.
+    #[test]
+    fn codex_permission_profiles_are_never_offered_or_kept_as_modes() {
+        use crate::code::agents::{AgentKind::Codex, ApprovalSetup};
+        let option = |v: &str| json!({ "value": v, "name": v, "description": v });
+        let presets = ["read-only", "workspace-write", "agent", "agent-full-access"].map(option);
+        let options = json!([{
+            "id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": "read-only",
+            "options": [
+                { "group": "sandbox-modes", "name": "Sandbox Modes", "options": presets },
+                { "group": "permission-profiles", "name": "Permission Profiles", "options": [option("permission-profile:open")] },
+            ]
+        }]);
+        let mut cfg = super::SessionConfig::from_options(&options);
+        assert_eq!(cfg.modes["availableModes"].as_array().unwrap().len(), 5);
+        super::hide_modes(&mut cfg.modes, ApprovalSetup::for_agent(Codex).hide_modes);
+        assert_eq!(cfg.modes["availableModes"], json!([]));
+
+        for (approval, implied) in [("always-approve", "workspace-write"), ("auto", "read-only"), ("default", "read-only")] {
+            let setup = ApprovalSetup::for_session(Codex, approval, false, None);
+            assert!(setup.refuse_mode("permission-profile:open", Some(approval)).is_some(), "{approval}");
+            let (c, mut rx, _tx) = client_for(Codex, Arc::new(Mutex::new(Some(approval.to_owned()))));
+            c.keep_mode(Some("permission-profile:open"));
+            assert_eq!(kept(&mut rx).as_deref(), Some(implied), "{approval}");
+        }
     }
 
     #[test]

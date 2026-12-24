@@ -3181,11 +3181,16 @@ mod tests {
             !gates_pass(&d, "w1", GIT_AGENT, &tc, &wt, &safe),
             "mismatched runtime version must fail gates"
         );
-        // Build-time package pin must not appear in the decision path (R2-1): wrong recorded
-        // version still prompts even when CODEX_ACP_PACKAGE says 2.2.2.
+        // The package pin never proves a version (R2-1): the pinned adapter has no live
+        // `export` evidence yet, so a session that reports it fails the gates. Whoever adds it to
+        // the list after a live run changes this test in the same commit.
+        assert_eq!(PROVEN_CODEX_NO_EXPORT_PERSIST, ["2.2.2"]);
+        let pinned = crate::code::agents::CODEX_ACP_PACKAGE.rsplit('@').next().unwrap();
+        assert_eq!(agent_shell_export_persists("codex", Some(pinned)), None);
+        t.mark_acp_runtime_version("w1", pinned).unwrap();
         assert!(
-            crate::code::agents::CODEX_ACP_PACKAGE.contains("2.2.2"),
-            "package pin is informational only; decision uses recorded version"
+            !gates_pass(&d, "w1", GIT_AGENT, &tc, &wt, &safe),
+            "the pinned version must fail gates until it is proven"
         );
     }
 

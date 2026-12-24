@@ -880,7 +880,7 @@ export function AgentPage({ id, list }: { id: AgentId; list: AgentList }) {
       {a.id === "codex" && (
         <Row
           label="Ask questions in a card"
-          hint="Turns on Codex's experimental default_mode_request_user_input feature and tells Codex to ask with it, so its questions arrive as a question card. Without it Codex can ask in a way the ACP adapter drops, and you only see that it asked. Idle sessions restart to apply it; busy ones after their turn."
+          hint="Turns on Codex's experimental default_mode_request_user_input feature and tells Codex to ask with it, so its questions arrive as a question card. Without it Codex can ask while it keeps working, and an answer you give after its turn ended starts a turn Patchbay doesn't track. Idle sessions restart to apply it; busy ones after their turn."
         >
           <Toggle
             label="Ask questions in a card"
