@@ -35,7 +35,7 @@ pub enum AgentKind {
 /// The Claude Code ACP adapter, run through `npx` when it isn't installed.
 pub const CLAUDE_ACP_PACKAGE: &str = "@agentclientprotocol/claude-agent-acp@0.119.2";
 /// The Codex ACP adapter, which brings its own Codex binary.
-pub const CODEX_ACP_PACKAGE: &str = "@agentclientprotocol/codex-acp@2.2.2";
+pub const CODEX_ACP_PACKAGE: &str = "@agentclientprotocol/codex-acp@2.12.1";
 
 impl AgentKind {
     pub const ALL: [AgentKind; 8] = [
@@ -235,7 +235,8 @@ pub struct ApprovalSetup {
     /// one in `hide_modes`.
     pub select_mode: Option<String>,
     /// Agent modes that are really approval policies of the agent's own; hidden from the UI, and
-    /// refused when a caller tries to set one directly (`refuse_mode`).
+    /// refused when a caller tries to set one directly (`refuse_mode`). For the UI an entry ending
+    /// in `:` hides every id that starts with it.
     pub hide_modes: &'static [&'static str],
     /// The only modes the session may start in, for an agent that can report `select_mode` without
     /// being in it: it is then sent `select_mode` at every start. Empty: only `hide_modes` count.
@@ -317,7 +318,7 @@ impl ApprovalSetup {
             // one the approval mode implies if it leaves it. Starts as the asking one.
             AgentKind::Codex => Self {
                 select_mode: Some(CODEX_ASKING_MODE.into()),
-                hide_modes: &[CODEX_ASKING_MODE, CODEX_WRITING_MODE, "agent", "agent-full-access"],
+                hide_modes: &[CODEX_ASKING_MODE, CODEX_WRITING_MODE, "agent", "agent-full-access", CODEX_PROFILE_MODES],
                 gaps: CODEX_ASKING_GAPS,
                 follows_approval: true,
                 dispatched_worker: false,
@@ -348,7 +349,7 @@ pub(crate) const CODEX_ASKING_MODE: &str = "read-only";
 /// Codex mode that edits the project without asking; network and anything outside the sandbox
 /// still go through Codex's own `on-request` approvals (pb-20261110-15).
 ///
-/// Under `codex-acp` 2.2.2 the live `workspace-write` turn policy also keeps temp folders writable
+/// Under `codex-acp` 2.12.1 (as in 2.2.2) the live `workspace-write` turn policy also keeps temp folders writable
 /// (`/tmp` and `$TMPDIR` on unix; system `%TEMP%`/`%TMP%` on Windows — `excludeSlashTmp` /
 /// `excludeTmpdirEnvVar` hardcoded false). Patchbay cannot confirm those excludes at ACP launch
 /// (F1), so a dispatched worker only takes this mode when
@@ -364,7 +365,7 @@ pub(crate) const CODEX_WORKER_TEMP_READONLY_HINT: &str =
 pub(crate) const CODEX_WORKER_WINDOWS_READONLY_HINT: &str =
     "Codex worker stays read-only on Windows until codex-acp sandboxing there is proven";
 
-/// `codex-acp` 2.2.2's `workspace-write` / `agent` modes hardcode `excludeSlashTmp` and
+/// `codex-acp` 2.12.1's `workspace-write` / `agent` modes (as in 2.2.2) hardcode `excludeSlashTmp` and
 /// `excludeTmpdirEnvVar` to false on every turn, so `CODEX_CONFIG` / `[sandbox_workspace_write]`
 /// excludes do not stick. Stay false until an adapter (or Patchbay) can confirm them in effect.
 pub(crate) const CODEX_WORKER_TEMP_EXCLUDES_CONFIRMED: bool = false;
@@ -421,9 +422,15 @@ const CODEX_WORKER_WINDOWS_REFUSED_GAPS: &[&str] = &[
     CODEX_CONFIG_GAP,
 ];
 
-/// Steers Codex to the blocking question tool, which codex-acp turns into a question card;
-/// `request_user_input_async` questions are dropped by the adapter (codex-acp 2.2.2).
-const CODEX_ASK_RULE: &str = "When you need an answer from the user, ask with the request_user_input tool. Never use request_user_input_async: this client does not show its questions.";
+/// Codex's own permission profiles, which codex-acp 2.12.1 offers as modes beside its four presets
+/// (`permission-profile:<id>`). A profile can allow more than any preset. The trailing `:` makes
+/// this entry of `hide_modes` match every id that starts with it.
+const CODEX_PROFILE_MODES: &str = "permission-profile:";
+
+/// Steers Codex to the blocking question tool, which codex-acp turns into a question card.
+/// codex-acp 2.12.1 shows `request_user_input_async` questions too (2.2.2 dropped them), but an
+/// answer given after the turn ended starts a turn that no `session/prompt` reports the end of.
+const CODEX_ASK_RULE: &str = "When you need an answer from the user, ask with the request_user_input tool. Never use request_user_input_async: this client does not fully support it.";
 
 /// What Codex does without asking under a session's approval mode: the header's text.
 ///
