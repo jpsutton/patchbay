@@ -339,7 +339,7 @@ impl ApprovalSetup {
 }
 
 /// Codex mode that asks before edits; also its starting mode (`INITIAL_AGENT_MODE`).
-const CODEX_ASKING_MODE: &str = "read-only";
+pub(crate) const CODEX_ASKING_MODE: &str = "read-only";
 /// Codex mode that edits the project without asking; network and anything outside the sandbox
 /// still go through Codex's own `on-request` approvals (pb-20261110-15).
 ///
@@ -2042,6 +2042,36 @@ mod tests {
         let n = OPCODE_PROBE_SPAWN_COUNT.with(|c| c.get());
         OPCODE_PROBE_SPAWN_COUNT.with(|c| c.set(0));
         (out, n)
+    }
+
+    /// The production start notes that OpenCode was launched with allow rules, and doesn't start it
+    /// when its session was lowered after the launch was prepared.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_notes_allow_rules_and_rechecks_the_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_support::TestDir::new("pb", "opc-start");
+        std::fs::create_dir_all(&*dir).unwrap();
+        let program = dir.join("opencode");
+        std::fs::write(&program, "#!/bin/sh\nexec cat >/dev/null\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let db = std::sync::Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
+        let mut prefs = crate::prefs::Preferences::default();
+        prefs.agent_paths.insert("opencode".into(), program.to_string_lossy().into_owned());
+        crate::prefs::save(&db, &prefs).unwrap();
+        let id = db.create_code_session(&dir.to_string_lossy(), None, "opencode", OPCODE_ALWAYS_APPROVE_MODE).unwrap().id;
+        let manager = crate::code::CodeManager::default();
+        let start = || with_probe_override(Ok(vec![]), || manager.start(std::sync::Arc::new(|_| {}), db.clone(), &dir, &id, None));
+        start().unwrap();
+        assert!(manager.launched_with_allows(&id));
+        assert!(manager.stop_and_wait(&id, std::time::Duration::from_secs(15)));
+        let (lower, session) = (db.clone(), id.clone());
+        *manager.before_second_gate.lock().unwrap() = Some(Box::new(move || {
+            lower.set_code_session_permission_mode(&session, "default").unwrap();
+        }));
+        let err = start().unwrap_err().to_string();
+        assert!(err.contains("lowered while its agent was starting"), "{err}");
+        assert!(!manager.may_be_running(&id));
     }
 
     /// pb-20261107-32 E: prepare() output includes allows+re-emitted denies (last) in always-approve.
