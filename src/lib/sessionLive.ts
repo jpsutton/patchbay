@@ -5,6 +5,8 @@
  * (`code_live`). Kept free of the store so it runs under `node --experimental-strip-types`.
  */
 
+import { fmtTime } from "./format.ts";
+
 /** The backend's report for one Code session (`Live` in crates/patchbay-mesh/src/remote.rs). */
 export interface CodeLive {
   /** `starting`, `ready` or `exited`; empty when nothing is known. */
@@ -13,6 +15,8 @@ export interface CodeLive {
   permissions: string[];
   questions?: string[];
   stalled?: boolean;
+  limited?: boolean;
+  limitedUntil?: number | null;
   last: number;
 }
 
@@ -60,4 +64,13 @@ export function rowStatus(own: RowOwn | undefined, live: CodeLive | undefined): 
 /** Whether any session the window has not opened waits on the user (the Code tab's light). */
 export function liveNeedsYou(live: CodeLive | undefined): boolean {
   return (live?.permissions.length ?? 0) > 0 || (live?.questions?.length ?? 0) > 0;
+}
+
+/** A list label from the host's report, formatted in the viewer's time zone. */
+export function limitedLabel(live: CodeLive | undefined, now: number, needsYou = liveNeedsYou(live)): string | null {
+  if (needsYou || !live?.limited) return null;
+  const until = live.limitedUntil;
+  if (until == null) return "usage limited";
+  if (until <= now) return null;
+  return `limited until ${fmtTime(until, now)}`;
 }

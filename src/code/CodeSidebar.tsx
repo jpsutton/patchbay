@@ -27,7 +27,8 @@ import {
   type TopItem,
 } from "../lib/sidebarLayout";
 import { startSessionDrag } from "../lib/paneDrag";
-import { rowStatus } from "../lib/sessionLive";
+import { limitedLabel, rowStatus } from "../lib/sessionLive";
+import { useLimitClock } from "../lib/useLimitClock";
 import {
   DEFAULT_VIEW,
   SORTS,
@@ -106,6 +107,7 @@ export function CodeSidebar() {
   const refresh = useStore((s) => s.refreshCodeSessions);
   const code = useStore((s) => s.code);
   const codeLive = useStore((s) => s.codeLive);
+  const limitNow = useLimitClock(codeLive);
   const askConfirm = useStore((s) => s.askConfirm);
   const query = useStore((s) => s.sidebarQuery);
   const prefs = useStore((s) => s.prefs);
@@ -536,6 +538,7 @@ export function CodeSidebar() {
         busy={row.busy}
         attention={row.attention}
         stalled={row.stalled}
+        limitLabel={s.archivedAt == null ? limitedLabel(codeLive[s.id], limitNow, row.attention) : null}
         meta={st?.goal?.status === "active" ? `goal · ${fmtShort(s.updatedAt)}` : fmtShort(s.updatedAt)}
         host={prefs.groupByProject ? hostLabel(s) : undefined}
         pinned={s.pinned}

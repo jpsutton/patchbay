@@ -51,6 +51,7 @@ export function SidebarItem({
   teamRole,
   ring,
   meta,
+  limitLabel,
   host,
   attention,
   stalled,
@@ -81,6 +82,8 @@ export function SidebarItem({
   ring?: ReactNode;
   /** Right-aligned mono detail, e.g. a short time; hidden while the row's buttons show. */
   meta?: string;
+  /** "limited until 16:40" or "usage limited"; replaces `meta`. "Needs you" wins over it. */
+  limitLabel?: string | null;
   /** Name of the computer hosting this item, when that isn't this one: shows a cloud icon by `meta`. */
   host?: string;
   /** A session waiting on the user (a permission request). */
@@ -180,6 +183,15 @@ export function SidebarItem({
       )}
       {attention ? (
         <span className="shrink-0 text-[11px] font-normal text-accent-ink group-hover:hidden">Needs you</span>
+      ) : limitLabel ? (
+        // The reset goes on its own line, so the title keeps its room in a narrow sidebar.
+        <span className="shrink-0 text-right text-[11px] font-normal leading-tight text-muted group-hover:hidden">
+          {limitLabel.split(/(?<=until) /).map((line) => (
+            <span key={line} className="block whitespace-nowrap">
+              {line}{" "}
+            </span>
+          ))}
+        </span>
       ) : (
         meta && <span className="meta shrink-0 font-normal text-faint group-hover:hidden">{meta}</span>
       )}

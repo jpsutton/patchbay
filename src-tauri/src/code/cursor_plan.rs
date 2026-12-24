@@ -805,6 +805,16 @@ mod tests {
     }
 
     #[test]
+    fn session_limit_cursor_uses_only_the_real_reset() {
+        use crate::code::session_limit::{SessionLimit, cursor_limit};
+        let mut plan = sample(12.0, 96.0, 40.0, 5000);
+        assert_eq!(cursor_limit(&plan, 1000), Some(SessionLimit { until: Some(5000) }));
+        assert_eq!(cursor_limit(&plan, 5000), None);
+        plan.resets_at = None;
+        assert_eq!(cursor_limit(&plan, 1000), Some(SessionLimit { until: None }));
+    }
+
+    #[test]
     fn guard_waits_while_bonus_remains() {
         let mut l = sample(12.0, 99.0, 50.0, 9000);
         l.remaining_bonus = Some(true);

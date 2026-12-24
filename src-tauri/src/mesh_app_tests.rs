@@ -7108,7 +7108,7 @@ async fn a_peer_message_turn_starting_logs_msg_turn_started() {
 async fn a_failed_peer_message_turn_logs_msg_turn_failed_with_a_code() {
     let (n, log) = logging_node("log-failed");
     let failed = |id: &str, origin: &str, resets_at| {
-        code::acp::CodeEvent::TurnFailed { prompt_id: id.into(), origin: origin.into(), kind: "usage_limit_exceeded".into(), resets_at }
+        code::acp::CodeEvent::TurnFailed { prompt_id: id.into(), origin: origin.into(), kind: "usage_limit_exceeded".into(), resets_at, reset_from_clock: false }
     };
     let before = n.events.lock().unwrap().len();
     on_code_event(&n.state, envelope("session-tgt", failed("m1", "agent:node-a:session-src", Some(1794449520))));
@@ -7162,7 +7162,7 @@ async fn the_four_lines_make_a_delivered_but_failed_stall_readable_in_one_grep()
     let (r, _) = tokio::join!(send_agent_message(&n.state, &nid, &s.id, &t.id, "two"), answer(&mut rx, code::acp::Delivery::Sent));
     let bad_id = r.unwrap()["messageId"].as_str().unwrap().to_owned();
     on_code_event(&n.state, envelope(&t.id, user_prompt(&bad_id, &origin, code::acp::Delivery::Sent)));
-    on_code_event(&n.state, envelope(&t.id, code::acp::CodeEvent::TurnFailed { prompt_id: bad_id.clone(), origin: origin.clone(), kind: "usage_limit_exceeded".into(), resets_at: Some(1794449520) }));
+    on_code_event(&n.state, envelope(&t.id, code::acp::CodeEvent::TurnFailed { prompt_id: bad_id.clone(), origin: origin.clone(), kind: "usage_limit_exceeded".into(), resets_at: Some(1794449520), reset_from_clock: false }));
     // Held behind a turn, and never started.
     let (r, _) = tokio::join!(send_agent_message(&n.state, &nid, &s.id, &t.id, "three"), answer(&mut rx, code::acp::Delivery::Queued));
     let held_id = r.unwrap()["messageId"].as_str().unwrap().to_owned();
@@ -10904,4 +10904,157 @@ async fn send_file_refuses_a_live_database() {
     let e = send("db.sqlite").await.unwrap_err().to_string();
     assert!(e.contains("is a database Patchbay has open"), "{e}");
     assert_eq!(send("notes.txt").await.unwrap()["bytes"], 5);
+}
+
+fn provider_limit_failure(until: Option<i64>) -> code::acp::CodeEvent {
+    code::acp::CodeEvent::TurnFailed {
+        prompt_id: db::new_id(),
+        origin: "user".into(),
+        kind: "usage_limit_exceeded".into(),
+        resets_at: until.map(|t| t as u64),
+        reset_from_clock: false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_limit_merges_plan_and_provider_evidence_and_clears() {
+    use code::acp::CodeEvent;
+    use code::plan_limits::{PlanLimits, Window, now};
+    use code::session_limit::{Reports, SessionLimit};
+
+    let _env = TempClaudeEnv::new(None, None).await;
+    let a = node("session-limit-local");
+    let s = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "claude-code", "default").unwrap();
+    let t = now();
+    let (account, _) = default_plan_account();
+    let prefs = prefs::load(&a.state.db);
+    let mut disabled = prefs.clone();
+    disabled.usage_limit.enabled = false;
+
+    let view = |prefs, at| session_limit(&a.state, prefs, &s, at);
+    let limit = |until| Some(SessionLimit { until: Some(until) });
+    a.state.code.plan.record(&account, Some("Private account label".into()), PlanLimits {
+        five_hour: Some(Window { utilization: 1.0, resets_at: t + 1800 }),
+        observed_at: t,
+        ..Default::default()
+    });
+    assert_eq!(view(&prefs, t), limit(t + 1800));
+    let caller = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "codex", "default").unwrap();
+    let _caller = a.state.code.attach_test_agent(&caller.id);
+    announce_limits(&a.state);
+    let rows = list_agent_sessions(&a.state, &caller.id).unwrap();
+    assert!(!rows.to_string().contains("Private account label"));
+    {
+        let events = a.events.lock().unwrap();
+        let (_, payload) = events.iter().find(|(_, p)| p["event"]["type"] == "limited").unwrap();
+        assert_eq!(payload["event"], json!({ "type": "limited", "limited": true, "until": (t + 1800) * 1000 }));
+    }
+
+    // The account window can supply the reset even with the guard disabled.
+    prefs::save(&a.state.db, &disabled).unwrap();
+    emit(&a, &s.id, provider_limit_failure(None));
+    assert_eq!(view(&disabled, t), limit(t + 1800));
+    emit(&a, &s.id, provider_limit_failure(Some(t + 900)));
+    assert_eq!(view(&disabled, t), limit(t + 900));
+    assert_eq!(view(&prefs, t), limit(t + 1800));
+
+    emit(&a, &s.id, provider_limit_failure(Some(t + 3600)));
+    assert_eq!(view(&prefs, t), limit(t + 3600));
+    assert_eq!(view(&disabled, t + 3600), None);
+    assert_eq!(Reports::load(&a.state.db).get(&s, t), limit(t + 3600));
+    assert_eq!(gateway::live_map(&a.state, std::slice::from_ref(&s))[&s.id].limited_until, Some((t + 3600) * 1000));
+
+    emit(&a, &s.id, CodeEvent::PromptDone { stop_reason: json!("error"), stop_details: None });
+    assert_eq!(view(&disabled, t), limit(t + 3600));
+    emit(&a, &s.id, CodeEvent::PromptDone { stop_reason: json!("end_turn"), stop_details: None });
+    assert_eq!(view(&disabled, t), None);
+    assert!(!a.state.mesh.live()[&s.id].limited);
+
+    emit(&a, &s.id, provider_limit_failure(Some(t + 3600)));
+    a.state.db.set_code_session_agent_model(&s.id, "replacement").unwrap();
+    announce_limits(&a.state);
+    let updated = a.state.db.get_code_session(&s.id).unwrap().unwrap();
+    assert_eq!(session_limit(&a.state, &disabled, &updated, t), None);
+    assert!(!a.state.mesh.live()[&s.id].limited);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_limit_reaches_a_remote_list_and_reconciles_after_reconnect() {
+    let (a, b) = (node("session-limit-host"), node("session-limit-viewer"));
+    link(&a, &b).await;
+    let target = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "codex", "default").unwrap();
+    let source = b.state.db.create_code_session(&b.dir.to_string_lossy(), None, "codex", "default").unwrap();
+    let _source_agent = b.state.code.attach_test_agent(&source.id);
+    until("synced session", 10, || b.state.db.get_code_session(&target.id).unwrap().is_some()).await;
+
+    let row = || {
+        let rows = list_agent_sessions(&b.state, &source.id).unwrap();
+        rows.as_array().unwrap().iter().find(|r| r["sessionId"] == target.id).unwrap().clone()
+    };
+    assert!(row()["usageLimit"].is_null());
+    let reset = code::plan_limits::now() + 3600;
+    emit(&a, &target.id, provider_limit_failure(Some(reset)));
+    until("remote reset time", 10, || row()["usageLimit"]["until"] == reset * 1000).await;
+
+    let local = row()["usageLimit"]["untilLocal"].as_str().unwrap().to_owned();
+    assert_eq!(chrono::DateTime::parse_from_rfc3339(&local).unwrap().timestamp(), reset);
+    assert!(row()["activity"].is_null());
+    assert!(row()["lastActivityAt"].is_null());
+    let events = a.events.lock().unwrap();
+    let limited = events.iter().find(|(_, p)| p["event"]["type"] == "limited").unwrap();
+    assert_eq!(limited.1["event"], json!({ "type": "limited", "limited": true, "until": reset * 1000 }));
+    drop(events);
+
+    let bn = b.state.mesh.node_id().to_owned();
+    b.state.mesh.stop();
+    until("viewer disconnected", 40, || !a.state.mesh.connected(&bn)).await;
+    emit(&a, &target.id, provider_limit_failure(Some(reset + 900)));
+    b.events.lock().unwrap().clear();
+    b.state.mesh.start();
+    until("reconciled reset time", 30, || row()["usageLimit"]["until"] == (reset + 900) * 1000).await;
+    // An open window is told to read the list again: the event it missed will not come.
+    until("window refresh", 10, || b.events.lock().unwrap().iter().any(|(n, _)| n == "code://live-changed")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_limit_report_is_display_only_and_contains_only_the_reset() {
+    let a = node("session-limit-display-only");
+    let session = |agent| a.state.db.create_code_session(&a.dir.to_string_lossy(), None, agent, "default").unwrap();
+    let (source, target) = (session("codex"), session("codex"));
+    let _source_agent = a.state.code.attach_test_agent(&source.id);
+    let mut target_agent = a.state.code.attach_test_agent(&target.id);
+    let reset = code::plan_limits::now() + 600;
+    // The target is mid-turn and marked quiet: announcing its limit is not a sign of life.
+    let (quiet, stall) = (Duration::from_secs(60), &a.state.code.stall);
+    let seen = std::time::Instant::now();
+    stall.touch_at(&target.id, seen, 42);
+    assert_eq!(stall.due(&[(target.id.clone(), false)], seen + quiet, quiet).len(), 1);
+    emit(&a, &target.id, provider_limit_failure(Some(reset)));
+    assert!(a.state.mesh.live()[&target.id].limited);
+    assert!(stall.is_stalled(&target.id));
+    assert_eq!(stall.last_activity_ms(&target.id), Some(42));
+    assert_eq!(a.state.db.get_code_session(&target.id).unwrap().unwrap().updated_at, target.updated_at);
+    let rows = list_agent_sessions(&a.state, &source.id).unwrap();
+    let report = &rows.as_array().unwrap().iter().find(|r| r["sessionId"] == target.id).unwrap()["usageLimit"];
+    assert_eq!(report.as_object().unwrap().len(), 2);
+    assert_eq!(report["until"], reset * 1000);
+    assert!(report["untilLocal"].is_string());
+    let (result, message) = tokio::join!(
+        code_prompt_local(&a.state, target.id.clone(), "Try again".into(), vec![], vec![], "user".into(), None, false),
+        take_agent_message(&mut target_agent)
+    );
+    assert!(matches!(result.unwrap(), code::acp::Delivery::Sent));
+    assert_eq!(message.text, "Try again");
+
+    emit(&a, &target.id, provider_limit_failure(None));
+    let live = a.state.mesh.live();
+    assert!(live[&target.id].limited && live[&target.id].limited_until.is_none());
+    emit(&a, &target.id, code::acp::CodeEvent::UserPrompt {
+        prompt_id: message.id,
+        text: message.text,
+        origin: message.origin,
+        attachments: message.attachments,
+        delivery: code::acp::Delivery::Sent,
+    });
+    assert!(!a.state.mesh.live()[&target.id].limited);
 }

@@ -875,6 +875,8 @@ export type CodeEvent =
   | { type: "approvalGaps"; gaps: string[] }
   | { type: "autoApproved"; toolCallId: string; description: string }
   | { type: "notice"; message: string }
+  /** Patchbay's own: the session's usage limit began, moved or ended. `until` is Unix ms, null when unknown. */
+  | { type: "limited"; limited: boolean; until: number | null }
   /** Patchbay's own: the turn has had nothing from the agent for the stall limit. Nothing was cancelled. */
   | { type: "stalled"; message: string; quietSecs: number }
   | { type: "update"; update: AcpUpdate }

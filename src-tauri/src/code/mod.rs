@@ -17,6 +17,7 @@ pub mod grok_plan;
 pub mod permissions;
 pub mod plan_limits;
 pub mod questions;
+pub(crate) mod session_limit;
 pub mod stall;
 pub mod titles;
 pub mod wire;

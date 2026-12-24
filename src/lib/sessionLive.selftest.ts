@@ -2,7 +2,7 @@
  * Checks for the sidebar row's status.
  * Run: node --experimental-strip-types src/lib/sessionLive.selftest.ts
  */
-import { liveNeedsYou, rowStatus, type CodeLive, type RowOwn } from "./sessionLive.ts";
+import { limitedLabel, liveNeedsYou, rowStatus, type CodeLive, type RowOwn } from "./sessionLive.ts";
 
 function assert(ok: boolean, what: string) {
   if (!ok) throw new Error(`sessionLive selftest failed: ${what}`);
@@ -61,5 +61,20 @@ assert(r.stalled, "a stalled turn");
 assert(liveNeedsYou(live({ permissions: ["p"] })), "needs you: permission");
 assert(!liveNeedsYou(live()), "needs you: nothing open");
 assert(!liveNeedsYou(undefined), "needs you: no report");
+
+const now = new Date(2026, 5, 1, 15, 0).getTime();
+const today = new Date(2026, 5, 1, 16, 40);
+const tomorrow = new Date(2026, 5, 2, 16, 40);
+const time = (d: Date) => d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+const day = tomorrow.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+const limited = live({ status: "exited", limited: true, limitedUntil: today.getTime() });
+assert(limitedLabel(limited, now) === `limited until ${time(today)}`, "stopped session with a reset today");
+assert(limitedLabel({ ...limited, limitedUntil: tomorrow.getTime() }, now) === `limited until ${day}, ${time(tomorrow)}`, "reset on another day");
+assert(limitedLabel({ ...limited, limitedUntil: null }, now) === "usage limited", "unknown reset");
+assert(limitedLabel(limited, today.getTime()) === null, "expired reset");
+assert(limitedLabel({ ...limited, questions: ["q"] }, now) === null, "question takes priority");
+assert(limitedLabel({ ...limited, permissions: ["p"] }, now) === null, "approval takes priority");
+assert(limitedLabel(limited, now, true) === null, "window attention takes priority");
+assert(limitedLabel(live(), now) === null, "older host has no limit");
 
 console.log("sessionLive selftest ok");

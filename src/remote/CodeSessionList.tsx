@@ -6,23 +6,13 @@ import { fmtShort } from "../lib/format";
 import { api, errorText, type CodeSession } from "../lib/ipc";
 import { promptRename, sessionActions } from "../lib/itemActions";
 import { loadStringList, saveStringList } from "../lib/manualOrder";
+import { limitedLabel, liveNeedsYou, type CodeLive } from "../lib/sessionLive";
 import { dirOf, folderLayoutKey, folderName, parentLabel } from "../lib/sessionView";
 import { memberName, memberOnline, useStore } from "../lib/store";
+import { useLimitClock } from "../lib/useLimitClock";
 
-/** What a gateway knows a Code session is doing. */
-export interface Live {
-  status: string;
-  busy: boolean;
-  permissions: string[];
-  /** Open agent questions; absent from older hosts. */
-  questions?: string[];
-  /** Mid-turn with nothing from the agent for the host's stall limit; absent from older hosts. */
-  stalled?: boolean;
-  last: number;
-}
-
-/** Waiting on the user: an approval or an agent question. */
-export const liveNeedsYou = (l?: Live) => (l?.permissions.length ?? 0) > 0 || (l?.questions?.length ?? 0) > 0;
+export type Live = CodeLive;
+export { liveNeedsYou };
 
 const PROJECT_COLLAPSED_KEY = "patchbay.remote.codeProjectCollapsed";
 const HOST_COLLAPSED_KEY = "patchbay.remote.codeHostCollapsed";
@@ -165,8 +155,11 @@ export function CodeSessionList({
     }
   };
 
+  const limitNow = useLimitClock(live);
   const row = (s: CodeSession, indent: boolean) => {
     const l = live[s.id];
+    const online = isOnline(hostOf(s));
+    const label = s.archivedAt == null ? limitedLabel(l, limitNow) : null;
     return (
       <Row
         key={s.id}
@@ -175,7 +168,8 @@ export function CodeSessionList({
         indent={indent}
         here={s.id === activeId}
         leading={s.pinned ? <StarIcon size={13} /> : null}
-        trailing={<SessionState live={l} online={isOnline(hostOf(s))} />}
+        detail={label}
+        trailing={(!label || !online || l?.busy) && <SessionState live={l} online={online} />}
         onClick={() => openSession(s)}
         onHold={() =>
           setMenu({
@@ -369,6 +363,7 @@ function SessionState({ live, online }: { live?: Live; online: boolean }) {
 function Row({
   title,
   sub,
+  detail,
   indent,
   here,
   leading,
@@ -378,6 +373,7 @@ function Row({
 }: {
   title: string;
   sub?: string;
+  detail?: string | null;
   indent?: boolean;
   here?: boolean;
   leading?: ReactNode;
@@ -398,6 +394,7 @@ function Row({
       {leading && <span className="shrink-0 text-accent-ink">{leading}</span>}
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="truncate text-[15px]">{title}</span>
+        {detail && <span className="text-[12.5px] text-muted">{detail}</span>}
         {sub && <span className="truncate text-[12.5px] text-faint">{sub}</span>}
       </span>
       {trailing && <span className="shrink-0">{trailing}</span>}
