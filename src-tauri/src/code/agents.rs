@@ -304,6 +304,7 @@ impl ApprovalSetup {
                 hide_modes: &["acceptEdits", "auto", "bypassPermissions", "dontAsk"],
                 gaps: &[
                     "Rules in your own Claude Code settings (permissions.allow) run without asking.",
+                    "This project's own Claude Code settings and subagent files can also let things run without asking.",
                 ],
                 ..Self::default()
             },
@@ -1650,9 +1651,15 @@ fn session_meta(kind: AgentKind, rules: &str) -> Value {
         // The Claude Agent SDK streams signature-only thinking by default, so thought
         // chunks arrive with empty text and the ACP adapter drops them. Asking for
         // summarized display makes live `agent_thought_chunk` text reach the UI.
+        // Remote Control starts only when the user asks for it, whatever the settings files say, and
+        // the adapter doesn't offer its bypass mode, which Patchbay's approval mode replaces.
         meta.insert(
             "claudeCode".into(),
-            json!({ "options": { "thinking": { "type": "adaptive", "display": "summarized" } } }),
+            json!({ "options": {
+                "thinking": { "type": "adaptive", "display": "summarized" },
+                "settings": { "remoteControlAtStartup": false },
+                "allowDangerouslySkipPermissions": false,
+            } }),
         );
     }
     Value::Object(meta)
@@ -1987,6 +1994,27 @@ mod tests {
             session_meta(AgentKind::ClaudeCode, "  ")["claudeCode"]["options"]["thinking"],
             json!({ "type": "adaptive", "display": "summarized" })
         );
+    }
+
+    /// The launch meta goes with `session/new` and `session/load` alike (`acp::open_session`).
+    #[test]
+    fn claude_launches_without_remote_control_or_bypass_in_every_approval_mode() {
+        let dir = crate::test_support::TestDir::new("pb", "ag-claude-meta");
+        std::fs::create_dir_all(&*dir).unwrap();
+        let db = std::sync::Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
+        let mut prefs = crate::prefs::Preferences::default();
+        prefs.agent_paths.insert("claude-code".into(), std::env::current_exe().unwrap().to_string_lossy().into_owned());
+        crate::prefs::save(&db, &prefs).unwrap();
+        for mode in ["default", "auto", "always-approve"] {
+            let id = db.create_code_session(&dir.to_string_lossy(), None, "claude-code", mode).unwrap().id;
+            let session = db.get_code_session(&id).unwrap().unwrap();
+            assert_eq!(session.permission_mode, mode);
+            let meta = prepare(&db, &dir, &session).unwrap().session_meta;
+            let options = &meta["claudeCode"]["options"];
+            assert_eq!(options["settings"], json!({ "remoteControlAtStartup": false }), "{mode}");
+            assert_eq!(options["allowDangerouslySkipPermissions"], json!(false), "{mode}");
+            assert_eq!(options["thinking"]["display"], json!("summarized"), "{mode}");
+        }
     }
 
     #[cfg(test)]
