@@ -11572,6 +11572,83 @@ async fn session_limit_reaches_a_remote_list_and_reconciles_after_reconnect() {
     until("window refresh", 10, || b.events.lock().unwrap().iter().any(|(n, _)| n == "code://live-changed")).await;
 }
 
+/// Whether `n`'s session list shows the session as limited.
+fn shown_limited(n: &Node, id: &str) -> bool {
+    let s = n.state.db.get_code_session(id).unwrap().unwrap();
+    gateway::live_map(&n.state, std::slice::from_ref(&s)).get(id).is_some_and(|l| l.limited)
+}
+
+/// The old host's limit does not come along, and the old host sends nothing more about the session:
+/// the new host's first word on it has to clear the label everywhere else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_limit_clears_on_the_old_host_after_a_move() {
+    let (a, b) = (node("session-limit-move-from"), node("session-limit-move-to"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let s = a.state.db.create_code_session(&proj.to_string_lossy(), None, "grok", "default").unwrap();
+    until("session reaches B", 10, || b.state.db.get_code_session(&s.id).unwrap().is_some()).await;
+    emit(&a, &s.id, provider_limit_failure(None));
+    assert!(shown_limited(&a, &s.id));
+    until("B shows the limit", 10, || shown_limited(&b, &s.id)).await;
+
+    import_local(&b.state, &s.id, &b.dir.join("proj").to_string_lossy()).await.unwrap();
+    until("A sees the new host", 10, || host_of(&a, &s.id).as_deref() == Some(bn.as_str())).await;
+    assert!(!shown_limited(&b, &s.id));
+    until("A drops the old limit", 10, || !shown_limited(&a, &s.id)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_limit_clears_after_a_take_over() {
+    let (a, b) = (node("session-limit-gone-host"), node("session-limit-taker"));
+    link(&a, &b).await;
+    let (an, bn) = (a.state.mesh.node_id().to_owned(), b.state.mesh.node_id().to_owned());
+    let s = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "grok", "default").unwrap();
+    until("session reaches B", 10, || b.state.db.get_code_session(&s.id).unwrap().is_some()).await;
+    emit(&a, &s.id, provider_limit_failure(None));
+    until("B shows the limit", 10, || shown_limited(&b, &s.id)).await;
+
+    a.state.mesh.stop();
+    until("B notices A is gone", 40, || !b.state.mesh.connected(&an)).await;
+    take_over_local(&b.state, &s.id, &b.dir.to_string_lossy()).await.unwrap();
+    // What B passes on to its own windows and phones, not what it works out for its own list.
+    assert!(!b.state.mesh.live()[&s.id].limited);
+
+    a.state.mesh.start();
+    until("A learns it lost the session", 30, || host_of(&a, &s.id).as_deref() == Some(bn.as_str())).await;
+    until("A drops the old limit", 10, || !shown_limited(&a, &s.id)).await;
+}
+
+/// A limit belongs to the model that hit it: a switch announces that it is gone, whether the session's
+/// agent runs or not. `mesh.live()` holds only what was announced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_limit_clears_when_a_stopped_session_switches_model() {
+    let a = node("session-limit-switch-stopped");
+    catalog(&a, &["old", "new"]);
+    let id = session_on(&a, "old", 1, None);
+    emit(&a, &id, provider_limit_failure(None));
+    assert!(a.state.mesh.live()[&id].limited);
+    code_set_model_local(&a.state, &id, "pb-new".into()).await.unwrap();
+    assert_eq!(model_of(&a, &id), "new");
+    assert!(!a.state.mesh.live()[&id].limited);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_limit_clears_when_a_running_session_switches_model() {
+    let a = node("session-limit-switch-running");
+    catalog(&a, &["old", "new"]);
+    let id = session_on(&a, "old", 1, None);
+    let mut rx = a.state.code.attach_test_agent(&id);
+    emit(&a, &id, provider_limit_failure(None));
+    assert!(a.state.mesh.live()[&id].limited);
+    let (switched, asked) = tokio::join!(code_set_model_local(&a.state, &id, "pb-new".into()), answer_switch(&mut rx, Ok(())));
+    switched.unwrap();
+    assert_eq!(asked, "pb-new");
+    assert_eq!(model_of(&a, &id), "new");
+    assert!(!a.state.mesh.live()[&id].limited);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_limit_report_is_display_only_and_contains_only_the_reset() {
     let a = node("session-limit-display-only");

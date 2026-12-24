@@ -2785,19 +2785,37 @@ fn announce_limits(state: &AppState) {
         if announced.get(id).copied() == limit {
             continue;
         }
-        if let Some(limit) = limit {
-            announced.insert(id.to_owned(), limit);
-        } else {
-            announced.remove(id);
-        }
-        on_code_event(state, code::acp::Envelope {
-            code_session_id: id.to_owned(),
-            event: code::acp::CodeEvent::Limited {
-                limited: limit.is_some(),
-                until: limit.and_then(code::session_limit::SessionLimit::until_ms),
-            },
-        });
+        publish_limit(state, &mut announced, id, limit);
     }
+}
+
+/// Announce a session this computer just took over, even when it has no limit: the other computers
+/// still show what its old host said last.
+fn announce_limit_after_takeover(state: &AppState, id: &str) {
+    let mut announced = state.announced_limits.lock().unwrap();
+    let Ok(Some(session)) = state.db.get_code_session(id) else { return };
+    let limit = session_limit(state, &prefs::load(&state.db), &session, code::plan_limits::now());
+    publish_limit(state, &mut announced, id, limit);
+}
+
+fn publish_limit(
+    state: &AppState,
+    announced: &mut std::collections::BTreeMap<String, code::session_limit::SessionLimit>,
+    id: &str,
+    limit: Option<code::session_limit::SessionLimit>,
+) {
+    if let Some(limit) = limit {
+        announced.insert(id.to_owned(), limit);
+    } else {
+        announced.remove(id);
+    }
+    on_code_event(state, code::acp::Envelope {
+        code_session_id: id.to_owned(),
+        event: code::acp::CodeEvent::Limited {
+            limited: limit.is_some(),
+            until: limit.and_then(code::session_limit::SessionLimit::until_ms),
+        },
+    });
 }
 
 /// What a usage-limit message calls an account: the Claude login providers that run on it,
@@ -5425,6 +5443,7 @@ fn finish_takeover(state: &AppState, s: &CodeSession, cwd: &str, agent_restored:
     }
     let acp = if agent_restored { s.acp_session_id.as_deref() } else { None };
     state.db.set_code_session_host(&s.id, state.mesh.node_id(), cwd, acp)?;
+    announce_limit_after_takeover(state, &s.id);
     Ok(())
 }
 
