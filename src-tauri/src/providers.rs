@@ -312,6 +312,16 @@ pub fn normalize_base_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_owned()
 }
 
+/// Whether `base_url` is OpenCode Go. OpenCode Go requires a stable per-conversation
+/// `x-opencode-session`; OpenCode Models (the plain `/inference/openai/v1` endpoint) does not.
+/// Match the parsed URL, not the provider name or preset, and do not match `/inference/gopher`.
+fn is_opencode_go_url(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url) else { return false };
+    url.scheme() == "https"
+        && url.host_str() == Some("opencode.ai")
+        && (url.path() == "/inference/go" || url.path().starts_with("/inference/go/"))
+}
+
 // Shared with configuration Debug: keep one URL redactor for all diagnostics.
 pub use patchbay_llm::url_for_errors;
 
@@ -798,6 +808,12 @@ fn llm_config_any(r: &Resolved) -> Result<patchbay_llm::Config> {
             ("x-goog-api-client".into(), "google-cloud-sdk vscode_cloudshelleditor/0.1".into()),
             ("client-metadata".into(), r#"{"ideType":"ANTIGRAVITY","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}"#.into()),
         ]);
+    }
+    // OpenCode Go requires a stable per-conversation session id in `x-opencode-session`,
+    // even for requests that have no cache key of their own.
+    if is_opencode_go_url(&cfg.base_url) {
+        cfg.session_headers.push("x-opencode-session".into());
+        cfg.fallback_session_id = true;
     }
     // The user's own headers come after Patchbay's, so an `api-key` for Azure sits beside the bearer.
     cfg.extra_headers.extend(r.extras.headers.iter().cloned());
@@ -1359,6 +1375,63 @@ mod tests {
         plain.auth = Auth::Key;
         let cfg = llm_config(&plain).unwrap();
         assert!(cfg.extra_headers.is_empty() && cfg.session_headers.is_empty() && cfg.request_id_header.is_none());
+    }
+
+    #[test]
+    fn opencode_go_gets_the_session_header_and_other_urls_do_not() {
+        use super::*;
+        let resolved = |base_url: &str| Resolved {
+            provider: Provider {
+                id: "p".into(),
+                name: "Whatever".into(),
+                kind: ProviderKind::OpenaiChat,
+                base_url: base_url.into(),
+                has_key: true,
+                auth_mode: AuthMode::ApiKey,
+                claude_config_dir: None,
+                grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
+            },
+            model: Model {
+                params_error: None,
+                id: "m".into(),
+                provider_id: "p".into(),
+                model_id: "subq-savant-1.4-free".into(),
+                display_name: "m".into(),
+                vision: false,
+                context_window: None,
+                params: Default::default(),
+            },
+            key: Some("k".into()),
+            extras: Extras::default(),
+            auth: Auth::Key,
+            server_max_concurrent: None, grok_user: None,
+            antigravity: None,
+        };
+        for base in [
+            "https://opencode.ai/inference/go",
+            "https://opencode.ai/inference/go/",
+            "https://opencode.ai/inference/go/openai/v1",
+        ] {
+            let cfg = llm_config(&resolved(base)).unwrap();
+            assert_eq!(cfg.session_headers, vec!["x-opencode-session".to_owned()], "{base}");
+            assert!(cfg.fallback_session_id, "{base}");
+        }
+        for base in [
+            "https://opencode.ai/inference/openai/v1",
+            "https://opencode.ai/inference/gopher/openai/v1",
+            "http://opencode.ai/inference/go/openai/v1",
+            "https://opencode.ai.evil.example/inference/go/openai/v1",
+            "https://evil.example/inference/go/openai/v1",
+        ] {
+            let cfg = llm_config(&resolved(base)).unwrap();
+            assert!(cfg.session_headers.is_empty(), "{base}: {:?}", cfg.session_headers);
+            assert!(!cfg.fallback_session_id, "{base}");
+        }
+        // Matching is by URL, not by provider name.
+        let mut named = resolved("https://example.test/v1");
+        named.provider.name = "OpenCode Go".into();
+        let cfg = llm_config(&named).unwrap();
+        assert!(cfg.session_headers.is_empty() && !cfg.fallback_session_id);
     }
 
     #[test]
