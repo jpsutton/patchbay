@@ -11,6 +11,8 @@ use super::*;
 use crate::mesh::keys::MemKeyStore;
 use crate::mesh::members;
 
+mod usage_limits;
+
 const PASS: &str = "correct horse battery";
 
 /// How long the phone is given to report B as its gateway before the test calls it a
