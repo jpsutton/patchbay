@@ -2356,6 +2356,132 @@ mod tests {
         (result, seen)
     }
 
+    struct ScriptedSubagentHost {
+        model: MockOverflowHost,
+        data_dir: std::path::PathBuf,
+        image_budget_bytes: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::host::Host for ScriptedSubagentHost {
+        fn models(&self) -> Vec<crate::host::ModelInfo> {
+            crate::host::Host::models(&self.model)
+        }
+
+        fn settings(&self) -> crate::host::Settings {
+            crate::host::Settings {
+                limits: crate::host::Limits {
+                    image_budget_bytes: self.image_budget_bytes,
+                    subagent_max_steps: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }
+
+        async fn model_client(&self, model_id: &str) -> Result<crate::host::ModelClient, String> {
+            crate::host::Host::model_client(&self.model, model_id).await
+        }
+
+        fn data_dir(&self) -> std::path::PathBuf {
+            self.data_dir.clone()
+        }
+    }
+
+    async fn run_scripted_subagent(
+        script: Vec<Option<u16>>,
+        budget: usize,
+        history: Vec<Message>,
+    ) -> (Result<String, String>, Vec<String>, Vec<Message>) {
+        use crate::subagent::{self, Kind, Status, SubAgent};
+        let (port, bodies, server) = serve_script(script).await;
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (peer, _incoming) = crate::rpc::connect(a, b);
+        let cwd = crate::test_dir::TestDir::new("scripted-subagent");
+        let host = Arc::new(ScriptedSubagentHost {
+            model: MockOverflowHost { base_url: format!("http://127.0.0.1:{port}/v1"), window: None, max_steps: None },
+            data_dir: cwd.to_path_buf(),
+            image_budget_bytes: budget,
+        });
+        let parent = Session::new("parent".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
+        let child = parent.child(cwd.to_path_buf(), "agent_1:".into(), history, Mode::Default).await;
+        let agent = Arc::new(SubAgent {
+            id: "agent_1".into(),
+            name: None,
+            kind: Kind::General,
+            description: "Inspect the attachments".into(),
+            child,
+            system: Vec::new(),
+            registry: Registry::builtin(false, false),
+            cache_key: None,
+            status: std::sync::Mutex::new(Status::Running),
+            inbox: Default::default(),
+            cancel: Default::default(),
+            worktree: Default::default(),
+            background: Default::default(),
+            run: Default::default(),
+        });
+        let result = subagent::run(&parent, &agent, &CancellationToken::new()).await;
+        server.abort();
+        let seen = bodies.lock().unwrap().clone();
+        let history = agent.child.state.lock().await.messages.clone();
+        (result, seen, history)
+    }
+
+    fn subagent_test_image(data: &str) -> Part {
+        Part::Image { mime: "image/png".into(), data: data.into() }
+    }
+
+    #[tokio::test]
+    async fn subagent_evicts_oldest_image_over_budget() {
+        let history = vec![
+            Message::with_parts(patchbay_llm::Role::User, vec![subagent_test_image("QUJD")]),
+            Message::assistant("Show me the next image."),
+            Message::with_parts(patchbay_llm::Role::User, vec![subagent_test_image("REVG")]),
+        ];
+        let (_, bodies, _) = run_scripted_subagent(vec![None], 4, history).await;
+        assert_eq!(bodies.len(), 1);
+        assert!(!bodies[0].contains("QUJD"), "oldest image was sent");
+        assert!(bodies[0].contains("REVG"), "newest image was omitted");
+    }
+
+    #[tokio::test]
+    async fn subagent_413_retries_without_media_on_its_last_step() {
+        use patchbay_llm::Role::{Assistant, User};
+        let signed = Part::Reasoning { text: "stale thought".into(), signature: Some("stale-signature".into()), opaque: None };
+        let doc = Part::Document { mime: "application/pdf".into(), name: "sample.pdf".into(), data: "UERG".into() };
+        let history = vec![
+            Message::with_parts(User, vec![subagent_test_image("QUJD"), doc]),
+            Message::with_parts(Assistant, vec![signed]),
+            Message::user("Report what you found."),
+        ];
+        let (result, bodies, history) = run_scripted_subagent(vec![Some(413), None], 0, history).await;
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].contains("QUJD"));
+        assert!(!bodies[1].contains("QUJD") && bodies[1].contains("[image omitted: request too large]"));
+        assert!(bodies[1].contains("[document sample.pdf omitted: request too large]"));
+        assert_eq!(result.unwrap(), "summary of earlier work");
+        assert!(history.iter().all(|message| !message.parts.is_empty()));
+        assert!(!history.iter().flat_map(|message| &message.parts).any(|part| matches!(part, Part::Reasoning { .. })));
+    }
+
+    #[tokio::test]
+    async fn subagent_413_without_media_returns_original_error() {
+        let (result, bodies, _) = run_scripted_subagent(vec![Some(413), None], 0, vec![Message::user("Report.")]).await;
+        assert_eq!(bodies.len(), 1);
+        let err = result.unwrap_err();
+        assert!(err.contains("HTTP 413"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn subagent_413_twice_returns_retry_error() {
+        let history = vec![Message::with_parts(patchbay_llm::Role::User, vec![subagent_test_image("QUJD")])];
+        let (result, bodies, _) = run_scripted_subagent(vec![Some(413), Some(413), None], 0, history).await;
+        assert_eq!(bodies.len(), 2);
+        let err = result.unwrap_err();
+        assert!(err.contains("HTTP 413"), "{err}");
+    }
+
     #[tokio::test]
     async fn bare_413_compacts_and_retries_once() {
         let (r, bodies) = run_scripted_turn(vec![Some(413), None, None], "bare-413").await;
