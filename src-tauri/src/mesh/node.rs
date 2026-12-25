@@ -130,6 +130,8 @@ struct Inner {
 #[derive(Default)]
 struct State {
     sessions: HashMap<String, Sess>,
+    /// The id of the last session inserted per node, kept after it ends (see [`Inner::may_drain`]).
+    latest_session: HashMap<String, u64>,
     pending: HashMap<String, Pending>,
     /// Join requests waiting on other members (joiner -> request). Any member may decide them.
     foreign: HashMap<String, JoinRequest>,
@@ -154,6 +156,15 @@ struct State {
     /// Answer a Ping with a Pong for another one (`Some(true)`) or not at all (`Some(false)`) (tests).
     #[cfg(test)]
     bad_pongs: Option<bool>,
+    /// Holds the next batch this node applies, then fails it (tests): `(reached, release)`.
+    #[cfg(test)]
+    fail_apply: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    /// Send the next sync batch as a message no node can read (tests).
+    #[cfg(test)]
+    garble_batch: bool,
+    /// Holds a session that just read such a message in its loop, before it ends (tests): `(reached, release)`.
+    #[cfg(test)]
+    unreadable_hold: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     /// Serve `folders` devices a connection (tests only: until the minting command exists the
     /// gateway refuses them, and this lets a test exercise what they are sent).
     #[cfg(test)]
@@ -928,6 +939,28 @@ impl Mesh {
     #[cfg(test)]
     pub(crate) fn break_pongs_for_test(&self, wrong: bool) {
         self.0.st.lock().unwrap().bad_pongs = Some(wrong);
+    }
+
+    /// Hold the next batch this node applies until `release`, then fail it (tests).
+    #[cfg(test)]
+    pub(crate) fn fail_next_apply_for_test(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let pair = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        self.0.st.lock().unwrap().fail_apply = Some(pair.clone());
+        pair
+    }
+
+    /// Send the next sync batch as a message no node can read (tests).
+    #[cfg(test)]
+    pub(crate) fn garble_next_batch_for_test(&self) {
+        self.0.st.lock().unwrap().garble_batch = true;
+    }
+
+    /// Hold the next session that reads an unreadable message in its loop, before it ends (tests).
+    #[cfg(test)]
+    pub(crate) fn hold_at_unreadable_for_test(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let pair = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        self.0.st.lock().unwrap().unreadable_hold = Some(pair.clone());
+        pair
     }
 
     /// Treat `node` as a computer that predates the observer role (tests).
@@ -2620,6 +2653,7 @@ impl Inner {
             ) {
                 old.kill.cancel();
             }
+            st.latest_session.insert(node.clone(), id);
             for s in st.streams.values_mut().filter(|s| s.streamer == node) {
                 s.lost_at = None;
             }
@@ -2652,6 +2686,10 @@ impl Inner {
         // The events missed while the link was down may have changed what the session list
         // shows for its sessions: take that from the host, as it knows best.
         tokio::spawn(self.clone().reconcile_live(node.clone()));
+
+        // A batch was not applied, or a message could not be read (it may have been one): no later batch of this link
+        // may be applied, since its `upto` would count the missing one as received.
+        let mut missed = false;
 
         // Everything from here on runs inside `res`, so a failure anywhere (the peer dropping the
         // link mid-greeting, say) still reaches the cleanup below. Returning early would leave a
@@ -2725,7 +2763,15 @@ impl Inner {
                         unanswered = None;
                     }
                     m = recv_timed(&mut sec, &mut link) => {
-                        let Some((m, waited)) = m? else { return Ok(()) };
+                        #[cfg(test)]
+                        if m.is_err() {
+                            let hold = self.st.lock().unwrap().unreadable_hold.take();
+                            if let Some((reached, release)) = hold {
+                                reached.notify_one();
+                                release.notified().await;
+                            }
+                        }
+                        let Some((m, waited)) = m.inspect_err(|_| missed = true)? else { return Ok(()) };
                         last_seen = Instant::now();
                         if waited > SLOW_WAIT {
                             self.warn_slow("wait", m.kind(), waited, link.rx.len());
@@ -2740,7 +2786,7 @@ impl Inner {
                                     sync::merge(pv, &upto);
                                 }
                                 let t0 = Instant::now();
-                                self.clone().apply_ops(ops, upto).await?;
+                                self.clone().apply_ops(ops, upto).await.inspect_err(|_| missed = true)?;
                                 if t0.elapsed() > SLOW_BATCH {
                                     self.warn_slow("apply", "sync_ops", t0.elapsed(), link.rx.len());
                                 }
@@ -2825,16 +2871,36 @@ impl Inner {
         }
         // The peer closed the link while this computer was still busy, so a send failed before everything received
         // was read. Its last changes still count (that it left the mesh, say); its calls don't: they were
-        // reported as failed.
-        if link.tx.is_closed() && !kill.is_cancelled() {
+        // reported as failed. Asked again before every batch, as each can take a while: `kill` also ends with this
+        // node's own run (`stop`, `leave`).
+        if link.tx.is_closed() && !missed {
+            let noise_pub = hex::encode(sec.remote_static);
             while let Ok((_, frame)) = link.rx.try_recv() {
                 let Ok(whole) = sec.open(&frame) else { break };
-                if let Some(Msg::SyncOps { ops, upto }) = whole.and_then(|w| serde_json::from_slice(&w).ok()) {
+                let Some(whole) = whole else { continue };
+                // Not readable: the loop above ends there too (see `missed`).
+                let Ok(m) = serde_json::from_slice::<Msg>(&whole) else { break };
+                if let Msg::SyncOps { ops, upto } = m {
+                    if kill.is_cancelled() || !self.may_drain(&node, id, &noise_pub) {
+                        break;
+                    }
                     self.clone().apply_ops(ops, upto).await?;
                 }
             }
         }
         res
+    }
+
+    /// Whether the ended session `id` may apply another batch it had received from `node`: no newer session with it
+    /// was opened since (that one's SyncVv asks for what is missing, even if it has ended too), and it is still
+    /// the member that connected, as its Hello was checked. A database error counts as no.
+    fn may_drain(&self, node: &str, id: u64, noise_pub: &str) -> bool {
+        if self.st.lock().unwrap().latest_session.get(node) != Some(&id) {
+            return false;
+        }
+        let Some(mesh_id) = self.mesh_id() else { return false };
+        let known = members::get(&self.db, node).ok().flatten();
+        known.is_some_and(|m| m.mesh_id == mesh_id && !m.is_phone() && !m.is_removed() && m.noise_pub == noise_pub)
     }
 
     /// Send a peer the next batch of changes it lacks. `Some(more)`: one went out, and whether changes were left
@@ -2877,6 +2943,13 @@ impl Inner {
             sync::merge(peer_vv, &batch.upto);
             let more = batch.more;
             if !batch.upto.is_empty() {
+                #[cfg(test)]
+                if std::mem::take(&mut self.st.lock().unwrap().garble_batch) {
+                    for f in sec.seal(br#"{"type":"sync_ops","ops":0}"#)? {
+                        link.tx.send((Instant::now(), f)).map_err(|_| anyhow!("connection closed"))?;
+                    }
+                    return Ok(Some(more));
+                }
                 send(sec, link, &Msg::SyncOps { ops: batch.ops, upto: batch.upto })?;
                 return Ok(Some(more));
             }
@@ -2906,6 +2979,15 @@ impl Inner {
     }
 
     async fn apply_ops(self: Arc<Self>, ops: Vec<Op>, upto: VersionVector) -> Result<()> {
+        #[cfg(test)]
+        {
+            let fail = self.st.lock().unwrap().fail_apply.take();
+            if let Some((reached, release)) = fail {
+                reached.notify_one();
+                release.notified().await;
+                bail!("this batch fails (test)");
+            }
+        }
         // A peer's provider delete must end this computer's ChatGPT sign-in (A4): the local registration is
         // captured before the row is deleted (it is local-only, so the synced ops never carry it).
         let chatgpt_deletes = Self::chatgpt_deletes_to_sign_out(&self.db, &ops);
