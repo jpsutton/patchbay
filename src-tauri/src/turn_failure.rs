@@ -7,8 +7,8 @@
 //! and the router (`lib.rs`) turns an `error` end into a `turn_failure_notice` for each origin
 //! sender. Neither of them infers a failure on its own.
 //!
-//! Message text is held in memory only, so the one bounded re-wake can replay it. It is never
-//! logged and never put in a notice.
+//! Message text is kept in memory only while its turn runs, so a message whose turn ended on a usage limit
+//! can be held for the reset (`usage_reset.rs`). It is never logged and never put in a notice.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
@@ -19,6 +19,7 @@ use crate::code::acp::{CodeEvent, Delivery, is_agent_message_origin};
 /// nothing back (loop guard): this is the one place that knows what a notice looks like.
 pub const NOTICE_TAG: &str = "turn_failure_notice";
 const DROPPED_NOTICE_PREFIX: &str = "Patchbay dropped your queued message";
+const HELD_DROPPED_PREFIX: &str = "Patchbay dropped your held message";
 /// `send_agent_message` wraps every peer message it delivers: a sender header line, a blank
 /// line, the body, and a reply footer. The tag therefore never sits at the start of the text
 /// the agent receives — see [`peer_body`], which mirrors `agentMessageBody` in
@@ -45,7 +46,21 @@ fn peer_body(text: &str) -> &str {
 /// is authoritative; this is the second line of defence for text that arrives unwrapped.
 pub fn is_notice_text(text: &str) -> bool {
     let t = peer_body(text.trim_start()).trim_start();
-    t.starts_with(NOTICE_TAG) || t.starts_with(DROPPED_NOTICE_PREFIX)
+    t.starts_with(NOTICE_TAG) || t.starts_with(DROPPED_NOTICE_PREFIX) || t.starts_with(HELD_DROPPED_PREFIX)
+}
+
+/// The body of a peer message exactly as it was sent, to send it again; `None` when `text` is not one.
+/// The last footer is ours: the body may quote one. A team seat's prompt has a line in front.
+pub fn sent_peer_body(text: &str) -> Option<&str> {
+    let text = text.strip_prefix(crate::teams::allow::AGENT_ORIGIN_TEAM_PREFIX).unwrap_or(text);
+    let (_, rest) = text.strip_prefix(PEER_HEADER)?.split_once("\n\n")?;
+    Some(&rest[..rest.rfind(REPLY_FOOTER)?])
+}
+
+/// What a sender is told when messages held for `target_id` end undelivered.
+pub fn held_dropped_text(ids: &[&str], title: &str, target_id: &str, reason: &str) -> String {
+    let (s, it) = if ids.len() == 1 { ("", "It") } else { ("s", "They") };
+    format!("{HELD_DROPPED_PREFIX}{s} {} to session '{title}' ({target_id}): {reason}. {it} will not be delivered.", ids.join(", "))
 }
 
 /// A peer message that was part of a turn.
@@ -54,7 +69,7 @@ pub struct TurnMessage {
     pub id: String,
     /// `agent:<node>:<session>`.
     pub origin: String,
-    /// Kept for the bounded re-wake only (memory, never logged).
+    /// Kept only to hold the message again after a usage limit (memory, never logged).
     pub text: String,
 }
 
@@ -295,11 +310,10 @@ impl PairRates {
     }
 }
 
-/// What the router has already done, so a message gets one notice and one re-wake at most.
+/// What the router has already done, so a message gets one notice of each kind at most.
 #[derive(Default)]
 pub struct NoticeBook {
     noticed: Mutex<HashSet<String>>,
-    rewoken: Mutex<HashSet<String>>,
     /// Prompt ids this node sent AS a notice. The text a failing turn carries is the wrapped
     /// peer message, so the id is the only reliable way to know the message that started the
     /// turn was itself one of our notices (pb-20261205: without it two sessions whose turns
@@ -333,23 +347,12 @@ impl NoticeBook {
     pub fn admit_notice(&self, failing: &str, sender: &str, now: u64) -> Admit {
         self.rates.lock().unwrap().admit(failing, sender, now)
     }
-
-    /// True the first time for this message AND this text to this session: one re-wake at most. The
-    /// re-delivery is a new message to the same session with the same text, so it is never re-woken.
-    pub fn first_rewake(&self, message_id: &str, session: &str, text: &str) -> bool {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (session, text).hash(&mut h);
-        let mut r = self.rewoken.lock().unwrap();
-        let (a, b) = (r.insert(message_id.to_owned()), r.insert(format!("{session}:{:x}", h.finish())));
-        a && b
-    }
 }
 
-/// A usage or rate limit: the one class a re-wake may replay, and only for a turn that made no
-/// tool call (replaying one that did could repeat its side effects).
+/// A usage or rate limit, the provider's or Patchbay's own stop (`usage_limit_stop`): the one class of
+/// failure after which a message is sent again.
 pub fn is_limit_kind(kind: &str) -> bool {
-    kind == "usage_limit_exceeded" || kind.contains("rate_limit")
+    matches!(kind, "usage_limit_exceeded" | "usage_limit_stop") || kind.contains("rate_limit")
 }
 
 /// Whether an error code is in the reserved range that holds JSON-RPC's and ACP's own codes. Any other
@@ -361,10 +364,10 @@ pub fn is_reserved_rpc_code(code: i32) -> bool {
 /// A failure kind as the log may show it. A kind can be an adapter's own word, so only the ones known
 /// here are written; `unlisted` stands for any other.
 pub fn logged_kind(kind: &str) -> &str {
-    const KNOWN: [&str; 35] = [
+    const KNOWN: [&str; 38] = [
         // Patchbay and its own agent.
         "adapter_crash", "auth", "auth_required", "bad_request", "billing", "forbidden", "mode_changed", "model_unavailable",
-        "overloaded", "rate_limit", "refusal", "session_lost",
+        "overloaded", "rate_limit", "refusal", "send_now", "session_lost", "shutdown", "usage_limit_stop",
         // Claude Code.
         "authentication_failed", "billing_error", "invalid_request", "max_output_tokens", "model_not_found", "oauth_org_not_allowed",
         "server_error", "unknown",
@@ -380,7 +383,7 @@ pub fn logged_kind(kind: &str) -> &str {
     if rpc_code || KNOWN.contains(&kind) { kind } else { "unlisted" }
 }
 
-/// Whether a failed turn may get the one re-wake: a limit, and no tool call before it failed (a
+/// Whether the messages of a failed turn may be sent again: a limit, and no tool call before it failed (a
 /// replay of a turn that acted could repeat its side effects).
 pub fn may_rewake(failure: &Failure, tool_calls: u32) -> bool {
     is_limit_kind(&failure.kind) && tool_calls == 0
@@ -388,9 +391,11 @@ pub fn may_rewake(failure: &Failure, tool_calls: u32) -> bool {
 
 /// The notice a sender gets. Built from structured fields ONLY: error kind, reset time and the
 /// recipient's id and title. Never error text, an account, an org or a plan (privacy matrix).
+/// `rewake_at`: the message is held again until then.
 pub fn notice_json(message_id: &str, target_id: &str, title: &str, failure: &Failure, rewake_at: Option<u64>) -> serde_json::Value {
     let tail = match (rewake_at, failure.resets_at) {
-        (Some(_), _) => "Patchbay will send it once more after the reset (that is lost if Patchbay quits first). Nothing else is retried.",
+        (Some(_), _) => "Patchbay holds it and will deliver it again after the reset. Do not resend it.",
+        (None, Some(_)) if is_limit_kind(&failure.kind) => "Patchbay will not retry it. A new message you send now is held until the reset; decide whether to do that, log it or reroute.",
         (None, Some(_)) => "Patchbay will not retry it; decide whether to wait until the reset, log it or reroute.",
         (None, None) => "No reset time was given and Patchbay will not retry it; decide whether to wait, log it or reroute.",
     };
@@ -479,7 +484,7 @@ mod tests {
     /// Only kinds known here and the codes JSON-RPC reserves, as Patchbay writes them, reach the log.
     #[test]
     fn a_logged_kind_is_a_known_word_or_a_reserved_code() {
-        for kind in ["rate_limit", "refusal", "adapter_crash", "rpc_-32000", "rpc_-32603", "rpc_-32999"] {
+        for kind in ["rate_limit", "refusal", "adapter_crash", "usage_limit_stop", "send_now", "shutdown", "rpc_-32000", "rpc_-32603", "rpc_-32999"] {
             assert_eq!(logged_kind(kind), kind);
         }
         for kind in ["rpc_1234567890", "rpc_-1234567890", "rpc_0", "rpc_-31999", "rpc_-33000", "rpc_-032603", "rpc_+5", "rpc_32603", "rpc_", "someone"] {
@@ -684,16 +689,12 @@ mod tests {
     }
 
     #[test]
-    fn one_notice_and_one_rewake_per_message() {
+    fn one_notice_per_message() {
         let b = NoticeBook::default();
         assert!(b.first_notice("m1") && !b.first_notice("m1") && b.first_notice("m2"));
-        assert!(b.first_rewake("m1", "tgt", "go") && !b.first_rewake("m1", "tgt", "go"));
-        // The re-delivery is a new message with the same text to the same session: not re-woken again.
-        assert!(!b.first_rewake("m3", "tgt", "go"), "a re-delivery is never re-woken");
-        assert!(b.first_rewake("m4", "tgt", "something else") && b.first_rewake("m5", "other", "go"));
     }
 
-    /// A re-wake needs a limit AND zero tool calls: a turn that acted is NEVER replayed.
+    /// Sending a message again needs a limit AND zero tool calls: a turn that acted is NEVER replayed.
     #[test]
     fn a_turn_with_a_tool_call_is_never_replayed() {
         let limit = Failure { kind: "usage_limit_exceeded".into(), resets_at: Some(5) };
@@ -721,9 +722,31 @@ mod tests {
         assert!(n["message"].as_str().unwrap().contains("will not retry"));
     }
 
+    /// The text sent again is the text sent first, whatever it quotes, also from a team seat's prompt.
+    #[test]
+    fn the_sent_body_comes_back_whole() {
+        let body = format!("first\n\nsecond, quoting:{REPLY_FOOTER} and more");
+        let text = crate::agent_messaging::peer_prompt_text("Worker", "s1", "Mac", "node-a", &body);
+        assert_eq!(sent_peer_body(&text), Some(body.as_str()));
+        assert_eq!(sent_peer_body(&crate::teams::allow::neutralize_agent_origin_for_team_seat(text)), Some(body.as_str()));
+        assert_eq!(sent_peer_body("a person's prompt"), None);
+    }
+
+    #[test]
+    fn a_dropped_held_message_is_a_notice() {
+        let one = held_dropped_text(&["m1"], "Seat", "t1", "the session was archived");
+        assert_eq!(one, "Patchbay dropped your held message m1 to session 'Seat' (t1): the session was archived. It will not be delivered.");
+        let two = held_dropped_text(&["m1", "m2"], "Seat", "t1", "the session was archived");
+        assert!(two.contains("messages m1, m2 to") && two.ends_with("They will not be delivered."), "{two}");
+        for t in [one, two] {
+            assert!(is_notice_text(&crate::agent_messaging::peer_prompt_text("Seat", "t1", "Mac", "node-a", &t)));
+        }
+    }
+
     #[test]
     fn only_limit_kinds_are_replayable() {
-        assert!(is_limit_kind("usage_limit_exceeded") && is_limit_kind("rate_limit_exceeded"));
+        assert!(is_limit_kind("usage_limit_exceeded") && is_limit_kind("rate_limit_exceeded") && is_limit_kind("usage_limit_stop"));
+        assert!(!is_limit_kind("billing"), "waiting does not fix a payment");
         assert!(!is_limit_kind("auth_required") && !is_limit_kind("adapter_crash") && !is_limit_kind("rpc_-32603"));
         assert_eq!(reset_seconds(1_794_449_520), 1_794_449_520);
         assert_eq!(reset_seconds(1_794_449_520_000), 1_794_449_520);

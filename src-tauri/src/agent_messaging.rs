@@ -35,6 +35,7 @@ const TOOL_LIST_SESSIONS: &str = "list_agent_sessions";
 const TOOL_LIST_MODELS: &str = "list_agent_models";
 const TOOL_LIST_QUEUED: &str = "list_queued_agent_messages";
 const TOOL_ACCEPT_QUEUED: &str = "accept_queued_agent_message";
+const TOOL_CANCEL_HELD: &str = "cancel_held_agent_message";
 const TOOL_CREATE: &str = "create_agent_session";
 const TOOL_RENAME: &str = "rename_agent_session";
 const TOOL_ARCHIVE: &str = "archive_agent_session";
@@ -167,6 +168,8 @@ pub(crate) fn notice_failure_kind(e: &anyhow::Error) -> &'static str {
     let t = e.to_string();
     if t.starts_with("Not sent.") {
         "plan_limit"
+    } else if t.starts_with(crate::NOTICE_LATE) {
+        "timeout"
     } else if t.contains("agent stopped") {
         "agent_stopped"
     } else if t.contains("is closing") {
@@ -471,9 +474,16 @@ impl AgentMessagingBridge {
     }
 
     /// The message was handed to the target: `delivery` is `sent` (a new turn) or `steered` (into
-    /// the running turn), or `queued` (held behind the running turn).
+    /// the running turn), or `queued` (behind the running turn). Or it waits for the target's usage limit
+    /// to reset (`held`), and left that wait without being delivered (`cancelled`, `dropped`).
     pub(crate) fn log_message_delivery(&self, message_id: &str, source: &str, target: &str, delivery: &str) {
-        let event = if delivery == "queued" { "msg_queued" } else { "msg_sent" };
+        let event = match delivery {
+            "queued" => "msg_queued",
+            "held" => "msg_held",
+            "cancelled" => "msg_cancelled",
+            "dropped" => "msg_dropped",
+            _ => "msg_sent",
+        };
         self.log_delivery_line(
             event,
             &[
@@ -615,7 +625,7 @@ fn unattended_what(action: &str) -> &'static str {
         "rename" => "renaming the session",
         "archive" | "unarchive" => "archiving sessions",
         "share" => "sharing files",
-        "send" | "send_file" => "messaging",
+        "send" | "send_file" | "cancel_held" => "messaging",
         _ => "that action",
     }
 }
@@ -744,6 +754,11 @@ async fn handle_bridge(
             "team_member" => Ok(json!(crate::teams::is_member(&state, &request.source_session_id))),
             name if crate::teams::is_tool(name) => {
                 crate::teams::call_tool(&state, &request.source_session_id, name, request.arguments.as_ref().unwrap_or(&Value::Null)).await
+            }
+            "cancel_held" => {
+                let target = request.target_session_id.as_deref().ok_or_else(|| anyhow!("targetSessionId is required"))?;
+                let id = request.message_id.as_deref().ok_or_else(|| anyhow!("messageId is required"))?;
+                crate::usage_reset::cancel_held_message(&state, &request.source_session_id, target, id).await
             }
             "list_queued" => crate::list_queued_agent_messages(&state, &request.source_session_id).await,
             "accept_queued" => {
@@ -928,13 +943,19 @@ pub(crate) fn remember_delivery(
     );
 }
 
+/// The message with this id will not arrive after all: the same text sent again is not a retry of it.
+pub(crate) fn forget_delivery(message_id: &str) {
+    recent_deliveries().lock().unwrap().retain(|_, d| d.message_id != message_id);
+}
+
 /// Short note for the MCP tool result so agents do not treat queued/steered as failure.
 pub(crate) fn delivery_note(delivery: &str) -> &'static str {
     match delivery {
         "sent" => "accepted: delivered as a new turn",
         "steered" => "accepted: joined the running turn — do not resend",
         "queued" => "accepted: queued for the agent's next turn — do not resend",
-        "duplicate" => "accepted earlier: identical message already delivered — do not resend",
+        "held" => "accepted: the session is at its usage limit, so Patchbay holds the message and delivers it after the reset (heldUntil) — do not resend; to give the work to another session instead, first cancel it with cancel_held_agent_message",
+        "duplicate" => "accepted earlier: identical message already delivered or waiting — do not resend",
         _ => "accepted",
     }
 }
@@ -1070,9 +1091,9 @@ async fn bridge_call(addr: &str, request: Value) -> Result<Value> {
 
 fn tools_list_for(can_steer: bool) -> Value {
     let send_description = if can_steer {
-        "Send a message to another Patchbay Code session in this mesh. When that session is mid-turn and can take mid-turn messages, it receives yours in the running turn; otherwise the message waits for its next turn. The recipient can reply by sending a message to your session. A result of sent, steered, queued, or duplicate all mean the message was accepted — do not resend because delivery was queued. If a rate limit refuses the send, the error says how many seconds to wait: wait that long, then send again. Only send when you have new information."
+        "Send a message to another Patchbay Code session in this mesh. When that session is mid-turn and can take mid-turn messages, it receives yours in the running turn; otherwise the message waits for its next turn. The recipient can reply by sending a message to your session. A result of sent, steered, queued, held, or duplicate all mean the message was accepted — do not resend because delivery was queued or held. held means that session is at its usage limit: Patchbay delivers your message after the reset (`heldUntil`), so wait, or cancel it with cancel_held_agent_message before giving the work to another session. If a rate limit refuses the send, the error says how many seconds to wait: wait that long, then send again. Only send when you have new information."
     } else {
-        "Send a message to another Patchbay Code session in this mesh. When that session is mid-turn and cannot take mid-turn messages, the message queues until its turn ends or it calls accept_queued_agent_message. This session also queues peer messages mid-turn: use list_queued_agent_messages and accept_queued_agent_message to read them as a tool step without ending your turn. A result of sent, steered, queued, or duplicate all mean the message was accepted — do not resend because delivery was queued. If a rate limit refuses the send, the error says how many seconds to wait: wait that long, then send again. Only send when you have new information."
+        "Send a message to another Patchbay Code session in this mesh. When that session is mid-turn and cannot take mid-turn messages, the message queues until its turn ends or it calls accept_queued_agent_message. This session also queues peer messages mid-turn: use list_queued_agent_messages and accept_queued_agent_message to read them as a tool step without ending your turn. A result of sent, steered, queued, held, or duplicate all mean the message was accepted — do not resend because delivery was queued or held. held means that session is at its usage limit: Patchbay delivers your message after the reset (`heldUntil`), so wait, or cancel it with cancel_held_agent_message before giving the work to another session. If a rate limit refuses the send, the error says how many seconds to wait: wait that long, then send again. Only send when you have new information."
     };
     let mut tools = vec![
         json!({
@@ -1099,6 +1120,19 @@ fn tools_list_for(can_steer: bool) -> Value {
             }
         }),
     ];
+    tools.push(json!({
+        "name": TOOL_CANCEL_HELD,
+        "description": "Withdraw a message you sent that is still held until the target session's usage limit resets (send_agent_message answered `held`). Only the session that sent it can. Fails when the message was already delivered, or is being delivered now.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "targetSessionId": { "type": "string", "description": "The session you sent the message to." },
+                "messageId": { "type": "string", "description": "The messageId send_agent_message returned." }
+            },
+            "required": ["targetSessionId", "messageId"],
+            "additionalProperties": false
+        }
+    }));
     tools.push(json!({
         "name": TOOL_CREATE,
         "description": "Start a new Patchbay Code session on this computer, in an existing folder, and send it a first prompt (a brief). It appears in Patchbay like any session and has your agent, model and approval mode unless you pass agent or model (find valid models with list_agent_models); it never gets looser approvals than yours. It returns its sessionId: use send_agent_message to follow up, and it can message you back. Limits: at most 5 of the sessions you created may be running at once (archive or stop one to free a slot), and a session created this way can create only one level deeper. Pass purpose \"successor\" to create your own replacement: it does not count toward the 5, but a desk and its successors may have at most 2 unarchived at once (a person archives the earlier desk first), and only a session a person started may name one. Create a session only when the user asked for one or the work clearly needs a separate session.",
@@ -1440,6 +1474,10 @@ pub(crate) async fn call_tool(
             ),
             None,
         ),
+        TOOL_CANCEL_HELD => {
+            let text = |k: &str| params["arguments"][k].as_str().ok_or_else(|| anyhow!("{k} is required"));
+            ("cancel_held", Some(text("targetSessionId")?), None, Some(text("messageId")?))
+        }
         t if crate::teams::is_tool(t) => (t, None, None, None),
         TOOL_CREATE => ("create", None, None, None),
         TOOL_RENAME => ("rename", None, None, None),
@@ -2053,6 +2091,7 @@ time.sleep(3600)
         ("share", false),
         ("send_file", false),
         ("team_member", false),
+        ("cancel_held", false),
         ("list_queued", false),
         ("accept_queued", false),
     ];
@@ -2225,6 +2264,7 @@ time.sleep(3600)
     fn delivery_notes_discourage_resend_on_queued() {
         assert!(delivery_note("queued").contains("do not resend"));
         assert!(delivery_note("duplicate").contains("do not resend"));
+        assert!(delivery_note("held").contains("do not resend") && delivery_note("held").contains(TOOL_CANCEL_HELD));
         assert!(delivery_note("sent").contains("accepted"));
     }
 

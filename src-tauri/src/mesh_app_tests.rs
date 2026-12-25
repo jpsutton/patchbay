@@ -11,6 +11,8 @@ use super::*;
 use crate::mesh::keys::MemKeyStore;
 use crate::mesh::members;
 
+mod usage_limits;
+
 const PASS: &str = "correct horse battery";
 
 /// How long the phone is given to report B as its gateway before the test calls it a
@@ -3297,6 +3299,9 @@ async fn goes_on_after_a_stop_in_a_tool_call(by_guard: bool) {
         }
     });
 
+    let mut p = prefs::load(&a.state.db);
+    p.usage_limit.auto_resume = true;
+    prefs::save(&a.state.db, &p).unwrap();
     // The guard finds this session's plan through its row; the loop behind it is Patchbay's own agent.
     let id = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "claude-code", "default").unwrap().id;
     let state = a.state.clone();
@@ -3324,7 +3329,12 @@ async fn goes_on_after_a_stop_in_a_tool_call(by_guard: bool) {
     until("the session is idle", 20, || !a.state.code.is_busy(&id)).await;
     if by_guard {
         emit(&a, &id, limits(0.1));
-        crate::resume_session(&a.state, &id).await.unwrap();
+        // Past the reset, over enough ticks for this session's turn to come (one start a minute).
+        for s in [0, 30, 60] {
+            for task in usage_reset::reset_tick(&a.state, code::plan_limits::now() + 3600 + 120 + s) {
+                task.await.unwrap();
+            }
+        }
     } else {
         prompt("go on").await.unwrap();
     }
@@ -6162,7 +6172,7 @@ async fn notice_on_a_session_without_a_loop_is_a_silent_no_op() {
     let proj = n.dir.join("proj");
     repo(&proj);
     let s = n.state.db.create_code_session(&proj.to_string_lossy(), None, "grok", "default").unwrap();
-    crate::notice_dropped_queued(&n.state, &s.id, "the session was deleted").await;
+    crate::notice_dropped_queued(&n.state, &s.id, "the session was deleted", None).await;
     let prompts = n
         .events
         .lock()
@@ -6195,7 +6205,7 @@ async fn stop_does_not_wait_for_a_loop_that_does_not_answer() {
     let mk = || n.state.db.create_code_session(&proj.to_string_lossy(), None, "patchbay", "default").unwrap().id;
     let (sender, target) = (mk(), mk());
     let mut rx = n.state.code.attach_test_agent(&target);
-    tokio::time::timeout(Duration::from_secs(20), crate::stop_with_notices(&n.state, &target, "the session was stopped"))
+    tokio::time::timeout(Duration::from_secs(20), crate::stop_with_notices(&n.state, &target, "the session was stopped", None))
         .await
         .expect("Stop waited for the agent");
     assert!(!n.state.code.is_running(&target));
@@ -6689,8 +6699,9 @@ async fn active_turn_flag_follows_the_turn_lifecycle() {
     assert!(flag().is_some(), "shutdown guard: events after shutdown must not clear the flag");
 }
 
-/// An agent's message to a session whose Claude account is over the limit is refused naming the
-/// RECIPIENT and its account; a target on no plan account (opencode) is never stopped by it.
+/// An agent's message to a session whose Claude account is over the limit is held until the reset; one
+/// that can't be held is refused naming the RECIPIENT and its account. A target on no plan account
+/// (opencode) is never stopped by it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_message_refusal_names_the_recipients_account() {
     let _env = TempClaudeEnv::new(None, None).await;
@@ -6698,18 +6709,26 @@ async fn agent_message_refusal_names_the_recipients_account() {
     let a = node("alpha-recipient-limit");
     let an = a.state.mesh.node_id().to_owned();
     let cwd = a.dir.to_string_lossy().into_owned();
-    a.state.code.plan.record(
-        &crate::default_plan_account().0,
-        Some("dev@example.com Organization".into()),
-        PlanLimits { five_hour: Some(Window { utilization: 0.97, resets_at: now() + 3600 }), observed_at: now() - 60, ..Default::default() },
-    );
+    let over_until = |resets_at| {
+        a.state.code.plan.record(
+            &crate::default_plan_account().0,
+            Some("dev@example.com Organization".into()),
+            PlanLimits { five_hour: Some(Window { utilization: 0.97, resets_at }), observed_at: now() - 60, ..Default::default() },
+        );
+    };
+    over_until(now() + 3600);
     let src = a.state.db.create_code_session(&cwd, None, "opencode", "default").unwrap();
     let claude = a.state.db.create_code_session(&cwd, None, "claude-code", "default").unwrap();
     let oc = a.state.db.create_code_session(&cwd, None, "opencode", "default").unwrap();
     let _claude_rx = a.state.code.attach_test_agent(&claude.id);
     let mut oc_rx = a.state.code.attach_test_agent(&oc.id);
 
-    let err = send_agent_message(&a.state, &an, &src.id, &claude.id, "hi").await.unwrap_err().to_string();
+    let r = send_agent_message(&a.state, &an, &src.id, &claude.id, "hi").await.unwrap();
+    assert_eq!(r["delivery"], "held", "{r}");
+    assert!(!r.to_string().contains("example.com") && !r.to_string().contains("Organization"), "no account label (an email) leaks: {r}");
+    // Too far away to wait for: refused.
+    over_until(now() + 8 * 86_400);
+    let err = send_agent_message(&a.state, &an, &src.id, &claude.id, "hi there").await.unwrap_err().to_string();
     assert!(err.starts_with("Not sent. "), "{err}");
     assert!(err.contains(&claude.id) && err.contains(&format!("'{}'", claude.title)), "names the recipient: {err}");
     assert!(err.contains("5-hour") && err.contains("97%") && err.contains("resets in"), "window, percent, reset: {err}");
