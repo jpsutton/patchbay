@@ -159,6 +159,7 @@ impl Status {
 }
 
 /// A git worktree a subagent works in, so its edits stay apart from the main checkout.
+#[derive(Clone)]
 pub struct Worktree {
     pub path: PathBuf,
     pub branch: String,
@@ -343,7 +344,6 @@ impl Agents {
         }
     }
 
-    /// Stop every running background subagent.
     /// Stop every running background subagent. A run that ignores its cancel token is
     /// aborted: it holds its parent session, and with it the parent's MCP child set.
     pub fn stop_background(&self) {

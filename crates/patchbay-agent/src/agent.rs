@@ -509,7 +509,7 @@ impl Agent {
         s.steer.lock().unwrap().open = true;
         // The turn is its own task so a stop can abort it even when it ignores cancellation.
         let prompt = params["prompt"].clone();
-        let turn = tokio::spawn({
+        let turn = spawn_turn(&s, &token.clone(), {
             let s = s.clone();
             // Inside the task so a stop can abort a restart of the servers, and `busy` still
             // clears through the normal path below.
@@ -518,14 +518,22 @@ impl Agent {
                 turn::run_turn(s, &prompt, token).await
             }
         });
-        *s.turn.lock().unwrap() = Some(turn.abort_handle());
-        let result = match turn.await {
+        let ended = {
+            let _guard = TurnGuard(&s);
+            let ended = turn.await;
+            *s.turn.lock().unwrap() = None;
+            ended
+        };
+        let result = match ended {
             Ok(r) => r,
-            // Aborted by a stop: report it as the cancellation the client expects.
-            Err(e) if e.is_cancelled() => Ok(turn::TurnResult { stop_reason: "cancelled", usage: session::Totals::default(), stop_details: None }),
+            // Aborted by a stop: report it as the cancellation the client expects, with what its
+            // subagents used (`run_turn` did not get to add that, and the next turn must not).
+            Err(e) if e.is_cancelled() => {
+                let usage = std::mem::take(&mut *s.extra_usage.lock().unwrap());
+                Ok(turn::TurnResult { stop_reason: "cancelled", usage, stop_details: None })
+            }
             Err(e) => Err(patchbay_llm::Error::new(format!("the turn ended without a result: {e}"))),
         };
-        *s.turn.lock().unwrap() = None;
         // A message steered in after the turn's last step (it stopped early, failed or was
         // cancelled) still goes into the history, so the next turn sees what the user saw sent.
         let left = s.take_steered(true);
@@ -554,6 +562,27 @@ impl Agent {
             Err(e) => Err(provider_turn_error(e)),
         }
     }
+}
+
+/// Stops the registered turn when the request handler waiting for it is dropped (the connection
+/// ended): the turn's `JoinHandle` goes with the handler, and that alone would detach the turn.
+struct TurnGuard<'a>(&'a Session);
+
+impl Drop for TurnGuard<'_> {
+    fn drop(&mut self) {
+        self.0.abort_turn();
+    }
+}
+
+/// Run a turn as a task of its own, registered so a stop can abort it. A stop cancels `token`
+/// before it looks for the turn, so one that looked before the turn was registered is seen here.
+fn spawn_turn<T: Send + 'static>(s: &Session, token: &CancellationToken, turn: impl Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
+    let task = tokio::spawn(turn);
+    *s.turn.lock().unwrap() = Some(task.abort_handle());
+    if token.is_cancelled() {
+        s.abort_turn();
+    }
+    task
 }
 
 /// A failed turn as the client sees it. `data` holds only our own fixed kind and, for a limit whose
@@ -783,6 +812,89 @@ mod tests {
         s.abort_turn();
         let _ = turn.await;
         assert!(matches!(s.store.load().as_slice(), [crate::store::Entry::Msg { m }] if m == &kept));
+        keep.abort();
+    }
+
+    /// A host whose model never answers and ignores cancellation, so a turn on it never ends by itself.
+    struct StuckHost(PathBuf);
+
+    #[async_trait::async_trait]
+    impl Host for StuckHost {
+        fn models(&self) -> Vec<crate::host::ModelInfo> {
+            Vec::new()
+        }
+
+        async fn model_client(&self, _: &str) -> Result<crate::host::ModelClient, String> {
+            std::future::pending().await
+        }
+
+        fn data_dir(&self) -> PathBuf {
+            self.0.clone()
+        }
+    }
+
+    /// An agent holding one session (`STORED`) whose turns get stuck.
+    fn stuck_agent(data: &crate::test_dir::TestDir) -> (Agent, Arc<Session>, tokio::task::JoinHandle<()>) {
+        let (mut agent, keep) = test_agent(data.to_path_buf());
+        agent.host = Arc::new(StuckHost(data.to_path_buf()));
+        let s = Session::new(STORED.into(), data.to_path_buf(), agent.host.clone(), agent.peer.clone(), "mock-model".into(), Mode::Default);
+        agent.sessions.lock().unwrap().insert(STORED.into(), s.clone());
+        (agent, s, keep)
+    }
+
+    fn a_prompt() -> Value {
+        json!({"sessionId": STORED, "prompt": [{"type": "text", "text": "hi"}]})
+    }
+
+    /// The end of the connection looks for a turn, finds none yet, and then drops the request
+    /// handler that has just started one: the turn must end with its handler.
+    #[tokio::test]
+    async fn a_turn_the_stop_did_not_see_ends_with_its_request_handler() {
+        let data = crate::test_dir::TestDir::new("drop-handler");
+        let (agent, s, keep) = stuck_agent(&data);
+        let params = a_prompt();
+        s.abort_turn();
+        {
+            let mut handler = Box::pin(agent.prompt(&params));
+            assert!(futures::poll!(handler.as_mut()).is_pending());
+        }
+        agent.sessions.lock().unwrap().clear();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while Arc::strong_count(&s) > 1 {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("the turn must not run on detached, holding its Session");
+        keep.abort();
+    }
+
+    /// `session/cancel` cancels the token and looks for the turn before the turn is registered.
+    #[tokio::test]
+    async fn a_turn_registered_after_a_stop_is_aborted() {
+        let data = crate::test_dir::TestDir::new("late-register");
+        let (_agent, s, keep) = stuck_agent(&data);
+        let token = CancellationToken::new();
+        token.cancel();
+        s.abort_turn();
+        let turn = spawn_turn(&s, &token, std::future::pending::<()>());
+        let joined = tokio::time::timeout(std::time::Duration::from_secs(5), turn).await.expect("the turn must end");
+        assert!(joined.unwrap_err().is_cancelled());
+        keep.abort();
+    }
+
+    #[tokio::test]
+    async fn an_aborted_turn_reports_its_subagents_usage_and_leaves_none_behind() {
+        let data = crate::test_dir::TestDir::new("abort-usage");
+        let (agent, s, keep) = stuck_agent(&data);
+        let params = a_prompt();
+        // `join!` polls the prompt first, so its turn is registered when the stop runs.
+        let (answer, ()) = tokio::join!(agent.prompt(&params), async {
+            *s.extra_usage.lock().unwrap() = session::Totals { input: 7, output: 2, ..Default::default() };
+            s.abort_turn();
+        });
+        let answer = answer.unwrap();
+        assert_eq!(answer["stopReason"], "cancelled");
+        assert_eq!(s.extra_usage.lock().unwrap().input, 0, "the next turn must not be charged for this one");
+        assert_eq!((&answer["usage"]["inputTokens"], &answer["usage"]["outputTokens"]), (&json!(7), &json!(2)));
         keep.abort();
     }
 }
