@@ -397,8 +397,9 @@ whole history and the message as its next instruction, and its new report comes 
             agent.inbox.lock().unwrap().push(message.to_owned());
             return ToolOutput::text(format!("Message queued for {to}; it reads it before its next step."));
         }
-        // Continue a finished subagent from where it stopped.
-        subagent::record(&agent.child, Message::user(message)).await;
+        // Continue a finished subagent from where it stopped, which may be in the middle of a call.
+        agent.child.answer_open_calls().await;
+        agent.child.record(Message::user(message)).await;
         agent.child.live.set("continuing");
         *agent.status.lock().unwrap() = Status::Running;
         *agent.cancel.lock().unwrap() = CancellationToken::new();
