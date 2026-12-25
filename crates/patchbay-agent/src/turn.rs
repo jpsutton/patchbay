@@ -621,7 +621,7 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
         .unwrap_or_default();
     let user = Message::with_parts(Role::User, parts);
     session.store.append(&Entry::Msg { m: user.clone() });
-    let turn_start = {
+    let mut turn_start = {
         let mut st = session.state.lock().await;
         let idx = st.messages.len();
         session.prompts.lock().unwrap().push(PromptRec {
@@ -673,13 +673,15 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
         // Where the threshold really falls, so a capped large window shows its true tick.
         let shown_percent = compact::effective_percent(mc.context_window, percent, compact_cap).or((percent > 0).then_some(percent));
         let context = session.state.lock().await.context_tokens;
-        if compact::needs(context, mc.context_window, percent, compact_cap)
-            && let Err(e) = compact::compact(&session, &mc, None, &cancel).await
-        {
-            if e == "cancelled" {
-                return Ok(TurnResult { stop_reason: "cancelled", usage: totals, stop_details: None });
+        if compact::needs(context, mc.context_window, percent, compact_cap) {
+            match compact::compact(&session, &mc, None, &cancel).await {
+                // Only the summary is older than what this turn adds from here on.
+                Ok(()) => turn_start = 1,
+                Err(e) if e == "cancelled" => {
+                    return Ok(TurnResult { stop_reason: "cancelled", usage: totals, stop_details: None });
+                }
+                Err(e) => session.text_chunk("agent_thought_chunk", &format!("Could not compact the conversation: {e}\n")),
             }
-            session.text_chunk("agent_thought_chunk", &format!("Could not compact the conversation: {e}\n"));
         }
         let mut messages = {
             let mut st = session.state.lock().await;
@@ -750,6 +752,7 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
                         "Context overflow occurred and compaction failed: {compact_err} (original error: {e})"
                     )));
                 }
+                turn_start = 1;
                 continue 'steps;
             }
             Err(e) => return Err(e),
@@ -804,8 +807,7 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
         let mut calls: Vec<ToolCall> = response.message.tool_calls().cloned().collect();
         let cut_off = cut_off_call(&calls, &response.stop);
         if !response.message.parts.is_empty() {
-            session.store.append(&Entry::Msg { m: response.message.clone() });
-            session.state.lock().await.messages.push(response.message);
+            session.record(response.message).await;
         }
         if calls.is_empty() {
             // A hosted search ran long and the provider paused the reply: go on with it, a few
@@ -1014,9 +1016,7 @@ fn plan_meta(plan: &patchbay_llm::PlanUsage) -> Value {
 
 /// Add a user-role message to the history.
 async fn push_user(session: &Session, parts: Vec<Part>) {
-    let msg = Message::with_parts(Role::User, parts);
-    session.store.append(&Entry::Msg { m: msg.clone() });
-    session.state.lock().await.messages.push(msg);
+    session.record(Message::with_parts(Role::User, parts)).await;
 }
 
 /// Everything the card and the permission request show about a call.

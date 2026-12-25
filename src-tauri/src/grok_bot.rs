@@ -67,8 +67,10 @@ pub struct AppSession {
 }
 
 /// Locate `gbot`: Settings override, then PATH, then `npx` downloading the package on first use
-/// — the shape `code::agents::resolve` uses for the npm-published ACP adapters.
-pub fn resolve(paths: &AgentPaths) -> Result<Resolved> {
+/// — the shape `code::agents::resolve` uses for the npm-published ACP adapters. Without `npx`
+/// only an installed `gbot` is found: a status or roster read from anywhere but the desktop window
+/// must not download a package.
+pub fn resolve(paths: &AgentPaths, npx: bool) -> Result<Resolved> {
     if let Some(p) = paths
         .get(OVERRIDE_KEY)
         .map(|p| p.trim())
@@ -83,12 +85,15 @@ pub fn resolve(paths: &AgentPaths) -> Result<Resolved> {
     if let Some(program) = which("gbot") {
         return Ok(Resolved { program, args: Vec::new(), source: Source::Path });
     }
+    if !npx {
+        bail!("Grok Bot's CLI (`gbot`) was not found. Install it with `npm install --global grok-bot-cli`.");
+    }
     // `grok-bot-cli` has three bins (`gbot`, `grok-bot`, `gbot-install`), so npx cannot guess
     // which to run: name it.
     if let Some(npx) = which("npx") {
         return Ok(Resolved {
             program: npx,
-            // Pinned like the managed install: `gbot_status` runs this for non-Desktop read callers.
+            // Pinned like the managed install.
             args: vec!["-y".into(), format!("--package={PACKAGE_SPEC}"), "gbot".into()],
             source: Source::Npx,
         });
@@ -99,9 +104,9 @@ pub fn resolve(paths: &AgentPaths) -> Result<Resolved> {
 }
 
 /// The status row: resolve, then ask the CLI about itself. Never fails — every problem lands in
-/// `Status.error` so the UI always has something to render.
-pub async fn status(paths: AgentPaths) -> Status {
-    let resolved = match resolve(&paths) {
+/// `Status.error` so the UI always has something to render. `npx`: see [`resolve`].
+pub async fn status(paths: AgentPaths, npx: bool) -> Status {
+    let resolved = match resolve(&paths, npx) {
         Ok(r) => r,
         Err(e) => {
             return Status {
@@ -328,9 +333,9 @@ pub struct Target {
     pub id: String,
 }
 
-/// The roster: `gbot bots list` and `gbot groups list`, joined.
-pub async fn roster(paths: &AgentPaths) -> Result<Vec<Target>> {
-    let resolved = resolve(paths)?;
+/// The roster: `gbot bots list` and `gbot groups list`, joined. `npx`: see [`resolve`].
+pub async fn roster(paths: &AgentPaths, npx: bool) -> Result<Vec<Target>> {
+    let resolved = resolve(paths, npx)?;
     let (ok, out, err) = run_raw(&resolved, &["bots", "list", "--json"], ROSTER_TIMEOUT).await?;
     let mut targets = parse_targets(&out, ok, &err, "bot")?;
     let (ok, out, err) = run_raw(&resolved, &["groups", "list", "--json"], ROSTER_TIMEOUT).await?;
@@ -572,7 +577,7 @@ pub async fn refresh(db: &Db, paths: &AgentPaths, conversation_id: &str) -> Resu
         bail!("not a Grok Bot conversation");
     }
     let target = conv.gbot_target.ok_or_else(|| anyhow!("conversation has no Grok Bot target"))?;
-    let resolved = resolve(paths)?;
+    let resolved = resolve(paths, true)?;
     let delta = sync_once(&resolved, db, conversation_id, &target, conv.gbot_cursor.as_deref(), None, 200).await?;
     Ok(delta.persisted.len())
 }
@@ -596,7 +601,7 @@ pub async fn turn(
     emit: &chat::Emit,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let resolved = resolve(paths)?;
+    let resolved = resolve(paths, true)?;
     let user_id = db.insert_message(conversation_id, parent_id, "user", text, None, &[])?;
     let assistant_id = db.insert_message(conversation_id, Some(&user_id), "assistant", "", None, &[])?;
     db.touch_conversation(conversation_id)?;
@@ -755,7 +760,7 @@ mod tests {
     fn an_override_path_must_exist() {
         let mut paths = AgentPaths::new();
         paths.insert("gbot".into(), "/no/such/gbot".into());
-        let err = resolve(&paths).unwrap_err().to_string();
+        let err = resolve(&paths, true).unwrap_err().to_string();
         assert!(err.contains("does not exist"), "{err}");
     }
 
@@ -774,7 +779,7 @@ mod tests {
 
         let mut paths = AgentPaths::new();
         paths.insert("gbot".into(), file.to_string_lossy().into_owned());
-        let r = resolve(&paths).unwrap();
+        let r = resolve(&paths, true).unwrap();
         assert_eq!(r.source, Source::Override);
         assert_eq!(r.program, file);
     }

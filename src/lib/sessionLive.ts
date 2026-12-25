@@ -30,6 +30,14 @@ export interface CodeLive {
   last: number;
 }
 
+/** Whether a row would show the same for both reports: everything but the time of the last event. */
+export function sameLive(a: CodeLive, b?: CodeLive): boolean {
+  return !!b && a.status === b.status && a.busy === b.busy && !!a.stalled === !!b.stalled &&
+    !!a.limited === !!b.limited && (a.limitedUntil ?? null) === (b.limitedUntil ?? null) &&
+    sameLimitReason(a.limitReason, b.limitReason) &&
+    a.permissions.join() === b.permissions.join() && (a.questions ?? []).join() === (b.questions ?? []).join();
+}
+
 /** The part of a window's own state for a session that a row reads. */
 export interface RowOwn {
   status: string;

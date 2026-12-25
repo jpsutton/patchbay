@@ -319,6 +319,12 @@ pub enum PlanWindow {
     Weekly,
 }
 
+/// A reason this version doesn't know (a newer host's cause or window) reads as none: one of them must
+/// not fail the whole reply it came in, which carries every session of that host.
+fn known_reason<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<LimitReason>, D::Error> {
+    Ok(LimitReason::deserialize(Value::deserialize(d)?).ok())
+}
+
 /// What the session list shows for a Code session, kept by every gateway from the events it sees.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -341,7 +347,7 @@ pub struct Live {
     pub limited: bool,
     #[serde(default)]
     pub limited_until: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "known_reason", skip_serializing_if = "Option::is_none")]
     pub limit_reason: Option<LimitReason>,
     /// Unix ms of the last activity event.
     pub last: i64,
@@ -453,6 +459,25 @@ mod tests {
         let (_, clear) = code(json!({ "type": "limited", "limited": false, "until": null }));
         assert!(live.apply(&clear, 121_000));
         assert_eq!(live, before);
+    }
+
+    /// A host's `code.live` reply is read in one go: a cause or a window from a later version costs that
+    /// session its reason, never another session its state.
+    #[test]
+    fn an_unknown_limit_reason_does_not_drop_the_hosts_other_sessions() {
+        let row = |reason: Value| json!({
+            "status": "ready", "busy": true, "permissions": ["p1"], "limited": true, "limitedUntil": 120_000,
+            "limitReason": reason, "last": 42
+        });
+        let known = json!({ "cause": "plan", "percent": 96, "setting": 95, "window": "weekly" });
+        for unknown in [json!({ "cause": "monthly" }), json!({ "cause": "plan", "percent": 96, "setting": 95, "window": "monthly" })] {
+            let reply = json!({ "new": row(unknown), "old": row(known.clone()), "none": row(Value::Null) });
+            let live: HashMap<String, Live> = serde_json::from_value(reply).unwrap();
+            assert!(live["new"].busy && live["new"].limited && live["new"].permissions.contains("p1"));
+            assert_eq!((live["new"].limited_until, live["new"].limit_reason), (Some(120_000), None));
+            assert_eq!(live["old"].limit_reason, Some(LimitReason::Plan { percent: 96, setting: 95, window: PlanWindow::Weekly }));
+            assert_eq!(live["none"].limit_reason, None);
+        }
     }
 
     #[test]

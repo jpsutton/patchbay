@@ -90,7 +90,7 @@ boundary, so every admitted member can send messages to every unarchived session
 
 The messaging MCP is assembled after ACP `initialize`, with `PATCHBAY_MESSAGE_STEERING` set from
 whether that agent steers (ACP `_meta.steering.supported` or Grok interject). Steering agents keep
-only the two tools above; peer mail joins the running turn as usual. Agents that cannot steer also
+only the tools above; peer mail joins the running turn as usual. Agents that cannot steer also
 get `list_queued_agent_messages` and `accept_queued_agent_message`: the tool descriptions tell them
 to accept a waiting peer message as a mid-turn tool result so it does not wait for turn end (and is
 removed from the next-turn queue). User-queued composer prompts are not listed.
@@ -98,8 +98,42 @@ removed from the next-turn queue). User-queued composer prompts are not listed.
 To stop overnight ping-pong, the bridge rate-limits each session (20 / 10 minutes) and each
 source→target pair (25 / hour). The receiving host collapses an identical body from the same
 source within 10 minutes as `delivery: "duplicate"` without re-prompting. Tool results and the
-injected prompt say that `sent` / `steered` / `queued` / `duplicate` all mean accepted — agents
-must not resend because delivery was queued.
+injected prompt say that `sent` / `steered` / `queued` / `held` / `duplicate` all mean accepted — agents
+must not resend because delivery was queued or held.
+
+### Messages to a session at its usage limit
+
+A message to a session whose limit resets within 7 days is held on the session's host and answered with
+`delivery: "held"`, `heldUntil` (Unix milliseconds) and `heldUntilLocal`; no agent is started for it. The
+code is `usage_reset.rs` (what happens) and `held.rs` (the `held_messages` table and the start slots). People's
+own prompts are refused as before, and stay in the composer. With no known reset, or one further away, a
+message is treated as if holding did not exist.
+
+- **Release.** Every 30 s `reset_tick` asks `session_limit` again, counting a reset less than a minute old as
+  not yet reset, so a reset that moves needs no bookkeeping. It starts at most one session per plan account
+  a minute (per agent type without an account); the first start of a new queue comes 0-59 s later, by node
+  id. The same slots pace "Continue after reset", whose prompt goes before the messages of its session. A
+  session's messages go oldest first, one turn each, and only while it is idle and not in a scheduled run.
+- **Authority.** A row holds ids, the text and times. A release runs `check_delivery` and
+  `start_and_prompt`, the same as a message sent now, and also requires the sender's computer to still be a
+  mesh member. The agent starts under the approval mode saved at that moment.
+- **Once.** A row goes `held -> delivering -> delivered`, or ends `dropped` or `cancelled`; its id is the
+  prompt id. The agent loop emits `userPrompt` before it sends the prompt, and that event marks the row
+  `delivered`. At startup `delivering` goes back to `held`: it was never sent. The text is cleared when a
+  row ends, and the row is deleted 7 days later.
+- **Limits.** 20 waiting messages per session and 5 per sender in it; an identical one is a `duplicate`. A
+  message expires 24 h after the reset it was accepted for. A release that fails is tried again after 1, 5,
+  15 and 30 minutes, then dropped.
+- **Hitting the limit again.** When a turn ends on a usage limit (the provider's or Patchbay's own stop)
+  before any tool call, its messages are held again, 3 times at most, unless the session continues by
+  itself. The sender's `turn_failure_notice` gives the reset in `rewakeAt`.
+- **Dropping.** Archiving, deleting or moving the session, expiry and a failed release drop the messages,
+  and each sender gets one notice naming its message ids. An archive from another computer sends
+  `archiving: true` with `code.stop`; what it misses, the next tick finds. A plain stop keeps the messages.
+  Patchbay's own notices are held like any message, but nobody is told when one is dropped.
+- **Cancelling.** `cancel_held_agent_message` (`targetSessionId`, `messageId`) withdraws a message until its
+  release begins. The host (`code.held_cancel`) compares the row with the calling computer as the mesh
+  authenticated it, and with the session that computer names.
 
 ### Sending a file
 

@@ -18,7 +18,8 @@ observed behavior of a non-public API, like the Grok login notes in
   moving target we do not own.
 - **Dependency resolution: Settings override → `gbot` on `PATH` →
   `npx -y --package=grok-bot-cli@^0.12`** — the same shape as `code/agents.rs::resolve`
-  and the Claude/Codex ACP adapters. Node ≥ 22.19 is required (the package's
+  and the Claude/Codex ACP adapters. The npx step is for the desktop window only: a status or
+  roster read from a browser or the CLI socket finds an installed `gbot` or reports it missing. Node ≥ 22.19 is required (the package's
   `engines` floor).
 - **The MCP preset uses a managed npm install** under Patchbay's data dir
   (`npm install --prefix <data>/grok-bot grok-bot-cli`) so the stdio config

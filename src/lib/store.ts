@@ -47,7 +47,7 @@ import { endedRunsForNotice, runStateLabel, seedRunStates, taskName } from "./sc
 import { activityOf, strongest, type Activity } from "./activity";
 import { isRemoteApp } from "./platform";
 import { applyUnqueued, handBack } from "./queueMirror";
-import { sameLimitReason, type CodeLive } from "./sessionLive";
+import { sameLive, type CodeLive } from "./sessionLive";
 import { loadStringList, saveStringList } from "./manualOrder";
 import * as paneLogic from "./panes";
 import { isForegroundUpdate } from "./codeWorking";
@@ -1495,14 +1495,9 @@ export const useStore = create<Store>((set, get) => ({
       const live = await api.codeLive();
       if (seq !== codeLiveSeq) return;
       // Same answer apart from timestamps: keep the object, so nothing re-renders for it.
-      const same = (a: CodeLive, b?: CodeLive) =>
-        !!b && a.status === b.status && a.busy === b.busy && !!a.stalled === !!b.stalled &&
-        !!a.limited === !!b.limited && (a.limitedUntil ?? null) === (b.limitedUntil ?? null) &&
-        sameLimitReason(a.limitReason, b.limitReason) &&
-        a.permissions.join() === b.permissions.join() && (a.questions ?? []).join() === (b.questions ?? []).join();
       const cur = get().codeLive;
       const ids = Object.keys(live);
-      if (ids.length === Object.keys(cur).length && ids.every((id) => same(live[id], cur[id]))) return;
+      if (ids.length === Object.keys(cur).length && ids.every((id) => sameLive(live[id], cur[id]))) return;
       set({ codeLive: live });
     } catch {
       /* an older backend without the command: rows keep to this window's own state */

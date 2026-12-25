@@ -152,7 +152,7 @@ function UsageLimit({ agent }: { agent: string }) {
       {limit.enabled && (
         <Row
           label="Continue after reset"
-          hint="When the limit resets, tell each session it stopped to continue where it left off. Prompts that were queued in those sessions stay in their composers."
+          hint="When the limit resets, tell the sessions it stopped to continue, one after another, at most one per account each minute. Prompts that were queued in those sessions stay in their composers."
         >
           <Toggle
             label="Continue after reset"
@@ -184,7 +184,7 @@ function CursorUsageLimit() {
       {limit.enabled && (
         <Row
           label="Continue after reset"
-          hint="When the billing cycle resets, tell each Cursor session it stopped to continue where it left off."
+          hint="When the billing cycle resets, tell the Cursor sessions it stopped to continue, one after another, at most one each minute."
         >
           <Toggle
             label="Continue after reset"

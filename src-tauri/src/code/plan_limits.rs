@@ -307,16 +307,6 @@ impl PlanSessions {
         any
     }
 
-    /// Take the sessions whose limit reset at or before `now`.
-    pub fn take_due(&self, now: i64) -> Vec<String> {
-        let mut r = self.resume.lock().unwrap();
-        let due: Vec<String> = r.iter().filter(|(_, at)| **at <= now).map(|(id, _)| id.clone()).collect();
-        for id in &due {
-            r.remove(id);
-        }
-        due
-    }
-
     pub fn resumes(&self) -> BTreeMap<String, i64> {
         self.resume.lock().unwrap().clone()
     }
@@ -441,22 +431,6 @@ mod tests {
         assert!(!g.sessions.start_stopping("s1"));
         g.sessions.turn_ended("s1");
         assert!(g.sessions.start_stopping("s1"));
-    }
-
-    #[test]
-    fn resumes_come_due_at_their_reset() {
-        let sessions = PlanSessions::default();
-        sessions.schedule_resume("a", 1000);
-        sessions.schedule_resume("b", 2000);
-        sessions.schedule_resume("c", 3000);
-        assert!(sessions.take_due(999).is_empty());
-        assert_eq!(sessions.take_due(2000), ["a", "b"]);
-        assert!(sessions.take_due(2500).is_empty(), "taken once");
-        assert!(sessions.cancel_resume("c"));
-        assert!(!sessions.cancel_resume("c"));
-        sessions.schedule_resume("d", 4000);
-        assert!(sessions.clear_resumes());
-        assert!(sessions.resumes().is_empty());
     }
 
     #[test]
