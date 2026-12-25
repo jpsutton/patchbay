@@ -149,6 +149,7 @@ tao = { version = "0.37", optional = true, default-features = false, features = 
 objc2 = "0.6"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 # Drive the artifact-share axum Router with in-process HTTP requests (`tower::ServiceExt::oneshot`).
 tower = { version = "0.5", features = ["util"] }
 # ChatGPT fence tests drive the real ChatgptClient against a 127.0.0.1 fixture (pb-20261121-04). Test builds only:
