@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AGENT_LABELS, api, type AgentId } from "../lib/ipc";
 import { useStore } from "../lib/store";
 import { ProviderPage } from "./ProviderPage";
@@ -53,6 +53,11 @@ export function Settings() {
     if (agent && agent in AGENT_LABELS) return { kind: "agent", id: agent };
     return { kind: "section", id: "general" };
   });
+  const selection = useRef<Selection | null>(null);
+  useLayoutEffect(() => {
+    selection.current = sel;
+    return () => { selection.current = null; };
+  }, [sel]);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   // Choosing the page that is already open changes nothing, so it cannot lose an edit and does not ask.
   const select = (next: Selection) => {
@@ -291,7 +296,10 @@ export function Settings() {
                         : current,
                     );
                   }}
-                  onOpenModel={(id) => select({ kind: "model", id })}
+                  onOpenModel={(id) => {
+                    if (selection.current !== sel) return;
+                    void leave(() => setSel((current) => current === sel ? { kind: "model", id } : current));
+                  }}
                 />
               </div>
             )}

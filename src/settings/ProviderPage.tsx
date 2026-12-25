@@ -88,10 +88,11 @@ function useReportDirty(dirty: boolean, onDirty?: (dirty: boolean) => void) {
 type Leave = (go: () => void) => Promise<void>;
 
 /** Sign-in, status, sign-out and the plan's scope for a ChatGPT subscription provider. */
-function ChatGptLoginSection({ provider, onSaved, leave }: {
+function ChatGptLoginSection({ provider, onSaved, leave, setFormBusy }: {
   provider: Provider | null;
-  onSaved: (p: Provider) => void;
+  onSaved: (p: Provider) => Promise<void>;
   leave: Leave;
+  setFormBusy: (busy: boolean) => void;
 }) {
   const [status, setStatus] = useState<ChatGptStatus | null>(null);
   const [waiting, setWaiting] = useState(false);
@@ -143,10 +144,13 @@ function ChatGptLoginSection({ provider, onSaved, leave }: {
     }
   };
   const otherAccount = async () => {
+    setFormBusy(true);
     try {
-      onSaved(await api.chatgptUseOtherAccount(provider.id));
+      await onSaved(await api.chatgptUseOtherAccount(provider.id));
     } catch (e) {
       setNote(errorText(e));
+    } finally {
+      setFormBusy(false);
     }
   };
   const button = "rounded-md border border-border px-3 py-1.5 text-xs hover:border-accent disabled:opacity-50";
@@ -190,7 +194,7 @@ function ProviderEditor({
   onDirty,
 }: {
   provider: Provider | null;
-  onSaved: (p: Provider) => void;
+  onSaved: (p: Provider) => Promise<void>;
   leave: Leave;
   /** Whether the form differs from what is stored. */
   onDirty?: (dirty: boolean) => void;
@@ -208,6 +212,7 @@ function ProviderEditor({
   const [busy, setBusy] = useState(false);
   // The stored provider the form shows (null: a new provider), which is what an edit differs from.
   const [saved, setSaved] = useState(provider);
+  const [previousProvider, setPreviousProvider] = useState(provider);
   const setToast = useStore((s) => s.setToast);
   const useClaudeLogin = kind === "anthropic" && authMode === "claude_login";
   const useGrokLogin = kind === "openai_responses" && authMode === "grok_login";
@@ -220,7 +225,7 @@ function ProviderEditor({
     provider && provider.authMode === authMode && (useClaudeLogin || useAnthropicProfile) ? provider : null;
 
   /** Show a stored provider in the form (null: the empty form for a new one). */
-  const fill = (p: Provider | null) => {
+  const fill = (p: Provider | null, keepKey = false) => {
     setName(p?.name ?? "");
     setKind(p?.kind ?? "openai_chat");
     setBaseUrl(p?.baseUrl ?? "");
@@ -230,17 +235,12 @@ function ProviderEditor({
     setGeminiHome(p?.geminiHome ?? "");
     setAnthropicDir(p?.anthropicConfigDir ?? "");
     setAnthropicProfile(p?.anthropicProfile ?? "");
-    setKey("");
+    if (!keepKey) setKey("");
   };
 
-  useEffect(() => {
-    fill(provider);
-    setSaved(provider);
-  }, [provider?.id]);
-
   /** A save that worked: the backend trims what it stores, so the form shows that and reads as saved. */
-  const showSaved = (p: Provider) => {
-    fill(p);
+  const showSaved = (p: Provider, keepKey: boolean) => {
+    fill(p, keepKey);
     setSaved(p);
     onSaved(p);
   };
@@ -257,6 +257,12 @@ function ProviderEditor({
     geminiHome !== (saved?.geminiHome ?? "") ||
     anthropicDir !== (saved?.anthropicConfigDir ?? "") ||
     anthropicProfile !== (saved?.anthropicProfile ?? "");
+  // A catalog refresh updates the baseline even if the form has a draft.
+  if (provider !== previousProvider) {
+    setPreviousProvider(provider);
+    if (!dirty || provider?.id !== previousProvider?.id) fill(provider);
+    setSaved(provider);
+  }
   useReportDirty(dirty, onDirty);
 
   const save = async (removeKey = false) => {
@@ -275,7 +281,7 @@ function ProviderEditor({
         anthropicProfile: useAnthropicProfile ? anthropicProfile : undefined,
         apiKey: useLogin || removeKey ? "" : key || undefined,
       });
-      showSaved(p);
+      showSaved(p, removeKey);
     } catch (e) {
       setToast(errorText(e));
     } finally {
@@ -446,7 +452,7 @@ function ProviderEditor({
           <p className="text-xs text-ok">Signed in via grok on this machine — no API key stored.</p>
         </>
       )}
-      {useChatgptLogin && <ChatGptLoginSection provider={provider} onSaved={onSaved} leave={leave} />}
+      {useChatgptLogin && <ChatGptLoginSection provider={provider} onSaved={onSaved} leave={leave} setFormBusy={setBusy} />}
       {useAntigravityLogin ? (
         <>
           <label className="flex flex-col gap-1 text-xs text-muted">
@@ -900,7 +906,7 @@ export function ProviderPage({
   onOpenModel,
 }: {
   provider: Provider | null;
-  onSaved: (p: Provider) => void;
+  onSaved: (p: Provider) => Promise<void>;
   leave: Leave;
   onOpenModel: (modelRef: string) => void;
 }) {
