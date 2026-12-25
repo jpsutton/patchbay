@@ -30,6 +30,13 @@ export function isWeb(): boolean {
   return typeof window !== "undefined" && (window as { __PATCHBAY_WEB__?: boolean }).__PATCHBAY_WEB__ === true;
 }
 
+/** Below this width a browser window (an iPad's Split View or Slide Over) has no room for a chat beside the sidebar. */
+export const NARROW_WEB = "(max-width: 499px)";
+
+export function isNarrowWeb(): boolean {
+  return isWeb() && matchMedia(NARROW_WEB).matches;
+}
+
 /** Whether "New window" can work: only the desktop app opens one. A browser keeps its own shortcut. */
 export function opensWindows(): boolean {
   return !isWeb() && !isRemoteApp();

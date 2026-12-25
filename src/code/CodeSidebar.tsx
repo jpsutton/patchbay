@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { AGENT_LABELS, api, type AgentInfo, type CodeSession, type LibraryRole } from "../lib/ipc";
-import { memberName, remoteHost, useStore } from "../lib/store";
+import { hideNarrowSidebar, memberName, remoteHost, useStore } from "../lib/store";
 import { ArchivedToggle, SectionLabel, SidebarItem } from "../components/SidebarItem";
 import { archiveSessions, sessionActions, toggleSessionArchive } from "../lib/itemActions";
 import { folderActions } from "../lib/folderActions";
@@ -570,6 +570,7 @@ export function CodeSidebar() {
             await refresh();
           }
           select(s.id);
+          hideNarrowSidebar();
           // Clicking the open session too: its composer takes the cursor.
           focusComposer();
         }}

@@ -2903,8 +2903,9 @@ fn enforce_plan_limit(state: &AppState) {
         }
         tracing::info!("usage limit: stopping {id} ({} at {}%)", hit.what, hit.percent);
         log_guard_stop(state, "claude", &account, Some(hit.percent), &id);
-        // Scheduled before the cancel, as in `enforce_cursor_plan_limit`.
-        let resume = prefs.usage_limit.auto_resume;
+        // Scheduled before the cancel, as in `enforce_cursor_plan_limit`. Not for a scheduled run: the
+        // cancel ends it, and can clear the marker read here.
+        let resume = prefs.usage_limit.auto_resume && !scheduler::is_unattended(&state.db, &id);
         if resume {
             state.code.plan.sessions.schedule_resume(&id, hit.resets_at);
         }
@@ -4633,6 +4634,8 @@ async fn tell_senders_of_dropped_by(
         .map(|c| c.title)
         .unwrap_or_else(|| target_id.to_owned());
     for m in dropped {
+        // Before the sender hears of it, and also when it is told nothing: it may send the text again at once.
+        agent_messaging::forget_delivery(&m.message_id);
         // A held message that queued behind a turn is dropped with the queue, not held again.
         if let Err(e) = held::dropped(&state.db, &m.message_id, reason, db::now_ms()) {
             tracing::error!("held message {} could not be ended: {e:#}", m.message_id);
@@ -4719,6 +4722,10 @@ async fn notify_turn_failure(state: &AppState, ended: turn_failure::TurnEnded) {
         // First, whatever is said about it below: a notice is held again too, and so is a message whose
         // sender has had enough notices.
         let held_until = usage_reset::hold_again(state, target_id, &m, &failure, ended.tool_calls);
+        // Patchbay won't deliver it again, so the sender may: before it hears of it, and also when it is told nothing.
+        if held_until.is_none() {
+            agent_messaging::forget_delivery(&m.id);
+        }
         // A notice that lands in a turn that then fails bounces nothing back: recognised by the
         // id it was sent under (its text reaches the agent wrapped, so the text alone can miss
         // it) and by its text for one that arrived unwrapped.

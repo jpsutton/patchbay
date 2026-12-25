@@ -7,7 +7,6 @@ import { Window } from "happy-dom";
 import { createServer } from "vite";
 
 const realTimeout = globalThis.setTimeout;
-globalThis.setTimeout = (f, ms = 0, ...a) => realTimeout(f, ms / 500, ...a);
 const until = async (what, cond) => {
   for (let i = 0; i < 2000; i++) {
     if (cond()) return;
@@ -29,6 +28,7 @@ class FakeSocket {
     this.sent = [];
     sockets.push(this);
     this.hex = protocols[1].slice("patchbay.auth.".length);
+    if (srv.ws === "silent") return;
     realTimeout(() => {
       if (srv.ws === "ok") this.onmessage?.({ data: '{"ready":true}' });
       else {
@@ -40,7 +40,7 @@ class FakeSocket {
   send(frame) {
     this.sent.push(JSON.parse(frame));
   }
-  close() {}
+  close() { this.closed = true; }
 }
 
 const answer = (v, body) => {
@@ -51,7 +51,7 @@ async function fakeFetch(url, init = {}) {
   const path = new URL(url, "http://10.147.17.2:4420").pathname;
   srv.log.push(`${init.method ?? "GET"} ${path}`);
   if (path === "/pair/info") return answer(srv.info, srv.info === "ok" ? { pairing: true } : "");
-  if (path === "/ws") return answer(srv.ws === "ok" ? 426 : srv.ws, "");
+  if (path === "/ws") return answer(srv.ws === "ok" || srv.ws === "silent" ? 426 : srv.ws, "");
   if (path === "/pair/claim") return answer(srv.claim, { claim: "c1", error: "no" });
   if (path.startsWith("/pair/poll/")) {
     const next = srv.polls.shift();
@@ -86,9 +86,30 @@ const submit = (name, value) => {
   document.querySelector("form").dispatchEvent(new window.Event("submit", { cancelable: true }));
 };
 
-const server = await createServer({ configFile: false, server: { middlewareMode: true }, logLevel: "error" });
+const server = await createServer({ configFile: false, server: { middlewareMode: true, ws: false }, logLevel: "error" });
 try {
-  const { install } = await server.ssrLoadModule("/src/lib/webBackend.ts");
+  const { connect, install } = await server.ssrLoadModule("/src/lib/webBackend.ts");
+  globalThis.setTimeout = (f, ms = 0, ...a) => realTimeout(f, ms / 500, ...a);
+
+  scene({ ws: "silent" });
+  {
+    const shortenedTimeout = globalThis.setTimeout;
+    let fire;
+    globalThis.setTimeout = (fn, ms) => {
+      assert.equal(ms, 10_000);
+      fire = fn;
+    };
+    try {
+      const done = connect("cred");
+      assert.equal(typeof fire, "function", "connect schedules a timeout for a silent socket");
+      assert.ok(!sockets[0].closed, "the socket stays open until the timeout");
+      fire();
+      assert.ok(sockets[0].closed, "the timeout closes the silent socket");
+      await assert.rejects(done, { message: "patchbayd didn't answer" });
+    } finally {
+      globalThis.setTimeout = shortenedTimeout;
+    }
+  }
 
   for (const outage of ["down", 503, 502, 403]) {
     scene({ credential: "cred", info: outage });
@@ -203,6 +224,7 @@ try {
 
   console.log("webBackend selftest ok");
 } finally {
+  globalThis.setTimeout = realTimeout;
   await server.close();
 }
 process.exit(0);

@@ -891,10 +891,11 @@ fn start_turn(ctx: &TurnCtx, msg: UserMessage) -> Result<Delivery> {
             {
                 sync.goal.set(false);
             }
-            if result.is_err() {
-                // The ACP crate handles each update in a task of its own but wakes this one directly, so an
-                // update read together with the error can still be waiting. Let it go first: a tool call must
-                // be counted before the turn ends, or the re-wake would replay a turn that acted.
+            if result.is_err()
+                || matches!(&result, Ok(r) if matches!(r.stop_reason, acp::StopReason::Cancelled))
+            {
+                // The ACP crate handles updates in separate tasks. Give a tool call read alongside an
+                // error or a cancelled result time to count before the turn ends and can be replayed.
                 tokio::task::yield_now().await;
             }
             match result {
@@ -5229,14 +5230,17 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": i, "error": {"code": -32603,
                   "message": "The model or endpoint is unavailable. error response (HTTP 410)", "data": data}})
             continue
-        if t == "limit-after-tool":
-            # One write, so Patchbay reads the call and the failure together.
+        if t in ("limit-after-tool", "cancel-after-tool"):
+            # One write, so Patchbay reads the call and the prompt response together.
             call = {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1",
                     "update": {"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Run"}}}
-            fail = {"jsonrpc": "2.0", "id": i, "error": {"code": -32603, "message": "limited",
-                    "data": {"errorKind": "rate_limit", "resetsAt": 1794449520}}}
+            if t == "cancel-after-tool":
+                response = {"jsonrpc": "2.0", "id": i, "result": {"stopReason": "cancelled"}}
+            else:
+                response = {"jsonrpc": "2.0", "id": i, "error": {"code": -32603, "message": "limited",
+                            "data": {"errorKind": "rate_limit", "resetsAt": 1794449520}}}
             with lock:
-                sys.stdout.write(json.dumps(call) + "\n" + json.dumps(fail) + "\n"); sys.stdout.flush()
+                sys.stdout.write(json.dumps(call) + "\n" + json.dumps(response) + "\n"); sys.stdout.flush()
             continue
         if t == "usage-limit":
             send({"jsonrpc": "2.0", "id": i, "error": {"code": -32603,
@@ -8336,6 +8340,25 @@ for line in sys.stdin:
         let ended = ended_turn(&events);
         assert_eq!(ended.tool_calls, 1);
         assert!(!crate::turn_failure::may_rewake(&ended.failure.unwrap(), ended.tool_calls));
+        tx.send(AgentCmd::Shutdown).unwrap();
+        thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_tool_call_right_before_cancellation_is_counted() {
+        let dir = crate::test_support::TestDir::new("pb", "canceltool");
+        let (events, tx, thread) =
+            spawn_fake_agent_with(&dir, &["--no-methods"], "").expect("python for the fake agent");
+        wait_for(&events, "sessionReady", |evs| {
+            evs.iter()
+                .any(|e| matches!(e, CodeEvent::SessionReady { .. }))
+        });
+        send_prompt(&tx, "cancel-after-tool");
+        wait_for(&events, "promptDone", |evs| evs.iter().any(prompt_done));
+        let ended = ended_turn(&events);
+        assert_eq!(ended.outcome, "cancelled");
+        assert_eq!(ended.tool_calls, 1);
         tx.send(AgentCmd::Shutdown).unwrap();
         thread.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
