@@ -484,7 +484,12 @@ impl Agent {
         *s.minify.lock().unwrap() = params["_meta"]["minifyPrompts"].as_bool().or(restored.minify);
         *s.effort.lock().unwrap() = restored.effort;
         *s.prompts.lock().unwrap() = session::prompts_of(&restored.messages);
-        s.state.lock().await.messages = restored.messages;
+        let mut messages = restored.messages;
+        if restored.answered {
+            // The next prompt adds it again and stores it. Opening a session should not write it.
+            messages.pop();
+        }
+        s.state.lock().await.messages = messages;
         *s.goal.lock().unwrap() = restored.goal;
         *s.frozen.lock().unwrap() = restored.frozen.map(Arc::new);
         s.replay(&entries);
@@ -515,6 +520,7 @@ impl Agent {
             // clears through the normal path below.
             async move {
                 crate::park::unpark(&s).await;
+                s.answer_open_calls().await;
                 turn::run_turn(s, &prompt, token).await
             }
         });
@@ -530,10 +536,15 @@ impl Agent {
         // cancelled) still goes into the history, so the next turn sees what the user saw sent.
         let left = s.take_steered(true);
         s.steer.lock().unwrap().open = false;
+        // Counted before the repair below: it tells a refused history from other refused requests.
+        let open_calls = match &result {
+            Err(e) if e.status == Some(400) => Some(session::open_calls(&s.state.lock().await.messages)),
+            _ => None,
+        };
+        // A stop during a tool call leaves the call without a result.
+        s.answer_open_calls().await;
         if !left.is_empty() {
-            let msg = patchbay_llm::Message::with_parts(patchbay_llm::Role::User, left);
-            s.store.append(&crate::store::Entry::Msg { m: msg.clone() });
-            s.state.lock().await.messages.push(msg);
+            s.record(patchbay_llm::Message::with_parts(patchbay_llm::Role::User, left)).await;
         }
         *s.cancel.lock().unwrap() = None;
         *s.idle_since.lock().unwrap() = std::time::Instant::now();
@@ -551,7 +562,13 @@ impl Agent {
                     "totalTokens": r.usage.input + r.usage.output,
                 },
             })),
-            Err(e) => Err(provider_turn_error(e)),
+            Err(e) => {
+                let mut rpc = provider_turn_error(e);
+                if let Some(n) = open_calls {
+                    rpc.data.get_or_insert_with(|| json!({}))["openCalls"] = json!(n);
+                }
+                Err(rpc)
+            }
         }
     }
 }

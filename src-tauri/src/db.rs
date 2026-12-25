@@ -419,7 +419,33 @@ CREATE TABLE IF NOT EXISTS session_prompted (
     // provider uses: its config directory (`ANTHROPIC_CONFIG_DIR`, NULL for the default) and profile name (NULL
     // for the directory's active profile). Local, not mesh-synced: a path on one node means nothing on another.
     "ALTER TABLE providers ADD COLUMN anthropic_config_dir TEXT; ALTER TABLE providers ADD COLUMN anthropic_profile TEXT;",
+    // Agent messages waiting for their session's usage limit to reset (held.rs). Local to the session's
+    // host and never synced: exactly one computer may deliver one. Times are Unix ms.
+    r#"
+CREATE TABLE held_messages (
+    id TEXT PRIMARY KEY,               -- message id, reused as the prompt id
+    target_session_id TEXT NOT NULL,   -- no foreign key: a deleted target must still be reported
+    source_node TEXT NOT NULL,
+    source_session_id TEXT NOT NULL,
+    body TEXT NOT NULL,                -- cleared once the row ended
+    notice_title TEXT,                 -- set for Patchbay's own notice: the title of the session it is about
+    held_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,   -- failed releases
+    reholds INTEGER NOT NULL DEFAULT 0,    -- turns that hit a limit again
+    state TEXT NOT NULL CHECK (state IN ('held', 'delivering', 'delivered', 'dropped', 'cancelled')),
+    reason TEXT,
+    ended_at INTEGER
+);
+CREATE INDEX held_messages_target ON held_messages(target_session_id, state, held_at);
+"#,
 ];
+
+/// The database version just before the migration containing `sql`.
+#[cfg(test)]
+pub(crate) fn migration_index(sql: &str) -> usize {
+    MIGRATIONS.iter().position(|m| m.contains(sql)).expect("such a migration")
+}
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()

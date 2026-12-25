@@ -2,7 +2,7 @@
  * Checks for the sidebar row's status.
  * Run: node --experimental-strip-types src/lib/sessionLive.selftest.ts
  */
-import { limitedLabel, liveNeedsYou, rowStatus, type CodeLive, type RowOwn } from "./sessionLive.ts";
+import { limitedLabel, liveNeedsYou, rowStatus, sameLive, type CodeLive, type RowOwn } from "./sessionLive.ts";
 
 function assert(ok: boolean, what: string) {
   if (!ok) throw new Error(`sessionLive selftest failed: ${what}`);
@@ -88,5 +88,20 @@ assert(limitedLabel({ ...limited, questions: ["q"] }, now) === null, "question t
 assert(limitedLabel({ ...limited, permissions: ["p"] }, now) === null, "approval takes priority");
 assert(limitedLabel(limited, now, true) === null, "window attention takes priority");
 assert(limitedLabel(live(), now) === null, "older host has no limit");
+
+// A refresh that changes only the reason, or only its numbers, still redraws the row.
+const plan = { cause: "plan", window: "weekly", setting: 95, percent: 96 } as const;
+const atPlan = { ...limited, limitReason: plan };
+assert(sameLive(atPlan, { ...atPlan, limitReason: { ...plan }, last: 9 }), "same report apart from the time");
+assert(!sameLive(atPlan, undefined), "a session not listed before");
+for (const [what, limitReason] of [
+  ["cause", { cause: "provider" }],
+  ["none", undefined],
+  ["percentage", { ...plan, percent: 97 }],
+  ["setting", { ...plan, setting: 90 }],
+  ["window", { ...plan, window: "five-hour" }],
+] as const) {
+  assert(!sameLive(atPlan, { ...atPlan, limitReason }), `a changed reason (${what}) is a change`);
+}
 
 console.log("sessionLive selftest ok");
