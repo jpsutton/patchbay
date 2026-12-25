@@ -1,5 +1,6 @@
 //! Patchbay-owned MCP tool and its authenticated, local bridge into the running app.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
@@ -13,12 +14,13 @@ use patchbay_agent::{McpChildEvent, McpChildInfo, McpObserver, RETRY_AFTER_META}
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 #[cfg(unix)]
 use tokio::signal::unix::{signal as unix_signal, SignalKind};
-#[cfg(unix)]
 use std::time::Duration;
 
 use crate::code::acp::{CodeEvent, Delivery, is_agent_message_origin};
@@ -45,6 +47,9 @@ const TOOL_SHARE: &str = "share_artifact";
 /// Send a file to another session over the mesh; Patchbay moves it in the background.
 const TOOL_SEND_FILE: &str = "send_file";
 const MAX_LINE: usize = 64 * 1024;
+/// Under the client's own 300 s limit, so the caller hears what happened from us.
+const CALL_LIMIT: Duration = Duration::from_secs(240);
+const LIST_LIMIT: Duration = Duration::from_secs(10);
 
 /// Env var carrying the child-side lifecycle log path (pb-20261109-03). Optional:
 /// when absent the child behaves exactly as before and writes no log.
@@ -1068,10 +1073,10 @@ fn tools_list() -> Value {
 }
 
 /// The tool list, plus the team tools when the host says this session is on a live team.
-async fn tools_list_with_team(addr: &str, token: &str, source_session_id: &str) -> Result<Value> {
+async fn tools_list_with_team(addr: &str, token: &str, source_session_id: &str, limit: Duration) -> Result<Value> {
     let mut list = tools_list();
-    let member = bridge_call(addr, json!({ "token": token, "sourceSessionId": source_session_id, "action": "team_member" })).await;
-    if member.is_ok_and(|r| r["ok"] == true) {
+    let member = bridge_call(addr, json!({ "token": token, "sourceSessionId": source_session_id, "action": "team_member" }));
+    if tokio::time::timeout(limit, member).await.is_ok_and(|r| r.is_ok_and(|r| r["ok"] == true)) {
         list["tools"].as_array_mut().expect("tools array").extend(crate::teams::tool_defs());
     }
     Ok(list)
@@ -1246,7 +1251,12 @@ pub fn run_stdio() -> Result<()> {
             .enable_all()
             .build();
         match runtime {
-            Ok(rt) => rt.block_on(run_stdio_async(log_path.clone())),
+            Ok(rt) => {
+                let ended = rt.block_on(run_stdio_async(log_path.clone()));
+                // A read of stdin can still be blocked (a write failed): do not wait for it.
+                rt.shutdown_background();
+                ended
+            }
             Err(e) => Err(anyhow::Error::new(e).context("tokio runtime init")),
         }
     }));
@@ -1344,72 +1354,132 @@ async fn run_stdio_async(log_path: Option<PathBuf>) -> Result<String> {
     let source_session_id = std::env::var("PATCHBAY_MESSAGE_SESSION")
         .map_err(|_| anyhow!("setup_env_missing:PATCHBAY_MESSAGE_SESSION"))?;
 
-    let mut input = BufReader::new(tokio::io::stdin()).lines();
-    let mut output = tokio::io::stdout();
+    let helper = Helper { addr, token, session: source_session_id, limit: CALL_LIMIT, list_limit: LIST_LIMIT };
+    let calls = serve_calls(Arc::new(helper), tokio::io::stdin(), tokio::io::stdout());
 
     #[cfg(unix)]
-    let mut sigterm = unix_signal(SignalKind::terminate()).ok();
-    #[cfg(unix)]
-    let mut sigint = unix_signal(SignalKind::interrupt()).ok();
-    #[cfg(unix)]
-    let mut sighup = unix_signal(SignalKind::hangup()).ok();
-
-    loop {
-        #[cfg(unix)]
-        {
-            let line = tokio::select! {
-                biased;
-                (cause, sig) = await_unix_signal(&mut sigterm, &mut sigint, &mut sighup) => {
-                    log_signal_exit_and_reraise(log_path.clone(), cause, sig).await;
-                    unreachable!();
-                }
-                line = input.next_line() => line,
-            };
-            let line = match line {
-                Ok(Some(line)) => line,
-                Ok(None) => return Ok("stdin_eof".to_owned()),
-                Err(_) => return Err(anyhow!("stdin_read_error")),
-            };
-            tokio::select! {
-                biased;
-                (cause, sig) = await_unix_signal(&mut sigterm, &mut sigint, &mut sighup) => {
-                    log_signal_exit_and_reraise(log_path.clone(), cause, sig).await;
-                    unreachable!();
-                }
-                res = handle_stdio_line(&addr, &token, &source_session_id, &mut output, line) => {
-                    res?;
-                }
+    {
+        let mut sigterm = unix_signal(SignalKind::terminate()).ok();
+        let mut sigint = unix_signal(SignalKind::interrupt()).ok();
+        let mut sighup = unix_signal(SignalKind::hangup()).ok();
+        tokio::select! {
+            biased;
+            (cause, sig) = await_unix_signal(&mut sigterm, &mut sigint, &mut sighup) => {
+                log_signal_exit_and_reraise(log_path, cause, sig).await;
+                unreachable!();
             }
+            res = calls => res,
         }
-        #[cfg(not(unix))]
-        {
-            let line = match input.next_line().await {
-                Ok(Some(line)) => line,
-                Ok(None) => return Ok("stdin_eof".to_owned()),
-                Err(_) => return Err(anyhow!("stdin_read_error")),
-            };
-            handle_stdio_line(&addr, &token, &source_session_id, &mut output, line).await?;
-        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = log_path;
+        calls.await
     }
 }
 
-async fn handle_stdio_line(
-    addr: &str,
-    token: &str,
-    source_session_id: &str,
-    output: &mut tokio::io::Stdout,
-    line: String,
-) -> Result<()> {
-    let request: Value = match serde_json::from_str(&line) {
-        Ok(value) => value,
-        Err(_) => return Ok(()),
-    };
-    if request["method"]
-        .as_str()
-        .is_some_and(|m| m.starts_with("notifications/"))
-    {
-        return Ok(());
+struct Helper {
+    addr: String,
+    token: String,
+    session: String,
+    /// The longest a tool call, and the team check behind `tools/list`, wait for the app.
+    limit: Duration,
+    list_limit: Duration,
+}
+
+/// The request loop. Calls run side by side; this loop alone writes, so every answer goes out whole.
+async fn serve_calls<R, W>(helper: Arc<Helper>, input: R, mut output: W) -> Result<String>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut input = BufReader::new(input).lines();
+    let mut calls = JoinSet::new();
+    let mut lanes: HashMap<String, Arc<tokio::sync::Mutex<()>>> = HashMap::new();
+    let mut open = true;
+    while open || !calls.is_empty() {
+        tokio::select! {
+            line = input.next_line(), if open => {
+                let line = match line {
+                    Ok(Some(line)) => line,
+                    Ok(None) => {
+                        open = false;
+                        continue;
+                    }
+                    Err(_) => return Err(anyhow!("stdin_read_error")),
+                };
+                let Ok(request) = serde_json::from_str::<Value>(&line) else { continue };
+                if request["method"].as_str().is_some_and(|m| m.starts_with("notifications/")) {
+                    continue;
+                }
+                let deadline = Instant::now() + helper.limit;
+                // The place in the lane is taken here, in the order the calls were read.
+                let turn = match lane(&request) {
+                    Some(key) => {
+                        let mut turn: Turn = Box::pin(tokio::task::unconstrained(lanes.entry(key).or_default().clone().lock_owned()));
+                        Some(match futures::poll!(&mut turn) {
+                            std::task::Poll::Ready(guard) => Box::pin(std::future::ready(guard)),
+                            std::task::Poll::Pending => turn,
+                        })
+                    }
+                    None => None,
+                };
+                calls.spawn(answer_request(helper.clone(), request, turn, deadline));
+            }
+            Some(done) = calls.join_next() => {
+                let response = done.map_err(|_| anyhow!("mcp child panic"))?;
+                if output.write_all(format!("{response}\n").as_bytes()).await.is_err() {
+                    return Err(anyhow!("stdout_write_error"));
+                }
+                if output.flush().await.is_err() {
+                    return Err(anyhow!("stdout_flush_error"));
+                }
+            }
+        }
     }
+    Ok("stdin_eof".to_owned())
+}
+
+/// A place in a lane; the next call in it starts when the guard is dropped.
+type Turn = std::pin::Pin<Box<dyn Future<Output = tokio::sync::OwnedMutexGuard<()>> + Send>>;
+
+const READ_ONLY_TOOLS: &[&str] = &[TOOL_LIST_SESSIONS, TOOL_LIST_MODELS, TOOL_LIST_QUEUED, "team_roster", "item_list", "item_get"];
+
+/// Which calls wait for each other: messages to one target keep their order, and everything else that
+/// changes state goes one at a time. Reads wait for nothing.
+fn lane(request: &Value) -> Option<String> {
+    if request["method"] != "tools/call" {
+        return None;
+    }
+    let params = &request["params"];
+    let name = params["name"].as_str()?;
+    let target = match name {
+        TOOL_SEND | TOOL_SEND_FILE => params["arguments"]["targetSessionId"].as_str(),
+        "team_send" => params["arguments"]["to"].as_str(),
+        _ if READ_ONLY_TOOLS.contains(&name) => return None,
+        _ => None,
+    };
+    Some(target.map_or_else(|| "state".to_owned(), |t| format!("to:{t}")))
+}
+
+/// What the caller is told when the app has not answered a call that did reach it.
+fn no_answer(name: &str) -> String {
+    let what = match name {
+        TOOL_SEND | "team_send" => "The message may have been delivered: do not send it again before you have checked for a reply.",
+        TOOL_SEND_FILE => "The transfer may have started: do not send the file again before you have checked for a reply.",
+        TOOL_CREATE => "The session may have been created: check list_agent_sessions first.",
+        _ if READ_ONLY_TOOLS.contains(&name) => return "Patchbay did not answer in time.".to_owned(),
+        _ => "It may have taken effect: check before you call it again.",
+    };
+    format!("Patchbay did not answer in time. {what}")
+}
+
+fn tool_error(text: String) -> Value {
+    json!({ "content": [{ "type": "text", "text": text }], "isError": true })
+}
+
+async fn answer_request(helper: Arc<Helper>, request: Value, turn: Option<Turn>, deadline: Instant) -> Value {
+    let (addr, token, session) = (&helper.addr, &helper.token, &helper.session);
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let method = request["method"].as_str().unwrap_or_default();
     let result = match method {
@@ -1419,31 +1489,35 @@ async fn handle_stdio_line(
             "serverInfo": { "name": "patchbay-agent-messaging", "version": env!("CARGO_PKG_VERSION") }
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => tools_list_with_team(addr, token, source_session_id).await,
-        "tools/call" => call_tool(addr, token, source_session_id, &request["params"]).await,
+        "tools/list" => tools_list_with_team(addr, token, session, helper.list_limit).await,
+        "tools/call" => {
+            // A call that gets its turn too late to be answered is not started at all.
+            let latest_start = deadline - helper.limit / 8;
+            let guard = match turn {
+                Some(turn) => tokio::time::timeout_at(latest_start, turn).await.map(Some),
+                None => Ok(None),
+            };
+            match guard {
+                Ok(_guard) if Instant::now() < latest_start => {
+                    let call = call_tool(addr, token, session, &request["params"]);
+                    tokio::time::timeout_at(deadline, call)
+                        .await
+                        .unwrap_or_else(|_| Ok(tool_error(no_answer(request["params"]["name"].as_str().unwrap_or_default()))))
+                }
+                _ => Ok(tool_error(
+                    "Not sent: an earlier call from this session was still waiting for Patchbay, so this one never reached it. Nothing was done; try again.".to_owned(),
+                )),
+            }
+        }
         _ => Err(anyhow!("unknown MCP method {method}")),
     };
-    let response = match result {
+    match result {
         Ok(value) => json!({ "jsonrpc": "2.0", "id": id, "result": value }),
         Err(error) => json!({
             "jsonrpc": "2.0", "id": id,
             "result": ToolReply { content: vec![json!({ "type": "text", "text": format!("{error:#}") })], is_error: true }
         }),
-    };
-    if output
-        .write_all(response.to_string().as_bytes())
-        .await
-        .is_err()
-    {
-        return Err(anyhow!("stdout_write_error"));
     }
-    if output.write_all(b"\n").await.is_err() {
-        return Err(anyhow!("stdout_write_error"));
-    }
-    if output.flush().await.is_err() {
-        return Err(anyhow!("stdout_flush_error"));
-    }
-    Ok(())
 }
 
 pub(crate) async fn call_tool(
@@ -1920,6 +1994,245 @@ time.sleep(3600)
         }
     }
 
+    // ---- the helper's call loop against a fake app (pb-20261225-67) ----
+
+    type AppCalls = tokio::sync::mpsc::UnboundedReceiver<(Value, tokio::sync::oneshot::Sender<Value>)>;
+
+    /// Accepts like the app and hands every request to the test, which answers it, or never does.
+    async fn fake_app() -> (String, AppCalls) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut line = String::new();
+                    BufReader::new(read).read_line(&mut line).await.unwrap();
+                    let (answer, answered) = tokio::sync::oneshot::channel::<Value>();
+                    tx.send((serde_json::from_str(&line).unwrap(), answer)).unwrap();
+                    if let Ok(v) = answered.await {
+                        let _ = write.write_all(format!("{v}\n").as_bytes()).await;
+                    }
+                });
+            }
+        });
+        (addr, rx)
+    }
+
+    struct Client {
+        input: tokio::io::DuplexStream,
+        output: tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+        ended: tokio::task::JoinHandle<Result<String>>,
+    }
+
+    fn helper_client(addr: &str) -> Client {
+        let helper = Helper {
+            addr: addr.to_owned(),
+            token: "t".into(),
+            session: "me".into(),
+            limit: Duration::from_secs(2),
+            list_limit: Duration::from_millis(300),
+        };
+        let (input, helper_in) = tokio::io::duplex(1 << 16);
+        let (helper_out, output) = tokio::io::duplex(1 << 16);
+        let ended = tokio::spawn(serve_calls(Arc::new(helper), helper_in, helper_out));
+        Client { input, output: BufReader::new(output).lines(), ended }
+    }
+
+    impl Client {
+        async fn call(&mut self, id: u64, tool: &str, arguments: Value) {
+            let v = json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": tool, "arguments": arguments } });
+            self.input.write_all(format!("{v}\n").as_bytes()).await.unwrap();
+        }
+
+        async fn send(&mut self, id: u64, target: &str) {
+            self.call(id, TOOL_SEND, json!({ "targetSessionId": target, "message": format!("m{id}") })).await;
+        }
+
+        /// The next answer: its id, its text and whether it is an error.
+        async fn answer(&mut self) -> (u64, String, bool) {
+            let line = tokio::time::timeout(Duration::from_secs(10), self.output.next_line()).await.expect("an answer").unwrap().unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            let text = v["result"]["content"][0]["text"].as_str().unwrap_or_default().to_owned();
+            (v["id"].as_u64().unwrap(), text, v["result"]["isError"] == true)
+        }
+    }
+
+    async fn reaches(app: &mut AppCalls) -> (Value, tokio::sync::oneshot::Sender<Value>) {
+        tokio::time::timeout(Duration::from_secs(10), app.recv()).await.expect("a request reaches the app").unwrap()
+    }
+
+    async fn nothing_reaches(app: &mut AppCalls) {
+        assert!(tokio::time::timeout(Duration::from_millis(300), app.recv()).await.is_err(), "a request reached the app");
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_call_does_not_block_the_next_one() {
+        let (addr, mut app) = fake_app().await;
+        let mut c = helper_client(&addr);
+        c.send(1, "a").await;
+        let _held = reaches(&mut app).await;
+        c.send(2, "b").await;
+        let (req, answer) = reaches(&mut app).await;
+        assert_eq!(req["targetSessionId"], "b");
+        answer.send(json!({ "ok": { "delivery": "sent" } })).unwrap();
+        let (id, _, error) = c.answer().await;
+        assert_eq!((id, error), (2, false), "B is answered while A is open");
+        let (id, text, error) = c.answer().await;
+        assert_eq!((id, error), (1, true));
+        assert_eq!(text, "Patchbay did not answer in time. The message may have been delivered: do not send it again before you have checked for a reply.");
+        c.send(3, "a").await;
+        reaches(&mut app).await.1.send(json!({ "ok": {} })).unwrap();
+        assert_eq!(c.answer().await.0, 3);
+    }
+
+    #[tokio::test]
+    async fn parallel_calls_are_each_answered_under_their_own_id() {
+        let (addr, mut app) = fake_app().await;
+        let mut c = helper_client(&addr);
+        for id in 1..=8 {
+            c.send(id, &format!("t{id}")).await;
+        }
+        let mut open = Vec::new();
+        for _ in 1..=8 {
+            open.push(reaches(&mut app).await);
+        }
+        for (req, answer) in open.into_iter().rev() {
+            answer.send(json!({ "ok": { "echo": req["message"] } })).unwrap();
+        }
+        let mut ids = Vec::new();
+        for _ in 1..=8 {
+            let (id, text, _) = c.answer().await;
+            assert!(text.contains(&format!("\"m{id}\"")), "{id}: {text}");
+            ids.push(id);
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, (1..=8).collect::<Vec<_>>());
+        nothing_reaches(&mut app).await; // each call goes to the app once, so is counted once
+    }
+
+    #[tokio::test]
+    async fn stdin_eof_still_answers_the_call_in_flight() {
+        let (addr, mut app) = fake_app().await;
+        let mut c = helper_client(&addr);
+        c.send(1, "a").await;
+        let (_, answer) = reaches(&mut app).await;
+        c.input.shutdown().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!c.ended.is_finished(), "the helper ended with a call in flight");
+        answer.send(json!({ "ok": {} })).unwrap();
+        assert_eq!(c.answer().await.0, 1);
+        assert_eq!(c.ended.await.unwrap().unwrap(), "stdin_eof");
+    }
+
+    #[tokio::test]
+    async fn sends_to_one_target_keep_their_order_and_other_calls_do_not_wait() {
+        let (addr, mut app) = fake_app().await;
+        let mut c = helper_client(&addr);
+        c.send(1, "a").await;
+        c.call(2, TOOL_SEND_FILE, json!({ "targetSessionId": "a", "path": "f" })).await;
+        c.send(3, "a").await;
+        c.send(4, "b").await;
+        let mut first = Vec::new();
+        for _ in 0..2 {
+            first.push(reaches(&mut app).await);
+        }
+        first.sort_by_key(|(r, _)| r["targetSessionId"].as_str().map(str::to_owned));
+        assert_eq!((&first[0].0["message"], &first[1].0["message"]), (&json!("m1"), &json!("m4")));
+        nothing_reaches(&mut app).await;
+        c.call(5, TOOL_LIST_SESSIONS, json!({})).await;
+        let (req, answer) = reaches(&mut app).await;
+        assert_eq!(req["action"], "list");
+        answer.send(json!({ "ok": [] })).unwrap();
+        assert_eq!(c.answer().await.0, 5);
+        first.remove(0).1.send(json!({ "ok": {} })).unwrap();
+        let (req, answer) = reaches(&mut app).await;
+        assert_eq!(req["action"], "send_file");
+        answer.send(json!({ "ok": {} })).unwrap();
+        assert_eq!(reaches(&mut app).await.0["message"], "m3");
+    }
+
+    #[tokio::test]
+    async fn a_send_still_waiting_for_its_turn_at_the_limit_is_never_sent() {
+        let (addr, mut app) = fake_app().await;
+        let mut c = helper_client(&addr);
+        c.send(1, "a").await;
+        c.send(2, "a").await;
+        let _held = reaches(&mut app).await;
+        let mut answers = [c.answer().await, c.answer().await];
+        answers.sort_by_key(|a| a.0);
+        assert!(answers[0].1.contains("may have been delivered"), "{}", answers[0].1);
+        assert!(answers[1].2 && answers[1].1.starts_with("Not sent"), "{}", answers[1].1);
+        nothing_reaches(&mut app).await;
+    }
+
+    #[tokio::test]
+    async fn calls_that_change_state_go_one_at_a_time() {
+        let (addr, mut app) = fake_app().await;
+        let mut c = helper_client(&addr);
+        for id in 1..=4 {
+            c.call(id, TOOL_CREATE, json!({ "cwd": "/x", "prompt": "p" })).await;
+        }
+        c.call(5, TOOL_ARCHIVE, json!({ "ids": ["z"] })).await;
+        for want in ["create", "create", "create", "create", "archive"] {
+            let (req, answer) = reaches(&mut app).await;
+            assert_eq!(req["action"], want);
+            nothing_reaches(&mut app).await;
+            answer.send(json!({ "ok": {} })).unwrap();
+            c.answer().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_timeout_says_what_may_have_happened() {
+        let (addr, mut app) = fake_app().await;
+        let mut c = helper_client(&addr);
+        c.call(1, TOOL_CREATE, json!({ "cwd": "/x", "prompt": "p" })).await;
+        c.call(2, TOOL_SEND_FILE, json!({ "targetSessionId": "a", "path": "f" })).await;
+        c.call(3, TOOL_LIST_MODELS, json!({})).await;
+        c.call(4, "item_note", json!({ "itemId": "i", "text": "t" })).await;
+        let _held = [reaches(&mut app).await, reaches(&mut app).await, reaches(&mut app).await];
+        let mut answers = Vec::new();
+        // The fourth waits behind the create, so it never leaves the helper.
+        for _ in 0..4 {
+            answers.push(c.answer().await);
+        }
+        answers.sort_by_key(|a| a.0);
+        assert!(answers[0].1.contains("list_agent_sessions"), "{}", answers[0].1);
+        assert!(answers[1].1.contains("transfer may have started"), "{}", answers[1].1);
+        assert_eq!(answers[2].1, "Patchbay did not answer in time.");
+        assert!(answers[3].1.starts_with("Not sent"), "{}", answers[3].1);
+        c.call(5, "item_note", json!({ "itemId": "i", "text": "t" })).await;
+        let _held = reaches(&mut app).await;
+        assert!(c.answer().await.1.contains("may have taken effect"));
+    }
+
+    #[tokio::test]
+    async fn tools_list_does_not_wait_for_a_silent_app() {
+        let (addr, mut app) = fake_app().await;
+        let mut c = helper_client(&addr);
+        c.input.write_all(b"not json\n{\"method\":\"notifications/x\"}\n{\"id\":1,\"method\":\"tools/list\"}\n").await.unwrap();
+        let _held = reaches(&mut app).await;
+        let line = tokio::time::timeout(Duration::from_secs(5), c.output.next_line()).await.expect("an answer").unwrap().unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!((&v["id"], v["result"]["tools"].as_array().map(Vec::len)), (&json!(1), tools_list()["tools"].as_array().map(Vec::len)));
+    }
+
+    #[test]
+    fn parallel_sends_are_each_counted_once() {
+        let source = format!("rate-{}", crate::db::new_id());
+        let passed = std::thread::scope(|s| {
+            let calls: Vec<_> = (0..RATE_MAX * 2).map(|i| s.spawn({
+                let source = &source;
+                move || check_send_limits(source, &format!("t{i}")).is_ok()
+            })).collect();
+            calls.into_iter().map(|c| c.join().unwrap()).filter(|ok| *ok).count()
+        });
+        assert_eq!(passed, RATE_MAX);
+    }
+
     /// (d) The supervisor lines go through the same capped, rotating, 0600 writer as the child's.
     #[test]
     fn supervisor_lines_share_the_size_cap_and_mode() {
@@ -2047,13 +2360,13 @@ time.sleep(3600)
             }
         });
 
-        let nonmember = tools_list_with_team(&addr, "test-token", "outside").await.unwrap();
+        let nonmember = tools_list_with_team(&addr, "test-token", "outside", LIST_LIMIT).await.unwrap();
         let is_team_tool = |tool: &Value| {
             tool["name"].as_str().is_some_and(crate::teams::is_tool)
         };
         assert!(nonmember["tools"].as_array().unwrap().iter().all(|tool| !is_team_tool(tool)));
 
-        let member = tools_list_with_team(&addr, "test-token", "inside").await.unwrap();
+        let member = tools_list_with_team(&addr, "test-token", "inside", LIST_LIMIT).await.unwrap();
         let listed = member["tools"].as_array().unwrap().iter().filter(|tool| is_team_tool(tool)).count();
         assert_eq!(listed, crate::teams::tool_defs().len());
         bridge.await.unwrap();
