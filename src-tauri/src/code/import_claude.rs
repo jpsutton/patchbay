@@ -386,7 +386,10 @@ fn parse_time(v: &Value) -> Option<i64> {
 
 /// Read one session file and convert the conversation on its main branch.
 pub fn convert(path: &Path) -> Result<Converted> {
-    let raw = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let raw = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    // Lossy, as in `read_chunk`: a broken character must not fail the import, and dropping its line would cut
+    // the chain of messages there.
+    let raw = String::from_utf8_lossy(&raw);
     let lines: Vec<Value> = raw.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
     let chain = main_branch(&lines);
 
@@ -694,6 +697,21 @@ mod tests {
         assert!(!c.transcript.contains("dead end"));
         assert_eq!(c.turns, 3);
         assert!(c.created_ms > 0 && c.updated_ms > c.created_ms);
+    }
+
+    #[test]
+    fn a_broken_character_costs_only_itself() {
+        let dir = tempdir();
+        let path = dir.join("s1.jsonl");
+        // One inside a message in the middle of the chain, one in a last line that was cut off.
+        let text = fixture().replace("Looking.", "Look@ing.");
+        let mut bytes: Vec<u8> = text.bytes().map(|b| if b == b'@' { 0xc3 } else { b }).collect();
+        bytes.extend_from_slice(b"{\"type\":\"user\",\"uuid\":\"u6\",\"message\":\"caf\xc3");
+        std::fs::write(&path, bytes).unwrap();
+        let c = convert(&path).unwrap();
+        assert_eq!((c.title.as_str(), c.turns), ("Fix it", 3));
+        assert!(c.transcript.contains("Please fix the bug"), "the messages before it are kept");
+        assert!(c.transcript.contains("Look\u{fffd}ing."));
     }
 
     #[test]
