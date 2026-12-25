@@ -2903,8 +2903,9 @@ fn enforce_plan_limit(state: &AppState) {
         }
         tracing::info!("usage limit: stopping {id} ({} at {}%)", hit.what, hit.percent);
         log_guard_stop(state, "claude", &account, Some(hit.percent), &id);
-        // Scheduled before the cancel, as in `enforce_cursor_plan_limit`.
-        let resume = prefs.usage_limit.auto_resume;
+        // Scheduled before the cancel, as in `enforce_cursor_plan_limit`. Not for a scheduled run: the
+        // cancel ends it, and can clear the marker read here.
+        let resume = prefs.usage_limit.auto_resume && !scheduler::is_unattended(&state.db, &id);
         if resume {
             state.code.plan.sessions.schedule_resume(&id, hit.resets_at);
         }

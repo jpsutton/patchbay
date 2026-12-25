@@ -542,6 +542,83 @@ async fn a_continue_is_scheduled_before_the_turn_is_cancelled() {
     }
 }
 
+#[tokio::test]
+async fn a_scheduled_turn_stopped_at_the_plan_limit_does_not_resume() {
+    use code::acp::{AgentCmd, EVENT};
+
+    let n = node("scheduled-plan-limit");
+    let state = &n.state;
+    let mut p = prefs::load(&state.db);
+    p.usage_limit.enabled = true;
+    p.usage_limit.auto_resume = true;
+    prefs::save(&state.db, &p).unwrap();
+
+    let home = n.dir.join("grok-home");
+    let provider = sign_in_provider(
+        "grok",
+        db::AuthMode::GrokLogin,
+        &home,
+        "https://example.invalid",
+    );
+    state.db.upsert_provider(&provider, None).unwrap();
+    let model = db::Model {
+        id: "test-model".into(),
+        provider_id: provider.id,
+        model_id: "test-model".into(),
+        display_name: "Test model".into(),
+        vision: false,
+        context_window: None,
+        params: Default::default(),
+        params_error: None,
+    };
+    state.db.upsert_model(&model).unwrap();
+    let make_session = || {
+        state
+            .db
+            .create_code_session(&n.dir.to_string_lossy(), Some(&model.id), "grok", "default")
+            .unwrap()
+            .id
+    };
+    let (scheduled, attended) = (make_session(), make_session());
+    scheduler::test_open_run(&state.db, &scheduled);
+    assert!(scheduler::is_unattended(&state.db, &scheduled));
+    let [mut scheduled_agent, mut attended_agent] = [&scheduled, &attended].map(|id| {
+        state.code.set_busy(id, true);
+        state.code.attach_test_agent(id)
+    });
+    let reset = now() + 3600;
+    let (account, _) = grok_auth::account(&home);
+    state
+        .code
+        .plan
+        .record(&account, None, five_hour(100, reset));
+
+    enforce_plan_limit(state);
+
+    assert!(matches!(scheduled_agent.try_recv(), Ok(AgentCmd::Cancel)));
+    assert!(matches!(attended_agent.try_recv(), Ok(AgentCmd::Cancel)));
+    let resumes = state.code.plan.sessions.resumes();
+    assert_eq!(resumes.get(&attended), Some(&reset));
+    let events = n.events.lock().unwrap();
+    let notice = |id: &str| {
+        events
+            .iter()
+            .find(|(name, event)| {
+                name == EVENT && event["codeSessionId"] == id && event["event"]["type"] == "notice"
+            })
+            .and_then(|(_, event)| event["event"]["message"].as_str())
+            .expect("the usage-limit notice was emitted")
+    };
+    let promise = "Patchbay will tell the agent to continue once the limit resets.";
+    assert!(notice(&attended).contains(promise));
+    assert!(notice(&scheduled).starts_with("Stopped."));
+    assert!(
+        !resumes.contains_key(&scheduled),
+        "an unattended run must not be resumed"
+    );
+    assert!(!notice(&scheduled).contains(promise));
+}
+
 /// The notice that a message was dropped, in a turn that ends on a limit: it is held again as a notice, so
 /// it still arrives although the session it is about is archived.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
