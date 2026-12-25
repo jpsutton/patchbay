@@ -74,14 +74,14 @@ fn drop_reasoning(messages: &mut [Message]) {
 }
 
 /// Drop reasoning bound to the old prefix and remove messages left empty.
-pub(crate) fn strip_reasoning(mut messages: Vec<Message>) -> Vec<Message> {
+pub fn strip_reasoning(mut messages: Vec<Message>) -> Vec<Message> {
     drop_reasoning(&mut messages);
     messages.retain(|m| !m.parts.is_empty());
     messages
 }
 
 /// The messages with inline images and documents (also inside tool results) replaced by a note.
-pub(crate) fn drop_media(mut messages: Vec<Message>) -> Vec<Message> {
+pub fn drop_media(mut messages: Vec<Message>) -> Vec<Message> {
     fn note(p: &mut Part) {
         match p {
             Part::Image { .. } => *p = Part::Text("[image omitted: request too large]".into()),
@@ -111,7 +111,7 @@ fn image_bytes(messages: &[Message]) -> usize {
 /// Returns how many were replaced. Drop prefix-bound thinking from the first rewritten message
 /// on. A message left empty stays:
 /// `turn_start` and rewind points are indexes into the history.
-pub(crate) fn evict_old_images(messages: &mut [Message], budget: usize) -> usize {
+pub fn evict_old_images(messages: &mut [Message], budget: usize) -> usize {
     let mut total = image_bytes(messages);
     if total <= budget {
         return 0;
