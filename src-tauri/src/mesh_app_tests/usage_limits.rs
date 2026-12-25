@@ -1030,6 +1030,10 @@ async fn a_release_asks_again_right_before_the_start() {
     usage_reset::release(&n.state, &id, now()).await;
     waits("moving");
     n.state.code.set_moving(&target, false);
+    let earlier = crate::chatgpt_fence::admission(&target).await;
+    usage_reset::release(&n.state, &id, now()).await;
+    waits("still taking an earlier message");
+    drop(earlier);
     crate::scheduler::test_open_run(&n.state.db, &target);
     usage_reset::release(&n.state, &id, now()).await;
     waits("in a scheduled run");

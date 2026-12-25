@@ -3445,6 +3445,9 @@ async fn code_prompt_local(
     code_prompt_as(state, id, text, attachment_ids, mentions, origin, prompt_id, force, false).await
 }
 
+const AGENT_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 5 } else { 60 });
+const STILL_TAKING: &str = "Not sent: that session is still taking an earlier message. Nothing was delivered; try again in a few minutes.";
+
 /// `limited`: a limited phone's prompt; a start it causes re-judges the agent on the row it launches from.
 #[allow(clippy::too_many_arguments)]
 async fn code_prompt_as(
@@ -3460,7 +3463,13 @@ async fn code_prompt_as(
 ) -> anyhow::Result<code::acp::Delivery> {
     ensure_local_host(state, &id)?;
     // Held until the agent has taken this prompt: a switch to a ChatGPT sign-in waits for it (chatgpt_fence::admission).
-    let _admitted = chatgpt_fence::admission(&id).await;
+    let admission = chatgpt_fence::admission(&id);
+    // Another agent's message gives up: a session that never takes an earlier one must not hang its sender.
+    let _admitted = if origin.starts_with("agent:") {
+        tokio::time::timeout(AGENT_ADMISSION_WAIT, admission).await.map_err(|_| anyhow::anyhow!(STILL_TAKING))?
+    } else {
+        admission.await
+    };
     // The one check every prompt passes, whoever sends it and however it would be delivered (new turn, steered,
     // queued): while a scheduled run is open only the scheduler's own prompt for it gets in.
     if let Some(why) = scheduler::refuse_prompt(&state.db, &id, &origin) {

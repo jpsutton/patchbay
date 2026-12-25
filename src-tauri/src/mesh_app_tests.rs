@@ -13293,3 +13293,89 @@ async fn session_limit_report_is_display_only_and_contains_only_the_reset() {
     });
     assert!(!a.state.mesh.live()[&target.id].limited);
 }
+
+// ---- one unanswered messaging call must not block the ones after it (pb-20261225-67) ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_message_to_a_session_still_taking_one_is_not_sent_and_never_arrives() {
+    let a = node("alpha-admission-wait");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let mk = || a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap().id;
+    let (from, to) = (mk(), mk());
+    let mut rx = a.state.code.attach_test_agent(&to);
+    let me = a.state.mesh.node_id().to_owned();
+
+    let held = crate::chatgpt_fence::admission(&to).await;
+    let send = send_agent_message(&a.state, &me, &from, &to, "once");
+    let err = tokio::time::timeout(Duration::from_secs(20), send).await.expect("the send gives up").unwrap_err();
+    assert_eq!(err.to_string(), "Not sent: that session is still taking an earlier message. Nothing was delivered; try again in a few minutes.");
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(rx.try_recv().is_err(), "a message reported as not sent arrived");
+
+    let (r, got) = tokio::join!(send_agent_message(&a.state, &me, &from, &to, "once"), take_agent_message(&mut rx));
+    assert_eq!(r.unwrap()["delivery"], "sent", "not taken for a duplicate of the one not sent");
+    assert!(got.text.contains("once"), "{}", got.text);
+}
+
+/// The whole path, on the real agent loop: an agent that does not answer a steer frees the session for the next
+/// message, and its late answer leaves the next holder's lock alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hung_steer_does_not_block_the_next_agent_message() {
+    let a = node("alpha-hung-steer");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let mk = || a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap().id;
+    let (from, to) = (mk(), mk());
+    let fake = crate::test_support::TestDir::new("pb", "hung-steer-agent");
+    let Some((events, tx, thread)) = code::acp::tests::spawn_fake_agent_with(&fake, &["--no-methods", "--steering"], "") else {
+        eprintln!("skipped: no python");
+        return;
+    };
+    let until_event = |what: &'static str, f: fn(&code::acp::CodeEvent) -> bool| {
+        let events = events.clone();
+        async move { until(what, 20, || events.lock().unwrap().iter().any(f)).await }
+    };
+    until_event("sessionReady", |e| matches!(e, code::acp::CodeEvent::SessionReady { .. })).await;
+    tx.send(code::acp::AgentCmd::prompt("hold")).unwrap();
+    a.state.code.attach_test_loop(&to, tx.clone(), thread);
+    let me = a.state.mesh.node_id().to_owned();
+    let send = |text: &'static str| send_agent_message(&a.state, &me, &from, &to, text);
+    let limit = Duration::from_secs(20);
+
+    let r = tokio::time::timeout(limit, send("TARDY")).await.expect("answered without the agent").unwrap();
+    assert_eq!(r["delivery"], "steered");
+    let r = tokio::time::timeout(limit, send("also this")).await.expect("not blocked").unwrap();
+    assert_eq!(r["delivery"], "steered");
+    let next = crate::chatgpt_fence::admission(&to).await;
+    until_event("the late refusal", |e| matches!(e, code::acp::CodeEvent::UserPrompt { delivery: code::acp::Delivery::Queued, .. })).await;
+    assert!(crate::chatgpt_fence::try_admission(&to).is_err(), "the late answer released the next holder's lock");
+    drop(next);
+    tx.send(code::acp::AgentCmd::Shutdown).unwrap();
+}
+
+/// Creates side by side: the creator's lock keeps them inside the limit of running children.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_creates_never_exceed_the_limit() {
+    let a = node("alpha-parallel-create");
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let creator = a.state.db.create_code_session(&cwd, None, "grok", "auto").unwrap().id;
+    let _rx = a.state.code.attach_test_agent(&creator);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let children = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Some((_, mut rx)) = started.recv().await {
+            take_agent_message(&mut rx).await;
+            open.push(rx);
+        }
+    });
+
+    let create = || create_agent_session(&a.state, &creator, &cwd, "x", None, None, None);
+    let r = tokio::join!(create(), create(), create(), create(), create(), create(), create(), create());
+    let made = [r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7].into_iter().filter(Result::is_ok).count();
+    assert_eq!(made as i64, MAX_CREATED_SESSIONS);
+    assert_eq!(a.state.db.count_created_by(&creator).unwrap() as i64, MAX_CREATED_SESSIONS);
+    children.abort();
+}

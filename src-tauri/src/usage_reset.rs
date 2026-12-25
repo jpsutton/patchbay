@@ -244,9 +244,10 @@ async fn deliver_held(state: &AppState, row: &Held, now: i64) -> Result<code::ac
     }
     let since = local_time(row.held_at / 1000).map(|t| t.format("%Y-%m-%d %H:%M %:z").to_string()).unwrap_or_default();
     let text = format!("{}{HELD_LINE}{since}, because this session was at its usage limit.)", row.body);
-    start_and_prompt(state, &title, &row.source_node, &row.source, &target, &text, &row.id)
-        .await
-        .map_err(|e| Failed(agent_messaging::notice_failure_kind(&e)))
+    start_and_prompt(state, &title, &row.source_node, &row.source, &target, &text, &row.id).await.map_err(|e| {
+        // The session is busy taking another message: no failed attempt, a later tick tries again.
+        if e.to_string() == crate::STILL_TAKING { Wait } else { Failed(agent_messaging::notice_failure_kind(&e)) }
+    })
 }
 
 /// Deliver one waiting message. It is taken first, so nothing else delivers or cancels it meanwhile.

@@ -440,6 +440,9 @@ impl AgentCmd {
     }
 }
 
+/// How long the sender of a steered message waits for the agent to acknowledge it.
+const STEER_ACK_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 3 } else { 30 });
+
 /// How an agent takes a message mid-turn.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Steer {
@@ -3312,6 +3315,9 @@ async fn run(
     // Codex: the mode applied last, `None` when it reported none.
     let mut applied = start_mode.filter(|m| config.borrow().modes["currentModeId"].as_str() == Some(m.as_str()));
 
+    // Steers the agent has not answered. A refusal can still queue the message, also after its turn ended.
+    let mut unanswered_steers = 0usize;
+
     loop {
         tokio::select! {
             // A turn that has ended is seen before any command: a forced send then starts a turn
@@ -3352,6 +3358,7 @@ async fn run(
                 }
             }
             Some((msg, reply, resp, sent_at)) = steered_rx.recv() => {
+                unanswered_steers -= 1;
                 // Taken back by the user: the agent's answer decides nothing, it goes nowhere.
                 if retracted.remove(&msg.id) {
                     answer(reply, Ok(Delivery::Steered));
@@ -3455,8 +3462,20 @@ async fn run(
                             emit(&sink, &csid, msg.event(Delivery::Steered));
                             steered_in.insert(msg.id.clone(), msg.clone());
                             let (conn, steered, sent_at) = (conn.clone(), steered_tx.clone(), forces);
+                            unanswered_steers += 1;
                             tokio::task::spawn_local(async move {
-                                let resp = ext(&conn, method, params).await;
+                                let mut reply = reply;
+                                let mut request = std::pin::pin!(ext(&conn, method, params));
+                                // A limit on the agent's acknowledgement only: the turn goes on, nothing is cancelled.
+                                let resp = match tokio::time::timeout(STEER_ACK_WAIT, &mut request).await {
+                                    Ok(resp) => resp,
+                                    Err(_) => {
+                                        // Already shown as steered: the sender, who holds the session's admission
+                                        // lock, is answered now. A late refusal still queues the message.
+                                        answer(reply.take(), Ok(Delivery::Steered));
+                                        request.await
+                                    }
+                                };
                                 let _ = steered.send((msg, reply, resp, sent_at));
                             });
                         } else {
@@ -3566,6 +3585,7 @@ async fn run(
                             emit(&sink, &csid, msg.event(Delivery::Steered));
                             steered_in.insert(msg.id.clone(), msg.clone());
                             let (conn, steered, sent_at) = (conn.clone(), steered_tx.clone(), forces);
+                            unanswered_steers += 1;
                             tokio::task::spawn_local(async move {
                                 let resp = ext(&conn, method, params).await;
                                 let _ = steered.send((msg, None, resp, sent_at));
@@ -3630,7 +3650,7 @@ async fn run(
                     }
                     // Checked here, in the loop that owns the turn, the queue and the steers, so no prompt can slip
                     // in between the check and the switch.
-                    AgentCmd::SetModel { reply, exclusive: true, .. } if running || !queue.is_empty() || !steered_in.is_empty() => {
+                    AgentCmd::SetModel { reply, exclusive: true, .. } if running || !queue.is_empty() || !steered_in.is_empty() || unanswered_steers > 0 => {
                         let _ = reply.send(Err(anyhow!(crate::chatgpt_fence::BUSY)));
                     }
                     AgentCmd::SetModel { model_id, reply, .. } => {
@@ -5312,6 +5332,11 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": i, "result": {"outcome": "failed"}})
         elif t == "/review late":
             late = i
+        elif "MUTE" in t:
+            say("steer:mute")
+        elif "TARDY" in t:
+            say("steer:tardy")
+            threading.Timer(4.5, send, [{"jsonrpc": "2.0", "id": i, "result": {"outcome": "failed"}}]).start()
         elif t == "slow":
             say("steer:" + t)
             threading.Timer(0.3, send, [{"jsonrpc": "2.0", "id": i, "result": {"outcome": "injected"}}]).start()
@@ -5333,7 +5358,7 @@ for line in sys.stdin:
         spawn_fake_agent_with(dir, &[], "")
     }
 
-    fn spawn_fake_agent_with(dir: &std::path::Path, flags: &[&str], login_hint: &'static str) -> Option<Fake> {
+    pub(crate) fn spawn_fake_agent_with(dir: &std::path::Path, flags: &[&str], login_hint: &'static str) -> Option<Fake> {
         spawn_fake_agent_ext(dir, flags, login_hint, Default::default())
     }
 
@@ -7252,6 +7277,71 @@ for line in sys.stdin:
         let (reply, rx) = tokio::sync::oneshot::channel();
         tx.send(AgentCmd::SetModel { model_id: "m2".into(), exclusive: true, reply }).unwrap();
         assert_eq!(rx.blocking_recv().unwrap().unwrap_err().to_string(), crate::chatgpt_fence::BUSY);
+        tx.send(AgentCmd::Shutdown).unwrap();
+        thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The reply to a prompt, or `None` if none came in `secs`.
+    fn steer_within(tx: &tokio::sync::mpsc::UnboundedSender<AgentCmd>, text: &str, secs: u64) -> Option<Delivery> {
+        let (reply, mut rx) = tokio::sync::oneshot::channel();
+        let msg = UserMessage { id: text.into(), blocks: vec![json!({ "type": "text", "text": text })], text: text.into(), origin: "me".into(), attachments: json!([]) };
+        tx.send(AgentCmd::Prompt { msg, force: false, reply: Some(reply) }).unwrap();
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < Duration::from_secs(secs) {
+            if let Ok(r) = rx.try_recv() {
+                return Some(r.unwrap());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
+    fn exclusive_switch_refusal(tx: &tokio::sync::mpsc::UnboundedSender<AgentCmd>) -> Option<String> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        tx.send(AgentCmd::SetModel { model_id: "m2".into(), exclusive: true, reply }).unwrap();
+        rx.blocking_recv().unwrap().err().map(|e| e.to_string())
+    }
+
+    /// pb-20261225-67: an agent that never answers a steer does not keep the sender waiting, and a switch to a
+    /// ChatGPT sign-in stays refused, also after the turn, while that steer may still be answered.
+    #[test]
+    fn a_steer_never_answered_does_not_keep_the_sender_waiting() {
+        let dir = crate::test_support::TestDir::new("pb", "steer-mute");
+        let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--steering", "--legacy-config"], "") else {
+            eprintln!("skipped: no python");
+            return;
+        };
+        ready(&events);
+        assert_eq!(prompt(&tx, "hold"), Delivery::Sent);
+        assert_eq!(steer_within(&tx, "MUTE", 10), Some(Delivery::Steered));
+        assert_eq!(exclusive_switch_refusal(&tx).as_deref(), Some(crate::chatgpt_fence::BUSY));
+        assert_eq!(steer_within(&tx, "release", 10), Some(Delivery::Steered), "the next prompt goes through");
+        wait_for(&events, "the turn's end", |evs| evs.iter().any(prompt_done));
+        assert_eq!(exclusive_switch_refusal(&tx).as_deref(), Some(crate::chatgpt_fence::BUSY), "the steer is still out");
+        no_errors(&events);
+        tx.send(AgentCmd::Shutdown).unwrap();
+        thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A refusal that comes after the sender was answered still queues the message, behind the running turn.
+    #[test]
+    fn a_late_steer_refusal_still_queues_the_message() {
+        let dir = crate::test_support::TestDir::new("pb", "steer-tardy");
+        let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--steering"], "") else {
+            eprintln!("skipped: no python");
+            return;
+        };
+        ready(&events);
+        assert_eq!(prompt(&tx, "hold"), Delivery::Sent);
+        assert_eq!(steer_within(&tx, "TARDY", 4), Some(Delivery::Steered));
+        wait_for(&events, "the late refusal", |evs| evs.iter().any(|e| matches!(e, CodeEvent::UserPrompt { delivery: Delivery::Queued, .. })));
+        assert_eq!(events.lock().unwrap().iter().filter(|e| prompt_done(e)).count(), 0, "one turn, still running");
+        assert_eq!(prompt(&tx, "release"), Delivery::Steered);
+        wait_for(&events, "two turns", |evs| evs.iter().filter(|e| prompt_done(e)).count() == 2);
+        assert_eq!(agent_heard(&events, 4), ["prompt:hold", "steer:tardy", "steer:release", "prompt:TARDY"]);
+        no_errors(&events);
         tx.send(AgentCmd::Shutdown).unwrap();
         thread.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
