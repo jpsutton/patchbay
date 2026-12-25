@@ -428,6 +428,8 @@ export interface ConfirmRequest {
   /** A second way to go on, between Cancel and the confirm button; it comes back as `alt` with `ok` false. */
   altLabel?: string;
   danger?: boolean;
+  /** Focus Cancel instead of the confirm button, so that Enter changes nothing. */
+  focusCancel?: boolean;
   checkbox?: { label: string; checked: boolean };
   /** A text field, e.g. for renaming; its value comes back in `text`. */
   input?: { value: string; label: string };
