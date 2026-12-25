@@ -997,10 +997,16 @@ async fn cancel_chat(state: &AppState, conversation_id: String) -> CmdResult<()>
 
 // ---------------- grok bot (docs/design/grok-bot.md) ----------------
 
+/// Whether this command may run `gbot` through npx, which downloads the package on first use: only
+/// for the desktop window. Any other caller sees an installed `gbot` or none.
+fn gbot_npx() -> bool {
+    api::caller() == Some(api::Caller::Desktop)
+}
+
 /// The bot and group roster behind the target picker.
 async fn gbot_roster(state: &AppState) -> CmdResult<Vec<grok_bot::Target>> {
     let paths = prefs::load(&state.db).agent_paths;
-    Ok(grok_bot::roster(&paths).await?)
+    Ok(grok_bot::roster(&paths, gbot_npx()).await?)
 }
 
 /// A conversation whose messages come from a Grok Bot thread instead of a provider.
@@ -6555,7 +6561,7 @@ async fn delete_mcp_server(state: &AppState, id: String) -> CmdResult<()> {
 /// Grok Bot's status row: whether `gbot` runs here and what its own preflight says.
 async fn gbot_status(state: &AppState) -> CmdResult<grok_bot::Status> {
     let paths = prefs::load(&state.db).agent_paths;
-    Ok(grok_bot::status(paths).await)
+    Ok(grok_bot::status(paths, gbot_npx()).await)
 }
 
 /// Add (or refresh) the "Grok Bot" MCP preset: a managed npm install under the data dir, then
