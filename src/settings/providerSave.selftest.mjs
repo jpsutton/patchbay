@@ -44,6 +44,7 @@ const fakes = {
     export const useStore = create((set) => ({
       providers: [], models: [], defaultModelRef: null,
       refreshCatalog: async () => {
+        await globalThis.__t.beforeRefreshCatalog?.();
         const [providers, models] = await Promise.all([globalThis.__t.providers, globalThis.__t.models]);
         set({ providers, models, defaultModelRef: models[0]?.id ?? null });
       },
@@ -220,6 +221,106 @@ body.appendChild(el);
 const root = createRoot(el);
 await act(async () => root.render(createElement(App)));
 await act(async () => { await state().refreshCatalog(); });
+
+const keyInput = () => body.querySelector('input[type="password"]');
+const returnDuringSave = async () => {
+  await choose("One");
+  await type(nameInput(), "  Renamed  ");
+  const save = hold("saveProvider");
+  await click(button("Save provider"));
+  await click(button("General"));
+  await answer(true);
+  await choose("One");
+  return save;
+};
+
+const regressions = {
+  async otherAccount() {
+    await choose("Chat account");
+    const switchAccount = () => click(button("Use a different ChatGPT account"));
+    const failed = hold("chatgptUseOtherAccount");
+    await switchAccount();
+    assert.ok(disabled(nameInput()), "provider fields are disabled while switching accounts");
+    assert.ok(disabled(button("Save provider")), "provider save is disabled while switching accounts");
+    await failed.fail("Could not switch accounts");
+    assert.ok(body.textContent.includes("Could not switch accounts"));
+    assert.equal(disabled(nameInput()), false, "provider fields unlock after a failed account switch");
+
+    const refresh = Promise.withResolvers();
+    t.beforeRefreshCatalog = () => refresh.promise;
+    const saved = hold("chatgptUseOtherAccount");
+    await switchAccount();
+    await saved.finish();
+    assert.ok(disabled(nameInput()), "provider fields stay disabled until the new account can open");
+    t.beforeRefreshCatalog = null;
+    await act(async () => refresh.resolve());
+    assert.deepEqual([title(), disabled(nameInput())], ["Other chat account", false], "the new account opens unlocked");
+  },
+  async lateModel() {
+    await choose("One");
+    const manual = body.querySelector('input[placeholder^="or type a model id"]');
+    const added = Promise.withResolvers();
+    t.beforeSaveModel = () => added.promise;
+    await type(manual, "late-model");
+    await act(async () => manual.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    await click(button("General"));
+    await act(async () => added.resolve());
+    t.beforeSaveModel = null;
+    assert.deepEqual(
+      [title(), !!body.querySelector('aside button[title="late-model"]')],
+      ["General", true],
+      "a late model appears in the sidebar without opening",
+    );
+  },
+  async returnClean() {
+    const save = await returnDuringSave();
+    await save.finish();
+    assert.deepEqual([title(), nameInput().value, unsaved()], ["Renamed", "Renamed", 0], "a clean returning form shows the saved name");
+  },
+  async returnDirty() {
+    const save = await returnDuringSave();
+    await type(nameInput(), "New draft");
+    await save.finish();
+    assert.deepEqual([title(), nameInput().value, unsaved()], ["Renamed", "New draft", 1], "a returning form keeps its draft");
+    await type(nameInput(), "One");
+    assert.equal(unsaved(), 1, "the old stored name is now an unsaved edit");
+    await type(nameInput(), "Renamed");
+    assert.deepEqual([unsaved(), state().settingsDirty], [0, false], "the draft is compared with the newly stored name");
+  },
+  async lateProvider() {
+    await click(button("+ Add provider"));
+    await click(button("OpenRouter"));
+    const save = hold("saveProvider");
+    await click(button("Add provider"));
+    await click(button("General"));
+    await answer(true);
+    await save.finish();
+    sidebar("OpenRouter");
+    assert.equal(title(), "General", "a late Add provider reply leaves the current page open");
+  },
+  async removeWithDraft() {
+    await choose("Two");
+    await type(keyInput(), "replacement-key");
+    await click(button("Remove key"));
+    assert.equal(keyInput().placeholder, "optional for local servers", "the stored key was removed");
+    assert.deepEqual([keyInput().value, unsaved(), state().settingsDirty], ["replacement-key", 1, true], "removing the stored key keeps the unsaved key");
+  },
+};
+
+const requested = process.argv[2];
+if (requested) assert.ok(Object.hasOwn(regressions, requested), `unknown scenario: ${requested}`);
+for (const [name, run] of Object.entries(regressions)) {
+  if (requested && requested !== name) continue;
+  await run();
+  console.log(`providerSave.selftest: ${name}: ok`);
+  if (requested) process.exit(0);
+  await act(async () => state().setSettingsOpen(false));
+  Object.assign(t, { providers: [P1, P2, CHATGPT], accountCalls: [], models: [], toasts: [], confirms: [] });
+  await act(async () => {
+    await state().refreshCatalog();
+    state().setSettingsOpen(true);
+  });
+}
 
 // Labels, and a page that starts clean.
 await choose("One");
