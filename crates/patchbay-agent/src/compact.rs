@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use patchbay_llm::{Message, Part, Request, SystemBlock};
+use patchbay_llm::{Message, Part, Request, StopReason, SystemBlock};
 use tokio_util::sync::CancellationToken;
 
 use crate::host::ModelClient;
@@ -253,6 +253,20 @@ fn trimmed_request(mc: &ModelClient, history: &[Message], ask: String) -> Reques
     Request { system: mc.system_prefix.clone(), messages: trimmed, ..Default::default() }
 }
 
+/// The summary in the summarizer's reply, if it is whole. One the output token limit cut off is
+/// refused, not salvaged: the end that is missing holds the current work and the next step.
+fn whole_summary(result: patchbay_llm::Result<patchbay_llm::Response>) -> Result<String, String> {
+    let reply = result.map_err(|e| if e.cancelled { "cancelled".to_owned() } else { format!("could not summarize: {e}") })?;
+    if reply.stop == StopReason::MaxTokens {
+        return Err("the summary was cut off at the model's output token limit, so the conversation was left as it is".into());
+    }
+    let summary = reply.message.text();
+    if summary.trim().is_empty() {
+        return Err("the model returned an empty summary".into());
+    }
+    Ok(summary)
+}
+
 /// Replace the history with a summary of it. `focus` steers what the summary stresses.
 pub async fn compact(
     session: &Arc<Session>,
@@ -286,12 +300,7 @@ pub async fn compact(
         result = mc.complete(&request, cancel, |ev| timer.event(&ev)).await;
     }
     session.store.append(&Entry::Req(timer.finish(&mc.client.config, Some("compact"), &result)));
-    let summary = result
-        .map(|r| r.message.text())
-        .map_err(|e| if e.cancelled { "cancelled".to_owned() } else { format!("could not summarize: {e}") })?;
-    if summary.trim().is_empty() {
-        return Err("the model returned an empty summary".into());
-    }
+    let summary = whole_summary(result)?;
     // The summary is lossy; the file still holds every message before it, so say where.
     let transcript = session
         .store
@@ -356,12 +365,7 @@ pub async fn compact_overflow(
     let mut timer = ReqTimer::start();
     let result = mc.complete(&request, cancel, |ev| timer.event(&ev)).await;
     session.store.append(&Entry::Req(timer.finish(&mc.client.config, Some("compact_overflow"), &result)));
-    let summary = result
-        .map(|r| r.message.text())
-        .map_err(|e| if e.cancelled { "cancelled".to_owned() } else { format!("could not summarize: {e}") })?;
-    if summary.trim().is_empty() {
-        return Err("the model returned an empty summary".into());
-    }
+    let summary = whole_summary(result)?;
     let transcript = session
         .store
         .file_path()
@@ -941,5 +945,47 @@ mod reload_tests {
         let new = serde_json::to_string(&Entry::Compacted { summary: Message::user("s"), kept: vec![Message::user("k")] }).unwrap();
         let Old::Compacted { summary } = serde_json::from_str(&new).unwrap();
         assert_eq!(summary.text(), "s");
+    }
+
+    fn assert_untouched(session: &Session, now: &[Message], before: &[Message]) {
+        assert_eq!(now, before);
+        let entries = session.store.load();
+        assert!(!entries.iter().any(|e| matches!(e, Entry::Compacted { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_summary_leaves_the_history_alone() {
+        // Also when the trimmed second request is the one that gets the cut-off reply.
+        for script in [vec![reply("half a summ", "max_tokens")], vec![(413, String::new()), reply("half a summ", "max_tokens")]] {
+            let dir = crate::test_dir::TestDir::new("compact-cut-off");
+            let requests = script.len();
+            let (session, mc, count) = session_with(script, &dir).await;
+            fill(&session).await;
+            let before = live(&session).await;
+            let err = compact(&session, &mc, None, &CancellationToken::new()).await.unwrap_err();
+            assert!(err.contains("cut off at the model's output token limit"), "{err}");
+            assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), requests);
+            assert_untouched(&session, &live(&session).await, &before);
+        }
+    }
+
+    /// The whole turn: overflow, a cut-off summary, then an error the user sees and no more requests.
+    #[tokio::test]
+    async fn a_cut_off_overflow_summary_ends_the_turn_with_an_error() {
+        let dir = crate::test_dir::TestDir::new("overflow-cut-off");
+        // The replies after the second are there for a turn that wrongly goes on.
+        let script = vec![(413, String::new()), reply("half a summ", "max_tokens"), reply("done", "end_turn"), reply("done", "end_turn")];
+        let (session, _, count) = session_with(script, &dir).await;
+        fill(&session).await;
+        push(&session, Message::assistant("done")).await;
+        let before = live(&session).await;
+        let prompt = json!([{"type": "text", "text": "next prompt"}]);
+        let err = crate::turn::run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap_err().to_string();
+        assert!(err.contains("compaction failed") && err.contains("cut off at the model's output token limit") && err.contains("413"), "{err}");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let now = live(&session).await;
+        assert!(now.last().unwrap().text().starts_with("next prompt"), "{now:?}");
+        assert_untouched(&session, &now[..now.len() - 1], &before);
+        assert_eq!(restore(&session.store.load()).messages, now);
     }
 }
