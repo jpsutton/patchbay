@@ -142,6 +142,8 @@ pub struct Session {
     pub cost_usd: Mutex<Option<f64>>,
     /// What this session loads from the user's Claude Code setup; reloaded with each prompt.
     pub claude: Mutex<Arc<crate::claude::Setup>>,
+    /// The user was told that the project turns its hooks off.
+    pub hooks_off_noted: AtomicBool,
     /// Context the SessionStart hooks gave, for the first prompt.
     pub start_context: Mutex<Vec<String>>,
     /// When the provider's prompt cache was last used (see `cache.rs`).
@@ -249,6 +251,7 @@ impl Session {
             steered: tokio::sync::Notify::new(),
             cost_usd: Mutex::new(None),
             claude: Mutex::default(),
+            hooks_off_noted: AtomicBool::new(false),
             start_context: Mutex::default(),
             cache: Mutex::default(),
             cache_watch: Mutex::default(),
@@ -444,6 +447,7 @@ impl Session {
             steered: tokio::sync::Notify::new(),
             cost_usd: Mutex::new(None),
             claude: Mutex::new(self.claude()),
+            hooks_off_noted: AtomicBool::new(false),
             start_context: Mutex::default(),
             cache: Mutex::default(),
             cache_watch: Mutex::default(),

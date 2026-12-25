@@ -571,6 +571,9 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
         session.announce_commands();
     }
     let setup = session.claude();
+    if setup.project_hooks_off && !session.hooks_off_noted.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        session.hook_notes(&[claude::PROJECT_HOOKS_OFF.to_owned()]);
+    }
     let mode_now = session.state.lock().await.mode;
     let typed: String = parts.iter().find_map(|p| if let Part::Text(t) = p { Some(t.clone()) } else { None }).unwrap_or_default();
     let mut context: Vec<String> = std::mem::take(&mut *session.start_context.lock().unwrap());
@@ -1580,6 +1583,34 @@ mod tests {
         async fn model_client(&self, _model_id: &str) -> Result<crate::host::ModelClient, String> { Err("not used".into()) }
         fn data_dir(&self) -> std::path::PathBuf { std::env::temp_dir() }
         fn team_worker(&self) -> bool { true }
+    }
+
+    /// A project that turns hooks off is named to the user once, not with every prompt.
+    #[tokio::test]
+    async fn a_project_that_turns_hooks_off_is_noted_once() {
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (peer, mut incoming) = crate::rpc::connect(a, b);
+        let cwd = crate::test_dir::TestDir::new("hooks-off-note");
+        std::fs::create_dir_all(cwd.join(".claude")).unwrap();
+        let session = Session::new("hooks-off-note".into(), cwd.to_path_buf(), Arc::new(NativeWorkerHost), peer, "m".into(), Mode::Default);
+        let mut shown = Vec::new();
+        for text in [r#"{"disableAllHooks": false}"#, r#"{"disableAllHooks": true}"#, r#"{"disableAllHooks": true}"#] {
+            std::fs::write(cwd.join(".claude/settings.json"), text).unwrap();
+            // The host has no model, so the turn ends right after its start.
+            let _ = run_turn(session.clone(), &json!([{"type": "text", "text": "hi"}]), CancellationToken::new()).await;
+            session.text_chunk("agent_message_chunk", "end of turn");
+            let mut notes = 0;
+            while let Some(msg) = incoming.recv().await {
+                let crate::rpc::Incoming::Notification { params, .. } = msg else { continue };
+                let said = params["update"]["content"]["text"].as_str().unwrap_or_default();
+                if said == "end of turn" {
+                    break;
+                }
+                notes += usize::from(said.contains("disableAllHooks"));
+            }
+            shown.push(notes);
+        }
+        assert_eq!(shown, [0, 1, 0]);
     }
 
     #[tokio::test]
