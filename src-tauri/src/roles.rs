@@ -344,11 +344,22 @@ pub(crate) const SUMMARY_CAP: usize = 8000;
 /// A character the summary may not carry: a control character other than newline and tab, the Unicode line and
 /// paragraph separators (they would forge a line break), and the invisible format characters that reorder or hide
 /// text (zero-width, bidi marks and overrides and isolates, the byte-order mark, tag characters).
-pub(crate) fn flattened(c: char) -> bool {
+fn flattened(c: char) -> bool {
     (c.is_control() && c != '\n' && c != '\t')
         || matches!(c,
             '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
             | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+}
+
+/// A character a one-line title may not carry: every control character, what [`flattened`] picks, and more characters
+/// that show as nothing or as a blank (joiners, fillers, the blank braille cell, variation selectors). A summary keeps
+/// those last ones, because U+FE0F is part of some emoji.
+pub(crate) fn blank_in_title(c: char) -> bool {
+    c.is_control()
+        || flattened(c)
+        || matches!(c,
+            '\u{34f}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}' | '\u{e0100}'..='\u{e01ef}')
 }
 
 /// The summary made safe to send: the characters [`flattened`] picks become spaces, and surrounding

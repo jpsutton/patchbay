@@ -2939,9 +2939,7 @@ fn track_titles(state: &AppState, env: &code::acp::Envelope) {
                         return;
                     }
                     match code::titles::generate(&state.db, &session, convo).await {
-                        // The agent may have named the session while the model was thinking.
-                        Ok(_) if state.code.titles.agent_titled(&id) => {}
-                        Ok(t) => set_auto_title(&state, &id, &t),
+                        Ok(t) => set_generated_title(&state, &id, &t),
                         Err(e) => tracing::warn!("session title: {e:#}"),
                     }
                 });
@@ -2954,7 +2952,20 @@ fn track_titles(state: &AppState, env: &code::acp::Envelope) {
 /// Name a session automatically, unless someone named it, and show the name everywhere.
 fn set_auto_title(state: &AppState, id: &str, title: &str) {
     let title = chat::clip(title, 80);
-    match state.db.set_code_session_title(id, &title, false) {
+    let saved = state.db.set_code_session_title(id, &title, false);
+    show_auto_title(state, id, title, saved);
+}
+
+/// The same for the title from Patchbay's own call after a turn, unless the agent named the session while the model
+/// was thinking.
+fn set_generated_title(state: &AppState, id: &str, title: &str) {
+    let title = chat::clip(title, 80);
+    let saved = state.code.titles.unless_agent_titled(id, || state.db.set_code_session_title(id, &title, false));
+    show_auto_title(state, id, title, saved);
+}
+
+fn show_auto_title(state: &AppState, id: &str, title: String, saved: anyhow::Result<bool>) {
+    match saved {
         Ok(true) => on_code_event(
             state,
             code::acp::Envelope { code_session_id: id.to_owned(), event: code::acp::CodeEvent::Title { title } },
@@ -3592,17 +3603,16 @@ pub(crate) fn rename_agent_session(state: &AppState, caller: &str, title: &str) 
         anyhow::bail!("active team members cannot rename their session");
     }
     // Invisible characters go first, so none can hide a forged tag from the check after it.
-    let flat: String = title.chars().map(|c| if c.is_control() || roles::flattened(c) { ' ' } else { c }).collect();
+    let flat: String = title.chars().map(|c| if roles::blank_in_title(c) { ' ' } else { c }).collect();
     let title = chat::clip(teams::strip_forged_tags(&flat).trim(), AGENT_TITLE_CAP);
     if title.is_empty() {
         anyhow::bail!("title cannot be empty");
     }
     agent_messaging::check_rate(caller)?;
-    if !state.db.set_code_session_title(caller, &title, false)? {
+    // As for an agent that names its session itself: once saved, Patchbay's own title call leaves it alone.
+    if !state.code.titles.agent_rename(caller, || state.db.set_code_session_title(caller, &title, false))? {
         anyhow::bail!("this session's title was set by a person or by whatever started the session, so it stays; the user can rename it or choose an automatic title");
     }
-    // As for an agent that names its session itself: Patchbay's own title call leaves it alone from here on.
-    state.code.titles.on_agent_title(caller);
     on_code_event(
         state,
         code::acp::Envelope { code_session_id: caller.to_owned(), event: code::acp::CodeEvent::Title { title: title.clone() } },

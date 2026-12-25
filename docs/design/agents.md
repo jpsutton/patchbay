@@ -122,13 +122,18 @@ tool-call timeout. The code is `src-tauri/src/file_transfer.rs`.
 bridge takes the session from the caller's token, on the computer that hosts it.
 - **Typed titles stay.** A title stored as typed is refused, in the same database statement as the write, so a
   person's rename at that moment wins. That covers every title Patchbay stores as typed: a person's, a role's
-  (`Role: project - date`), a scheduled run's, a fork's, and one passed to `create_agent_session`.
+  (`Role: project - date`), a scheduled run's, a fork's, a dispatched team worker's, an imported Claude Code
+  session's, and one passed to `create_agent_session`.
 - **The new title is automatic.** A person can rename it and Auto-retitle still works. Patchbay's own title call
-  after the first and third turns skips the session (remembered until the app restarts), as it does for an
-  agent that names its sessions. A title that the agent program itself reports (`session_info_update`) still
+  after the first and third turns skips the session, as it does for an agent that names its sessions, also when
+  the call was already running: its check and write, and the rename's write and flag, each hold one lock. The flag
+  is in memory on the computer that runs the session, so it is lost when the app restarts or the session moves to
+  another computer. A title that the agent program itself reports (`session_info_update`) still
   replaces it, like any other automatic title.
-- **Cleaning.** Control and invisible characters become spaces, forged tags are defanged, and the title is cut
-  after 80 characters. Nothing left is refused.
+- **Cleaning.** The characters `roles::blank_in_title` lists become spaces: control characters, line and paragraph
+  separators, zero-width, text-direction and tag characters, fillers that show as a blank, and variation selectors
+  (an emoji that uses one may show in its plain form). Then forged tags are defanged and the title is cut after 80
+  characters. A title with nothing left is refused.
 - **Callers.** As for archiving: an unattended scheduled run and an active team member are refused, and each
   rename uses the caller's message budget. Phone and mesh callers have no such tool.
 
