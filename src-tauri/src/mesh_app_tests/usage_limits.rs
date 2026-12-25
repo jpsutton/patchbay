@@ -373,10 +373,18 @@ async fn guarded(tag: &str, auto_resume: bool, tool_call: bool) -> Guarded {
     emit(&n, &target, code::acp::CodeEvent::PlanLimits { limits: five_hour(97, reset) });
     // The sender hears of it, whatever comes next.
     until("the sender is told", 20, || !asked(&prompts, &source).is_empty()).await;
-    Guarded { n, log, prompts, source, target, id, reset, _env }
+    let g = Guarded { n, log, prompts, source, target, id, reset, _env };
+    g.idle().await;
+    g
 }
 
 impl Guarded {
+    /// The message is held and its sender told before the session stops counting as busy, and a reset
+    /// passes over a busy session.
+    async fn idle(&self) {
+        until("the stopped session is idle", 20, || !self.n.state.code.is_busy(&self.target)).await;
+    }
+
     fn notice(&self) -> Value {
         let got = asked(&self.prompts, &self.source);
         assert_eq!(got.len(), 1, "told once: {got:?}");
@@ -414,6 +422,7 @@ async fn a_guard_stop_before_any_tool_call_holds_the_message_again() {
         emit(&g.n, &g.target, code::acp::CodeEvent::PlanLimits { limits: five_hour(97, g.reset) });
         if reholds <= 3 {
             until("held again", 20, || state_of(&g.n, &g.id) == "held").await;
+            g.idle().await;
             assert_eq!(asked(&g.prompts, &g.source).len(), 1, "told once that it waits");
         }
     }
