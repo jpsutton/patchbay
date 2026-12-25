@@ -27,10 +27,9 @@ const fakes = {
       saveProvider: (input) => t().saveProvider(input),
       deleteProvider: (id) => t().deleteProvider(id),
       providerExtras: async (id) => t().extras[id] ?? { headers: [], query: [] },
-      setProviderExtras: async (id, headers, query) => {
-        t().extras[id] = { headers: headers.map((h) => h.name), query: query.map((q) => q.name) };
-        return t().extras[id];
-      },
+      setProviderExtras: (...args) => t().setProviderExtras(...args),
+      chatgptStatus: async () => null,
+      chatgptUseOtherAccount: (id) => t().chatgptUseOtherAccount(id),
       saveModel: async (m) => {
         const model = { id: \`m\${t().models.length + 1}\`, displayName: m.modelId, providerId: m.providerId, ...m };
         t().models = [...t().models, model];
@@ -117,17 +116,31 @@ const { act, createElement, createRoot, useStore, App } =
 
 // The backend: it trims a name as it stores it, and gives a new provider its id.
 const P1 = { id: "p1", name: "One", kind: "openai_chat", baseUrl: "https://one/v1", hasKey: false, authMode: "api_key" };
-const P2 = { id: "p2", name: "Two", kind: "openai_chat", baseUrl: "https://two/v1", hasKey: false, authMode: "api_key" };
+const P2 = { id: "p2", name: "Two", kind: "openai_chat", baseUrl: "https://two/v1", hasKey: true, authMode: "api_key" };
+const CHATGPT = { ...P2, id: "chat", name: "Chat account", kind: "openai_responses", hasKey: false, authMode: "chatgpt_login" };
 const t = (globalThis.__t = {
-  providers: [P1, P2],
+  providers: [P1, P2, CHATGPT],
+  accountCalls: [],
   models: [],
   extras: { p1: { headers: ["api-key"], query: [] } },
   toasts: [],
   confirms: [],
   saveProvider: async (input) => {
     const { apiKey, ...rest } = input;
-    const p = { ...rest, id: input.id ?? "p3", name: input.name.trim(), hasKey: false };
+    const previous = t.providers.find((x) => x.id === input.id);
+    const hasKey = apiKey === undefined ? previous?.hasKey ?? false : !!apiKey;
+    const p = { ...rest, id: input.id ?? "p3", name: input.name.trim(), hasKey };
     t.providers = [...t.providers.filter((x) => x.id !== p.id), p];
+    return p;
+  },
+  setProviderExtras: async (id, headers, query) => {
+    t.extras[id] = { headers: headers.map((h) => h.name), query: query.map((q) => q.name) };
+    return t.extras[id];
+  },
+  chatgptUseOtherAccount: async (id) => {
+    t.accountCalls.push(id);
+    const p = { ...CHATGPT, id: "chat-other", name: "Other chat account" };
+    t.providers = [...t.providers, p];
     return p;
   },
   deleteProvider: async (id) => {
@@ -171,6 +184,31 @@ const answer = async (ok) => {
   await settle();
   return t.confirms.at(-1);
 };
+/** Hold the next backend call before it stores anything. */
+const hold = (method) => {
+  const original = t[method];
+  const { promise, resolve, reject } = Promise.withResolvers();
+  let called = false;
+  t[method] = async (...args) => {
+    called = true;
+    t[method] = original;
+    await promise;
+    return original(...args);
+  };
+  return {
+    started: () => called,
+    finish: () => {
+      assert.ok(called, `${method} started`);
+      return act(async () => resolve());
+    },
+    fail: (error) => {
+      assert.ok(called, `${method} started`);
+      return act(async () => reject(error));
+    },
+  };
+};
+// These controls have no enclosing legend, so a disabled fieldset also disables them.
+const disabled = (el) => el.disabled || !!el.closest("fieldset[disabled]");
 const isOpen = () => state().settingsOpen;
 
 const el = win.document.createElement("div");
@@ -198,16 +236,26 @@ assert.deepEqual([t.confirms.length, nameInput().value], [asks, "Onex"], "choosi
 
 // "Save provider" saves the provider only: the extras rows stay, and still read as unsaved.
 await type(nameInput(), "  Onex  ");
+const providerSave = hold("saveProvider");
 await click(button("Save provider"));
-await settle();
+assert.ok(disabled(nameInput()), "provider fields are disabled while saving");
+assert.ok(disabled(button("Save provider")), "provider save is disabled while saving");
+await providerSave.finish();
+assert.equal(disabled(nameInput()), false, "provider fields are enabled after saving");
+assert.equal(disabled(button("Save provider")), false, "provider save is enabled after saving");
 assert.equal(nameInput().value, "Onex", "the form shows the name as stored");
 assert.equal(headerValue(1).value, "secret", "the extras rows are kept");
 assert.deepEqual([unsaved(), state().settingsDirty, t.confirms.length], [1, true, asks], "after that save only the extras are unsaved, and nothing asked");
 
 // The extras' own save clears them alone.
 await type(nameInput(), "Onex2");
+const extrasSave = hold("setProviderExtras");
 await click(button("Save headers and parameters"));
-await settle();
+assert.ok(disabled(headerValue(1)), "header fields are disabled while saving");
+assert.ok(disabled(button("Add header")), "adding a header is disabled while saving");
+await extrasSave.finish();
+assert.equal(disabled(headerValue(1)), false, "header fields are enabled after saving");
+assert.equal(disabled(button("Add header")), false, "adding a header is enabled after saving");
 assert.deepEqual([unsaved(), state().settingsDirty], [1, true], "the extras are saved; the name is still unsaved");
 assert.equal(t.toasts.at(-1), "Headers and parameters saved");
 assert.equal(headerValue(1).value, "", "a saved row shows a blank value again");
@@ -290,6 +338,23 @@ await act(async () => useStore.setState({ settingsSection: "roles" }));
 await answer(true);
 assert.equal(title(), "Session roles");
 
+// A pending save can refresh the sidebar after leaving without replacing Two's draft.
+await choose("Onex");
+await type(nameInput(), "  Onex  ");
+const lateSave = hold("saveProvider");
+await click(button("Save provider"));
+await chooseTwo();
+await answer(true);
+await type(nameInput(), "Two draft");
+await lateSave.finish();
+assert.deepEqual(
+  [title(), nameInput().value, unsaved(), state().settingsDirty],
+  ["Two", "Two draft", 1, true],
+  "a late save leaves Two open with its draft",
+);
+await choose("Onex");
+await answer(true);
+
 // A model typed on the page opens once it is added; with edits on the page, that asks first.
 await choose("Onex");
 const manual = () => body.querySelector('input[placeholder^="or type a model id"]');
@@ -324,6 +389,37 @@ await answer(true);
 assert.equal(state().settingsDirty, false, "the page is clean once its provider is gone");
 await choose("Two");
 assert.equal(t.confirms.length, asks, "the next choice asks nothing");
+
+// Removing a key uses the same lock and handles errors without discarding edits.
+await type(nameInput(), "  Two  ");
+const failedRemoval = hold("saveProvider");
+await click(button("Remove key"));
+assert.ok(disabled(nameInput()), "provider fields are disabled while removing a key");
+assert.ok(disabled(button("Remove key")), "Remove key is disabled while removing a key");
+await failedRemoval.fail("Could not remove key");
+assert.equal(t.toasts.at(-1), "Could not remove key", "a removal error is shown");
+assert.deepEqual([disabled(nameInput()), nameInput().value, unsaved()], [false, "  Two  ", 1]);
+const removal = hold("saveProvider");
+await click(button("Remove key"));
+await removal.finish();
+assert.deepEqual([disabled(nameInput()), nameInput().value, unsaved()], [false, "Two", 0]);
+assert.equal(body.querySelector('input[type="password"]').placeholder, "optional for local servers");
+
+await choose("Chat account");
+await type(nameInput(), "Chat draft");
+const otherAccount = () => click(button("Use a different ChatGPT account"));
+const accountSave = hold("chatgptUseOtherAccount");
+await otherAccount();
+assert.equal(state().confirm?.confirmLabel, "Discard", "a dirty account switch asks before creating anything");
+await answer(false);
+assert.equal(accountSave.started(), false, "Cancel makes no backend call");
+assert.deepEqual([t.accountCalls, title(), nameInput().value, unsaved()], [[], "Chat account", "Chat draft", 1]);
+await otherAccount();
+await answer(true);
+assert.equal(accountSave.started(), true, "Discard starts the backend call");
+assert.equal(title(), "Chat account", "the account page stays open until the reply");
+await accountSave.finish();
+assert.deepEqual([t.accountCalls, title(), unsaved(), state().settingsDirty], [["chat"], "Other chat account", 0, false]);
 
 console.log("providerSave.selftest: ok");
 // The DOM and the bundler keep handles open; every check above has run.

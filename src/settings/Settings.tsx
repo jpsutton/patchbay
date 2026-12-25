@@ -279,10 +279,16 @@ export function Settings() {
             ) : (
               <div className="pb-4">
                 <ProviderPage
+                  key={sel.kind === "provider" ? sel.id : undefined}
+                  leave={leave}
                   provider={sel.kind === "provider" ? (selProvider ?? null) : null}
                   onSaved={async (p) => {
                     await refreshCatalog();
-                    setSel({ kind: "provider", id: p.id });
+                    setSel((current) =>
+                      current === sel && (sel.kind !== "provider" || sel.id !== p.id)
+                        ? { kind: "provider", id: p.id }
+                        : current,
+                    );
                   }}
                   onOpenModel={(id) => select({ kind: "model", id })}
                 />

@@ -85,8 +85,14 @@ function useReportDirty(dirty: boolean, onDirty?: (dirty: boolean) => void) {
   }, [dirty, onDirty]);
 }
 
+type Leave = (go: () => void) => Promise<void>;
+
 /** Sign-in, status, sign-out and the plan's scope for a ChatGPT subscription provider. */
-function ChatGptLoginSection({ provider, onSaved }: { provider: Provider | null; onSaved: (p: Provider) => void }) {
+function ChatGptLoginSection({ provider, onSaved, leave }: {
+  provider: Provider | null;
+  onSaved: (p: Provider) => void;
+  leave: Leave;
+}) {
   const [status, setStatus] = useState<ChatGptStatus | null>(null);
   const [waiting, setWaiting] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -165,7 +171,7 @@ function ChatGptLoginSection({ provider, onSaved }: { provider: Provider | null;
         <button className={button} onClick={signOut}>
           Sign out
         </button>
-        <button className={button} onClick={otherAccount}>
+        <button className={button} onClick={() => leave(otherAccount)}>
           Use a different ChatGPT account
         </button>
         <button className={button} onClick={() => openExternal(CHATGPT_USAGE_URL)}>
@@ -180,10 +186,12 @@ function ChatGptLoginSection({ provider, onSaved }: { provider: Provider | null;
 function ProviderEditor({
   provider,
   onSaved,
+  leave,
   onDirty,
 }: {
   provider: Provider | null;
   onSaved: (p: Provider) => void;
+  leave: Leave;
   /** Whether the form differs from what is stored. */
   onDirty?: (dirty: boolean) => void;
 }) {
@@ -251,8 +259,32 @@ function ProviderEditor({
     anthropicProfile !== (saved?.anthropicProfile ?? "");
   useReportDirty(dirty, onDirty);
 
+  const save = async (removeKey = false) => {
+    setBusy(true);
+    try {
+      const p = await api.saveProvider({
+        id: provider?.id,
+        name,
+        kind,
+        baseUrl,
+        authMode: useLogin ? authMode : "api_key",
+        claudeConfigDir: useClaudeLogin ? claudeDir : undefined,
+        grokHome: useGrokLogin ? grokHome : undefined,
+        geminiHome: useAntigravityLogin ? geminiHome : undefined,
+        anthropicConfigDir: useAnthropicProfile ? anthropicDir : undefined,
+        anthropicProfile: useAnthropicProfile ? anthropicProfile : undefined,
+        apiKey: useLogin || removeKey ? "" : key || undefined,
+      });
+      showSaved(p);
+    } catch (e) {
+      setToast(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
-    <div className="flex flex-col gap-3">
+    <fieldset disabled={busy} className="flex min-w-0 flex-col gap-3">
       {!provider && (
         <div className="flex flex-wrap gap-2">
           {PRESETS.map((p) => (
@@ -414,7 +446,7 @@ function ProviderEditor({
           <p className="text-xs text-ok">Signed in via grok on this machine — no API key stored.</p>
         </>
       )}
-      {useChatgptLogin && <ChatGptLoginSection provider={provider} onSaved={onSaved} />}
+      {useChatgptLogin && <ChatGptLoginSection provider={provider} onSaved={onSaved} leave={leave} />}
       {useAntigravityLogin ? (
         <>
           <label className="flex flex-col gap-1 text-xs text-muted">
@@ -504,53 +536,21 @@ function ProviderEditor({
         <button
           className="rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-accent-fg disabled:opacity-50"
           disabled={busy || !name.trim() || !baseUrl.trim() || (useAnthropicProfile && !anthropicProfile.trim())}
-          onClick={async () => {
-            setBusy(true);
-            try {
-              const p = await api.saveProvider({
-                id: provider?.id,
-                name,
-                kind,
-                baseUrl,
-                authMode: useLogin ? authMode : "api_key",
-                claudeConfigDir: useClaudeLogin ? claudeDir : undefined,
-                grokHome: useGrokLogin ? grokHome : undefined,
-                geminiHome: useAntigravityLogin ? geminiHome : undefined,
-                anthropicConfigDir: useAnthropicProfile ? anthropicDir : undefined,
-                anthropicProfile: useAnthropicProfile ? anthropicProfile : undefined,
-                apiKey: useLogin ? "" : key ? key : undefined,
-              });
-              showSaved(p);
-            } catch (e) {
-              setToast(errorText(e));
-            } finally {
-              setBusy(false);
-            }
-          }}
+          onClick={() => save()}
         >
           {provider ? "Save provider" : "Add provider"}
         </button>
         {provider?.hasKey && !useLogin && (
           <button
             className="rounded-md px-3 py-1.5 text-xs text-muted hover:text-danger"
-            onClick={async () => {
-              const p = await api.saveProvider({
-                id: provider.id,
-                name,
-                kind,
-                baseUrl,
-                authMode: "api_key",
-                apiKey: "",
-              });
-              showSaved(p);
-            }}
+            onClick={() => save(true)}
           >
             Remove key
           </button>
         )}
         {dirty && <span className="text-xs text-muted">Unsaved changes</span>}
       </div>
-    </div>
+    </fieldset>
   );
 }
 
@@ -710,8 +710,7 @@ function ProviderExtras({ provider, onDirty }: { provider: Provider; onDirty?: (
   const [busy, setBusy] = useState(false);
   const setToast = useStore((s) => s.setToast);
   // The provider this editor shows now; a save that finishes after a switch must not touch the new one.
-  const current = useRef(provider.id);
-  current.current = provider.id;
+  const current = useRef<string | null>(null);
   const show = (n: ProviderExtraNames) => {
     const row = (name: string): ExtraRow => ({ name, value: "", stored: true });
     setHeaders(n.headers.map(row));
@@ -721,6 +720,7 @@ function ProviderExtras({ provider, onDirty }: { provider: Provider; onDirty?: (
   };
   useEffect(() => {
     let live = true;
+    current.current = provider.id;
     setHeaders([]);
     setQuery([]);
     setLoad("loading");
@@ -735,12 +735,13 @@ function ProviderExtras({ provider, onDirty }: { provider: Provider; onDirty?: (
     );
     return () => {
       live = false;
+      current.current = null;
     };
   }, [provider.id]);
   const dirty = extrasDirty(load, names.headers, headers) || extrasDirty(load, names.query, query);
   useReportDirty(dirty, onDirty);
   return (
-    <div className="flex flex-col gap-3">
+    <fieldset disabled={busy} className="flex min-w-0 flex-col gap-3">
       <div className="text-sm font-medium">Extra headers and query parameters</div>
       {load === "failed" && (
         <p className="text-xs text-danger">
@@ -791,7 +792,7 @@ function ProviderExtras({ provider, onDirty }: { provider: Provider; onDirty?: (
         Values are stored in the OS keychain only, never in the database, and are not synced to other devices.
         Without a keychain they cannot be saved.
       </p>
-    </div>
+    </fieldset>
   );
 }
 
@@ -895,10 +896,12 @@ function AddModels({ provider, onAdded }: { provider: Provider; onAdded: (modelR
 export function ProviderPage({
   provider,
   onSaved,
+  leave,
   onOpenModel,
 }: {
   provider: Provider | null;
   onSaved: (p: Provider) => void;
+  leave: Leave;
   onOpenModel: (modelRef: string) => void;
 }) {
   // Each editor reports its own unsaved edits; either one makes the page dirty for leaving it.
@@ -914,7 +917,7 @@ export function ProviderPage({
 
   return (
     <div className="flex max-w-xl flex-col gap-6">
-      <ProviderEditor provider={provider} onSaved={onSaved} onDirty={setUnsavedDetails} />
+      <ProviderEditor provider={provider} onSaved={onSaved} leave={leave} onDirty={setUnsavedDetails} />
       {provider && <ProviderExtras provider={provider} onDirty={setUnsavedExtras} />}
       {provider && <AddModels provider={provider} onAdded={onOpenModel} />}
       <p className="text-xs text-muted">
