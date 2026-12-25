@@ -258,7 +258,8 @@ impl CursorPlanLimits {
         if self.bonus_available() || !self.plan_exhausted() || self.grant_available() {
             return None;
         }
-        if self.on_demand_allowed == Some(true) {
+        // Only when Cursor said it is off: a failed call or a missing field is not a "no".
+        if self.on_demand_allowed != Some(false) {
             return None;
         }
         if self.grants_remaining_cents.is_none() {
@@ -855,6 +856,18 @@ mod tests {
         let mut unknown_grants = l.clone();
         unknown_grants.grants_remaining_cents = None;
         assert!(unknown_grants.hit(1000).is_none(), "incomplete grants reading must not stop");
+    }
+
+    /// Cursor may leave `noUsageBasedAllowed` out, and that call can fail on its own.
+    #[test]
+    fn an_unknown_on_demand_setting_does_not_stop_turns() {
+        let mut l = sample(12.0, 96.0, 40.0, 5000);
+        l.on_demand_allowed = None;
+        l.apply_hard_limit(&json!({}));
+        assert_eq!(l.on_demand_allowed, None);
+        assert!(l.hit(1000).is_none());
+        l.apply_hard_limit(&json!({ "noUsageBasedAllowed": true }));
+        assert!(l.hit(1000).is_some());
     }
 
     #[test]
