@@ -101,22 +101,32 @@ async fn until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
     }
 }
 
-/// The safety bound for a phone's join, not the condition: one attempt may spend 8 s dialing, a 15 s handshake
-/// step and 10 s for the gateway's Hello (`DIAL_TIMEOUT`, `STEP_TIMEOUT`, `HELLO_TIMEOUT`), and a machine running
-/// a whole suite in parallel can stretch every one of them. The real signal is the phone's own state (see
-/// `until_join`), so this only ends a wait nothing else will.
+/// The safety bound for a join, not the condition: one phone attempt may spend 8 s dialing, a 15 s handshake step
+/// and 10 s for the gateway's Hello (`DIAL_TIMEOUT`, `STEP_TIMEOUT`, `HELLO_TIMEOUT`), a computer's dial alone 10 s
+/// (and it dials again by itself), and a machine running a whole suite in parallel can stretch every one of them.
+/// The real signal is the joiner's own state (see `wait_join`), so this only ends a wait nothing else will.
 const JOIN_WAIT: Duration = Duration::from_secs(120);
 
-/// Like `until`, for a phone's join: waits `JOIN_WAIT`, and a join the phone reports as FAILED or REJECTED ends the
-/// wait at once with the phone's own error (it never retries one by itself), instead of a bare timeout.
-async fn until_join(what: &str, p: &Phone, mut f: impl FnMut() -> bool) {
+/// `until` for a phone's join: see `wait_join`.
+async fn until_join(what: &str, p: &Phone, f: impl FnMut() -> bool) {
+    wait_join(what, || p.client.status(), f).await;
+}
+
+/// `until` for a computer's join (its request, then its membership): see `wait_join`.
+async fn until_node_join(what: &str, n: &Node, f: impl FnMut() -> bool) {
+    wait_join(what, || n.state.mesh.status(), f).await;
+}
+
+/// Waits up to `JOIN_WAIT`, and a join the joiner reports as FAILED or REJECTED ends the wait at once with the
+/// joiner's own error (it never retries one by itself), instead of a bare timeout.
+async fn wait_join(what: &str, joiner: impl Fn() -> Value, mut f: impl FnMut() -> bool) {
     let t0 = std::time::Instant::now();
     while !f() {
-        let st = p.client.status();
+        let st = joiner();
         let status = st["joining"]["status"].as_str().unwrap_or("");
         assert!(status != "failed", "the join failed while waiting for {what}: {}", st["joining"]["error"]);
         assert!(status != "rejected", "the join was rejected while waiting for {what}: {}", st["joining"]["error"]);
-        assert!(t0.elapsed() < JOIN_WAIT, "timed out waiting for {what} (the phone says: {})", st["joining"]);
+        assert!(t0.elapsed() < JOIN_WAIT, "timed out waiting for {what} (the joiner says: {})", st["joining"]);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -162,9 +172,9 @@ async fn link(a: &Node, b: &Node) {
     b.state.mesh.start();
     until("B's listener", 5, || b.state.mesh.bound_port().is_some()).await;
     b.state.mesh.join(&url, PASS, "b").unwrap();
-    until("join request", 10, || !a.state.mesh.status()["pending"].as_array().unwrap().is_empty()).await;
+    until_node_join("join request", b, || !a.state.mesh.status()["pending"].as_array().unwrap().is_empty()).await;
     a.state.mesh.approve(b.state.mesh.node_id()).await.unwrap();
-    until("membership", 10, || b.state.mesh.is_member()).await;
+    until_node_join("membership", b, || b.state.mesh.is_member()).await;
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -821,6 +831,18 @@ async fn a_slow_join_request_is_waited_for() {
     assert!(t0.elapsed() >= Duration::from_secs(11), "the injected delay was in the wait: {:?}", t0.elapsed());
 }
 
+/// The same for a computer: a refused passphrase is final, so the wait ends with it, not after `JOIN_WAIT`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_join_ends_the_wait_with_the_computers_error() {
+    let (a, b) = (node("alpha-failed-node-join"), node("bravo-failed-node-join"));
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    b.state.mesh.join(&format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap()), "not the passphrase of a", "b").unwrap();
+    let waited = tokio::spawn(async move { until_node_join("join request", &b, || false).await });
+    let msg = *waited.await.unwrap_err().into_panic().downcast::<String>().unwrap();
+    assert!(msg.starts_with("the join failed while waiting for join request:") && msg.contains("passphrase"), "{msg}");
+}
+
 /// A join the phone reports as failed ends the wait at once with the phone's own error, not a timeout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_join_ends_the_wait_with_the_phones_error() {
@@ -1083,7 +1105,7 @@ async fn a_computer_that_predates_the_role_cannot_join_a_mesh_with_observers() {
     until("new listener", 5, || new.state.mesh.bound_port().is_some()).await;
     new.state.mesh.join(&url, PASS, "new").unwrap();
     let nid = new.state.mesh.node_id().to_owned();
-    until("the updated computer's request", 10, || {
+    until_node_join("the updated computer's request", &new, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == nid.as_str())
     })
     .await;
@@ -1109,7 +1131,7 @@ async fn a_waiting_older_computer_is_refused_at_approval_once_an_observer_exists
     until("old listener", 5, || old.state.mesh.bound_port().is_some()).await;
     old.state.mesh.join(&url, PASS, "old").unwrap();
     let oid = old.state.mesh.node_id().to_owned();
-    until("old computer waits", 10, || {
+    until_node_join("old computer waits", &old, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == oid.as_str())
     })
     .await;
@@ -2037,9 +2059,9 @@ async fn an_observer_record_is_never_synced_to_a_downgraded_member_over_an_open_
     c.state.mesh.start();
     until("C's listener", 5, || c.state.mesh.bound_port().is_some()).await;
     c.state.mesh.join(&url, PASS, "c").unwrap();
-    until("join request", 10, || !a.state.mesh.status()["pending"].as_array().unwrap().is_empty()).await;
+    until_node_join("join request", &c, || !a.state.mesh.status()["pending"].as_array().unwrap().is_empty()).await;
     a.state.mesh.approve(&cn).await.unwrap();
-    until("C is a member", 10, || c.state.mesh.is_member()).await;
+    until_node_join("C is a member", &c, || c.state.mesh.is_member()).await;
     // B and C come back on the ports the others already know. B and C learn each other's address only now, from
     // A's link report, which names a peer's address only if its Hello to A carried its listening port. Restarted
     // with `set_config` alone, a node dialed A while its old listener still held the port (EADDRINUSE for about
@@ -4192,9 +4214,9 @@ async fn relayed_untagged_plan_usage_names_the_origin_not_the_relay() {
     until("B listens", 5, || b.state.mesh.bound_port().is_some()).await;
     let url = format!("127.0.0.1:{}", b.state.mesh.bound_port().unwrap());
     c.state.mesh.join(&url, PASS, "c").unwrap();
-    until("join request", 10, || !b.state.mesh.status()["pending"].as_array().unwrap().is_empty()).await;
+    until_node_join("join request", &c, || !b.state.mesh.status()["pending"].as_array().unwrap().is_empty()).await;
     b.state.mesh.approve(&cn).await.unwrap();
-    until("C is a member", 10, || c.state.mesh.is_member()).await;
+    until_node_join("C is a member", &c, || c.state.mesh.is_member()).await;
     let state_of = |n: &Node, id: &str| {
         n.state.mesh.status()["members"].as_array().unwrap().iter().find(|m| m["nodeId"] == id).map(|m| m["state"].as_str().unwrap().to_owned()).unwrap_or_default()
     };
@@ -4860,7 +4882,7 @@ async fn phone_rejects_but_cannot_approve_join_requests() {
     c.state.mesh.join(&url_b, PASS, "c").unwrap();
     let cid = c.state.mesh.node_id().to_owned();
     let waiting = |id: &str| p.client.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == id);
-    until("request reaches the phone", 10, || waiting(&cid)).await;
+    until_node_join("request reaches the phone", &c, || waiting(&cid)).await;
     until("joiner code", 5, || c.state.mesh.status()["joining"]["code"].is_string()).await;
     let seen = p.client.status()["pending"].as_array().unwrap().iter().find(|r| r["nodeId"] == cid.as_str()).cloned().unwrap();
     assert_eq!(seen["code"], c.state.mesh.status()["joining"]["code"], "the phone shows the joiner's code");
@@ -4872,7 +4894,7 @@ async fn phone_rejects_but_cannot_approve_join_requests() {
     assert!(!c.state.mesh.is_member());
     assert!(waiting(&cid), "the refused request stays pending");
     b.state.mesh.approve(&cid).await.unwrap();
-    until("charlie joins", 10, || c.state.mesh.is_member()).await;
+    until_node_join("charlie joins", &c, || c.state.mesh.is_member()).await;
     assert_eq!(members::get(&c.state.db, &cid).unwrap().unwrap().approver, b.state.mesh.node_id(), "a computer's signature");
     until("request clears", 10, || !waiting(&cid)).await;
 
@@ -4896,7 +4918,7 @@ async fn phone_rejects_but_cannot_approve_join_requests() {
     // And it can turn one away.
     d.state.mesh.join(&url_a, PASS, "d").unwrap();
     let did = d.state.mesh.node_id().to_owned();
-    until("second request reaches the phone", 10, || waiting(&did)).await;
+    until_node_join("second request reaches the phone", &d, || waiting(&did)).await;
     p.client.reject(&did).await.unwrap();
     until("delta is turned away", 10, || d.state.mesh.status()["joining"]["status"] == "rejected").await;
     assert!(!d.state.mesh.is_member());
@@ -9996,7 +10018,7 @@ async fn phone_switches_to_a_computer_that_joined_after_its_initial_refresh() {
     let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
     b.state.mesh.join(&url, PASS, "b").unwrap();
     let bn = b.state.mesh.node_id().to_owned();
-    until("B's join request", 10, || {
+    until_node_join("B's join request", &b, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == bn)
     })
     .await;
@@ -10192,7 +10214,7 @@ async fn a_limited_phone_is_not_shown_join_requests_or_the_member_list() {
     c.state.mesh.start();
     until("C's listener", 5, || c.state.mesh.bound_port().is_some()).await;
     c.state.mesh.join(&url, PASS, "c").unwrap();
-    until("the full phone is told", 10, || full.count(|n, _| n == EV_JOIN_REQUEST) >= 1).await;
+    until_node_join("the full phone is told", &c, || full.count(|n, _| n == EV_JOIN_REQUEST) >= 1).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(own.count(|n, _| n == EV_JOIN_REQUEST), 0, "a limited phone was told who is waiting to join");
 
@@ -10662,7 +10684,7 @@ async fn a_computer_without_scope_hops_cannot_join_a_mesh_with_a_scoped_phone_bo
     until("current listener", 5, || cur.state.mesh.bound_port().is_some()).await;
     cur.state.mesh.join(&url, PASS, "current").unwrap();
     let (oid, cid) = (old.state.mesh.node_id().to_owned(), cur.state.mesh.node_id().to_owned());
-    until("the current computer's join request", 15, || {
+    until_node_join("the current computer's join request", &cur, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == cid.as_str())
     })
     .await;
@@ -12689,7 +12711,7 @@ async fn a_call_over_a_relayed_link_waits_behind_few_sync_batches() {
     c.state.mesh.start();
     until("C's listener", 5, || c.state.mesh.bound_port().is_some()).await;
     c.state.mesh.join(&format!("127.0.0.1:{}", b.state.mesh.bound_port().unwrap()), PASS, "c").unwrap();
-    until("join request", 10, || !b.state.mesh.status()["pending"].as_array().unwrap().is_empty()).await;
+    until_node_join("join request", &c, || !b.state.mesh.status()["pending"].as_array().unwrap().is_empty()).await;
     b.state.mesh.approve(&cn).await.unwrap();
     until("A and C meet through B", 20, || a.state.mesh.connected(&cn) && c.state.mesh.connected(&an)).await;
     assert!(!a.state.mesh.connected_directly(&cn), "the link is relayed");
