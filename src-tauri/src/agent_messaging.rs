@@ -434,9 +434,16 @@ impl AgentMessagingBridge {
     }
 
     /// The message was handed to the target: `delivery` is `sent` (a new turn) or `steered` (into
-    /// the running turn), or `queued` (held behind the running turn).
+    /// the running turn), or `queued` (behind the running turn). Or it waits for the target's usage limit
+    /// to reset (`held`), and left that wait without being delivered (`cancelled`, `dropped`).
     pub(crate) fn log_message_delivery(&self, message_id: &str, source: &str, target: &str, delivery: &str) {
-        let event = if delivery == "queued" { "msg_queued" } else { "msg_sent" };
+        let event = match delivery {
+            "queued" => "msg_queued",
+            "held" => "msg_held",
+            "cancelled" => "msg_cancelled",
+            "dropped" => "msg_dropped",
+            _ => "msg_sent",
+        };
         self.log_delivery_line(
             event,
             &[
@@ -890,7 +897,8 @@ pub(crate) fn delivery_note(delivery: &str) -> &'static str {
         "sent" => "accepted: delivered as a new turn",
         "steered" => "accepted: joined the running turn — do not resend",
         "queued" => "accepted: queued for the agent's next turn — do not resend",
-        "duplicate" => "accepted earlier: identical message already delivered — do not resend",
+        "held" => "accepted: the session is at its usage limit, so Patchbay holds the message and delivers it after the reset (heldUntil) — do not resend",
+        "duplicate" => "accepted earlier: identical message already delivered or waiting — do not resend",
         _ => "accepted",
     }
 }
@@ -1026,9 +1034,9 @@ async fn bridge_call(addr: &str, request: Value) -> Result<Value> {
 
 fn tools_list_for(can_steer: bool) -> Value {
     let send_description = if can_steer {
-        "Send a message to another Patchbay Code session in this mesh. When that session is mid-turn and can take mid-turn messages, it receives yours in the running turn; otherwise the message waits for its next turn. The recipient can reply by sending a message to your session. A result of sent, steered, queued, or duplicate all mean the message was accepted — do not resend because delivery was queued. If a rate limit refuses the send, the error says how many seconds to wait: wait that long, then send again. Only send when you have new information."
+        "Send a message to another Patchbay Code session in this mesh. When that session is mid-turn and can take mid-turn messages, it receives yours in the running turn; otherwise the message waits for its next turn. The recipient can reply by sending a message to your session. A result of sent, steered, queued, held, or duplicate all mean the message was accepted — do not resend because delivery was queued or held. held means that session is at its usage limit: Patchbay delivers your message after the reset (`heldUntil`). If a rate limit refuses the send, the error says how many seconds to wait: wait that long, then send again. Only send when you have new information."
     } else {
-        "Send a message to another Patchbay Code session in this mesh. When that session is mid-turn and cannot take mid-turn messages, the message queues until its turn ends or it calls accept_queued_agent_message. This session also queues peer messages mid-turn: use list_queued_agent_messages and accept_queued_agent_message to read them as a tool step without ending your turn. A result of sent, steered, queued, or duplicate all mean the message was accepted — do not resend because delivery was queued. If a rate limit refuses the send, the error says how many seconds to wait: wait that long, then send again. Only send when you have new information."
+        "Send a message to another Patchbay Code session in this mesh. When that session is mid-turn and cannot take mid-turn messages, the message queues until its turn ends or it calls accept_queued_agent_message. This session also queues peer messages mid-turn: use list_queued_agent_messages and accept_queued_agent_message to read them as a tool step without ending your turn. A result of sent, steered, queued, held, or duplicate all mean the message was accepted — do not resend because delivery was queued or held. held means that session is at its usage limit: Patchbay delivers your message after the reset (`heldUntil`). If a rate limit refuses the send, the error says how many seconds to wait: wait that long, then send again. Only send when you have new information."
     };
     let mut tools = vec![
         json!({
@@ -2154,6 +2162,7 @@ time.sleep(3600)
     fn delivery_notes_discourage_resend_on_queued() {
         assert!(delivery_note("queued").contains("do not resend"));
         assert!(delivery_note("duplicate").contains("do not resend"));
+        assert!(delivery_note("held").contains("do not resend"));
         assert!(delivery_note("sent").contains("accepted"));
     }
 

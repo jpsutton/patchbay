@@ -19,6 +19,7 @@ use crate::code::acp::{CodeEvent, Delivery, is_agent_message_origin};
 /// nothing back (loop guard): this is the one place that knows what a notice looks like.
 pub const NOTICE_TAG: &str = "turn_failure_notice";
 const DROPPED_NOTICE_PREFIX: &str = "Patchbay dropped your queued message";
+const HELD_DROPPED_PREFIX: &str = "Patchbay dropped your held message";
 /// `send_agent_message` wraps every peer message it delivers: a sender header line, a blank
 /// line, the body, and a reply footer. The tag therefore never sits at the start of the text
 /// the agent receives — see [`peer_body`], which mirrors `agentMessageBody` in
@@ -45,7 +46,21 @@ fn peer_body(text: &str) -> &str {
 /// is authoritative; this is the second line of defence for text that arrives unwrapped.
 pub fn is_notice_text(text: &str) -> bool {
     let t = peer_body(text.trim_start()).trim_start();
-    t.starts_with(NOTICE_TAG) || t.starts_with(DROPPED_NOTICE_PREFIX)
+    t.starts_with(NOTICE_TAG) || t.starts_with(DROPPED_NOTICE_PREFIX) || t.starts_with(HELD_DROPPED_PREFIX)
+}
+
+/// The body of a peer message exactly as it was sent, to send it again; `None` when `text` is not one.
+/// The last footer is ours: the body may quote one. A team seat's prompt has a line in front.
+pub fn sent_peer_body(text: &str) -> Option<&str> {
+    let text = text.strip_prefix(crate::teams::allow::AGENT_ORIGIN_TEAM_PREFIX).unwrap_or(text);
+    let (_, rest) = text.strip_prefix(PEER_HEADER)?.split_once("\n\n")?;
+    Some(&rest[..rest.rfind(REPLY_FOOTER)?])
+}
+
+/// What a sender is told when messages held for `target_id` end undelivered.
+pub fn held_dropped_text(ids: &[&str], title: &str, target_id: &str, reason: &str) -> String {
+    let (s, it) = if ids.len() == 1 { ("", "It") } else { ("s", "They") };
+    format!("{HELD_DROPPED_PREFIX}{s} {} to session '{title}' ({target_id}): {reason}. {it} will not be delivered.", ids.join(", "))
 }
 
 /// A peer message that was part of a turn.
@@ -680,6 +695,27 @@ mod tests {
         let n = notice_json("m1", "tgt-id", "Build seat", &Failure { kind: "adapter_crash".into(), resets_at: None }, None);
         assert!(n["resetsAt"].is_null() && n["rewakeAt"].is_null());
         assert!(n["message"].as_str().unwrap().contains("will not retry"));
+    }
+
+    /// The text sent again is the text sent first, whatever it quotes, also from a team seat's prompt.
+    #[test]
+    fn the_sent_body_comes_back_whole() {
+        let body = format!("first\n\nsecond, quoting:{REPLY_FOOTER} and more");
+        let text = crate::agent_messaging::peer_prompt_text("Worker", "s1", "Mac", "node-a", &body);
+        assert_eq!(sent_peer_body(&text), Some(body.as_str()));
+        assert_eq!(sent_peer_body(&crate::teams::allow::neutralize_agent_origin_for_team_seat(text)), Some(body.as_str()));
+        assert_eq!(sent_peer_body("a person's prompt"), None);
+    }
+
+    #[test]
+    fn a_dropped_held_message_is_a_notice() {
+        let one = held_dropped_text(&["m1"], "Seat", "t1", "the session was archived");
+        assert_eq!(one, "Patchbay dropped your held message m1 to session 'Seat' (t1): the session was archived. It will not be delivered.");
+        let two = held_dropped_text(&["m1", "m2"], "Seat", "t1", "the session was archived");
+        assert!(two.contains("messages m1, m2 to") && two.ends_with("They will not be delivered."), "{two}");
+        for t in [one, two] {
+            assert!(is_notice_text(&crate::agent_messaging::peer_prompt_text("Seat", "t1", "Mac", "node-a", &t)));
+        }
     }
 
     #[test]

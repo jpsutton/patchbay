@@ -805,6 +805,8 @@ fn start_turn(ctx: &TurnCtx, msg: UserMessage) -> Result<Delivery> {
     // The mode this prompt takes along; one changed after this counts as not taken.
     let mode_sent =
         ctx.mode_sync.clone().filter(|_| kind == CodexPrompt::Normal).map(|m| (m.changes.get(), m));
+    // Before the prompt goes out, never after: a held message is marked delivered by this event, so that a
+    // crash can't deliver it twice (`held.rs`).
     emit(&ctx.sink, &ctx.csid, msg.event(Delivery::Sent));
     let ctx = ctx.clone();
     tokio::task::spawn_local(async move {

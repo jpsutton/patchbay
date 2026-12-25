@@ -6455,8 +6455,9 @@ async fn active_turn_flag_follows_the_turn_lifecycle() {
     assert!(flag().is_some(), "shutdown guard: events after shutdown must not clear the flag");
 }
 
-/// An agent's message to a session whose Claude account is over the limit is refused naming the
-/// RECIPIENT and its account; a target on no plan account (opencode) is never stopped by it.
+/// An agent's message to a session whose Claude account is over the limit is held until the reset; one
+/// that can't be held is refused naming the RECIPIENT and its account. A target on no plan account
+/// (opencode) is never stopped by it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_message_refusal_names_the_recipients_account() {
     let _env = TempClaudeEnv::new(None, None).await;
@@ -6464,18 +6465,26 @@ async fn agent_message_refusal_names_the_recipients_account() {
     let a = node("alpha-recipient-limit");
     let an = a.state.mesh.node_id().to_owned();
     let cwd = a.dir.to_string_lossy().into_owned();
-    a.state.code.plan.record(
-        &crate::default_plan_account().0,
-        Some("dev@example.com Organization".into()),
-        PlanLimits { five_hour: Some(Window { utilization: 0.97, resets_at: now() + 3600 }), observed_at: now() - 60, ..Default::default() },
-    );
+    let over_until = |resets_at| {
+        a.state.code.plan.record(
+            &crate::default_plan_account().0,
+            Some("dev@example.com Organization".into()),
+            PlanLimits { five_hour: Some(Window { utilization: 0.97, resets_at }), observed_at: now() - 60, ..Default::default() },
+        );
+    };
+    over_until(now() + 3600);
     let src = a.state.db.create_code_session(&cwd, None, "opencode", "default").unwrap();
     let claude = a.state.db.create_code_session(&cwd, None, "claude-code", "default").unwrap();
     let oc = a.state.db.create_code_session(&cwd, None, "opencode", "default").unwrap();
     let _claude_rx = a.state.code.attach_test_agent(&claude.id);
     let mut oc_rx = a.state.code.attach_test_agent(&oc.id);
 
-    let err = send_agent_message(&a.state, &an, &src.id, &claude.id, "hi").await.unwrap_err().to_string();
+    let r = send_agent_message(&a.state, &an, &src.id, &claude.id, "hi").await.unwrap();
+    assert_eq!(r["delivery"], "held", "{r}");
+    assert!(!r.to_string().contains("example.com") && !r.to_string().contains("Organization"), "no account label (an email) leaks: {r}");
+    // Too far away to wait for: refused.
+    over_until(now() + 8 * 86_400);
+    let err = send_agent_message(&a.state, &an, &src.id, &claude.id, "hi there").await.unwrap_err().to_string();
     assert!(err.starts_with("Not sent. "), "{err}");
     assert!(err.contains(&claude.id) && err.contains(&format!("'{}'", claude.title)), "names the recipient: {err}");
     assert!(err.contains("5-hour") && err.contains("97%") && err.contains("resets in"), "window, percent, reset: {err}");

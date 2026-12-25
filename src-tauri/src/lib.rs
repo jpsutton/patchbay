@@ -52,6 +52,7 @@ pub mod web_token;
 pub mod browser_access;
 pub mod agent_messaging;
 mod turn_failure;
+mod usage_reset;
 pub mod web;
 #[cfg(test)]
 mod agent_live_tests;
@@ -117,6 +118,8 @@ pub struct AppState {
     provider_limits: Arc<code::session_limit::Reports>,
     /// Last limit sent for each hosted session.
     announced_limits: Arc<std::sync::Mutex<std::collections::BTreeMap<String, code::session_limit::SessionLimit>>>,
+    /// When the sessions waiting for a usage limit's reset may start (`usage_reset.rs`).
+    held: Arc<held::Slots>,
 }
 
 /// What only the desktop app can do. Preferences for these save everywhere, but apply only
@@ -150,6 +153,7 @@ impl AppState {
         let state = AppState {
             provider_limits: Arc::new(code::session_limit::Reports::load(&db)),
             announced_limits: Arc::default(),
+            held: Arc::default(),
             db,
             data_dir,
             chat: Arc::default(),
@@ -169,6 +173,9 @@ impl AppState {
         };
         // Nothing is in flight yet, so whatever a crashed or failed transfer left in the inbox is garbage.
         let _ = std::fs::remove_dir_all(handoff::inbox(&state.data_dir));
+        if let Err(e) = held::recover(&state.db) {
+            tracing::error!("held messages could not be recovered: {e:#}");
+        }
         state.code.plan.set_accounts(load_plan_accounts(&state.db));
         if let Some(r) = state.db.get_setting(PLAN_RESUME_KEY).ok().flatten().and_then(|j| serde_json::from_str(&j).ok()) {
             state.code.plan.sessions.set_resumes(r);
@@ -1687,6 +1694,14 @@ fn on_code_event(state: &AppState, env: code::acp::Envelope) {
         (state.emit)(code::acp::EVENT, v);
         return;
     }
+    // A held message became this prompt. Before anything else: the agent loop emits the event before it
+    // sends the prompt, so a crash from here on can't deliver the message a second time.
+    if let CodeEvent::UserPrompt { prompt_id, origin, delivery: code::acp::Delivery::Sent | code::acp::Delivery::Steered, .. } = &env.event
+        && code::acp::is_agent_message_origin(origin)
+        && let Err(e) = held::delivered(&state.db, prompt_id, &env.code_session_id, origin)
+    {
+        tracing::error!("held message {prompt_id} was delivered but not marked: {e:#}");
+    }
     // An open scheduled run: a request for a person stops it, a finished turn ends it.
     scheduler::on_event(state, &env.code_session_id, &env.event);
     // A queue that died with its loop (pb-20261111-74): tell every peer sender its message
@@ -1817,7 +1832,9 @@ fn on_code_event(state: &AppState, env: code::acp::Envelope) {
             // A new turn is in flight: the last turn's outcome no longer says anything about
             // this session, and a fixed error must stop reading as `stuck` (pb-20261110-04).
             state.code.clear_turn_end(&env.code_session_id);
-            let _ = state.code.cursor_plan.sessions.cancel_resume(&env.code_session_id);
+            if state.code.cursor_plan.sessions.cancel_resume(&env.code_session_id) {
+                save_cursor_resumes(state);
+            }
             if state.code.plan.sessions.cancel_resume(&env.code_session_id) {
                 save_resumes(state);
             }
@@ -2524,13 +2541,18 @@ fn enforce_cursor_plan_limit(state: &AppState) {
         }
         tracing::info!("cursor usage limit: stopping {id}");
         log_guard_stop(state, "cursor", "cursor", None, &id);
+        // Scheduled before the cancel: the turn's end decides by it whether to hold its messages again.
+        let resume = prefs.cursor_usage_limit.auto_resume;
+        if resume {
+            state.code.cursor_plan.sessions.schedule_resume(&id, hit.resets_at);
+        }
         if state.code.cancel_for_limit(&id, &hit.reason(now), u64::try_from(hit.resets_at).ok()).is_err() {
             state.code.cursor_plan.sessions.turn_ended(&id);
+            state.code.cursor_plan.sessions.cancel_resume(&id);
             continue;
         }
         let mut message = format!("Stopped. {}", hit.message(now));
-        if prefs.cursor_usage_limit.auto_resume {
-            state.code.cursor_plan.sessions.schedule_resume(&id, hit.resets_at);
+        if resume {
             save_cursor_resumes(state);
             message.push_str(" Patchbay will tell the agent to continue once the cycle resets.");
         }
@@ -2539,64 +2561,6 @@ fn enforce_cursor_plan_limit(state: &AppState) {
             code::acp::Envelope { code_session_id: id, event: code::acp::CodeEvent::Notice { message } },
         );
     }
-}
-
-const CURSOR_RESUME_PROMPT: &str =
-    "Patchbay stopped your last turn at the Cursor plan's usage limit. The cycle has reset, so continue where you left off.";
-
-async fn resume_after_cursor_limit(state: &AppState) {
-    let prefs = prefs::load(&state.db);
-    if !prefs.cursor_usage_limit.enabled || !prefs.cursor_usage_limit.auto_resume {
-        if state.code.cursor_plan.sessions.clear_resumes() {
-            save_cursor_resumes(state);
-        }
-        return;
-    }
-    let now = code::cursor_plan::now();
-    let mut due = state.code.cursor_plan.sessions.take_due(now - RESUME_GRACE_SECS);
-    if due.is_empty() {
-        return;
-    }
-    due.retain(|id| {
-        let hit = state.code.cursor_plan.hit(&prefs.cursor_usage_limit, now);
-        hit.inspect(|h| state.code.cursor_plan.sessions.schedule_resume(id, h.resets_at)).is_none()
-    });
-    save_cursor_resumes(state);
-    for id in due {
-        if !on_cursor_session(state, &id) {
-            continue;
-        }
-        if let Err(e) = resume_cursor_session(state, &id).await {
-            tracing::warn!("cursor usage limit: resuming {id}: {e:#}");
-        }
-    }
-}
-
-async fn resume_cursor_session(state: &AppState, id: &str) -> anyhow::Result<()> {
-    let Some(session) = state.db.get_code_session(id)? else {
-        return Ok(());
-    };
-    if session.archived_at.is_some() || state.code.is_busy(id) || state.code.is_moving(id) {
-        return Ok(());
-    }
-    // Not capped (pb-20261107-12): this restarts a session that was running when the usage limit hit, so
-    // it is bounded by the earlier live count; it can only exceed a creator's cap by the replacements that
-    // creator made while those children were stopped.
-    if !state.code.is_running(id) {
-        code_start_local(state, id.to_owned()).await?;
-    }
-    let _ = code_prompt_local(
-        state,
-        id.to_owned(),
-        CURSOR_RESUME_PROMPT.into(),
-        Vec::new(),
-        Vec::new(),
-        "system".into(),
-        None,
-        false,
-    )
-    .await?;
-    Ok(())
 }
 
 /// Poll Cursor's dashboard when a Cursor session is running here or the blade is open, unless a
@@ -2904,14 +2868,19 @@ fn enforce_plan_limit(state: &AppState) {
         }
         tracing::info!("usage limit: stopping {id} ({} at {}%)", hit.what, hit.percent);
         log_guard_stop(state, "claude", &account, Some(hit.percent), &id);
+        // Scheduled before the cancel, as in `enforce_cursor_plan_limit`.
+        let resume = prefs.usage_limit.auto_resume;
+        if resume {
+            state.code.plan.sessions.schedule_resume(&id, hit.resets_at);
+        }
         if state.code.cancel_for_limit(&id, &hit.reason(now), u64::try_from(hit.resets_at).ok()).is_err() {
             state.code.plan.sessions.turn_ended(&id);
+            state.code.plan.sessions.cancel_resume(&id);
             continue;
         }
         let label = plan_account_label(state, &account);
         let mut message = format!("Stopped. {}", hit.message(prefs.usage_limit.percent, now, &label));
-        if prefs.usage_limit.auto_resume {
-            state.code.plan.sessions.schedule_resume(&id, hit.resets_at);
+        if resume {
             save_resumes(state);
             message.push_str(" Patchbay will tell the agent to continue once the limit resets.");
         }
@@ -2995,52 +2964,6 @@ fn stall_cause(state: &AppState, id: &str) -> Option<String> {
 const RESUME_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 /// Waits this long past a window's reset before prompting, so the plan has really lifted.
 const RESUME_GRACE_SECS: i64 = 60;
-const RESUME_PROMPT: &str = "Patchbay stopped your last turn at the Claude plan's usage limit. The limit has reset, so continue where you left off.";
-
-/// Prompt the sessions the usage guard stopped, once their limit has reset and no other window
-/// holds. Does nothing, and forgets them, while `UsageLimit::auto_resume` is off.
-async fn resume_after_limit(state: &AppState) {
-    let prefs = prefs::load(&state.db);
-    if !prefs.usage_limit.enabled || !prefs.usage_limit.auto_resume {
-        if state.code.plan.sessions.clear_resumes() {
-            save_resumes(state);
-        }
-        return;
-    }
-    let now = code::plan_limits::now();
-    let mut due = state.code.plan.sessions.take_due(now - RESUME_GRACE_SECS);
-    if due.is_empty() {
-        return;
-    }
-    // A session waits on its own account: another of its windows may still hold.
-    due.retain(|id| {
-        let hit = plan_account(state, &prefs, id).and_then(|(a, _)| state.code.plan.hit(&a, &prefs.usage_limit, now));
-        hit.inspect(|h| state.code.plan.sessions.schedule_resume(id, h.resets_at)).is_none()
-    });
-    save_resumes(state);
-    for id in due {
-        if let Err(e) = resume_session(state, &id).await {
-            tracing::warn!("usage limit: resuming {id}: {e:#}");
-        }
-    }
-}
-
-async fn resume_session(state: &AppState, id: &str) -> anyhow::Result<()> {
-    let Some(session) = state.db.get_code_session(id)? else {
-        return Ok(());
-    };
-    if session.archived_at.is_some() || state.code.is_busy(id) || state.code.is_moving(id) {
-        return Ok(());
-    }
-    // Not capped, for the reason given at the other usage-limit resume above.
-    if !state.code.is_running(id) {
-        code_start_local(state, id.to_owned()).await?;
-    }
-    tracing::info!("usage limit: resuming {id}");
-    let me = state.mesh.node_id().to_owned();
-    code_prompt_local(state, id.to_owned(), RESUME_PROMPT.to_owned(), Vec::new(), Vec::new(), me, None, false).await?;
-    Ok(())
-}
 
 /// Feeds a session's automatic title from its agent's events (see `code::titles`).
 fn track_titles(state: &AppState, env: &code::acp::Envelope) {
@@ -3430,6 +3353,33 @@ fn recipient_name(state: &AppState, id: &str) -> String {
     format!("'{title}' ({id})")
 }
 
+/// Why a usage guard refuses a prompt from `origin` to the session now, if one does.
+fn limit_refusal(state: &AppState, prefs: &prefs::Preferences, id: &str, origin: &str) -> Option<String> {
+    // Another agent's message wakes THIS session: say the limit is the recipient's.
+    let from_agent = origin.starts_with("agent:");
+    // The session's own account, and no other: a report recorded under a different account's
+    // key can never stop this prompt (PlanGuard::hit answers only for the key asked for).
+    if let Some((account, _)) = plan_account(state, prefs, id)
+        && let Some(hit) = state.code.plan.hit(&account, &prefs.usage_limit, code::plan_limits::now())
+    {
+        let (limit, now) = (prefs.usage_limit.percent, code::plan_limits::now());
+        let why = if from_agent {
+            hit.recipient_message(limit, now, &recipient_name(state, id))
+        } else {
+            hit.message(limit, now, &plan_account_label(state, &account))
+        };
+        return Some(format!("Not sent. {why}"));
+    }
+    if on_cursor_session(state, id)
+        && let Some(hit) = state.code.cursor_plan.hit(&prefs.cursor_usage_limit, code::cursor_plan::now())
+    {
+        let now = code::cursor_plan::now();
+        let why = if from_agent { hit.recipient_message(now, &recipient_name(state, id)) } else { hit.message(now) };
+        return Some(format!("Not sent. {why}"));
+    }
+    None
+}
+
 async fn code_prompt_local(
     state: &AppState,
     id: String,
@@ -3468,28 +3418,8 @@ async fn code_prompt_as(
     if let Some(why) = chatgpt_fence::refuse_prompt(&state.db, &state.data_dir, &id, &origin, state.mesh.node_id()) {
         anyhow::bail!(why);
     }
-    let prefs = prefs::load(&state.db);
-    // The session's own account, and no other: a report recorded under a different account's
-    // key can never stop this prompt (PlanGuard::hit answers only for the key asked for).
-    if let Some((account, _)) = plan_account(state, &prefs, &id)
-        && let Some(hit) = state.code.plan.hit(&account, &prefs.usage_limit, code::plan_limits::now())
-    {
-        let label = plan_account_label(state, &account);
-        let (limit, now) = (prefs.usage_limit.percent, code::plan_limits::now());
-        // Another agent's message wakes THIS session: say the limit is the recipient's.
-        if origin.starts_with("agent:") {
-            anyhow::bail!("Not sent. {}", hit.recipient_message(limit, now, &recipient_name(state, &id)));
-        }
-        anyhow::bail!("Not sent. {}", hit.message(limit, now, &label));
-    }
-    if on_cursor_session(state, &id)
-        && let Some(hit) = state.code.cursor_plan.hit(&prefs.cursor_usage_limit, code::cursor_plan::now())
-    {
-        let now = code::cursor_plan::now();
-        if origin.starts_with("agent:") {
-            anyhow::bail!("Not sent. {}", hit.recipient_message(now, &recipient_name(state, &id)));
-        }
-        anyhow::bail!("Not sent. {}", hit.message(now));
+    if let Some(why) = limit_refusal(state, &prefs::load(&state.db), &id, &origin) {
+        anyhow::bail!(why);
     }
     // An idle session may have no live agent process; start it so the message can run.
     if !state.code.is_running(&id) {
@@ -3808,6 +3738,10 @@ pub(crate) async fn accept_queued_agent_message(
         .code
         .accept_queued_agent_message(session_id, message_id)
         .await?;
+    // Read as a tool step, it never becomes a prompt: a held message that queued has arrived all the same.
+    if let Err(e) = held::accepted(&state.db, message_id, session_id) {
+        tracing::error!("held message {message_id} was accepted but not marked: {e:#}");
+    }
     Ok(serde_json::json!({ "messageId": message_id, "text": text }))
 }
 
@@ -3903,45 +3837,136 @@ async fn deliver_agent_message_as(
     message: &str,
     own: Option<&str>,
 ) -> anyhow::Result<serde_json::Value> {
+    let (title, target) = check_delivery(state, from_node, source_session_id, target_session_id, own).map_err(Undeliverable::into_error)?;
+    // Identical retries from overnight ping-pong: accept without waking the agent again.
+    let prior = agent_messaging::take_duplicate(source_session_id, target_session_id, message);
+    let prior = match prior {
+        None => held::duplicate(&state.db, from_node, source_session_id, target_session_id, message)?,
+        some => some,
+    };
+    if let Some(prior_id) = prior {
+        return Ok(duplicate_answer(&target, &prior_id));
+    }
+    // A session at its usage limit gets the message after the reset; its agent is not started for it now.
+    if let Some(answer) = usage_reset::hold_if_limited(state, from_node, source_session_id, &target, message, own)? {
+        return Ok(answer);
+    }
+    let prompt_id = new_id();
+    let delivery = start_and_prompt(state, &title, from_node, source_session_id, &target, message, &prompt_id).await?;
+    agent_messaging::remember_delivery(source_session_id, target_session_id, message, &prompt_id);
+    let delivery_str = match delivery {
+        code::acp::Delivery::Sent => "sent",
+        code::acp::Delivery::Steered => "steered",
+        code::acp::Delivery::Queued => "queued",
+    };
+    if let Some(bridge) = state.agent_message_bridge.get() {
+        bridge.log_message_delivery(&prompt_id, source_session_id, target_session_id, delivery_str);
+    }
+    Ok(serde_json::json!({
+        "targetSessionId": target_session_id,
+        "targetTitle": target.title,
+        "delivery": delivery,
+        "messageId": prompt_id,
+        "accepted": true,
+        "note": agent_messaging::delivery_note(delivery_str),
+    }))
+}
+
+/// The answer to a message that was accepted before, under `prior_id`.
+fn duplicate_answer(target: &CodeSession, prior_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "targetSessionId": target.id,
+        "targetTitle": target.title,
+        "delivery": "duplicate",
+        "messageId": prior_id,
+        "accepted": true,
+        "note": agent_messaging::delivery_note("duplicate"),
+    })
+}
+
+/// Why a peer message may not go to a session now. A held message is judged by it again at its release,
+/// which has to tell "not yet" from "never".
+enum Undeliverable {
+    Closing,
+    /// The sender may not send (any more).
+    Source(anyhow::Error),
+    Missing,
+    Archived,
+    Elsewhere,
+    Moving,
+    Unattended(String),
+    Fenced(&'static str),
+    Db(anyhow::Error),
+}
+
+impl Undeliverable {
+    fn into_error(self) -> anyhow::Error {
+        anyhow::anyhow!(match self {
+            Self::Closing => "the target session is closing; send again after Patchbay reopens it".to_owned(),
+            Self::Missing => "target Code session was not found".to_owned(),
+            Self::Archived => "target Code session is archived".to_owned(),
+            Self::Elsewhere => "target session is no longer hosted here".to_owned(),
+            Self::Moving => "target session is being moved to another computer".to_owned(),
+            Self::Unattended(why) => why,
+            Self::Fenced(why) => why.to_owned(),
+            Self::Source(e) | Self::Db(e) => return e,
+        })
+    }
+}
+
+/// Every check a peer message passes on the target's host, when it arrives and, if it was held, again
+/// when it is released. Returns the sender's title and the target as they are now. `own`: see `source_title`.
+fn check_delivery(
+    state: &AppState,
+    from_node: &str,
+    source_session_id: &str,
+    target_session_id: &str,
+    own: Option<&str>,
+) -> Result<(String, CodeSession), Undeliverable> {
     // pb-20261107-30 (advisor condition 2): once the quit guard is set, deliveries TO a
     // session being stopped are REFUSED and the sender is told so — a woken sender replying
     // into the shutdown must not start work that extends it.
     if state.shutting_down.load(std::sync::atomic::Ordering::Relaxed) {
-        anyhow::bail!("the target session is closing; send again after Patchbay reopens it");
+        return Err(Undeliverable::Closing);
     }
-    let title = source_title(state, from_node, source_session_id, own)?;
-    let target = state
-        .db
-        .get_code_session(target_session_id)?
-        .ok_or_else(|| anyhow::anyhow!("target Code session was not found"))?;
+    state.db.get_code_session(source_session_id).map_err(Undeliverable::Db)?;
+    let title = source_title(state, from_node, source_session_id, own).map_err(Undeliverable::Source)?;
+    let target = state.db.get_code_session(target_session_id).map_err(Undeliverable::Db)?.ok_or(Undeliverable::Missing)?;
     if target.archived_at.is_some() {
-        anyhow::bail!("target Code session is archived");
+        return Err(Undeliverable::Archived);
     }
     if target.host_node.as_deref() != Some(state.mesh.node_id()) {
-        anyhow::bail!("target session is no longer hosted here");
+        return Err(Undeliverable::Elsewhere);
     }
     if state.code.is_moving(target_session_id) {
-        anyhow::bail!("target session is being moved to another computer");
+        return Err(Undeliverable::Moving);
     }
     // An unattended scheduled run takes no inbound message, whoever sends it and however it would be delivered
     // (new turn, steered, queued): it would be a prompt nobody confirmed. Before the duplicate check, so a
     // repeat is refused too.
     if let Some(why) = scheduler::refuse_inbound(&state.db, target_session_id, "an inbound message") {
-        anyhow::bail!(why);
+        return Err(Undeliverable::Unattended(why));
     }
-    // Identical retries from overnight ping-pong: accept without waking the agent again.
-    if let Some(prior_id) =
-        agent_messaging::take_duplicate(source_session_id, target_session_id, message)
-    {
-        return Ok(serde_json::json!({
-            "targetSessionId": target_session_id,
-            "targetTitle": target.title,
-            "delivery": "duplicate",
-            "messageId": prior_id,
-            "accepted": true,
-            "note": agent_messaging::delivery_note("duplicate"),
-        }));
+    // Judged here too, not only at the prompt: a message this session will never take must not be held.
+    let origin = format!("agent:{from_node}:{source_session_id}");
+    if let Some(why) = chatgpt_fence::refuse_prompt(&state.db, &state.data_dir, target_session_id, &origin, state.mesh.node_id()) {
+        return Err(Undeliverable::Fenced(why));
     }
+    Ok((title, target))
+}
+
+/// Hand a message that passed [`check_delivery`] to its session as prompt `prompt_id`, starting the agent
+/// if it is stopped: the one path for a message sent now and for a held one.
+async fn start_and_prompt(
+    state: &AppState,
+    title: &str,
+    from_node: &str,
+    source_session_id: &str,
+    target: &CodeSession,
+    message: &str,
+    prompt_id: &str,
+) -> anyhow::Result<code::acp::Delivery> {
+    let target_session_id = target.id.as_str();
     // An idle session may have no live agent process; start it so the message can run.
     if !state.code.is_running(target_session_id) {
         // Waking a stopped child is a start like creating one: without this check a creator could make
@@ -3964,41 +3989,23 @@ async fn deliver_agent_message_as(
     }
     let source_node = state.mesh.member_name(from_node);
     let text = agent_messaging::peer_prompt_text(
-        &teams::strip_forged_tags(&title),
+        &teams::strip_forged_tags(title),
         source_session_id,
         &source_node,
         from_node,
         message,
     );
-    let prompt_id = new_id();
-    let delivery = code_prompt_local(
+    code_prompt_local(
         state,
         target_session_id.to_owned(),
         text,
         Vec::new(),
         Vec::new(),
         format!("agent:{from_node}:{source_session_id}"),
-        Some(prompt_id.clone()),
+        Some(prompt_id.to_owned()),
         false,
     )
-    .await?;
-    agent_messaging::remember_delivery(source_session_id, target_session_id, message, &prompt_id);
-    let delivery_str = match delivery {
-        code::acp::Delivery::Sent => "sent",
-        code::acp::Delivery::Steered => "steered",
-        code::acp::Delivery::Queued => "queued",
-    };
-    if let Some(bridge) = state.agent_message_bridge.get() {
-        bridge.log_message_delivery(&prompt_id, source_session_id, target_session_id, delivery_str);
-    }
-    Ok(serde_json::json!({
-        "targetSessionId": target_session_id,
-        "targetTitle": target.title,
-        "delivery": delivery,
-        "messageId": prompt_id,
-        "accepted": true,
-        "note": agent_messaging::delivery_note(delivery_str),
-    }))
+    .await
 }
 
 /// Created sessions one agent session may have running at once (see `live_created_count`: archived and
@@ -4513,6 +4520,10 @@ async fn tell_senders_of_dropped(
         .map(|c| c.title)
         .unwrap_or_else(|| target_id.to_owned());
     for m in dropped {
+        // A held message that queued behind a turn is dropped with the queue, not held again.
+        if let Err(e) = held::dropped(&state.db, &m.message_id, reason, db::now_ms()) {
+            tracing::error!("held message {} could not be ended: {e:#}", m.message_id);
+        }
         let Some(sender) = m.origin.strip_prefix("agent:") else { continue };
         let Some((_, session)) = sender.split_once(':') else { continue };
         // A dropped message that was itself a notice is not answered with another: by the id it was
@@ -6718,8 +6729,7 @@ pub fn open_locked_state(data_dir: PathBuf, emit: mesh::node::UiSink) -> anyhow:
     api::spawn(async move {
         loop {
             tokio::time::sleep(RESUME_EVERY).await;
-            resume_after_limit(&resumer).await;
-            resume_after_cursor_limit(&resumer).await;
+            usage_reset::reset_tick(&resumer, code::plan_limits::now());
             announce_limits(&resumer);
         }
     });
