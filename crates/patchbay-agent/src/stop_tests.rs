@@ -68,7 +68,7 @@ struct ScriptedHost {
 
 impl ScriptedHost {
     /// Serve `script`, one reply per accepted request: a delta, which may name its `finish` reason and
-    /// its `usage`. The context window is 1,000 tokens, compacted at half.
+    /// its `usage`, or an error's `status` alone. The context window is 1,000 tokens, compacted at half.
     async fn new(data: PathBuf, script: Vec<Value>) -> (Arc<ScriptedHost>, Requests) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://127.0.0.1:{}/v1", listener.local_addr().unwrap().port());
@@ -94,6 +94,7 @@ impl ScriptedHost {
                 let reply = if refused(&messages).is_none() { script.next() } else { None };
                 seen.lock().unwrap().push(messages);
                 let (status, reply) = match reply {
+                    Some(error) if error["status"] == 413 => ("413 Payload Too Large", "{}".to_owned()),
                     Some(delta) => {
                         let end = json!({"choices": [{"delta": {}, "finish_reason": delta["finish"].as_str().unwrap_or("stop")}], "usage": delta["usage"]});
                         let delta = json!({"choices": [{"delta": delta, "finish_reason": null}]});
@@ -292,6 +293,35 @@ async fn a_refusal_after_a_compaction_in_the_same_turn_leaves_the_summary() {
     assert!(!last.contains("tool_calls") && !last.contains("tool_call_id"), "{last}");
     let stored = restore(&Store::new(&host.data_dir(), sid).load()).messages;
     assert_eq!(stored.len(), 3, "the summary, the prompt and its answer: {stored:?}");
+}
+
+/// The same after an overflow, where the compaction keeps the turn's messages behind the summary: the
+/// refusal takes them out of the history and of the transcript alike.
+#[tokio::test]
+async fn a_refusal_after_an_overflow_in_the_same_turn_leaves_the_summary_after_a_reload_too() {
+    let dir = TestDir::new("refusal-overflow");
+    std::fs::write(dir.join("a.txt"), "text").unwrap();
+    let read = calls(&[("c1", "Read", json!({"file_path": dir.join("a.txt")}))]);
+    let refusal = json!({"finish": "content_filter"});
+    let script = vec![text("hello"), read, json!({"status": 413}), text("what happened"), refusal, text("all done")];
+    let (host, requests) = ScriptedHost::new(dir.join("data"), script).await;
+    let (a, b) = tokio::io::duplex(1 << 16);
+    let (peer, _incoming) = rpc::connect(a, b);
+    let session = Session::new("refusal-overflow".into(), dir.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
+    for (text, stop, left) in [("one", "end_turn", 2), ("two", "refusal", 1), ("three", "end_turn", 3)] {
+        let prompt = json!([{"type": "text", "text": text}]);
+        let r = crate::turn::run_turn(session.clone(), &prompt, Default::default()).await.unwrap();
+        assert_eq!(r.stop_reason, stop);
+        let messages = session.state.lock().await.messages.clone();
+        assert_eq!(messages.len(), left, "{messages:?}");
+        assert_eq!(restore(&session.store.load()).messages, messages, "after {text}");
+        assert_eq!(messages[0].text().contains("what happened"), text != "one", "{messages:?}");
+    }
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 6);
+    let sent = |i: usize| serde_json::to_string(&requests[i]).unwrap();
+    assert!(sent(4).contains("what happened") && sent(4).contains("c1"), "the retry holds the kept turn: {}", sent(4));
+    assert!(sent(5).contains("what happened") && sent(5).contains("three") && !sent(5).contains("c1"), "{}", sent(5));
 }
 
 /// The app was closed during a call. The answer the reload adds is stored with the next prompt, so
