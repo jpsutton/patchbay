@@ -131,7 +131,12 @@ impl Registry {
         wait_done_receivers_with(self.cancel_foreground(), CHILD_STOP_TIMEOUT).await
     }
 
-    /// Stop every command, foreground and background (the turn was stopped or the session is closing).
+    /// Stop the background commands (the turn was stopped).
+    pub async fn kill_background(&self) -> Result<()> {
+        self.kill_shells(Vec::new(), KILL_ALL_TIMEOUT, CHILD_STOP_TIMEOUT).await
+    }
+
+    /// Stop every command, foreground and background (the session is closing).
     pub async fn kill_all(&self) -> Result<()> {
         self.kill_all_with_timeout(KILL_ALL_TIMEOUT).await
     }
@@ -142,7 +147,11 @@ impl Registry {
 
     async fn kill_all_with_budgets(&self, timeout: Duration, done_timeout: Duration) -> Result<()> {
         // Each foreground command's own task signals its group: it knows whether the leader was reaped.
-        let mut done = self.cancel_foreground();
+        self.kill_shells(self.cancel_foreground(), timeout, done_timeout).await
+    }
+
+    /// Stop the background commands, and wait for them and for what `done` tells of.
+    async fn kill_shells(&self, mut done: Vec<watch::Receiver<Option<i32>>>, timeout: Duration, done_timeout: Duration) -> Result<()> {
         let mut groups = Vec::new();
         for b in self.shells.lock().unwrap().values() {
             b.run.kill.cancel();
@@ -162,6 +171,12 @@ impl Registry {
             if let Some(error) = first_error { return Err(error); }
             Ok(())
         }).await.map_err(|_| anyhow!("native shell shutdown exceeded its deadline"))?
+    }
+
+    /// A foreground command whose ending could not be confirmed.
+    #[cfg(test)]
+    pub(crate) fn add_unconfirmed_foreground(&self) {
+        self.foreground.lock().unwrap().push((CancellationToken::new(), watch::channel(Some(-2)).1));
     }
 }
 

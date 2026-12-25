@@ -92,8 +92,11 @@ pub async fn serve(
     reader: impl AsyncRead + Unpin + Send + 'static,
     writer: impl AsyncWrite + Unpin + Send + 'static,
 ) -> anyhow::Result<()> {
-    let (peer, mut incoming) = rpc::connect(reader, writer);
-    let agent = Arc::new(Agent { host, peer, sessions: Sessions::default(), subagents_cap: Default::default() });
+    let (peer, incoming) = rpc::connect(reader, writer);
+    serve_agent(Arc::new(Agent { host, peer, sessions: Sessions::default(), subagents_cap: Default::default() }), incoming).await
+}
+
+async fn serve_agent(agent: Arc<Agent>, mut incoming: tokio::sync::mpsc::UnboundedReceiver<Incoming>) -> anyhow::Result<()> {
     // Every request handler, so the end of the connection can abort and await them: a detached
     // handler would keep its `Arc<Session>` (and with it the session's MCP child set) alive.
     let mut handlers = tokio::task::JoinSet::new();
@@ -124,7 +127,11 @@ pub async fn serve(
                     // Cancellation is cooperative; a turn stuck in a tool or subagent ignores
                     // it and would hold the session past the stop. Its saved state is on disk.
                     s.abort_turn();
-                    let stop_result = s.shells.kill_all().await;
+                    let (foreground, stop_result) = tokio::join!(s.shells.stop_foreground(), s.shells.kill_background());
+                    // Its command has been told to stop; that alone must not end the connection.
+                    if foreground.is_err() {
+                        tracing::warn!(session = %s.id, "a stopped command could not be confirmed ended; the session goes on");
+                    }
                     s.agents.stop_background();
                     stop_result?;
                 }
@@ -914,5 +921,47 @@ mod tests {
         assert_eq!(s.extra_usage.lock().unwrap().input, 0, "the next turn must not be charged for this one");
         assert_eq!((&answer["usage"]["inputTokens"], &answer["usage"]["outputTokens"]), (&json!(7), &json!(2)));
         keep.abort();
+    }
+
+    /// Stop ends the turn, not the connection, when a foreground command cannot be confirmed ended.
+    #[tokio::test]
+    async fn a_stop_that_cannot_confirm_a_command_ended_keeps_the_session() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let data = crate::test_dir::TestDir::new("stop-unconfirmed");
+        let (mut to, agent_in) = tokio::io::duplex(1 << 16);
+        let (agent_out, from) = tokio::io::duplex(1 << 16);
+        let (peer, incoming) = rpc::connect(agent_in, agent_out);
+        let host = Arc::new(StuckHost(data.to_path_buf()));
+        let s = Session::new(STORED.into(), data.to_path_buf(), host.clone(), peer.clone(), "mock-model".into(), Mode::Default);
+        let agent = Arc::new(Agent { host, peer, sessions: Sessions::default(), subagents_cap: Default::default() });
+        agent.sessions.lock().unwrap().insert(STORED.into(), s.clone());
+        let serving = tokio::spawn(serve_agent(agent, incoming));
+        let mut lines = tokio::io::BufReader::new(from).lines();
+        s.shells.add_unconfirmed_foreground();
+        // The second round shows that the same session takes the next prompt, and stops it too.
+        for id in [1, 2] {
+            let prompt = json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": a_prompt()});
+            to.write_all(format!("{prompt}\n").as_bytes()).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while s.turn.lock().unwrap().is_none() {
+                    assert!(!serving.is_finished(), "the agent stopped serving before prompt {id}");
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }).await.expect("the turn starts");
+            let stop = json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": STORED}});
+            to.write_all(format!("{stop}\n").as_bytes()).await.unwrap();
+            let answer = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let line = lines.next_line().await.unwrap().expect("the agent is connected");
+                    let m: Value = serde_json::from_str(&line).unwrap();
+                    if m["id"] == id {
+                        return m;
+                    }
+                }
+            }).await.unwrap_or_else(|_| panic!("prompt {id} is not answered; the agent still serves: {}", !serving.is_finished()));
+            assert_eq!(answer["result"]["stopReason"], "cancelled", "{answer}");
+        }
+        drop(to);
+        tokio::time::timeout(std::time::Duration::from_secs(5), serving).await.expect("the agent ends").unwrap().unwrap();
     }
 }
