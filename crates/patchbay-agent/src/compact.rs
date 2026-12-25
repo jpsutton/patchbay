@@ -303,7 +303,7 @@ pub async fn compact(
         summary.trim(),
         p.msg("compact_continue", &[])
     ));
-    session.store.append(&Entry::Compacted { summary: message.clone() });
+    session.store.append(&Entry::Compacted { summary: message.clone(), kept: Vec::new() });
     {
         let mut st = session.state.lock().await;
         st.context_tokens = (summary.len() as u64) / 3;
@@ -371,12 +371,13 @@ pub async fn compact_overflow(
         "{SUMMARY_MARK}\n{}\n</conversation-summary>{transcript}",
         summary.trim()
     ));
-    session.store.append(&Entry::Compacted { summary: summary_msg.clone() });
+    let kept = strip_reasoning(if shrink_tail { drop_media(tail) } else { tail });
+    session.store.append(&Entry::Compacted { summary: summary_msg.clone(), kept: kept.clone() });
     {
         let mut st = session.state.lock().await;
         st.context_tokens = (summary.len() as u64) / 3;
         let mut new_messages = vec![summary_msg];
-        new_messages.extend(strip_reasoning(if shrink_tail { drop_media(tail) } else { tail }));
+        new_messages.extend(kept);
         st.messages = new_messages;
     }
     session.prompts.lock().unwrap().clear();
@@ -726,5 +727,219 @@ mod image_budget_tests {
         assert_eq!(evict_old_images(&mut m, 12), 2);
         assert_eq!(image_bytes(&m), 10);
         assert_eq!(m.last(), read("new.png", "xxxxxxxxxx").last());
+    }
+}
+
+#[cfg(test)]
+mod reload_tests {
+    use super::*;
+    use crate::session::{Mode, prompts_of, restore};
+    use crate::store::{effective, fork_entries};
+    use patchbay_llm::{Role, ToolCall, ToolResult};
+    use serde_json::json;
+
+    struct ScriptHost {
+        url: String,
+        data: std::path::PathBuf,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::host::Host for ScriptHost {
+        fn models(&self) -> Vec<crate::host::ModelInfo> {
+            vec![crate::host::ModelInfo { id: "mock".into(), name: "Mock".into(), effort: None }]
+        }
+        async fn model_client(&self, _: &str) -> Result<ModelClient, String> {
+            let mut cfg = patchbay_llm::Config::new(patchbay_llm::WireFormat::Anthropic, &self.url, "mock");
+            cfg.key = Some("k".into());
+            cfg.max_retries = 0;
+            Ok(ModelClient { client: patchbay_llm::Client::new(cfg), system_prefix: Vec::new(), context_window: None, auto_compact_percent: None, auto_compact_cap: None, plan_guarded: false, chatgpt: None, on_unauthorized: None })
+        }
+        fn data_dir(&self) -> std::path::PathBuf {
+            self.data.clone()
+        }
+    }
+
+    /// A text reply that ended for `stop`.
+    fn reply(text: &str, stop: &str) -> (u16, String) {
+        let events = [
+            json!({"type": "message_start", "message": {"model": "mock", "usage": {"input_tokens": 3}}}),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+            json!({"type": "message_delta", "delta": {"stop_reason": stop}}),
+            json!({"type": "message_stop"}),
+        ];
+        (200, events.iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap())).collect())
+    }
+
+    /// Serves `script`, one reply per request; the counter says how many requests came.
+    async fn session_with(script: Vec<(u16, String)>, dir: &std::path::Path) -> (Arc<Session>, ModelClient, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = count.clone();
+        tokio::spawn(async move {
+            for (status, body) in script {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let mut got = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let Ok(n @ 1..) = sock.read(&mut buf).await else { break };
+                    got.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&got).to_ascii_lowercase();
+                    let Some(end) = text.find("\r\n\r\n") else { continue };
+                    let length = text[..end].lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse::<usize>().ok()).unwrap_or(0);
+                    if got.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let head = format!("HTTP/1.1 {status} X\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                let _ = sock.write_all((head + &body).as_bytes()).await;
+            }
+        });
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (peer, _incoming) = crate::rpc::connect(a, b);
+        let host = Arc::new(ScriptHost { url, data: dir.to_path_buf() });
+        let mc = crate::host::Host::model_client(host.as_ref(), "mock").await.unwrap();
+        let session = Session::new("s".into(), dir.to_path_buf(), host, peer, "mock".into(), Mode::Default);
+        (session, mc, count)
+    }
+
+    async fn push(session: &Session, m: Message) {
+        session.store.append(&Entry::Msg { m: m.clone() });
+        session.state.lock().await.messages.push(m);
+    }
+
+    /// Two old messages, then a turn of a prompt, a tool call and its result.
+    async fn fill(session: &Session) {
+        let call = ToolCall { id: "c1".into(), name: "Read".into(), arguments: json!({}), signature: None };
+        let thinking = Part::Reasoning { text: "t".into(), signature: Some("sig".into()), opaque: None };
+        push(session, Message::user("old")).await;
+        push(session, Message::assistant("older reply")).await;
+        push(session, Message::user("this turn")).await;
+        push(session, Message::with_parts(Role::Assistant, vec![thinking, Part::ToolCall(call.clone())])).await;
+        push(session, Message::with_parts(Role::User, vec![Part::ToolResult(ToolResult::text(&call, "ok", false))])).await;
+    }
+
+    async fn live(session: &Session) -> Vec<Message> {
+        session.state.lock().await.messages.clone()
+    }
+
+    #[tokio::test]
+    async fn an_overflow_compaction_reloads_as_it_was_in_memory() {
+        let dir = crate::test_dir::TestDir::new("overflow-reload");
+        let (session, mc, _) = session_with(vec![reply("summary", "end_turn")], &dir).await;
+        fill(&session).await;
+        compact_overflow(&session, &mc, 2, false, &CancellationToken::new()).await.unwrap();
+        let messages = live(&session).await;
+        assert_eq!(messages.len(), 4);
+        let restored = restore(&session.store.load()).messages;
+        assert_eq!(restored, messages);
+        assert!(matches!(&restored[2].parts[..], [Part::ToolCall(c)] if c.id == "c1"));
+        assert!(matches!(&restored[3].parts[..], [Part::ToolResult(r)] if r.call_id == "c1" && !r.is_error));
+    }
+
+    fn texts(messages: &[Message]) -> Vec<String> {
+        messages.iter().map(|m| if m.text().starts_with(SUMMARY_MARK) { "summary".into() } else { m.text() }).collect()
+    }
+
+    /// The media a "request too large" compaction dropped stays dropped after a reload, and the
+    /// first turn's kept prompt is stored too.
+    #[tokio::test]
+    async fn the_shrunk_tail_and_a_first_turns_prompt_reload_too() {
+        let dir = crate::test_dir::TestDir::new("overflow-reload-shapes");
+        let (session, mc, _) = session_with(vec![reply("one", "end_turn"), reply("two", "end_turn")], &dir).await;
+        let image = Part::Image { mime: "image/png".into(), data: "QUJD".into() };
+        push(&session, Message::with_parts(Role::User, vec![Part::Text("look".into()), image])).await;
+        push(&session, Message::assistant("a step")).await;
+        compact_overflow(&session, &mc, 0, true, &CancellationToken::new()).await.unwrap();
+        let messages = live(&session).await;
+        assert_eq!(messages.len(), 2);
+        assert!(!serde_json::to_string(&messages).unwrap().contains("QUJD"));
+        assert_eq!(restore(&session.store.load()).messages, messages);
+        // A second compaction replaces what the first one kept.
+        compact(&session, &mc, None, &CancellationToken::new()).await.unwrap();
+        let messages = live(&session).await;
+        assert_eq!(messages.len(), 1);
+        assert_eq!(restore(&session.store.load()).messages, messages);
+    }
+
+    /// A rewind and a fork count the kept messages: at a later prompt, at the summary's edge, and
+    /// among the kept messages (a reload makes the kept prompt a rewind point).
+    #[tokio::test]
+    async fn rewinds_and_forks_after_an_overflow_compaction_count_the_kept_tail() {
+        let dir = crate::test_dir::TestDir::new("overflow-rewind");
+        let (session, mc, _) = session_with(vec![reply("summary", "end_turn")], &dir).await;
+        fill(&session).await;
+        compact_overflow(&session, &mc, 2, false, &CancellationToken::new()).await.unwrap();
+        for m in [Message::assistant("done"), Message::user("next"), Message::assistant("reply")] {
+            push(&session, m).await;
+        }
+        let messages = live(&session).await;
+        let entries = session.store.load();
+        let points: Vec<usize> = prompts_of(&restore(&entries).messages).iter().map(|p| p.msg_index).collect();
+        assert_eq!(points, [1, 5], "the kept prompt and the next one");
+        // From 1: the summary is no prompt, so no rewind point sits before it.
+        for len in 1..=messages.len() {
+            let mut cut = entries.clone();
+            cut.push(Entry::Truncate { len });
+            // Through `restore` as well: it answers the call a cut leaves open.
+            let expected = restore(&messages[..len].iter().map(|m| Entry::Msg { m: m.clone() }).collect::<Vec<_>>()).messages;
+            assert_eq!(restore(&cut).messages, expected, "rewind to {len}");
+            assert_eq!(restore(&fork_entries(&entries, Some(len))).messages, expected, "fork at {len}");
+            // What is written after the rewind goes on from there, and can be rewound again.
+            cut.push(Entry::Msg { m: Message::user("again") });
+            assert_eq!(texts(&restore(&cut).messages).last().unwrap(), "again");
+            cut.push(Entry::Truncate { len });
+            assert_eq!(restore(&cut).messages, expected, "second rewind to {len}");
+        }
+        assert_eq!(restore(&fork_entries(&entries, None)).messages, messages);
+    }
+
+    /// A refusal takes messages out from the end, the kept ones included; a later rewind counts
+    /// what is left.
+    #[test]
+    fn a_rollback_reaches_into_the_kept_tail() {
+        let msg = |t: &str| Entry::Msg { m: Message::user(t) };
+        let kept = vec![Message::user("k1"), Message::user("k2"), Message::user("k3")];
+        let mut entries = vec![
+            msg("old"),
+            Entry::Compacted { summary: Message::user("s"), kept },
+            msg("m"),
+            Entry::Notice { kind: "refusal".into(), text: "no".into(), details: None, rollback: 3 },
+        ];
+        assert_eq!(texts(&restore(&entries).messages), ["s", "k1"]);
+        entries.extend([msg("n1"), msg("n2")]);
+        assert_eq!(texts(&restore(&entries).messages), ["s", "k1", "n1", "n2"]);
+        let at = |len| {
+            let mut e = entries.clone();
+            e.push(Entry::Truncate { len });
+            texts(&restore(&e).messages)
+        };
+        assert_eq!(at(3), ["s", "k1", "n1"]);
+        assert_eq!(at(2), ["s", "k1"]);
+        assert_eq!(at(1), ["s"]);
+        // The replay shows the summary once and does not repeat the kept messages.
+        let shown = effective(&entries).iter().flat_map(crate::session::entry_updates).filter(|u| u.to_string().contains("k1")).count();
+        assert_eq!(shown, 0);
+    }
+
+    #[test]
+    fn compaction_lines_load_across_builds() {
+        let old = json!({"t": "compacted", "summary": Message::user("s")}).to_string();
+        assert!(matches!(serde_json::from_str::<Entry>(&old).unwrap(), Entry::Compacted { kept, .. } if kept.is_empty()));
+        // An ordinary compaction writes the line an older build wrote.
+        let plain = serde_json::to_string(&Entry::Compacted { summary: Message::user("s"), kept: Vec::new() }).unwrap();
+        assert!(!plain.contains("kept"), "{plain}");
+        // An older build reads a line with the new field as the summary alone.
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "t", rename_all = "snake_case")]
+        enum Old {
+            Compacted { summary: Message },
+        }
+        let new = serde_json::to_string(&Entry::Compacted { summary: Message::user("s"), kept: vec![Message::user("k")] }).unwrap();
+        let Old::Compacted { summary } = serde_json::from_str(&new).unwrap();
+        assert_eq!(summary.text(), "s");
     }
 }
