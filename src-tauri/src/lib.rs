@@ -1884,6 +1884,12 @@ fn on_code_event(state: &AppState, env: code::acp::Envelope) {
                 l.stalled = None;
             }
             match &env.event {
+                // The run before is over: until this one is ready it only loads what the file has.
+                CodeEvent::Status { state: s, .. } if s == "starting" => {
+                    if let Some(l) = live.get_mut(&id) {
+                        l.ready = None;
+                    }
+                }
                 CodeEvent::Stalled { .. } => live.entry(id).or_default().stalled = Some(ev),
                 CodeEvent::SessionReady { .. } => {
                     // R2-1: record ACP initialize agentInfo.version for this launch (cleared at
@@ -3276,7 +3282,11 @@ fn code_attach_catch_up(state: &AppState, id: &str, with_history: bool) -> serde
     let (mut tail, mut covered, mut point, mut through) = state.mesh.code_catch_up(id, native || has, !native);
     let mut history = None;
     if native {
-        let in_flight = state.code.is_busy(id) && covered && !tail.is_empty();
+        // An agent still loading replays the file: no turn of its own is in the ring yet.
+        let ready = answer["events"]
+            .as_array()
+            .is_some_and(|events| events.iter().any(|e| e["type"] == "sessionReady"));
+        let in_flight = ready && state.code.is_busy(id) && covered && !tail.is_empty();
         history = native_history(state, id, None, HISTORY_PROMPTS, in_flight);
         if history.is_some() && !in_flight {
             // Nothing the file lacks: whatever the ring holds is in the page already.

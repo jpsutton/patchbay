@@ -214,6 +214,12 @@ fn code_chunk(e: &(String, Value)) -> Option<&str> {
         .then_some(k)
 }
 
+/// Patchbay's own agent marks what it replays while it loads a session (`Session::replay`): a
+/// window that has the session file's page skips those, so they must not merge with live events.
+fn is_load_replay(e: &(String, Value)) -> bool {
+    e.1["event"]["update"]["_meta"]["sessionLoadReplay"] == true
+}
+
 fn tool_update_id(e: &(String, Value)) -> Option<String> {
     if e.0 != EV_CODE || kind(e) != "update" {
         return None;
@@ -235,7 +241,7 @@ pub fn coalesce(events: Vec<(String, Value)>) -> Vec<(String, Value)> {
     let last_of = |t: &str| events.iter().rposition(|e| e.0 == EV_CODE && kind(e) == t);
     let (last_usage, last_config) = (last_of("usage"), last_of("config"));
     let mut out: Vec<(String, Value)> = Vec::with_capacity(events.len());
-    let mut tool_at: HashMap<String, usize> = HashMap::new();
+    let mut tool_at: HashMap<(String, bool), usize> = HashMap::new();
     for (i, e) in events.into_iter().enumerate() {
         if e.0 == EV_CODE {
             let k = kind(&e);
@@ -249,6 +255,7 @@ pub fn coalesce(events: Vec<(String, Value)>) -> Vec<(String, Value)> {
             if let Some(chunk) = code_chunk(&e)
                 && let Some(prev) = out.last_mut()
                 && code_chunk(prev) == Some(chunk)
+                && is_load_replay(prev) == is_load_replay(&e)
             {
                 let add = e.1["event"]["update"]["content"]["text"].as_str().unwrap_or_default().to_owned();
                 if let Some(t) = prev.1["event"]["update"]["content"]["text"].as_str().map(|t| t.to_owned() + &add) {
@@ -260,7 +267,8 @@ pub fn coalesce(events: Vec<(String, Value)>) -> Vec<(String, Value)> {
                 continue;
             }
             if let Some(id) = tool_update_id(&e) {
-                if let Some(&at) = tool_at.get(&id) {
+                let key = (id, is_load_replay(&e));
+                if let Some(&at) = tool_at.get(&key) {
                     let target = &mut out[at].1["event"]["update"];
                     if let (Some(dst), Some(src)) = (target.as_object_mut(), e.1["event"]["update"].as_object()) {
                         for (k, v) in src {
@@ -271,7 +279,7 @@ pub fn coalesce(events: Vec<(String, Value)>) -> Vec<(String, Value)> {
                     }
                     continue;
                 }
-                tool_at.insert(id, out.len());
+                tool_at.insert(key, out.len());
             }
         } else if e.0 == EV_CHAT {
             let k = kind(&e).to_owned();
@@ -603,6 +611,23 @@ mod tests {
         assert_eq!((tool["status"].as_str(), tool["title"].as_str()), (Some("completed"), Some("Read")));
         assert_eq!(out[2].1["event"]["requestId"], "r2");
         assert_eq!(out[4].1["event"]["usage"], 2);
+    }
+
+    /// A window skips the marked replay when it has the file's page: nothing live may be in it.
+    #[test]
+    fn coalesce_keeps_a_replay_apart_from_live_events() {
+        let marked = |mut e: (String, Value)| {
+            e.1["event"]["update"]["_meta"] = json!({ "sessionLoadReplay": true });
+            e
+        };
+        let tool = |status: &str| {
+            code(json!({ "type": "update", "update": { "sessionUpdate": "tool_call_update", "toolCallId": "t", "status": status } }))
+        };
+        let out = coalesce(vec![marked(chunk("a")), marked(chunk("b")), chunk("c"), marked(tool("pending")), tool("completed")]);
+        let texts: Vec<&str> = out.iter().filter_map(|e| e.1["event"]["update"]["content"]["text"].as_str()).collect();
+        assert_eq!(texts, ["ab", "c"]);
+        assert_eq!(out.iter().map(is_load_replay).collect::<Vec<_>>(), [true, false, true, false]);
+        assert_eq!(out[3].1["event"]["update"]["status"], "completed");
     }
 
     #[test]

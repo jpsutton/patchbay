@@ -2440,6 +2440,127 @@ async fn phone_snapshot_carries_the_hosts_session_file() {
     assert!(snap["snapshot"]["attach"]["history"].is_null(), "{snap}");
 }
 
+#[test]
+fn phone_snapshot_does_not_double_startup_replay() {
+    use code::acp::CodeEvent;
+    let a = node("loading-file");
+    let s = a
+        .state
+        .db
+        .create_code_session(&a.dir.to_string_lossy(), None, "patchbay", "default")
+        .unwrap();
+    let sid = db::new_id();
+    a.state
+        .db
+        .update_code_session(&s.id, Some(&sid), None, None)
+        .unwrap();
+    let dir = patchbay_agent::sessions_dir(&a.state.data_dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let prompt = "stored prompt";
+    let record = json!({ "t": "msg", "m": { "role": "user", "parts": [{ "type": "text", "data": prompt }] } });
+    std::fs::write(dir.join(format!("{sid}.jsonl")), format!("{record}\n")).unwrap();
+
+    let attach = || code_attach_catch_up(&a.state, &s.id, true);
+    let is_prompt = |update: &Value| {
+        update["sessionUpdate"] == "user_message_chunk" && update["content"]["text"] == prompt
+    };
+    let shown = |snapshot: &Value, after: &[Value]| {
+        let page = snapshot["history"]["updates"].as_array();
+        page.into_iter().flatten().filter(|u| is_prompt(u)).count()
+            + snapshot["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .chain(after)
+                .map(|e| &e["update"])
+                .filter(|u| is_prompt(u) && !(page.is_some() && u["_meta"]["sessionLoadReplay"] == true))
+                .count()
+    };
+    assert_eq!(shown(&attach(), &[]), 1, "a stopped session shows the file");
+
+    for saved in [false, true] {
+        if saved {
+            let cache =
+                json!({ "v": 1, "entries": [{ "kind": "user", "text": prompt }], "toolCalls": {} });
+            a.state
+                .db
+                .set_code_transcript(&s.id, &cache.to_string())
+                .unwrap();
+        }
+        emit(&a, &s.id, CodeEvent::Restarting {});
+        let _agent = a.state.code.attach_test_agent(&s.id);
+        emit(
+            &a,
+            &s.id,
+            CodeEvent::Status {
+                state: "starting".into(),
+                message: None,
+            },
+        );
+        let opening = attach();
+        assert_eq!(opening["running"], true);
+        assert!(
+            opening["events"].as_array().unwrap().iter().all(|e| e["type"] != "sessionReady"),
+            "the previous run's ready event is gone: {opening}"
+        );
+        assert_eq!(
+            shown(&opening, &[]),
+            1,
+            "the file is visible even if startup stalls"
+        );
+        let point = serde_json::from_value(opening["point"].clone()).unwrap();
+        let live_start = a.events.lock().unwrap().len();
+        emit(
+            &a,
+            &s.id,
+            CodeEvent::Update {
+                update: json!({ "sessionUpdate": "user_message_chunk", "content": { "type": "text", "text": prompt }, "_meta": { "sessionLoadReplay": true } }),
+            },
+        );
+        let mid_replay = attach();
+        emit(
+            &a,
+            &s.id,
+            CodeEvent::SessionReady {
+                acp_session_id: sid.clone(),
+                models: Value::Null,
+                modes: Value::Null,
+                loaded: true,
+                capabilities: Value::Null,
+                agent_info: Value::Null,
+                config_options: json!([]),
+                extensions: Default::default(),
+                approval_gaps: &[],
+            },
+        );
+        let live: Vec<_> = a.events.lock().unwrap()[live_start..]
+            .iter()
+            .filter(|(name, _)| name == code::acp::EVENT)
+            .map(|(_, env)| env["event"].clone())
+            .collect();
+        assert!(live.iter().any(|e| is_prompt(&e["update"])), "{live:?}");
+        assert_eq!(shown(&opening, &live), 1, "{opening} + {live:?}");
+        let resumed = code_resume_local(&a.state, &s.id, Some(point), &[]);
+        assert_eq!(resumed["mode"], "delta", "{resumed}");
+        let after: Vec<_> = resumed["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|env| env["event"].clone())
+            .collect();
+        assert!(after.iter().any(|e| is_prompt(&e["update"])), "{resumed}");
+        assert_eq!(shown(&opening, &after), 1, "{opening} + {resumed}");
+        assert_eq!(shown(&mid_replay, &[]), 1, "{mid_replay}");
+        let ready = attach();
+        assert_eq!(
+            ready["history"]["updates"].as_array().unwrap().len(),
+            1,
+            "{ready}"
+        );
+        assert_eq!(shown(&ready, &[]), 1, "{ready}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phone_starts_a_session_on_another_computer() {
     let (a, b) = (node("alpha4"), node("bravo4"));
