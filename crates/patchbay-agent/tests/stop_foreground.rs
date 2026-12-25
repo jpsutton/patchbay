@@ -20,8 +20,9 @@ use test_dir::TestDir;
 
 /// How long a stopped command may take to be gone. Far below the 30 s it would run by itself.
 const GONE_WITHIN: Duration = Duration::from_secs(8);
-/// Writes the id of its process group (the shell leads it), then runs two processes in it.
-const COMMAND: &str = "echo $$ > pgid; sleep 30 & sleep 30";
+/// Writes the id of its process group (the shell leads it), then runs two processes in it. All
+/// three ignore SIGTERM, so stopping them takes a moment: a caller that does not wait is caught.
+const COMMAND: &str = "trap '' TERM; echo $$ > pgid; sleep 30 & sleep 30";
 
 struct TestHost {
     base_url: String,
