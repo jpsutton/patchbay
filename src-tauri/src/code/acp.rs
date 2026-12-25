@@ -7263,9 +7263,8 @@ for line in sys.stdin:
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// The same with a steer waiting for the running turn to take it.
     #[test]
-    fn an_exclusive_model_switch_is_refused_while_a_steer_waits() {
+    fn an_exclusive_model_switch_is_allowed_once_steers_are_answered_and_the_turn_ends() {
         let dir = crate::test_support::TestDir::new("pb", "exclusive-steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--steering", "--legacy-config"], "") else {
             eprintln!("skipped: no python");
@@ -7274,9 +7273,10 @@ for line in sys.stdin:
         ready(&events);
         assert_eq!(prompt(&tx, "hold"), Delivery::Sent);
         assert_eq!(prompt(&tx, "also this"), Delivery::Steered);
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        tx.send(AgentCmd::SetModel { model_id: "m2".into(), exclusive: true, reply }).unwrap();
-        assert_eq!(rx.blocking_recv().unwrap().unwrap_err().to_string(), crate::chatgpt_fence::BUSY);
+        assert_eq!(exclusive_switch_refusal(&tx).as_deref(), Some(crate::chatgpt_fence::BUSY));
+        assert_eq!(prompt(&tx, "release"), Delivery::Steered);
+        wait_for(&events, "the turn's end", |evs| evs.iter().any(prompt_done));
+        assert_eq!(exclusive_switch_refusal(&tx), None);
         tx.send(AgentCmd::Shutdown).unwrap();
         thread.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
@@ -7329,7 +7329,7 @@ for line in sys.stdin:
     #[test]
     fn a_late_steer_refusal_still_queues_the_message() {
         let dir = crate::test_support::TestDir::new("pb", "steer-tardy");
-        let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--steering"], "") else {
+        let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--steering", "--legacy-config"], "") else {
             eprintln!("skipped: no python");
             return;
         };
@@ -7341,6 +7341,7 @@ for line in sys.stdin:
         assert_eq!(prompt(&tx, "release"), Delivery::Steered);
         wait_for(&events, "two turns", |evs| evs.iter().filter(|e| prompt_done(e)).count() == 2);
         assert_eq!(agent_heard(&events, 4), ["prompt:hold", "steer:tardy", "steer:release", "prompt:TARDY"]);
+        assert_eq!(exclusive_switch_refusal(&tx), None);
         no_errors(&events);
         tx.send(AgentCmd::Shutdown).unwrap();
         thread.join().unwrap();

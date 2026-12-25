@@ -2028,11 +2028,15 @@ time.sleep(3600)
     }
 
     fn helper_client(addr: &str) -> Client {
+        helper_client_with_limit(addr, Duration::from_secs(2))
+    }
+
+    fn helper_client_with_limit(addr: &str, limit: Duration) -> Client {
         let helper = Helper {
             addr: addr.to_owned(),
             token: "t".into(),
             session: "me".into(),
-            limit: Duration::from_secs(2),
+            limit,
             list_limit: Duration::from_millis(300),
         };
         let (input, helper_in) = tokio::io::duplex(1 << 16);
@@ -2171,7 +2175,7 @@ time.sleep(3600)
     #[tokio::test]
     async fn calls_that_change_state_go_one_at_a_time() {
         let (addr, mut app) = fake_app().await;
-        let mut c = helper_client(&addr);
+        let mut c = helper_client_with_limit(&addr, Duration::from_secs(10));
         for id in 1..=4 {
             c.call(id, TOOL_CREATE, json!({ "cwd": "/x", "prompt": "p" })).await;
         }

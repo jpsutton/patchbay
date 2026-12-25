@@ -1044,6 +1044,35 @@ async fn a_release_asks_again_right_before_the_start() {
     assert_eq!(state_of(&n, &id), "delivered");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_held_message_waits_without_a_failed_attempt_while_another_child_starts() {
+    let n = node("held-creator-starting");
+    let prompts = stand_ins(&n.state);
+    let (creator, target) = (session(&n, "codex"), session(&n, "codex"));
+    // A child without readable team history may not start.
+    crate::teams::TeamsDb::open(&n.state.data_dir).unwrap();
+    n.state.db.set_code_session_created_by(&target, &creator).unwrap();
+    limit(&n, &target, now() + 3600);
+    let id = held(&n, &creator, &target, "work").await;
+    lift(&n, &target);
+
+    let starting = creator_slot_lock(&creator).await.unwrap();
+    tokio::time::timeout(CREATOR_SLOT_WAIT + Duration::from_secs(1), usage_reset::release(&n.state, &id, now()))
+        .await
+        .expect("the release gives up waiting for the creator");
+    let (state, _, attempts, _) = row(&n.state, &id).unwrap();
+    assert_eq!((state.as_str(), attempts), ("held", 0));
+    assert!(!n.state.code.is_running(&target));
+    assert!(asked(&prompts, &target).is_empty());
+
+    drop(starting);
+    usage_reset::release(&n.state, &id, now()).await;
+    assert_eq!(state_of(&n, &id), "delivered");
+    let got = asked(&prompts, &target);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, id);
+}
+
 /// The mode is the saved one when the agent starts, not the one when the message was sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_release_starts_under_the_approval_mode_saved_now() {

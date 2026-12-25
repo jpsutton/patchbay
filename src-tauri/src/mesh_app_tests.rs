@@ -13340,6 +13340,27 @@ async fn an_agent_message_to_a_session_still_taking_one_is_not_sent_and_never_ar
     assert!(got.text.contains("once"), "{}", got.text);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_desktop_prompt_waits_past_the_agent_admission_limit_and_arrives() {
+    let a = node("desktop-admission-wait");
+    let id = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "grok", "default").unwrap().id;
+    let mut rx = a.state.code.attach_test_agent(&id);
+    let me = a.state.mesh.node_id().to_owned();
+
+    let held = crate::chatgpt_fence::admission(&id).await;
+    // Keep polling the same prompt after the test's timeout.
+    let mut prompt = std::pin::pin!(code_prompt_local(&a.state, id, "from the window".into(), vec![], vec![], me.clone(), None, false));
+    let wait = AGENT_ADMISSION_WAIT + Duration::from_secs(1);
+    assert!(tokio::time::timeout(wait, prompt.as_mut()).await.is_err(), "the prompt must still be waiting");
+    assert!(rx.try_recv().is_err());
+
+    drop(held);
+    let (result, got) = tokio::join!(prompt, take_agent_message(&mut rx));
+    assert!(matches!(result.unwrap(), code::acp::Delivery::Sent));
+    assert_eq!(got.text, "from the window");
+    assert_eq!(got.origin, me);
+}
+
 /// The whole path, on the real agent loop: an agent that does not answer a steer frees the session for the next
 /// message, and its late answer leaves the next holder's lock alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
