@@ -119,7 +119,7 @@ async function refusal(token: string): Promise<Error | null> {
 }
 
 /** Open a socket signed in through its subprotocols; resolves once the daemon says it's ready. */
-function connect(token: string): Promise<WebSocket> {
+export function connect(token: string): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
     const hex = Array.from(new TextEncoder().encode(token), (b) => b.toString(16).padStart(2, "0")).join("");
     const ws = new WebSocket(wsUrl(), ["patchbay.v1", `patchbay.auth.${hex}`]);
