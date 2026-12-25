@@ -91,9 +91,10 @@ export function focusSidebarSearch() {
   });
 }
 
-export const SHORTCUTS: { keys: string; label: string }[] = [
+/** `desktop`: works only where `opensWindows()`. */
+export const SHORTCUTS: { keys: string; label: string; desktop?: boolean }[] = [
   { keys: "Mod+N", label: "New chat (Code: new session in this folder)" },
-  { keys: "Mod+Shift+N", label: "New window" },
+  { keys: "Mod+Shift+N", label: "New window", desktop: true },
   { keys: "Mod+K", label: "Search everything and run commands" },
   { keys: "Mod+F", label: "Find in this chat or session" },
   { keys: "Mod+Shift+F", label: "Filter the sidebar" },

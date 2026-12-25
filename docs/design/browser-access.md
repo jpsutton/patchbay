@@ -37,14 +37,16 @@ A later door remains open: thin-remote browsers that join the mesh like phones. 
 
 ## 3. Network
 
-- **Listen on** mirrors Mesh policy: default private + VPN addresses; wildcards such as `0.0.0.0` never bind a public IP unless the user types that address explicitly.
+- **Listen on** mirrors Mesh policy: default private + VPN addresses; wildcards such as `0.0.0.0` never bind a public IP. Unlike Mesh, a public IP is refused even when typed in full.
 - Default port **4420** (shared with today’s share server). Clear error if the port is taken.
+- **VPN only** (for example an iPad on ZeroTier): enter this computer's VPN address and port under **Listen on**, such as `10.147.17.2:4420`, before turning Browser access on. The full UI is then served on that address only. While the VPN is down the page says the address is missing; it works again once the VPN is back.
 - **Plain HTTP** allowed on private/VPN in v1, with an in-UI warning that a device credential is full control of that host. Reverse-proxy HTTPS remains docs/advanced.
 
 ## 4. Pairing and devices
 
 1. User enables Browser access and opens **Pair device**.
 2. Desktop shows a **QR code** (primary) and a **short code** (fallback), backed by a **short-lived, single-use** pairing secret. Expiry is visible (countdown).
+   With several bound addresses (LAN, VPN), the user first picks the one the device can reach; the QR and the typed address are always that one. The choice only names an address that is already bound, it binds nothing and does not narrow the listener. If the address disappears before the pairing is claimed, the pairing ends and the page asks for another.
 3. iPad scans or opens the URL and enters the code. **Possession of the desktop Settings screen is the approval** — no second pending-approve step in v1.
 4. Desktop prompts for a **device name** (prefilled from user-agent, e.g. “Safari on iPad”).
 5. Success issues a **long-lived per-device credential**. The browser stores it and bookmarks `http://<host>:4420/` — no `#token=` in the URL after pair.

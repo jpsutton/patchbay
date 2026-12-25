@@ -30,6 +30,11 @@ export function isWeb(): boolean {
   return typeof window !== "undefined" && (window as { __PATCHBAY_WEB__?: boolean }).__PATCHBAY_WEB__ === true;
 }
 
+/** Whether "New window" can work: only the desktop app opens one. A browser keeps its own shortcut. */
+export function opensWindows(): boolean {
+  return !isWeb() && !isRemoteApp();
+}
+
 /** The desktop app, as opposed to a browser on patchbayd, the phone, or `pnpm dev`. */
 export function isDesktopApp(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window && !isWeb() && !isRemoteApp();
