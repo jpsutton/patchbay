@@ -84,9 +84,93 @@ fn log_delivery(state: &AppState, id: &str, source: &str, target: &str, delivery
     }
 }
 
-/// Whether the session waits for its own "Continue after reset" prompt: that goes first.
+/// The body a peer message was sent with, out of the prompt it was delivered as.
+fn sent_body(prompt: &str, held_before: bool) -> Option<&str> {
+    let body = turn_failure::sent_peer_body(prompt)?;
+    let line = body.rfind(HELD_LINE).filter(|_| held_before && body.ends_with(')'));
+    Some(line.map_or(body, |at| &body[..at]))
+}
+
+/// Whether the session waits for its own "Continue after reset" prompt: that goes first, and carries on
+/// the stopped turn, so its messages are not sent again.
 fn continue_pending(state: &AppState, id: &str) -> bool {
     [&state.code.plan.sessions, &state.code.cursor_plan.sessions].iter().any(|s| s.resumes().contains_key(id))
+}
+
+/// A turn that carried `m` ended on a usage limit: hold the message again, unless the turn used a tool
+/// (a replay could repeat its side effects), the session continues by itself, or it was held too often.
+/// Returns the reset it waits for (Unix seconds).
+pub(crate) fn hold_again(
+    state: &AppState,
+    target_id: &str,
+    m: &turn_failure::TurnMessage,
+    failure: &turn_failure::Failure,
+    tool_calls: u32,
+) -> Option<u64> {
+    if !turn_failure::may_rewake(failure, tool_calls) || continue_pending(state, target_id) {
+        return None;
+    }
+    let (from_node, source) = m.origin.strip_prefix("agent:")?.split_once(':')?;
+    let (_, target) = check_delivery(state, from_node, source, target_id, None).ok()?;
+    let now = now();
+    let until = failure
+        .resets_at
+        .and_then(|t| i64::try_from(turn_failure::reset_seconds(t)).ok())
+        .or_else(|| session_limit(state, &prefs::load(&state.db), &target, now)?.until)?
+        .max(now);
+    if until - now > MAX_AHEAD_SECS {
+        return None;
+    }
+    let body = sent_body(&m.text, held::known(&state.db, &m.id).ok()?)?;
+    let new = held::New { id: &m.id, target: target_id, source_node: from_node, source, body, notice_title: None };
+    match held::hold_again(&state.db, &new, until * 1000, db::now_ms()) {
+        Ok(held::Hold::Held) => {
+            log_delivery(state, &m.id, source, target_id, "held");
+            u64::try_from(until).ok()
+        }
+        Ok(held::Hold::Duplicate(_)) => u64::try_from(until).ok(),
+        Ok(held::Hold::Full { .. } | held::Hold::Spent) => None,
+        Err(e) => {
+            tracing::error!("message {} could not be held again: {e:#}", m.id);
+            None
+        }
+    }
+}
+
+/// Withdraw a message `source` (a session on `node`, the computer the call came from) has waiting here.
+pub(crate) fn cancel_here(state: &AppState, node: &str, source: &str, target: &str, id: &str) -> anyhow::Result<serde_json::Value> {
+    match held::cancel(&state.db, id, target, node, source, db::now_ms())? {
+        held::Cancel::Cancelled => {
+            log_delivery(state, id, source, target, "cancelled");
+            Ok(serde_json::json!({ "targetSessionId": target, "messageId": id, "cancelled": true }))
+        }
+        held::Cancel::Delivering => anyhow::bail!("not cancelled: the message is being delivered now"),
+        held::Cancel::Delivered => anyhow::bail!("not cancelled: the message was already delivered"),
+        held::Cancel::Unknown => anyhow::bail!("not cancelled: you have no message with that id waiting for that session"),
+    }
+}
+
+/// The `cancel_held_agent_message` tool: the session's host has the message.
+pub(crate) async fn cancel_held_message(state: &AppState, source: &str, target: &str, id: &str) -> anyhow::Result<serde_json::Value> {
+    let me = state.mesh.node_id();
+    let host = state.db.get_code_session(target)?.and_then(|s| s.host_node).filter(|h| h != me);
+    let Some(host) = host else { return cancel_here(state, me, source, target, id) };
+    let params = serde_json::json!({ "sourceSessionId": source, "targetSessionId": target, "messageId": id });
+    state.mesh.rpc(&host, "code.held_cancel", params).await.map_err(|e| {
+        if e.to_string().contains("unknown request") {
+            anyhow::anyhow!("not cancelled: {} runs an older Patchbay that can't cancel messages; update it", state.mesh.member_name(&host))
+        } else {
+            e
+        }
+    })
+}
+
+/// Drop every message waiting for a session that is about to go, and tell the senders.
+pub(crate) async fn drop_waiting(state: &AppState, target: &str, reason: &str) {
+    match held::claim_for(&state.db, target) {
+        Ok(rows) => drop_claimed(state, rows, reason).await,
+        Err(e) => tracing::error!("messages held for {target} could not be dropped: {e:#}"),
+    }
 }
 
 /// End messages taken from the table. Each sender is told once, in one notice for all of its own; nobody

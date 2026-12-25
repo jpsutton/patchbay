@@ -343,6 +343,251 @@ async fn ten_sessions_on_one_account_start_a_minute_apart_until_it_is_full_again
     assert_eq!(order, targets[..4], "oldest first");
 }
 
+/// A running Claude session with a peer message in its turn, over which the usage guard then trips.
+struct Guarded {
+    n: Node,
+    log: PathBuf,
+    prompts: Prompts,
+    source: String,
+    target: String,
+    id: String,
+    reset: i64,
+    _env: TempClaudeEnv,
+}
+
+async fn guarded(tag: &str, auto_resume: bool, tool_call: bool) -> Guarded {
+    let _env = TempClaudeEnv::new(None, None).await;
+    let (n, log) = logging_node(tag);
+    let mut p = prefs::load(&n.state.db);
+    p.usage_limit.auto_resume = auto_resume;
+    prefs::save(&n.state.db, &p).unwrap();
+    let prompts = stand_ins(&n.state);
+    let (source, target) = (session(&n, "codex"), session(&n, "claude-code"));
+    let r = send(&n, &source, &target, "SECRET do it").await.unwrap();
+    assert_eq!(r["delivery"], "sent");
+    let id = r["messageId"].as_str().unwrap().to_owned();
+    if tool_call {
+        emit(&n, &target, code::acp::CodeEvent::Update { update: json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "status": "completed" }) });
+    }
+    let reset = now() + 3600;
+    emit(&n, &target, code::acp::CodeEvent::PlanLimits { limits: five_hour(97, reset) });
+    // The sender hears of it, whatever comes next.
+    until("the sender is told", 20, || !asked(&prompts, &source).is_empty()).await;
+    Guarded { n, log, prompts, source, target, id, reset, _env }
+}
+
+impl Guarded {
+    fn notice(&self) -> Value {
+        let got = asked(&self.prompts, &self.source);
+        assert_eq!(got.len(), 1, "told once: {got:?}");
+        let body = turn_failure::sent_peer_body(&got[0].1).unwrap();
+        serde_json::from_str(body.strip_prefix(turn_failure::NOTICE_TAG).unwrap().trim()).unwrap()
+    }
+
+    /// The account has room again.
+    fn reset(&self) {
+        self.n.state.code.plan.record(&default_plan_account().0, None, five_hour(1, self.reset + 9000));
+        // Its "continue" waits for the reset it was given.
+        let resumes = self.n.state.code.plan.sessions.resumes().into_keys().map(|id| (id, now() - 600)).collect();
+        self.n.state.code.plan.sessions.set_resumes(resumes);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guard_stop_before_any_tool_call_holds_the_message_again() {
+    let g = guarded("held-guard", false, false).await;
+    let notice = g.notice();
+    assert_eq!((&notice["errorKind"], &notice["rewakeAt"], &notice["resetsAt"]), (&json!("usage_limit_stop"), &json!(g.reset), &json!(g.reset)), "{notice}");
+    assert!(notice["message"].as_str().unwrap().contains("Do not resend"));
+    let r = row(&g.n.state, &g.id).unwrap();
+    assert_eq!((r.0.as_str(), r.1.as_str(), r.3), ("held", "SECRET do it", 1), "the text as sent, without the wrapper");
+    settle(&g.n.state).await;
+    assert_eq!(asked(&g.prompts, &g.target).len(), 1, "not before the reset");
+
+    // Released, the same turn hits the limit again, twice more; the fourth time it is given up.
+    for reholds in 2..=4 {
+        g.reset();
+        settle(&g.n.state).await;
+        assert_eq!(asked(&g.prompts, &g.target).len(), reholds, "delivered once per reset");
+        let text = asked(&g.prompts, &g.target).pop().unwrap().1;
+        assert_eq!((text.matches("SECRET do it").count(), text.matches("Patchbay held this message").count()), (1, 1), "{text}");
+        emit(&g.n, &g.target, code::acp::CodeEvent::PlanLimits { limits: five_hour(97, g.reset) });
+        if reholds <= 3 {
+            until("held again", 20, || state_of(&g.n, &g.id) == "held").await;
+            assert_eq!(asked(&g.prompts, &g.source).len(), 1, "told once that it waits");
+        }
+    }
+    until("the sender hears the end", 20, || {
+        end_turn(&g.n, &g.source);
+        asked(&g.prompts, &g.source).len() == 2
+    })
+    .await;
+    let last = asked(&g.prompts, &g.source).pop().unwrap().1;
+    assert!(last.contains("\"rewakeAt\":null") && last.contains(&g.id), "{last}");
+    assert_eq!(state_of(&g.n, &g.id), "delivered");
+    assert!(!log_text(&g.log).contains("SECRET"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guard_stop_that_continues_by_itself_does_not_get_the_message_again() {
+    let g = guarded("held-guard-continue", true, false).await;
+    assert_eq!(g.notice()["rewakeAt"], Value::Null);
+    assert_eq!(rows(&g.n), 0);
+    // A message sent meanwhile waits behind the continue.
+    let later = held(&g.n, &g.source, &g.target, "and this").await;
+    // The limit lifts before the time the continue was given: the message still doesn't overtake it.
+    g.n.state.code.plan.record(&default_plan_account().0, None, five_hour(1, g.reset + 9000));
+    settle(&g.n.state).await;
+    assert_eq!(asked(&g.prompts, &g.target).len(), 1);
+    g.reset();
+    settle(&g.n.state).await;
+    settle(&g.n.state).await;
+    let texts: Vec<String> = asked(&g.prompts, &g.target).into_iter().map(|(_, t)| t).collect();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(texts[1].contains("continue where you left off"), "{texts:?}");
+    end_turn(&g.n, &g.target);
+    settle(&g.n.state).await;
+    assert_eq!(asked(&g.prompts, &g.target).last().unwrap().0, later);
+    assert_eq!(asked(&g.prompts, &g.target).len(), 3, "one continue");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_that_used_a_tool_or_failed_on_payment_is_not_repeated() {
+    let g = guarded("held-guard-tool", false, true).await;
+    assert_eq!(g.notice()["rewakeAt"], Value::Null);
+    assert_eq!(rows(&g.n), 0);
+    for (kind, want) in [("billing", 0), ("rate_limit", 1)] {
+        let m = turn_failure::TurnMessage {
+            id: db::new_id(),
+            origin: format!("agent:{}:{}", g.n.state.mesh.node_id(), g.source),
+            text: agent_messaging::peer_prompt_text("S", &g.source, "Mac", "node", kind),
+        };
+        let failure = turn_failure::Failure { kind: kind.into(), resets_at: Some(g.reset as u64) };
+        assert_eq!(usage_reset::hold_again(&g.n.state, &g.target, &m, &failure, 0).is_some(), want == 1, "{kind}");
+        assert_eq!(rows(&g.n), want, "{kind}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_sending_session_on_its_own_computer_cancels() {
+    let (a, b) = (node("held-cancel-host"), node("held-cancel-sender"));
+    link(&a, &b).await;
+    let _prompts = stand_ins(&a.state);
+    let (an, bn) = (a.state.mesh.node_id().to_owned(), b.state.mesh.node_id().to_owned());
+    let (local, target) = (session(&a, "codex"), session(&a, "codex"));
+    let (remote, remote_other) = (session(&b, "codex"), session(&b, "codex"));
+    until("sessions replicate", 10, || {
+        b.state.db.get_code_session(&target).unwrap().is_some()
+            && [&remote, &remote_other].iter().all(|id| a.state.db.get_code_session(id).unwrap().is_some())
+    })
+    .await;
+    until("B's session with A", 30, || b.state.mesh.connected(&an)).await;
+    limit(&a, &target, now() + 3600);
+    let from_b = held(&b, &remote, &target, "from b").await;
+    let from_a = held(&a, &local, &target, "from a").await;
+    let rpc = MeshRpc { state: a.state.clone() };
+    let ask = |from: &str, source: &str, id: &str| {
+        let p = json!({ "sourceSessionId": source, "targetSessionId": target, "messageId": id });
+        mesh::RpcHandler::call(&rpc, from.to_owned(), "code.held_cancel".into(), p)
+    };
+    // Another session of the same computer; a computer naming a session that is not its own.
+    for (from, source, id) in [(&bn, &remote_other, &from_b), (&bn, &local, &from_a), (&an, &remote, &from_b)] {
+        let e = ask(from, source, id).await.unwrap_err().to_string();
+        assert!(e.contains("you have no message with that id"), "{e}");
+    }
+    assert!(usage_reset::cancel_held_message(&b.state, &remote_other, &target, &from_b).await.is_err());
+    assert_eq!((state_of(&a, &from_a), state_of(&a, &from_b)), ("held".into(), "held".into()));
+    // On its way: too late, and it says so.
+    crate::held::claim(&a.state.db, &from_b).unwrap().unwrap();
+    let e = usage_reset::cancel_held_message(&b.state, &remote, &target, &from_b).await.unwrap_err().to_string();
+    assert!(e.contains("being delivered"), "{e}");
+    crate::held::put_back(&a.state.db, &from_b, false).unwrap();
+    let r = usage_reset::cancel_held_message(&b.state, &remote, &target, &from_b).await.unwrap();
+    assert_eq!(r["cancelled"], true);
+    assert_eq!(row(&a.state, &from_b).map(|r| (r.0, r.1)), Some(("cancelled".into(), String::new())));
+    usage_reset::cancel_held_message(&a.state, &local, &target, &from_a).await.unwrap();
+    lift(&a, &target);
+    settle(&a.state).await;
+    assert!(!a.state.code.is_running(&target), "nothing left to deliver");
+}
+
+/// An older host has no such request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_on_an_older_host_says_to_update_it() {
+    struct OlderHost;
+    #[async_trait::async_trait]
+    impl mesh::RpcHandler for OlderHost {
+        async fn call(&self, _from: String, method: String, _p: Value) -> anyhow::Result<Value> {
+            anyhow::bail!("unknown request {method}")
+        }
+    }
+    let (a, b) = (node("held-older-host"), node("held-newer-sender"));
+    link(&a, &b).await;
+    let an = a.state.mesh.node_id().to_owned();
+    let (target, source) = (session(&a, "codex"), session(&b, "codex"));
+    until("session replicates", 10, || b.state.db.get_code_session(&target).unwrap().is_some()).await;
+    until("B's session with A", 30, || b.state.mesh.connected(&an)).await;
+    a.state.mesh.set_handler(Arc::new(OlderHost));
+    let e = usage_reset::cancel_held_message(&b.state, &source, &target, "m").await.unwrap_err().to_string();
+    assert!(e.contains("older Patchbay") && e.contains("update it"), "{e}");
+}
+
+/// However the session goes, its senders are told once, in one notice each, and nothing wakes it later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_delete_and_move_tell_each_sender_once() {
+    let n = node("held-gone");
+    let prompts = stand_ins(&n.state);
+    for how in ["archived", "deleted", "moved", "archived behind its back"] {
+        let (one, two, target) = (session(&n, "codex"), session(&n, "codex"), session(&n, "opencode"));
+        limit(&n, &target, now() + 3600);
+        let ids = [held(&n, &one, &target, "1").await, held(&n, &one, &target, "2").await, held(&n, &two, &target, "3").await];
+        match how {
+            "archived" => archive_code_session(&n.state, &target, true).await.unwrap(),
+            "deleted" => delete_code_session(&n.state, target.clone()).await.unwrap(),
+            "moved" => {
+                repo(&n.dir);
+                package_local(&n.state, &target, "handoff", Vec::new()).await.unwrap();
+            }
+            // By another computer while this one was away: only the row says so.
+            _ => n.state.db.set_code_session_archived(&target, true).unwrap(),
+        }
+        let at_once = if how == "archived behind its back" { "held" } else { "dropped" };
+        assert!(ids.iter().all(|id| state_of(&n, id) == at_once), "{how}");
+        settle(&n.state).await;
+        let told = [asked(&prompts, &one), asked(&prompts, &two)];
+        assert_eq!((told[0].len(), told[1].len()), (1, 1), "{how}: {told:?}");
+        assert!(told[0][0].1.contains(&ids[0]) && told[0][0].1.contains(&ids[1]) && !told[0][0].1.contains(&ids[2]), "{how}: {told:?}");
+        assert!(told[1][0].1.contains(&ids[2]) && told[1][0].1.contains(how.split(' ').next().unwrap()), "{how}: {told:?}");
+        for id in &ids {
+            let r = row(&n.state, id).unwrap();
+            assert_eq!((r.0.as_str(), r.1.as_str()), ("dropped", ""), "{how}");
+        }
+        assert!(asked(&prompts, &target).is_empty(), "{how}");
+    }
+}
+
+/// A stop keeps the messages. The stop before an archive ends them, also from another computer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_keeps_the_messages_and_a_remote_archive_ends_them() {
+    let (a, b) = (node("held-remote-archive-host"), node("held-remote-archiver"));
+    link(&a, &b).await;
+    let prompts = stand_ins(&a.state);
+    let (an, bn) = (a.state.mesh.node_id().to_owned(), b.state.mesh.node_id().to_owned());
+    let (source, target) = (session(&a, "codex"), session(&a, "codex"));
+    until("session replicates", 10, || b.state.db.get_code_session(&target).unwrap().is_some()).await;
+    until("B's session with A", 30, || b.state.mesh.connected(&an)).await;
+    limit(&a, &target, now() + 3600);
+    let id = held(&a, &source, &target, "work").await;
+    let rpc = MeshRpc { state: a.state.clone() };
+    mesh::RpcHandler::call(&rpc, bn, "code.stop".into(), json!({ "id": target })).await.unwrap();
+    assert_eq!(state_of(&a, &id), "held");
+    archive_code_session(&b.state, &target, true).await.unwrap();
+    assert_eq!(state_of(&a, &id), "dropped");
+    until("the sender is told", 10, || asked(&prompts, &source).len() == 1).await;
+    settle(&a.state).await;
+    assert_eq!(asked(&prompts, &source).len(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_full_queue_or_a_reset_too_far_away_is_refused_without_a_start() {
     let _env = TempClaudeEnv::new(None, None).await;
@@ -462,6 +707,36 @@ async fn neither_a_scheduled_run_nor_a_fenced_session_gets_a_held_message() {
     n.state.db.with_conn(|c| c.execute("UPDATE scheduled_runs SET state = 'done', ended_at = 1 WHERE session_id = ?1", [&run]).unwrap());
     settle(&n.state).await;
     assert_eq!(asked(&prompts, &run).len(), 1);
+}
+
+/// The sender itself is limited when its worker fails, or is archived: it hears of both after its reset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_notice_to_a_limited_sender_waits_for_its_reset() {
+    let n = node("held-notice");
+    let prompts = stand_ins(&n.state);
+    let (desk, failing, archived) = (session(&n, "codex"), session(&n, "grok"), session(&n, "opencode"));
+    limit(&n, &archived, now() + 3600);
+    let lost = held(&n, &desk, &archived, "never started").await;
+    limit(&n, &desk, now() + 3600);
+    let ended = turn_failure::TurnEnded {
+        session_id: failing.clone(),
+        turn_id: "t".into(),
+        outcome: "error",
+        messages: vec![turn_failure::TurnMessage { id: "m-crashed".into(), origin: format!("agent:{}:{desk}", n.state.mesh.node_id()), text: "do it".into() }],
+        tool_calls: 0,
+        failure: Some(turn_failure::Failure { kind: "crash".into(), resets_at: None }),
+    };
+    notify_turn_failure(&n.state, ended).await;
+    archive_code_session(&n.state, &archived, true).await.unwrap();
+    assert!(!n.state.code.is_running(&desk) && prompts.lock().unwrap().is_empty());
+    lift(&n, &desk);
+    settle(&n.state).await;
+    end_turn(&n, &desk);
+    settle(&n.state).await;
+    let got = asked(&prompts, &desk);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got[0].1.contains("m-crashed") && got[1].1.contains(&lost), "{got:?}");
+    assert!(got.iter().all(|(_, t)| turn_failure::is_notice_text(t)), "still recognised, so nothing answers them");
 }
 
 /// Who sent it is asked again at the release: an archived sender, or a computer that left, sends nothing.

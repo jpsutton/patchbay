@@ -7,8 +7,8 @@
 //! and the router (`lib.rs`) turns an `error` end into a `turn_failure_notice` for each origin
 //! sender. Neither of them infers a failure on its own.
 //!
-//! Message text is held in memory only, so the one bounded re-wake can replay it. It is never
-//! logged and never put in a notice.
+//! Message text is kept in memory only while its turn runs, so a message whose turn ended on a usage limit
+//! can be held for the reset (`usage_reset.rs`). It is never logged and never put in a notice.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
@@ -69,7 +69,7 @@ pub struct TurnMessage {
     pub id: String,
     /// `agent:<node>:<session>`.
     pub origin: String,
-    /// Kept for the bounded re-wake only (memory, never logged).
+    /// Kept only to hold the message again after a usage limit (memory, never logged).
     pub text: String,
 }
 
@@ -310,11 +310,10 @@ impl PairRates {
     }
 }
 
-/// What the router has already done, so a message gets one notice and one re-wake at most.
+/// What the router has already done, so a message gets one notice of each kind at most.
 #[derive(Default)]
 pub struct NoticeBook {
     noticed: Mutex<HashSet<String>>,
-    rewoken: Mutex<HashSet<String>>,
     /// Prompt ids this node sent AS a notice. The text a failing turn carries is the wrapped
     /// peer message, so the id is the only reliable way to know the message that started the
     /// turn was itself one of our notices (pb-20261205: without it two sessions whose turns
@@ -348,26 +347,15 @@ impl NoticeBook {
     pub fn admit_notice(&self, failing: &str, sender: &str, now: u64) -> Admit {
         self.rates.lock().unwrap().admit(failing, sender, now)
     }
-
-    /// True the first time for this message AND this text to this session: one re-wake at most. The
-    /// re-delivery is a new message to the same session with the same text, so it is never re-woken.
-    pub fn first_rewake(&self, message_id: &str, session: &str, text: &str) -> bool {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (session, text).hash(&mut h);
-        let mut r = self.rewoken.lock().unwrap();
-        let (a, b) = (r.insert(message_id.to_owned()), r.insert(format!("{session}:{:x}", h.finish())));
-        a && b
-    }
 }
 
-/// A usage or rate limit: the one class a re-wake may replay, and only for a turn that made no
-/// tool call (replaying one that did could repeat its side effects).
+/// A usage or rate limit, the provider's or Patchbay's own stop (`usage_limit_stop`): the one class of
+/// failure after which a message is sent again.
 pub fn is_limit_kind(kind: &str) -> bool {
-    kind == "usage_limit_exceeded" || kind.contains("rate_limit")
+    matches!(kind, "usage_limit_exceeded" | "usage_limit_stop") || kind.contains("rate_limit")
 }
 
-/// Whether a failed turn may get the one re-wake: a limit, and no tool call before it failed (a
+/// Whether the messages of a failed turn may be sent again: a limit, and no tool call before it failed (a
 /// replay of a turn that acted could repeat its side effects).
 pub fn may_rewake(failure: &Failure, tool_calls: u32) -> bool {
     is_limit_kind(&failure.kind) && tool_calls == 0
@@ -375,9 +363,11 @@ pub fn may_rewake(failure: &Failure, tool_calls: u32) -> bool {
 
 /// The notice a sender gets. Built from structured fields ONLY: error kind, reset time and the
 /// recipient's id and title. Never error text, an account, an org or a plan (privacy matrix).
+/// `rewake_at`: the message is held again until then.
 pub fn notice_json(message_id: &str, target_id: &str, title: &str, failure: &Failure, rewake_at: Option<u64>) -> serde_json::Value {
     let tail = match (rewake_at, failure.resets_at) {
-        (Some(_), _) => "Patchbay will send it once more after the reset (that is lost if Patchbay quits first). Nothing else is retried.",
+        (Some(_), _) => "Patchbay holds it and will deliver it again after the reset. Do not resend it.",
+        (None, Some(_)) if is_limit_kind(&failure.kind) => "Patchbay will not retry it. A new message you send now is held until the reset; decide whether to do that, log it or reroute.",
         (None, Some(_)) => "Patchbay will not retry it; decide whether to wait until the reset, log it or reroute.",
         (None, None) => "No reset time was given and Patchbay will not retry it; decide whether to wait, log it or reroute.",
     };
@@ -660,16 +650,12 @@ mod tests {
     }
 
     #[test]
-    fn one_notice_and_one_rewake_per_message() {
+    fn one_notice_per_message() {
         let b = NoticeBook::default();
         assert!(b.first_notice("m1") && !b.first_notice("m1") && b.first_notice("m2"));
-        assert!(b.first_rewake("m1", "tgt", "go") && !b.first_rewake("m1", "tgt", "go"));
-        // The re-delivery is a new message with the same text to the same session: not re-woken again.
-        assert!(!b.first_rewake("m3", "tgt", "go"), "a re-delivery is never re-woken");
-        assert!(b.first_rewake("m4", "tgt", "something else") && b.first_rewake("m5", "other", "go"));
     }
 
-    /// A re-wake needs a limit AND zero tool calls: a turn that acted is NEVER replayed.
+    /// Sending a message again needs a limit AND zero tool calls: a turn that acted is NEVER replayed.
     #[test]
     fn a_turn_with_a_tool_call_is_never_replayed() {
         let limit = Failure { kind: "usage_limit_exceeded".into(), resets_at: Some(5) };
@@ -720,7 +706,8 @@ mod tests {
 
     #[test]
     fn only_limit_kinds_are_replayable() {
-        assert!(is_limit_kind("usage_limit_exceeded") && is_limit_kind("rate_limit_exceeded"));
+        assert!(is_limit_kind("usage_limit_exceeded") && is_limit_kind("rate_limit_exceeded") && is_limit_kind("usage_limit_stop"));
+        assert!(!is_limit_kind("billing"), "waiting does not fix a payment");
         assert!(!is_limit_kind("auth_required") && !is_limit_kind("adapter_crash") && !is_limit_kind("rpc_-32603"));
         assert_eq!(reset_seconds(1_794_449_520), 1_794_449_520);
         assert_eq!(reset_seconds(1_794_449_520_000), 1_794_449_520);

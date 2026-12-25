@@ -1442,6 +1442,7 @@ async fn update_code_session(
 
 async fn delete_code_session(state: &AppState, id: String) -> CmdResult<()> {
     stop_with_notices(state, &id, "the session was deleted").await;
+    usage_reset::drop_waiting(state, &id, "the session was deleted").await;
     state.code.titles.forget(&id);
     state.code.clear_turn_end(&id);
     // Must match the id `TerminalPane` opens with.
@@ -1472,7 +1473,8 @@ async fn archive_code_session_guarded(state: &AppState, id: &str, archived: bool
     if archived {
         match remote_host(state, id).map_err(|e| anyhow::anyhow!(e.0))? {
             Some(host) if state.mesh.connected(&host) => {
-                let mut params = serde_json::json!({ "id": id });
+                // `archiving`: the host also tells the senders of the messages it holds for the session.
+                let mut params = serde_json::json!({ "id": id, "archiving": true });
                 if let Some(from) = caller {
                     gateway::stamp(state, from, &host, &mut params)?;
                 }
@@ -1481,6 +1483,7 @@ async fn archive_code_session_guarded(state: &AppState, id: &str, archived: bool
             Some(_) => {}
             None => {
                 notice_dropped_queued(state, id, "the session was archived").await;
+                usage_reset::drop_waiting(state, id, "the session was archived").await;
                 if let Some(c) = agent_caller
                     && let Some(why) = archive_refusal(state, c, id, true)?
                 {
@@ -4594,15 +4597,18 @@ fn cancel_reason_as_failure(state: &AppState, ended: &mut turn_failure::TurnEnde
 /// turn ended in a failure (a quota, a login, a crash) without an answer, so every origin sender of
 /// a message in that turn is told once, with structured fields and no error text. The detector is
 /// the turn lifecycle (`turn_failure`); this only maps the turn to its senders. A notice never
-/// bounces another (loop guard), and a limit failure whose turn made no tool call gets ONE re-wake.
+/// bounces another (loop guard), and a message whose turn ended on a limit without a tool call is held
+/// until the reset (`usage_reset::hold_again`).
 async fn notify_turn_failure(state: &AppState, ended: turn_failure::TurnEnded) {
     let Some(failure) = ended.failure.clone() else { return };
     let target_id = ended.session_id.as_str();
     let title = state.db.get_code_session(target_id).ok().flatten().map(|c| c.title).unwrap_or_else(|| target_id.to_owned());
-    let may_rewake = turn_failure::may_rewake(&failure, ended.tool_calls);
     for m in ended.messages {
         let Some(sender) = m.origin.strip_prefix("agent:") else { continue };
-        let Some((sender_node, sender_session)) = sender.split_once(':') else { continue };
+        let Some((_, sender_session)) = sender.split_once(':') else { continue };
+        // First, whatever is said about it below: a notice is held again too, and so is a message whose
+        // sender has had enough notices.
+        let held_until = usage_reset::hold_again(state, target_id, &m, &failure, ended.tool_calls);
         // A notice that lands in a turn that then fails bounces nothing back: recognised by the
         // id it was sent under (its text reaches the agent wrapped, so the text alone can miss
         // it) and by its text for one that arrived unwrapped.
@@ -4613,7 +4619,9 @@ async fn notify_turn_failure(state: &AppState, ended: turn_failure::TurnEnded) {
         {
             continue;
         }
-        if !state.turn_notices.first_notice(&m.id) {
+        // Once that it waits for a reset, however often it is held again, and once that it doesn't.
+        let first = if held_until.is_some() { state.turn_notices.first_notice(&format!("{}:held", m.id)) } else { state.turn_notices.first_notice(&m.id) };
+        if !first {
             continue;
         }
         // The backstop that needs neither the text nor the id: a few notices per pair per window.
@@ -4625,15 +4633,7 @@ async fn notify_turn_failure(state: &AppState, ended: turn_failure::TurnEnded) {
                 continue;
             }
         }
-        let rewake_at = match failure.resets_at.map(turn_failure::reset_seconds) {
-            Some(at) if may_rewake && !m.text.is_empty() && state.turn_notices.first_rewake(&m.id, target_id, &m.text) => {
-                let at = at.max(now_secs()) + u64::from(rand::random::<u8>() % 61);
-                schedule_rewake(state, sender_node, sender_session, target_id, m.text.clone(), at);
-                Some(at)
-            }
-            _ => None,
-        };
-        let notice = turn_failure::notice_json(&m.id, target_id, &title, &failure, rewake_at);
+        let notice = turn_failure::notice_json(&m.id, target_id, &title, &failure, held_until);
         let text = format!("{} {notice}", turn_failure::NOTICE_TAG);
         let sent = send_agent_message(state, state.mesh.node_id(), target_id, sender_session, &text).await;
         // Marked only once send returns: a local turn that fails before then has no id to guard
@@ -4667,21 +4667,6 @@ fn mark_notice_sent(book: &turn_failure::NoticeBook, sent: &anyhow::Result<serde
 
 fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
-}
-
-/// The one bounded re-wake: send `text` again from its original sender at `at` (epoch seconds), if the
-/// target still exists. A thread that sleeps, so it needs no runtime that outlives the agent's. It is
-/// in memory only: a restart before `at` loses it, and the notice says so.
-fn schedule_rewake(state: &AppState, sender_node: &str, sender_session: &str, target_id: &str, text: String, at: u64) {
-    let (state, node, from, to) = (state.clone(), sender_node.to_owned(), sender_session.to_owned(), target_id.to_owned());
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(at.saturating_sub(now_secs())));
-        if state.shutting_down.load(std::sync::atomic::Ordering::Relaxed) {
-            return;
-        }
-        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-        let _ = rt.block_on(send_agent_message(&state, &node, &from, &to, &text));
-    });
 }
 
 /// Stop a locally-hosted session's agent and tell the senders of its queued peer messages
@@ -5424,6 +5409,8 @@ async fn package_local(state: &AppState, id: &str, kind: &str, have: Vec<String>
     let res = tokio::task::spawn_blocking(move || handoff::package(&dir, &home, &s, &kind2, &have)).await?;
     match res {
         Ok((out, meta)) => {
+            // Packed, so it goes; the senders are told while the session is still this computer's.
+            usage_reset::drop_waiting(state, id, "the session was moved to another computer").await;
             let token = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             Ok(serde_json::json!({ "token": token, "meta": meta }))
         }
@@ -5647,7 +5634,13 @@ impl mesh::RpcHandler for MeshRpc {
             }
             "code.stop" => {
                 let id = id()?;
-                stop_with_notices(state, &id, "the session was stopped").await;
+                // The stop before an archive also ends the messages held for the session. A phone that may stop
+                // it may archive it too (`gateway::scope_allows`), so the flag gives it nothing.
+                let archiving = p["archiving"] == true;
+                stop_with_notices(state, &id, if archiving { "the session was archived" } else { "the session was stopped" }).await;
+                if archiving {
+                    usage_reset::drop_waiting(state, &id, "the session was archived").await;
+                }
                 Ok(Value::Null)
             }
             "code.prompt" => {
@@ -5673,6 +5666,15 @@ impl mesh::RpcHandler for MeshRpc {
                 )
                 .await
             }
+            // `from` is the computer the mesh authenticated, and the row must name it: a request can't speak
+            // for a sender on another one.
+            "code.held_cancel" => usage_reset::cancel_here(
+                state,
+                &from,
+                param(&p, "sourceSessionId")?,
+                param(&p, "targetSessionId")?,
+                param(&p, "messageId")?,
+            ),
             // Agent file transfer (file_transfer.rs): the target host pulls an offered file.
             "code.file_offer" => file_transfer::accept_offer(state, &from, &p).await,
             "code.file_chunk" => file_transfer::serve_chunk(&state.data_dir, &from, &p).await,
