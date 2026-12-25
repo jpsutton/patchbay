@@ -19,7 +19,9 @@ export function ConfirmDialog() {
 
   if (!req) return null;
   return (
+    // The key: a question that replaces another one focuses its own default button.
     <div
+      key={req.title}
       className="fixed inset-0 z-[70] flex items-center justify-center bg-black/55 p-6 backdrop-blur-[2px]"
       onClick={() => req.resolve({ ok: false, checked: false })}
     >

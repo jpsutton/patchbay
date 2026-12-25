@@ -31,6 +31,7 @@ const fakes = {
       chatgptStatus: async () => null,
       chatgptUseOtherAccount: (id) => t().chatgptUseOtherAccount(id),
       saveModel: async (m) => {
+        await t().beforeSaveModel?.();
         const model = { id: \`m\${t().models.length + 1}\`, displayName: m.modelId, providerId: m.providerId, ...m };
         t().models = [...t().models, model];
         return model;
@@ -381,6 +382,23 @@ assert.deepEqual([title(), nameInput().value], ["Onex", "With models"], "Cancel 
 await click(body.querySelector('aside button[title="model-b"]'));
 await answer(true);
 assert.equal(title(), "Model", "Discard opens the model from the sidebar");
+
+// A question that takes the place of another focuses its own button: the added model asks to leave while
+// "Delete provider?" is still open.
+await choose("Onex");
+await type(nameInput(), "With models");
+const added = Promise.withResolvers();
+t.beforeSaveModel = () => added.promise;
+await type(manual(), "model-c");
+await enter();
+await click(button("Delete provider"));
+assert.equal(focused(), state().confirm.confirmLabel);
+await act(async () => added.resolve());
+await settle();
+assert.equal(state().confirm?.confirmLabel, "Discard", "the leave question is the one shown now");
+assert.equal(focused(), "Cancel", "Enter keeps the edits there too");
+await answer(true);
+t.beforeSaveModel = null;
 
 // Unsaved extras do not outlive their editor: after "Delete provider" nothing asks.
 t.extras.p1 = { headers: ["api-key"], query: [] };
