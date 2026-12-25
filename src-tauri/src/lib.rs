@@ -112,6 +112,10 @@ pub struct AppState {
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
     /// Cache, coalescing and per-member limit for `remote.session_status` (pb-20261130-05).
     session_status: Arc<session_status::Gate>,
+    /// Provider failures kept on the session host for display.
+    provider_limits: Arc<code::session_limit::Reports>,
+    /// Last limit sent for each hosted session.
+    announced_limits: Arc<std::sync::Mutex<std::collections::BTreeMap<String, code::session_limit::SessionLimit>>>,
 }
 
 /// What only the desktop app can do. Preferences for these save everywhere, but apply only
@@ -143,6 +147,8 @@ impl AppState {
         let shares = Arc::new(shares::ShareRegistry::load(&data_dir, base_url, mesh.node_id().to_owned()));
         let data_dir_for_browser = data_dir.clone();
         let state = AppState {
+            provider_limits: Arc::new(code::session_limit::Reports::load(&db)),
+            announced_limits: Arc::default(),
             db,
             data_dir,
             chat: Arc::default(),
@@ -766,6 +772,9 @@ async fn set_preferences(state: &AppState, prefs: prefs::Preferences) -> CmdResu
     }
     if old.cursor_usage_limit != prefs.cursor_usage_limit {
         enforce_cursor_plan_limit(state);
+    }
+    if old.usage_limit != prefs.usage_limit || old.cursor_usage_limit != prefs.cursor_usage_limit {
+        announce_limits(state);
     }
     // Other windows on this backend (browser tabs, a desktop app attached to patchbayd) show them.
     (state.emit)(PREFS_CHANGED_EVENT, serde_json::to_value(&prefs).unwrap_or_default());
@@ -1416,6 +1425,9 @@ async fn update_code_session(
         state.db.update_code_session(&id, None, None, Some(m))?;
         chatgpt_fence::record_switch(&state.db, &id, m)?;
     }
+    if model_ref.is_some() || archived.is_some() {
+        announce_limits(state);
+    }
     state.session_status.notify_changed();
     Ok(())
 }
@@ -1668,6 +1680,12 @@ fn outbound_provider_report<L: serde::Serialize>(account_id: &str, limits: &L) -
 
 fn on_code_event(state: &AppState, env: code::acp::Envelope) {
     use code::acp::CodeEvent;
+    // Limit announcements use the live feed without touching activity or the transcript state.
+    if matches!(env.event, CodeEvent::Limited { .. }) {
+        let v = state.mesh.broadcast_event(code::acp::EVENT, serde_json::to_value(&env).unwrap_or_default());
+        (state.emit)(code::acp::EVENT, v);
+        return;
+    }
     // An open scheduled run: a request for a person stops it, a finished turn ends it.
     scheduler::on_event(state, &env.code_session_id, &env.event);
     // A queue that died with its loop (pb-20261111-74): tell every peer sender its message
@@ -1709,8 +1727,36 @@ fn on_code_event(state: &AppState, env: code::acp::Envelope) {
             rt.block_on(notify_turn_failure(&state, ended));
         });
     }
-    if matches!(env.event, CodeEvent::TurnFailed { .. }) {
-        return; // log only: it is not a transcript event
+    let id = &env.code_session_id;
+    let changed_limit = match &env.event {
+        CodeEvent::TurnFailed { kind, resets_at, reset_from_clock, .. } => {
+            if turn_failure::is_limit_kind(kind)
+                && let Ok(Some(session)) = state.db.get_code_session(id)
+                && hosted_here(state, &session)
+            {
+                let now = code::plan_limits::now();
+                let until = resets_at.and_then(|t| i64::try_from(turn_failure::reset_seconds(t)).ok())
+                    .or_else(|| {
+                        let (account, _) = plan_account_for(state, &prefs::load(&state.db), &session)?;
+                        state.code.plan.account(&account).latest?.hit(95, now).map(|hit| hit.resets_at)
+                    });
+                if let Some(limit) = code::session_limit::provider_limit(until, *reset_from_clock, now)
+                    && state.provider_limits.record(&state.db, &session, limit)
+                {
+                    announce_limits(state);
+                }
+            }
+            return; // internal evidence, not a transcript event
+        }
+        CodeEvent::UserPrompt { delivery: code::acp::Delivery::Sent, .. } =>
+            state.provider_limits.clear(&state.db, id, true),
+        CodeEvent::PromptDone { stop_reason, .. }
+            if stop_reason.as_str().is_some_and(|reason| !matches!(reason, "error" | "refusal" | "cancelled")) =>
+            state.provider_limits.clear(&state.db, id, false),
+        _ => false,
+    };
+    if changed_limit {
+        announce_limits(state);
     }
     // A session on a Grok login has no response headers to read its usage from: ask the billing
     // endpoint after each model call and each finished turn (at most once per gap per login).
@@ -1985,6 +2031,7 @@ fn adopt_plan_limits(state: &AppState, account: &str, name: Option<String>, limi
     let _ = state.db.set_setting(PLAN_ACCOUNTS_KEY, &serde_json::to_string(&accounts).unwrap_or_default());
     (state.emit)(PLAN_LIMITS_EVENT, serde_json::to_value(plan_views_from(state, accounts)).unwrap_or_default());
     enforce_plan_limit(state);
+    announce_limits(state);
 }
 
 fn fold_live_plan_accounts(state: &AppState) -> std::collections::BTreeMap<String, code::plan_limits::Account> {
@@ -2244,6 +2291,7 @@ fn adopt_cursor_plan(state: &AppState, mut limits: code::cursor_plan::CursorPlan
         state.mesh.broadcast_event(MESH_CURSOR_PLAN_EVENT, tagged);
     }
     enforce_cursor_plan_limit(state);
+    announce_limits(state);
 }
 
 async fn cursor_plan_limits(state: &AppState) -> CmdResult<Option<code::cursor_plan::CursorPlanLimits>> {
@@ -2689,11 +2737,15 @@ async fn wire_log_save(state: &AppState) -> CmdResult<String> {
 /// Build on a model whose provider uses a Claude or a Grok login. Accounts are `claude_auth::account`s or
 /// `grok_auth::account`s.
 fn plan_account(state: &AppState, prefs: &prefs::Preferences, id: &str) -> Option<(String, Option<String>)> {
-    use code::agents::AgentKind;
     let session = state.db.get_code_session(id).ok().flatten()?;
+    plan_account_for(state, prefs, &session)
+}
+
+fn plan_account_for(state: &AppState, prefs: &prefs::Preferences, session: &CodeSession) -> Option<(String, Option<String>)> {
+    use code::agents::AgentKind;
     match AgentKind::parse(&session.agent) {
         Some(AgentKind::ClaudeCode) if !prefs.agent_providers.contains_key(AgentKind::ClaudeCode.id()) => {
-            if let Some(dir) = state.db.get_setting(&code::import_claude::config_dir_key(id)).ok().flatten()
+            if let Some(dir) = state.db.get_setting(&code::import_claude::config_dir_key(&session.id)).ok().flatten()
                 && let Ok(a) = claude_auth::account_for(Some(&dir))
             {
                 return Some(a);
@@ -2701,8 +2753,8 @@ fn plan_account(state: &AppState, prefs: &prefs::Preferences, id: &str) -> Optio
             Some(default_plan_account())
         }
         Some(AgentKind::Patchbay | AgentKind::Grok) => session
-            .model_ref
-            .and_then(|r| state.db.get_model(&r).ok().flatten())
+            .model_ref.as_deref()
+            .and_then(|r| state.db.get_model(r).ok().flatten())
             .and_then(|m| state.db.get_provider(&m.provider_id).ok().flatten())
             .and_then(|(p, _)| match p.auth_mode {
                 db::AuthMode::ClaudeLogin => claude_auth::account_for(p.claude_config_dir.as_deref()).ok(),
@@ -2711,6 +2763,94 @@ fn plan_account(state: &AppState, prefs: &prefs::Preferences, id: &str) -> Optio
             }),
         _ => None,
     }
+}
+
+fn hosted_here(state: &AppState, session: &CodeSession) -> bool {
+    session.host_node.as_deref().is_none_or(|h| h == state.mesh.node_id())
+}
+
+fn session_limit(
+    state: &AppState,
+    prefs: &prefs::Preferences,
+    session: &CodeSession,
+    now: i64,
+) -> Option<code::session_limit::SessionLimit> {
+    use code::session_limit::{SessionLimit, cursor_limit};
+    if session.archived_at.is_some() || !hosted_here(state, session) {
+        return None;
+    }
+    let plan = if state.code.plan.any_hit(&prefs.usage_limit, now) {
+        plan_account_for(state, prefs, session)
+            .and_then(|(account, _)| state.code.plan.hit(&account, &prefs.usage_limit, now))
+            .map(|hit| SessionLimit::plan(hit, prefs.usage_limit.percent))
+    } else {
+        None
+    };
+    let cursor = if prefs.cursor_usage_limit.enabled
+        && code::agents::AgentKind::parse(&session.agent) == Some(code::agents::AgentKind::Cursor)
+    {
+        state.code.cursor_plan.latest().and_then(|p| cursor_limit(&p, now))
+    } else {
+        None
+    };
+    [plan, cursor, state.provider_limits.get(session, now)]
+        .into_iter().flatten().reduce(SessionLimit::merge)
+}
+
+fn announce_limits(state: &AppState) {
+    // Serialize comparing and publishing so simultaneous reports cannot emit stale deltas.
+    let mut announced = state.announced_limits.lock().unwrap();
+    let prefs = prefs::load(&state.db);
+    let now = code::plan_limits::now();
+    if announced.is_empty() && state.provider_limits.is_empty()
+        && state.code.cursor_plan.hit(&prefs.cursor_usage_limit, now).is_none()
+        && !state.code.plan.any_hit(&prefs.usage_limit, now)
+    {
+        return;
+    }
+    let Ok(sessions) = state.db.list_code_sessions() else { return };
+    let hosted: std::collections::BTreeMap<_, _> = sessions.iter()
+        .filter(|s| hosted_here(state, s))
+        .map(|s| (s.id.as_str(), s)).collect();
+    state.provider_limits.prune(&state.db, &hosted, now);
+    announced.retain(|id, _| hosted.contains_key(id.as_str()));
+    for (id, session) in hosted {
+        let limit = session_limit(state, &prefs, session, now);
+        if announced.get(id).copied() == limit {
+            continue;
+        }
+        publish_limit(state, &mut announced, id, limit);
+    }
+}
+
+/// Announce a session this computer just took over, even when it has no limit: the other computers
+/// still show what its old host said last.
+fn announce_limit_after_takeover(state: &AppState, id: &str) {
+    let mut announced = state.announced_limits.lock().unwrap();
+    let Ok(Some(session)) = state.db.get_code_session(id) else { return };
+    let limit = session_limit(state, &prefs::load(&state.db), &session, code::plan_limits::now());
+    publish_limit(state, &mut announced, id, limit);
+}
+
+fn publish_limit(
+    state: &AppState,
+    announced: &mut std::collections::BTreeMap<String, code::session_limit::SessionLimit>,
+    id: &str,
+    limit: Option<code::session_limit::SessionLimit>,
+) {
+    if let Some(limit) = limit {
+        announced.insert(id.to_owned(), limit);
+    } else {
+        announced.remove(id);
+    }
+    on_code_event(state, code::acp::Envelope {
+        code_session_id: id.to_owned(),
+        event: code::acp::CodeEvent::Limited {
+            limited: limit.is_some(),
+            until: limit.and_then(code::session_limit::SessionLimit::until_ms),
+            reason: limit.map(|l| l.reason),
+        },
+    });
 }
 
 /// What a usage-limit message calls an account: the Claude login providers that run on it,
@@ -3446,12 +3586,26 @@ pub(crate) fn list_agent_sessions(state: &AppState, source_session_id: &str) -> 
         anyhow::bail!("the sending agent session is no longer running on this mesh member");
     }
     let fills = state.db.code_context_fills()?;
+    let live = state.mesh.live();
+    let prefs = prefs::load(&state.db);
+    let now = crate::db::now_ms();
     let sessions: Vec<serde_json::Value> = state
         .db
         .list_code_sessions()?
         .into_iter()
         .filter(|session| session.archived_at.is_none())
         .map(|session| {
+            let limit = if hosted_here(state, &session) {
+                session_limit(state, &prefs, &session, now / 1000)
+                    .map(code::session_limit::SessionLimit::until_ms)
+            } else {
+                live.get(&session.id).filter(|l| l.limited).map(|l| l.limited_until)
+            };
+            let usage_limit = limit.filter(|until| until.is_none_or(|t| t > now)).map(|until| {
+                let local = until.and_then(chrono::DateTime::from_timestamp_millis)
+                    .map(|t| t.with_timezone(&chrono::Local).to_rfc3339());
+                serde_json::json!({ "until": until, "untilLocal": local })
+            });
             let host = session.host_node.unwrap_or_default();
             // Only this node knows what its own agents are doing; another host's are unknown (null).
             let here = host == state.mesh.node_id();
@@ -3472,6 +3626,7 @@ pub(crate) fn list_agent_sessions(state: &AppState, source_session_id: &str) -> 
                 "online": here || state.mesh.connected(&host),
                 "activity": activity,
                 "lastActivityAt": last_activity_at,
+                "usageLimit": usage_limit,
             });
             fill.insert_into(row.as_object_mut().expect("row is an object"));
             row
@@ -4642,6 +4797,9 @@ async fn switch_model_local(state: &AppState, id: &str, model_id: String, from: 
             chatgpt_fence::record_switch(&state.db, id, r)
         });
         if let Some(saved) = saved {
+            if saved.is_ok() {
+                announce_limits(state);
+            }
             return saved.map(|()| true);
         }
     }
@@ -4656,6 +4814,7 @@ async fn switch_model_local(state: &AppState, id: &str, model_id: String, from: 
         // Remembered so the next agent process for this session reselects it.
         state.db.set_code_session_agent_model(id, &model_id)?;
     }
+    announce_limits(state);
     Ok(true)
 }
 
@@ -4738,6 +4897,7 @@ async fn code_set_agent_local(state: &AppState, id: &str, agent: &str, model_ref
         state.db.update_code_session(id, None, None, Some(m))?;
         chatgpt_fence::record_switch(&state.db, id, m)?;
     }
+    announce_limits(state);
     Ok(())
 }
 
@@ -5328,6 +5488,7 @@ fn finish_takeover(state: &AppState, s: &CodeSession, cwd: &str, agent_restored:
     }
     let acp = if agent_restored { s.acp_session_id.as_deref() } else { None };
     state.db.set_code_session_host(&s.id, state.mesh.node_id(), cwd, acp)?;
+    announce_limit_after_takeover(state, &s.id);
     Ok(())
 }
 
@@ -6524,6 +6685,7 @@ pub fn open_locked_state(data_dir: PathBuf, emit: mesh::node::UiSink) -> anyhow:
             tokio::time::sleep(RESUME_EVERY).await;
             resume_after_limit(&resumer).await;
             resume_after_cursor_limit(&resumer).await;
+            announce_limits(&resumer);
         }
     });
     let cursor_poller = state.clone();

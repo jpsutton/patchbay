@@ -5,6 +5,7 @@ import { emit } from "@tauri-apps/api/event";
 import type { Channel } from "@tauri-apps/api/core";
 import { emptyParams, usesPatchbayModels } from "../lib/ipc";
 import { isRemoteApp, uuid } from "../lib/platform";
+import type { CodeLive } from "../lib/sessionLive";
 import { applyChange, type SidebarEntry } from "../lib/sidebarLayout";
 import type {
   MeshChatEvent,
@@ -1141,7 +1142,9 @@ const fakeUsage = { input: 0, cachedRead: 0, cacheWrite: 0, output: 0, reasoning
 // ---- mesh: `?mesh=1` starts as a member of a four-computer mesh; otherwise not in one ----
 
 const ME = "n-laptop";
-const meshDemo = new URLSearchParams(location.search).has("mesh");
+const limitsDemo = new URLSearchParams(location.search).has("limits");
+const meshDemo = limitsDemo || new URLSearchParams(location.search).has("mesh");
+const demoLimits: Record<string, CodeLive> = {};
 const mesh: MeshStatus = {
   nodeId: ME,
   name: "laptop",
@@ -1341,6 +1344,31 @@ export function install() {
   seed("/home/demo/Projects/nulamp", "OpenCode refactor", 600, "branch", ME, "opencode");
   seed("/home/demo/Projects/nulamp", "Codex prompt migration", 550, "edit", ME, "codex");
   seed("/home/demo/Projects/nulamp", "Kilo quickfix", 500, "chat", ME, "kilo");
+  if (limitsDemo) {
+    const today = new Date();
+    today.setHours(23, 59, 59, 999);
+    const todayReset = Math.min(now() + 3_600_000, today.getTime());
+    const tomorrow = new Date();
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    tomorrow.setHours(16, 40, 0, 0);
+    const guard = { cause: "plan", percent: 95, setting: 95, window: "weekly" } as const;
+    const provider = { cause: "provider" } as const;
+    const limited = (title: string, until: number | null, limitReason: CodeLive["limitReason"], host = ME, needsYou = false) => {
+      seed("/home/demo/Projects/nulamp", title, 450, null, host, "codex");
+      demoLimits[db.code.at(-1)!.id] = {
+        status: needsYou ? "ready" : "exited", busy: needsYou, permissions: [],
+        questions: needsYou ? ["demo-question"] : [],
+        last: 0, limited: true, limitedUntil: until, limitReason,
+      };
+    };
+    limited("Plan guard resets today", todayReset, guard);
+    limited("Plan guard resets tomorrow", tomorrow.getTime(), guard);
+    limited("Plan guard reset unknown", null, guard);
+    limited("Provider limit resets today", todayReset, provider);
+    limited("Provider reset unknown", null, provider);
+    limited("Remote session at its limit", tomorrow.getTime(), provider, "n-studio");
+    limited("Limited and waiting for an answer", todayReset, guard, ME, true);
+  }
   if (readmeDemo) {
     readmeSessionId = db.code[db.code.length - 1].id;
     Object.assign(db.models[0], { modelId: "qwen3-coder", displayName: "Qwen3 Coder" });
@@ -1917,12 +1945,12 @@ export function install() {
         case "code_is_running": return false;
         case "code_history": return null;
         case "code_live":
-          return Object.fromEntries(
+          return { ...demoLimits, ...Object.fromEntries(
             [...fakeRunning].map((id) => [
               id,
               { status: "ready", busy: fakeTurns.has(id), permissions: [], questions: [], stalled: false, last: Date.now() },
             ]),
-          );
+          ) };
         case "code_start": {
           const csid = a.id as string;
           fakeRunning.add(csid);
@@ -2644,6 +2672,7 @@ export function install() {
         case "remote_live": {
           const [working, waiting] = db.code;
           return {
+            ...demoLimits,
             [working.id]: { status: "ready", busy: true, permissions: [], last: now() },
             [waiting.id]: { status: "ready", busy: false, permissions: ["r-demo"], last: now() },
           };

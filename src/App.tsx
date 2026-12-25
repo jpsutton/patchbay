@@ -794,6 +794,7 @@ export default function App() {
     api.antigravityPlanLimits().then((l) => useStore.getState().setAntigravityPlanLimits(l), () => {});
     const unlisteners = [
       listen<CodeEnvelope>("code://event", (ev) => codeEventArrived(ev.payload)),
+      listen("code://live-changed", () => void useStore.getState().refreshCodeLive()),
       // Preferences saved from another window or browser tab on this backend.
       listen<Preferences>("prefs://changed", (ev) => useStore.getState().prefsSaved(ev.payload)),
       listen<PlanAccount[]>("code://plan-limits", (ev) => useStore.getState().setPlanAccounts(ev.payload)),

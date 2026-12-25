@@ -123,6 +123,13 @@ pub enum CodeEvent {
         message: String,
         quiet_secs: u64,
     },
+    /// Display-only usage limit. The reset, when known, is Unix ms.
+    Limited {
+        limited: bool,
+        until: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<crate::mesh::remote::LimitReason>,
+    },
     /// Patchbay's own, for the delivery log (pb-20261111-46): a turn ended in an error. Structured
     /// codes only (never the agent's error text, which can carry account details). Never reaches a
     /// window: `on_code_event` logs it and stops.
@@ -132,6 +139,7 @@ pub enum CodeEvent {
         origin: String,
         kind: String,
         resets_at: Option<u64>,
+        reset_from_clock: bool,
     },
     #[serde(rename_all = "camelCase")]
     PromptDone {
@@ -723,9 +731,7 @@ fn failure_kind(e: &acp::Error) -> (String, Option<u64>) {
         .iter()
         .find_map(|k| data.and_then(|d| code_of(&d[*k])))
         .unwrap_or_else(|| format!("rpc_{}", i32::from(e.code)));
-    let resets_at = ["resetsAt", "resets_at", "reset_at"]
-        .iter()
-        .find_map(|k| data.and_then(|d| d[*k].as_u64().or_else(|| rfc3339_secs(&d[*k]))))
+    let resets_at = structured_reset(e)
         // Codex says only "try again at 2:37 PM." (local clock, no date or zone): read it as the next
         // such time, and only for a limit (pb-20261111-28). Unparseable stays None: notify, never retry.
         .or_else(|| {
@@ -741,6 +747,13 @@ fn failure_kind(e: &acp::Error) -> (String, Option<u64>) {
                 .find_map(|t| crate::turn_failure::parse_local_reset(t, now.timestamp(), offset))
         });
     (kind, resets_at)
+}
+
+/// The reset the agent stated in a field, as opposed to one read from its message.
+fn structured_reset(e: &acp::Error) -> Option<u64> {
+    ["resetsAt", "resets_at", "reset_at"]
+        .iter()
+        .find_map(|k| e.data.as_ref().and_then(|d| d[*k].as_u64().or_else(|| rfc3339_secs(&d[*k]))))
 }
 
 /// `data` fields that only code reads, each with the shape agents send it in. The last four come with
@@ -769,12 +782,13 @@ fn turn_error_text(e: &acp::Error) -> String {
 }
 
 /// The delivery log's record that the turn for `msg` failed (see `CodeEvent::TurnFailed`).
-fn turn_failed(msg: &UserMessage, kind: &str, resets_at: Option<u64>) -> CodeEvent {
+fn turn_failed(msg: &UserMessage, kind: &str, resets_at: Option<u64>, reset_from_clock: bool) -> CodeEvent {
     CodeEvent::TurnFailed {
         prompt_id: msg.id.clone(),
         origin: msg.origin.clone(),
         kind: kind.to_owned(),
         resets_at,
+        reset_from_clock,
     }
 }
 
@@ -804,7 +818,7 @@ fn start_turn(ctx: &TurnCtx, msg: UserMessage) -> Result<Delivery> {
                 Ok(r) => r,
                 Err(e) => {
                     emit(sink, csid, CodeEvent::Error { message: format!("{e:#}") });
-                    emit(sink, csid, turn_failed(&msg, "bad_request", None));
+                    emit(sink, csid, turn_failed(&msg, "bad_request", None, false));
                     emit(sink, csid, CodeEvent::PromptDone { stop_reason: json!("error"), stop_details: None });
                     break false;
                 }
@@ -847,7 +861,7 @@ fn start_turn(ctx: &TurnCtx, msg: UserMessage) -> Result<Delivery> {
                         ctx.auth_lost.set(true);
                         emit(sink, csid, CodeEvent::AuthRequired { message, methods: ctx.auth_methods.clone() });
                     }
-                    emit(sink, csid, turn_failed(&msg, "auth_required", None));
+                    emit(sink, csid, turn_failed(&msg, "auth_required", None, false));
                     emit(sink, csid, CodeEvent::PromptDone { stop_reason: json!("error"), stop_details: None });
                     break false;
                 }
@@ -866,14 +880,14 @@ fn start_turn(ctx: &TurnCtx, msg: UserMessage) -> Result<Delivery> {
                     // The mode may have changed since the first try.
                     if let Some(message) = ctx.refuse(&msg) {
                         emit(sink, csid, CodeEvent::Error { message });
-                        emit(sink, csid, turn_failed(&msg, "mode_changed", None));
+                        emit(sink, csid, turn_failed(&msg, "mode_changed", None, false));
                         emit(sink, csid, CodeEvent::PromptDone { stop_reason: json!("error"), stop_details: None });
                         break false;
                     }
                 }
                 Err(e) if is_session_lost(&e) => {
                     emit(sink, csid, CodeEvent::SessionLost { message: msg.clone(), error: turn_error_text(&e) });
-                    emit(sink, csid, turn_failed(&msg, "session_lost", None));
+                    emit(sink, csid, turn_failed(&msg, "session_lost", None, false));
                     emit(sink, csid, CodeEvent::PromptDone { stop_reason: json!("error"), stop_details: None });
                     break false;
                 }
@@ -889,7 +903,7 @@ fn start_turn(ctx: &TurnCtx, msg: UserMessage) -> Result<Delivery> {
                     };
                     emit(sink, csid, CodeEvent::Error { message });
                     let (kind, resets_at) = failure_kind(&e);
-                    emit(sink, csid, turn_failed(&msg, &kind, resets_at));
+                    emit(sink, csid, turn_failed(&msg, &kind, resets_at, resets_at.is_some() && structured_reset(&e).is_none()));
                     emit(sink, csid, CodeEvent::PromptDone { stop_reason: json!("error"), stop_details: None });
                     break false;
                 }
@@ -7654,7 +7668,7 @@ for line in sys.stdin:
         let evs = events.lock().unwrap();
         let at = evs.iter().position(|e| matches!(e, CodeEvent::TurnFailed { .. })).expect("a TurnFailed event");
         match &evs[at] {
-            CodeEvent::TurnFailed { prompt_id, origin, kind, resets_at } => {
+            CodeEvent::TurnFailed { prompt_id, origin, kind, resets_at, .. } => {
                 assert_eq!(prompt_id, "peer-limit");
                 assert_eq!(origin, "agent:node-a:session-b");
                 assert_eq!(kind, "usage_limit_exceeded");
