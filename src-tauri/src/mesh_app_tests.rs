@@ -2442,7 +2442,7 @@ async fn phone_snapshot_carries_the_hosts_session_file() {
 
 #[test]
 fn phone_snapshot_does_not_double_startup_replay() {
-    use code::acp::CodeEvent;
+    use code::acp::{CodeEvent, Delivery};
     let a = node("loading-file");
     let s = a
         .state
@@ -2458,8 +2458,22 @@ fn phone_snapshot_does_not_double_startup_replay() {
     std::fs::create_dir_all(&dir).unwrap();
     let prompt = "stored prompt";
     let record = json!({ "t": "msg", "m": { "role": "user", "parts": [{ "type": "text", "data": prompt }] } });
-    std::fs::write(dir.join(format!("{sid}.jsonl")), format!("{record}\n")).unwrap();
+    let file = dir.join(format!("{sid}.jsonl"));
+    std::fs::write(&file, format!("{record}\n")).unwrap();
 
+    let send = |text: &str| {
+        emit(
+            &a,
+            &s.id,
+            CodeEvent::UserPrompt {
+                prompt_id: db::new_id(),
+                text: text.into(),
+                origin: String::new(),
+                attachments: json!([]),
+                delivery: Delivery::Sent,
+            },
+        )
+    };
     let attach = || code_attach_catch_up(&a.state, &s.id, true);
     let is_prompt = |update: &Value| {
         update["sessionUpdate"] == "user_message_chunk" && update["content"]["text"] == prompt
@@ -2478,7 +2492,11 @@ fn phone_snapshot_does_not_double_startup_replay() {
     };
     assert_eq!(shown(&attach(), &[]), 1, "a stopped session shows the file");
 
-    for saved in [false, true] {
+    // `mid_turn`: the restart cuts off the turn of the stored prompt.
+    for (saved, mid_turn) in [(false, false), (true, false), (true, true)] {
+        if mid_turn {
+            send(prompt);
+        }
         if saved {
             let cache =
                 json!({ "v": 1, "entries": [{ "kind": "user", "text": prompt }], "toolCalls": {} });
@@ -2499,6 +2517,7 @@ fn phone_snapshot_does_not_double_startup_replay() {
         );
         let opening = attach();
         assert_eq!(opening["running"], true);
+        assert_eq!(opening["busy"], mid_turn);
         assert!(
             opening["events"].as_array().unwrap().iter().all(|e| e["type"] != "sessionReady"),
             "the previous run's ready event is gone: {opening}"
@@ -2559,6 +2578,17 @@ fn phone_snapshot_does_not_double_startup_replay() {
         );
         assert_eq!(shown(&ready, &[]), 1, "{ready}");
     }
+
+    // A turn of this run: the page stops before its prompt, which the events bring.
+    let next = json!({ "t": "msg", "m": { "role": "user", "parts": [{ "type": "text", "data": "next prompt" }] } });
+    std::fs::write(&file, format!("{record}\n{next}\n")).unwrap();
+    let _agent = a.state.code.attach_test_agent(&s.id);
+    send("next prompt");
+    let running = attach();
+    assert_eq!(shown(&running, &[]), 1, "{running}");
+    assert!(!running["history"]["updates"].to_string().contains("next prompt"), "{running}");
+    let prompts = running["events"].as_array().unwrap().iter().filter(|e| e["type"] == "userPrompt");
+    assert_eq!(prompts.map(|e| e["text"].as_str().unwrap()).collect::<Vec<_>>(), ["next prompt"], "{running}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

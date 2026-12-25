@@ -3282,11 +3282,12 @@ fn code_attach_catch_up(state: &AppState, id: &str, with_history: bool) -> serde
     let (mut tail, mut covered, mut point, mut through) = state.mesh.code_catch_up(id, native || has, !native);
     let mut history = None;
     if native {
-        // An agent still loading replays the file: no turn of its own is in the ring yet.
-        let ready = answer["events"]
-            .as_array()
-            .is_some_and(|events| events.iter().any(|e| e["type"] == "sessionReady"));
-        let in_flight = ready && state.code.is_busy(id) && covered && !tail.is_empty();
+        // The turn still running begins at a prompt this run of the agent took. A prompt from before
+        // a restart is in the file, which the agent replays while it loads.
+        let begins = tail.iter().rev().map(|env| &env["event"]).find(|e| {
+            (e["type"] == "userPrompt" && e["delivery"] == "sent") || (e["type"] == "status" && e["state"] == "starting")
+        });
+        let in_flight = state.code.is_busy(id) && covered && begins.is_some_and(|e| e["type"] == "userPrompt");
         history = native_history(state, id, None, HISTORY_PROMPTS, in_flight);
         if history.is_some() && !in_flight {
             // Nothing the file lacks: whatever the ring holds is in the page already.
