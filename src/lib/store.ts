@@ -1118,6 +1118,9 @@ function loadSidebarCollapsed(): boolean {
 
 /** The catalog last loaded, to tell a real change from a reload. */
 let catalogKey: string | null = null;
+/** Numbers catalog reads, and the newest one applied: an older answer that lands after it is dropped. */
+let catalogSeq = 0;
+let catalogApplied = 0;
 /** Counts session-list loads, so only the latest one's answer is kept. */
 let codeSessionsSeq = 0;
 let codeLiveSeq = 0;
@@ -1478,11 +1481,16 @@ export const useStore = create<Store>((set, get) => ({
     ),
 
   refreshCatalog: async () => {
+    // Calls can overlap. An older answer that lands after a newer one was applied is dropped, so it
+    // cannot undo it; one that lands first is kept, as the newer call may fail.
+    const seq = ++catalogSeq;
     const [providers, models, def] = await Promise.all([
       api.listProviders(),
       api.listModels(),
       api.getSetting("default_model"),
     ]);
+    if (seq < catalogApplied) return;
+    catalogApplied = seq;
     const defaultModelRef = def && models.some((m) => m.id === def) ? def : (models[0]?.id ?? null);
     set({ providers, models, defaultModelRef });
     // Agents built from the catalog restart when it really changed, not on every reload: a phone

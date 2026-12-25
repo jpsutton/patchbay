@@ -238,6 +238,26 @@ function ProviderEditor({
     if (!keepKey) setKey("");
   };
 
+  /**
+   * The stored provider changed and it is the same one: a field the user has not edited (the form still
+   * shows its old stored value) takes the new stored value, an edited field keeps its edit, and a typed
+   * key stays.
+   */
+  const refill = (was: Provider, now: Provider) => {
+    const take = <T,>(value: T, old: T, stored: T, set: (v: T) => void) => {
+      if (value === old) set(stored);
+    };
+    take(name, was.name, now.name, setName);
+    take(kind, was.kind, now.kind, setKind);
+    take(baseUrl, was.baseUrl, now.baseUrl, setBaseUrl);
+    take(authMode, was.authMode, now.authMode, setAuthMode);
+    take(claudeDir, was.claudeConfigDir ?? "", now.claudeConfigDir ?? "", setClaudeDir);
+    take(grokHome, was.grokHome ?? "", now.grokHome ?? "", setGrokHome);
+    take(geminiHome, was.geminiHome ?? "", now.geminiHome ?? "", setGeminiHome);
+    take(anthropicDir, was.anthropicConfigDir ?? "", now.anthropicConfigDir ?? "", setAnthropicDir);
+    take(anthropicProfile, was.anthropicProfile ?? "", now.anthropicProfile ?? "", setAnthropicProfile);
+  };
+
   /** A save that worked: the backend trims what it stores, so the form shows that and reads as saved. */
   const showSaved = (p: Provider, keepKey: boolean) => {
     fill(p, keepKey);
@@ -257,10 +277,12 @@ function ProviderEditor({
     geminiHome !== (saved?.geminiHome ?? "") ||
     anthropicDir !== (saved?.anthropicConfigDir ?? "") ||
     anthropicProfile !== (saved?.anthropicProfile ?? "");
-  // A catalog refresh updates the baseline even if the form has a draft.
+  // A catalog refresh updates the stored provider the form shows: another provider fills the form, and
+  // the same one keeps its edits.
   if (provider !== previousProvider) {
     setPreviousProvider(provider);
-    if (!dirty || provider?.id !== previousProvider?.id) fill(provider);
+    if (provider && saved && provider.id === saved.id) refill(saved, provider);
+    else fill(provider);
     setSaved(provider);
   }
   useReportDirty(dirty, onDirty);
