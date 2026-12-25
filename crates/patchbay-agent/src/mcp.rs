@@ -362,7 +362,7 @@ async fn connect_one(cfg: &Value, observer: Option<McpObserver>) -> Result<McpSe
                         // already-dead group is not an error.
                         #[cfg(unix)]
                         if let Some(pid) = pid {
-                            crate::mcp_children::kill_group(pid);
+                            crate::mcp_children::stop_group(pid).await;
                         }
                         let _ = child.start_kill();
                         (child.wait().await, true)

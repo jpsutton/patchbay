@@ -1,7 +1,7 @@
 //! Registry of the stdio MCP children this process started, so a later start can sweep the ones a
-//! hard death left behind. Each child leads its own process group; entries record the pid, the
-//! process start time AND the command line, and a sweep kills a group only when all of them still
-//! match (a reused pid is never killed).
+//! hard death left behind. Each child leads its own process group; entries record the pid and the
+//! kernel's exact start time of the process, and a sweep kills a group only when both still match
+//! (a reused pid is never killed). Without an exact start time the command line must match too.
 
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -27,6 +27,10 @@ struct Entry {
     pid: u32,
     /// `ps -o lstart=` of the child when it was recorded: the identity a reused pid cannot fake.
     start: String,
+    /// The kernel's exact start time (`exact_start`). Missing in entries of older versions and
+    /// where the system does not tell: then `command` must match instead.
+    #[serde(default)]
+    exact_start: Option<String>,
     command: String,
     /// The app instance that owns the child, so a sweep never kills a live instance's servers.
     owner_pid: u32,
@@ -58,13 +62,41 @@ fn process_field(pid: u32, field: &str) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
+/// When the kernel created `pid`, to the microsecond. Unlike the command line it does not change
+/// when the process execs, which a server does after its spawn: `#!/usr/bin/env node` runs as
+/// `env node ./script` first and as `node ./script` later, and a wrapper script execs the server.
+#[cfg(target_os = "macos")]
+fn exact_start(pid: u32) -> Option<String> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let got = unsafe { libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    (got == size).then(|| format!("{}.{:06}", info.pbi_start_tvsec, info.pbi_start_tvusec))
+}
+
+/// As on macOS, in clock ticks since boot (field 22 of `/proc/<pid>/stat`; the name in field 2 may
+/// hold spaces and brackets, so count from its last bracket).
+#[cfg(target_os = "linux")]
+fn exact_start(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.split_whitespace().nth(19).map(str::to_owned)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn exact_start(_: u32) -> Option<String> {
+    None
+}
+
 /// True only for the exact process that was recorded: the pid must still have the same start time
-/// (`ps lstart` has one-second resolution) and the same command line. Anything unreadable is a
-/// mismatch: the entry is dropped, never used as a reason to kill.
-fn identity_matches(pid: u32, start: &str, command: &str) -> bool {
-    !start.is_empty()
-        && process_start(pid).as_deref() == Some(start)
-        && process_command(pid).as_deref() == Some(command)
+/// (`ps lstart` has one-second resolution) and the same exact start time, or the same command line
+/// when none was recorded. Anything unreadable is a mismatch: the entry is dropped, never used as a
+/// reason to kill.
+fn identity_matches(entry: &Entry) -> bool {
+    !entry.start.is_empty()
+        && process_start(entry.pid).as_deref() == Some(entry.start.as_str())
+        && match &entry.exact_start {
+            Some(exact) => exact_start(entry.pid).as_ref() == Some(exact),
+            None => process_command(entry.pid).as_deref() == Some(entry.command.as_str()),
+        }
 }
 
 fn owner() -> (u32, String) {
@@ -85,11 +117,11 @@ pub(crate) fn record_child(pid: u32, command: &str) -> Option<PathBuf> {
 
 fn record_in(dir: &Path, pid: u32, command: &str) -> Option<PathBuf> {
     let start = process_start(pid)?;
-    // As `ps` renders it, which is what the sweep compares: a shebang script runs as
-    // `node ./script args`, not as the `./script args` it was spawned with.
+    // As `ps` renders it, which is what the sweep compares when there is no exact start time: a
+    // shebang script runs as `node ./script args`, not as the `./script args` it was spawned with.
     let command = process_command(pid).unwrap_or_else(|| command.to_owned());
     let (owner_pid, owner_start) = owner();
-    write_entry(dir, &Entry { pid, start, command, owner_pid, owner_start })
+    write_entry(dir, &Entry { pid, start, exact_start: exact_start(pid), command, owner_pid, owner_start })
 }
 
 fn write_entry(dir: &Path, entry: &Entry) -> Option<PathBuf> {
@@ -124,26 +156,45 @@ pub(crate) fn forget_child(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
-/// Kill the process group led by `pid`: SIGTERM, a short grace, SIGKILL. A group that is already
-/// gone (`ESRCH`) is not an error, and the child's own pid kill still runs after a refused signal.
-pub(crate) fn kill_group(pid: u32) {
+/// How long a group gets between SIGTERM and SIGKILL.
+const KILL_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Signal the process group led by `pid`, never our own. Whether it may still be there: a refused
+/// signal counts as that, a group that is gone (`ESRCH`) does not.
+fn signal_group(pid: u32, signal: libc::c_int) -> bool {
     if pid <= 1 || pid == std::process::id() || unsafe { libc::getpgrp() as u32 } == pid {
-        return;
+        return false;
     }
-    for (signal, grace) in [(libc::SIGTERM, true), (libc::SIGKILL, false)] {
-        if unsafe { libc::kill(-(pid as i32), signal) } != 0
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        {
-            return;
+    let sent = unsafe { libc::kill(-(pid as i32), signal) } == 0;
+    sent || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// Kill the process group led by `pid`: SIGTERM, a short grace, SIGKILL. Blocks for the grace; in
+/// async code use [`stop_group`].
+fn kill_group(pid: u32) {
+    if signal_group(pid, libc::SIGTERM) {
+        std::thread::sleep(KILL_GRACE);
+        signal_group(pid, libc::SIGKILL);
+    }
+}
+
+/// [`kill_group`] without blocking the thread. Dropped during the grace, it sends the SIGKILL at
+/// once. The caller must not have reaped `pid` yet, so that the number cannot be reused.
+pub(crate) async fn stop_group(pid: u32) {
+    struct Kill(u32);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            signal_group(self.0, libc::SIGKILL);
         }
-        if grace {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        }
+    }
+    if signal_group(pid, libc::SIGTERM) {
+        let _kill = Kill(pid);
+        tokio::time::sleep(KILL_GRACE).await;
     }
 }
 
 /// Sweep entries left by a dead instance: an entry whose owner is still alive is left alone; an
-/// entry whose pid, start time and command line still match is group-killed; every swept entry is
+/// entry whose process is still the recorded one is group-killed; every swept entry is
 /// removed. Entries whose pid now belongs to another process are removed without killing anything.
 pub fn sweep_child_registry(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -167,7 +218,7 @@ pub fn sweep_child_registry(dir: &Path) {
             continue;
         }
         // Only the exact process we recorded: pid alone is not identity.
-        if identity_matches(entry.pid, &entry.start, &entry.command) {
+        if identity_matches(&entry) {
             kill_group(entry.pid);
         }
         let _ = std::fs::remove_file(&path);
@@ -224,7 +275,7 @@ mod tests {
         let pid = child.id();
         write_entry(
             &dir,
-            &Entry { pid, start: "Thu Jan  1 00:00:00 1970".into(), command: "sleep 30".into(), owner_pid: 0, owner_start: String::new() },
+            &Entry { pid, start: "Thu Jan  1 00:00:00 1970".into(), exact_start: None, command: "sleep 30".into(), owner_pid: 0, owner_start: String::new() },
         )
         .unwrap();
         sweep_child_registry(&dir);
@@ -246,6 +297,7 @@ mod tests {
         let entry = |owner_pid, owner_start: &str| Entry {
             pid,
             start: start.clone(),
+            exact_start: None,
             command: "sleep 30".into(),
             owner_pid,
             owner_start: owner_start.to_owned(),
@@ -292,6 +344,131 @@ mod tests {
         let status = child.wait().unwrap();
         assert_eq!(status.signal(), Some(libc::SIGTERM), "the shebang server's group was killed");
         assert!(!path.exists());
+    }
+
+    /// Write `text` as an executable script in `dir`.
+    fn script(dir: &Path, text: &str) -> String {
+        let path = dir.join("server.sh");
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    /// `program` started as the leader of its own group, with pipes to talk to it.
+    fn spawn_piped(program: &str) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        let pipe = std::process::Stdio::piped;
+        std::process::Command::new(program).stdin(pipe()).stdout(pipe()).process_group(0).spawn().unwrap()
+    }
+
+    /// The signal that ended `child`, or `None` when it is still running after five seconds (it is
+    /// killed then, so the test leaves nothing behind).
+    fn ended_by(child: &mut std::process::Child) -> Option<i32> {
+        use std::os::unix::process::ExitStatusExt;
+        for _ in 0..500 {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status.signal();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        None
+    }
+
+    /// Read the registry entry at `path` as one whose owner is gone, as after a hard death.
+    fn orphaned(path: &Path) -> Entry {
+        let entry: Entry = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        Entry { owner_pid: 0, owner_start: String::new(), ..entry }
+    }
+
+    /// The entry is written right after the spawn, when `ps` may still show an earlier program: an
+    /// `env` shebang and a wrapper script both exec the real server later, with another command line.
+    #[test]
+    fn a_server_that_execs_after_it_was_recorded_is_swept() {
+        use std::io::Write;
+        let dir = TestDir::new("mcp-exec");
+        let registry = TestDir::new("mcp-exec-registry");
+        // Execs only when told to, so the entry is certainly written before.
+        let program = script(&dir, "#!/usr/bin/env sh\nread go\nexec sleep 30\n");
+        let mut child = spawn_piped(&program);
+        let pid = child.id();
+        let path = record_in(&registry, pid, &program).expect("an entry is written");
+        let entry = orphaned(&path);
+        writeln!(child.stdin.as_mut().unwrap(), "go").unwrap();
+        for _ in 0..500 {
+            if process_command(pid).as_deref() == Some("sleep 30") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(process_command(pid).as_deref(), Some("sleep 30"));
+        assert_ne!(entry.command, "sleep 30", "recorded before the exec");
+        write_entry(&registry, &entry).unwrap();
+        sweep_child_registry(&registry);
+        assert_eq!(ended_by(&mut child), Some(libc::SIGTERM), "the server was left running");
+        assert!(!path.exists());
+    }
+
+    /// The same pid, second and command line are not enough when the exact start time differs.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_process_with_another_exact_start_is_not_killed() {
+        let registry = TestDir::new("mcp-exact");
+        let mut child = spawn_group("sleep", &["30"]);
+        let path = record_in(&registry, child.id(), "sleep 30").unwrap();
+        let mut entry = orphaned(&path);
+        assert_eq!(entry.exact_start, exact_start(child.id()));
+        entry.exact_start = Some("1.000001".into());
+        write_entry(&registry, &entry).unwrap();
+        sweep_child_registry(&registry);
+        assert!(child.try_wait().unwrap().is_none(), "another process must not be killed");
+        assert!(!path.exists(), "the stale entry is removed");
+        kill_group(child.id());
+        let _ = child.wait();
+    }
+
+    /// An entry written by an older version has no exact start time and goes by the command line.
+    #[test]
+    fn an_entry_without_an_exact_start_needs_the_same_command_line() {
+        let registry = TestDir::new("mcp-old-entry");
+        let mut child = spawn_group("sleep", &["30"]);
+        let pid = child.id();
+        let start = process_start(pid).unwrap();
+        let path = registry.join(format!("{pid}.json"));
+        let old = |command: &str| serde_json::json!({"pid": pid, "start": start, "command": command, "owner_pid": 0, "owner_start": ""}).to_string();
+        std::fs::write(&path, old("./server --flag")).unwrap();
+        sweep_child_registry(&registry);
+        assert!(child.try_wait().unwrap().is_none(), "not provably ours");
+        assert!(!path.exists());
+        std::fs::write(&path, old("sleep 30")).unwrap();
+        sweep_child_registry(&registry);
+        assert_eq!(ended_by(&mut child), Some(libc::SIGTERM));
+    }
+
+    /// Stopping a group must not block the thread during the grace, and a server that ignores
+    /// SIGTERM is killed even when whoever stops it is dropped meanwhile.
+    #[tokio::test]
+    async fn stopping_a_group_does_not_block_and_always_ends_in_a_kill() {
+        use std::io::BufRead;
+        let dir = TestDir::new("mcp-stop");
+        let program = script(&dir, "#!/bin/sh\ntrap '' TERM\necho ready\nwhile :; do sleep 1; done\n");
+        for dropped in [false, true] {
+            let mut child = spawn_piped(&program);
+            let mut line = String::new();
+            std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+            assert_eq!(line, "ready\n");
+            {
+                let mut stop = Box::pin(stop_group(child.id()));
+                let blocked = futures::poll!(stop.as_mut()).is_ready();
+                assert!(!blocked, "the grace must not block the thread");
+                assert!(child.try_wait().unwrap().is_none(), "it ignores SIGTERM");
+                if !dropped {
+                    stop.await;
+                }
+            }
+            assert_eq!(ended_by(&mut child), Some(libc::SIGKILL), "dropped: {dropped}");
+        }
     }
 
     #[test]
