@@ -78,23 +78,23 @@ A conversation can be a Grok Bot thread instead of a provider's model:
   conversation correctly; `gbot_cursor` (the last thread entry this node read) is node-local,
   like the providers' local paths.
 - Sending runs `gbot send`, then polls `gbot thread --after <cursor> --json --full` on a
-  1s→8s backoff and persists each new entry through the ordinary `insert_message` /
-  `finish_message` path, so the message tree, search, FTS and mesh sync all come free. The
-  entry texts stream into the one assistant message through the existing `ChatEvent` channel,
-  so `ChatView`'s turn handling is unchanged.
+  1s→8s backoff. User entries other than the send echo are inserted as messages. Assistant
+  entries stream through the existing `ChatEvent` channel and accumulate in one assistant
+  message, which is saved before advancing the cursor.
 - A turn ends when the thread goes quiet twice after a reply, at a three-minute deadline, or
   on cancel: the turn registers a token with `ChatManager`, so `cancel_chat` and mesh
-  cancellation work exactly as for a model reply. A poll failure is a status line with
+  cancellation work exactly as for a model reply. A CLI poll failure is a status line with
   backoff, not a dead turn.
-- The first turn primes a cursor (`thread --limit 1`) *before* sending, so a new conversation
-  never imports the bot's whole thread history; our own send coming back as an entry is
-  skipped by matching role and text. A `gapReset` answer (the cursor expired) is not
+- A turn or catch-up with no local cursor primes it with `thread --limit 1` and imports no
+  history. A turn does this before sending. Our own send coming back as an entry is skipped
+  by matching role and text. A `gapReset` answer (the cursor expired) is not
   imported — only its cursor is taken — because a bounded snapshot could duplicate messages
   already here.
-- Opening a conversation runs one catch-up poll (`gbot_refresh`), skipped while a turn is
-  streaming. The roster (`gbot bots list` + `groups list`) backs the target picker reached
-  from Menu → *New Grok Bot chat…* or the command palette; a typed name works even when the
-  roster cannot be read.
+- Opening a conversation runs one catch-up poll (`gbot_refresh`), which inserts new entries
+  when a local cursor exists. Sends and catch-up polls share a per-conversation lock, and
+  catch-up returns immediately if the lock is held. The roster (`gbot bots list` +
+  `groups list`) backs the target picker reached from Menu → *New Grok Bot chat…* or the
+  command palette; a typed name works even when the roster cannot be read.
 - **Success shapes for `bots list`, `groups list` and `thread` are assumed, not observed**
   (no Grok Bot account was available): the parsers accept every shape the documented fields
   allow — a top-level array, or an object under `bots`/`groups`/`items`/`entries`/… — and
