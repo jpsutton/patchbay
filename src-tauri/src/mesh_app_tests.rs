@@ -3269,6 +3269,95 @@ fn pinned_tests_ignore_an_exported_account_directory() {
     );
 }
 
+/// Patchbay's own agent with two calls in one message, one finished and one still running, when the turn
+/// is stopped: the next prompt in the same loaded session has a result for both.
+async fn goes_on_after_a_stop_in_a_tool_call(by_guard: bool) {
+    use code::acp::{AgentCmd, CodeEvent, tests::{read_model_request, spawn_native}};
+    use std::io::Write;
+    let _env = TempClaudeEnv::new(Some(("u-stop", "o-stop", "StopOrg")), None).await;
+    let a = node(if by_guard { "alpha-guard-stop" } else { "alpha-user-stop" });
+    std::fs::write(a.dir.join("a.txt"), "text").unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}/v1", listener.local_addr().unwrap().port());
+    let call = |i: usize, id: &str, name: &str, args: Value| json!({ "index": i, "id": id, "type": "function", "function": { "name": name, "arguments": args.to_string() } });
+    let calls = [
+        call(0, "c1", "Read", json!({ "file_path": a.dir.join("a.txt") })),
+        call(1, "c2", "Bash", json!({ "command": "sleep 25", "description": "wait" })),
+    ];
+    let replies = [json!({ "tool_calls": calls }), json!({ "content": "all done" })];
+    let requests: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let seen = requests.clone();
+    std::thread::spawn(move || {
+        for delta in replies {
+            let (mut sock, _) = listener.accept().unwrap();
+            let body: Value = serde_json::from_str(&read_model_request(&mut sock)).unwrap();
+            seen.lock().unwrap().push(body);
+            let sse = format!("data: {}\n\ndata: [DONE]\n\n", json!({ "choices": [{ "delta": delta, "finish_reason": "stop" }] }));
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", sse.len());
+            sock.write_all(format!("{head}{sse}").as_bytes()).unwrap();
+        }
+    });
+
+    let mut p = prefs::load(&a.state.db);
+    p.usage_limit.auto_resume = true;
+    prefs::save(&a.state.db, &p).unwrap();
+    // The guard finds this session's plan through its row; the loop behind it is Patchbay's own agent.
+    let id = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "claude-code", "default").unwrap().id;
+    let state = a.state.clone();
+    let (tx, thread) = spawn_native(&a.dir, url, &id, Arc::new(move |env| on_code_event(&state, env)));
+    a.state.code.attach_test_loop(&id, tx.clone(), thread);
+    let has = |f: &dyn Fn(&Value) -> bool| a.events.lock().unwrap().iter().any(|(n, p)| n == code::acp::EVENT && f(&p["event"]));
+    let call_is = |call: &str, status: &str| has(&|e| e["update"]["toolCallId"] == call && e["update"]["status"] == status);
+    until("the agent is ready", 20, || has(&|e| e["type"] == "sessionReady")).await;
+    let prompt = |text: &str| crate::code_prompt_local(&a.state, id.clone(), text.to_owned(), Vec::new(), Vec::new(), "user".into(), None, false);
+    prompt("go").await.unwrap();
+    until("one call done, one running", 20, || call_is("c1", "completed") && call_is("c2", "in_progress")).await;
+
+    let limits = |five: f64| {
+        let resets = code::plan_limits::now() + 3600;
+        let windows = json!({ "five_hour": { "utilization": five, "resetsAt": resets } });
+        let update = json!({ "_meta": { "_claude/rateLimit": { "status": "allowed", "unifiedWindows": windows } } });
+        CodeEvent::PlanLimits { limits: code::plan_limits::PlanLimits::from_update(&update).unwrap() }
+    };
+    if by_guard {
+        emit(&a, &id, limits(0.99));
+    } else {
+        a.state.code.send(&id, AgentCmd::Cancel).unwrap();
+    }
+    until("the turn ends", 20, || has(&|e| e["type"] == "promptDone" && e["stopReason"] == "cancelled")).await;
+    until("the session is idle", 20, || !a.state.code.is_busy(&id)).await;
+    if by_guard {
+        emit(&a, &id, limits(0.1));
+        // Past the reset, over enough ticks for this session's turn to come (one start a minute).
+        for s in [0, 30, 60] {
+            for task in usage_reset::reset_tick(&a.state, code::plan_limits::now() + 3600 + 120 + s) {
+                task.await.unwrap();
+            }
+        }
+    } else {
+        prompt("go on").await.unwrap();
+    }
+    until("the next turn ends", 20, || has(&|e| e["type"] == "promptDone" && e["stopReason"] != "cancelled")).await;
+    assert!(!has(&|e| e["type"] == "error"));
+    let requests = requests.lock().unwrap();
+    let messages = requests[1]["messages"].as_array().unwrap();
+    let at = messages.iter().position(|m| m["tool_calls"].is_array()).unwrap();
+    let after: Vec<&str> = messages[at + 1..].iter().map(|m| m["tool_call_id"].as_str().unwrap_or("-")).collect();
+    assert_eq!(after, ["c1", "c2", "-"], "a result for each call, then the prompt");
+    tx.send(AgentCmd::Shutdown).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_the_plan_limit_stopped_in_a_tool_call_goes_on_after_the_reset() {
+    goes_on_after_a_stop_in_a_tool_call(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_stopped_by_hand_in_a_tool_call_goes_on() {
+    goes_on_after_a_stop_in_a_tool_call(false).await;
+}
+
 /// The usage guard: a Claude Code turn past the plan limit is cancelled once, with a notice, and
 /// new prompts are refused until the window resets. Sessions on other agents run on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7519,7 +7608,7 @@ async fn a_peer_message_turn_starting_logs_msg_turn_started() {
 async fn a_failed_peer_message_turn_logs_msg_turn_failed_with_a_code() {
     let (n, log) = logging_node("log-failed");
     let failed = |id: &str, origin: &str, resets_at| {
-        code::acp::CodeEvent::TurnFailed { prompt_id: id.into(), origin: origin.into(), kind: "usage_limit_exceeded".into(), resets_at, reset_from_clock: false }
+        code::acp::CodeEvent::TurnFailed { prompt_id: id.into(), origin: origin.into(), kind: "usage_limit_exceeded".into(), resets_at, reset_from_clock: false, facts: Default::default() }
     };
     let before = n.events.lock().unwrap().len();
     on_code_event(&n.state, envelope("session-tgt", failed("m1", "agent:node-a:session-src", Some(1794449520))));
@@ -7543,6 +7632,28 @@ async fn a_failed_peer_message_turn_logs_msg_turn_failed_with_a_code() {
     let (name, payload) = seen.last().unwrap();
     assert_eq!(name, "code://event");
     assert!(!payload.is_null() && payload.to_string().contains("promptDone"), "{payload}");
+}
+
+/// The two lines about a peer message's failed turn name a kind known here, never an agent's own word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_messages_failed_turn_logs_only_known_kinds() {
+    let (n, log) = logging_node("log-failed-kinds");
+    let origin = "agent:node-a:session-src";
+    for (id, kind, logged) in [("m1", "someones_word", "unlisted"), ("m2", "rpc_1234567890", "unlisted"), ("m3", "rpc_-32603", "rpc_-32603")] {
+        on_code_event(&n.state, envelope("session-tgt", user_prompt(id, origin, code::acp::Delivery::Sent)));
+        let failed = code::acp::CodeEvent::TurnFailed { prompt_id: id.into(), origin: origin.into(), kind: kind.into(), resets_at: None, reset_from_clock: false, facts: Default::default() };
+        on_code_event(&n.state, envelope("session-tgt", failed));
+        on_code_event(&n.state, envelope("session-tgt", code::acp::CodeEvent::PromptDone { stop_reason: json!("error"), stop_details: None }));
+        for event in ["msg_turn_failed", "msg_turn_ended"] {
+            let last = lines_with(&log, event).pop().unwrap();
+            assert!(last.contains(&format!("message_id={id} ")) && last.ends_with(&format!(" error_kind={logged}")), "{last}");
+        }
+    }
+    // A refusal is Patchbay's own word for how a turn ended.
+    on_code_event(&n.state, envelope("session-tgt", user_prompt("m4", origin, code::acp::Delivery::Sent)));
+    on_code_event(&n.state, envelope("session-tgt", code::acp::CodeEvent::PromptDone { stop_reason: json!("refusal"), stop_details: None }));
+    let last = lines_with(&log, "msg_turn_ended").pop().unwrap();
+    assert!(last.ends_with(" error_kind=refusal"), "{last}");
 }
 
 /// The last night's stall, as one grep: a message that was delivered and whose turn failed (the
@@ -7573,7 +7684,7 @@ async fn the_four_lines_make_a_delivered_but_failed_stall_readable_in_one_grep()
     let (r, _) = tokio::join!(send_agent_message(&n.state, &nid, &s.id, &t.id, "two"), answer(&mut rx, code::acp::Delivery::Sent));
     let bad_id = r.unwrap()["messageId"].as_str().unwrap().to_owned();
     on_code_event(&n.state, envelope(&t.id, user_prompt(&bad_id, &origin, code::acp::Delivery::Sent)));
-    on_code_event(&n.state, envelope(&t.id, code::acp::CodeEvent::TurnFailed { prompt_id: bad_id.clone(), origin: origin.clone(), kind: "usage_limit_exceeded".into(), resets_at: Some(1794449520), reset_from_clock: false }));
+    on_code_event(&n.state, envelope(&t.id, code::acp::CodeEvent::TurnFailed { prompt_id: bad_id.clone(), origin: origin.clone(), kind: "usage_limit_exceeded".into(), resets_at: Some(1794449520), reset_from_clock: false, facts: Default::default() }));
     // Held behind a turn, and never started.
     let (r, _) = tokio::join!(send_agent_message(&n.state, &nid, &s.id, &t.id, "three"), answer(&mut rx, code::acp::Delivery::Queued));
     let held_id = r.unwrap()["messageId"].as_str().unwrap().to_owned();
@@ -11911,6 +12022,101 @@ async fn provider_sign_in_commands_refuse_every_caller_but_the_desktop_window() 
     }
 }
 
+/// Child of the two `grok_bot_reads_*` tests, which start it with fake programs as its whole PATH:
+/// `PB_TEST_GBOT` names the case.
+#[cfg(unix)]
+#[tokio::test]
+async fn grok_bot_reads_child() {
+    use crate::api::{self, Caller};
+    let Ok(case) = std::env::var("PB_TEST_GBOT") else { return };
+    let bin = std::path::PathBuf::from(std::env::var_os("PATH").unwrap());
+    // What the fakes were started with, one line per start; reading clears it.
+    let calls = || {
+        let log = bin.join("calls");
+        let got = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        got.lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let a = node("alpha-gbot-reads");
+    let chans: api::ChanFactory = Arc::new(|_| None);
+    let read = |caller, cmd: &'static str| api::call(&a.state, caller, cmd, json!({}), &chans);
+
+    if case == "installed" {
+        for caller in [Caller::Web, Caller::Socket, Caller::Desktop] {
+            let s = read(caller, "gbot_status").await.unwrap();
+            assert_eq!((&s["source"], &s["version"]), (&json!("path"), &json!("0.12.5")), "{caller:?}: {s}");
+            assert_eq!(read(caller, "gbot_roster").await.unwrap(), json!([]), "{caller:?}");
+            let want = ["gbot --version", "gbot doctor --json", "gbot bots list --json", "gbot groups list --json"];
+            assert_eq!(calls(), want, "{caller:?}");
+        }
+        return;
+    }
+    for caller in [Caller::Web, Caller::Socket] {
+        let s = read(caller, "gbot_status").await.unwrap();
+        assert_eq!(calls(), [""; 0], "{caller:?} status started something");
+        assert_eq!((&s["available"], &s["source"]), (&json!(false), &json!("missing")), "{caller:?}: {s}");
+        let r = read(caller, "gbot_roster").await;
+        assert_eq!(calls(), [""; 0], "{caller:?} roster started something");
+        assert!(r.unwrap_err().0.contains("was not found"), "{caller:?}");
+    }
+    let s = read(Caller::Desktop, "gbot_status").await.unwrap();
+    assert_eq!((&s["available"], &s["source"]), (&json!(true), &json!("npx")), "{s}");
+    assert_eq!(calls(), ["npx -y --package=grok-bot-cli@^0.12 gbot doctor --json"]);
+    read(Caller::Desktop, "gbot_roster").await.unwrap();
+    assert_eq!(
+        calls(),
+        [
+            "npx -y --package=grok-bot-cli@^0.12 gbot bots list --json",
+            "npx -y --package=grok-bot-cli@^0.12 gbot groups list --json",
+        ]
+    );
+}
+
+/// Run `grok_bot_reads_child` with fakes of `programs` as its whole PATH, and an empty HOME.
+#[cfg(unix)]
+fn run_grok_bot_reads(case: &str, programs: &[&str]) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::test_support::TestDir::new("pb", &format!("gbot-reads-{case}"));
+    let (bin, home) = (dir.join("bin"), dir.join("home"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    for name in programs {
+        let file = bin.join(name);
+        let script = r#"#!/bin/sh
+echo "${0##*/} $*" >> "${0%/*}/calls"
+case "$*" in
+    *doctor*) echo '{"gatewayAuthPresent":true}' ;;
+    *--version*) echo 'gbot 0.12.5' ;;
+    *) echo '[]' ;;
+esac
+"#;
+        std::fs::write(&file, script).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let env = [("PB_TEST_GBOT", std::path::Path::new(case)), ("PATH", bin.as_path()), ("HOME", home.as_path())];
+    crate::test_support::run_this_test("mesh_app_tests::grok_bot_reads_child", &env).unwrap();
+}
+
+/// With no `gbot` installed, a browser or the CLI socket is told so and nothing is started; the
+/// desktop window goes through npx, with the package version pinned.
+#[cfg(unix)]
+#[test]
+fn grok_bot_reads_use_npx_only_for_the_desktop_window() {
+    // These two are searched whatever PATH says, so a `gbot` there would be found first.
+    if let Some(real) = ["/usr/local/bin/gbot", "/opt/homebrew/bin/gbot"].iter().find(|p| std::path::Path::new(p).exists()) {
+        eprintln!("skipped: {real} is installed on this computer");
+        return;
+    }
+    run_grok_bot_reads("missing", &["npx"]);
+}
+
+/// An installed `gbot` answers every caller, without npx.
+#[cfg(unix)]
+#[test]
+fn grok_bot_reads_run_an_installed_gbot_for_every_caller() {
+    run_grok_bot_reads("installed", &["gbot", "npx"]);
+}
+
 /// Saving an Anthropic profile provider refuses an unset or unsafe profile, a relative config directory and any
 /// base URL but https://api.anthropic.com (use-time checks repeat them; these are the save-time refusals).
 #[tokio::test]
@@ -12637,6 +12843,77 @@ async fn a_slow_batch_and_a_held_call_are_logged_once_without_names() {
     assert!(private.iter().all(|p| !log.contains(p)), "{log}");
 }
 
+/// Every failed turn is one line in the log, whoever sent the prompt, and nothing an agent or a
+/// provider wrote is on it: no account, address, path, message or token, wherever it was planted.
+#[test]
+fn a_failed_turn_is_one_line_without_any_of_the_errors_text() {
+    use code::acp::{CodeEvent, FailureFacts};
+    let (n, log) = logging_node("log-turn-failed");
+    let cwd = n.dir.to_string_lossy().into_owned();
+    let model = db::new_id();
+    let provider = db::Provider {
+        id: "mock".into(),
+        name: "Mock".into(),
+        kind: db::ProviderKind::OpenaiChat,
+        base_url: "http://127.0.0.1:1/v1".into(),
+        has_key: false,
+        auth_mode: Default::default(),
+        claude_config_dir: None, grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
+    };
+    n.state.db.upsert_provider(&provider, None).unwrap();
+    n.state.db.upsert_model(&db::Model {
+        params_error: None,
+        id: model.clone(),
+        provider_id: "mock".into(),
+        model_id: "m".into(),
+        display_name: "m".into(),
+        vision: false,
+        context_window: None,
+        params: Default::default(),
+    }).unwrap();
+    let native = n.state.db.create_code_session(&cwd, Some(&model), "patchbay", "default").unwrap().id;
+    // An id of the right shape that is no model here.
+    let stray = n.state.db.create_code_session(&cwd, Some(&db::new_id()), "codex", "default").unwrap().id;
+    let other = n.state.db.create_code_session(&cwd, Some("acme-corp:jane"), "codex", "default").unwrap().id;
+    let private = ["Jane Doe", "jane@example.test", "acme-corp", "/Users/jane/notes.txt", "please fix my tax form", "sk-live-PLANTED", "sk_live_planted"];
+    let planted = private.join(" ");
+    let failed = |kind: &str, text: &str, data: Value| {
+        let (kind, facts) = code::acp::tests::failure_of(-32603, text, data, kind);
+        CodeEvent::TurnFailed { prompt_id: planted.clone(), origin: "user".into(), kind, resets_at: None, reset_from_clock: false, facts }
+    };
+    // Patchbay's own agent, also when a planted text sits in a message of a known shape.
+    emit(&n, &native, failed("", &format!("request failed: {planted} (HTTP 400)"), json!({ "openCalls": 2 })));
+    // Another agent's: in the message, in every field of the data, and as the kind itself.
+    let data = json!({ "message": planted, "details": planted, "openCalls": planted, "resetsAt": planted });
+    emit(&n, &other, failed("", &planted, data));
+    emit(&n, &other, failed("sk_live_planted", "x", Value::Null));
+    // A number of the agent's choice, as its error code and as the kind.
+    let (kind, facts) = code::acp::tests::failure_of(1_234_567_890, "x", Value::Null, "");
+    emit(&n, &stray, CodeEvent::TurnFailed { prompt_id: "p".into(), origin: "user".into(), kind, resets_at: None, reset_from_clock: false, facts });
+    emit(&n, &stray, failed("rpc_1234567890", "x", Value::Null));
+    emit(&n, "no-such-session", CodeEvent::TurnFailed {
+        prompt_id: "p".into(), origin: "user".into(), kind: "usage_limit_exceeded".into(), resets_at: None, reset_from_clock: false, facts: FailureFacts::default(),
+    });
+    let lines = lines_with(&log, "turn_failed");
+    let len = format!("request failed: {planted} (HTTP 400)").chars().count();
+    let line = |rest: String| format!(" event=turn_failed src=delivery {rest}");
+    let wanted = [
+        line(format!("session={native} agent=patchbay model={model} kind=rpc_-32603 cause=request_failed text_len={len} code=-32603 http_status=400 open_calls=2")),
+        line(format!("session={other} agent=codex model=none kind=rpc_-32603 cause=other text_len={} code=-32603", planted.chars().count())),
+        line(format!("session={other} agent=codex model=none kind=unlisted cause=other text_len=1 code=-32603")),
+        line(format!("session={stray} agent=codex model=none kind=unlisted cause=other text_len=1")),
+        line(format!("session={stray} agent=codex model=none kind=unlisted cause=other text_len=1 code=-32603")),
+        line("session=no-such-session agent=unknown model=none kind=usage_limit_exceeded cause=none text_len=0".into()),
+    ];
+    assert_eq!(lines.len(), wanted.len(), "{lines:?}");
+    for (got, want) in lines.iter().zip(&wanted) {
+        // The whole line, so a field added later has to be added here too.
+        assert!(got.starts_with("ts=") && got.ends_with(want.as_str()) && got.len() < want.len() + 24, "{got}\nwanted: {want}");
+    }
+    let text = log_text(&log);
+    assert!(private.iter().all(|p| !text.contains(p)), "{text}");
+}
+
 fn provider_limit_failure(until: Option<i64>) -> code::acp::CodeEvent {
     code::acp::CodeEvent::TurnFailed {
         prompt_id: db::new_id(),
@@ -12644,6 +12921,7 @@ fn provider_limit_failure(until: Option<i64>) -> code::acp::CodeEvent {
         kind: "usage_limit_exceeded".into(),
         resets_at: until.map(|t| t as u64),
         reset_from_clock: false,
+        facts: Default::default(),
     }
 }
 

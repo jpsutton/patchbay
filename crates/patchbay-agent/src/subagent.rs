@@ -16,7 +16,6 @@ use tokio_util::sync::CancellationToken;
 use crate::prompt;
 use crate::prompts::Prompts;
 use crate::session::Session;
-use crate::store::Entry;
 use crate::tools::Registry;
 use crate::turn;
 
@@ -375,12 +374,6 @@ pub fn notes_part(notes: &[Note], p: Prompts) -> Option<Part> {
     Some(Part::Text(prompt::reminder(&p.msg("notes_intro", &[("body", &body.join("\n\n"))]))))
 }
 
-/// Add a message to a subagent's history and to its transcript on disk.
-pub async fn record(child: &Session, m: Message) {
-    child.store.append(&Entry::Msg { m: m.clone() });
-    child.state.lock().await.messages.push(m);
-}
-
 /// Run the agent until it answers without asking for tools; returns its report. Messages left in
 /// its inbox (and the one that started this run, already in its history) are read as it goes.
 pub async fn run(parent: &Arc<Session>, agent: &Arc<SubAgent>, cancel: &CancellationToken) -> Result<String, String> {
@@ -397,7 +390,7 @@ pub async fn run(parent: &Arc<Session>, agent: &Arc<SubAgent>, cancel: &Cancella
                 Role::User,
                 inbox.into_iter().map(|m| Part::Text(parent.prompts().msg("inbox", &[("text", &m)]))).collect(),
             );
-            record(child, msg).await;
+            child.record(msg).await;
         }
         let (model_id, messages) = {
             let st = child.state.lock().await;
@@ -437,12 +430,12 @@ pub async fn run(parent: &Arc<Session>, agent: &Arc<SubAgent>, cancel: &Cancella
         let calls: Vec<_> = response.message.tool_calls().cloned().collect();
         let cut_off = turn::cut_off_call(&calls, &response.stop);
         let text = response.message.text();
-        record(child, response.message).await;
+        child.record(response.message).await;
         if calls.is_empty() {
             // Cut off by the output token limit: ask for the rest, a few times at most.
             if cut && cut_offs <= turn::MAX_CUT_OFF_CONTINUES {
                 let note = prompt::reminder(&parent.prompts().msg("cut_off_reply", &[]));
-                record(child, Message::with_parts(Role::User, vec![Part::Text(note)])).await;
+                child.record(Message::with_parts(Role::User, vec![Part::Text(note)])).await;
                 continue;
             }
             // A message that arrived while it was answering gets an answer too.
@@ -457,7 +450,7 @@ pub async fn run(parent: &Arc<Session>, agent: &Arc<SubAgent>, cancel: &Cancella
         live.set(format!("running {}", calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")));
         let results = turn::execute(child, &agent.registry, calls, cut_off, cancel, "↳ ").await;
         live.touch();
-        record(child, Message::with_parts(Role::User, results.into_iter().map(Part::ToolResult).collect())).await;
+        child.record(Message::with_parts(Role::User, results.into_iter().map(Part::ToolResult).collect())).await;
         if cancel.is_cancelled() {
             return Err("stopped".into());
         }
