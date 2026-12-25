@@ -13,7 +13,7 @@ use patchbay_llm::{Message, Part, Request, Role, SystemBlock};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::prompt;
+use crate::{compact, prompt};
 use crate::prompts::Prompts;
 use crate::session::Session;
 use crate::tools::Registry;
@@ -405,6 +405,7 @@ pub async fn run(parent: &Arc<Session>, agent: &Arc<SubAgent>, cancel: &Cancella
     let mut cut_offs = 0;
     // The text it wrote beside its tool calls: what it reports if the step limit stops it.
     let mut progress: Vec<String> = Vec::new();
+    let mut retried_too_large = false;
     for _ in 0..parent.host.settings().limits.subagent_max_steps.max(1) {
         let inbox: Vec<String> = std::mem::take(&mut *agent.inbox.lock().unwrap());
         if !inbox.is_empty() {
@@ -415,7 +416,11 @@ pub async fn run(parent: &Arc<Session>, agent: &Arc<SubAgent>, cancel: &Cancella
             child.record(msg).await;
         }
         let (model_id, messages) = {
-            let st = child.state.lock().await;
+            let budget = parent.host.settings().limits.image_budget_bytes;
+            let mut st = child.state.lock().await;
+            if budget > 0 {
+                compact::evict_old_images(&mut st.messages, budget);
+            }
             (st.model_id.clone(), st.messages.clone())
         };
         let mc = parent.model_client(&model_id).await?;
@@ -432,7 +437,25 @@ pub async fn run(parent: &Arc<Session>, agent: &Arc<SubAgent>, cancel: &Cancella
         turn::use_native_search(parent.host.as_ref(), &model_id, &agent.registry, &mut request);
         live.step();
         live.set("waiting for the model");
-        let response = match client.complete(&request, cancel, |_| live.touch()).await {
+        let mut result = client.complete(&request, cancel, |_| live.touch()).await;
+        if !retried_too_large && matches!(&result, Err(e) if !e.cancelled && e.is_request_too_large()) {
+            let dropped_media = {
+                let mut st = child.state.lock().await;
+                let trimmed = compact::drop_media(std::mem::take(&mut request.messages));
+                if trimmed != st.messages {
+                    st.messages = compact::strip_reasoning(trimmed);
+                    request.messages = st.messages.clone();
+                    true
+                } else {
+                    false
+                }
+            };
+            if dropped_media {
+                retried_too_large = true;
+                result = client.complete(&request, cancel, |_| live.touch()).await;
+            }
+        }
+        let response = match result {
             Ok(r) => r,
             Err(e) if e.cancelled => return Err("stopped".into()),
             Err(e) => return Err(format!("the subagent failed: {e}")),

@@ -73,15 +73,15 @@ fn drop_reasoning(messages: &mut [Message]) {
     }
 }
 
-/// The kept tail of an overflow compaction: it now follows a new summary.
-fn strip_reasoning(mut messages: Vec<Message>) -> Vec<Message> {
+/// Drop reasoning bound to the old prefix and remove messages left empty.
+pub(crate) fn strip_reasoning(mut messages: Vec<Message>) -> Vec<Message> {
     drop_reasoning(&mut messages);
     messages.retain(|m| !m.parts.is_empty());
     messages
 }
 
 /// The messages with inline images and documents (also inside tool results) replaced by a note.
-fn drop_media(mut messages: Vec<Message>) -> Vec<Message> {
+pub(crate) fn drop_media(mut messages: Vec<Message>) -> Vec<Message> {
     fn note(p: &mut Part) {
         match p {
             Part::Image { .. } => *p = Part::Text("[image omitted: request too large]".into()),
