@@ -657,7 +657,7 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
             (st.model_id.clone(), st.mode)
         };
         let settings = session.host.settings();
-        let mc = session.model_client(&model_id).await.map_err(patchbay_llm::Error::new)?;
+        let mut mc = session.model_client(&model_id).await.map_err(patchbay_llm::Error::new)?;
         // Checked at the top so every way of going on (tool results, a cut-off reply, a Stop hook)
         // counts. The cap follows the model in use: a plan-guarded one has none unless set.
         let cap = settings.limits.steps(mc.plan_guarded);
@@ -682,6 +682,8 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
                 }
                 Err(e) => session.text_chunk("agent_thought_chunk", &format!("Could not compact the conversation: {e}\n")),
             }
+            // A compaction can take minutes, long enough for the login token in `mc` to run out.
+            mc = session.model_client(&model_id).await.map_err(patchbay_llm::Error::new)?;
         }
         let mut messages = {
             let mut st = session.state.lock().await;
@@ -2317,6 +2319,77 @@ mod tests {
             assert!(body.contains("\"tool_use\"") && body.contains("\"tool_result\""), "{body}");
         }
         assert!(bodies[1].contains("sig-new"), "a second eviction would have dropped it: {}", bodies[1]);
+    }
+
+    /// The login token can run out while a compaction runs, so the request after it asks for the
+    /// token again instead of using the one the compaction started with.
+    #[tokio::test]
+    async fn the_request_after_a_compaction_uses_a_fresh_token() {
+        struct RotatingKeyHost {
+            base_url: String,
+            handed_out: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl crate::host::Host for RotatingKeyHost {
+            fn models(&self) -> Vec<crate::host::ModelInfo> {
+                vec![crate::host::ModelInfo { id: "mock-model".into(), name: "Mock".into(), effort: None }]
+            }
+            fn settings(&self) -> crate::host::Settings {
+                Default::default()
+            }
+            async fn model_client(&self, _: &str) -> Result<crate::host::ModelClient, String> {
+                let n = self.handed_out.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let mut cfg = patchbay_llm::Config::new(patchbay_llm::WireFormat::ChatCompletions, &self.base_url, "mock-model");
+                cfg.key = Some(format!("token-{n}"));
+                cfg.max_retries = 0;
+                Ok(crate::host::ModelClient { client: patchbay_llm::Client::new(cfg), system_prefix: Vec::new(), context_window: Some(100_000), auto_compact_percent: None, auto_compact_cap: None, plan_guarded: false, chatgpt: None, on_unauthorized: None })
+            }
+            fn data_dir(&self) -> std::path::PathBuf {
+                std::env::temp_dir()
+            }
+        }
+
+        // The compaction works in the first round and fails in the second; both can take long.
+        for compaction_works in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let log = seen.clone();
+            let server = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let (headers, _) = read_http_request(&mut sock).await;
+                    let auth = headers.lines().find(|l| l.to_ascii_lowercase().starts_with("authorization:")).unwrap_or("").to_string();
+                    let first = {
+                        let mut log = log.lock().unwrap();
+                        log.push(auth);
+                        log.len() == 1
+                    };
+                    if first && !compaction_works {
+                        write_http_response(&mut sock, 500, "text/plain", "").await;
+                    } else {
+                        write_sse_response(&mut sock, "text from the model").await;
+                    }
+                }
+            });
+            let (a, b) = tokio::io::duplex(1 << 16);
+            let (peer, _incoming) = crate::rpc::connect(a, b);
+            let cwd = crate::test_dir::TestDir::new("compact-token");
+            let host = Arc::new(RotatingKeyHost { base_url: format!("http://127.0.0.1:{port}/v1"), handed_out: Default::default() });
+            let session = Session::new("compact-token".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
+            {
+                let mut st = session.state.lock().await;
+                st.messages = vec![Message::user("old"), Message::assistant("older reply")];
+                st.context_tokens = 99_000;
+            }
+            let prompt = json!([{"type": "text", "text": "current prompt"}]);
+            run_turn(session, &prompt, CancellationToken::new()).await.unwrap();
+            server.abort();
+
+            let seen = seen.lock().unwrap().clone();
+            let tokens: Vec<&str> = seen.iter().filter_map(|l| l.rsplit(' ').next()).collect();
+            assert_eq!(tokens.len(), 2, "one compaction and one turn request: {tokens:?}");
+            assert_ne!(tokens[0], tokens[1], "compaction_works={compaction_works}: the turn reused the compaction's token");
+        }
     }
 
     /// Serve one scripted reply per request: `Some(status)` a bare error, `None` a summary stream.
