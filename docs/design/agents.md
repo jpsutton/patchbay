@@ -75,6 +75,12 @@ addresses one session by id. The MCP child uses a short-lived request to a loopb
 by the Patchbay process. A per-session random token and the source session id accompany that
 request; Patchbay checks that the source session is hosted on the sending member.
 
+Each list row also includes `usageLimit` for local and remote sessions, including stopped agents.
+It is null when no current limit is known. A known limit includes `until` (Unix milliseconds) and
+`untilLocal` (ISO 8601 with the caller's local UTC offset). Both times are null when the host
+reports a limit without a reset time. The desktop and phone show the reset in the viewer's local
+time and give waiting questions and approvals priority.
+
 The host routes a message to the target session's current host through the mesh. The receiving
 host starts an idle agent and sends the message as an attributed prompt. A busy agent takes it like a
 user's mid-turn message: steered into the running turn when the agent supports steering, else

@@ -954,14 +954,22 @@ pub(crate) fn live_map(
     let mut live = state.mesh.live();
     // Sessions hosted here: the agent manager knows better than the events seen so far.
     let me = state.mesh.node_id().to_owned();
-    let agents = state.live.lock().unwrap();
+    let prefs = crate::prefs::load(&state.db);
+    let now = crate::code::plan_limits::now();
     for s in sessions.iter().filter(|s| s.host_node.as_deref().is_none_or(|h| h == me)) {
+        let limit = crate::session_limit(state, &prefs, s, now);
         let running = state.code.is_running(&s.id);
         let l = live.entry(s.id.clone()).or_insert_with(Live::default);
         if !running {
             *l = Live { status: "exited".into(), last: l.last, ..Live::default() };
+        }
+        l.limited = limit.is_some();
+        l.limited_until = limit.and_then(crate::code::session_limit::SessionLimit::until_ms);
+        l.limit_reason = limit.map(|l| l.reason);
+        if !running {
             continue;
         }
+        let agents = state.live.lock().unwrap();
         if l.status.is_empty() || l.status == "exited" {
             l.status = "ready".into();
         }

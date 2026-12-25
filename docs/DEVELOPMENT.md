@@ -73,6 +73,9 @@ PATCHBAY_LIVE_PROMPT=opencode,claude-code cargo test --lib agents_live -- --igno
 
 To try the UI alone in a browser, run `pnpm dev` and open http://localhost:1420. Outside Tauri, a dev-only in-memory fake backend (`src/dev/fakeBackend.ts`) stands in for Rust. Add `?mesh=1` to the URL to start as a member of a fake four-computer mesh, with a pending join request, sessions running on other computers (one of them offline) and a chat reply streaming in from another computer.
 
+Add `?limits=1` to preview reported usage limits in the desktop session list. For the phone list,
+run `pnpm dev:remote` and open `http://localhost:1424/remote.html?limits=1`.
+
 The mesh's end-to-end tests run real nodes over WebSocket on localhost: `cargo test --lib mesh`.
 
 ### Narrow-pane layout check

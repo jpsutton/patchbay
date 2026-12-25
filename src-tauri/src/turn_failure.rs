@@ -437,7 +437,7 @@ mod tests {
     }
 
     fn failed(id: &str, kind: &str, resets_at: Option<u64>) -> CodeEvent {
-        CodeEvent::TurnFailed { prompt_id: id.into(), origin: ORIGIN.into(), kind: kind.into(), resets_at }
+        CodeEvent::TurnFailed { prompt_id: id.into(), origin: ORIGIN.into(), kind: kind.into(), resets_at, reset_from_clock: false }
     }
 
     fn done(reason: &str) -> CodeEvent {
