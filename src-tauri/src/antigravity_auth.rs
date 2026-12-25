@@ -37,10 +37,8 @@ impl std::fmt::Debug for AntigravityAuth {
             .field("access_token", &"[REDACTED]")
             .field("refresh_token", &self.refresh_token.as_ref().map(|_| "[REDACTED]"))
             .field("access_expires_at", &self.access_expires_at)
-            .field("account_id", &self.account_id)
-            .field("email", &self.email)
             .field("client_version", &self.client_version)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
