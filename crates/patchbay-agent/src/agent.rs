@@ -125,19 +125,26 @@ pub async fn serve(
     let sessions: Vec<_> = agent.sessions.lock().unwrap().values().cloned().collect();
     let mut first_stop_error = None;
     for s in sessions {
-        if let Some(t) = s.cancel.lock().unwrap().as_ref() {
-            t.cancel();
-        }
-        s.abort_turn();
-        if let Err(error) = s.shells.kill_all().await {
+        if let Err(error) = end_session(&s).await {
             if first_stop_error.is_none() { first_stop_error = Some(error); }
         }
-        s.agents.stop_background();
     }
     handlers.abort_all();
     while handlers.join_next().await.is_some() {}
     if let Some(error) = first_stop_error { return Err(error); }
     Ok(())
+}
+
+/// Stop whatever still runs in a session whose client is gone.
+pub(crate) async fn end_session(s: &Session) -> anyhow::Result<()> {
+    if let Some(t) = s.cancel.lock().unwrap().as_ref() {
+        t.cancel();
+    }
+    s.abort_turn();
+    let stopped = s.shells.kill_all().await;
+    s.agents.stop_background();
+    s.agents.close_status(&s.agents_status_path());
+    stopped
 }
 
 fn param_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, RpcError> {

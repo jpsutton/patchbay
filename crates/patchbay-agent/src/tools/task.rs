@@ -607,7 +607,18 @@ mod tests {
             while agent.run.lock().unwrap().is_none() {
                 tokio::task::yield_now().await;
             }
-            parent.agents.stop_background();
+            let status_path = parent.agents_status_path();
+            let on_disk = || serde_json::from_str::<Value>(&std::fs::read_to_string(&status_path).unwrap()).unwrap()["agents"][0].clone();
+            assert_eq!(on_disk()["status"], "running");
+            assert!(on_disk()["worktree"].is_object());
+            crate::agent::end_session(&parent).await.unwrap();
+            // The status update that comes every 15 seconds may still find the session.
+            parent.publish_agents();
+            assert_eq!(on_disk()["status"], "stopped");
+            assert!(on_disk()["worktree"].is_null(), "{}", on_disk());
+            // From here on the file belongs to whoever loads the session next.
+            std::fs::write(&status_path, "next").unwrap();
+            parent.publish_agents();
             let weak = Arc::downgrade(&parent);
             drop((parent, agent));
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -626,6 +637,7 @@ mod tests {
             })
             .await
             .expect("the untouched worktree must still be removed");
+            assert_eq!(std::fs::read_to_string(&status_path).unwrap(), "next", "an ended session must leave the file alone");
         });
     }
 }
