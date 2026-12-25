@@ -3,9 +3,9 @@ import { listen } from "@tauri-apps/api/event";
 /**
  * A red bar across the top while the backend is unreachable: patchbayd for a browser tab
  * (lib/webBackend.ts), or for the desktop app attached to it (src-tauri/src/daemon_link.rs).
- * Returns a function that removes it.
+ * `action` adds a button. Returns a function that removes the bar.
  */
-export function showConnectionBanner(text: string): () => void {
+export function showConnectionBanner(text: string, action?: { label: string; run: () => void }): () => void {
   const bar = document.createElement("div");
   bar.textContent = text;
   bar.setAttribute("role", "status");
@@ -19,6 +19,22 @@ export function showConnectionBanner(text: string): () => void {
     background: "#b42318",
     color: "#fff",
   });
+  if (action) {
+    const button = document.createElement("button");
+    button.textContent = action.label;
+    Object.assign(button.style, {
+      marginLeft: "12px",
+      minHeight: "28px",
+      padding: "2px 12px",
+      font: "inherit",
+      background: "transparent",
+      color: "inherit",
+      border: "1px solid currentColor",
+      borderRadius: "6px",
+    });
+    button.addEventListener("click", action.run);
+    bar.appendChild(button);
+  }
   document.body.appendChild(bar);
   return () => bar.remove();
 }
