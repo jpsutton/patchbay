@@ -374,12 +374,14 @@ fn due_continues(state: &AppState, prefs: &prefs::Preferences, guard: Guard, now
             s.archived_at.is_none()
                 && hosted_here(state, s)
                 && !state.code.is_busy(&id)
-                && !state.code.is_moving(&id)
                 && (matches!(guard, Guard::Plan) || on_cursor_session(state, &id))
         }) else {
             changed |= sessions.cancel_resume(&id);
             continue;
         };
+        if state.code.is_moving(&id) {
+            continue;
+        }
         // Another of its windows may still hold, or the reset moved.
         match limited_at_reset(state, prefs, &s, now) {
             None => due.push(s),
@@ -468,6 +470,16 @@ pub(crate) fn reset_tick(state: &AppState, now: i64) -> Vec<tokio::task::JoinHan
                 Start::Continue(guard, s) => {
                     if let Err(e) = continue_session(&state, guard, &s, now).await {
                         tracing::warn!("usage limit: resuming {}: {e:#}", s.id);
+                        if let Ok(Some(current)) = state.db.get_code_session(&s.id)
+                            && current.archived_at.is_none()
+                            && hosted_here(&state, &current)
+                        {
+                            crate::emit_notice(
+                                &state,
+                                &s.id,
+                                "The usage limit has reset, but Patchbay could not continue this session. Send a message to continue.".into(),
+                            );
+                        }
                     }
                 }
             }
