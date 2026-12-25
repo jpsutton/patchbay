@@ -36,6 +36,7 @@ const TOOL_LIST_MODELS: &str = "list_agent_models";
 const TOOL_LIST_QUEUED: &str = "list_queued_agent_messages";
 const TOOL_ACCEPT_QUEUED: &str = "accept_queued_agent_message";
 const TOOL_CREATE: &str = "create_agent_session";
+const TOOL_RENAME: &str = "rename_agent_session";
 const TOOL_ARCHIVE: &str = "archive_agent_session";
 const TOOL_UNARCHIVE: &str = "unarchive_agent_session";
 /// Share an artifact the agent generated inside its session folder (pb-20261105-18).
@@ -575,6 +576,7 @@ pub(crate) const UNATTENDED_ACTIONS: &[&str] = &["list", "list_models"];
 fn unattended_what(action: &str) -> &'static str {
     match action {
         "create" => "creating a session",
+        "rename" => "renaming the session",
         "archive" | "unarchive" => "archiving sessions",
         "share" => "sharing files",
         "send" | "send_file" => "messaging",
@@ -667,6 +669,12 @@ async fn handle_bridge(
                     purpose,
                 )
                 .await
+            }
+            // Always the caller: the arguments carry a title and no id.
+            "rename" => {
+                let args = request.arguments.as_ref().ok_or_else(|| anyhow!("arguments are required"))?;
+                let title = args["title"].as_str().ok_or_else(|| anyhow!("title is required"))?;
+                crate::rename_agent_session(&state, &request.source_session_id, title)
             }
             "archive" => {
                 let args = request.arguments.as_ref().ok_or_else(|| anyhow!("arguments are required"))?;
@@ -1073,6 +1081,18 @@ fn tools_list_for(can_steer: bool) -> Value {
         }
     }));
     tools.push(json!({
+        "name": TOOL_RENAME,
+        "description": "Give your own Patchbay Code session a new title. Use it when the user asks, or when the title no longer describes the work; not after every turn. Refused when the title was set by a person or by whatever started the session (a role, a schedule, another agent). Patchbay may still replace your title with a later automatic one.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": { "type": "string", "description": "The new title: a few words that say what is being worked on. Cut after 80 characters." }
+            },
+            "required": ["title"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
         "name": TOOL_ARCHIVE,
         "description": "Archive Patchbay Code sessions to clear them off the list. Dry run by default: pass dry_run=false to act. Each id gets its own result: archived, would_archive, or skipped with a reason. Skipped: unknown ids, yourself, pinned sessions, sessions mid-turn or waiting on an answer, sessions on another computer, and ones already archived. Archiving stops the session's agent. Undo with unarchive_agent_session.",
         "inputSchema": {
@@ -1386,6 +1406,7 @@ pub(crate) async fn call_tool(
         ),
         t if crate::teams::is_tool(t) => (t, None, None, None),
         TOOL_CREATE => ("create", None, None, None),
+        TOOL_RENAME => ("rename", None, None, None),
         TOOL_ARCHIVE => ("archive", None, None, None),
         TOOL_UNARCHIVE => ("unarchive", None, None, None),
         TOOL_SHARE => ("share", None, None, None),
@@ -1416,7 +1437,7 @@ pub(crate) async fn call_tool(
         "targetSessionId": target_session_id,
         "message": message,
         "messageId": message_id,
-        "arguments": (matches!(name, TOOL_CREATE | TOOL_ARCHIVE | TOOL_UNARCHIVE | TOOL_SHARE | TOOL_SEND_FILE) || crate::teams::is_tool(name)).then(|| params["arguments"].clone()),
+        "arguments": (matches!(name, TOOL_CREATE | TOOL_RENAME | TOOL_ARCHIVE | TOOL_UNARCHIVE | TOOL_SHARE | TOOL_SEND_FILE) || crate::teams::is_tool(name)).then(|| params["arguments"].clone()),
     });
     write.write_all(request.to_string().as_bytes()).await?;
     write.write_all(b"\n").await?;
@@ -1990,6 +2011,7 @@ time.sleep(3600)
         ("list_models", true),
         ("send", false),
         ("create", false),
+        ("rename", false),
         ("archive", false),
         ("unarchive", false),
         ("share", false),
@@ -2061,6 +2083,19 @@ time.sleep(3600)
             for k in ["cwd", "prompt", "title", "agent", "model", "purpose"] {
                 assert!(tool["inputSchema"]["properties"][k].is_object(), "{k}");
             }
+        }
+    }
+
+    /// The tool names no session: it can only ever be the caller's own.
+    #[test]
+    fn tools_list_offers_rename_agent_session_with_a_title_only() {
+        for can_steer in [true, false] {
+            let list = tools_list_for(can_steer);
+            let tool = list["tools"].as_array().unwrap().iter().find(|t| t["name"] == TOOL_RENAME).expect("rename tool listed");
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["required"], json!(["title"]));
+            assert_eq!(schema["properties"].as_object().unwrap().keys().collect::<Vec<_>>(), ["title"]);
+            assert_eq!(schema["additionalProperties"], false);
         }
     }
 
