@@ -217,6 +217,18 @@ pub(crate) fn claim_expired(db: &Db, now_ms: i64) -> Result<Vec<Held>> {
     claim_where(db, "expires_at <= ?1", &now_ms)
 }
 
+/// The message `id` on its way to `target`, if there is one.
+pub(crate) fn on_its_way(db: &Db, id: &str, target: &str) -> Result<Option<Held>> {
+    Ok(db.with_conn(|c| {
+        c.query_row(
+            &format!("SELECT {COLUMNS} FROM held_messages WHERE id = ?1 AND target_session_id = ?2 AND state = 'delivering'"),
+            [id, target],
+            read,
+        )
+        .optional()
+    })?)
+}
+
 /// Put a taken message back. `failed` counts against it; returns its failed releases so far.
 pub(crate) fn put_back(db: &Db, id: &str, failed: bool) -> Result<i64> {
     Ok(db.with_conn(|c| {

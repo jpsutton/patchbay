@@ -532,6 +532,76 @@ async fn cancelling_on_an_older_host_says_to_update_it() {
     assert!(e.contains("older Patchbay") && e.contains("update it"), "{e}");
 }
 
+/// A running agent for `id` that queues every prompt, as one does whose turn began just before. Returns the
+/// ids it was asked, in order.
+fn queueing(n: &Node, id: &str) -> Arc<Mutex<Vec<String>>> {
+    use code::acp::{AgentCmd, Delivery, QueuedAgentMessage};
+    let mut rx = n.state.code.attach_test_agent(id);
+    let all = Arc::new(Mutex::new(Vec::new()));
+    let seen = all.clone();
+    tokio::spawn(async move {
+        let mut queue: Vec<code::acp::UserMessage> = Vec::new();
+        while let Some(cmd) = rx.recv().await {
+            match cmd {
+                AgentCmd::Prompt { msg, reply, .. } => {
+                    seen.lock().unwrap().push(msg.id.clone());
+                    queue.push(msg);
+                    let _ = reply.unwrap().send(Ok(Delivery::Queued));
+                }
+                AgentCmd::Unqueue { prompt_id, reply } => {
+                    let before = queue.len();
+                    queue.retain(|m| m.id != prompt_id);
+                    let _ = reply.unwrap().send(queue.len() < before);
+                }
+                AgentCmd::DrainQueuedAgent { reply } => {
+                    let gone = queue.drain(..).map(|m| QueuedAgentMessage { message_id: m.id, preview: m.text, origin: m.origin });
+                    let _ = reply.send(gone.collect());
+                }
+                AgentCmd::Shutdown => break,
+                _ => {}
+            }
+        }
+    });
+    all
+}
+
+/// A released message that had to queue, and that the user then takes out of the queue, is over: here, or
+/// asked by another computer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_message_the_user_removes_from_the_queue_does_not_come_back() {
+    let n = node("held-unqueued");
+    let prompts = stand_ins(&n.state);
+    for remote in [false, true] {
+        let (source, other, target) = (session(&n, "codex"), session(&n, "codex"), session(&n, "opencode"));
+        limit(&n, &target, now() + 3600);
+        let first = held(&n, &source, &target, "first").await;
+        let second = held(&n, &other, &target, "second").await;
+        lift(&n, &target);
+        let queued = queueing(&n, &target);
+        settle(&n.state).await;
+        assert_eq!((queued.lock().unwrap().clone(), state_of(&n, &first)), (vec![first.clone()], "delivering".into()));
+        if remote {
+            let rpc = MeshRpc { state: n.state.clone() };
+            let p = json!({ "id": target, "promptId": first });
+            mesh::RpcHandler::call(&rpc, "node-b".into(), "code.unqueue".into(), p).await.unwrap();
+        } else {
+            assert!(code_unqueue(&n.state, target.clone(), first.clone()).await.is_ok());
+        }
+        assert_eq!(row(&n.state, &first).map(|r| (r.0, r.1)), Some(("dropped".into(), String::new())), "remote: {remote}");
+        let told = asked(&prompts, &source);
+        assert_eq!(told.len(), 1, "told once: {told:?}");
+        assert!(told[0].1.contains(&first) && told[0].1.contains("removed by the user"), "{told:?}");
+        // The next one is not blocked by it, and a restart does not bring it back.
+        settle(&n.state).await;
+        assert_eq!(*queued.lock().unwrap(), [first.clone(), second.clone()]);
+        crate::held::accepted(&n.state.db, &second, &target).unwrap();
+        crate::held::recover(&n.state.db).unwrap();
+        settle(&n.state).await;
+        assert_eq!(*queued.lock().unwrap(), [first, second]);
+        assert!(asked(&prompts, &other).is_empty() && asked(&prompts, &source).len() == 1);
+    }
+}
+
 /// However the session goes, its senders are told once, in one notice each, and nothing wakes it later.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archive_delete_and_move_tell_each_sender_once() {

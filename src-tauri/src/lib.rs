@@ -4746,9 +4746,25 @@ async fn code_unqueue(state: &AppState, id: String, prompt_id: String) -> CmdRes
     let removed_peer = rx.await.unwrap_or(false);
     if removed_peer {
         // A user removal counts as a drop: the sender gets "removed by the user", never silence.
-        notice_dropped_queued(state, &id, "removed by the user").await;
+        removed_by_user(state, &id, &prompt_id).await;
     }
     Ok(())
+}
+
+/// After the user took peer message `prompt_id` out of the queue. If it was a held one, its row ends here:
+/// it is no longer in the queue that is drained next, and a row left on its way is delivered after a restart.
+async fn removed_by_user(state: &AppState, id: &str, prompt_id: &str) {
+    const REASON: &str = "removed by the user";
+    match held::on_its_way(&state.db, prompt_id, id) {
+        Ok(Some(m)) => {
+            let origin = format!("agent:{}:{}", m.source_node, m.source);
+            let removed = code::acp::QueuedAgentMessage { message_id: m.id, preview: m.body, origin };
+            tell_senders_of_dropped(state, id, vec![removed], REASON).await;
+        }
+        Ok(None) => {}
+        Err(e) => tracing::error!("held message {prompt_id} could not be read: {e:#}"),
+    }
+    notice_dropped_queued(state, id, REASON).await;
 }
 
 /// Whether a `code.attach` answer shows a running agent on a host that can cancel a turn to send
@@ -5753,9 +5769,9 @@ impl mesh::RpcHandler for MeshRpc {
                 {
                     let id = id()?;
                     let (tx, rx) = tokio::sync::oneshot::channel();
-                    state.code.send(&id, AgentCmd::Unqueue { prompt_id, reply: Some(tx) })?;
+                    state.code.send(&id, AgentCmd::Unqueue { prompt_id: prompt_id.clone(), reply: Some(tx) })?;
                     if rx.await.unwrap_or(false) {
-                        notice_dropped_queued(state, &id, "removed by the user").await;
+                        removed_by_user(state, &id, &prompt_id).await;
                     }
                     Ok(Value::Null)
                 }
