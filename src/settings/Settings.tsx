@@ -16,6 +16,23 @@ type Selection =
   | { kind: "model"; id: string }
   | { kind: "new" };
 
+/**
+ * Run `go`, which leaves the open page (another selection, or closing Settings). Unsaved edits on the page
+ * ask before they are thrown away.
+ */
+async function leave(go: () => void) {
+  if (useStore.getState().settingsDirty) {
+    const { ok } = await useStore.getState().askConfirm({
+      title: "Discard unsaved changes?",
+      body: "Your changes on this page have not been saved.",
+      confirmLabel: "Discard",
+      danger: true,
+    });
+    if (!ok) return;
+  }
+  go();
+}
+
 export function Settings() {
   const providers = useStore((s) => s.providers);
   const models = useStore((s) => s.models);
@@ -36,18 +53,26 @@ export function Settings() {
     return { kind: "section", id: "general" };
   });
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  // Choosing the page that is already open changes nothing, so it cannot lose an edit and does not ask.
+  const select = (next: Selection) => {
+    const id = (s: Selection) => (s.kind === "new" ? null : s.id);
+    if (next.kind === sel.kind && id(next) === id(sel)) return;
+    void leave(() => setSel(next));
+  };
+  const close = () => leave(() => setSettingsOpen(false));
   // A link from inside Settings (a page that points at another) asks for a section while open.
   const wantedSection = useStore((s) => s.settingsSection);
   useEffect(() => {
     const wanted = PREF_SECTIONS.find((x) => x.id === wantedSection);
     if (!wanted) return;
-    setSel({ kind: "section", id: wanted.id });
     useStore.setState({ settingsSection: null });
+    void leave(() => setSel({ kind: "section", id: wanted.id }));
   }, [wantedSection]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !useStore.getState().confirm && !useStore.getState().settingsDirty) setSettingsOpen(false);
+      // A confirm that is already open takes this key itself.
+      if (e.key === "Escape" && !useStore.getState().confirm) void leave(() => setSettingsOpen(false));
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -90,7 +115,7 @@ export function Settings() {
   return (
     <div
       className="fixed inset-0 z-40 flex items-center justify-center bg-black/55 p-2 backdrop-blur-[2px] sm:p-6"
-      onClick={() => setSettingsOpen(false)}
+      onClick={close}
     >
       <div
         className="flex h-[min(720px,96vh)] w-[min(1000px,98vw)] flex-col overflow-hidden sm:flex-row rounded-2xl border border-border bg-bg shadow-float"
@@ -107,7 +132,7 @@ export function Settings() {
                   className={`mx-2 flex w-[calc(100%-1rem)] items-center rounded-md px-3 py-1.5 text-left text-xs ${
                     sel.kind === "section" && sel.id === x.id ? "bg-panel-2 text-fg" : "text-fg/85 hover:bg-panel-2/60"
                   }`}
-                  onClick={() => setSel({ kind: "section", id: x.id })}
+                  onClick={() => select({ kind: "section", id: x.id })}
                 >
                   {x.label}
                 </button>
@@ -118,7 +143,7 @@ export function Settings() {
                       className={`mx-2 flex w-[calc(100%-1rem)] items-center rounded-md py-1 pl-7 pr-2 text-left text-xs ${
                         sel.kind === "agent" && sel.id === id ? "bg-panel-2 text-fg" : "text-fg/85 hover:bg-panel-2/60"
                       }`}
-                      onClick={() => setSel({ kind: "agent", id })}
+                      onClick={() => select({ kind: "agent", id })}
                     >
                       {AGENT_LABELS[id]}
                     </button>
@@ -147,7 +172,7 @@ export function Settings() {
                     </button>
                     <button
                       className="flex min-w-0 flex-1 flex-col py-1.5 text-left"
-                      onClick={() => setSel({ kind: "provider", id: p.id })}
+                      onClick={() => select({ kind: "provider", id: p.id })}
                     >
                       <span className="truncate text-xs font-medium text-fg">{p.name}</span>
                       <span className="truncate text-[11px] text-muted">
@@ -165,7 +190,7 @@ export function Settings() {
                           className={`mx-2 flex w-[calc(100%-1rem)] items-center gap-2 rounded-md py-1 pl-7 pr-2 text-left text-xs ${
                             mActive ? "bg-panel-2 text-fg" : "text-fg/85 hover:bg-panel-2/60"
                           }`}
-                          onClick={() => setSel({ kind: "model", id: m.id })}
+                          onClick={() => select({ kind: "model", id: m.id })}
                           title={m.modelId}
                         >
                           <span className="min-w-0 flex-1 truncate">{m.displayName}</span>
@@ -179,7 +204,7 @@ export function Settings() {
                   {open && ms.length === 0 && (
                     <button
                       className="mx-2 w-[calc(100%-1rem)] py-1 pl-7 text-left text-[12px] text-muted hover:text-fg"
-                      onClick={() => setSel({ kind: "provider", id: p.id })}
+                      onClick={() => select({ kind: "provider", id: p.id })}
                     >
                       No models — add some
                     </button>
@@ -192,7 +217,7 @@ export function Settings() {
             className={`m-3 rounded-md border border-dashed border-border px-3 py-1.5 text-xs hover:border-accent ${
               sel.kind === "new" ? "border-accent text-accent-ink" : "text-muted"
             }`}
-            onClick={() => setSel({ kind: "new" })}
+            onClick={() => select({ kind: "new" })}
           >
             + Add provider
           </button>
@@ -223,7 +248,7 @@ export function Settings() {
               )}
               <button
                 className="text-lg leading-none text-muted hover:text-fg"
-                onClick={() => setSettingsOpen(false)}
+                onClick={close}
                 aria-label="Close"
               >
                 ×
@@ -233,7 +258,7 @@ export function Settings() {
           <div className="flex-1 overflow-y-auto px-5 pt-4">
             {sel.kind === "section" && sel.id === "agents" ? (
               <div className="pb-4">
-                <AgentsPage list={agentList} onOpen={(id) => setSel({ kind: "agent", id })} />
+                <AgentsPage list={agentList} onOpen={(id) => select({ kind: "agent", id })} />
               </div>
             ) : sel.kind === "section" && sel.id === "agent-prompt" ? (
               <AgentPromptPage />
@@ -259,7 +284,7 @@ export function Settings() {
                     await refreshCatalog();
                     setSel({ kind: "provider", id: p.id });
                   }}
-                  onOpenModel={(id) => setSel({ kind: "model", id })}
+                  onOpenModel={(id) => select({ kind: "model", id })}
                 />
               </div>
             )}

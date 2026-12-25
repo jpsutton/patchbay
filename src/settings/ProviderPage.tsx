@@ -6,10 +6,11 @@ import {
   type ChatGptStatus,
   type DiscoveredModel,
   type Provider,
+  type ProviderExtraNames,
   type ProviderKind,
   type ProviderSignIn,
 } from "../lib/ipc";
-import { canSaveExtras, extraEntries, type ExtraRow, type ExtrasLoad } from "../lib/providerExtras";
+import { canSaveExtras, extraEntries, extrasDirty, type ExtraRow, type ExtrasLoad } from "../lib/providerExtras";
 import { openExternal } from "../lib/external";
 import { useStore } from "../lib/store";
 import { TerminalPane } from "../terminal/TerminalPane";
@@ -74,6 +75,14 @@ export function Field({
       {hint && <span className="text-[12px] text-muted/80">{hint}</span>}
     </label>
   );
+}
+
+/** Tell the page whether an editor has unsaved edits, and that it has none once the editor goes away. */
+function useReportDirty(dirty: boolean, onDirty?: (dirty: boolean) => void) {
+  useEffect(() => {
+    onDirty?.(dirty);
+    return () => onDirty?.(false);
+  }, [dirty, onDirty]);
 }
 
 /** Sign-in, status, sign-out and the plan's scope for a ChatGPT subscription provider. */
@@ -168,7 +177,16 @@ function ChatGptLoginSection({ provider, onSaved }: { provider: Provider | null;
   );
 }
 
-function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSaved: (p: Provider) => void }) {
+function ProviderEditor({
+  provider,
+  onSaved,
+  onDirty,
+}: {
+  provider: Provider | null;
+  onSaved: (p: Provider) => void;
+  /** Whether the form differs from what is stored. */
+  onDirty?: (dirty: boolean) => void;
+}) {
   const [name, setName] = useState(provider?.name ?? "");
   const [kind, setKind] = useState<ProviderKind>(provider?.kind ?? "openai_chat");
   const [baseUrl, setBaseUrl] = useState(provider?.baseUrl ?? "");
@@ -180,6 +198,8 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
   const [anthropicDir, setAnthropicDir] = useState(provider?.anthropicConfigDir ?? "");
   const [anthropicProfile, setAnthropicProfile] = useState(provider?.anthropicProfile ?? "");
   const [busy, setBusy] = useState(false);
+  // The stored provider the form shows (null: a new provider), which is what an edit differs from.
+  const [saved, setSaved] = useState(provider);
   const setToast = useStore((s) => s.setToast);
   const useClaudeLogin = kind === "anthropic" && authMode === "claude_login";
   const useGrokLogin = kind === "openai_responses" && authMode === "grok_login";
@@ -191,18 +211,45 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
   const savedSignIn =
     provider && provider.authMode === authMode && (useClaudeLogin || useAnthropicProfile) ? provider : null;
 
-  useEffect(() => {
-    setName(provider?.name ?? "");
-    setKind(provider?.kind ?? "openai_chat");
-    setBaseUrl(provider?.baseUrl ?? "");
-    setAuthMode(provider?.authMode ?? "api_key");
-    setClaudeDir(provider?.claudeConfigDir ?? "");
-    setGrokHome(provider?.grokHome ?? "");
-    setGeminiHome(provider?.geminiHome ?? "");
-    setAnthropicDir(provider?.anthropicConfigDir ?? "");
-    setAnthropicProfile(provider?.anthropicProfile ?? "");
+  /** Show a stored provider in the form (null: the empty form for a new one). */
+  const fill = (p: Provider | null) => {
+    setName(p?.name ?? "");
+    setKind(p?.kind ?? "openai_chat");
+    setBaseUrl(p?.baseUrl ?? "");
+    setAuthMode(p?.authMode ?? "api_key");
+    setClaudeDir(p?.claudeConfigDir ?? "");
+    setGrokHome(p?.grokHome ?? "");
+    setGeminiHome(p?.geminiHome ?? "");
+    setAnthropicDir(p?.anthropicConfigDir ?? "");
+    setAnthropicProfile(p?.anthropicProfile ?? "");
     setKey("");
+  };
+
+  useEffect(() => {
+    fill(provider);
+    setSaved(provider);
   }, [provider?.id]);
+
+  /** A save that worked: the backend trims what it stores, so the form shows that and reads as saved. */
+  const showSaved = (p: Provider) => {
+    fill(p);
+    setSaved(p);
+    onSaved(p);
+  };
+
+  // Any field that differs from the stored provider, or a typed key.
+  const dirty =
+    key !== "" ||
+    name !== (saved?.name ?? "") ||
+    kind !== (saved?.kind ?? "openai_chat") ||
+    baseUrl !== (saved?.baseUrl ?? "") ||
+    authMode !== (saved?.authMode ?? "api_key") ||
+    claudeDir !== (saved?.claudeConfigDir ?? "") ||
+    grokHome !== (saved?.grokHome ?? "") ||
+    geminiHome !== (saved?.geminiHome ?? "") ||
+    anthropicDir !== (saved?.anthropicConfigDir ?? "") ||
+    anthropicProfile !== (saved?.anthropicProfile ?? "");
+  useReportDirty(dirty, onDirty);
 
   return (
     <div className="flex flex-col gap-3">
@@ -453,7 +500,7 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
           />
         </label>
       )}
-      <div className="flex gap-2">
+      <div className="flex items-center gap-2">
         <button
           className="rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-accent-fg disabled:opacity-50"
           disabled={busy || !name.trim() || !baseUrl.trim() || (useAnthropicProfile && !anthropicProfile.trim())}
@@ -473,8 +520,7 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
                 anthropicProfile: useAnthropicProfile ? anthropicProfile : undefined,
                 apiKey: useLogin ? "" : key ? key : undefined,
               });
-              setKey("");
-              onSaved(p);
+              showSaved(p);
             } catch (e) {
               setToast(errorText(e));
             } finally {
@@ -482,7 +528,7 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
             }
           }}
         >
-          {provider ? "Save" : "Add provider"}
+          {provider ? "Save provider" : "Add provider"}
         </button>
         {provider?.hasKey && !useLogin && (
           <button
@@ -496,12 +542,13 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
                 authMode: "api_key",
                 apiKey: "",
               });
-              onSaved(p);
+              showSaved(p);
             }}
           >
             Remove key
           </button>
         )}
+        {dirty && <span className="text-xs text-muted">Unsaved changes</span>}
       </div>
     </div>
   );
@@ -654,19 +701,22 @@ function ExtraList({
   );
 }
 
-function ProviderExtras({ provider }: { provider: Provider }) {
+function ProviderExtras({ provider, onDirty }: { provider: Provider; onDirty?: (dirty: boolean) => void }) {
   const [headers, setHeaders] = useState<ExtraRow[]>([]);
   const [query, setQuery] = useState<ExtraRow[]>([]);
+  // The stored names as last loaded; the rows are compared with them.
+  const [names, setNames] = useState<ProviderExtraNames>({ headers: [], query: [] });
   const [load, setLoad] = useState<ExtrasLoad>("loading");
   const [busy, setBusy] = useState(false);
   const setToast = useStore((s) => s.setToast);
   // The provider this editor shows now; a save that finishes after a switch must not touch the new one.
   const current = useRef(provider.id);
   current.current = provider.id;
-  const show = (n: { headers: string[]; query: string[] }) => {
+  const show = (n: ProviderExtraNames) => {
     const row = (name: string): ExtraRow => ({ name, value: "", stored: true });
     setHeaders(n.headers.map(row));
     setQuery(n.query.map(row));
+    setNames(n);
     setLoad("loaded");
   };
   useEffect(() => {
@@ -687,6 +737,8 @@ function ProviderExtras({ provider }: { provider: Provider }) {
       live = false;
     };
   }, [provider.id]);
+  const dirty = extrasDirty(load, names.headers, headers) || extrasDirty(load, names.query, query);
+  useReportDirty(dirty, onDirty);
   return (
     <div className="flex flex-col gap-3">
       <div className="text-sm font-medium">Extra headers and query parameters</div>
@@ -712,7 +764,7 @@ function ProviderExtras({ provider }: { provider: Provider }) {
       <p className="text-xs text-muted">
         A row with a blank value keeps its stored value. Removing every row and saving clears them all.
       </p>
-      <div>
+      <div className="flex items-center gap-2">
         <button
           className="rounded-md border border-border px-3 py-1.5 text-xs hover:border-accent disabled:opacity-50"
           disabled={!canSaveExtras(load, busy)}
@@ -720,10 +772,10 @@ function ProviderExtras({ provider }: { provider: Provider }) {
             const id = provider.id;
             setBusy(true);
             try {
-              const names = await api.setProviderExtras(id, extraEntries(headers), extraEntries(query));
+              const stored = await api.setProviderExtras(id, extraEntries(headers), extraEntries(query));
               if (current.current !== id) return;
-              show(names);
-              setToast("Extras saved");
+              show(stored);
+              setToast("Headers and parameters saved");
             } catch (e) {
               if (current.current === id) setToast(errorText(e));
             } finally {
@@ -731,8 +783,9 @@ function ProviderExtras({ provider }: { provider: Provider }) {
             }
           }}
         >
-          Save extras
+          Save headers and parameters
         </button>
+        {dirty && <span className="text-xs text-muted">Unsaved changes</span>}
       </div>
       <p className="text-xs text-muted">
         Values are stored in the OS keychain only, never in the database, and are not synced to other devices.
@@ -848,10 +901,21 @@ export function ProviderPage({
   onSaved: (p: Provider) => void;
   onOpenModel: (modelRef: string) => void;
 }) {
+  // Each editor reports its own unsaved edits; either one makes the page dirty for leaving it.
+  const [unsavedDetails, setUnsavedDetails] = useState(false);
+  const [unsavedExtras, setUnsavedExtras] = useState(false);
+  const dirty = unsavedDetails || unsavedExtras;
+  useEffect(() => {
+    useStore.getState().setSettingsDirty(dirty);
+    return () => {
+      useStore.getState().setSettingsDirty(false);
+    };
+  }, [dirty]);
+
   return (
     <div className="flex max-w-xl flex-col gap-6">
-      <ProviderEditor provider={provider} onSaved={onSaved} />
-      {provider && <ProviderExtras provider={provider} />}
+      <ProviderEditor provider={provider} onSaved={onSaved} onDirty={setUnsavedDetails} />
+      {provider && <ProviderExtras provider={provider} onDirty={setUnsavedExtras} />}
       {provider && <AddModels provider={provider} onAdded={onOpenModel} />}
       <p className="text-xs text-muted">
         Keys are stored in the OS keychain when available. Chat and Patchbay's coding agent call the
