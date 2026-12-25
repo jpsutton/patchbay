@@ -1441,8 +1441,9 @@ async fn update_code_session(
 }
 
 async fn delete_code_session(state: &AppState, id: String) -> CmdResult<()> {
-    stop_with_notices(state, &id, "the session was deleted").await;
-    usage_reset::drop_waiting(state, &id, "the session was deleted").await;
+    let deadline = std::time::Instant::now() + NOTICE_BUDGET;
+    stop_with_notices(state, &id, "the session was deleted", Some(deadline)).await;
+    usage_reset::drop_waiting(state, &id, "the session was deleted", deadline).await;
     state.code.titles.forget(&id);
     state.code.clear_turn_end(&id);
     // Must match the id `TerminalPane` opens with.
@@ -1464,12 +1465,21 @@ pub(crate) async fn archive_code_session(state: &AppState, id: &str, archived: b
 /// [`archive_code_session`] for a phone (`caller`): the stop passed on to the session's host names the
 /// phone and the scope the gateway attested, so the host re-checks it like any other forwarded call (R1).
 pub(crate) async fn archive_code_session_for(state: &AppState, id: &str, archived: bool, caller: Option<&str>) -> anyhow::Result<()> {
-    archive_code_session_guarded(state, id, archived, caller, None).await
+    archive_code_session_guarded(state, id, archived, caller, None, NOTICE_BUDGET).await
 }
 
 /// [`archive_code_session_for`]; with `agent_caller` (the `archive_agent_session` tool) the archive refusal is checked
-/// again after the queued-message notices, the last await before the stop, so a turn that began meanwhile is not stopped.
-async fn archive_code_session_guarded(state: &AppState, id: &str, archived: bool, caller: Option<&str>, agent_caller: Option<&str>) -> anyhow::Result<()> {
+/// again after the queued-message notices, the last await before the stop, so a turn that began meanwhile is not stopped
+/// and a refused archive keeps the held messages. `notice_budget`: how long all the notices together may take.
+async fn archive_code_session_guarded(
+    state: &AppState,
+    id: &str,
+    archived: bool,
+    caller: Option<&str>,
+    agent_caller: Option<&str>,
+    notice_budget: std::time::Duration,
+) -> anyhow::Result<()> {
+    let mut stopped_here = false;
     if archived {
         match remote_host(state, id).map_err(|e| anyhow::anyhow!(e.0))? {
             Some(host) if state.mesh.connected(&host) => {
@@ -1482,14 +1492,18 @@ async fn archive_code_session_guarded(state: &AppState, id: &str, archived: bool
             }
             Some(_) => {}
             None => {
-                notice_dropped_queued(state, id, "the session was archived").await;
-                usage_reset::drop_waiting(state, id, "the session was archived").await;
+                let deadline = std::time::Instant::now() + notice_budget;
+                notice_dropped_queued(state, id, "the session was archived", Some(deadline)).await;
                 if let Some(c) = agent_caller
                     && let Some(why) = archive_refusal(state, c, id, true)?
                 {
                     anyhow::bail!("not archived: {why}");
                 }
+                let waiting = usage_reset::take_waiting(state, id);
                 stop_now(state, id);
+                stopped_here = true;
+                // Before the session is marked: another computer refuses a notice from an archived one.
+                usage_reset::drop_claimed(state, waiting, "the session was archived", Some(deadline)).await;
             }
         }
     }
@@ -1505,6 +1519,10 @@ async fn archive_code_session_guarded(state: &AppState, id: &str, archived: bool
         }
     }
     state.db.set_code_session_archived(id, archived)?;
+    if stopped_here {
+        // A message that came during the notices may have started the agent again.
+        stop_now(state, id);
+    }
     state.session_status.notify_changed();
     Ok(())
 }
@@ -3359,7 +3377,7 @@ async fn code_stop(state: &AppState, id: String) -> CmdResult<()> {
         state.mesh.rpc(&host, "code.stop", serde_json::json!({ "id": id })).await?;
         return Ok(());
     }
-    stop_with_notices(state, &id, "the session was stopped").await;
+    stop_with_notices(state, &id, "the session was stopped", None).await;
     Ok(())
 }
 
@@ -3663,7 +3681,7 @@ pub(crate) async fn archive_agent_sessions(state: &AppState, caller: &str, args:
                     }
                     return Err(e);
                 }
-                match archive_code_session_guarded(state, id, archive, None, archive.then_some(caller)).await {
+                match archive_code_session_guarded(state, id, archive, None, archive.then_some(caller), NOTICE_BUDGET).await {
                     Ok(()) => {
                         tracing::info!("agent session {caller} {done} session {id}");
                         changed = true;
@@ -4487,6 +4505,27 @@ async fn resume_apply(state: &AppState, checked: Vec<String>) -> CmdResult<Vec<s
 /// condition 3: Quit now stays immediate apart from the notice sends, WITH a timeout).
 const QUIT_NOTICE_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long an archive, a delete or a move may spend telling senders. Well under the minute another
+/// computer waits for an answer (`mesh::node::RPC_TIMEOUT`).
+const NOTICE_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Opens the error of a notice that was given up at its deadline.
+pub(crate) const NOTICE_LATE: &str = "no time left to tell the sender";
+
+/// Send a notice, but not past `deadline`.
+async fn send_by(
+    deadline: Option<std::time::Instant>,
+    send: impl std::future::Future<Output = anyhow::Result<serde_json::Value>>,
+) -> anyhow::Result<serde_json::Value> {
+    let Some(deadline) = deadline else { return send.await };
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    // Not even begun without time: `timeout` polls once, which could start an agent.
+    if left.is_zero() {
+        anyhow::bail!(NOTICE_LATE);
+    }
+    tokio::time::timeout(left, send).await.unwrap_or_else(|_| Err(anyhow::anyhow!(NOTICE_LATE)))
+}
+
 /// The bounded tell-then-finish order (advisor conditions 1+3): every sender of `drained`
 /// is told — a hang is cut at `deadline` — and ONLY THEN does `finish` run. Production's
 /// finish exits the app, whose Exit handler runs stop_all, whose snapshot therefore
@@ -4536,9 +4575,9 @@ pub(crate) async fn tell_queued_senders_then<F: FnOnce()>(state: &AppState, fini
 /// (pb-20261107-30). Best-effort: a sender that is gone, or a send that fails, is simply
 /// skipped; the notice carries the messageId and the reason so the sender can correlate.
 /// Runs on the host that owns the queue (the loop only exists there).
-async fn notice_dropped_queued(state: &AppState, target_id: &str, reason: &str) {
+async fn notice_dropped_queued(state: &AppState, target_id: &str, reason: &str, deadline: Option<std::time::Instant>) {
     let dropped = take_queued(state, target_id, reason).await;
-    tell_senders_of_dropped(state, target_id, dropped, reason).await;
+    tell_senders_of_dropped_by(state, target_id, dropped, reason, deadline).await;
 }
 
 /// Take the peer messages out of a session's queue, for `tell_senders_of_dropped`. An agent loop that
@@ -4560,11 +4599,17 @@ async fn take_queued(state: &AppState, target_id: &str, reason: &str) -> Vec<cod
 }
 
 /// The send half of a drop notice: one correlated message per sender, best-effort.
-async fn tell_senders_of_dropped(
+async fn tell_senders_of_dropped(state: &AppState, target_id: &str, dropped: Vec<code::acp::QueuedAgentMessage>, reason: &str) {
+    tell_senders_of_dropped_by(state, target_id, dropped, reason, None).await;
+}
+
+/// `tell_senders_of_dropped`; past the `deadline` nobody more is told, and held messages still end.
+async fn tell_senders_of_dropped_by(
     state: &AppState,
     target_id: &str,
     dropped: Vec<code::acp::QueuedAgentMessage>,
     reason: &str,
+    deadline: Option<std::time::Instant>,
 ) {
     let target_title = state
         .db
@@ -4595,7 +4640,7 @@ async fn tell_senders_of_dropped(
             turn_failure::Admit::Send => {}
             turn_failure::Admit::Silent => continue,
             turn_failure::Admit::Suppress { remaining_secs } => {
-                send_suppression_line(state, target_id, &target_title, session, remaining_secs).await;
+                send_suppression_line(state, target_id, &target_title, session, remaining_secs, deadline).await;
                 continue;
             }
         }
@@ -4605,7 +4650,7 @@ async fn tell_senders_of_dropped(
         );
         // from_node is THIS node (the queue's host runs the notice); the target may be remote.
         // By now the session may be archived, deleted or moved: its senders are told all the same.
-        let sent = send_agent_message_as(state, state.mesh.node_id(), target_id, session, &text, Some(&target_title)).await;
+        let sent = send_by(deadline, send_agent_message_as(state, state.mesh.node_id(), target_id, session, &text, Some(&target_title))).await;
         mark_notice_sent(&state.turn_notices, &sent);
         note_notice_failure(state, session, target_id, sent);
     }
@@ -4680,7 +4725,7 @@ async fn notify_turn_failure(state: &AppState, ended: turn_failure::TurnEnded) {
             turn_failure::Admit::Send => {}
             turn_failure::Admit::Silent => continue,
             turn_failure::Admit::Suppress { remaining_secs } => {
-                send_suppression_line(state, target_id, &title, sender_session, remaining_secs).await;
+                send_suppression_line(state, target_id, &title, sender_session, remaining_secs, None).await;
                 continue;
             }
         }
@@ -4696,10 +4741,17 @@ async fn notify_turn_failure(state: &AppState, ended: turn_failure::TurnEnded) {
 
 /// The one line a sender gets when notices from `target_id` to it pass the cap (turn-failure and
 /// drop notices share one budget per pair).
-async fn send_suppression_line(state: &AppState, target_id: &str, title: &str, sender_session: &str, remaining_secs: u64) {
+async fn send_suppression_line(
+    state: &AppState,
+    target_id: &str,
+    title: &str,
+    sender_session: &str,
+    remaining_secs: u64,
+    deadline: Option<std::time::Instant>,
+) {
     let notice = turn_failure::suppressed_json(target_id, title, remaining_secs);
     let text = format!("{} {notice}", turn_failure::NOTICE_TAG);
-    let sent = send_agent_message(state, state.mesh.node_id(), target_id, sender_session, &text).await;
+    let sent = send_by(deadline, send_agent_message(state, state.mesh.node_id(), target_id, sender_session, &text)).await;
     mark_notice_sent(&state.turn_notices, &sent);
     note_notice_failure(state, sender_session, target_id, sent);
 }
@@ -4723,10 +4775,10 @@ fn now_secs() -> u64 {
 /// Stop a locally-hosted session's agent and tell the senders of its queued peer messages
 /// (pb-20261107-30): taken out first, told after, so a slow sender can't hold up the stop. For a
 /// session hosted elsewhere the queue lives there: its own stop path (`code.stop`) notices instead.
-async fn stop_with_notices(state: &AppState, id: &str, reason: &str) {
+async fn stop_with_notices(state: &AppState, id: &str, reason: &str, deadline: Option<std::time::Instant>) {
     let dropped = take_queued(state, id, reason).await;
     stop_now(state, id);
-    tell_senders_of_dropped(state, id, dropped, reason).await;
+    tell_senders_of_dropped_by(state, id, dropped, reason, deadline).await;
 }
 
 fn stop_now(state: &AppState, id: &str) {
@@ -4764,7 +4816,7 @@ async fn removed_by_user(state: &AppState, id: &str, prompt_id: &str) {
         Ok(None) => {}
         Err(e) => tracing::error!("held message {prompt_id} could not be read: {e:#}"),
     }
-    notice_dropped_queued(state, id, REASON).await;
+    notice_dropped_queued(state, id, REASON, None).await;
 }
 
 /// Whether a `code.attach` answer shows a running agent on a host that can cancel a turn to send
@@ -4985,7 +5037,7 @@ async fn code_set_agent_local(state: &AppState, id: &str, agent: &str, model_ref
         state.db.set_setting(&format!("mesh.handoff.{id}"), &handoff::switch_prompt(Some(&folded), from))?;
         state.db.set_code_transcript(id, &folded)?;
     }
-    stop_with_notices(state, id, "the session switched coding agent").await;
+    stop_with_notices(state, id, "the session switched coding agent", None).await;
     state.db.set_code_session_agent(id, agent)?;
     // Grok runs on Patchbay's models: a session made for another agent may have none yet.
     if session.model_ref.is_none()
@@ -5465,7 +5517,8 @@ async fn package_local(state: &AppState, id: &str, kind: &str, have: Vec<String>
     state.code.set_moving(id, true);
     // Tell the senders of queued peer messages, then let the agent flush its session files
     // before they're copied (pb-20261107-30).
-    notice_dropped_queued(state, id, "the session was moved to another computer").await;
+    let deadline = std::time::Instant::now() + NOTICE_BUDGET;
+    notice_dropped_queued(state, id, "the session was moved to another computer", Some(deadline)).await;
     let code = state.code.clone();
     let sid = id.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -5476,8 +5529,10 @@ async fn package_local(state: &AppState, id: &str, kind: &str, have: Vec<String>
     let res = tokio::task::spawn_blocking(move || handoff::package(&dir, &home, &s, &kind2, &have)).await?;
     match res {
         Ok((out, meta)) => {
-            // Packed, so it goes; the senders are told while the session is still this computer's.
-            usage_reset::drop_waiting(state, id, "the session was moved to another computer").await;
+            // Packed, so it goes; the senders are told while the session is still this computer's. A deadline
+            // of its own: packing may have taken longer than the first one.
+            let deadline = std::time::Instant::now() + NOTICE_BUDGET;
+            usage_reset::drop_waiting(state, id, "the session was moved to another computer", deadline).await;
             let token = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             Ok(serde_json::json!({ "token": token, "meta": meta }))
         }
@@ -5704,9 +5759,12 @@ impl mesh::RpcHandler for MeshRpc {
                 // The stop before an archive also ends the messages held for the session. A phone that may stop
                 // it may archive it too (`gateway::scope_allows`), so the flag gives it nothing.
                 let archiving = p["archiving"] == true;
-                stop_with_notices(state, &id, if archiving { "the session was archived" } else { "the session was stopped" }).await;
+                let deadline = std::time::Instant::now() + NOTICE_BUDGET;
                 if archiving {
-                    usage_reset::drop_waiting(state, &id, "the session was archived").await;
+                    stop_with_notices(state, &id, "the session was archived", Some(deadline)).await;
+                    usage_reset::drop_waiting(state, &id, "the session was archived", deadline).await;
+                } else {
+                    stop_with_notices(state, &id, "the session was stopped", None).await;
                 }
                 Ok(Value::Null)
             }

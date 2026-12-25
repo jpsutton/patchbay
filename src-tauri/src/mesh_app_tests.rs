@@ -6083,7 +6083,7 @@ async fn notice_on_a_session_without_a_loop_is_a_silent_no_op() {
     let proj = n.dir.join("proj");
     repo(&proj);
     let s = n.state.db.create_code_session(&proj.to_string_lossy(), None, "grok", "default").unwrap();
-    crate::notice_dropped_queued(&n.state, &s.id, "the session was deleted").await;
+    crate::notice_dropped_queued(&n.state, &s.id, "the session was deleted", None).await;
     let prompts = n
         .events
         .lock()
@@ -6116,7 +6116,7 @@ async fn stop_does_not_wait_for_a_loop_that_does_not_answer() {
     let mk = || n.state.db.create_code_session(&proj.to_string_lossy(), None, "patchbay", "default").unwrap().id;
     let (sender, target) = (mk(), mk());
     let mut rx = n.state.code.attach_test_agent(&target);
-    tokio::time::timeout(Duration::from_secs(20), crate::stop_with_notices(&n.state, &target, "the session was stopped"))
+    tokio::time::timeout(Duration::from_secs(20), crate::stop_with_notices(&n.state, &target, "the session was stopped", None))
         .await
         .expect("Stop waited for the agent");
     assert!(!n.state.code.is_running(&target));

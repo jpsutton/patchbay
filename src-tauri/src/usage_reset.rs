@@ -165,18 +165,23 @@ pub(crate) async fn cancel_held_message(state: &AppState, source: &str, target: 
     })
 }
 
-/// Drop every message waiting for a session that is about to go, and tell the senders.
-pub(crate) async fn drop_waiting(state: &AppState, target: &str, reason: &str) {
-    match held::claim_for(&state.db, target) {
-        Ok(rows) => drop_claimed(state, rows, reason).await,
-        Err(e) => tracing::error!("messages held for {target} could not be dropped: {e:#}"),
-    }
+/// Take every message waiting for a session that is about to go, for [`drop_claimed`].
+pub(crate) fn take_waiting(state: &AppState, target: &str) -> Vec<Held> {
+    held::claim_for(&state.db, target).unwrap_or_else(|e| {
+        tracing::error!("messages held for {target} could not be dropped: {e:#}");
+        Vec::new()
+    })
+}
+
+/// Drop every message waiting for a session that is about to go, and tell the senders until `deadline`.
+pub(crate) async fn drop_waiting(state: &AppState, target: &str, reason: &str, deadline: std::time::Instant) {
+    drop_claimed(state, take_waiting(state, target), reason, Some(deadline)).await;
 }
 
 /// End messages taken from the table. Each sender is told once, in one notice for all of its own; nobody
 /// is told about a notice of Patchbay's own. Told first, ended after: a crash between the two tells a
-/// sender twice rather than never.
-async fn drop_claimed(state: &AppState, rows: Vec<Held>, reason: &str) {
+/// sender twice rather than never. Past the `deadline` nobody more is told, and the rest still ends.
+pub(crate) async fn drop_claimed(state: &AppState, rows: Vec<Held>, reason: &str, deadline: Option<std::time::Instant>) {
     let mut by_sender: std::collections::BTreeMap<(String, String, String), Vec<Held>> = Default::default();
     for r in rows {
         by_sender.entry((r.target.clone(), r.source_node.clone(), r.source.clone())).or_default().push(r);
@@ -190,7 +195,7 @@ async fn drop_claimed(state: &AppState, rows: Vec<Held>, reason: &str) {
         if !ids.is_empty() {
             let title = state.db.get_code_session(&target).ok().flatten().map_or_else(|| target.clone(), |s| s.title);
             let text = turn_failure::held_dropped_text(&ids, &title, &target, reason);
-            let sent = send_agent_message_as(state, state.mesh.node_id(), &target, &source, &text, Some(&title)).await;
+            let sent = send_by(deadline, send_agent_message_as(state, state.mesh.node_id(), &target, &source, &text, Some(&title))).await;
             mark_notice_sent(&state.turn_notices, &sent);
             note_notice_failure(state, &source, &target, sent);
         }
@@ -266,7 +271,7 @@ pub(crate) async fn release(state: &AppState, id: &str, now: i64) {
                 tracing::error!("held message {id} could not be put back: {e:#}");
             }
         }
-        Err(NotReleased::Drop { reason, tell: true }) => drop_claimed(state, vec![row], reason).await,
+        Err(NotReleased::Drop { reason, tell: true }) => drop_claimed(state, vec![row], reason, None).await,
         Err(NotReleased::Drop { reason, tell: false }) => {
             tracing::warn!("held message {id} dropped: {reason}");
             if let Err(e) = held::dropped(&state.db, id, reason, db::now_ms()) {
@@ -280,7 +285,7 @@ pub(crate) async fn release(state: &AppState, id: &str, now: i64) {
             if attempts < held::MAX_ATTEMPTS {
                 state.held.back_off(id, attempts, now);
             } else if let Ok(Some(row)) = held::claim(&state.db, id) {
-                drop_claimed(state, vec![row], "the session could not be started").await;
+                drop_claimed(state, vec![row], "the session could not be started", None).await;
             }
         }
     }
@@ -401,7 +406,7 @@ pub(crate) fn reset_tick(state: &AppState, now: i64) -> Vec<tokio::task::JoinHan
         Ok(rows) if rows.is_empty() => {}
         Ok(rows) => {
             let state = state.clone();
-            tasks.push(tokio::spawn(async move { drop_claimed(&state, rows, reason).await }));
+            tasks.push(tokio::spawn(async move { drop_claimed(&state, rows, reason, None).await }));
         }
         Err(e) => tracing::error!("held messages could not be read: {e:#}"),
     };

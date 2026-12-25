@@ -168,6 +168,8 @@ pub(crate) fn notice_failure_kind(e: &anyhow::Error) -> &'static str {
     let t = e.to_string();
     if t.starts_with("Not sent.") {
         "plan_limit"
+    } else if t.starts_with(crate::NOTICE_LATE) {
+        "timeout"
     } else if t.contains("agent stopped") {
         "agent_stopped"
     } else if t.contains("is closing") {
@@ -917,6 +919,11 @@ pub(crate) fn remember_delivery(
             message_id: message_id.to_owned(),
         },
     );
+}
+
+/// The message with this id will not arrive after all: the same text sent again is not a retry of it.
+pub(crate) fn forget_delivery(message_id: &str) {
+    recent_deliveries().lock().unwrap().retain(|_, d| d.message_id != message_id);
 }
 
 /// Short note for the MCP tool result so agents do not treat queued/steered as failure.

@@ -636,6 +636,91 @@ async fn archive_delete_and_move_tell_each_sender_once() {
     }
 }
 
+/// An agent's archive that is refused at the last check (here: pinned meanwhile) changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_archive_keeps_the_held_messages() {
+    let n = node("held-archive-refused");
+    let prompts = stand_ins(&n.state);
+    let (source, target, agent) = (session(&n, "codex"), session(&n, "codex"), session(&n, "codex"));
+    limit(&n, &target, now() + 3600);
+    let id = held(&n, &source, &target, "work").await;
+    n.state.db.set_code_session_pinned(&target, true).unwrap();
+    let archive = || archive_code_session_guarded(&n.state, &target, true, None, Some(&agent), NOTICE_BUDGET);
+    let e = archive().await.unwrap_err().to_string();
+    assert!(e.contains("pinned"), "{e}");
+    assert_eq!(row(&n.state, &id).map(|r| (r.0, r.1)), Some(("held".into(), "work".into())));
+    assert!(asked(&prompts, &source).is_empty(), "nobody is told of an archive that did not happen");
+    n.state.db.set_code_session_pinned(&target, false).unwrap();
+    archive().await.unwrap();
+    assert_eq!((state_of(&n, &id), asked(&prompts, &source).len()), ("dropped".into(), 1));
+}
+
+/// The senders' agents take the notice and never answer: the archive goes on at its deadline, and every
+/// message has ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn senders_that_never_answer_do_not_hold_up_an_archive() {
+    let (n, log) = logging_node("held-archive-slow");
+    let (one, two, target) = (session(&n, "codex"), session(&n, "codex"), session(&n, "opencode"));
+    limit(&n, &target, now() + 3600);
+    let ids = [held(&n, &one, &target, "SECRET 1").await, held(&n, &two, &target, "SECRET 2").await];
+    let _silent = [n.state.code.attach_test_agent(&one), n.state.code.attach_test_agent(&two)];
+    let archive = archive_code_session_guarded(&n.state, &target, true, None, None, Duration::from_millis(300));
+    tokio::time::timeout(Duration::from_secs(15), archive).await.expect("the archive waited for a sender").unwrap();
+    assert!(n.state.db.get_code_session(&target).unwrap().unwrap().archived_at.is_some());
+    for id in &ids {
+        assert_eq!(row(&n.state, id).map(|r| (r.0, r.1)), Some(("dropped".into(), String::new())));
+    }
+    let skipped = lines_with(&log, "msg_notice_failed");
+    assert_eq!(skipped.len(), 2, "{skipped:?}");
+    for sender in [&one, &two] {
+        assert!(log_text(&log).contains(sender.as_str()));
+    }
+    assert!(!log_text(&log).contains("SECRET"));
+}
+
+/// While the senders are told, the session is not archived yet, so a message can still start its agent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_started_during_the_archive_notices_is_stopped_too() {
+    use code::acp::{AgentCmd, Delivery};
+    let n = node("held-archive-started");
+    let (source, target) = (session(&n, "codex"), session(&n, "opencode"));
+    limit(&n, &target, now() + 3600);
+    held(&n, &source, &target, "work").await;
+    let mut rx = n.state.code.attach_test_agent(&source);
+    let (state, id) = (n.state.clone(), target.clone());
+    let started = tokio::spawn(async move {
+        while let Some(cmd) = rx.recv().await {
+            if let AgentCmd::Prompt { reply, .. } = cmd {
+                let agent = state.code.attach_test_agent(&id);
+                assert!(state.code.is_running(&id));
+                let _ = reply.unwrap().send(Ok(Delivery::Sent));
+                return Some(agent);
+            }
+        }
+        None
+    });
+    archive_code_session(&n.state, &target, true).await.unwrap();
+    let _agent = started.await.unwrap().expect("the sender was told");
+    assert!(!n.state.code.is_running(&target));
+}
+
+/// A direct message whose turn hit the limit is remembered as delivered. Once it is withdrawn or dropped,
+/// the same text sent again is a new message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_same_text_can_be_sent_again_after_a_cancel_or_a_drop() {
+    let g = guarded("held-resend", false, false).await;
+    assert_eq!(state_of(&g.n, &g.id), "held");
+    let again = send(&g.n, &g.source, &g.target, "SECRET do it").await.unwrap();
+    assert_eq!((&again["delivery"], again["messageId"].as_str()), (&json!("duplicate"), Some(g.id.as_str())), "it waits");
+    usage_reset::cancel_held_message(&g.n.state, &g.source, &g.target, &g.id).await.unwrap();
+    let second = held(&g.n, &g.source, &g.target, "SECRET do it").await;
+    assert_ne!(second, g.id);
+    // As after a delivery that ended on the limit again.
+    agent_messaging::remember_delivery(&g.source, &g.target, "SECRET do it", &second);
+    usage_reset::drop_waiting(&g.n.state, &g.target, "dropped", std::time::Instant::now() + NOTICE_BUDGET).await;
+    assert_ne!(held(&g.n, &g.source, &g.target, "SECRET do it").await, second);
+}
+
 /// A stop keeps the messages. The stop before an archive ends them, also from another computer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stop_keeps_the_messages_and_a_remote_archive_ends_them() {

@@ -144,16 +144,20 @@ pub(crate) fn hold(db: &Db, m: &New, reset_ms: i64, now_ms: i64) -> Result<Hold>
 }
 
 /// Hold a delivered message whose turn ended on a limit again, under the same id. A message held before
-/// keeps its place and its expiry.
+/// keeps its place and its expiry. An id is only a prompt id, which a client may choose: a row for another
+/// session or from another sender is left alone.
 pub(crate) fn hold_again(db: &Db, m: &New, reset_ms: i64, now_ms: i64) -> Result<Hold> {
     db.with_conn(|c| {
         let tx = c.transaction()?;
-        let before: Option<(String, i64, i64)> = tx
-            .query_row("SELECT state, reholds, expires_at FROM held_messages WHERE id = ?1", [m.id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
+        let before: Option<(String, i64, i64, bool)> = tx
+            .query_row(
+                "SELECT state, reholds, expires_at, target_session_id = ?2 AND source_node = ?3 AND source_session_id = ?4
+                 FROM held_messages WHERE id = ?1",
+                [m.id, m.target, m.source_node, m.source],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
             .optional()?;
-        if before.as_ref().is_some_and(|(state, reholds, expires)| state != "delivered" || *reholds >= MAX_REHOLDS || reset_ms >= *expires) {
+        if before.as_ref().is_some_and(|(state, reholds, expires, same)| !same || state != "delivered" || *reholds >= MAX_REHOLDS || reset_ms >= *expires) {
             return Ok(Hold::Spent);
         }
         if let Some(no) = refused(&tx, m)? {
@@ -162,8 +166,8 @@ pub(crate) fn hold_again(db: &Db, m: &New, reset_ms: i64, now_ms: i64) -> Result
         if before.is_some() {
             tx.execute(
                 "UPDATE held_messages SET state = 'held', body = ?2, attempts = 0, reholds = reholds + 1, reason = NULL, ended_at = NULL
-                 WHERE id = ?1",
-                [m.id, m.body],
+                 WHERE id = ?1 AND target_session_id = ?3 AND source_node = ?4 AND source_session_id = ?5",
+                [m.id, m.body, m.target, m.source_node, m.source],
             )?;
         } else {
             insert(&tx, m, reset_ms, now_ms, 1)?;
@@ -267,21 +271,25 @@ pub(crate) fn accepted(db: &Db, id: &str, target: &str) -> Result<()> {
     Ok(())
 }
 
-/// End a taken message without delivering it.
+/// End a taken message without delivering it. The same text sent again is then a new message.
 pub(crate) fn dropped(db: &Db, id: &str, reason: &str, now_ms: i64) -> Result<()> {
-    db.with_conn(|c| {
+    let ended = db.with_conn(|c| {
         c.execute(
             "UPDATE held_messages SET state = 'dropped', body = '', notice_title = NULL, reason = ?2, ended_at = ?3
              WHERE id = ?1 AND state = 'delivering'",
             params![id, reason, now_ms],
         )
     })?;
+    if ended > 0 {
+        crate::agent_messaging::forget_delivery(id);
+    }
     Ok(())
 }
 
-/// Cancel a message still waiting. `node` is the computer that asked, as the mesh knows it.
+/// Cancel a message still waiting. `node` is the computer that asked, as the mesh knows it. The same text
+/// sent again is then a new message.
 pub(crate) fn cancel(db: &Db, id: &str, target: &str, node: &str, source: &str, now_ms: i64) -> Result<Cancel> {
-    Ok(db.with_conn(|c| {
+    let answer = db.with_conn(|c| {
         let tx = c.transaction()?;
         let state: Option<String> = tx
             .query_row(
@@ -305,7 +313,11 @@ pub(crate) fn cancel(db: &Db, id: &str, target: &str, node: &str, source: &str, 
         };
         tx.commit()?;
         Ok::<_, rusqlite::Error>(answer)
-    })?)
+    })?;
+    if answer == Cancel::Cancelled {
+        crate::agent_messaging::forget_delivery(id);
+    }
+    Ok(answer)
 }
 
 /// At startup nothing is on its way: what a crash left half done waits again.
@@ -473,6 +485,23 @@ mod tests {
         hold(&db, &msg("n", "s", "go"), HOUR, 0).unwrap();
         deliver("n");
         assert_eq!(hold_again(&db, &msg("n", "s", "go"), HOUR + EXPIRES_AFTER_MS, 1).unwrap(), Hold::Spent);
+    }
+
+    #[test]
+    fn a_message_is_held_again_only_for_its_own_session_and_sender() {
+        let (_dir, db) = db("again-other");
+        hold(&db, &msg("m", "s", "go"), HOUR, 0).unwrap();
+        claim(&db, "m").unwrap().unwrap();
+        assert!(delivered(&db, "m", "tgt", "agent:node-a:s").unwrap());
+        for other in [
+            New { target: "other", ..msg("m", "s", "x") },
+            New { source_node: "node-b", ..msg("m", "s", "x") },
+            msg("m", "other", "x"),
+        ] {
+            assert_eq!(hold_again(&db, &other, HOUR, 1).unwrap(), Hold::Spent);
+            assert_eq!((row(&db, "m").0.as_str(), row(&db, "m").1.as_str()), ("delivered", ""));
+        }
+        assert_eq!(hold_again(&db, &msg("m", "s", "go"), HOUR, 1).unwrap(), Hold::Held);
     }
 
     #[test]
