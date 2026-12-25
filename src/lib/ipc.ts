@@ -650,7 +650,10 @@ export interface BrowserAccessStatus {
   devices: { id: string; name: string; createdAt: number; lastSeen: number }[];
   pairing: {
     code: string;
-    url: string | null;
+    /** The chosen address, one of `urls` when the pairing started: the device opens it and types the code. */
+    address: string;
+    /** `address` with the pairing secret: what the QR code holds. */
+    url: string;
     /** The QR code, as an SVG data URI. */
     qr: string | null;
     expiresAt: number;
@@ -1892,7 +1895,8 @@ export const api = {
   scheduledRunNow: (id: string, digest: string) => invoke<string>("scheduled_run_now", { id, digest }),
   scheduledTakeOver: (runId: string) => invoke<string | null>("scheduled_take_over", { runId }),
   browserAccessSet: (cfg: { enabled?: boolean; listen?: string }) => invoke<BrowserAccessStatus>("browser_access_set", cfg),
-  browserPairStart: () => invoke<BrowserAccessStatus>("browser_pair_start"),
+  /** `url`: the address to pair on, one of the status's `urls`. */
+  browserPairStart: (url: string) => invoke<BrowserAccessStatus>("browser_pair_start", { url }),
   browserPairCancel: () => invoke<BrowserAccessStatus>("browser_pair_cancel"),
   browserPairFinish: (name: string) => invoke<BrowserAccessStatus>("browser_pair_finish", { name }),
   browserDeviceRemove: (id: string) => invoke<BrowserAccessStatus>("browser_device_remove", { id }),

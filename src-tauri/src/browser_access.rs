@@ -14,7 +14,7 @@
 //! Lifetime is this process: no helper outlives the app, and every listener task dies with it.
 
 use std::collections::BTreeSet;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -28,7 +28,7 @@ use tokio::sync::{Notify, broadcast};
 use crate::AppState;
 use crate::ipc::server::Events;
 use crate::ipc::token_matches;
-use crate::net_bind::{BindRetry, Binder, is_public};
+use crate::net_bind::{BindRetry, Binder, is_public, local_ips};
 
 pub const ENABLED_KEY: &str = "browserAccess.enabled";
 pub const LISTEN_KEY: &str = "browserAccess.listen";
@@ -78,6 +78,8 @@ struct Pairing {
     expires: SystemTime,
     tries: u32,
     claim: Option<Claim>,
+    /// The bound address the user chose for this pairing: the QR and the typed address both use it.
+    base: SocketAddr,
 }
 
 #[derive(Default)]
@@ -107,6 +109,8 @@ pub struct PairingView {
     pub expires_at: u64,
     /// The browser that scanned or typed it (its user agent), waiting to be named.
     pub claimed_ua: Option<String>,
+    /// The bound address the QR and the typed instructions name.
+    pub base: SocketAddr,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -247,7 +251,14 @@ impl Devices {
         self.epoch.load(Ordering::SeqCst)
     }
 
+    /// A pairing on loopback, for tests that don't care about the address.
+    #[cfg(test)]
     pub fn start_pairing(&self) -> PairingView {
+        self.start_pairing_on(SocketAddr::from(([127, 0, 0, 1], 4420)))
+    }
+
+    /// Open a pairing for browsers that reach this computer at `base`, one of the bound addresses.
+    pub fn start_pairing_on(&self, base: SocketAddr) -> PairingView {
         let pick = |n: usize| -> String {
             (0..n).map(|_| CODE_ALPHABET[rand::random::<usize>() % CODE_ALPHABET.len()] as char).collect()
         };
@@ -257,6 +268,7 @@ impl Devices {
             expires: SystemTime::now() + PAIR_TTL,
             tries: 0,
             claim: None,
+            base,
         };
         let view = view_of(&p);
         lock(&self.inner).pairing = Some(p);
@@ -265,6 +277,15 @@ impl Devices {
 
     pub fn cancel_pairing(&self) {
         lock(&self.inner).pairing = None;
+    }
+
+    /// End a pairing no browser has claimed yet when its address is not in `addrs` any more: its
+    /// QR and address lead nowhere, and it must not move to an address the user did not choose.
+    fn drop_unreachable_pairing(&self, addrs: &[SocketAddr]) {
+        let mut g = lock(&self.inner);
+        if g.pairing.as_ref().is_some_and(|p| p.claim.is_none() && !addrs.contains(&p.base)) {
+            g.pairing = None;
+        }
     }
 
     /// The open pairing, if it hasn't expired.
@@ -354,6 +375,7 @@ fn view_of(p: &Pairing) -> PairingView {
         secret: p.secret.clone(),
         expires_at: p.expires.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
         claimed_ua: p.claim.as_ref().filter(|c| c.issued.is_none()).map(|c| c.ua.clone()),
+        base: p.base,
     }
 }
 
@@ -454,15 +476,15 @@ impl Hub {
     pub fn status_json(&self, state: &AppState) -> Value {
         let (enabled, listen) = settings(state);
         let st = lock(&self.status);
-        let urls: Vec<String> = st.addrs.iter().map(|a| format!("http://{a}/")).collect();
+        let urls: Vec<String> = st.addrs.iter().map(base_url).collect();
         let pairing = state.browser.devices.pairing().map(|p| {
-            // The QR carries the first address another computer can reach, else loopback.
-            let base = st.addrs.iter().find(|a| !a.ip().is_loopback()).or(st.addrs.first());
-            let url = base.map(|a| format!("http://{a}/#pair={}", p.secret));
-            let qr = url.as_deref().and_then(qr_svg);
+            // One address for both ways in: the QR and the one typed next to the code.
+            let address = base_url(&p.base);
+            let url = format!("{address}#pair={}", p.secret);
+            let qr = qr_svg(&url);
             json!({
                 "code": format!("{}-{}", &p.code[..4], &p.code[4..]),
-                "url": url, "qr": qr, "expiresAt": p.expires_at,
+                "address": address, "url": url, "qr": qr, "expiresAt": p.expires_at,
                 "claimed": p.claimed_ua.map(|ua| json!({ "ua": ua })),
             })
         });
@@ -472,6 +494,35 @@ impl Hub {
             "devices": state.browser.devices.list(), "pairing": pairing,
         })
     }
+}
+
+/// Where a browser opens the UI on a bound address (IPv6 in brackets).
+fn base_url(a: &SocketAddr) -> String {
+    format!("http://{a}/")
+}
+
+/// The bound address a pairing uses: the one the user chose, which has to be bound right now, else
+/// the first one another computer can reach, else loopback. A choice never binds anything.
+fn pairing_base(addrs: &[SocketAddr], chosen: Option<&str>) -> Result<SocketAddr, String> {
+    match chosen {
+        Some(url) => addrs
+            .iter()
+            .find(|a| base_url(a) == url)
+            .copied()
+            .ok_or_else(|| format!("Browser access isn't listening on {url} any more. Choose another address.")),
+        None => addrs
+            .iter()
+            .find(|a| !a.ip().is_loopback())
+            .or(addrs.first())
+            .copied()
+            .ok_or_else(|| "Browser access isn't listening on any address yet.".to_owned()),
+    }
+}
+
+/// The bound addresses this computer still has. A listener on one address named under Listen on
+/// outlives its interface (it works again when the VPN is back), but until then nothing reaches it.
+fn reachable(bound: Vec<SocketAddr>, local: &[IpAddr]) -> Vec<SocketAddr> {
+    bound.into_iter().filter(|a| a.ip().is_loopback() || local.contains(&a.ip().to_canonical())).collect()
 }
 
 /// An SVG data URI of `text` as a QR code.
@@ -492,7 +543,10 @@ pub fn settings(state: &AppState) -> (bool, String) {
 }
 
 fn set_status(state: &AppState, f: impl FnOnce(&mut Status)) {
-    f(&mut lock(&state.browser.status));
+    let mut st = lock(&state.browser.status);
+    f(&mut st);
+    // Under the status lock, as in `pair_start`: a pairing can't start on an address leaving now.
+    state.browser.devices.drop_unreachable_pairing(&st.addrs);
 }
 
 fn friendly(e: &anyhow::Error, port: u16) -> String {
@@ -568,16 +622,22 @@ async fn run(state: AppState, listen: String, epoch: u64) {
             .await;
         let addrs: BTreeSet<SocketAddr> = binder.addrs().into_iter().collect();
         let failed = binder.failed();
+        let shown = reachable(addrs.iter().copied().collect(), &local_ips());
         let error = match (&synced, failed.is_empty()) {
             (Err(e), _) => Some(friendly(e, want.port())),
             (Ok(()), false) => Some(format!(
                 "Couldn't listen on {} (already in use or unavailable).",
                 failed.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")
             )),
+            (Ok(()), true) if shown.is_empty() => Some(format!(
+                "This computer doesn't have the address {} right now. Reconnect its network or VPN; browsers can \
+                 connect again once it is back.",
+                want.ip()
+            )),
             (Ok(()), true) => None,
         };
         set_status(&state, |s| {
-            *s = Status { running: synced.is_ok(), addrs: addrs.iter().copied().collect(), error }
+            *s = Status { running: synced.is_ok(), addrs: shown, error }
         });
         // Shares keep working: when the full listener doesn't cover the share address (a listen
         // address that leaves out loopback, or a failed bind), the share-only server runs there.
@@ -631,7 +691,8 @@ pub mod cmd {
         Ok(hub.status_json(state))
     }
 
-    pub fn pair_start(state: &AppState) -> CmdResult<Value> {
+    /// `url`: the address the user chose, as `status` lists it.
+    pub fn pair_start(state: &AppState, url: Option<String>) -> CmdResult<Value> {
         let hub = hub(state)?;
         {
             // With `apply`'s lock held, a switch-off can't slip between the check and the start.
@@ -639,7 +700,10 @@ pub mod cmd {
             if !hub.devices.enabled() {
                 return Err(crate::CmdError("turn Browser access on first".into()));
             }
-            hub.devices.start_pairing();
+            // Held until the pairing exists, so its address can't leave in between (`set_status`).
+            let st = lock(&hub.status);
+            let base = pairing_base(&st.addrs, url.as_deref()).map_err(crate::CmdError)?;
+            hub.devices.start_pairing_on(base);
         }
         Ok(hub.status_json(state))
     }
@@ -796,6 +860,103 @@ mod tests {
         let ended = tokio::time::timeout(Duration::from_secs(3), run(state.clone(), "8.8.8.8:4420".into(), epoch)).await;
         assert!(ended.is_ok());
         assert!(lock(&state.browser.status).error.as_deref().is_some_and(|e| e.contains("public")));
+    }
+
+    fn sa(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    fn bind_status(state: &AppState, addrs: &[&str]) {
+        let addrs = addrs.iter().map(|a| sa(a)).collect();
+        set_status(state, |s| *s = Status { running: true, addrs, error: None });
+    }
+
+    /// pb-20261212-22: the QR and the address typed by hand are the one the user chose, IPv4 or IPv6.
+    #[test]
+    fn a_pairing_uses_the_chosen_bound_address_for_the_qr_and_the_typed_address() {
+        let (_dir, state) = attached_state("browser-choose");
+        state.browser.devices.open();
+        bind_status(&state, &["127.0.0.1:4420", "192.168.1.5:4420", "[fd00::7]:4420", "10.147.17.2:4420"]);
+        for chosen in ["http://10.147.17.2:4420/", "http://[fd00::7]:4420/", "http://192.168.1.5:4420/", "http://127.0.0.1:4420/"] {
+            let st = cmd::pair_start(&state, Some(chosen.into())).unwrap();
+            assert!(st["urls"].as_array().unwrap().iter().any(|u| u == chosen), "it is one of the listed addresses");
+            let p = &st["pairing"];
+            assert_eq!(p["address"], chosen);
+            let secret = state.browser.devices.pairing().unwrap().secret;
+            assert_eq!(p["url"], format!("{chosen}#pair={secret}"));
+            assert_eq!(p["qr"].as_str(), qr_svg(&format!("{chosen}#pair={secret}")).as_deref(), "the QR encodes that address");
+        }
+        // Nothing chosen: the first address another computer can reach, in any order, else loopback.
+        assert_eq!(cmd::pair_start(&state, None).unwrap()["pairing"]["address"], "http://192.168.1.5:4420/");
+        bind_status(&state, &["10.147.17.2:4420", "192.168.1.5:4420", "127.0.0.1:4420"]);
+        assert_eq!(cmd::pair_start(&state, None).unwrap()["pairing"]["address"], "http://10.147.17.2:4420/");
+        bind_status(&state, &["[::1]:4420"]);
+        assert_eq!(cmd::pair_start(&state, None).unwrap()["pairing"]["address"], "http://[::1]:4420/");
+    }
+
+    /// Choosing an address only names one that is bound: it never binds, saves or falls back.
+    #[test]
+    fn a_pairing_refuses_an_address_that_is_not_bound() {
+        let (_dir, state) = attached_state("browser-choose-refused");
+        state.browser.devices.open();
+        bind_status(&state, &["127.0.0.1:4420", "10.147.17.2:4420"]);
+        for url in ["http://8.8.8.8:4420/", "http://192.168.1.5:4420/", "http://10.147.17.2:4421/", "http://0.0.0.0:4420/", "http://evil.example/", ""] {
+            assert!(cmd::pair_start(&state, Some(url.into())).is_err(), "{url}");
+            assert!(state.browser.devices.pairing().is_none(), "{url}");
+        }
+        assert_eq!(settings(&state).1, DEFAULT_LISTEN, "the listen setting is untouched");
+        bind_status(&state, &[]);
+        assert!(cmd::pair_start(&state, None).is_err(), "nothing is bound yet");
+    }
+
+    /// The chosen address disappears before a browser claims the pairing: the offer ends instead of
+    /// moving to another address. Other addresses coming and going leave it alone.
+    #[test]
+    fn a_pairing_ends_when_its_address_disappears_before_a_claim() {
+        let (_dir, state) = attached_state("browser-churn");
+        let d = &state.browser.devices;
+        d.open();
+        bind_status(&state, &["10.147.17.2:4420", "192.168.1.5:4420"]);
+        cmd::pair_start(&state, Some("http://10.147.17.2:4420/".into())).unwrap();
+        bind_status(&state, &["10.147.17.2:4420"]);
+        let secret = d.pairing().expect("another address leaving does not end it").secret;
+        bind_status(&state, &["192.168.1.5:4420"]);
+        assert!(state.browser.status_json(&state)["pairing"].is_null());
+        assert_eq!(d.claim(&secret, "ua"), Err(ClaimError::Closed), "the old QR is dead");
+        // Once claimed, the browser is only waiting for its name: a network blip does not end that.
+        cmd::pair_start(&state, None).unwrap();
+        let claim = d.claim(&d.pairing().unwrap().secret, "ua").unwrap();
+        bind_status(&state, &[]);
+        assert!(matches!(d.poll(&claim), Poll::Waiting));
+    }
+
+    /// Listen on names one VPN address: its listener outlives the interface, but it isn't offered.
+    #[test]
+    fn an_address_this_computer_lost_is_not_offered() {
+        let bound = vec![sa("10.147.17.2:4420")];
+        assert_eq!(reachable(bound.clone(), &["127.0.0.1".parse().unwrap(), "10.147.17.2".parse().unwrap()]), bound);
+        assert!(reachable(bound, &["127.0.0.1".parse().unwrap(), "192.168.1.5".parse().unwrap()]).is_empty());
+        assert_eq!(reachable(vec![sa("127.0.0.2:4420")], &[]).len(), 1, "loopback is always there");
+    }
+
+    /// The workaround in use: one explicit address under Listen on is the only one bound and offered.
+    #[tokio::test]
+    async fn an_explicit_listen_address_is_the_only_one_offered() {
+        let (_dir, state) = attached_state("browser-explicit");
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let epoch = state.browser.devices.open();
+        let task = tokio::spawn(run(state.clone(), format!("127.0.0.1:{port}"), epoch));
+        let t0 = std::time::Instant::now();
+        while !lock(&state.browser.status).running {
+            assert!(t0.elapsed() < Duration::from_secs(5), "not listening");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let st = cmd::pair_start(&state, None).unwrap();
+        let only = format!("http://127.0.0.1:{port}/");
+        assert_eq!(st["urls"], json!([only]));
+        assert_eq!(st["pairing"]["address"], only);
+        assert!(st["error"].is_null());
+        task.abort();
     }
 
     #[test]
