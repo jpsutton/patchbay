@@ -111,7 +111,11 @@ pub(crate) fn hold_again(
         return None;
     }
     let (from_node, source) = m.origin.strip_prefix("agent:")?.split_once(':')?;
-    let (_, target) = check_delivery(state, from_node, source, target_id, None).ok()?;
+    // One of Patchbay's own notices, known by the id it was sent under, stays one: it still goes out when the
+    // session it is about is archived or gone.
+    let notice_title = (from_node == state.mesh.node_id() && state.turn_notices.was_notice(&m.id))
+        .then(|| state.db.get_code_session(source).ok().flatten().map_or_else(|| source.to_owned(), |s| s.title));
+    let (_, target) = check_delivery(state, from_node, source, target_id, notice_title.as_deref()).ok()?;
     let now = now();
     let until = failure
         .resets_at
@@ -122,7 +126,7 @@ pub(crate) fn hold_again(
         return None;
     }
     let body = sent_body(&m.text, held::known(&state.db, &m.id).ok()?)?;
-    let new = held::New { id: &m.id, target: target_id, source_node: from_node, source, body, notice_title: None };
+    let new = held::New { id: &m.id, target: target_id, source_node: from_node, source, body, notice_title: notice_title.as_deref() };
     match held::hold_again(&state.db, &new, until * 1000, db::now_ms()) {
         Ok(held::Hold::Held) => {
             log_delivery(state, &m.id, source, target_id, "held");

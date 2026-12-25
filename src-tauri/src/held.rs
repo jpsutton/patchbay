@@ -165,9 +165,9 @@ pub(crate) fn hold_again(db: &Db, m: &New, reset_ms: i64, now_ms: i64) -> Result
         }
         if before.is_some() {
             tx.execute(
-                "UPDATE held_messages SET state = 'held', body = ?2, attempts = 0, reholds = reholds + 1, reason = NULL, ended_at = NULL
+                "UPDATE held_messages SET state = 'held', body = ?2, notice_title = ?6, attempts = 0, reholds = reholds + 1, reason = NULL, ended_at = NULL
                  WHERE id = ?1 AND target_session_id = ?3 AND source_node = ?4 AND source_session_id = ?5",
-                [m.id, m.body, m.target, m.source_node, m.source],
+                params![m.id, m.body, m.target, m.source_node, m.source, m.notice_title],
             )?;
         } else {
             insert(&tx, m, reset_ms, now_ms, 1)?;

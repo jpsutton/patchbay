@@ -468,6 +468,91 @@ async fn a_turn_that_used_a_tool_or_failed_on_payment_is_not_repeated() {
     }
 }
 
+/// A Cursor plan with nothing left, until `resets_at`.
+fn cursor_used_up(resets_at: Option<i64>) -> code::cursor_plan::CursorPlanLimits {
+    code::cursor_plan::CursorPlanLimits { resets_at, remaining_bonus: Some(false), included_spend_cents: Some(40000), ..cursor_report("42", 100.0) }
+}
+
+/// Cursor did not say when its cycle resets: there is nothing to wait for, and the sender gets no date.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cursor_stop_without_a_known_reset_holds_nothing() {
+    let (n, _log) = logging_node("held-cursor-unknown");
+    let mut p = prefs::load(&n.state.db);
+    p.cursor_usage_limit.enabled = true;
+    p.cursor_usage_limit.auto_resume = false;
+    prefs::save(&n.state.db, &p).unwrap();
+    let prompts = stand_ins(&n.state);
+    let (source, target) = (session(&n, "codex"), session(&n, "cursor"));
+    assert_eq!(send(&n, &source, &target, "work").await.unwrap()["delivery"], "sent");
+    n.state.code.cursor_plan.record(cursor_used_up(None));
+    enforce_cursor_plan_limit(&n.state);
+    until("the sender is told", 20, || !asked(&prompts, &source).is_empty()).await;
+    let told = asked(&prompts, &source).remove(0).1;
+    let notice: Value = serde_json::from_str(turn_failure::sent_peer_body(&told).unwrap().strip_prefix(turn_failure::NOTICE_TAG).unwrap().trim()).unwrap();
+    assert_eq!((&notice["errorKind"], &notice["rewakeAt"], &notice["resetsAt"]), (&json!("usage_limit_stop"), &Value::Null, &Value::Null), "{notice}");
+    assert_eq!(rows(&n), 0);
+}
+
+/// The end of a stopped turn asks whether the session continues by itself, so that is settled before the
+/// cancel. The cancel needs the lock held here; the scheduling does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_continue_is_scheduled_before_the_turn_is_cancelled() {
+    let _env = TempClaudeEnv::new(None, None).await;
+    let n = node("held-order");
+    let mut p = prefs::load(&n.state.db);
+    p.usage_limit.auto_resume = true;
+    p.cursor_usage_limit.enabled = true;
+    p.cursor_usage_limit.auto_resume = true;
+    prefs::save(&n.state.db, &p).unwrap();
+    let (claude, cursor) = (session(&n, "claude-code"), session(&n, "cursor"));
+    let _agents = [&claude, &cursor].map(|id| {
+        n.state.code.set_busy(id, true);
+        n.state.code.attach_test_agent(id)
+    });
+    n.state.code.plan.record(&default_plan_account().0, None, five_hour(97, now() + 3600));
+    n.state.code.cursor_plan.record(cursor_used_up(Some(now() + 3600)));
+    let guards: [(&String, &code::plan_limits::PlanSessions, fn(&AppState)); 2] = [
+        (&claude, &n.state.code.plan.sessions, enforce_plan_limit),
+        (&cursor, &n.state.code.cursor_plan.sessions, enforce_cursor_plan_limit),
+    ];
+    for (id, sessions, enforce) in guards {
+        let cancel_waits = n.state.code.pending.lock().unwrap();
+        let (state, runtime) = (n.state.clone(), tokio::runtime::Handle::current());
+        let stop = std::thread::spawn(move || {
+            let _runtime = runtime.enter();
+            enforce(&state);
+        });
+        let give_up = std::time::Instant::now() + Duration::from_secs(10);
+        while !sessions.resumes().contains_key(id) && std::time::Instant::now() < give_up {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let scheduled = sessions.resumes().contains_key(id);
+        drop(cancel_waits);
+        stop.join().unwrap();
+        assert!(scheduled, "{id} was cancelled first");
+    }
+}
+
+/// The notice that a message was dropped, in a turn that ends on a limit: it is held again as a notice, so
+/// it still arrives although the session it is about is archived.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_notice_held_again_stays_a_notice() {
+    let n = node("held-notice-again");
+    let prompts = stand_ins(&n.state);
+    let (desk, archived) = (session(&n, "codex"), session(&n, "opencode"));
+    limit(&n, &archived, now() + 3600);
+    held(&n, &desk, &archived, "never started").await;
+    archive_code_session(&n.state, &archived, true).await.unwrap();
+    let (id, text) = asked(&prompts, &desk).remove(0);
+    let m = turn_failure::TurnMessage { id: id.clone(), origin: format!("agent:{}:{archived}", n.state.mesh.node_id()), text };
+    let failure = turn_failure::Failure { kind: "rate_limit".into(), resets_at: Some((now() + 3600) as u64) };
+    assert!(usage_reset::hold_again(&n.state, &desk, &m, &failure, 0).is_some());
+    end_turn(&n, &desk);
+    settle(&n.state).await;
+    let ids: Vec<String> = asked(&prompts, &desk).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, [id.clone(), id]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_the_sending_session_on_its_own_computer_cancels() {
     let (a, b) = (node("held-cancel-host"), node("held-cancel-sender"));

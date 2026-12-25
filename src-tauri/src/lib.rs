@@ -2561,13 +2561,15 @@ fn enforce_cursor_plan_limit(state: &AppState) {
             continue;
         }
         tracing::info!("cursor usage limit: stopping {id}");
+        // Only a reset Cursor reported: `hit` puts a week when there is none, and nothing may wait for that.
+        let resets_at = state.code.cursor_plan.latest().and_then(|l| l.resets_at).and_then(|t| u64::try_from(t).ok());
         log_guard_stop(state, "cursor", "cursor", None, &id);
         // Scheduled before the cancel: the turn's end decides by it whether to hold its messages again.
         let resume = prefs.cursor_usage_limit.auto_resume;
         if resume {
             state.code.cursor_plan.sessions.schedule_resume(&id, hit.resets_at);
         }
-        if state.code.cancel_for_limit(&id, &hit.reason(now), u64::try_from(hit.resets_at).ok()).is_err() {
+        if state.code.cancel_for_limit(&id, &hit.reason(now), resets_at).is_err() {
             state.code.cursor_plan.sessions.turn_ended(&id);
             state.code.cursor_plan.sessions.cancel_resume(&id);
             continue;
