@@ -2,7 +2,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import type { Activity } from "./activity";
 import type { UpdateInfo } from "./update";
 import type { SidebarEntry } from "./sidebarLayout";
-import { isDesktopApp, isRemoteApp } from "./platform";
+import { isDesktopApp, opensWindows } from "./platform";
 import type { CodeLive, LimitReason } from "./sessionLive";
 
 export type ProviderKind = "openai_chat" | "openai_responses" | "anthropic" | "gemini";
@@ -1946,7 +1946,7 @@ export const api = {
   termClose: (id: string) => invoke<void>("term_close", { id }),
 
   /** Open an additional desktop window of the app. */
-  newWindow: () => (isRemoteApp() ? Promise.resolve() : invoke<void>("new_window").catch(() => {})),
+  newWindow: () => (opensWindows() ? invoke<void>("new_window").catch(() => {}) : Promise.resolve()),
   takePendingDeepLink: () => (isDesktopApp() ? invoke<string | null>("take_pending_deep_link") : Promise.resolve(null)),
 
   writeTextFile: (path: string, contents: string) => invoke<void>("write_text_file", { path, contents }),

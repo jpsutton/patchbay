@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
+import { copyFailed } from "../components/CopyButton";
 import { ContextMenu, type ItemAction } from "../components/ItemMenu";
 import { copyText, pasteText } from "../lib/clipboard";
 import { api, errorText } from "../lib/ipc";
@@ -19,7 +20,7 @@ function b64ToBytes(b64: string): Uint8Array {
 /** Copy the terminal's selection, if any. */
 function copySelection(term: Terminal) {
   const text = term.getSelection();
-  if (text) copyText(text).catch((e) => useStore.getState().setToast(`Could not copy: ${errorText(e)}`));
+  if (text) copyText(text).catch((e) => copyFailed(text, e));
 }
 
 /** Paste the clipboard into the terminal, bracketed when the program asked for that. */
