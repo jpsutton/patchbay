@@ -11900,6 +11900,101 @@ async fn provider_sign_in_commands_refuse_every_caller_but_the_desktop_window() 
     }
 }
 
+/// Child of the two `grok_bot_reads_*` tests, which start it with fake programs as its whole PATH:
+/// `PB_TEST_GBOT` names the case.
+#[cfg(unix)]
+#[tokio::test]
+async fn grok_bot_reads_child() {
+    use crate::api::{self, Caller};
+    let Ok(case) = std::env::var("PB_TEST_GBOT") else { return };
+    let bin = std::path::PathBuf::from(std::env::var_os("PATH").unwrap());
+    // What the fakes were started with, one line per start; reading clears it.
+    let calls = || {
+        let log = bin.join("calls");
+        let got = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        got.lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let a = node("alpha-gbot-reads");
+    let chans: api::ChanFactory = Arc::new(|_| None);
+    let read = |caller, cmd: &'static str| api::call(&a.state, caller, cmd, json!({}), &chans);
+
+    if case == "installed" {
+        for caller in [Caller::Web, Caller::Socket, Caller::Desktop] {
+            let s = read(caller, "gbot_status").await.unwrap();
+            assert_eq!((&s["source"], &s["version"]), (&json!("path"), &json!("0.12.5")), "{caller:?}: {s}");
+            assert_eq!(read(caller, "gbot_roster").await.unwrap(), json!([]), "{caller:?}");
+            let want = ["gbot --version", "gbot doctor --json", "gbot bots list --json", "gbot groups list --json"];
+            assert_eq!(calls(), want, "{caller:?}");
+        }
+        return;
+    }
+    for caller in [Caller::Web, Caller::Socket] {
+        let s = read(caller, "gbot_status").await.unwrap();
+        assert_eq!(calls(), [""; 0], "{caller:?} status started something");
+        assert_eq!((&s["available"], &s["source"]), (&json!(false), &json!("missing")), "{caller:?}: {s}");
+        let r = read(caller, "gbot_roster").await;
+        assert_eq!(calls(), [""; 0], "{caller:?} roster started something");
+        assert!(r.unwrap_err().0.contains("was not found"), "{caller:?}");
+    }
+    let s = read(Caller::Desktop, "gbot_status").await.unwrap();
+    assert_eq!((&s["available"], &s["source"]), (&json!(true), &json!("npx")), "{s}");
+    assert_eq!(calls(), ["npx -y --package=grok-bot-cli@^0.12 gbot doctor --json"]);
+    read(Caller::Desktop, "gbot_roster").await.unwrap();
+    assert_eq!(
+        calls(),
+        [
+            "npx -y --package=grok-bot-cli@^0.12 gbot bots list --json",
+            "npx -y --package=grok-bot-cli@^0.12 gbot groups list --json",
+        ]
+    );
+}
+
+/// Run `grok_bot_reads_child` with fakes of `programs` as its whole PATH, and an empty HOME.
+#[cfg(unix)]
+fn run_grok_bot_reads(case: &str, programs: &[&str]) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::test_support::TestDir::new("pb", &format!("gbot-reads-{case}"));
+    let (bin, home) = (dir.join("bin"), dir.join("home"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    for name in programs {
+        let file = bin.join(name);
+        let script = r#"#!/bin/sh
+echo "${0##*/} $*" >> "${0%/*}/calls"
+case "$*" in
+    *doctor*) echo '{"gatewayAuthPresent":true}' ;;
+    *--version*) echo 'gbot 0.12.5' ;;
+    *) echo '[]' ;;
+esac
+"#;
+        std::fs::write(&file, script).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let env = [("PB_TEST_GBOT", std::path::Path::new(case)), ("PATH", bin.as_path()), ("HOME", home.as_path())];
+    crate::test_support::run_this_test("mesh_app_tests::grok_bot_reads_child", &env).unwrap();
+}
+
+/// With no `gbot` installed, a browser or the CLI socket is told so and nothing is started; the
+/// desktop window goes through npx, with the package version pinned.
+#[cfg(unix)]
+#[test]
+fn grok_bot_reads_use_npx_only_for_the_desktop_window() {
+    // These two are searched whatever PATH says, so a `gbot` there would be found first.
+    if let Some(real) = ["/usr/local/bin/gbot", "/opt/homebrew/bin/gbot"].iter().find(|p| std::path::Path::new(p).exists()) {
+        eprintln!("skipped: {real} is installed on this computer");
+        return;
+    }
+    run_grok_bot_reads("missing", &["npx"]);
+}
+
+/// An installed `gbot` answers every caller, without npx.
+#[cfg(unix)]
+#[test]
+fn grok_bot_reads_run_an_installed_gbot_for_every_caller() {
+    run_grok_bot_reads("installed", &["gbot", "npx"]);
+}
+
 /// Saving an Anthropic profile provider refuses an unset or unsafe profile, a relative config directory and any
 /// base URL but https://api.anthropic.com (use-time checks repeat them; these are the save-time refusals).
 #[tokio::test]
