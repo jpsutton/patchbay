@@ -2239,6 +2239,19 @@ mod tool_call_tests {
         assert_eq!(last_update(&events)["_meta"], done);
     }
 
+    /// Patchbay's own agent marks what it replays while loading: windows need the mark to skip it.
+    #[test]
+    fn the_replay_mark_survives_the_typed_decoding() {
+        let (c, events, _tx) = client();
+        let mark = json!({ "sessionLoadReplay": true });
+        for kind in ["user_message_chunk", "agent_message_chunk", "agent_thought_chunk"] {
+            notify(&c, json!({ "sessionUpdate": kind, "content": { "type": "text", "text": "x" }, "_meta": mark }));
+            assert_eq!(last_update(&events)["_meta"], mark, "{kind}");
+        }
+        notify(&c, json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Run", "status": "completed", "_meta": mark }));
+        assert_eq!(last_update(&events)["_meta"], mark);
+    }
+
     #[test]
     fn reannounced_tool_call_keeps_its_status_and_kind() {
         let (c, events, _tx) = client();

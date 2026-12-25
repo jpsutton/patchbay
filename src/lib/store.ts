@@ -133,6 +133,8 @@ export interface CodeState {
    * transcript exists: saving the view would replace a fuller one, so it doesn't.
    */
   partial: boolean;
+  /** The turns came from the session file on the host, so a loading agent's replay of it is skipped. */
+  fileHistory: boolean;
   /**
    * Built only from live events: this window never opened the session (every window gets every
    * session's events), so it holds just the turns seen since. Never saved, since that would replace
@@ -227,6 +229,7 @@ export const emptyCode = (): CodeState => ({
   status: "idle",
   busy: false,
   partial: false,
+  fileHistory: false,
   placeholder: false,
   entries: [],
   toolCalls: {},
@@ -800,9 +803,18 @@ function reduceUpdate(s: CodeState, u: AcpUpdate, agent: AgentId | undefined): C
   }
 }
 
+/** Patchbay's own agent showing the stored conversation while it loads a session (`_meta.sessionLoadReplay`). */
+function isLoadReplay(e: CodeEvent): boolean {
+  const u = e.type === "update" ? e.update : e.type === "unrecognized" ? e.raw : null;
+  return (u as { _meta?: { sessionLoadReplay?: unknown } } | null)?._meta?.sessionLoadReplay === true;
+}
+
 /** One Code event applied to a session's state; notifications and saves happen here too. */
 function stepCodeEvent(id: string, s: CodeState, e: Exclude<CodeEvent, { type: "title" }>): CodeState {
   let next: CodeState = s;
+  // The session file's page is on screen already: what the agent replays from that file while it
+  // loads would show every turn twice. A message it adds while loading carries no mark.
+  if (s.fileHistory && isLoadReplay(e)) return s;
   switch (e.type) {
     case "status":
       next = {
@@ -1784,6 +1796,7 @@ export const useStore = create<Store>((set, get) => ({
     const paged = page ? partFromUpdates(id, page.updates) : null;
     const pagedView = page && paged
       ? {
+          fileHistory: true,
           entries: paged.entries,
           toolCalls: endBackground(paged.toolCalls),
           pagedFrom: page.start,
