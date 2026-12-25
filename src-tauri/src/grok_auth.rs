@@ -111,7 +111,7 @@ fn auth_path(home: &Path) -> PathBuf {
 }
 
 /// One OIDC login out of `auth.json`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct Login {
     /// The key the entry sits under in `auth.json` (`<issuer>::<client id>`).
     scope: String,
@@ -125,6 +125,13 @@ struct Login {
     user_id: String,
     team_id: Option<String>,
     team_name: Option<String>,
+}
+
+/// Without the tokens and who it is.
+impl std::fmt::Debug for Login {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Login").field("expires_at_ms", &self.expires_at_ms).finish_non_exhaustive()
+    }
 }
 
 impl Login {

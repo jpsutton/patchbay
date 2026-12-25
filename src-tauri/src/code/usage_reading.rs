@@ -28,6 +28,11 @@ const SEVEN_DAYS: i64 = 7 * 86400;
 /// The most of an answer that is read; a usage answer is a few KiB.
 const MAX_BODY: usize = 256 * 1024;
 
+/// The most accounts one provider keeps a report for.
+const MAX_ACCOUNTS: usize = 32;
+/// The largest report taken from a peer, in bytes of JSON; a real one is a few KiB.
+const MAX_PEER_REPORT: usize = 64 * 1024;
+
 /// One allowance of an account. What the provider did not say is `None`, never 0.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageWindow {
@@ -185,7 +190,7 @@ fn window(kind: &str, w: Option<Window>, length: i64) -> UsageWindow {
 }
 
 /// A provider's report for one account.
-pub trait Report: Clone {
+pub trait Report: Clone + serde::Serialize {
     fn account_id(&self) -> &str;
     fn observed_at(&self) -> i64;
 }
@@ -218,17 +223,24 @@ impl<T: Report> Reports<T> {
     }
 
     /// Keep a peer's report if it is newer than the one held. True when it is now the one in use:
-    /// with `local` known, a report for another account is only kept under its own key.
+    /// with `local` known, a report for another account is only kept under its own key. `local` is the
+    /// account the caller saw in use; if that has changed since, the report is dropped.
     pub fn adopt_mesh(&self, report: T, local: Option<&str>) -> bool {
+        // The peer chose every text in it.
+        if serde_json::to_vec(&report).map_or(true, |json| json.len() > MAX_PEER_REPORT) {
+            return false;
+        }
         let mut slots = self.0.lock().unwrap();
+        if slots.current.is_some() && slots.current.as_deref() != local {
+            return false;
+        }
         let other = local.is_some_and(|a| a != report.account_id());
-        let key = if local.is_some() { Some(report.account_id()) } else { slots.current.as_deref() };
-        let held = key.and_then(|k| slots.by_account.get(k));
+        let held = slots.by_account.get(report.account_id());
         if held.is_some_and(|old| old.observed_at() >= report.observed_at()) {
             return false;
         }
         if other {
-            slots.by_account.insert(report.account_id().to_owned(), report);
+            slots.insert(report);
         } else {
             slots.make_current(report);
         }
@@ -246,9 +258,18 @@ impl<T: Report> Reports<T> {
 
 impl<T: Report> Slots<T> {
     fn make_current(&mut self, report: T) {
-        let key = report.account_id().to_owned();
-        self.current = Some(key.clone());
-        self.by_account.insert(key, report);
+        self.current = Some(report.account_id().to_owned());
+        self.insert(report);
+    }
+
+    /// Over `MAX_ACCOUNTS`, the oldest report that is not the one in use goes.
+    fn insert(&mut self, report: T) {
+        self.by_account.insert(report.account_id().to_owned(), report);
+        if self.by_account.len() > MAX_ACCOUNTS {
+            let others = self.by_account.iter().filter(|(k, _)| Some(*k) != self.current.as_ref());
+            let oldest = others.min_by_key(|(_, r)| r.observed_at()).map(|(k, _)| k.clone());
+            oldest.and_then(|k| self.by_account.remove(&k));
+        }
     }
 }
 
@@ -473,6 +494,35 @@ mod tests {
         assert_eq!(code.antigravity_plan.latest().unwrap().account_id, "two");
     }
 
+    /// Peers choose the account ids and the texts of what they send: neither can fill the memory, and what
+    /// is known about the account in use stays.
+    #[test]
+    fn a_peer_cannot_fill_the_store() {
+        let store = Reports::default();
+        let huge = |account, at| CursorPlanLimits { email: Some("x".repeat(MAX_PEER_REPORT)), ..cursor(account, 1.0, at) };
+        assert!(!store.adopt_mesh(huge("mine", 900), None), "too large with nothing held");
+        store.record(cursor("mine", 10.0, 1000));
+        for i in 0..1000 {
+            assert!(!store.adopt_mesh(cursor(&format!("p{i}"), 1.0, 2000 + i), Some("mine")));
+        }
+        assert_eq!(store.accounts().len(), MAX_ACCOUNTS);
+        assert!(store.get("p999").is_some(), "the oldest go, not the newest");
+        assert!(!store.adopt_mesh(huge("mine", 9000), Some("mine")), "too large for the account in use");
+        assert!(!store.adopt_mesh(huge("p999", 9000), Some("mine")), "too large for another account");
+        assert_eq!(store.get("p999").unwrap().observed_at, 2999);
+        assert_eq!(store.latest(), Some(cursor("mine", 10.0, 1000)));
+    }
+
+    /// The login changed between looking up the account in use and taking a peer's report for the old one.
+    #[test]
+    fn a_late_peer_report_does_not_bring_back_the_previous_account() {
+        let store = Reports::default();
+        store.record(cursor("one", 10.0, 1000));
+        store.record(cursor("two", 20.0, 1010));
+        assert!(!store.adopt_mesh(cursor("one", 99.0, 1020), Some("one")));
+        assert_eq!(store.latest().unwrap().account_id, "two");
+    }
+
     /// Each provider's report in the one shape. What a provider did not say is unknown, not 0.
     #[test]
     fn a_reading_says_unknown_for_what_is_missing() {
@@ -570,6 +620,8 @@ mod tests {
         };
         let grok = crate::grok_auth::Credentials { token: TOKEN.into(), user_id: EMAIL.into(), team_id: Some(EMAIL.into()) };
         seen.push(format!("{cursor_auth:?} {google:?} {grok:?}"));
+        let grok_plan = grok_plan::GrokPlan { account: EMAIL.into(), name: Some(EMAIL.into()), limits: PlanLimits::default() };
+        seen.push(format!("{grok_plan:?}"));
 
         let echo = r#"{"code":"TPLANTED-TOKEN","message":"TPLANTED-TOKEN planted@example.test","error":{"code":"unauthenticated","message":"TPLANTED-TOKEN planted@example.test"}}"#;
         let code = CodeManager::default();

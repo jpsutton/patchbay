@@ -38,13 +38,20 @@ pub const TICK: Duration = Duration::from_secs(60);
 pub const MIN_GAP_SECS: i64 = 15;
 
 /// What one poll found.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct GrokPlan {
     /// `grok_auth::account`: the key the guard and the mesh know the seat by.
     pub account: String,
     /// Names the seat, not the team: each seat has its own weekly pool. `Grok seat · <team>`, else `Grok seat · <tier>`.
     pub name: Option<String>,
     pub limits: PlanLimits,
+}
+
+/// Without the account and its name.
+impl std::fmt::Debug for GrokPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GrokPlan").field("limits", &self.limits).finish_non_exhaustive()
+    }
 }
 
 /// A `{"val": cents}` amount; proto3 JSON leaves out `val` when it is zero.
