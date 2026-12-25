@@ -27,6 +27,7 @@ async function leave(go: () => void) {
       body: "Your changes on this page have not been saved.",
       confirmLabel: "Discard",
       danger: true,
+      focusCancel: true,
     });
     if (!ok) return;
   }

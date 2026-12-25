@@ -94,8 +94,9 @@ const out = await build({
         // As the app mounts it: Settings is in the tree only while it is open.
         return `import { createElement } from "react"; import { useStore } from ${JSON.stringify(resolve(src, "lib/store"))};
           import { Settings } from ${JSON.stringify(resolve(src, "settings/Settings.tsx"))};
+          import { ConfirmDialog } from ${JSON.stringify(resolve(src, "components/ConfirmDialog.tsx"))};
           export { act, createElement } from "react"; export { createRoot } from "react-dom/client"; export { useStore };
-          export function App() { return useStore((s) => s.settingsOpen) ? createElement(Settings) : null; }`;
+          export function App() { return [useStore((s) => s.settingsOpen) && createElement(Settings, { key: "s" }), createElement(ConfirmDialog, { key: "c" })]; }`;
       }
       return id.startsWith("\0fake:") ? fakes[id.slice(6)] : null;
     },
@@ -210,6 +211,8 @@ const hold = (method) => {
 // These controls have no enclosing legend, so a disabled fieldset also disables them.
 const disabled = (el) => el.disabled || !!el.closest("fieldset[disabled]");
 const isOpen = () => state().settingsOpen;
+/** The button that has the focus, which is the one Enter presses. */
+const focused = () => win.document.activeElement?.textContent;
 
 const el = win.document.createElement("div");
 body.appendChild(el);
@@ -263,6 +266,7 @@ assert.equal(headerValue(1).value, "", "a saved row shows a blank value again");
 // Leaving asks, with the one question; Cancel keeps the page and its edits.
 const chooseTwo = () => choose("Two");
 await chooseTwo();
+assert.equal(focused(), "Cancel", "Enter keeps the edits");
 const discard = await answer(false);
 assert.deepEqual(
   [discard.title, discard.body, discard.confirmLabel, discard.danger],
@@ -324,6 +328,7 @@ assert.ok(button("Save provider"), "it now has an existing provider's button");
 // "Delete provider" asks its own question only, with edits on the page.
 await type(nameInput(), "Other");
 await click(button("Delete provider"));
+assert.equal(focused(), state().confirm.confirmLabel, "other questions still focus their confirm button");
 const del = await answer(true);
 assert.deepEqual([del.title, t.confirms.length], ["Delete provider?", asks + 1], "only the delete's own question");
 assert.deepEqual([title(), state().settingsDirty], ["New provider", false]);

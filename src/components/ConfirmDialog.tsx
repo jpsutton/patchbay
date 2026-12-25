@@ -59,6 +59,7 @@ export function ConfirmDialog() {
         )}
         <div className="flex justify-end gap-2">
           <button
+            autoFocus={!!req.focusCancel}
             className="h-[34px] rounded-lg px-3.5 text-xs text-muted hover:bg-panel-2 hover:text-fg"
             onClick={() => req.resolve({ ok: false, checked: false })}
           >
@@ -73,7 +74,7 @@ export function ConfirmDialog() {
             </button>
           )}
           <button
-            autoFocus={!req.input}
+            autoFocus={!req.input && !req.focusCancel}
             disabled={!!req.input && !text.trim()}
             className={`h-[34px] rounded-lg px-3.5 text-xs font-semibold disabled:opacity-50 ${
               req.danger ? "bg-danger text-bg" : "bg-accent text-accent-fg"
