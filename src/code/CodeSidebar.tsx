@@ -553,6 +553,7 @@ export function CodeSidebar() {
           if (e.altKey && s.archivedAt == null) {
             e.preventDefault();
             useStore.getState().openBeside(s.id);
+            hideNarrowSidebar();
             return;
           }
           if (s.archivedAt == null && (e.shiftKey || e.ctrlKey || e.metaKey)) {
