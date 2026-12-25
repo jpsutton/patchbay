@@ -2328,10 +2328,7 @@ fn adopt_cursor_plan(state: &AppState, mut limits: code::cursor_plan::CursorPlan
     } else {
         limits.observed_at = limits.observed_at.min(code::cursor_plan::now());
         let local = state.code.cursor_plan.latest().map(|l| l.account_id);
-        // Peers with no local Cursor login still show a report; those with a different account ignore it.
-        if local.as_deref().is_some_and(|a| a != limits.account_id) {
-            return;
-        }
+        // Peers with no local Cursor login still show a report; those with a different account only keep it.
         if !state.code.cursor_plan.adopt_mesh(limits.clone(), local.as_deref()) {
             return;
         }
@@ -2491,9 +2488,6 @@ fn adopt_antigravity_plan(
     } else {
         limits.observed_at = limits.observed_at.min(code::antigravity_plan::now());
         let local = state.code.antigravity_plan.latest().map(|l| l.account_id);
-        if local.as_deref().is_some_and(|a| a != limits.account_id) {
-            return;
-        }
         if !state.code.antigravity_plan.adopt_mesh(limits.clone(), local.as_deref()) {
             return;
         }
@@ -2558,7 +2552,10 @@ async fn poll_antigravity_plan(state: &AppState) {
     }
     match code::antigravity_plan::fetch(&auth).await {
         Ok(limits) => adopt_antigravity_plan(state, limits, true),
-        Err(e) => tracing::debug!("antigravity plan: {e:#}"),
+        Err(e) => {
+            tracing::debug!("antigravity plan: {e:#}");
+            state.code.usage_failures.note(code::usage_reading::Reader::Antigravity, &e, code::plan_limits::now());
+        }
     }
 }
 
@@ -2625,7 +2622,10 @@ async fn poll_cursor_plan(state: &AppState) {
     }
     match code::cursor_plan::fetch(&auth).await {
         Ok(limits) => adopt_cursor_plan(state, limits, true),
-        Err(e) => tracing::debug!("cursor plan: {e:#}"),
+        Err(e) => {
+            tracing::debug!("cursor plan: {e:#}");
+            state.code.usage_failures.note(code::usage_reading::Reader::Cursor, &e, code::plan_limits::now());
+        }
     }
 }
 
@@ -2680,7 +2680,10 @@ async fn poll_grok_plan(state: &AppState, home: Option<String>, base_url: String
     }
     match code::grok_plan::fetch(home.as_deref(), &base_url).await {
         Ok(plan) => report_grok_plan(state, plan),
-        Err(e) => tracing::debug!("grok plan: {e:#}"),
+        Err(e) => {
+            tracing::debug!("grok plan: {e:#}");
+            state.code.usage_failures.note(code::usage_reading::Reader::Grok, &e, code::plan_limits::now());
+        }
     }
 }
 

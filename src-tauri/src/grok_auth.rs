@@ -44,11 +44,17 @@ const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_LIFETIME_SECS: i64 = 3600;
 
 /// What a request needs from a login.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Credentials {
     pub token: String,
     pub user_id: String,
     pub team_id: Option<String>,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials").finish_non_exhaustive()
+    }
 }
 
 struct Cached {
@@ -105,7 +111,7 @@ fn auth_path(home: &Path) -> PathBuf {
 }
 
 /// One OIDC login out of `auth.json`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct Login {
     /// The key the entry sits under in `auth.json` (`<issuer>::<client id>`).
     scope: String,
@@ -119,6 +125,13 @@ struct Login {
     user_id: String,
     team_id: Option<String>,
     team_name: Option<String>,
+}
+
+/// Without the tokens and who it is.
+impl std::fmt::Debug for Login {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Login").field("expires_at_ms", &self.expires_at_ms).finish_non_exhaustive()
+    }
 }
 
 impl Login {

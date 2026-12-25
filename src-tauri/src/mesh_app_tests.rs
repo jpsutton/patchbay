@@ -4747,6 +4747,45 @@ async fn secondary_dir_named_dot_claude_is_never_misread_as_default_or_folded_in
     );
 }
 
+/// The stored Cursor and Antigravity reports keep their one-object format: what an older version saved is
+/// the report shown after a start, and a peer's report for another account changes neither it nor the
+/// setting and tells the window nothing. It is only kept as that account's reading.
+#[tokio::test]
+async fn a_stored_plan_report_stays_the_one_shown_beside_another_account() {
+    use code::usage_reading::Reader;
+    let first = node("stored-plan-report");
+    let at = code::cursor_plan::now() - 60;
+    let stored = [
+        (CURSOR_PLAN_KEY, json!({ "accountId": "42", "observedAt": at, "auto": 40.0 }).to_string()),
+        (ANTIGRAVITY_PLAN_KEY, json!({ "accountId": "me@example.com", "observedAt": at, "buckets": [{ "bucketId": "gemini-5h", "displayName": "5h", "remainingFraction": 0.75 }] }).to_string()),
+    ];
+    for (key, value) in &stored {
+        first.state.db.set_setting(key, value).unwrap();
+    }
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ev = events.clone();
+    let emit: mesh::node::UiSink = Arc::new(move |n: &str, _| ev.lock().unwrap().push(n.to_owned()));
+    let mesh = Mesh::new(first.state.db.clone(), first.dir.to_path_buf(), Arc::new(MemKeyStore::default())).unwrap();
+    let state = AppState::new(first.state.db.clone(), first.dir.to_path_buf(), mesh, emit);
+
+    adopt_cursor_plan(&state, cursor_report("other", 99.0), false);
+    adopt_antigravity_plan(&state, antigravity_report("other@example.com"), false);
+    let (cursor, google) = (state.code.cursor_plan.latest().unwrap(), state.code.antigravity_plan.latest().unwrap());
+    assert_eq!((cursor.account_id.as_str(), cursor.auto), ("42", Some(40.0)));
+    assert_eq!((google.account_id.as_str(), google.buckets.len()), ("me@example.com", 1));
+    for (key, value) in &stored {
+        assert_eq!(state.db.get_setting(key).unwrap().as_ref(), Some(value), "{key}");
+    }
+    assert!(!events.lock().unwrap().iter().any(|n| n == CURSOR_PLAN_EVENT || n == ANTIGRAVITY_PLAN_EVENT));
+    assert_eq!(Reader::Cursor.accounts(&state.code), ["42", "other"]);
+    assert_eq!(Reader::Antigravity.accounts(&state.code), ["me@example.com", "other@example.com"]);
+
+    // A newer one for the account shown is saved in the same format.
+    adopt_cursor_plan(&state, cursor_report("42", 55.0), false);
+    let saved: Value = serde_json::from_str(&state.db.get_setting(CURSOR_PLAN_KEY).unwrap().unwrap()).unwrap();
+    assert_eq!((&saved["accountId"], &saved["auto"]), (&json!("42"), &json!(55.0)));
+}
+
 /// Cursor plan usage one member fetched reaches the others; a different account is ignored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cursor_plan_limits_reach_peers_on_the_same_account() {

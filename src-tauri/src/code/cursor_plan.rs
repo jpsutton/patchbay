@@ -14,7 +14,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -23,6 +22,7 @@ use serde_json::Value;
 
 pub use super::plan_limits::now;
 use super::plan_limits::{PlanSessions, fmt_wait};
+use super::usage_reading::{PollError, Report, Reports, poll_client, poll_json};
 use crate::prefs::UsageLimit;
 
 /// How long a report stays fresh enough that this node (or a peer on the same account) need not poll.
@@ -30,9 +30,7 @@ pub const FRESH_SECS: i64 = 270;
 /// How often the background loop considers whether to poll.
 pub const TICK: Duration = Duration::from_secs(30);
 
-const USAGE_URL: &str = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage";
-const GRANTS_URL: &str = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetUsageLimitStatusAndActiveGrants";
-const HARD_LIMIT_URL: &str = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetHardLimit";
+pub(super) const DASHBOARD_URL: &str = "https://api2.cursor.sh/aiserver.v1.DashboardService";
 
 /// One promotional / free-credit grant from `GetUsageLimitStatusAndActiveGrants` (IDE "free credits").
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -48,7 +46,7 @@ pub struct CursorCreditGrant {
 }
 
 /// One Cursor account's plan usage as the dashboard reports it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CursorPlanLimits {
     /// Stable account key: Cursor `userId` when known, else email, else a token fingerprint.
@@ -99,6 +97,28 @@ pub struct CursorPlanLimits {
     /// On-demand / usage-based spend is allowed (`!GetHardLimit.noUsageBasedAllowed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_demand_allowed: Option<bool>,
+}
+
+/// Without the account, the email and Cursor's sentence.
+impl std::fmt::Debug for CursorPlanLimits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CursorPlanLimits")
+            .field("observed_at", &self.observed_at)
+            .field("resets_at", &self.resets_at)
+            .field("auto", &self.auto)
+            .field("api", &self.api)
+            .field("total", &self.total)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Report for CursorPlanLimits {
+    fn account_id(&self) -> &str {
+        &self.account_id
+    }
+    fn observed_at(&self) -> i64 {
+        self.observed_at
+    }
 }
 
 /// Included plan, free-on-us bonus, and credit grants are all spent (and on-demand is off); turns should stop.
@@ -287,10 +307,10 @@ fn json_cents(v: Option<&Value>) -> Option<i64> {
     })
 }
 
-/// Latest Cursor plan report on this node, plus who is watching the blade and which sessions are stopping.
+/// Cursor plan reports on this node, plus who is watching the blade and which sessions are stopping.
 #[derive(Default)]
 pub struct CursorPlanGuard {
-    latest: Mutex<Option<CursorPlanLimits>>,
+    pub(super) reports: Reports<CursorPlanLimits>,
     pub sessions: PlanSessions,
     /// The Cursor plan blade is open in some window on this node.
     blade_open: AtomicBool,
@@ -298,11 +318,11 @@ pub struct CursorPlanGuard {
 
 impl CursorPlanGuard {
     pub fn record(&self, limits: CursorPlanLimits) {
-        *self.latest.lock().unwrap() = Some(limits);
+        self.reports.record(limits);
     }
 
     pub fn latest(&self) -> Option<CursorPlanLimits> {
-        self.latest.lock().unwrap().clone()
+        self.reports.latest()
     }
 
     pub fn set_blade_open(&self, open: bool) {
@@ -317,29 +337,28 @@ impl CursorPlanGuard {
         if !limit.enabled {
             return None;
         }
-        self.latest.lock().unwrap().as_ref()?.hit(now)
+        self.latest()?.hit(now)
     }
 
-    /// Adopt a peer's report when it is for the same account and newer than ours.
+    /// Adopt a peer's report when it is for the same account and newer than ours. One for another
+    /// account is only kept (`Reports::adopt_mesh`).
     pub fn adopt_mesh(&self, limits: CursorPlanLimits, local_account: Option<&str>) -> bool {
-        if local_account.is_some_and(|a| a != limits.account_id) {
-            return false;
-        }
-        let mut slot = self.latest.lock().unwrap();
-        if slot.as_ref().is_some_and(|old| old.observed_at >= limits.observed_at) {
-            return false;
-        }
-        *slot = Some(limits);
-        true
+        self.reports.adopt_mesh(limits, local_account)
     }
 }
 
 /// Local Cursor login: access token plus account identity for tagging reports.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CursorAuth {
     pub access_token: String,
     pub account_id: String,
     pub email: Option<String>,
+}
+
+impl std::fmt::Debug for CursorAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CursorAuth").finish_non_exhaustive()
+    }
 }
 
 /// Read the Cursor CLI / IDE login from disk and, when needed, `cursor-agent status`.
@@ -528,47 +547,42 @@ fn base64_url_decode(s: &str) -> Option<Vec<u8>> {
 }
 
 fn dashboard_client() -> Result<reqwest::Client> {
-    // No redirects: the login token would follow a 3xx (pb-20261124-01).
-    Ok(reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?)
+    Ok(poll_client(Duration::from_secs(20))?)
 }
 
-async fn dashboard_post(client: &reqwest::Client, auth: &CursorAuth, url: &str) -> Result<Value> {
-    let resp = client
+async fn dashboard_post(client: &reqwest::Client, auth: &CursorAuth, url: &str) -> Result<Value, PollError> {
+    let request = client
         .post(url)
         .header("Authorization", format!("Bearer {}", auth.access_token))
         .header("Content-Type", "application/json")
         .header("Connect-Protocol-Version", "1")
-        .body("{}")
-        .send()
-        .await?;
-    let status = resp.status();
-    let body: Value = resp.json().await?;
-    if !status.is_success() {
-        return Err(anyhow!(
-            "Cursor dashboard HTTP {status} ({}){}",
-            crate::providers::url_for_errors(url),
-            patchbay_llm::errbody::detail(&body.to_string())
-        ));
-    }
-    Ok(body)
+        .body("{}");
+    poll_json(&format!("Cursor dashboard ({})", crate::providers::url_for_errors(url)), request).await
 }
 
 /// Fetch period usage, credit grants, and on-demand allowance for the local Cursor login.
 pub async fn fetch(auth: &CursorAuth) -> Result<CursorPlanLimits> {
+    fetch_from(DASHBOARD_URL, auth).await
+}
+
+/// `fetch` against `base` (a test points it at a loopback server).
+pub(super) async fn fetch_from(base: &str, auth: &CursorAuth) -> Result<CursorPlanLimits> {
     let client = dashboard_client()?;
+    let (usage_url, grants_url, hard_limit_url) = (
+        format!("{base}/GetCurrentPeriodUsage"),
+        format!("{base}/GetUsageLimitStatusAndActiveGrants"),
+        format!("{base}/GetHardLimit"),
+    );
     let (usage, grants, hard) = tokio::join!(
-        dashboard_post(&client, auth, USAGE_URL),
-        dashboard_post(&client, auth, GRANTS_URL),
-        dashboard_post(&client, auth, HARD_LIMIT_URL),
+        dashboard_post(&client, auth, &usage_url),
+        dashboard_post(&client, auth, &grants_url),
+        dashboard_post(&client, auth, &hard_limit_url),
     );
     let observed = now();
     let mut limits = CursorPlanLimits::from_response(
         auth.account_id.clone(),
         auth.email.clone(),
-        &usage?,
+        &usage.map_err(|e| e.of(&auth.account_id))?,
         observed,
     )
     .ok_or_else(|| anyhow!("Cursor usage response has no planUsage (team seats often omit it)"))?;
@@ -609,17 +623,17 @@ mod tests {
     }
 
     /// The dashboard error names the status and the short code, not the body (pb-20261202-21), and
-    /// not the raw URL either; the debug flag puts the body back.
+    /// not the raw URL either; the same with the debug flag on, which has no effect on a usage read.
     #[tokio::test]
-    async fn the_dashboard_error_hides_the_body_unless_the_debug_flag_is_on() {
+    async fn the_dashboard_error_hides_the_body_with_and_without_the_debug_flag() {
         let auth = CursorAuth { access_token: "TSECRET".into(), account_id: "a".into(), email: None };
         let base = crate::test_support::error_server(401, r#"{"code":"unauthenticated","message":"token TSECRET-ECHOED"}"#).await;
         let e = format!("{:#}", dashboard_post(&dashboard_client().unwrap(), &auth, &format!("{base}/usage")).await.unwrap_err());
         if crate::test_support::error_bodies_debug_on() {
-            assert!(e.contains("TSECRET-ECHOED"), "flag on: {e}");
+            assert!(e.contains("401") && e.contains("code unauthenticated") && !e.contains("ECHOED"), "flag on: {e}");
         } else {
             assert!(e.contains("401") && e.contains("code unauthenticated") && !e.contains("ECHOED"), "{e}");
-            crate::test_support::with_error_bodies_debug("code::cursor_plan::tests::the_dashboard_error_hides_the_body_unless_the_debug_flag_is_on");
+            crate::test_support::with_error_bodies_debug("code::cursor_plan::tests::the_dashboard_error_hides_the_body_with_and_without_the_debug_flag");
         }
     }
 
@@ -773,6 +787,30 @@ mod tests {
         assert!(l.plan_exhausted());
         assert!(!l.bonus_available());
         assert!(CursorPlanLimits::from_response("42".into(), None, &json!({}), 1).is_none());
+    }
+
+    /// A recorded answer (made-up numbers) through the whole fetch: the report the window, the stored
+    /// setting and the mesh get. The loopback server gives all three calls the same document.
+    #[tokio::test]
+    async fn a_recorded_answer_gives_this_report() {
+        let base = crate::test_support::error_server(200, r#"{
+            "billingCycleEnd": "4102444800000", "displayMessage": " Some usage left ",
+            "planUsage": {"autoPercentUsed": 12.5, "totalPercentUsed": 40, "includedSpend": "1500", "limit": 2000, "bonusSpend": 3.6, "remainingBonus": true},
+            "usageLimitPolicyStatus": {"isInSlowPool": false},
+            "activeGrants": [{"remainingCents": "700", "totalCents": 1000, "expiresAtMs": "4102444800000"}, {"remainingCents": 5, "expiresAtMs": "1000"}],
+            "noUsageBasedAllowed": true, "somethingNew": {"a": 1}
+        }"#).await;
+        let auth = CursorAuth { access_token: "TSECRET".into(), account_id: "42".into(), email: Some("a@b.c".into()) };
+        let mut got = fetch_from(&base, &auth).await.unwrap();
+        assert!((now() - got.observed_at).abs() < 60);
+        got.observed_at = 1000;
+        assert_eq!(serde_json::to_value(&got).unwrap(), json!({
+            "accountId": "42", "email": "a@b.c", "observedAt": 1000, "resetsAt": 4102444800i64,
+            "auto": 12.5, "total": 40.0, "includedSpendCents": 1500, "limitCents": 2000, "bonusSpendCents": 4,
+            "remainingBonus": true, "displayMessage": "Some usage left",
+            "grants": [{"remainingCents": 700, "totalCents": 1000, "expiresAt": 4102444800i64}],
+            "grantsRemainingCents": 700, "slowPool": false, "onDemandAllowed": false
+        }));
     }
 
     #[test]
