@@ -466,7 +466,7 @@ impl AgentMessagingBridge {
                     ],
                 );
             }
-            CodeEvent::TurnFailed { prompt_id, origin, kind, resets_at } if is_agent_message_origin(origin) => {
+            CodeEvent::TurnFailed { prompt_id, origin, kind, resets_at, .. } if is_agent_message_origin(origin) => {
                 let mut fields = vec![
                     ("message_id", prompt_id.clone()),
                     ("source", origin_source(origin)),
@@ -1033,7 +1033,7 @@ fn tools_list_for(can_steer: bool) -> Value {
     let mut tools = vec![
         json!({
             "name": TOOL_LIST_SESSIONS,
-            "description": "List unarchived Patchbay Code sessions in this mesh so you can find a recipient by title and node. For sessions on the same computer as you, `activity` says what each is doing (running, waiting on a person, stalled = mid-turn with nothing from its agent for a while, idle, or stopped) and `lastActivityAt` when its agent last sent anything (Unix ms); both are null for sessions on other computers.",
+            "description": "List unarchived Patchbay Code sessions in this mesh so you can find a recipient by title and node. For sessions on the same computer as you, `activity` says what each is doing (running, waiting on a person, stalled = mid-turn with nothing from its agent for a while, idle, or stopped) and `lastActivityAt` when its agent last sent anything (Unix ms); both are null for sessions on other computers. On any host, `usageLimit` is null when no current limit is known, or has `until` (Unix ms) and `untilLocal` (local ISO time with UTC offset). Both times are null when the reset is unknown.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         }),
         json!({

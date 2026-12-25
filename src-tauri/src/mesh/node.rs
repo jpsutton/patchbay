@@ -2247,6 +2247,9 @@ impl Inner {
                 st.remotes.values().filter(|r| r.subs.contains(rmt::TOPIC_INDEX)).map(|r| (r.live_roots.clone(), r.tx.clone())).collect();
             (changed, followers)
         };
+        if !changed.is_empty() {
+            self.ui("code://live-changed", Value::Null);
+        }
         for (id, live) in changed {
             for (roots, tx) in &followers {
                 if roots.as_ref().is_some_and(|roots| !crate::gateway::session_reachable_by_folders(&self.db, roots, &id)) {

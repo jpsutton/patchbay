@@ -266,6 +266,11 @@ impl PlanGuard {
         self.accounts.lock().unwrap().get(account).cloned().unwrap_or_default()
     }
 
+    pub(crate) fn any_hit(&self, limit: &UsageLimit, now: i64) -> bool {
+        limit.enabled && self.accounts.lock().unwrap().values()
+            .any(|a| a.latest.as_ref().is_some_and(|report| report.hit(limit.percent, now).is_some()))
+    }
+
     pub fn hit(&self, account: &str, limit: &UsageLimit, now: i64) -> Option<Hit> {
         if !limit.enabled {
             return None;

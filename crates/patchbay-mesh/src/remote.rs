@@ -303,6 +303,22 @@ pub fn coalesce(events: Vec<(String, Value)>) -> Vec<(String, Value)> {
     out
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "cause", rename_all = "camelCase")]
+pub enum LimitReason {
+    Plan { percent: u32, setting: u8, window: PlanWindow },
+    ExtraUsage,
+    Cursor,
+    Provider,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlanWindow {
+    FiveHour,
+    Weekly,
+}
+
 /// What the session list shows for a Code session, kept by every gateway from the events it sees.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -320,7 +336,14 @@ pub struct Live {
     /// until the agent sends anything else. Absent from older hosts.
     #[serde(default)]
     pub stalled: bool,
-    /// Unix ms of the last event.
+    /// Usage limit status, independent of agent activity.
+    #[serde(default)]
+    pub limited: bool,
+    #[serde(default)]
+    pub limited_until: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_reason: Option<LimitReason>,
+    /// Unix ms of the last activity event.
     pub last: i64,
 }
 
@@ -332,14 +355,28 @@ impl Live {
             && self.permissions == other.permissions
             && self.questions == other.questions
             && self.stalled == other.stalled
+            && self.limited == other.limited
+            && self.limited_until == other.limited_until
+            && self.limit_reason == other.limit_reason
     }
 
     /// Fold one Code event in. Returns whether what the list shows changed.
     pub fn apply(&mut self, payload: &Value, now: i64) -> bool {
-        let before = (self.status.clone(), self.busy, self.permissions.len(), self.questions.len(), self.stalled);
         let ev = &payload["event"];
-        let rid = ev["requestId"].as_str().map(str::to_owned);
         let kind = ev["type"].as_str().unwrap_or_default();
+        if kind == "limited" {
+            let before = (self.limited, self.limited_until, self.limit_reason);
+            self.limited = ev["limited"].as_bool().unwrap_or_default();
+            self.limited_until = if self.limited { ev["until"].as_i64() } else { None };
+            self.limit_reason = if self.limited {
+                LimitReason::deserialize(&ev["reason"]).ok()
+            } else {
+                None
+            };
+            return before != (self.limited, self.limited_until, self.limit_reason);
+        }
+        let before = (self.status.clone(), self.busy, self.permissions.len(), self.questions.len(), self.stalled);
+        let rid = ev["requestId"].as_str().map(str::to_owned);
         // Anything but the stall report itself is a sign of life, as on the host.
         self.stalled = kind == "stalled";
         match kind {
@@ -390,6 +427,32 @@ mod tests {
 
     fn chunk(text: &str) -> (String, Value) {
         code(json!({ "type": "update", "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": text } } }))
+    }
+
+    #[test]
+    fn limited_is_live_state_without_activity_and_old_payloads_parse() {
+        let mut live: Live = serde_json::from_value(json!({
+            "status": "ready", "busy": true, "permissions": [], "stalled": true, "last": 42
+        })).unwrap();
+        assert!(!live.limited && live.limited_until.is_none() && live.limit_reason.is_none());
+        let before = live.clone();
+        let (_, event) = code(json!({ "type": "limited", "limited": true, "until": 120_000 }));
+        assert!(live.apply(&event, 90_000));
+        assert!(!before.same_as_shown(&live));
+        assert_eq!((live.limited, live.limited_until), (true, Some(120_000)));
+        assert!(live.stalled && live.busy);
+        assert_eq!(live.last, 42);
+        assert!(!live.apply(&event, 90_001));
+        let mut measured = event;
+        measured["event"]["reason"] = json!({ "cause": "plan", "percent": 95, "window": "weekly", "setting": 95 });
+        assert!(live.apply(&measured, 90_002));
+        let prior = live.clone();
+        measured["event"]["reason"]["percent"] = json!(96);
+        assert!(live.apply(&measured, 90_003));
+        assert!(!live.same_as_shown(&prior));
+        let (_, clear) = code(json!({ "type": "limited", "limited": false, "until": null }));
+        assert!(live.apply(&clear, 121_000));
+        assert_eq!(live, before);
     }
 
     #[test]

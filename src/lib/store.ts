@@ -47,7 +47,7 @@ import { endedRunsForNotice, runStateLabel, seedRunStates, taskName } from "./sc
 import { activityOf, strongest, type Activity } from "./activity";
 import { isRemoteApp } from "./platform";
 import { applyUnqueued, handBack } from "./queueMirror";
-import type { CodeLive } from "./sessionLive";
+import { sameLimitReason, type CodeLive } from "./sessionLive";
 import { loadStringList, saveStringList } from "./manualOrder";
 import * as paneLogic from "./panes";
 import { isForegroundUpdate } from "./codeWorking";
@@ -1126,6 +1126,7 @@ const LIVE_EVENTS = new Set([
   "question",
   "questionResolved",
   "stalled",
+  "limited",
 ]);
 /** Same for the sidebar layout. */
 let sidebarLayoutSeq = 0;
@@ -1496,6 +1497,8 @@ export const useStore = create<Store>((set, get) => ({
       // Same answer apart from timestamps: keep the object, so nothing re-renders for it.
       const same = (a: CodeLive, b?: CodeLive) =>
         !!b && a.status === b.status && a.busy === b.busy && !!a.stalled === !!b.stalled &&
+        !!a.limited === !!b.limited && (a.limitedUntil ?? null) === (b.limitedUntil ?? null) &&
+        sameLimitReason(a.limitReason, b.limitReason) &&
         a.permissions.join() === b.permissions.join() && (a.questions ?? []).join() === (b.questions ?? []).join();
       const cur = get().codeLive;
       const ids = Object.keys(live);
@@ -1977,6 +1980,7 @@ export function codeEventArrived(env: CodeEnvelope) {
     }
   }
   if (LIVE_EVENTS.has(env.event.type)) scheduleCodeLive();
+  if (env.event.type === "limited") return;
   const held = attaching.get(id);
   if (held) {
     held.push({ e: env.event, pt });
