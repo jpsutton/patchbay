@@ -17,6 +17,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::*;
+use crate::claude::GroupGuard;
 use crate::session::Session;
 
 const MAX_TIMEOUT_MS: u64 = 600_000;
@@ -73,6 +74,8 @@ pub struct Registry {
     cwd: Mutex<Option<PathBuf>>,
     /// Woken to move the foreground commands that are running to the background.
     to_background: tokio::sync::Notify,
+    /// The foreground commands: what stops each one, and when it is over.
+    foreground: Mutex<Vec<(CancellationToken, watch::Receiver<Option<i32>>)>>,
 }
 
 impl Registry {
@@ -106,7 +109,29 @@ impl Registry {
         self.to_background.notify_waiters();
     }
 
-    /// Stop every background command (the session is closing).
+    fn add_foreground(&self, run: &Running) {
+        let mut list = self.foreground.lock().unwrap();
+        list.retain(|(_, done)| done.borrow().is_none());
+        list.push((run.kill.clone(), run.done.clone()));
+    }
+
+    /// Ask every foreground command to stop; returns what tells when each one is over.
+    fn cancel_foreground(&self) -> Vec<watch::Receiver<Option<i32>>> {
+        let list = std::mem::take(&mut *self.foreground.lock().unwrap());
+        list.into_iter()
+            .map(|(kill, done)| {
+                kill.cancel();
+                done
+            })
+            .collect()
+    }
+
+    /// Stop the foreground commands that still run and wait until they are gone.
+    pub async fn stop_foreground(&self) -> Result<()> {
+        wait_done_receivers_with(self.cancel_foreground(), CHILD_STOP_TIMEOUT).await
+    }
+
+    /// Stop every command, foreground and background (the turn was stopped or the session is closing).
     pub async fn kill_all(&self) -> Result<()> {
         self.kill_all_with_timeout(KILL_ALL_TIMEOUT).await
     }
@@ -116,7 +141,8 @@ impl Registry {
     }
 
     async fn kill_all_with_budgets(&self, timeout: Duration, done_timeout: Duration) -> Result<()> {
-        let mut done = Vec::new();
+        // Each foreground command's own task signals its group: it knows whether the leader was reaped.
+        let mut done = self.cancel_foreground();
         let mut groups = Vec::new();
         for b in self.shells.lock().unwrap().values() {
             b.run.kill.cancel();
@@ -238,7 +264,11 @@ fn spawn_shell(
     }
 
     let kill2 = kill.clone();
+    let group = GroupGuard(pid);
     tokio::spawn(async move {
+        // Dropped with this task when the runtime ends first: the whole group ends, not only the
+        // leader (`kill_on_drop`). Declared here so it goes before `child` reaps the leader.
+        let mut group = group;
         let code = tokio::select! {
             status = child.wait() => status.ok().and_then(|s| s.code()).unwrap_or(-1),
             _ = kill2.cancelled() => {
@@ -248,11 +278,21 @@ fn spawn_shell(
                 if stop_result.is_ok() && wait_result.is_ok() { -1 } else { -2 }
             }
         };
+        group.0 = None; // reaped or already killed above: from here the id may name another group
         // Output the process left behind in the pipes still counts.
         let _ = tokio::time::timeout(Duration::from_millis(500), futures::future::join_all(readers)).await;
         let _ = done_tx.send(Some(code));
     });
     Ok(Running { buf, pid, done: done_rx, kill })
+}
+
+/// Removes the file a foreground command leaves its working directory in, however the call ends.
+struct CwdFile(PathBuf);
+
+impl Drop for CwdFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 #[cfg(unix)]
@@ -467,7 +507,7 @@ itself; a pattern that does is refused."
             return start_background(session, &ctx.call_id, self.title(&input), command, &dir);
         }
         let timeout_ms = u64_arg(&input, "timeout").unwrap_or(ctx.session.host.settings().limits.shell_timeout_ms).clamp(1, MAX_TIMEOUT_MS);
-        let cwd_file = std::env::temp_dir().join(format!("pb-cwd-{}", uuid::Uuid::new_v4())); // pb-tmp-ok: product code, removed after the read
+        let cwd_file = CwdFile(std::env::temp_dir().join(format!("pb-cwd-{}", uuid::Uuid::new_v4()))); // pb-tmp-ok: product code, removed on drop
         let stream_ctx = (ctx.session.clone(), ctx.call_id.clone());
         let on_chunk: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |t: &str| {
             stream_ctx.0.update(json!({
@@ -476,10 +516,13 @@ itself; a pattern that does is refused."
                 "_meta": {"terminal_output_delta": {"data": t}},
             }));
         });
-        let mut run = match spawn_shell(command, &dir, Some(cwd_file.clone()), Some(on_chunk)) {
+        let mut run = match spawn_shell(command, &dir, Some(cwd_file.0.clone()), Some(on_chunk)) {
             Ok(r) => r,
             Err(e) => return ToolOutput::error(e),
         };
+        session.shells.add_foreground(&run);
+        // A stopped turn drops this call without polling it again: the command ends with it.
+        let stop_on_drop = run.kill.clone().drop_guard();
         let outcome = tokio::select! {
             code = finished(&mut run) => Ok(code),
             _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => Err("timeout"),
@@ -491,7 +534,8 @@ itself; a pattern that does is refused."
             // The user sent a message: the command keeps running, as a background one, and the
             // turn goes on. Its `cd` is lost.
             Err("background") => {
-                let _ = std::fs::remove_file(&cwd_file);
+                stop_on_drop.disarm();
+                session.shells.foreground.lock().unwrap().retain(|(_, done)| !done.same_channel(&run.done));
                 // What it printed so far goes to the model now, so BashOutput starts after it.
                 let so_far = run.output();
                 let id = adopt(session, &ctx.call_id, self.title(&input), command, run, so_far.len());
@@ -524,13 +568,12 @@ itself; a pattern that does is refused."
                 return out;
             }
         };
-        if let Ok(new_dir) = std::fs::read_to_string(&cwd_file) {
+        if let Ok(new_dir) = std::fs::read_to_string(&cwd_file.0) {
             let new_dir = PathBuf::from(new_dir.trim());
             if new_dir.is_dir() {
                 *session.shells.cwd.lock().unwrap() = Some(new_dir);
             }
         }
-        let _ = std::fs::remove_file(&cwd_file);
         let mut text = clip_middle(run.output().trim_end(), MODEL_OUTPUT_CHARS);
         if code != 0 {
             if !text.is_empty() {

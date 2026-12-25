@@ -38,6 +38,10 @@ async fn conclude(parent: &Arc<Session>, agent: &Arc<SubAgent>, result: Result<S
         Err(e) if e == "stopped" => (Status::Stopped, "The subagent was stopped before it finished.".to_owned()),
         Err(e) => (Status::Failed(e.clone()), e),
     };
+    // A run that was stopped or crashed may leave a command behind: it ends before its worktree does.
+    if let Err(error) = agent.child.shells.stop_foreground().await {
+        tracing::warn!(agent = %agent.id, "a command of the subagent did not stop: {error:#}");
+    }
     let worktree = agent.worktree.lock().unwrap().take();
     if let Some(w) = worktree {
         if let Ok(Some(note)) = tokio::task::spawn_blocking(move || subagent::finish_worktree(&w)).await {
