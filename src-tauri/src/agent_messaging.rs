@@ -449,15 +449,14 @@ impl AgentMessagingBridge {
     }
 
     /// A turn of `session` ended in an error, whoever sent the prompt: what can be known about it without
-    /// a word of its text, which can hold an account, a path or a message. `agent` and `model` are
-    /// Patchbay's own ids; any other model name is left out.
+    /// a word of its text, which can hold an account, a path or a message. `model` is the id of one of
+    /// Patchbay's own models: the caller leaves any other name out.
     pub(crate) fn log_turn_failed(&self, session: &str, agent: &str, model: Option<&str>, kind: &str, facts: &crate::code::acp::FailureFacts) {
         let agent = crate::code::agents::AgentKind::parse(agent).map_or("unknown", |a| a.id());
-        let model = model.filter(|m| uuid::Uuid::parse_str(m).is_ok()).unwrap_or("none");
         let mut fields = vec![
             ("session", session.to_owned()),
             ("agent", agent.to_owned()),
-            ("model", model.to_owned()),
+            ("model", model.unwrap_or("none").to_owned()),
             ("kind", crate::turn_failure::logged_kind(kind).to_owned()),
             ("cause", if facts.cause.is_empty() { "none" } else { facts.cause }.to_owned()),
             ("text_len", facts.text_len.to_string()),
@@ -509,7 +508,7 @@ impl AgentMessagingBridge {
                     ("message_id", prompt_id.clone()),
                     ("source", origin_source(origin)),
                     ("target", session.to_owned()),
-                    ("error_kind", kind.clone()),
+                    ("error_kind", crate::turn_failure::logged_kind(kind).to_owned()),
                 ];
                 if let Some(at) = resets_at {
                     fields.push(("resets_at", at.to_string()));
@@ -539,7 +538,7 @@ impl AgentMessagingBridge {
                 ("outcome", ended.outcome.to_owned()),
             ];
             if let Some(f) = &ended.failure {
-                fields.push(("error_kind", f.kind.clone()));
+                fields.push(("error_kind", crate::turn_failure::logged_kind(&f.kind).to_owned()));
             }
             self.log_delivery_line("msg_turn_ended", &fields);
         }

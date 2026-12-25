@@ -352,13 +352,19 @@ pub fn is_limit_kind(kind: &str) -> bool {
     kind == "usage_limit_exceeded" || kind.contains("rate_limit")
 }
 
+/// Whether an error code is in the reserved range that holds JSON-RPC's and ACP's own codes. Any other
+/// number is the agent's own choice.
+pub fn is_reserved_rpc_code(code: i32) -> bool {
+    (-32999..=-32000).contains(&code)
+}
+
 /// A failure kind as the log may show it. A kind can be an adapter's own word, so only the ones known
 /// here are written; `unlisted` stands for any other.
 pub fn logged_kind(kind: &str) -> &str {
-    const KNOWN: [&str; 33] = [
+    const KNOWN: [&str; 35] = [
         // Patchbay and its own agent.
-        "auth", "auth_required", "bad_request", "billing", "forbidden", "mode_changed", "model_unavailable", "overloaded",
-        "rate_limit", "session_lost",
+        "adapter_crash", "auth", "auth_required", "bad_request", "billing", "forbidden", "mode_changed", "model_unavailable",
+        "overloaded", "rate_limit", "refusal", "session_lost",
         // Claude Code.
         "authentication_failed", "billing_error", "invalid_request", "max_output_tokens", "model_not_found", "oauth_org_not_allowed",
         "server_error", "unknown",
@@ -367,7 +373,10 @@ pub fn logged_kind(kind: &str) -> &str {
         "rate_limit_exceeded", "response_stream_connection_failed", "response_stream_disconnected", "response_too_many_failed_attempts",
         "sandbox_error", "server_overloaded", "session_budget_exceeded", "thread_rollback_failed", "unauthorized", "usage_limit_exceeded",
     ];
-    let rpc_code = kind.strip_prefix("rpc_").is_some_and(|n| n.parse::<i32>().is_ok());
+    // Only as Patchbay writes it: no leading zeros.
+    let rpc_code = kind
+        .strip_prefix("rpc_")
+        .is_some_and(|n| n.parse().is_ok_and(|code: i32| is_reserved_rpc_code(code) && code.to_string() == n));
     if rpc_code || KNOWN.contains(&kind) { kind } else { "unlisted" }
 }
 
@@ -465,6 +474,17 @@ mod tests {
 
     fn ends(t: &TurnTracker, events: Vec<CodeEvent>) -> Vec<TurnEnded> {
         events.iter().filter_map(|e| t.observe("tgt", e).ended).collect()
+    }
+
+    /// Only kinds known here and the codes JSON-RPC reserves, as Patchbay writes them, reach the log.
+    #[test]
+    fn a_logged_kind_is_a_known_word_or_a_reserved_code() {
+        for kind in ["rate_limit", "refusal", "adapter_crash", "rpc_-32000", "rpc_-32603", "rpc_-32999"] {
+            assert_eq!(logged_kind(kind), kind);
+        }
+        for kind in ["rpc_1234567890", "rpc_-1234567890", "rpc_0", "rpc_-31999", "rpc_-33000", "rpc_-032603", "rpc_+5", "rpc_32603", "rpc_", "someone"] {
+            assert_eq!(logged_kind(kind), "unlisted", "{kind}");
+        }
     }
 
     /// Every way a turn can end says so: ok, cancelled, error and aborted each produce one ended

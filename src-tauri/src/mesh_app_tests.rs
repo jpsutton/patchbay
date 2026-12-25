@@ -7615,6 +7615,28 @@ async fn a_failed_peer_message_turn_logs_msg_turn_failed_with_a_code() {
     assert!(!payload.is_null() && payload.to_string().contains("promptDone"), "{payload}");
 }
 
+/// The two lines about a peer message's failed turn name a kind known here, never an agent's own word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_messages_failed_turn_logs_only_known_kinds() {
+    let (n, log) = logging_node("log-failed-kinds");
+    let origin = "agent:node-a:session-src";
+    for (id, kind, logged) in [("m1", "someones_word", "unlisted"), ("m2", "rpc_1234567890", "unlisted"), ("m3", "rpc_-32603", "rpc_-32603")] {
+        on_code_event(&n.state, envelope("session-tgt", user_prompt(id, origin, code::acp::Delivery::Sent)));
+        let failed = code::acp::CodeEvent::TurnFailed { prompt_id: id.into(), origin: origin.into(), kind: kind.into(), resets_at: None, reset_from_clock: false, facts: Default::default() };
+        on_code_event(&n.state, envelope("session-tgt", failed));
+        on_code_event(&n.state, envelope("session-tgt", code::acp::CodeEvent::PromptDone { stop_reason: json!("error"), stop_details: None }));
+        for event in ["msg_turn_failed", "msg_turn_ended"] {
+            let last = lines_with(&log, event).pop().unwrap();
+            assert!(last.contains(&format!("message_id={id} ")) && last.ends_with(&format!(" error_kind={logged}")), "{last}");
+        }
+    }
+    // A refusal is Patchbay's own word for how a turn ended.
+    on_code_event(&n.state, envelope("session-tgt", user_prompt("m4", origin, code::acp::Delivery::Sent)));
+    on_code_event(&n.state, envelope("session-tgt", code::acp::CodeEvent::PromptDone { stop_reason: json!("refusal"), stop_details: None }));
+    let last = lines_with(&log, "msg_turn_ended").pop().unwrap();
+    assert!(last.ends_with(" error_kind=refusal"), "{last}");
+}
+
 /// The last night's stall, as one grep: a message that was delivered and whose turn failed (the
 /// quota) reads differently from one that started, and from one never delivered.
 fn delivery_state(log: &str, message_id: &str) -> &'static str {
@@ -12715,7 +12737,29 @@ fn a_failed_turn_is_one_line_without_any_of_the_errors_text() {
     let (n, log) = logging_node("log-turn-failed");
     let cwd = n.dir.to_string_lossy().into_owned();
     let model = db::new_id();
+    let provider = db::Provider {
+        id: "mock".into(),
+        name: "Mock".into(),
+        kind: db::ProviderKind::OpenaiChat,
+        base_url: "http://127.0.0.1:1/v1".into(),
+        has_key: false,
+        auth_mode: Default::default(),
+        claude_config_dir: None, grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
+    };
+    n.state.db.upsert_provider(&provider, None).unwrap();
+    n.state.db.upsert_model(&db::Model {
+        params_error: None,
+        id: model.clone(),
+        provider_id: "mock".into(),
+        model_id: "m".into(),
+        display_name: "m".into(),
+        vision: false,
+        context_window: None,
+        params: Default::default(),
+    }).unwrap();
     let native = n.state.db.create_code_session(&cwd, Some(&model), "patchbay", "default").unwrap().id;
+    // An id of the right shape that is no model here.
+    let stray = n.state.db.create_code_session(&cwd, Some(&db::new_id()), "codex", "default").unwrap().id;
     let other = n.state.db.create_code_session(&cwd, Some("acme-corp:jane"), "codex", "default").unwrap().id;
     let private = ["Jane Doe", "jane@example.test", "acme-corp", "/Users/jane/notes.txt", "please fix my tax form", "sk-live-PLANTED", "sk_live_planted"];
     let planted = private.join(" ");
@@ -12729,6 +12773,10 @@ fn a_failed_turn_is_one_line_without_any_of_the_errors_text() {
     let data = json!({ "message": planted, "details": planted, "openCalls": planted, "resetsAt": planted });
     emit(&n, &other, failed("", &planted, data));
     emit(&n, &other, failed("sk_live_planted", "x", Value::Null));
+    // A number of the agent's choice, as its error code and as the kind.
+    let (kind, facts) = code::acp::tests::failure_of(1_234_567_890, "x", Value::Null, "");
+    emit(&n, &stray, CodeEvent::TurnFailed { prompt_id: "p".into(), origin: "user".into(), kind, resets_at: None, reset_from_clock: false, facts });
+    emit(&n, &stray, failed("rpc_1234567890", "x", Value::Null));
     emit(&n, "no-such-session", CodeEvent::TurnFailed {
         prompt_id: "p".into(), origin: "user".into(), kind: "usage_limit_exceeded".into(), resets_at: None, reset_from_clock: false, facts: FailureFacts::default(),
     });
@@ -12739,6 +12787,8 @@ fn a_failed_turn_is_one_line_without_any_of_the_errors_text() {
         line(format!("session={native} agent=patchbay model={model} kind=rpc_-32603 cause=request_failed text_len={len} code=-32603 http_status=400 open_calls=2")),
         line(format!("session={other} agent=codex model=none kind=rpc_-32603 cause=other text_len={} code=-32603", planted.chars().count())),
         line(format!("session={other} agent=codex model=none kind=unlisted cause=other text_len=1 code=-32603")),
+        line(format!("session={stray} agent=codex model=none kind=unlisted cause=other text_len=1")),
+        line(format!("session={stray} agent=codex model=none kind=unlisted cause=other text_len=1 code=-32603")),
         line("session=no-such-session agent=unknown model=none kind=usage_limit_exceeded cause=none text_len=0".into()),
     ];
     assert_eq!(lines.len(), wanted.len(), "{lines:?}");

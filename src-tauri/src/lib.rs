@@ -1733,6 +1733,7 @@ fn on_code_event(state: &AppState, env: code::acp::Envelope) {
             let session = state.db.get_code_session(id).ok().flatten();
             if let Some(bridge) = state.agent_message_bridge.get() {
                 let (agent, model) = session.as_ref().map_or(("", None), |s| (s.agent.as_str(), s.model_ref.as_deref()));
+                let model = model.filter(|m| state.db.get_model(m).is_ok_and(|m| m.is_some()));
                 bridge.log_turn_failed(id, agent, model, kind, facts);
             }
             if turn_failure::is_limit_kind(kind)

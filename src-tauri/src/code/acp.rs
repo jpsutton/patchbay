@@ -726,26 +726,28 @@ fn code_of(v: &Value) -> Option<String> {
 /// agent's text can hold an account, a path or a message, so nothing is ever copied from it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FailureFacts {
-    /// The JSON-RPC error code.
+    /// The JSON-RPC error code, if it is a reserved one.
     pub code: Option<i32>,
     pub http_status: Option<u16>,
     /// Which of the known beginnings the text has (see [`failure_cause`]).
     pub cause: &'static str,
-    /// The text's length in characters.
+    /// The text's length in characters, at most [`MAX_TEXT_LEN`].
     pub text_len: usize,
     /// Tool calls without a result in the history of a request Patchbay's agent got an HTTP 400 for.
     pub open_calls: Option<u64>,
 }
+
+const MAX_TEXT_LEN: usize = 99_999;
 
 impl FailureFacts {
     fn of(e: &acp::Error) -> Self {
         let status = e.message.rsplit_once("(HTTP ").and_then(|(_, t)| t.split(')').next()?.parse().ok());
         let http_status = status.filter(|s| (100..=599).contains(s));
         FailureFacts {
-            code: Some(i32::from(e.code)),
+            code: Some(i32::from(e.code)).filter(|c| crate::turn_failure::is_reserved_rpc_code(*c)),
             http_status,
             cause: failure_cause(&e.message, http_status.is_some()),
-            text_len: e.message.chars().count(),
+            text_len: e.message.chars().take(MAX_TEXT_LEN).count(),
             // A count. Anything larger is not from Patchbay's agent and could be an account number.
             open_calls: e.data.as_ref().and_then(|d| d["openCalls"].as_u64()).filter(|n| *n < 10_000),
         }
@@ -8475,6 +8477,10 @@ for line in sys.stdin:
         assert_eq!(of("x", json!({ "openCalls": 5_551_234_567u64 })).open_calls, None);
         assert_eq!(of("(HTTP 99999)", Value::Null).http_status, None);
         assert_eq!(of("(HTTP sk-planted)", Value::Null).http_status, None);
+        // Only the codes JSON-RPC reserves, and a capped length.
+        let code = |n: i32| FailureFacts::of(&super::acp::Error::new(n, "x")).code;
+        assert_eq!([-33000, -32999, -32000, -31999, 1_234_567_890].map(code), [None, Some(-32999), Some(-32000), None, None]);
+        assert_eq!(of(&"x".repeat(100_000), Value::Null).text_len, 99_999);
         // The number is for the log: what the reader sees stays the message alone.
         let e = super::acp::Error::new(-32603, "Refused. (HTTP 400)").data(json!({ "openCalls": 0 }));
         assert_eq!(super::turn_error_text(&e), "Refused. (HTTP 400)");
