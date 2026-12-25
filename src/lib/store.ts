@@ -45,7 +45,7 @@ import { setIconSize } from "./iconSize";
 import { notifyInBackground } from "./notify";
 import { endedRunsForNotice, runStateLabel, seedRunStates, taskName } from "./scheduled";
 import { activityOf, strongest, type Activity } from "./activity";
-import { isRemoteApp } from "./platform";
+import { isNarrowWeb, isRemoteApp } from "./platform";
 import { applyUnqueued, handBack } from "./queueMirror";
 import { sameLive, type CodeLive } from "./sessionLive";
 import { loadStringList, saveStringList } from "./manualOrder";
@@ -1194,6 +1194,11 @@ function syncPanes(list: CodeSession[]) {
 
 /** Monotonic id so two inserts in the same millisecond still look like different requests. */
 let nextComposerInsertId = 0;
+
+/** Temporarily hide the narrow browser sidebar without saving a preference. */
+export function hideNarrowSidebar() {
+  if (isNarrowWeb()) useStore.setState({ sidebarCollapsed: true });
+}
 
 export const useStore = create<Store>((set, get) => ({
   mode: "chat",

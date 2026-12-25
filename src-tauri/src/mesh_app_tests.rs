@@ -7533,6 +7533,104 @@ fn delivery_pair(n: &Node) -> (db::CodeSession, db::CodeSession, tokio::sync::mp
     (source, target, rx)
 }
 
+/// Two sessions that message each other: the sender, the target, and what each one's agent is handed.
+type Pair = (db::CodeSession, db::CodeSession, tokio::sync::mpsc::UnboundedReceiver<code::acp::AgentCmd>, tokio::sync::mpsc::UnboundedReceiver<code::acp::AgentCmd>);
+
+fn resend_pair(n: &Node) -> Pair {
+    let (source, target, rx_target) = delivery_pair(n);
+    let rx_source = n.state.code.attach_test_agent(&source.id);
+    (source, target, rx_source, rx_target)
+}
+
+/// Send `text` and let the target's agent take it; its message id.
+async fn send_taken(n: &Node, source: &str, target: &str, text: &str, rx: &mut tokio::sync::mpsc::UnboundedReceiver<code::acp::AgentCmd>) -> String {
+    let (r, got) = tokio::join!(send_agent_message(&n.state, n.state.mesh.node_id(), source, target, text), take_agent_message(rx));
+    let r = r.unwrap();
+    assert_eq!(r["delivery"], "sent", "{r}");
+    assert!(got.text.contains(text), "{}", got.text);
+    r["messageId"].as_str().unwrap().to_owned()
+}
+
+/// The sender's answer to sending `text` again, for one the target's agent must not get.
+async fn send_repeated(n: &Node, source: &str, target: &str, text: &str) -> serde_json::Value {
+    let send = send_agent_message(&n.state, n.state.mesh.node_id(), source, target, text);
+    tokio::time::timeout(Duration::from_secs(10), send).await.expect("answered without the agent").unwrap()["delivery"].clone()
+}
+
+fn dropped_from(n: &Node, source: &str, id: &str) -> Vec<code::acp::QueuedAgentMessage> {
+    let origin = format!("agent:{}:{source}", n.state.mesh.node_id());
+    vec![code::acp::QueuedAgentMessage { message_id: id.into(), preview: "do it".into(), origin }]
+}
+
+fn failed_turn(n: &Node, source: &str, target: &str, id: &str, tool_calls: u32) -> turn_failure::TurnEnded {
+    let origin = format!("agent:{}:{source}", n.state.mesh.node_id());
+    turn_failure::TurnEnded {
+        session_id: target.to_owned(),
+        turn_id: "t".into(),
+        outcome: "error",
+        messages: vec![turn_failure::TurnMessage { id: id.into(), origin, text: "do it".into() }],
+        tool_calls,
+        failure: Some(turn_failure::Failure { kind: "crash".into(), resets_at: None }),
+    }
+}
+
+/// pb-20261225-21: a message dropped from the queue is sent again the moment its sender hears of it,
+/// and arrives. One that was handled is still a repeat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_message_sent_again_is_delivered() {
+    let n = node("resend-dropped");
+    let (source, target, mut rx_source, mut rx) = resend_pair(&n);
+    send_taken(&n, &source.id, &target.id, "handled", &mut rx).await;
+    let lost = send_taken(&n, &source.id, &target.id, "do it", &mut rx).await;
+    assert_eq!(send_repeated(&n, &source.id, &target.id, "do it").await, "duplicate", "it still waits");
+    let dropped = dropped_from(&n, &source.id, &lost);
+    tokio::join!(crate::tell_senders_of_dropped(&n.state, &target.id, dropped, "the agent crashed"), async {
+        // Not answered before the message went again: the notice is still being sent.
+        let Some(code::acp::AgentCmd::Prompt { msg, reply, .. }) = rx_source.recv().await else { panic!("expected the notice") };
+        assert!(msg.text.contains(&lost), "{}", msg.text);
+        let again = send_taken(&n, &source.id, &target.id, "do it", &mut rx).await;
+        assert_ne!(again, lost);
+        reply.unwrap().send(Ok(code::acp::Delivery::Sent)).unwrap();
+    });
+    assert_eq!(send_repeated(&n, &source.id, &target.id, "do it").await, "duplicate", "the second one is remembered");
+    assert_eq!(send_repeated(&n, &source.id, &target.id, "handled").await, "duplicate");
+}
+
+/// pb-20261225-21: the same for a message whose turn failed, also when the turn had used a tool: the
+/// notice leaves it to the sender whether to send again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_whose_turn_failed_is_delivered_when_sent_again() {
+    let n = node("resend-failed");
+    let (source, target, mut rx_source, mut rx) = resend_pair(&n);
+    send_taken(&n, &source.id, &target.id, "handled", &mut rx).await;
+    let mut id = send_taken(&n, &source.id, &target.id, "do it", &mut rx).await;
+    for tool_calls in [0, 2] {
+        let ended = failed_turn(&n, &source.id, &target.id, &id, tool_calls);
+        let ((), again) = tokio::join!(crate::notify_turn_failure(&n.state, ended), async {
+            let Some(code::acp::AgentCmd::Prompt { msg, reply, .. }) = rx_source.recv().await else { panic!("expected the notice") };
+            assert!(msg.text.contains(&id), "{}", msg.text);
+            let again = send_taken(&n, &source.id, &target.id, "do it", &mut rx).await;
+            reply.unwrap().send(Ok(code::acp::Delivery::Sent)).unwrap();
+            again
+        });
+        id = again;
+    }
+    assert_eq!(send_repeated(&n, &source.id, &target.id, "handled").await, "duplicate");
+}
+
+/// pb-20261225-21: a sender that has had its share of notices is told nothing more, and can still send again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_message_can_be_sent_again_without_a_notice() {
+    let n = node("resend-silent");
+    let (source, target, _rx_source, mut rx) = resend_pair(&n);
+    while n.state.turn_notices.admit_notice(&target.id, &source.id, crate::now_secs()) != turn_failure::Admit::Silent {}
+    let first = send_taken(&n, &source.id, &target.id, "do it", &mut rx).await;
+    crate::tell_senders_of_dropped(&n.state, &target.id, dropped_from(&n, &source.id, &first), "the agent crashed").await;
+    let second = send_taken(&n, &source.id, &target.id, "do it", &mut rx).await;
+    crate::notify_turn_failure(&n.state, failed_turn(&n, &source.id, &target.id, &second, 0)).await;
+    send_taken(&n, &source.id, &target.id, "do it", &mut rx).await;
+}
+
 async fn answer(rx: &mut tokio::sync::mpsc::UnboundedReceiver<code::acp::AgentCmd>, how: code::acp::Delivery) {
     match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("message arrives").expect("agent open") {
         code::acp::AgentCmd::Prompt { reply, .. } => reply.unwrap().send(Ok(how)).unwrap(),
