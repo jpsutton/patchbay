@@ -191,6 +191,24 @@ mod tests {
         }
     }
 
+    /// Recorded answers (made-up numbers) through the call and the parser: the limits the gauge, the
+    /// stored setting and the mesh get. The second leaves out the percentage, which shows as 0.
+    #[tokio::test]
+    async fn a_recorded_answer_gives_these_limits() {
+        let creds = crate::grok_auth::Credentials { token: "TSECRET".into(), user_id: "u".into(), team_id: None };
+        for (body, overage, used) in [
+            (r#"{"config": {"creditUsagePercent": 104, "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2026-11-12T20:56:22Z"},
+                "prepaidBalance": {"val": 5}}, "subscription_tier": "SuperGrok", "somethingNew": 1}"#, json!(1_794_516_982), 1.04),
+            (r#"{"config": {"currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2026-11-12T20:56:22Z"}}}"#, Value::Null, 0.0),
+        ] {
+            let base = crate::test_support::error_server(200, body).await;
+            let got = parse_billing(&billing(&base, &creds).await.unwrap(), NOW).unwrap();
+            assert_eq!(serde_json::to_value(&got).unwrap(), json!({
+                "fiveHour": null, "sevenDay": {"utilization": used, "resetsAt": 1_794_516_982}, "overageUntil": overage, "observedAt": NOW
+            }));
+        }
+    }
+
     const NOW: i64 = 1_794_300_000;
 
     fn weekly(percent: f64) -> Value {

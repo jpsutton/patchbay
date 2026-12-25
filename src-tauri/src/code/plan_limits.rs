@@ -345,6 +345,24 @@ mod tests {
         assert!(PlanLimits::from_update(&json!({ "used": 1, "size": 2 })).is_none());
     }
 
+    /// A recorded update (made-up numbers) through the parser and the guard: the account the gauge, the
+    /// stored setting and the mesh get.
+    #[test]
+    fn a_recorded_update_gives_this_account() {
+        let mut l = PlanLimits::from_update(&update(0.19, 0.2, true)).unwrap();
+        assert!((now() - l.observed_at).abs() < 60);
+        l.observed_at = 1000;
+        let g = PlanGuard::default();
+        assert!(g.record("org", Some("Team".into()), l));
+        let five = json!({"utilization": 0.19, "resetsAt": 5000});
+        let seven = json!({"utilization": 0.2, "resetsAt": 90000});
+        assert_eq!(serde_json::to_value(g.accounts()).unwrap(), json!({"org": {
+            "latest": {"fiveHour": five, "sevenDay": seven, "overageUntil": 5000, "observedAt": 1000},
+            "history": [{"at": 1000, "fiveHour": five, "sevenDay": seven}],
+            "name": "Team"
+        }}));
+    }
+
     #[test]
     fn history_skips_repeats_and_old_samples() {
         let at = |t: i64, five: f64| PlanLimits {

@@ -401,6 +401,34 @@ mod tests {
         }
     }
 
+    /// A recorded answer (made-up numbers) through the whole fetch: the report the window, the stored
+    /// setting and the mesh get.
+    #[tokio::test]
+    async fn a_recorded_answer_gives_this_report() {
+        let base = crate::test_support::error_server(200, r#"{"somethingNew": 1, "groups": [
+            {"groupId": "g1", "buckets": [
+                {"bucketId": "gemini-weekly", "remainingFraction": 0.25, "resetTime": "2026-11-08T12:50:06Z", "window": "weekly"},
+                {"bucketId": "gemini-5h", "displayName": "Five Hour", "remainingFraction": 1.5, "window": "5h"},
+                {"bucketId": "no-fraction"}
+            ]},
+            {"displayName": "empty"}
+        ]}"#).await;
+        let auth = AntigravityAuth {
+            access_token: "TSECRET".into(), refresh_token: None, access_expires_at: None,
+            account_id: "a@b.c".into(), email: Some("a@b.c".into()), client_version: "9.8.7".into(),
+        };
+        let mut got = fetch_from(&base, &auth).await.unwrap();
+        assert!((now() - got.observed_at).abs() < 60);
+        got.observed_at = 1000;
+        assert_eq!(serde_json::to_value(&got).unwrap(), json!({
+            "accountId": "a@b.c", "email": "a@b.c", "observedAt": 1000,
+            "buckets": [
+                {"bucketId": "gemini-5h", "displayName": "Five Hour", "groupName": "g1", "remainingFraction": 1.0, "window": "5h"},
+                {"bucketId": "gemini-weekly", "displayName": "gemini-weekly", "groupName": "g1", "remainingFraction": 0.25, "resetsAt": 1_794_142_206, "window": "weekly"}
+            ]
+        }));
+    }
+
     #[test]
     fn parses_reset_times() {
         assert_eq!(chrono_parse_rfc3339("2026-11-08T12:50:06Z"), Some(1_794_142_206));

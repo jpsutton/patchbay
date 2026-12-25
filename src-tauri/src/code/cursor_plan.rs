@@ -30,9 +30,7 @@ pub const FRESH_SECS: i64 = 270;
 /// How often the background loop considers whether to poll.
 pub const TICK: Duration = Duration::from_secs(30);
 
-const USAGE_URL: &str = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage";
-const GRANTS_URL: &str = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetUsageLimitStatusAndActiveGrants";
-const HARD_LIMIT_URL: &str = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetHardLimit";
+const DASHBOARD_URL: &str = "https://api2.cursor.sh/aiserver.v1.DashboardService";
 
 /// One promotional / free-credit grant from `GetUsageLimitStatusAndActiveGrants` (IDE "free credits").
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -558,11 +556,21 @@ async fn dashboard_post(client: &reqwest::Client, auth: &CursorAuth, url: &str) 
 
 /// Fetch period usage, credit grants, and on-demand allowance for the local Cursor login.
 pub async fn fetch(auth: &CursorAuth) -> Result<CursorPlanLimits> {
+    fetch_from(DASHBOARD_URL, auth).await
+}
+
+/// `fetch` against `base` (a test points it at a loopback server).
+async fn fetch_from(base: &str, auth: &CursorAuth) -> Result<CursorPlanLimits> {
     let client = dashboard_client()?;
+    let (usage_url, grants_url, hard_limit_url) = (
+        format!("{base}/GetCurrentPeriodUsage"),
+        format!("{base}/GetUsageLimitStatusAndActiveGrants"),
+        format!("{base}/GetHardLimit"),
+    );
     let (usage, grants, hard) = tokio::join!(
-        dashboard_post(&client, auth, USAGE_URL),
-        dashboard_post(&client, auth, GRANTS_URL),
-        dashboard_post(&client, auth, HARD_LIMIT_URL),
+        dashboard_post(&client, auth, &usage_url),
+        dashboard_post(&client, auth, &grants_url),
+        dashboard_post(&client, auth, &hard_limit_url),
     );
     let observed = now();
     let mut limits = CursorPlanLimits::from_response(
@@ -773,6 +781,30 @@ mod tests {
         assert!(l.plan_exhausted());
         assert!(!l.bonus_available());
         assert!(CursorPlanLimits::from_response("42".into(), None, &json!({}), 1).is_none());
+    }
+
+    /// A recorded answer (made-up numbers) through the whole fetch: the report the window, the stored
+    /// setting and the mesh get. The loopback server gives all three calls the same document.
+    #[tokio::test]
+    async fn a_recorded_answer_gives_this_report() {
+        let base = crate::test_support::error_server(200, r#"{
+            "billingCycleEnd": "4102444800000", "displayMessage": " Some usage left ",
+            "planUsage": {"autoPercentUsed": 12.5, "totalPercentUsed": 40, "includedSpend": "1500", "limit": 2000, "bonusSpend": 3.6, "remainingBonus": true},
+            "usageLimitPolicyStatus": {"isInSlowPool": false},
+            "activeGrants": [{"remainingCents": "700", "totalCents": 1000, "expiresAtMs": "4102444800000"}, {"remainingCents": 5, "expiresAtMs": "1000"}],
+            "noUsageBasedAllowed": true, "somethingNew": {"a": 1}
+        }"#).await;
+        let auth = CursorAuth { access_token: "TSECRET".into(), account_id: "42".into(), email: Some("a@b.c".into()) };
+        let mut got = fetch_from(&base, &auth).await.unwrap();
+        assert!((now() - got.observed_at).abs() < 60);
+        got.observed_at = 1000;
+        assert_eq!(serde_json::to_value(&got).unwrap(), json!({
+            "accountId": "42", "email": "a@b.c", "observedAt": 1000, "resetsAt": 4102444800i64,
+            "auto": 12.5, "total": 40.0, "includedSpendCents": 1500, "limitCents": 2000, "bonusSpendCents": 4,
+            "remainingBonus": true, "displayMessage": "Some usage left",
+            "grants": [{"remainingCents": 700, "totalCents": 1000, "expiresAt": 4102444800i64}],
+            "grantsRemainingCents": 700, "slowPool": false, "onDemandAllowed": false
+        }));
     }
 
     #[test]
