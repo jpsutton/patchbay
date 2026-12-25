@@ -18,6 +18,14 @@ git log --format='- %s' origin/release..origin/staging   # what would ship
 
 Stop if a release PR is open or the list of what would ship is empty.
 
+See whether the pinned Claude and Codex adapters are behind npm, since new models arrive with them:
+
+```sh
+python3 scripts/release/adapter_pins.py
+```
+
+It exits 0 when both are current, 1 when one is behind and 2 when one could not be checked; 2 does not mean current. It blocks nothing. A bump is a change of its own with its own tests, not part of the release PR.
+
 Pull requests into `staging` skip the heavy CI jobs, so check the staging head on Linux before going further. The gate needs Docker and must run on a fresh detached worktree:
 
 ```sh
