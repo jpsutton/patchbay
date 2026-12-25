@@ -536,6 +536,11 @@ impl Agent {
         // cancelled) still goes into the history, so the next turn sees what the user saw sent.
         let left = s.take_steered(true);
         s.steer.lock().unwrap().open = false;
+        // Counted before the repair below: it tells a refused history from other refused requests.
+        let open_calls = match &result {
+            Err(e) if e.status == Some(400) => Some(session::open_calls(&s.state.lock().await.messages)),
+            _ => None,
+        };
         // A stop during a tool call leaves the call without a result.
         s.answer_open_calls().await;
         if !left.is_empty() {
@@ -557,7 +562,13 @@ impl Agent {
                     "totalTokens": r.usage.input + r.usage.output,
                 },
             })),
-            Err(e) => Err(provider_turn_error(e)),
+            Err(e) => {
+                let mut rpc = provider_turn_error(e);
+                if let Some(n) = open_calls {
+                    rpc.data.get_or_insert_with(|| json!({}))["openCalls"] = json!(n);
+                }
+                Err(rpc)
+            }
         }
     }
 }

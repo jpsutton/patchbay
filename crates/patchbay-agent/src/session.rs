@@ -642,6 +642,21 @@ pub fn restore(entries: &[Entry]) -> Restored {
     r
 }
 
+/// The calls of message `i` that the message after it has no result for.
+fn unanswered(messages: &[Message], i: usize) -> impl Iterator<Item = &patchbay_llm::ToolCall> {
+    let answered: Vec<&str> = messages
+        .get(i + 1)
+        .filter(|m| m.role == Role::User)
+        .map(|m| m.parts.iter().filter_map(|p| if let Part::ToolResult(r) = p { Some(r.call_id.as_str()) } else { None }).collect())
+        .unwrap_or_default();
+    messages[i].tool_calls().filter(move |c| messages[i].role == Role::Assistant && !answered.contains(&c.id.as_str()))
+}
+
+/// How many calls in the history have no result: a provider refuses a request that has any.
+pub fn open_calls(messages: &[Message]) -> usize {
+    (0..messages.len()).map(|i| unanswered(messages, i).count()).sum()
+}
+
 /// For a call whose result was never recorded. It may have run, wholly or in part.
 const INTERRUPTED: &str = "Interrupted: the turn was stopped before this call's result was recorded. The call may have run, in part or in full, so check what it did before you repeat it.";
 /// The same for a call an earlier version left open in the middle of a transcript. The words stay
@@ -661,16 +676,7 @@ fn answer_dangling_calls(messages: &mut Vec<Message>) -> bool {
         let missing: Vec<Part> = {
             let earlier = messages.get(i + 1).is_some_and(|m| !m.parts.iter().any(|p| matches!(p, Part::ToolResult(_))));
             let note = if earlier { INTERRUPTED_EARLIER } else { INTERRUPTED };
-            let answered: Vec<&str> = messages
-                .get(i + 1)
-                .filter(|m| m.role == Role::User)
-                .map(|m| m.parts.iter().filter_map(|p| if let Part::ToolResult(r) = p { Some(r.call_id.as_str()) } else { None }).collect())
-                .unwrap_or_default();
-            messages[i]
-                .tool_calls()
-                .filter(|c| messages[i].role == Role::Assistant && !answered.contains(&c.id.as_str()))
-                .map(|c| Part::ToolResult(patchbay_llm::ToolResult::text(c, note, true)))
-                .collect()
+            unanswered(messages, i).map(|c| Part::ToolResult(patchbay_llm::ToolResult::text(c, note, true))).collect()
         };
         if !missing.is_empty() {
             match messages.get_mut(i + 1).filter(|m| m.role == Role::User) {

@@ -352,6 +352,25 @@ pub fn is_limit_kind(kind: &str) -> bool {
     kind == "usage_limit_exceeded" || kind.contains("rate_limit")
 }
 
+/// A failure kind as the log may show it. A kind can be an adapter's own word, so only the ones known
+/// here are written; `unlisted` stands for any other.
+pub fn logged_kind(kind: &str) -> &str {
+    const KNOWN: [&str; 33] = [
+        // Patchbay and its own agent.
+        "auth", "auth_required", "bad_request", "billing", "forbidden", "mode_changed", "model_unavailable", "overloaded",
+        "rate_limit", "session_lost",
+        // Claude Code.
+        "authentication_failed", "billing_error", "invalid_request", "max_output_tokens", "model_not_found", "oauth_org_not_allowed",
+        "server_error", "unknown",
+        // Codex.
+        "context_window_exceeded", "cyber_policy", "http_connection_failed", "internal_server_error", "other",
+        "rate_limit_exceeded", "response_stream_connection_failed", "response_stream_disconnected", "response_too_many_failed_attempts",
+        "sandbox_error", "server_overloaded", "session_budget_exceeded", "thread_rollback_failed", "unauthorized", "usage_limit_exceeded",
+    ];
+    let rpc_code = kind.strip_prefix("rpc_").is_some_and(|n| n.parse::<i32>().is_ok());
+    if rpc_code || KNOWN.contains(&kind) { kind } else { "unlisted" }
+}
+
 /// Whether a failed turn may get the one re-wake: a limit, and no tool call before it failed (a
 /// replay of a turn that acted could repeat its side effects).
 pub fn may_rewake(failure: &Failure, tool_calls: u32) -> bool {
@@ -437,7 +456,7 @@ mod tests {
     }
 
     fn failed(id: &str, kind: &str, resets_at: Option<u64>) -> CodeEvent {
-        CodeEvent::TurnFailed { prompt_id: id.into(), origin: ORIGIN.into(), kind: kind.into(), resets_at, reset_from_clock: false }
+        CodeEvent::TurnFailed { prompt_id: id.into(), origin: ORIGIN.into(), kind: kind.into(), resets_at, reset_from_clock: false, facts: Default::default() }
     }
 
     fn done(reason: &str) -> CodeEvent {

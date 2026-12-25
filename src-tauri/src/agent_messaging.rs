@@ -448,6 +448,29 @@ impl AgentMessagingBridge {
         );
     }
 
+    /// A turn of `session` ended in an error, whoever sent the prompt: what can be known about it without
+    /// a word of its text, which can hold an account, a path or a message. `agent` and `model` are
+    /// Patchbay's own ids; any other model name is left out.
+    pub(crate) fn log_turn_failed(&self, session: &str, agent: &str, model: Option<&str>, kind: &str, facts: &crate::code::acp::FailureFacts) {
+        let agent = crate::code::agents::AgentKind::parse(agent).map_or("unknown", |a| a.id());
+        let model = model.filter(|m| uuid::Uuid::parse_str(m).is_ok()).unwrap_or("none");
+        let mut fields = vec![
+            ("session", session.to_owned()),
+            ("agent", agent.to_owned()),
+            ("model", model.to_owned()),
+            ("kind", crate::turn_failure::logged_kind(kind).to_owned()),
+            ("cause", if facts.cause.is_empty() { "none" } else { facts.cause }.to_owned()),
+            ("text_len", facts.text_len.to_string()),
+        ];
+        let numbers = [
+            ("code", facts.code.map(|n| n.to_string())),
+            ("http_status", facts.http_status.map(|n| n.to_string())),
+            ("open_calls", facts.open_calls.map(|n| n.to_string())),
+        ];
+        fields.extend(numbers.into_iter().filter_map(|(k, v)| Some((k, v?))));
+        self.log_delivery_line("turn_failed", &fields);
+    }
+
     /// The message was handed to the target: `delivery` is `sent` (a new turn) or `steered` (into
     /// the running turn), or `queued` (held behind the running turn).
     pub(crate) fn log_message_delivery(&self, message_id: &str, source: &str, target: &str, delivery: &str) {

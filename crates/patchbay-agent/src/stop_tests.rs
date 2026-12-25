@@ -13,7 +13,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::host::{ClaudeConfig, Host, ModelClient, ModelInfo, Settings};
 use crate::rpc::{self, Incoming, Peer};
-use crate::session::{Mode, Session, restore};
+use crate::session::{Mode, Session, open_calls, restore};
 use crate::store::{Entry, Store};
 use crate::test_dir::TestDir;
 use crate::tools::task::{SendMessage, Task};
@@ -318,6 +318,21 @@ async fn a_session_closed_during_a_call_goes_on_after_a_reload() {
     let left = restore(&store.load()).messages;
     assert_eq!(left.len(), 3, "the prompt, the call and its answer: {left:?}");
     assert!(matches!(&left[2].parts[..], [Part::ToolResult(_)]), "{left:?}");
+}
+
+/// A refused request says how many calls its history left open, as a number for the log.
+#[tokio::test]
+async fn a_refused_request_reports_its_open_calls() {
+    let dir = TestDir::new("refused-count");
+    let (host, _) = ScriptedHost::new(dir.join("data"), Vec::new()).await;
+    let (peer, _incoming) = connect(host);
+    let s = peer.request("session/new", json!({"cwd": dir.to_path_buf(), "mcpServers": []})).await.unwrap();
+    let err = peer.request("session/prompt", prompt(s["sessionId"].as_str().unwrap(), "go")).await.unwrap_err();
+    assert_eq!((err.code, err.data), (-32603, Some(json!({"openCalls": 0}))));
+
+    let call = |id: &str| Part::ToolCall(ToolCall { id: id.into(), name: "Bash".into(), arguments: json!({}), signature: None });
+    let open = [Message::user("go"), Message::with_parts(Role::Assistant, vec![call("a"), call("b")]), Message::user("go on")];
+    assert_eq!((open_calls(&open), open_calls(&open[..1])), (2, 0));
 }
 
 /// Some calls of a message have results and one has none: only that one is answered, beside them.
