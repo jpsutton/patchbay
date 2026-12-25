@@ -186,13 +186,20 @@ pub fn now() -> i64 {
 }
 
 /// One Claude account's latest limits and their history.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Account {
     pub latest: Option<PlanLimits>,
     pub history: Vec<Sample>,
     /// The organization's name, when known: names an account no provider here uses.
     pub name: Option<String>,
+}
+
+/// Without the name: a personal organization's holds the owner's email.
+impl std::fmt::Debug for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Account").field("latest", &self.latest).field("history", &self.history).finish_non_exhaustive()
+    }
 }
 
 impl Account {

@@ -14,19 +14,20 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::usage_reading::{Report, Reports, poll_client, poll_json};
+
 /// How long a report stays fresh enough that this node (or a peer on the same account) need not poll.
 pub const FRESH_SECS: i64 = 270;
 /// How often the background loop considers whether to poll.
 pub const TICK: Duration = Duration::from_secs(30);
 
-const QUOTA_URL: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
+pub(super) const QUOTA_URL: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
 
 /// One quota bucket from `retrieveUserQuotaSummary` (`gemini-5h`, `3p-weekly`, …).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,7 +53,7 @@ impl AntigravityPlanBucket {
 }
 
 /// One Google account's Antigravity / Gemini plan quota as Cloud Code reports it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AntigravityPlanLimits {
     /// Stable account key: email when known, else a token fingerprint.
@@ -65,6 +66,26 @@ pub struct AntigravityPlanLimits {
     /// Set when OAuth quota cannot be fetched (e.g. `gemini-api-key` auth).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable: Option<String>,
+}
+
+/// Without the account and the email.
+impl std::fmt::Debug for AntigravityPlanLimits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AntigravityPlanLimits")
+            .field("observed_at", &self.observed_at)
+            .field("buckets", &self.buckets)
+            .field("unavailable", &self.unavailable)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Report for AntigravityPlanLimits {
+    fn account_id(&self) -> &str {
+        &self.account_id
+    }
+    fn observed_at(&self) -> i64 {
+        self.observed_at
+    }
 }
 
 impl AntigravityPlanLimits {
@@ -215,23 +236,20 @@ pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Latest Antigravity plan report on this node, plus whether the blade is open.
+/// Antigravity plan reports on this node, plus whether the blade is open.
 #[derive(Default)]
 pub struct AntigravityPlanGuard {
-    latest: Mutex<Option<AntigravityPlanLimits>>,
+    pub(super) reports: Reports<AntigravityPlanLimits>,
     blade_open: AtomicBool,
 }
 
 impl AntigravityPlanGuard {
-    pub fn record(&self, limits: AntigravityPlanLimits) { *self.latest.lock().unwrap() = Some(limits); }
-    pub fn latest(&self) -> Option<AntigravityPlanLimits> { self.latest.lock().unwrap().clone() }
+    pub fn record(&self, limits: AntigravityPlanLimits) { self.reports.record(limits); }
+    pub fn latest(&self) -> Option<AntigravityPlanLimits> { self.reports.latest() }
     pub fn set_blade_open(&self, open: bool) { self.blade_open.store(open, Ordering::Relaxed); }
     pub fn blade_open(&self) -> bool { self.blade_open.load(Ordering::Relaxed) }
     pub fn adopt_mesh(&self, limits: AntigravityPlanLimits, local_account: Option<&str>) -> bool {
-        if local_account.is_some_and(|a| a != limits.account_id) { return false; }
-        let mut slot = self.latest.lock().unwrap();
-        if slot.as_ref().is_some_and(|old| old.observed_at >= limits.observed_at) { return false; }
-        *slot = Some(limits); true
+        self.reports.adopt_mesh(limits, local_account)
     }
 }
 
@@ -270,32 +288,18 @@ pub async fn fetch(auth: &AntigravityAuth) -> Result<AntigravityPlanLimits> {
 }
 
 /// `fetch` against `url` (a test points it at a loopback server).
-async fn fetch_from(url: &str, auth: &AntigravityAuth) -> Result<AntigravityPlanLimits> {
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        // No redirects: a 3xx would send the bearer token wherever the server points.
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(auth.user_agent())
-        .build()?;
+pub(super) async fn fetch_from(url: &str, auth: &AntigravityAuth) -> Result<AntigravityPlanLimits> {
     // Consumer Antigravity accounts use an empty project; `SetProjectID("")` is what the CLI logs.
     // Do not invent a hard-coded GCP project id.
-    let resp = http
+    let request = poll_client(Duration::from_secs(20))?
         .post(url)
+        .header("User-Agent", auth.user_agent())
         .header("Authorization", format!("Bearer {}", auth.access_token))
         .header("Content-Type", "application/json")
         .header("x-goog-api-client", "google-cloud-sdk vscode_cloudshelleditor/0.1")
         .header("client-metadata", r#"{"ideType":"ANTIGRAVITY","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}"#)
-        .body("{}")
-        .send()
-        .await?;
-    let status = resp.status();
-    if status.is_redirection() {
-        return Err(anyhow!("Antigravity quota answered a redirect (HTTP {status}); Patchbay does not follow redirects with a login token"));
-    }
-    let body: Value = resp.json().await?;
-    if !status.is_success() {
-        return Err(anyhow!("Antigravity quota HTTP {status}"));
-    }
+        .body("{}");
+    let body = poll_json("Antigravity quota", request).await.map_err(|e| e.of(&auth.account_id))?;
     AntigravityPlanLimits::from_response(auth.account_id.clone(), auth.email.clone(), &body, now())
         .ok_or_else(|| anyhow!("Antigravity quota response has no buckets"))
 }

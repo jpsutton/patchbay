@@ -44,11 +44,17 @@ const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_LIFETIME_SECS: i64 = 3600;
 
 /// What a request needs from a login.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Credentials {
     pub token: String,
     pub user_id: String,
     pub team_id: Option<String>,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials").finish_non_exhaustive()
+    }
 }
 
 struct Cached {

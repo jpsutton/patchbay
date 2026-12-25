@@ -23,10 +23,14 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use serde_json::Value;
 
 use super::plan_limits::{self, PlanLimits, Window};
+use super::usage_reading::{PollError, poll_client, poll_json};
+
+/// The one base URL a Grok login may be used with.
+pub(super) const BASE_URL: &str = "https://cli-chat-proxy.grok.com/v1";
 
 /// How often the background loop looks for a running session on a Grok login.
 pub const TICK: Duration = Duration::from_secs(60);
@@ -101,14 +105,14 @@ pub fn may_poll(key: &str, now: i64) -> bool {
     true
 }
 
-/// Ask the billing endpoint under `base_url` (a Grok provider's, `https://cli-chat-proxy.grok.com/v1`)
+/// Ask the billing endpoint under `base_url` (a Grok provider's, [`BASE_URL`])
 /// with the login in Grok home `home`. Any other host is refused before the login is read.
 pub async fn fetch(home: Option<&str>, base_url: &str) -> Result<GrokPlan> {
     crate::providers::check_sign_in_host(crate::providers::Auth::GrokLogin, base_url)?;
     let creds = crate::grok_auth::credentials(home).await?;
     let dir = crate::grok_auth::resolve_dir(home)?;
     let (account, team) = crate::grok_auth::account(&dir);
-    let body = billing(base_url, &creds).await?;
+    let body = billing(base_url, &creds).await.map_err(|e| e.of(&account))?;
     let limits = parse_billing(&body, plan_limits::now()).ok_or_else(|| anyhow!("Grok billing reported no weekly usage"))?;
     let tier = body.get("subscription_tier").and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_owned);
     let name = match team.or(tier) {
@@ -120,26 +124,13 @@ pub async fn fetch(home: Option<&str>, base_url: &str) -> Result<GrokPlan> {
 
 /// The billing document under `base_url`, asked with the login `creds`: past `fetch`'s host check (a test points it
 /// at a loopback server).
-async fn billing(base_url: &str, creds: &crate::grok_auth::Credentials) -> Result<Value> {
+pub(super) async fn billing(base_url: &str, creds: &crate::grok_auth::Credentials) -> Result<Value, PollError> {
     let url = format!("{}/billing?format=credits", base_url.trim_end_matches('/'));
-    // No redirects: the login token and Grok headers would follow a 3xx (pb-20261124-01).
-    let mut req = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?
-        .get(&url)
-        .bearer_auth(&creds.token);
+    let mut req = poll_client(Duration::from_secs(15))?.get(&url).bearer_auth(&creds.token);
     for (name, value) in crate::providers::grok_headers(Some(creds.user_id.as_str())) {
         req = req.header(name, value);
     }
-    let shown = crate::providers::url_for_errors(&url);
-    let resp = req.send().await.map_err(reqwest::Error::without_url).with_context(|| format!("GET {shown}"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("GET {shown} returned {status}{}", patchbay_llm::errbody::detail(&body)));
-    }
-    resp.json().await.context("parse Grok billing")
+    poll_json(&format!("GET {}", crate::providers::url_for_errors(&url)), req).await
 }
 
 #[cfg(test)]
@@ -175,19 +166,19 @@ mod tests {
     }
 
     /// A server that echoes the login token in its error body never shows it in the error, which
-    /// names only the short code; with `PATCHBAY_DEBUG_ERROR_BODIES=1` the body is there
+    /// names only the status and the short code, with `PATCHBAY_DEBUG_ERROR_BODIES=1` too
     /// (pb-20261202-21). The flag is read once per process, so the flag-on half re-runs this test.
     #[tokio::test]
-    async fn billing_error_hides_the_body_unless_the_debug_flag_is_on() {
+    async fn billing_error_hides_the_body_with_and_without_the_debug_flag() {
         let creds = crate::grok_auth::Credentials { token: "TSECRET".into(), user_id: "u".into(), team_id: None };
         let base = crate::test_support::error_server(401, r#"{"error":{"code":"invalid_token","message":"bad token TSECRET-ECHOED"}}"#).await;
         let e = format!("{:#}", billing(&base, &creds).await.unwrap_err());
         assert!(e.contains("401"), "{e}");
         if crate::test_support::error_bodies_debug_on() {
-            assert!(e.contains("TSECRET-ECHOED"), "flag on: {e}");
+            assert!(e.contains("code invalid_token") && !e.contains("ECHOED"), "flag on: {e}");
         } else {
             assert!(e.contains("code invalid_token") && !e.contains("ECHOED"), "{e}");
-            crate::test_support::with_error_bodies_debug("code::grok_plan::tests::billing_error_hides_the_body_unless_the_debug_flag_is_on");
+            crate::test_support::with_error_bodies_debug("code::grok_plan::tests::billing_error_hides_the_body_with_and_without_the_debug_flag");
         }
     }
 

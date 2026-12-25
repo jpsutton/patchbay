@@ -20,6 +20,7 @@ pub mod questions;
 pub(crate) mod session_limit;
 pub mod stall;
 pub mod titles;
+pub mod usage_reading;
 pub mod wire;
 
 use std::collections::HashMap;
@@ -122,6 +123,7 @@ pub struct CodeManager {
     pub plan: plan_limits::PlanGuard,
     pub cursor_plan: cursor_plan::CursorPlanGuard,
     pub antigravity_plan: antigravity_plan::AntigravityPlanGuard,
+    pub usage_failures: usage_reading::Failures,
     /// Turns the agent has gone quiet in (`stall`).
     pub stall: stall::StallWatch,
     /// Tests: `start` attaches a stand-in agent and hands its commands out here instead of spawning one.
