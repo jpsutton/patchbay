@@ -1,6 +1,6 @@
 //! A session on disk: one JSON line per entry, appended as the conversation grows.
 
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -243,11 +243,13 @@ impl Store {
             return;
         }
         let mut guard = self.file.lock().unwrap();
+        let mut torn = false;
         if guard.is_none() {
             if let Some(dir) = self.path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            *guard = private_options().create(true).append(true).open(&self.path).ok();
+            *guard = private_options().create(true).read(true).append(true).open(&self.path).ok();
+            torn = guard.as_mut().is_some_and(ends_mid_line);
         }
         let Some(f) = guard.as_mut() else {
             tracing::warn!("cannot write {}", self.path.display());
@@ -255,8 +257,13 @@ impl Store {
         };
         let Ok(mut line) = serde_json::to_string(entry) else { return };
         line.push('\n');
+        if torn {
+            line.insert(0, '\n');
+        }
         if let Err(e) = f.write_all(line.as_bytes()) {
             tracing::warn!("cannot write {}: {e}", self.path.display());
+            // Part of the line may be in the file: the next append opens it again and checks.
+            *guard = None;
         }
     }
 
@@ -276,10 +283,29 @@ impl Store {
         f.sync_all()
     }
 
-    /// Every entry in order; lines that no longer parse are skipped.
+    /// Every entry in order; lines that no longer parse are skipped. Read as bytes: a line cut off
+    /// inside a character is not UTF-8, and must not cost the lines around it.
     pub fn load(&self) -> Vec<Entry> {
-        let Ok(text) = std::fs::read_to_string(&self.path) else { return Vec::new() };
-        text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+        let bytes = match std::fs::read(&self.path) {
+            Ok(b) => b,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!("cannot read {}: {e}", self.path.display());
+                }
+                return Vec::new();
+            }
+        };
+        bytes.split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice(l).ok()).collect()
+    }
+}
+
+/// Whether the file's last line has no newline: a write to it was cut off. When that cannot be
+/// read, yes: an empty line costs nothing, a joined one loses an entry.
+fn ends_mid_line(f: &mut std::fs::File) -> bool {
+    let mut last = [0];
+    match f.metadata() {
+        Ok(m) if m.len() == 0 => false,
+        _ => f.seek(SeekFrom::End(-1)).and_then(|_| f.read_exact(&mut last)).is_err() || last != *b"\n",
     }
 }
 
@@ -414,6 +440,73 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert!(matches!(&entries[1], Entry::Msg { m } if m.text() == "hi"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn user(t: &str) -> Entry {
+        Entry::Msg { m: Message::user(t) }
+    }
+
+    /// Add the first `len` bytes of `entry`'s line to the file, as a write that was cut off does.
+    fn tear(path: &Path, entry: &Entry, len: usize) {
+        let line = serde_json::to_string(entry).unwrap();
+        std::fs::OpenOptions::new().append(true).open(path).unwrap().write_all(&line.as_bytes()[..len]).unwrap();
+    }
+
+    fn texts(s: &Store) -> Vec<String> {
+        s.load().iter().map(|e| if let Entry::Msg { m } = e { m.text() } else { panic!("{e:?}") }).collect()
+    }
+
+    #[test]
+    fn an_append_after_a_torn_line_starts_a_new_one() {
+        let dir = crate::test_dir::TestDir::new("store-torn");
+        let path = dir.join("s.jsonl");
+        Store::at(path.clone()).append(&user("one"));
+        let whole = serde_json::to_string(&user("torn")).unwrap().len();
+        // Every cut, up to the last byte before the line is whole.
+        for len in 1..whole {
+            tear(&path, &user("torn"), len);
+            Store::at(path.clone()).append(&user("next"));
+            assert_eq!(texts(&Store::at(path.clone())).len(), len + 1, "cut at {len}");
+        }
+        assert!(texts(&Store::at(path.clone()))[1..].iter().all(|t| t == "next"));
+        // A line that only lost its newline is whole, before and after the next append.
+        let path = dir.join("whole.jsonl");
+        Store::at(path.clone()).append(&user("one"));
+        tear(&path, &user("two"), serde_json::to_string(&user("two")).unwrap().len());
+        assert_eq!(texts(&Store::at(path.clone())), ["one", "two"]);
+        Store::at(path.clone()).append(&user("three"));
+        assert_eq!(texts(&Store::at(path.clone())), ["one", "two", "three"]);
+        // Neither a new file nor one that ends well gets an empty line.
+        Store::at(path.clone()).append(&user("four"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.starts_with('\n') && !text.contains("\n\n"), "{text:?}");
+    }
+
+    #[test]
+    fn a_tear_inside_a_character_costs_only_its_own_line() {
+        let dir = crate::test_dir::TestDir::new("store-torn-utf8");
+        let path = dir.join("s.jsonl");
+        Store::at(path.clone()).append(&user("one"));
+        let line = serde_json::to_string(&user("caf\u{e9}")).unwrap();
+        tear(&path, &user("caf\u{e9}"), line.find('\u{e9}').unwrap() + 1);
+        assert!(std::fs::read_to_string(&path).is_err(), "the tear must leave invalid UTF-8");
+        assert_eq!(texts(&Store::at(path.clone())), ["one"]);
+        Store::at(path.clone()).append(&user("two"));
+        assert_eq!(texts(&Store::at(path.clone())), ["one", "two"]);
+    }
+
+    #[test]
+    fn an_append_after_a_failed_write_opens_the_file_again() {
+        let dir = crate::test_dir::TestDir::new("store-failed-write");
+        let path = dir.join("s.jsonl");
+        let s = Store::at(path.clone());
+        s.append(&user("one"));
+        // A handle that cannot write, and the part of a line that a failed write leaves.
+        *s.file.lock().unwrap() = Some(std::fs::File::open(&path).unwrap());
+        s.append(&user("lost"));
+        tear(&path, &user("lost"), 20);
+        s.append(&user("two"));
+        assert_eq!(texts(&s), ["one", "two"]);
     }
 
     fn req(error: &str) -> ReqRec {
