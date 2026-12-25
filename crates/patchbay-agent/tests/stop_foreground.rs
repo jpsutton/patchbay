@@ -61,9 +61,9 @@ impl Host for TestHost {
     }
 }
 
-/// Answers a tool result with plain text. Otherwise the main agent makes the call `first`, and a
-/// subagent (the one that is not offered Task) runs [`COMMAND`].
-async fn model(first: (&'static str, Value)) -> String {
+/// The main agent makes `calls` one after the other, a subagent (the one that is not offered Task)
+/// runs [`COMMAND`], and then each says it is done.
+async fn model(calls: Vec<(&'static str, Value)>) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     tokio::spawn(async move {
@@ -82,13 +82,15 @@ async fn model(first: (&'static str, Value)) -> String {
                     break v;
                 }
             };
-            let answered = body["messages"].as_array().and_then(|m| m.last()).is_some_and(|m| m["role"] == "tool");
+            let answered = body["messages"].as_array().map_or(0, |m| m.iter().filter(|m| m["role"] == "tool").count());
             let main = body["tools"].as_array().is_some_and(|t| t.iter().any(|t| t["function"]["name"] == "Task"));
-            let (delta, reason) = if answered {
-                (json!({"content": "done"}), "stop")
-            } else {
-                let (name, args) = if main { first.clone() } else { ("Bash", bash(json!({}))) };
-                (json!({"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}), "tool_calls")
+            let call = if main { calls.get(answered).cloned() } else { (answered == 0).then(|| ("Bash", bash(json!({})))) };
+            let (delta, reason) = match call {
+                None => (json!({"content": "done"}), "stop"),
+                Some((name, args)) => {
+                    let function = json!({"name": name, "arguments": args.to_string()});
+                    (json!({"tool_calls": [{"index": 0, "id": format!("call_{answered}"), "type": "function", "function": function}]}), "tool_calls")
+                }
             };
             let events = [json!({"choices": [{"delta": delta, "finish_reason": null}]}), json!({"choices": [{"delta": {}, "finish_reason": reason}]})];
             let sse = format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n", events[0], events[1]);
@@ -106,7 +108,7 @@ fn bash(extra: Value) -> Value {
     args
 }
 
-/// An ACP client with one session whose prompt is running.
+/// An ACP client with one session, whose prompt has the id 2.
 struct Running {
     to: DuplexStream,
     lines: tokio::io::Lines<BufReader<DuplexStream>>,
@@ -117,8 +119,20 @@ struct Running {
 }
 
 impl Running {
-    async fn start(dir: &Path, first: (&'static str, Value)) -> Running {
-        let host = Arc::new(TestHost { base_url: model(first).await, data: dir.join("data") });
+    async fn start(dir: &Path, call: (&'static str, Value)) -> Running {
+        Running::start_with(dir, vec![call]).await
+    }
+
+    async fn start_with(dir: &Path, calls: Vec<(&'static str, Value)>) -> Running {
+        let mut c = Running::open(dir, calls).await;
+        let prompt = c.prompt();
+        c.send(prompt).await;
+        c
+    }
+
+    /// A session without a prompt.
+    async fn open(dir: &Path, calls: Vec<(&'static str, Value)>) -> Running {
+        let host = Arc::new(TestHost { base_url: model(calls).await, data: dir.join("data") });
         let weak = Arc::downgrade(&host);
         let (to, agent_in) = tokio::io::duplex(1 << 20);
         let (agent_out, from) = tokio::io::duplex(1 << 20);
@@ -127,9 +141,11 @@ impl Running {
         c.send(json!({"id": 1, "method": "session/new", "params": {"cwd": dir, "mcpServers": []}})).await;
         let created = c.until(|m| m["id"] == 1 && m.get("method").is_none()).await;
         c.session = created["result"]["sessionId"].as_str().expect("a session").to_owned();
-        let prompt = json!({"sessionId": c.session, "prompt": [{"type": "text", "text": "go"}]});
-        c.send(json!({"id": 2, "method": "session/prompt", "params": prompt})).await;
         c
+    }
+
+    fn prompt(&self) -> Value {
+        json!({"id": 2, "method": "session/prompt", "params": {"sessionId": self.session, "prompt": [{"type": "text", "text": "go"}]}})
     }
 
     async fn send(&mut self, mut m: Value) {
@@ -157,13 +173,12 @@ impl Running {
 
     /// Wait until the command runs; returns its process group.
     async fn group(&mut self, dir: &Path) -> Group {
-        let file = dir.join("pgid");
         let end = Instant::now() + Duration::from_secs(30);
         loop {
             assert!(Instant::now() < end, "the command starts");
             // Keep answering the agent's requests while waiting.
             let _ = tokio::time::timeout(Duration::from_millis(50), self.until(|m| m["method"] == "session/request_permission")).await;
-            if let Some(id) = std::fs::read_to_string(&file).ok().and_then(|t| t.trim().parse().ok()) {
+            if let Some(id) = pgid(dir).and_then(|t| t.trim().parse().ok()) {
                 let group = Group(id);
                 if group.members() == 3 {
                     return group;
@@ -171,6 +186,12 @@ impl Running {
             }
         }
     }
+}
+
+/// What the command wrote, in `dir` or in a subagent's worktree.
+fn pgid(dir: &Path) -> Option<String> {
+    let worktrees = std::fs::read_dir(dir.join("data/agent/worktrees")).into_iter().flatten().flatten().map(|e| e.path());
+    std::iter::once(dir.to_path_buf()).chain(worktrees).find_map(|d| std::fs::read_to_string(d.join("pgid")).ok())
 }
 
 /// A command's process group, stopped when the test ends in any way.
@@ -303,4 +324,67 @@ async fn a_command_moved_to_the_background_lives_on() {
     let killed = c.until(|m| m["id"] == 4 && m.get("method").is_none()).await;
     assert_eq!(killed["result"]["killed"], true, "{killed}");
     group.assert_gone().await;
+}
+
+/// Stop also covers a prompt sent just before it, whose turn has not started yet.
+#[tokio::test]
+async fn a_prompt_sent_just_before_the_stop_does_not_run() {
+    let dir = TestDir::new("stop-early");
+    let mut c = Running::open(&dir, vec![("Bash", bash(json!({})))]).await;
+    // In one write, so the agent has both before it looks at the first.
+    let (mut prompt, mut stop) = (c.prompt(), json!({"method": "session/cancel", "params": {"sessionId": c.session}}));
+    prompt["jsonrpc"] = json!("2.0");
+    stop["jsonrpc"] = json!("2.0");
+    c.to.write_all(format!("{prompt}\n{stop}\n").as_bytes()).await.unwrap();
+    let mut asked = false;
+    let end = c.until(|m| {
+        asked |= m["method"] == "session/request_permission";
+        asked || (m["id"] == 2 && m.get("method").is_none())
+    }).await;
+    assert!(!asked, "the turn started and asks to run its command");
+    assert_eq!(end["result"]["stopReason"], "cancelled", "{end}");
+    // The stop was for that prompt only: the next one runs.
+    let prompt = c.prompt();
+    c.send(prompt).await;
+    let group = c.group(&dir).await;
+    c.send(json!({"method": "session/cancel", "params": {"sessionId": c.session}})).await;
+    group.assert_gone().await;
+}
+
+/// Stopping only the call that runs a subagent ends its command, and the subagent counts as stopped.
+#[tokio::test]
+async fn stopping_a_subagents_call_ends_its_command_and_its_run() {
+    let dir = TestDir::new("stop-call");
+    let task = json!({"description": "wait", "prompt": "run it"});
+    let mut c = Running::start_with(&dir, vec![("Task", task), ("TaskStatus", json!({}))]).await;
+    let group = c.group(&dir).await;
+    let params = json!({"sessionId": c.session, "toolCallId": "call_0"});
+    c.send(json!({"id": 3, "method": "patchbay/cancel_tool", "params": params})).await;
+    let status = c.until(|m| m["params"]["update"]["toolCallId"] == "call_1" && m["params"]["update"]["status"] == "completed").await;
+    let text = status["params"]["update"]["rawOutput"].as_str().unwrap_or_default().to_owned();
+    assert!(text.contains(") stopped ["), "{text}");
+    group.assert_gone().await;
+}
+
+/// Also when only its call is stopped, a subagent's worktree is closed, once its command is gone.
+#[tokio::test]
+async fn a_stopped_subagents_worktree_is_closed_after_its_command() {
+    let dir = TestDir::new("stop-worktree-call");
+    for args in [&["init", "-q", "-b", "main"][..], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]] {
+        assert!(patchbay_agent::proc::git_command().arg("-C").arg(&*dir).args(args).status().unwrap().success());
+    }
+    // The command's own file must not count as a change, or the worktree is kept.
+    std::fs::create_dir_all(dir.join(".git/info")).unwrap();
+    std::fs::write(dir.join(".git/info/exclude"), "pgid\n").unwrap();
+    let task = json!({"description": "wait", "prompt": "run it", "isolation": "worktree"});
+    let mut c = Running::start(&dir, ("Task", task)).await;
+    let group = c.group(&dir).await;
+    let params = json!({"sessionId": c.session, "toolCallId": "call_0"});
+    c.send(json!({"id": 3, "method": "patchbay/cancel_tool", "params": params})).await;
+    let end = Instant::now() + Duration::from_secs(20);
+    while pgid(&dir).is_some() {
+        assert!(Instant::now() < end, "the worktree is still there");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(group.members(), 0, "the command ends before its worktree goes");
 }

@@ -97,17 +97,27 @@ pub async fn serve(
     // Every request handler, so the end of the connection can abort and await them: a detached
     // handler would keep its `Arc<Session>` (and with it the session's MCP child set) alive.
     let mut handlers = tokio::task::JoinSet::new();
+    // By session id: what the next stop cancels. A prompt gets its token here, where messages are
+    // read in order, so a stop right behind it also covers a turn that has not started yet.
+    let mut stops: HashMap<String, CancellationToken> = HashMap::new();
     while let Some(msg) = incoming.recv().await {
         while handlers.try_join_next().is_some() {}
         match msg {
             Incoming::Request { method, params, reply } => {
                 let agent = agent.clone();
-                handlers.spawn(async move { reply.send(agent.handle(&method, params).await) });
+                let stop = match params["sessionId"].as_str() {
+                    Some(id) if agent.session(id).is_some() => stops.entry(id.to_owned()).or_default().child_token(),
+                    _ => CancellationToken::new(),
+                };
+                handlers.spawn(async move { reply.send(agent.handle(&method, params, stop).await) });
             }
             Incoming::Notification { method, params } => {
                 if method == "session/cancel"
                     && let Some(s) = params["sessionId"].as_str().and_then(|id| agent.session(id))
                 {
+                    if let Some(t) = stops.remove(&s.id) {
+                        t.cancel();
+                    }
                     if let Some(t) = s.cancel.lock().unwrap().as_ref() {
                         t.cancel();
                     }
@@ -161,7 +171,8 @@ impl Agent {
         self.session(id).ok_or_else(|| RpcError::invalid_params(format!("unknown session {id}")))
     }
 
-    async fn handle(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+    /// `stop` is cancelled by the first stop of the session that comes after this request.
+    async fn handle(&self, method: &str, params: Value, stop: CancellationToken) -> Result<Value, RpcError> {
         // Extension methods may arrive with ACP's leading underscore.
         match method.trim_start_matches('_') {
             "initialize" => {
@@ -181,7 +192,7 @@ impl Agent {
             "authenticate" => Ok(json!({})),
             "session/new" => self.new_session(&params).await,
             "session/load" => self.load_session(&params).await,
-            "session/prompt" => self.prompt(&params).await,
+            "session/prompt" => self.prompt(&params, stop).await,
             "session/set_model" => {
                 let s = self.need_session(&params)?;
                 let id = param_str(&params, "modelId")?;
@@ -506,12 +517,12 @@ impl Agent {
         Ok(self.session_info(&s).await)
     }
 
-    async fn prompt(&self, params: &Value) -> Result<Value, RpcError> {
+    /// Run a turn; `token` cancels it.
+    async fn prompt(&self, params: &Value, token: CancellationToken) -> Result<Value, RpcError> {
         let s = self.need_session(params)?;
         if s.busy.swap(true, Ordering::SeqCst) {
             return Err(RpcError::invalid_params("a turn is already running in this session"));
         }
-        let token = CancellationToken::new();
         *s.cancel.lock().unwrap() = Some(token.clone());
         s.steer.lock().unwrap().open = true;
         // The turn is its own task so a stop can abort it even when it ignores cancellation.
@@ -862,7 +873,7 @@ mod tests {
         let params = a_prompt();
         s.abort_turn();
         {
-            let mut handler = Box::pin(agent.prompt(&params));
+            let mut handler = Box::pin(agent.prompt(&params, CancellationToken::new()));
             assert!(futures::poll!(handler.as_mut()).is_pending());
         }
         agent.sessions.lock().unwrap().clear();
@@ -894,7 +905,7 @@ mod tests {
         let (agent, s, keep) = stuck_agent(&data);
         let params = a_prompt();
         // `join!` polls the prompt first, so its turn is registered when the stop runs.
-        let (answer, ()) = tokio::join!(agent.prompt(&params), async {
+        let (answer, ()) = tokio::join!(agent.prompt(&params, CancellationToken::new()), async {
             *s.extra_usage.lock().unwrap() = session::Totals { input: 7, output: 2, ..Default::default() };
             s.abort_turn();
         });
