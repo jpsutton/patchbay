@@ -26,6 +26,7 @@ mod file_transfer;
 mod files;
 mod gateway;
 mod handoff;
+mod held;
 pub mod ipc;
 pub mod owner_file;
 mod mesh;
