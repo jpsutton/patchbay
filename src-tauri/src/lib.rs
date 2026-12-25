@@ -1518,7 +1518,7 @@ async fn archive_code_session_guarded(
     let mut _slot = None;
     if !archived {
         let root = state.db.lineage_of(id)?.unwrap_or_else(|| id.to_owned());
-        _slot = Some(creator_slot_lock(&root).await);
+        _slot = Some(creator_slot_lock(&root).await?);
         let others: Vec<String> = state.db.unarchived_in_lineage(&root)?.into_iter().filter(|s| s != id).collect();
         if others.len() >= MAX_DESKS_PER_LINEAGE as usize {
             return Err(lineage_full(state, &others[0]));
@@ -4081,7 +4081,7 @@ async fn start_and_prompt(
             && teams::dispatched_among(state, creator, &[target_session_id.to_owned()]) == 0
             && !state.db.is_successor(target_session_id)?
         {
-            _slot = Some(creator_slot_lock(creator).await);
+            _slot = Some(creator_slot_lock(creator).await?);
             ensure_creator_slot(state, creator).map_err(|e| anyhow::anyhow!("not delivered, the target session is stopped and cannot be started: {e}"))?;
         }
         code_start_local(state, target_session_id.to_owned()).await?;
@@ -4120,13 +4120,17 @@ fn lineage_full(state: &AppState, other: &str) -> anyhow::Error {
     anyhow::anyhow!("Archive '{title}' first: a desk can have only one successor running alongside it.")
 }
 
+const CREATOR_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 20 } else { 60 });
+const STILL_STARTING: &str = "Not done: another session from the same creator is still starting. Nothing was created, restored or delivered; try again in a few minutes.";
+
 /// The lock every start that counts toward `creator`'s cap holds from its cap check until the agent is
 /// running (a create, or a message waking a stopped child), so two of them cannot both pass at one short.
-async fn creator_slot_lock(creator: &str) -> tokio::sync::OwnedMutexGuard<()> {
+/// The wait has a limit: a start that hangs keeps the lock, and callers must not pile up behind it.
+async fn creator_slot_lock(creator: &str) -> anyhow::Result<tokio::sync::OwnedMutexGuard<()>> {
     static LOCKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
         std::sync::LazyLock::new(Default::default);
     let lock = LOCKS.lock().unwrap().entry(creator.to_owned()).or_default().clone();
-    lock.lock_owned().await
+    tokio::time::timeout(CREATOR_SLOT_WAIT, lock.lock_owned()).await.map_err(|_| anyhow::anyhow!(STILL_STARTING))
 }
 
 /// Refuses when `creator` already has [`MAX_CREATED_SESSIONS`] live created sessions: the one check both
@@ -4292,9 +4296,9 @@ pub(crate) async fn create_agent_session_for(
     // root (a lineage's desks create from different creators). The root never changes, so it is read first;
     // the creator's own lock is taken before it (the creator may be the root: then it is one lock).
     let lineage_root = if successor { Some(state.db.lineage_of(creator_id)?.unwrap_or_else(|| creator_id.to_owned())) } else { None };
-    let _one_at_a_time = creator_slot_lock(creator_id).await;
+    let _one_at_a_time = creator_slot_lock(creator_id).await?;
     let _lineage = match &lineage_root {
-        Some(r) if r != creator_id => Some(creator_slot_lock(r).await),
+        Some(r) if r != creator_id => Some(creator_slot_lock(r).await?),
         _ => None,
     };
     let creator = state

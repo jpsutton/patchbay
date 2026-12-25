@@ -13379,3 +13379,36 @@ async fn parallel_creates_never_exceed_the_limit() {
     assert_eq!(a.state.db.count_created_by(&creator).unwrap() as i64, MAX_CREATED_SESSIONS);
     children.abort();
 }
+
+/// A start that hangs keeps its creator's lock: later creates and wakes give up instead of piling up behind it,
+/// and nothing they asked for happens afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hung_start_does_not_hold_up_later_creates_and_wakes_for_good() {
+    let a = node("alpha-hung-start");
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let mk = || a.state.db.create_code_session(&cwd, None, "grok", "auto").unwrap().id;
+    let (creator, stopped) = (mk(), mk());
+    a.state.db.set_code_session_created_by(&stopped, &creator).unwrap();
+    let _rx = a.state.code.attach_test_agent(&creator);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let me = a.state.mesh.node_id().to_owned();
+
+    let hung = creator_slot_lock(&creator).await.unwrap();
+    let both = async {
+        tokio::join!(
+            create_agent_session(&a.state, &creator, &cwd, "x", None, None, None),
+            send_agent_message(&a.state, &me, &creator, &stopped, "wake up"),
+        )
+    };
+    let (create, wake) = tokio::time::timeout(Duration::from_secs(60), both).await.expect("both give up");
+    for err in [create.unwrap_err(), wake.unwrap_err()] {
+        assert!(err.to_string().starts_with("Not done: "), "{err}");
+    }
+    drop(hung);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(started.try_recv().is_err(), "an agent started after its caller was told it would not");
+    assert_eq!(a.state.db.count_created_by(&creator).unwrap(), 1, "only the stopped child");
+}
