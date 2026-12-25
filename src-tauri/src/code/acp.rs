@@ -33,6 +33,8 @@ const AGENT_GROUP_SIGNAL_GRACE_MS: u64 = 250;
 const AGENT_GROUP_EXIT_MS: u64 = 5_000;
 const AGENT_CHILD_REAP_MS: u64 = 5_000;
 const AGENT_SIGNAL_PROBES_MS: u64 = 1_500;
+/// How long an aborted native agent task may take to drop its sessions, out of the same budget.
+const AGENT_ABORT_WAIT_MS: u64 = 1_000;
 const STARTUP_COMMAND_QUEUE_LIMIT: usize = 64;
 pub(crate) const AGENT_SHUTDOWN_ALL_MS: u64 = AGENT_MANAGER_STOP_MS;
 const AGENT_CLOSE_BUDGET_MS: u64 = AGENT_GRACEFUL_CLOSE_MS
@@ -1448,6 +1450,26 @@ mod tool_call_tests {
         // Dropping the handle would leave the task (and its sessions) running detached.
         assert!(task.is_finished(), "the native task must be aborted, not detached");
         assert!(started.elapsed() < outer);
+    }
+
+    #[test]
+    fn native_agent_task_that_ignores_the_abort_does_not_hold_up_the_stop() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        // The task blocks its thread until `release` is dropped, so the abort cannot take effect.
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let result = rt.block_on(async {
+            let mut task = tokio::spawn(async move {
+                let _ = blocked.recv();
+                Ok(())
+            });
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                wait_agent_native_task_with(&mut task, std::time::Duration::from_millis(25)),
+            ).await
+        });
+        drop(release);
+        let result = result.expect("the wait after the abort must be bounded");
+        assert!(result.unwrap_err().to_string().contains("did not stop before the deadline"));
     }
 
     #[test]
@@ -4022,7 +4044,7 @@ async fn close(
             // session and killing every registered Bash process group before it reports done.
             wait_agent_native_task_with(
                 task,
-                std::time::Duration::from_millis(AGENT_CLOSE_BUDGET_MS - AGENT_GRACEFUL_CLOSE_MS),
+                std::time::Duration::from_millis(AGENT_CLOSE_BUDGET_MS - AGENT_GRACEFUL_CLOSE_MS - AGENT_ABORT_WAIT_MS),
             ).await?;
         }
     }
@@ -4049,9 +4071,10 @@ async fn wait_agent_native_task_with(
         Ok(joined) => joined.context("join Patchbay-native agent session")?,
         Err(_) => {
             // Dropping the handle would detach the task, and it would keep its sessions (and
-            // their MCP child sets) alive for good. Abort it and wait for the abort to drop them.
+            // their MCP child sets) alive for good. Abort it and wait for the abort to drop them,
+            // but not for long: a task stuck in a blocking call does not see the abort.
             task.abort();
-            let _ = task.await;
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(AGENT_ABORT_WAIT_MS), task).await;
             anyhow::bail!("Patchbay-native agent did not stop before the deadline")
         }
     }

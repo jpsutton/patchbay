@@ -33,16 +33,25 @@ fn kind_of(input: &Value) -> Kind {
 
 /// How an agent run ended, for the main agent: the report, plus where its worktree is.
 async fn conclude(parent: &Arc<Session>, agent: &Arc<SubAgent>, result: Result<String, String>) -> (Status, String) {
+    let worktree = agent.worktree.lock().unwrap().take();
+    let note = close_worktree(worktree).await;
+    report(parent, agent, result, note)
+}
+
+/// Finish with an agent's worktree, if it has one; returns what to tell the main agent about it.
+async fn close_worktree(worktree: Option<subagent::Worktree>) -> Option<String> {
+    let w = worktree?;
+    tokio::task::spawn_blocking(move || subagent::finish_worktree(&w)).await.ok().flatten()
+}
+
+fn report(parent: &Session, agent: &SubAgent, result: Result<String, String>, worktree_note: Option<String>) -> (Status, String) {
     let (status, mut text) = match result {
         Ok(t) => (Status::Done, t),
         Err(e) if e == "stopped" => (Status::Stopped, "The subagent was stopped before it finished.".to_owned()),
         Err(e) => (Status::Failed(e.clone()), e),
     };
-    let worktree = agent.worktree.lock().unwrap().take();
-    if let Some(w) = worktree {
-        if let Ok(Some(note)) = tokio::task::spawn_blocking(move || subagent::finish_worktree(&w)).await {
-            text.push_str(&format!("\n\n{note}"));
-        }
+    if let Some(note) = worktree_note {
+        text.push_str(&format!("\n\n{note}"));
     }
     // The report is the subagent's own account; its transcript says what it actually did.
     if let Some(path) = agent.child.store.file_path() {
@@ -58,41 +67,57 @@ fn panic_text(e: tokio::task::JoinError) -> String {
     p.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "no message".into())
 }
 
-/// Run `agent` in the background; its report becomes a notification.
-fn spawn_background(parent: Arc<Session>, agent: Arc<SubAgent>) {
+/// Run `agent` in the background; its report becomes a notification. `call` is the token of the
+/// tool call that starts it. Only the run itself holds the session: once a stop aborts it, the
+/// tasks around it must not keep the session (and its MCP servers) alive.
+fn spawn_background(parent: Arc<Session>, agent: Arc<SubAgent>, call: &CancellationToken) {
     agent.background.store(true, Ordering::SeqCst);
     tracing::info!(agent = %agent.id, description = %agent.description, "subagent started in the background");
     parent.publish_agents();
     // Keeps the client's view of the agent moving (idle time, current action) while it runs.
     let ticker = {
-        let parent = parent.clone();
+        let parent = Arc::downgrade(&parent);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                let Some(parent) = parent.upgrade() else { return };
                 parent.publish_agents();
             }
         })
     };
+    let token = agent.cancel.lock().unwrap().clone();
+    // The run is a task of its own, so a panic in it comes back below as an error. Left alone,
+    // it would end the task silently: the agent would stay "running" for good and the main
+    // agent would wait on a report that never comes.
+    let run = tokio::spawn({
+        let (parent, agent, token) = (parent.clone(), agent.clone(), token.clone());
+        async move { subagent::run(&parent, &agent, &token).await }
+    });
+    *agent.run.lock().unwrap() = Some(run.abort_handle());
+    // A stop that came before the line above had no run to abort. It cancelled the agent's token,
+    // or only the turn's (and with it `call`) if the agent was not marked as background yet.
+    if token.is_cancelled() || call.is_cancelled() {
+        run.abort();
+    }
+    let worktree = agent.worktree.lock().unwrap().clone();
+    let (parent, agent) = (Arc::downgrade(&parent), Arc::downgrade(&agent));
     tokio::spawn(async move {
-        let token = agent.cancel.lock().unwrap().clone();
-        // The run is a task of its own, so a panic in it comes back here as an error. Left alone,
-        // it would end the task silently: the agent would stay "running" for good and the main
-        // agent would wait on a report that never comes.
-        let run = tokio::spawn({
-            let (parent, agent) = (parent.clone(), agent.clone());
-            async move { subagent::run(&parent, &agent, &token).await }
-        });
-        *agent.run.lock().unwrap() = Some(run.abort_handle());
         let result = match run.await {
             Ok(r) => r,
             Err(e) if e.is_panic() => Err(format!("the subagent crashed: {}", panic_text(e))),
             Err(e) if e.is_cancelled() => Err("stopped".into()),
             Err(e) => Err(format!("the subagent's task ended without a report: {e}")),
         };
-        *agent.run.lock().unwrap() = None;
-        let (status, text) = conclude(&parent, &agent, result).await;
-        tracing::info!(agent = %agent.id, status = status.label(), "subagent finished");
         ticker.abort();
+        if let Some(agent) = agent.upgrade() {
+            *agent.run.lock().unwrap() = None;
+            *agent.worktree.lock().unwrap() = None;
+        }
+        let note = close_worktree(worktree).await;
+        // The session may be gone by now: then nobody is left to read the report.
+        let (Some(parent), Some(agent)) = (parent.upgrade(), agent.upgrade()) else { return };
+        let (status, text) = report(&parent, &agent, result, note);
+        tracing::info!(agent = %agent.id, status = status.label(), "subagent finished");
         parent.publish_agents();
         parent.agents.push_note(Note {
             agent_id: agent.name.clone().unwrap_or_else(|| agent.id.clone()),
@@ -309,7 +334,7 @@ do with one Grep or Read."
         let handle = name.as_deref().map(|n| format!("{id} \"{n}\"")).unwrap_or_else(|| id.clone());
 
         if bool_arg(&input, "run_in_background") {
-            spawn_background(parent.clone(), agent);
+            spawn_background(parent.clone(), agent, &ctx.cancel);
             return ToolOutput::text(p.msg("bg_started", &[("handle", &handle), ("kind", kind.label())]));
         }
         let result = subagent::run(parent, &agent, &ctx.cancel).await;
@@ -380,7 +405,7 @@ whole history and the message as its next instruction, and its new report comes 
         *agent.cancel.lock().unwrap() = CancellationToken::new();
         if bool_arg(&input, "run_in_background") {
             let label = agent.kind.label();
-            spawn_background(parent.clone(), agent);
+            spawn_background(parent.clone(), agent, &ctx.cancel);
             return ToolOutput::text(parent.prompts().msg("bg_continuing", &[("to", to), ("kind", label)]));
         }
         let result = subagent::run(parent, &agent, &ctx.cancel).await;
@@ -475,5 +500,145 @@ while, before you decide to stop it with TaskStop."
                 None => ToolOutput::text("No subagents started."),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_dir::TestDir;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    /// A host whose model never answers and ignores cancellation: only an abort ends a run on it.
+    struct StuckHost(PathBuf);
+
+    #[async_trait]
+    impl crate::host::Host for StuckHost {
+        fn models(&self) -> Vec<crate::host::ModelInfo> {
+            Vec::new()
+        }
+
+        async fn model_client(&self, _: &str) -> Result<crate::host::ModelClient, String> {
+            std::future::pending().await
+        }
+
+        fn data_dir(&self) -> PathBuf {
+            self.0.clone()
+        }
+    }
+
+    /// A session and a subagent of it that has not started yet.
+    async fn stuck_subagent(data: &Path, worktree: Option<subagent::Worktree>) -> (Arc<Session>, Arc<SubAgent>) {
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (peer, _incoming) = crate::rpc::connect(a, b);
+        let id = "0b91d1a5-9d5e-4a2b-8c3f-1e2d3c4b5a69".to_owned();
+        let parent = Session::new(id, data.to_path_buf(), Arc::new(StuckHost(data.to_path_buf())), peer, "mock-model".into(), Mode::Default);
+        let child = parent.child(data.to_path_buf(), "agent_1:".into(), vec![Message::user("go")], Mode::Default).await;
+        let agent = Arc::new(SubAgent {
+            id: "agent_1".into(),
+            name: None,
+            kind: Kind::General,
+            description: "test".into(),
+            child,
+            system: Vec::new(),
+            registry: Registry::builtin(false, false),
+            cache_key: None,
+            status: std::sync::Mutex::new(Status::Running),
+            inbox: Default::default(),
+            cancel: Default::default(),
+            worktree: std::sync::Mutex::new(worktree),
+            background: Default::default(),
+            run: Default::default(),
+        });
+        parent.agents.add(agent.clone());
+        (parent, agent)
+    }
+
+    /// Wherever a stop lands while a background run starts, the run ends, even one that ignores
+    /// its cancel token.
+    #[tokio::test]
+    async fn a_stop_while_a_background_run_starts_ends_the_run() {
+        for case in ["before it is marked as background", "before the run is registered", "right after the start"] {
+            let data = TestDir::new("stop-start");
+            let (parent, agent) = stuck_subagent(&data, None).await;
+            let call = CancellationToken::new();
+            let stop = || {
+                call.cancel();
+                parent.agents.stop_background();
+            };
+            match case {
+                "before it is marked as background" => stop(),
+                "before the run is registered" => {
+                    agent.background.store(true, Ordering::SeqCst);
+                    // Only the agent's own token tells the run about this stop.
+                    parent.agents.stop_background();
+                }
+                _ => {}
+            }
+            spawn_background(parent.clone(), agent.clone(), &call);
+            if case == "right after the start" {
+                stop();
+            }
+            tokio::time::timeout(Duration::from_secs(5), parent.agents.wait()).await.unwrap_or_else(|_| panic!("a stop {case} left the run going"));
+            assert_eq!(parent.agents.drain_notes()[0].status, "stopped", "{case}");
+        }
+    }
+
+    /// Cleaning up the worktree of a stopped run can take a while. It must not keep the session
+    /// (and its MCP servers) alive, and it still happens when the session is gone.
+    #[test]
+    fn a_stopped_background_run_releases_its_session_before_the_worktree_is_cleaned_up() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap();
+        let base = TestDir::new("stop-worktree");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [&["init", "-q", "-b", "main"][..], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]] {
+            assert!(crate::proc::git_command().arg("-C").arg(&repo).args(args).status().unwrap().success());
+        }
+        let (worktree, dir) = subagent::create_worktree(&repo, &base.join("data"), "agent_1").unwrap();
+        rt.block_on(async {
+            // Holds the only blocking thread, so the clean-up cannot begin until `go` is dropped.
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            tokio::task::spawn_blocking(move || {
+                let _ = wait.recv();
+            });
+            let (parent, agent) = stuck_subagent(&base, Some(worktree)).await;
+            spawn_background(parent.clone(), agent.clone(), &CancellationToken::new());
+            while agent.run.lock().unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+            let status_path = parent.agents_status_path();
+            let on_disk = || serde_json::from_str::<Value>(&std::fs::read_to_string(&status_path).unwrap()).unwrap()["agents"][0].clone();
+            assert_eq!(on_disk()["status"], "running");
+            assert!(on_disk()["worktree"].is_object());
+            crate::agent::end_session(&parent).await.unwrap();
+            // The status update that comes every 15 seconds may still find the session.
+            parent.publish_agents();
+            assert_eq!(on_disk()["status"], "stopped");
+            assert!(on_disk()["worktree"].is_null(), "{}", on_disk());
+            // From here on the file belongs to whoever loads the session next.
+            std::fs::write(&status_path, "next").unwrap();
+            parent.publish_agents();
+            let weak = Arc::downgrade(&parent);
+            drop((parent, agent));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while weak.strong_count() > 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the stopped run must release its session");
+            assert!(dir.exists(), "the clean-up has not run yet");
+            drop(go);
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while dir.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the untouched worktree must still be removed");
+            assert_eq!(std::fs::read_to_string(&status_path).unwrap(), "next", "an ended session must leave the file alone");
+        });
     }
 }

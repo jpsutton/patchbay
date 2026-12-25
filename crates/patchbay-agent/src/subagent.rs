@@ -158,6 +158,7 @@ impl Status {
 }
 
 /// A git worktree a subagent works in, so its edits stay apart from the main checkout.
+#[derive(Clone)]
 pub struct Worktree {
     pub path: PathBuf,
     pub branch: String,
@@ -238,6 +239,8 @@ pub struct Agents {
     notes: Mutex<Vec<Note>>,
     wake: Notify,
     next: AtomicU64,
+    /// Held while `status.json` is written; `true` once the session has ended.
+    status_closed: Mutex<bool>,
 }
 
 impl Agents {
@@ -327,7 +330,27 @@ impl Agents {
 
     /// Write every subagent's state to `path`, for anyone looking from outside the app.
     pub fn write_status(&self, path: &Path) {
-        let agents = self.status();
+        self.save_status(path, false);
+    }
+
+    /// Write the state the subagents have once their session has ended, and nothing after it: the
+    /// tasks around a stopped run do not hold the session, so they may not get to report the end,
+    /// and the file may soon belong to a process that has loaded the session again.
+    pub fn close_status(&self, path: &Path) {
+        self.save_status(path, true);
+    }
+
+    fn save_status(&self, path: &Path, end: bool) {
+        let mut closed = self.status_closed.lock().unwrap();
+        if *closed {
+            return;
+        }
+        *closed = end;
+        let mut agents = self.status();
+        for a in agents.iter_mut().filter(|a| end && a["status"] == Status::Running.label()) {
+            a["status"] = Status::Stopped.label().into();
+            a["worktree"] = serde_json::Value::Null;
+        }
         if agents.is_empty() {
             return;
         }
@@ -342,7 +365,6 @@ impl Agents {
         }
     }
 
-    /// Stop every running background subagent.
     /// Stop every running background subagent. A run that ignores its cancel token is
     /// aborted: it holds its parent session, and with it the parent's MCP child set.
     pub fn stop_background(&self) {
