@@ -3881,23 +3881,22 @@ async fn next_startup_or_command(
 #[derive(Debug, PartialEq, Eq)]
 enum StartupDrain { Ready, Shutdown, Disconnected }
 
+/// Buffer what waits in the channel, up to the limit. The rest stays there, in order, and is taken
+/// as the buffer empties: some commands have no sender waiting who could be told of a refusal.
 fn drain_startup_commands(
     rx: &mut mpsc::UnboundedReceiver<AgentCmd>,
     queued: &mut VecDeque<AgentCmd>,
 ) -> StartupDrain {
     loop {
+        if queued.len() >= STARTUP_COMMAND_QUEUE_LIMIT {
+            return StartupDrain::Ready;
+        }
         match rx.try_recv() {
             Ok(AgentCmd::Shutdown) => {
                 reject_startup_queue(queued, "the agent stopped during startup");
                 return StartupDrain::Shutdown;
             }
-            Ok(command) => {
-                if !buffer_startup_command(queued, command)
-                    && let Some(command) = queued.pop_back()
-                {
-                    reject_startup_command(command, "the agent startup command queue is full");
-                }
-            }
+            Ok(command) => queued.push_back(command),
             Err(mpsc::error::TryRecvError::Empty) => return StartupDrain::Ready,
             Err(mpsc::error::TryRecvError::Disconnected) => {
                 reject_startup_queue(queued, "the agent stopped during startup");
@@ -5764,11 +5763,30 @@ for line in sys.stdin:
         assert!(matches!(rx.try_recv(), Ok(AgentCmd::Shutdown)));
     }
 
+    fn full_startup_queue() -> VecDeque<AgentCmd> {
+        (0..super::STARTUP_COMMAND_QUEUE_LIMIT).map(|_| AgentCmd::prompt("buffered")).collect()
+    }
+
+    /// The next command the loop gets, within a bound so that a missing one fails the test.
+    fn next_command(rx: &mut mpsc::UnboundedReceiver<AgentCmd>, queued: &mut VecDeque<AgentCmd>, stop: bool) -> Option<AgentCmd> {
+        let stop = std::sync::atomic::AtomicBool::new(stop);
+        let next = test_block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), next_startup_or_command(rx, queued, &stop)).await
+        });
+        assert!(queued.len() <= super::STARTUP_COMMAND_QUEUE_LIMIT, "the buffer grew past its limit");
+        next.expect("no command in 5 s")
+    }
+
+    fn take_buffered_prompts(rx: &mut mpsc::UnboundedReceiver<AgentCmd>, queued: &mut VecDeque<AgentCmd>) {
+        for _ in 0..super::STARTUP_COMMAND_QUEUE_LIMIT {
+            assert!(matches!(next_command(rx, queued, false), Some(AgentCmd::Prompt { msg, .. }) if msg.text == "buffered"));
+        }
+    }
+
     #[test]
-    fn startup_command_queue_overflow_answers_with_an_error() {
-        let mut queued = VecDeque::new();
-        for _ in 0..super::STARTUP_COMMAND_QUEUE_LIMIT { assert!(super::buffer_startup_command(&mut queued, AgentCmd::prompt("buffered"))); }
-        let (reply, reply_rx) = oneshot::channel();
+    fn a_command_behind_a_full_startup_queue_waits_in_the_channel() {
+        let mut queued = full_startup_queue();
+        let (reply, mut reply_rx) = oneshot::channel();
         let overflow = AgentCmd::Prompt {
             msg: UserMessage { id: "overflow".into(), blocks: vec![], text: "overflow".into(), origin: String::new(), attachments: json!([]) },
             force: false,
@@ -5777,8 +5795,43 @@ for line in sys.stdin:
         let (tx, mut rx) = mpsc::unbounded_channel();
         tx.send(overflow).unwrap();
         assert_eq!(drain_startup_commands(&mut rx, &mut queued), StartupDrain::Ready);
-        assert!(reply_rx.blocking_recv().unwrap().unwrap_err().to_string().contains("queue is full"));
+        assert!(matches!(reply_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)), "it was refused");
         assert_eq!(queued.len(), super::STARTUP_COMMAND_QUEUE_LIMIT);
+        take_buffered_prompts(&mut rx, &mut queued);
+        assert!(matches!(next_command(&mut rx, &mut queued, false), Some(AgentCmd::Prompt { msg, .. }) if msg.id == "overflow"));
+    }
+
+    /// A mode change nobody waits for, and a cancel after it, arrive in order behind a full buffer.
+    #[test]
+    fn a_mode_change_and_a_cancel_behind_a_full_startup_queue_arrive_in_order() {
+        let mut queued = full_startup_queue();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (reply, _) = oneshot::channel();
+        tx.send(AgentCmd::SetMode { mode_id: "read-only".into(), left: Some("workspace-write".into()), reply }).unwrap();
+        tx.send(AgentCmd::Cancel).unwrap();
+        take_buffered_prompts(&mut rx, &mut queued);
+        assert!(matches!(
+            next_command(&mut rx, &mut queued, false),
+            Some(AgentCmd::SetMode { mode_id, left: Some(left), .. }) if mode_id == "read-only" && left == "workspace-write"
+        ));
+        assert!(matches!(next_command(&mut rx, &mut queued, false), Some(AgentCmd::Cancel)));
+        assert!(queued.is_empty() && rx.try_recv().is_err());
+    }
+
+    /// A stop is the next command, however many wait before it, and the buffered ones are answered.
+    #[test]
+    fn a_stop_behind_a_full_startup_queue_comes_first() {
+        let mut queued = full_startup_queue();
+        let (reply, asked) = oneshot::channel();
+        queued.pop_back();
+        queued.push_back(AgentCmd::SetMode { mode_id: "read-only".into(), left: None, reply });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(AgentCmd::prompt("one more")).unwrap();
+        // `request_agent_shutdown` sets the flag, then sends this.
+        tx.send(AgentCmd::Shutdown).unwrap();
+        assert!(matches!(next_command(&mut rx, &mut queued, true), Some(AgentCmd::Shutdown)));
+        assert!(queued.is_empty());
+        assert!(answer_to(asked).unwrap_err().to_string().contains("stopped"));
     }
 
     /// One command too many is left for the caller, which first closes the channel when the agent ends.
