@@ -3919,9 +3919,19 @@ async fn send_agent_message_as(
                     "message": message,
                 }),
             )
-            .await?);
+            .await
+            .map_err(explain_late_message)?);
     }
     deliver_agent_message_as(state, from_node, source_session_id, target_session_id, message, own).await
+}
+
+/// A message that got no answer (too late, or the link ended) may still be delivered: say so, or the sender
+/// sends it twice.
+fn explain_late_message(e: anyhow::Error) -> anyhow::Error {
+    if e.is::<mesh::node::NoAnswer>() {
+        return anyhow::anyhow!("{e}. The message may still arrive: check for a reply before sending it again");
+    }
+    e
 }
 
 async fn deliver_agent_message_local(

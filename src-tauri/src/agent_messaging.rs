@@ -182,6 +182,20 @@ pub(crate) fn notice_failure_kind(e: &anyhow::Error) -> &'static str {
     }
 }
 
+/// This computer took long over what a mesh peer sent (`Inner::warn_slow`): numbers and fixed words only. In this
+/// log because the app's other output goes to a terminal, which an app started from the desktop has not.
+pub(crate) fn log_mesh_slow(data_dir: &Path, what: &'static str, kind: &'static str, ms: u128, queued: usize, left_out: u32) {
+    let fields = [
+        ("src", "mesh".to_owned()),
+        ("what", what.to_owned()),
+        ("type", kind.to_owned()),
+        ("ms", ms.to_string()),
+        ("queued", queued.to_string()),
+        ("left_out", left_out.to_string()),
+    ];
+    mcp_log_event(Some(&data_dir.join("logs").join("agent-messaging-mcp.log")), "mesh_slow", &fields);
+}
+
 fn mcp_log_event(path: Option<&Path>, event: &str, fields: &[(&str, String)]) {
     let Some(path) = path else { return };
     let mut line = format!("ts={} event={event}", now_ms());

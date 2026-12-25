@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
-use patchbay_mesh::ws::{normalize_url, recv, send, ws_link};
+use patchbay_mesh::ws::{normalize_url, recv, recv_timed, send, ws_link};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -47,11 +47,36 @@ pub(super) fn forget_mesh_keys(keys: &dyn KeyStore) -> Option<String> {
 }
 const SYNC_BATCH: usize = 2000;
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a sync batch may go unanswered before the next one is sent anyway (see [`Inner::session`]).
+const SYNC_ACK_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+/// Applying one sync batch longer than this, or reading a message that waited longer than this since it came
+/// off the socket, is logged: at most one line of each in [`SLOW_LOG_EVERY`].
+const SLOW_BATCH: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 1_000 });
+const SLOW_WAIT: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 5_000 });
+const SLOW_LOG_EVERY: Duration = Duration::from_secs(60);
 /// How long a chat stream may go quiet after its streamer disconnects before it is saved as
 /// interrupted.
 const STREAM_GRACE_MS: i64 = if cfg!(test) { 1_000 } else { 15_000 };
 const HOUSEKEEPING: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5_000 });
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
+/// A call that was sent and got no answer. It may still run on the other computer, or have run.
+#[derive(Debug, thiserror::Error)]
+pub enum NoAnswer {
+    #[error("{0} did not answer in time")]
+    Late(String),
+    #[error("{0} disconnected before it answered")]
+    LinkEnded(String),
+}
+
+/// A call waiting for its answer.
+struct Waiter {
+    /// The member that must answer.
+    node: String,
+    /// The connection the call went out on: an answer can come on no other.
+    session: u64,
+    tx: oneshot::Sender<std::result::Result<Value, String>>,
+}
 
 /// Delivers an event to the UI: (event name, payload).
 pub type UiSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
@@ -85,10 +110,12 @@ struct Inner {
     st: Mutex<State>,
     /// Bumped whenever the database has changes peers may lack.
     changed: watch::Sender<u64>,
-    /// Outstanding member RPCs: id -> (expected peer node id, reply channel). The peer is the
+    /// Outstanding member RPCs by id. The peer is the
     /// authenticated session that must answer; an RpcResult from anyone else is ignored so a
     /// second member cannot steal the waiter by guessing the process-wide id.
-    rpc_waiters: Mutex<HashMap<u64, (String, oneshot::Sender<std::result::Result<Value, String>>)>>,
+    rpc_waiters: Mutex<HashMap<u64, Waiter>>,
+    /// Per kind of slow-link warning: when it was last logged, and how many were left out since.
+    slow_log: Mutex<HashMap<&'static str, (Instant, u32)>>,
     next_id: AtomicU64,
     run: Mutex<Option<CancellationToken>>,
     /// Port actually bound (tests bind port 0).
@@ -103,6 +130,8 @@ struct Inner {
 #[derive(Default)]
 struct State {
     sessions: HashMap<String, Sess>,
+    /// The id of the last session inserted per node, kept after it ends (see [`Inner::may_drain`]).
+    latest_session: HashMap<String, u64>,
     pending: HashMap<String, Pending>,
     /// Join requests waiting on other members (joiner -> request). Any member may decide them.
     foreign: HashMap<String, JoinRequest>,
@@ -114,7 +143,7 @@ struct State {
     /// Failed handshakes per source: (count, blocked until).
     blocked: HashMap<String, (u32, Instant)>,
     /// Relayed connections that end at this node: circuit -> inbound frames.
-    circuits: HashMap<u64, mpsc::UnboundedSender<Vec<u8>>>,
+    circuits: HashMap<u64, mpsc::UnboundedSender<handshake::Frame>>,
     /// URL -> (failures, next attempt).
     backoff: HashMap<String, (u32, Instant)>,
     dialing: HashSet<String>,
@@ -124,6 +153,18 @@ struct State {
     /// Peers to treat as predating the observer role (tests).
     #[cfg(test)]
     legacy_peers: HashSet<String>,
+    /// Answer a Ping with a Pong for another one (`Some(true)`) or not at all (`Some(false)`) (tests).
+    #[cfg(test)]
+    bad_pongs: Option<bool>,
+    /// Holds the next batch this node applies, then fails it (tests): `(reached, release)`.
+    #[cfg(test)]
+    fail_apply: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    /// Send the next sync batch as a message no node can read (tests).
+    #[cfg(test)]
+    garble_batch: bool,
+    /// Holds a session that just read such a message in its loop, before it ends (tests): `(reached, release)`.
+    #[cfg(test)]
+    unreadable_hold: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     /// Serve `folders` devices a connection (tests only: until the minting command exists the
     /// gateway refuses them, and this lets a test exercise what they are sent).
     #[cfg(test)]
@@ -492,6 +533,7 @@ impl Mesh {
             st: Mutex::new(State::default()),
             changed,
             rpc_waiters: Mutex::default(),
+            slow_log: Mutex::default(),
             next_id: AtomicU64::new(1),
             run: Mutex::new(None),
             bound_port: Mutex::new(None),
@@ -891,6 +933,34 @@ impl Mesh {
     pub(crate) fn deliver_for_test(&self, from: &str, m: Msg) {
         let (tx, _rx) = mpsc::unbounded_channel();
         self.0.clone().handle(from, m, &tx);
+    }
+
+    /// Answer every Ping with a Pong that belongs to another (`true`), or not at all (`false`) (tests).
+    #[cfg(test)]
+    pub(crate) fn break_pongs_for_test(&self, wrong: bool) {
+        self.0.st.lock().unwrap().bad_pongs = Some(wrong);
+    }
+
+    /// Hold the next batch this node applies until `release`, then fail it (tests).
+    #[cfg(test)]
+    pub(crate) fn fail_next_apply_for_test(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let pair = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        self.0.st.lock().unwrap().fail_apply = Some(pair.clone());
+        pair
+    }
+
+    /// Send the next sync batch as a message no node can read (tests).
+    #[cfg(test)]
+    pub(crate) fn garble_next_batch_for_test(&self) {
+        self.0.st.lock().unwrap().garble_batch = true;
+    }
+
+    /// Hold the next session that reads an unreadable message in its loop, before it ends (tests).
+    #[cfg(test)]
+    pub(crate) fn hold_at_unreadable_for_test(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let pair = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        self.0.st.lock().unwrap().unreadable_hold = Some(pair.clone());
+        pair
     }
 
     /// Treat `node` as a computer that predates the observer role (tests).
@@ -2586,6 +2656,7 @@ impl Inner {
             ) {
                 old.kill.cancel();
             }
+            st.latest_session.insert(node.clone(), id);
             for s in st.streams.values_mut().filter(|s| s.streamer == node) {
                 s.lost_at = None;
             }
@@ -2619,6 +2690,10 @@ impl Inner {
         // shows for its sessions: take that from the host, as it knows best.
         tokio::spawn(self.clone().reconcile_live(node.clone()));
 
+        // A batch was not applied, or a message could not be read (it may have been one): no later batch of this link
+        // may be applied, since its `upto` would count the missing one as received.
+        let mut missed = false;
+
         // Everything from here on runs inside `res`, so a failure anywhere (the peer dropping the
         // link mid-greeting, say) still reaches the cleanup below. Returning early would leave a
         // dead session registered, shown as connected while every RPC to it fails.
@@ -2645,25 +2720,91 @@ impl Inner {
             let mut changed = self.changed.subscribe();
             let mut ping = tokio::time::interval(Duration::from_secs(5));
             let mut last_seen = Instant::now();
+            // At most one sync batch is on its way. The peer takes messages one after another and applies a batch
+            // before it reads on, so its answer to the Ping sent right after a batch says the batch is done.
+            // Without this a peer that applies slower than we change things collects a queue that every call
+            // waits behind. `sync_due` stays set while changes wait; the next batch is read from the
+            // database when it goes out, so it holds all of them.
+            let mut sync_due = false;
+            // The Ping after the batch that is on its way, and when that one stops holding the next back: a link
+            // delivers in order or ends, but a peer that never answers must not stop sync.
+            let mut unanswered: Option<(i64, tokio::time::Instant)> = None;
+            // Every Ping has its own time, so the Pong for a keepalive is never taken for a batch's.
+            let mut last_ping = 0;
+            let mut ping_time = move || {
+                last_ping = now_ms().max(last_ping + 1);
+                last_ping
+            };
             loop {
+                if sync_due
+                    && unanswered.is_none()
+                    && let Some(pv) = peer_vv.as_mut()
+                {
+                    match self.push_batch(&mut sec, &link, pv, observer_ok, scopes_ok, &mut split_warned).await? {
+                        Some(more) => {
+                            sync_due = more;
+                            let t = ping_time();
+                            send(&mut sec, &link, &Msg::Ping { t })?;
+                            unanswered = Some((t, tokio::time::Instant::now() + SYNC_ACK_WAIT));
+                        }
+                        None => sync_due = false,
+                    }
+                }
+                let give_up = unanswered.map(|(_, until)| until);
                 tokio::select! {
-                    _ = kill.cancelled() => return Ok(()),
-                    m = recv(&mut sec, &mut link) => {
-                        let Some(m) = m? else { return Ok(()) };
+                    _ = kill.cancelled() => {
+                        // What waited goes out now (a removal record, say: the peer is about to be cut off),
+                        // unless another connection to the peer took over and syncs by itself.
+                        let replaced = self.st.lock().unwrap().sessions.get(&node).is_some_and(|s| s.id != id);
+                        if sync_due && !replaced && let Some(pv) = peer_vv.as_mut() {
+                            while self.push_batch(&mut sec, &link, pv, observer_ok, scopes_ok, &mut split_warned).await? == Some(true) {}
+                        }
+                        return Ok(());
+                    }
+                    _ = async { tokio::time::sleep_until(give_up.unwrap()).await }, if give_up.is_some() => {
+                        tracing::debug!("mesh: a sync batch got no answer; sending the next one");
+                        unanswered = None;
+                    }
+                    m = recv_timed(&mut sec, &mut link) => {
+                        #[cfg(test)]
+                        if m.is_err() {
+                            let hold = self.st.lock().unwrap().unreadable_hold.take();
+                            if let Some((reached, release)) = hold {
+                                reached.notify_one();
+                                release.notified().await;
+                            }
+                        }
+                        let Some((m, waited)) = m.inspect_err(|_| missed = true)? else { return Ok(()) };
                         last_seen = Instant::now();
+                        if waited > SLOW_WAIT {
+                            self.warn_slow("wait", m.kind(), waited, link.rx.len());
+                        }
                         match m {
                             Msg::SyncVv { vv } => {
                                 peer_vv = Some(vv);
-                                self.push_ops(&mut sec, &link, peer_vv.as_mut().unwrap(), observer_ok, scopes_ok, &mut split_warned).await?;
+                                sync_due = true;
                             }
                             Msg::SyncOps { ops, upto } => {
                                 if let Some(pv) = peer_vv.as_mut() {
                                     sync::merge(pv, &upto);
                                 }
-                                self.clone().apply_ops(ops, upto).await?;
+                                let t0 = Instant::now();
+                                self.clone().apply_ops(ops, upto).await.inspect_err(|_| missed = true)?;
+                                if t0.elapsed() > SLOW_BATCH {
+                                    self.warn_slow("apply", "sync_ops", t0.elapsed(), link.rx.len());
+                                }
+                            }
+                            #[cfg(test)]
+                            Msg::Ping { t } if self.st.lock().unwrap().bad_pongs.is_some() => {
+                                if self.st.lock().unwrap().bad_pongs == Some(true) {
+                                    send(&mut sec, &link, &Msg::Pong { t: t - 1 })?;
+                                }
                             }
                             Msg::Ping { t } => send(&mut sec, &link, &Msg::Pong { t })?,
                             Msg::Pong { t } => {
+                                if unanswered.is_some_and(|(sent, _)| sent == t) {
+                                    unanswered = None;
+                                }
                                 let rtt = (now_ms() - t).clamp(0, u32::MAX as i64) as u32;
                                 if let Some(s) = self.st.lock().unwrap().sessions.get_mut(&node).filter(|s| s.id == id) {
                                     s.rtt = Some(rtt);
@@ -2678,20 +2819,23 @@ impl Inner {
                     }
                     r = changed.changed() => {
                         if r.is_err() { return Ok(()) }
-                        if let Some(pv) = peer_vv.as_mut() {
-                            self.push_ops(&mut sec, &link, pv, observer_ok, scopes_ok, &mut split_warned).await?;
-                        }
+                        sync_due = true;
                     }
                     _ = ping.tick() => {
                         if last_seen.elapsed() > Duration::from_secs(30) {
                             bail!("peer stopped responding");
                         }
-                        send(&mut sec, &link, &Msg::Ping { t: now_ms() })?;
+                        send(&mut sec, &link, &Msg::Ping { t: ping_time() })?;
                     }
                 }
             }
         }
         .await;
+
+        // No answer can come any more, on this connection or another: tell the callers now. Closed first, so a call
+        // either was queued by now and is found here, or fails to queue.
+        rx.close();
+        self.rpc_waiters.lock().unwrap().retain(|_, w| w.session != id);
 
         let (removed, orphaned) = {
             let mut st = self.st.lock().unwrap();
@@ -2728,11 +2872,43 @@ impl Inner {
             self.emit_status();
             self.send_links();
         }
+        // The peer closed the link while this computer was still busy, so a send failed before everything received
+        // was read. Its last changes still count (that it left the mesh, say); its calls don't: they were
+        // reported as failed. Asked again before every batch, as each can take a while: `kill` also ends with this
+        // node's own run (`stop`, `leave`).
+        if link.tx.is_closed() && !missed {
+            let noise_pub = hex::encode(sec.remote_static);
+            while let Ok((_, frame)) = link.rx.try_recv() {
+                let Ok(whole) = sec.open(&frame) else { break };
+                let Some(whole) = whole else { continue };
+                // Not readable: the loop above ends there too (see `missed`).
+                let Ok(m) = serde_json::from_slice::<Msg>(&whole) else { break };
+                if let Msg::SyncOps { ops, upto } = m {
+                    if kill.is_cancelled() || !self.may_drain(&node, id, &noise_pub) {
+                        break;
+                    }
+                    self.clone().apply_ops(ops, upto).await?;
+                }
+            }
+        }
         res
     }
 
-    /// Send a peer every change it lacks, in batches.
-    async fn push_ops(&self, sec: &mut Secure, link: &Link, peer_vv: &mut VersionVector, observer_ok: bool, scopes_ok: bool, split_warned: &mut bool) -> Result<()> {
+    /// Whether the ended session `id` may apply another batch it had received from `node`: no newer session with it
+    /// was opened since (that one's SyncVv asks for what is missing, even if it has ended too), and it is still
+    /// the member that connected, as its Hello was checked. A database error counts as no.
+    fn may_drain(&self, node: &str, id: u64, noise_pub: &str) -> bool {
+        if self.st.lock().unwrap().latest_session.get(node) != Some(&id) {
+            return false;
+        }
+        let Some(mesh_id) = self.mesh_id() else { return false };
+        let known = members::get(&self.db, node).ok().flatten();
+        known.is_some_and(|m| m.mesh_id == mesh_id && !m.is_phone() && !m.is_removed() && m.noise_pub == noise_pub)
+    }
+
+    /// Send a peer the next batch of changes it lacks. `Some(more)`: one went out, and whether changes were left
+    /// for another. `None`: it lacks nothing.
+    async fn push_batch(&self, sec: &mut Secure, link: &Link, peer_vv: &mut VersionVector, observer_ok: bool, scopes_ok: bool, split_warned: &mut bool) -> Result<Option<bool>> {
         loop {
             // Before the read too: a refusal here costs nothing. The check that decides is the one made on the
             // batch's own snapshot below.
@@ -2765,20 +2941,56 @@ impl Inner {
                     let e = peer_vv.entry(o).or_insert(0);
                     *e = (*e).max(s);
                 }
-                return Ok(());
+                return Ok(None);
             }
             sync::merge(peer_vv, &batch.upto);
             let more = batch.more;
             if !batch.upto.is_empty() {
+                #[cfg(test)]
+                if std::mem::take(&mut self.st.lock().unwrap().garble_batch) {
+                    for f in sec.seal(br#"{"type":"sync_ops","ops":0}"#)? {
+                        link.tx.send((Instant::now(), f)).map_err(|_| anyhow!("connection closed"))?;
+                    }
+                    return Ok(Some(more));
+                }
                 send(sec, link, &Msg::SyncOps { ops: batch.ops, upto: batch.upto })?;
+                return Ok(Some(more));
             }
             if !more {
-                return Ok(());
+                return Ok(None);
             }
         }
     }
 
+    /// Log that this computer is slow to take what a peer sends: `what` is `apply` (one sync batch) or `wait` (a
+    /// message, since it came off the socket), `kind` the message's type and `queued` the frames still
+    /// waiting on that link. No names, addresses or content.
+    fn warn_slow(&self, what: &'static str, kind: &'static str, took: Duration, queued: usize) {
+        let left_out = {
+            let mut log = self.slow_log.lock().unwrap();
+            match log.get_mut(what) {
+                Some((at, n)) if at.elapsed() < SLOW_LOG_EVERY => {
+                    *n += 1;
+                    return;
+                }
+                _ => log.insert(what, (Instant::now(), 0)).map_or(0, |(_, n)| n),
+            }
+        };
+        let ms = took.as_millis();
+        tracing::warn!(what, kind, ms, queued, left_out, "mesh: slow to take what a peer sends");
+        crate::agent_messaging::log_mesh_slow(&self.data_dir, what, kind, ms, queued, left_out);
+    }
+
     async fn apply_ops(self: Arc<Self>, ops: Vec<Op>, upto: VersionVector) -> Result<()> {
+        #[cfg(test)]
+        {
+            let fail = self.st.lock().unwrap().fail_apply.take();
+            if let Some((reached, release)) = fail {
+                reached.notify_one();
+                release.notified().await;
+                bail!("this batch fails (test)");
+            }
+        }
         // A peer's provider delete must end this computer's ChatGPT sign-in (A4): the local registration is
         // captured before the row is deleted (it is local-only, so the synced ops never carry it).
         let chatgpt_deletes = Self::chatgpt_deletes_to_sign_out(&self.db, &ops);
@@ -2936,8 +3148,8 @@ impl Inner {
             Msg::RpcResult { id, ok, err } => {
                 let mut waiters = self.rpc_waiters.lock().unwrap();
                 match waiters.remove(&id) {
-                    Some((expected, w)) if expected == from => {
-                        let _ = w.send(match err {
+                    Some(w) if w.node == from => {
+                        let _ = w.tx.send(match err {
                             Some(e) => Err(e),
                             None => Ok(ok.unwrap_or(Value::Null)),
                         });
@@ -3009,21 +3221,21 @@ impl Inner {
     // ---------------- RPC ----------------
 
     async fn rpc(&self, node: &str, method: &str, params: Value, timeout: Duration) -> Result<Value> {
-        let tx = self
+        let (tx, session) = self
             .st
             .lock()
             .unwrap()
             .sessions
             .get(node)
-            .map(|s| s.tx.clone())
+            .map(|s| (s.tx.clone(), s.id))
             .ok_or_else(|| anyhow!("{} is offline", self.member_name(node)))?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (wtx, wrx) = oneshot::channel();
-        self.rpc_waiters.lock().unwrap().insert(id, (node.to_owned(), wtx));
+        self.rpc_waiters.lock().unwrap().insert(id, Waiter { node: node.to_owned(), session, tx: wtx });
         // Drop removes the waiter if this future is cancelled, times out, or returns early —
         // otherwise a cancelled wait leaves an entry a late peer reply could still fulfill.
         struct WaiterGuard<'a> {
-            waiters: &'a Mutex<HashMap<u64, (String, oneshot::Sender<std::result::Result<Value, String>>)>>,
+            waiters: &'a Mutex<HashMap<u64, Waiter>>,
             id: u64,
         }
         impl Drop for WaiterGuard<'_> {
@@ -3038,8 +3250,8 @@ impl Inner {
         match tokio::time::timeout(timeout, wrx).await {
             Ok(Ok(Ok(v))) => Ok(v),
             Ok(Ok(Err(e))) => Err(anyhow!(e)),
-            Ok(Err(_)) => Err(anyhow!("{} disconnected", self.member_name(node))),
-            Err(_) => Err(anyhow!("{} did not answer in time", self.member_name(node))),
+            Ok(Err(_)) => Err(NoAnswer::LinkEnded(self.member_name(node)).into()),
+            Err(_) => Err(NoAnswer::Late(self.member_name(node)).into()),
         }
     }
 
@@ -3194,10 +3406,10 @@ impl Inner {
     fn circuit_link(self: Arc<Self>, circuit: u64, target: String) -> Link {
         let (in_tx, in_rx) = mpsc::unbounded_channel();
         self.st.lock().unwrap().circuits.insert(circuit, in_tx);
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<handshake::Frame>();
         let inner = self.clone();
         tokio::spawn(async move {
-            while let Some(frame) = out_rx.recv().await {
+            while let Some((_, frame)) = out_rx.recv().await {
                 inner.route(Msg::Relay {
                     circuit,
                     from: inner.me.clone(),
@@ -3237,13 +3449,13 @@ impl Inner {
         let existing = self.st.lock().unwrap().circuits.get(&circuit).cloned();
         match existing {
             Some(tx) => {
-                let _ = tx.send(frame);
+                let _ = tx.send((Instant::now(), frame));
             }
             None => {
                 // Someone is opening a connection to us through `prev`.
                 let link = self.clone().circuit_link(circuit, src);
                 if let Some(tx) = self.st.lock().unwrap().circuits.get(&circuit) {
-                    let _ = tx.send(frame);
+                    let _ = tx.send((Instant::now(), frame));
                 }
                 let token = match self.run.lock().unwrap().clone() {
                     Some(t) => t,

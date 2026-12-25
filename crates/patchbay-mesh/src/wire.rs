@@ -216,6 +216,29 @@ pub enum Msg {
     Ticket { id: String, key: String, expires: i64 },
 }
 
+impl Msg {
+    /// The message's type, for a log line: never anything it carries.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Msg::Hello(_) => "hello",
+            Msg::JoinPending { .. } => "join_pending",
+            Msg::Admitted { .. } => "admitted",
+            Msg::Rejected { .. } => "rejected",
+            Msg::DataKey { .. } => "data_key",
+            Msg::SyncVv { .. } => "sync_vv",
+            Msg::SyncOps { .. } => "sync_ops",
+            Msg::Event { .. } => "event",
+            Msg::Rpc { .. } => "rpc",
+            Msg::RpcResult { .. } => "rpc_result",
+            Msg::Links(_) => "links",
+            Msg::Relay { .. } => "relay",
+            Msg::Ping { .. } => "ping",
+            Msg::Pong { .. } => "pong",
+            Msg::Ticket { .. } => "ticket",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// Old peers ignore a feature they do not know, and this build reads a 0.29.0- and a 0.30.0-shaped Hello with the new bit
