@@ -66,14 +66,21 @@ fn native_import(home: &Path, old_cwd: &str, new_cwd: &str, session_id: &str, ar
         if entry.path()?.file_name().and_then(|n| n.to_str()) != Some("session.jsonl") {
             continue;
         }
-        let mut text = String::new();
-        entry.read_to_string(&mut text)?;
-        let text = if old_cwd != new_cwd { rewrite(&text, old_cwd, new_cwd) } else { text };
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes)?;
+        if old_cwd != new_cwd {
+            // Line by line: one that a cut-off write left as invalid UTF-8 moves as it is.
+            let moved = bytes.split_inclusive(|b| *b == b'\n').flat_map(|l| match std::str::from_utf8(l) {
+                Ok(t) => rewrite(t, old_cwd, new_cwd).into_bytes(),
+                Err(_) => l.to_vec(),
+            });
+            bytes = moved.collect();
+        }
         let path = native_path(home, session_id);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(&path, text).with_context(|| format!("write {}", path.display()))?;
+        std::fs::write(&path, bytes).with_context(|| format!("write {}", path.display()))?;
         return Ok(true);
     }
     Ok(false)
@@ -167,6 +174,19 @@ mod tests {
         assert!(import(&b, "patchbay", "/home/x/proj", "/srv/proj", "s1", &tar).unwrap());
         assert_eq!(std::fs::read_to_string(native_path(&b, "s1")).unwrap(), "{\"t\":\"meta\",\"cwd\":\"/srv/proj\"}\n");
         assert!(export(&a, &a, "patchbay", "/x", "missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_native_session_with_a_torn_character_still_moves() {
+        let base = crate::test_support::TestDir::new("pb", "agent-torn");
+        let (a, b) = (base.join("a"), base.join("b"));
+        let path = native_path(&a, "s1");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"{\"cwd\":\"/home/x/proj\"}\n{\"torn\":\"caf\xc3\n{\"cwd\":\"/home/x/proj\"}\n").unwrap();
+        let tar = export(&a, &a, "patchbay", "/home/x/proj", "s1").unwrap().unwrap();
+        assert!(import(&b, "patchbay", "/home/x/proj", "/srv/proj", "s1", &tar).unwrap());
+        let want = b"{\"cwd\":\"/srv/proj\"}\n{\"torn\":\"caf\xc3\n{\"cwd\":\"/srv/proj\"}\n";
+        assert_eq!(std::fs::read(native_path(&b, "s1")).unwrap(), want);
     }
 
     /// A session file that is a live database under another name is refused, for each agent. An ordinary hard
