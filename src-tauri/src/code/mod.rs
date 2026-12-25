@@ -72,6 +72,12 @@ impl LaunchGeneration {
     fn is_current(&self) -> bool {
         self.generations.lock().unwrap().get(&self.session_id).is_some_and(|s| s.generation == self.generation)
     }
+
+    /// Whether an event of this agent still counts. A stopped or replaced agent goes quiet, except for
+    /// the messages that ended with it: their senders have to hear that.
+    fn lets_through(&self, event: &acp::CodeEvent) -> bool {
+        matches!(event, acp::CodeEvent::QueueDropped { .. }) || self.is_current()
+    }
 }
 
 /// A session's last turn outcome as the event loop saw it (pb-20261110-04). Affirmative
@@ -144,6 +150,13 @@ impl CodeManager {
         let (agent, rx) = Self::test_agent();
         self.agents.lock().unwrap().insert(code_session_id.to_owned(), agent);
         rx
+    }
+
+    /// Tests: run the session on this agent loop.
+    #[cfg(test)]
+    pub(crate) fn attach_test_loop(&self, id: &str, tx: mpsc::UnboundedSender<AgentCmd>, thread: std::thread::JoinHandle<()>) {
+        let agent = Agent { tx, thread, ..Self::test_agent().0 };
+        self.agents.lock().unwrap().insert(id.to_owned(), agent);
     }
 
     #[cfg(test)]
@@ -433,7 +446,7 @@ impl CodeManager {
             let csid = code_session_id.to_owned();
             let current = current.clone();
             Arc::new(move |env: acp::Envelope| {
-                if !current.is_current() {
+                if !current.lets_through(&env.event) {
                     return;
                 }
                 if let acp::CodeEvent::SessionReady { loaded, .. } = &env.event {
@@ -1048,6 +1061,19 @@ mod tests {
         assert!(m.require_current_generation(&cursor).is_err());
         assert!(m.require_current_generation(&claude).is_ok());
         assert!(m.require_current_generation(&other_session).is_ok());
+    }
+
+    /// A stopped agent goes quiet, but the messages that ended with its queue are still reported.
+    #[test]
+    fn a_stopped_agent_still_reports_its_dropped_queue() {
+        let m = CodeManager::default();
+        let agent = m.new_generation("s1");
+        let dropped = acp::CodeEvent::QueueDropped { entries: Vec::new(), reason: "the agent was stopped".into() };
+        let notice = acp::CodeEvent::Notice { message: "late".into() };
+        assert!(agent.lets_through(&dropped) && agent.lets_through(&notice));
+        m.stop("s1");
+        assert!(agent.lets_through(&dropped));
+        assert!(!agent.lets_through(&notice));
     }
 
     #[test]

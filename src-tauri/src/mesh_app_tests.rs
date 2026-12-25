@@ -5937,6 +5937,66 @@ async fn notice_on_a_session_without_a_loop_is_a_silent_no_op() {
     assert_eq!(prompts, 0, "no loop, no queue, no notice");
 }
 
+/// Whether `session` was sent a drop notice that contains `what`.
+fn told_of_drop(n: &Node, session: &str, what: &str) -> bool {
+    n.events.lock().unwrap().iter().any(|(name, p)| {
+        *name == code::acp::EVENT
+            && p["codeSessionId"] == session
+            && p["event"]["type"] == "userPrompt"
+            && p["event"]["text"].as_str().is_some_and(|t| t.contains("dropped your queued message") && t.contains(what))
+    })
+}
+
+/// Stop doesn't wait for an agent loop that doesn't answer; the senders of the messages it held are
+/// told once it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_does_not_wait_for_a_loop_that_does_not_answer() {
+    use code::acp::AgentCmd;
+    let n = node("alpha-stop-silent");
+    seed_mock_model(&n);
+    let proj = n.dir.join("proj");
+    repo(&proj);
+    let mk = || n.state.db.create_code_session(&proj.to_string_lossy(), None, "patchbay", "default").unwrap().id;
+    let (sender, target) = (mk(), mk());
+    let mut rx = n.state.code.attach_test_agent(&target);
+    tokio::time::timeout(Duration::from_secs(20), crate::stop_with_notices(&n.state, &target, "the session was stopped"))
+        .await
+        .expect("Stop waited for the agent");
+    assert!(!n.state.code.is_running(&target));
+    let Ok(AgentCmd::DrainQueuedAgent { reply }) = rx.try_recv() else { panic!("the queue was not asked for first") };
+    assert!(matches!(rx.try_recv(), Ok(AgentCmd::Shutdown)));
+    let (_, held) = drained_entry(&n, &target, &sender, "m-late-1");
+    assert!(reply.send(held).is_ok(), "nobody waits for the late answer");
+    until("the sender is told", 60, || told_of_drop(&n, &sender, "m-late-1")).await;
+}
+
+/// The same when the session is archived or deleted before the loop answers. An ordinary message from an
+/// archived session is still refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_answer_tells_the_sender_after_an_archive_or_a_delete() {
+    use code::acp::AgentCmd;
+    let n = node("alpha-archive-late");
+    seed_mock_model(&n);
+    let proj = n.dir.join("proj");
+    repo(&proj);
+    let mk = || n.state.db.create_code_session(&proj.to_string_lossy(), None, "patchbay", "default").unwrap().id;
+    for (delete, message) in [(false, "m-late-2"), (true, "m-late-3")] {
+        let (sender, target) = (mk(), mk());
+        let mut rx = n.state.code.attach_test_agent(&target);
+        // Taken from the row, so before a delete.
+        let (_, held) = drained_entry(&n, &target, &sender, message);
+        if delete {
+            assert!(crate::delete_code_session(&n.state, target.clone()).await.is_ok());
+        } else {
+            crate::archive_code_session(&n.state, &target, true).await.unwrap();
+        }
+        let Ok(AgentCmd::DrainQueuedAgent { reply }) = rx.try_recv() else { panic!("no drain") };
+        assert!(reply.send(held).is_ok());
+        until("the sender is told", 15, || told_of_drop(&n, &sender, message)).await;
+        assert!(send_agent_message(&n.state, n.state.mesh.node_id(), &target, &sender, "hi").await.is_err());
+    }
+}
+
 /// Provider + model so a session can actually start (pb-20261107-30 tests: the notice/quit
 /// paths only need launchability; nothing here waits on a real answer).
 fn seed_mock_model(n: &Node) {
@@ -6465,7 +6525,7 @@ async fn codex_sandbox_follows_a_live_approval_change() {
                     let saved = db.get_code_session(&id).unwrap().unwrap().permission_mode;
                     asked.lock().unwrap().push((mode_id.clone(), saved));
                     let _ = reply.send(if refuse.load(Ordering::SeqCst) {
-                        Err(anyhow::anyhow!("agent refused"))
+                        Err(code::acp::ChangeError::Refused("agent refused".into()).into())
                     } else {
                         current = mode_id;
                         Ok(false)
@@ -6540,7 +6600,7 @@ fn stand_in(mut rx: tokio::sync::mpsc::UnboundedReceiver<code::acp::AgentCmd>, a
                     seen.lock().unwrap().push(mode_id);
                     match answer {
                         Some(true) => drop(reply.send(Ok(mid_turn))),
-                        Some(false) => drop(reply.send(Err(anyhow::anyhow!("agent refused")))),
+                        Some(false) => drop(reply.send(Err(code::acp::ChangeError::Refused("agent refused".into()).into()))),
                         None => unanswered.push(reply),
                     }
                 }
@@ -6673,7 +6733,7 @@ async fn a_refused_change_never_brings_back_a_looser_mode_over_a_later_one() {
             while let Some(cmd) = rx.recv().await {
                 if let AgentCmd::SetMode { reply, .. } = cmd {
                     let first = meanwhile.take().map(|f| f()).is_some();
-                    let _ = reply.send(if first || !then { Err(anyhow::anyhow!("agent refused")) } else { Ok(false) });
+                    let _ = reply.send(if first || !then { Err(code::acp::ChangeError::Refused("agent refused".into()).into()) } else { Ok(false) });
                 }
             }
         });
@@ -6694,6 +6754,96 @@ async fn a_refused_change_never_brings_back_a_looser_mode_over_a_later_one() {
     refuse_after(&id, true, Box::new(move || drop(db.set_code_session_permission_mode(&by, "auto").unwrap())));
     assert!(set_permission_mode_local(&a.state, &id, "default").await.is_err());
     assert_eq!(saved(&id), "auto", "no looser than its creator");
+}
+
+/// Only the agent's own refusal puts the old mode back. After any other error the lower mode stays
+/// saved, and the agent is asked once more, then stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_error_that_is_no_refusal_leaves_the_lowered_mode_saved() {
+    use code::acp::AgentCmd;
+    let a = node("alpha-no-refusal");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    // How the first request ends, `None`: its reply is dropped; and whether the second one is taken.
+    for (first, then) in [(Some("the agent was stopped"), true), (None, true), (Some("it did not answer"), false)] {
+        let id = a.state.db.create_code_session(&cwd, None, "codex", "always-approve").unwrap().id;
+        let mut rx = a.state.code.attach_test_agent(&id);
+        tokio::spawn(async move {
+            let mut asked = 0;
+            while let Some(cmd) = rx.recv().await {
+                let AgentCmd::SetMode { reply, .. } = cmd else { continue };
+                asked += 1;
+                match first {
+                    _ if asked > 1 && then => drop(reply.send(Ok(false))),
+                    Some(why) => drop(reply.send(Err(anyhow::anyhow!(why)))),
+                    None => drop(reply),
+                }
+            }
+        });
+        let _ = set_permission_mode_local(&a.state, &id, "default").await;
+        assert_eq!(a.state.db.get_code_session(&id).unwrap().unwrap().permission_mode, "default", "{first:?}");
+        assert_eq!(a.state.code.is_running(&id), then, "{first:?}: it goes on only in the lower mode");
+    }
+}
+
+/// Lower the mode of a session on the real agent loop, whose agent then ends as `how` says: the lower
+/// mode stays saved.
+async fn lowered_while_ending(how: &str, flags: &[&str]) {
+    use code::acp::{AgentCmd, tests::spawn_fake_codex_reading};
+    let a = node(&format!("alpha-lowered-{how}"));
+    let dir = a.dir.join(how);
+    std::fs::create_dir_all(&dir).unwrap();
+    let id = a.state.db.create_code_session(&dir.to_string_lossy(), None, "codex", "always-approve").unwrap().id;
+    let (db, own) = (a.state.db.clone(), id.clone());
+    let now = Arc::new(move || db.get_code_session(&own).unwrap().map(|s| s.permission_mode));
+    let (events, tx, thread) = spawn_fake_codex_reading(&dir, flags, "always-approve", now);
+    a.state.code.attach_test_loop(&id, tx.clone(), thread);
+    let mut first = None;
+    if how != "start" {
+        until("the agent is ready", 20, || events.lock().unwrap().iter().any(|e| matches!(e, code::acp::CodeEvent::SessionReady { .. }))).await;
+        if how == "put-back" {
+            tx.send(AgentCmd::prompt("loosen")).unwrap();
+        } else {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            tx.send(AgentCmd::SetMode { mode_id: "workspace-write".into(), left: None, reply }).unwrap();
+            first = Some(rx);
+        }
+        until("the mode change", 20, || dir.join("mode-asked").exists()).await;
+    }
+    let (state, own) = (a.state.clone(), id.clone());
+    let lowered = tokio::spawn(async move { set_permission_mode_local(&state, &own, "default").await });
+    let saved = || a.state.db.get_code_session(&id).unwrap().unwrap().permission_mode;
+    until("the lower mode is saved", 20, || saved() == "default").await;
+    // The request reaches the loop just after that.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    match how {
+        "crash" => tx.send(AgentCmd::Cancel).unwrap(),
+        "full" => (0..100).for_each(|_| drop(tx.send(AgentCmd::KillShell { shell_id: "none".into() }))),
+        _ => {}
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(40), lowered).await.expect("it must not hang the caller").unwrap();
+    assert_eq!(saved(), "default", "{how}");
+    assert!(!a.state.code.is_running(&id), "{how}");
+    drop(first);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stricter_mode_stays_saved_when_a_put_back_before_it_fails() {
+    lowered_while_ending("put-back", &["--mode-after-cancel"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stricter_mode_stays_saved_when_the_agent_crashes() {
+    lowered_while_ending("crash", &["--mode-after-cancel", "--die-on-cancel"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stricter_mode_stays_saved_when_too_many_commands_wait() {
+    lowered_while_ending("full", &["--mode-after-cancel"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stricter_mode_stays_saved_when_the_agent_fails_to_start() {
+    lowered_while_ending("start", &["--refuse-modes"]).await;
 }
 
 /// A saved mode that is strict already says nothing about the agent: it is told all the same, and a
