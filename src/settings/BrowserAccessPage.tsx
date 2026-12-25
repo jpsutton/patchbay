@@ -3,6 +3,7 @@ import { api, errorText, type BrowserAccessStatus } from "../lib/ipc";
 import { useStore } from "../lib/store";
 import { fmtAgo } from "../lib/format";
 import { deviceName } from "../lib/deviceName";
+import { isLoopbackUrl, pairAddress } from "../lib/pairAddress";
 import { Toggle } from "../components/Toggle";
 import { input } from "./ProviderPage";
 import { Deferred, Row } from "./PreferencesPage";
@@ -66,6 +67,8 @@ export function BrowserAccessPage() {
   const askConfirm = useStore((s) => s.askConfirm);
   const [st, setSt] = useState<BrowserAccessStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** The address the user picked, or last paired on. Null: not chosen yet. */
+  const [chosen, setChosen] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -101,6 +104,7 @@ export function BrowserAccessPage() {
     );
   }
   const pairing = st.pairing;
+  const address = pairAddress(st.urls, chosen);
 
   return (
     <div className="flex max-w-xl flex-col gap-4">
@@ -133,7 +137,7 @@ export function BrowserAccessPage() {
         </Row>
         <Row
           label="Listen on"
-          hint="Address and port browsers connect to. 0.0.0.0 listens on private and VPN addresses only, never a public one; enter a public IP in full to listen on it."
+          hint="Address and port browsers connect to. 0.0.0.0 listens on private and VPN addresses only, never a public one. To allow only your VPN, enter this computer's VPN address, such as 10.147.17.2:4420."
         >
           <Deferred
             mono
@@ -142,6 +146,7 @@ export function BrowserAccessPage() {
             onCommit={async (v) => {
               try {
                 setSt(await api.browserAccessSet({ listen: v }));
+                setChosen(null);
                 return null;
               } catch (e) {
                 return errorText(e);
@@ -176,12 +181,46 @@ export function BrowserAccessPage() {
         </section>
       )}
 
-      {st.enabled && st.running && (
+      {st.enabled && st.running && (st.urls.length > 0 || pairing) && (
         <section aria-label="Pair device" className="flex flex-col gap-3">
           <div className="font-mono text-[11px] uppercase tracking-[0.06em] text-faint">Pair a device</div>
+          {!pairing && address === null && (
+            <p className="text-[12px] text-danger" role="alert">
+              {chosen} is not available any more. Reconnect that network or VPN, or choose another address.
+            </p>
+          )}
+          {!pairing && (st.urls.length > 1 || address === null) && (
+            <fieldset className="flex flex-col gap-1.5 text-xs">
+              <legend className="mb-1.5 text-muted">
+                Address for the new device, in the QR code and beside the pairing code. Every address above stays open;
+                to allow only one, enter it under Listen on.
+              </legend>
+              {st.urls.map((u) => (
+                <label key={u} className="flex items-center gap-2 py-0.5">
+                  <input type="radio" name="pair-address" checked={u === address} onChange={() => setChosen(u)} />
+                  <span className="font-mono">{u}</span>
+                  {isLoopbackUrl(u) && <span className="text-muted">this computer only</span>}
+                </label>
+              ))}
+            </fieldset>
+          )}
+          {!pairing && st.urls.every(isLoopbackUrl) && (
+            <p className="text-xs text-muted">
+              Only this computer can open that address. To pair another device, connect the network or VPN it uses.
+            </p>
+          )}
           {!pairing && (
             <div>
-              <button className={primary} onClick={() => act(api.browserPairStart)}>
+              <button
+                className={primary}
+                disabled={address === null}
+                onClick={() => {
+                  if (address === null) return;
+                  // Kept as the choice: if it disappears, the page says so instead of moving on.
+                  setChosen(address);
+                  act(() => api.browserPairStart(address));
+                }}
+              >
                 Pair device
               </button>
             </div>
@@ -195,7 +234,7 @@ export function BrowserAccessPage() {
               <div className="flex flex-col gap-2 text-xs text-muted">
                 <div>Scan with the device's camera, or open the address below and enter the code.</div>
                 <div className="font-mono text-[22px] font-medium tracking-[0.12em] text-fg">{pairing.code}</div>
-                <div className="font-mono text-fg">{st.urls.find((u) => !u.includes("127.0.0.1")) ?? st.urls[0]}</div>
+                <div className="font-mono text-fg">{pairing.address}</div>
                 <Countdown until={pairing.expiresAt} />
                 <div>
                   <button className={secondary} onClick={() => act(api.browserPairCancel)}>

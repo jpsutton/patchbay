@@ -569,6 +569,9 @@ interface Store {
   refreshScheduled: () => Promise<void>;
   setSidebarCollapsed: (c: boolean) => void;
   setShortcutsOpen: (o: boolean) => void;
+  /** Text the clipboard refused, shown to copy by hand (`ManualCopyDialog`). */
+  manualCopy: string | null;
+  setManualCopy: (text: string | null) => void;
   setNewSessionOpen: (o: boolean) => void;
   setGbotPickerOpen: (o: boolean) => void;
   setImportClaudeOpen: (o: boolean) => void;
@@ -1397,6 +1400,8 @@ export const useStore = create<Store>((set, get) => ({
     set({ sidebarCollapsed });
   },
   setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
+  manualCopy: null,
+  setManualCopy: (manualCopy) => set({ manualCopy }),
   setNewSessionOpen: (newSessionOpen) => set({ newSessionOpen }),
   setGbotPickerOpen: (gbotPickerOpen) => set({ gbotPickerOpen }),
   setImportClaudeOpen: (importClaudeOpen) => set({ importClaudeOpen }),

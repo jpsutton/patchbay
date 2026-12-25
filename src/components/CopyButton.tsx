@@ -1,15 +1,23 @@
 import { useState, type ReactNode } from "react";
 import { CheckIcon } from "./icons";
 import { errorText } from "../lib/ipc";
+import { isRemoteApp } from "../lib/platform";
 import { useStore } from "../lib/store";
 
-/** Copy to the clipboard; toasts and resolves false when the webview refuses. */
+/** A copy failed: show the text to copy by hand. The phone app has no such dialog and says so. */
+export function copyFailed(text: string, e: unknown) {
+  const st = useStore.getState();
+  if (isRemoteApp()) st.setToast(`Could not copy: ${errorText(e)}`);
+  else st.setManualCopy(text);
+}
+
+/** Copy to the clipboard; when that is refused, offers the text (`copyFailed`) and resolves false. */
 export async function copyText(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);
     return true;
   } catch (e) {
-    useStore.getState().setToast(`Could not copy: ${errorText(e)}`);
+    copyFailed(text, e);
     return false;
   }
 }

@@ -8,6 +8,75 @@ import { createRpc } from "./rpc";
 
 const TOKEN_KEY = "patchbay.webToken";
 
+/** A request with no answer by then failed: on a dead VPN route it could otherwise hang for minutes. */
+const ANSWER_TIMEOUT_MS = 10_000;
+/** Automatic tries before the banner asks for a tap: several minutes with the waits below. */
+const RETRY_LIMIT = 60;
+const RETRY_FIRST_MS = 300;
+const RETRY_MAX_MS = 10_000;
+/** How long a claimed pairing is asked about: a little over the desktop's two minutes to name it. */
+const CLAIM_WAIT_MS = 150_000;
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+function fetchSoon(url: string, init: RequestInit = {}): Promise<Response> {
+  return fetch(url, { ...init, cache: "no-store", signal: AbortSignal.timeout(ANSWER_TIMEOUT_MS) });
+}
+
+/** Calls `run` when the network comes back or the page is shown again (an iPad waking up); returns the undo. */
+function onWake(run: () => void): () => void {
+  const shown = () => document.visibilityState === "visible" && run();
+  window.addEventListener("online", run);
+  document.addEventListener("visibilitychange", shown);
+  return () => {
+    window.removeEventListener("online", run);
+    document.removeEventListener("visibilitychange", shown);
+  };
+}
+
+/**
+ * Paces the tries of something that failed for now, under a banner saying so: jittered waits that
+ * double up to RETRY_MAX_MS, cut short on wake. After RETRY_LIMIT tries it waits for a tap or wake.
+ */
+function retrier(text: string, stoppedText: string) {
+  let tries = 0;
+  let hide: (() => void) | null = null;
+  return {
+    async wait(): Promise<void> {
+      if (tries < RETRY_LIMIT) {
+        hide ??= showConnectionBanner(text);
+        const ms = Math.min(RETRY_MAX_MS, RETRY_FIRST_MS * 2 ** tries++) * (0.5 + Math.random() / 2);
+        await new Promise<void>((resolve) => {
+          const go = () => {
+            clearTimeout(timer);
+            stop();
+            resolve();
+          };
+          const timer = setTimeout(go, ms);
+          const stop = onWake(go);
+        });
+        return;
+      }
+      hide?.();
+      await new Promise<void>((resolve) => {
+        const go = () => {
+          stop();
+          resolve();
+        };
+        const stop = onWake(go);
+        hide = showConnectionBanner(stoppedText, { label: "Try again", run: go });
+      });
+      hide?.();
+      hide = null;
+      tries = 0;
+    },
+    done() {
+      hide?.();
+      hide = null;
+    },
+  };
+}
+
 interface Internals {
   runCallback: (id: number, data: unknown) => void;
 }
@@ -40,7 +109,7 @@ function wsUrl(): string {
  * a failed socket with no status. Ask the same route over plain HTTP to learn why; a same-origin fetch sends no Origin, so it names its page in X-Patchbay-Origin. */
 async function refusal(token: string): Promise<Error | null> {
   try {
-    const r = await fetch("/ws", { headers: { Authorization: `Bearer ${token}`, "X-Patchbay-Origin": location.origin }, cache: "no-store" });
+    const r = await fetchSoon("/ws", { headers: { Authorization: `Bearer ${token}`, "X-Patchbay-Origin": location.origin } });
     if (r.status === 401) return new AuthError("wrong or missing token, or this page is out of date");
     if (r.status === 403) return new OriginError("origin refused: open Patchbay at the address it is served from");
   } catch {
@@ -58,12 +127,16 @@ function connect(token: string): Promise<WebSocket> {
     const fail = (generic: string) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
+      ws.close();
       void refusal(token).then((e) => reject(e ?? new Error(generic)));
     };
+    const timer = setTimeout(() => fail("patchbayd didn't answer"), ANSWER_TIMEOUT_MS);
     ws.onmessage = (e) => {
       if (settled) return;
       const m = JSON.parse(e.data as string);
       settled = true;
+      clearTimeout(timer);
       if (m.ready) resolve(ws);
       else reject(new Error("sign-in refused"));
     };
@@ -105,12 +178,16 @@ function askToken(message: string): Promise<string> {
   });
 }
 
-/** True when the desktop app serves this page (Browser access): it signs browsers in by pairing. */
-async function pairingAvailable(): Promise<boolean> {
+/** Who serves this page: the desktop app (Browser access), which signs browsers in by pairing, or
+ * patchbayd, which has no such route (404) and takes its token. Null when neither can be told: no
+ * answer, a 503 while Browser access is off, or something else answering in between. */
+async function serverKind(): Promise<"desktop" | "daemon" | null> {
   try {
-    return (await fetch("/pair/info", { cache: "no-store" })).ok;
+    const r = await fetchSoon("/pair/info");
+    if (r.status === 404) return "daemon";
+    return r.ok && (await r.json()).pairing === true ? "desktop" : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -131,10 +208,13 @@ function storedCredential(): string | null {
 }
 
 async function postClaim(body: { secret?: string; code?: string }): Promise<string> {
-  const res = await fetch("/pair/claim", {
+  // Sent once: a pairing is single-use, and a claim whose answer was lost may have been taken.
+  const res = await fetchSoon("/pair/claim", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
+  }).catch(() => {
+    throw new Error("Couldn't reach the computer. Check the network or VPN, then try again.");
   });
   const m = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(m.error ?? "Pairing failed.");
@@ -143,13 +223,16 @@ async function postClaim(body: { secret?: string; code?: string }): Promise<stri
 
 /** Wait for the desktop to name this browser, then take its credential. */
 async function waitForCredential(claim: string): Promise<string> {
-  for (;;) {
-    await new Promise((r) => setTimeout(r, 1500));
-    const res = await fetch(`/pair/poll/${encodeURIComponent(claim)}`, { cache: "no-store" });
-    const m = await res.json().catch(() => ({}));
-    if (m.status === "paired") return m.credential as string;
-    if (m.status !== "waiting") throw new Error("Pairing timed out. On the computer, choose Pair device again.");
+  const until = Date.now() + CLAIM_WAIT_MS;
+  while (Date.now() < until) {
+    await sleep(1500);
+    // Only asks, so a dropped connection or a 5xx is asked again.
+    const res = await fetchSoon(`/pair/poll/${encodeURIComponent(claim)}`).catch(() => null);
+    const m = await res?.json().catch(() => null);
+    if (m?.status === "paired") return m.credential as string;
+    if (m?.status === "gone") break;
   }
+  throw new Error("Pairing timed out. On the computer, choose Pair device again.");
 }
 
 /** The page shown until this browser is paired: the QR link pairs at once, else a code is typed. */
@@ -213,16 +296,28 @@ async function signInPaired(): Promise<WebSocket> {
   let secret = takePairSecret();
   let credential = storedCredential();
   let message = "";
+  const retry = retrier(UNREACHABLE, UNREACHABLE_STOPPED);
   for (;;) {
     if (!credential) {
       credential = await pairPage(message, secret);
       secret = null;
     }
     try {
-      return await connect(credential);
+      const ws = await connect(credential);
+      retry.done();
+      return ws;
     } catch (e) {
-      if (e instanceof OriginError) showConnectionBanner(e.message);
-      if (!(e instanceof AuthError)) throw e;
+      if (e instanceof OriginError) {
+        retry.done();
+        showConnectionBanner(e.message);
+        throw e;
+      }
+      if (!(e instanceof AuthError)) {
+        // Unreachable for now: the pairing is still good, so keep it and try again.
+        await retry.wait();
+        continue;
+      }
+      retry.done();
       try {
         localStorage.removeItem(TOKEN_KEY);
       } catch {
@@ -234,45 +329,61 @@ async function signInPaired(): Promise<WebSocket> {
   }
 }
 
+const UNREACHABLE = "Can't reach Patchbay on the computer. Trying again…";
+const UNREACHABLE_STOPPED = "Can't reach Patchbay on the computer. Check that it is running, and your network or VPN.";
+
 async function signIn(): Promise<WebSocket> {
-  if (await pairingAvailable()) return signInPaired();
+  // Until the server answers, nothing is asked for: a token prompt here would be a wrong guess.
+  const retry = retrier(UNREACHABLE, UNREACHABLE_STOPPED);
+  let kind = await serverKind();
+  while (!kind) {
+    await retry.wait();
+    kind = await serverKind();
+  }
+  retry.done();
+  if (kind === "desktop") return signInPaired();
   let token = takeToken();
   let message = "Enter the access token for this Patchbay.";
-  let attempt = 0;
-  let hideBanner: (() => void) | null = null;
   for (;;) {
     if (!token) token = await askToken(message);
     try {
       const ws = await connect(token);
-      hideBanner?.();
+      retry.done();
       return ws;
     } catch (e) {
       if (e instanceof OriginError) {
+        retry.done();
         showConnectionBanner(e.message);
         throw e;
       }
       if (!(e instanceof AuthError)) {
-        // A down daemon, or one that dropped the connection. Retry with jittered backoff instead of
-        // leaving the page dead.
-        hideBanner ??= showConnectionBanner("Waiting for patchbayd…");
-        await new Promise((r) => setTimeout(r, Math.min(5000, 300 * 2 ** attempt++) * (0.5 + Math.random())));
+        // A down daemon, or one that dropped the connection.
+        await retry.wait();
         continue;
       }
+      retry.done();
       token = null;
       message = "That token didn't work. Enter the current one. If it is right, reload the page: this page may be out of date.";
     }
   }
 }
 
-/** A banner while the daemon is unreachable; reloads once it's back, since streams didn't survive. */
-function onDisconnect() {
-  showConnectionBanner("Lost the connection to patchbayd. Reconnecting…");
-  // The socket needs a credential now, so probe the page itself: any answer means the daemon is back.
-  const retry = () => {
-    fetch(location.href, { cache: "no-store" }).then(() => location.reload(), () => setTimeout(retry, 2000));
-  };
-  setTimeout(retry, 1000);
+/** Whether a reload would bring the app back: the page itself is served, by Patchbay. */
+async function pageIsBack(): Promise<boolean> {
+  const page = await fetchSoon(location.pathname + location.search).catch(() => null);
+  return !!page?.ok && (await serverKind()) !== null;
 }
+
+/** A banner while the server is unreachable; reloads once it's back, since streams didn't survive.
+ * An error answer is not "back": reloading onto it would lose the page and this retry with it. */
+async function onDisconnect() {
+  const retry = retrier("Lost the connection to Patchbay. Reconnecting…", "Lost the connection to Patchbay. Check that the computer is running, and your network or VPN.");
+  do await retry.wait();
+  while (!(await pageIsBack()));
+  location.reload();
+}
+
+const LOST = "lost the connection to patchbayd";
 
 export async function install() {
   (window as { __PATCHBAY_WEB__?: boolean }).__PATCHBAY_WEB__ = true;
@@ -285,10 +396,11 @@ export async function install() {
   const dropped = () => {
     if (lost) return;
     lost = true;
-    rpc.failAll("lost the connection to patchbayd");
+    // Failed, never sent again: what was in flight may have run.
+    rpc.failAll(LOST);
     ws.onclose = null;
     ws.close();
-    onDisconnect();
+    void onDisconnect();
   };
   const rpc = createRpc((f) => ws.send(f), undefined, dropped);
   // Per channel, the index of its next message: Tauri's Channel delivers in index order.
@@ -317,6 +429,8 @@ export async function install() {
       // Native-only plugins (dialogs, opener, notifications, window and webview control) have
       // browser fallbacks at their call sites; answer anything left over harmlessly.
       if (cmd.startsWith("plugin:")) return null;
+      // A closed socket drops what is sent without an error: fail now, not at the reply timeout.
+      if (lost) throw LOST;
       // Channels serialize as `__CHANNEL__:<id>` (their toJSON), as over Tauri's IPC.
       return rpc.call(cmd, args);
     },

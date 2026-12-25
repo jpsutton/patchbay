@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 /// How long a statement waits on another connection's write lock before failing with SQLITE_BUSY.
@@ -13,6 +13,8 @@ const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The connection, and how often each session's approval mode was written since this start (`ModeChange`).
 pub struct Db(Mutex<Connection>, Mutex<std::collections::HashMap<String, u64>>);
 
+/// Applied in order by [`migrate`], each inside a transaction: no `BEGIN`/`COMMIT`, `VACUUM` or
+/// `PRAGMA foreign_keys`/`journal_mode` in here (SQLite refuses or ignores them there).
 const MIGRATIONS: &[&str] = &[r#"
 CREATE TABLE providers (
     id TEXT PRIMARY KEY,
@@ -445,6 +447,24 @@ CREATE INDEX held_messages_target ON held_messages(target_session_id, state, hel
 #[cfg(test)]
 pub(crate) fn migration_index(sql: &str) -> usize {
     MIGRATIONS.iter().position(|m| m.contains(sql)).expect("such a migration")
+}
+
+/// Bring the database to the end of `migrations`. Each one commits together with its `user_version`, so
+/// one that fails or is interrupted leaves nothing behind and the next start runs it from its beginning.
+fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
+    let version = |c: &Connection| c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).map(|v| v as usize);
+    // Without the write lock first: opening a current database must not wait for a writer.
+    while version(conn)? < migrations.len() {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Again under the lock: another process may have run this one while we waited.
+        let at = version(&tx)?;
+        if let Some(sql) = migrations.get(at) {
+            tx.execute_batch(sql)?;
+            tx.pragma_update(None, "user_version", (at + 1) as i64)?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
 }
 
 pub fn now_ms() -> i64 {
@@ -1119,21 +1139,17 @@ impl Db {
     }
 
     pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         // Set first: the statements below may wait on another connection (a second process, a test's
         // second `Db`), and must wait a known time, not whatever the driver defaults to.
         conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let had_ui_prefs = conn
             .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ui_prefs'", [], |_| Ok(()))
             .optional()?
             .is_some();
-        for (i, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
-            conn.execute_batch(sql)?;
-            conn.pragma_update(None, "user_version", (i + 1) as i64)?;
-        }
+        migrate(&mut conn, MIGRATIONS)?;
         crate::mesh::sync::install(&conn)?;
         if !had_ui_prefs {
             crate::prefs::seed_synced(&conn)?;
@@ -3670,5 +3686,112 @@ mod tests {
         let ids: Vec<String> = db.list_messages("c").unwrap().into_iter().map(|m| m.id).collect();
         assert_eq!(ids, ["m1", "m2", "m3"]);
         assert_eq!(db.search_messages("three", 5).unwrap().len(), 1);
+    }
+
+    /// The first `n` migrations without a transaction, as versions before pb-20261225-19 ran them.
+    fn migrate_unguarded(conn: &Connection, n: usize) {
+        for (i, sql) in MIGRATIONS[..n].iter().enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (i + 1) as i64).unwrap();
+        }
+    }
+
+    /// `user_version` and everything in `sqlite_master`.
+    fn version_and_schema(conn: &Connection) -> (i64, Vec<(String, String, Option<String>)>) {
+        let version = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        let schema = conn
+            .prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        (version, schema)
+    }
+
+    /// pb-20261225-19: a migration that fails after its first statement leaves neither its schema change
+    /// nor a new version, so the next start can run it from its beginning.
+    #[test]
+    fn a_migration_that_fails_halfway_leaves_nothing_and_can_run_again() {
+        let dir = crate::test_support::TestDir::new("pb", "migrate-fail");
+        let path = dir.join("db.sqlite");
+        let first = "CREATE TABLE t (a INTEGER);";
+        let mut conn = Connection::open(&path).unwrap();
+        migrate(&mut conn, &[first]).unwrap();
+        let before = version_and_schema(&conn);
+        assert_eq!(before.0, 1);
+
+        let bad = "ALTER TABLE t ADD COLUMN b INTEGER; INSERT INTO missing VALUES (1);";
+        assert!(migrate(&mut conn, &[first, bad]).is_err());
+        drop(conn);
+
+        let mut conn = Connection::open(&path).unwrap();
+        assert_eq!(version_and_schema(&conn), before, "nothing of the failed migration stays");
+        let good = "ALTER TABLE t ADD COLUMN b INTEGER; INSERT INTO t VALUES (1, 2);";
+        migrate(&mut conn, &[first, good]).unwrap();
+        assert_eq!(version_and_schema(&conn).0, 2);
+        assert_eq!(conn.query_row("SELECT b FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    }
+
+    /// Every older version, an empty database included, ends with the schema and version that running the
+    /// migrations without transactions gives.
+    #[test]
+    fn migrating_from_every_version_gives_the_same_schema_as_without_transactions() {
+        let at_version = |n| {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            migrate_unguarded(&conn, n);
+            conn
+        };
+        let want = version_and_schema(&at_version(MIGRATIONS.len()));
+        assert_eq!(want.0, MIGRATIONS.len() as i64);
+        for n in 0..=MIGRATIONS.len() {
+            let mut conn = at_version(n);
+            migrate(&mut conn, MIGRATIONS).unwrap_or_else(|e| panic!("from version {n}: {e}"));
+            assert_eq!(version_and_schema(&conn), want, "from version {n}");
+        }
+    }
+
+    /// Run `open` on two threads that both find the old version: a third connection holds the write lock
+    /// until both have had time to read it and wait.
+    fn open_twice_at_once<T: Send>(path: &Path, open: impl Fn() -> Result<T> + Sync) -> [Result<T>; 2] {
+        let blocker = Connection::open(path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        std::thread::scope(|s| {
+            let (a, b) = (s.spawn(&open), s.spawn(&open));
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            blocker.execute_batch("COMMIT").unwrap();
+            [a.join().unwrap(), b.join().unwrap()]
+        })
+    }
+
+    #[test]
+    fn two_opens_at_once_run_each_migration_once() {
+        let dir = crate::test_support::TestDir::new("pb", "migrate-twice");
+
+        // Counted: the migration adds a row every time it runs.
+        let path = dir.join("count.sqlite");
+        let list = ["CREATE TABLE ran (n INTEGER);", "INSERT INTO ran VALUES (1);"];
+        let mut conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        migrate(&mut conn, &list[..1]).unwrap();
+        for r in open_twice_at_once(&path, || {
+            let mut conn = Connection::open(&path)?;
+            conn.busy_timeout(BUSY_TIMEOUT)?;
+            migrate(&mut conn, &list)
+        }) {
+            r.unwrap();
+        }
+        assert_eq!(conn.query_row("SELECT count(*) FROM ran", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(version_and_schema(&conn).0, 2);
+
+        // The real thing, on a database as version 19 left it. A repeated ALTER TABLE would fail.
+        let path = dir.join("db.sqlite");
+        let old = Connection::open(&path).unwrap();
+        old.pragma_update(None, "journal_mode", "WAL").unwrap();
+        migrate_unguarded(&old, 19);
+        for db in open_twice_at_once(&path, || Db::open(&path)) {
+            assert_eq!(db.unwrap().with_conn(|c| version_and_schema(c).0), MIGRATIONS.len() as i64);
+        }
     }
 }

@@ -18,7 +18,7 @@ import {
 } from "./lib/ipc";
 import { codeEventArrived, remoteHost, resyncRemoteCode, useStore, type Mode } from "./lib/store";
 import { goBack, goForward, resetHistory, useHistory } from "./lib/history";
-import { isRemoteApp, isWeb } from "./lib/platform";
+import { isRemoteApp, isWeb, opensWindows } from "./lib/platform";
 import { hasUsage } from "./lib/sessionUsage";
 import { liveNeedsYou } from "./lib/sessionLive";
 import { initZoom, zoomIn, zoomOut, zoomReset } from "./lib/zoom";
@@ -32,6 +32,7 @@ import { ScheduledPage } from "./scheduled/ScheduledPage";
 import { scheduledAvailable } from "./lib/scheduled";
 import { CodeSidebar } from "./code/CodeSidebar";
 import { ConfirmDialog } from "./components/ConfirmDialog";
+import { ManualCopyDialog } from "./components/ManualCopyDialog";
 import { ResumePickerDialog } from "./components/ResumePickerDialog";
 import { QuitWaitDialog } from "./components/QuitWaitDialog";
 import { SessionInfoDialog } from "./code/SessionInfoDialog";
@@ -80,6 +81,36 @@ const SIDEBAR_MAX = 520;
 
 const loadSidebarWidth = () => loadWidth(SIDEBAR_WIDTH_KEY, SIDEBAR_DEFAULT, SIDEBAR_MIN, SIDEBAR_MAX);
 
+/** Below this width a browser window (an iPad's Split View or Slide Over) has no room for a chat beside the sidebar. */
+const NARROW_WEB = "(max-width: 499px)";
+
+/** In a narrow browser window the sidebar starts hidden and hides again once it opened something. */
+function useNarrowSidebar() {
+  const chat = useStore((s) => s.activeConversationId);
+  const code = useStore((s) => s.activeCodeSessionId);
+  useEffect(() => {
+    if (!isWeb()) return;
+    const narrow = matchMedia(NARROW_WEB);
+    // The user's own choice, put back when the window is wide again. `setState`: not saved as theirs.
+    let wide: boolean | null = null;
+    const apply = () => {
+      if (narrow.matches) {
+        wide ??= useStore.getState().sidebarCollapsed;
+        useStore.setState({ sidebarCollapsed: true });
+      } else if (wide !== null) {
+        useStore.setState({ sidebarCollapsed: wide });
+        wide = null;
+      }
+    };
+    apply();
+    narrow.addEventListener("change", apply);
+    return () => narrow.removeEventListener("change", apply);
+  }, []);
+  useEffect(() => {
+    if (isWeb() && matchMedia(NARROW_WEB).matches) useStore.setState({ sidebarCollapsed: true });
+  }, [chat, code]);
+}
+
 /** New chat, or in Code a new session in the current folder (a folder picker when there is none). */
 function newThing() {
   const st = useStore.getState();
@@ -99,7 +130,7 @@ function useGlobalShortcuts() {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing) return;
       const st = useStore.getState();
-      const modal = st.settingsOpen || st.scheduledOpen || !!st.confirm || st.shortcutsOpen || st.paletteOpen || st.newSessionOpen;
+      const modal = st.settingsOpen || st.scheduledOpen || !!st.confirm || st.shortcutsOpen || st.paletteOpen || st.newSessionOpen || st.manualCopy !== null;
       // Back/forward: ⌘[ and ⌘] on macOS (Option+arrows move by word there), Alt+arrows elsewhere.
       const navBack = isMac ? isMod(e) && e.key === "[" : e.altKey && !e.ctrlKey && !e.metaKey && e.key === "ArrowLeft";
       const navFwd = isMac ? isMod(e) && e.key === "]" : e.altKey && !e.ctrlKey && !e.metaKey && e.key === "ArrowRight";
@@ -140,7 +171,7 @@ function useGlobalShortcuts() {
         if (k === "n" && !e.shiftKey) {
           e.preventDefault();
           newThing();
-        } else if (k === "n" && e.shiftKey) {
+        } else if (k === "n" && e.shiftKey && opensWindows()) {
           e.preventDefault();
           api.newWindow();
         } else if (k === "k" && !e.shiftKey) {
@@ -178,7 +209,7 @@ function useGlobalShortcuts() {
     const onMouse = (e: MouseEvent) => {
       if (e.button !== 3 && e.button !== 4) return;
       const st = useStore.getState();
-      if (st.settingsOpen || st.confirm || st.shortcutsOpen || st.paletteOpen || st.newSessionOpen) return;
+      if (st.settingsOpen || st.confirm || st.shortcutsOpen || st.paletteOpen || st.newSessionOpen || st.manualCopy !== null) return;
       e.preventDefault();
       if (e.button === 3) goBack();
       else goForward();
@@ -479,7 +510,7 @@ function AppMenu() {
               })}
             />
           )}
-          {!isRemoteApp() && (
+          {opensWindows() && (
             <MenuItem
               label="New window"
               keys="Mod+Shift+N"
@@ -734,6 +765,7 @@ export default function App() {
   } = st;
 
   useGlobalShortcuts();
+  useNarrowSidebar();
   useRoundedWindow();
   useUpdateChecks();
   const { available: update, installing } = useUpdate();
@@ -970,6 +1002,7 @@ export default function App() {
       {settingsOpen && <Settings />}
       {scheduledOpen && !isWeb() && !isRemoteApp() && <ScheduledPage />}
       <ConfirmDialog />
+      <ManualCopyDialog />
       <ResumePickerDialog />
       <QuitWaitDialog />
       <SessionInfoDialog />
