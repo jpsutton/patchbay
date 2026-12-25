@@ -27,7 +27,14 @@ pub enum Entry {
     /// The final `tool_call` update of a call, so a reload shows the same card.
     Tool { call: Value },
     /// The conversation so far was replaced by a summary: everything before is history only.
-    Compacted { summary: Message },
+    Compacted {
+        summary: Message,
+        /// The messages that stay in the history after the summary, as the session holds them: an
+        /// overflow compaction keeps the current turn. A build that predates this reads the
+        /// summary alone.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        kept: Vec<Message>,
+    },
     /// Rewind: keep only the first `len` messages since the last compaction.
     Truncate { len: usize },
     /// How one model call went. Diagnostics only: replay and restore skip it, and a build that
@@ -124,11 +131,13 @@ pub enum ReqOutcome {
 /// The entries that still count: a compaction and a rewind drop what they replace.
 ///
 /// `Truncate { len }` keeps the first `len` messages of the history as the session holds it in
-/// memory, where a compaction leaves the summary as message 0. So the summary takes a position
-/// too: without it, a rewind after a compaction kept one message too many on reload.
+/// memory, where a compaction leaves the summary as message 0 and the messages it kept after it. So
+/// each of those takes a position too: without it, a rewind after a compaction kept too many
+/// messages on reload.
 pub fn effective(entries: &[Entry]) -> Vec<Entry> {
     let mut out: Vec<Entry> = Vec::new();
-    // Where each message since the last compaction (the summary included) sits in `out`.
+    // Where each message since the last compaction (the summary included) sits in `out`. The
+    // messages a compaction kept sit in its own entry, so they share its place.
     let mut positions: Vec<usize> = Vec::new();
     for e in entries {
         match e {
@@ -136,9 +145,9 @@ pub fn effective(entries: &[Entry]) -> Vec<Entry> {
                 positions.push(out.len());
                 out.push(e.clone());
             }
-            Entry::Compacted { .. } => {
+            Entry::Compacted { kept, .. } => {
                 positions.clear();
-                positions.push(out.len());
+                positions.resize(1 + kept.len(), out.len());
                 out.push(e.clone());
             }
             Entry::Notice { rollback, .. } => {
@@ -148,8 +157,16 @@ pub fn effective(entries: &[Entry]) -> Vec<Entry> {
             }
             Entry::Truncate { len } => {
                 if positions.len() > *len {
-                    out.truncate(positions[*len]);
+                    let at = positions[*len];
                     positions.truncate(*len);
+                    match (&mut out[at], positions.iter().filter(|p| **p == at).count()) {
+                        // The cut falls among the messages a compaction kept: its entry stays.
+                        (Entry::Compacted { kept, .. }, n @ 1..) => {
+                            kept.truncate(n - 1);
+                            out.truncate(at + 1);
+                        }
+                        _ => out.truncate(at),
+                    }
                 }
             }
             _ => out.push(e.clone()),
@@ -306,7 +323,7 @@ mod tests {
         let msg = |t: &str| Entry::Msg { m: Message::user(t) };
         let entries = vec![
             msg("old"),
-            Entry::Compacted { summary: Message::user("summary") },
+            Entry::Compacted { summary: Message::user("summary"), kept: Vec::new() },
             msg("p1"),
             msg("a1"),
             msg("p2"),

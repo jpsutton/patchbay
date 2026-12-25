@@ -538,7 +538,7 @@ pub(crate) fn entry_updates(e: &Entry) -> Vec<Value> {
     match e {
         Entry::Msg { m } => message_updates(m),
         Entry::Tool { call } => vec![call.clone()],
-        Entry::Compacted { summary } => vec![text_update(
+        Entry::Compacted { summary, .. } => vec![text_update(
             "agent_message_chunk",
             &format!("— Earlier conversation summarized —\n{}", summary.text()),
         )],
@@ -622,8 +622,9 @@ pub fn restore(entries: &[Entry]) -> Restored {
                 r.mode = Mode::parse(mode);
             }
             Entry::Msg { m } => r.messages.push(m.clone()),
-            Entry::Compacted { summary } => {
+            Entry::Compacted { summary, kept } => {
                 r.messages = vec![summary.clone()];
+                r.messages.extend_from_slice(kept);
             }
             Entry::Goal { goal } => r.goal = goal.clone(),
             Entry::Prefix(f) => r.frozen = Some(f.clone()),
@@ -810,7 +811,7 @@ mod tests {
             Entry::Meta { cwd: "/p".into(), model: "m".into(), mode: "plan".into(), minify: Some(true), effort: Some(Effort::High) },
             Entry::Msg { m: Message::user("one") },
             Entry::Msg { m: Message::assistant("two") },
-            Entry::Compacted { summary: Message::user("summary") },
+            Entry::Compacted { summary: Message::user("summary"), kept: Vec::new() },
             Entry::Msg { m: Message::user("three") },
         ];
         let r = restore(&entries);
